@@ -1493,6 +1493,26 @@ fn merge_three_way(
     options: &MergeOptions,
     output: MergeOutput,
 ) -> Result<ThreeWay, D6StoreError> {
+    merge_three_way_with_labels(
+        store,
+        base_tree,
+        main_tree,
+        branch_tree,
+        options,
+        LabelSource::Explicit(&options.labels),
+        output,
+    )
+}
+
+fn merge_three_way_with_labels(
+    store: &CasMerkleStore,
+    base_tree: &Digest,
+    main_tree: &Digest,
+    branch_tree: &Digest,
+    options: &MergeOptions,
+    labels: LabelSource<'_>,
+    output: MergeOutput,
+) -> Result<ThreeWay, D6StoreError> {
     let mut attrs = GitAttributes::default();
     attrs.set_override_lines(&options.extra_attributes)?;
 
@@ -1501,6 +1521,7 @@ fn merge_three_way(
         output,
         attrs: &mut attrs,
         options,
+        labels,
         conflicts: Vec::new(),
         subtrees_reused: 0,
         rename_triggers: Vec::new(),
@@ -1576,31 +1597,54 @@ pub fn merge_snapshots(
     let main_obj = store.cas().get_commit_object(main_snapshot)?;
     let branch_obj = store.cas().get_commit_object(branch_snapshot)?;
 
-    let resolved_opts = if let Some(opts) = options {
-        opts
-    } else {
-        let mut cache = HashMap::new();
-        let base_oid = snapshot_oid_cached(store, &base_snapshot, &mut cache)?;
-        let main_oid = snapshot_oid_cached(store, main_snapshot, &mut cache)?;
-        let branch_oid = snapshot_oid_cached(store, branch_snapshot, &mut cache)?;
-        MergeOptions {
-            labels: ConflictLabels {
-                ours: main_oid.to_hex(),
-                base: base_oid.to_hex(),
-                theirs: branch_oid.to_hex(),
-            },
-            extra_attributes: Vec::new(),
-        }
-    };
+    if let Some(opts) = options {
+        let report = merge_trees(
+            store,
+            base_obj.tree(),
+            main_obj.tree(),
+            branch_obj.tree(),
+            &opts,
+        )?;
+        return Ok((base_snapshot, report));
+    }
 
-    let report = merge_trees(
+    if let Some(root) = trivial_merge(base_obj.tree(), main_obj.tree(), branch_obj.tree()) {
+        return Ok((base_snapshot, fast_path_report(store, root)?));
+    }
+
+    let default_opts = MergeOptions {
+        labels: ConflictLabels {
+            ours: String::new(),
+            base: String::new(),
+            theirs: String::new(),
+        },
+        extra_attributes: Vec::new(),
+    };
+    let merged = merge_three_way_with_labels(
         store,
         base_obj.tree(),
         main_obj.tree(),
         branch_obj.tree(),
-        &resolved_opts,
+        &default_opts,
+        LabelSource::Lazy {
+            base_snapshot: &base_snapshot,
+            main_snapshot,
+            branch_snapshot,
+            resolved: None,
+        },
+        MergeOutput::Store,
     )?;
-    Ok((base_snapshot, report))
+    let tree_git_oid = store.project_tree_oid(&merged.tree)?;
+    Ok((
+        base_snapshot,
+        MergeReport {
+            tree: merged.tree,
+            tree_git_oid,
+            conflicts: merged.conflicts,
+            subtrees_reused: merged.subtrees_reused,
+            exact_renames_applied: merged.exact_renames_applied,
+        },
+    ))
 }
 
 fn snapshot_oid_cached(
@@ -1633,11 +1677,50 @@ enum RenameTrigger {
     PathCollision,
 }
 
+enum LabelSource<'a> {
+    Explicit(&'a ConflictLabels),
+    Lazy {
+        base_snapshot: &'a Digest,
+        main_snapshot: &'a Digest,
+        branch_snapshot: &'a Digest,
+        resolved: Option<ConflictLabels>,
+    },
+}
+
+impl LabelSource<'_> {
+    fn resolve(&mut self, store: &CasMerkleStore) -> Result<&ConflictLabels, D6StoreError> {
+        match self {
+            Self::Explicit(labels) => Ok(labels),
+            Self::Lazy {
+                base_snapshot,
+                main_snapshot,
+                branch_snapshot,
+                resolved,
+            } => {
+                if resolved.is_none() {
+                    let mut cache = HashMap::new();
+                    let base_oid = snapshot_oid_cached(store, base_snapshot, &mut cache)?;
+                    let main_oid = snapshot_oid_cached(store, main_snapshot, &mut cache)?;
+                    let branch_oid = snapshot_oid_cached(store, branch_snapshot, &mut cache)?;
+                    *resolved = Some(ConflictLabels {
+                        ours: main_oid.to_hex(),
+                        base: base_oid.to_hex(),
+                        theirs: branch_oid.to_hex(),
+                    });
+                }
+                Ok(resolved.as_ref().expect("labels just resolved"))
+            }
+        }
+    }
+}
+
 struct TreeMergeCtx<'a> {
     store: &'a CasMerkleStore,
     output: MergeOutput,
     attrs: &'a mut GitAttributes,
+    #[expect(dead_code)]
     options: &'a MergeOptions,
+    labels: LabelSource<'a>,
     conflicts: Vec<MergeConflict>,
     subtrees_reused: usize,
     rename_triggers: Vec<RenameTrigger>,
@@ -2082,13 +2165,14 @@ impl TreeMergeCtx<'_> {
             return Ok(m.clone());
         }
 
+        let labels = self.labels.resolve(self.store)?;
         let merged = merge_text_3way(
             &b_bytes,
             &m_bytes,
             &r_bytes,
             &path_attrs.merge,
             path_attrs.conflict_marker_size,
-            &self.options.labels,
+            labels,
         );
 
         let (blob_digest, blob_size) = self.output.put_blob(self.store, &merged.bytes)?;

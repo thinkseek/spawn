@@ -17,7 +17,8 @@
 //! run never looks at the host's tmpfs ([`tmpfs_root`], [`TESTS_TMPFS`]).
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
@@ -596,6 +597,158 @@ pub(crate) fn with_free(mut sizes: Value, free: Option<u64>) -> Value {
     sizes
 }
 
+fn attach_host_info(sizes: Value, root: Option<&Path>) -> Value {
+    let free = root.and_then(|root| crate::disk::free_bytes(root).ok());
+    let mut storage = with_free(sizes, free);
+    let mut tiers = crate::disk::Tiers::read(root).json();
+    for key in ["ram", "disks", "placement"] {
+        storage[key] = tiers[key].take();
+    }
+    storage
+}
+
+fn read_storage_with_walked(
+    store: &PostgresStore,
+    read_at_ms: i64,
+    walked: &Walked,
+    tests: &Value,
+) -> Result<Value, String> {
+    let samples = store
+        .host_storage(
+            read_at_ms.saturating_sub(GROWTH_WINDOW_MS),
+            read_at_ms.saturating_sub(BEFORE_MS),
+        )
+        .map_err(|error| error.to_string())?;
+    let database = store.database_size().map_err(|error| error.to_string())?;
+    Ok(sizes(read_at_ms, walked, &samples, &database, tests))
+}
+
+fn compute_storage_outside_pool(read_at_ms: i64, root: Option<&Path>) -> Result<Value, String> {
+    let walked = Walked::read(root, projects_path(), &tmpfs_root());
+    // The gates' test database and the engines', each when its URL is
+    // set (objective 074), read outside the reader pool slot.
+    let passfile = crate::config::pg_passfile();
+    let tests = test_databases(
+        crate::alerts::test_database_urls()
+            .into_iter()
+            .map(|(role, url)| {
+                (
+                    role,
+                    spawn_postgres::test_database_size_with_passfile(&url.0, passfile.as_deref())
+                        .map_err(|error| error.to_string()),
+                )
+            })
+            .collect(),
+    );
+    let store = super::open_store()?;
+    read_storage_with_walked(&store, read_at_ms, &walked, &tests)
+}
+
+static STORAGE_REFRESHING: AtomicBool = AtomicBool::new(false);
+static COLD_FLIGHT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+struct ResetAtomic<'a>(&'a AtomicBool);
+impl Drop for ResetAtomic<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct ResetColdFlight<'a>(&'a Mutex<bool>, &'a Condvar);
+impl Drop for ResetColdFlight<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = false;
+        self.1.notify_all();
+    }
+}
+
+/// Non-blocking `/api/fleet` storage read: serves cached sizes when fresh,
+/// returns stale sizes with a single background refresh thread outside any DB
+/// pool slot when expired, and singleflights cold misses without holding a DB
+/// pool slot across the filesystem walk.
+pub(crate) fn report_for_fleet(now_ms: i64) -> Result<Value, String> {
+    let root = crate::env_value("SPAWN_WORKSPACE_ROOT").map(PathBuf::from);
+    let stale = {
+        let kept = KEPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match kept.as_ref() {
+            Some(entry)
+                if (0..READ_EVERY_MS).contains(&now_ms.saturating_sub(entry.read_at_ms)) =>
+            {
+                return Ok(attach_host_info(entry.sizes.clone(), root.as_deref()));
+            }
+            Some(entry) if !cfg!(test) => Some(entry.sizes.clone()),
+            _ => None,
+        }
+    };
+    if let Some(stale_sizes) = stale {
+        if STORAGE_REFRESHING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let bg_root = root.clone();
+            if std::thread::Builder::new()
+                .name("spawn-storage-refresh".to_string())
+                .spawn(move || {
+                    let _guard = ResetAtomic(&STORAGE_REFRESHING);
+                    if let Ok(fresh) = compute_storage_outside_pool(now_ms, bg_root.as_deref()) {
+                        let mut kept = KEPT
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *kept = Some(Kept {
+                            read_at_ms: now_ms,
+                            sizes: fresh,
+                        });
+                    }
+                })
+                .is_err()
+            {
+                STORAGE_REFRESHING.store(false, Ordering::Release);
+            }
+        }
+        return Ok(attach_host_info(stale_sizes, root.as_deref()));
+    }
+
+    // Cold miss: singleflight outside DB pool slots.
+    let (flight_lock, flight_cond) = &COLD_FLIGHT;
+    {
+        let mut active = flight_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active {
+            active = flight_cond
+                .wait(active)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = KEPT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .filter(|k| (0..READ_EVERY_MS).contains(&now_ms.saturating_sub(k.read_at_ms)))
+            {
+                return Ok(attach_host_info(entry.sizes.clone(), root.as_deref()));
+            }
+        }
+        *active = true;
+    }
+    let _cold_guard = ResetColdFlight(flight_lock, flight_cond);
+    let fresh = compute_storage_outside_pool(now_ms, root.as_deref())?;
+    {
+        let mut kept = KEPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *kept = Some(Kept {
+            read_at_ms: now_ms,
+            sizes: fresh.clone(),
+        });
+    }
+    Ok(attach_host_info(fresh, root.as_deref()))
+}
+
 /// `health.storage` now: the free space of the workspace root
 /// (`SPAWN_WORKSPACE_ROOT`) and this host's storage tiers (`ram`, `disks`,
 /// `placement`: [`crate::disk::Tiers`], as `spawn storage disks --json`
@@ -604,15 +757,6 @@ pub(crate) fn report(store: &PostgresStore, now_ms: i64) -> Result<Value, String
     let root = crate::env_value("SPAWN_WORKSPACE_ROOT").map(PathBuf::from);
     let sizes = kept_or_read(&KEPT, now_ms, |read_at_ms| {
         let walked = Walked::read(root.as_deref(), projects_path(), &tmpfs_root());
-        let samples = store
-            .host_storage(
-                read_at_ms.saturating_sub(GROWTH_WINDOW_MS),
-                read_at_ms.saturating_sub(BEFORE_MS),
-            )
-            .map_err(|error| error.to_string())?;
-        let database = store.database_size().map_err(|error| error.to_string())?;
-        // The gates' test database and the engines', each when its URL is
-        // set (objective 074).
         let passfile = crate::config::pg_passfile();
         let tests = test_databases(
             crate::alerts::test_database_urls()
@@ -629,17 +773,9 @@ pub(crate) fn report(store: &PostgresStore, now_ms: i64) -> Result<Value, String
                 })
                 .collect(),
         );
-        Ok(sizes(read_at_ms, &walked, &samples, &database, &tests))
+        read_storage_with_walked(store, read_at_ms, &walked, &tests)
     })?;
-    let free = root
-        .as_deref()
-        .and_then(|root| crate::disk::free_bytes(root).ok());
-    let mut storage = with_free(sizes, free);
-    let mut tiers = crate::disk::Tiers::read(root.as_deref()).json();
-    for key in ["ram", "disks", "placement"] {
-        storage[key] = tiers[key].take();
-    }
-    Ok(storage)
+    Ok(attach_host_info(sizes, root.as_deref()))
 }
 
 #[cfg(test)]

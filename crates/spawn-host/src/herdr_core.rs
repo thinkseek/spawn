@@ -1293,6 +1293,14 @@ impl TerminalHost for HerdrCoreHost {
         )
     }
 
+    fn file_length(
+        &self,
+        workspace: &WorkspaceId,
+        path: &str,
+    ) -> Result<Option<u64>, TerminalError> {
+        crate::terminal_support::file_length_files(self.core.beneath.as_ref(), workspace, path)
+    }
+
     fn list_dirs(&self, _workspace: &WorkspaceId, dir: &str) -> Result<Vec<String>, TerminalError> {
         crate::terminal_support::list_dirs_files(self.core.beneath.as_ref(), dir)
     }
@@ -1629,6 +1637,14 @@ impl TerminalHost for HerdrPool {
         offset: u64,
     ) -> Result<Option<Vec<u8>>, TerminalError> {
         self.shards[0].read_from(workspace, path, offset)
+    }
+
+    fn file_length(
+        &self,
+        workspace: &WorkspaceId,
+        path: &str,
+    ) -> Result<Option<u64>, TerminalError> {
+        self.shards[0].file_length(workspace, path)
     }
 
     fn list_dirs(&self, workspace: &WorkspaceId, dir: &str) -> Result<Vec<String>, TerminalError> {

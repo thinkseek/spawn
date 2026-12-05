@@ -156,6 +156,7 @@ impl Bridge {
     ) -> PrefetchedPass {
         let mut registered: HashSet<SessionId> = HashSet::new();
         let mut reads: HashMap<SessionId, FollowedRead> = HashMap::new();
+        let mut parsed: HashMap<SessionId, super::output::ParsedFollowed> = HashMap::new();
         let mut commit_jobs: Vec<(SessionId, WorkspaceId, String)> = Vec::new();
         for item in running {
             if self.has_unrecorded_commits(&item.session) {
@@ -191,15 +192,16 @@ impl Bridge {
                     );
                     let read_res =
                         self.read_followed(&item.session, &path, &mut item.active, report);
-                    has_ends_turn = matches!(
-                        &read_res,
-                        Ok(Some((bytes, _)))
-                            if Self::bytes_end_turn(
-                                item.active.driver,
-                                &item.active.follow.cursor,
-                                bytes,
-                            )
-                    );
+                    if let Ok(Some((bytes, _))) = &read_res
+                        && let Some(chunk) = Self::parse_followed_bytes(
+                            item.active.driver,
+                            &item.active.follow.cursor,
+                            bytes,
+                        )
+                    {
+                        has_ends_turn = chunk.ends_turn;
+                        parsed.insert(item.session.clone(), chunk);
+                    }
                     reads.insert(item.session.clone(), read_res);
                 }
             }
@@ -247,6 +249,7 @@ impl Bridge {
         PrefetchedPass {
             registered,
             reads,
+            parsed,
             precommitted,
         }
     }

@@ -189,9 +189,13 @@ struct ReachableClosure {
 fn collect_blob_root(
     store: &Store,
     blob: &Digest,
+    visited_blobs: &mut BTreeSet<Digest>,
     reachable_objects: &mut BTreeSet<Digest>,
     reachable_chunk_indices: &mut BTreeSet<Digest>,
 ) -> Result<(), CasError> {
+    if !visited_blobs.insert(blob.clone()) {
+        return Ok(());
+    }
     reachable_objects.insert(blob.clone());
     let idx_path = store.chunk_index_path(blob);
     match fs::symlink_metadata(&idx_path) {
@@ -225,6 +229,7 @@ fn collect_reachable_typed(
     let mut reachable_chunk_indices = BTreeSet::new();
     let mut visited_snapshots = BTreeSet::new();
     let mut visited_trees = BTreeSet::new();
+    let mut visited_blobs = BTreeSet::new();
     let mut snap_queue = VecDeque::new();
     let mut tree_queue = VecDeque::new();
 
@@ -270,6 +275,7 @@ fn collect_reachable_typed(
                     collect_blob_root(
                         store,
                         &blob,
+                        &mut visited_blobs,
                         &mut reachable_objects,
                         &mut reachable_chunk_indices,
                     )?;
@@ -286,6 +292,7 @@ fn collect_reachable_typed(
         collect_blob_root(
             store,
             blob,
+            &mut visited_blobs,
             &mut reachable_objects,
             &mut reachable_chunk_indices,
         )?;

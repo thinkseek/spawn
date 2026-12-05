@@ -8,11 +8,14 @@
 //! call and is left in place ([`OnDamage::Keep`]), never removed.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use spawn_cas::{Digest, OnDamage, Tree, TreeEntry, TreeEntryKind};
 
 use super::{CasMerkleStore, D6StoreError, join_rel};
 use crate::tree_path::TreePath;
+
+pub(crate) type DiffTreeEntry = (TreePath, Option<TreeEntry>, Option<TreeEntry>);
 
 impl CasMerkleStore {
     /// The leaf paths (files, executables, symlinks, gitlinks) whose entry
@@ -28,19 +31,42 @@ impl CasMerkleStore {
         right: &Digest,
     ) -> Result<BTreeSet<TreePath>, D6StoreError> {
         let mut changed = BTreeSet::new();
-        self.diff_subtrees(&[], Some(left), Some(right), &mut changed)?;
+        self.walk_diff_subtrees(&[], Some(left), Some(right), &mut |path, _, _| {
+            changed.insert(TreePath::from_bytes(path));
+            Ok(())
+        })?;
         Ok(changed)
     }
 
-    /// Adds to `changed` the leaf paths below `prefix` that differ between
-    /// two subtrees, either of which may be absent (a directory that one
-    /// side added or removed).
-    fn diff_subtrees(
+    /// The differing leaf entries between `left` and `right`, sorted by
+    /// `TreePath::as_bytes()`, skipping every subtree with identical digest on
+    /// both sides. Each element is `(path, left_leaf, right_leaf)`.
+    pub(crate) fn diff_tree_entries(
+        &self,
+        left: &Digest,
+        right: &Digest,
+    ) -> Result<Vec<DiffTreeEntry>, D6StoreError> {
+        let mut diffs = Vec::new();
+        self.walk_diff_subtrees(&[], Some(left), Some(right), &mut |path, l, r| {
+            diffs.push((TreePath::from_bytes(path), l.cloned(), r.cloned()));
+            Ok(())
+        })?;
+        diffs.sort_by(|(a, _, _), (b, _, _)| a.as_bytes().cmp(b.as_bytes()));
+        Ok(diffs)
+    }
+
+    /// Walks subtrees below `prefix` and invokes `on_diff` for each leaf path
+    /// whose entry differs between `left` and `right`.
+    fn walk_diff_subtrees(
         &self,
         prefix: &[u8],
         left: Option<&Digest>,
         right: Option<&Digest>,
-        changed: &mut BTreeSet<TreePath>,
+        on_diff: &mut impl FnMut(
+            Vec<u8>,
+            Option<&TreeEntry>,
+            Option<&TreeEntry>,
+        ) -> Result<(), D6StoreError>,
     ) -> Result<(), D6StoreError> {
         if left == right {
             return Ok(());
@@ -72,12 +98,12 @@ impl CasMerkleStore {
                 }
             };
             let path = join_rel(prefix, name);
-            self.diff_entries(path, left_entry, right_entry, changed)?;
+            self.diff_entries(path, left_entry, right_entry, on_diff)?;
         }
         Ok(())
     }
 
-    /// Adds the leaf paths at and below `path` where the entries the two
+    /// Reports the leaf paths at and below `path` where the entries the two
     /// sides hold there differ. Equal entries, equal subtrees included, are
     /// skipped whole.
     fn diff_entries(
@@ -85,7 +111,11 @@ impl CasMerkleStore {
         path: Vec<u8>,
         left: Option<&TreeEntry>,
         right: Option<&TreeEntry>,
-        changed: &mut BTreeSet<TreePath>,
+        on_diff: &mut impl FnMut(
+            Vec<u8>,
+            Option<&TreeEntry>,
+            Option<&TreeEntry>,
+        ) -> Result<(), D6StoreError>,
     ) -> Result<(), D6StoreError> {
         if left == right {
             return Ok(());
@@ -93,19 +123,21 @@ impl CasMerkleStore {
         let left_dir = subtree(left)?;
         let right_dir = subtree(right)?;
         if left_dir.is_some() || right_dir.is_some() {
-            self.diff_subtrees(&path, left_dir.as_ref(), right_dir.as_ref(), changed)?;
+            self.walk_diff_subtrees(&path, left_dir.as_ref(), right_dir.as_ref(), on_diff)?;
         }
-        if leaf(left) != leaf(right) {
-            changed.insert(TreePath::from_bytes(path));
+        let left_leaf = leaf(left);
+        let right_leaf = leaf(right);
+        if left_leaf != right_leaf {
+            on_diff(path, left_leaf, right_leaf)?;
         }
         Ok(())
     }
 
     /// The tree `digest` names, or the empty tree when there is none.
-    fn read_opt_tree(&self, digest: Option<&Digest>) -> Result<Tree, D6StoreError> {
+    fn read_opt_tree(&self, digest: Option<&Digest>) -> Result<Arc<Tree>, D6StoreError> {
         digest.map_or_else(
-            || Ok(Tree::default()),
-            |digest| self.read_tree_cached_with(digest, OnDamage::Keep),
+            || Ok(Arc::new(Tree::default())),
+            |digest| self.read_tree_arc_with(digest, OnDamage::Keep),
         )
     }
 }
@@ -316,5 +348,35 @@ mod tests {
             fs::read(&object).expect("the damaged object is still there"),
             b"not the tree this digest names"
         );
+    }
+
+    #[test]
+    fn diff_tree_entries_matches_flatten_diff_for_every_pair() {
+        let scratch = Scratch::new("diff-tree-entries");
+        let store = CasMerkleStore::open(scratch.join("cas")).expect("open");
+        let trees = corpus(&store);
+        for left in &trees {
+            let left_flat = store.flatten_tree(left).expect("flatten left");
+            for right in &trees {
+                let right_flat = store.flatten_tree(right).expect("flatten right");
+                let mut expected: Vec<(TreePath, Option<TreeEntry>, Option<TreeEntry>)> = left_flat
+                    .keys()
+                    .chain(right_flat.keys())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .filter_map(|path| {
+                        let l = left_flat.get(path).cloned();
+                        let r = right_flat.get(path).cloned();
+                        (l != r).then(|| (TreePath::from_bytes(path.clone()), l, r))
+                    })
+                    .collect();
+                expected.sort_by(|(a, _, _), (b, _, _)| a.as_bytes().cmp(b.as_bytes()));
+                assert_eq!(
+                    store.diff_tree_entries(left, right).expect("diff entries"),
+                    expected,
+                    "{left} -> {right}"
+                );
+            }
+        }
     }
 }

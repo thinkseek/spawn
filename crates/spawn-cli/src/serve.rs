@@ -3508,6 +3508,30 @@ fn handle_api_request(
             .handle(|request| answers::respond(request, &answer, if_none_match.as_deref()))
             .map(|()| None);
     }
+    if path == "/api/home" {
+        if !matches!(guarded.request().method(), Method::Get | Method::Head) {
+            return guarded
+                .handle(|request| {
+                    request
+                        .respond(not_allowed("GET"))
+                        .map_err(|error| error.to_string())
+                })
+                .map(|()| None);
+        }
+        let accepted =
+            answers::accepted_age(header_list(guarded.request(), "Cache-Control").as_deref());
+        let freshness = Freshness::of(accepted);
+        let answer = with_shared_reader(
+            shared,
+            || home::home_answer(freshness),
+            |a| a.status == 500,
+            |err| Arc::new(busy_answer(err)),
+        );
+        let if_none_match = header(guarded.request(), "If-None-Match").map(str::to_string);
+        return guarded
+            .handle(|request| answers::respond(request, &answer, if_none_match.as_deref()))
+            .map(|()| None);
+    }
     if let Some(agent_route) = parse_agent_route(path) {
         return guarded
             .handle(|request| respond_agent_route(request, agent_route, query, &access, shared))
@@ -8181,6 +8205,7 @@ fn fleet(freshness: Freshness) -> Result<Value, String> {
     let disk = host_disk(freshness)?;
     let backups = backups(freshness)?;
     let context = label_context(freshness)?;
+    let storage = storage::report_for_fleet(now_ms())?;
     let store = open_store()?;
     let mut health = store.fleet_health().map_err(err)?;
     let until = health["generated_at_ms"].as_i64().unwrap_or_else(now_ms);
@@ -8195,7 +8220,7 @@ fn fleet(freshness: Freshness) -> Result<Value, String> {
     }
     health["disk"] = crate::disk::report(&disk);
     health["memory"] = crate::memory::report();
-    health["storage"] = storage::report(&store, now_ms())?;
+    health["storage"] = storage;
     health["backups"] = Value::clone(&backups);
     let mut agents = store.fleet_board().map_err(err)?;
     labels::label_fleet(&mut agents, &context);

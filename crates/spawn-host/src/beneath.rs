@@ -523,13 +523,14 @@ impl Beneath {
 
     /// A temporary file beside `name` in `dir`, made new (`O_EXCL`) after
     /// any entry at its name is removed, with `mode` exactly (else as the
-    /// umask makes it), holding `bytes`, synced: its name.
+    /// umask makes it), holding `bytes`, synced when `durable` is true: its name.
     fn temporary(
         dir: &Directory,
         name: &str,
         what: &str,
         bytes: &[u8],
         mode: Option<u32>,
+        durable: bool,
     ) -> Result<String, String> {
         let temporary = format!(".{name}.{}.{what}", std::process::id());
         let shown = dir.shown.join(&temporary);
@@ -557,7 +558,7 @@ impl Beneath {
                 }
                 None => Ok(()),
             })
-            .and_then(|()| file.sync_all());
+            .and_then(|()| if durable { file.sync_all() } else { Ok(()) });
         if let Err(error) = written {
             let _ = rustix::fs::unlinkat(&dir.fd, temporary.as_str(), AtFlags::empty());
             return Err(format!("write {}: {error}", shown.display()));
@@ -566,7 +567,7 @@ impl Beneath {
     }
 
     /// Replace the file `name` in `dir` whole with `bytes`: a temporary
-    /// file renamed over it; `durable` syncs the directory after.
+    /// file renamed over it; `durable` syncs the file and directory.
     ///
     /// # Errors
     ///
@@ -579,7 +580,7 @@ impl Beneath {
         bytes: &[u8],
         durable: bool,
     ) -> Result<(), String> {
-        let temporary = Self::temporary(dir, name, "tmp", bytes, None)?;
+        let temporary = Self::temporary(dir, name, "tmp", bytes, None, durable)?;
         if let Err(errno) = rustix::fs::renameat(&dir.fd, temporary.as_str(), &dir.fd, name) {
             let _ = rustix::fs::unlinkat(&dir.fd, temporary.as_str(), AtFlags::empty());
             return Err(refusal(&dir.shown.join(name), "rename", errno));
@@ -600,7 +601,7 @@ impl Beneath {
     pub(crate) fn write_new(&self, relative: &Path, bytes: &[u8]) -> Result<bool, String> {
         let (parent, name) = split(relative)?;
         let dir = self.make_dir(parent)?;
-        let temporary = Self::temporary(&dir, &name, "spawn-write", bytes, None)?;
+        let temporary = Self::temporary(&dir, &name, "spawn-write", bytes, None, true)?;
         let linked = rustix::fs::linkat(
             &dir.fd,
             temporary.as_str(),
@@ -660,7 +661,7 @@ impl Beneath {
         if held != current {
             return Ok(false);
         }
-        let temporary = Self::temporary(&dir, &name, "spawn-replace", bytes, Some(mode))?;
+        let temporary = Self::temporary(&dir, &name, "spawn-replace", bytes, Some(mode), true)?;
         if let Err(errno) =
             rustix::fs::renameat(&dir.fd, temporary.as_str(), &dir.fd, name.as_str())
         {

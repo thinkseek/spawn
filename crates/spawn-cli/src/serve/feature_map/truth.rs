@@ -77,13 +77,26 @@ pub(in crate::serve) fn feature_truth_answer(query: &str) -> answers::Answer {
     let today = truth_utc_today();
     let cache_lock =
         FEATURE_TRUTH_CACHE.get_or_init(|| Mutex::new(TruthCache::new(MAX_TRUTH_CACHE_ENTRIES)));
-    let Ok(mut cache) = cache_lock.lock() else {
-        let mut isolated = TruthCache::new(1);
-        let (answer, _) = compute_or_get_truth_answer(&root, &registry_path, &today, &mut isolated);
-        return answer.as_ref().clone();
+    let Ok(key) = build_truth_cache_key(&root, &registry_path, &today) else {
+        return compute_truth_answer(&root, &registry_path, None, &today);
     };
-    let (answer, _) = compute_or_get_truth_answer(&root, &registry_path, &today, &mut cache);
-    answer.as_ref().clone()
+    if let Ok(mut cache) = cache_lock.lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return hit.as_ref().clone();
+    }
+    let computed = Arc::new(compute_truth_answer(
+        &root,
+        &registry_path,
+        key.git_head.as_deref(),
+        &today,
+    ));
+    if computed.status == 200
+        && let Ok(mut cache) = cache_lock.lock()
+    {
+        cache.insert(key, Arc::clone(&computed));
+    }
+    computed.as_ref().clone()
 }
 
 fn truth_utc_today() -> String {
@@ -91,7 +104,91 @@ fn truth_utc_today() -> String {
     format!("{}-{}-{}", &stamp[0..4], &stamp[4..6], &stamp[6..8])
 }
 
+fn is_git_oid(sha: &str) -> bool {
+    (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn find_git_dirs(root: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    for dir in root.ancestors() {
+        let dot_git = dir.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if meta.is_dir() {
+            return Some((dot_git.clone(), dot_git));
+        }
+        if meta.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let raw = content.trim().strip_prefix("gitdir:")?.trim();
+            let raw_path = Path::new(raw);
+            let git_dir = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                dir.join(raw_path)
+            };
+            let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
+                Ok(rel) => {
+                    let trimmed = rel.trim();
+                    let p = Path::new(trimmed);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        git_dir.join(p)
+                    }
+                }
+                Err(_) => git_dir.clone(),
+            };
+            return Some((git_dir, common_dir));
+        }
+        return None;
+    }
+    None
+}
+
+fn lookup_packed_ref(packed_refs: &Path, target_ref: &str) -> Option<String> {
+    let contents = std::fs::read_to_string(packed_refs).ok()?;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+            continue;
+        }
+        let Some((sha, name)) = trimmed.split_once(' ') else {
+            continue;
+        };
+        if name.trim() == target_ref && is_git_oid(sha) {
+            return Some(sha.to_string());
+        }
+    }
+    None
+}
+
 fn git_head_sha(canonical_root: &Path) -> Option<String> {
+    if let Some((git_dir, common_dir)) = find_git_dirs(canonical_root) {
+        if let Ok(head_raw) = std::fs::read_to_string(git_dir.join("HEAD")) {
+            let head = head_raw.trim();
+            if let Some(rest) = head.strip_prefix("ref:") {
+                let rel_ref = rest.trim();
+                if !rel_ref.is_empty() && !rel_ref.contains("..") {
+                    for base in [&git_dir, &common_dir] {
+                        if let Ok(target) = std::fs::read_to_string(base.join(rel_ref)) {
+                            let sha = target.trim();
+                            if is_git_oid(sha) {
+                                return Some(sha.to_string());
+                            }
+                        }
+                    }
+                    if let Some(sha) = lookup_packed_ref(&common_dir.join("packed-refs"), rel_ref) {
+                        return Some(sha);
+                    }
+                }
+            } else if is_git_oid(head) {
+                return Some(head.to_string());
+            }
+        }
+    } else if crate::config::env_value("GIT_DIR").is_none() {
+        return None;
+    }
+
     let output = crate::sources::controller_git()
         .arg("-C")
         .arg(canonical_root)
@@ -136,6 +233,7 @@ fn build_truth_cache_key(
     })
 }
 
+#[cfg(test)]
 pub(super) fn compute_or_get_truth_answer(
     root: &Path,
     registry_path: &Path,

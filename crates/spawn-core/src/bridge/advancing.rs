@@ -41,6 +41,7 @@ impl Bridge {
             let prefetch = AdvancePrefetch {
                 register_watch: !prefetched.registered.contains(&session),
                 read: prefetched.reads.remove(&session),
+                parsed: prefetched.parsed.remove(&session),
                 precommitted: Some(&mut prefetched.precommitted),
                 newly_bound: &mut newly_bound,
             };
@@ -123,6 +124,7 @@ impl Bridge {
             active,
             FollowPrefetch {
                 read: prefetch.read,
+                parsed: prefetch.parsed,
                 precommitted: prefetch.precommitted.as_deref_mut(),
             },
             report,
@@ -173,6 +175,7 @@ impl Bridge {
                 active,
                 FollowPrefetch {
                     read: None,
+                    parsed: None,
                     precommitted: None,
                 },
                 report,

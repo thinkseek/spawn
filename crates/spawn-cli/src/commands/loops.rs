@@ -910,10 +910,10 @@ impl Fleet {
         // takes the one way back that cause has. The dispatcher's
         // one-resume rule and the liveness rule's revival give way to what
         // it has recorded (docs/fleet-architecture.md §3.1).
-        self.recovery_step(open, watermark, now, lines, errors);
+        let reused_work = self.recovery_step(open, watermark, now, lines, errors);
         laps.lap("recovery");
         if self.dispatching && self.schedule.dispatch.runs(watermark, now) {
-            match dispatch::step(
+            match dispatch::step_with_work(
                 open,
                 self.supervised,
                 &self.spawn,
@@ -921,6 +921,7 @@ impl Fleet {
                 &self.disk,
                 &self.bounds,
                 self.waits,
+                reused_work,
             ) {
                 Ok((more, due)) => {
                     lines.extend(more);
@@ -969,7 +970,7 @@ impl Fleet {
         now: i64,
         lines: &mut Vec<String>,
         errors: &mut Vec<String>,
-    ) {
+    ) -> Option<crate::deliver::Work> {
         // The recovery reads a few kinds of record, not every event: a pass
         // whose watermark moved on a screen or a delivery asks once, cheaply,
         // and skips every session's facts when none of them is here. An open
@@ -977,7 +978,7 @@ impl Fleet {
         // regardless.
         let pending_outage = self.recovery.outage_pending();
         if !self.schedule.recovery.runs(watermark, now) && !pending_outage {
-            return;
+            return None;
         }
         let forced = self.schedule.recovery.clock_due(now) || pending_outage;
         let signals = if forced {
@@ -994,18 +995,22 @@ impl Fleet {
         if signals {
             match crate::deliver::Work::load(open) {
                 Ok(work) => {
-                    let world = crate::recover::World {
-                        store: open,
-                        work: &work,
-                        terminals: &self.terminals,
-                        monitor: &self.disk,
-                        root: self.workspace_root.as_deref(),
-                        config: &self.config,
-                        now_ms: now,
-                        spawn: &self.spawn,
+                    let outcome = {
+                        let world = crate::recover::World {
+                            store: open,
+                            work: &work,
+                            terminals: &self.terminals,
+                            monitor: &self.disk,
+                            root: self.workspace_root.as_deref(),
+                            config: &self.config,
+                            now_ms: now,
+                            spawn: &self.spawn,
+                        };
+                        crate::recover::step(&mut self.recovery, &world)
                     };
-                    match crate::recover::step(&mut self.recovery, &world) {
+                    match outcome {
                         Ok(more) => {
+                            let clean = more.is_empty();
                             lines.extend(more);
                             // An open wait is re-read every probe (the
                             // credentials file, the free space, a retry's
@@ -1015,16 +1020,26 @@ impl Fleet {
                             // the watermark read alone.
                             let due = self.recovery.next_due(self.config.probe, now);
                             self.schedule.recovery.ran(watermark, due);
+                            clean.then_some(work)
                         }
-                        Err(error) => Fleet::fail(errors, "recover", &error),
+                        Err(error) => {
+                            Fleet::fail(errors, "recover", &error);
+                            None
+                        }
                     }
                 }
-                Err(error) => Fleet::fail(errors, "recover", &error),
+                Err(error) => {
+                    Fleet::fail(errors, "recover", &error);
+                    None
+                }
             }
-        } else if self.schedule.recovery.runs(watermark, now) {
-            // Nothing the recovery reads moved: it acts on the watermark
-            // this pass and keeps the probe time an open wait already had.
-            self.schedule.recovery.advance(watermark);
+        } else {
+            if self.schedule.recovery.runs(watermark, now) {
+                // Nothing the recovery reads moved: it acts on the watermark
+                // this pass and keeps the probe time an open wait already had.
+                self.schedule.recovery.advance(watermark);
+            }
+            None
         }
     }
 

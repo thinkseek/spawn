@@ -16,9 +16,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use spawn_core::feature_coverage::{
-    AssociationUpdate, BoundaryPolicy, FeatureKind, FeatureNode, FeatureProvenance,
-    FeatureRegistry, FeatureRelation, InventoryEntry, RelationKind, SCHEMA_VERSION, ScanReport,
-    associate_file, looks_like_repo_path, match_directory_exclusion, match_exclusion,
+    AssociationUpdate, BoundaryPolicy, CompiledBoundary, FeatureKind, FeatureNode,
+    FeatureProvenance, FeatureRegistry, FeatureRelation, InventoryEntry, RelationKind,
+    SCHEMA_VERSION, ScanReport, associate_file, looks_like_repo_path, match_exclusion,
     normalize_repo_path, scan_coverage, validate_registry,
 };
 use spawn_core::feature_deps::{
@@ -334,12 +334,13 @@ pub fn collect_inventory(
     }
 
     let tracked = git_tracked_files(&canonical_root);
+    let compiled_boundary = CompiledBoundary::new(boundary);
     let mut entries = Vec::new();
     walk_dir(
         &canonical_root,
         &canonical_root,
         "",
-        boundary,
+        &compiled_boundary,
         &tracked,
         &mut entries,
     )?;
@@ -351,7 +352,7 @@ fn walk_dir(
     canonical_root: &Path,
     dir: &Path,
     rel_prefix: &str,
-    boundary: &BoundaryPolicy,
+    boundary: &CompiledBoundary<'_>,
     tracked: &BTreeSet<String>,
     out: &mut Vec<InventoryEntry>,
 ) -> Result<(), String> {
@@ -392,7 +393,7 @@ fn walk_dir(
                         continue;
                     }
                     if resolved.is_file() {
-                        let is_excluded = match_exclusion(boundary, &rel).is_some();
+                        let is_excluded = boundary.match_exclusion(&rel).is_some();
                         out.push(InventoryEntry {
                             path: rel.clone(),
                             tracked: !is_excluded && tracked.contains(&rel),
@@ -404,7 +405,7 @@ fn walk_dir(
                 Err(_) => {
                     // Broken symlink: record only if git-tracked (never traversed).
                     if tracked.contains(&rel) {
-                        let is_excluded = match_exclusion(boundary, &rel).is_some();
+                        let is_excluded = boundary.match_exclusion(&rel).is_some();
                         out.push(InventoryEntry {
                             path: rel,
                             tracked: !is_excluded,
@@ -418,7 +419,7 @@ fn walk_dir(
         }
 
         if file_type.is_dir() {
-            if match_directory_exclusion(boundary, &rel).is_some() {
+            if boundary.match_directory_exclusion(&rel).is_some() {
                 // Report excluded subtrees (e.g. .git/, target/, node_modules/,
                 // secrets/, rsi/.gate-owner/) once without ever calling read_dir inside.
                 out.push(InventoryEntry {
@@ -434,7 +435,7 @@ fn walk_dir(
         }
 
         if file_type.is_file() {
-            let is_excluded = match_exclusion(boundary, &rel).is_some();
+            let is_excluded = boundary.match_exclusion(&rel).is_some();
             out.push(InventoryEntry {
                 path: rel.clone(),
                 tracked: !is_excluded && tracked.contains(&rel),
@@ -1092,7 +1093,8 @@ fn print_purity_summary(purity: &PurityReport, mode: GateMode) {
 fn cmd_check(args: &[String]) -> Result<i32, String> {
     let opts = parse_check_opts(args)?;
     let registry = load_registry(&opts.registry)?;
-    let report = scan_project_root(&opts.root, &registry)?;
+    let inventory = collect_inventory(&opts.root, &registry.boundary)?;
+    let report = scan_coverage(&registry, &inventory, now_ms());
 
     if opts.deps == GateMode::Off && opts.purity == GateMode::Off {
         if opts.json {
@@ -1106,7 +1108,7 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     }
 
     let policy = load_optional_truth_policy(opts.policy.as_deref())?;
-    let (graph, _) = build_code_graph(&opts.root, &registry.boundary)?;
+    let (graph, _) = build_code_graph_from_inventory(&opts.root, &registry.boundary, &inventory)?;
     let truth = (opts.deps != GateMode::Off)
         .then(|| feature_deps::truth(&graph, &registry, &policy, &utc_today()));
     let enforced: Vec<&Finding> = truth
@@ -1383,26 +1385,89 @@ pub fn build_code_graph(
     boundary: &BoundaryPolicy,
 ) -> Result<(CodeGraph, u128), String> {
     let inventory = collect_inventory(root, boundary)?;
+    build_code_graph_from_inventory(root, boundary, &inventory)
+}
+
+/// Build the workspace [`CodeGraph`] reusing an already-collected
+/// inventory slice so callers do not walk and run `git ls-files` twice.
+fn build_code_graph_from_inventory(
+    root: &Path,
+    boundary: &BoundaryPolicy,
+    inventory: &[InventoryEntry],
+) -> Result<(CodeGraph, u128), String> {
     let canonical_root = fs::canonicalize(root)
         .map_err(|error| format!("resolve project root {}: {error}", root.display()))?;
+    let compiled_boundary = CompiledBoundary::new(boundary);
     let mut in_scope = BTreeSet::new();
-    let mut sources = BTreeMap::new();
-    let mut skipped = Vec::new();
-    for entry in &inventory {
-        if entry.path.ends_with('/') || match_exclusion(boundary, &entry.path).is_some() {
+    let mut wanted: Vec<String> = Vec::new();
+    for entry in inventory {
+        if entry.path.ends_with('/') || compiled_boundary.match_exclusion(&entry.path).is_some() {
             continue;
         }
         in_scope.insert(entry.path.clone());
-        if !spawn_codegraph::wants(&entry.path) {
-            continue;
+        if spawn_codegraph::wants(&entry.path) {
+            wanted.push(entry.path.clone());
         }
-        match read_source(&canonical_root, &entry.path) {
+    }
+
+    // Verify each unique parent directory's canonical path once instead of
+    // calling `fs::canonicalize` for every single file.
+    let mut parent_ok: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
+    for rel in &wanted {
+        let full = canonical_root.join(rel);
+        if let Some(parent) = full.parent()
+            && !parent_ok.contains_key(parent)
+        {
+            let ok = fs::canonicalize(parent).ok().as_deref() == Some(parent);
+            parent_ok.insert(parent.to_path_buf(), ok);
+        }
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, 8)
+        .min(wanted.len().max(1));
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<(usize, Result<String, String>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let canonical_root = &canonical_root;
+            let wanted = &wanted;
+            let parent_ok = &parent_ok;
+            let next_idx = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(rel) = wanted.get(idx) else {
+                        break;
+                    };
+                    let res = read_source_with_parents(canonical_root, rel, Some(parent_ok));
+                    local.push((idx, res));
+                }
+                local
+            }));
+        }
+        let mut merged = Vec::with_capacity(wanted.len());
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                merged.extend(local);
+            }
+        }
+        merged
+    });
+
+    let mut sources = BTreeMap::new();
+    let mut skipped = Vec::new();
+    for (idx, res) in results {
+        let rel = &wanted[idx];
+        match res {
             Ok(text) => {
-                sources.insert(entry.path.clone(), text);
+                sources.insert(rel.clone(), text);
             }
             Err(message) => skipped.push(Diagnostic {
                 code: DiagnosticCode::Skipped,
-                path: entry.path.clone(),
+                path: rel.clone(),
                 line: None,
                 message,
             }),
@@ -1416,12 +1481,11 @@ pub fn build_code_graph(
     Ok((graph, build_ms))
 }
 
-/// The text of the in-scope source `rel`, or why it is not read. Never
-/// through a symlink (the link's own path passed the boundary, not its
-/// target's): the file itself and every directory on its way must be what
-/// the path says, it is opened with `O_NOFOLLOW`, and the size limit is
-/// checked on the opened file, then enforced while reading.
-fn read_source(canonical_root: &Path, rel: &str) -> Result<String, String> {
+fn read_source_with_parents(
+    canonical_root: &Path,
+    rel: &str,
+    verified_parents: Option<&std::collections::HashMap<PathBuf, bool>>,
+) -> Result<String, String> {
     use std::io::Read;
     use std::os::fd::OwnedFd;
 
@@ -1434,7 +1498,11 @@ fn read_source(canonical_root: &Path, rel: &str) -> Result<String, String> {
     if meta.file_type().is_symlink() {
         return Err("a symlink: not followed".to_string());
     }
-    if fs::canonicalize(&path).ok().as_deref() != Some(path.as_path()) {
+    let parent_is_canonical = match (verified_parents, path.parent()) {
+        (Some(map), Some(parent)) => map.get(parent).copied().unwrap_or(false),
+        _ => fs::canonicalize(&path).ok().as_deref() == Some(path.as_path()),
+    };
+    if !parent_is_canonical {
         return Err("a directory on its path is a symlink: not followed".to_string());
     }
     let descriptor: OwnedFd = rustix::fs::open(
@@ -1454,7 +1522,8 @@ fn read_source(canonical_root: &Path, rel: &str) -> Result<String, String> {
     if opened.len() > limit {
         return Err(over(opened.len()));
     }
-    let mut bytes = Vec::new();
+    let capacity = usize::try_from(opened.len()).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("not read ({})", error.kind()))?;
@@ -2335,7 +2404,7 @@ fn build_generated_registry(
     let canonical_root = fs::canonicalize(root)
         .map_err(|error| format!("resolve project root {}: {error}", root.display()))?;
     let inventory = collect_inventory(root, &boundary)?;
-    let (graph, _) = build_code_graph(root, &boundary)?;
+    let (graph, _) = build_code_graph_from_inventory(root, &boundary, &inventory)?;
 
     let mut in_scope: BTreeSet<String> = inventory
         .iter()
@@ -2799,7 +2868,7 @@ fn cmd_sync(args: &[String]) -> Result<i32, String> {
     let registry = load_registry(&opts.registry)?;
     let policy = load_optional_truth_policy(opts.policy.as_deref())?;
     let inventory = collect_inventory(&opts.root, &registry.boundary)?;
-    let (graph, _) = build_code_graph(&opts.root, &registry.boundary)?;
+    let (graph, _) = build_code_graph_from_inventory(&opts.root, &registry.boundary, &inventory)?;
     let today = utc_today();
 
     let before_scan = scan_coverage(&registry, &inventory, now_ms());

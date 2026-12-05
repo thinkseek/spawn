@@ -124,17 +124,9 @@ impl Bridge {
         native: &str,
     ) -> Result<Option<u64>, String> {
         let path = self.transcript_of(driver, workspace, Some(agent_id.as_str()), native);
-        let mut length = 0u64;
-        loop {
-            match self.terminals.read_from(workspace, &path, length) {
-                Ok(None) => return Ok((length > 0).then_some(length)),
-                Ok(Some(bytes)) if bytes.is_empty() => return Ok(Some(length)),
-                Ok(Some(bytes)) => {
-                    length = length.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-                }
-                Err(error) => return Err(format!("read {path}: {error}")),
-            }
-        }
+        self.terminals
+            .file_length(workspace, &path)
+            .map_err(|error| format!("read {path}: {error}"))
     }
 
     /// A start that fails after its mount, before anything ran in it: the

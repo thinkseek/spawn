@@ -46,7 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{FlockOperation, flock};
 use spawn_core::port::StoreError;
-use spawn_postgres::{PostgresStore, role_url_with_passfile};
+use spawn_postgres::PostgresStore;
 use zeroize::Zeroizing;
 
 use self::admit::{Admissions, Answering};
@@ -142,21 +142,14 @@ pub(super) struct RoleUrls {
 impl RoleUrls {
     pub(super) fn from_owner(owner_url: &str) -> Result<Self, String> {
         let passfile = crate::config::pg_passfile();
-        let reader = Zeroizing::new(role_url_with_passfile(
+        let mut urls = spawn_postgres::role_urls_with_passfile(
             owner_url,
-            "spawn_reader",
+            &["spawn_reader", "spawn_human", "spawn_node_gateway"],
             passfile.as_deref(),
-        )?);
-        let human = Zeroizing::new(role_url_with_passfile(
-            owner_url,
-            "spawn_human",
-            passfile.as_deref(),
-        )?);
-        let node_gateway = Zeroizing::new(role_url_with_passfile(
-            owner_url,
-            "spawn_node_gateway",
-            passfile.as_deref(),
-        )?);
+        )?;
+        let node_gateway = Zeroizing::new(urls.pop().ok_or("missing spawn_node_gateway role url")?);
+        let human = Zeroizing::new(urls.pop().ok_or("missing spawn_human role url")?);
+        let reader = Zeroizing::new(urls.pop().ok_or("missing spawn_reader role url")?);
         Ok(Self {
             reader,
             human,

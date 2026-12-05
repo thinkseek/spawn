@@ -162,7 +162,11 @@ pub(crate) fn peer_server(_stream: &std::os::unix::net::UnixStream) -> Option<Te
 }
 
 #[cfg(target_os = "linux")]
-fn started_at_ms(ticks: u64) -> Option<i64> {
+fn boot_time_seconds() -> Option<i64> {
+    static BOOT_TIME_SECS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    if let Some(&boot) = BOOT_TIME_SECS.get() {
+        return Some(boot);
+    }
     let stat = std::fs::read_to_string("/proc/stat").ok()?;
     let boot: i64 = stat
         .lines()
@@ -170,7 +174,15 @@ fn started_at_ms(ticks: u64) -> Option<i64> {
         .trim()
         .parse()
         .ok()?;
-    let hertz = rustix::param::clock_ticks_per_second().max(1);
+    let _ = BOOT_TIME_SECS.set(boot);
+    Some(boot)
+}
+
+#[cfg(target_os = "linux")]
+fn started_at_ms(ticks: u64) -> Option<i64> {
+    static CLOCK_TICKS_PER_SEC: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let boot = boot_time_seconds()?;
+    let hertz = *CLOCK_TICKS_PER_SEC.get_or_init(|| rustix::param::clock_ticks_per_second().max(1));
     let after = i64::try_from(ticks.saturating_mul(1000) / hertz).ok()?;
     boot.checked_mul(1000)?.checked_add(after)
 }
@@ -457,6 +469,73 @@ pub(crate) fn write_private(
     Ok(path)
 }
 
+enum OpenedTarget {
+    File { file: std::fs::File, shown: String },
+    Missing,
+}
+
+fn open_file_for_read(
+    beneath: Option<&crate::beneath::Beneath>,
+    workspace: &WorkspaceId,
+    path: &str,
+) -> Result<OpenedTarget, TerminalError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(beneath) = beneath
+        && let Some(relative) = beneath.relative(std::path::Path::new(path))
+    {
+        return match beneath.open_read(relative).map_err(TerminalError)? {
+            Some(file) => Ok(OpenedTarget::File {
+                file,
+                shown: beneath.root().join(relative).display().to_string(),
+            }),
+            None => Ok(OpenedTarget::Missing),
+        };
+    }
+    let top = workspace.path().trim_end_matches('/');
+    match path
+        .strip_prefix(top)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(relative) if !top.is_empty() => {
+            let shown = format!("{top}/{relative}");
+            let opened = crate::agent_files::open_regular(
+                std::path::Path::new(top),
+                &crate::tree_path::TreePath::from(relative),
+            )
+            .map_err(|error| TerminalError(format!("open {shown}: {error}")))?;
+            Ok(match opened {
+                Some(crate::agent_files::Opened { file, .. }) => OpenedTarget::File { file, shown },
+                None => OpenedTarget::Missing,
+            })
+        }
+        _ => {
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path);
+            let file = match opened {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(OpenedTarget::Missing);
+                }
+                Err(error) => return Err(TerminalError(format!("open {path}: {error}"))),
+            };
+            let regular = file
+                .metadata()
+                .map_err(|error| TerminalError(format!("stat {path}: {error}")))?
+                .is_file();
+            if !regular {
+                return Err(TerminalError(format!("{path} is not a regular file")));
+            }
+            Ok(OpenedTarget::File {
+                file,
+                shown: path.to_string(),
+            })
+        }
+    }
+}
+
 /// [`spawn_core::port::TerminalHost::read_from`] on this machine's files:
 /// below `beneath` when present, through the workspace for workspace files,
 /// or safely via `O_NOFOLLOW | O_NONBLOCK` otherwise.
@@ -466,23 +545,34 @@ pub(crate) fn read_from_files(
     path: &str,
     offset: u64,
 ) -> Result<Option<Vec<u8>>, TerminalError> {
-    if let Some(beneath) = beneath
-        && let Some(relative) = beneath.relative(std::path::Path::new(path))
-    {
-        return read_beneath(beneath, relative, offset);
-    }
-    // A file in the workspace (the engine's exit status) is the agent's:
-    // opened the safe way, from the workspace through held directories.
-    let top = workspace.path().trim_end_matches('/');
-    match path
-        .strip_prefix(top)
-        .and_then(|rest| rest.strip_prefix('/'))
-    {
-        Some(relative) if !top.is_empty() => {
-            read_in_workspace(std::path::Path::new(top), relative, offset)
-        }
-        _ => read_local(path, offset),
-    }
+    use std::io::{Read, Seek, SeekFrom};
+    let OpenedTarget::File { mut file, shown } = open_file_for_read(beneath, workspace, path)?
+    else {
+        return Ok(None);
+    };
+    let len = file.metadata().map_or(0, |m| m.len());
+    let cap = usize::try_from(len.saturating_sub(offset).min(READ_LIMIT as u64)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| (&mut file).take(READ_LIMIT as u64).read_to_end(&mut bytes))
+        .map_err(|error| TerminalError(format!("read {shown}: {error}")))?;
+    Ok(Some(bytes))
+}
+
+/// O(1) [`spawn_core::port::TerminalHost::file_length`] on this machine's files.
+pub(crate) fn file_length_files(
+    beneath: Option<&crate::beneath::Beneath>,
+    workspace: &WorkspaceId,
+    path: &str,
+) -> Result<Option<u64>, TerminalError> {
+    let OpenedTarget::File { file, shown } = open_file_for_read(beneath, workspace, path)? else {
+        return Ok(None);
+    };
+    let len = file
+        .metadata()
+        .map_err(|error| TerminalError(format!("stat {shown}: {error}")))?
+        .len();
+    Ok(Some(len))
 }
 
 /// [`spawn_core::port::TerminalHost::write_new`] on this machine's files,
@@ -619,52 +709,6 @@ fn write_local(path: &str, bytes: &[u8]) -> Result<bool, TerminalError> {
     }
 }
 
-/// At most [`READ_LIMIT`] bytes from `offset` of the file `relative` in
-/// the workspace at `top`, through [`crate::agent_files::open_regular`];
-/// `None` when it does not exist.
-fn read_in_workspace(
-    top: &std::path::Path,
-    relative: &str,
-    offset: u64,
-) -> Result<Option<Vec<u8>>, TerminalError> {
-    use std::io::{Read, Seek, SeekFrom};
-    let shown = || format!("{}/{relative}", top.display());
-    let opened = crate::agent_files::open_regular(top, &crate::tree_path::TreePath::from(relative))
-        .map_err(|error| TerminalError(format!("open {}: {error}", shown())))?;
-    let Some(crate::agent_files::Opened { file, .. }) = opened else {
-        return Ok(None);
-    };
-    let mut bytes = Vec::new();
-    let mut file = file;
-    file.seek(SeekFrom::Start(offset))
-        .and_then(|_| (&mut file).take(READ_LIMIT as u64).read_to_end(&mut bytes))
-        .map_err(|error| TerminalError(format!("read {}: {error}", shown())))?;
-    Ok(Some(bytes))
-}
-
-/// At most [`READ_LIMIT`] bytes from `offset` of the file `relative` below
-/// `beneath`; `None` when it does not exist.
-fn read_beneath(
-    beneath: &crate::beneath::Beneath,
-    relative: &std::path::Path,
-    offset: u64,
-) -> Result<Option<Vec<u8>>, TerminalError> {
-    use std::io::{Read, Seek, SeekFrom};
-    let Some(mut file) = beneath.open_read(relative).map_err(TerminalError)? else {
-        return Ok(None);
-    };
-    let mut bytes = Vec::new();
-    file.seek(SeekFrom::Start(offset))
-        .and_then(|_| (&mut file).take(READ_LIMIT as u64).read_to_end(&mut bytes))
-        .map_err(|error| {
-            TerminalError(format!(
-                "read {}: {error}",
-                beneath.root().join(relative).display()
-            ))
-        })?;
-    Ok(Some(bytes))
-}
-
 /// [`spawn_core::port::TerminalHost::list_dirs`] on this machine's files: below
 /// `beneath` through it ([`read_from_files`]), else the local directory, opened
 /// without following a symlink at its last component. Each entry is stated
@@ -744,45 +788,33 @@ fn newest_dirs(
     Ok(found.into_iter().map(|(_, name)| name).collect())
 }
 
-/// At most [`READ_LIMIT`] bytes of a local file from `offset`; `None` when
-/// it does not exist. The agent controls the path: a symlink is not followed
-/// and a FIFO does not block the open (`O_NOFOLLOW | O_NONBLOCK`), and
-/// anything but a regular file is refused before a byte is read.
-fn read_local(path: &str, offset: u64) -> Result<Option<Vec<u8>>, TerminalError> {
-    use std::io::{Read, Seek, SeekFrom};
-    use std::os::unix::fs::OpenOptionsExt;
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path);
-    let file = match opened {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(TerminalError(format!("open {path}: {error}"))),
-    };
-    let regular = file
-        .metadata()
-        .map_err(|error| TerminalError(format!("stat {path}: {error}")))?
-        .is_file();
-    if !regular {
-        return Err(TerminalError(format!("{path} is not a regular file")));
-    }
-    let mut bytes = Vec::new();
-    let mut file = file;
-    file.seek(SeekFrom::Start(offset))
-        .and_then(|_| (&mut file).take(READ_LIMIT as u64).read_to_end(&mut bytes))
-        .map_err(|error| TerminalError(format!("read {path}: {error}")))?;
-    Ok(Some(bytes))
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        READ_LIMIT, end_stragglers, list_dirs_files, list_dirs_files_up_to, read_in_workspace,
-        read_local, replace_local, stragglers_beneath, sweepable,
+        READ_LIMIT, end_stragglers, list_dirs_files, list_dirs_files_up_to, read_from_files,
+        replace_local, stragglers_beneath, sweepable,
     };
+
+    fn read_local(
+        path: &str,
+        offset: u64,
+    ) -> Result<Option<Vec<u8>>, spawn_core::port::TerminalError> {
+        let ws = spawn_core::id::WorkspaceId::new("agent:/nonexistent").unwrap();
+        read_from_files(None, &ws, path, offset)
+    }
+
+    fn read_in_workspace(
+        workspace: &std::path::Path,
+        relative: &str,
+        offset: u64,
+    ) -> Result<Option<Vec<u8>>, spawn_core::port::TerminalError> {
+        let ws_str = workspace.to_str().unwrap();
+        let ws = spawn_core::id::WorkspaceId::new(format!("agent:{ws_str}")).unwrap();
+        let path = format!("{ws_str}/{relative}");
+        read_from_files(None, &ws, &path, offset)
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("spawn-read-{name}-{}", std::process::id()));

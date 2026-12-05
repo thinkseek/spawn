@@ -190,6 +190,38 @@ impl GitOidCache {
     }
 }
 
+/// Callback abstraction allowing [`project_tree_oid_with_io`] to check and
+/// populate an arbitrary memoization cache (direct `&mut GitOidCache` or brief
+/// `Mutex<GitOidCache>` locking) without holding a lock across disk I/O.
+pub trait GitOidMemo {
+    /// Lookup cached Git tree OID for `spawn-tree-v1` `digest`.
+    fn get_tree(&self, digest: &Digest) -> Option<GitOid>;
+    /// Lookup cached Git blob OID for CAS blob `digest`.
+    fn get_blob(&self, digest: &Digest) -> Option<GitOid>;
+    /// Store projected Git tree OID for `spawn-tree-v1` `digest`.
+    fn put_tree(&mut self, digest: &Digest, oid: GitOid);
+    /// Store projected Git blob OID for CAS blob `digest`.
+    fn put_blob(&mut self, digest: &Digest, oid: GitOid);
+}
+
+impl GitOidMemo for GitOidCache {
+    fn get_tree(&self, digest: &Digest) -> Option<GitOid> {
+        self.trees.get(digest).copied()
+    }
+
+    fn get_blob(&self, digest: &Digest) -> Option<GitOid> {
+        self.blobs.get(digest).copied()
+    }
+
+    fn put_tree(&mut self, digest: &Digest, oid: GitOid) {
+        self.trees.insert(digest.clone(), oid);
+    }
+
+    fn put_blob(&mut self, digest: &Digest, oid: GitOid) {
+        self.blobs.insert(digest.clone(), oid);
+    }
+}
+
 /// Project a canonical `spawn-tree-v1` DAG to its exact Git tree 40-hex OID,
 /// memoizing subtree and leaf blob OIDs in `cache`.
 pub fn project_tree_oid(
@@ -197,10 +229,26 @@ pub fn project_tree_oid(
     tree_digest: &Digest,
     cache: &mut GitOidCache,
 ) -> Result<GitOid, CasError> {
-    if let Some(&cached) = cache.trees.get(tree_digest) {
+    project_tree_oid_with_io(
+        tree_digest,
+        cache,
+        &mut |d| store.read_tree(d).map(std::sync::Arc::new),
+        &mut |d, size| project_blob_oid(store, d, size),
+    )
+}
+
+/// Project a `spawn-tree-v1` DAG to its exact Git tree 40-hex OID using
+/// caller-provided [`GitOidMemo`] and tree/blob I/O closures.
+pub fn project_tree_oid_with_io<E: From<CasError>>(
+    tree_digest: &Digest,
+    cache: &mut impl GitOidMemo,
+    read_tree: &mut impl FnMut(&Digest) -> Result<std::sync::Arc<crate::merkle::Tree>, E>,
+    compute_blob: &mut impl FnMut(&Digest, u64) -> Result<GitOid, E>,
+) -> Result<GitOid, E> {
+    if let Some(cached) = cache.get_tree(tree_digest) {
         return Ok(cached);
     }
-    let tree = store.read_tree(tree_digest)?;
+    let tree = read_tree(tree_digest)?;
     let mut entries: Vec<&TreeEntry> = tree.entries.iter().collect();
     entries.sort_by(|left, right| git_tree_entry_cmp(left, right));
 
@@ -209,31 +257,31 @@ pub fn project_tree_oid(
         let oid = match entry.kind {
             TreeEntryKind::Dir => {
                 let child = Digest::from_raw_sha256(entry.id);
-                project_tree_oid(store, &child, cache)?
+                project_tree_oid_with_io(&child, cache, read_tree, compute_blob)?
             }
             TreeEntryKind::File | TreeEntryKind::Executable | TreeEntryKind::Symlink => {
                 let blob = Digest::from_raw_sha256(entry.id);
                 if entry.size <= GIT_POINTER_THRESHOLD {
-                    if let Some(&cached) = cache.blobs.get(&blob) {
+                    if let Some(cached) = cache.get_blob(&blob) {
                         cached
                     } else {
-                        let computed = project_blob_oid(store, &blob, entry.size)?;
-                        cache.blobs.insert(blob, computed);
+                        let computed = compute_blob(&blob, entry.size)?;
+                        cache.put_blob(&blob, computed);
                         computed
                     }
                 } else {
-                    project_blob_oid(store, &blob, entry.size)?
+                    compute_blob(&blob, entry.size)?
                 }
             }
             TreeEntryKind::Gitlink => {
                 if entry.size != 20 {
-                    return Err(CasError::BadGitOid(
+                    return Err(E::from(CasError::BadGitOid(
                         "cannot project 32-byte gitlink into 20-byte SHA-1 Git tree",
-                    ));
+                    )));
                 }
                 let raw: [u8; 20] = entry.id[..20]
                     .try_into()
-                    .map_err(|_| CasError::BadGitOid("invalid 20-byte gitlink"))?;
+                    .map_err(|_| E::from(CasError::BadGitOid("invalid 20-byte gitlink")))?;
                 GitOid::from_bytes(raw)
             }
         };
@@ -249,8 +297,33 @@ pub fn project_tree_oid(
     hasher.update(header.as_bytes());
     hasher.update(&body);
     let oid = GitOid(hasher.finalize().into());
-    cache.trees.insert(tree_digest.clone(), oid);
+    cache.put_tree(tree_digest, oid);
     Ok(oid)
+}
+
+/// Compute the deterministic Git commit OID of `snapshot` given its pre-projected
+/// `tree_oid` and ordered `parent_oids`.
+pub fn git_commit_oid_of_tree_oid(
+    tree_oid: GitOid,
+    snapshot: &Snapshot,
+    parent_oids: &[GitOid],
+) -> Result<GitOid, CasError> {
+    if parent_oids.len() != snapshot.parents.len() {
+        return Err(CasError::BadFormat(
+            "parent_oids count must match snapshot parents count",
+        ));
+    }
+    let mut payload = Vec::with_capacity(64 + parent_oids.len() * 48 + snapshot.commit_body.len());
+    payload.extend_from_slice(format!("tree {tree_oid}\n").as_bytes());
+    for parent in parent_oids {
+        payload.extend_from_slice(format!("parent {parent}\n").as_bytes());
+    }
+    payload.extend_from_slice(&snapshot.commit_body);
+
+    let mut hasher = Sha1::new();
+    hasher.update(format!("commit {}\0", payload.len()).as_bytes());
+    hasher.update(&payload);
+    Ok(GitOid(hasher.finalize().into()))
 }
 
 /// Project a canonical `spawn-snapshot-v1` commit envelope into its exact
@@ -268,15 +341,5 @@ pub fn project_snapshot_oid(
         ));
     }
     let tree_oid = project_tree_oid(store, &snapshot.tree, cache)?;
-    let mut payload = Vec::with_capacity(64 + parent_oids.len() * 48 + snapshot.commit_body.len());
-    payload.extend_from_slice(format!("tree {tree_oid}\n").as_bytes());
-    for parent in parent_oids {
-        payload.extend_from_slice(format!("parent {parent}\n").as_bytes());
-    }
-    payload.extend_from_slice(&snapshot.commit_body);
-
-    let mut hasher = Sha1::new();
-    hasher.update(format!("commit {}\0", payload.len()).as_bytes());
-    hasher.update(&payload);
-    Ok(GitOid(hasher.finalize().into()))
+    git_commit_oid_of_tree_oid(tree_oid, snapshot, parent_oids)
 }

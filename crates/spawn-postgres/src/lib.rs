@@ -868,22 +868,53 @@ impl PostgresStore {
             transaction.batch_execute("select spawn_logins_off()")?;
             remote_jobs::gateway_login_off(&mut transaction)?;
         } else {
+            let mut derived_inputs = Vec::with_capacity(LOGINS.len());
             for base in LOGINS {
                 // The schema above made the login and its salt, in this
                 // transaction: it is there.
                 let Some((role, salt)) = login_row(&mut transaction, base)? else {
                     continue;
                 };
-                // The server gets a SCRAM verifier computed here, never the
-                // password: `alter role` takes no bind parameter, so its text
-                // reaches pg_stat_activity and, on an error, the server log.
-                // The verifier is base64, `$` and `:`, and the role
-                // [a-z0-9_]: nothing needs quoting.
-                let password = role_password(self.password.expose_secret(), &salt, &role);
-                let verifier =
-                    postgres_protocol::password::scram_sha_256(password.expose_secret().as_bytes());
+                derived_inputs.push((role, salt));
+            }
+            let owner_password = self.password.expose_secret();
+            let verifiers: Vec<(String, SecretString)> = if derived_inputs.len() >= 2 {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = derived_inputs
+                        .into_iter()
+                        .map(|(role, salt)| {
+                            scope.spawn(move || {
+                                let password = role_password(owner_password, &salt, &role);
+                                let verifier = postgres_protocol::password::scram_sha_256(
+                                    password.expose_secret().as_bytes(),
+                                );
+                                (role, SecretString::new(verifier))
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                })
+            } else {
+                derived_inputs
+                    .into_iter()
+                    .map(|(role, salt)| {
+                        let password = role_password(owner_password, &salt, &role);
+                        let verifier = postgres_protocol::password::scram_sha_256(
+                            password.expose_secret().as_bytes(),
+                        );
+                        (role, SecretString::new(verifier))
+                    })
+                    .collect()
+            };
+            // The server gets a SCRAM verifier computed here, never the
+            // password: `alter role` takes no bind parameter, so its text
+            // reaches pg_stat_activity and, on an error, the server log.
+            // The verifier is base64, `$` and `:`, and the role
+            // [a-z0-9_]: nothing needs quoting.
+            for (role, verifier) in verifiers {
                 transaction.batch_execute(&format!(
-                    "alter role \"{role}\" with login password '{verifier}'"
+                    "alter role \"{role}\" with login password '{}'",
+                    verifier.expose_secret()
                 ))?;
             }
         }
@@ -1372,28 +1403,80 @@ pub fn role_url_with_passfile(
     role: &str,
     passfile: Option<&std::path::Path>,
 ) -> Result<String, String> {
+    let mut urls = role_urls_with_passfile(owner, &[role], passfile)?;
+    Ok(urls.swap_remove(0))
+}
+
+/// Derive restricted login URLs for all `roles` in one owner connection,
+/// running the PBKDF2 key derivations in parallel across worker threads.
+///
+/// # Errors
+///
+/// When the owner's URL is not `scheme://...`, has no password (even in
+/// `passfile`), or the database is unreachable or not migrated for any role.
+pub fn role_urls_with_passfile(
+    owner: &str,
+    roles: &[&str],
+    passfile: Option<&std::path::Path>,
+) -> Result<Vec<String>, String> {
+    let first_role = roles.first().copied().unwrap_or("role");
     let mut config =
-        passfile::config(owner, passfile).map_err(|error| format!("{role}: {error}"))?;
+        passfile::config(owner, passfile).map_err(|error| format!("{first_role}: {error}"))?;
     let password = config
         .get_password()
         .map(|bytes| SecretString::new(String::from_utf8_lossy(bytes)))
         .unwrap_or_default();
     let Some((scheme, rest)) = owner.split_once("://").filter(|_| !password.is_empty()) else {
         return Err(format!(
-            "{role}: the database URL must be scheme://user:password@host/..., or its \
+            "{first_role}: the database URL must be scheme://user:password@host/..., or its \
              password a passfile line's (the restricted logins' passwords derive from the owner's)"
         ));
     };
+    if roles.is_empty() {
+        return Ok(Vec::new());
+    }
     config.connect_timeout(std::time::Duration::from_secs(5));
     let mut client = config
         .connect(NoTls)
-        .map_err(|error| format!("{role}: {}", backend(&error)))?;
-    let (name, salt) = login_row(&mut client, role)
-        .map_err(|error| format!("{role}: {}", backend(&error)))?
-        .ok_or_else(|| no_login(role).to_string())?;
-    let derived = role_password(password.expose_secret(), &salt, &name);
-    login_url(scheme, rest, &name, derived.expose_secret())
-        .map_err(|error| format!("{role}: {error}"))
+        .map_err(|error| format!("{first_role}: {}", backend(&error)))?;
+    let mut fetched = Vec::with_capacity(roles.len());
+    for &role in roles {
+        let (name, salt) = login_row(&mut client, role)
+            .map_err(|error| format!("{role}: {}", backend(&error)))?
+            .ok_or_else(|| no_login(role).to_string())?;
+        fetched.push((role, name, salt));
+    }
+    drop(client);
+    let owner_pw = password.expose_secret();
+    let derived: Vec<(&str, String, SecretString)> = if fetched.len() >= 2 {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = fetched
+                .into_iter()
+                .map(|(role, name, salt)| {
+                    scope.spawn(move || {
+                        let pw = role_password(owner_pw, &salt, &name);
+                        (role, name, pw)
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        })
+    } else {
+        fetched
+            .into_iter()
+            .map(|(role, name, salt)| {
+                let pw = role_password(owner_pw, &salt, &name);
+                (role, name, pw)
+            })
+            .collect()
+    };
+    derived
+        .into_iter()
+        .map(|(role, name, pw)| {
+            login_url(scheme, rest, &name, pw.expose_secret())
+                .map_err(|error| format!("{role}: {error}"))
+        })
+        .collect()
 }
 
 /// `scheme://role:password@` and the rest of the owner's URL (`rest`, what
