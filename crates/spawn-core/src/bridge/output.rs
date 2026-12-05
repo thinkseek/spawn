@@ -16,13 +16,14 @@ pub(super) struct ParsedLine {
     pub(super) start: usize,
     pub(super) facts: LineFacts,
     pub(super) ends_turn: bool,
-    pub(super) cursor_after: LineCursor,
+    pub(super) cursor_after: Option<LineCursor>,
 }
 
 /// Complete single-pass parse of the `\n`-terminated prefix of a followed read.
 pub(super) struct ParsedFollowed {
     pub(super) lines: Vec<ParsedLine>,
     pub(super) ends_turn: bool,
+    pub(super) final_cursor: LineCursor,
 }
 
 impl Bridge {
@@ -75,12 +76,13 @@ impl Bridge {
                 start,
                 facts,
                 ends_turn,
-                cursor_after: probe.clone(),
+                cursor_after: ends_turn.then(|| probe.clone()),
             });
         }
         ParsedFollowed {
             lines,
             ends_turn: any_ends_turn,
+            final_cursor: probe,
         }
     }
 
@@ -107,7 +109,11 @@ impl Bridge {
         report: &mut TickReport,
     ) -> Result<bool, StoreError> {
         // `bytes` is already the slice up to the trailing `\n` when `parsed` is absent.
-        let parsed = parsed.unwrap_or_else(|| {
+        let ParsedFollowed {
+            lines,
+            final_cursor,
+            ..
+        } = parsed.unwrap_or_else(|| {
             Self::parse_followed_slice(active.driver, &active.follow.cursor, bytes)
         });
         // One checkpoint per read: the workspace does not change while the
@@ -120,9 +126,11 @@ impl Bridge {
             facts,
             ends_turn,
             cursor_after,
-        } in parsed.lines
+        } in lines
         {
-            active.follow.cursor = cursor_after;
+            if let Some(cursor) = cursor_after {
+                active.follow.cursor = cursor;
+            }
             let events = facts.events;
             // A turn's checkpoint is part of the turn's end: the workspace
             // is committed (and its `artifact.committed` recorded) before
@@ -177,6 +185,7 @@ impl Bridge {
                 })?;
             }
         }
+        active.follow.cursor = final_cursor;
         Ok(true)
     }
 

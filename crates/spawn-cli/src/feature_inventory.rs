@@ -16,9 +16,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use spawn_core::feature_coverage::{
-    AssociationUpdate, BoundaryPolicy, FeatureKind, FeatureNode, FeatureProvenance,
-    FeatureRegistry, FeatureRelation, InventoryEntry, RelationKind, SCHEMA_VERSION, ScanReport,
-    associate_file, looks_like_repo_path, match_directory_exclusion, match_exclusion,
+    AssociationUpdate, BoundaryPolicy, CompiledBoundary, FeatureKind, FeatureNode,
+    FeatureProvenance, FeatureRegistry, FeatureRelation, InventoryEntry, RelationKind,
+    SCHEMA_VERSION, ScanReport, associate_file, looks_like_repo_path, match_exclusion,
     normalize_repo_path, scan_coverage, validate_registry,
 };
 use spawn_core::feature_deps::{
@@ -334,12 +334,13 @@ pub fn collect_inventory(
     }
 
     let tracked = git_tracked_files(&canonical_root);
+    let compiled_boundary = CompiledBoundary::new(boundary);
     let mut entries = Vec::new();
     walk_dir(
         &canonical_root,
         &canonical_root,
         "",
-        boundary,
+        &compiled_boundary,
         &tracked,
         &mut entries,
     )?;
@@ -351,7 +352,7 @@ fn walk_dir(
     canonical_root: &Path,
     dir: &Path,
     rel_prefix: &str,
-    boundary: &BoundaryPolicy,
+    boundary: &CompiledBoundary<'_>,
     tracked: &BTreeSet<String>,
     out: &mut Vec<InventoryEntry>,
 ) -> Result<(), String> {
@@ -392,7 +393,7 @@ fn walk_dir(
                         continue;
                     }
                     if resolved.is_file() {
-                        let is_excluded = match_exclusion(boundary, &rel).is_some();
+                        let is_excluded = boundary.match_exclusion(&rel).is_some();
                         out.push(InventoryEntry {
                             path: rel.clone(),
                             tracked: !is_excluded && tracked.contains(&rel),
@@ -404,7 +405,7 @@ fn walk_dir(
                 Err(_) => {
                     // Broken symlink: record only if git-tracked (never traversed).
                     if tracked.contains(&rel) {
-                        let is_excluded = match_exclusion(boundary, &rel).is_some();
+                        let is_excluded = boundary.match_exclusion(&rel).is_some();
                         out.push(InventoryEntry {
                             path: rel,
                             tracked: !is_excluded,
@@ -418,7 +419,7 @@ fn walk_dir(
         }
 
         if file_type.is_dir() {
-            if match_directory_exclusion(boundary, &rel).is_some() {
+            if boundary.match_directory_exclusion(&rel).is_some() {
                 // Report excluded subtrees (e.g. .git/, target/, node_modules/,
                 // secrets/, rsi/.gate-owner/) once without ever calling read_dir inside.
                 out.push(InventoryEntry {
@@ -434,7 +435,7 @@ fn walk_dir(
         }
 
         if file_type.is_file() {
-            let is_excluded = match_exclusion(boundary, &rel).is_some();
+            let is_excluded = boundary.match_exclusion(&rel).is_some();
             out.push(InventoryEntry {
                 path: rel.clone(),
                 tracked: !is_excluded && tracked.contains(&rel),
@@ -1396,10 +1397,11 @@ fn build_code_graph_from_inventory(
 ) -> Result<(CodeGraph, u128), String> {
     let canonical_root = fs::canonicalize(root)
         .map_err(|error| format!("resolve project root {}: {error}", root.display()))?;
+    let compiled_boundary = CompiledBoundary::new(boundary);
     let mut in_scope = BTreeSet::new();
     let mut wanted: Vec<String> = Vec::new();
     for entry in inventory {
-        if entry.path.ends_with('/') || match_exclusion(boundary, &entry.path).is_some() {
+        if entry.path.ends_with('/') || compiled_boundary.match_exclusion(&entry.path).is_some() {
             continue;
         }
         in_scope.insert(entry.path.clone());

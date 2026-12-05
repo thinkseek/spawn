@@ -222,9 +222,27 @@ pub fn sha256_reader(reader: &mut impl Read) -> io::Result<Digest> {
 }
 
 fn feed(hasher: &mut Hasher, reader: &mut impl Read) -> io::Result<()> {
-    let mut buffer = vec![0_u8; 256 * 1024];
+    thread_local! {
+        static HASH_BUF: std::cell::RefCell<Box<[u8; 64 * 1024]>> =
+            std::cell::RefCell::new(Box::new([0_u8; 64 * 1024]));
+    }
+    HASH_BUF.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            feed_with_slice(hasher, reader, guard.as_mut())
+        } else {
+            let mut fallback = [0_u8; 16 * 1024];
+            feed_with_slice(hasher, reader, &mut fallback)
+        }
+    })
+}
+
+fn feed_with_slice(
+    hasher: &mut Hasher,
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+) -> io::Result<()> {
     loop {
-        match reader.read(&mut buffer) {
+        match reader.read(buffer) {
             Ok(0) => return Ok(()),
             Ok(read) => hasher.update(&buffer[..read]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

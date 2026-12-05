@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use spawn_cas::{
     ChunkIndex, CommitObject, CommitV2, Digest, GitOid, GitOidCache, JournalEntry, NS_BLOB,
-    NS_TREE, OnDamage, Snapshot, Store, Tree, TreeEntryKind, project_snapshot_oid, sha256_of,
+    NS_TREE, OnDamage, Snapshot, Store, Tree, TreeEntryKind, WriteBarrier, project_snapshot_oid,
+    sha256_of,
 };
 use spawn_node_proto::cas_sync::{
     CAS_GLOBAL_MAX_STAGED_BYTES, CAS_JOB_MAX_STAGED_BYTES, CAS_MAX_OBJECT_BYTES,
@@ -896,11 +897,11 @@ struct JobGrant {
     /// Root digests the ledger proves this job may read (spec-embedded
     /// snapshots, the job's base-commit snapshot, all five checkpoint columns,
     /// and the same categories for a `recovered_from_job_id` parent job).
-    roots: HashSet<Digest>,
+    roots: Arc<HashSet<Digest>>,
     /// Digests this node has successfully PUT (or dedup-confirmed) through
     /// this gateway process; authorizes freshly uploaded objects before any
     /// checkpoint commits.
-    uploaded: HashSet<Digest>,
+    uploaded: Arc<HashSet<Digest>>,
     /// Digests with an in-flight [`UploadSlot`] reservation (PR#399 R6
     /// P1-7), mapped to the number of outstanding slots for that digest.
     /// The cap counts distinct pending digests not yet in `uploaded`, so
@@ -919,9 +920,10 @@ struct JobGrant {
 /// digests never clones the job's root/closure sets per digest.
 #[derive(Debug, Clone)]
 pub(crate) struct JobGrantView {
-    /// Directly allowed digests: ledger roots union process-observed
-    /// uploads, shared by reference across all checks of the batch.
-    direct: Arc<HashSet<Digest>>,
+    /// Ledger roots for the grant, shared by reference without cloning.
+    roots: Arc<HashSet<Digest>>,
+    /// Process-observed uploads for the grant, shared by reference without cloning.
+    uploaded: Arc<HashSet<Digest>>,
     /// Arc-shared expanded root closures; each `Arc` is shared with the
     /// [`JobGrants`] closure cache.
     closures: Vec<Arc<HashSet<Digest>>>,
@@ -931,7 +933,7 @@ impl JobGrantView {
     /// True iff `digest` is directly rooted/uploaded for the grant or
     /// reachable through one of its cached root closures.
     pub(crate) fn allows(&self, digest: &Digest) -> bool {
-        if self.direct.contains(digest) {
+        if self.roots.contains(digest) || self.uploaded.contains(digest) {
             return true;
         }
         self.closures.iter().any(|set| set.contains(digest))
@@ -1023,8 +1025,8 @@ impl JobGrants {
         let key = (job_id.to_owned(), lease_epoch);
         let fresh_grant = JobGrant {
             node_id: node_id.to_owned(),
-            roots,
-            uploaded: HashSet::new(),
+            roots: Arc::new(roots),
+            uploaded: Arc::new(HashSet::new()),
             pending_uploads: HashMap::new(),
             last_touch_ms: now_ms,
         };
@@ -1078,7 +1080,9 @@ impl JobGrants {
         match jobs.entry(key) {
             Entry::Occupied(mut occupied) => {
                 let grant = occupied.get_mut();
-                grant.uploaded.insert(digest);
+                if !grant.uploaded.contains(&digest) {
+                    Arc::make_mut(&mut grant.uploaded).insert(digest);
+                }
                 grant.last_touch_ms = now_ms;
             }
             Entry::Vacant(vacant) => {
@@ -1088,8 +1092,8 @@ impl JobGrants {
                 // family.
                 vacant.insert(JobGrant {
                     node_id: String::new(),
-                    roots: HashSet::new(),
-                    uploaded: HashSet::from([digest]),
+                    roots: Arc::new(HashSet::new()),
+                    uploaded: Arc::new(HashSet::from([digest])),
                     pending_uploads: HashMap::new(),
                     last_touch_ms: now_ms,
                 });
@@ -1165,8 +1169,8 @@ impl JobGrants {
                 key.clone(),
                 JobGrant {
                     node_id: String::new(),
-                    roots: HashSet::new(),
-                    uploaded: HashSet::new(),
+                    roots: Arc::new(HashSet::new()),
+                    uploaded: Arc::new(HashSet::new()),
                     pending_uploads: HashMap::new(),
                     last_touch_ms: now_ms,
                 },
@@ -1213,7 +1217,9 @@ impl JobGrants {
             return;
         };
         grant.last_touch_ms = now_ms;
-        grant.uploaded.insert(digest.clone());
+        if !grant.uploaded.contains(digest) {
+            Arc::make_mut(&mut grant.uploaded).insert(digest.clone());
+        }
         release_pending_ref(&mut grant.pending_uploads, digest);
     }
 
@@ -1243,8 +1249,11 @@ impl JobGrants {
         let Some(grant) = jobs.get_mut(&(job_id.to_owned(), lease_epoch)) else {
             return;
         };
-        for digest in digests {
-            grant.uploaded.remove(digest);
+        if !grant.uploaded.is_empty() && !digests.is_empty() {
+            let uploaded = Arc::make_mut(&mut grant.uploaded);
+            for digest in digests {
+                uploaded.remove(digest);
+            }
         }
     }
 
@@ -1325,33 +1334,29 @@ impl JobGrants {
         lease_epoch: u64,
         now_ms: u64,
     ) -> JobGrantView {
-        let grant = {
+        let (roots, uploaded) = {
             let mut jobs = self.lock_jobs();
             Self::evict_jobs(&mut jobs, now_ms);
-            jobs.get(&(job_id.to_owned(), lease_epoch)).cloned()
-        };
-        let Some(grant) = grant else {
-            return JobGrantView {
-                direct: Arc::new(HashSet::new()),
-                closures: Vec::new(),
+            let Some(grant) = jobs.get_mut(&(job_id.to_owned(), lease_epoch)) else {
+                let empty = Arc::new(HashSet::new());
+                return JobGrantView {
+                    roots: Arc::clone(&empty),
+                    uploaded: empty,
+                    closures: Vec::new(),
+                };
             };
+            grant.last_touch_ms = now_ms;
+            (Arc::clone(&grant.roots), Arc::clone(&grant.uploaded))
         };
-        {
-            let mut jobs = self.lock_jobs();
-            if let Some(current) = jobs.get_mut(&(job_id.to_owned(), lease_epoch)) {
-                current.last_touch_ms = now_ms;
-            }
-        }
-        let mut closures = Vec::with_capacity(grant.roots.len());
-        for root in &grant.roots {
+        let mut closures = Vec::with_capacity(roots.len());
+        for root in roots.iter() {
             if let Some(arc) = self.closure_arc(cas, root) {
                 closures.push(arc);
             }
         }
-        let mut direct = grant.roots;
-        direct.extend(grant.uploaded);
         JobGrantView {
-            direct: Arc::new(direct),
+            roots,
+            uploaded,
             closures,
         }
     }
@@ -1786,7 +1791,12 @@ impl Gateway {
         } else {
             NS_BLOB
         };
-        let Ok((written_digest, stored)) = cas.put_or_repair_bytes(namespace, body) else {
+        let Ok((_, stored)) = cas.put_or_repair_hashed_bytes_with_barrier(
+            namespace,
+            body,
+            digest,
+            WriteBarrier::Immediate,
+        ) else {
             self.cas_staging.release(&reservation);
             return Err(Refusal::Unavailable.into());
         };
@@ -1794,7 +1804,7 @@ impl Gateway {
             // The slice moved from pending to committed-staged; the bytes stay
             // charged until the checkpoint closure retires this digest.
             self.cas_staging
-                .commit_reservation(&reservation, written_digest.clone());
+                .commit_reservation(&reservation, digest.clone());
         } else {
             // A concurrent writer installed a verifiable object first: this
             // request wrote nothing, so return the slice.

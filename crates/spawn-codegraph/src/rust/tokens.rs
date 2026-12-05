@@ -58,21 +58,26 @@ pub(super) fn ident_is(token: Option<&TokenTree>, word: &str) -> bool {
     matches!(token, Some(TokenTree::Ident(ident)) if ident == word)
 }
 
+fn is_macro_body_after(
+    b1: Option<&TokenTree>,
+    b2: Option<&TokenTree>,
+    b3: Option<&TokenTree>,
+    b4: Option<&TokenTree>,
+) -> bool {
+    let named = |token: Option<&TokenTree>| {
+        matches!(token, Some(TokenTree::Ident(ident))
+            if !NOT_MACRO_NAMES.iter().any(|kw| ident == kw))
+    };
+    // `'a !(…)`: a label or lifetime (`break 'a !(…)`, `&'a !`), no macro.
+    (punct_is(b1, '!') && !punct_is(b3, '\'') && named(b2))
+        || (punct_is(b2, '!') && ident_is(b3, "macro_rules") && !punct_is(b4, '\'') && named(b1))
+}
+
 /// Whether `tokens[at]`, a group, is a macro call's body: after `name !`
 /// (`name` not a keyword) or `macro_rules ! name`.
 fn macro_body_at(tokens: &[TokenTree], at: usize) -> bool {
     let before = |back: usize| at.checked_sub(back).and_then(|index| tokens.get(index));
-    let named = |token: Option<&TokenTree>| {
-        matches!(token, Some(TokenTree::Ident(ident))
-            if !NOT_MACRO_NAMES.contains(&ident.to_string().as_str()))
-    };
-    // `'a !(…)`: a label or lifetime (`break 'a !(…)`, `&'a !`), no macro.
-    let lifetime = |back: usize| punct_is(before(back), '\'');
-    (punct_is(before(1), '!') && named(before(2)) && !lifetime(3))
-        || (named(before(1))
-            && punct_is(before(2), '!')
-            && ident_is(before(3), "macro_rules")
-            && !lifetime(4))
+    is_macro_body_after(before(1), before(2), before(3), before(4))
 }
 
 /// A group's place in its file: its span's start and end.
@@ -83,77 +88,83 @@ pub(super) fn span_key(span: Span) -> SpanKey {
     (start.line, start.column, end.line, end.column)
 }
 
-/// `tokens` with every macro call's body emptied (its span kept), as
-/// [`budget`] counts them; the bodies go to `bodies` by span. One level of
+/// `tokens` with every macro call's body emptied (its span kept), returning
+/// the rebuilt stream alongside its exact total token count (leaves + groups)
+/// so callers avoid a second pass over the emitted tree. One level of
 /// recursion per bracket: at most [`MAX_NESTING`].
 pub(super) fn strip_macro_bodies(
     tokens: &[TokenTree],
     bodies: &mut BTreeMap<SpanKey, TokenStream>,
     attribute: bool,
     in_attributes: &mut BTreeSet<SpanKey>,
-) -> TokenStream {
-    tokens
+) -> (TokenStream, usize) {
+    let mut total = 0_usize;
+    let stream = tokens
         .iter()
         .enumerate()
-        .map(|(at, token)| match token {
-            TokenTree::Group(inner) => {
-                let before = |back: usize| at.checked_sub(back).and_then(|index| tokens.get(index));
-                let attribute = attribute
-                    || (inner.delimiter() == Delimiter::Bracket
-                        && (punct_is(before(1), '#')
-                            || (punct_is(before(1), '!') && punct_is(before(2), '#'))));
-                let stream = if macro_body_at(tokens, at) {
-                    bodies.insert(span_key(inner.span()), inner.stream());
-                    if attribute {
-                        in_attributes.insert(span_key(inner.span()));
-                    }
-                    TokenStream::new()
-                } else {
-                    let content: Vec<TokenTree> = inner.stream().into_iter().collect();
-                    strip_macro_bodies(&content, bodies, attribute, in_attributes)
-                };
-                rebuilt(inner, stream)
+        .map(|(at, token)| {
+            total += 1;
+            match token {
+                TokenTree::Group(inner) => {
+                    let before =
+                        |back: usize| at.checked_sub(back).and_then(|index| tokens.get(index));
+                    let attribute = attribute
+                        || (inner.delimiter() == Delimiter::Bracket
+                            && (punct_is(before(1), '#')
+                                || (punct_is(before(1), '!') && punct_is(before(2), '#'))));
+                    let inner_stream = if macro_body_at(tokens, at) {
+                        bodies.insert(span_key(inner.span()), inner.stream());
+                        if attribute {
+                            in_attributes.insert(span_key(inner.span()));
+                        }
+                        TokenStream::new()
+                    } else {
+                        let content: Vec<TokenTree> = inner.stream().into_iter().collect();
+                        let (stripped, sub_count) =
+                            strip_macro_bodies(&content, bodies, attribute, in_attributes);
+                        total += sub_count;
+                        stripped
+                    };
+                    rebuilt(inner, inner_stream)
+                }
+                other => other.clone(),
             }
-            other => other.clone(),
         })
-        .collect()
-}
-
-/// Every leaf and every group of `stream`, all of it read by `syn`.
-/// Iterative.
-pub(super) fn token_count(stream: &TokenStream) -> usize {
-    let mut count = 0;
-    let mut pending = vec![stream.clone()];
-    while let Some(stream) = pending.pop() {
-        for token in stream {
-            count += 1;
-            if let TokenTree::Group(group) = token {
-                pending.push(group.stream());
-            }
-        }
-    }
-    count
+        .collect();
+    (stream, total)
 }
 
 /// The tokens `syn` would read in `tokens`: each leaf and each group, a
-/// macro call's body counting once. Iterative.
+/// macro call's body counting once. Iterative, streaming inner groups via a
+/// 4-token lookbehind window without intermediate `Vec` allocations.
 pub(super) fn budget(tokens: &[TokenTree]) -> usize {
     let mut count = 0;
     let mut pending: Vec<TokenStream> = Vec::new();
-    let mut tally = |tokens: &[TokenTree], pending: &mut Vec<TokenStream>| {
-        for (at, token) in tokens.iter().enumerate() {
+    for (at, token) in tokens.iter().enumerate() {
+        count += 1;
+        if let TokenTree::Group(group) = token
+            && !macro_body_at(tokens, at)
+        {
+            pending.push(group.stream());
+        }
+    }
+    while let Some(stream) = pending.pop() {
+        let mut b1: Option<TokenTree> = None;
+        let mut b2: Option<TokenTree> = None;
+        let mut b3: Option<TokenTree> = None;
+        let mut b4: Option<TokenTree> = None;
+        for token in stream {
             count += 1;
-            if let TokenTree::Group(group) = token
-                && !macro_body_at(tokens, at)
+            if let TokenTree::Group(ref group) = token
+                && !is_macro_body_after(b1.as_ref(), b2.as_ref(), b3.as_ref(), b4.as_ref())
             {
                 pending.push(group.stream());
             }
+            b4 = b3;
+            b3 = b2;
+            b2 = b1;
+            b1 = Some(token);
         }
-    };
-    tally(tokens, &mut pending);
-    while let Some(stream) = pending.pop() {
-        let inner: Vec<TokenTree> = stream.into_iter().collect();
-        tally(&inner, &mut pending);
     }
     count
 }

@@ -2232,7 +2232,7 @@ impl<L: RefLedger> D6Workspace<L> {
             base_digest
         } else {
             self.store
-                .apply_mutations(&base_digest, &mutations)
+                .apply_mutations_deferred(&base_digest, &mutations)
                 .map_err(map_store_err)?
         };
 
@@ -3096,7 +3096,7 @@ impl<L: RefLedger> D6Workspace<L> {
         let mutations = self.build_mutations_from_scanned(directory, &base_tree, &filtered)?;
         let next_tree = self
             .store
-            .apply_mutations(&base_tree, &mutations)
+            .apply_mutations_deferred(&base_tree, &mutations)
             .map_err(map_store_err)?;
         self.store
             .verify_no_ignored_untracked_leaks(directory, &next_tree, &policy)
@@ -3220,19 +3220,17 @@ impl<L: RefLedger> D6Workspace<L> {
     ) -> Result<Vec<TreeMutation>, WorkspaceError> {
         let scan_fence = self.probe_fs_fence_for(directory);
         let base_map = self.flatten_tree_cached(base_tree)?;
-        let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
         let mut mutations = Vec::new();
 
         for (item, meta_opt) in scanned {
-            let rel = item.path.as_bytes().to_vec();
-            seen.insert(rel.clone());
+            let rel = item.path.as_bytes();
             let mut next_cached = None;
             if let Some(mutation) = self.mutation_for_scanned_item(
                 directory,
-                &rel,
+                rel,
                 item,
                 meta_opt.as_ref(),
-                base_map.get(&rel),
+                base_map.get(rel),
                 None,
                 scan_fence,
                 &mut next_cached,
@@ -3241,13 +3239,7 @@ impl<L: RefLedger> D6Workspace<L> {
             }
         }
 
-        for existing_path in base_map.keys() {
-            if !seen.contains(existing_path) && !has_ancestor_path(&seen, existing_path) {
-                mutations.push(TreeMutation::Remove {
-                    path: split_rel_segments(existing_path),
-                });
-            }
-        }
+        append_removed_mutations(&base_map, scanned, &mut mutations);
         Ok(mutations)
     }
 
@@ -3268,37 +3260,29 @@ impl<L: RefLedger> D6Workspace<L> {
             .unwrap_or_default();
 
         let mut next_cache = HashMap::with_capacity(scanned.len());
-        let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
         let mut mutations = Vec::new();
 
         for (item, meta_opt) in scanned {
-            let rel = item.path.as_bytes().to_vec();
-            seen.insert(rel.clone());
+            let rel = item.path.as_bytes();
             let mut updated_entry = None;
             if let Some(mutation) = self.mutation_for_scanned_item(
                 directory,
-                &rel,
+                rel,
                 item,
                 meta_opt.as_ref(),
-                base_map.get(&rel),
-                prev_cache.get(&rel),
+                base_map.get(rel),
+                prev_cache.get(rel),
                 scan_fence,
                 &mut updated_entry,
             )? {
                 mutations.push(mutation);
             }
             if let Some(entry) = updated_entry {
-                next_cache.insert(rel, entry);
+                next_cache.insert(rel.to_vec(), entry);
             }
         }
 
-        for existing_path in base_map.keys() {
-            if !seen.contains(existing_path) && !has_ancestor_path(&seen, existing_path) {
-                mutations.push(TreeMutation::Remove {
-                    path: split_rel_segments(existing_path),
-                });
-            }
-        }
+        append_removed_mutations(&base_map, scanned, &mut mutations);
 
         self.stat_cache
             .lock()
@@ -3497,8 +3481,10 @@ impl<L: RefLedger> D6Workspace<L> {
         }
         let (stored_digest, stored_size) = self
             .store
-            .put_small_hashed_bytes(&hashed)
+            .put_small_hashed_bytes_deferred(&hashed)
             .map_err(map_store_err)?;
+        self.store
+            .cache_blob_git_oid(&stored_digest, spawn_cas::git_blob_oid_of_bytes(&bytes));
         *out_cache = Some(cached_stat_for(
             fmeta,
             want_kind,
@@ -3692,7 +3678,7 @@ impl<L: RefLedger> D6Workspace<L> {
         let snap_id = self
             .store
             .cas()
-            .put_commit_v2(&commit)
+            .put_commit_v2_with_barrier(&commit, spawn_cas::WriteBarrier::DeferredToSyncStore)
             .map_err(map_cas_err)?;
         let commit_oid = self
             .store
@@ -3765,7 +3751,7 @@ impl<L: RefLedger> D6Workspace<L> {
         let mutations = self.build_mutations_from_scanned(directory, head_tree, &filtered)?;
         let work_tree = self
             .store
-            .apply_mutations(head_tree, &mutations)
+            .apply_mutations_deferred(head_tree, &mutations)
             .map_err(map_store_err)?;
         self.store
             .verify_no_ignored_untracked_leaks_tracking(
@@ -4155,15 +4141,8 @@ impl<L: RefLedger> D6Workspace<L> {
     }
 
     fn diff_tree_paths(&self, a: &Digest, b: &Digest) -> Result<Vec<String>, WorkspaceError> {
-        let a_map = self.store.flatten_tree(a).map_err(map_store_err)?;
-        let b_map = self.store.flatten_tree(b).map_err(map_store_err)?;
-        let mut out = Vec::new();
-        for key in a_map.keys().chain(b_map.keys()).collect::<BTreeSet<_>>() {
-            if a_map.get(key) != b_map.get(key) {
-                out.push(TreePath::from_bytes(key.clone()).shown());
-            }
-        }
-        Ok(out)
+        let changed = self.store.changed_paths(a, b).map_err(map_store_err)?;
+        Ok(changed.iter().map(TreePath::shown).collect())
     }
 
     // ---- Stale tracking ----
@@ -4225,7 +4204,7 @@ impl<L: RefLedger> D6Workspace<L> {
         let mutations = self.build_mutations_from_scanned(directory, &head.tree, &filtered)?;
         let stale_tree = self
             .store
-            .apply_mutations(&head.tree, &mutations)
+            .apply_mutations_deferred(&head.tree, &mutations)
             .map_err(map_store_err)?;
 
         let stale_ref_name = format!("wip/stale/{branch}");
@@ -5417,16 +5396,49 @@ fn split_rel_segments(rel_path: &[u8]) -> Vec<Vec<u8>> {
     rel_path.split(|&b| b == b'/').map(<[u8]>::to_vec).collect()
 }
 
-fn has_ancestor_path(seen: &BTreeSet<Vec<u8>>, rel_path: &[u8]) -> bool {
+fn scanned_has_ancestor(prefix_scanned: &[ScannedWithMeta], rel_path: &[u8]) -> bool {
     let mut offset = 0;
     while let Some(pos) = rel_path[offset..].iter().position(|&b| b == b'/') {
         let cut = offset + pos;
-        if seen.contains(&rel_path[..cut]) {
+        let ancestor = &rel_path[..cut];
+        if prefix_scanned
+            .binary_search_by(|(entry, _)| entry.path.as_bytes().cmp(ancestor))
+            .is_ok()
+        {
             return true;
         }
         offset = cut + 1;
     }
     false
+}
+
+/// Appends [`TreeMutation::Remove`] entries for every path present in sorted
+/// `base_map` that is absent from (and has no surviving ancestor in)
+/// bytewise-sorted `scanned`.
+fn append_removed_mutations(
+    base_map: &BTreeMap<Vec<u8>, TreeEntry>,
+    scanned: &[ScannedWithMeta],
+    mutations: &mut Vec<TreeMutation>,
+) {
+    let mut s_idx = 0_usize;
+    for existing_path in base_map.keys() {
+        let target = existing_path.as_slice();
+        while let Some((entry, _)) = scanned.get(s_idx) {
+            if entry.path.as_bytes() < target {
+                s_idx += 1;
+            } else {
+                break;
+            }
+        }
+        let present = scanned
+            .get(s_idx)
+            .is_some_and(|(entry, _)| entry.path.as_bytes() == target);
+        if !present && !scanned_has_ancestor(&scanned[..s_idx], target) {
+            mutations.push(TreeMutation::Remove {
+                path: split_rel_segments(target),
+            });
+        }
+    }
 }
 
 fn shown_paths(paths: &[TreePath]) -> Vec<String> {
@@ -5559,26 +5571,17 @@ fn apply_two_tree_update_as(
     if from_tree == to_tree {
         return Ok(Vec::new());
     }
-    let from_map = store.flatten_tree(from_tree).map_err(map_store_err)?;
-    let to_map = store.flatten_tree(to_tree).map_err(map_store_err)?;
-
-    let mut diff_paths = Vec::new();
-    for key in from_map
-        .keys()
-        .chain(to_map.keys())
-        .collect::<BTreeSet<_>>()
-    {
-        let f_ent = from_map.get(key).cloned();
-        let t_ent = to_map.get(key).cloned();
-        if f_ent != t_ent {
-            let path = TreePath::from_bytes(key.clone());
-            if !path.is_safe() {
-                return Err(WorkspaceError::Unavailable(format!(
-                    "disallowed path {path} in tree update"
-                )));
-            }
-            diff_paths.push((path, f_ent, t_ent));
+    let raw_diffs = store
+        .diff_tree_entries(from_tree, to_tree)
+        .map_err(map_store_err)?;
+    let mut diff_paths = Vec::with_capacity(raw_diffs.len());
+    for (path, f_ent, t_ent) in raw_diffs {
+        if !path.is_safe() {
+            return Err(WorkspaceError::Unavailable(format!(
+                "disallowed path {path} in tree update"
+            )));
         }
+        diff_paths.push((path, f_ent, t_ent));
     }
     if diff_paths.is_empty() {
         return Ok(Vec::new());
