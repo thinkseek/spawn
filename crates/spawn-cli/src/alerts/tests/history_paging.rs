@@ -120,30 +120,38 @@ fn event_ids(page: &Value) -> Vec<i64> {
         .collect()
 }
 
-/// The rows before the page boundary: two fillers that share a `commit_xid`,
-/// then one on the next xid. Returns `(first id, shared-xid id, third id)`.
+/// The three fillers ahead of the halt, so one `commit_xid` straddles the page
+/// boundary at page size 2. Returns `(first, tie_first, tie_second)`: `first`
+/// and `tie_first` are page 1, and `tie_second` shares `tie_first`'s xid as the
+/// first row of page 2.
 fn rows_before_the_boundary(client: &mut postgres::Client) -> [(i64, i64); 3] {
-    let older = record(client, 2, &filler(1), false);
-    let shared = record(client, 2, &filler(2), true);
-    assert_eq!(older.1, shared.1, "one commit shares a commit_xid");
-    assert!(shared.0 > older.0, "the shared xid still grows id");
-    let newer = record(client, 2, &filler(3), false);
-    assert!(newer.1 > shared.1, "the next commit's xid is newer");
-    assert!(newer.0 > shared.0);
-    [older, shared, newer]
+    let first = record(client, 2, &filler(1), false);
+    let tie_first = record(client, 2, &filler(2), false);
+    assert!(
+        tie_first.1 > first.1,
+        "page 1's two rows are different xids"
+    );
+    assert!(tie_first.0 > first.0);
+    let tie_second = record(client, 2, &filler(3), true);
+    assert_eq!(
+        tie_second.1, tie_first.1,
+        "the shared commit_xid straddles the page boundary"
+    );
+    assert!(tie_second.0 > tie_first.0, "the shared xid still grows id");
+    [first, tie_first, tie_second]
 }
 
 /// More alert-family history than one page. The rows a truncated first page
 /// would drop — a `mission.halted`, a `backup.drilled.controllers` failure and
 /// the newer pass that clears it and seeds `drilled_pass_run` — sit on later
-/// pages. Two fillers share a `commit_xid`, so the keyset is `(xid, id)`. The
-/// page size is an argument of `start_with_history_page` (2), never an
-/// environment variable.
+/// pages. One `commit_xid` straddles the page boundary, so the keyset is
+/// `(xid, id)` and not `xid` alone. The page size is an argument of
+/// `start_with_history_page` (2), never an environment variable.
 #[test]
 fn startup_history_replay_pages_past_the_first_slice() {
     in_schema("hist_page", |store, client| {
         // Page size 2. Six alert-family rows means three pages.
-        let [older, shared, newer] = rows_before_the_boundary(client);
+        let [first, tie_first, tie_second] = rows_before_the_boundary(client);
         // A halt fires only for a mission the mirror already folded. Adding the
         // mission is not an alert-family record, so it takes no history slot;
         // the halt itself is the fourth alert-family row.
@@ -163,29 +171,22 @@ fn startup_history_replay_pages_past_the_first_slice() {
         let failed = record(client, 1, &drilled("alpha", false, 2_000), false).0;
         let passed = record(client, 0, &drilled("alpha", true, 3_000), false).0;
         assert!(
-            halted > newer.0 && failed > halted && passed > failed,
+            halted > tie_second.0 && failed > halted && passed > failed,
             "the rows a first page of 2 would drop are the newer event ids"
         );
 
-        // The unpaged read of limit 2 is exactly the oldest slice: the two
-        // rows that share a commit_xid, and not the halt.
+        // The unpaged read of limit 2 is exactly page 1: `first` and
+        // `tie_first`, stopping before the row that shares `tie_first`'s xid.
         let oldest = store.alert_history(0, 2).expect("the first slice");
-        assert_eq!(event_ids(&oldest), vec![older.0, shared.0]);
+        assert_eq!(event_ids(&oldest), vec![first.0, tie_first.0]);
 
-        let after = oldest.as_array().unwrap().last().unwrap();
         let page = store
-            .alert_history_page(
-                0,
-                2,
-                None,
-                after["commit_xid"].as_str().unwrap(),
-                after["event_id"].as_i64().unwrap(),
-            )
+            .alert_history_page(0, 2, None, &tie_first.1.to_string(), tie_first.0)
             .expect("the second page");
         assert_eq!(
             event_ids(&page),
-            vec![newer.0, halted],
-            "the keyset continues at the next (commit_xid, id), across a new xid"
+            vec![tie_second.0, halted],
+            "the keyset splits one commit_xid across the page boundary"
         );
 
         let mut lines = Vec::new();
