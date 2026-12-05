@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn verify_request_round_trips_and_refuses_an_unknown_field() {
-        let encoded = serde_json::to_value(&request()).expect("encode");
+        let encoded = serde_json::to_value(request()).expect("encode");
         assert_eq!(encoded["schema_version"], DAG_SCHEMA_VERSION);
         assert_eq!(encoded["plan"]["plan_id"], "plan-1");
         assert_eq!(encoded["events"][0]["seq"], 0);
@@ -244,7 +244,7 @@ mod tests {
         let decoded: DagVerifyRequest = serde_json::from_value(encoded).expect("decode");
         assert_eq!(decoded, request());
 
-        let mut extra = serde_json::to_value(&request()).expect("encode");
+        let mut extra = serde_json::to_value(request()).expect("encode");
         extra
             .as_object_mut()
             .expect("object")
