@@ -441,11 +441,6 @@ fn skip_visibility(tokens: &[Token], mut i: usize) -> usize {
     i
 }
 
-struct CfgTestModHeader {
-    custom_path: Option<String>,
-    after_name: usize,
-}
-
 struct ExternalModHeader {
     has_cfg_test: bool,
     custom_path: Option<String>,
@@ -485,9 +480,8 @@ fn external_mod_header(tokens: &[Token], mut i: usize) -> Option<ExternalModHead
         })
 }
 
-fn cfg_test_mod_header(tokens: &[Token], mut i: usize) -> Option<CfgTestModHeader> {
+fn cfg_test_mod_after_name(tokens: &[Token], mut i: usize) -> Option<usize> {
     let mut has_cfg_test = false;
-    let mut custom_path = None;
     while tokens.get(i).is_some_and(|t| t.kind == TokenKind::Pound)
         && tokens
             .get(i + 1)
@@ -498,9 +492,6 @@ fn cfg_test_mod_header(tokens: &[Token], mut i: usize) -> Option<CfgTestModHeade
         if is_cfg_test_attr(inner) {
             has_cfg_test = true;
         }
-        if let Some(rel) = parse_path_attr(inner) {
-            custom_path = Some(rel);
-        }
         i = end_bracket + 1;
     }
     if !has_cfg_test {
@@ -510,23 +501,17 @@ fn cfg_test_mod_header(tokens: &[Token], mut i: usize) -> Option<CfgTestModHeade
     if !tokens.get(i).is_some_and(|t| t.is_kw("mod")) {
         return None;
     }
-    let name_ok = tokens.get(i + 1).and_then(Token::ident_name).is_some();
-    if !name_ok {
-        return None;
-    }
-    Some(CfgTestModHeader {
-        custom_path,
-        after_name: i + 2,
-    })
+    tokens.get(i + 1).and_then(Token::ident_name)?;
+    Some(i + 2)
 }
 
 fn cfg_test_inline_mod_end(tokens: &[Token], i: usize) -> Option<usize> {
-    let header = cfg_test_mod_header(tokens, i)?;
+    let after_name = cfg_test_mod_after_name(tokens, i)?;
     if tokens
-        .get(header.after_name)
+        .get(after_name)
         .is_some_and(|t| t.kind == TokenKind::Open(Delim::Brace))
     {
-        return matching_close(tokens, header.after_name).map(|close| close + 1);
+        return matching_close(tokens, after_name).map(|close| close + 1);
     }
     None
 }

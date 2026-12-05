@@ -21,12 +21,12 @@ pub(crate) const MAX_SOURCE_BLOB_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrustPolicyFile {
-    #[serde(default)]
-    gate_keys: BTreeMap<String, String>,
-    #[serde(default)]
-    review_keys: BTreeMap<String, String>,
-    #[serde(default)]
-    producer_keys: BTreeMap<String, String>,
+    #[serde(default, rename = "gate_keys")]
+    gate: BTreeMap<String, String>,
+    #[serde(default, rename = "review_keys")]
+    review: BTreeMap<String, String>,
+    #[serde(default, rename = "producer_keys")]
+    producer: BTreeMap<String, String>,
 }
 
 /// Load a 32-byte Ed25519 signing seed from `path` (accepts either unpadded
@@ -83,24 +83,24 @@ pub(crate) fn load_trust_policy(path: &Path) -> Result<TrustPolicy, String> {
         .map_err(|error| format!("read trust anchors {}: {error}", path.display()))?;
     let wire: TrustPolicyFile = serde_json::from_slice(&bytes)
         .map_err(|error| format!("trust anchors {} refused: {error}", path.display()))?;
-    if wire.gate_keys.is_empty() && wire.review_keys.is_empty() {
+    if wire.gate.is_empty() && wire.review.is_empty() {
         return Err(format!(
             "trust anchors {} must configure at least one gate_keys or review_keys entry",
             path.display()
         ));
     }
     let mut policy = TrustPolicy::default();
-    for (id, b64) in &wire.gate_keys {
+    for (id, b64) in &wire.gate {
         let pk = PublicKey::from_b64u(b64.trim())
             .map_err(|_| format!("trust anchors: invalid gate key for {id:?}"))?;
         policy.insert_gate_key(id, pk.0);
     }
-    for (id, b64) in &wire.review_keys {
+    for (id, b64) in &wire.review {
         let pk = PublicKey::from_b64u(b64.trim())
             .map_err(|_| format!("trust anchors: invalid review key for {id:?}"))?;
         policy.insert_review_key(id, pk.0);
     }
-    for (id, b64) in &wire.producer_keys {
+    for (id, b64) in &wire.producer {
         let pk = PublicKey::from_b64u(b64.trim())
             .map_err(|_| format!("trust anchors: invalid producer key for {id:?}"))?;
         policy.insert_producer_key(id, pk.0);

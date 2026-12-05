@@ -59,19 +59,11 @@ fn write_trust_anchors(gate_identity: &str, key: &SigningKey) -> ScratchFile {
     )
 }
 
-fn build_signed_bundle(
-    source_text: &str,
-    key: &SigningKey,
-) -> (ChainBundle, TaskContract, ChainLink) {
-    let base = BaseRef {
-        commit: CommitId::new("0000000000000000000000000000000000000001").expect("base commit"),
-        snapshot: Sha256::of(b"snap-0"),
-    };
-    let result = BaseRef {
-        commit: CommitId::new("0000000000000000000000000000000000000002").expect("result commit"),
-        snapshot: Sha256::of(b"snap-1"),
-    };
-    let target = RepoPath::new("crates/spawn-core/src/coord/chain.rs").expect("path");
+fn build_contract_and_handoff(
+    base: &BaseRef,
+    result: &BaseRef,
+    target: &RepoPath,
+) -> (TaskContract, HandoffPacket) {
     let contract = TaskContract {
         task: 700,
         revision: 1,
@@ -106,6 +98,24 @@ fn build_signed_bundle(
         touched: BTreeSet::from([target.clone()]),
         open: Vec::new(),
     };
+    (contract, handoff)
+}
+
+fn build_signed_bundle(
+    source_text: &str,
+    key: &SigningKey,
+) -> (ChainBundle, TaskContract, ChainLink) {
+    let base = BaseRef {
+        commit: CommitId::new("0000000000000000000000000000000000000001").expect("base commit"),
+        snapshot: Sha256::of(b"snap-0"),
+    };
+    let result = BaseRef {
+        commit: CommitId::new("0000000000000000000000000000000000000002").expect("result commit"),
+        snapshot: Sha256::of(b"snap-1"),
+    };
+    let target = RepoPath::new("crates/spawn-core/src/coord/chain.rs").expect("path");
+    let (contract, handoff) = build_contract_and_handoff(&base, &result, &target);
+    let contract_digest = contract.digest().expect("digest");
     let handoff_digest = handoff.digest().expect("handoff digest");
     let merkle_changes = vec![MerkleFileChange::Added {
         path: target.clone(),

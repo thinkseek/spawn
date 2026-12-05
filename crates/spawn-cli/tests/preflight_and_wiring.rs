@@ -238,49 +238,59 @@ fn preflight_rejects_out_of_lease_and_protected_paths() {
     );
 }
 
-#[test]
-fn preflight_rejects_cyclic_dag_and_slices_changed_node() {
-    let base = commit();
-    let budget = DagBudget {
+const fn test_budget() -> DagBudget {
+    DagBudget {
         max_depth: 3,
         max_fanout: 4,
         max_nodes: 8,
         max_rework: 1,
-    };
+    }
+}
 
+fn dag_node(
+    id: &str,
+    parent: Option<&str>,
+    layer: u32,
+    kind: NodeKind,
+    depends_on: &[&str],
+    lease_path: Option<&str>,
+) -> NodeSpec {
+    NodeSpec {
+        id: id.to_owned(),
+        parent: parent.map(str::to_owned),
+        layer,
+        kind,
+        depends_on: depends_on.iter().map(|dep| (*dep).to_owned()).collect(),
+        leases: lease_path.into_iter().map(leaf_lease).collect(),
+        base_commit: commit(),
+    }
+}
+
+#[test]
+fn preflight_rejects_cyclic_dag() {
     let cyclic = DagPlan {
         schema_version: DAG_SCHEMA_VERSION.to_owned(),
         plan_id: "cyclic-preflight".to_owned(),
-        root_base: base.clone(),
-        budget: budget.clone(),
+        root_base: commit(),
+        budget: test_budget(),
         nodes: vec![
-            NodeSpec {
-                id: "root".to_owned(),
-                parent: None,
-                layer: 0,
-                kind: NodeKind::ContractRoot,
-                depends_on: Vec::new(),
-                leases: Vec::new(),
-                base_commit: base.clone(),
-            },
-            NodeSpec {
-                id: "a".to_owned(),
-                parent: Some("root".to_owned()),
-                layer: 1,
-                kind: NodeKind::LeafUnit,
-                depends_on: vec!["b".to_owned()],
-                leases: vec![leaf_lease("src/a.rs")],
-                base_commit: base.clone(),
-            },
-            NodeSpec {
-                id: "b".to_owned(),
-                parent: Some("root".to_owned()),
-                layer: 1,
-                kind: NodeKind::LeafUnit,
-                depends_on: vec!["a".to_owned()],
-                leases: vec![leaf_lease("src/b.rs")],
-                base_commit: base.clone(),
-            },
+            dag_node("root", None, 0, NodeKind::ContractRoot, &[], None),
+            dag_node(
+                "a",
+                Some("root"),
+                1,
+                NodeKind::LeafUnit,
+                &["b"],
+                Some("src/a.rs"),
+            ),
+            dag_node(
+                "b",
+                Some("root"),
+                1,
+                NodeKind::LeafUnit,
+                &["a"],
+                Some("src/b.rs"),
+            ),
         ],
     };
     let cyclic_bytes = serde_json::to_vec(&cyclic).expect("serialize cyclic plan");
@@ -295,49 +305,34 @@ fn preflight_rejects_cyclic_dag_and_slices_changed_node() {
             .any(|v| v["check"] == "dag"),
         "{body}"
     );
+}
 
+#[test]
+fn preflight_slices_changed_node_impact() {
     let sliced = DagPlan {
         schema_version: DAG_SCHEMA_VERSION.to_owned(),
         plan_id: "sliced-preflight".to_owned(),
-        root_base: base.clone(),
-        budget,
+        root_base: commit(),
+        budget: test_budget(),
         nodes: vec![
-            NodeSpec {
-                id: "root".to_owned(),
-                parent: None,
-                layer: 0,
-                kind: NodeKind::ContractRoot,
-                depends_on: Vec::new(),
-                leases: Vec::new(),
-                base_commit: base.clone(),
-            },
-            NodeSpec {
-                id: "a".to_owned(),
-                parent: Some("root".to_owned()),
-                layer: 1,
-                kind: NodeKind::DomainCore,
-                depends_on: Vec::new(),
-                leases: vec![leaf_lease("src/a.rs")],
-                base_commit: base.clone(),
-            },
-            NodeSpec {
-                id: "b".to_owned(),
-                parent: Some("a".to_owned()),
-                layer: 2,
-                kind: NodeKind::LeafUnit,
-                depends_on: Vec::new(),
-                leases: vec![leaf_lease("src/b.rs")],
-                base_commit: base.clone(),
-            },
-            NodeSpec {
-                id: "c".to_owned(),
-                parent: Some("root".to_owned()),
-                layer: 1,
-                kind: NodeKind::LeafUnit,
-                depends_on: Vec::new(),
-                leases: vec![leaf_lease("src/c.rs")],
-                base_commit: base,
-            },
+            dag_node("root", None, 0, NodeKind::ContractRoot, &[], None),
+            dag_node(
+                "a",
+                Some("root"),
+                1,
+                NodeKind::DomainCore,
+                &[],
+                Some("src/a.rs"),
+            ),
+            dag_node("b", Some("a"), 2, NodeKind::LeafUnit, &[], Some("src/b.rs")),
+            dag_node(
+                "c",
+                Some("root"),
+                1,
+                NodeKind::LeafUnit,
+                &[],
+                Some("src/c.rs"),
+            ),
         ],
     };
     let sliced_bytes = serde_json::to_vec(&sliced).expect("serialize sliced plan");
