@@ -4117,6 +4117,8 @@ mod archive_failed;
 
 mod drilled;
 
+mod history_paging;
+
 mod restarts;
 
 mod server_errors;
