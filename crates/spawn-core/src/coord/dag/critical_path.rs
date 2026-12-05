@@ -42,7 +42,7 @@ struct Reach {
 }
 
 /// Index of the plan's nodes, after topology has accepted them.
-fn index_nodes(plan: &DagPlan) -> BTreeMap<&str, &NodeSpec> {
+fn index_nodes<'a>(plan: &'a DagPlan) -> BTreeMap<&'a str, &'a NodeSpec> {
     plan.nodes
         .iter()
         .map(|node| (node.id.as_str(), node))
@@ -50,32 +50,35 @@ fn index_nodes(plan: &DagPlan) -> BTreeMap<&str, &NodeSpec> {
 }
 
 /// Nodes ordered so every predecessor appears before the node that follows it.
-fn dependency_order<'a>(plan: &'a DagPlan, by_id: &BTreeMap<&str, &'a NodeSpec>) -> Vec<&'a str> {
+fn dependency_order<'a>(
+    plan: &'a DagPlan,
+    by_id: &BTreeMap<&'a str, &'a NodeSpec>,
+) -> Vec<&'a str> {
     let mut pending: BTreeMap<&'a str, BTreeSet<String>> = BTreeMap::new();
     let mut followers: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
     for node in &plan.nodes {
         let mut predecessors = BTreeSet::new();
         for dependency in node_dependencies(node) {
-            let Some((predecessor, _)) = by_id.get_key_value(dependency.as_str()) else {
+            let Some((&predecessor, _)) = by_id.get_key_value(dependency.as_str()) else {
                 continue;
             };
             followers
                 .entry(predecessor)
                 .or_default()
                 .insert(node.id.as_str());
-            predecessors.insert((*predecessor).to_owned());
+            predecessors.insert(predecessor.to_owned());
         }
         pending.insert(node.id.as_str(), predecessors);
     }
-    let mut ready: BTreeSet<&str> = pending
+    let mut ready: BTreeSet<&'a str> = pending
         .iter()
         .filter(|(_, predecessors)| predecessors.is_empty())
-        .map(|(id, _)| *id)
+        .map(|(&id, _)| id)
         .collect();
     let mut order = Vec::with_capacity(plan.nodes.len());
     while let Some(id) = ready.pop_first() {
         order.push(id);
-        for follower in followers.get(id).into_iter().flatten() {
+        for &follower in followers.get(id).into_iter().flatten() {
             let left = pending.get_mut(follower).expect("follower indexed");
             left.remove(id);
             if left.is_empty() {
@@ -87,7 +90,10 @@ fn dependency_order<'a>(plan: &'a DagPlan, by_id: &BTreeMap<&str, &'a NodeSpec>)
 }
 
 /// Longest path to each node. Ties keep the lexicographically smaller id sequence.
-fn reach_of(order: &[&str], by_id: &BTreeMap<&str, &NodeSpec>) -> BTreeMap<String, Reach> {
+fn reach_of<'a>(
+    order: &[&'a str],
+    by_id: &BTreeMap<&'a str, &'a NodeSpec>,
+) -> BTreeMap<String, Reach> {
     let mut reach: BTreeMap<String, Reach> = BTreeMap::new();
     for id in order {
         let mut best: Option<Reach> = None;
