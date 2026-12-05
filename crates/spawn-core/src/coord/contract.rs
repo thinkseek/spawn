@@ -77,13 +77,13 @@ pub enum Invariant {
         list: Sha256,
     },
     /// Every added file is entered in the feature registry.
-    RegistryCoversFiles,
+    RegistryCoversFiles {},
     /// No base test is dropped or renamed.
-    BaseTestsKept,
+    BaseTestsKept {},
     /// No build-time code (`build.rs`, `.cargo/`).
-    NoBuildTimeCode,
+    NoBuildTimeCode {},
     /// No path changes outside the task's leases.
-    LeasesRespected,
+    LeasesRespected {},
 }
 
 /// One way the task is accepted.
@@ -106,5 +106,5 @@ pub enum Acceptance {
         name: Text<200>,
     },
     /// A reviewer accepts it.
-    Review,
+    Review {},
 }

@@ -136,9 +136,9 @@ pub(crate) fn check(
     for invariant in &contract.invariants {
         let found = match invariant {
             Invariant::ProtectedPathsUntouched { list } => protected(*list, touched, sources)?,
-            Invariant::RegistryCoversFiles => registered(added, sources)?,
-            Invariant::LeasesRespected => leased(contract, touched),
-            Invariant::BaseTestsKept | Invariant::NoBuildTimeCode => None,
+            Invariant::RegistryCoversFiles {} => registered(added, sources)?,
+            Invariant::LeasesRespected {} => leased(contract, touched),
+            Invariant::BaseTestsKept {} | Invariant::NoBuildTimeCode {} => None,
         };
         violations.extend(found);
     }

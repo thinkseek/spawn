@@ -151,7 +151,7 @@ impl ViewHandoff {
     pub(crate) fn dependencies(&self) -> Vec<i64> {
         let named = match &self.outcome {
             Outcome::Blocked { on } => on.iter().chain(&self.open).collect::<Vec<_>>(),
-            Outcome::Done | Outcome::Failed { .. } => self.open.iter().collect(),
+            Outcome::Done {} | Outcome::Failed { .. } => self.open.iter().collect(),
         };
         let mut tasks: Vec<i64> = named
             .into_iter()

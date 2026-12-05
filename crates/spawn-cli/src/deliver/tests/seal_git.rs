@@ -421,7 +421,7 @@ fn a_committed_spawn_file_other_than_the_handoff_is_the_tasks_own() {
         mode: LeaseMode::Exclusive,
     }]
     .into();
-    held.contract.invariants = [Invariant::LeasesRespected].into();
+    held.contract.invariants = [Invariant::LeasesRespected {}].into();
     let turn = tree_of(&bare, &heads[1]);
     let violations = check(&held.contract, &changed, &BTreeSet::new(), &turn).expect("checked");
     let [violation] = violations.as_slice() else {
@@ -648,7 +648,7 @@ fn a_worker_writing_over_either_sides_own_file_is_caught() {
         mode: LeaseMode::Exclusive,
     }]
     .into();
-    held.contract.invariants = [Invariant::LeasesRespected].into();
+    held.contract.invariants = [Invariant::LeasesRespected {}].into();
     let turn = tree_of(&repo.bare, &repo.wrote_over);
     let violations = check(&held.contract, &changed.touched, &changed.added, &turn)
         .expect("checked")
@@ -895,7 +895,7 @@ fn a_registry_the_host_cannot_read_leaves_the_seal_for_a_later_pass() {
         &[("src/fix.rs", b"one\n"), (REGISTRY, b"{\"v\":1}\n")],
     );
     let mut contracted = super::stub::held(612, None);
-    contracted.contract.invariants = [Invariant::RegistryCoversFiles].into();
+    contracted.contract.invariants = [Invariant::RegistryCoversFiles {}].into();
     let touched: BTreeSet<RepoPath> = [path("src/fix.rs")].into();
     let gone = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -1036,7 +1036,7 @@ fn a_clean_merge_of_disjoint_lines_is_no_change_of_the_turn() {
         mode: LeaseMode::Exclusive,
     }]
     .into();
-    held.contract.invariants = [Invariant::LeasesRespected].into();
+    held.contract.invariants = [Invariant::LeasesRespected {}].into();
     let turn = tree_of(&repo.bare, &repo.work);
     assert!(
         check(&held.contract, &changed.touched, &changed.added, &turn)

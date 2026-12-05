@@ -63,6 +63,11 @@ const VERBATIM: &[&str] = &[
     // candidates, the stale rule, the commit map's readers, deploys).
     "base",
     "candidate",
+    "handoff_commit",
+    "handoff_digest",
+    "verifier",
+    "verifier_digest",
+    "attestation_signature",
     "pushed",
     "main",
     "commit",

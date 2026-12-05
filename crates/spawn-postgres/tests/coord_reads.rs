@@ -18,7 +18,10 @@ use spawn_core::coord::{
 use spawn_core::event::{ArtifactRef, CheckpointReason, EventKind, NewEvent, Source};
 use spawn_core::id::{AgentId, BranchName, CommitId, SessionId};
 use spawn_core::port::EventLog;
-use spawn_postgres::{BundleTotals, ContextRecord, HeldContract, PostgresStore, TaskMerge};
+use spawn_postgres::{
+    BundleTotals, ContextRecord, HeldContract, PostgresStore, ReviewAttribution,
+    TaskAcceptanceEvidence, TaskMerge, evidence_record_digest,
+};
 
 mod common;
 use common::coord::{PACKET, contract, lease};
@@ -378,5 +381,209 @@ fn a_revision_naming_a_new_base_is_measured_from_it_and_one_keeping_it_from_the_
         store.task_merge(t, &at('e')).expect("read"),
         TaskMerge::Merged(at('d')),
         "a merge after the new base counts, through a revision keeping it"
+    );
+}
+
+#[test]
+fn chain_evidences_read_in_repeatable_read_and_resolve_d6_merge_candidate() {
+    let (store, _schema) = store("coord_reads_chain_gate");
+    let m = store
+        .mission_add("gated chain", &json!([SOURCE]), "human")
+        .expect("mission");
+    store
+        .mission_configure(m, Some("/bin/true"), "gate", None, None)
+        .expect("gate mode");
+    let t = task(&store, m, "gate-worker");
+    let mut c1 = contract(t, m, SOURCE, 1, &[lease("src/a/", Exclusive)]);
+    c1.base.commit = CommitId::new("a".repeat(40)).expect("base commit");
+    c1.base.snapshot = Sha256::of(b"base-snap");
+    store.task_contract(&c1).expect("contracted");
+    store.task_delivered(t, 1).expect("delivered");
+    let mut h1 = packet(t, &c1);
+    h1.commit = CommitId::new("b".repeat(40)).expect("handoff commit");
+    let h1_digest = h1.digest().expect("handoff digest");
+    assert!(store.task_reported_handoff(&h1).expect("reported"));
+
+    let base_snap_str = c1.base.snapshot.to_string();
+    let h1_snap_str = Sha256::of(b"handoff-snap").to_string();
+    let merge_commit = "c".repeat(40);
+    let merge_snap = Sha256::of(b"merged-snap");
+    let base_tree = Sha256::of(b"base-tree").to_string();
+    let h1_tree = Sha256::of(b"handoff-tree").to_string();
+    let merge_tree = Sha256::of(b"merged-tree").to_string();
+    store
+        .record_snapshot(&base_snap_str, c1.base.commit.as_str(), &base_tree, &[], "spawn", 1)
+        .expect("base snapshot");
+    store
+        .record_snapshot(&h1_snap_str, h1.commit.as_str(), &h1_tree, &[base_snap_str.clone()], "spawn", 2)
+        .expect("handoff snapshot");
+    store
+        .record_snapshot(
+            &merge_snap.to_string(),
+            &merge_commit,
+            &merge_tree,
+            &[base_snap_str, h1_snap_str],
+            "spawn",
+            3,
+        )
+        .expect("merged snapshot");
+
+    let ctx = store
+        .task_signing_context(t)
+        .expect("signing ctx query")
+        .expect("signing ctx");
+    assert_eq!(ctx.handoff_digest, h1_digest);
+
+    let verifier_digest = Sha256::of(b"gate-harness");
+    let dummy_sig = "A".repeat(86);
+    let mut gate_rec = json!({
+        "type": "task.gated",
+        "id": t,
+        "verdict": "accepted",
+        "revision": ctx.revisions,
+        "base": c1.base.commit.as_str(),
+        "candidate": merge_commit,
+        "handoff_commit": h1.commit.as_str(),
+        "handoff_digest": h1_digest.to_string(),
+        "verifier": "gate-node-1",
+        "verifier_digest": verifier_digest.to_string(),
+        "log": "bearer secret-token-abc ok",
+    });
+    let expected_evidence_digest =
+        evidence_record_digest("task.gated", &gate_rec).expect("pre-sig digest");
+    gate_rec["attestation_signature"] = json!(dummy_sig);
+    store.integrator_record(&gate_rec).expect("gate recorded");
+
+    let ev = store
+        .task_chain_evidences(&[t, t + 999])
+        .expect("evidences");
+    assert_eq!(ev.len(), 2);
+    assert!(ev[1].is_none());
+    let got = ev[0].as_ref().expect("task evidence");
+    assert_eq!(got.base_tree, base_tree);
+    assert_eq!(got.result_commit.as_str(), "c".repeat(40));
+    assert_eq!(got.result_snapshot, merge_snap);
+    assert_eq!(got.result_tree, merge_tree);
+    assert_eq!(got.result_parents.len(), 2);
+    assert_eq!(
+        got.acceptance,
+        TaskAcceptanceEvidence::Gate {
+            verifier: "gate-node-1".to_string(),
+            verifier_digest,
+            evidence_digest: expected_evidence_digest,
+            signature: "A".repeat(86),
+        }
+    );
+}
+
+fn setup_reported_review_task(store: &PostgresStore, mission_id: i64, worker: &str, seed: u32) -> i64 {
+    let t = task(store, mission_id, worker);
+    let mut c = contract(t, mission_id, SOURCE, 1, &[lease("src/lib.rs", Exclusive)]);
+    let suffix = char::from_digit(seed, 10).expect("digit");
+    let h_char = char::from_digit(seed + 2, 10).expect("digit");
+    c.base.commit = CommitId::new(suffix.to_string().repeat(40)).expect("base");
+    c.base.snapshot = Sha256::of(format!("b-{t}").as_bytes());
+    store.task_contract(&c).expect("contract");
+    store.task_delivered(t, 1).expect("delivered");
+    let mut h = packet(t, &c);
+    h.commit = CommitId::new(h_char.to_string().repeat(40)).expect("handoff commit");
+    assert!(store.task_reported_handoff(&h).expect("reported"));
+    let base_snap = c.base.snapshot.to_string();
+    let handoff_snap = Sha256::of(format!("h-{t}").as_bytes()).to_string();
+    store
+        .record_snapshot(
+            &base_snap,
+            c.base.commit.as_str(),
+            &Sha256::of(b"bt").to_string(),
+            &[],
+            "spawn",
+            1,
+        )
+        .expect("base snap");
+    store
+        .record_snapshot(
+            &handoff_snap,
+            h.commit.as_str(),
+            &Sha256::of(b"ht").to_string(),
+            &[base_snap],
+            "spawn",
+            2,
+        )
+        .expect("handoff snap");
+    t
+}
+
+#[test]
+fn spawn_task_review_binds_handoff_digest_and_legacy_review_is_unverified() {
+    let (store, _schema) = store("coord_reads_chain_review");
+    let m = mission(&store);
+    let t_signed = setup_reported_review_task(&store, m, "rev-signed", 1);
+    let t_legacy = setup_reported_review_task(&store, m, "rev-legacy", 2);
+
+    let ctx = store
+        .task_signing_context(t_signed)
+        .expect("ctx query")
+        .expect("ctx");
+    let h_str = ctx.handoff_digest.to_string();
+    let stale_digest = Sha256::of(b"stale-handoff").to_string();
+    assert!(
+        store
+            .task_review_attributed(
+                t_signed,
+                true,
+                "",
+                Some(ctx.revisions),
+                ReviewAttribution {
+                    by: "alice",
+                    handoff_digest: Some(&stale_digest),
+                    attestation_signature: Some(&"B".repeat(86)),
+                },
+            )
+            .is_err(),
+        "mismatched handoff_digest must be refused by SQL"
+    );
+
+    let sig = "B".repeat(86);
+    let pre_sig = json!({
+        "type": "task.reviewed",
+        "id": t_signed,
+        "accepted": true,
+        "note": "",
+        "revision": ctx.revisions,
+        "by": "alice",
+        "handoff_digest": h_str,
+    });
+    let expected_digest = evidence_record_digest("task.reviewed", &pre_sig).expect("review digest");
+    store
+        .task_review_attributed(
+            t_signed,
+            true,
+            "",
+            Some(ctx.revisions),
+            ReviewAttribution {
+                by: "alice",
+                handoff_digest: Some(&h_str),
+                attestation_signature: Some(&sig),
+            },
+        )
+        .expect("attributed signed review");
+    store
+        .task_review(t_legacy, true, "", None)
+        .expect("legacy unattributed review");
+
+    let evs = store
+        .task_chain_evidences(&[t_signed, t_legacy])
+        .expect("evidences");
+    assert_eq!(
+        evs[0].as_ref().expect("signed").acceptance,
+        TaskAcceptanceEvidence::Review {
+            reviewer: "alice".to_string(),
+            evidence_digest: expected_digest,
+            signature: sig,
+        }
+    );
+    assert_eq!(
+        evs[1].as_ref().expect("legacy").acceptance,
+        TaskAcceptanceEvidence::Unverified
     );
 }

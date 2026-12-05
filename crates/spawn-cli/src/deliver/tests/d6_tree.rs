@@ -186,7 +186,7 @@ fn a_d6_registry_over_the_cap_refuses_and_one_gone_from_the_store_errs() {
         &[fix, file(&cas, REGISTRY, registry("src/fix.rs").as_str())],
     );
     let mut held = super::stub::held(612, None);
-    held.contract.invariants = [Invariant::RegistryCoversFiles].into();
+    held.contract.invariants = [Invariant::RegistryCoversFiles {}].into();
     let touched = paths(&["src/fix.rs"]);
     let refused = check(
         &held.contract,

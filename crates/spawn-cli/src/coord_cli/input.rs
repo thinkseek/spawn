@@ -153,7 +153,7 @@ impl ContractInput {
         invariants: BTreeSet<Invariant>,
     ) -> Result<TaskContract, String> {
         let acceptance = if self.acceptance.is_empty() {
-            vec![Acceptance::Review]
+            vec![Acceptance::Review {}]
         } else {
             self.acceptance.clone()
         };

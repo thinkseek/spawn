@@ -102,7 +102,7 @@ fn urgency(task: &ViewTask) -> u8 {
 /// A handoff's outcome in a word.
 fn outcome_word(outcome: &Outcome) -> &'static str {
     match outcome {
-        Outcome::Done => "done",
+        Outcome::Done {} => "done",
         Outcome::Blocked { .. } => "blocked",
         Outcome::Failed { .. } => "failed",
     }

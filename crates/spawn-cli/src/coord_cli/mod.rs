@@ -47,18 +47,18 @@ pub(crate) const DECIDE_USAGE: &str = "usage: spawn decide --about mission:N|tas
 
 /// `spawn context`'s usage.
 pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--cas-dir <dir>]
-       spawn context export-chain --tasks <id1[,id2,...]> [--verifier-digest <sha256:...>] [--cas-dir <dir>]
-       spawn context verify-chain <file|->
+       spawn context export-chain --tasks <id1[,id2,...]> [--cas-dir <dir>]
+       spawn context verify-chain --trust-anchors <file> <file|->
        spawn context plan-waves <file|->
        spawn context verify-dag <file|->
       (show: prints the coordination object sha256:<hex> byte for byte, its spawn-context-v1
        bytes: from the D6 store's context namespace, or, when it is not there, rebuilt from
        the log (a contract, a decision or a sealed handoff) and written back. The bytes are
        checked against the digest before they are printed; a digest nothing holds is an error.
-       export-chain: assembles a ChainBundle JSON from PG contracts, handoffs, acceptance
-       records, and D6 sources for `verify-chain -`.
-       verify-chain: stateless verification of a chain bundle JSON, exiting 0 on receipt or 1
-       on violations.
+       export-chain: assembles a ChainBundle JSON from PG contracts, handoffs, signed acceptance
+       records, D6 Merkle diffs/sources, and protected lists for `verify-chain`.
+       verify-chain: stateless verification of a chain bundle JSON against --trust-anchors,
+       exiting 0 on receipt or 1 on violations.
        plan-waves: folds a dag plan JSON into waves, exiting 0 when the plan folds or 1 when
        refused.
        verify-dag: folds a dag verify request JSON against its event log, exiting 0 when the

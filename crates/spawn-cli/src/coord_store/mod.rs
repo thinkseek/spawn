@@ -4,4 +4,5 @@
 
 pub(crate) mod bundle;
 pub(crate) mod cas;
+pub(crate) mod keys;
 pub(crate) mod protected;

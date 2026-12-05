@@ -18,6 +18,7 @@ use spawn_core::coord::{
     Canonical, CoordError, DecisionRecord, FileLockLease, HandoffPacket, LeaseMode, LeasePath,
     RepoPath, Sha256, Sibling, TaskContract,
 };
+use spawn_core::id::CommitId;
 use spawn_core::port::StoreError;
 
 use crate::PostgresStore;
@@ -293,32 +294,42 @@ pub enum TaskMerge {
 }
 
 /// Mutually exclusive post-report acceptance evidence for a task's latest
-/// sealed handoff (`session_seq > reported_seq`).
+/// sealed handoff (`session_seq > reported_seq` bound to `handoff_digest`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskAcceptanceEvidence {
-    /// No independent post-report acceptance has been recorded yet.
+    /// No signed independent post-report acceptance has been recorded yet.
     Unverified,
-    /// Accepted by the gate (`task.gated` with `verdict = 'accepted'`).
+    /// Accepted by a signed gate (`task.gated` with `verdict = 'accepted'`).
     Gate {
-        /// Canonical JSON digest of the accepted `task.gated` record.
+        /// Verifier identity (`verifier`).
+        verifier: String,
+        /// Digest of the gate harness/scenarios (`verifier_digest`).
+        verifier_digest: Sha256,
+        /// Canonical JSON digest of `task.gated` via [`evidence_record_digest`].
         evidence_digest: Sha256,
+        /// Unpadded base64url Ed25519 signature (`attestation_signature`).
+        signature: String,
     },
-    /// Accepted by an attributed reviewer (`task.reviewed` with `accepted = true` and non-empty `by`).
+    /// Accepted by a signed attributed reviewer (`task.reviewed` with `accepted = true`).
     Review {
         /// Independent reviewer identity (`by`).
         reviewer: String,
-        /// Canonical JSON digest of the accepted `task.reviewed` record.
+        /// Canonical JSON digest of `task.reviewed` via [`evidence_record_digest`].
         evidence_digest: Sha256,
+        /// Unpadded base64url Ed25519 signature (`attestation_signature`).
+        signature: String,
     },
 }
 
-/// Complete persisted coordination evidence for one task assembled from
-/// PostgreSQL (`coord_contracts`, `mission_tasks`, `spawn_events`, and
-/// `spawn_snapshots`) for chain export (`spawn context export-chain`).
+/// Complete persisted coordination evidence for one task assembled in a
+/// single `REPEATABLE READ` snapshot of PostgreSQL (`coord_contracts`,
+/// `mission_tasks`, `spawn_events`, and `spawn_snapshots`) for chain export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskChainEvidence {
     /// Task's held contract revision and verified canonical digest.
     pub held: HeldContract,
+    /// D6 root tree digest (`spawn_snapshots.tree`) for `held.contract.base.snapshot`.
+    pub base_tree: String,
     /// Worker/agent identity that executed the task (`mission_tasks.agent_id`).
     pub producer: String,
     /// Digest of the task's latest verified [`HandoffPacket`].
@@ -326,14 +337,53 @@ pub struct TaskChainEvidence {
     /// Latest sealed [`HandoffPacket`] recorded by `task.reported`.
     pub handoff: HandoffPacket,
     /// D6 snapshot digest (`spawn_snapshots.id`) matching `handoff.commit`.
+    pub handoff_snapshot: Sha256,
+    /// Effective result commit OID (merged `candidate` for `Gate`, else `handoff.commit`).
+    pub result_commit: CommitId,
+    /// D6 snapshot digest (`spawn_snapshots.id`) matching `result_commit`.
     pub result_snapshot: Sha256,
-    /// D6 root tree digest (`spawn_snapshots.tree`) for `handoff.commit`.
+    /// D6 root tree digest (`spawn_snapshots.tree`) for `result_commit`.
     pub result_tree: String,
-    /// Mutually exclusive post-report acceptance evidence (`Gate` | `Review` | `Unverified`).
+    /// Parent D6 snapshot digests (`spawn_snapshots.parents`) for `result_commit`.
+    pub result_parents: Vec<Sha256>,
+    /// Mutually exclusive signed post-report acceptance evidence (`Gate` | `Review` | `Unverified`).
     pub acceptance: TaskAcceptanceEvidence,
 }
 
-/// Latest sealed `task.reported` handoff for task `$1`.
+/// Persisted contract, handoff, and D6 snapshot metadata needed to sign an
+/// independent gate or review attestation before inserting `attestation_signature`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSigningContext {
+    /// Current revision counter on `mission_tasks.revisions`.
+    pub revisions: i32,
+    /// Task's held contract revision and verified canonical digest.
+    pub held: HeldContract,
+    /// D6 root tree digest for `held.contract.base.snapshot`.
+    pub base_tree: String,
+    /// Canonical digest of `handoff`.
+    pub handoff_digest: Sha256,
+    /// Latest sealed [`HandoffPacket`] matching `held.digest`.
+    pub handoff: HandoffPacket,
+    /// D6 snapshot digest matching `handoff.commit`.
+    pub handoff_snapshot: Sha256,
+    /// D6 root tree digest matching `handoff.commit`.
+    pub handoff_tree: String,
+}
+
+/// Canonical digest of a control evidence record (`task.gated` / `task.reviewed`),
+/// normalized through [`crate::control_mask::masked`] with top-level
+/// `"attestation_signature"` stripped so sign-time and verify-time digests match.
+pub fn evidence_record_digest(what: &str, record: &Value) -> Result<Sha256, StoreError> {
+    let mut normalized = crate::control_mask::masked(record);
+    if let Some(obj) = normalized.as_object_mut() {
+        obj.remove("attestation_signature");
+    }
+    let bytes = serde_json::to_vec(&normalized)
+        .map_err(|error| StoreError::Backend(format!("encode {what}: {error}")))?;
+    Ok(Sha256::of(&bytes))
+}
+
+/// Latest sealed `task.reported` handoff for task `$1` matching contract digest `$2`.
 const TASK_CHAIN_HANDOFF: &str = r"
 select e.session_seq,
        e.kind -> 'detail' -> 'record' ->> 'handoff_digest',
@@ -342,11 +392,12 @@ select e.session_seq,
  where e.session_id = 'session_control' and e.event_name = 'control.recorded'
    and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
    and e.kind -> 'detail' -> 'record' ->> 'id' = $1
+   and e.kind -> 'detail' -> 'record' -> 'handoff' ->> 'contract' = $2
    and jsonb_typeof(e.kind -> 'detail' -> 'record' -> 'handoff') = 'object'
  order by e.session_seq desc limit 1";
 
 /// Latest accepted `task.gated` control record for task `$1` recorded after
-/// the latest sealed `task.reported` sequence `$2`.
+/// `task.reported` sequence `$2` matching `handoff_digest` `$3` and `base` `$4`.
 const TASK_CHAIN_GATED: &str = r"
 select e.kind -> 'detail' -> 'record'
   from spawn_events e
@@ -355,10 +406,12 @@ select e.kind -> 'detail' -> 'record'
    and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
    and e.kind -> 'detail' -> 'record' ->> 'id' = $1
    and e.kind -> 'detail' -> 'record' ->> 'verdict' = 'accepted'
+   and e.kind -> 'detail' -> 'record' ->> 'handoff_digest' = $3
+   and e.kind -> 'detail' -> 'record' ->> 'base' = $4
  order by e.session_seq desc limit 1";
 
 /// Latest accepted `task.reviewed` control record for task `$1` recorded after
-/// the latest sealed `task.reported` sequence `$2`.
+/// `task.reported` sequence `$2` matching `handoff_digest` `$3`.
 const TASK_CHAIN_REVIEWED: &str = r"
 select e.kind -> 'detail' -> 'record'
   from spawn_events e
@@ -367,7 +420,12 @@ select e.kind -> 'detail' -> 'record'
    and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reviewed'
    and e.kind -> 'detail' -> 'record' ->> 'id' = $1
    and e.kind -> 'detail' -> 'record' ->> 'accepted' = 'true'
+   and e.kind -> 'detail' -> 'record' ->> 'handoff_digest' = $3
  order by e.session_seq desc limit 1";
+
+const SNAPSHOT_BY_ID: &str = "select id, git_oid, tree, parents from spawn_snapshots where id = $1";
+const SNAPSHOT_BY_OID: &str =
+    "select id, git_oid, tree, parents from spawn_snapshots where git_oid = $1";
 
 impl PostgresStore {
     /// Task `task`'s latest contract revision, checked against its recorded
@@ -538,88 +596,303 @@ impl PostgresStore {
         )
     }
 
-    /// Assemble [`TaskChainEvidence`] for contracted task `task` from
-    /// PostgreSQL (`coord_contracts`, `mission_tasks`, `spawn_events`, and
-    /// `spawn_snapshots`), or `None` if no contract or sealed handoff exists.
+    /// Assemble [`TaskChainEvidence`] for contracted `task` in one
+    /// `REPEATABLE READ` snapshot of PostgreSQL, or `None` if no contract or
+    /// matching sealed handoff exists.
     pub fn task_chain_evidence(&self, task: i64) -> Result<Option<TaskChainEvidence>, StoreError> {
-        let Some(held) = self.task_contract_held(task)? else {
-            return Ok(None);
-        };
-        let producer: String = self
-            .query_opt("select agent_id from mission_tasks where id = $1", &[&task])?
-            .map(|row| row.get(0))
-            .ok_or_else(|| {
-                StoreError::Backend(format!("task {task} has no row in mission_tasks"))
-            })?;
-        let task_text = task.to_string();
-        let Some(reported_row) = self.query_opt(TASK_CHAIN_HANDOFF, &[&task_text])? else {
-            return Ok(None);
-        };
-        let reported_seq: i64 = reported_row.get(0);
-        let recorded: Option<String> = reported_row.get(1);
-        let handoff: HandoffPacket = parse("handoff", reported_row.get(2))?;
-        let handoff_digest = handoff
-            .digest()
-            .map_err(|error| StoreError::Backend(format!("task {task}'s handoff: {error}")))?;
-        let handoff_digest_text = handoff_digest.to_string();
-        if recorded.as_deref() != Some(handoff_digest_text.as_str()) {
-            return Err(StoreError::Backend(format!(
-                "task {task}'s handoff recorded as {} rebuilds as {handoff_digest}",
-                recorded.unwrap_or_default()
-            )));
+        let mut results = self.task_chain_evidences(&[task])?;
+        Ok(results.pop().flatten())
+    }
+
+    /// Assemble [`TaskChainEvidence`] for all `tasks` in a single `REPEATABLE READ`
+    /// read-only PostgreSQL transaction so multi-link exports see one consistent
+    /// snapshot across contracts, handoffs, verdicts, and D6 trees.
+    pub fn task_chain_evidences(
+        &self,
+        tasks: &[i64],
+    ) -> Result<Vec<Option<TaskChainEvidence>>, StoreError> {
+        let mut client = self.lock();
+        let mut tx = client
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .map_err(|error| crate::backend(&error))?;
+        let mut out = Vec::with_capacity(tasks.len());
+        for &task in tasks {
+            out.push(read_task_evidence_tx(&mut tx, task)?);
         }
-        let snapshot_row = self
-            .get_snapshot_by_oid(handoff.commit.as_str())?
-            .ok_or_else(|| {
-                StoreError::Backend(format!(
-                    "task {task}'s commit {} has no D6 snapshot",
-                    handoff.commit.as_str()
-                ))
-            })?;
-        let result_snapshot: Sha256 = snapshot_row.id.parse().map_err(|error| {
-            StoreError::Backend(format!(
-                "task {task}'s snapshot {}: {error}",
-                snapshot_row.id
-            ))
-        })?;
-        let acceptance = if let Some(record) =
-            self.query_opt_json(TASK_CHAIN_GATED, &[&task_text, &reported_seq])?
-        {
-            TaskAcceptanceEvidence::Gate {
-                evidence_digest: json_record_digest("task.gated", &record)?,
-            }
-        } else if let Some(record) =
-            self.query_opt_json(TASK_CHAIN_REVIEWED, &[&task_text, &reported_seq])?
-            && let Some(reviewer) = record
-                .get("by")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|by| !by.is_empty())
-                .map(ToOwned::to_owned)
-        {
-            TaskAcceptanceEvidence::Review {
-                reviewer,
-                evidence_digest: json_record_digest("task.reviewed", &record)?,
-            }
-        } else {
-            TaskAcceptanceEvidence::Unverified
+        tx.commit().map_err(|error| crate::backend(&error))?;
+        Ok(out)
+    }
+
+    /// Read the [`TaskSigningContext`] for `task` in one `REPEATABLE READ`
+    /// read-only snapshot so `integrate` and `spawn task accept` can sign
+    /// an independent Ed25519 attestation over its contract, handoff, and D6 trees.
+    pub fn task_signing_context(&self, task: i64) -> Result<Option<TaskSigningContext>, StoreError> {
+        let mut client = self.lock();
+        let mut tx = client
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .map_err(|error| crate::backend(&error))?;
+        let Some(base) = read_task_base_tx(&mut tx, task)? else {
+            tx.commit().map_err(|error| crate::backend(&error))?;
+            return Ok(None);
         };
-        Ok(Some(TaskChainEvidence {
-            held,
-            producer,
-            handoff_digest,
-            handoff,
-            result_snapshot,
-            result_tree: snapshot_row.tree,
-            acceptance,
+        tx.commit().map_err(|error| crate::backend(&error))?;
+        Ok(Some(TaskSigningContext {
+            revisions: base.revisions,
+            held: base.held,
+            base_tree: base.base_tree,
+            handoff_digest: base.handoff_digest,
+            handoff: base.handoff,
+            handoff_snapshot: base.handoff_snap.id,
+            handoff_tree: base.handoff_snap.tree,
         }))
     }
 }
 
-fn json_record_digest(what: &str, record: &Value) -> Result<Sha256, StoreError> {
-    let bytes = serde_json::to_vec(record)
-        .map_err(|error| StoreError::Backend(format!("encode {what}: {error}")))?;
-    Ok(Sha256::of(&bytes))
+struct SnapshotMeta {
+    id: Sha256,
+    tree: String,
+    parents: Vec<Sha256>,
+}
+
+struct TaskBaseTx {
+    revisions: i32,
+    held: HeldContract,
+    base_tree: String,
+    producer: String,
+    reported_seq: i64,
+    handoff_digest: Sha256,
+    handoff: HandoffPacket,
+    handoff_snap: SnapshotMeta,
+}
+
+fn read_snapshot_tx(
+    tx: &mut postgres::Transaction<'_>,
+    sql: &str,
+    param: &str,
+    label: &str,
+) -> Result<Option<SnapshotMeta>, StoreError> {
+    let Some(row) = tx
+        .query_opt(sql, &[&param])
+        .map_err(|error| crate::backend(&error))?
+    else {
+        return Ok(None);
+    };
+    let id_raw: String = row.get(0);
+    let tree: String = row.get(2);
+    let parents_raw: Vec<String> = row.get(3);
+    let id: Sha256 = id_raw
+        .parse()
+        .map_err(|error| StoreError::Backend(format!("{label} snapshot {id_raw}: {error}")))?;
+    let parents = parents_raw
+        .into_iter()
+        .map(|raw| {
+            raw.parse()
+                .map_err(|error| StoreError::Backend(format!("{label} parent {raw}: {error}")))
+        })
+        .collect::<Result<Vec<Sha256>, _>>()?;
+    Ok(Some(SnapshotMeta { id, tree, parents }))
+}
+
+fn read_task_base_tx(
+    tx: &mut postgres::Transaction<'_>,
+    task: i64,
+) -> Result<Option<TaskBaseTx>, StoreError> {
+    let Some(held_val) = tx
+        .query_opt(HELD_CONTRACT, &[&task])
+        .map_err(|error| crate::backend(&error))?
+        .map(|row| row.get::<_, Value>(0))
+    else {
+        return Ok(None);
+    };
+    let held: HeldContract = serde_json::from_value(held_val)
+        .map_err(|error| StoreError::Backend(format!("task {task}'s contract: {error}")))?;
+    held.check(task).map_err(StoreError::Backend)?;
+    let task_row = tx
+        .query_opt("select agent_id, revisions from mission_tasks where id = $1", &[&task])
+        .map_err(|error| crate::backend(&error))?
+        .ok_or_else(|| StoreError::Backend(format!("task {task} has no row in mission_tasks")))?;
+    let producer: String = task_row.get(0);
+    let revisions: i32 = task_row.get(1);
+    let task_text = task.to_string();
+    let held_digest_text = held.digest.to_string();
+    let Some(reported_row) = tx
+        .query_opt(TASK_CHAIN_HANDOFF, &[&task_text, &held_digest_text])
+        .map_err(|error| crate::backend(&error))?
+    else {
+        return Ok(None);
+    };
+    let reported_seq: i64 = reported_row.get(0);
+    let recorded: Option<String> = reported_row.get(1);
+    let handoff: HandoffPacket = parse("handoff", reported_row.get(2))?;
+    let handoff_digest = handoff
+        .digest()
+        .map_err(|error| StoreError::Backend(format!("task {task}'s handoff: {error}")))?;
+    if recorded.as_deref() != Some(handoff_digest.to_string().as_str()) {
+        return Err(StoreError::Backend(format!(
+            "task {task}'s handoff recorded as {} rebuilds as {handoff_digest}",
+            recorded.unwrap_or_default()
+        )));
+    }
+    let base_snap_str = held.contract.base.snapshot.to_string();
+    let base_snap = read_snapshot_tx(tx, SNAPSHOT_BY_ID, &base_snap_str, "base")?.ok_or_else(|| {
+        StoreError::Backend(format!(
+            "task {task}'s base snapshot {base_snap_str} has no D6 snapshot"
+        ))
+    })?;
+    let handoff_snap = read_snapshot_tx(tx, SNAPSHOT_BY_OID, handoff.commit.as_str(), "handoff")?
+        .ok_or_else(|| {
+            StoreError::Backend(format!(
+                "task {task}'s handoff commit {} has no D6 snapshot",
+                handoff.commit.as_str()
+            ))
+        })?;
+    Ok(Some(TaskBaseTx {
+        revisions,
+        held,
+        base_tree: base_snap.tree,
+        producer,
+        reported_seq,
+        handoff_digest,
+        handoff,
+        handoff_snap,
+    }))
+}
+
+fn trimmed_field(record: &Value, key: &str) -> Option<String> {
+    record
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn resolve_gate_acceptance_tx(
+    tx: &mut postgres::Transaction<'_>,
+    base: &TaskBaseTx,
+    record: &Value,
+) -> Result<Option<(CommitId, SnapshotMeta, TaskAcceptanceEvidence)>, StoreError> {
+    let Some(candidate_str) = trimmed_field(record, "candidate") else {
+        return Ok(None);
+    };
+    let Ok(candidate_commit) = CommitId::new(&candidate_str) else {
+        return Ok(None);
+    };
+    let Some(hc) = trimmed_field(record, "handoff_commit") else {
+        return Ok(None);
+    };
+    if hc != base.handoff.commit.as_str() {
+        return Ok(None);
+    }
+    let (Some(verifier), Some(vd_str), Some(signature)) = (
+        trimmed_field(record, "verifier"),
+        trimmed_field(record, "verifier_digest"),
+        trimmed_field(record, "attestation_signature"),
+    ) else {
+        return Ok(None);
+    };
+    let Ok(verifier_digest) = vd_str.parse::<Sha256>() else {
+        return Ok(None);
+    };
+    let Some(result_snap) = read_snapshot_tx(tx, SNAPSHOT_BY_OID, candidate_commit.as_str(), "result")?
+    else {
+        return Err(StoreError::Backend(format!(
+            "task {}'s gated candidate {} has no D6 snapshot",
+            base.held.contract.task,
+            candidate_commit.as_str()
+        )));
+    };
+    let evidence_digest = evidence_record_digest("task.gated", record)?;
+    Ok(Some((
+        candidate_commit,
+        result_snap,
+        TaskAcceptanceEvidence::Gate {
+            verifier,
+            verifier_digest,
+            evidence_digest,
+            signature,
+        },
+    )))
+}
+
+fn resolve_review_acceptance(record: &Value) -> Result<TaskAcceptanceEvidence, StoreError> {
+    let Some(reviewer) = trimmed_field(record, "by") else {
+        return Ok(TaskAcceptanceEvidence::Unverified);
+    };
+    let Some(signature) = trimmed_field(record, "attestation_signature") else {
+        return Ok(TaskAcceptanceEvidence::Unverified);
+    };
+    let evidence_digest = evidence_record_digest("task.reviewed", record)?;
+    Ok(TaskAcceptanceEvidence::Review {
+        reviewer,
+        evidence_digest,
+        signature,
+    })
+}
+
+fn read_task_evidence_tx(
+    tx: &mut postgres::Transaction<'_>,
+    task: i64,
+) -> Result<Option<TaskChainEvidence>, StoreError> {
+    let Some(base) = read_task_base_tx(tx, task)? else {
+        return Ok(None);
+    };
+    let task_text = task.to_string();
+    let handoff_digest_text = base.handoff_digest.to_string();
+    let base_commit_text = base.held.contract.base.commit.as_str().to_string();
+    let mut result_commit = base.handoff.commit.clone();
+    let mut result_snapshot = base.handoff_snap.id;
+    let mut result_tree = base.handoff_snap.tree.clone();
+    let mut result_parents = base.handoff_snap.parents.clone();
+    let acceptance = if let Some(row) = tx
+        .query_opt(
+            TASK_CHAIN_GATED,
+            &[
+                &task_text,
+                &base.reported_seq,
+                &handoff_digest_text,
+                &base_commit_text,
+            ],
+        )
+        .map_err(|error| crate::backend(&error))?
+        && let Some((commit, snap, acc)) =
+            resolve_gate_acceptance_tx(tx, &base, &row.get::<_, Value>(0))?
+    {
+        result_commit = commit;
+        result_snapshot = snap.id;
+        result_tree = snap.tree;
+        result_parents = snap.parents;
+        acc
+    } else if let Some(row) = tx
+        .query_opt(
+            TASK_CHAIN_REVIEWED,
+            &[&task_text, &base.reported_seq, &handoff_digest_text],
+        )
+        .map_err(|error| crate::backend(&error))?
+    {
+        resolve_review_acceptance(&row.get::<_, Value>(0))?
+    } else {
+        TaskAcceptanceEvidence::Unverified
+    };
+    Ok(Some(TaskChainEvidence {
+        held: base.held,
+        base_tree: base.base_tree,
+        producer: base.producer,
+        handoff_digest: base.handoff_digest,
+        handoff: base.handoff,
+        handoff_snapshot: base.handoff_snap.id,
+        result_commit,
+        result_snapshot,
+        result_tree,
+        result_parents,
+        acceptance,
+    }))
 }
 
 /// A record of kind `what` from its `jsonb` value.

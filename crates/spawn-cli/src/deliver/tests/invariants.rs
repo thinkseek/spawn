@@ -118,7 +118,7 @@ fn a_task_571_shaped_change_to_a_protected_path_is_refused_before_the_gate() {
 
 #[test]
 fn a_5e13f115_shaped_unregistered_file_is_refused_before_the_gate() {
-    let contract = contract(&[Invariant::RegistryCoversFiles]);
+    let contract = contract(&[Invariant::RegistryCoversFiles {}]);
     let new_file = "crates/spawn-cli/src/deliver/new_module.rs";
     let touched = paths(&[new_file, "crates/spawn-cli/src/deliver/mod.rs"]);
     let new = paths(&[new_file]);
@@ -168,7 +168,7 @@ fn a_5e13f115_shaped_unregistered_file_is_refused_before_the_gate() {
 
 #[test]
 fn a_change_outside_the_tasks_leases_is_refused_before_the_gate() {
-    let contract = contract(&[Invariant::LeasesRespected, Invariant::BaseTestsKept]);
+    let contract = contract(&[Invariant::LeasesRespected {}, Invariant::BaseTestsKept {}]);
     let touched = paths(&[
         "crates/spawn-core/src/lib.rs",
         "docs/design.md",
@@ -218,7 +218,7 @@ fn a_source_the_host_cannot_read_is_an_error_not_a_violation() {
         matches!(&unread, Err(why) if why.contains("damaged")),
         "{unread:?}"
     );
-    let covers = contract(&[Invariant::RegistryCoversFiles]);
+    let covers = contract(&[Invariant::RegistryCoversFiles {}]);
     let new_file = paths(&["crates/spawn-cli/src/deliver/new_module.rs"]);
     let unheld = check(&covers, &new_file, &new_file, &FailingSources);
     assert!(

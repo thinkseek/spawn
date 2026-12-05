@@ -15,6 +15,17 @@ use spawn_core::port::StoreError;
 
 use crate::{PostgresStore, backend};
 
+/// Attribution and cryptographic signature metadata for `spawn_task_review`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewAttribution<'a> {
+    /// Reviewer identity (`by`).
+    pub by: &'a str,
+    /// Expected sealed `handoff_digest` (`sha256:<hex>`) on latest `task.reported`.
+    pub handoff_digest: Option<&'a str>,
+    /// Unpadded base64url Ed25519 signature over canonical `AttestationStatement`.
+    pub attestation_signature: Option<&'a str>,
+}
+
 /// The typed `session_control` stream, `(session_seq, recorded_at_ms,
 /// record)` in stream order, and what reading it found (`total_rows`,
 /// `parsed_rows`, `warnings`, `unknown_variants`, `parse_errors`,
@@ -2779,6 +2790,31 @@ impl PostgresStore {
         self.execute(
             "select spawn_task_review($1, $2, $3, $4)",
             &[&task, &accept, &masked(note), &revision],
+        )?;
+        Ok(())
+    }
+
+    /// Record an attributed review verdict bound to `handoff_digest` and optional Ed25519
+    /// `attestation_signature` (`by` and signature stored verbatim).
+    pub fn task_review_attributed(
+        &self,
+        task: i64,
+        accept: bool,
+        note: &str,
+        revision: Option<i32>,
+        attribution: ReviewAttribution<'_>,
+    ) -> Result<(), StoreError> {
+        self.execute(
+            "select spawn_task_review($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &task,
+                &accept,
+                &masked(note),
+                &revision,
+                &attribution.by,
+                &attribution.handoff_digest,
+                &attribution.attestation_signature,
+            ],
         )?;
         Ok(())
     }

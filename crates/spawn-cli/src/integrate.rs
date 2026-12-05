@@ -6824,6 +6824,16 @@ impl Judge {
             if let Some(head) = head_inputs.borrow().clone() {
                 record_value["head_inputs"] = head;
             }
+            if verdict == "accepted" {
+                let mut prepared = judging::named(&bound(&record_value)).into_owned();
+                attach_gate_attestation(
+                    store,
+                    repo.d6_workspace().store().as_ref(),
+                    task.id,
+                    &mut prepared,
+                )?;
+                record_value = prepared;
+            }
             // A quality rejection steps the rework up in the verdict's own
             // statement (agent grading, [`record_gated`]).
             let rerouted = record_gated(store, &record_value)?;
@@ -8788,6 +8798,158 @@ fn bound(value: &Value) -> Value {
         value["env"] = Value::Null;
     }
     value
+}
+
+fn attach_gate_attestation(
+    store: &PostgresStore,
+    d6_store: &spawn_host::CasMerkleStore,
+    task_id: i64,
+    record_value: &mut Value,
+) -> Result<(), String> {
+    let Some(ctx) = store
+        .task_signing_context(task_id)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    let candidate_str = record_value
+        .get("candidate")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("task {task_id} accepted record lacks candidate"))?
+        .to_string();
+    let verifier = crate::config::env_value("SPAWN_GATE_VERIFIER")
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            record_value["env"]["host"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "spawn-integrator".to_string());
+    let verifier_digest = resolve_gate_verifier_digest(&record_value["inputs"])?;
+    record_value["handoff_digest"] = json!(ctx.handoff_digest.to_string());
+    record_value["handoff_commit"] = json!(ctx.handoff.commit.as_str());
+    record_value["verifier"] = json!(verifier);
+    record_value["verifier_digest"] = json!(verifier_digest.to_string());
+    let Some(key_path) = crate::config::env_value("SPAWN_GATE_SIGNING_KEY_FILE")
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return Ok(());
+    };
+    let sig = sign_gate_attestation(&GateSigningRequest {
+        store,
+        d6_store,
+        ctx: &ctx,
+        candidate_str: &candidate_str,
+        verifier: &verifier,
+        verifier_digest,
+        record_value,
+        key_path: std::path::Path::new(&key_path),
+    })?;
+    record_value["attestation_signature"] = json!(sig);
+    Ok(())
+}
+
+fn resolve_gate_verifier_digest(inputs: &Value) -> Result<spawn_core::coord::Sha256, String> {
+    if let Some(hex) = inputs.get("scenarios_sha256").and_then(Value::as_str)
+        && let Ok(parsed) = format!("sha256:{}", hex.trim()).parse()
+    {
+        return Ok(parsed);
+    }
+    let bytes = serde_json::to_vec(inputs).map_err(|error| error.to_string())?;
+    Ok(spawn_core::coord::Sha256::of(&bytes))
+}
+
+struct GateSigningRequest<'a> {
+    store: &'a PostgresStore,
+    d6_store: &'a spawn_host::CasMerkleStore,
+    ctx: &'a spawn_postgres::TaskSigningContext,
+    candidate_str: &'a str,
+    verifier: &'a str,
+    verifier_digest: spawn_core::coord::Sha256,
+    record_value: &'a Value,
+    key_path: &'a std::path::Path,
+}
+
+fn sign_gate_attestation(req: &GateSigningRequest<'_>) -> Result<String, String> {
+    use spawn_core::coord::{
+        AttestationKind, AttestationStatement, BaseRef, MergeCandidateBinding, NonEmpty,
+        ResultMerge, Sha256, Text, attestation_statement_bytes, merkle_changes_digest,
+    };
+
+    let task_id = req.ctx.held.contract.task;
+    let key = crate::coord_store::keys::load_signing_key(req.key_path)?;
+    let snap_row = req
+        .store
+        .get_snapshot_by_oid(req.candidate_str)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "task {task_id} accepted candidate {} has no D6 snapshot",
+                req.candidate_str
+            )
+        })?;
+    let result_commit = spawn_core::id::CommitId::new(req.candidate_str)
+        .map_err(|error| format!("task {task_id} candidate commit: {error}"))?;
+    let result_snapshot: Sha256 = snap_row
+        .id
+        .parse()
+        .map_err(|error| format!("task {task_id} candidate snapshot {}: {error}", snap_row.id))?;
+    let merkle_changes = crate::coord_store::keys::compute_d6_merkle_changes(
+        req.d6_store,
+        &req.ctx.base_tree,
+        &snap_row.tree,
+    )?;
+    let evidence_digest = spawn_postgres::evidence_record_digest("task.gated", req.record_value)
+        .map_err(|error| error.to_string())?;
+    let result_merge = if result_commit == req.ctx.handoff.commit {
+        ResultMerge::Direct {}
+    } else {
+        let parents = snap_row
+            .parents
+            .iter()
+            .map(|p| {
+                p.parse::<Sha256>()
+                    .map_err(|error| format!("candidate parent {p}: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let result_parents = NonEmpty::new(parents)
+            .map_err(|error| format!("task {task_id} merge parents: {error}"))?;
+        ResultMerge::Merged(MergeCandidateBinding {
+            base_snapshot: req.ctx.held.contract.base.snapshot,
+            handoff_commit: req.ctx.handoff.commit.clone(),
+            handoff_snapshot: req.ctx.handoff_snapshot,
+            result_parents,
+        })
+    };
+    let statement = AttestationStatement {
+        contract: req.ctx.held.digest,
+        handoff: req.ctx.handoff_digest,
+        result: BaseRef {
+            commit: result_commit,
+            snapshot: result_snapshot,
+        },
+        result_merge,
+        acceptance: req.ctx.held.contract.acceptance.clone(),
+        merkle_changes_digest: merkle_changes_digest(&merkle_changes),
+        signer: Text::new(req.verifier)
+            .map_err(|error| format!("verifier identity {:?}: {error}", req.verifier))?,
+        kind: AttestationKind::Gate {
+            verifier_digest: req.verifier_digest,
+            evidence_digest,
+        },
+    };
+    let msg = attestation_statement_bytes(&statement).map_err(|error| error.to_string())?;
+    Ok(key.sign_b64u(&msg))
 }
 
 fn halt(store: &PostgresStore, mission: &Mission, reason: &str) -> Result<(), String> {

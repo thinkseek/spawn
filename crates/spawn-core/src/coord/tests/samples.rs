@@ -73,10 +73,10 @@ pub(super) fn contract() -> TaskContract {
             Invariant::ProtectedPathsUntouched {
                 list: sha("rsi/scenarios/protected"),
             },
-            Invariant::RegistryCoversFiles,
-            Invariant::BaseTestsKept,
-            Invariant::NoBuildTimeCode,
-            Invariant::LeasesRespected,
+            Invariant::RegistryCoversFiles {},
+            Invariant::BaseTestsKept {},
+            Invariant::NoBuildTimeCode {},
+            Invariant::LeasesRespected {},
         ]),
         acceptance: NonEmpty::new(vec![
             Acceptance::Check {
@@ -88,7 +88,7 @@ pub(super) fn contract() -> TaskContract {
             Acceptance::Test {
                 name: text("deliver::tests::prompts"),
             },
-            Acceptance::Review,
+            Acceptance::Review {},
         ])
         .expect("sample acceptance"),
         context: ContextRef {
@@ -183,7 +183,7 @@ pub(super) fn packet() -> HandoffPacket {
         task: 612,
         contract: contract_digest(),
         commit: commit(C_HEAD),
-        outcome: Outcome::Done,
+        outcome: Outcome::Done {},
         summary: text("Stub prompt written; prompts stay under 2 KiB."),
         facts: vec![
             fact(),
@@ -223,7 +223,7 @@ pub(super) fn bundle() -> ContextBundle {
         mission: 7,
         through_event: 918_211,
         goal: sha("mission 7 goal"),
-        invariants: BTreeSet::from([Invariant::RegistryCoversFiles, Invariant::BaseTestsKept]),
+        invariants: BTreeSet::from([Invariant::RegistryCoversFiles {}, Invariant::BaseTestsKept {}]),
         facts: BTreeSet::from([fact_digest(), sha("fact 609")]),
         decisions: BTreeSet::from([decision().digest().expect("decision digest")]),
         siblings: BTreeSet::from([

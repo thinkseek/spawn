@@ -7070,13 +7070,19 @@ end $$;
 -- judging the report, and a review would send back the revision it judges.
 -- The first version named no revision.
 drop function if exists spawn_task_review(bigint, boolean, text);
+drop function if exists spawn_task_review(bigint, boolean, text, integer);
 create or replace function spawn_task_review(p_task bigint, p_accept boolean, p_note text,
-                                             p_revision integer default null)
+                                             p_revision integer default null,
+                                             p_by text default null,
+                                             p_handoff_digest text default null,
+                                             p_attestation_signature text default null)
 returns void language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
     v_revision integer;
     v_state text;
+    v_reported_digest text;
+    v_record jsonb;
 begin
     perform spawn_lock_migrate_shared();
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
@@ -7109,15 +7115,38 @@ begin
         raise exception 'task % belongs to a mission its gate alone accepts: it is not reviewed',
                         p_task;
     end if;
+    if coalesce(trim(p_handoff_digest), '') <> '' then
+        select e.kind -> 'detail' -> 'record' ->> 'handoff_digest'
+          into v_reported_digest
+          from spawn_events e
+         where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+           and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
+           and e.kind -> 'detail' -> 'record' ->> 'id' = p_task::text
+         order by e.session_seq desc limit 1;
+        if v_reported_digest is distinct from trim(p_handoff_digest) then
+            raise exception 'task % latest handoff digest % does not match review %',
+                            p_task, coalesce(v_reported_digest, '<none>'), trim(p_handoff_digest);
+        end if;
+    end if;
     -- A closed mission, or a retired resident, takes no new work: the
     -- report is accepted (when its mission still lands work) or cancelled.
     if not spawn_task_may_move(p_task, case when p_accept then 'accepted' else 'revise' end) then
         raise exception 'task % belongs to a closed mission or a retired resident: it may not %',
                         p_task, case when p_accept then 'be accepted' else 'be sent back' end;
     end if;
-    perform spawn_control_record(jsonb_build_object(
+    v_record := jsonb_build_object(
         'type', 'task.reviewed', 'id', p_task, 'accepted', p_accept, 'note', p_note,
-        'revision', v_revision));
+        'revision', v_revision);
+    if coalesce(trim(p_by), '') <> '' then
+        v_record := v_record || jsonb_build_object('by', trim(p_by));
+    end if;
+    if coalesce(trim(p_handoff_digest), '') <> '' then
+        v_record := v_record || jsonb_build_object('handoff_digest', trim(p_handoff_digest));
+    end if;
+    if coalesce(trim(p_attestation_signature), '') <> '' then
+        v_record := v_record || jsonb_build_object('attestation_signature', trim(p_attestation_signature));
+    end if;
+    perform spawn_control_record(v_record);
 end $$;
 
 -- A grading record's grade: its rank when it is a wire name (`l1` to
@@ -15470,7 +15499,7 @@ begin
     foreach v_function in array array[
         'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
         'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text)',
-        'spawn_task_review(bigint, boolean, text, integer)',
+        'spawn_task_review(bigint, boolean, text, integer, text, text, text)',
         'spawn_task_cancel(bigint)', 'spawn_task_reissue(bigint, jsonb)',
         'spawn_task_restart(bigint, text)', 'spawn_task_reassign(bigint, text)',
         'spawn_task_restart_as(bigint, text, text, text)', 'spawn_task_reassign_as(bigint, text, text, text)',
@@ -15533,7 +15562,7 @@ begin
     foreach v_function in array array[
         'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
         'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text)',
-        'spawn_task_review(bigint, boolean, text, integer)',
+        'spawn_task_review(bigint, boolean, text, integer, text, text, text)',
         'spawn_task_cancel(bigint)', 'spawn_task_restart(bigint, text)',
         'spawn_task_reassign(bigint, text)', 'spawn_resident_propose(text, text, text)',
         'spawn_resident_retire(text)', 'spawn_task_stages(bigint)',

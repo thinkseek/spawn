@@ -67,7 +67,7 @@ impl ReportNote {
 /// A handoff's outcome in a few words.
 fn outcome_line(outcome: &Outcome) -> String {
     match outcome {
-        Outcome::Done => "done".to_string(),
+        Outcome::Done {} => "done".to_string(),
         Outcome::Blocked { on } => {
             let first = match on.first() {
                 Some(Blocker::Decision { question }) => {

@@ -446,6 +446,45 @@ struct CfgTestModHeader {
     after_name: usize,
 }
 
+struct ExternalModHeader {
+    has_cfg_test: bool,
+    custom_path: Option<String>,
+    after_name: usize,
+}
+
+fn external_mod_header(tokens: &[Token], mut i: usize) -> Option<ExternalModHeader> {
+    let mut has_cfg_test = false;
+    let mut custom_path = None;
+    while tokens.get(i).is_some_and(|t| t.kind == TokenKind::Pound)
+        && tokens
+            .get(i + 1)
+            .is_some_and(|t| t.kind == TokenKind::Open(Delim::Bracket))
+        && let Some(end_bracket) = matching_close(tokens, i + 1)
+    {
+        let inner = &tokens[i + 2..end_bracket];
+        if is_cfg_test_attr(inner) {
+            has_cfg_test = true;
+        }
+        if let Some(rel) = parse_path_attr(inner) {
+            custom_path = Some(rel);
+        }
+        i = end_bracket + 1;
+    }
+    i = skip_visibility(tokens, i);
+    if !tokens.get(i).is_some_and(|t| t.is_kw("mod")) {
+        return None;
+    }
+    tokens.get(i + 1).and_then(Token::ident_name)?;
+    tokens
+        .get(i + 2)
+        .is_some_and(|t| t.kind == TokenKind::Semi)
+        .then_some(ExternalModHeader {
+            has_cfg_test,
+            custom_path,
+            after_name: i + 2,
+        })
+}
+
 fn cfg_test_mod_header(tokens: &[Token], mut i: usize) -> Option<CfgTestModHeader> {
     let mut has_cfg_test = false;
     let mut custom_path = None;
@@ -601,33 +640,46 @@ fn mark_test_target(
     }
 }
 
-fn collect_external_test_files(all_files: &[PathBuf]) -> BTreeSet<PathBuf> {
-    let mut test_files = BTreeSet::new();
-    for file in all_files {
+fn collect_external_mod_roles(
+    files: &[PathBuf],
+) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
+    let mut cfg_test_files = BTreeSet::new();
+    let mut prod_files = BTreeSet::new();
+    for file in files {
         let Ok(src) = fs::read_to_string(file) else {
             continue;
         };
-        let tokens = tokenize(&src);
+        let raw_tokens = tokenize(&src);
+        let prod_tokens = strip_cfg_test_tokens(&raw_tokens);
         let mut i = 0usize;
-        while i < tokens.len() {
-            if tokens[i].kind == TokenKind::Pound
-                && tokens
+        while i < prod_tokens.len() {
+            let at_attr = prod_tokens[i].kind == TokenKind::Pound
+                && prod_tokens
                     .get(i + 1)
-                    .is_some_and(|t| t.kind == TokenKind::Open(Delim::Bracket))
-                && let Some(header) = cfg_test_mod_header(&tokens, i)
-                && tokens
-                    .get(header.after_name)
-                    .is_some_and(|t| t.kind == TokenKind::Semi)
-                && let Some(ident) = tokens[header.after_name - 1].ident_name()
+                    .is_some_and(|t| t.kind == TokenKind::Open(Delim::Bracket));
+            let at_vis_or_mod = prod_tokens[i].is_kw("pub") || prod_tokens[i].is_kw("mod");
+            if (at_attr || at_vis_or_mod)
+                && let Some(header) = external_mod_header(&prod_tokens, i)
+                && let Some(ident) = prod_tokens[header.after_name - 1].ident_name()
             {
-                mark_test_target(file, ident, header.custom_path.as_deref(), &mut test_files);
+                let target = if header.has_cfg_test {
+                    &mut cfg_test_files
+                } else {
+                    &mut prod_files
+                };
+                mark_test_target(file, ident, header.custom_path.as_deref(), target);
                 i = header.after_name + 1;
                 continue;
             }
             i += 1;
         }
     }
-    test_files
+    (cfg_test_files, prod_files)
+}
+
+fn collect_external_test_files(all_files: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let (cfg_test_files, prod_files) = collect_external_mod_roles(all_files);
+    cfg_test_files.difference(&prod_files).cloned().collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -914,6 +966,9 @@ fn gather_rule_files(cli_src_root: &Path, roots: &[&str]) -> Vec<PathBuf> {
 fn spawn_cli_module_boundaries_stay_acyclic_and_isolated() {
     let root = repo_root();
     let cli_src_root = root.join("crates/spawn-cli/src");
+    let mut all_cli_files = Vec::new();
+    collect_rs_files(&cli_src_root, &mut all_cli_files);
+    let (_, all_prod_included) = collect_external_mod_roles(&all_cli_files);
     let mut findings = Vec::new();
 
     for rule in CLI_BOUNDARY_RULES {
@@ -922,7 +977,7 @@ fn spawn_cli_module_boundaries_stay_acyclic_and_isolated() {
         let mut audited_count = 0usize;
 
         for file in &all_files {
-            if test_files.contains(file) {
+            if test_files.contains(file) && !all_prod_included.contains(file) {
                 continue;
             }
             audited_count += 1;
@@ -1299,5 +1354,40 @@ fn scanner_self_tests_catch_evasions_and_ignore_comments_strings_and_cfg_test() 
     assert!(
         kernel_hits.is_empty(),
         "unexpected kernel false positive line(s) {kernel_hits:?}"
+    );
+}
+
+#[test]
+fn dual_included_external_module_is_never_skipped_as_test_only() {
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-mod-guard-dual-{}",
+        std::process::id()
+    ));
+    let mod_rs = dir.join("mod.rs");
+    let shared_rs = dir.join("shared.rs");
+    let only_test_rs = dir.join("only_test.rs");
+    for f in [&mod_rs, &shared_rs, &only_test_rs] {
+        let _ = fs::remove_file(f);
+    }
+    let _ = fs::remove_dir(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    fs::write(
+        &mod_rs,
+        "pub(crate) mod shared;\n#[cfg(test)]\n#[path = \"shared.rs\"]\nmod shared_test;\n#[cfg(test)]\nmod only_test;\n",
+    )
+    .expect("write mod.rs");
+    fs::write(&shared_rs, "pub fn prod_and_test() {}\n").expect("write shared.rs");
+    fs::write(&only_test_rs, "pub fn test_helper() {}\n").expect("write only_test.rs");
+
+    let all = vec![mod_rs.clone(), shared_rs.clone(), only_test_rs.clone()];
+    let test_only = collect_external_test_files(&all);
+    for f in [&mod_rs, &shared_rs, &only_test_rs] {
+        let _ = fs::remove_file(f);
+    }
+    let _ = fs::remove_dir(&dir);
+    assert!(test_only.contains(&only_test_rs), "{test_only:?}");
+    assert!(
+        !test_only.contains(&shared_rs),
+        "dual-included file must not be exempted: {test_only:?}"
     );
 }

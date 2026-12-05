@@ -159,7 +159,7 @@ pub(crate) const USAGE: &str = "usage:
        off). With nothing covering it, it is assigned on --model default, saying so
        (routing_fallback); a resident task, or one made from an objective, stays on --model.
        --model keeps the catalog out, and is refused with --difficulty or --preset)
-  spawn task accept --id N [--revision R]
+  spawn task accept --id N [--revision R] [--by <name>] [--signing-key <path>] [--cas-dir <dir>]
   spawn task reject --id N [--revision R] --note <what to fix>
       (R: the report's revision as read; refused once the task has moved on. A task routed
        through the grading catalog whose rework steps up past its preset's grade (an l1 task
@@ -1129,6 +1129,138 @@ pub(crate) fn route_notes(
         ));
     }
     notes
+}
+
+/// `spawn task accept`: attribute the reviewer, attach a cryptographic Ed25519
+/// attestation when `--signing-key` / `SPAWN_REVIEW_SIGNING_KEY_FILE` is provided,
+/// and bind the acceptance to the task's latest sealed handoff digest.
+fn accept(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+    let task = id(flags, "id")?;
+    let rev = revision(flags)?;
+    let by = flags
+        .get("by")
+        .or_else(|| crate::config::env_value("USER"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let key_path = flags
+        .get("signing-key")
+        .or_else(|| crate::config::env_value("SPAWN_REVIEW_SIGNING_KEY_FILE"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cas_dir = flags.get("cas-dir");
+    if let Some(key_path) = key_path {
+        let reviewer = by.ok_or("--by NAME is required when USER is unset")?;
+        return accept_signed(
+            store,
+            task,
+            rev,
+            &reviewer,
+            std::path::Path::new(&key_path),
+            cas_dir.as_deref(),
+        );
+    }
+    match by {
+        Some(reviewer) => {
+            let handoff_digest = store
+                .task_signing_context(task)
+                .ok()
+                .flatten()
+                .map(|ctx| ctx.handoff_digest.to_string());
+            store
+                .task_review_attributed(
+                    task,
+                    true,
+                    "",
+                    rev,
+                    spawn_postgres::ReviewAttribution {
+                        by: &reviewer,
+                        handoff_digest: handoff_digest.as_deref(),
+                        attestation_signature: None,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        None => store
+            .task_review(task, true, "", rev)
+            .map_err(|error| error.to_string())?,
+    }
+    Ok(json!({ "task": task, "accepted": true }))
+}
+
+fn accept_signed(
+    store: &spawn_postgres::PostgresStore,
+    task: i64,
+    rev: Option<i32>,
+    reviewer: &str,
+    key_path: &std::path::Path,
+    cas_dir: Option<&str>,
+) -> Result<Value, String> {
+    use spawn_core::coord::{
+        AttestationKind, AttestationStatement, BaseRef, ResultMerge, Text,
+        attestation_statement_bytes, merkle_changes_digest,
+    };
+
+    let key = crate::coord_store::keys::load_signing_key(key_path)?;
+    let ctx = store
+        .task_signing_context(task)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("task {task} has no contract or sealed handoff to sign"))?;
+    if rev.is_some_and(|given| given != ctx.revisions) {
+        return Err(format!(
+            "task {task} is at revision {}, not {}: read its report again",
+            ctx.revisions,
+            rev.unwrap_or_default()
+        ));
+    }
+    let cas_root = crate::coord_store::cas::ContextCas::locate(cas_dir)?;
+    let cas = crate::coord_store::keys::open_existing_d6_cas(&cas_root)?;
+    let merkle_changes = crate::coord_store::keys::compute_d6_merkle_changes(
+        &cas,
+        &ctx.base_tree,
+        &ctx.handoff_tree,
+    )?;
+    let handoff_str = ctx.handoff_digest.to_string();
+    let pre_sig = json!({
+        "type": "task.reviewed",
+        "id": task,
+        "accepted": true,
+        "note": "",
+        "revision": ctx.revisions,
+        "by": reviewer,
+        "handoff_digest": handoff_str,
+    });
+    let evidence_digest = spawn_postgres::evidence_record_digest("task.reviewed", &pre_sig)
+        .map_err(|error| error.to_string())?;
+    let statement = AttestationStatement {
+        contract: ctx.held.digest,
+        handoff: ctx.handoff_digest,
+        result: BaseRef {
+            commit: ctx.handoff.commit.clone(),
+            snapshot: ctx.handoff_snapshot,
+        },
+        result_merge: ResultMerge::Direct {},
+        acceptance: ctx.held.contract.acceptance.clone(),
+        merkle_changes_digest: merkle_changes_digest(&merkle_changes),
+        signer: Text::new(reviewer)
+            .map_err(|error| format!("reviewer identity {reviewer:?}: {error}"))?,
+        kind: AttestationKind::Review { evidence_digest },
+    };
+    let msg = attestation_statement_bytes(&statement).map_err(|error| error.to_string())?;
+    let sig = key.sign_b64u(&msg);
+    store
+        .task_review_attributed(
+            task,
+            true,
+            "",
+            Some(ctx.revisions),
+            spawn_postgres::ReviewAttribution {
+                by: reviewer,
+                handoff_digest: Some(&handoff_str),
+                attestation_signature: Some(&sig),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(json!({ "task": task, "accepted": true, "by": reviewer }))
 }
 
 /// `spawn task reject`: send the task back, rerouting its rework when it
@@ -2394,13 +2526,7 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
                 |flags, place| assign_placing(&store, flags, place),
             )?),
         },
-        "accept" => {
-            let task = id(&flags, "id")?;
-            store
-                .task_review(task, true, "", revision(&flags)?)
-                .map_err(err)?;
-            print(&json!({ "task": task, "accepted": true }));
-        }
+        "accept" => print(&accept(&store, &flags)?),
         "reject" => print(&reject(&store, &flags)?),
         "cancel" => {
             let task = id(&flags, "id")?;

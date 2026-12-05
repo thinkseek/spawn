@@ -39,6 +39,7 @@ pub mod fission;
 mod handoff;
 mod lease;
 mod path;
+mod protected;
 mod text;
 mod wire;
 
@@ -47,8 +48,11 @@ mod tests;
 
 pub use bundle::{ContextBundle, DecisionRecord, Sibling, Subject, Supersedes};
 pub use chain::{
-    ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation, PrincipalRole,
-    ProductionSource, SplitEdge, compute_proof_digest, find_test_env_in_production, verify_chain,
+    AttestationKind, AttestationStatement, ChainAttestation, ChainBundle, ChainLink, ChainReceipt,
+    ChainViolation, MergeCandidateBinding, MerkleFileChange, PrincipalRole, ProductionSource,
+    ProofInputs, ResultMerge, SplitEdge, TrustPolicy, attestation_statement_bytes,
+    compute_proof_digest, find_test_env_in_production, is_documentation_path,
+    merkle_changes_digest, verify_chain,
 };
 pub use classify::classify;
 pub use contract::{Acceptance, BaseRef, ContextRef, Invariant, TaskContract};
@@ -70,5 +74,6 @@ pub use handoff::{
 };
 pub use lease::{FileLockLease, LeaseMode, LeasePath, leases_conflict};
 pub use path::{REPO_PATH_CAP, RepoPath};
+pub use protected::ProtectedList;
 pub use text::{NonEmpty, Text};
 pub use wire::{Canonical, DECISION_CAP, MAGIC, RECORD_CAP, WAKE_CAP};

@@ -1,29 +1,40 @@
 //! Stateless, IO-free verification of a coordination chain (`verify-chain`).
 //!
 //! A [`ChainBundle`] holds an anchor snapshot, a non-empty sequence of
-//! [`ChainLink`]s, and any parent contracts and [`SplitEdge`]s that produced
-//! them. [`verify_chain`] checks the whole bundle in one deterministic pass
-//! without reading environment variables, files, or a database:
+//! [`ChainLink`]s, and any parent contracts, [`SplitEdge`]s, and protected-path
+//! lists that produced them. [`verify_chain`] checks the whole bundle against an
+//! out-of-bundle [`TrustPolicy`] and Ed25519 signature verifier in one
+//! deterministic pass without reading environment variables, files, or a
+//! database:
 //!
 //! - link-to-link causal continuity (`links[0].contract.base == anchor` and
 //!   `links[k + 1].contract.base == links[k].result`);
-//! - handoff binding (`Outcome::Done`, `handoff.task == contract.task`,
-//!   `handoff.commit == result.commit`, and `handoff.contract == contract.digest()`);
-//! - scope and protected-path containment (`contract.leases` non-empty, every
-//!   `handoff.touched` path covered by a lease, zero `protected_paths`
-//!   touched);
-//! - independent verification (`Unverified` refused, strict ASCII printable
-//!   principal identities, canonical self-review refused, machine `Acceptance`
-//!   requires `Gate`);
+//! - handoff & D6 merge binding (`Outcome::Done {}`, `handoff.task ==
+//!   contract.task`, `handoff.contract == contract.digest()`, and either
+//!   [`ResultMerge::Direct`] with `result.commit == handoff.commit` or a gate-
+//!   verified [`ResultMerge::Merged`] binding `base.snapshot` and
+//!   `handoff.snapshot` to `result_parents`);
+//! - Merkle diff, scope, protected-path, and fail-closed source completeness
+//!   (`contract.leases` non-empty, `merkle_changes == handoff.touched`, every
+//!   changed file within leases and outside `protected_paths`/`protected_lists`,
+//!   and every non-doc `Added`/`Modified` file accompanied by its digest-
+//!   matched UTF-8 snapshot);
+//! - independent Ed25519 verification (`Unverified {}` refused, strict ASCII
+//!   printable principal identities, canonical identity and producer-key
+//!   self-verification refused, signer trusted in out-of-bundle [`TrustPolicy`],
+//!   valid Ed25519 signature over canonical [`AttestationStatement`], machine
+//!   `Acceptance` requires `Gate`);
 //! - canonical proof and bundle digest integrity (`compute_proof_digest` binds
-//!   contract, handoff, result, producer, attestation, and sources;
-//!   `chain_digest` binds anchor, proofs, parents, splits, and protected paths);
+//!   contract, handoff, result, result_merge, producer, attestation,
+//!   merkle_changes, and sources; `chain_digest` binds anchor, proofs, parents,
+//!   splits, protected paths, and protected lists);
 //! - global split graph integrity and monotonicity (`1..=MAX_CHILDREN_PER_SPLIT`
 //!   children, unique parent edges, single-parent tree with zero cycles,
-//!   graph-derived `parent_depth + 1 <= MAX_FISSION_DEPTH`, lease containment,
-//!   zero sibling lease conflict, and `child.invariants ⊇ parent.invariants`);
+//!   graph-derived `parent_depth + 1 <= MAX_FISSION_DEPTH`, checked integer
+//!   budget conservation, lease containment, direct sibling path non-overlap,
+//!   and `child.invariants ⊇ parent.invariants`);
 //! - fail-closed `ADR-013` static hygiene (`SPAWN_*_TEST*` env tokens forbidden
-//!   in non-test production sources).
+//!   in non-test production sources, including decoded Rust string escapes).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -34,11 +45,15 @@ use super::digest::Sha256;
 use super::error::CoordError;
 use super::fission::{MAX_CHILDREN_PER_SPLIT, MAX_FISSION_DEPTH, lease_subset_of};
 use super::handoff::{HandoffPacket, Outcome};
-use super::lease::{FileLockLease, leases_conflict};
+use super::lease::FileLockLease;
 use super::path::RepoPath;
+use super::protected::ProtectedList;
 use super::text::{NonEmpty, Text};
 use super::wire::Canonical;
 use crate::id::CommitId;
+
+/// Domain prefix for hashing serialized [`MerkleFileChange`] slices.
+const MERKLE_CHANGES_DOMAIN: &[u8] = b"spawn-merkle-changes-v1\n";
 
 /// Role of a principal identity attached to a [`ChainLink`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +63,8 @@ pub enum PrincipalRole {
     Producer,
     /// Independent reviewer identity on a `Review` attestation.
     Reviewer,
+    /// Independent machine gate identity on a `Gate` attestation.
+    Verifier,
 }
 
 /// Independent verification evidence attached to a [`ChainLink`].
@@ -55,13 +72,17 @@ pub enum PrincipalRole {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChainAttestation {
     /// Explicitly unverified; always refused by [`verify_chain`].
-    Unverified,
+    Unverified {},
     /// Verified by an independent gate/scenario runner outside the producer.
     Gate {
+        /// Trusted verifier identity (`canonical_principal` must differ from `producer`).
+        verifier: Text<200>,
         /// Digest of the gate binary/harness that ran the check.
         verifier_digest: Sha256,
         /// Digest of the sealed gate log/verdict evidence.
         evidence_digest: Sha256,
+        /// Unpadded base64url 64-byte Ed25519 signature over canonical [`AttestationStatement`].
+        signature: Text<128>,
     },
     /// Verified by an independent reviewer (`Review`-only acceptance).
     Review {
@@ -69,7 +90,168 @@ pub enum ChainAttestation {
         reviewer: Text<200>,
         /// Digest of the sealed review record/notes.
         evidence_digest: Sha256,
+        /// Unpadded base64url 64-byte Ed25519 signature over canonical [`AttestationStatement`].
+        signature: Text<128>,
     },
+}
+
+/// One changed path in a link's base-to-result Merkle tree diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MerkleFileChange {
+    /// File created in `result` (absent in contract `base`).
+    Added {
+        /// Repository-relative path created.
+        path: RepoPath,
+        /// Digest of the blob in `result`.
+        result_blob: Sha256,
+    },
+    /// Regular/executable file modified between contract `base` and `result`.
+    Modified {
+        /// Repository-relative path modified.
+        path: RepoPath,
+        /// Digest of the blob in contract `base`.
+        base_blob: Sha256,
+        /// Digest of the blob in `result`.
+        result_blob: Sha256,
+    },
+    /// File removed in `result` (present in contract `base`).
+    Deleted {
+        /// Repository-relative path deleted.
+        path: RepoPath,
+        /// Digest of the blob in contract `base`.
+        base_blob: Sha256,
+    },
+}
+
+impl MerkleFileChange {
+    /// Repository-relative path affected by this Merkle change.
+    pub fn path(&self) -> &RepoPath {
+        match self {
+            Self::Added { path, .. } | Self::Modified { path, .. } | Self::Deleted { path, .. } => {
+                path
+            }
+        }
+    }
+}
+
+/// Provenance binding a D6 merge candidate back to both contract `base` and worker `handoff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeCandidateBinding {
+    /// D6 snapshot digest of contract `base`.
+    pub base_snapshot: Sha256,
+    /// Worker checkpoint commit OID carried in `handoff.commit`.
+    pub handoff_commit: CommitId,
+    /// D6 snapshot digest matching `handoff.commit`.
+    pub handoff_snapshot: Sha256,
+    /// Parent D6 snapshots recorded on `result.snapshot` (must include both base and handoff).
+    pub result_parents: NonEmpty<Vec<Sha256>>,
+}
+
+/// Relationship between `handoff.commit` and the landed `result` snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResultMerge {
+    /// `result.commit == handoff.commit`; no merge step changed the candidate commit.
+    Direct {},
+    /// `result.commit != handoff.commit`; D6 merged contract `base` and worker `handoff`.
+    Merged(MergeCandidateBinding),
+}
+
+/// Kind-specific evidence bound inside [`AttestationStatement`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AttestationKind {
+    /// Machine gate verdict binding harness and gate-record digests.
+    Gate {
+        /// Digest of the gate harness/scenarios that judged the candidate.
+        verifier_digest: Sha256,
+        /// Digest of the sealed `task.gated` record.
+        evidence_digest: Sha256,
+    },
+    /// Independent human/model review verdict binding the sealed `task.reviewed` digest.
+    Review {
+        /// Digest of the sealed `task.reviewed` record.
+        evidence_digest: Sha256,
+    },
+}
+
+/// Canonical statement signed by a gate verifier or independent reviewer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttestationStatement {
+    /// Canonical digest of the governing [`TaskContract`].
+    pub contract: Sha256,
+    /// Canonical digest of the sealed [`HandoffPacket`].
+    pub handoff: Sha256,
+    /// Resulting commit and D6 snapshot attested by this verdict.
+    pub result: BaseRef,
+    /// Relationship between `handoff.commit` and `result`.
+    pub result_merge: ResultMerge,
+    /// Contract acceptance criteria attested by this verdict.
+    pub acceptance: NonEmpty<Vec<Acceptance>>,
+    /// Canonical digest over `merkle_changes` via [`merkle_changes_digest`].
+    pub merkle_changes_digest: Sha256,
+    /// Canonical verifier or reviewer identity signing this statement.
+    pub signer: Text<200>,
+    /// Gate or Review evidence digest payload.
+    pub kind: AttestationKind,
+}
+
+impl Canonical for AttestationStatement {}
+
+/// Canonical `spawn-context-v1` bytes signed by a gate verifier or reviewer.
+pub fn attestation_statement_bytes(statement: &AttestationStatement) -> Result<Vec<u8>, CoordError> {
+    statement.encode()
+}
+
+/// Canonical domain-separated SHA-256 digest over a slice of [`MerkleFileChange`]s.
+pub fn merkle_changes_digest(changes: &[MerkleFileChange]) -> Sha256 {
+    let mut preimage = Vec::from(MERKLE_CHANGES_DOMAIN);
+    let encoded = serde_json::to_vec(changes)
+        .expect("merkle_changes serialize: deterministic fields without floats or maps");
+    preimage.extend_from_slice(&encoded);
+    Sha256::of(&preimage)
+}
+
+/// Out-of-bundle public-key trust anchors required by [`verify_chain`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrustPolicy {
+    /// Trusted Ed25519 verifying keys for machine gate verifiers (`canonical_principal` keys).
+    pub gate_keys: BTreeMap<String, [u8; 32]>,
+    /// Trusted Ed25519 verifying keys for independent reviewers (`canonical_principal` keys).
+    pub review_keys: BTreeMap<String, [u8; 32]>,
+    /// Known Ed25519 public keys for producers (`canonical_principal` keys) to block key-reuse self-review.
+    pub producer_keys: BTreeMap<String, [u8; 32]>,
+}
+
+impl TrustPolicy {
+    /// Register a trusted machine gate verifier public key under normalized `identity`.
+    pub fn insert_gate_key(&mut self, identity: &str, pubkey: [u8; 32]) {
+        self.gate_keys
+            .insert(canonical_principal(identity), pubkey);
+    }
+
+    /// Register a trusted independent reviewer public key under normalized `identity`.
+    pub fn insert_review_key(&mut self, identity: &str, pubkey: [u8; 32]) {
+        self.review_keys
+            .insert(canonical_principal(identity), pubkey);
+    }
+
+    /// Register a known producer public key under normalized `identity` for self-review prevention.
+    pub fn insert_producer_key(&mut self, identity: &str, pubkey: [u8; 32]) {
+        self.producer_keys
+            .insert(canonical_principal(identity), pubkey);
+    }
+
+    fn lookup_key<'a>(map: &'a BTreeMap<String, [u8; 32]>, identity: &str) -> Option<&'a [u8; 32]> {
+        let canonical = canonical_principal(identity);
+        map.get(&canonical).or_else(|| {
+            map.iter()
+                .find_map(|(k, pk)| (canonical_principal(k) == canonical).then_some(pk))
+        })
+    }
 }
 
 /// A touched source file supplied with a [`ChainLink`] for `ADR-013` checks.
@@ -92,13 +274,17 @@ pub struct ChainLink {
     pub handoff: HandoffPacket,
     /// Resulting commit and snapshot after this link applied cleanly.
     pub result: BaseRef,
+    /// Binding from `handoff` to `result` (`Direct {}` or D6 `Merged(...)`).
+    pub result_merge: ResultMerge,
     /// Producer identity (worker/agent/thread) that generated the candidate.
     pub producer: Text<200>,
-    /// Independent verification attestation.
+    /// Independent signed verification attestation.
     pub attestation: ChainAttestation,
     /// Canonical `spawn-context-v1` digest computed by [`compute_proof_digest`].
     pub proof: Sha256,
-    /// Optional source snapshots for touched paths checked against `ADR-013`.
+    /// Base-to-result Merkle file changes verified against `handoff.touched`, leases, and sources.
+    pub merkle_changes: Vec<MerkleFileChange>,
+    /// Source snapshots for non-documentation `Added`/`Modified` paths checked against `ADR-013`.
     #[serde(default)]
     pub touched_production_sources: Vec<ProductionSource>,
 }
@@ -111,8 +297,12 @@ pub struct SplitEdge {
     pub parent_contract: Sha256,
     /// Recursion depth of `parent_contract` (`0` for root).
     pub parent_depth: u8,
+    /// Parent contract's allocated integer budget units.
+    pub parent_budget: u64,
     /// Digests of the child [`TaskContract`]s produced by this split.
     pub children: Vec<Sha256>,
+    /// Integer budget units assigned 1-to-1 to each child in `children`.
+    pub child_budgets: Vec<u64>,
 }
 
 /// Complete, self-contained chain input checked by [`verify_chain`].
@@ -126,12 +316,15 @@ pub struct ChainBundle {
     /// Non-leaf parent contracts referenced by [`SplitEdge`]s.
     #[serde(default)]
     pub parent_contracts: Vec<TaskContract>,
-    /// Split edges to verify for fan-out, depth, lease, graph, and invariant laws.
+    /// Split edges to verify for fan-out, depth, budget, lease, graph, and invariant laws.
     #[serde(default)]
     pub splits: Vec<SplitEdge>,
     /// Protected repository paths that no link may touch.
     #[serde(default)]
     pub protected_paths: Vec<RepoPath>,
+    /// Raw protected-list payloads keyed by `Invariant::ProtectedPathsUntouched { list }` digest.
+    #[serde(default)]
+    pub protected_lists: BTreeMap<Sha256, String>,
 }
 
 /// Deterministic receipt emitted when every link and split in a chain passes.
@@ -144,7 +337,7 @@ pub struct ChainReceipt {
     pub head: BaseRef,
     /// Total number of links verified.
     pub link_count: usize,
-    /// Deterministic canonical digest binding anchor, link proofs, parents, splits, and protected paths.
+    /// Deterministic canonical digest binding anchor, link proofs, parents, splits, and protected rules.
     pub chain_digest: Sha256,
 }
 
@@ -392,6 +585,155 @@ pub enum ChainViolation {
         /// Forbidden test-only environment token.
         variable: String,
     },
+    /// Attestation signer identity is not present in the out-of-bundle [`TrustPolicy`].
+    UntrustedAttestationSigner {
+        /// Zero-based link index.
+        index: usize,
+        /// Signer role (`Verifier` or `Reviewer`).
+        role: PrincipalRole,
+        /// Untrusted signer identity.
+        identity: Text<200>,
+    },
+    /// Attestation Ed25519 signature encoding or cryptographic verification failed.
+    InvalidAttestationSignature {
+        /// Zero-based link index.
+        index: usize,
+        /// Signer role (`Verifier` or `Reviewer`).
+        role: PrincipalRole,
+        /// Signer identity whose signature failed.
+        identity: Text<200>,
+    },
+    /// Link D6 merge provenance is missing, illegal for review, or inconsistent with `base`/`handoff`/`result`.
+    InvalidMergeBinding {
+        /// Zero-based link index.
+        index: usize,
+        /// Exact merge-binding violation description.
+        reason: String,
+    },
+    /// Same repository path appears twice in `merkle_changes`.
+    DuplicateMerkleChange {
+        /// Zero-based link index.
+        index: usize,
+        /// Duplicated path.
+        path: RepoPath,
+    },
+    /// Link's `merkle_changes` disagree with `handoff.touched` or record a no-op change.
+    MerkleDiffMismatch {
+        /// Zero-based link index.
+        index: usize,
+        /// Mismatched path.
+        path: RepoPath,
+    },
+    /// Same repository path appears twice in `touched_production_sources`.
+    DuplicateProductionSource {
+        /// Zero-based link index.
+        index: usize,
+        /// Duplicated path.
+        path: RepoPath,
+    },
+    /// Changed non-documentation `Added`/`Modified` file has no result-tree source snapshot.
+    MissingProductionSource {
+        /// Zero-based link index.
+        index: usize,
+        /// Missing production file path.
+        path: RepoPath,
+    },
+    /// Link supplies a `ProductionSource` for a deleted or untouched path.
+    UnexpectedProductionSource {
+        /// Zero-based link index.
+        index: usize,
+        /// Unexpected path in `touched_production_sources`.
+        path: RepoPath,
+    },
+    /// Supplied `ProductionSource` bytes do not match `merkle_changes` `result_blob` SHA-256.
+    SourceBlobDigestMismatch {
+        /// Zero-based link index.
+        index: usize,
+        /// Mismatched file path.
+        path: RepoPath,
+        /// Blob digest recorded in `merkle_changes`.
+        expected: Sha256,
+        /// Actual SHA-256 digest of supplied source content.
+        actual: Sha256,
+    },
+    /// Contract names `Invariant::ProtectedPathsUntouched { list }`, absent from `bundle.protected_lists`.
+    MissingProtectedList {
+        /// Zero-based link index.
+        index: usize,
+        /// Missing protected-list digest.
+        list: Sha256,
+    },
+    /// Supplied raw bytes in `bundle.protected_lists` do not hash to `list`.
+    ProtectedListDigestMismatch {
+        /// Zero-based link index.
+        index: usize,
+        /// Expected digest named by the contract.
+        list: Sha256,
+        /// Actual SHA-256 of supplied protected-list text.
+        actual: Sha256,
+    },
+    /// Supplied `protected_lists` payload is malformed (e.g., invalid UTF-8 rules).
+    InvalidProtectedList {
+        /// Zero-based link index.
+        index: usize,
+        /// Protected-list digest.
+        list: Sha256,
+        /// Parser refusal reason.
+        reason: String,
+    },
+    /// Split edge `child_budgets` length differs from `children` length.
+    SplitBudgetCountMismatch {
+        /// Parent contract digest.
+        parent: Sha256,
+        /// Number of declared children.
+        children: usize,
+        /// Number of declared child budget entries.
+        budgets: usize,
+    },
+    /// Child in a split edge was allocated a zero budget.
+    SplitBudgetZero {
+        /// Parent contract digest.
+        parent: Sha256,
+        /// Child contract digest assigned zero budget.
+        child: Sha256,
+    },
+    /// Sum of `child_budgets` overflows or exceeds `parent_budget`.
+    SplitBudgetExceeded {
+        /// Parent contract digest.
+        parent: Sha256,
+        /// Parent's declared integer budget cap.
+        parent_budget: u64,
+    },
+    /// Multi-level child split claims more `parent_budget` than its ancestor allocated to it.
+    SplitBudgetParentMismatch {
+        /// Intermediate parent contract digest.
+        parent: Sha256,
+        /// `parent_budget` declared on the child split edge.
+        declared_budget: u64,
+        /// Maximum budget allocated to this contract by its ancestor split edge.
+        allocated_budget: u64,
+    },
+}
+
+/// Borrowed inputs hashed into [`ChainLink::proof`] by [`compute_proof_digest`].
+#[derive(Debug, Clone, Copy)]
+pub struct ProofInputs<'a> {
+    /// Canonical digest of `contract`.
+    pub contract: &'a Sha256,
+    /// Canonical digest of `handoff`.
+    pub handoff: &'a Sha256,
+    /// Resulting commit and D6 snapshot (`ChainLink::result`).
+    pub result: &'a BaseRef,
+    /// Direct or merged handoff-to-result binding (`ChainLink::result_merge`).
+    pub result_merge: &'a ResultMerge,
+    /// Producer identity (`ChainLink::producer`).
+    pub producer: &'a Text<200>,
+    /// Independent attestation (`ChainLink::attestation`).
+    pub attestation: &'a ChainAttestation,
+    /// Merkle tree diff (`ChainLink::merkle_changes`).
+    pub merkle_changes: &'a [MerkleFileChange],
+    /// Non-documentation result-tree source snapshots (`ChainLink::touched_production_sources`).
+    pub sources: &'a [ProductionSource],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,8 +749,10 @@ struct ProofPreimage {
     contract: Sha256,
     handoff: Sha256,
     result: BaseRef,
+    result_merge: ResultMerge,
     producer: Text<200>,
     attestation: ChainAttestation,
+    merkle_changes_digest: Sha256,
     sources: Vec<SourceDigest>,
 }
 
@@ -422,22 +766,17 @@ struct ChainDigestPreimage {
     parent_contracts: Vec<Sha256>,
     splits: Vec<SplitEdge>,
     protected_paths: Vec<RepoPath>,
+    protected_lists: Vec<Sha256>,
 }
 
 impl Canonical for ChainDigestPreimage {}
 
 /// Compute the deterministic `spawn-context-v1` proof digest binding a link's
-/// `contract_digest`, `handoff_digest`, `result`, `producer`, `attestation`,
-/// and `touched_production_sources`.
-pub fn compute_proof_digest(
-    contract_digest: &Sha256,
-    handoff_digest: &Sha256,
-    result: &BaseRef,
-    producer: &Text<200>,
-    attestation: &ChainAttestation,
-    touched_production_sources: &[ProductionSource],
-) -> Result<Sha256, CoordError> {
-    let sources = touched_production_sources
+/// `contract`, `handoff`, `result`, `result_merge`, `producer`, `attestation`,
+/// `merkle_changes`, and `sources`.
+pub fn compute_proof_digest(input: &ProofInputs<'_>) -> Result<Sha256, CoordError> {
+    let sources = input
+        .sources
         .iter()
         .map(|source| SourceDigest {
             path: source.path.clone(),
@@ -445,18 +784,28 @@ pub fn compute_proof_digest(
         })
         .collect();
     ProofPreimage {
-        contract: *contract_digest,
-        handoff: *handoff_digest,
-        result: result.clone(),
-        producer: producer.clone(),
-        attestation: attestation.clone(),
+        contract: *input.contract,
+        handoff: *input.handoff,
+        result: input.result.clone(),
+        result_merge: input.result_merge.clone(),
+        producer: input.producer.clone(),
+        attestation: input.attestation.clone(),
+        merkle_changes_digest: merkle_changes_digest(input.merkle_changes),
         sources,
     }
     .digest()
 }
 
-/// Verify every invariant of `bundle` without reading files, DB, or env.
-pub fn verify_chain(bundle: &ChainBundle) -> Result<ChainReceipt, Vec<ChainViolation>> {
+/// Verify every invariant of `bundle` against out-of-bundle `trust` anchors
+/// and Ed25519 signature predicate `verify_ed25519` without reading files, DB, or env.
+pub fn verify_chain<F>(
+    bundle: &ChainBundle,
+    trust: &TrustPolicy,
+    verify_ed25519: F,
+) -> Result<ChainReceipt, Vec<ChainViolation>>
+where
+    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
+{
     let mut violations = Vec::new();
     let mut contracts = BTreeMap::new();
     let mut parent_digests = Vec::with_capacity(bundle.parent_contracts.len());
@@ -483,21 +832,15 @@ pub fn verify_chain(bundle: &ChainBundle) -> Result<ChainReceipt, Vec<ChainViola
         verify_link(
             index,
             link,
-            &bundle.anchor,
+            bundle,
             prev_result,
-            &bundle.protected_paths,
+            trust,
+            &verify_ed25519,
             &mut violations,
         );
     }
 
-    let effective_depths = verify_split_graph(&bundle.splits, &mut violations);
-    for edge in &bundle.splits {
-        let effective_depth = effective_depths
-            .get(&edge.parent_contract)
-            .copied()
-            .unwrap_or(edge.parent_depth);
-        verify_split(edge, effective_depth, &contracts, &mut violations);
-    }
+    verify_all_splits(&bundle.splits, &contracts, &mut violations);
 
     if !violations.is_empty() {
         return Err(violations);
@@ -509,6 +852,7 @@ pub fn verify_chain(bundle: &ChainBundle) -> Result<ChainReceipt, Vec<ChainViola
         parent_contracts: parent_digests,
         splits: bundle.splits.clone(),
         protected_paths: bundle.protected_paths.clone(),
+        protected_lists: bundle.protected_lists.keys().copied().collect(),
     }
     .digest()
     .map_err(|error| {
@@ -526,34 +870,64 @@ pub fn verify_chain(bundle: &ChainBundle) -> Result<ChainReceipt, Vec<ChainViola
     })
 }
 
-fn verify_link(
+fn verify_link<F>(
+    index: usize,
+    link: &ChainLink,
+    bundle: &ChainBundle,
+    prev_result: Option<&BaseRef>,
+    trust: &TrustPolicy,
+    verify_ed25519: &F,
+    violations: &mut Vec<ChainViolation>,
+) where
+    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
+{
+    verify_link_continuity(index, link, &bundle.anchor, prev_result, violations);
+    verify_merge_binding(index, link, violations);
+
+    let merkle_map = verify_merkle_and_protected(
+        index,
+        link,
+        &bundle.protected_paths,
+        &bundle.protected_lists,
+        violations,
+    );
+    verify_production_sources(index, link, &merkle_map, violations);
+
+    let (contract_digest, handoff_digest) = verify_link_digests(index, link, violations);
+    verify_attestation(
+        index,
+        link,
+        contract_digest,
+        handoff_digest,
+        trust,
+        verify_ed25519,
+        violations,
+    );
+}
+
+fn verify_link_continuity(
     index: usize,
     link: &ChainLink,
     anchor: &BaseRef,
     prev_result: Option<&BaseRef>,
-    protected_paths: &[RepoPath],
     violations: &mut Vec<ChainViolation>,
 ) {
     match prev_result {
-        None => {
-            if link.contract.base != *anchor {
-                violations.push(ChainViolation::AnchorMismatch {
-                    expected: anchor.clone(),
-                    actual: link.contract.base.clone(),
-                });
-            }
+        None if link.contract.base != *anchor => {
+            violations.push(ChainViolation::AnchorMismatch {
+                expected: anchor.clone(),
+                actual: link.contract.base.clone(),
+            });
         }
-        Some(expected_base) => {
-            if link.contract.base != *expected_base {
-                violations.push(ChainViolation::BrokenChainLink {
-                    index,
-                    expected_base: expected_base.clone(),
-                    actual_base: link.contract.base.clone(),
-                });
-            }
+        Some(expected_base) if link.contract.base != *expected_base => {
+            violations.push(ChainViolation::BrokenChainLink {
+                index,
+                expected_base: expected_base.clone(),
+                actual_base: link.contract.base.clone(),
+            });
         }
+        _ => {}
     }
-
     if link.handoff.task != link.contract.task {
         violations.push(ChainViolation::HandoffTaskMismatch {
             index,
@@ -561,58 +935,253 @@ fn verify_link(
             handoff_task: link.handoff.task,
         });
     }
-    if link.handoff.outcome != Outcome::Done {
+    if link.handoff.outcome != (Outcome::Done {}) {
         violations.push(ChainViolation::LinkNotDone { index });
     }
-    if link.handoff.commit != link.result.commit {
-        violations.push(ChainViolation::ResultCommitMismatch {
-            index,
-            handoff_commit: link.handoff.commit.clone(),
-            result_commit: link.result.commit.clone(),
-        });
-    }
+}
 
+fn verify_merge_binding(index: usize, link: &ChainLink, violations: &mut Vec<ChainViolation>) {
+    let invalid = |reason: String| ChainViolation::InvalidMergeBinding { index, reason };
+    match &link.result_merge {
+        ResultMerge::Direct {} => {
+            if link.handoff.commit != link.result.commit {
+                violations.push(ChainViolation::ResultCommitMismatch {
+                    index,
+                    handoff_commit: link.handoff.commit.clone(),
+                    result_commit: link.result.commit.clone(),
+                });
+            }
+        }
+        ResultMerge::Merged(binding) => {
+            if !matches!(link.attestation, ChainAttestation::Gate { .. }) {
+                violations.push(invalid(
+                    "merge candidate binding is valid only on a Gate attestation".to_string(),
+                ));
+            }
+            if link.handoff.commit == link.result.commit {
+                violations.push(invalid(
+                    "merged result binding must differ from handoff commit".to_string(),
+                ));
+            }
+            if binding.base_snapshot != link.contract.base.snapshot {
+                violations.push(invalid(
+                    "merge binding base_snapshot differs from contract.base.snapshot".to_string(),
+                ));
+            }
+            if binding.handoff_commit != link.handoff.commit {
+                violations.push(invalid(
+                    "merge binding handoff_commit differs from handoff.commit".to_string(),
+                ));
+            }
+            let has_base = binding
+                .result_parents
+                .iter()
+                .any(|p| *p == link.contract.base.snapshot);
+            let has_handoff = binding
+                .result_parents
+                .iter()
+                .any(|p| *p == binding.handoff_snapshot);
+            if !has_base || !has_handoff {
+                violations.push(invalid(
+                    "merge binding result_parents must include both base_snapshot and handoff_snapshot".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+fn collect_protected_lists(
+    index: usize,
+    link: &ChainLink,
+    protected_lists: &BTreeMap<Sha256, String>,
+    violations: &mut Vec<ChainViolation>,
+) -> Vec<ProtectedList> {
+    let mut parsed = Vec::new();
+    for invariant in &link.contract.invariants {
+        let Invariant::ProtectedPathsUntouched { list } = invariant else {
+            continue;
+        };
+        let Some(raw) = protected_lists.get(list) else {
+            violations.push(ChainViolation::MissingProtectedList { index, list: *list });
+            continue;
+        };
+        let actual = Sha256::of(raw.as_bytes());
+        if actual != *list {
+            violations.push(ChainViolation::ProtectedListDigestMismatch {
+                index,
+                list: *list,
+                actual,
+            });
+            continue;
+        }
+        match ProtectedList::parse(raw.as_bytes()) {
+            Ok(pl) => parsed.push(pl),
+            Err(reason) => violations.push(ChainViolation::InvalidProtectedList {
+                index,
+                list: *list,
+                reason,
+            }),
+        }
+    }
+    parsed
+}
+
+fn verify_merkle_and_protected<'a>(
+    index: usize,
+    link: &'a ChainLink,
+    protected_paths: &[RepoPath],
+    protected_lists: &BTreeMap<Sha256, String>,
+    violations: &mut Vec<ChainViolation>,
+) -> BTreeMap<&'a RepoPath, &'a MerkleFileChange> {
     if link.contract.leases.is_empty() {
         violations.push(ChainViolation::EmptyScope { index });
     }
-    for touched in &link.handoff.touched {
-        if !link
-            .contract
-            .leases
-            .iter()
-            .any(|lease| lease.path.covers(touched))
-        {
-            violations.push(ChainViolation::TouchedOutsideScope {
+    let parsed_lists = collect_protected_lists(index, link, protected_lists, violations);
+    let mut by_path = BTreeMap::new();
+    for change in &link.merkle_changes {
+        let path = change.path();
+        if by_path.insert(path, change).is_some() {
+            violations.push(ChainViolation::DuplicateMerkleChange {
                 index,
-                path: touched.clone(),
+                path: path.clone(),
+            });
+            continue;
+        }
+        if let MerkleFileChange::Modified {
+            base_blob,
+            result_blob,
+            ..
+        } = change
+            && base_blob == result_blob
+        {
+            violations.push(ChainViolation::MerkleDiffMismatch {
+                index,
+                path: path.clone(),
             });
         }
-        if protected_paths
-            .iter()
-            .any(|protected| touched.is_within(protected))
-        {
-            violations.push(ChainViolation::ProtectedPathTouched {
+        check_path_scope_and_protection(
+            index,
+            path,
+            link,
+            protected_paths,
+            &parsed_lists,
+            violations,
+        );
+    }
+    for touched in &link.handoff.touched {
+        if !by_path.contains_key(touched) {
+            violations.push(ChainViolation::MerkleDiffMismatch {
                 index,
                 path: touched.clone(),
             });
         }
     }
+    for path in by_path.keys() {
+        if !link.handoff.touched.contains(*path) {
+            violations.push(ChainViolation::MerkleDiffMismatch {
+                index,
+                path: (*path).clone(),
+            });
+        }
+    }
+    by_path
+}
 
-    verify_attestation(index, link, violations);
-    verify_link_digests(index, link, violations);
+fn check_path_scope_and_protection(
+    index: usize,
+    path: &RepoPath,
+    link: &ChainLink,
+    protected_paths: &[RepoPath],
+    parsed_lists: &[ProtectedList],
+    violations: &mut Vec<ChainViolation>,
+) {
+    if !link
+        .contract
+        .leases
+        .iter()
+        .any(|lease| lease.path.covers(path))
+    {
+        violations.push(ChainViolation::TouchedOutsideScope {
+            index,
+            path: path.clone(),
+        });
+    }
+    let list_protected = parsed_lists.iter().any(|pl| pl.protects(path.as_str()));
+    if list_protected
+        || protected_paths
+            .iter()
+            .any(|protected| path.is_within(protected))
+    {
+        violations.push(ChainViolation::ProtectedPathTouched {
+            index,
+            path: path.clone(),
+        });
+    }
+}
 
+fn verify_production_sources(
+    index: usize,
+    link: &ChainLink,
+    merkle_map: &BTreeMap<&RepoPath, &MerkleFileChange>,
+    violations: &mut Vec<ChainViolation>,
+) {
+    let mut by_path: BTreeMap<&RepoPath, &str> = BTreeMap::new();
     for source in &link.touched_production_sources {
-        if let Some(variable) = find_test_env_in_production(&source.path, &source.content) {
-            violations.push(ChainViolation::TestEnvInProduction {
+        if by_path.insert(&source.path, &source.content).is_some() {
+            violations.push(ChainViolation::DuplicateProductionSource {
                 index,
                 path: source.path.clone(),
+            });
+        }
+    }
+    for (path, content) in &by_path {
+        if !matches!(
+            merkle_map.get(path),
+            Some(MerkleFileChange::Added { .. } | MerkleFileChange::Modified { .. })
+        ) {
+            violations.push(ChainViolation::UnexpectedProductionSource {
+                index,
+                path: (*path).clone(),
+            });
+        }
+        if let Some(variable) = find_test_env_in_production(path, content) {
+            violations.push(ChainViolation::TestEnvInProduction {
+                index,
+                path: (*path).clone(),
                 variable,
+            });
+        }
+    }
+    for (&path, &change) in merkle_map {
+        let (MerkleFileChange::Added { result_blob, .. }
+        | MerkleFileChange::Modified { result_blob, .. }) = change
+        else {
+            continue;
+        };
+        if let Some(&content) = by_path.get(path) {
+            let actual = Sha256::of(content.as_bytes());
+            if actual != *result_blob {
+                violations.push(ChainViolation::SourceBlobDigestMismatch {
+                    index,
+                    path: path.clone(),
+                    expected: *result_blob,
+                    actual,
+                });
+            }
+        } else if !is_documentation_path(path) {
+            violations.push(ChainViolation::MissingProductionSource {
+                index,
+                path: path.clone(),
             });
         }
     }
 }
 
-fn verify_link_digests(index: usize, link: &ChainLink, violations: &mut Vec<ChainViolation>) {
+fn verify_link_digests(
+    index: usize,
+    link: &ChainLink,
+    violations: &mut Vec<ChainViolation>,
+) -> (Option<Sha256>, Option<Sha256>) {
     let contract_digest = match link.contract.digest() {
         Ok(digest) => Some(digest),
         Err(error) => {
@@ -643,14 +1212,17 @@ fn verify_link_digests(index: usize, link: &ChainLink, violations: &mut Vec<Chai
         });
     }
     if let (Some(contract_digest), Some(handoff_digest)) = (contract_digest, handoff_digest) {
-        match compute_proof_digest(
-            &contract_digest,
-            &handoff_digest,
-            &link.result,
-            &link.producer,
-            &link.attestation,
-            &link.touched_production_sources,
-        ) {
+        let proof_inputs = ProofInputs {
+            contract: &contract_digest,
+            handoff: &handoff_digest,
+            result: &link.result,
+            result_merge: &link.result_merge,
+            producer: &link.producer,
+            attestation: &link.attestation,
+            merkle_changes: &link.merkle_changes,
+            sources: &link.touched_production_sources,
+        };
+        match compute_proof_digest(&proof_inputs) {
             Ok(expected) if expected != link.proof => {
                 violations.push(ChainViolation::ProofDigestMismatch {
                     index,
@@ -665,6 +1237,7 @@ fn verify_link_digests(index: usize, link: &ChainLink, violations: &mut Vec<Chai
             }),
         }
     }
+    (contract_digest, handoff_digest)
 }
 
 fn is_valid_principal_identity(raw: &str) -> bool {
@@ -706,7 +1279,27 @@ fn canonical_principal(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn verify_attestation(index: usize, link: &ChainLink, violations: &mut Vec<ChainViolation>) {
+struct SignedAttestationCheck<'a> {
+    link: &'a ChainLink,
+    role: PrincipalRole,
+    signer: &'a Text<200>,
+    signature: &'a Text<128>,
+    kind: AttestationKind,
+    contract_digest: Option<Sha256>,
+    handoff_digest: Option<Sha256>,
+}
+
+fn verify_attestation<F>(
+    index: usize,
+    link: &ChainLink,
+    contract_digest: Option<Sha256>,
+    handoff_digest: Option<Sha256>,
+    trust: &TrustPolicy,
+    verify_ed25519: &F,
+    violations: &mut Vec<ChainViolation>,
+) where
+    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
+{
     if !is_valid_principal_identity(link.producer.as_str()) {
         violations.push(ChainViolation::InvalidPrincipalIdentity {
             index,
@@ -715,34 +1308,237 @@ fn verify_attestation(index: usize, link: &ChainLink, violations: &mut Vec<Chain
         });
     }
     match &link.attestation {
-        ChainAttestation::Unverified => {
+        ChainAttestation::Unverified {} => {
             violations.push(ChainViolation::MissingIndependentVerification { index });
         }
-        ChainAttestation::Review { reviewer, .. } => {
-            if !is_valid_principal_identity(reviewer.as_str()) {
-                violations.push(ChainViolation::InvalidPrincipalIdentity {
-                    index,
-                    role: PrincipalRole::Reviewer,
-                    identity: reviewer.clone(),
-                });
-            }
-            if canonical_principal(reviewer.as_str()) == canonical_principal(link.producer.as_str())
-            {
-                violations.push(ChainViolation::SelfVerification {
-                    index,
-                    producer: link.producer.clone(),
-                });
-            }
+        ChainAttestation::Gate {
+            verifier,
+            verifier_digest,
+            evidence_digest,
+            signature,
+        } => {
+            let check = SignedAttestationCheck {
+                link,
+                role: PrincipalRole::Verifier,
+                signer: verifier,
+                signature,
+                kind: AttestationKind::Gate {
+                    verifier_digest: *verifier_digest,
+                    evidence_digest: *evidence_digest,
+                },
+                contract_digest,
+                handoff_digest,
+            };
+            verify_signed_statement(index, &check, trust, verify_ed25519, violations);
+        }
+        ChainAttestation::Review {
+            reviewer,
+            evidence_digest,
+            signature,
+        } => {
             if link
                 .contract
                 .acceptance
                 .iter()
-                .any(|item| !matches!(item, Acceptance::Review))
+                .any(|item| !matches!(item, Acceptance::Review {}))
             {
                 violations.push(ChainViolation::MachineAcceptanceNotGated { index });
             }
+            let check = SignedAttestationCheck {
+                link,
+                role: PrincipalRole::Reviewer,
+                signer: reviewer,
+                signature,
+                kind: AttestationKind::Review {
+                    evidence_digest: *evidence_digest,
+                },
+                contract_digest,
+                handoff_digest,
+            };
+            verify_signed_statement(index, &check, trust, verify_ed25519, violations);
         }
-        ChainAttestation::Gate { .. } => {}
+    }
+}
+
+fn verify_signed_statement<F>(
+    index: usize,
+    check: &SignedAttestationCheck<'_>,
+    trust: &TrustPolicy,
+    verify_ed25519: &F,
+    violations: &mut Vec<ChainViolation>,
+) where
+    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
+{
+    if !is_valid_principal_identity(check.signer.as_str()) {
+        violations.push(ChainViolation::InvalidPrincipalIdentity {
+            index,
+            role: check.role,
+            identity: check.signer.clone(),
+        });
+    }
+    if canonical_principal(check.signer.as_str()) == canonical_principal(check.link.producer.as_str())
+    {
+        violations.push(ChainViolation::SelfVerification {
+            index,
+            producer: check.link.producer.clone(),
+        });
+    }
+    let trusted_map = match check.role {
+        PrincipalRole::Verifier => &trust.gate_keys,
+        PrincipalRole::Reviewer => &trust.review_keys,
+        PrincipalRole::Producer => &trust.producer_keys,
+    };
+    let Some(signer_pk) = TrustPolicy::lookup_key(trusted_map, check.signer.as_str()) else {
+        violations.push(ChainViolation::UntrustedAttestationSigner {
+            index,
+            role: check.role,
+            identity: check.signer.clone(),
+        });
+        return;
+    };
+    if let Some(producer_pk) = TrustPolicy::lookup_key(&trust.producer_keys, check.link.producer.as_str())
+        && producer_pk == signer_pk
+    {
+        violations.push(ChainViolation::SelfVerification {
+            index,
+            producer: check.link.producer.clone(),
+        });
+        return;
+    }
+    let Some(sig_bytes) = decode_b64u_64(check.signature.as_str()) else {
+        violations.push(ChainViolation::InvalidAttestationSignature {
+            index,
+            role: check.role,
+            identity: check.signer.clone(),
+        });
+        return;
+    };
+    let (Some(contract), Some(handoff)) = (check.contract_digest, check.handoff_digest) else {
+        return;
+    };
+    let statement = AttestationStatement {
+        contract,
+        handoff,
+        result: check.link.result.clone(),
+        result_merge: check.link.result_merge.clone(),
+        acceptance: check.link.contract.acceptance.clone(),
+        merkle_changes_digest: merkle_changes_digest(&check.link.merkle_changes),
+        signer: check.signer.clone(),
+        kind: check.kind.clone(),
+    };
+    let Ok(message) = attestation_statement_bytes(&statement) else {
+        violations.push(ChainViolation::ProofEncoding {
+            index,
+            reason: "attestation statement exceeds canonical cap".to_string(),
+        });
+        return;
+    };
+    if !verify_ed25519(signer_pk, &message, &sig_bytes) {
+        violations.push(ChainViolation::InvalidAttestationSignature {
+            index,
+            role: check.role,
+            identity: check.signer.clone(),
+        });
+    }
+}
+
+fn b64u_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_b64u_64(raw: &str) -> Option<[u8; 64]> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 86 {
+        return None;
+    }
+    let mut vals = [0u8; 86];
+    for (idx, &ch) in bytes.iter().enumerate() {
+        vals[idx] = b64u_val(ch)?;
+    }
+    if vals[85] & 0x0f != 0 {
+        return None;
+    }
+    let mut out = [0u8; 64];
+    for group in 0..21 {
+        let base = group * 4;
+        let v0 = vals[base];
+        let v1 = vals[base + 1];
+        let v2 = vals[base + 2];
+        let v3 = vals[base + 3];
+        out[group * 3] = (v0 << 2) | (v1 >> 4);
+        out[group * 3 + 1] = (v1 << 4) | (v2 >> 2);
+        out[group * 3 + 2] = (v2 << 6) | v3;
+    }
+    out[63] = (vals[84] << 2) | (vals[85] >> 4);
+    Some(out)
+}
+
+fn verify_all_splits(
+    splits: &[SplitEdge],
+    contracts: &BTreeMap<Sha256, &TaskContract>,
+    violations: &mut Vec<ChainViolation>,
+) {
+    let effective_depths = verify_split_graph(splits, violations);
+    verify_split_budgets(splits, violations);
+    for edge in splits {
+        let effective_depth = effective_depths
+            .get(&edge.parent_contract)
+            .copied()
+            .unwrap_or(edge.parent_depth);
+        verify_split(edge, effective_depth, contracts, violations);
+    }
+}
+
+fn verify_split_budgets(splits: &[SplitEdge], violations: &mut Vec<ChainViolation>) {
+    let mut child_allocs: BTreeMap<Sha256, u64> = BTreeMap::new();
+    for edge in splits {
+        if edge.child_budgets.len() != edge.children.len() {
+            violations.push(ChainViolation::SplitBudgetCountMismatch {
+                parent: edge.parent_contract,
+                children: edge.children.len(),
+                budgets: edge.child_budgets.len(),
+            });
+            continue;
+        }
+        let mut total: u64 = 0;
+        let mut overflow = false;
+        for (&child, &budget) in edge.children.iter().zip(&edge.child_budgets) {
+            if budget == 0 {
+                violations.push(ChainViolation::SplitBudgetZero {
+                    parent: edge.parent_contract,
+                    child,
+                });
+            }
+            match total.checked_add(budget) {
+                Some(sum) => total = sum,
+                None => overflow = true,
+            }
+            child_allocs.entry(child).or_insert(budget);
+        }
+        if overflow || total > edge.parent_budget {
+            violations.push(ChainViolation::SplitBudgetExceeded {
+                parent: edge.parent_contract,
+                parent_budget: edge.parent_budget,
+            });
+        }
+    }
+    for edge in splits {
+        if let Some(&allocated_budget) = child_allocs.get(&edge.parent_contract)
+            && edge.parent_budget > allocated_budget
+        {
+            violations.push(ChainViolation::SplitBudgetParentMismatch {
+                parent: edge.parent_contract,
+                declared_budget: edge.parent_budget,
+                allocated_budget,
+            });
+        }
     }
 }
 
@@ -980,20 +1776,21 @@ fn leases_overlap_conflict(left: &TaskContract, right: &TaskContract) -> bool {
         right
             .leases
             .iter()
-            .any(|right_lease| leases_conflict(left_lease, right_lease))
+            .any(|right_lease| left_lease.path.overlaps(&right_lease.path))
     })
 }
 
 /// Scan `content` of `path` for any `SPAWN_*_TEST*` environment token in
 /// non-test production code (`ADR-013`).
 ///
-/// Test-only files (`tests/`, `testdata/`, `*_test.rs`, `*_tests.rs`,
-/// `*.test.ts*`, `test-*`, `rsi/scenarios/`, `#![cfg(test)]`),
-/// non-executable documentation files (`.md`, `.markdown`, `.txt`, `.rst`,
-/// `.adoc`), `#[cfg(test)]` items in Rust sources, and lexically valid
-/// comments per file extension are ignored; executable scripts anywhere
-/// (including under `docs/`) are still scanned, and unclosed comments or
-/// attributes fail closed.
+/// Structural test directories (`tests/`, `testdata/`, `test/`,
+/// `rsi/scenarios/`), JS/TS/shell test files (`*.test.ts*`, `*.spec.ts`,
+/// `test-*.sh`), non-executable documentation files (`.md`, `.markdown`,
+/// `.txt`, `.rst`, `.adoc`), `#![cfg(test)]` / `#[cfg(test)]` Rust items, and
+/// lexically valid comments per file extension are ignored; Rust `*_tests.rs`
+/// / `tests.rs` files without `#![cfg(test)]` and decoded Rust string escapes
+/// are scanned strictly, and unclosed comments or unclosed/malformed strings
+/// fail closed.
 pub fn find_test_env_in_production(path: &RepoPath, content: &str) -> Option<String> {
     if is_test_only_path(path) || is_documentation_path(path) {
         return None;
@@ -1036,18 +1833,15 @@ fn is_test_only_path(path: &RepoPath) -> bool {
             return true;
         }
     }
-    file == "tests.rs"
-        || file == "test.rs"
-        || file.ends_with("_test.rs")
-        || file.ends_with("_tests.rs")
-        || file.ends_with(".test.ts")
+    file.ends_with(".test.ts")
         || file.ends_with(".test.tsx")
         || file.ends_with(".spec.ts")
-        || file.starts_with("test-")
-        || file.starts_with("test_")
+        || (file.starts_with("test-") && file.ends_with(".sh"))
 }
 
-fn is_documentation_path(path: &RepoPath) -> bool {
+/// Whether `path` is a non-executable documentation path exempt from production
+/// `touched_production_sources` snapshot requirements in [`verify_chain`].
+pub fn is_documentation_path(path: &RepoPath) -> bool {
     std::path::Path::new(path.as_str())
         .extension()
         .and_then(std::ffi::OsStr::to_str)
@@ -1067,10 +1861,22 @@ enum RsDelim {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RsStrFlavor {
+    allow_high_hex: bool,
+    allow_unicode: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RsTokenKind {
     Ident,
     RawIdent,
-    StringLit,
+    QuotedString {
+        flavor: RsStrFlavor,
+        closed: bool,
+    },
+    RawStringLit,
+    CharLit,
+    UnclosedComment,
     Pound,
     Bang,
     Comma,
@@ -1101,11 +1907,145 @@ impl RsToken {
     }
 }
 
+fn hex_value(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
+        _ => None,
+    }
+}
+
+fn decode_rs_unicode_escape(
+    bytes: &[u8],
+    start: usize,
+    flavor: RsStrFlavor,
+) -> Result<(char, usize), ()> {
+    if !flavor.allow_unicode || bytes.get(start) != Some(&b'{') {
+        return Err(());
+    }
+    let mut idx = start + 1;
+    let mut digits = 0usize;
+    let mut value = 0u32;
+    while let Some(&b) = bytes.get(idx) {
+        if b == b'}' {
+            if digits == 0 {
+                return Err(());
+            }
+            let ch = char::from_u32(value).ok_or(())?;
+            return Ok((ch, idx + 1));
+        }
+        if b == b'_' {
+            idx += 1;
+            continue;
+        }
+        let digit = hex_value(b).ok_or(())?;
+        if digits >= 6 {
+            return Err(());
+        }
+        value = (value << 4) | digit;
+        digits += 1;
+        idx += 1;
+    }
+    Err(())
+}
+
+fn decode_rs_escape(
+    bytes: &[u8],
+    after_slash: usize,
+    flavor: RsStrFlavor,
+) -> Result<(Option<char>, usize), ()> {
+    let Some(&esc) = bytes.get(after_slash) else {
+        return Err(());
+    };
+    match esc {
+        b'\\' => Ok((Some('\\'), after_slash + 1)),
+        b'"' => Ok((Some('"'), after_slash + 1)),
+        b'\'' => Ok((Some('\''), after_slash + 1)),
+        b'n' => Ok((Some('\n'), after_slash + 1)),
+        b'r' => Ok((Some('\r'), after_slash + 1)),
+        b't' => Ok((Some('\t'), after_slash + 1)),
+        b'0' => Ok((Some('\0'), after_slash + 1)),
+        b'\n' | b'\r' => {
+            let mut idx = after_slash;
+            if bytes[idx] == b'\r' {
+                if bytes.get(idx + 1) != Some(&b'\n') {
+                    return Err(());
+                }
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            while matches!(bytes.get(idx), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                idx += 1;
+            }
+            Ok((None, idx))
+        }
+        b'x' => {
+            let hi = bytes.get(after_slash + 1).copied().and_then(hex_value).ok_or(())?;
+            let lo = bytes.get(after_slash + 2).copied().and_then(hex_value).ok_or(())?;
+            let val = u8::try_from((hi << 4) | lo).map_err(|_| ())?;
+            if !flavor.allow_high_hex && val > 0x7f {
+                return Err(());
+            }
+            let ch = if val <= 0x7f { char::from(val) } else { '\u{FFFD}' };
+            Ok((Some(ch), after_slash + 3))
+        }
+        b'u' => {
+            let (ch, next) = decode_rs_unicode_escape(bytes, after_slash + 1, flavor)?;
+            Ok((Some(ch), next))
+        }
+        _ => Err(()),
+    }
+}
+
+fn decode_rs_quoted_string(raw: &str, flavor: RsStrFlavor) -> Result<String, ()> {
+    let body = raw
+        .strip_prefix("b\"")
+        .or_else(|| raw.strip_prefix("c\""))
+        .or_else(|| raw.strip_prefix('"'))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .ok_or(())?;
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let (decoded, next) = decode_rs_escape(bytes, i + 1, flavor)?;
+            if let Some(ch) = decoded {
+                out.push(ch);
+            }
+            i = next;
+        } else {
+            let ch = body[i..].chars().next().ok_or(())?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Ok(out)
+}
+
 fn find_test_env_in_rust(src: &str) -> Option<String> {
     let tokens = tokenize_rust(src);
     let prod = strip_rs_cfg_test_tokens(src, &tokens);
     for tok in prod {
-        if let Some(found) = first_test_env_token(&src[tok.start..tok.end]) {
+        let slice = &src[tok.start..tok.end];
+        if let RsTokenKind::QuotedString { flavor, closed } = tok.kind {
+            if let Some(found) = first_test_env_token(slice) {
+                return Some(found);
+            }
+            if !closed {
+                return Some("<unclosed_rust_string>".to_string());
+            }
+            match decode_rs_quoted_string(slice, flavor) {
+                Ok(decoded) => {
+                    if let Some(found) = first_test_env_token(&decoded) {
+                        return Some(found);
+                    }
+                }
+                Err(()) => return Some("<malformed_rust_string_escape>".to_string()),
+            }
+        } else if let Some(found) = first_test_env_token(slice) {
             return Some(found);
         }
     }
@@ -1160,11 +2100,35 @@ fn try_lex_rs_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
     Some(bytes.len())
 }
 
-fn try_lex_rs_quoted_string(src: &str, bytes: &[u8], start: usize) -> Option<usize> {
-    let idx = if bytes[start] == b'"' {
-        start + 1
-    } else if matches!(bytes.get(start), Some(b'b' | b'c')) && bytes.get(start + 1) == Some(&b'"') {
-        start + 2
+fn try_lex_rs_quoted_string(
+    src: &str,
+    bytes: &[u8],
+    start: usize,
+) -> Option<(RsStrFlavor, bool, usize)> {
+    let (flavor, idx) = if bytes[start] == b'"' {
+        (
+            RsStrFlavor {
+                allow_high_hex: false,
+                allow_unicode: true,
+            },
+            start + 1,
+        )
+    } else if bytes.get(start) == Some(&b'b') && bytes.get(start + 1) == Some(&b'"') {
+        (
+            RsStrFlavor {
+                allow_high_hex: true,
+                allow_unicode: false,
+            },
+            start + 2,
+        )
+    } else if bytes.get(start) == Some(&b'c') && bytes.get(start + 1) == Some(&b'"') {
+        (
+            RsStrFlavor {
+                allow_high_hex: true,
+                allow_unicode: true,
+            },
+            start + 2,
+        )
     } else {
         return None;
     };
@@ -1177,11 +2141,11 @@ fn try_lex_rs_quoted_string(src: &str, bytes: &[u8], start: usize) -> Option<usi
                     .and_then(|rest| rest.chars().next())
                     .map_or(bytes.len(), |ch| i + 1 + ch.len_utf8());
             }
-            b'"' => return Some(i + 1),
+            b'"' => return Some((flavor, true, i + 1)),
             _ => i += 1,
         }
     }
-    Some(bytes.len())
+    Some((flavor, false, bytes.len()))
 }
 
 fn try_lex_rs_char_or_lifetime(
@@ -1208,7 +2172,7 @@ fn try_lex_rs_char_or_lifetime(
         while i < bytes.len() && bytes[i] != b'\'' && bytes[i] != b'\n' {
             i += 1;
         }
-        return (bytes.get(i) == Some(&b'\'')).then_some((RsTokenKind::StringLit, i + 1));
+        return (bytes.get(i) == Some(&b'\'')).then_some((RsTokenKind::CharLit, i + 1));
     }
     if let Some(ch) = src[after..].chars().next()
         && ch != '\''
@@ -1216,7 +2180,7 @@ fn try_lex_rs_char_or_lifetime(
     {
         let next = after + ch.len_utf8();
         if bytes.get(next) == Some(&b'\'') {
-            return Some((RsTokenKind::StringLit, next + 1));
+            return Some((RsTokenKind::CharLit, next + 1));
         }
     }
     if !is_byte {
@@ -1297,17 +2261,22 @@ fn tokenize_rust(src: &str) -> Vec<RsToken> {
                 i = end;
             } else {
                 out.push(RsToken {
-                    kind: RsTokenKind::StringLit,
+                    kind: RsTokenKind::UnclosedComment,
                     start: i,
                     end: bytes.len(),
                 });
                 i = bytes.len();
             }
-        } else if let Some(end) =
-            try_lex_rs_raw_string(bytes, i).or_else(|| try_lex_rs_quoted_string(src, bytes, i))
-        {
+        } else if let Some(end) = try_lex_rs_raw_string(bytes, i) {
             out.push(RsToken {
-                kind: RsTokenKind::StringLit,
+                kind: RsTokenKind::RawStringLit,
+                start: i,
+                end,
+            });
+            i = end;
+        } else if let Some((flavor, closed, end)) = try_lex_rs_quoted_string(src, bytes, i) {
+            out.push(RsToken {
+                kind: RsTokenKind::QuotedString { flavor, closed },
                 start: i,
                 end,
             });
