@@ -573,7 +573,8 @@ fn strip_cfg_test_tokens(tokens: &[Token]) -> Vec<Token> {
             state.index = item_end;
             continue;
         }
-        note_brace(&mut state, &tokens[state.index].kind);
+        let kind = tokens[state.index].kind.clone();
+        note_brace(&mut state, &kind);
         state.out.push(tokens[state.index].clone());
         state.index += 1;
     }
@@ -644,7 +645,7 @@ fn expand_use_subtree(slice: &[Token], prefix: &[String], out: &mut Vec<RefMatch
             .is_some_and(|tok| tok.kind == TokenKind::ColonColon),
     );
     let mut cur = prefix.to_vec();
-    let mut leaf_line = slice.first().map_or(1, |tok| tok.line);
+    let mut leaf_line = slice.first().map_or_else(|| 1, |tok| tok.line);
     while index < slice.len() {
         let tok = &slice[index];
         if tok.kind == TokenKind::Star || tok.is_kw("as") {
@@ -776,7 +777,7 @@ fn list_direct_rs_files(dir: &Path) -> Vec<PathBuf> {
 fn assert_anchor_nonempty(dir: &Path, name: &str) {
     let path = dir.join(name);
     let text =
-        fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
     assert!(
         !text.trim().is_empty(),
         "{} must be non-empty",
