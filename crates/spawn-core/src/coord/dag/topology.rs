@@ -99,8 +99,8 @@ fn check_child(
     if node.layer > plan.budget.max_depth {
         return Err(DagError::BudgetExceeded {
             what: "depth",
-            actual: usize::from(node.layer),
-            limit: usize::from(plan.budget.max_depth),
+            actual: usize::try_from(node.layer).unwrap_or(usize::MAX),
+            limit: usize::try_from(plan.budget.max_depth).unwrap_or(usize::MAX),
         });
     }
     Ok(())
@@ -114,11 +114,11 @@ fn check_fanout(plan: &DagPlan) -> Result<(), DagError> {
             *children.entry(parent).or_insert(0) += 1;
         }
     }
-    for (parent, count) in children {
-        if count > plan.budget.max_fanout {
+    for count in children.values() {
+        if *count > plan.budget.max_fanout {
             return Err(DagError::BudgetExceeded {
                 what: "fanout",
-                actual: count,
+                actual: *count,
                 limit: plan.budget.max_fanout,
             });
         }
@@ -164,42 +164,41 @@ fn topological_order(
     plan: &DagPlan,
     by_id: &BTreeMap<&str, &NodeSpec>,
 ) -> Result<Vec<String>, DagError> {
-    let mut indegree: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut children: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut indegree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut children: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for node in &plan.nodes {
-        indegree.insert(node.id.as_str(), 0);
+        indegree.insert(node.id.clone(), 0);
     }
     for node in &plan.nodes {
         for predecessor in incoming(node, by_id) {
-            *indegree.get_mut(node.id.as_str()).expect("node indexed") += 1;
+            *indegree.get_mut(&node.id).expect("node indexed") += 1;
             children
-                .entry(predecessor.as_str())
+                .entry(predecessor)
                 .or_default()
-                .insert(node.id.as_str());
+                .insert(node.id.clone());
         }
     }
-    let mut ready: BTreeSet<&str> = indegree
+    let mut ready: BTreeSet<String> = indegree
         .iter()
         .filter(|(_, degree)| **degree == 0)
-        .map(|(id, _)| *id)
+        .map(|(id, _)| id.clone())
         .collect();
     let mut order = Vec::with_capacity(plan.nodes.len());
     while let Some(id) = ready.pop_first() {
-        order.push(id.to_owned());
-        for child in children.get(id).into_iter().flatten() {
+        order.push(id.clone());
+        for child in children.get(&id).into_iter().flatten() {
             let degree = indegree.get_mut(child).expect("child indexed");
             *degree -= 1;
             if *degree == 0 {
-                ready.insert(child);
+                ready.insert(child.clone());
             }
         }
     }
     if order.len() < plan.nodes.len() {
         let node_id = indegree
             .iter()
-            .filter(|(_, degree)| **degree > 0)
-            .map(|(id, _)| (*id).to_owned())
-            .next()
+            .find(|(_, degree)| **degree > 0)
+            .map(|(id, _)| id.clone())
             .expect("a node remains when the order is short");
         return Err(DagError::CycleDetected { node_id });
     }
