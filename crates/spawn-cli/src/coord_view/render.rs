@@ -48,7 +48,7 @@ const HEADING: usize = 64;
 /// `text` on one line, cut to at most `room` bytes on a character
 /// boundary (an ellipsis marking a cut).
 fn cut(text: &str, room: usize) -> String {
-    let flat = crate::deliver::one_line(text, usize::MAX);
+    let flat = crate::text_util::one_line(text, usize::MAX);
     if flat.len() <= room {
         return flat;
     }
@@ -102,7 +102,7 @@ fn urgency(task: &ViewTask) -> u8 {
 /// A handoff's outcome in a word.
 fn outcome_word(outcome: &Outcome) -> &'static str {
     match outcome {
-        Outcome::Done => "done",
+        Outcome::Done {} => "done",
         Outcome::Blocked { .. } => "blocked",
         Outcome::Failed { .. } => "failed",
     }
@@ -153,8 +153,9 @@ fn task_line(task: &ViewTask) -> String {
     line
 }
 
-/// The task graph's edges among open tasks: lineage, then dependencies.
-fn edges(tasks: &[&ViewTask]) -> Vec<String> {
+/// The task graph's edges among open tasks: lineage, then dependencies, plus a
+/// summary of the live DAG wave schedule and critical path when available.
+fn edges(tasks: &[&ViewTask], inputs: &ViewInputs) -> Vec<String> {
     let mut lines = Vec::new();
     for task in tasks {
         if let Some(from) = task.predecessor {
@@ -168,6 +169,32 @@ fn edges(tasks: &[&ViewTask]) -> Vec<String> {
         {
             lines.push(format!("#{} waits on #{on} (dependency)", task.id));
         }
+    }
+    if let Some(dag) = super::dag_summary(inputs)
+        && dag.wave_count > 0
+    {
+        let wave0 = dag
+            .waves
+            .first()
+            .map(|ids| {
+                ids.iter()
+                    .take(6)
+                    .map(|id| format!("#{id}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let mut line = format!(
+            "DAG: {} wave(s), max width {}, critical path {}, {} lease conflict(s)",
+            dag.wave_count,
+            dag.max_wave_width,
+            dag.critical_path_len,
+            dag.lease_conflicts.len()
+        );
+        if !wave0.is_empty() {
+            let _ = write!(line, " (wave 0: {wave0})");
+        }
+        lines.push(line);
     }
     lines
 }
@@ -235,7 +262,7 @@ pub(crate) fn render(inputs: &ViewInputs) -> String {
     owner_note_lines.truncate(OWNER_NOTES);
 
     let task_lines: Vec<String> = tasks.iter().map(|task| task_line(task)).collect();
-    let edge_lines = edges(&by_id);
+    let edge_lines = edges(&by_id, inputs);
     let review_lines: Vec<String> = by_id
         .iter()
         .filter(|task| task.state == "reported")

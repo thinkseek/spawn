@@ -37,7 +37,7 @@ use spawn_postgres::{DriftTarget, PendingDrift, PostgresStore};
 
 use super::landing::record;
 use super::{Measured, open_d6};
-use crate::coord_cli::cas::ContextCas;
+use crate::coord_store::cas::ContextCas;
 
 /// The checkpoints this process judged, as (task, `artifact.committed`
 /// event).

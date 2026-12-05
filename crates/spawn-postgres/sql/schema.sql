@@ -7296,13 +7296,19 @@ end $$;
 -- judging the report, and a review would send back the revision it judges.
 -- The first version named no revision.
 drop function if exists spawn_task_review(bigint, boolean, text);
+drop function if exists spawn_task_review(bigint, boolean, text, integer);
 create or replace function spawn_task_review(p_task bigint, p_accept boolean, p_note text,
-                                             p_revision integer default null)
+                                             p_revision integer default null,
+                                             p_by text default null,
+                                             p_handoff_digest text default null,
+                                             p_attestation_signature text default null)
 returns void language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
     v_revision integer;
     v_state text;
+    v_reported_digest text;
+    v_record jsonb;
 begin
     perform spawn_lock_migrate_shared();
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
@@ -7335,15 +7341,58 @@ begin
         raise exception 'task % belongs to a mission its gate alone accepts: it is not reviewed',
                         p_task;
     end if;
+    if coalesce(trim(p_handoff_digest), '') <> '' then
+        select e.kind -> 'detail' -> 'record' ->> 'handoff_digest'
+          into v_reported_digest
+          from spawn_events e
+         where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+           and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
+           and e.kind -> 'detail' -> 'record' ->> 'id' = p_task::text
+         order by e.session_seq desc limit 1;
+        if v_reported_digest is distinct from trim(p_handoff_digest) then
+            raise exception 'task % latest handoff digest % does not match review %',
+                            p_task, coalesce(v_reported_digest, '<none>'), trim(p_handoff_digest);
+        end if;
+    end if;
+    if p_accept and exists (select 1 from coord_contracts where task = p_task) then
+        if coalesce(trim(p_by), '') = ''
+           or coalesce(trim(p_handoff_digest), '') = ''
+           or coalesce(trim(p_attestation_signature), '') = '' then
+            raise exception 'contracted task % cannot be accepted without reviewer identity, handoff digest, and attestation signature',
+                            p_task;
+        end if;
+        if not exists (
+            select 1 from mission_tasks k join mission_missions m on m.id = k.mission_id
+             where k.id = p_task and m.gate is not null
+        ) and exists (
+            select 1
+              from (select contract from coord_contracts where task = p_task order by revision desc limit 1) c,
+                   jsonb_array_elements(c.contract -> 'acceptance') elem
+             where elem ->> 'type' <> 'review'
+        ) then
+            raise exception 'contracted task % requires machine gate acceptance and cannot be accepted without a mission gate',
+                            p_task;
+        end if;
+    end if;
     -- A closed mission, or a retired resident, takes no new work: the
     -- report is accepted (when its mission still lands work) or cancelled.
     if not spawn_task_may_move(p_task, case when p_accept then 'accepted' else 'revise' end) then
         raise exception 'task % belongs to a closed mission or a retired resident: it may not %',
                         p_task, case when p_accept then 'be accepted' else 'be sent back' end;
     end if;
-    perform spawn_control_record(jsonb_build_object(
+    v_record := jsonb_build_object(
         'type', 'task.reviewed', 'id', p_task, 'accepted', p_accept, 'note', p_note,
-        'revision', v_revision));
+        'revision', v_revision);
+    if coalesce(trim(p_by), '') <> '' then
+        v_record := v_record || jsonb_build_object('by', trim(p_by));
+    end if;
+    if coalesce(trim(p_handoff_digest), '') <> '' then
+        v_record := v_record || jsonb_build_object('handoff_digest', trim(p_handoff_digest));
+    end if;
+    if coalesce(trim(p_attestation_signature), '') <> '' then
+        v_record := v_record || jsonb_build_object('attestation_signature', trim(p_attestation_signature));
+    end if;
+    perform spawn_control_record(v_record);
 end $$;
 
 -- A grading record's grade: its rank when it is a wire name (`l1` to
@@ -9709,6 +9758,18 @@ begin
          where k.id = (p_record ->> 'id')::bigint and m.gate is not null) then
         raise exception 'task % is of a mission with no gate: no gate''s acceptance lands it',
                         p_record ->> 'id';
+    end if;
+    if p_record ->> 'type' = 'task.gated' and p_record ->> 'verdict' = 'accepted'
+       and exists (
+        select 1 from coord_contracts cc where cc.task = (p_record ->> 'id')::bigint) then
+        if coalesce(trim(p_record ->> 'verifier'), '') = ''
+           or coalesce(trim(p_record ->> 'verifier_digest'), '') = ''
+           or coalesce(trim(p_record ->> 'handoff_digest'), '') = ''
+           or coalesce(trim(p_record ->> 'handoff_commit'), '') = ''
+           or coalesce(trim(p_record ->> 'attestation_signature'), '') = '' then
+            raise exception 'contracted task % cannot accept gate verdict without verifier, verifier_digest, handoff_digest, handoff_commit, and attestation_signature',
+                            p_record ->> 'id';
+        end if;
     end if;
     -- A landing moves the baseline of the other missions on its source
     -- whose baseline was its `from` (they saw the same main), never a halted
@@ -15715,7 +15776,7 @@ begin
     foreach v_function in array array[
         'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
         'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text)',
-        'spawn_task_review(bigint, boolean, text, integer)',
+        'spawn_task_review(bigint, boolean, text, integer, text, text, text)',
         'spawn_task_cancel(bigint)', 'spawn_task_reissue(bigint, jsonb)',
         'spawn_task_restart(bigint, text)', 'spawn_task_reassign(bigint, text)',
         'spawn_task_restart_as(bigint, text, text, text)', 'spawn_task_reassign_as(bigint, text, text, text)',
@@ -15778,7 +15839,7 @@ begin
     foreach v_function in array array[
         'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
         'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text)',
-        'spawn_task_review(bigint, boolean, text, integer)',
+        'spawn_task_review(bigint, boolean, text, integer, text, text, text)',
         'spawn_task_cancel(bigint)', 'spawn_task_restart(bigint, text)',
         'spawn_task_reassign(bigint, text)', 'spawn_resident_propose(text, text, text)',
         'spawn_resident_retire(text)', 'spawn_task_stages(bigint)',
@@ -16434,6 +16495,12 @@ language sql stable security definer as $$
            and x.r ->> 'project' = p_project
            and (x.r ->> 'revision' is null
                 or (x.r ->> 'revision')::integer = t.revisions)
+           and (not exists (select 1 from coord_contracts cc where cc.task = p_task_id)
+                or (coalesce(trim(x.r ->> 'verifier'), '') <> ''
+                    and coalesce(trim(x.r ->> 'verifier_digest'), '') <> ''
+                    and coalesce(trim(x.r ->> 'handoff_digest'), '') <> ''
+                    and coalesce(trim(x.r ->> 'handoff_commit'), '') <> ''
+                    and coalesce(trim(x.r ->> 'attestation_signature'), '') <> ''))
     )
 $$;
 

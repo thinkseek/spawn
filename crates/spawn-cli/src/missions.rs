@@ -159,7 +159,7 @@ pub(crate) const USAGE: &str = "usage:
        off). With nothing covering it, it is assigned on --model default, saying so
        (routing_fallback); a resident task, or one made from an objective, stays on --model.
        --model keeps the catalog out, and is refused with --difficulty or --preset)
-  spawn task accept --id N [--revision R]
+  spawn task accept --id N [--revision R] [--by <name>] [--signing-key <path>] [--cas-dir <dir>]
   spawn task reject --id N [--revision R] --note <what to fix>
       (R: the report's revision as read; refused once the task has moved on. A task routed
        through the grading catalog whose rework steps up past its preset's grade (an l1 task
@@ -259,7 +259,7 @@ fn landing(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value
     {
         return Err(format!("--deployed is a full commit id, not '{commit}'"));
     }
-    let (_, main) = crate::integrate::source_head(&source)?;
+    let (_, main) = crate::sources::source_head(&source)?;
     let mut read = store
         .main_landing(&source, &main, deployed.as_deref())
         .map_err(|error| error.to_string())?;
@@ -338,7 +338,7 @@ pub(crate) fn hold_source(
     let lock = store
         .source_hold_lock(source)
         .map_err(|error| error.to_string())?;
-    let (_, main) = crate::integrate::source_head(source)?;
+    let (_, main) = crate::sources::source_head(source)?;
     let held = store
         .source_hold(source, &main, bound, reason)
         .map_err(|error| error.to_string())?;
@@ -1129,6 +1129,235 @@ pub(crate) fn route_notes(
         ));
     }
     notes
+}
+
+/// `spawn task accept`: attribute the reviewer, attach a cryptographic Ed25519
+/// attestation when `--signing-key` / `SPAWN_REVIEW_SIGNING_KEY_FILE` is provided,
+/// and bind the acceptance to the task's latest sealed handoff digest.
+fn accept(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+    let task = id(flags, "id")?;
+    let rev = revision(flags)?;
+    let by = flags
+        .get("by")
+        .or_else(|| crate::config::env_value("USER"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let key_path = flags
+        .get("signing-key")
+        .or_else(|| crate::config::env_value("SPAWN_REVIEW_SIGNING_KEY_FILE"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cas_dir = flags.get("cas-dir");
+    if let Some(key_path) = key_path {
+        let reviewer = by.ok_or("--by NAME is required when USER is unset")?;
+        return accept_signed(
+            store,
+            task,
+            rev,
+            &reviewer,
+            std::path::Path::new(&key_path),
+            cas_dir.as_deref(),
+        );
+    }
+    if store
+        .task_contract_held(task)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err(format!(
+            "contracted task {task} requires --signing-key or SPAWN_REVIEW_SIGNING_KEY_FILE"
+        ));
+    }
+    match by {
+        Some(reviewer) => {
+            let handoff_digest = store
+                .task_signing_context(task)
+                .ok()
+                .flatten()
+                .map(|ctx| ctx.handoff_digest.to_string());
+            store
+                .task_review_attributed(
+                    task,
+                    true,
+                    "",
+                    rev,
+                    spawn_postgres::ReviewAttribution {
+                        by: &reviewer,
+                        handoff_digest: handoff_digest.as_deref(),
+                        attestation_signature: None,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        None => store
+            .task_review(task, true, "", rev)
+            .map_err(|error| error.to_string())?,
+    }
+    Ok(json!({ "task": task, "accepted": true }))
+}
+
+fn encode_review_statement_bytes(
+    ctx: &spawn_postgres::TaskSigningContext,
+    reviewer: &str,
+    evidence_digest: spawn_core::coord::Sha256,
+    merkle_changes: &[spawn_core::coord::MerkleFileChange],
+    use_dual_review: bool,
+) -> Result<Vec<u8>, String> {
+    use spawn_core::coord::{
+        AttestationKind, AttestationStatement, BaseRef, ResultMerge, ReviewAttestationStatement,
+        Text, attestation_statement_bytes, merkle_changes_digest,
+        review_attestation_statement_bytes,
+    };
+
+    let producer = Text::new(&ctx.producer)
+        .map_err(|error| format!("producer identity {:?}: {error}", ctx.producer))?;
+    let reviewer_text =
+        Text::new(reviewer).map_err(|error| format!("reviewer identity {reviewer:?}: {error}"))?;
+    let handoff_ref = BaseRef {
+        commit: ctx.handoff.commit.clone(),
+        snapshot: ctx.handoff_snapshot,
+    };
+    if use_dual_review {
+        let statement = ReviewAttestationStatement {
+            contract: ctx.held.digest,
+            handoff: ctx.handoff_digest,
+            producer,
+            handoff_ref,
+            acceptance: ctx.held.contract.acceptance.clone(),
+            reviewer: reviewer_text,
+            evidence_digest,
+        };
+        return review_attestation_statement_bytes(&statement).map_err(|error| error.to_string());
+    }
+    let result_merge = if ctx.handoff_base == ctx.held.contract.base {
+        ResultMerge::Direct {}
+    } else {
+        ResultMerge::Rebased {
+            judged_base: ctx.handoff_base.clone(),
+        }
+    };
+    let statement = AttestationStatement {
+        contract: ctx.held.digest,
+        handoff: ctx.handoff_digest,
+        producer,
+        result: handoff_ref,
+        result_merge,
+        acceptance: ctx.held.contract.acceptance.clone(),
+        merkle_changes_digest: merkle_changes_digest(merkle_changes),
+        signer: reviewer_text,
+        kind: AttestationKind::Review { evidence_digest },
+    };
+    attestation_statement_bytes(&statement).map_err(|error| error.to_string())
+}
+
+fn sign_review_attestation(
+    ctx: &spawn_postgres::TaskSigningContext,
+    task: i64,
+    reviewer: &str,
+    key: &spawn_node_proto::SigningKey,
+    cas_dir: Option<&str>,
+) -> Result<(String, String), String> {
+    use spawn_core::coord::Acceptance;
+
+    if reviewer.trim().eq_ignore_ascii_case(ctx.producer.trim()) {
+        return Err(format!(
+            "self-review refused: reviewer {reviewer:?} matches task {task} producer {:?}",
+            ctx.producer
+        ));
+    }
+    let has_review = ctx
+        .held
+        .contract
+        .acceptance
+        .iter()
+        .any(|item| matches!(item, Acceptance::Review {}));
+    if !has_review {
+        return Err(format!(
+            "task {task} contract has no Review acceptance criterion"
+        ));
+    }
+    let has_machine = ctx
+        .held
+        .contract
+        .acceptance
+        .iter()
+        .any(|item| !matches!(item, Acceptance::Review {}));
+    let cas_root = crate::coord_store::cas::ContextCas::locate(cas_dir)?;
+    let cas = crate::coord_store::keys::open_existing_d6_cas(&cas_root)?;
+    let merkle_changes = crate::coord_store::keys::compute_d6_merkle_changes(
+        &cas,
+        &ctx.handoff_base_tree,
+        &ctx.handoff_tree,
+    )?;
+    let merkle_paths: std::collections::BTreeSet<spawn_core::coord::RepoPath> = merkle_changes
+        .iter()
+        .map(|change| change.path().clone())
+        .collect();
+    if merkle_paths != ctx.handoff.touched {
+        return Err(format!(
+            "task {task} D6 Merkle diff paths do not match sealed handoff.touched"
+        ));
+    }
+    let handoff_str = ctx.handoff_digest.to_string();
+    let pre_sig = json!({
+        "type": "task.reviewed",
+        "id": task,
+        "accepted": true,
+        "note": "",
+        "revision": ctx.revisions,
+        "by": reviewer,
+        "handoff_digest": handoff_str,
+    });
+    let evidence_digest = spawn_postgres::evidence_record_digest("task.reviewed", &pre_sig)
+        .map_err(|error| error.to_string())?;
+    let msg = encode_review_statement_bytes(
+        ctx,
+        reviewer,
+        evidence_digest,
+        &merkle_changes,
+        has_machine || ctx.has_mission_gate,
+    )?;
+    Ok((handoff_str, key.sign_b64u(&msg)))
+}
+
+fn accept_signed(
+    store: &spawn_postgres::PostgresStore,
+    task: i64,
+    rev: Option<i32>,
+    reviewer: &str,
+    key_path: &std::path::Path,
+    cas_dir: Option<&str>,
+) -> Result<Value, String> {
+    if reviewer.trim().is_empty() {
+        return Err("reviewer identity cannot be empty".to_string());
+    }
+    let key = crate::coord_store::keys::load_signing_key(key_path)?;
+    let ctx = store
+        .task_signing_context(task)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("task {task} has no contract or sealed handoff to sign"))?;
+    if rev.is_some_and(|given| given != ctx.revisions) {
+        return Err(format!(
+            "task {task} is at revision {}, not {}: read its report again",
+            ctx.revisions,
+            rev.unwrap_or_default()
+        ));
+    }
+    let (handoff_str, sig) = sign_review_attestation(&ctx, task, reviewer, &key, cas_dir)?;
+    store
+        .task_review_attributed(
+            task,
+            true,
+            "",
+            Some(ctx.revisions),
+            spawn_postgres::ReviewAttribution {
+                by: reviewer,
+                handoff_digest: Some(&handoff_str),
+                attestation_signature: Some(&sig),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(json!({ "task": task, "accepted": true, "by": reviewer }))
 }
 
 /// `spawn task reject`: send the task back, rerouting its rework when it
@@ -1980,8 +2209,8 @@ fn episodes_cmd(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<
     // From the replay checkpoint kept in the context store, when there is
     // one: only the records after it are read (the parity check above
     // always folds the whole stream).
-    let (episodes, summary) = match crate::coord_cli::cas::ContextCas::locate(None)
-        .and_then(|dir| crate::coord_cli::cas::ContextCas::open(&dir))
+    let (episodes, summary) = match crate::coord_store::cas::ContextCas::locate(None)
+        .and_then(|dir| crate::coord_store::cas::ContextCas::open(&dir))
     {
         Ok(cas) => {
             let (episodes, summary, _) = store
@@ -2058,7 +2287,7 @@ fn add(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<i64, Stri
 /// Refuses a local source (an absolute path) whose `HEAD` names no commit
 /// while it holds branches: a bare repository made with another default
 /// branch (`HEAD` at `refs/heads/master`, only `main` pushed). Every task
-/// would later fail on "`<source>` has no HEAD" ([`crate::integrate::source_head`]),
+/// would later fail on "`<source>` has no HEAD" ([`crate::sources::source_head`]),
 /// so `mission add` says it once, with the repair. A source that holds no
 /// branch yet (nothing pushed) is accepted: it is a new project's, and so is
 /// one git cannot read here, or a remote one, as before. The error names
@@ -2394,13 +2623,7 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
                 |flags, place| assign_placing(&store, flags, place),
             )?),
         },
-        "accept" => {
-            let task = id(&flags, "id")?;
-            store
-                .task_review(task, true, "", revision(&flags)?)
-                .map_err(err)?;
-            print(&json!({ "task": task, "accepted": true }));
-        }
+        "accept" => print(&accept(&store, &flags)?),
         "reject" => print(&reject(&store, &flags)?),
         "cancel" => {
             let task = id(&flags, "id")?;

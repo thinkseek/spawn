@@ -781,7 +781,7 @@ impl PythonGraph<'_> {
             }
             let declared_units = py_unit
                 .manifest
-                .dependencies
+                .prod_dependencies
                 .iter()
                 .filter(|dep| {
                     names.contains(dep.as_str()) && Some(format!("py:{dep}")) != py_unit.id

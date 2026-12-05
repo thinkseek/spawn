@@ -35,7 +35,7 @@ pub(super) fn stale_on_main_move(main: &str, now: &str, found: &str, reason: &st
     let said = if reason.is_empty() {
         String::new()
     } else {
-        format!(" ({})", crate::deliver::one_line(reason, 300))
+        format!(" ({})", crate::text_util::one_line(reason, 300))
     };
     json!({"type": "task.gated", "verdict": "stale", "base": main, "main_now": now,
     "found": found,

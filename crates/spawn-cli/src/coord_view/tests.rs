@@ -366,3 +366,23 @@ fn view_inputs_json_without_owner_notes_still_deserializes() {
     assert!(empty.text.contains("Already told the owner (0 of 0):"));
     assert!(footer(&empty.text).contains("0 owner note(s)"));
 }
+
+#[test]
+fn coordinator_view_projects_live_dag_waves_and_critical_path() {
+    let small = CoordinatorView::of(&inputs(&store_json(3)));
+    assert!(
+        small
+            .text
+            .contains("DAG: 1 wave(s), max width 3, critical path 1, 0 lease conflict(s)"),
+        "{}",
+        small.text
+    );
+    let larger = CoordinatorView::of(&inputs(&store_json(6)));
+    assert!(
+        larger
+            .text
+            .contains("DAG: 2 wave(s), max width 5, critical path 2, 0 lease conflict(s)"),
+        "{}",
+        larger.text
+    );
+}

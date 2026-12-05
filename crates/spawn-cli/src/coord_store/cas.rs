@@ -6,8 +6,8 @@
 //! the record's own; an open task's records are pinned under
 //! `pins/context/task-<id>` ([`ContextCas::pin_task`]) and unpinned when it
 //! closes. Nothing here touches the D6 `tree` or `blob` namespaces: a
-//! record that is evicted is written again from the log
-//! ([`super::show`]).
+//! record that is evicted is rebuilt from the control log (e.g. via
+//! `spawn context show`).
 
 #[cfg(test)]
 use std::collections::BTreeSet;

@@ -1276,3 +1276,109 @@ fn js_ts_sources_and_their_manifests_are_read_and_nothing_else() {
     );
     assert!(!wants("README.md") && !wants("web/index.html") && !wants("a/data.json"));
 }
+
+#[test]
+fn dev_dependencies_are_excluded_from_declared_units_and_prod_edges() {
+    let graph = build_from_table(&[
+        (
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"fx-core\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\nfx-app = { path = \"../app\" }\n",
+        ),
+        ("crates/core/src/lib.rs", "pub fn core_api() -> u32 { 1 }\n"),
+        (
+            "crates/core/tests/it.rs",
+            "use fx_app::app_api;\n#[test]\nfn check() { assert_eq!(app_api(), 2); }\n",
+        ),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"fx-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfx-core = { path = \"../core\" }\n",
+        ),
+        (
+            "crates/app/src/lib.rs",
+            "pub fn app_api() -> u32 { fx_core::core_api() + 1 }\n",
+        ),
+    ]);
+
+    let core_unit = graph
+        .units
+        .iter()
+        .find(|u| u.id == "cargo:fx-core")
+        .expect("core unit");
+    assert!(
+        core_unit.declared_units.is_empty(),
+        "dev-dependencies must stay out of Unit::declared_units: {:?}",
+        core_unit.declared_units
+    );
+    let app_unit = graph
+        .units
+        .iter()
+        .find(|u| u.id == "cargo:fx-app")
+        .expect("app unit");
+    assert_eq!(app_unit.declared_units, vec!["cargo:fx-core".to_string()]);
+
+    let prod_core_to_app: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|e| {
+            e.from.starts_with("crates/core/") && e.to.starts_with("crates/app/") && e.scope == Prod
+        })
+        .collect();
+    assert!(
+        prod_core_to_app.is_empty(),
+        "dev-dependency edges must never appear as Scope::Prod: {prod_core_to_app:?}"
+    );
+    assert!(
+        graph.edges.iter().any(|e| {
+            e.from == "crates/core/tests/it.rs"
+                && e.to == "crates/app/src/lib.rs"
+                && e.scope == Test
+        }),
+        "integration tests may still resolve dev-dependencies as Scope::Test"
+    );
+}
+
+#[test]
+fn rust_test_filenames_classify_as_test_even_without_cfg_test() {
+    let graph = build_from_table(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx-testfiles\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod helper;\nmod unit_tests;\nmod unit_test;\nmod tests;\n",
+        ),
+        ("src/helper.rs", "pub fn ok() {}\n"),
+        (
+            "src/unit_tests.rs",
+            "use crate::helper::ok;\npub fn t() { ok(); }\n",
+        ),
+        (
+            "src/unit_test.rs",
+            "use crate::helper::ok;\npub fn t() { ok(); }\n",
+        ),
+        (
+            "src/tests.rs",
+            "use crate::helper::ok;\npub fn t() { ok(); }\n",
+        ),
+    ]);
+
+    for test_path in ["src/unit_tests.rs", "src/unit_test.rs", "src/tests.rs"] {
+        assert_eq!(
+            graph.files[test_path].class,
+            FileClass::Test,
+            "{test_path} must be FileClass::Test"
+        );
+        assert_eq!(
+            edge(&graph, "src/lib.rs", test_path, Mod)[0].scope,
+            Test,
+            "mod edge into {test_path} must have Scope::Test"
+        );
+        assert_eq!(
+            edge(&graph, test_path, "src/helper.rs", Use)[0].scope,
+            Test,
+            "edges from {test_path} must have Scope::Test"
+        );
+    }
+    assert_eq!(graph.files["src/helper.rs"].class, FileClass::Source);
+}

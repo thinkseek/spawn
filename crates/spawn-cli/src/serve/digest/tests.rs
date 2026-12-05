@@ -41,6 +41,7 @@ fn parts() -> Parts {
             {"text": "deploy ffc9fe7", "at_ms": 5, "settled": false},
             {"text": "review T12", "at_ms": 4, "settled": true},
         ]),
+        coord_view_inputs: None,
         warnings: vec!["digest: something".to_string()],
     }
 }
@@ -138,6 +139,41 @@ fn empty_parts_still_make_a_digest() {
     assert_eq!(digest["fleet"]["sessions"], 0);
     assert_eq!(digest["missions"], json!([]));
     assert_eq!(digest["nodes"], json!([]));
+    assert!(digest["dag"].is_null());
     let text = digest["digest_text"].as_str().expect("text");
     assert!(text.contains("### Pending approvals (0)"), "{text}");
+}
+
+#[test]
+fn coordination_dag_inputs_populate_digest_dag_and_markdown() {
+    let mut p = parts();
+    p.coord_view_inputs = Some(json!({
+        "tasks": [
+            {
+                "id": 1,
+                "mission": 7,
+                "state": "delivered",
+                "session_id": "s1",
+                "leases": [{"kind": "dir", "path": "crates/a", "mode": "exclusive"}]
+            },
+            {
+                "id": 2,
+                "mission": 7,
+                "state": "assigned",
+                "session_id": "s2",
+                "predecessor": 1,
+                "leases": [{"kind": "dir", "path": "crates/b", "mode": "exclusive"}]
+            }
+        ]
+    }));
+    let digest = compose(&p, 100);
+    assert_eq!(digest["dag"]["node_count"], 2);
+    assert_eq!(digest["dag"]["wave_count"], 2);
+    assert_eq!(digest["dag"]["critical_path_len"], 2);
+    let text = digest["digest_text"].as_str().expect("text");
+    assert!(text.contains("### Coordination DAG"), "{text}");
+    assert!(
+        text.contains("- 2 node(s), 2 wave(s) (max width 1), critical path 2, 0 lease conflict(s)"),
+        "{text}"
+    );
 }

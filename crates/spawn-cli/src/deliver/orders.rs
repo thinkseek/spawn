@@ -237,7 +237,8 @@ pub(crate) fn next_due(work: &Work, rows: &[Facts], now_ms: i64) -> Option<i64> 
 pub(crate) fn next_up(work: &Work) -> BTreeSet<i64> {
     let blocked = work.blocked();
     let mut turns = Turns::new(work);
-    work.tasks
+    let mut eligible: BTreeSet<i64> = work
+        .tasks
         .iter()
         .filter(|task| matches!(task.state, TaskState::Assigned | TaskState::Revise))
         // Placed on a node by its mission (Phase 3): its first delivery is
@@ -250,7 +251,62 @@ pub(crate) fn next_up(work: &Work) -> BTreeSet<i64> {
         // A paused mission's task waits for the owner's resume.
         .filter(|task| !work.paused(task.mission_id))
         .map(|task| task.id)
-        .collect()
+        .collect();
+
+    filter_contracted_wave_frontier(work, &mut eligible);
+    eligible
+}
+
+/// Gate ready `Assigned` contracted tasks through `coord_store::dag::wave_ready_assigned`
+/// so only conflict-free wave-0 tasks enter delivery together per source.
+fn filter_contracted_wave_frontier(work: &Work, eligible: &mut BTreeSet<i64>) {
+    let mut active_and_waiting: Vec<(&TaskRow, Vec<spawn_core::coord::FileLockLease>, bool, bool)> =
+        Vec::new();
+    let mut has_assigned_candidate = false;
+
+    for task in &work.tasks {
+        let Some(held) = &task.contract else {
+            continue;
+        };
+        if task.is_finished() {
+            continue;
+        }
+        let in_flight = task.state != TaskState::Assigned;
+        let candidate_assigned = task.state == TaskState::Assigned && eligible.contains(&task.id);
+        if !in_flight && !candidate_assigned {
+            continue;
+        }
+        if candidate_assigned {
+            has_assigned_candidate = true;
+        }
+        let leases = held.contract.leases.iter().cloned().collect();
+        active_and_waiting.push((task, leases, in_flight, candidate_assigned));
+    }
+
+    if !has_assigned_candidate {
+        return;
+    }
+
+    let wave_items: Vec<crate::coord_store::dag::WaveCandidate<'_>> = active_and_waiting
+        .iter()
+        .filter_map(|(task, leases, in_flight, candidate_assigned)| {
+            let held = task.contract.as_ref()?;
+            Some(crate::coord_store::dag::WaveCandidate {
+                id: task.id,
+                source: held.contract.source.as_str(),
+                base_commit: &held.contract.base.commit,
+                leases,
+                in_flight: *in_flight,
+                candidate_assigned: *candidate_assigned,
+            })
+        })
+        .collect();
+    let allowed = crate::coord_store::dag::wave_ready_assigned(&wave_items);
+    for (task, _, _, candidate_assigned) in &active_and_waiting {
+        if *candidate_assigned && !allowed.contains(&task.id) {
+            eligible.remove(&task.id);
+        }
+    }
 }
 
 /// Delivery orders for the current facts: a task's delivery, its retry

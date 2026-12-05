@@ -826,12 +826,13 @@ usage: spawn features scan|check [--root <dir>] [--registry <file>] [--json]
        check options: [--deps report|enforce] [--purity report|enforce] [--policy <file>]
        spawn features associate --path <file> --feature <id> [--feature <id>]... [--root <dir>] [--registry <file>] [--json]
        spawn features graph [--root <dir>] [--registry <file>] [--level file|unit|feature] [--from <id|path>] [--to <id|path>] [--feature <id>] [--json]
+       spawn features plan-waves [--root <dir>] [--registry <file>] [--json]
        additional subcommands:
          generate [--root <dir>] [--registry <file>] [--apply] [--force] [--json]
          sync [--root <dir>] [--registry <file>] [--apply] [--policy <file>] [--json]
          landings [--root <dir>] [--registry <file>] [--out <file>]   (each card's first-parent commits of HEAD, for a release)";
 
-/// Entrypoint for `spawn features <scan|associate|check|graph|generate|sync|landings>`.
+/// Entrypoint for `spawn features <scan|associate|check|graph|plan-waves|generate|sync|landings>`.
 pub fn command(args: &[String]) -> Result<i32, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(USAGE.to_string());
@@ -841,11 +842,12 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         "check" => cmd_check(rest),
         "associate" => cmd_associate(rest),
         "graph" => cmd_graph(rest),
+        "plan-waves" => cmd_plan_waves(rest),
         "generate" => cmd_generate(rest),
         "sync" => cmd_sync(rest),
         "landings" => cmd_landings(rest),
         other => Err(format!(
-            "unknown features subcommand {other:?}; expected scan, check, associate, graph, generate, sync, or landings"
+            "unknown features subcommand {other:?}; expected scan, check, associate, graph, plan-waves, generate, sync, or landings"
         )),
     }
 }
@@ -1838,6 +1840,156 @@ fn cmd_graph(args: &[String]) -> Result<i32, String> {
         println!("{text}");
     } else {
         print_graph_human(&opts, &payload, build_ms);
+    }
+    Ok(0)
+}
+
+const PLAN_WAVES_USAGE: &str =
+    "usage: spawn features plan-waves [--root <dir>] [--registry <file>] [--json]";
+
+fn dag_metrics_for_production_tree(
+    registry: &FeatureRegistry,
+    tree: &feature_deps::ProductionDependencyTree,
+) -> (Option<usize>, Option<usize>) {
+    use spawn_core::coord::dag::{
+        DAG_SCHEMA_VERSION, DagBudget, DagPlan, MAX_DAG_DEPTH, MAX_DAG_FANOUT, MAX_DAG_NODES,
+        MAX_DAG_REWORK, NodeKind, NodeSpec, plan_waves,
+    };
+    use spawn_core::id::CommitId;
+
+    if !tree.cycle_nodes.is_empty()
+        || registry.features.is_empty()
+        || registry.features.len() + 1 > MAX_DAG_NODES
+    {
+        return (None, None);
+    }
+    let Ok(base_commit) = CommitId::new("0000000000000000000000000000000000000000") else {
+        return (None, None);
+    };
+    let mut deps_map: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for edge in &tree.edges {
+        deps_map
+            .entry(edge.from.as_str())
+            .or_default()
+            .push(edge.to.clone());
+    }
+    let feature_nodes: Vec<NodeSpec> = registry
+        .features
+        .iter()
+        .map(|feat| NodeSpec {
+            id: feat.id.clone(),
+            parent: Some("feature-root".to_string()),
+            layer: 1,
+            kind: NodeKind::LeafUnit,
+            depends_on: deps_map.remove(feat.id.as_str()).unwrap_or_default(),
+            leases: Vec::new(),
+            base_commit: base_commit.clone(),
+        })
+        .collect();
+    let mut nodes = vec![NodeSpec {
+        id: "feature-root".to_string(),
+        parent: None,
+        layer: 0,
+        kind: NodeKind::ContractRoot,
+        depends_on: Vec::new(),
+        leases: Vec::new(),
+        base_commit: base_commit.clone(),
+    }];
+    if feature_nodes.len() <= MAX_DAG_FANOUT {
+        nodes.extend(feature_nodes);
+    } else {
+        let shard_count = feature_nodes.len().div_ceil(MAX_DAG_FANOUT);
+        if 1 + shard_count + feature_nodes.len() > MAX_DAG_NODES {
+            return (None, None);
+        }
+        for (idx, chunk) in feature_nodes.chunks(MAX_DAG_FANOUT).enumerate() {
+            let shard_id = format!("shard-{idx:03}");
+            nodes.push(NodeSpec {
+                id: shard_id.clone(),
+                parent: Some("feature-root".to_string()),
+                layer: 1,
+                kind: NodeKind::DomainCore,
+                depends_on: Vec::new(),
+                leases: Vec::new(),
+                base_commit: base_commit.clone(),
+            });
+            for mut node in chunk.iter().cloned() {
+                node.parent = Some(shard_id.clone());
+                node.layer = 2;
+                nodes.push(node);
+            }
+        }
+    }
+    let plan = DagPlan {
+        schema_version: DAG_SCHEMA_VERSION.to_string(),
+        plan_id: "feature-map-waves".to_string(),
+        root_base: base_commit,
+        budget: DagBudget {
+            max_depth: MAX_DAG_DEPTH,
+            max_fanout: MAX_DAG_FANOUT,
+            max_nodes: MAX_DAG_NODES,
+            max_rework: MAX_DAG_REWORK,
+        },
+        nodes,
+    };
+    match plan_waves(&plan) {
+        Ok(schedule) => (Some(schedule.wave_count), Some(schedule.critical_path_len)),
+        Err(_) => (None, None),
+    }
+}
+
+/// `spawn features plan-waves`: compute bottom-up verification waves over
+/// `ProductionOnly` feature dependencies (excluding all test-only edges).
+fn cmd_plan_waves(args: &[String]) -> Result<i32, String> {
+    let flags = crate::Flags::parse_with_switches(args, &["json"])
+        .map_err(|error| format!("{error}\n{PLAN_WAVES_USAGE}"))?;
+    if let Some(unknown) = flags
+        .names()
+        .find(|name| !["root", "registry"].contains(name))
+    {
+        return Err(format!("unexpected flag --{unknown}\n{PLAN_WAVES_USAGE}"));
+    }
+    let root = flags.get("root").map_or_else(default_root, PathBuf::from);
+    let registry_path = flags
+        .get("registry")
+        .map_or_else(|| default_registry_path(&root), PathBuf::from);
+    let json_out = flags.switch("json");
+    let registry = load_registry(&registry_path)?;
+    let (code_graph, _) = build_code_graph(&root, &registry.boundary)?;
+    let tree = feature_deps::production_dependency_tree(&code_graph, &registry);
+    let (dag_wave_count, dag_critical_path_len) = dag_metrics_for_production_tree(&registry, &tree);
+
+    let payload = json!({
+        "schema_version": 1,
+        "project": registry.boundary.project_name,
+        "root": root.display().to_string(),
+        "registry_path": registry_path.display().to_string(),
+        "feature_count": registry.features.len(),
+        "excluded_test_edges": tree.excluded_test_edges,
+        "production_edges": tree.edges,
+        "waves": tree.waves,
+        "cycle_nodes": tree.cycle_nodes,
+        "dag_wave_count": dag_wave_count,
+        "dag_critical_path_len": dag_critical_path_len,
+    });
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else {
+        println!(
+            "production feature waves ({}) — features={} prod_edges={} excluded_test_edges={} waves={} cycles={}",
+            registry.boundary.project_name,
+            registry.features.len(),
+            tree.edges.len(),
+            tree.excluded_test_edges,
+            tree.waves.len(),
+            tree.cycle_nodes.len(),
+        );
+        for (idx, wave) in tree.waves.iter().enumerate() {
+            println!("  wave {idx}: {}", wave.join(", "));
+        }
     }
     Ok(0)
 }

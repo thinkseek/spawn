@@ -995,9 +995,9 @@ pub(crate) struct PackageJson {
     pub types: Option<String>,
     /// `bin` targets (a string, or each value of an object).
     pub bin: Vec<String>,
-    /// Every package named in `dependencies`, `devDependencies`,
-    /// `peerDependencies` and `optionalDependencies`.
-    pub dependencies: Vec<String>,
+    /// Production-only dependencies (`dependencies`, `peerDependencies`,
+    /// `optionalDependencies`), excluding `devDependencies`.
+    pub prod_dependencies: Vec<String>,
 }
 
 fn json_string(value: &Json, key: &str) -> Option<String> {
@@ -1018,19 +1018,16 @@ pub(crate) fn read_package_json(text: &str) -> Result<PackageJson, String> {
             .collect(),
         _ => Vec::new(),
     };
-    let mut dependencies = Vec::new();
-    for table in [
-        "dependencies",
-        "devDependencies",
-        "peerDependencies",
-        "optionalDependencies",
-    ] {
+    let mut prod_dependencies = Vec::new();
+    for table in ["dependencies", "peerDependencies", "optionalDependencies"] {
         if let Some(Json::Obj(entries)) = value.get(table) {
-            dependencies.extend(entries.iter().map(|(name, _)| name.clone()));
+            for (name, _) in entries {
+                prod_dependencies.push(name.clone());
+            }
         }
     }
-    dependencies.sort();
-    dependencies.dedup();
+    prod_dependencies.sort();
+    prod_dependencies.dedup();
     Ok(PackageJson {
         name: json_string(&value, "name").filter(|name| !name.is_empty()),
         exports: value.get("exports").cloned(),
@@ -1039,7 +1036,7 @@ pub(crate) fn read_package_json(text: &str) -> Result<PackageJson, String> {
         module: json_string(&value, "module"),
         types: json_string(&value, "types").or_else(|| json_string(&value, "typings")),
         bin,
-        dependencies,
+        prod_dependencies,
     })
 }
 
@@ -1207,8 +1204,10 @@ pub(crate) struct PyProjectManifest {
     /// Entry-point module paths named by `[project.scripts]`,
     /// `[project.gui-scripts]`, and `[tool.poetry.scripts]`.
     pub script_modules: Vec<String>,
-    /// PEP 503 normalized dependency distribution names.
-    pub dependencies: Vec<String>,
+    /// Production-only PEP 503 normalized dependency distribution names
+    /// (`[project].dependencies` and `[tool.poetry].dependencies`), excluding
+    /// dev/test dependency groups and optional extras.
+    pub prod_dependencies: Vec<String>,
 }
 
 /// Normalize a Python distribution name per PEP 503: lowercase ASCII and
@@ -1295,26 +1294,11 @@ fn read_pyproject_project(root: &Table, manifest: &mut PyProjectManifest) {
             }
         }
         if let Some(Value::Array(deps)) = project.get("dependencies") {
-            push_pep508_array(deps, &mut manifest.dependencies);
-        }
-        if let Some(Value::Table(opt)) = project.get("optional-dependencies") {
-            for val in opt.values() {
-                if let Value::Array(deps) = val {
-                    push_pep508_array(deps, &mut manifest.dependencies);
-                }
-            }
+            push_pep508_array(deps, &mut manifest.prod_dependencies);
         }
         for key in ["scripts", "gui-scripts"] {
             if let Some(Value::Table(scripts)) = project.get(key) {
                 push_script_targets(scripts, &mut manifest.script_modules);
-            }
-        }
-    }
-
-    if let Some(Value::Table(groups)) = root.get("dependency-groups") {
-        for val in groups.values() {
-            if let Value::Array(items) = val {
-                push_pep508_array(items, &mut manifest.dependencies);
             }
         }
     }
@@ -1407,27 +1391,11 @@ fn read_pyproject_poetry(tool: &Table, manifest: &mut PyProjectManifest) {
             }
         }
     }
-    for key in ["dependencies", "dev-dependencies"] {
-        if let Some(Value::Table(deps)) = poetry.get(key) {
-            for dep_key in deps.keys() {
-                let norm = normalize_py_name(dep_key);
-                if !norm.is_empty() && norm != "python" {
-                    push_unique_str(&mut manifest.dependencies, norm);
-                }
-            }
-        }
-    }
-    if let Some(Value::Table(groups)) = poetry.get("group") {
-        for group in groups.values() {
-            if let Value::Table(g_table) = group
-                && let Some(Value::Table(deps)) = g_table.get("dependencies")
-            {
-                for dep_key in deps.keys() {
-                    let norm = normalize_py_name(dep_key);
-                    if !norm.is_empty() && norm != "python" {
-                        push_unique_str(&mut manifest.dependencies, norm);
-                    }
-                }
+    if let Some(Value::Table(deps)) = poetry.get("dependencies") {
+        for dep_key in deps.keys() {
+            let norm = normalize_py_name(dep_key);
+            if !norm.is_empty() && norm != "python" {
+                push_unique_str(&mut manifest.prod_dependencies, norm);
             }
         }
     }
@@ -1508,8 +1476,8 @@ pub(crate) fn read_pyproject(text: &str) -> Result<PyProjectManifest, TomlError>
         read_pyproject_poetry(tool, &mut manifest);
         read_pyproject_hatch(tool, &mut manifest);
     }
-    manifest.dependencies.sort();
-    manifest.dependencies.dedup();
+    manifest.prod_dependencies.sort();
+    manifest.prod_dependencies.dedup();
     Ok(manifest)
 }
 
@@ -2083,7 +2051,7 @@ fx-test = { path = "../test" }
         assert_eq!(package.name.as_deref(), Some("@a/b"));
         assert_eq!(package.types.as_deref(), Some("./t.d.ts"));
         assert_eq!(package.bin, vec!["./x.js", "./y.js"]);
-        assert_eq!(package.dependencies, vec!["c", "z"]);
+        assert_eq!(package.prod_dependencies, vec!["z"]);
         assert!(package.exports.is_some() && package.imports.is_some());
         assert!(read_package_json("[]").is_err());
         assert_eq!(
@@ -2240,10 +2208,7 @@ where = ["src", "lib"]
             vec![("extra".to_string(), "vendor/extra".to_string())]
         );
         assert_eq!(setuptools.script_modules, vec!["my_app.cli"]);
-        assert_eq!(
-            setuptools.dependencies,
-            vec!["fx-domain", "pytest", "requests"]
-        );
+        assert_eq!(setuptools.prod_dependencies, vec!["fx-domain", "requests"]);
 
         let poetry = read_pyproject(
             r#"
@@ -2270,7 +2235,7 @@ run = "svc.app:run"
             vec![("svc".to_string(), "python/svc".to_string())]
         );
         assert_eq!(poetry.script_modules, vec!["svc.app"]);
-        assert_eq!(poetry.dependencies, vec!["pytest", "shared-pkg"]);
+        assert_eq!(poetry.prod_dependencies, vec!["shared-pkg"]);
 
         let hatch = read_pyproject(
             r#"

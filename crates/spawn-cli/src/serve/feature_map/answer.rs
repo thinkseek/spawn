@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::serve::{BAD_REQUEST, now_ms, objective_missions, open_store, parameter};
 
 use super::ControlPlaneFallback;
+use super::chain_proof::{attach_chain_proofs, merge_into_graph};
 use super::evidence::blocker_for_mission;
 use super::main_landings::{MainFacts, MainLandings};
 use super::model::Facts;
@@ -209,6 +210,44 @@ fn is_missing_backlog_error(error: Option<&str>) -> bool {
         || msg.contains("not found")
 }
 
+fn backlog_display(
+    mission: &Value,
+    mapping: &Value,
+    has_features: bool,
+) -> (Value, &'static str, Value) {
+    let fallback_active = mapping["fallback"].as_bool() == Some(true);
+    let suppress_missing_backlog = fallback_active
+        && mapping["error"].is_null()
+        && has_features
+        && is_missing_backlog_error(mission["backlog_error"].as_str());
+    let backlog_error = if suppress_missing_backlog {
+        Value::Null
+    } else {
+        mission["backlog_error"].clone()
+    };
+    let backlog_mode = if suppress_missing_backlog {
+        "control_plane_registry"
+    } else if !backlog_error.is_null() {
+        "error"
+    } else if mission["backlog_fallback"].as_bool() == Some(true) {
+        "local_fallback"
+    } else {
+        "local"
+    };
+    let backlog_configured_path = mission
+        .get("backlog_configured_path")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or_else(|| {
+            if suppress_missing_backlog {
+                mission["backlog"].clone()
+            } else {
+                Value::Null
+            }
+        });
+    (backlog_error, backlog_mode, backlog_configured_path)
+}
+
 /// One mission's capabilities, counts, blocker and mapping.
 fn mission_row(
     mission: &Value,
@@ -222,6 +261,7 @@ fn mission_row(
         .map(|spec| derive(spec, mission, facts))
         .collect();
     roll_up_domains(&specs, &mut features);
+    let chain_summary = attach_chain_proofs(&specs, mission, &mut features);
     // Planned first, then implemented, verified, live: the page's columns.
     features.sort_by(|left, right| {
         state_rank(&left["state"])
@@ -258,37 +298,8 @@ fn mission_row(
         .iter()
         .find(|blocker| blocker["id"].as_i64() == Some(id))
         .and_then(|blocker| blocker_for_mission(blocker, mission, facts));
-    let cp_registry_fallback_active = mapping["fallback"].as_bool() == Some(true)
-        && mapping["error"].is_null()
-        && !features.is_empty();
-    let raw_backlog_error = mission["backlog_error"].as_str();
-    let suppress_missing_backlog =
-        cp_registry_fallback_active && is_missing_backlog_error(raw_backlog_error);
-    let backlog_error = if suppress_missing_backlog {
-        Value::Null
-    } else {
-        mission["backlog_error"].clone()
-    };
-    let backlog_mode = if suppress_missing_backlog {
-        "control_plane_registry"
-    } else if !backlog_error.is_null() {
-        "error"
-    } else if mission["backlog_fallback"].as_bool() == Some(true) {
-        "local_fallback"
-    } else {
-        "local"
-    };
-    let backlog_configured_path = mission
-        .get("backlog_configured_path")
-        .filter(|value| !value.is_null())
-        .cloned()
-        .unwrap_or_else(|| {
-            if suppress_missing_backlog {
-                mission["backlog"].clone()
-            } else {
-                Value::Null
-            }
-        });
+    let (backlog_error, backlog_mode, backlog_configured_path) =
+        backlog_display(mission, &mapping, !features.is_empty());
     json!({
         "id": id,
         "text": mission["text"],
@@ -319,7 +330,7 @@ fn mission_row(
         "blocker": blocker,
         "shipped_by_deploy": shipped_by_deploy(mission),
         "counts": counts(&features),
-        "graph": graph_summary(&specs),
+        "graph": merge_into_graph(graph_summary(&specs), &chain_summary),
         "features": features,
         "unmapped": unmapped,
     })

@@ -10,7 +10,7 @@ use std::io::Write;
 use spawn_core::coord::Sha256;
 use spawn_postgres::ContextRecord;
 
-use super::cas::ContextCas;
+use crate::coord_store::cas::ContextCas;
 
 /// Where shown bytes came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

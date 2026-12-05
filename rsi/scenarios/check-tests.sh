@@ -119,12 +119,45 @@ in_public >"$work/public"
 # (kache-cow-warn-<hash>.hardlink-exdev), so a run that compiled would leave
 # it and a run that did not would leave nothing (054.sh's base disagreed with
 # itself on this, owner request 131083). Only the tests' own run is judged.
-if ! cargo test --quiet --workspace --no-run >"$log" 2>&1; then
+set -- --workspace
+if [ -n "${SPAWN_GATE_IMPACTED_CRATES-}" ]; then
+    known_crates=$(awk '
+        /^\[package\][[:space:]]*$/ { in_pkg=1; next }
+        /^\[/ { in_pkg=0 }
+        in_pkg && /^[[:space:]]*name[[:space:]]*=[[:space:]]*"[a-zA-Z0-9_-]+"/ {
+            sub(/^[^"]*"/, ""); sub(/".*$/, ""); print
+        }
+    ' Cargo.toml crates/*/Cargo.toml 2>/dev/null || true)
+    valid=1
+    tmp_scope=""
+    old_ifs=$IFS
+    IFS=','
+    for crate in $SPAWN_GATE_IMPACTED_CRATES; do
+        case "$crate" in
+        "" | *[!a-zA-Z0-9_-]*)
+            valid=0
+            break
+            ;;
+        esac
+        if printf '%s\n' "$known_crates" | grep -qxF -- "$crate"; then
+            tmp_scope="$tmp_scope -p $crate"
+        else
+            valid=0
+            break
+        fi
+    done
+    IFS=$old_ifs
+    if [ "$valid" = 1 ] && [ -n "$tmp_scope" ]; then
+        # shellcheck disable=SC2086 # tokens are strictly [a-zA-Z0-9_-]+ above
+        set -- $tmp_scope
+    fi
+fi
+if ! cargo test --quiet "$@" --no-run >"$log" 2>&1; then
     grep -E '^error' -A5 "$log" | head -n 40
     exit 1
 fi
 if ! SPAWN_TEST_DATABASE_URL="$server_url/$db${pg_url_query:+?$pg_url_query}" TMPDIR="$scratch" \
-    cargo test --quiet --workspace --no-fail-fast >"$log" 2>&1; then
+    cargo test "$@" --no-fail-fast >"$log" 2>&1; then
     awk -f "$controller/scripts/rsi/failed-tests.awk" "$log"
     grep -E 'FAILED|panicked|^error' -A5 "$log" | head -n 40
     exit 1
@@ -151,3 +184,19 @@ if [ -n "$(added "$work/public" "$now")" ]; then
     leftover=1
 fi
 [ -z "$leftover" ] || exit 1
+awk '/^test [A-Za-z0-9_:-]+ \.\.\. ok$/ { print $2 }' "$log" | LC_ALL=C sort -u |
+    awk '
+        {
+            line = (n == 0) ? ("VERIFIED_TESTS " $0) : (line " " $0)
+            n++
+            if (n == 40) {
+                print line
+                n = 0
+            }
+        }
+        END {
+            if (n > 0) {
+                print line
+            }
+        }
+    '

@@ -102,7 +102,7 @@ impl Canonical for Fact {}
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Outcome {
     /// The goal is met.
-    Done,
+    Done {},
     /// Work cannot go on until each blocker is cleared.
     Blocked {
         /// What blocks it.

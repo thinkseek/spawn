@@ -113,6 +113,19 @@ pub(super) fn env_here(log: Option<&str>) -> Value {
     })
 }
 
+/// SHA-256 hex digest of a gate script file on disk, if readable.
+pub(super) fn gate_script_sha256(gate_script: &Path) -> Option<String> {
+    crate::feature_landings::sha256_file_hex(gate_script).ok()
+}
+
+/// Attach `gate_script_sha256` to a gate `env` object when available.
+pub(super) fn with_gate_script_sha256(env: &mut Value, digest: Option<&str>) {
+    if let (Some(hex), Some(obj)) = (digest, env.as_object_mut()) {
+        obj.entry("gate_script_sha256".to_string())
+            .or_insert_with(|| json!(hex));
+    }
+}
+
 /// The names of the `inputs` fields whose values differ between `one` and
 /// `other` (a field absent from one counts as null).
 pub(super) fn unequal(one: &Value, other: &Value) -> Vec<&'static str> {

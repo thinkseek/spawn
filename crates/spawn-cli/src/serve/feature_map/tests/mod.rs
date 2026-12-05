@@ -24,6 +24,7 @@ use super::specs::{fallback_specs, read_mapping, specs_for, specs_for_with_fallb
 use super::truth::{TruthCache, TruthCacheKey, compute_or_get_truth_answer};
 use super::truth_target::{resolve_truth_target, with_test_default_project};
 
+mod chain_proof_e2e;
 mod control_plane;
 mod deploys;
 mod first_parent;

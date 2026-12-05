@@ -45,7 +45,7 @@ use crate::deliver::D6Tree;
 /// The D6 store of this host (`SPAWN_D6_CAS_DIR`, or
 /// `<SPAWN_WORKSPACE_ROOT>/.d6/cas`).
 pub(crate) fn open_d6() -> Result<CasMerkleStore, String> {
-    let dir = crate::coord_cli::cas::ContextCas::locate(None)?;
+    let dir = crate::coord_store::cas::ContextCas::locate(None)?;
     CasMerkleStore::open(&dir)
         .map_err(|error| format!("open the D6 store at {}: {error}", dir.display()))
 }
@@ -139,7 +139,7 @@ pub(crate) fn cited_by(
     if let Some(cited) = delivered_cited(cas, target)? {
         return Ok(cited);
     }
-    let folded = crate::coord_cli::bundle::fold(
+    let folded = crate::coord_store::bundle::fold(
         store,
         target.mission,
         target.task,
@@ -159,7 +159,7 @@ fn delivered_cited(
     cas: &CasMerkleStore,
     target: &DriftTarget,
 ) -> Result<Option<BTreeMap<Sha256, RepoPath>>, String> {
-    let context = crate::coord_cli::cas::ContextCas::open(cas.cas().root())?;
+    let context = crate::coord_store::cas::ContextCas::open(cas.cas().root())?;
     let bundle_digest = &target.held.contract.context.bundle;
     let Some(bytes) = context.get(bundle_digest)? else {
         return Ok(None);

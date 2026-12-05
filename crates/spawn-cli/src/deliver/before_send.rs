@@ -26,7 +26,7 @@ use super::context_files::{materialize_held, verify_records_present};
 use super::mounts::Mount;
 use super::prompts::{Delivery, contracted};
 use super::work::Work;
-use crate::coord_cli::cas::ContextCas;
+use crate::coord_store::cas::ContextCas;
 
 /// The text of `action`, if it carries one.
 pub(super) fn text_of(action: &CommandAction) -> Option<&str> {

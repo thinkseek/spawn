@@ -109,7 +109,7 @@ fn write_reports(
     contracted: &TaskContract,
 ) -> Vec<HandoffPacket> {
     let outcomes = [
-        Outcome::Done,
+        Outcome::Done {},
         Outcome::Blocked {
             on: NonEmpty::new(blockers()).expect("blockers"),
         },

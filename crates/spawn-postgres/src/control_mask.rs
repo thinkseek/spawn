@@ -63,6 +63,11 @@ const VERBATIM: &[&str] = &[
     // candidates, the stale rule, the commit map's readers, deploys).
     "base",
     "candidate",
+    "handoff_commit",
+    "handoff_digest",
+    "verifier",
+    "verifier_digest",
+    "attestation_signature",
     "pushed",
     "main",
     "commit",
@@ -117,6 +122,7 @@ const VERBATIM: &[&str] = &[
     "sensitive",
     "validator_defects",
     "scenario_names",
+    "verified_tests",
     "exits",
     "unequal",
     // A gate's fact: the host-fault cap reads on, tree and scenario

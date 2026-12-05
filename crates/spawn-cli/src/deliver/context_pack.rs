@@ -41,7 +41,7 @@ use spawn_core::node_proto::grant::CONTEXT_PACK_MAX_BYTES;
 use spawn_postgres::{ContextRecord, HeldContract, PostgresStore};
 
 use super::context_files::{context_store, referenced};
-use crate::coord_cli::cas::ContextCas;
+use crate::coord_store::cas::ContextCas;
 
 /// The most sealed handoffs a resident's memory folds.
 pub(crate) const MEMORY_RECORD_CAP: usize = 8;

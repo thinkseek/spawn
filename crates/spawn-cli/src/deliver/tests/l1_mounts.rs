@@ -254,7 +254,7 @@ fn contract_on(db: &Db, task: &TaskRow, base: &str) -> HeldContract {
     contract.invariants.retain(|invariant| {
         !matches!(
             invariant,
-            Invariant::ProtectedPathsUntouched { .. } | Invariant::RegistryCoversFiles
+            Invariant::ProtectedPathsUntouched { .. } | Invariant::RegistryCoversFiles {}
         )
     });
     db.store.task_contract(&contract).expect("contracted");

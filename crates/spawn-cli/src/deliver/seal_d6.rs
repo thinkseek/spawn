@@ -16,7 +16,7 @@ use spawn_postgres::PostgresStore;
 
 use super::invariants::{REGISTRY, RegistryFile, Sources};
 use super::seal::{CommitView, Entry, MAX_SEAL_BLOB_BYTES, fits};
-use crate::coord_cli::cas::digest_of;
+use crate::coord_store::cas::digest_of;
 
 /// The tree of one commit in the D6 store.
 pub(crate) struct D6Tree<'a> {

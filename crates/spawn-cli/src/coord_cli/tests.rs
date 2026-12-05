@@ -9,12 +9,12 @@ use spawn_core::coord::{
 };
 use spawn_postgres::ContextRecord;
 
-use super::cas::{ContextCas, digest_of};
 use super::decide::{decision, subject, supersedes};
 use super::input::{Binding, ContractInput};
-use super::protected::ProtectedList;
 use super::show::{Found, find};
 use crate::Flags;
+use crate::coord_store::cas::{ContextCas, digest_of};
+use crate::coord_store::protected::ProtectedList;
 
 const CONTRACT: &[u8] = include_bytes!("../../../spawn-core/testdata/context-v1/task-contract.ctx");
 const DECISION: &[u8] = include_bytes!("../../../spawn-core/testdata/context-v1/decision.ctx");
@@ -152,7 +152,7 @@ fn a_contract_file_takes_only_what_its_author_knows() {
         .expect("a contract");
     assert_eq!(
         built.acceptance.as_slice(),
-        [Acceptance::Review],
+        [Acceptance::Review {}],
         "a review when none"
     );
     assert!(built.leases.is_empty() && built.invariants.is_empty());
@@ -186,7 +186,7 @@ fn a_contract_files_protected_list_is_named_by_the_digest_of_its_bytes() {
     assert_eq!(list.digest, Sha256::of(PROTECTED));
     let invariants = input.invariants(Some(&list));
     assert!(invariants.contains(&Invariant::ProtectedPathsUntouched { list: list.digest }));
-    assert!(invariants.contains(&Invariant::LeasesRespected));
+    assert!(invariants.contains(&Invariant::LeasesRespected {}));
     std::fs::write(scratch.0.join("protected"), [0xff, 0xfe]).expect("not UTF-8");
     assert!(input.protected_bytes(&scratch.0).is_err());
 }

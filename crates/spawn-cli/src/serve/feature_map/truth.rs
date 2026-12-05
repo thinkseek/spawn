@@ -281,6 +281,8 @@ fn build_truth_payload(
     let truth_report = spawn_core::feature_deps::truth(&code_graph, &registry, &policy, today);
     let enforced = spawn_core::feature_deps::enforced_truth_violations(&truth_report);
     let purity_report = spawn_core::feature_deps::check_purity(&registry, Some(&code_graph));
+    let production_tree =
+        spawn_core::feature_deps::production_dependency_tree(&code_graph, &registry);
     let by_code = &truth_report.counts.by_code;
     let code_count = |code: &str| by_code.get(code).copied().unwrap_or(0);
 
@@ -324,6 +326,7 @@ fn build_truth_payload(
             "files": code_graph.files.len(),
             "edges": code_graph.edges.len(),
             "diagnostics": code_graph.diagnostics.len(),
-        }
+        },
+        "production_tree": production_tree,
     }))
 }

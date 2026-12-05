@@ -12,10 +12,10 @@ use spawn_core::id::CommitId;
 use spawn_core::port::StoreError;
 use spawn_postgres::{PostgresStore, credential_free};
 
-use super::bundle::Folded;
-use super::cas::ContextCas;
 use super::input::{Binding, ContractInput, ProtectedBytes};
 use crate::Flags;
+use crate::coord_store::bundle::Folded;
+use crate::coord_store::cas::ContextCas;
 
 /// A contract file and the directory its relative paths are read from.
 pub(crate) struct ContractFile {
@@ -166,7 +166,7 @@ pub(super) fn stage(
     plan: &Plan,
 ) -> Result<Staged, Refusal> {
     let invariants = file.input.invariants(plan.protected.as_ref());
-    let folded = super::bundle::fold(store, plan.mission, task, invariants.clone())?;
+    let folded = crate::coord_store::bundle::fold(store, plan.mission, task, invariants.clone())?;
     if folded.omitted.any() {
         eprintln!(
             "context: mission {}'s bundle names {} fact(s), {} sibling lease(s) and {} \
@@ -176,7 +176,7 @@ pub(super) fn stage(
             folded.bundle.siblings.len(),
             folded.bundle.decisions.len(),
             folded.omitted.line(),
-            super::bundle::MAX_BUNDLE_FACTS
+            crate::coord_store::bundle::MAX_BUNDLE_FACTS
         );
     }
     let mut staged = Staged {
@@ -204,7 +204,7 @@ pub(crate) fn keep_checked(
     if let Some(list) = protected {
         credential_free("protected list", &String::from_utf8_lossy(&list.bytes))?;
     }
-    let mut kept = super::bundle::keep(cas, folded)?;
+    let mut kept = crate::coord_store::bundle::keep(cas, folded)?;
     if let Some(list) = protected {
         kept.push(cas.put_bytes(&list.bytes)?);
     }
@@ -231,7 +231,7 @@ pub(crate) fn publish(
 /// The base of a task on `source` with no base named: the source's main
 /// now, and the D6 snapshot that holds it.
 fn main_base(store: &PostgresStore, source: &str) -> Result<BaseRef, String> {
-    let (_, main) = crate::integrate::source_head(source)?;
+    let (_, main) = crate::sources::source_head(source)?;
     let snapshot = store
         .get_snapshot_by_oid(&main)
         .map_err(|error| format!("look up the D6 snapshot of {source}'s main {main}: {error}"))?

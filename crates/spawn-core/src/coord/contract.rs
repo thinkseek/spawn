@@ -13,6 +13,21 @@ use super::text::{NonEmpty, Text};
 use super::wire::Canonical;
 use crate::id::CommitId;
 
+/// Signed parent-split provenance binding a child contract to its parent contract
+/// and allocated fission budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractSplitRef {
+    /// Canonical digest of the parent [`TaskContract`] that spawned this task.
+    pub parent_contract: Sha256,
+    /// Zero-based fission depth of `parent_contract` (`0` for root tasks).
+    pub parent_depth: u8,
+    /// Positive integer budget held by `parent_contract` when splitting.
+    pub parent_budget: u64,
+    /// Positive integer budget allocated to this child (`1..=parent_budget`).
+    pub allocated_budget: u64,
+}
+
 /// A task's contract. Written by the owner or the supervisor when the task
 /// is assigned, by the dispatcher when the task inherits or extends one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +56,9 @@ pub struct TaskContract {
     pub acceptance: NonEmpty<Vec<Acceptance>>,
     /// The shared context it was given.
     pub context: ContextRef,
+    /// Optional signed parent-split provenance when this task was created via fission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_from: Option<ContractSplitRef>,
 }
 
 impl Canonical for TaskContract {}
@@ -77,13 +95,13 @@ pub enum Invariant {
         list: Sha256,
     },
     /// Every added file is entered in the feature registry.
-    RegistryCoversFiles,
+    RegistryCoversFiles {},
     /// No base test is dropped or renamed.
-    BaseTestsKept,
+    BaseTestsKept {},
     /// No build-time code (`build.rs`, `.cargo/`).
-    NoBuildTimeCode,
+    NoBuildTimeCode {},
     /// No path changes outside the task's leases.
-    LeasesRespected,
+    LeasesRespected {},
 }
 
 /// One way the task is accepted.
@@ -106,5 +124,5 @@ pub enum Acceptance {
         name: Text<200>,
     },
     /// A reviewer accepts it.
-    Review,
+    Review {},
 }

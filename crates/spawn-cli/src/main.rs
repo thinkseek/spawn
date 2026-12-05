@@ -78,6 +78,7 @@ mod config;
 mod config_file;
 mod context;
 mod coord_cli;
+mod coord_store;
 mod coord_view;
 mod core_lines_sample;
 mod cost;
@@ -119,6 +120,7 @@ mod sources;
 mod storage;
 mod storage_bytes;
 mod supervise;
+mod text_util;
 mod toml_parser;
 mod verify;
 
@@ -169,6 +171,11 @@ const MORE_USAGE: &str = concat!(
      spawn verify list\n       \
      spawn decide --about mission:N|task:N|fleet (--text <text|-> | --text-file <path>) [--supersedes <digest>] [--cas-dir <dir>]\n       \
      spawn context show <digest> [--cas-dir <dir>]\n       \
+     spawn context export-chain --tasks <id1[,id2,...]> [--cas-dir <dir>]\n       \
+     spawn context verify-chain --trust-anchors <file> <file|->\n       \
+     spawn context plan-waves <file|->\n       \
+     spawn context verify-dag <file|->\n       \
+     spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>]\n       \
      spawn objective retire --mission <m> --objective <n> --kind on-main|renumbered|obsolete --by <name> --reason <text>\n       \
      spawn project up --source <dir> [--gate <dir>] [--placement local|remote] [--root <dir>]\n       \
      spawn scratch claim <dir> --agent <name> --objective <mission>/<objective> [--build <path>]... [--lease-hours <h>]\n       \
@@ -179,6 +186,7 @@ const MORE_USAGE: &str = concat!(
      spawn features scan|check [--root <dir>] [--registry <file>] [--json]\n       \
      spawn features associate --path <file> --feature <id> [--feature <id>]... [--root <dir>] [--registry <file>] [--json]\n       \
      spawn features graph [--root <dir>] [--registry <file>] [--level file|unit|feature] [--from <id|path>] [--to <id|path>] [--feature <id>] [--json]\n       \
+     spawn features plan-waves [--root <dir>] [--registry <file>] [--json]\n       \
      spawn grade register|list|exam|onboard|lock-grade|unlock-grade|enable|disable|calibrate|upkeep|init-topdown|status ...   (the grading catalog: spawn grade --help for each verb's flags)\n       \
      spawn prov index|who|show|blast|revert|split|compose|snapshot|refs|rollback|durability ...   (file provenance: spawn prov --help for each verb's flags)\n       \
      spawn source init|list|show|sync|export ...   (internal source and metadata store: spawn source --help for each verb's flags)\n       \
@@ -775,7 +783,20 @@ pub(crate) fn dispatch() -> Result<i32, String> {
             if row.name == "auth" {
                 return auth::command_with_config(cli_config.as_deref(), &rest);
             }
-            let effective_config = cli_config.or_else(|| env_value("SPAWN_CONFIG"));
+            let stateless_context_subcmd = row.name == "context"
+                && rest.first().is_some_and(|sub| {
+                    matches!(
+                        sub.as_str(),
+                        "preflight" | "plan-waves" | "verify-dag" | "verify-chain"
+                    )
+                });
+            let effective_config = cli_config.or_else(|| {
+                if stateless_context_subcmd {
+                    None
+                } else {
+                    env_value("SPAWN_CONFIG")
+                }
+            });
             if let Some(config_path) = effective_config
                 && !matches!(row.name, "version" | "run" | "ack" | "mask" | "mask-hook")
                 && env_value(CONFIG_APPLIED_ENV).as_deref() != Some(config_path.as_str())

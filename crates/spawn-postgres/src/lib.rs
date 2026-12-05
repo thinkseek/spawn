@@ -285,7 +285,8 @@ pub use coord::credential_free;
 pub use coord_assign::{Assignment, Contracted};
 pub use coord_drift::{DriftTarget, PendingDrift};
 pub use coord_read::{
-    AgentHandoffs, BundleSource, BundleTotals, ContextRecord, HeldContract, TaskMerge,
+    AgentHandoffs, BundleSource, BundleTotals, ContextRecord, HeldContract, TaskAcceptanceEvidence,
+    TaskChainEvidence, TaskMerge, TaskSigningContext, evidence_record_digest,
 };
 pub use cost::{
     ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, SessionCounted, SessionFile,
@@ -310,7 +311,9 @@ pub use host::{
     DatabaseIdentity, HostLocality, LibpqDefaults, RemoteHost, database_identity_with_defaults,
     test_database_size_with_passfile, test_schemas_with_passfile,
 };
-pub use missions::{ActivityEvent, ControlRecordStream, LandingHold, PushRequest, ResidentToKeep};
+pub use missions::{
+    ActivityEvent, ControlRecordStream, LandingHold, PushRequest, ResidentToKeep, ReviewAttribution,
+};
 pub use nodes::StoreConnector;
 pub use passfile::resolve_passfile_path;
 pub use provenance::{

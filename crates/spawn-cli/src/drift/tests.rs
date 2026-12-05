@@ -48,9 +48,9 @@ use spawn_postgres::PendingDrift;
 use super::landing::action;
 use super::sibling::{replans_asked, to_record};
 use super::{Measured, may_conflict};
-use crate::coord_cli::bundle::keep;
 use crate::coord_cli::bundle_tests::{Mission, SOURCE, leases};
-use crate::coord_cli::cas::ContextCas;
+use crate::coord_store::bundle::keep;
+use crate::coord_store::cas::ContextCas;
 use crate::deliver::D6Tree;
 
 /// A scratch directory of its own, removed when dropped.

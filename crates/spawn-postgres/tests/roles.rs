@@ -755,7 +755,7 @@ const SUPERVISOR_FUNCTIONS: [&str; 18] = [
     "spawn_task_reassign(bigint,text) EXECUTE",
     "spawn_task_reroute(bigint,text,integer,integer) EXECUTE",
     "spawn_task_restart(bigint,text) EXECUTE",
-    "spawn_task_review(bigint,boolean,text,integer) EXECUTE",
+    "spawn_task_review(bigint,boolean,text,integer,text,text,text) EXECUTE",
     "spawn_task_stages(bigint) EXECUTE",
 ];
 

@@ -29,7 +29,7 @@ use super::super::stub::{CONTRACT_FILE, HANDOFF, STUB_CAP, binding, record_file}
 use super::context_files::{Scratch, contract_in, contracted, start, store, stored};
 use super::stub::held;
 use super::{Db, task};
-use crate::coord_cli::cas::ContextCas;
+use crate::coord_store::cas::ContextCas;
 use crate::dispatch::DISPATCHER;
 use crate::recover::RECOVERER;
 

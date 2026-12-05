@@ -98,3 +98,44 @@ pub(crate) fn scenario_names(directory: &Path) -> Result<Vec<String>, String> {
     names.sort();
     Ok(names)
 }
+
+fn is_valid_test_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 240
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'))
+}
+
+/// Passing named Rust unit/integration tests reported by the verdict JSON
+/// (`verified_tests`) or, when omitted by legacy emitters, by stdout
+/// `VERIFIED_TESTS <t1> <t2> ...` lines.
+pub(super) fn verified_tests_of(value: &serde_json::Value, output: &str) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut tests = Vec::new();
+    let mut push = |raw: &str| {
+        let token = raw.trim();
+        if is_valid_test_token(token) && seen.insert(token.to_string()) {
+            tests.push(token.to_string());
+        }
+    };
+    if let Some(array) = value
+        .get("verified_tests")
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in array {
+            if let Some(raw) = item.as_str() {
+                push(raw);
+            }
+        }
+        return tests;
+    }
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("VERIFIED_TESTS ") {
+            for token in rest.split_whitespace() {
+                push(token);
+            }
+        }
+    }
+    tests
+}

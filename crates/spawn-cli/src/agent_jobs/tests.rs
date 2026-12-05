@@ -857,11 +857,11 @@ impl World {
     }
 
     /// The host's context store, where its contracts' records are.
-    fn cas(&self) -> crate::coord_cli::cas::ContextCas {
+    fn cas(&self) -> crate::coord_store::cas::ContextCas {
         let cas_dir = crate::config::D6RuntimeConfig::from_env()
             .expect("the D6 settings")
             .effective_cas_dir(&self.root());
-        crate::coord_cli::cas::ContextCas::new(
+        crate::coord_store::cas::ContextCas::new(
             spawn_cas::Store::open(cas_dir).expect("the host's store"),
         )
     }
@@ -884,7 +884,7 @@ impl World {
 
     /// [`Self::contract`] whose bundle names `decisions` too.
     fn contract(&self, leases: &[FileLockLease], stored: bool) -> spawn_postgres::HeldContract {
-        self.contract_naming(leases, stored, &[], &[Invariant::LeasesRespected])
+        self.contract_naming(leases, stored, &[], &[Invariant::LeasesRespected {}])
     }
 
     /// The task contracted on its source (Phase 2A), holding `leases`
@@ -2075,7 +2075,7 @@ fn a_registry_that_is_no_readable_file_refuses_the_return() {
             &[dir_lease("src")],
             true,
             &[],
-            &[Invariant::RegistryCoversFiles],
+            &[Invariant::RegistryCoversFiles {}],
         );
         let mirror = world.mirror();
         let mirror_path = mirror.to_string_lossy().to_string();
@@ -2525,7 +2525,7 @@ fn a_decision_evicted_since_the_contract_is_restored_from_the_log() {
         &[dir_lease("src")],
         true,
         &[decision],
-        &[Invariant::LeasesRespected],
+        &[Invariant::LeasesRespected {}],
     );
     let entry = format!("records/{}.json", {
         let text = decision.to_string();

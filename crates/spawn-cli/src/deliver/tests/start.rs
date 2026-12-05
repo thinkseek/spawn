@@ -226,3 +226,107 @@ fn missions_reports_and_human_messages_become_digest_items() {
         items[1].line
     );
 }
+
+#[test]
+fn conflicting_contracted_tasks_wait_behind_wave_zero() {
+    use spawn_core::coord::{Canonical, FileLockLease, LeaseMode, LeasePath, RepoPath};
+
+    fn contracted_with_lease(
+        id: i64,
+        state: TaskState,
+        session: &str,
+        lease_path: &str,
+        mode: LeaseMode,
+    ) -> TaskRow {
+        let mut held = super::stub::held(id, None);
+        held.contract.leases = [FileLockLease {
+            path: LeasePath::Dir(RepoPath::new(lease_path).expect("repo path")),
+            mode,
+        }]
+        .into_iter()
+        .collect();
+        held.digest = held.contract.digest().expect("contract digest");
+        let mut row = task(id, state, "ephemeral");
+        row.session_id = session.to_string();
+        row.agent_id = format!("agent_{id}");
+        row.contract = Some(held);
+        row
+    }
+
+    // Two Assigned tasks holding overlapping exclusive leases: only lower id enters wave 0.
+    let w = work(vec![
+        contracted_with_lease(
+            10,
+            TaskState::Assigned,
+            "s1",
+            "crates/shared",
+            LeaseMode::Exclusive,
+        ),
+        contracted_with_lease(
+            11,
+            TaskState::Assigned,
+            "s2",
+            "crates/shared/sub",
+            LeaseMode::Exclusive,
+        ),
+        contracted_with_lease(
+            12,
+            TaskState::Assigned,
+            "s3",
+            "crates/disjoint",
+            LeaseMode::Exclusive,
+        ),
+    ]);
+    let frontier = super::super::orders::next_up(&w);
+    assert!(frontier.contains(&10));
+    assert!(!frontier.contains(&11), "11 collides with wave-0 task 10");
+    assert!(frontier.contains(&12), "12 is disjoint and joins wave 0");
+
+    // Once 10 is Delivered (in flight), 11 still waits until 10 lands or cancels.
+    let w_inflight = work(vec![
+        contracted_with_lease(
+            10,
+            TaskState::Delivered,
+            "s1",
+            "crates/shared",
+            LeaseMode::Exclusive,
+        ),
+        contracted_with_lease(
+            11,
+            TaskState::Assigned,
+            "s2",
+            "crates/shared/sub",
+            LeaseMode::Exclusive,
+        ),
+        contracted_with_lease(
+            12,
+            TaskState::Assigned,
+            "s3",
+            "crates/disjoint",
+            LeaseMode::Exclusive,
+        ),
+    ]);
+    let after = super::super::orders::next_up(&w_inflight);
+    assert!(!after.contains(&11));
+    assert!(after.contains(&12));
+
+    // Shared leases run in parallel inside the same wave.
+    let w_shared = work(vec![
+        contracted_with_lease(
+            20,
+            TaskState::Assigned,
+            "s1",
+            "docs/spec",
+            LeaseMode::Shared,
+        ),
+        contracted_with_lease(
+            21,
+            TaskState::Assigned,
+            "s2",
+            "docs/spec",
+            LeaseMode::Shared,
+        ),
+    ]);
+    let shared_frontier = super::super::orders::next_up(&w_shared);
+    assert!(shared_frontier.contains(&20) && shared_frontier.contains(&21));
+}
