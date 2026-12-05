@@ -64,9 +64,9 @@ fn rejection_reason(stated: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::digest::Sha256;
     use super::super::types::GateEvidence;
     use super::{GateVerdict, evaluate_gate_evidence};
+    use crate::coord::digest::Sha256;
 
     fn digest(label: &[u8]) -> Sha256 {
         Sha256::of(label)
@@ -94,46 +94,57 @@ mod tests {
     }
 
     #[test]
-    fn fmt_clippy_test_passes_only_when_clean_and_nonempty() {
-        let digest = digest(b"fmt");
+    fn fmt_clippy_test_passes_when_clean_and_nonempty() {
         assert_passed(
             &GateEvidence::FmtClippyTest {
                 clippy_warnings: 0,
                 tests_passed: 1,
                 tests_failed: 0,
-                diagnostic_digest: digest,
+                diagnostic_digest: digest(b"fmt"),
                 reason: None,
             },
             b"fmt",
         );
+    }
+
+    #[test]
+    fn fmt_clippy_test_rejects_a_warning() {
         assert_rejected(
             &GateEvidence::FmtClippyTest {
                 clippy_warnings: 1,
                 tests_passed: 1,
                 tests_failed: 0,
-                diagnostic_digest: digest,
+                diagnostic_digest: digest(b"fmt"),
                 reason: Some("clippy warned".to_string()),
             },
             b"fmt",
             "clippy warned",
         );
+    }
+
+    #[test]
+    fn fmt_clippy_test_rejects_a_failure_with_no_reason() {
         assert_rejected(
             &GateEvidence::FmtClippyTest {
                 clippy_warnings: 0,
                 tests_passed: 1,
                 tests_failed: 2,
-                diagnostic_digest: digest,
+                diagnostic_digest: digest(b"fmt"),
                 reason: None,
             },
             b"fmt",
             "gate gave no diagnostic reason",
         );
+    }
+
+    #[test]
+    fn fmt_clippy_test_rejects_an_empty_run_with_blank_reason() {
         assert_rejected(
             &GateEvidence::FmtClippyTest {
                 clippy_warnings: 0,
                 tests_passed: 0,
                 tests_failed: 0,
-                diagnostic_digest: digest,
+                diagnostic_digest: digest(b"fmt"),
                 reason: Some("   ".to_string()),
             },
             b"fmt",
@@ -142,20 +153,23 @@ mod tests {
     }
 
     #[test]
-    fn boundary_guard_passes_only_with_zero_violations() {
-        let digest = digest(b"boundary");
+    fn boundary_guard_passes_with_zero_violations() {
         assert_passed(
             &GateEvidence::BoundaryGuard {
                 violations: 0,
-                diagnostic_digest: digest,
+                diagnostic_digest: digest(b"boundary"),
                 reason: None,
             },
             b"boundary",
         );
+    }
+
+    #[test]
+    fn boundary_guard_rejects_violations() {
         assert_rejected(
             &GateEvidence::BoundaryGuard {
                 violations: 3,
-                diagnostic_digest: digest,
+                diagnostic_digest: digest(b"boundary"),
                 reason: Some("layer crossed".to_string()),
             },
             b"boundary",
@@ -164,32 +178,39 @@ mod tests {
     }
 
     #[test]
-    fn blind_vector_suite_passes_only_when_every_vector_passes() {
-        let digest = digest(b"vectors");
+    fn blind_vector_suite_passes_when_every_vector_passes() {
         assert_passed(
             &GateEvidence::BlindVectorSuite {
                 passed: 4,
                 total: 4,
-                diagnostic_digest: digest,
+                diagnostic_digest: digest(b"vectors"),
                 reason: None,
             },
             b"vectors",
         );
+    }
+
+    #[test]
+    fn blind_vector_suite_rejects_an_empty_suite() {
         assert_rejected(
             &GateEvidence::BlindVectorSuite {
                 passed: 0,
                 total: 0,
-                diagnostic_digest: digest,
+                diagnostic_digest: digest(b"vectors"),
                 reason: None,
             },
             b"vectors",
             "gate gave no diagnostic reason",
         );
+    }
+
+    #[test]
+    fn blind_vector_suite_rejects_a_missed_vector() {
         assert_rejected(
             &GateEvidence::BlindVectorSuite {
                 passed: 3,
                 total: 4,
-                diagnostic_digest: digest,
+                diagnostic_digest: digest(b"vectors"),
                 reason: Some("one vector missed".to_string()),
             },
             b"vectors",
