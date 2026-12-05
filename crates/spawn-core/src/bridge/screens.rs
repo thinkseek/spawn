@@ -310,15 +310,18 @@ impl Bridge {
             .follow
             .screen
             .is_none_or(|(state, _)| state != reading.state);
-        let key = match (&witness, from_stream, self.terminals.server()) {
-            (Some(witness), true, ServerSeen::Answers(Some(server)))
-                if changed && active.follow.keyed_seq != Some(witness.seq) =>
-            {
-                active.follow.keyed_seq = Some(witness.seq);
-                Some(format!(
-                    "{}:hs:{}.{}:{}",
-                    active.execution_id, server.pid, server.started_at_ms, witness.seq
-                ))
+        let key = match (&witness, from_stream) {
+            (Some(witness), true) if changed && active.follow.keyed_seq != Some(witness.seq) => {
+                match self.terminals.server() {
+                    ServerSeen::Answers(Some(server)) => {
+                        active.follow.keyed_seq = Some(witness.seq);
+                        Some(format!(
+                            "{}:hs:{}.{}:{}",
+                            active.execution_id, server.pid, server.started_at_ms, witness.seq
+                        ))
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         };

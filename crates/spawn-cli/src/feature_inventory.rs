@@ -1092,7 +1092,8 @@ fn print_purity_summary(purity: &PurityReport, mode: GateMode) {
 fn cmd_check(args: &[String]) -> Result<i32, String> {
     let opts = parse_check_opts(args)?;
     let registry = load_registry(&opts.registry)?;
-    let report = scan_project_root(&opts.root, &registry)?;
+    let inventory = collect_inventory(&opts.root, &registry.boundary)?;
+    let report = scan_coverage(&registry, &inventory, now_ms());
 
     if opts.deps == GateMode::Off && opts.purity == GateMode::Off {
         if opts.json {
@@ -1106,7 +1107,7 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     }
 
     let policy = load_optional_truth_policy(opts.policy.as_deref())?;
-    let (graph, _) = build_code_graph(&opts.root, &registry.boundary)?;
+    let (graph, _) = build_code_graph_from_inventory(&opts.root, &registry.boundary, &inventory)?;
     let truth = (opts.deps != GateMode::Off)
         .then(|| feature_deps::truth(&graph, &registry, &policy, &utc_today()));
     let enforced: Vec<&Finding> = truth
@@ -1383,12 +1384,22 @@ pub fn build_code_graph(
     boundary: &BoundaryPolicy,
 ) -> Result<(CodeGraph, u128), String> {
     let inventory = collect_inventory(root, boundary)?;
+    build_code_graph_from_inventory(root, boundary, &inventory)
+}
+
+/// Build the workspace [`CodeGraph`] reusing an already-collected
+/// inventory slice so callers do not walk and run `git ls-files` twice.
+fn build_code_graph_from_inventory(
+    root: &Path,
+    boundary: &BoundaryPolicy,
+    inventory: &[InventoryEntry],
+) -> Result<(CodeGraph, u128), String> {
     let canonical_root = fs::canonicalize(root)
         .map_err(|error| format!("resolve project root {}: {error}", root.display()))?;
     let mut in_scope = BTreeSet::new();
     let mut sources = BTreeMap::new();
     let mut skipped = Vec::new();
-    for entry in &inventory {
+    for entry in inventory {
         if entry.path.ends_with('/') || match_exclusion(boundary, &entry.path).is_some() {
             continue;
         }
@@ -2335,7 +2346,7 @@ fn build_generated_registry(
     let canonical_root = fs::canonicalize(root)
         .map_err(|error| format!("resolve project root {}: {error}", root.display()))?;
     let inventory = collect_inventory(root, &boundary)?;
-    let (graph, _) = build_code_graph(root, &boundary)?;
+    let (graph, _) = build_code_graph_from_inventory(root, &boundary, &inventory)?;
 
     let mut in_scope: BTreeSet<String> = inventory
         .iter()
@@ -2799,7 +2810,7 @@ fn cmd_sync(args: &[String]) -> Result<i32, String> {
     let registry = load_registry(&opts.registry)?;
     let policy = load_optional_truth_policy(opts.policy.as_deref())?;
     let inventory = collect_inventory(&opts.root, &registry.boundary)?;
-    let (graph, _) = build_code_graph(&opts.root, &registry.boundary)?;
+    let (graph, _) = build_code_graph_from_inventory(&opts.root, &registry.boundary, &inventory)?;
     let today = utc_today();
 
     let before_scan = scan_coverage(&registry, &inventory, now_ms());

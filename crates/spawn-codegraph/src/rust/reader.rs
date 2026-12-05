@@ -61,11 +61,19 @@ impl Reader {
         if pending.is_empty() {
             return;
         }
+        if pending.len() == 1 {
+            let unit = pending[0];
+            if !self.parse_chunk(stream_of(unit), body) {
+                self.walk(unit, body);
+            }
+            pending.clear();
+            return;
+        }
         let chunk: TokenStream = pending
             .iter()
             .flat_map(|unit| unit.iter().cloned())
             .collect();
-        if pending.len() == 1 || !self.parse_chunk(chunk.clone(), body) {
+        if !self.parse_chunk(chunk, body) {
             for unit in pending.iter() {
                 if !self.parse_chunk(stream_of(unit), body) {
                     self.walk(unit, body);

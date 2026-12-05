@@ -294,6 +294,8 @@ pub(crate) fn read_archive(
     read_archive_parsed(archive, not_before_ms).map(|(messages, reach, _)| (messages, reach))
 }
 
+const MAX_KEPT_FILES_PER_ARCHIVE: usize = 4096;
+
 /// [`read_archive`], and what it parsed.
 pub(crate) fn read_archive_parsed(
     archive: &Path,
@@ -312,8 +314,22 @@ pub(crate) fn read_archive_parsed(
         &mut now_kept,
         &mut parsed,
     );
-    // Only the files this reading read are kept: a file gone, or no longer
-    // read, is dropped with it.
+    // Preserve cached files outside the current window (while they still exist
+    // on disk; deleted files are absent from `read_dir` and automatically dropped),
+    // bounded to the most recently modified `MAX_KEPT_FILES_PER_ARCHIVE` files.
+    if now_kept.len() > MAX_KEPT_FILES_PER_ARCHIVE {
+        let excess = now_kept.len() - MAX_KEPT_FILES_PER_ARCHIVE;
+        let mut by_age: Vec<(Option<SystemTime>, PathBuf)> = now_kept
+            .iter()
+            .map(|(path, entry)| (entry.modified, path.clone()))
+            .collect();
+        by_age.sort_by(|(a_time, a_path), (b_time, b_path)| {
+            a_time.cmp(b_time).then_with(|| a_path.cmp(b_path))
+        });
+        for (_, path) in by_age.into_iter().take(excess) {
+            now_kept.remove(&path);
+        }
+    }
     all_kept.insert(archive.to_path_buf(), now_kept);
     read.map(|(messages, reach)| (messages, reach, parsed))
 }
@@ -359,6 +375,10 @@ fn read_agents(
                 files.push(name);
             } else {
                 older = true;
+                let path = directory.join(&name);
+                if let Some(prev) = kept.remove(&path) {
+                    now_kept.insert(path, prev);
+                }
             }
         }
         files.sort();
@@ -404,4 +424,79 @@ fn written_since(entry: &std::fs::DirEntry, not_before_ms: i64) -> bool {
         Err(before) => -i64::try_from(before.duration().as_millis()).unwrap_or(i64::MAX),
     };
     modified_ms >= not_before_ms.saturating_sub(DAY_MS)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{File, FileTimes};
+    use std::io::Write;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+
+    fn write_transcript(path: &Path, id: &str, ts_iso: &str, mtime_ms: u64) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir agent");
+        }
+        let mut file = File::create(path).expect("create jsonl");
+        writeln!(
+            file,
+            r#"{{"type":"assistant","timestamp":"{ts_iso}","message":{{"id":"{id}","model":"claude-sonnet-4","usage":{{"input_tokens":10,"output_tokens":5}}}}}}"#
+        )
+        .expect("write jsonl");
+        let modified = UNIX_EPOCH + Duration::from_millis(mtime_ms);
+        file.set_times(FileTimes::new().set_modified(modified))
+            .expect("set mtime");
+    }
+
+    #[test]
+    fn narrow_window_preserves_older_existing_files_across_wide_return() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let archive = std::env::temp_dir().join(format!(
+            "spawn-transcript-cache-{}-{nanos}",
+            std::process::id()
+        ));
+        let agent_dir = archive.join("agent-a");
+        let old_path = agent_dir.join("old.jsonl");
+        let new_path = agent_dir.join("new.jsonl");
+
+        let day_ms_u64 = u64::try_from(DAY_MS).expect("DAY_MS > 0");
+        let new_ms = 1_760_000_000_000_u64;
+        let old_ms = new_ms - 5 * day_ms_u64;
+        write_transcript(&old_path, "msg-old", "2025-10-04T00:00:00Z", old_ms);
+        write_transcript(&new_path, "msg-new", "2025-10-09T10:00:00Z", new_ms);
+
+        // 1. Wide read parses both files whole.
+        let wide_before = i64::try_from(old_ms - day_ms_u64).expect("i64");
+        let (msgs_wide_1, reach_wide_1, parsed_wide_1) =
+            read_archive_parsed(&archive, wide_before).expect("wide read 1");
+        assert_eq!(msgs_wide_1.len(), 2);
+        assert!(matches!(reach_wide_1, Reach::From(Some(_))));
+        assert_eq!(parsed_wide_1.whole_files, 2);
+
+        // 2. Narrow window skips `old.jsonl` (`Reach::Before`) but preserves it in cache.
+        let narrow_before = i64::try_from(new_ms).expect("i64");
+        let (msgs_narrow, reach_narrow, parsed_narrow) =
+            read_archive_parsed(&archive, narrow_before).expect("narrow read");
+        assert_eq!(msgs_narrow.len(), 1);
+        assert_eq!(reach_narrow, Reach::Before);
+        assert_eq!(parsed_narrow.whole_files, 0);
+
+        // 3. Returning to wide window reuses cached `old.jsonl` without re-parsing whole file.
+        let (msgs_wide_2, _, parsed_wide_2) =
+            read_archive_parsed(&archive, wide_before).expect("wide read 2");
+        assert_eq!(msgs_wide_2.len(), 2);
+        assert_eq!(parsed_wide_2.whole_files, 0);
+        assert_eq!(parsed_wide_2.bytes, 0);
+
+        // 4. Deleted file is dropped automatically when absent on disk.
+        std::fs::remove_file(&old_path).expect("remove old.jsonl");
+        let (msgs_after_del, _, _) =
+            read_archive_parsed(&archive, wide_before).expect("read after delete");
+        assert_eq!(msgs_after_del.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&archive);
+    }
 }

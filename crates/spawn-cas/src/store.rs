@@ -398,9 +398,15 @@ impl Store {
         // our back (PR#399 R6 P1-2).
         let mut file = self.open_object(digest)?;
         let opened = opened_identity(&file)?;
-        let mut bytes = Vec::new();
+        let pre_size = file
+            .metadata()
+            .ok()
+            .and_then(|meta| usize::try_from(meta.len()).ok())
+            .unwrap_or(0)
+            .min(16 << 20);
+        let mut bytes = Vec::with_capacity(pre_size);
         file.read_to_end(&mut bytes)?;
-        let result = match verify_reader(&mut bytes.as_slice(), digest) {
+        let result = match crate::digest::verify_bytes(&bytes, digest) {
             Ok(_) => Ok(bytes),
             Err(error) => {
                 if error.is_mismatch() && on_damage == OnDamage::Remove {
@@ -455,7 +461,10 @@ impl Store {
         if meta.len() > max_len {
             return Err(too_large(meta.len()));
         }
-        let mut bytes = Vec::new();
+        let pre_size = usize::try_from(meta.len().min(max_len))
+            .unwrap_or(0)
+            .min(16 << 20);
+        let mut bytes = Vec::with_capacity(pre_size);
         // `by_ref()` keeps the owned `File` alive: a bare `file.take(..)`
         // would move the `File` into the `Take` wrapper and close the fd at
         // the end of the statement, before the mismatch arm can hold the
@@ -466,7 +475,7 @@ impl Store {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_len {
             return Err(too_large(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
         }
-        let result = match verify_reader(&mut bytes.as_slice(), digest) {
+        let result = match crate::digest::verify_bytes(&bytes, digest) {
             Ok(_) => Ok(bytes),
             Err(error) => {
                 if error.is_mismatch() && on_damage == OnDamage::Remove {
@@ -651,28 +660,24 @@ impl Store {
         check_name("namespace", namespace)?;
         let persistent = crate::gc::is_persistent_namespace(namespace);
         let _gc_guard = persistent.then(|| self.lock_gc_shared()).transpose()?;
-        // The repair lock serializes this probe-and-rename critical section
-        // against damage-driven `read_with(OnDamage::Remove)` unlinks
-        // (PR#399 R5 P1-2). The probe itself uses `OnDamage::Keep`, so it
-        // never re-enters the lock.
-        let _repair_lock = self.lock_object_repair()?;
         let target = self.object_path(digest);
-        // P1-1: bound the probe read to the incoming length. A corrupt
-        // on-disk file far larger than `bytes` (e.g. a sparse/truncated
-        // giant) must not drive an unbounded `read_to_end` allocation here;
-        // `TooLarge`/mismatch both fall through to the repair install.
-        let probe = self.read_with_bounded(
-            digest,
-            OnDamage::Keep,
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        );
-        if probe.is_ok() && self.has(digest) {
+        let max_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        // Fast-path dedup: an existing, verified immutable object needs neither
+        // repair lock nor temp staging (unlocked probe sits under `_gc_guard`).
+        if self
+            .read_with_bounded(digest, OnDamage::Keep, max_len)
+            .is_ok()
+            && self.has(digest)
+        {
             if persistent {
                 self.refresh_file_mtime(&target)?;
             }
             self.touch(namespace, digest)?;
             return Ok((target, false));
         }
+
+        // Stage and fsync outside `.repair.lock` so concurrent writers do not
+        // serialize on temp writes/fsync before atomic install.
         let (mut file, staged) = self.temp_file("repair")?;
         let now = self.now();
         let write_result = file
@@ -691,17 +696,44 @@ impl Store {
             remove_missing_ok(&staged)?;
             return Err(error.into());
         }
-        self.object_dir(digest)?;
+        if let Err(error) = self.object_dir(digest) {
+            let _ = remove_missing_ok(&staged);
+            return Err(error);
+        }
+
+        // The repair lock serializes this probe-and-rename critical section
+        // against damage-driven `read_with(OnDamage::Remove)` unlinks
+        // (PR#399 R5 P1-2). The probe itself uses `OnDamage::Keep`, so it
+        // never re-enters the lock.
+        let _repair_lock = match self.lock_object_repair() {
+            Ok(guard) => guard,
+            Err(error) => {
+                let _ = remove_missing_ok(&staged);
+                return Err(error);
+            }
+        };
+        if self
+            .read_with_bounded(digest, OnDamage::Keep, max_len)
+            .is_ok()
+            && self.has(digest)
+        {
+            remove_missing_ok(&staged)?;
+            if persistent {
+                self.refresh_file_mtime(&target)?;
+            }
+            self.touch(namespace, digest)?;
+            return Ok((target, false));
+        }
         // Atomic install under the repair lock: any stale Remove reader is
         // either still hashing its old inode (and will identity-guard its
         // unlink) or is blocked on this lock until the rename lands.
-        fs::rename(&staged, &target)?;
+        if let Err(error) = fs::rename(&staged, &target) {
+            let _ = remove_missing_ok(&staged);
+            return Err(error.into());
+        }
         if let Some(parent) = target.parent() {
             let dir = open_nofollow(parent)?;
             dir.sync_all()?;
-        }
-        if persistent {
-            self.refresh_file_mtime(&target)?;
         }
         self.touch(namespace, digest)?;
         Ok((target, true))

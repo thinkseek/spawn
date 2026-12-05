@@ -68,7 +68,8 @@ pub use commit::{
     WorkChange,
 };
 pub use digest::{
-    Algo, Digest, Hasher, Verified, is_hex64, sha256_of, sha256_reader, verify_reader,
+    Algo, Digest, HashedBytes, Hasher, Verified, is_hex64, sha256_of, sha256_reader, verify_bytes,
+    verify_reader,
 };
 pub use gc::{
     GcReport, NS_ARTIFACTS, NS_BACKUP, NS_BASE_CACHE, NS_BLOB, NS_CONTEXT, NS_DATA, NS_TREE,

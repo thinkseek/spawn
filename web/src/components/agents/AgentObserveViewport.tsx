@@ -143,6 +143,7 @@ const INITIAL_COLS = 80;
 const INITIAL_ROWS = 24;
 const BUFFER_HOOK_LINES = 60;
 const BUFFER_HOOK_MAX_CHARS = 4000;
+const BUFFER_HOOK_THROTTLE_MS = 150;
 
 export function AgentObserveViewport({
   address,
@@ -178,8 +179,16 @@ export function AgentObserveViewport({
     let controller: AgentAttachController | null = null;
     let resizeObserver: ResizeObserver | null = null;
     let activeSession: ViewSession | null = null;
+    let bufferHookTimer: number | null = null;
     let sessionSeq = 0;
     let readyCount = 0;
+
+    const clearBufferHookTimer = (): void => {
+      if (bufferHookTimer !== null) {
+        window.clearTimeout(bufferHookTimer);
+        bufferHookTimer = null;
+      }
+    };
 
     // R3 P1: data-xterm-live is driven STRICTLY by the current controller
     // state through this single funnel. It is "1" only on the `live`
@@ -200,6 +209,7 @@ export function AgentObserveViewport({
     // the React cleanup (which runs after the async boot) can tear down the
     // active session even though createSession lives inside the boot IIFE.
     const teardownSession = (session: ViewSession): void => {
+      clearBufferHookTimer();
       try {
         session.writer.dispose();
       } catch {
@@ -238,6 +248,7 @@ export function AgentObserveViewport({
     // Test/E2E observability hook: the recent buffer text as plain string,
     // plus the current grid. Real users never see these attributes.
     const publishBufferHook = (session: ViewSession | null = activeSession): void => {
+      clearBufferHookTimer();
       if (!session) return;
       try {
         const buffer = session.term.buffer.active;
@@ -253,6 +264,16 @@ export function AgentObserveViewport({
         // The buffer hook is diagnostic only; a parse/read failure must not
         // interrupt the observe stream.
       }
+    };
+
+    const scheduleBufferHook = (session: ViewSession): void => {
+      if (disposed || activeSession !== session || bufferHookTimer !== null) return;
+      bufferHookTimer = window.setTimeout(() => {
+        bufferHookTimer = null;
+        if (!disposed && activeSession === session) {
+          publishBufferHook(session);
+        }
+      }, BUFFER_HOOK_THROTTLE_MS);
     };
 
     // Announce the boot phase immediately (the dynamic chunk may still load).
@@ -403,7 +424,7 @@ export function AgentObserveViewport({
                 if (frame && ctx.isActive()) {
                   ctx.ack(frame.bytes);
                 }
-                publishBufferHook(session);
+                scheduleBufferHook(session);
               },
             );
           },
@@ -433,6 +454,7 @@ export function AgentObserveViewport({
 
     return () => {
       disposed = true;
+      clearBufferHookTimer();
       applyFontRef.current = () => {};
       resizeObserver?.disconnect();
       // Stop first: its canceled emission is suppressed by `disposed`.
