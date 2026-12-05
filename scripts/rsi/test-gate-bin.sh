@@ -27,6 +27,15 @@
 #     real bwrap regression with a tmpfs-masked HOME and no network proving
 #     SPAWN_GATE_BIN is forwarded and executed (positive) and that the
 #     resolver fails closed with the pinned-fetch diagnostic (negative).
+#   - section 12 is the Codex CR round-1 regression block: a mocked unsupported
+#     platform (Linux/armv7l) drives the FULL resolver in a fresh dash child
+#     (P2 #6 unset-global abort before legacy fallback), the named-slot
+#     evidence gate refuses a target/ scan for markerless multi-arch trees
+#     (P1 #1), and gate_pin_binary enforces the exact-platform manifest pin
+#     for named sources including missing-manifest/fetcher and tamper cases.
+#     Section 11's platform-cache seed selects the native platform and the
+#     negative bwrap binds its masked fixtures back after masking /tmp
+#     (P1 #5a/P1 #5b, so the suite also passes on aarch64 and with TMPDIR=/tmp).
 #
 # Self-contained: only POSIX sh, coreutils, and the sourced library. The fake
 # fetcher is a scratch executable; no network is needed except the final
@@ -1372,36 +1381,43 @@ if [ -n "$release_ready" ]; then
     fi
 
     # An explicit platform must ignore the host SPAWN_GATE_BIN override even
-    # in install mode: seed a private cache with the real native-arch asset
+    # in install mode: seed a private cache with the real NATIVE-arch asset
     # and point SPAWN_GATE_BIN at a different strict executable. The install
     # must contain the pinned cache bytes, never the override bytes. The seed
     # cache lives under cache_work (the same /tmp fixture root the existing
     # cache-ancestry cases use and that is proven safe in the nested run).
+    # Codex CR P1 #5a: the seeded slot name and the explicit --platform must
+    # follow b11_native_platform; hardcoding linux-x86_64 seeded the x86_64
+    # slot with the host's aarch64 binary on an aarch64 runner, so the cache
+    # pin verification failed and the offline nested run could not satisfy
+    # the pin. Unsupported hosts have no native pin and skip this block.
     b11_fake_override=$work/b11-fake-override/spawn-gate
     mk_exec "$b11_fake_override" 'this override is not the pinned release bytes'
-    b11_seed_cache=$cache_work/b11-platform-override-cache
-    b11_seed_dir=$b11_seed_cache/v0.1.0
-    mkdir -p -- "$b11_seed_dir"
-    chmod 0700 -- "$b11_seed_dir"
-    cp -- "$release_bin" "$b11_seed_dir/spawn-gate-linux-x86_64"
-    chmod 0755 -- "$b11_seed_dir/spawn-gate-linux-x86_64"
     b11_platform_dest_dir=$work/b11-platform-install
     mkdir -p -- "$b11_platform_dest_dir"
-    b11_platform_dest=$b11_platform_dest_dir/spawn-gate
-    b11_pinstall_status=0
-    SPAWN_GATE_BIN=$b11_fake_override SPAWN_GATE_CACHE=$b11_seed_cache \
-        "$release_fetcher" --platform linux-x86_64 \
-        --install-to spawn-gate "$b11_platform_dest" \
-        >"$work/b11-pinstall.out" 2>"$work/b11-pinstall.err" || b11_pinstall_status=$?
-    b11_pinstall_out=$(cat "$work/b11-pinstall.out" 2>/dev/null || true)
-    assert_status "explicit --platform install ignores SPAWN_GATE_BIN and uses the pinned cache" 0 \
-        "$b11_pinstall_status"
-    if [ "$b11_pinstall_out" = "$b11_platform_dest" ] &&
-        cmp -s -- "$b11_platform_dest" "$release_bin" &&
-        ! cmp -s -- "$b11_platform_dest" "$b11_fake_override"; then
-        ok "explicit-platform install contains the pinned arch bytes, not the override"
-    else
-        bad "explicit-platform override isolation failed: out='$b11_pinstall_out' err=$(cat "$work/b11-pinstall.err")"
+    if [ -n "$b11_native_platform" ]; then
+        b11_seed_cache=$cache_work/b11-platform-override-cache
+        b11_seed_dir=$b11_seed_cache/v0.1.0
+        mkdir -p -- "$b11_seed_dir"
+        chmod 0700 -- "$b11_seed_dir"
+        cp -- "$release_bin" "$b11_seed_dir/spawn-gate-$b11_native_platform"
+        chmod 0755 -- "$b11_seed_dir/spawn-gate-$b11_native_platform"
+        b11_platform_dest=$b11_platform_dest_dir/spawn-gate
+        b11_pinstall_status=0
+        SPAWN_GATE_BIN=$b11_fake_override SPAWN_GATE_CACHE=$b11_seed_cache \
+            "$release_fetcher" --platform "$b11_native_platform" \
+            --install-to spawn-gate "$b11_platform_dest" \
+            >"$work/b11-pinstall.out" 2>"$work/b11-pinstall.err" || b11_pinstall_status=$?
+        b11_pinstall_out=$(cat "$work/b11-pinstall.out" 2>/dev/null || true)
+        assert_status "explicit --platform $b11_native_platform install ignores SPAWN_GATE_BIN and uses the pinned cache" 0 \
+            "$b11_pinstall_status"
+        if [ "$b11_pinstall_out" = "$b11_platform_dest" ] &&
+            cmp -s -- "$b11_platform_dest" "$release_bin" &&
+            ! cmp -s -- "$b11_platform_dest" "$b11_fake_override"; then
+            ok "explicit-platform install contains the pinned native-arch bytes, not the override"
+        else
+            bad "explicit-platform override isolation failed: out='$b11_pinstall_out' err=$(cat "$work/b11-pinstall.err")"
+        fi
     fi
 
     # Contrast: without --platform the same override is live in install mode
@@ -1503,8 +1519,17 @@ B11_NEG_PROBE_EOF
     chmod 0755 -- "$b11_bw/neg-probe.sh"
 
     b11_neg_status=0
+    # Codex CR P1 #5b: when the suite scratch root is itself under the
+    # default /tmp (TMPDIR=/tmp), the `--bind <empty-tmp> /tmp` mask hides
+    # the negative probe script, its fixture tree and its markers (the child
+    # dies with "Can't open .../neg-probe.sh", rc=127). Bind the masked
+    # fixtures and the resolver library back at their original absolute paths
+    # AFTER the /tmp mask so the probe can open them and write its markers.
     bwrap --dev-bind / / \
         --bind "$b11_bw/neg/empty-tmp" /tmp \
+        --bind "$b11_bw/neg" "$b11_bw/neg" \
+        --bind "$b11_bw/neg-probe.sh" "$b11_bw/neg-probe.sh" \
+        --ro-bind "$self_dir/gate-bin.sh" "$self_dir/gate-bin.sh" \
         --tmpfs "$b11_bw/neg/home" \
         --unshare-net --die-with-parent --clearenv \
         --setenv PATH /usr/local/bin:/usr/bin:/bin \
@@ -1547,6 +1572,261 @@ B11_NEG_PROBE_EOF
     else
         bad "negative resolver unexpectedly printed: $(cat "$work/b11-neg.out")"
     fi
+fi
+
+# ---------------------------------------------------------------------------
+# 12. Codex CR round-1 regressions for PR #532 (review items P1 #1 and P2 #6):
+#   P2 #6 — an unsupported host (mocked uname answering Linux/armv7l) must
+#     not abort the FULL resolver with `gate_packaged_slot_bad: parameter
+#     not set` (dash exit 2) before the legacy fallback; the packaged globals
+#     are initialized at the top of gate_rust_bin.
+#   P1 #1 — a markerless tree carrying a named arch slot is packaged-tree
+#     evidence: without a usable host slot or a strict legacy gate the
+#     resolver fails closed before the target/ scan, and gate_pin_binary
+#     verifies a named source against the EXACT platform pin with a mandatory
+#     regular manifest/fetcher (verification is never skipped).
+# ---------------------------------------------------------------------------
+
+# s12_unsup_probe <label> <tree> <want-rc> <want-stdout-rel|-> <err-grep|->
+# Runs the complete gate_rust_bin in a FRESH `sh` child with `set -eu` and a
+# fake uname answering Linux/armv7l (an unsupported Linux architecture with
+# no pinned slot). A fresh process is required: the parent suite shell already
+# holds the gate_packaged_* globals from earlier direct helper calls, which
+# would hide the P2 #6 unbound-variable abort.
+s12_unsup_probe() {
+    s12_label=$1
+    s12_tree=$2
+    s12_want_rc=$3
+    s12_want_rel=$4
+    s12_err_grep=$5
+    s12_fakebin=$work/s12-uname-$s12_label
+    mkdir -p -- "$s12_fakebin"
+    cat >"$s12_fakebin/uname" <<'S12_UNAME_EOF'
+#!/bin/sh
+# Test double: an unsupported Linux architecture (armv7l has no pinned slot).
+case "$1" in
+-s) printf '%s\n' Linux ;;
+-m) printf '%s\n' armv7l ;;
+*) printf '%s\n' armv7l ;;
+esac
+S12_UNAME_EOF
+    chmod 0755 -- "$s12_fakebin/uname"
+    s12_out=$work/s12-unsup-$s12_label.out
+    s12_err=$work/s12-unsup-$s12_label.err
+    s12_rc=0
+    PATH="$s12_fakebin:/usr/local/bin:/usr/bin:/bin" sh -c '
+        set -eu
+        . "$1"
+        unset SPAWN_GATE_BIN
+        gate_root=$2
+        gate_rust_bin
+    ' sh "$self_dir/gate-bin.sh" "$s12_tree" >"$s12_out" 2>"$s12_err" || s12_rc=$?
+    assert_status "P2#6 unsupported-host $s12_label full resolver status" "$s12_want_rc" "$s12_rc"
+    if ! grep -Fq 'parameter not set' "$s12_err" 2>/dev/null; then
+        ok "P2#6 unsupported-host $s12_label never trips dash set -u on the packaged globals"
+    else
+        bad "P2#6 unsupported-host $s12_label aborted on an unset global: $(cat "$s12_err")"
+    fi
+    if [ "$s12_err_grep" = - ]; then
+        if [ ! -s "$s12_err" ]; then
+            ok "P2#6 unsupported-host $s12_label emits no resolver diagnostic"
+        else
+            bad "P2#6 unsupported-host $s12_label unexpected stderr: $(cat "$s12_err")"
+        fi
+    elif grep -Fq "$s12_err_grep" "$s12_err"; then
+        ok "P2#6 unsupported-host $s12_label diagnostic matches: $s12_err_grep"
+    else
+        bad "P2#6 unsupported-host $s12_label missing '$s12_err_grep': $(cat "$s12_err")"
+    fi
+    if [ "$s12_want_rel" = - ]; then
+        if [ ! -s "$s12_out" ]; then
+            ok "P2#6 unsupported-host $s12_label prints no resolved path"
+        else
+            bad "P2#6 unsupported-host $s12_label unexpectedly printed $(cat "$s12_out")"
+        fi
+    elif [ "$(cat "$s12_out" 2>/dev/null || true)" = "$s12_tree/$s12_want_rel" ]; then
+        ok "P2#6 unsupported-host $s12_label falls back to $s12_want_rel"
+    else
+        bad "P2#6 unsupported-host $s12_label selected '$(cat "$s12_out" 2>/dev/null)' want '$s12_tree/$s12_want_rel'"
+    fi
+}
+
+# 12.1 Unsupported host + immutable strict legacy generation: the legacy
+#      fallback must run despite the empty host platform (the P2 #6 abort was
+#      at gate-bin.sh:235 on the immutable path).
+s12_u_imm=$work/s12-u-imm-legacy
+mkdir -p -- "$s12_u_imm/bin"
+mk_exec "$s12_u_imm/bin/spawn-gate" 's12-unsup-imm-legacy-marker'
+: >"$s12_u_imm/.controller"
+s12_unsup_probe imm-legacy "$s12_u_imm" 0 bin/spawn-gate -
+if [ "$(cat "$work/s12-unsup-imm-legacy.out" 2>/dev/null || true)" = "$s12_u_imm/bin/spawn-gate" ] &&
+    [ "$(cat "$s12_u_imm/bin/spawn-gate" 2>/dev/null || true)" = 's12-unsup-imm-legacy-marker' ]; then
+    ok "P2#6 unsupported host resolves and keeps the immutable legacy slot bytes"
+else
+    bad "P2#6 immutable legacy byte selection wrong: out=$(cat "$work/s12-unsup-imm-legacy.out" 2>/dev/null)"
+fi
+
+# 12.2 Unsupported host + markerless unpacked strict legacy pack: the abort
+#      was at gate-bin.sh:255 on the unpacked path, immediately before the
+#      legacy attempt.
+s12_u_pack=$work/s12-u-pack-legacy
+mkdir -p -- "$s12_u_pack/bin"
+mk_exec "$s12_u_pack/bin/spawn-gate" 's12-unsup-pack-legacy-marker'
+s12_unsup_probe pack-legacy "$s12_u_pack" 0 bin/spawn-gate -
+if [ "$(cat "$work/s12-unsup-pack-legacy.out" 2>/dev/null || true)" = "$s12_u_pack/bin/spawn-gate" ]; then
+    ok "P2#6 unsupported host resolves the unpacked legacy slot"
+else
+    bad "P2#6 unpacked legacy selection wrong: $(cat "$work/s12-unsup-pack-legacy.out" 2>/dev/null)"
+fi
+
+# 12.3 Unsupported host + empty tree: a clean fail-closed status 1 with the
+#      normal diagnostic, never the dash exit-2 unbound-variable abort.
+s12_u_empty=$work/s12-u-empty
+mkdir -p -- "$s12_u_empty"
+s12_unsup_probe empty "$s12_u_empty" 1 - 'no trusted spawn-gate binary under'
+
+# 12.4 Unsupported host + a markerless tree carrying only a named slot and a
+#      planted dev target decoy: the P1 #1 evidence gate fires on the path
+#      where gate_packaged_resolve is skipped entirely.
+s12_u_ev=$work/s12-u-evidence
+mkdir -p -- "$s12_u_ev/bin" "$s12_u_ev/target/release"
+mk_exec "$s12_u_ev/bin/spawn-gate-linux-x86_64" 's12-unsup-named-slot-marker'
+mk_exec "$s12_u_ev/target/release/spawn-gate" 's12-unsup-target-decoy'
+s12_unsup_probe named-evidence "$s12_u_ev" 1 - 'carries named arch slots but no trusted host slot or legacy gate'
+if grep -Fq 'refusing to fall through to a target/ scan' "$work/s12-unsup-named-evidence.err" 2>/dev/null; then
+    ok "P1#1 unsupported-host named-slot evidence refuses the target scan"
+else
+    bad "P1#1 unsupported-host evidence missing target-scan refusal: $(cat "$work/s12-unsup-named-evidence.err" 2>/dev/null)"
+fi
+
+# 12.5 Real-kernel P1 #1 evidence gate: a markerless tree with ONLY the
+#      foreign architecture's named slot plus a strict development target
+#      decoy must fail closed with the evidence phrase and never print the
+#      target path (on the old library the scan selected the decoy rc=0).
+s12_host_platform=$(gate_host_platform 2>/dev/null) || s12_host_platform=
+case "$s12_host_platform" in
+linux-x86_64) s12_foreign_platform=linux-aarch64 ;;
+linux-aarch64) s12_foreign_platform=linux-x86_64 ;;
+*) s12_foreign_platform=linux-x86_64 ;;
+esac
+s12_ev=$work/s12-evidence-foreign
+mkdir -p -- "$s12_ev/bin" "$s12_ev/target/release"
+mk_exec "$s12_ev/bin/spawn-gate-$s12_foreign_platform" "s12-foreign-$s12_foreign_platform-slot"
+mk_exec "$s12_ev/target/release/spawn-gate" 's12-dev-target-decoy'
+s12_ev_status=0
+b11_probe_resolver "$s12_ev" "$work/s12-ev.out" "$work/s12-ev.err" || s12_ev_status=$?
+assert_status "P1#1 foreign-only named slot with target decoy fails closed" 1 "$s12_ev_status"
+if grep -Fq 'packaged multi-arch gate tree' "$work/s12-ev.err" &&
+    grep -Fq 'carries named arch slots but no trusted host slot or legacy gate' "$work/s12-ev.err" &&
+    grep -Fq 'refusing to fall through to a target/ scan' "$work/s12-ev.err"; then
+    ok "P1#1 evidence diagnostic names the packaged tree and the target-scan refusal"
+else
+    bad "P1#1 evidence diagnostic unexpected: $(cat "$work/s12-ev.err")"
+fi
+if [ ! -s "$work/s12-ev.out" ]; then
+    ok "P1#1 the planted target/ decoy is never selected for an evidence-bearing tree"
+else
+    bad "P1#1 evidence tree leaked a resolved path: $(cat "$work/s12-ev.out")"
+fi
+
+# 12.6 gate_pin_binary named-slot enforcement against the REAL protected
+#      manifest and fetcher. These cases also run inside the nested
+#      production-sandbox re-run, where release_bin is the forwarded pin
+#      (basename spawn-gate) copied to a canonical named-slot filename.
+s12_pin_platform=${b11_native_platform-}
+if [ -z "$s12_pin_platform" ]; then
+    s12_pin_platform=$s12_host_platform
+fi
+if [ -n "$release_ready" ] && [ -n "$s12_pin_platform" ]; then
+    s12_named_src_dir=$work/s12-named-src
+    mkdir -p -- "$s12_named_src_dir"
+    s12_named_src=$s12_named_src_dir/spawn-gate-$s12_pin_platform
+    cp -- "$release_bin" "$s12_named_src"
+    chmod 0755 -- "$s12_named_src"
+
+    s12_pin_ok_status=0
+    (
+        unset SPAWN_GATE_BIN
+        gate_root=$release_root
+        gate_pin_binary "$s12_named_src" "$work/s12-pin-ok"
+    ) >"$work/s12-pin-ok.out" 2>"$work/s12-pin-ok.err" || s12_pin_ok_status=$?
+    assert_status "P1#1 gate_pin_binary verifies the named $s12_pin_platform copy against the exact pin" 0 \
+        "$s12_pin_ok_status"
+    s12_pin_ok_path=$(cat "$work/s12-pin-ok.out" 2>/dev/null || true)
+    if [ "$s12_pin_ok_path" = "$work/s12-pin-ok/spawn-gate" ] && cmp -s -- "$s12_pin_ok_path" "$release_bin"; then
+        ok "P1#1 exact-platform named pin snapshot is byte-identical to the verified release"
+    else
+        bad "P1#1 named pin happy path failed: path='$s12_pin_ok_path' err=$(cat "$work/s12-pin-ok.err")"
+    fi
+
+    # Tampered named bytes: the exact-platform verify must reject the copy
+    # with the named-slot mismatch phrase (not the host-default pin path).
+    s12_tamper_dir=$work/s12-named-tamper
+    mkdir -p -- "$s12_tamper_dir"
+    s12_tamper_src=$s12_tamper_dir/spawn-gate-$s12_pin_platform
+    cp -- "$release_bin" "$s12_tamper_src"
+    chmod 0755 -- "$s12_tamper_src"
+    printf 's12-named-tamper-bytes\n' >>"$s12_tamper_src"
+    s12_tamper_status=0
+    (
+        unset SPAWN_GATE_BIN
+        gate_root=$release_root
+        gate_pin_binary "$s12_tamper_src" "$work/s12-pin-tamper"
+    ) >"$work/s12-pin-tamper.out" 2>"$work/s12-pin-tamper.err" || s12_tamper_status=$?
+    assert_status "P1#1 tampered named slot is rejected by exact-platform pin verification" 1 \
+        "$s12_tamper_status"
+    if grep -Fq "copied $s12_pin_platform named slot bytes do not match the protected release pin" \
+        "$work/s12-pin-tamper.err"; then
+        ok "P1#1 named-slot mismatch diagnostic names the exact platform"
+    else
+        bad "P1#1 tamper diagnostic unexpected: $(cat "$work/s12-pin-tamper.err")"
+    fi
+
+    # Named source with NO manifest in gate_root: verification is mandatory,
+    # not skipped (the old library pinned and returned rc=0).
+    s12_noman_root=$work/s12-noman-root
+    mkdir -p -- "$s12_noman_root"
+    s12_noman_src_dir=$work/s12-noman-src
+    mkdir -p -- "$s12_noman_src_dir"
+    s12_noman_src=$s12_noman_src_dir/spawn-gate-$s12_pin_platform
+    mk_exec "$s12_noman_src" 's12-noman-named-bytes'
+    s12_noman_status=0
+    (
+        unset SPAWN_GATE_BIN
+        gate_root=$s12_noman_root
+        gate_pin_binary "$s12_noman_src" "$work/s12-pin-noman"
+    ) >"$work/s12-pin-noman.out" 2>"$work/s12-pin-noman.err" || s12_noman_status=$?
+    assert_status "P1#1 named slot without a pin manifest fails the pin" 1 "$s12_noman_status"
+    if grep -Fq 'requires the regular pin manifest' "$work/s12-pin-noman.err" &&
+        grep -Fq 'deploy/gate/pin-manifest.json' "$work/s12-pin-noman.err"; then
+        ok "P1#1 missing-manifest diagnostic requires the regular pin manifest path"
+    else
+        bad "P1#1 no-manifest diagnostic unexpected: $(cat "$work/s12-pin-noman.err")"
+    fi
+    if [ ! -s "$work/s12-pin-noman.out" ]; then
+        ok "P1#1 a manifest-less named pin prints no pinned path"
+    else
+        bad "P1#1 manifest-less named pin unexpectedly printed $(cat "$work/s12-pin-noman.out")"
+    fi
+
+    # Manifest present but the regular executable fetcher absent: hard error.
+    s12_nofetch_root=$work/s12-nofetch-root
+    mkdir -p -- "$s12_nofetch_root/deploy/gate"
+    cp -- "$release_manifest" "$s12_nofetch_root/deploy/gate/pin-manifest.json"
+    s12_nofetch_status=0
+    (
+        unset SPAWN_GATE_BIN
+        gate_root=$s12_nofetch_root
+        gate_pin_binary "$s12_noman_src" "$work/s12-pin-nofetch"
+    ) >"$work/s12-pin-nofetch.out" 2>"$work/s12-pin-nofetch.err" || s12_nofetch_status=$?
+    assert_status "P1#1 named slot without the release fetcher fails the pin" 1 "$s12_nofetch_status"
+    if grep -Fq 'regular executable release fetcher' "$work/s12-pin-nofetch.err"; then
+        ok "P1#1 missing-fetcher diagnostic names the required gate-fetch.sh"
+    else
+        bad "P1#1 no-fetcher diagnostic unexpected: $(cat "$work/s12-pin-nofetch.err")"
+    fi
+else
+    echo "ok - Section 12 named-slot pin enforcement skipped (no release fixture or native platform)"
 fi
 
 if [ "$fail_count" -ne 0 ]; then

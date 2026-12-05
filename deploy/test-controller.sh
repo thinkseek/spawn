@@ -75,6 +75,22 @@
 # are refused before any temp dir, and verify fails closed naming a
 # symlinked platform slot.
 #
+# R8 regressions (Codex CR round 1, P1 #3/#4): the update dispatch captures
+# build's stdout in `built=$(build ...)`, a context in which bash clears
+# errexit for the build body, so every install / .controller write / chmod /
+# rename now has an explicit `|| die`, the update call site guards a failed or
+# empty build, and BEFORE mv -T each requested slot is re-verified as a
+# regular non-symlink executable read-only (mode has no write bits, has exec
+# bits) file whose SHA-256 equals the validated source. PATH shims simulate
+# a failing slot install and a wrong-byte install; both must abort update
+# with no pointer, no generation and no staging temp. P1 #4: a git archive
+# that supplies a symlinked or non-directory bin (a symlink to a directory
+# would let mkdir -p and the slot installs write THROUGH the staging tree to
+# an outside target), or any archive-supplied bin/spawn-gate{,-linux-*}
+# slot path (regular or symlink), is rejected before any install; the
+# symlinked-bin case additionally proves no bytes escape to the symlink
+# target. A clean all-three-slot update still succeeds and activates.
+#
 # TEST_CONTROLLER_SCRIPT=<path> runs that script instead of the checkout's.
 set -euo pipefail
 
@@ -1520,6 +1536,244 @@ check "R7.6 verify fails on the symlinked platform slot" [ "$r7verify_bad_st" -n
 check "R7.6 verify failure names bin/spawn-gate-linux-aarch64" \
   grep -q "bin/spawn-gate-linux-aarch64 is not a regular non-symlink executable" \
     "$scratch/r7-dual-verify-bad.err"
+
+# --- R8: Codex CR round 1 P1 #3 (explicit failure propagation + pre-rename
+#     SHA/mode verification) and P1 #4 (staging escape through an
+#     archive-supplied symlinked/non-directory bin or pre-existing slots). ---
+echo "== R8: CR1 P1#3/P1#4 propagation, pre-rename verification, staging escape"
+r8root=$scratch/r8
+mkdir -p "$r8root"
+
+# Three strict executable fixture gates (POSIX shell scripts stand in for the
+# pinned release assets; controller.sh never parses ELF itself).
+r8g0=$r8root/g0-legacy
+r8g1=$r8root/g1-x86
+r8g2=$r8root/g2-arm
+printf '#!/bin/sh\nprintf "r8-legacy-good\\n"\n' >"$r8g0"
+printf '#!/bin/sh\nprintf "r8-x86-good\\n"\n' >"$r8g1"
+printf '#!/bin/sh\nprintf "r8-arm-good\\n"\n' >"$r8g2"
+chmod 0755 "$r8g0" "$r8g1" "$r8g2"
+
+r8_git_init() { # r8_git_init <dir> -> prints the new repo's .git path
+  local d=$1
+  mkdir -p "$d"
+  git init -q "$d"
+  printf '%s\n' "$d/.git"
+}
+r8_commit() { # r8_commit <repo-dir> <message> -> full commit sha
+  local d=$1 msg=$2
+  git -C "$d" add -A
+  git -C "$d" -c user.name=t -c user.email=t@t commit -q -m "$msg"
+  git -C "$d" rev-parse HEAD
+}
+
+# A clean commit with no root pnpm-lock.yaml (update then skips the deps
+# step) for the positive control and the PATH-shim failure cases.
+r8oksrc=$r8root/oksrc
+r8okgit=$(r8_git_init "$r8oksrc")
+mkdir -p "$r8oksrc/rsi/scenarios"
+echo R8OK >"$r8oksrc/rsi/scenarios/which"
+R8OK=$(r8_commit "$r8oksrc" R8-OK)
+
+# R8.4a (P1 #4): the archive carries `bin` as a symlink to a directory
+# OUTSIDE the staging tree. The old `mkdir -p "$tmp/bin"` accepted the link
+# and the slot installs wrote through it into the escape target.
+r8symsrc=$r8root/symsrc
+r8escape=$r8root/escape-bin
+mkdir -p "$r8escape"
+r8symgit=$(r8_git_init "$r8symsrc")
+ln -s "$r8escape" "$r8symsrc/bin"
+R8SYM=$(r8_commit "$r8symsrc" R8-sym-bin)
+set +e
+ctl update r8symbin "$r8symgit" "$R8SYM" "" "$r8g0" \
+  2>"$scratch/r8-symbin.err"
+r8sym_st=$?
+set -e
+check "R8#4a update with an archive symlink at bin fails rc!=0" [ "$r8sym_st" -ne 0 ]
+check "R8#4a diagnostic rejects the symlinked bin" \
+  grep -q "supplies bin as a symbolic link" "$scratch/r8-symbin.err"
+check "R8#4a diagnostic names the symlink target" \
+  grep -Fq "$r8escape" "$scratch/r8-symbin.err"
+check "R8#4a the update call-site guard reports the failed build" \
+  grep -q "controller update: build failed for r8symbin" "$scratch/r8-symbin.err"
+check "R8#4a no primary generation is published" \
+  [ ! -e "$dir/r8symbin-$R8SYM" ]
+check "R8#4a no active pointer is created" [ ! -e "$dir/r8symbin" ]
+check "R8#4a no staging temp directory survives" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r8symbin-$R8SYM.tmp.*" -print -quit)" ]
+check "R8#4a no gate bytes escape through the symlink target" \
+  [ ! -e "$r8escape/spawn-gate" ]
+
+# R8.4b (P1 #4): the archive itself supplies the exact legacy slot path as
+# a regular file; the pre-install archive-slot guard rejects it.
+r8slotregsrc=$r8root/slotregsrc
+r8slotreggit=$(r8_git_init "$r8slotregsrc")
+mkdir -p "$r8slotregsrc/bin"
+printf 'archived-legacy-slot-bytes\n' >"$r8slotregsrc/bin/spawn-gate"
+R8SLOTREG=$(r8_commit "$r8slotregsrc" R8-slot-regular)
+set +e
+ctl build r8slotreg "$r8slotreggit" "$R8SLOTREG" "" "$r8g0" \
+  2>"$scratch/r8-slotreg.err"
+r8slotreg_st=$?
+set -e
+check "R8#4b an archive-supplied regular bin/spawn-gate is rejected rc!=0" \
+  [ "$r8slotreg_st" -ne 0 ]
+check "R8#4b diagnostic names the pre-existing slot" \
+  grep -q "already supplies bin/spawn-gate in the archive" "$scratch/r8-slotreg.err"
+check "R8#4b no generation is published" [ ! -e "$dir/r8slotreg-$R8SLOTREG" ]
+check "R8#4b no staging temp survives" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r8slotreg-$R8SLOTREG.tmp.*" -print -quit)" ]
+
+# R8.4c (P1 #4): the archive supplies a NAMED slot as a symlink to a file
+# outside staging; the guard rejects it and the external target stays intact.
+r8slotsymsrc=$r8root/slotsymsrc
+r8archarmtarget=$r8root/r8-arch-arm-target
+printf 'archived-arm-target-bytes\n' >"$r8archarmtarget"
+r8slotsymgit=$(r8_git_init "$r8slotsymsrc")
+mkdir -p "$r8slotsymsrc/bin"
+ln -s "$r8archarmtarget" "$r8slotsymsrc/bin/spawn-gate-linux-aarch64"
+R8SLOTSYM=$(r8_commit "$r8slotsymsrc" R8-slot-symlink)
+set +e
+ctl build r8slotsym "$r8slotsymgit" "$R8SLOTSYM" "" "$r8g0" \
+  --gate-linux-aarch64 "$r8g2" 2>"$scratch/r8-slotsym.err"
+r8slotsym_st=$?
+set -e
+check "R8#4c an archive-supplied symlinked named slot is rejected rc!=0" \
+  [ "$r8slotsym_st" -ne 0 ]
+check "R8#4c diagnostic names the archived named slot" \
+  grep -q "already supplies bin/spawn-gate-linux-aarch64 in the archive" "$scratch/r8-slotsym.err"
+check "R8#4c the symlink target file outside staging is untouched" \
+  [ "$(cat "$r8archarmtarget")" = "archived-arm-target-bytes" ]
+check "R8#4c no generation is published" [ ! -e "$dir/r8slotsym-$R8SLOTSYM" ]
+check "R8#4c no staging temp survives" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r8slotsym-$R8SLOTSYM.tmp.*" -print -quit)" ]
+
+# R8.4d (P1 #4): `bin` itself is a regular file in the archive.
+r8binfilesrc=$r8root/binfilesrc
+r8binfilegit=$(r8_git_init "$r8binfilesrc")
+printf 'i-am-a-regular-file-at-bin\n' >"$r8binfilesrc/bin"
+R8BINFILE=$(r8_commit "$r8binfilesrc" R8-bin-file)
+set +e
+ctl build r8binfile "$r8binfilegit" "$R8BINFILE" "" "$r8g0" \
+  2>"$scratch/r8-binfile.err"
+r8binfile_st=$?
+set -e
+check "R8#4d an archive with a non-directory bin is rejected rc!=0" \
+  [ "$r8binfile_st" -ne 0 ]
+check "R8#4d diagnostic says bin is a non-directory" \
+  grep -q "supplies bin as a non-directory" "$scratch/r8-binfile.err"
+check "R8#4d no generation is published" [ ! -e "$dir/r8binfile-$R8BINFILE" ]
+
+# R8.3a (P1 #3): a PATH shim makes the x86_64 named-slot install fail. In
+# the `built=$(build ...)` context bash clears errexit for the build body;
+# the explicit `install ... || die` plus the update call-site guard must
+# propagate the failure and activate nothing.
+r8failshim=$r8root/fail-install-shim
+mkdir -p "$r8failshim"
+real_install=$(command -v install)
+cat >"$r8failshim/install" <<SH
+#!/bin/bash
+# R8#3a test double: fail the x86_64 named slot install; pass every other
+# install invocation through to the real coreutils install.
+for a in "\$@"; do
+  case "\$a" in
+    *spawn-gate-linux-x86_64)
+      echo "install-shim: simulated x86_64 slot install failure" >&2
+      exit 1
+      ;;
+  esac
+done
+exec "$real_install" "\$@"
+SH
+chmod +x "$r8failshim/install"
+set +e
+PATH="$r8failshim:$PATH" bash "$script" update r8failinst "$r8okgit" "$R8OK" "" "$r8g0" \
+  --gate-linux-x86_64 "$r8g1" --gate-linux-aarch64 "$r8g2" \
+  2>"$scratch/r8-failinst.err"
+r8failinst_st=$?
+set -e
+check "R8#3a update with a failing slot install fails rc!=0" [ "$r8failinst_st" -ne 0 ]
+check "R8#3a the install failure is propagated with the slot name" \
+  grep -q "failed to install x86_64 named slot bin/spawn-gate-linux-x86_64" "$scratch/r8-failinst.err"
+check "R8#3a the shim's simulated failure is visible" \
+  grep -q "simulated x86_64 slot install failure" "$scratch/r8-failinst.err"
+check "R8#3a the update call-site guard fires" \
+  grep -q "controller update: build failed for r8failinst" "$scratch/r8-failinst.err"
+check "R8#3a no active pointer is created" [ ! -e "$dir/r8failinst" ]
+check "R8#3a no generation is published" [ ! -e "$dir/r8failinst-$R8OK" ]
+check "R8#3a no staging temp survives" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r8failinst-$R8OK.tmp.*" -print -quit)" ]
+
+# R8.3b (P1 #3): a PATH shim "installs" the legacy slot but substitutes wrong
+# bytes while returning success and a normal mode. The pre-rename SHA-256 +
+# mode verification must reject the staged generation before mv.
+r8tampershim=$r8root/tamper-install-shim
+mkdir -p "$r8tampershim"
+cat >"$r8tampershim/install" <<SH
+#!/bin/bash
+# R8#3b test double: run the real install for the exact legacy destination,
+# then overwrite that slot with wrong bytes (keeping 0755). The build's
+# pre-rename SHA-256 verification must reject the staged generation.
+for a in "\$@"; do
+  case "\$a" in
+    */bin/spawn-gate)
+      "$real_install" "\$@" || exit \$?
+      printf 'r8-tampered-wrong-bytes\n' >"\$a"
+      chmod 0755 -- "\$a"
+      echo "install-shim: substituted wrong bytes into \$a" >&2
+      exit 0
+      ;;
+  esac
+done
+exec "$real_install" "\$@"
+SH
+chmod +x "$r8tampershim/install"
+set +e
+PATH="$r8tampershim:$PATH" bash "$script" update r8wrongbytes "$r8okgit" "$R8OK" "" "$r8g0" \
+  --gate-linux-x86_64 "$r8g1" --gate-linux-aarch64 "$r8g2" \
+  2>"$scratch/r8-wrongbytes.err"
+r8wrong_st=$?
+set -e
+check "R8#3b update with wrong installed bytes fails rc!=0" [ "$r8wrong_st" -ne 0 ]
+check "R8#3b pre-rename verification names the legacy slot" \
+  grep -q "pre-rename gate verification failed for bin/spawn-gate" "$scratch/r8-wrongbytes.err"
+check "R8#3b the SHA mismatch diagnostic names the source" \
+  grep -q "bytes do not match the requested source" "$scratch/r8-wrongbytes.err"
+check "R8#3b the tampering shim is visible in the log" \
+  grep -q "substituted wrong bytes" "$scratch/r8-wrongbytes.err"
+check "R8#3b no active pointer is created" [ ! -e "$dir/r8wrongbytes" ]
+check "R8#3b no generation is published" [ ! -e "$dir/r8wrongbytes-$R8OK" ]
+check "R8#3b no staging temp survives" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r8wrongbytes-$R8OK.tmp.*" -print -quit)" ]
+check "R8#3b the trusted source gate is untouched" grep -q "r8-legacy-good" "$r8g0"
+
+# R8.5 positive control: the hardened build/verify/rename path still accepts
+# a clean all-three-slot update, publishes the plain primary and activates it.
+r8good_primary=$dir/r8good-$R8OK
+set +e
+ctl update r8good "$r8okgit" "$R8OK" "" "$r8g0" \
+  --gate-linux-x86_64 "$r8g1" --gate-linux-aarch64 "$r8g2" \
+  >"$scratch/r8-good-update.out" 2>"$scratch/r8-good-update.err"
+r8good_st=$?
+set -e
+check "R8.5 clean all-three-slot update rc0" [ "$r8good_st" -eq 0 ]
+check "R8.5 update is stdout-silent (the pointer is the contract)" \
+  [ ! -s "$scratch/r8-good-update.out" ]
+check "R8.5 update logs the plain primary build success" \
+  grep -q "controller: built r8good-$R8OK" "$scratch/r8-good-update.err"
+check "R8.5 the active pointer names the new primary" \
+  [ "$(readlink "$dir/r8good" 2>/dev/null)" = "r8good-$R8OK" ]
+for r8slot in spawn-gate spawn-gate-linux-x86_64 spawn-gate-linux-aarch64; do
+  check "R8.5 slot $r8slot passes verification as a strict regular 0555 executable" \
+    bash -c 'p=$1; [ ! -L "$p" ] && [ -f "$p" ] && [ -x "$p" ] && [ "$(stat -c %a "$p")" = 555 ]' \
+    _ "$r8good_primary/bin/$r8slot"
+done
+check "R8.5 legacy slot bytes are the trusted source" cmp -s "$r8g0" "$r8good_primary/bin/spawn-gate"
+check "R8.5 x86 slot bytes are the trusted source" cmp -s "$r8g1" "$r8good_primary/bin/spawn-gate-linux-x86_64"
+check "R8.5 arm slot bytes are the trusted source" cmp -s "$r8g2" "$r8good_primary/bin/spawn-gate-linux-aarch64"
+check "R8.5 the update log records all three slot installs" \
+  bash -c 'grep -q "installed bin/spawn-gate from $1" "$2" && grep -q "installed bin/spawn-gate-linux-x86_64 from $3" "$2" && grep -q "installed bin/spawn-gate-linux-aarch64 from $4" "$2"' \
+  _ "$r8g0" "$scratch/r8-good-update.err" "$r8g1" "$r8g2"
 
 echo
 if [ "$failures" -eq 0 ]; then echo "test-controller: all passed"; else

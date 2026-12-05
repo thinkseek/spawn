@@ -2548,19 +2548,77 @@ impl Artifacts {
         // on the matching kernel and falls back to the legacy slot. A
         // symlink or non-regular slot is an error from the no-follow opener
         // and fails the pack closed.
+        //
+        // Codex CR P1 #1: whenever a NAMED slot is packed the protected
+        // deploy/gate/pin-manifest.json is mandatory — a markerless pack must
+        // not accept named slots without their manifest — and each staged
+        // named copy is verified against its EXACT platform pin (size plus
+        // SHA-256). Verification is never skipped for a named slot.
+        let mut packed_named: Vec<GateSlot> = Vec::new();
         for slot in GATE_SLOTS {
             if let Some(mut gate) = open_regular_within(controller, slot.components)? {
                 copy_open(&mut gate, &stage.join(slot.relative))?;
                 members.push(PathBuf::from(slot.relative));
+                if slot.named_arch.is_some() {
+                    packed_named.push(slot);
+                }
             }
         }
         // The pin manifest the slots were fetched and verified against rides
         // the pack at its tracked path so the node-side resolver and any
         // offline verification see the same pin.
-        if let Some(mut manifest) = open_regular_within(controller, &GATE_PIN_MANIFEST)? {
-            let manifest_member = PathBuf::from("deploy/gate/pin-manifest.json");
+        let manifest_member = PathBuf::from("deploy/gate/pin-manifest.json");
+        let manifest_present = open_regular_within(controller, &GATE_PIN_MANIFEST)?;
+        if !packed_named.is_empty() && manifest_present.is_none() {
+            let names = packed_named
+                .iter()
+                .map(|slot| slot.relative)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "controller pack carries named gate slots ({names}) but no regular {}; named slots require the protected pin manifest and exact size/SHA verification",
+                manifest_member.display()
+            ));
+        }
+        if let Some(mut manifest) = manifest_present {
             copy_open(&mut manifest, &stage.join(&manifest_member))?;
-            members.push(manifest_member);
+            members.push(manifest_member.clone());
+            let manifest_bytes = std::fs::read(stage.join(&manifest_member)).map_err(|error| {
+                format!(
+                    "{}: cannot read staged pin manifest: {error}",
+                    manifest_member.display()
+                )
+            })?;
+            let pins = parse_gate_pin_manifest(&manifest_bytes)?;
+            for slot in &packed_named {
+                let arch = slot
+                    .named_arch
+                    .expect("packed_named only contains named slots");
+                let pin = pins.get(&arch).ok_or_else(|| {
+                    format!(
+                        "{}: pin manifest has no {} spawn-gate pin",
+                        slot.relative,
+                        arch.holds_value()
+                    )
+                })?;
+                let staged = stage.join(slot.relative);
+                let (digest, size) = hash_file(&staged).map_err(|error| {
+                    format!(
+                        "{}: cannot hash staged gate slot: {error}",
+                        staged.display()
+                    )
+                })?;
+                if size != pin.size || digest != pin.sha256 {
+                    return Err(format!(
+                        "{}: staged named slot bytes do not match the protected pin for {} \
+                         (staged sha256={digest} size={size}; pin sha256={} size={})",
+                        slot.relative,
+                        arch.holds_value(),
+                        pin.sha256,
+                        pin.size
+                    ));
+                }
+            }
         }
         // A deployed controller is read-only and cp keeps the modes: the
         // stage must stay removable.
@@ -3106,31 +3164,127 @@ fn gate_target_requires(target: PackedGateTarget) -> BTreeMap<String, String> {
     ])
 }
 
-/// Read one packaged gate slot through the no-follow regular-file opener and
-/// parse its executable header. `None` when the slot is absent; a symlink,
-/// non-regular file, unreadable header or unidentifiable/corrupt binary is
-/// an error so the judging fails before any job is queued for a worker that
-/// cannot execute the gate.
-fn read_gate_slot_target(
-    controller: &Path,
+/// One protected release pin for a named Linux gate slot, parsed from
+/// `deploy/gate/pin-manifest.json`.
+#[derive(Debug, Clone)]
+struct GatePin {
+    /// Lowercase 64-hex SHA-256 of the pinned asset bytes.
+    sha256: String,
+    /// Exact pinned size in bytes.
+    size: u64,
+}
+
+/// Parse the exact-platform `spawn-gate` pins the pack path verifies named
+/// slots against. The manifest's full closed four-asset domain is validated
+/// by `scripts/rsi/gate-fetch.sh` at fetch/verify time; the pack only needs
+/// the two Linux named-slot pins and fails closed on a missing or malformed
+/// pin rather than packing an unverified named slot (Codex CR P1 #1).
+fn parse_gate_pin_manifest(bytes: &[u8]) -> Result<BTreeMap<GateTargetArch, GatePin>, String> {
+    let document: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("deploy/gate/pin-manifest.json is not valid JSON: {error}"))?;
+    let assets = document
+        .get("assets")
+        .and_then(|value| value.as_object())
+        .ok_or_else(|| "deploy/gate/pin-manifest.json: missing object \"assets\"".to_string())?;
+    let mut pins = BTreeMap::new();
+    for (platform, arch) in [
+        ("linux-x86_64", GateTargetArch::X86_64),
+        ("linux-aarch64", GateTargetArch::Aarch64),
+    ] {
+        let pin = assets
+            .get(platform)
+            .and_then(|platform_assets| platform_assets.get("spawn-gate"))
+            .ok_or_else(|| {
+                format!("deploy/gate/pin-manifest.json: missing assets.{platform}.spawn-gate")
+            })?;
+        let sha256 = pin
+            .get("sha256")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "deploy/gate/pin-manifest.json: assets.{platform}.spawn-gate.sha256 must be a string"
+                )
+            })?;
+        let hex_ok =
+            sha256.len() == 64 && sha256.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+        if !hex_ok {
+            return Err(format!(
+                "deploy/gate/pin-manifest.json: assets.{platform}.spawn-gate.sha256 must be 64 lowercase hex characters"
+            ));
+        }
+        let size = pin.get("size").and_then(serde_json::Value::as_u64).ok_or_else(|| {
+                format!(
+                    "deploy/gate/pin-manifest.json: assets.{platform}.spawn-gate.size must be a positive integer"
+                )
+            })?;
+        if size == 0 {
+            return Err(format!(
+                "deploy/gate/pin-manifest.json: assets.{platform}.spawn-gate.size must be positive"
+            ));
+        }
+        pins.insert(
+            arch,
+            GatePin {
+                sha256: sha256.to_string(),
+                size,
+            },
+        );
+    }
+    Ok(pins)
+}
+
+/// One validated gate slot observed in a controller tree: the static slot
+/// table entry, the target parsed from its executable header, and the
+/// permission mode bits (`mode & 0o777`). The SAME observations feed
+/// requirement aggregation and the pack's slot validation, so placement is
+/// derived from the exact regular, executable, header-validated slot inputs
+/// the pack carries (Codex CR P1 #2).
+#[derive(Debug, Clone, Copy)]
+struct GateSlotObservation {
     slot: GateSlot,
-) -> Result<Option<PackedGateTarget>, String> {
-    let shown = controller.join(slot.relative);
-    let Some(mut gate) = open_regular_within(controller, slot.components)? else {
-        return Ok(None);
-    };
-    let mut header = [0u8; GATE_HEADER_PROBE];
-    let read = gate
-        .read(&mut header)
-        .map_err(|error| format!("{}: {error}", shown.display()))?;
-    parse_packed_gate_target(&header[..read])
-        .map(Some)
-        .map_err(|why| {
+    target: PackedGateTarget,
+    mode: u32,
+}
+
+impl GateSlotObservation {
+    /// The node resolver (`scripts/rsi/gate-bin.sh`) accepts only a regular
+    /// non-symlink EXECUTABLE slot; a present file without any execute bit is
+    /// rejected even when its ELF header is valid.
+    fn executable(self) -> bool {
+        self.mode & 0o111 != 0
+    }
+}
+
+/// Read every present packaged gate slot through the no-follow regular-file
+/// opener, parse its executable header and record its mode. Absent slots are
+/// skipped; a symlink, non-regular file, unreadable header or
+/// unidentifiable/corrupt binary is an error so judging/packing fails before
+/// any job is queued for a worker that cannot execute the gate.
+fn read_gate_slot_observations(controller: &Path) -> Result<Vec<GateSlotObservation>, String> {
+    let mut observed = Vec::new();
+    for slot in GATE_SLOTS {
+        let shown = controller.join(slot.relative);
+        let Some(mut gate) = open_regular_within(controller, slot.components)? else {
+            continue;
+        };
+        let mode = gate
+            .metadata()
+            .map_err(|error| format!("{}: {error}", shown.display()))?
+            .mode()
+            & 0o777;
+        let mut header = [0u8; GATE_HEADER_PROBE];
+        let read = gate
+            .read(&mut header)
+            .map_err(|error| format!("{}: {error}", shown.display()))?;
+        let target = parse_packed_gate_target(&header[..read]).map_err(|why| {
             format!(
                 "{}: cannot determine the packaged spawn-gate target: {why}",
                 shown.display()
             )
-        })
+        })?;
+        observed.push(GateSlotObservation { slot, target, mode });
+    }
+    Ok(observed)
 }
 
 /// One line naming a present slot and the target its header declares, for
@@ -3144,29 +3298,47 @@ fn describe_gate_slot_target(slot: GateSlot, target: PackedGateTarget) -> String
     )
 }
 
-/// Aggregate the parsed targets of the controller's present gate slots into
-/// the queue `requires` map. The slot contract is [`GATE_SLOTS`].
+/// Aggregate the validated observations of the controller's present gate
+/// slots into the queue `requires` map. The slot contract is [`GATE_SLOTS`].
 ///
 /// * No slot present -> `None` (an older controller keeps the pre-R2
 ///   requirement set).
+/// * Every present slot must be a regular EXECUTABLE file (mode has an
+///   execute bit): the node resolver's strict predicate rejects a 0644 named
+///   ELF even though its header parses, so a non-executable slot fails closed
+///   instead of contributing an architecture (Codex CR P1 #2).
 /// * A per-arch slot's filename must name exactly the OS/arch its header
 ///   declares (`bin/spawn-gate-linux-x86_64` is a Linux x86_64 ELF,
 ///   `bin/spawn-gate-linux-aarch64` a Linux aarch64 ELF); a mismatch is a
 ///   packaging error and fails closed.
-/// * Linux slots covering both pinned arches -> `{"os":"linux"}` only: every
-///   Linux node can run the generation because the node-side resolver
-///   (`scripts/rsi/gate-bin.sh`) selects the slot matching its kernel.
-/// * Linux slots covering one arch -> `{"os":"linux","arch":<arch>}`.
+/// * Linux-wide placement (`{"os":"linux"}`, arch omitted) is allowed ONLY
+///   when BOTH executable named slots are present and header-valid — the exact
+///   pair the node-side resolver (`scripts/rsi/gate-bin.sh`) chooses between
+///   by kernel. A different architecture mix (e.g. an x86_64 legacy gate
+///   plus only the aarch64 named slot) must not collapse to Linux-wide; if
+///   the observed Linux arches span more than one without the complete named
+///   pair, aggregation errors (Codex CR P1 #2). A single Linux arch ->
+///   `{"os":"linux","arch":<arch>}`.
 /// * A single macOS target (the legacy positional from a macOS build) ->
 ///   `{"os":"macos","arch":<arch>}`; a mixed-OS or mixed-macOS-arch set is
 ///   contradictory and errors.
 fn aggregate_gate_requires(
-    observed: &[(GateSlot, PackedGateTarget)],
+    observed: &[GateSlotObservation],
 ) -> Result<Option<BTreeMap<String, String>>, String> {
     if observed.is_empty() {
         return Ok(None);
     }
-    for (slot, target) in observed {
+    for obs in observed {
+        if !obs.executable() {
+            return Err(format!(
+                "{}: gate slot is present but not executable (mode {:04o}); the node resolver rejects non-executable slots",
+                obs.slot.relative, obs.mode
+            ));
+        }
+    }
+    for obs in observed {
+        let slot = obs.slot;
+        let target = obs.target;
         if let Some(named_arch) = slot.named_arch
             && (target.os != GateTargetOs::Linux || target.arch != named_arch)
         {
@@ -3182,12 +3354,12 @@ fn aggregate_gate_requires(
     let describe = || {
         observed
             .iter()
-            .map(|(slot, target)| describe_gate_slot_target(*slot, *target))
+            .map(|obs| describe_gate_slot_target(obs.slot, obs.target))
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let oses: BTreeSet<GateTargetOs> = observed.iter().map(|(_, target)| target.os).collect();
-    let arches: BTreeSet<GateTargetArch> = observed.iter().map(|(_, target)| target.arch).collect();
+    let oses: BTreeSet<GateTargetOs> = observed.iter().map(|o| o.target.os).collect();
+    let arches: BTreeSet<GateTargetArch> = observed.iter().map(|o| o.target.arch).collect();
     if oses.len() > 1 {
         return Err(format!(
             "controller gate slots mix operating systems ({}); a generation must target one OS family",
@@ -3196,13 +3368,29 @@ fn aggregate_gate_requires(
     }
     let os = *oses.iter().next().expect("observed is non-empty");
     match os {
-        GateTargetOs::Linux if arches.len() >= 2 => Ok(Some(BTreeMap::from([(
-            "os".to_string(),
-            GateTargetOs::Linux.holds_value().to_string(),
-        )]))),
         GateTargetOs::Linux => {
-            let arch = *arches.iter().next().expect("observed is non-empty");
-            Ok(Some(gate_target_requires(PackedGateTarget { os, arch })))
+            let has_named_x86 = observed
+                .iter()
+                .any(|o| o.slot.named_arch == Some(GateTargetArch::X86_64));
+            let has_named_arm = observed
+                .iter()
+                .any(|o| o.slot.named_arch == Some(GateTargetArch::Aarch64));
+            if has_named_x86 && has_named_arm {
+                Ok(Some(BTreeMap::from([(
+                    "os".to_string(),
+                    GateTargetOs::Linux.holds_value().to_string(),
+                )])))
+            } else if arches.len() >= 2 {
+                Err(format!(
+                    "controller gate slots span multiple Linux architectures without the complete \
+                     executable named pair bin/spawn-gate-linux-x86_64 and \
+                     bin/spawn-gate-linux-aarch64; Linux-wide placement requires both named slots ({})",
+                    describe()
+                ))
+            } else {
+                let arch = *arches.iter().next().expect("observed is non-empty");
+                Ok(Some(gate_target_requires(PackedGateTarget { os, arch })))
+            }
         }
         GateTargetOs::MacOs if arches.len() == 1 => {
             let arch = *arches.iter().next().expect("observed is non-empty");
@@ -3217,18 +3405,13 @@ fn aggregate_gate_requires(
 
 /// Read the controller's packaged gate slots through the no-follow regular
 /// file opener and return the scheduling requirements their aggregated
-/// targets impose. `None` when the controller ships no gate slot (older
-/// controllers keep the pre-R2 requirement set); a present but
-/// unidentifiable, corrupt or internally inconsistent slot set is an error
-/// so the judging fails before any job is queued for a worker that cannot
-/// execute the gate.
+/// validated observations impose. `None` when the controller ships no gate
+/// slot (older controllers keep the pre-R2 requirement set); a present but
+/// non-executable, unidentifiable, corrupt or internally inconsistent slot
+/// set is an error so the judging fails before any job is queued for a worker
+/// that cannot execute the gate.
 fn packaged_gate_requires(controller: &Path) -> Result<Option<BTreeMap<String, String>>, String> {
-    let mut observed = Vec::new();
-    for slot in GATE_SLOTS {
-        if let Some(target) = read_gate_slot_target(controller, slot)? {
-            observed.push((slot, target));
-        }
-    }
+    let observed = read_gate_slot_observations(controller)?;
     aggregate_gate_requires(&observed)
 }
 
@@ -8704,6 +8887,8 @@ pub(super) mod tests {
 
     #[test]
     fn packaged_gate_requires_reads_the_controller_binary_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = Scratch::new("gate-arch-requires");
         let ctl = dir.0.join("ctl");
         std::fs::create_dir_all(ctl.join("bin")).unwrap();
@@ -8712,24 +8897,29 @@ pub(super) mod tests {
         assert_eq!(packaged_gate_requires(&ctl).unwrap(), None);
 
         // A real crafted x86_64 ELF probe at bin/spawn-gate wires the keys.
-        std::fs::write(
-            ctl.join("bin/spawn-gate"),
-            elf_header(EM_X86_64, ELFCLASS64, ELFDATA2LSB),
-        )
-        .unwrap();
+        // It must be executable: the resolver's strict predicate and the
+        // CR P1 #2 aggregation both reject a present non-executable slot
+        // before header aggregation.
+        let legacy_gate = ctl.join("bin/spawn-gate");
+        std::fs::write(&legacy_gate, elf_header(EM_X86_64, ELFCLASS64, ELFDATA2LSB)).unwrap();
+        std::fs::set_permissions(&legacy_gate, std::fs::Permissions::from_mode(0o755)).unwrap();
         let requires = packaged_gate_requires(&ctl)
             .unwrap()
             .expect("a present gate yields requirements");
         assert_eq!(requires.get("os").map(String::as_str), Some("linux"));
         assert_eq!(requires.get("arch").map(String::as_str), Some("x86_64"));
 
+        // A present but non-executable valid ELF fails the executable gate
+        // even though its header parses (CR P1 #2: a 0644 named slot must
+        // not contribute placement the node resolver would reject).
+        std::fs::set_permissions(&legacy_gate, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = packaged_gate_requires(&ctl).unwrap_err();
+        assert!(err.contains("not executable (mode 0644)"), "{err}");
+        std::fs::set_permissions(&legacy_gate, std::fs::Permissions::from_mode(0o755)).unwrap();
+
         // A present but unparseable binary fails closed instead of dropping
         // the constraint.
-        std::fs::write(
-            ctl.join("bin/spawn-gate"),
-            b"this is not an executable header",
-        )
-        .unwrap();
+        std::fs::write(&legacy_gate, b"this is not an executable header").unwrap();
         let err = packaged_gate_requires(&ctl).unwrap_err();
         assert!(
             err.contains("cannot determine the packaged spawn-gate target"),
@@ -8737,7 +8927,7 @@ pub(super) mod tests {
         );
 
         // A symlink at bin/spawn-gate is refused by the no-follow opener.
-        std::fs::remove_file(ctl.join("bin/spawn-gate")).unwrap();
+        std::fs::remove_file(&legacy_gate).unwrap();
         std::os::unix::fs::symlink("/etc/hosts", ctl.join("bin/spawn-gate")).unwrap();
         assert!(packaged_gate_requires(&ctl).is_err());
     }
@@ -8822,7 +9012,24 @@ pub(super) mod tests {
         }
     }
 
+    /// Build a validated, executable observation for a slot/target pair —
+    /// the shape [`read_gate_slot_observations`] produces for a 0755 slot.
+    fn gate_obs(slot: GateSlot, target: PackedGateTarget) -> GateSlotObservation {
+        GateSlotObservation {
+            slot,
+            target,
+            mode: 0o755,
+        }
+    }
+
+    /// Build an observation with an explicit mode, for the non-executable
+    /// and mode-contract regression arms (CR P1 #2).
+    fn gate_obs_mode(slot: GateSlot, target: PackedGateTarget, mode: u32) -> GateSlotObservation {
+        GateSlotObservation { slot, target, mode }
+    }
+
     #[test]
+    #[allow(clippy::too_many_lines)] // one truth-table matrix; every placement/refusal arm is asserted case by case
     fn aggregate_gate_requires_truth_table_for_the_three_slot_contract() {
         let legacy = GATE_SLOTS[0];
         let x86_slot = GATE_SLOTS[1];
@@ -8840,9 +9047,9 @@ pub(super) mod tests {
         // slot plus both pinned named slots -> placement on ANY Linux node
         // (the node-side gate-bin.sh selects the matching slot).
         let dual_linux = vec![
-            (legacy, linux_x86),
-            (x86_slot, linux_x86),
-            (arm_slot, linux_arm),
+            gate_obs(legacy, linux_x86),
+            gate_obs(x86_slot, linux_x86),
+            gate_obs(arm_slot, linux_arm),
         ];
         assert_eq!(
             aggregate_gate_requires(&dual_linux).unwrap(),
@@ -8853,7 +9060,7 @@ pub(super) mod tests {
         );
 
         // x86_64-only set (legacy and the x86 named slot agree).
-        let x86_only = vec![(legacy, linux_x86), (x86_slot, linux_x86)];
+        let x86_only = vec![gate_obs(legacy, linux_x86), gate_obs(x86_slot, linux_x86)];
         assert_eq!(
             aggregate_gate_requires(&x86_only).unwrap(),
             Some(std::collections::BTreeMap::from([
@@ -8863,7 +9070,7 @@ pub(super) mod tests {
         );
 
         // A single aarch64 named slot constrains to aarch64 Linux nodes.
-        let arm_only = vec![(arm_slot, linux_arm)];
+        let arm_only = vec![gate_obs(arm_slot, linux_arm)];
         assert_eq!(
             aggregate_gate_requires(&arm_only).unwrap(),
             Some(std::collections::BTreeMap::from([
@@ -8873,7 +9080,7 @@ pub(super) mod tests {
         );
 
         // A single macOS legacy positional keeps the exact os/arch pair.
-        let mac_only = vec![(legacy, mac_x86)];
+        let mac_only = vec![gate_obs(legacy, mac_x86)];
         assert_eq!(
             aggregate_gate_requires(&mac_only).unwrap(),
             Some(std::collections::BTreeMap::from([
@@ -8884,7 +9091,7 @@ pub(super) mod tests {
 
         // A per-arch filename must name exactly the header's target; every
         // contradiction fails closed and names the offending slot.
-        let mismatch_x86 = vec![(x86_slot, linux_arm)];
+        let mismatch_x86 = vec![gate_obs(x86_slot, linux_arm)];
         let err = aggregate_gate_requires(&mismatch_x86).unwrap_err();
         assert!(
             err.contains(
@@ -8893,7 +9100,7 @@ pub(super) mod tests {
             ),
             "{err}"
         );
-        let mismatch_arm = vec![(arm_slot, linux_x86)];
+        let mismatch_arm = vec![gate_obs(arm_slot, linux_x86)];
         let err = aggregate_gate_requires(&mismatch_arm).unwrap_err();
         assert!(
             err.contains(
@@ -8903,7 +9110,7 @@ pub(super) mod tests {
             "{err}"
         );
         // A Mach-O header inside a linux-named slot reports the real OS.
-        let mismatch_os = vec![(x86_slot, mac_arm)];
+        let mismatch_os = vec![gate_obs(x86_slot, mac_arm)];
         let err = aggregate_gate_requires(&mismatch_os).unwrap_err();
         assert!(
             err.contains("names linux-x86_64 but its header is macos/aarch64"),
@@ -8912,9 +9119,9 @@ pub(super) mod tests {
 
         // Mixing OS families in one generation is contradictory.
         let mixed_os = vec![
-            (legacy, mac_x86),
-            (x86_slot, linux_x86),
-            (arm_slot, linux_arm),
+            gate_obs(legacy, mac_x86),
+            gate_obs(x86_slot, linux_x86),
+            gate_obs(arm_slot, linux_arm),
         ];
         let err = aggregate_gate_requires(&mixed_os).unwrap_err();
         assert!(err.contains("mix operating systems"), "{err}");
@@ -8927,20 +9134,84 @@ pub(super) mod tests {
         // Mixing macOS architectures is rejected too (defensive branch; the
         // shipped GATE_SLOTS table cannot reach it because the named slots
         // are Linux-only and the filename check fires first).
-        let mixed_mac_arch = vec![(legacy, mac_x86), (legacy, mac_arm)];
+        let mixed_mac_arch = vec![gate_obs(legacy, mac_x86), gate_obs(legacy, mac_arm)];
         let err = aggregate_gate_requires(&mixed_mac_arch).unwrap_err();
         assert!(err.contains("mix macOS architectures"), "{err}");
+
+        // CR P1 #2: a present named slot whose mode lacks every execute bit
+        // is rejected even though its ELF header is valid — the node
+        // resolver's strict regular/executable predicate would refuse it,
+        // and counting its header arch previously collapsed placement.
+        let nonexec_x86 = vec![gate_obs_mode(x86_slot, linux_x86, 0o644)];
+        let err = aggregate_gate_requires(&nonexec_x86).unwrap_err();
+        assert!(
+            err.contains(
+                "bin/spawn-gate-linux-x86_64: gate slot is present but not executable \
+                         (mode 0644)"
+            ),
+            "{err}"
+        );
+        let nonexec_arm_in_pair = vec![
+            gate_obs(x86_slot, linux_x86),
+            gate_obs_mode(arm_slot, linux_arm, 0o600),
+        ];
+        let err = aggregate_gate_requires(&nonexec_arm_in_pair).unwrap_err();
+        assert!(err.contains("not executable (mode 0600)"), "{err}");
+
+        // CR P1 #2: an x86_64 legacy gate plus only the aarch64 NAMED slot
+        // spans two Linux header architectures but lacks the complete
+        // executable named pair (no bin/spawn-gate-linux-x86_64). The old
+        // distinct-arch count emitted {"os":"linux"}; it must now fail
+        // closed naming both required named slots.
+        let legacy_x86_plus_arm_named =
+            vec![gate_obs(legacy, linux_x86), gate_obs(arm_slot, linux_arm)];
+        let err = aggregate_gate_requires(&legacy_x86_plus_arm_named).unwrap_err();
+        assert!(err.contains("span multiple Linux architectures"), "{err}");
+        assert!(err.contains("without the complete"), "{err}");
+        assert!(
+            err.contains("bin/spawn-gate-linux-x86_64 and bin/spawn-gate-linux-aarch64"),
+            "{err}"
+        );
+
+        // The complete executable named pair alone (no legacy positional) is
+        // sufficient for Linux-wide placement: placement is derived from the
+        // exact validated named-slot inputs the pack carries.
+        let named_pair_only = vec![gate_obs(x86_slot, linux_x86), gate_obs(arm_slot, linux_arm)];
+        assert_eq!(
+            aggregate_gate_requires(&named_pair_only).unwrap(),
+            Some(std::collections::BTreeMap::from([(
+                "os".to_string(),
+                "linux".to_string()
+            )]))
+        );
+
+        // The full three-slot production set with the x86 named slot
+        // non-executable fails the executable gate before the pair rule.
+        let full_with_nonexec_x86 = vec![
+            gate_obs(legacy, linux_x86),
+            gate_obs_mode(x86_slot, linux_x86, 0o644),
+            gate_obs(arm_slot, linux_arm),
+        ];
+        let err = aggregate_gate_requires(&full_with_nonexec_x86).unwrap_err();
+        assert!(err.contains("not executable (mode 0644)"), "{err}");
     }
 
     #[test]
     fn packaged_gate_requires_aggregates_the_three_packed_slots() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = Scratch::new("gate-slots-requires");
         let ctl = dir.0.join("ctl");
         std::fs::create_dir_all(ctl.join("bin")).unwrap();
         std::fs::create_dir_all(ctl.join("deploy/gate")).unwrap();
 
+        // Every planted slot is a regular executable file, exactly as
+        // deploy/controller.sh installs them (0755 before the read-only
+        // pass); the CR P1 #2 mode arm below flips one to 0644.
         let write_slot = |name: &str, bytes: Vec<u8>| {
-            std::fs::write(ctl.join("bin").join(name), bytes).unwrap();
+            let path = ctl.join("bin").join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
         let x86_elf = || elf_header(EM_X86_64, ELFCLASS64, ELFDATA2LSB);
         let arm_elf = || elf_header(EM_AARCH64, ELFCLASS64, ELFDATA2LSB);
@@ -8965,6 +9236,28 @@ pub(super) mod tests {
             "a dual-arch generation places on any Linux node"
         );
 
+        // CR P1 #2 filesystem arm: a 0644 x86 named slot with a valid ELF
+        // header is read through the opener, its mode recorded, and the
+        // aggregation fails closed naming the mode — the same slot the node
+        // resolver rejects as non-executable.
+        let x86_named = ctl.join("bin/spawn-gate-linux-x86_64");
+        std::fs::set_permissions(&x86_named, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = packaged_gate_requires(&ctl).unwrap_err();
+        assert!(
+            err.contains(
+                "bin/spawn-gate-linux-x86_64: gate slot is present but not executable \
+                         (mode 0644)"
+            ),
+            "{err}"
+        );
+        std::fs::set_permissions(&x86_named, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            packaged_gate_requires(&ctl)
+                .unwrap()
+                .expect("restoring exec bits restores the dual-arch requirement"),
+            std::collections::BTreeMap::from([("os".to_string(), "linux".to_string())])
+        );
+
         // Dropping the aarch64 named slot leaves the x86_64 constraint.
         std::fs::remove_file(ctl.join("bin/spawn-gate-linux-aarch64")).unwrap();
         let requires = packaged_gate_requires(&ctl)
@@ -8981,6 +9274,15 @@ pub(super) mod tests {
             .unwrap()
             .expect("the arm set yields requirements");
         assert_eq!(requires.get("arch").map(String::as_str), Some("aarch64"));
+
+        // CR P1 #2 partial-pair filesystem arm: the x86_64 legacy gate plus
+        // the aarch64 named slot (the x86 named slot is absent) must not
+        // collapse to Linux-wide placement.
+        write_slot("spawn-gate", x86_elf());
+        let err = packaged_gate_requires(&ctl).unwrap_err();
+        assert!(err.contains("span multiple Linux architectures"), "{err}");
+        assert!(err.contains("complete executable named pair"), "{err}");
+        std::fs::remove_file(ctl.join("bin/spawn-gate")).unwrap();
 
         // A filename/header mismatch fails closed and names the slot.
         write_slot("spawn-gate-linux-x86_64", arm_elf());
@@ -9060,8 +9362,26 @@ pub(super) mod tests {
         let legacy_bytes = b"#!/bin/sh\necho legacy-host-native-slot-v3\n";
         let x86_bytes = b"#!/bin/sh\necho spawn-gate-linux-x86_64-slot-v3\n";
         let arm_bytes = b"#!/bin/sh\necho spawn-gate-linux-aarch64-slot-v3\n";
-        let manifest_bytes =
-            br#"{"schema":1,"version":"v0.1.0","commit":"46fd90466cc9c50ba9d4f02e169d48f1237c7f7c"}"#;
+        // CR P1 #1: packing named slots now requires a regular pin manifest
+        // whose exact size/SHA-256 pins match the staged named copies.
+        // Derive the manifest from the planted bytes so the happy pack
+        // exercises the real enforcement path.
+        let (x86_sha, x86_size) = hash_reader(&mut &x86_bytes[..]).unwrap();
+        let (arm_sha, arm_size) = hash_reader(&mut &arm_bytes[..]).unwrap();
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "version": "v0.1.0",
+            "commit": "46fd90466cc9c50ba9d4f02e169d48f1237c7f7c",
+            "assets": {
+                "linux-x86_64": {
+                    "spawn-gate": { "sha256": x86_sha, "size": x86_size }
+                },
+                "linux-aarch64": {
+                    "spawn-gate": { "sha256": arm_sha, "size": arm_size }
+                }
+            }
+        }))
+        .unwrap();
         for (name, bytes) in [
             ("spawn-gate", &legacy_bytes[..]),
             ("spawn-gate-linux-x86_64", &x86_bytes[..]),
@@ -9072,7 +9392,7 @@ pub(super) mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let manifest = deploy_gate.join("pin-manifest.json");
-        std::fs::write(&manifest, manifest_bytes).unwrap();
+        std::fs::write(&manifest, &manifest_bytes).unwrap();
         std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let key_all = key_of();
@@ -9148,7 +9468,7 @@ pub(super) mod tests {
 
         std::fs::write(&manifest, br#"{"schema":1,"version":"v0.1.1"}"#).unwrap();
         assert_ne!(key_of(), key_all, "manifest bytes invalidate the key");
-        std::fs::write(&manifest, manifest_bytes).unwrap();
+        std::fs::write(&manifest, &manifest_bytes).unwrap();
         assert_eq!(key_of(), key_all, "restoring the manifest restores the key");
 
         std::fs::remove_file(bin.join("spawn-gate-linux-aarch64")).unwrap();
@@ -9209,5 +9529,320 @@ pub(super) mod tests {
                 .controller_pack(&ctl, &scenarios, at, None, &|| false)
                 .is_err()
         );
+    }
+
+    // --- Codex CR round 1: P1 #1 manifest-mandatory named packing and
+    // exact pin verification; P1 #2 executable/pair placement truth ---
+
+    /// Build a pin manifest document carrying exact pins for both Linux
+    /// named slots (the shape `parse_gate_pin_manifest` consumes).
+    fn cr1_pin_manifest(x86_sha: &str, x86_size: u64, arm_sha: &str, arm_size: u64) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "version": "v0.1.0",
+            "assets": {
+                "linux-x86_64": {
+                    "spawn-gate": { "sha256": x86_sha, "size": x86_size }
+                },
+                "linux-aarch64": {
+                    "spawn-gate": { "sha256": arm_sha, "size": arm_size }
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn parse_gate_pin_manifest_accepts_exact_pins_and_fails_closed_on_malformed() {
+        let good = cr1_pin_manifest(
+            "76d6c18bbfbc01c835815d64e5e6e37dab5ad1a0842895f1110a73f433c7e371",
+            4_346_184,
+            "2328bbb989db5cc9b8890c73c8d1a4722a3e1913537d2034582c9bea55f6cf4e",
+            3_874_392,
+        );
+        let pins = parse_gate_pin_manifest(&good).expect("the shipped manifest shape parses");
+        let x86 = pins
+            .get(&GateTargetArch::X86_64)
+            .expect("x86_64 pin present");
+        assert_eq!(
+            x86.sha256,
+            "76d6c18bbfbc01c835815d64e5e6e37dab5ad1a0842895f1110a73f433c7e371"
+        );
+        assert_eq!(x86.size, 4_346_184);
+        assert_eq!(
+            pins.get(&GateTargetArch::Aarch64)
+                .expect("arm pin present")
+                .size,
+            3_874_392
+        );
+
+        assert!(
+            parse_gate_pin_manifest(b"not json")
+                .unwrap_err()
+                .contains("not valid JSON")
+        );
+        assert!(
+            parse_gate_pin_manifest(br#"{"schema":1}"#)
+                .unwrap_err()
+                .contains("missing object \"assets\"")
+        );
+        assert!(
+            parse_gate_pin_manifest(br#"{"assets":{}}"#)
+                .unwrap_err()
+                .contains("missing assets.linux-x86_64.spawn-gate")
+        );
+        let bad_hex = cr1_pin_manifest(&"A".repeat(64), 1, &"0".repeat(64), 1);
+        assert!(
+            parse_gate_pin_manifest(&bad_hex)
+                .unwrap_err()
+                .contains("64 lowercase hex characters")
+        );
+        let short_hex = cr1_pin_manifest("deadbeef", 1, &"0".repeat(64), 1);
+        assert!(
+            parse_gate_pin_manifest(&short_hex)
+                .unwrap_err()
+                .contains("64 lowercase hex characters")
+        );
+        let zero_size = cr1_pin_manifest(&"0".repeat(64), 0, &"0".repeat(64), 1);
+        assert!(
+            parse_gate_pin_manifest(&zero_size)
+                .unwrap_err()
+                .contains("size must be positive")
+        );
+    }
+
+    #[test]
+    fn controller_pack_requires_regular_manifest_when_named_slots_are_packed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = Scratch::new("cr1-named-no-manifest");
+        let ctl = controller(&dir.0);
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let scenarios = ctl.join("rsi/scenarios");
+        let at = Path::new("rsi/scenarios");
+        let bin = ctl.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let plant_named = |name: &str, payload: &[u8]| {
+            let path = bin.join(name);
+            std::fs::write(&path, payload).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // One named slot without any manifest is a markerless multi-arch
+        // pack: rejected naming the slot and the required manifest path.
+        plant_named("spawn-gate-linux-x86_64", b"x86-named-without-manifest\n");
+        let err = artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .unwrap_err();
+        assert!(
+            err.contains("controller pack carries named gate slots"),
+            "{err}"
+        );
+        assert!(err.contains("bin/spawn-gate-linux-x86_64"), "{err}");
+        assert!(err.contains("deploy/gate/pin-manifest.json"), "{err}");
+        assert!(err.contains("require the protected pin manifest"), "{err}");
+
+        // Both named slots without a manifest keep failing and list both
+        // slots as the packaged-tree evidence.
+        plant_named("spawn-gate-linux-aarch64", b"arm-named-without-manifest\n");
+        let err = artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .unwrap_err();
+        assert!(err.contains("bin/spawn-gate-linux-x86_64"), "{err}");
+        assert!(err.contains("bin/spawn-gate-linux-aarch64"), "{err}");
+        assert!(err.contains("require the protected pin manifest"), "{err}");
+
+        // The legacy-only carve-out is unchanged: a single host-native
+        // bin/spawn-gate with no manifest still packs (older controller
+        // layout / host-native deploys), and no manifest member is added.
+        std::fs::remove_file(bin.join("spawn-gate-linux-x86_64")).unwrap();
+        std::fs::remove_file(bin.join("spawn-gate-linux-aarch64")).unwrap();
+        let legacy = bin.join("spawn-gate");
+        std::fs::write(&legacy, b"legacy-host-native-only\n").unwrap();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let published = artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .expect("a legacy-only controller packs without a manifest");
+        let listing = tar_list(&artifacts.path_of(&published.digest));
+        let packed_names = names(&listing);
+        assert!(
+            packed_names.contains(&"bin/spawn-gate".to_string()),
+            "legacy slot packed: {listing:?}"
+        );
+        assert!(
+            !packed_names.contains(&"deploy/gate/pin-manifest.json".to_string()),
+            "no manifest is invented for a legacy-only pack: {listing:?}"
+        );
+    }
+
+    #[test]
+    fn controller_pack_verifies_exact_size_and_sha_for_each_named_slot() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = Scratch::new("cr1-named-wrong-pin");
+        let ctl = controller(&dir.0);
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let scenarios = ctl.join("rsi/scenarios");
+        let at = Path::new("rsi/scenarios");
+        let bin = ctl.join("bin");
+        let gate_dir = ctl.join("deploy/gate");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&gate_dir).unwrap();
+        let manifest = gate_dir.join("pin-manifest.json");
+
+        let x86_bytes = b"x86-named-pin-bytes-cr1-0001\n";
+        let arm_bytes = b"arm-named-pin-bytes-cr1-0002\n";
+        for (name, bytes) in [
+            ("spawn-gate-linux-x86_64", &x86_bytes[..]),
+            ("spawn-gate-linux-aarch64", &arm_bytes[..]),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (x86_sha, x86_size) = hash_reader(&mut &x86_bytes[..]).unwrap();
+        let (arm_sha, arm_size) = hash_reader(&mut &arm_bytes[..]).unwrap();
+
+        // Correct structure and size but a wrong x86 digest: verification
+        // must compare the STAGED bytes against the exact platform pin.
+        std::fs::write(
+            &manifest,
+            cr1_pin_manifest(&"0".repeat(64), x86_size, &arm_sha, arm_size),
+        )
+        .unwrap();
+        let err = artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .unwrap_err();
+        assert!(
+            err.contains(
+                "bin/spawn-gate-linux-x86_64: staged named slot bytes do not match \
+                         the protected pin for x86_64"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("staged sha256="), "{err}");
+        assert!(
+            err.contains(&format!("pin sha256={}", "0".repeat(64))),
+            "{err}"
+        );
+
+        // Correct digest but a wrong size is rejected by the same check.
+        std::fs::write(
+            &manifest,
+            cr1_pin_manifest(&x86_sha, x86_size + 1, &arm_sha, arm_size),
+        )
+        .unwrap();
+        let err = artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .unwrap_err();
+        assert!(
+            err.contains("do not match the protected pin for x86_64"),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!("pin sha256={x86_sha} size={}", x86_size + 1)),
+            "{err}"
+        );
+
+        // A manifest that omits the arm platform pin is rejected by the
+        // strict parser before any slot verification, naming the missing
+        // exact manifest key (fail closed for the dual-arch pack).
+        std::fs::write(
+            &manifest,
+            serde_json::to_vec(&json!({
+                "assets": {
+                    "linux-x86_64": {
+                        "spawn-gate": { "sha256": x86_sha, "size": x86_size }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .unwrap_err();
+        assert!(
+            err.contains("missing assets.linux-aarch64.spawn-gate"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn controller_pack_packs_the_full_named_pair_with_matching_pins() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = Scratch::new("cr1-named-good-pins");
+        let ctl = controller(&dir.0);
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let scenarios = ctl.join("rsi/scenarios");
+        let at = Path::new("rsi/scenarios");
+        let bin = ctl.join("bin");
+        let gate_dir = ctl.join("deploy/gate");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&gate_dir).unwrap();
+
+        let legacy_bytes = b"legacy-host-native-slot-cr1\n";
+        let x86_bytes = b"x86-named-good-pin-cr1-0001\n";
+        let arm_bytes = b"arm-named-good-pin-cr1-0002\n";
+        for (name, bytes) in [
+            ("spawn-gate", &legacy_bytes[..]),
+            ("spawn-gate-linux-x86_64", &x86_bytes[..]),
+            ("spawn-gate-linux-aarch64", &arm_bytes[..]),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (x86_sha, x86_size) = hash_reader(&mut &x86_bytes[..]).unwrap();
+        let (arm_sha, arm_size) = hash_reader(&mut &arm_bytes[..]).unwrap();
+        let manifest_bytes = cr1_pin_manifest(&x86_sha, x86_size, &arm_sha, arm_size);
+        let manifest = gate_dir.join("pin-manifest.json");
+        std::fs::write(&manifest, &manifest_bytes).unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // The enforcement path accepts the exact-pin set and publishes.
+        let published = artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .expect("matching exact pins allow the named-slot pack");
+        let pack_path = artifacts.path_of(&published.digest);
+        let listing = tar_list(&pack_path);
+        let packed_names = names(&listing);
+        for member in [
+            "bin/spawn-gate",
+            "bin/spawn-gate-linux-x86_64",
+            "bin/spawn-gate-linux-aarch64",
+            "deploy/gate/pin-manifest.json",
+        ] {
+            assert!(
+                packed_names.contains(&member.to_string()),
+                "{member} in {listing:?}"
+            );
+        }
+        for (member, mode_prefix, expected) in [
+            ("bin/spawn-gate", "-rwxr-xr-x", &legacy_bytes[..]),
+            ("bin/spawn-gate-linux-x86_64", "-rwxr-xr-x", &x86_bytes[..]),
+            ("bin/spawn-gate-linux-aarch64", "-rwxr-xr-x", &arm_bytes[..]),
+            (
+                "deploy/gate/pin-manifest.json",
+                "-rw-r--r--",
+                manifest_bytes.as_slice(),
+            ),
+        ] {
+            let line = listing
+                .iter()
+                .find(|line| line.ends_with(member))
+                .unwrap_or_else(|| panic!("{member} present in {listing:?}"));
+            assert!(line.starts_with(mode_prefix), "{member} mode line: {line}");
+            let extracted = Command::new("tar")
+                .args(["-xOf"])
+                .arg(&pack_path)
+                .arg(member)
+                .output()
+                .unwrap();
+            assert!(extracted.status.success(), "extract {member}");
+            assert_eq!(extracted.stdout, expected, "{member} packed bytes");
+        }
     }
 }
