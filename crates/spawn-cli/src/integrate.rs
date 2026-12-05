@@ -1517,9 +1517,28 @@ impl Mission {
         })
     }
 
+    /// Ready tasks in the order a pass considers them: longest wait first.
+    ///
+    /// `mission_missions` keeps a single `gate_host_task` / `gate_host_due_ms`,
+    /// so the latest `host_fault` (or `no_room`) erases the previous task's
+    /// backoff. Walking ready tasks by ascending id then lets two low ids
+    /// overwrite each other forever and starve every higher id. Every
+    /// `task.gated` stamps `mission_tasks.updated_at_ms`, including those
+    /// verdicts, so the task that has waited longest — the same
+    /// `(updated_at_ms, id)` tie-break [`Integrator::start_ready`] uses across
+    /// missions — is considered first. A task still inside its own backoff is
+    /// skipped; the next longest-waiting ready task is not.
+    fn ready_in_fairness_order(&self) -> Vec<&Task> {
+        let mut ready: Vec<&Task> = self.ready_tasks().collect();
+        ready.sort_by_key(|task| (task.updated_at_ms, task.id));
+        ready
+    }
+
     /// The oldest task the gate judges next. Production selection scans
-    /// [`Self::ready_tasks`] so a held older task can be skipped; this
-    /// one-element view stays for the ordering unit tests.
+    /// [`Self::ready_in_fairness_order`] so a held older task can be skipped
+    /// and a starved newer one is not left behind a ping-pong of host faults;
+    /// this one-element view stays the id order of [`Self::ready_tasks`] for
+    /// the ordering unit tests.
     #[cfg(test)]
     fn ready(&self) -> Option<&Task> {
         self.ready_tasks().next()
@@ -4991,16 +5010,19 @@ impl Integrator {
             self.parked(store, mission, source, mirror)?;
         }
         if let Some((mirror, main)) = judgeable {
-            // Codex High CR R2 P1: iterate ALL ready tasks in mission order
-            // instead of judging only the oldest. An older ready task can be
-            // in a per-task host/room backoff or held by the red ledger
-            // (its resolved SHA is already probed within the interval);
-            // skipping just that task lets a newer ready task with a fresh
-            // candidate SHA (absent from probed_candidates) be selected on
-            // the same pass. The mission/source-global guards below still
-            // end the pass for the whole mission, exactly as before.
+            // Codex High CR R2 P1: iterate ALL ready tasks instead of judging
+            // only the oldest. An older ready task can be in a per-task
+            // host/room backoff or held by the red ledger (its resolved SHA
+            // is already probed within the interval); skipping just that task
+            // lets a newer ready task with a fresh candidate SHA (absent from
+            // probed_candidates) be selected on the same pass. Order is
+            // longest wait first ([`Mission::ready_in_fairness_order`]): the
+            // mission stores only one host-fault backoff, so id order lets
+            // two low ids erase each other's wait and starve every higher id.
+            // The mission/source-global guards below still end the pass for
+            // the whole mission, exactly as before.
             let mut selected: Option<Ready> = None;
-            for task in mission.ready_tasks() {
+            for task in mission.ready_in_fairness_order() {
                 if self.backs_off(mission, task).is_some() {
                     continue;
                 }
