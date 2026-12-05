@@ -131,6 +131,31 @@ fn fanout(width: usize) -> Vec<NodeSpec> {
     nodes
 }
 
+/// A legal 2-level tree of exactly `total` nodes: 1 root, 5 layer-1 parents,
+/// and `total - 6` layer-2 children spread round-robin so no parent exceeds
+/// [`MAX_DAG_FANOUT`]. `total` must be at least 6.
+fn max_cap_tree(total: usize) -> Vec<NodeSpec> {
+    const PARENTS: usize = 5;
+    assert!(
+        total >= 1 + PARENTS,
+        "max_cap_tree needs a root and its parents"
+    );
+    let mut nodes = vec![root_node()];
+    let parents: Vec<String> = (0..PARENTS).map(|index| format!("p{index}")).collect();
+    for parent in &parents {
+        nodes.push(child(parent, "root", 1, &[]));
+    }
+    for index in 0..(total - 1 - PARENTS) {
+        nodes.push(child(
+            &format!("l{index:03}"),
+            &parents[index % PARENTS],
+            2,
+            &[],
+        ));
+    }
+    nodes
+}
+
 #[test]
 fn zero_roots_are_refused() {
     let plan = plan(vec![child("orphan", "missing", 1, &[])]);
@@ -362,7 +387,7 @@ fn node_count_at_the_limit_passes_and_one_past_is_refused() {
 
 #[test]
 fn the_hard_caps_pass_at_their_exact_limit() {
-    let nodes = fanout(MAX_DAG_FANOUT);
+    let nodes = max_cap_tree(MAX_DAG_NODES);
     assert_eq!(nodes.len(), MAX_DAG_NODES);
     let at = plan_with(budget(MAX_DAG_DEPTH, MAX_DAG_FANOUT, MAX_DAG_NODES), nodes);
     let order = validate_plan_topology(&at).expect("hard caps");
@@ -372,8 +397,8 @@ fn the_hard_caps_pass_at_their_exact_limit() {
 
 #[test]
 fn one_node_past_the_hard_cap_is_refused() {
-    let mut nodes = fanout(MAX_DAG_FANOUT);
-    nodes.push(child("extra", "c00", 2, &[]));
+    let nodes = max_cap_tree(MAX_DAG_NODES + 1);
+    assert_eq!(nodes.len(), MAX_DAG_NODES + 1);
     let over = plan_with(budget(MAX_DAG_DEPTH, MAX_DAG_FANOUT, MAX_DAG_NODES), nodes);
     assert_budget(&refuse(&over), "nodes", MAX_DAG_NODES + 1, MAX_DAG_NODES);
 }
