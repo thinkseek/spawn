@@ -70,10 +70,16 @@ use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
 use tiny_http::{Header, Method, Request, Response};
 
+use spawn_core::agent_events::{
+    CanonicalEventKey, EventFidelity, EventOrigin, FusedAgentEvent, FusedEventKind,
+    FusedEventsReport, SessionDiscoveryStatus, SummaryInput, clean_summary, fuse_all_agent_events,
+    summarize_agent_observability,
+};
+use spawn_core::port::AgentStatus;
 use spawn_core::tui::{
     AgentControlMode, DiscoveredTerminal, InterruptOutcome, InterruptReport, KeyChord,
-    RawPlainSnapshot, RawStyledSnapshot, TerminalLiveState, TuiAction, TuiActionOutcome,
-    TuiSnapshot, WaitOutcome, WaitReason,
+    RawPlainSnapshot, RawStyledSnapshot, TerminalLiveState, TerminalOrigin, TuiAction,
+    TuiActionOutcome, TuiSnapshot, WaitOutcome, WaitReason,
 };
 use spawn_host::herdr_global::{
     DiscoveryScope, GlobalErrorKind, GlobalHerdrError, HerdrAttachFrame, HerdrAttachStream,
@@ -1185,13 +1191,12 @@ impl GatewayBridgeClient {
         Ok(terminals)
     }
 
-    /// Captures and authenticates a [`TuiSnapshot`] from a remote node terminal.
-    pub(crate) fn snapshot(
+    fn fetch_raw_snapshot(
         &self,
         node: &str,
         local: &str,
         scope: DiscoveryScope,
-    ) -> Result<TuiSnapshot, (u16, String)> {
+    ) -> Result<RemoteRawSnapshot, (u16, String)> {
         if !is_safe_node_name(node) || !is_safe_local_terminal(local) {
             return Err((400, "invalid remote terminal address".to_string()));
         }
@@ -1209,10 +1214,7 @@ impl GatewayBridgeClient {
             ));
         }
         if scope == DiscoveryScope::SpawnManagedOnly
-            && !matches!(
-                raw.origin,
-                spawn_core::tui::TerminalOrigin::SpawnManaged { .. }
-            )
+            && !matches!(raw.origin, TerminalOrigin::SpawnManaged { .. })
         {
             return Err((
                 403,
@@ -1221,6 +1223,13 @@ impl GatewayBridgeClient {
                 ),
             ));
         }
+        Ok(raw)
+    }
+
+    fn raw_snapshot_to_tui(
+        node: &str,
+        raw: &RemoteRawSnapshot,
+    ) -> Result<TuiSnapshot, (u16, String)> {
         let canonical = format!("{node}/{}", raw.local);
         let osc_json = raw
             .osc_status
@@ -1270,6 +1279,73 @@ impl GatewayBridgeClient {
             rule: obs.rule.as_deref(),
             blocker_visible: obs.blocker_visible,
         }))
+    }
+
+    /// Captures and authenticates a [`TuiSnapshot`] from a remote node terminal.
+    pub(crate) fn snapshot(
+        &self,
+        node: &str,
+        local: &str,
+        scope: DiscoveryScope,
+    ) -> Result<TuiSnapshot, (u16, String)> {
+        let raw = self.fetch_raw_snapshot(node, local, scope)?;
+        Self::raw_snapshot_to_tui(node, &raw)
+    }
+
+    /// Fetches the validated [`TerminalOrigin`] for a remote node terminal under `scope`.
+    pub(crate) fn terminal_origin(
+        &self,
+        node: &str,
+        local: &str,
+        scope: DiscoveryScope,
+    ) -> Result<TerminalOrigin, (u16, String)> {
+        Ok(self.fetch_raw_snapshot(node, local, scope)?.origin)
+    }
+
+    /// Captures fused observability events plus [`TerminalOrigin`] from a remote terminal.
+    pub(crate) fn events_with_origin(
+        &self,
+        node: &str,
+        local: &str,
+        scope: DiscoveryScope,
+        limit: usize,
+        after_key: Option<&str>,
+    ) -> Result<(TerminalOrigin, FusedEventsReport), (u16, String)> {
+        let raw = self.fetch_raw_snapshot(node, local, scope)?;
+        let snap = Self::raw_snapshot_to_tui(node, &raw)?;
+        let report = build_remote_fused_events_report(&snap, &raw, limit, after_key);
+        Ok((raw.origin, report))
+    }
+
+    /// Captures fused observability events from a remote node terminal.
+    pub(crate) fn events(
+        &self,
+        node: &str,
+        local: &str,
+        scope: DiscoveryScope,
+        limit: usize,
+        after_key: Option<&str>,
+    ) -> Result<FusedEventsReport, (u16, String)> {
+        Ok(self
+            .events_with_origin(node, local, scope, limit, after_key)?
+            .1)
+    }
+
+    /// Returns `true` when `{node}/{local}` is a listed non-`FullPty` observe-only carrier.
+    pub(crate) fn is_observe_only_remote(
+        &self,
+        node: &str,
+        local: &str,
+    ) -> Result<bool, (u16, String)> {
+        if !is_safe_node_name(node) || !is_safe_local_terminal(local) {
+            return Err((400, "invalid remote terminal address".to_string()));
+        }
+        let target = format!("{node}/{local}");
+        let list = self.list_terminals(true, DiscoveryScope::All)?;
+        Ok(list
+            .into_iter()
+            .find(|t| t.address == target)
+            .is_some_and(|t| !matches!(t.control_mode, AgentControlMode::FullPty {})))
     }
 
     fn verify_remote_guard(
@@ -1519,6 +1595,267 @@ impl GatewayBridgeClient {
             outbound: VecDeque::new(),
             close_queued: false,
         })
+    }
+}
+
+fn remote_herdr_screen_events(snap: &TuiSnapshot, is_live: bool) -> Vec<FusedAgentEvent> {
+    let mut events = Vec::new();
+    let digest = snap.guard().as_u64();
+    let addr = Some(snap.address().to_string());
+    let status_label = if is_live {
+        match snap.agent_status() {
+            AgentStatus::Idle => "idle",
+            AgentStatus::Working => "working",
+            AgentStatus::Blocked => "blocked",
+            AgentStatus::Unknown => "unknown",
+        }
+    } else {
+        "exited"
+    };
+    if snap.agent().is_some() || !is_live || snap.agent_status() != AgentStatus::Unknown {
+        events.push(FusedAgentEvent {
+            canonical_key: CanonicalEventKey::ScreenSignal {
+                digest,
+                rule: format!("state:{status_label}"),
+            }
+            .canonical_string(),
+            timestamp_ms: None,
+            fidelity: EventFidelity::ScreenOnly,
+            origins: std::collections::BTreeSet::from([EventOrigin::HerdrPty]),
+            kind: FusedEventKind::ProcessState {
+                status: status_label.to_string(),
+                rule: snap.rule().map(str::to_string),
+            },
+            session_id: None,
+            terminal_address: addr.clone(),
+        });
+    }
+    if snap.agent_status() == AgentStatus::Blocked {
+        let rule = snap.rule().unwrap_or("blocked").to_string();
+        events.push(FusedAgentEvent {
+            canonical_key: CanonicalEventKey::ScreenSignal {
+                digest,
+                rule: rule.clone(),
+            }
+            .canonical_string(),
+            timestamp_ms: None,
+            fidelity: EventFidelity::ScreenOnly,
+            origins: std::collections::BTreeSet::from([EventOrigin::HerdrPty]),
+            kind: FusedEventKind::PromptBlocked {
+                rule,
+                choices_count: snap.choices().len(),
+            },
+            session_id: None,
+            terminal_address: addr,
+        });
+    }
+    events
+}
+
+fn split_transcript_tag(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix('[')?;
+    let end = rest.find("] ")?;
+    let tag = &rest[..end];
+    if tag.is_empty()
+        || tag.len() > 32
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some((tag, &rest[end + 2..]))
+}
+
+fn transcript_turn_hex12(tag: &str, trimmed: &str) -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("{tag}\n{trimmed}").as_bytes());
+    let mut hex12 = String::with_capacity(12);
+    for b in &digest[..6] {
+        let _ = std::fmt::Write::write_fmt(&mut hex12, format_args!("{b:02x}"));
+    }
+    hex12
+}
+
+fn transcript_turn_event(
+    how_label: &str,
+    tag: &str,
+    text: &str,
+    address: &str,
+    counts: &mut std::collections::HashMap<(String, String), usize>,
+) -> Option<FusedAgentEvent> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let summary = clean_summary(trimmed);
+    let tag_lower = tag.to_ascii_lowercase();
+    let hex12 = transcript_turn_hex12(&tag_lower, trimmed);
+    let entry = counts
+        .entry((tag_lower.clone(), hex12.clone()))
+        .or_insert(0);
+    let occ = *entry;
+    *entry += 1;
+    let source_id = format!("remote:{how_label}:{occ}:{hex12}");
+    let kind = match tag_lower.as_str() {
+        "user" | "user_message" | "human" => FusedEventKind::UserInput { summary },
+        "reasoning" | "thinking" => FusedEventKind::Thinking {
+            summary,
+            duration_ms: None,
+        },
+        _ => FusedEventKind::AssistantMessage { summary },
+    };
+    Some(FusedAgentEvent {
+        canonical_key: CanonicalEventKey::NativeRecord { source_id }.canonical_string(),
+        timestamp_ms: None,
+        fidelity: EventFidelity::SessionEnriched,
+        origins: std::collections::BTreeSet::from([EventOrigin::NativeSession]),
+        kind,
+        session_id: None,
+        terminal_address: Some(address.to_string()),
+    })
+}
+
+fn is_role_transcript_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "user"
+            | "user_message"
+            | "human"
+            | "assistant"
+            | "assistant_message"
+            | "agent_message"
+            | "reasoning"
+            | "thinking"
+    )
+}
+
+fn parse_remote_transcript_turns(
+    how: Option<&str>,
+    raw_text: &str,
+    address: &str,
+) -> Vec<FusedAgentEvent> {
+    if matches!(how, Some("tmux_capture_pane" | "container_top"))
+        || raw_text.trim_start().starts_with("Unmanaged Host Process")
+    {
+        return Vec::new();
+    }
+    let trusted_how = matches!(how, Some("t3_mcp" | "t3_api" | "claude_transcript"));
+    let first_non_empty_tagged = raw_text
+        .lines()
+        .map(str::trim_start)
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| split_transcript_tag(line).is_some());
+    let has_role_marker = raw_text.lines().any(|line| {
+        split_transcript_tag(line.trim_start()).is_some_and(|(tag, _)| is_role_transcript_tag(tag))
+    });
+    if !trusted_how && (!first_non_empty_tagged || !has_role_marker) {
+        return Vec::new();
+    }
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    for line in raw_text.lines() {
+        if let Some((tag, body)) = split_transcript_tag(line.trim_start()) {
+            blocks.push((tag.to_string(), body.to_string()));
+        } else if let Some((_, prev_body)) = blocks.last_mut()
+            && !line.trim().is_empty()
+        {
+            if !prev_body.is_empty() {
+                prev_body.push(' ');
+            }
+            prev_body.push_str(line.trim());
+        }
+    }
+    let how_label = how.unwrap_or("transcript");
+    let mut counts = std::collections::HashMap::new();
+    blocks
+        .into_iter()
+        .filter_map(|(tag, body)| {
+            transcript_turn_event(how_label, &tag, &body, address, &mut counts)
+        })
+        .collect()
+}
+
+fn slice_remote_events(
+    events: Vec<FusedAgentEvent>,
+    after_key: Option<&str>,
+    limit: usize,
+) -> (Vec<FusedAgentEvent>, Option<String>, bool, bool) {
+    let (mut durable, transient): (Vec<FusedAgentEvent>, Vec<FusedAgentEvent>) = events
+        .into_iter()
+        .partition(|ev| ev.origins.contains(&EventOrigin::NativeSession));
+    let latest_key = durable.last().map(|ev| ev.canonical_key.clone());
+    let effective_limit = limit.clamp(1, 1000);
+    let mut cursor_reset = false;
+    let mut out = if let Some(cursor) = after_key.filter(|k| !k.is_empty()) {
+        if let Some(pos) = durable.iter().rposition(|ev| ev.canonical_key == cursor) {
+            durable.drain(..=pos);
+            durable
+        } else {
+            cursor_reset = true;
+            durable.extend(transient);
+            durable
+        }
+    } else {
+        durable.extend(transient);
+        durable
+    };
+    let truncated = out.len() > effective_limit;
+    if truncated {
+        let drop_count = out.len() - effective_limit;
+        out.drain(..drop_count);
+    }
+    (out, latest_key, truncated, cursor_reset)
+}
+
+/// Builds a [`FusedEventsReport`] from a remote node's [`TuiSnapshot`] and [`RemoteRawSnapshot`].
+pub(crate) fn build_remote_fused_events_report(
+    snap: &TuiSnapshot,
+    raw: &RemoteRawSnapshot,
+    limit: usize,
+    after_key: Option<&str>,
+) -> FusedEventsReport {
+    let is_live = matches!(raw.state, TerminalLiveState::Live { .. });
+    let herdr_events = remote_herdr_screen_events(snap, is_live);
+    let session_events = raw
+        .raw_text
+        .as_deref()
+        .map(|text| parse_remote_transcript_turns(raw.how.as_deref(), text, snap.address()))
+        .unwrap_or_default();
+    let full_events = fuse_all_agent_events(herdr_events, session_events, Vec::new());
+    let summary = summarize_agent_observability(&SummaryInput {
+        events: &full_events,
+        is_live,
+        agent_status: snap.agent_status(),
+        active_rule: snap.rule(),
+        has_osc_signal: raw.osc_status.is_some(),
+        process_tree: None,
+        discovery_status: SessionDiscoveryStatus::RemoteTerminalUnscanned,
+        now_ms: None,
+    });
+    let has_native = full_events
+        .iter()
+        .any(|ev| ev.fidelity == EventFidelity::SessionEnriched)
+        || summary
+            .sources_observed
+            .contains(&spawn_core::agent_events::ObservabilitySource::NativeSession);
+    let (events, latest_key, truncated, cursor_reset) =
+        slice_remote_events(full_events, after_key, limit);
+    let fidelity = if has_native {
+        EventFidelity::SessionEnriched
+    } else {
+        EventFidelity::ScreenOnly
+    };
+    FusedEventsReport {
+        address: snap.address().to_string(),
+        engine: snap.agent().map(str::to_string),
+        session: None,
+        fidelity,
+        summary,
+        process_tree: None,
+        latest_key,
+        cursor_reset,
+        count: events.len(),
+        truncated,
+        events,
     }
 }
 
@@ -10434,5 +10771,90 @@ mod tests {
         );
         ws_ovf_client.join().unwrap();
         dummy_srv.join().unwrap();
+    }
+
+    #[test]
+    fn remote_events_build_parses_transcript_cursor_and_redacts() {
+        use spawn_core::agent_events::ObservabilitySource;
+
+        let raw = RemoteRawSnapshot {
+            local: "t3-abc".to_string(),
+            origin: TerminalOrigin::External,
+            state: TerminalLiveState::Live { pid: Some(700) },
+            cols: 80,
+            rows: 24,
+            title: Some("gemini on t3-abc".to_string()),
+            raw_vt: None,
+            raw_text: Some(
+                "[user_message] Inspect repo with sk-ant-api03-SECRETTOKENVALUE00\n\n[assistant_message] All 4 tests pass.\n\n[user_message] Next step"
+                    .to_string(),
+            ),
+            how: Some("t3_mcp".to_string()),
+            complete: true,
+            why: None,
+            osc_status: None,
+            agent: Some("gemini".to_string()),
+            agent_status: AgentStatus::Idle,
+            turn: 2,
+        };
+        let snap = GatewayBridgeClient::raw_snapshot_to_tui("n252", &raw).unwrap();
+        let full = build_remote_fused_events_report(&snap, &raw, 20, None);
+        assert_eq!(full.address, "n252/t3-abc");
+        assert_eq!(full.fidelity, EventFidelity::SessionEnriched);
+        assert!(
+            full.summary
+                .sources_observed
+                .contains(&ObservabilitySource::NativeSession)
+        );
+        assert_eq!(full.count, 4);
+        let serialized = serde_json::to_string(&full).unwrap();
+        assert!(!serialized.contains("SECRETTOKENVALUE00"));
+
+        let first_key = full.events[0].canonical_key.clone();
+        let after = build_remote_fused_events_report(&snap, &raw, 20, Some(&first_key));
+        assert!(!after.cursor_reset);
+        assert_eq!(after.count, 2);
+        assert_eq!(after.latest_key, full.latest_key);
+
+        let reset = build_remote_fused_events_report(&snap, &raw, 20, Some("missing-cursor"));
+        assert!(reset.cursor_reset);
+        assert_eq!(reset.count, 4);
+    }
+
+    #[test]
+    fn remote_events_distinguishes_claude_proc_inspect_from_tmux_screen() {
+        let mut raw = RemoteRawSnapshot {
+            local: "cl-1".to_string(),
+            origin: TerminalOrigin::External,
+            state: TerminalLiveState::Live { pid: Some(702) },
+            cols: 80,
+            rows: 24,
+            title: Some("claude (pid 702)".to_string()),
+            raw_vt: None,
+            raw_text: Some("[user] repeat turn\n[assistant] ok done".to_string()),
+            how: Some("proc_inspect".to_string()),
+            complete: true,
+            why: None,
+            osc_status: None,
+            agent: Some("claude".to_string()),
+            agent_status: AgentStatus::Idle,
+            turn: 1,
+        };
+        let snap = GatewayBridgeClient::raw_snapshot_to_tui("n252", &raw).unwrap();
+        let first = build_remote_fused_events_report(&snap, &raw, 20, None);
+        assert_eq!(first.fidelity, EventFidelity::SessionEnriched);
+        assert_eq!(first.count, 3);
+        // Rolling 24-line tail drops an earlier turn without changing later unique keys
+        raw.raw_text = Some("[user] old\n[user] repeat turn\n[assistant] ok done".to_string());
+        let rolled = build_remote_fused_events_report(&snap, &raw, 20, first.latest_key.as_deref());
+        assert!(!rolled.cursor_reset);
+        assert_eq!(rolled.count, 0);
+
+        raw.how = Some("tmux_capture_pane".to_string());
+        raw.raw_text = Some("[user] shell prompt".to_string());
+        let tmux_snap = GatewayBridgeClient::raw_snapshot_to_tui("n252", &raw).unwrap();
+        let tmux = build_remote_fused_events_report(&tmux_snap, &raw, 20, None);
+        assert_eq!(tmux.fidelity, EventFidelity::ScreenOnly);
+        assert_eq!(tmux.count, 1);
     }
 }

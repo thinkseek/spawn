@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use spawn_core::agent_events::DEFAULT_FUSED_EVENT_LIMIT;
+use spawn_core::agent_events::{DEFAULT_FUSED_EVENT_LIMIT, FusedEventsReport};
 use spawn_core::agent_queue::{
     AgentEventsSyncRequest, AgentLedgerSyncSummary, AgentQueueDispatchOutcome,
     AgentQueueDispatchRequest, AgentQueueDrainOutcome, AgentQueueDrainRequest,
@@ -19,8 +19,8 @@ use spawn_core::agent_queue::{
 use spawn_core::port::{AgentStatus, StoreError};
 use spawn_core::redact::redact;
 use spawn_core::tui::{
-    ScreenGuard, SendPolicy, TerminalAddress, TerminalLiveState, TuiAction, TuiActionOutcome,
-    TuiSnapshot,
+    ScreenGuard, SendPolicy, TerminalAddress, TerminalLiveState, TerminalOrigin, TuiAction,
+    TuiActionOutcome, TuiSnapshot,
 };
 use spawn_host::HerdrDiscoveryEnv;
 use spawn_host::herdr_global::{
@@ -38,6 +38,7 @@ pub(crate) struct QueueHerdrTarget<'a> {
     pub(crate) address: &'a TerminalAddress,
     pub(crate) agent_socket: Option<&'a Path>,
     pub(crate) discovery_env: &'a HerdrDiscoveryEnv,
+    pub(crate) gateway_bridge: Option<&'a super::attach::GatewayBridgeClient>,
 }
 
 /// Pool pair (`reads` + `writes`) shared by HTTP `serve.rs` and UDS `ipc/routes.rs`.
@@ -155,34 +156,54 @@ fn ensure_viewer_origin(
     if visibility == DiscoveryScope::All {
         return Ok(());
     }
-    let scope = SocketScope::resolve(target.agent_socket, target.discovery_env)
-        .map_err(agent_error_tuple)?;
-    let client = HerdrGlobalClient::client_for_address(&scope, target.address.as_str())
-        .map_err(agent_error_tuple)?;
-    client
-        .terminal_origin_scoped(target.address.as_str(), visibility)
-        .map(|_| ())
-        .map_err(agent_error_tuple)
+    let local_err =
+        match SocketScope::resolve(target.agent_socket, target.discovery_env).and_then(|scope| {
+            let client = HerdrGlobalClient::client_for_address(&scope, target.address.as_str())?;
+            client.terminal_origin_scoped(target.address.as_str(), visibility)?;
+            Ok(())
+        }) {
+            Ok(()) => return Ok(()),
+            Err(err) => agent_error_tuple(err),
+        };
+    if !matches!(local_err.0, 400 | 403)
+        && let Some(bridge) = target.gateway_bridge
+        && let Some((node, local)) =
+            super::attach::GatewayBridgeClient::split_remote_address(target.address.as_str())
+    {
+        bridge.terminal_origin(node, local, visibility)?;
+        return Ok(());
+    }
+    Err(local_err)
 }
 
 fn inspect_live_client(
     target: QueueHerdrTarget<'_>,
-) -> Result<
-    (
-        HerdrGlobalClient,
-        TuiSnapshot,
-        spawn_core::tui::TerminalOrigin,
-    ),
-    (u16, String),
-> {
-    let scope = SocketScope::resolve(target.agent_socket, target.discovery_env)
-        .map_err(agent_error_tuple)?;
-    let client = HerdrGlobalClient::client_for_address(&scope, target.address.as_str())
-        .map_err(agent_error_tuple)?;
-    let (snap, origin) = client
-        .inspect_terminal_scoped(target.address.as_str(), DiscoveryScope::All)
-        .map_err(agent_error_tuple)?;
-    Ok((client, snap, origin))
+) -> Result<(HerdrGlobalClient, TuiSnapshot, TerminalOrigin), (u16, String)> {
+    let local_err =
+        match SocketScope::resolve(target.agent_socket, target.discovery_env).and_then(|scope| {
+            let client = HerdrGlobalClient::client_for_address(&scope, target.address.as_str())?;
+            let (snap, origin) =
+                client.inspect_terminal_scoped(target.address.as_str(), DiscoveryScope::All)?;
+            Ok((client, snap, origin))
+        }) {
+            Ok(found) => return Ok(found),
+            Err(err) => agent_error_tuple(err),
+        };
+    if !matches!(local_err.0, 400 | 403)
+        && let Some(bridge) = target.gateway_bridge
+        && let Some((node, local)) =
+            super::attach::GatewayBridgeClient::split_remote_address(target.address.as_str())
+        && matches!(bridge.is_observe_only_remote(node, local), Ok(true))
+    {
+        return Err((
+            409,
+            format!(
+                "observe-only external agent {} does not support queue dispatch",
+                target.address
+            ),
+        ));
+    }
+    Err(local_err)
 }
 
 fn verify_guard(
@@ -740,6 +761,37 @@ fn execute_drained_item(
     }
 }
 
+fn fetch_events_for_sync(
+    target: QueueHerdrTarget<'_>,
+    limit: usize,
+    after_key: Option<&str>,
+) -> Result<(TerminalOrigin, FusedEventsReport), (u16, String)> {
+    let local_err =
+        match SocketScope::resolve(target.agent_socket, target.discovery_env).and_then(|scope| {
+            let client = HerdrGlobalClient::client_for_address(&scope, target.address.as_str())?;
+            let origin =
+                client.terminal_origin_scoped(target.address.as_str(), DiscoveryScope::All)?;
+            let report = client.events_scoped_since(
+                target.address.as_str(),
+                DiscoveryScope::All,
+                limit,
+                after_key,
+            )?;
+            Ok((origin, report))
+        }) {
+            Ok(res) => return Ok(res),
+            Err(err) => agent_error_tuple(err),
+        };
+    if !matches!(local_err.0, 400 | 403)
+        && let Some(bridge) = target.gateway_bridge
+        && let Some((node, local)) =
+            super::attach::GatewayBridgeClient::split_remote_address(target.address.as_str())
+    {
+        return bridge.events_with_origin(node, local, DiscoveryScope::All, limit, after_key);
+    }
+    Err(local_err)
+}
+
 pub(crate) fn sync_agent_events(
     access: QueueStoreAccess<'_>,
     target: QueueHerdrTarget<'_>,
@@ -757,21 +809,7 @@ pub(crate) fn sync_agent_events(
     {
         return Err((400, format!("{BAD_REQUEST}invalid after_key")));
     }
-    let scope = SocketScope::resolve(target.agent_socket, target.discovery_env)
-        .map_err(agent_error_tuple)?;
-    let client = HerdrGlobalClient::client_for_address(&scope, target.address.as_str())
-        .map_err(agent_error_tuple)?;
-    let origin = client
-        .terminal_origin_scoped(target.address.as_str(), DiscoveryScope::All)
-        .map_err(agent_error_tuple)?;
-    let report = client
-        .events_scoped_since(
-            target.address.as_str(),
-            DiscoveryScope::All,
-            limit,
-            req.after_key.as_deref(),
-        )
-        .map_err(agent_error_tuple)?;
+    let (origin, report) = fetch_events_for_sync(target, limit, req.after_key.as_deref())?;
     let identity = resolve_terminal_ledger_identity(target.address, &origin);
     let batch = build_ledger_batch(&report, target.address, limit);
     access.write(|s| {

@@ -351,3 +351,24 @@ test("PR #485 CR: observe host permits vertical scrolling to bottom rows without
   assert.match(xtermRule[1], /min-height:\s*100%/);
   assert.match(xtermRule[1], /height:\s*auto/);
 });
+
+test("AgentsConsoleView initializes selectedSummary/selectedFullPty before queue polling and skips /queue for observe-only carriers", () => {
+  const viewUrl = new URL("../src/components/agents/AgentsConsoleView.tsx", import.meta.url);
+  const view = readFileSync(viewUrl, "utf8");
+  const summaryIdx = view.indexOf("const selectedSummary = useMemo(");
+  const fullPtyIdx = view.indexOf("const selectedFullPty =");
+  const allowedIdx = view.indexOf("const queuePollAllowed = selectedSummary !== null && selectedFullPty;");
+  const unsupportedIdx = view.indexOf("const queueUnsupportedExternal = selectedSummary !== null && !selectedFullPty;");
+  const queueEffectIdx = view.indexOf("// Persistent queue polling");
+  const eventsPollIdx = view.indexOf("await refreshEventsOnce(selectedAddress");
+
+  assert.ok(summaryIdx > 0 && fullPtyIdx > summaryIdx);
+  assert.ok(allowedIdx > fullPtyIdx, "queuePollAllowed follows selectedFullPty (no TDZ)");
+  assert.ok(unsupportedIdx > fullPtyIdx, "queueUnsupportedExternal follows selectedFullPty (no TDZ)");
+  assert.ok(queueEffectIdx > unsupportedIdx, "queue polling effect runs after queuePollAllowed declaration");
+  assert.ok(eventsPollIdx > 0 && eventsPollIdx < summaryIdx, "events polling effect remains active for all carriers");
+
+  const queueEffectBlock = view.slice(queueEffectIdx, queueEffectIdx + 420);
+  assert.match(queueEffectBlock, /if\s*\(!selectedAddress\s*\|\|\s*!queuePollAllowed\)/);
+  assert.match(queueEffectBlock, /if\s*\(selectedAddress\s*&&\s*queueUnsupportedExternal\)/);
+});

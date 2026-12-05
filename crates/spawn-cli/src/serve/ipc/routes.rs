@@ -408,6 +408,47 @@ fn ipc_queue_target<'a>(
         address,
         agent_socket: state.agent_socket.as_deref(),
         discovery_env,
+        gateway_bridge: state.gateway_bridge.as_ref(),
+    }
+}
+
+enum AgentPostTarget {
+    EventsSync(spawn_core::tui::TerminalAddress),
+    Action(spawn_core::tui::TerminalAddress),
+}
+
+fn handle_agent_ipc_post_route(
+    post_target: AgentPostTarget,
+    req: &IpcRequest,
+    state: &IpcState,
+    discovery_env: &spawn_host::HerdrDiscoveryEnv,
+) -> IpcResponse {
+    if req.method != "POST" {
+        return ipc_not_allowed("POST");
+    }
+    if req.body.len() > 16 * 1024 {
+        return IpcResponse::json(413, &json!({ "error": "body exceeds 16384 bytes" }));
+    }
+    match post_target {
+        AgentPostTarget::EventsSync(address) => {
+            let res = ipc_agent_queue_pools(state).and_then(|pools| {
+                serve::agent_queue::sync_events_bytes(
+                    pools.human,
+                    ipc_queue_target(&address, state, discovery_env),
+                    &req.body,
+                )
+            });
+            ipc_result_json(res)
+        }
+        AgentPostTarget::Action(address) => {
+            ipc_result_json(serve::agent_action_checked_bytes_with_bridge(
+                &req.body,
+                &address,
+                state.agent_socket.as_deref(),
+                discovery_env,
+                state.gateway_bridge.as_ref(),
+            ))
+        }
     }
 }
 
@@ -425,6 +466,7 @@ fn handle_agent_ipc_route(
     }
     let discovery_env = crate::config::herdr_discovery_env();
     let agent_socket = state.agent_socket.as_deref();
+    let bridge = state.gateway_bridge.as_ref();
     match agent_route {
         serve::AgentRoute::InvalidAddress => IpcResponse::json(
             400,
@@ -440,7 +482,13 @@ fn handle_agent_ipc_route(
             }
             ipc_agent_answer_response(
                 req,
-                serve::agent_list_answer(&req.query, &access, agent_socket, &discovery_env),
+                serve::agent_list_answer_with_bridge(
+                    &req.query,
+                    &access,
+                    agent_socket,
+                    &discovery_env,
+                    bridge,
+                ),
             )
         }
         serve::AgentRoute::Snapshot { address } => {
@@ -449,7 +497,13 @@ fn handle_agent_ipc_route(
             }
             ipc_agent_answer_response(
                 req,
-                serve::agent_snapshot_answer(&address, &access, agent_socket, &discovery_env),
+                serve::agent_snapshot_answer_with_bridge(
+                    &address,
+                    &access,
+                    agent_socket,
+                    &discovery_env,
+                    bridge,
+                ),
             )
         }
         serve::AgentRoute::Events { address } => {
@@ -458,45 +512,28 @@ fn handle_agent_ipc_route(
             }
             ipc_agent_answer_response(
                 req,
-                serve::agent_events_answer(
+                serve::agent_events_answer_with_bridge(
                     &address,
                     &req.query,
                     &access,
                     agent_socket,
                     &discovery_env,
+                    bridge,
                 ),
             )
         }
-        serve::AgentRoute::EventsSync { address } => {
-            if req.method != "POST" {
-                return ipc_not_allowed("POST");
-            }
-            if req.body.len() > 16 * 1024 {
-                return IpcResponse::json(413, &json!({ "error": "body exceeds 16384 bytes" }));
-            }
-            let res = ipc_agent_queue_pools(state).and_then(|pools| {
-                serve::agent_queue::sync_events_bytes(
-                    pools.human,
-                    ipc_queue_target(&address, state, &discovery_env),
-                    &req.body,
-                )
-            });
-            ipc_result_json(res)
-        }
-        serve::AgentRoute::Action { address } => {
-            if req.method != "POST" {
-                return ipc_not_allowed("POST");
-            }
-            if req.body.len() > 16 * 1024 {
-                return IpcResponse::json(413, &json!({ "error": "body exceeds 16384 bytes" }));
-            }
-            ipc_result_json(serve::agent_action_checked_bytes(
-                &req.body,
-                &address,
-                agent_socket,
-                &discovery_env,
-            ))
-        }
+        serve::AgentRoute::EventsSync { address } => handle_agent_ipc_post_route(
+            AgentPostTarget::EventsSync(address),
+            req,
+            state,
+            &discovery_env,
+        ),
+        serve::AgentRoute::Action { address } => handle_agent_ipc_post_route(
+            AgentPostTarget::Action(address),
+            req,
+            state,
+            &discovery_env,
+        ),
         serve::AgentRoute::Queue(queue_route) => {
             handle_agent_ipc_queue_route(queue_route, req, state, &access, &discovery_env)
         }

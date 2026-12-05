@@ -5998,3 +5998,168 @@ test("parseAgentsListResponse validates carrier/control_mode variants, defaults,
     }),
   );
 });
+
+test("parseFusedEventsReport, describeFusedEvent, and reduceAgentEvents support remote multi-turn events with null timestamps", () => {
+  const remoteBase = {
+    address: "n252/t3-abc",
+    engine: "gemini",
+    session: null,
+    fidelity: "session_enriched" as const,
+    summary: {
+      health: { health: "healthy" as const },
+      discovery_status: { status: "remote_terminal_unscanned" as const },
+      sources_observed: ["herdr_pty", "native_session"] as const,
+      turn_count: 1,
+      tool_call_count: 0,
+      tool_error_count: 0,
+      error_count: 0,
+      blocked_count: 0,
+      in_flight_tools: [],
+      usage_totals: {
+        last_model: null,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+      },
+      first_event_at_ms: null,
+      last_event_at_ms: null,
+      last_tool_name: null,
+      last_error: null,
+    },
+    process_tree: null,
+  };
+
+  const initialReport = parseFusedEventsReport({
+    ...remoteBase,
+    latest_key: "native:remote:t3_mcp:0:bbb222",
+    cursor_reset: false,
+    count: 3,
+    truncated: false,
+    events: [
+      {
+        canonical_key: "native:remote:t3_mcp:0:aaa111",
+        timestamp_ms: null,
+        fidelity: "session_enriched",
+        origins: ["native_session"],
+        kind: { kind: "user_input", summary: "Inspect repo" },
+        session_id: null,
+        terminal_address: "n252/t3-abc",
+      },
+      {
+        canonical_key: "native:remote:t3_mcp:0:bbb222",
+        timestamp_ms: null,
+        fidelity: "session_enriched",
+        origins: ["native_session"],
+        kind: { kind: "assistant_message", summary: "All 4 tests pass." },
+        session_id: null,
+        terminal_address: "n252/t3-abc",
+      },
+      {
+        canonical_key: "herdr:12345:state:idle",
+        timestamp_ms: null,
+        fidelity: "screen_only",
+        origins: ["herdr_pty"],
+        kind: { kind: "process_state", status: "idle", rule: null },
+        session_id: null,
+        terminal_address: "n252/t3-abc",
+      },
+    ],
+  });
+
+  assert.equal(initialReport.summary.discovery_status.status, "remote_terminal_unscanned");
+  assert.equal(initialReport.count, 3);
+  assert.deepEqual(describeFusedEvent(initialReport.events[0], "zh"), {
+    badge: "输入",
+    tone: "neutral",
+    text: "Inspect repo",
+    detail: null,
+  });
+  assert.deepEqual(describeFusedEvent(initialReport.events[0], "en"), {
+    badge: "input",
+    tone: "neutral",
+    text: "Inspect repo",
+    detail: null,
+  });
+  assert.deepEqual(describeFusedEvent(initialReport.events[1], "zh"), {
+    badge: "回复",
+    tone: "info",
+    text: "All 4 tests pass.",
+    detail: null,
+  });
+  assert.deepEqual(describeFusedEvent(initialReport.events[1], "en"), {
+    badge: "reply",
+    tone: "info",
+    text: "All 4 tests pass.",
+    detail: null,
+  });
+  assert.deepEqual(describeFusedEvent(initialReport.events[2], "en"), {
+    badge: "proc",
+    tone: "info",
+    text: "idle",
+    detail: null,
+  });
+
+  let state: AgentEventsLoadState = { kind: "idle" };
+  state = reduceAgentEvents(state, { type: "selected", address: "n252/t3-abc" });
+  state = reduceAgentEvents(state, {
+    type: "fetch_succeeded",
+    address: "n252/t3-abc",
+    requestedAfterKey: null,
+    report: initialReport,
+    nowMs: 10_000,
+  });
+  let data = eventsDataFromState(state, "n252/t3-abc");
+  assert.ok(data);
+  assert.equal(data.events.length, 3);
+  assert.equal(data.latest_key, "native:remote:t3_mcp:0:bbb222");
+
+  const quietPoll = parseFusedEventsReport({
+    ...remoteBase,
+    latest_key: "native:remote:t3_mcp:0:bbb222",
+    cursor_reset: false,
+    count: 0,
+    truncated: false,
+    events: [],
+  });
+  const afterQuiet = reduceAgentEvents(state, {
+    type: "fetch_succeeded",
+    address: "n252/t3-abc",
+    requestedAfterKey: "native:remote:t3_mcp:0:bbb222",
+    report: quietPoll,
+    nowMs: 12_000,
+  });
+  assert.strictEqual(afterQuiet, state);
+
+  const deltaPoll = parseFusedEventsReport({
+    ...remoteBase,
+    summary: { ...remoteBase.summary, turn_count: 2 },
+    latest_key: "native:remote:t3_mcp:0:ccc333",
+    cursor_reset: false,
+    count: 1,
+    truncated: false,
+    events: [
+      {
+        canonical_key: "native:remote:t3_mcp:0:ccc333",
+        timestamp_ms: null,
+        fidelity: "session_enriched",
+        origins: ["native_session"],
+        kind: { kind: "user_input", summary: "Next step" },
+        session_id: null,
+        terminal_address: "n252/t3-abc",
+      },
+    ],
+  });
+  state = reduceAgentEvents(afterQuiet, {
+    type: "fetch_succeeded",
+    address: "n252/t3-abc",
+    requestedAfterKey: "native:remote:t3_mcp:0:bbb222",
+    report: deltaPoll,
+    nowMs: 13_000,
+  });
+  data = eventsDataFromState(state, "n252/t3-abc");
+  assert.ok(data);
+  assert.equal(data.events.length, 4);
+  assert.equal(data.latest_key, "native:remote:t3_mcp:0:ccc333");
+  assert.equal(data.cursorResetCount, 0);
+});

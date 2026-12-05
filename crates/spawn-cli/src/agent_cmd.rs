@@ -219,21 +219,18 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             follow,
             interval_ms,
             persist,
-        } => {
-            let scope = parsed.socket.resolve()?;
-            run_events_command(
-                &scope,
-                parsed.format,
-                &EventsRequest {
-                    addr: &addr,
-                    limit,
-                    after_key: after_key.as_deref(),
-                    follow,
-                    interval_ms,
-                    persist,
-                },
-            )
-        }
+        } => run_events_command(
+            &parsed.socket,
+            parsed.format,
+            &EventsRequest {
+                addr: &addr,
+                limit,
+                after_key: after_key.as_deref(),
+                follow,
+                interval_ms,
+                persist,
+            },
+        ),
         AgentAction::Send {
             addr,
             text,
@@ -260,17 +257,15 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             keys,
             expected_guard,
         } => {
-            let scope = parsed.socket.resolve()?;
             let action = TuiAction::SendKeys {
                 keys,
                 expected_guard,
             };
-            execute_and_print(&scope, addr.as_str(), &action, parsed.format)
+            run_execute_command(&parsed.socket, addr.as_str(), &action, parsed.format)
         }
         AgentAction::Interrupt { addr, timeout_ms } => {
-            let scope = parsed.socket.resolve()?;
             let action = TuiAction::Interrupt { timeout_ms };
-            execute_and_print(&scope, addr.as_str(), &action, parsed.format)
+            run_execute_command(&parsed.socket, addr.as_str(), &action, parsed.format)
         }
         AgentAction::Wait {
             addr,
@@ -278,13 +273,12 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             after_turn,
             output_contains,
         } => {
-            let scope = parsed.socket.resolve()?;
             let action = TuiAction::WaitSettled {
                 after_turn,
                 output_contains,
                 timeout_ms,
             };
-            execute_and_print(&scope, addr.as_str(), &action, parsed.format)
+            run_execute_command(&parsed.socket, addr.as_str(), &action, parsed.format)
         }
         AgentAction::Queue(action) => run_queue_command(&parsed.socket, parsed.format, action),
     }
@@ -404,13 +398,12 @@ fn run_send_command(
     args: SendArgs,
 ) -> Result<i32, String> {
     if args.queue_mode.is_none() && args.key.is_none() {
-        let scope = socket.resolve()?;
         let action = TuiAction::SendText {
             text: args.text,
             policy: args.policy,
             wait_timeout_ms: None,
         };
-        return execute_and_print(&scope, args.addr.as_str(), &action, format);
+        return run_execute_command(socket, args.addr.as_str(), &action, format);
     }
     let store = crate::config::open_store()?;
     let key = match args.key {
@@ -438,10 +431,12 @@ fn run_dispatch_with_store(
     format: OutputFormat,
 ) -> Result<i32, String> {
     let env = crate::config::herdr_discovery_env();
+    let bridge = configured_gateway_bridge(socket)?;
     let target = QueueHerdrTarget {
         address: addr,
         agent_socket: socket.explicit_path(),
         discovery_env: &env,
+        gateway_bridge: bridge.as_ref(),
     };
     let (_, outcome) = dispatch_queue(QueueStoreAccess::Direct(store), target, req, key, "owner")
         .map_err(|(_, msg)| msg)?;
@@ -577,10 +572,12 @@ fn run_queue_live_mutation(
     action: QueueLiveAction,
 ) -> Result<i32, String> {
     let env = crate::config::herdr_discovery_env();
+    let bridge = configured_gateway_bridge(socket)?;
     let target_for = |addr| QueueHerdrTarget {
         address: addr,
         agent_socket: socket.explicit_path(),
         discovery_env: &env,
+        gateway_bridge: bridge.as_ref(),
     };
     match action {
         QueueLiveAction::Add {
@@ -647,24 +644,46 @@ fn run_queue_live_mutation(
     }
 }
 
-fn execute_and_print(
-    scope: &SocketScope,
+fn execute_action_with_bridge(
+    socket: &SocketArg,
+    addr: &str,
+    action: &TuiAction,
+    bridge: Option<&GatewayBridgeClient>,
+) -> Result<TuiActionOutcome, String> {
+    let local_err = match socket.resolve().and_then(|scope| {
+        let client =
+            HerdrGlobalClient::client_for_address(&scope, addr).map_err(|err| err.to_string())?;
+        if client.probe_address(addr).map_err(|err| err.to_string())? {
+            return Ok(Some(
+                client.execute(addr, action).map_err(|err| err.to_string()),
+            ));
+        }
+        Ok(None)
+    }) {
+        Ok(Some(outcome)) => return outcome,
+        Ok(None) => format!("terminal {addr} not found on local herdr socket"),
+        Err(err) => err,
+    };
+    if let Some(bridge) = bridge
+        && let Some((node, local)) = GatewayBridgeClient::split_remote_address(addr)
+    {
+        return bridge
+            .execute(node, local, action)
+            .map_err(|(status, msg)| format!("gateway bridge error ({status}): {msg}"));
+    }
+    Err(local_err)
+}
+
+fn run_execute_command(
+    socket: &SocketArg,
     addr: &str,
     action: &TuiAction,
     format: OutputFormat,
 ) -> Result<i32, String> {
-    let client =
-        HerdrGlobalClient::client_for_address(scope, addr).map_err(|err| err.to_string())?;
-    let outcome = client
-        .execute(addr, action)
-        .map_err(|err| err.to_string())?;
+    let bridge = configured_gateway_bridge(socket)?;
+    let outcome = execute_action_with_bridge(socket, addr, action, bridge.as_ref())?;
     match format {
-        OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&outcome).map_err(|err| err.to_string())?
-            );
-        }
+        OutputFormat::Json => print_pretty_json(&outcome)?,
         OutputFormat::Human => println!("{}", format_outcome_human(addr, &outcome)),
     }
     Ok(0)
@@ -830,18 +849,95 @@ struct EventsRequest<'a> {
     persist: bool,
 }
 
+enum EventsSource<'a> {
+    Local(HerdrGlobalClient),
+    Remote {
+        bridge: &'a GatewayBridgeClient,
+        node: String,
+        local: String,
+    },
+}
+
+impl EventsSource<'_> {
+    fn terminal_origin(&self, addr: &str) -> Result<spawn_core::tui::TerminalOrigin, String> {
+        match self {
+            Self::Local(client) => client
+                .terminal_origin_scoped(addr, DiscoveryScope::All)
+                .map_err(|err| err.to_string()),
+            Self::Remote {
+                bridge,
+                node,
+                local,
+            } => bridge
+                .terminal_origin(node, local, DiscoveryScope::All)
+                .map_err(|(status, msg)| format!("gateway bridge error ({status}): {msg}")),
+        }
+    }
+
+    fn events_since(
+        &self,
+        addr: &str,
+        limit: usize,
+        after_key: Option<&str>,
+    ) -> Result<FusedEventsReport, String> {
+        match self {
+            Self::Local(client) => client
+                .events_scoped_since(addr, DiscoveryScope::All, limit, after_key)
+                .map_err(|err| err.to_string()),
+            Self::Remote {
+                bridge,
+                node,
+                local,
+            } => bridge
+                .events(node, local, DiscoveryScope::All, limit, after_key)
+                .map_err(|(status, msg)| format!("gateway bridge error ({status}): {msg}")),
+        }
+    }
+}
+
+fn resolve_events_source<'a>(
+    socket: &SocketArg,
+    addr: &str,
+    bridge: Option<&'a GatewayBridgeClient>,
+) -> Result<EventsSource<'a>, String> {
+    let local_res = socket
+        .resolve()
+        .and_then(|scope| {
+            HerdrGlobalClient::client_for_address(&scope, addr).map_err(|err| err.to_string())
+        })
+        .and_then(|client| {
+            client
+                .terminal_origin_scoped(addr, DiscoveryScope::All)
+                .map(|_| client)
+                .map_err(|err| err.to_string())
+        });
+    if let Ok(client) = local_res {
+        return Ok(EventsSource::Local(client));
+    }
+    if let Some(bridge) = bridge
+        && let Some((node, local)) = GatewayBridgeClient::split_remote_address(addr)
+    {
+        return Ok(EventsSource::Remote {
+            bridge,
+            node: node.to_string(),
+            local: local.to_string(),
+        });
+    }
+    Err(local_res
+        .err()
+        .unwrap_or_else(|| "no agent socket available".to_string()))
+}
+
 fn run_events_command(
-    scope: &SocketScope,
+    socket: &SocketArg,
     format: OutputFormat,
     req: &EventsRequest<'_>,
 ) -> Result<i32, String> {
-    let client = HerdrGlobalClient::client_for_address(scope, req.addr.as_str())
-        .map_err(|err| err.to_string())?;
+    let bridge = configured_gateway_bridge(socket)?;
+    let source = resolve_events_source(socket, req.addr.as_str(), bridge.as_ref())?;
     let ledger = if req.persist {
         let store = crate::config::open_store()?;
-        let origin = client
-            .terminal_origin_scoped(req.addr.as_str(), DiscoveryScope::All)
-            .map_err(|err| err.to_string())?;
+        let origin = source.terminal_origin(req.addr.as_str())?;
         let identity = resolve_terminal_ledger_identity(req.addr, &origin);
         Some((store, identity))
     } else {
@@ -849,14 +945,7 @@ fn run_events_command(
     };
 
     if !req.follow {
-        let report = client
-            .events_scoped_since(
-                req.addr.as_str(),
-                DiscoveryScope::All,
-                req.limit,
-                req.after_key,
-            )
-            .map_err(|err| err.to_string())?;
+        let report = source.events_since(req.addr.as_str(), req.limit, req.after_key)?;
         if let Some((store, identity)) = ledger {
             let batch = build_ledger_batch(&report, req.addr, req.limit);
             let summary = store
@@ -890,11 +979,11 @@ fn run_events_command(
         return Ok(0);
     }
 
-    run_events_follow(&client, format, req, ledger.as_ref())
+    run_events_follow(&source, format, req, ledger.as_ref())
 }
 
 fn run_events_follow(
-    client: &HerdrGlobalClient,
+    source: &EventsSource<'_>,
     format: OutputFormat,
     req: &EventsRequest<'_>,
     ledger: Option<&(PostgresStore, spawn_core::agent_queue::AgentLedgerIdentity)>,
@@ -905,14 +994,7 @@ fn run_events_follow(
     let mut last_screen_keys: Option<Vec<String>> = None;
     let mut first_batch = true;
     loop {
-        let raw_report = client
-            .events_scoped_since(
-                req.addr.as_str(),
-                DiscoveryScope::All,
-                req.limit,
-                cursor.as_deref(),
-            )
-            .map_err(|err| err.to_string())?;
+        let raw_report = source.events_since(req.addr.as_str(), req.limit, cursor.as_deref())?;
         let ingested = if let Some((store, identity)) = ledger
             && (first_batch || !raw_report.events.is_empty())
         {
@@ -2969,7 +3051,7 @@ mod tests {
                         title: Some("gemini on t3-abc".to_string()),
                         raw_vt: None,
                         raw_text: Some("remote t3 summary output".to_string()),
-                        how: Some("t3_api".to_string()),
+                        how: Some("t3_mcp".to_string()),
                         complete: true,
                         why: None,
                         osc_status: None,
@@ -3031,6 +3113,91 @@ mod tests {
         let snap = snapshot_with_bridge(&explicit_missing, &snap_addr, Some(&bridge)).unwrap();
         assert_eq!(snap.address(), "n252/t3-abc");
         assert!(snap.plain_text().contains("remote t3 summary output"));
+
+        server.join().unwrap();
+    }
+
+    fn spawn_mock_events_and_action_bridge(
+        listener: std::net::TcpListener,
+    ) -> std::thread::JoinHandle<()> {
+        use spawn_node_proto::terminal_bridge::RemoteRawSnapshot;
+        use std::io::{Read as _, Write as _};
+
+        std::thread::spawn(move || {
+            for step in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let (status, body) = if step == 0 {
+                    let raw = RemoteRawSnapshot {
+                        local: "t3-abc".to_string(),
+                        origin: TerminalOrigin::External,
+                        state: TerminalLiveState::Live { pid: Some(701) },
+                        cols: 80,
+                        rows: 24,
+                        title: Some("gemini on t3-abc".to_string()),
+                        raw_vt: None,
+                        raw_text: Some(
+                            "[user_message] ping\n\n[assistant_message] pong".to_string(),
+                        ),
+                        how: Some("t3_mcp".to_string()),
+                        complete: true,
+                        why: None,
+                        osc_status: None,
+                        agent: Some("gemini".to_string()),
+                        agent_status: spawn_core::port::AgentStatus::Idle,
+                        turn: 1,
+                    };
+                    (200u16, serde_json::to_vec(&raw).unwrap())
+                } else {
+                    (
+                        409u16,
+                        serde_json::to_vec(&json!({
+                            "error": "observe-only external agent does not accept remote action"
+                        }))
+                        .unwrap(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+                sock.write_all(&body).unwrap();
+            }
+        })
+    }
+
+    #[test]
+    fn agent_events_and_action_route_through_bridge() {
+        use spawn_core::agent_events::EventFidelity;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = spawn_mock_events_and_action_bridge(listener);
+
+        let bridge = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{addr}"),
+            token: crate::config::SecretString::new("agent-cmd-events-test-token-0123456"),
+        })
+        .unwrap();
+        let missing = std::env::temp_dir().join(format!(
+            "spawn-agent-cmd-ev-missing-{}.sock",
+            std::process::id()
+        ));
+        let explicit_missing = SocketArg::Explicit(missing);
+
+        let src = resolve_events_source(&explicit_missing, "n252/t3-abc", Some(&bridge)).unwrap();
+        let report = src.events_since("n252/t3-abc", 20, None).unwrap();
+        assert_eq!(report.fidelity, EventFidelity::SessionEnriched);
+        assert_eq!(report.count, 3);
+
+        let act = TuiAction::Interrupt { timeout_ms: None };
+        let err = execute_action_with_bridge(&explicit_missing, "n252/t3-abc", &act, Some(&bridge))
+            .unwrap_err();
+        assert!(err.contains("409"), "expected 409 bridge error, got: {err}");
 
         server.join().unwrap();
     }

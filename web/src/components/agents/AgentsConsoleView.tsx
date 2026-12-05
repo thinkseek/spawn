@@ -918,44 +918,6 @@ export function AgentsConsoleView({
     };
   }, [selectedAddress, refreshSeq, refreshEventsOnce]);
 
-  // Persistent queue polling
-  useEffect(() => {
-    if (!selectedAddress) return;
-    let cancelled = false;
-    let inFlight = false;
-    let controller: AbortController | null = null;
-    const tick = async () => {
-      if (pageHidden(document) || inFlight) return;
-      inFlight = true;
-      controller = new AbortController();
-      try {
-        await refreshQueueOnce(
-          selectedAddress,
-          queueIncludeClosed,
-          false,
-          controller.signal,
-        );
-      } catch (cause) {
-        if (cause instanceof DOMException && cause.name === "AbortError") {
-          return;
-        }
-      } finally {
-        if (!cancelled) inFlight = false;
-      }
-    };
-    const onVisibility = () => {
-      if (!pageHidden(document)) void tick();
-    };
-    void tick();
-    const timer = window.setInterval(() => void tick(), QUEUE_POLL_MS);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      cancelled = true;
-      controller?.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [selectedAddress, queueIncludeClosed, refreshSeq, refreshQueueOnce]);
 
   const scopedSnapshotState: SnapshotLoadState = useMemo(() => {
     if (selectedAddress === null) return { kind: "idle" };
@@ -1057,6 +1019,59 @@ export function AgentsConsoleView({
   );
   const selectedFullPty = selectedSummary === null || isFullPtyTerminal(selectedSummary);
   const composerReadOnly = isReadOnly || !selectedFullPty;
+  const queuePollAllowed = selectedSummary !== null && selectedFullPty;
+  const queueUnsupportedExternal = selectedSummary !== null && !selectedFullPty;
+
+  // Persistent queue polling (only for confirmed FullPty carriers; skipped before load and for observe-only carriers)
+  useEffect(() => {
+    if (!selectedAddress || !queuePollAllowed) {
+      if (selectedAddress && queueUnsupportedExternal) {
+        setQueueState((curr) => (curr.kind === "idle" ? curr : { kind: "idle" }));
+      }
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    let controller: AbortController | null = null;
+    const tick = async () => {
+      if (pageHidden(document) || inFlight) return;
+      inFlight = true;
+      controller = new AbortController();
+      try {
+        await refreshQueueOnce(
+          selectedAddress,
+          queueIncludeClosed,
+          false,
+          controller.signal,
+        );
+      } catch (cause) {
+        if (cause instanceof DOMException && cause.name === "AbortError") {
+          return;
+        }
+      } finally {
+        if (!cancelled) inFlight = false;
+      }
+    };
+    const onVisibility = () => {
+      if (!pageHidden(document)) void tick();
+    };
+    void tick();
+    const timer = window.setInterval(() => void tick(), QUEUE_POLL_MS);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      controller?.abort();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [
+    selectedAddress,
+    queueIncludeClosed,
+    refreshSeq,
+    refreshQueueOnce,
+    queuePollAllowed,
+    queueUnsupportedExternal,
+  ]);
   const capabilities = useMemo(() => {
     const evaluated = evaluateActionCapabilities(
       role,

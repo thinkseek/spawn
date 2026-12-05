@@ -3972,16 +3972,7 @@ fn validate_agent_action(action: &TuiAction) -> Result<(), (u16, String)> {
     }
 }
 
-fn agent_list_answer(
-    query: &str,
-    access: &AuthPrincipal,
-    agent_socket: Option<&Path>,
-    discovery_env: &spawn_host::HerdrDiscoveryEnv,
-) -> Result<answers::Answer, (u16, String)> {
-    agent_list_answer_with_bridge(query, access, agent_socket, discovery_env, None)
-}
-
-fn agent_list_answer_with_bridge(
+pub(super) fn agent_list_answer_with_bridge(
     query: &str,
     access: &AuthPrincipal,
     agent_socket: Option<&Path>,
@@ -4032,16 +4023,7 @@ fn agent_list_answer_with_bridge(
     ))
 }
 
-fn agent_snapshot_answer(
-    address: &TerminalAddress,
-    access: &AuthPrincipal,
-    agent_socket: Option<&Path>,
-    discovery_env: &spawn_host::HerdrDiscoveryEnv,
-) -> Result<answers::Answer, (u16, String)> {
-    agent_snapshot_answer_with_bridge(address, access, agent_socket, discovery_env, None)
-}
-
-fn agent_snapshot_answer_with_bridge(
+pub(super) fn agent_snapshot_answer_with_bridge(
     address: &TerminalAddress,
     access: &AuthPrincipal,
     agent_socket: Option<&Path>,
@@ -4106,41 +4088,59 @@ fn parse_agent_after_key_query(query: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn agent_events_answer(
+pub(super) fn agent_events_answer_with_bridge(
     address: &TerminalAddress,
     query: &str,
     access: &AuthPrincipal,
     agent_socket: Option<&Path>,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
+    gateway_bridge: Option<&attach::GatewayBridgeClient>,
 ) -> Result<answers::Answer, (u16, String)> {
     let limit = parse_agent_events_limit_query(query).map_err(|err| (400, err))?;
     let after_key = parse_agent_after_key_query(query).map_err(|err| (400, err))?;
     let visibility = agent_visibility(access);
-    let scope = SocketScope::resolve(agent_socket, discovery_env).map_err(agent_error_tuple)?;
-    let client = HerdrGlobalClient::client_for_address(&scope, address.as_str())
-        .map_err(agent_error_tuple)?;
-    let report = client
-        .events_scoped_since(address.as_str(), visibility, limit, after_key.as_deref())
-        .map_err(agent_error_tuple)?;
-    let value = serde_json::to_value(&report)
-        .map_err(|err| (500, format!("serialize agent events: {err}")))?;
-    Ok(answers::answer(
-        "/api/agents/*/events",
-        Ok(value),
-        BAD_REQUEST,
-    ))
+    let local_err = match SocketScope::resolve(agent_socket, discovery_env)
+        .map_err(agent_error_tuple)
+        .and_then(|scope| {
+            HerdrGlobalClient::client_for_address(&scope, address.as_str())
+                .map_err(agent_error_tuple)
+        })
+        .and_then(|client| {
+            client
+                .events_scoped_since(address.as_str(), visibility, limit, after_key.as_deref())
+                .map_err(agent_error_tuple)
+        }) {
+        Ok(report) => {
+            let value = serde_json::to_value(&report)
+                .map_err(|err| (500, format!("serialize agent events: {err}")))?;
+            return Ok(answers::answer(
+                "/api/agents/*/events",
+                Ok(value),
+                BAD_REQUEST,
+            ));
+        }
+        Err(err) => err,
+    };
+    if matches!(local_err.0, 400 | 403) {
+        return Err(local_err);
+    }
+    if let Some(bridge) = gateway_bridge
+        && let Some((node, local)) =
+            attach::GatewayBridgeClient::split_remote_address(address.as_str())
+    {
+        let report = bridge.events(node, local, visibility, limit, after_key.as_deref())?;
+        let value = serde_json::to_value(&report)
+            .map_err(|err| (500, format!("serialize agent events: {err}")))?;
+        return Ok(answers::answer(
+            "/api/agents/*/events",
+            Ok(value),
+            BAD_REQUEST,
+        ));
+    }
+    Err(local_err)
 }
 
-pub(super) fn agent_action_checked_bytes(
-    raw_body: &[u8],
-    address: &TerminalAddress,
-    agent_socket: Option<&Path>,
-    discovery_env: &spawn_host::HerdrDiscoveryEnv,
-) -> Result<(u16, Value), (u16, String)> {
-    agent_action_checked_bytes_with_bridge(raw_body, address, agent_socket, discovery_env, None)
-}
-
-fn agent_action_checked_bytes_with_bridge(
+pub(super) fn agent_action_checked_bytes_with_bridge(
     raw_body: &[u8],
     address: &TerminalAddress,
     agent_socket: Option<&Path>,
@@ -4254,6 +4254,7 @@ fn queue_target<'a>(
         address,
         agent_socket: shared.agent_socket.as_deref(),
         discovery_env: &shared.herdr_discovery,
+        gateway_bridge: shared.gateway_bridge.as_ref(),
     }
 }
 
@@ -4332,12 +4333,13 @@ fn respond_agent_route(
             }
             respond_agent_answer(
                 request,
-                agent_events_answer(
+                agent_events_answer_with_bridge(
                     &address,
                     query,
                     access,
                     shared.agent_socket.as_deref(),
                     &shared.herdr_discovery,
+                    shared.gateway_bridge.as_ref(),
                 ),
             )
         }
@@ -22147,6 +22149,93 @@ mod tests {
         assert_eq!(act_status, 200);
         assert_eq!(act_body["outcome_kind"], "interrupted");
 
+        mock.join().unwrap();
+    }
+
+    #[test]
+    fn serve_agent_events_answer_falls_back_to_gateway_bridge() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        use spawn_core::tui::{TerminalLiveState, TerminalOrigin};
+        use spawn_node_proto::terminal_bridge::RemoteRawSnapshot;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap();
+                let head = std::str::from_utf8(&buf[..n]).unwrap();
+                let (status, body) = if head.contains("orb/ext1") {
+                    (403u16, json!({ "error": "forbidden: external terminal" }))
+                } else {
+                    let raw = RemoteRawSnapshot {
+                        local: "t3-1".to_string(),
+                        origin: TerminalOrigin::External,
+                        state: TerminalLiveState::Live { pid: Some(71) },
+                        cols: 80,
+                        rows: 24,
+                        title: Some("gemini on t3-1".to_string()),
+                        raw_vt: None,
+                        raw_text: Some(
+                            "[user_message] ping\n\n[assistant_message] pong".to_string(),
+                        ),
+                        how: Some("t3_mcp".to_string()),
+                        complete: true,
+                        why: None,
+                        osc_status: None,
+                        agent: Some("gemini".to_string()),
+                        agent_status: spawn_core::port::AgentStatus::Idle,
+                        turn: 1,
+                    };
+                    (200u16, serde_json::to_value(&raw).unwrap())
+                };
+                let json_bytes = serde_json::to_vec(&body).unwrap();
+                let hdr = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    json_bytes.len()
+                );
+                sock.write_all(hdr.as_bytes()).unwrap();
+                sock.write_all(&json_bytes).unwrap();
+            }
+        });
+        let bridge = crate::serve::attach::GatewayBridgeClient::from_config(
+            crate::config::GatewayAdminBridgeConfig {
+                url: format!("http://{addr}"),
+                token: crate::config::SecretString::new("serve-events-bridge-test-token-01234"),
+            },
+        )
+        .unwrap();
+        let nonexistent = PathBuf::from("/nonexistent-spawn-hc-events.sock");
+        let disc = spawn_host::HerdrDiscoveryEnv::default();
+        let t3 = spawn_core::tui::TerminalAddress::parse("orb/t3-1").unwrap();
+        let ok = crate::serve::agent_events_answer_with_bridge(
+            &t3,
+            "limit=10",
+            &crate::serve::AuthPrincipal::LocalOwner,
+            Some(&nonexistent),
+            &disc,
+            Some(&bridge),
+        )
+        .unwrap();
+        assert_eq!(ok.status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&ok.body).unwrap();
+        assert_eq!(parsed["count"], 3);
+        let ext = spawn_core::tui::TerminalAddress::parse("orb/ext1").unwrap();
+        let denied = crate::serve::agent_events_answer_with_bridge(
+            &ext,
+            "",
+            &crate::serve::AuthPrincipal::ReadOnlyViewer {
+                expires_at_ms: i64::MAX,
+            },
+            Some(&nonexistent),
+            &disc,
+            Some(&bridge),
+        )
+        .unwrap_err();
+        assert_eq!(denied.0, 403);
         mock.join().unwrap();
     }
 
