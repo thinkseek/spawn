@@ -51,7 +51,9 @@ pub fn exclusive_lease_covers_path(node: &NodeSpec, path: &RepoPath) -> Result<b
 }
 
 /// Leases of every node, in slice order. One invalid path refuses the wave.
-fn compile_wave(nodes: &[&NodeSpec]) -> Result<Vec<(&str, Vec<FileLockLease>)>, DagError> {
+fn compile_wave<'a>(
+    nodes: &[&'a NodeSpec],
+) -> Result<Vec<(&'a str, Vec<FileLockLease>)>, DagError> {
     nodes
         .iter()
         .map(|node| Ok((node.id.as_str(), compile_node_leases(node)?)))
