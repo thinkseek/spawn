@@ -13,7 +13,7 @@
 use postgres::Client;
 use serde_json::json;
 use spawn_core::coord::LeaseMode::{Exclusive, Shared};
-use spawn_core::coord::{Acceptance, FileLockLease, NonEmpty};
+use spawn_core::coord::{Acceptance, Canonical, FileLockLease, NonEmpty};
 use spawn_core::port::StoreError;
 use spawn_postgres::{PostgresStore, ReviewAttribution};
 

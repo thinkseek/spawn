@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use spawn_core::coord::{
-    Acceptance, BaseRef, ContextRef, FileLockLease, HandoffPacket, Invariant, LeaseMode, LeasePath,
-    NonEmpty, Outcome, RepoPath, Sha256, TaskContract, Text,
+    Acceptance, BaseRef, Canonical, ContextRef, FileLockLease, HandoffPacket, Invariant, LeaseMode,
+    LeasePath, NonEmpty, Outcome, RepoPath, Sha256, TaskContract, Text,
 };
 use spawn_core::id::CommitId;
 use spawn_postgres::PostgresStore;

@@ -9383,7 +9383,7 @@ fn sign_gate_attestation(req: &GateSigningRequest<'_>) -> Result<String, String>
         .any(|item| matches!(item, spawn_core::coord::Acceptance::Review {}));
     let has_signed_review = if needs_review {
         req.store
-            .has_signed_review_for_handoff(task_id, &req.ctx.handoff_digest)
+            .has_signed_review_for_handoff(task_id, &req.ctx.handoff_digest, &req.ctx.producer)
             .map_err(|error| error.to_string())?
     } else {
         false

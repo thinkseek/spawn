@@ -623,11 +623,7 @@ mod tests {
                     layer: 0,
                     kind: NodeKind::ContractRoot,
                     depends_on: Vec::new(),
-                    leases: vec![lease(
-                        "crates/shared",
-                        DagLeaseKind::Dir,
-                        LeaseMode::Exclusive,
-                    )],
+                    leases: vec![lease("crates/shared", LeaseMode::Exclusive)],
                     base_commit: commit("base"),
                 },
                 NodeSpec {
@@ -636,11 +632,11 @@ mod tests {
                     layer: 0,
                     kind: NodeKind::ContractRoot,
                     depends_on: Vec::new(),
-                    leases: vec![lease(
-                        "crates/shared/a.rs",
-                        DagLeaseKind::File,
-                        LeaseMode::Shared,
-                    )],
+                    leases: vec![DagLeaseSpec {
+                        path: "crates/shared/a.rs".to_owned(),
+                        kind: DagLeaseKind::File,
+                        mode: LeaseMode::Shared,
+                    }],
                     base_commit: commit("base"),
                 },
             ],
