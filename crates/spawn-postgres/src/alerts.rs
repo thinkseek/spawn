@@ -471,7 +471,8 @@ select coalesce((
 /// since `$1`, at most `$2`, optionally restricted to transactions visible in
 /// the textual snapshot `$3` (`pg_current_snapshot()::text`): the ones objectives
 /// 028, 029, 031 and 033 define, and the halt and resume, so a loop that
-/// restarted still knows what is pending.
+/// restarted still knows what is pending. The first page of a startup replay;
+/// later pages are [`HISTORY_PAGE`].
 pub(crate) const HISTORY: &str = concat!(
     r"
 select coalesce(jsonb_agg(jsonb_build_object(
@@ -485,6 +486,36 @@ from (select e.id, e.commit_xid, e.recorded_at_ms, e.kind -> 'detail' -> 'record
          and ($3::text is null or ",
     snapshot_visible_pred!("e.commit_xid", "$3"),
     r")
+         and e.kind -> 'detail' -> 'record' ->> 'type' in
+             ('mission.halted', 'mission.resumed', 'admission.waiting', 'admission.admitted',
+              'backup.dumped', 'backup.bundled', 'backup.verified',
+              'backup.drilled.controllers', 'backup.drilled.missions',
+              'backup.drilled.transcripts', 'backup.drilled.sync',
+              'execution.interrupted', 'execution.cleared', 'host.judge')
+       order by e.commit_xid, e.id
+       limit $2) x"
+);
+
+/// One page of [`HISTORY`] strictly after the keyset cursor `($4, $5)` in
+/// `(commit_xid, id)` order. `xid8` compares as `numeric`, the same total
+/// order `CommittedWatermark`'s `u64` `commit_xid` uses (never `xid8`'s
+/// modular 32-bit compare). A caller pages by feeding the previous page's
+/// last `(commit_xid, id)` until a page returns fewer than `$2` rows, all
+/// inside one fixed snapshot `$3`.
+pub(crate) const HISTORY_PAGE: &str = concat!(
+    r"
+select coalesce(jsonb_agg(jsonb_build_object(
+      'event_id', x.id, 'commit_xid', x.commit_xid::text,
+      'at_ms', x.recorded_at_ms, 'record', x.record)
+    order by x.commit_xid, x.id), '[]'::jsonb)
+from (select e.id, e.commit_xid, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as record
+        from spawn_events e
+       where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+         and e.recorded_at_ms >= $1
+         and ($3::text is null or ",
+    snapshot_visible_pred!("e.commit_xid", "$3"),
+    r")
+         and (e.commit_xid::text::numeric, e.id) > ($4::text::numeric, $5::bigint)
          and e.kind -> 'detail' -> 'record' ->> 'type' in
              ('mission.halted', 'mission.resumed', 'admission.waiting', 'admission.admitted',
               'backup.dumped', 'backup.bundled', 'backup.verified',
@@ -1100,6 +1131,26 @@ impl PostgresStore {
         snapshot: Option<&str>,
     ) -> Result<Value, StoreError> {
         self.query_json(HISTORY, &[&since_ms, &limit, &snapshot])
+    }
+
+    /// One page of alert-family history strictly after `(cursor_commit, cursor_event)`
+    /// in `(commit_xid, id)` order ([`HISTORY_PAGE`]), under the same window,
+    /// limit and snapshot as [`Self::alert_history_in_snapshot`]. `cursor_commit`
+    /// is the previous page's last `commit_xid` as decimal text (`"0"` with
+    /// `cursor_event` `0` is the unpaged first slice). `xid8` is compared as
+    /// `numeric`, matching [`crate::CommittedWatermark`]'s `u64` order.
+    pub fn alert_history_page(
+        &self,
+        since_ms: i64,
+        limit: i64,
+        snapshot: Option<&str>,
+        cursor_commit: &str,
+        cursor_event: i64,
+    ) -> Result<Value, StoreError> {
+        self.query_json(
+            HISTORY_PAGE,
+            &[&since_ms, &limit, &snapshot, &cursor_commit, &cursor_event],
+        )
     }
 
     /// The current `revise`/`reported` episode entry time per task

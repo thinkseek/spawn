@@ -20,57 +20,144 @@ const HISTORY_LIMIT: i64 = 5_000;
 /// How far back a restarted loop looks for commands that finished failed.
 const COMMAND_LOOKBACK_MS: i64 = 600_000;
 
+/// One startup replay: the mirror frontier and its snapshot. The clock and
+/// the page size stay arguments, so no helper takes more than seven.
+pub(super) struct HistoryReplay<'a> {
+    mirror_wm: spawn_postgres::CommittedWatermark,
+    snapshot: Option<&'a str>,
+}
+
 impl Monitor {
     /// Replay alert-family history and deploy outcomes visible in `MIRROR`'s
-    /// snapshot so restarts preserve state without double-folding concurrent
-    /// writes.
-    fn replay_history_and_deploys(
+    /// snapshot, with an explicit history page size. Production
+    /// ([`Self::start`]) passes [`HISTORY_LIMIT`]; tests pass a small page so a
+    /// short fixture still crosses a page boundary. No environment variable:
+    /// the page size is an argument (ADR-013).
+    ///
+    /// Pages stay inside the one snapshot taken with `MIRROR`. Each page is
+    /// the alert-family rows strictly after the previous page's last
+    /// `(commit_xid, id)`, oldest first, so a window longer than one page
+    /// still replays the newest failures and passes (including the
+    /// `backup.drilled.*` records that seed `drilled_pass_run`). A cursor that
+    /// does not advance is a store fault, not a reason to read forever.
+    pub(super) fn replay_history_with_page_size(
         &mut self,
         store: &PostgresStore,
         rows: &Value,
-        mirror_wm: spawn_postgres::CommittedWatermark,
-        mirror_snapshot: Option<&str>,
+        replay: &HistoryReplay<'_>,
         now: i64,
         lines: &mut Vec<String>,
+        page_limit: i64,
     ) -> Result<(), String> {
-        let history = store
-            .alert_history_in_snapshot(
-                now.saturating_sub(HISTORY_MS),
-                HISTORY_LIMIT,
-                mirror_snapshot,
-            )
-            .map_err(|error| error.to_string())?;
+        self.replay_history_pages(store, replay, now, lines, page_limit)?;
+        self.replay_deploys(store, rows, replay, now, lines)
+    }
+
+    /// The alert-family pages of `replay`.
+    fn replay_history_pages(
+        &mut self,
+        store: &PostgresStore,
+        replay: &HistoryReplay<'_>,
+        now: i64,
+        lines: &mut Vec<String>,
+        page_limit: i64,
+    ) -> Result<(), String> {
+        let since_ms = now.saturating_sub(HISTORY_MS);
+        // `0` / `0` is before every committed row. Compared as `u64`, the same
+        // total order the store's `numeric` cast of `xid8` uses.
+        let mut cursor = (0_u64, 0_i64);
+        loop {
+            let history = store
+                .alert_history_page(
+                    since_ms,
+                    page_limit,
+                    replay.snapshot,
+                    &cursor.0.to_string(),
+                    cursor.1,
+                )
+                .map_err(|error| error.to_string())?;
+            let owned = history.as_array().cloned().unwrap_or_default();
+            let entries: Vec<&Value> = owned.iter().collect();
+            // A short page (or a non-positive limit) is the last one.
+            let last_page =
+                i64::try_from(entries.len()).unwrap_or(i64::MAX) < page_limit || page_limit <= 0;
+            let page_end = self.feed_history_page(store, replay, &entries, now, lines, cursor)?;
+            if last_page {
+                break;
+            }
+            // A full page that never moved the cursor (a missing `event_id`,
+            // or a store that ignored the keyset) must not be read again.
+            if page_end == cursor {
+                return Err(format!(
+                    "alert history page of {} did not advance past ({}, {})",
+                    entries.len(),
+                    cursor.0,
+                    cursor.1
+                ));
+            }
+            cursor = page_end;
+        }
+        Ok(())
+    }
+
+    /// Feed one history page in order, returning the cursor after its last
+    /// row. A row that does not move the cursor is a store fault.
+    fn feed_history_page(
+        &mut self,
+        store: &PostgresStore,
+        replay: &HistoryReplay<'_>,
+        entries: &[&Value],
+        now: i64,
+        lines: &mut Vec<String>,
+        mut cursor: (u64, i64),
+    ) -> Result<(u64, i64), String> {
         // Each record is recorded before the next is read, so a later record
         // in the same history (a halt's resume, a good drill after a failed
         // one) finds the alert its predecessor fired and clears it, naming
         // itself; a record older than an open alert's own clears nothing
         // ([`after`]).
         // Records committed outside `MIRROR`'s snapshot are withheld for the
-        // checks so nothing folds twice (objective 106).
-        for entry in history.as_array().into_iter().flatten() {
+        // checks so nothing folds twice (objective 106). The cursor still
+        // follows a skipped row, so the next page does not read it again.
+        for entry in entries {
             let id = entry["event_id"].as_i64().unwrap_or_default();
-            if mirror_snapshot.is_none() {
-                let pos = spawn_postgres::CommittedWatermark::new(
-                    Self::parse_xid(&entry["commit_xid"]),
-                    id,
-                );
-                if pos > mirror_wm {
-                    continue;
-                }
+            let xid = Self::parse_xid(&entry["commit_xid"]);
+            if (xid, id) <= cursor {
+                return Err(format!(
+                    "alert history page did not advance past ({}, {}): got ({xid}, {id})",
+                    cursor.0, cursor.1
+                ));
+            }
+            cursor = (xid, id);
+            if replay.snapshot.is_none()
+                && spawn_postgres::CommittedWatermark::new(xid, id) > replay.mirror_wm
+            {
+                continue;
             }
             let at = entry["at_ms"].as_i64().unwrap_or(now);
             let mut fed = Vec::new();
             self.feed(id, at, &entry["record"], &mut fed);
             self.flush(store, now, &fed, lines);
         }
-        // The deploys' records are no part of the history: a deploy restarts
-        // the loop and only then records how it ended (deploy/deploy.sh), so
-        // its record is often at or below this start's watermark, where no
-        // check feeds it. They are replayed from the last deploy record the
-        // `deploy_failed` alerts name ([`deploy_cursor`]), one at a time as
-        // above: the first success after an open alert's failure clears it,
-        // and a failure recorded while the loop was down fires once. With no
-        // such alert yet, the history's span bounds the read.
+        Ok(cursor)
+    }
+
+    /// The deploys' records are no part of the history: a deploy restarts the
+    /// loop and only then records how it ended (deploy/deploy.sh), so its
+    /// record is often at or below this start's watermark, where no check
+    /// feeds it. They are replayed from the last deploy record the
+    /// `deploy_failed` alerts name ([`deploy_cursor`]), one at a time: the
+    /// first success after an open alert's failure clears it, and a failure
+    /// recorded while the loop was down fires once. With no such alert yet,
+    /// the history's span bounds the read.
+    fn replay_deploys(
+        &mut self,
+        store: &PostgresStore,
+        rows: &Value,
+        replay: &HistoryReplay<'_>,
+        now: i64,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
         let cursor = deploy_cursor(&rows["rows"]);
         let since = if cursor == 0 {
             now.saturating_sub(HISTORY_MS)
@@ -80,10 +167,10 @@ impl Monitor {
         let deploys = store
             .alert_deploys_in_snapshot(
                 cursor,
-                mirror_wm.event_id,
+                replay.mirror_wm.event_id,
                 since,
                 HISTORY_LIMIT,
-                mirror_snapshot,
+                replay.snapshot,
             )
             .map_err(|error| error.to_string())?;
         for entry in deploys.as_array().into_iter().flatten() {
@@ -96,11 +183,25 @@ impl Monitor {
     }
 
     /// Read what the step needs back: its alerts, the missions and tasks, the
-    /// pending records, and where the event log stands.
+    /// pending records, and where the event log stands. History is paged at
+    /// [`HISTORY_LIMIT`].
     pub(super) fn start(
         &mut self,
         store: &PostgresStore,
         lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        self.start_with_history_page(store, lines, HISTORY_LIMIT)
+    }
+
+    /// [`Self::start`] with an explicit history page size. Production uses
+    /// [`HISTORY_LIMIT`]; a test passes a small page so a short fixture still
+    /// crosses a page boundary. The page size is an argument, never an
+    /// environment variable (ADR-013).
+    pub(super) fn start_with_history_page(
+        &mut self,
+        store: &PostgresStore,
+        lines: &mut Vec<String>,
+        page_limit: i64,
     ) -> Result<(), String> {
         let mirror = store.alert_mirror().map_err(|error| error.to_string())?;
         // Where the event log stood when the missions and tasks were read,
@@ -132,14 +233,11 @@ impl Monitor {
         let rows = store.alert_rows().map_err(|error| error.to_string())?;
         self.seed_rows(&rows["rows"]);
         self.seed_stuck_ended(store)?;
-        self.replay_history_and_deploys(
-            store,
-            &rows,
+        let replay = HistoryReplay {
             mirror_wm,
-            mirror_snapshot.as_deref(),
-            now,
-            lines,
-        )?;
+            snapshot: mirror_snapshot.as_deref(),
+        };
+        self.replay_history_with_page_size(store, &rows, &replay, now, lines, page_limit)?;
         let mut events = Vec::new();
         // An alert read back whose missions all closed while the loop was
         // down, or before it fired (an owner alert of before objective 056,
