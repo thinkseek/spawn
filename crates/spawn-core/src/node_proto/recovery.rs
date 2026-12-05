@@ -519,7 +519,7 @@ mod tests {
             (1_400, 400_000),
         );
         let legacy = rank_nodes_for_agent(
-            &[legacy_n199.clone()],
+            std::slice::from_ref(&legacy_n199),
             "claude",
             Attendance::Unattended,
             None,
