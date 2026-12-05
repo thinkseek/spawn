@@ -668,9 +668,13 @@ mod tests {
             check_ascii_token("node id", "node-1", 64).expect("token"),
             "node-1"
         );
-        assert_eq!(check_ascii_token("node id", " ", 64).expect("space"), " ");
+        assert_eq!(
+            check_ascii_token("node id", "a b", 64).expect("interior space"),
+            "a b"
+        );
         for (raw, why) in [
             ("", "empty"),
+            (" ", "whitespace only"),
             (" a", "leading"),
             ("a ", "trailing"),
             ("a\nb", "control"),
@@ -695,9 +699,18 @@ mod tests {
         validate_commit_id("base commit", &commit).expect("commit token");
         let wide = CommitId::new("b".repeat(256)).expect("commit");
         validate_commit_id("base commit", &wide).expect("cap commit");
-        let over = CommitId::new(format!("c{}", "d".repeat(256))).expect("commit");
+        assert!(
+            CommitId::new("d".repeat(257)).is_err(),
+            "CommitId itself refuses one past the 256 byte cap"
+        );
+        let padded = CommitId::new(format!(" {commit}")).expect("commit");
         assert!(matches!(
-            validate_commit_id("base commit", &over),
+            validate_commit_id("base commit", &padded),
+            Err(DagError::InvalidInput { .. })
+        ));
+        let marked = CommitId::new(format!("caf\u{e9}-{commit}")).expect("commit");
+        assert!(matches!(
+            validate_commit_id("base commit", &marked),
             Err(DagError::InvalidInput { .. })
         ));
     }
@@ -754,122 +767,124 @@ mod tests {
         assert!(extra.is_err(), "deny_unknown_fields must refuse worker");
     }
 
+    fn assert_wire(error: DagError, code: &str) {
+        assert_eq!(error.wire_code(), code);
+    }
+
     #[test]
-    fn every_error_has_its_wire_code() {
-        let cases = [
-            (
-                DagError::InvalidInput {
-                    what: "node id",
-                    reason: "empty".to_owned(),
-                },
-                "invalid_input",
-            ),
-            (
-                DagError::BrokenChain {
-                    reason: "gap".to_owned(),
-                },
-                "broken_chain",
-            ),
-            (
-                DagError::DuplicateNode {
-                    node_id: "n".to_owned(),
-                },
-                "duplicate_node",
-            ),
-            (
-                DagError::UnknownNode {
-                    node_id: "n".to_owned(),
-                },
-                "unknown_node",
-            ),
-            (
-                DagError::InvalidTopology {
-                    reason: "two roots".to_owned(),
-                },
-                "invalid_topology",
-            ),
-            (
-                DagError::BudgetExceeded {
-                    what: "nodes",
-                    actual: 3,
-                    limit: 2,
-                },
-                "budget_exceeded",
-            ),
-            (
-                DagError::CycleDetected {
-                    node_id: "n".to_owned(),
-                },
-                "cycle_detected",
-            ),
-            (
-                DagError::DependencyUnmet {
-                    node_id: "n".to_owned(),
-                    dep_id: "d".to_owned(),
-                },
-                "dependency_unmet",
-            ),
-            (
-                DagError::LeaseConflict {
-                    left: "a".to_owned(),
-                    right: "b".to_owned(),
-                },
-                "lease_conflict",
-            ),
-            (
-                DagError::LeaseViolation {
-                    node_id: "n".to_owned(),
-                    path: "p".to_owned(),
-                },
-                "lease_violation",
-            ),
-            (
-                DagError::InvalidTransition {
-                    node_id: "n".to_owned(),
-                    reason: "pending",
-                },
-                "invalid_transition",
-            ),
-            (
-                DagError::WorkerMismatch {
-                    node_id: "n".to_owned(),
-                    expected: "a".to_owned(),
-                    actual: "b".to_owned(),
-                },
-                "worker_mismatch",
-            ),
-            (
-                DagError::ReworkBudgetExhausted {
-                    node_id: "n".to_owned(),
-                    max_rework: 8,
-                },
-                "rework_budget_exhausted",
-            ),
-            (
-                DagError::GateNotVerified {
-                    node_id: "n".to_owned(),
-                },
-                "gate_not_verified",
-            ),
-            (
-                DagError::IncompleteRollup {
-                    verified: 1,
-                    expected: 2,
-                },
-                "incomplete_rollup",
-            ),
-            (
-                DagError::RollupMismatch {
-                    expected: 2,
-                    actual: 1,
-                },
-                "rollup_mismatch",
-            ),
-        ];
-        assert_eq!(cases.len(), 16, "the contract freezes 16 variants");
-        for (error, code) in cases {
-            assert_eq!(error.wire_code(), code);
-        }
+    fn every_topology_and_lease_error_has_its_wire_code() {
+        assert_wire(
+            DagError::InvalidInput {
+                what: "node id",
+                reason: "empty".to_owned(),
+            },
+            "invalid_input",
+        );
+        assert_wire(
+            DagError::BrokenChain {
+                reason: "gap".to_owned(),
+            },
+            "broken_chain",
+        );
+        assert_wire(
+            DagError::DuplicateNode {
+                node_id: "n".to_owned(),
+            },
+            "duplicate_node",
+        );
+        assert_wire(
+            DagError::UnknownNode {
+                node_id: "n".to_owned(),
+            },
+            "unknown_node",
+        );
+        assert_wire(
+            DagError::InvalidTopology {
+                reason: "two roots".to_owned(),
+            },
+            "invalid_topology",
+        );
+        assert_wire(
+            DagError::BudgetExceeded {
+                what: "nodes",
+                actual: 3,
+                limit: 2,
+            },
+            "budget_exceeded",
+        );
+        assert_wire(
+            DagError::CycleDetected {
+                node_id: "n".to_owned(),
+            },
+            "cycle_detected",
+        );
+        assert_wire(
+            DagError::DependencyUnmet {
+                node_id: "n".to_owned(),
+                dep_id: "d".to_owned(),
+            },
+            "dependency_unmet",
+        );
+        assert_wire(
+            DagError::LeaseConflict {
+                left: "a".to_owned(),
+                right: "b".to_owned(),
+            },
+            "lease_conflict",
+        );
+        assert_wire(
+            DagError::LeaseViolation {
+                node_id: "n".to_owned(),
+                path: "p".to_owned(),
+            },
+            "lease_violation",
+        );
+    }
+
+    #[test]
+    fn every_lifecycle_and_rollup_error_has_its_wire_code() {
+        assert_wire(
+            DagError::InvalidTransition {
+                node_id: "n".to_owned(),
+                reason: "pending",
+            },
+            "invalid_transition",
+        );
+        assert_wire(
+            DagError::WorkerMismatch {
+                node_id: "n".to_owned(),
+                expected: "a".to_owned(),
+                actual: "b".to_owned(),
+            },
+            "worker_mismatch",
+        );
+        assert_wire(
+            DagError::ReworkBudgetExhausted {
+                node_id: "n".to_owned(),
+                max_rework: 8,
+            },
+            "rework_budget_exhausted",
+        );
+        assert_wire(
+            DagError::GateNotVerified {
+                node_id: "n".to_owned(),
+            },
+            "gate_not_verified",
+        );
+        assert_wire(
+            DagError::IncompleteRollup {
+                verified: 1,
+                expected: 2,
+            },
+            "incomplete_rollup",
+        );
+        assert_wire(
+            DagError::RollupMismatch {
+                expected: 2,
+                actual: 1,
+            },
+            "rollup_mismatch",
+        );
     }
 
     #[test]
