@@ -355,11 +355,6 @@ impl Store {
             || fs::symlink_metadata(self.chunk_index_path(digest)).is_ok_and(|meta| meta.is_file())
     }
 
-    #[cfg(target_os = "linux")]
-    fn record_deferred_sync(&self, _target: &Path) -> Result<(), CasError> {
-        Ok(())
-    }
-
     #[cfg(not(target_os = "linux"))]
     fn record_deferred_sync(&self, target: &Path) -> Result<(), CasError> {
         let overflow = {
@@ -827,7 +822,7 @@ impl Store {
             match self.try_hardlink_into_object(&staged, digest, &target) {
                 Ok(()) => {
                     let _ = remove_missing_ok(&staged);
-                    self.finish_object_write_barrier(barrier, &target)?;
+                    Self::finish_object_write_barrier(self, barrier, &target)?;
                     self.touch(namespace, digest)?;
                     return Ok((target, true));
                 }
@@ -863,13 +858,13 @@ impl Store {
             let _ = remove_missing_ok(&staged);
             return Err(error);
         }
-        self.finish_object_write_barrier(barrier, &target)?;
+        Self::finish_object_write_barrier(self, barrier, &target)?;
         self.touch(namespace, digest)?;
         Ok((target, true))
     }
 
     fn finish_object_write_barrier(
-        &self,
+        store: &Self,
         barrier: WriteBarrier,
         target: &Path,
     ) -> Result<(), CasError> {
@@ -881,7 +876,13 @@ impl Store {
                 }
                 Ok(())
             }
-            WriteBarrier::DeferredToSyncStore => self.record_deferred_sync(target),
+            WriteBarrier::DeferredToSyncStore => {
+                #[cfg(target_os = "linux")]
+                let _ = (store, target);
+                #[cfg(not(target_os = "linux"))]
+                store.record_deferred_sync(target)?;
+                Ok(())
+            }
         }
     }
 
