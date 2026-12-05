@@ -22,14 +22,14 @@ fn status_of(outcomes: &BTreeMap<String, NodeOutcome>, id: &str) -> (&'static st
 
 /// `node` and its descendants, one line each, under the prefix its parent
 /// already printed. `visited` stops a cyclic parent link from walking forever.
-fn write_branch(
+fn write_branch<'a>(
     out: &mut String,
-    node: &NodeSpec,
+    node: &'a NodeSpec,
     outcomes: &BTreeMap<String, NodeOutcome>,
-    children: &BTreeMap<&str, Vec<&NodeSpec>>,
+    children: &BTreeMap<&str, Vec<&'a NodeSpec>>,
     prefix: &str,
     child_prefix: &str,
-    visited: &mut BTreeSet<&str>,
+    visited: &mut BTreeSet<&'a str>,
 ) {
     if !visited.insert(node.id.as_str()) {
         return;
@@ -76,6 +76,9 @@ pub fn render_dag_tree(plan: &DagPlan, outcomes: &BTreeMap<String, NodeOutcome>)
         if let Some(parent) = node.parent.as_deref() {
             children.entry(parent).or_default().push(node);
         }
+    }
+    for siblings in children.values_mut() {
+        siblings.sort_by(|left, right| left.id.cmp(&right.id));
     }
     let mut roots: Vec<&NodeSpec> = plan
         .nodes
