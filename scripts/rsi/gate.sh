@@ -1493,7 +1493,44 @@ gate_remove_work() {
     chmod -R u+w "$work" 2>/dev/null || :
     rm -rf "$work" 2>/dev/null || :
 }
-trap 'stage_close aborted; gate_times; gate_stop_children; gate_remove_work' EXIT
+# One-shot shutdown for BOTH the EXIT trap (a normal `exit` from a verdict or
+# the end of the script) and the HUP/INT/TERM traps (a kill of the gate).
+# Every step is failure-guarded so the trap never changes the gate's status.
+#
+# Issue #533 (the killed-candidate test race under dash, /bin/sh -> dash
+# 0.5.10): the signal traps used to be only `exit 129/130/143`, chaining into
+# this EXIT trap while the signal was still being delivered around the
+# run_jobs poll's `sleep`. Under dash that chained EXIT trap can be cut
+# short inside `gate_times` (the xtrace stops mid-`phase_time`), so a gate
+# killed in its candidate phase printed no `| gate time:` / `| candidate runs:`
+# line and left its scratch and job children behind; the test's assertions
+# then failed flakily (deterministically in a tight poll window). Running the
+# same reporting and cleanup DIRECTLY from the signal handler is reliable,
+# and the one-shot guard plus `trap -` make the EXIT and signal paths
+# idempotent. The early setup-phase signal traps above keep the simple
+# `exit <n>` chain until this full handler is installed.
+gate_shutdown_done=""
+gate_shutdown() {
+    [ -z "$gate_shutdown_done" ] || return 0
+    gate_shutdown_done=1
+    # Issue #533: do NOT `trap - HUP INT TERM` here. Restoring the default
+    # disposition lets a SECOND signal (the double-SIGTERM race: TERM then
+    # ~50ms later TERM while cleanup still runs) kill the shell mid-cleanup,
+    # truncating `gate_times` and leaving children/scratch behind. Ignore the
+    # terminal signals for the duration of cleanup so repeated signals are
+    # absorbed; drop only the EXIT trap so the handler's own `exit 129/130/143`
+    # (or the EXIT path's natural status) is preserved without re-entering.
+    trap '' HUP INT TERM 2>/dev/null || :
+    trap - EXIT 2>/dev/null || :
+    stage_close aborted || :
+    gate_times || :
+    gate_stop_children || :
+    gate_remove_work || :
+}
+trap gate_shutdown EXIT
+trap 'gate_shutdown; exit 129' HUP
+trap 'gate_shutdown; exit 130' INT
+trap 'gate_shutdown; exit 143' TERM
 db_socket=""
 sandbox_db_socket=""
 db_forward=""

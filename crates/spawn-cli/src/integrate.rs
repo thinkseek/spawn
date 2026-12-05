@@ -1287,6 +1287,16 @@ impl<'de> Deserialize<'de> for Red {
     }
 }
 
+/// One open `mission_source_reds` episode for a source, read without the
+/// baseline-`main` filter (issue #523). The GATED query only projects
+/// the newest red matching the mission baseline; retirement must consider every
+/// scenario episode so an old-SHA check that was deleted still clears.
+#[derive(Debug, Deserialize)]
+struct SourceRedEpisode {
+    scenario: String,
+    main: String,
+}
+
 /// One of its tasks the integrator may act on.
 #[derive(Debug, Clone)]
 pub(crate) struct Task {
@@ -2006,6 +2016,60 @@ fn record_stale_push(
     )?;
     println!("integrate: task {} stale: {reason}", task.id);
     Ok(())
+}
+
+/// Decide the red-probe candidate after one [`recover_stale_candidate`] round
+/// for a head the first freshness check judged [`Freshness::Stale`] with
+/// `initial_reason` (issue #466). A recovered [`Freshness::Fresh`] commit is
+/// the probe identity (`Ok(sha)`). Every other outcome skips the task
+/// (`Err(())`) after accounting for the skip exactly once:
+///
+/// - [`Freshness::Stale`] from the re-check records the recovery's own
+///   reason (the unrecovered stale head);
+/// - [`Freshness::Nothing`] (no candidate after recovery) records the INITIAL
+///   stale reason — the caller must NOT fall back to the originally fetched
+///   behind-head SHA, which would probe the stale push;
+/// - a recovery `Err` is logged and the INITIAL reason is recorded, so a
+///   recovery failure never skips silently or probes the stale head.
+///
+/// A failure to write the stale record is logged (as the caller's other
+/// record errors are) and still yields `Err(())`: the task is skipped this
+/// pass regardless.
+fn stale_recovery_decision(
+    store: &PostgresStore,
+    main: &str,
+    task: &Task,
+    mission_id: i64,
+    initial_reason: &str,
+    recovery: Result<Freshness, String>,
+) -> Result<String, ()> {
+    let record_or_log = |reason: &str| {
+        if let Err(error) = record_stale_push(store, main, task, reason) {
+            eprintln!(
+                "integrate: mission {mission_id}: record task {} stale push: {error}",
+                task.id
+            );
+        }
+    };
+    match recovery {
+        Ok(Freshness::Fresh(validated)) => Ok(validated),
+        Ok(Freshness::Stale(reason)) => {
+            record_or_log(&reason);
+            Err(())
+        }
+        Ok(Freshness::Nothing) => {
+            record_or_log(initial_reason);
+            Err(())
+        }
+        Err(error) => {
+            eprintln!(
+                "integrate: mission {mission_id}: recover task {} stale push: {error}",
+                task.id
+            );
+            record_or_log(initial_reason);
+            Err(())
+        }
+    }
 }
 
 /// The re-push of `task`'s agent's lost checkpoint `checkpoint` from this
@@ -3948,40 +4012,28 @@ impl Integrator {
                 Ok(Some(sha)) => {
                     match validate_pushed_freshness(store, mirror, task, Some(&sha)) {
                         Ok(Freshness::Fresh(validated)) => Some(validated),
-                        Ok(Freshness::Stale(_reason)) => {
+                        Ok(Freshness::Stale(initial_reason)) => {
                             // Codex High CR R4 P1: the stale head may be the
                             // issue-#8 lost push of the agent's recorded
                             // checkpoint (the pusher died after recording B
                             // while the branch stays at older A). Run the
                             // exact guarded recovery the judge's unpinned
                             // path uses; a recovered Fresh B is spent and
-                            // pinned in this same pass.
-                            match recover_stale_candidate(store, mirror, source, task) {
-                                Ok(Freshness::Fresh(validated)) => Some(validated),
-                                Ok(Freshness::Stale(reason)) => {
-                                    if let Err(error) =
-                                        record_stale_push(store, main, task, &reason)
-                                    {
-                                        eprintln!(
-                                            "integrate: mission {}: record task {} stale push: {error}",
-                                            mission.id, task.id
-                                        );
-                                    }
-                                    // Skip this task: no source.main_probe
-                                    // record, no ledger append, no gate, no
-                                    // landing on the unrecovered stale A.
-                                    return Err(());
-                                }
-                                // The post-recovery re-fetch started from a
-                                // Some(sha) branch; Nothing is defensive.
-                                Ok(Freshness::Nothing) => Some(sha),
-                                Err(error) => {
-                                    eprintln!(
-                                        "integrate: mission {}: recover task {} stale push: {error}",
-                                        mission.id, task.id
-                                    );
-                                    return Err(());
-                                }
+                            // pinned in this same pass. The outcome handling
+                            // (including issue #466's Nothing/Err accounting)
+                            // lives in [`stale_recovery_decision`] so the
+                            // initial-reason contract is directly testable.
+                            let recovery = recover_stale_candidate(store, mirror, source, task);
+                            match stale_recovery_decision(
+                                store,
+                                main,
+                                task,
+                                mission.id,
+                                &initial_reason,
+                                recovery,
+                            ) {
+                                Ok(validated) => Some(validated),
+                                Err(()) => return Err(()),
                             }
                         }
                         // `Some(sha)` input cannot yield Nothing; keep the
@@ -4900,6 +4952,160 @@ impl Integrator {
         });
     }
 
+    /// Issue #523 exit path B — retired/renamed check auto-green:
+    /// retire every open [`SourceRedEpisode`] of `source` whose
+    /// `check-<name>.sh` is absent from every mission that may still gate that
+    /// source.
+    ///
+    /// The shared-source set is exactly the GATED projection's missions on
+    /// the source that are not halted: `missions` is already the canonical
+    /// gating set (`open`/`active`, plus `done` missions that still have a
+    /// task the closure rule lets continue, e.g. a `reported` task). A
+    /// `done` peer still owns a pinned dir whose check may still be judged,
+    /// so it must be scanned like every other member; skipping done peers
+    /// could falsely retire a check the done peer still owns. For every
+    /// shared dir we require a readable, non-empty `*.sh` listing and
+    /// compare THAT dir's controller against the judged main (a peer
+    /// controller behind/unknown can predate a check added on newer main).
+    /// Check presence uses `std::fs::metadata`: `Ok` means the path exists
+    /// (never retire); `NotFound` means absent; any other error (EACCES/
+    /// ELOOP/...) is fail-closed. Each absent episode emits its own
+    /// scenario-scoped `source.main_green` carrying the row's own `main`;
+    /// the fold deletes by `(source, scenario)` regardless of the baseline
+    /// main. Returns `Ok(true)` when at least one episode was retired.
+    #[allow(clippy::too_many_lines)]
+    fn retire_missing_red_check(
+        store: &Arc<PostgresStore>,
+        missions: &[Mission],
+        current: &Mission,
+        source: &str,
+        judgeable: Option<&(PathBuf, String)>,
+        reds: &[SourceRedEpisode],
+    ) -> Result<bool, String> {
+        if reds.is_empty() {
+            return Ok(false);
+        }
+        // Without the current main we cannot prove any controller is current;
+        // never retire on a stale or unreadable mirror.
+        let Some((mirror, main)) = judgeable else {
+            return Ok(false);
+        };
+        // `missions` is the exact GATED set for this pass — the same
+        // gating invariant the SQL fold's `spawn_source_has_gating_mission`
+        // uses — so every matching member may still gate the source,
+        // including `done` missions with a continuing task. A halted
+        // mission's dir is not a trustworthy presence proof; the call site
+        // already returns early for a halted current mission.
+        let mut shared: Vec<&Mission> = missions
+            .iter()
+            .filter(|mission| mission.source.as_deref() == Some(source) && mission.halted.is_none())
+            .collect();
+        shared.sort_by_key(|mission| mission.id);
+
+        let mut dirs = Vec::with_capacity(shared.len());
+        for mission in &shared {
+            let dir = pinned(Path::new(&mission.gate));
+            // A missing dir lists empty; a read error propagates as `Err`.
+            // Either way an empty listing cannot prove the check was deleted.
+            if gate::scenario_names(&dir)?.is_empty() {
+                println!(
+                    "integrate: mission {}: red retirement on source {source} skipped: the \
+                     scenarios dir {} has no readable scenario files",
+                    mission.id,
+                    dir.display()
+                );
+                return Ok(false);
+            }
+            // Controller freshness is enforced for EVERY shared mission's dir,
+            // not only the current one: a stale peer checkout can predate a
+            // check added on the judged main, so its absent listing is not
+            // proof the check was retired.
+            if controller_commit(&dir).is_some() {
+                match controller_behind(mirror, &dir, main, |commit| {
+                    commit_now(store, mirror, commit).map_err(|error| error.to_string())
+                })? {
+                    ControllerLag::No => {}
+                    ControllerLag::Behind(controller) => {
+                        println!(
+                            "integrate: mission {}: red retirement on source {source} blocked: \
+                             its controller {} in {} is behind the judged main {} (a newer \
+                             controller may add the check)",
+                            mission.id,
+                            short_commit(&controller),
+                            dir.display(),
+                            short_commit(main)
+                        );
+                        return Ok(false);
+                    }
+                    ControllerLag::Unknown(why) => {
+                        println!(
+                            "integrate: mission {}: red retirement on source {source} blocked: \
+                             the controller commit in {} cannot be compared with main: {why}",
+                            mission.id,
+                            dir.display()
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
+            dirs.push(dir);
+        }
+
+        let mut retired_any = false;
+        for red in reds {
+            let check = red.scenario.as_str();
+            if !gate::is_check_name(check) {
+                continue;
+            }
+            // Presence mirrors the gate's exact check test (`[ -f
+            // check-*.sh ]` via `gate::is_check_name` plus a stat). `Ok`
+            // (a file, symlink or anything else at the path) means present and
+            // never retires; only `NotFound` is absence; any other stat error
+            // (EACCES/ELOOP/...) fails closed and leaves the red for a pass.
+            let mut present = false;
+            for dir in &dirs {
+                match std::fs::metadata(dir.join(check)) {
+                    Ok(_) => {
+                        present = true;
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        eprintln!(
+                            "integrate: mission {}: stat {} for red check {check} failed: \
+                             {error}; not retiring (fail-closed)",
+                            current.id,
+                            dir.join(check).display()
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
+            if present {
+                continue;
+            }
+            store
+                .integrator_record(&json!({
+                    "type": "source.main_green",
+                    "source": source,
+                    "main": red.main,
+                    "scenario": check,
+                    "mission": current.id,
+                    "retired": true,
+                    "reason": "scenario_retired",
+                }))
+                .map_err(|error| error.to_string())?;
+            println!(
+                "integrate: mission {}: retired scenario {check} (red main {}) no longer exists \
+                 in any shared mission on source {source}: cleared its red (issue #523)",
+                current.id,
+                short_commit(&red.main)
+            );
+            retired_any = true;
+        }
+        Ok(retired_any)
+    }
+
     /// One mission's step. True when it landed a task (its source's main
     /// moved). A ready task it may judge goes to `ready`; the gates are
     /// given out after every mission had its step ([`Self::start_ready`]).
@@ -5005,6 +5211,35 @@ impl Integrator {
         }
         if held {
             return Ok(false);
+        }
+        // Issue #523 exit path B: a red check that was retired or renamed
+        // out of every mission on its source is cleared with a
+        // scenario-scoped `source.main_green` (`retired: true`). This only
+        // runs when this pass could read the source main (`judgeable`), which
+        // is also the `!self.busy(mission)` case (a judging on the source
+        // leaves `judgeable` None). Returns Ok(true) so `steps` marks the
+        // source moved and the next pass reads the cleared ledger.
+        //
+        // Iterate every open episode for the source, not just the
+        // GATED representative projected for this mission's baseline: an
+        // old-main row whose check was deleted after main advanced, or a
+        // second scenario shadowed by a newer representative, must still be
+        // retired. This is the same source-wide ledger `alert_source_reds`
+        // reconciles.
+        let reds_value = store
+            .source_reds_for_source(source)
+            .map_err(|error| error.to_string())?;
+        let reds: Vec<SourceRedEpisode> =
+            serde_json::from_value(reds_value).map_err(|error| error.to_string())?;
+        if Self::retire_missing_red_check(
+            store,
+            missions,
+            mission,
+            source,
+            judgeable.as_ref(),
+            &reds,
+        )? {
+            return Ok(true);
         }
         if let Some((mirror, _)) = judgeable.as_ref() {
             self.parked(store, mission, source, mirror)?;

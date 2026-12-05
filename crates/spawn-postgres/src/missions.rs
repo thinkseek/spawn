@@ -1399,6 +1399,17 @@ from (
      and (m.state in ('open', 'active') or t.tasks is not null)
 ) x";
 
+/// All open red episodes for one source, keyed by `(source, scenario)` and
+/// NOT filtered by the mission baseline main (see
+/// [`PostgresStore::source_reds_for_source`], issue #523).
+pub(crate) const SOURCE_REDS_FOR_SOURCE: &str = r"
+select coalesce(jsonb_agg(row_to_json(x) order by scenario), '[]'::jsonb)
+from (
+  select source, scenario, main, since_ms, red_ms
+    from mission_source_reds
+   where source = $1
+) x";
+
 /// The `no_room` gate records that carry `escalate` (the mission's gate
 /// went without room past the integrator's limit), oldest first, each with
 /// its `event_id`, `at_ms` and `mission`: those the supervisor was not told
@@ -2555,6 +2566,16 @@ impl PostgresStore {
     /// ones, and closed ones while the closure rule lets their work go on.
     pub fn gated_missions(&self) -> Result<Value, StoreError> {
         self.query_json(GATED, &[])
+    }
+
+    /// Every open `mission_source_reds` episode for `source`, regardless of
+    /// the mission's baseline `main` (issue #523). [`GATED`] projects
+    /// only the newest episode whose commit-mapped `main` matches the mission
+    /// baseline, so an older-SHA row (main moved past a deleted check) or a
+    /// shadowed second scenario can otherwise never reach the integrator's
+    /// retirement path even though the source-wide alert read still lists it.
+    pub fn source_reds_for_source(&self, source: &str) -> Result<Value, StoreError> {
+        self.query_json(SOURCE_REDS_FOR_SOURCE, &[&source])
     }
 
     /// The `no_room` gate records that escalate and were not told to the

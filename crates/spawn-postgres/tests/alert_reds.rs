@@ -962,3 +962,506 @@ fn a_stale_other_main_episode_does_not_shadow_the_current_main_in_gated_or_block
     assert_eq!(by_scenario["check-tests.sh"]["main"], MAIN_A);
     assert_eq!(by_scenario["check-web.sh"]["main"], MAIN_B);
 }
+
+/// Issue #523 exit path A (a): closing the SOLE live mission on a source
+/// reaps that source's `mission_source_reds` episodes and the source-level
+/// `mission_source_red_probes` ledger. The cleanup is part of the
+/// `mission.closed` fold, so `spawn_control_refold` (which deletes the fold
+/// tables and replays the control log) reproduces the empty ledger; the
+/// alert read then lists no `source_main_red` episode and the refold's
+/// `delete from spawn_alerts` leaves no alert rows.
+#[test]
+fn closing_the_last_live_mission_on_a_source_reaps_reds_probes_and_survives_refold() {
+    let (store, schema) = store("alert_reds_close_last");
+    let mut admin = common::admin(&schema);
+    let source = "/data01/spawn-alert-reds-close-last";
+    let (mission, task) = add_red_mission(&store, source);
+
+    record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-old.sh",
+        &failure_array(2),
+        task,
+        mission,
+    );
+    store
+        .integrator_record(&json!({
+            "type": "source.main_probe", "source": source, "main": MAIN_A,
+            "scenario": "check-old.sh", "task": task, "mission": mission,
+            "probe_ms": 3_600_000, "candidate": "b2".repeat(20),
+        }))
+        .expect("a source probe ledger row");
+
+    let red_count = |admin: &mut postgres::Client| -> i64 {
+        admin
+            .query_one(
+                "select count(*) from mission_source_reds where source = $1",
+                &[&source],
+            )
+            .expect("count red rows")
+            .get(0)
+    };
+    let probe_count = |admin: &mut postgres::Client| -> i64 {
+        admin
+            .query_one(
+                "select count(*) from mission_source_red_probes where source = $1",
+                &[&source],
+            )
+            .expect("count probe rows")
+            .get(0)
+    };
+    assert_eq!(red_count(&mut admin), 1, "the red episode exists");
+    assert_eq!(probe_count(&mut admin), 1, "the probe ledger exists");
+    assert_eq!(
+        store.alert_source_reds().expect("red read")["reds"]
+            .as_array()
+            .expect("reds")
+            .len(),
+        1
+    );
+
+    // Closing the sole mission (state -> done) runs the new fold cleanup.
+    store
+        .mission_close(mission, "done", "the only mission on this source ends")
+        .expect("close the sole mission");
+    assert_eq!(
+        red_count(&mut admin),
+        0,
+        "closing the last live mission clears the red episode"
+    );
+    assert_eq!(
+        probe_count(&mut admin),
+        0,
+        "the source probe ledger is reaped with the last episode"
+    );
+    assert_eq!(
+        store.alert_source_reds().expect("red read after close")["reds"],
+        json!([]),
+        "the source_main_red read is empty so the monitor clears the alert"
+    );
+
+    // A control refold replays mission.closed and must keep the ledger empty:
+    // the deletion lives in spawn_control_apply, not in a one-off migration.
+    admin
+        .execute("select spawn_control_refold()", &[])
+        .expect("refold the control log");
+    assert_eq!(
+        red_count(&mut admin),
+        0,
+        "refold does not resurrect the red row"
+    );
+    assert_eq!(
+        probe_count(&mut admin),
+        0,
+        "refold does not resurrect the probe ledger"
+    );
+    assert_eq!(
+        store.alert_source_reds().expect("red read after refold")["reds"],
+        json!([]),
+        "the refolded read still has no red episode"
+    );
+    let alert_rows: i64 = admin
+        .query_one("select count(*) from spawn_alerts", &[])
+        .expect("count alert rows")
+        .get(0);
+    assert_eq!(
+        alert_rows, 0,
+        "refold truncates spawn_alerts; the next monitor reconciliation clears source_main_red"
+    );
+}
+
+/// Issue #523 exit path A (b): two live missions share one source. Closing
+/// the FIRST one must preserve the source's red episode and probe ledger for
+/// the remaining `open`/`active` mission; closing the LAST one reaps both.
+#[test]
+fn closing_one_of_two_live_missions_sharing_a_source_preserves_the_red() {
+    let (store, schema) = store("alert_reds_close_shared");
+    let mut admin = common::admin(&schema);
+    let source = "/data01/spawn-alert-reds-close-shared";
+    let m1 = store
+        .mission_add("shared source mission one", &json!([source]), "human")
+        .expect("add m1");
+    let m2 = store
+        .mission_add("shared source mission two", &json!([source]), "human")
+        .expect("add m2");
+    let t1 = store
+        .task_assign(m1, "ephemeral", "worker-shared-a", "probe brief", "default")
+        .expect("assign t1");
+
+    record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-tests.sh",
+        &failure_array(2),
+        t1,
+        m1,
+    );
+    store
+        .integrator_record(&json!({
+            "type": "source.main_probe", "source": source, "main": MAIN_A,
+            "scenario": "check-tests.sh", "task": t1, "mission": m1,
+            "probe_ms": 3_600_000, "candidate": "c3".repeat(20),
+        }))
+        .expect("a source probe ledger row");
+
+    let red_scenarios = |admin: &mut postgres::Client| -> Vec<String> {
+        admin
+            .query(
+                "select scenario from mission_source_reds where source = $1 order by scenario",
+                &[&source],
+            )
+            .expect("red scenarios")
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect()
+    };
+    let probe_count = |admin: &mut postgres::Client| -> i64 {
+        admin
+            .query_one(
+                "select count(*) from mission_source_red_probes where source = $1",
+                &[&source],
+            )
+            .expect("probe count")
+            .get(0)
+    };
+    assert_eq!(
+        red_scenarios(&mut admin),
+        vec!["check-tests.sh".to_string()]
+    );
+    assert_eq!(probe_count(&mut admin), 1);
+
+    // Close m1; m2 is still `open` on the same source, so the red survives.
+    store
+        .mission_close(m1, "done", "mission one finished")
+        .expect("close m1");
+    assert_eq!(
+        red_scenarios(&mut admin),
+        vec!["check-tests.sh".to_string()],
+        "the remaining live mission keeps the shared source red"
+    );
+    assert_eq!(
+        probe_count(&mut admin),
+        1,
+        "the probe ledger survives while any live mission shares the source"
+    );
+    assert_eq!(
+        store.alert_source_reds().expect("red read")["reds"]
+            .as_array()
+            .expect("reds")
+            .len(),
+        1,
+        "the alert episode is still live for m2"
+    );
+
+    // Closing m2 (the last live mission) reaps the source ledger.
+    store
+        .mission_close(m2, "dropped", "mission two gone")
+        .expect("close m2");
+    assert!(
+        red_scenarios(&mut admin).is_empty(),
+        "the last close clears the red episode"
+    );
+    assert_eq!(
+        probe_count(&mut admin),
+        0,
+        "the last close reaps the probe ledger"
+    );
+}
+
+/// Issue #523: after the last mission on a source closes `done`, a
+/// LATE `source.main_red` (and its `source.main_probe`) must not create a
+/// fresh red episode or probe ledger. The fold guards both writes on the
+/// source having at least one `mission_missions` row but no
+/// `state in ('open','active')` mission; the guard lives in
+/// `spawn_control_apply`, so `spawn_control_refold` replays the late records
+/// and keeps the ledger empty. A source with NO mission rows (a standalone
+/// fixture that records a red directly) keeps the historical insert path.
+#[allow(clippy::too_many_lines)] // close-before-late-red, refold replay and mission-less insert
+#[test]
+fn a_closed_mission_without_continuing_tasks_reaps_and_rejects_late_reds() {
+    let (store, schema) = store("alert_reds_closed_no_continuing");
+    let mut admin = common::admin(&schema);
+    let source = "/data01/spawn-alert-reds-closed-no-tasks";
+    let (mission, task) = add_red_mission(&store, source);
+
+    // Close the sole mission before any red exists (state -> done). A
+    // `mission.closed` cleanup has nothing to reap.
+    store
+        .mission_close(mission, "done", "the only mission ends before the late red")
+        .expect("close the sole mission");
+
+    // A late red observation arrives after the close (a draining controller
+    // still reporting). The all-closed-source guard must skip the red and probe inserts.
+    record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-late.sh",
+        &failure_array(2),
+        task,
+        mission,
+    );
+    // A late probe on the all-closed source arrives as a control-stream
+    // replay/internal fold event: the integrator's live probe validator
+    // anchors its due guard on an existing red row, which the all-closed-source red guard
+    // just suppressed (the same replay shape `spawn_control_refold` uses).
+    // Record it through the low-level control recorder so it is logged and
+    // folded without integrator validation; the all-closed-source probe guard must skip
+    // its insert.
+    let late_probe = json!({
+        "type": "source.main_probe", "source": source, "main": MAIN_A,
+        "scenario": "check-late.sh", "task": task, "mission": mission,
+        "probe_ms": 3_600_000, "candidate": "d5".repeat(20),
+    })
+    .to_string();
+    admin
+        .execute(
+            "select spawn_control_record($1::text::jsonb)",
+            &[&late_probe],
+        )
+        .expect("the late probe control event is recorded and folded");
+
+    let table_count = |admin: &mut postgres::Client, table: &str| -> i64 {
+        admin
+            .query_one(&format!("select count(*) from {table}"), &[])
+            .expect("count")
+            .get(0)
+    };
+    assert_eq!(
+        table_count(&mut admin, "mission_source_reds"),
+        0,
+        "a late red after every mission closed is not folded"
+    );
+    assert_eq!(
+        table_count(&mut admin, "mission_source_red_probes"),
+        0,
+        "a late probe after every mission closed is not folded"
+    );
+    assert_eq!(
+        store.alert_source_reds().expect("red read")["reds"],
+        json!([]),
+        "the source-wide alert read stays empty"
+    );
+
+    // Both late records are in the control log; refold replays them through
+    // the same guarded fold and must not resurrect the ledger.
+    let control_rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_events e
+              where e.session_id = 'session_control'
+                and e.kind -> 'detail' -> 'record' ->> 'type'
+                    in ('source.main_red', 'source.main_probe')",
+            &[],
+        )
+        .expect("count control events")
+        .get(0);
+    assert_eq!(
+        control_rows, 2,
+        "both late records remain in the control log"
+    );
+
+    admin
+        .execute("select spawn_control_refold()", &[])
+        .expect("refold the control log");
+    assert_eq!(
+        table_count(&mut admin, "mission_source_reds"),
+        0,
+        "refold does not insert the guarded late red"
+    );
+    assert_eq!(
+        table_count(&mut admin, "mission_source_red_probes"),
+        0,
+        "refold does not insert the guarded late probe"
+    );
+    assert_eq!(
+        store.alert_source_reds().expect("red read after refold")["reds"],
+        json!([]),
+        "the alert read stays empty after refold"
+    );
+
+    // Mission-less standalone source: the guard's outer EXISTS is false, so
+    // the historical direct-insert path is preserved.
+    let standalone = "/data01/spawn-alert-reds-standalone";
+    record_main_red(
+        &store,
+        standalone,
+        MAIN_B,
+        "check-standalone.sh",
+        &failure_array(1),
+        999_999,
+        999_999,
+    );
+    let standalone_reds: i64 = admin
+        .query_one(
+            "select count(*) from mission_source_reds where source = $1",
+            &[&standalone],
+        )
+        .expect("standalone red count")
+        .get(0);
+    assert_eq!(
+        standalone_reds, 1,
+        "a red for a source with no mission rows still inserts"
+    );
+}
+
+/// The unified gating invariant keeps the red ledger alive while a closed
+/// (`done`) mission still has a `reported` task the closure rule continues:
+/// `spawn_source_has_gating_mission` is true, so the `mission.closed` fold
+/// does not reap the episode and repeated `source.main_red` observations
+/// upsert the same row instead of being suppressed (the suppression that
+/// produced the zero-backoff tight loop). The instant that last continuing
+/// task lands, the terminal `task.landed` fold hook reaps the red and probe
+/// ledgers; `spawn_control_refold` replays the whole sequence and reproduces
+/// the empty ledger.
+#[allow(clippy::too_many_lines)] // beat-by-beat lifecycle: close-keep, re-observe, land, refold
+#[test]
+fn a_closed_mission_with_a_continuing_reported_task_keeps_red_until_task_lands() {
+    let (store, schema) = store("alert_reds_closed_continuing");
+    let mut admin = common::admin(&schema);
+    let source = "/data01/spawn-alert-reds-continuing-reported";
+    let mission = store
+        .mission_add("continuing reported mission", &json!([source]), "human")
+        .expect("add a mission");
+    // A gated mission (the red-main flow only exists for missions with a
+    // gate): the close fold's closure-rule cancellation uses `m.gate is not
+    // null` as p_gated, so the reported task survives the close.
+    store
+        .mission_configure(
+            mission,
+            Some(&format!("{source}/scenarios")),
+            "gate",
+            None,
+            None,
+        )
+        .expect("configure the mission gate");
+    let task = reported_task(&store, mission, "worker-continuing");
+
+    record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-tests.sh",
+        &failure_array(2),
+        task,
+        mission,
+    );
+    store
+        .integrator_record(&json!({
+            "type": "source.main_probe", "source": source, "main": MAIN_A,
+            "scenario": "check-tests.sh", "task": task, "mission": mission,
+            "probe_ms": 3_600_000, "candidate": "c7".repeat(20),
+        }))
+        .expect("a source probe ledger row");
+
+    let table_count = |admin: &mut postgres::Client, table: &str| -> i64 {
+        admin
+            .query_one(&format!("select count(*) from {table}"), &[])
+            .expect("count")
+            .get(0)
+    };
+    assert_eq!(table_count(&mut admin, "mission_source_reds"), 1);
+    assert_eq!(table_count(&mut admin, "mission_source_red_probes"), 1);
+    assert_eq!(
+        store.alert_source_reds().expect("red read")["reds"]
+            .as_array()
+            .expect("reds")
+            .len(),
+        1
+    );
+
+    // Closing the mission `done` must NOT reap while the reported task
+    // survives the closure rule and keeps the mission in the GATED set.
+    store
+        .mission_close(
+            mission,
+            "done",
+            "closes while the reported task still gates",
+        )
+        .expect("close the mission");
+    let task_state: String = admin
+        .query_one("select state from mission_tasks where id = $1", &[&task])
+        .expect("task state")
+        .get(0);
+    assert_eq!(
+        task_state, "reported",
+        "the continuing reported task survives close"
+    );
+    assert_eq!(
+        table_count(&mut admin, "mission_source_reds"),
+        1,
+        "the red stays while the done mission still gates via its reported task"
+    );
+    assert_eq!(
+        table_count(&mut admin, "mission_source_red_probes"),
+        1,
+        "the probe ledger stays with the continuing episode"
+    );
+
+    // A later main-red observation for the same episode upserts the row
+    // (still one episode) rather than being guarded away.
+    record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-tests.sh",
+        &failure_array(1),
+        task,
+        mission,
+    );
+    assert_eq!(
+        table_count(&mut admin, "mission_source_reds"),
+        1,
+        "repeated main_red keeps the single episode alive"
+    );
+
+    // The last continuing task lands: the terminal fold hook resolves the
+    // source through the task and reaps both ledgers via the invariant.
+    let landed = json!({
+        "type": "task.landed", "id": task, "mission": mission,
+        "source": source, "base": MAIN_A, "to": MAIN_A,
+        "candidate": MAIN_A, "commit": MAIN_A,
+    })
+    .to_string();
+    admin
+        .execute("select spawn_control_record($1::text::jsonb)", &[&landed])
+        .expect("record the task landing");
+    assert_eq!(
+        table_count(&mut admin, "mission_source_reds"),
+        0,
+        "the landing of the last continuing task reaps the red episode"
+    );
+    assert_eq!(
+        table_count(&mut admin, "mission_source_red_probes"),
+        0,
+        "the probe ledger is reaped with the last episode"
+    );
+    assert_eq!(
+        store.alert_source_reds().expect("red read after landing")["reds"],
+        json!([]),
+        "the source-wide alert read is empty"
+    );
+
+    // Refold replays assigned/delivered/reported -> red/probe -> close
+    // (kept) -> landed (reaped) and must reproduce the empty ledger.
+    admin
+        .execute("select spawn_control_refold()", &[])
+        .expect("refold the control log");
+    assert_eq!(
+        table_count(&mut admin, "mission_source_reds"),
+        0,
+        "refold keeps the red ledger empty"
+    );
+    assert_eq!(
+        table_count(&mut admin, "mission_source_red_probes"),
+        0,
+        "refold keeps the probe ledger empty"
+    );
+    assert_eq!(
+        store.alert_source_reds().expect("red read after refold")["reds"],
+        json!([]),
+        "the refolded alert read is empty"
+    );
+}
