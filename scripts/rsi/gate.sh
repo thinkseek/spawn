@@ -679,6 +679,93 @@ if ! command -v bwrap >/dev/null 2>&1; then
 fi
 
 . "$(dirname "$0")/../disk.sh"
+
+# norm_int <n>: canonical decimal without leading zeros (POSIX sed, no bash
+# arithmetic base surprises): `010` -> `10`, `000`/empty -> `0`. The no-room
+# fact's JSON numbers must not carry leading zeros (JSON forbids them), and
+# the floor arithmetic below must read 010 as ten.
+norm_int() {
+    printf '%s' "${1-}" | sed -e 's/^0*//' -e 's/^$/0/'
+}
+# no_room_json <dir> <free_kb> <min_gb>: the v1 no-room fact line, the same
+# shape crates/spawn-cli/src/gate/facts.rs `no_room` parses
+# ({"v":1,"no_room":true,"free_kb":<n>,"min_gb":<n>,"tmpdir":"<dir>"}).
+# The directory is JSON-escaped (control bytes stripped, backslashes and
+# quotes escaped) so an odd TMPDIR cannot break the line; the numbers are
+# canonical whole KiB/GiB.
+no_room_json() {
+    nrj_dir=$1
+    nrj_free=$(norm_int "$2")
+    nrj_min=$(norm_int "$3")
+    printf '{"v":1,"no_room":true,"free_kb":%s,"min_gb":%s,"tmpdir":"%s"}' \
+        "$nrj_free" "$nrj_min" \
+        "$(printf '%s' "$nrj_dir" | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+}
+# emit_no_room <dir> <free_kb> <min_gb>: emit the terminal no-room fact. The
+# caller measures <free_kb> first (truthful, before any reclamation). Here we
+# then reclaim the large build-target trees on the shared scratch filesystem
+# BEFORE writing the verdict file: on a 100%-full tmpfs the verdict write (and
+# the node's capture of it, NB9) can otherwise fail. The write stays best
+# effort (`|| :`) under `set -eu`; the JSON is always printed to stdout, and
+# no_room_emitted tells the EXIT trap not to append timing lines after it, so
+# the fact is the last nonempty stdout line the integrator's fallback reads.
+emit_no_room() {
+    enr_json=$(no_room_json "$@")
+    if [ -n "${work-}" ] && [ -d "$work" ]; then
+        rm -rf "$work/base-target" "$work/candidate/target" "$work/baseline/target" 2>/dev/null || :
+    fi
+    if [ -n "${SPAWN_GATE_VERDICT-}" ]; then
+        printf '%s\n' "$enr_json" >"$SPAWN_GATE_VERDICT" 2>/dev/null || :
+    fi
+    printf '%s\n' "$enr_json"
+    no_room_emitted=1
+}
+# enospc_in_log <log>...: 0 when any named build/listing log carries the
+# host's ENOSPC signature from the toolchain: the kernel errno text
+# rustc/cargo/ld print ("No space left on device"), its `os error 28` form,
+# or an explicit ENOSPC marker.
+enospc_in_log() {
+    grep -E -q 'No space left on device|os error 28|ENOSPC' "$@" 2>/dev/null
+}
+# no_room_enospc <trusted|candidate> <room-dir> <log>...: at a failed
+# build/listing site, turn a toolchain ENOSPC failure into the exit-5
+# no-room fact.
+#
+# Trusted phases (the base tree is owner-landed main: the upfront base build
+# and the asynchronous base listing in listing_printed) may classify from the
+# log signature alone; the df measure only fills the fact's free_kb (a failed
+# probe reports 0).
+#
+# Untrusted candidate phases (the candidate build and candidate listing) let
+# candidate-controlled code put arbitrary text in the log (e.g.
+# compile_error!("No space left on device")), so a signature is not proof:
+# the df probe must succeed with a valid KiB count AND the filesystem holding
+# <room-dir> must be genuinely under the room floor — SPAWN_GATE_MIN_FREE_GB
+# GiB (the same floor scripts/disk.sh gate_room uses; 0 disables the GiB
+# floor and this guard still requires under 64 MiB headroom). Otherwise the
+# function returns 1 and the caller keeps its ordinary candidate rejection.
+no_room_enospc() {
+    nre_mode=$1
+    nre_dir=$2
+    shift 2
+    enospc_in_log "$@" || return 1
+    nre_free_raw=$(disk_free_kb "$nre_dir" 2>/dev/null) || nre_free_raw=""
+    nre_min=$(norm_int "${SPAWN_GATE_MIN_FREE_GB:-10}")
+    if [ "$nre_mode" = candidate ]; then
+        case $nre_free_raw in '' | *[!0-9]*) return 1 ;; esac
+        if [ "$nre_min" -gt 0 ]; then
+            nre_floor_kb=$((nre_min * 1048576))
+        else
+            nre_floor_kb=65536
+        fi
+        [ "$nre_free_raw" -lt "$nre_floor_kb" ] || return 1
+        nre_free=$nre_free_raw
+    else
+        case $nre_free_raw in '' | *[!0-9]*) nre_free=0 ;; *) nre_free=$nre_free_raw ;; esac
+    fi
+    emit_no_room "$nre_dir" "$nre_free" "$nre_min"
+    exit 5
+}
 room=0
 gate_room || room=$?
 case $room in
@@ -688,15 +775,7 @@ case $room in
     # it (no candidate code has run), and a status of its own. A disk with
     # no room at all may refuse the write: the status stays 5, and the
     # integrator measures the free space itself.
-    no_room_json=$(printf '{"v":1,"no_room":true,"free_kb":%s,"min_gb":%s,"tmpdir":"%s"}' \
-        "$disk_free" "$disk_min_gb" \
-        "$(printf '%s' "$disk_dir" | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')")
-    if [ -n "${SPAWN_GATE_VERDICT-}" ]; then
-        printf '%s\n' "$no_room_json" >"$SPAWN_GATE_VERDICT" 2>/dev/null || :
-    fi
-    # Printed too: a full disk may refuse the file, and the integrator then
-    # reads the last line here before measuring TMPDIR itself.
-    printf '%s\n' "$no_room_json"
+    emit_no_room "$disk_dir" "$disk_free" "$disk_min_gb"
     exit 5
     ;;
 *) exit 3 ;;
@@ -1522,8 +1601,17 @@ gate_shutdown() {
     # (or the EXIT path's natural status) is preserved without re-entering.
     trap '' HUP INT TERM 2>/dev/null || :
     trap - EXIT 2>/dev/null || :
-    stage_close aborted || :
-    gate_times || :
+    # A terminal no-room fact already printed its JSON as the gate's last
+    # stdout line (emit_no_room sets no_room_emitted). Do not append the
+    # aborted-stage line and gate-time summary after it: the integrator's
+    # stdout fallback (crates/spawn-cli/src/gate/once.rs reads the last
+    # nonempty line when the verdict file is unreadable) would otherwise parse
+    # a timing line instead of the fact. Children and scratch are still
+    # reaped/removed below.
+    if [ -z "${no_room_emitted-}" ]; then
+        stage_close aborted || :
+        gate_times || :
+    fi
     gate_stop_children || :
     gate_remove_work || :
 }
@@ -3769,7 +3857,11 @@ fi
 if [ "$base_misses" -gt 0 ]; then
     section "base: build"
     if ! build "$work/baseline"; then
-        verdict rejected "base does not build"
+        # A host ENOSPC in the trusted base build's compiler/linker output is
+        # no verdict on the base (the full tmpfs slot, e.g. the cold-base
+        # concurrent builds): exit 5 with the no-room fact instead of a false
+        # "base does not build" rejection.
+        no_room_enospc trusted "$work" "$work/build.log" || verdict rejected "base does not build"
         exit 0
     fi
     if ! snapshot_bin "$work/baseline"; then
@@ -4144,7 +4236,10 @@ fi
 
 section "candidate: build"
 if ! build "$work/candidate"; then
-    verdict rejected "candidate does not build"
+    # ENOSPC while building the untrusted candidate is the host's room only
+    # when an independent df probe confirms exhaustion; a forged signature in
+    # candidate-controlled output falls through to the ordinary rejection.
+    no_room_enospc candidate "$work" "$work/build.log" || verdict rejected "candidate does not build"
     exit 0
 fi
 if ! snapshot_bin "$work/candidate"; then
@@ -4233,7 +4328,10 @@ if [ -f "$work/baseline/Cargo.toml" ] && [ -f "$work/candidate/Cargo.toml" ] &&
     if ! candidate_tests=$(runnable_tests "$work/candidate" "$work/candidate" "$work/candidate/target" \
         "$work/tests.candidate-names"); then
         bar '| tests: ' "$tests_log" | tail -n 30
-        verdict rejected "candidate tests do not build"
+        # The listing compiles the untrusted candidate's test binaries; a
+        # rustc/ld ENOSPC there is classified no_room only with independent
+        # disk exhaustion proof (candidate code can print the signature).
+        no_room_enospc candidate "$work" "$tests_log" || verdict rejected "candidate tests do not build"
         exit 0
     fi
     if [ -n "$tests_pending" ]; then
@@ -4961,8 +5059,14 @@ listing_run() {
     slot_claim "$job" || return 0
     listing_status=0
     base_listing_make >>"$job/text.$job_part" 2>&1 || listing_status=1
+    # The base listing's own target tree ($work/base-target, several GiB of
+    # compiled test artifacts) is never needed after base_listing_make: the
+    # runnable names/count are in $work and the ENOSPC evidence is in
+    # $job/tests.log. Reclaim it now, before the small $job/ms and
+    # $job/result writes, so a 100%-full tmpfs cannot lose the job result.
+    rm -rf "$work/base-target" 2>/dev/null || :
     slot_release
-    echo "$(($(stage_now) - run_at))" >"$job/ms"
+    echo "$(($(stage_now) - run_at))" >"$job/ms" 2>/dev/null || :
     job_done "$listing_status"
 }
 # listing_printed <job>: what the listing means, in the scenario order: no
@@ -4974,7 +5078,12 @@ listing_printed() {
     if [ "$(cat "$1/result")" != 0 ]; then
         bar '| tests: ' "$1/tests.log" 2>/dev/null | tail -n 30
         phase_time candidate
-        verdict rejected "base tests do not build"
+        # The live N252 misclassification: the cold-base listing's cargo
+        # hit ENOSPC on the full tmpfs slot (rustc IO failure / ld bus
+        # error) and this site blamed the base with a false "base tests do
+        # not build" rejection. The base is trusted owner-landed main, so
+        # its toolchain log signature suffices for the no-room fact.
+        no_room_enospc trusted "$work" "$1/tests.log" || verdict rejected "base tests do not build"
         exit 0
     fi
     base_tests=$(cat "$work/tests.base-count")

@@ -170,12 +170,18 @@ pub(super) const ADMIN_TOKEN_FILE_ENV: &str = "SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FI
 /// `timed_out`).
 pub(super) const GATE_TIMEOUT_S: u64 = 7200;
 
-/// What a gate takes of a node: one gate sandbox and its tmpfs, the 16 GiB
-/// cap plus 4 GiB headroom (F3).
-pub(super) const GATE_TMPFS_MB: i64 = 20_480;
+/// What a gate takes of a node: one gate sandbox and its tmpfs, the 36 GiB
+/// gate cap plus 4 GiB headroom (F3). A cold-base gate builds the base's
+/// test target and the candidate's target concurrently during the base
+/// listing, alongside the gate's private PostgreSQL: the warm peak is
+/// ~17 GiB and the cold-base concurrent peak ~28-30 GiB, so the old
+/// 16 GiB cap / 20 GiB charge filled the slot with rustc's
+/// "IO failure on output stream: No space left on device" (os error 28)
+/// and the linker's `signal 7 [Bus error]` on N252.
+pub(super) const GATE_TMPFS_MB: i64 = 40_960;
 
-/// The free-space floor a node's gate checks in its tmpfs (F4: a 16 GiB
-/// cap, nothing seeded, a floor of 8).
+/// The free-space floor a node's gate checks in its tmpfs (F4: the gate cap
+/// is 36 GiB, nothing seeded, a floor of 8).
 pub(super) const NODE_MIN_FREE_GB: &str = "8";
 
 /// The major version of the gate's private PostgreSQL a node must hold.
@@ -6951,7 +6957,10 @@ pub(super) mod tests {
         assert!(!value.to_string().contains("\"judging\""));
         assert_eq!(value["kind"], "gate_shadow");
         assert_eq!(value["base_commit"], BASE);
-        assert_eq!(value["cost"], json!({"gate_sandbox": 1, "tmpfs_mb": 20480}));
+        assert_eq!(
+            value["cost"],
+            json!({"gate_sandbox": 1, "tmpfs_mb": GATE_TMPFS_MB})
+        );
         assert_eq!(value["spec"]["timeout_s"], 7200);
         assert_eq!(value["spec"]["inputs"]["repo"], "spawn");
         assert_eq!(value["spec"]["inputs"]["candidate"], CANDIDATE);
