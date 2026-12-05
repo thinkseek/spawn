@@ -337,14 +337,12 @@ mod tests {
         let base = crate::Scratch::new_in(std::path::Path::new("/var/tmp"), "plh");
         std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o700))
             .expect("0700");
-        let pool = super::HerdrPool::on_core_session(
-            "spawn-hc",
-            "pool-local",
-            2,
-            &crate::TerminalHostEnv::default(),
-        )
-        .expect("core pool")
-        .with_runtime_under(base.path());
+        let host_env = crate::TerminalHostEnv {
+            runtime_base: Some(base.path().to_path_buf()),
+            ..crate::TerminalHostEnv::default()
+        };
+        let pool = super::HerdrPool::on_core_session("spawn-hc", "pool-local", 2, &host_env)
+            .expect("core pool");
         let host = LocalTerminalHost::HerdrPool(pool);
         let term = spawn_core::id::TerminalName::new("spawn-exec_1").expect("terminal");
         let ws = WorkspaceId::new("local:/tmp").expect("workspace");

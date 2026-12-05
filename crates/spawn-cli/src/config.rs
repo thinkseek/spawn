@@ -268,6 +268,9 @@ pub(crate) fn terminal_host_env() -> spawn_host::TerminalHostEnv {
         xdg_state_home: env_value("XDG_STATE_HOME").map(PathBuf::from),
         xdg_config_home: env_value("XDG_CONFIG_HOME").map(PathBuf::from),
         xdg_runtime_dir: env_value("XDG_RUNTIME_DIR").map(PathBuf::from),
+        // Production honors the XDG_RUNTIME_DIR/HOME defaults; short scratch
+        // bases are supplied only by isolated test harnesses.
+        runtime_base: None,
         scrubbed_env_keys: spawn_host::TerminalHostEnv::collect_scrubbed_keys(process_var_keys()),
     }
 }

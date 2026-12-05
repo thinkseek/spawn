@@ -1320,17 +1320,24 @@ cache_exposed() {
 # "Unix sockets" below). The URL is read as libpq reads it
 # (scripts/pg-url.sh, percent-decoded):
 # - a socket directory (postgres://u:p@%2Fdir:5432/db, or ?host=/dir): the
-#   one file <dir>/.s.PGSQL.<port> is bound in, not the directory, so a
-#   neighbour in it (another cluster's socket) stays out;
+#   one file <dir>/.s.PGSQL.<port> is the host source, bound in at the
+#   fixed sandbox path /run/spawn-gate-db/.s.PGSQL.<port>, not the
+#   directory, so a neighbour in it (another cluster's socket) stays out;
 # - a TCP host (127.0.0.1, localhost, [::1], any name): the gate forwards a
 #   socket of its own, $work/test-db/.s.PGSQL.<port>, to that host and port,
-#   outside the sandbox (python3), and the sandbox reaches that server and
-#   nothing else of the network. The forwarded connection is plain: a
-#   server that requires TLS (hostssl) refuses it.
-# Inside, SPAWN_TEST_DATABASE_URL names that socket
-# (postgres://u:p@%2Fdir:<port>/db?<other parameters>), whatever form the
-# owner gave. An unreadable URL or a missing socket is an infrastructure
-# error (exit 3), not a verdict.
+#   outside the sandbox (python3), and that forwarder socket is bound at the
+#   same fixed sandbox path; the sandbox reaches that server and nothing
+#   else of the network. The forwarded connection is plain: a server that
+#   requires TLS (hostssl) refuses it.
+# The fixed in-sandbox destination is what keeps the socket path under
+# Linux's 107-byte sun_path limit when the host scratch is a deep gate
+# spill (an L1 path can make $work/test-db/.s.PGSQL.5432 108+ bytes): the
+# host source path only needs PATH_MAX for symlink/bind mounts, while every
+# client inside the sandbox sees the ~32-byte /run/spawn-gate-db path.
+# Inside, SPAWN_TEST_DATABASE_URL therefore always names
+# postgres://u:p@%2Frun%2Fspawn-gate-db:<port>/db?<other parameters>,
+# whatever form the owner gave. An unreadable URL or a missing socket is an
+# infrastructure error (exit 3), not a verdict.
 #
 # A server of the gate's own (GitHub issue #6): with SPAWN_GATE_PG_IMAGE set
 # (the test server's docker image, postgres:16-alpine), or SPAWN_GATE_PG_BIN
@@ -1338,7 +1345,7 @@ cache_exposed() {
 # /usr/lib/postgresql/16/bin, on a host without docker), the gate starts a
 # disposable PostgreSQL of those programs under its scratch and hands the
 # sandbox its socket instead (scripts/rsi/gate-pg.sh), whatever
-# SPAWN_TEST_DATABASE_URL says: postgres://postgres:<password>@%2F<dir>:5432/
+# SPAWN_TEST_DATABASE_URL says: postgres://postgres:<password>@%2Frun%2Fspawn-gate-db:5432/
 # spawn_test, a superuser over a socket only the sandbox and the gate reach.
 # Base results are taken on a clean server, and what candidate code leaves on
 # it dies with the gate. It is sized for the scenarios that run at once
@@ -1623,6 +1630,24 @@ db_socket=""
 sandbox_db_socket=""
 db_forward=""
 sandbox_db_url=""
+# Fixed short location of the test database socket INSIDE every scenario
+# sandbox. The host source socket stays at $db_socket (a deep gate scratch
+# such as an L1 spill can make $work/test-db/.s.PGSQL.<port> 108+ bytes,
+# past Linux's 107-byte sun_path), but it is bound onto this constant path
+# under the sandbox's private `--tmpfs /run` and the URL names this
+# directory, so the in-sandbox socket path is always ~32 bytes regardless of
+# the host TMPDIR or the gate job's path depth.
+#
+# These stay EMPTY in a run with no test database (neither
+# SPAWN_TEST_DATABASE_URL nor a gate-owned SPAWN_GATE_PG_BIN/IMAGE): the
+# socket scan must then neither skip /run/spawn-gate-db/.s.PGSQL.<port> nor
+# add that directory to the paths the sandbox needs, so a host socket at that
+# path is masked like any other. They are assigned only by the database setup
+# branches below, exactly when $db_socket names the one authorized socket
+# this gate binds into the sandbox.
+sandbox_db_dir=""
+db_port=5432
+sandbox_db_mount=""
 # start_server <dir> <tree>: the gate's own server, its files in <dir>;
 # <tree> is which start: `gate`, the first, before anything of either tree,
 # or `candidate`, the candidate phase's fresh one. Programs or a template
@@ -1658,12 +1683,17 @@ if [ -n "$gate_pg" ]; then
     # A link of the gate's to the socket the server made at start: the
     # server cannot change what it names (scripts/rsi/gate-pg.sh).
     mkdir -m 700 "$work/test-db"
-    db_socket=$work/test-db/.s.PGSQL.5432
+    db_port=5432
+    db_socket=$work/test-db/.s.PGSQL.$db_port
     if ! ln -P "$gate_pg_socket" "$db_socket" || [ ! -S "$db_socket" ]; then
         echo "gate: cannot link the private test server's socket into $work/test-db" >&2
         exit 3
     fi
-    sandbox_db_url="postgres://postgres:$gate_pg_password@$(pg_url_encode_host "$work/test-db"):5432/spawn_test"
+    # This gate owns and binds the authorized DB socket: the fixed short
+    # in-sandbox relocation is now in force for the scan exemption and bind.
+    sandbox_db_dir=/run/spawn-gate-db
+    sandbox_db_mount=$sandbox_db_dir/.s.PGSQL.$db_port
+    sandbox_db_url="postgres://postgres:$gate_pg_password@$(pg_url_encode_host "$sandbox_db_dir"):$db_port/spawn_test"
     echo "| test database: a server of the gate's own, $gate_pg" \
         "($(printf '%s' "$gate_pg_id" | cut -c1-12)), up in $gate_pg_ms ms," \
         "max_connections $((100 + 50 * gate_jobs)); scenarios at once: $gate_jobs"
@@ -1676,12 +1706,13 @@ elif [ -n "${SPAWN_TEST_DATABASE_URL-}" ]; then
     fi
     case "$pg_url_host" in
     /*)
-        db_socket=$pg_url_host/.s.PGSQL.$pg_url_port
+        db_port=$pg_url_port
+        db_socket=$pg_url_host/.s.PGSQL.$db_port
         if [ ! -S "$db_socket" ]; then
             echo "gate: no test database socket at $db_socket" >&2
             exit 3
         fi
-        db_socket=$(cd "$pg_url_host" && pwd -P)/.s.PGSQL.$pg_url_port
+        db_socket=$(cd "$pg_url_host" && pwd -P)/.s.PGSQL.$db_port
         ;;
     "")
         echo "gate: SPAWN_TEST_DATABASE_URL names no host; name the socket directory or the address" >&2
@@ -1692,13 +1723,21 @@ elif [ -n "${SPAWN_TEST_DATABASE_URL-}" ]; then
             echo "gate: a TCP test database URL needs python3 to forward it into the sandbox" >&2
             exit 3
         }
+        db_port=$pg_url_port
         mkdir -m 700 "$work/test-db"
-        db_socket=$work/test-db/.s.PGSQL.$pg_url_port
+        db_socket=$work/test-db/.s.PGSQL.$db_port
         db_forward="$pg_url_host $pg_url_port"
         ;;
     esac
+    # Inside the sandbox the socket is always at the fixed short
+    # $sandbox_db_mount (see the constants above), whatever the host source
+    # path's depth or the URL's original host form. This branch is the only
+    # other place a database is configured, so the relocation constants are
+    # assigned here for both external Unix-socket and TCP-forward URLs.
+    sandbox_db_dir=/run/spawn-gate-db
+    sandbox_db_mount=$sandbox_db_dir/.s.PGSQL.$db_port
     sandbox_db_url="$pg_url_scheme://${pg_url_userinfo:+$pg_url_userinfo@}$(pg_url_encode_host \
-        "$(dirname "$db_socket")"):$pg_url_port/$(pg_url_encode_component "$pg_url_database")"
+        "$sandbox_db_dir"):$db_port/$(pg_url_encode_component "$pg_url_database")"
     [ -z "$pg_url_options" ] || sandbox_db_url="$sandbox_db_url?$pg_url_options"
     # The URL holds the test database's password: bwrap reads it from a file
     # only this uid can read (--args), never from its command line, which
@@ -1716,8 +1755,18 @@ if [ -n "$db_forward" ]; then
 import ctypes, os, socket, sys, threading
 ctypes.CDLL(None).prctl(1, 15)  # PR_SET_PDEATHSIG: SIGTERM when the gate dies
 path, host, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+# AF_UNIX sun_path is capped at 107 bytes. The gate scratch can sit under a
+# deep TMPDIR (an L1 spill makes the full $work/test-db/.s.PGSQL.<port> path
+# 108+ bytes), so binding the full path here exits before bwrap starts. Split
+# off the parent, chdir into it and bind only the basename (the relative
+# .s.PGSQL.<port> name is ~14 bytes and immune to any directory depth).
+# gate.sh still stats the full host path (PATH_MAX) and binds that socket at
+# the fixed short /run/spawn-gate-db mount inside the sandbox.
+parent, name = os.path.split(path)
+if parent:
+    os.chdir(parent)
 listener = socket.socket(socket.AF_UNIX)
-listener.bind(path)
+listener.bind(name)
 listener.listen(256)
 
 def pump(source, sink):
@@ -1890,10 +1939,18 @@ sandbox_once() {
     IFS=$old_ifs
     set -- "$@" --ro-bind "$scenarios" "$scenarios"
     [ -n "$scenario" ] && set -- "$@" --ro-bind "$scenario" "$scenario"
-    # The socket of the gate's server, or of the one a regression's base
-    # run after the candidate's is given (candidate_job), at the one path
-    # the sandbox's URL names.
-    [ -n "$db_socket" ] && set -- "$@" --ro-bind "${sandbox_db_socket:-$db_socket}" "$db_socket"
+    # The socket of the gate's server, or of the one a solo/late base run
+    # gives ($sandbox_db_socket), is bound at the one fixed short path the
+    # sandbox's URL names ($sandbox_db_mount, under the private --tmpfs /run
+    # from the bwrap base args above). The host source may be a deep
+    # $work/test-db path whose own length exceeds sun_path's 107 bytes;
+    # bind/mount and the source path only need PATH_MAX, while every client
+    # inside the sandbox sees the ~32-byte canonical path. `--dir` creates
+    # the parent under that tmpfs before the socket bind.
+    if [ -n "$db_socket" ]; then
+        set -- "$@" --dir "$sandbox_db_dir" \
+            --ro-bind "${sandbox_db_socket:-$db_socket}" "$sandbox_db_mount"
+    fi
     if [ "$tree" != "$work/baseline" ] && [ -d "$work/baseline" ]; then
         set -- "$@" --ro-bind "$work/baseline" "$work/baseline"
     fi
@@ -2185,7 +2242,8 @@ if [ -s "$work/sandbox-never-started" ]; then sandbox_fault "$work/sandbox-never
 # the directory is one of those or above one.
 sandbox_paths=$(printf '%s\n' /bin /etc /lib /lib32 /lib64 /libx32 /nix /gnu /opt /sbin /usr \
     "$work" "$scenarios" "$HOME" "$cargo_home" "$rustup_home" "$controller/scripts" "$gate_scripts" \
-    "$controller/web/node_modules" "$scenario" "$db_socket" "$PATH" | tr ':' '\n'
+    "$controller/web/node_modules" "$scenario" "$db_socket" "$sandbox_db_mount" "$sandbox_db_dir" \
+    "$PATH" | tr ':' '\n'
 printf '%s%s' "$home_binds" "$hidden_path_dirs")
 needed_by_sandbox() {
     [ "$1" = / ] && return 0
@@ -2196,7 +2254,11 @@ needed_by_sandbox() {
         END { exit !found }'
 }
 while IFS= read -r found_socket; do
+    # The test database is bound at the fixed in-sandbox mount; the host
+    # source path may also still be visible through the root bind when no
+    # tmpfs covers it (the suite's socket case runs with TMPDIR unset).
     [ "$found_socket" = "$db_socket" ] && continue
+    [ "$found_socket" = "$sandbox_db_mount" ] && continue
     found_dir=$(dirname "$found_socket")
     if needed_by_sandbox "$found_dir"; then
         mask="file $found_socket"

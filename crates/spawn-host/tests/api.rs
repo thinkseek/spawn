@@ -79,14 +79,13 @@ fn start_session(host: &HerdrCoreHost, launch: &Launch) -> Result<(), TerminalEr
 fn host_in(scratch: &Scratch, program: &str, session: &str) -> HerdrCoreHost {
     let host_env = TerminalHostEnv {
         home: std::env::var_os("HOME").map(PathBuf::from),
+        runtime_base: Some(runtime(scratch)),
         scrubbed_env_keys: TerminalHostEnv::collect_scrubbed_keys(
             std::env::vars_os().map(|(k, _)| k),
         ),
         ..TerminalHostEnv::default()
     };
-    HerdrCoreHost::on_session(program, session, host_env)
-        .expect("valid session")
-        .with_runtime_under(runtime(scratch))
+    HerdrCoreHost::on_session(program, session, host_env).expect("valid session")
 }
 
 /// The runtime directory tree in `scratch`, private (0700) as the real one is.
