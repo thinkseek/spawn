@@ -223,38 +223,42 @@ pub struct DagBudget {
     pub max_rework: u32,
 }
 
+/// One budget cap must sit in `1..=limit`. `limit` is always `usize`, so a
+/// `u32` cap and a `usize` cap share one check without a closure inferring a
+/// single integer width from the first call.
+fn check_range(what: &'static str, ok: bool, limit: usize) -> Result<(), DagError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(DagError::InvalidInput {
+            what,
+            reason: format!("outside 1..={limit}"),
+        })
+    }
+}
+
 impl DagBudget {
     /// Whether every cap is inside its hard range.
     pub fn validate(&self) -> Result<(), DagError> {
-        let inside = |what, ok: bool, limit| {
-            if ok {
-                Ok(())
-            } else {
-                Err(DagError::InvalidInput {
-                    what,
-                    reason: format!("outside 1..={limit}"),
-                })
-            }
-        };
-        inside(
+        check_range(
             "max_depth",
             (1..=MAX_DAG_DEPTH).contains(&self.max_depth),
-            MAX_DAG_DEPTH,
+            usize::from(MAX_DAG_DEPTH),
         )?;
-        inside(
+        check_range(
             "max_fanout",
             (1..=MAX_DAG_FANOUT).contains(&self.max_fanout),
             MAX_DAG_FANOUT,
         )?;
-        inside(
+        check_range(
             "max_nodes",
             (1..=MAX_DAG_NODES).contains(&self.max_nodes),
             MAX_DAG_NODES,
         )?;
-        inside(
+        check_range(
             "max_rework",
             (1..=MAX_DAG_REWORK).contains(&self.max_rework),
-            MAX_DAG_REWORK,
+            usize::from(MAX_DAG_REWORK),
         )?;
         Ok(())
     }
@@ -384,6 +388,10 @@ pub struct WaveSchedule {
 }
 
 /// Evidence one gate produced. `passed` is derived, never stored.
+///
+/// Each variant's `reason` is a real string, not a flag, but pedantic clippy
+/// counts an `Option` field toward `struct_excessive_bools`.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GateEvidence {
