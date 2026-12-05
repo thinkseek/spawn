@@ -9549,16 +9549,15 @@ fn parse_git_diff_entry(
     Ok((change, source))
 }
 
+struct GitFallbackHygieneData {
+    merkle_changes: Vec<spawn_core::coord::MerkleFileChange>,
+    prod_sources: Vec<spawn_core::coord::ProductionSource>,
+    impacted: Vec<String>,
+}
+
 fn git_fallback_merkle_and_impact(
     req: &PreGateHygieneRequest<'_>,
-) -> Result<
-    (
-        Vec<spawn_core::coord::MerkleFileChange>,
-        Vec<spawn_core::coord::ProductionSource>,
-        Vec<String>,
-    ),
-    String,
-> {
+) -> Result<GitFallbackHygieneData, String> {
     let _hold = sources::hold_safe_mirror(req.mirror).map_err(|error| error.to_string())?;
     let diff = sources::controller_git()
         .args([
@@ -9613,7 +9612,11 @@ fn git_fallback_merkle_and_impact(
             ),
         )
     };
-    Ok((changes, prod_sources, impacted))
+    Ok(GitFallbackHygieneData {
+        merkle_changes: changes,
+        prod_sources,
+        impacted,
+    })
 }
 
 fn evaluate_held_contract_hygiene(
@@ -9662,7 +9665,11 @@ fn try_pre_gate_contract_hygiene(
         Judge::lookup_d6_snapshot(req.repo.d6_workspace(), req.main)?,
         Judge::lookup_d6_snapshot(req.repo.d6_workspace(), req.candidate)?,
     ) else {
-        let (merkle_changes, prod_sources, impacted) = match git_fallback_merkle_and_impact(req) {
+        let GitFallbackHygieneData {
+            merkle_changes,
+            prod_sources,
+            impacted,
+        } = match git_fallback_merkle_and_impact(req) {
             Ok(res) => res,
             Err(msg) => {
                 return Ok(PreGateHygieneOutcome::Rejected(format!(

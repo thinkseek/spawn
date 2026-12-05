@@ -255,10 +255,16 @@ fn evaluate_dag(
     Ok((Some(summary), impact))
 }
 
+struct LoadedContractContext {
+    contract: Option<ContractInput>,
+    protected_lists: Vec<ProtectedList>,
+    loaded_digests: BTreeSet<Sha256>,
+}
+
 fn load_contract_and_protected(
     contract_path: Option<&Path>,
     protected_path: Option<&Path>,
-) -> Result<(Option<ContractInput>, Vec<ProtectedList>, BTreeSet<Sha256>), String> {
+) -> Result<LoadedContractContext, String> {
     let contract = match contract_path {
         Some(path) => Some(ContractInput::read(path)?),
         None => None,
@@ -282,7 +288,11 @@ fn load_contract_and_protected(
             lists.push(ProtectedList::parse(&protected_bytes.bytes)?);
         }
     }
-    Ok((contract, lists, loaded_digests))
+    Ok(LoadedContractContext {
+        contract,
+        protected_lists: lists,
+        loaded_digests,
+    })
 }
 
 fn check_required_protected_lists(
@@ -472,8 +482,11 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         Some(source) => evaluate_dag(source, args.changed_node.as_deref(), &mut violations)?,
         None => (None, None),
     };
-    let (contract, protected_lists, loaded_digests) =
-        load_contract_and_protected(args.contract.as_deref(), args.protected.as_deref())?;
+    let LoadedContractContext {
+        contract,
+        protected_lists,
+        loaded_digests,
+    } = load_contract_and_protected(args.contract.as_deref(), args.protected.as_deref())?;
     check_required_protected_lists(contract.as_ref(), &loaded_digests, &mut violations);
 
     let workspace_impact = if args.touched.is_empty() {
