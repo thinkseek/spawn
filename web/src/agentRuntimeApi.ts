@@ -6,6 +6,7 @@ import {
   AttachTicketHttpError,
   attachTicketPath,
   parseAttachTicketResponse,
+  type AttachMode,
   type AttachTicketResponse,
 } from "./agentAttach.ts";
 import {
@@ -46,7 +47,11 @@ import {
   postAgentQueuePromoteWithFetch,
   postAgentQueueReorderWithFetch,
   postAgentQueueRequeueWithFetch,
+  terminalCarrier,
+  terminalControlMode,
   validateTerminalAddress,
+  type AgentCarrier,
+  type AgentControlMode,
   type AgentEtagEntry,
   type AgentFetch,
   type AgentQueueDispatchOutcome,
@@ -108,6 +113,49 @@ function browserSessionStorage(): SnapshotStorageLike | null {
   }
 }
 
+function sanitizeCarrierForCache(carrier: AgentCarrier): AgentCarrier {
+  switch (carrier.kind) {
+    case "herdr_terminal":
+      return { kind: "herdr_terminal" };
+    case "tmux_pane":
+      return {
+        kind: "tmux_pane",
+        socket: null,
+        pane_id: carrier.pane_id,
+        target: null,
+      };
+    case "t3_thread":
+      return {
+        kind: "t3_thread",
+        thread_id: carrier.thread_id,
+        link: null,
+      };
+    case "bare_process":
+      return {
+        kind: "bare_process",
+        start_id: null,
+        entrypoint: carrier.entrypoint ?? null,
+      };
+    case "container_process":
+      return {
+        kind: "container_process",
+        runtime: carrier.runtime,
+        container: carrier.container,
+      };
+  }
+}
+
+function sanitizeControlModeForCache(mode: AgentControlMode): AgentControlMode {
+  switch (mode.mode) {
+    case "full_pty":
+      return { mode: "full_pty" };
+    case "observe_only":
+      return { mode: "observe_only", reason: null };
+    case "observe_with_ttyd":
+      return { mode: "observe_with_ttyd", target_kind: mode.target_kind };
+  }
+}
+
 /** Retain only first-paint safe fields when persisting `/api/agents` into
  * `sessionStorage` so unredacted `argv`, `labels`, `cwd`, `title`,
  * `session`, and `telemetry` secrets never remain in browser storage. */
@@ -125,6 +173,8 @@ export function sanitizeAgentsListForCache(data: AgentsListResponse): AgentsList
             workspace: null,
           }
         : { kind: "external" as const },
+    carrier: sanitizeCarrierForCache(terminalCarrier(item)),
+    control_mode: sanitizeControlModeForCache(terminalControlMode(item)),
     state: item.state,
     cwd: "",
     title: "",
@@ -572,11 +622,12 @@ export function postGlobalAgentQueueDrain(
 }
 
 /**
- * Mint a one-shot observe WebSocket ticket for Issue #452 PR 2B (Track 2B).
+ * Mint a one-shot observe (or owner interactive ttyd) WebSocket ticket for Issue #452 PR 2B (Track 2B).
  */
 export async function postGlobalAgentAttachTicket(
   address: string,
   signal?: AbortSignal,
+  mode: AttachMode = "observe",
 ): Promise<AttachTicketResponse> {
   if (!validateTerminalAddress(address)) {
     throw new AttachTicketHttpError(400, `invalid terminal address: ${address}`);
@@ -586,7 +637,7 @@ export async function postGlobalAgentAttachTicket(
   if (!isCurrent()) {
     throw new DOMException("The operation was aborted.", "AbortError");
   }
-  const url = attachTicketPath(address);
+  const url = attachTicketPath(address, mode);
   const res = await browserFetch(url, {
     method: "POST",
     headers: apiHeaders(),
@@ -621,7 +672,7 @@ export async function postGlobalAgentAttachTicket(
   if (!isCurrent()) {
     throw new DOMException("The operation was aborted.", "AbortError");
   }
-  const parsed = parseAttachTicketResponse(body);
+  const parsed = parseAttachTicketResponse(body, mode);
   if (parsed === null) {
     throw new AttachTicketHttpError(502, "attach-ticket response failed strict validation");
   }

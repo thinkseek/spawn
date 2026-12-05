@@ -1226,7 +1226,7 @@ fn read_ws_text_or_binary(stream: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
 
 fn sample_bridge_inventory_frame() -> spawn_node_proto::terminal_bridge::BridgeFrame {
     use spawn_core::port::AgentStatus;
-    use spawn_core::tui::{TerminalLiveState, TerminalOrigin};
+    use spawn_core::tui::{AgentCarrier, AgentControlMode, TerminalLiveState, TerminalOrigin};
     use spawn_node_proto::terminal_bridge::{
         BridgeFrame, NodeTerminalSummary, TerminalInventoryPush,
     };
@@ -1245,6 +1245,8 @@ fn sample_bridge_inventory_frame() -> spawn_node_proto::terminal_bridge::BridgeF
                 terminal_name: "t1".to_string(),
                 workspace: None,
             },
+            carrier: AgentCarrier::HerdrTerminal {},
+            control_mode: AgentControlMode::FullPty {},
             state: TerminalLiveState::Live { pid: Some(123) },
             cwd: "/ws".to_string(),
             title: "Claude".to_string(),

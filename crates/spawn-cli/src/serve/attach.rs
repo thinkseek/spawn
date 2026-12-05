@@ -71,9 +71,9 @@ use sha1::{Digest as _, Sha1};
 use tiny_http::{Header, Method, Request, Response};
 
 use spawn_core::tui::{
-    DiscoveredTerminal, InterruptOutcome, InterruptReport, KeyChord, RawPlainSnapshot,
-    RawStyledSnapshot, TerminalLiveState, TuiAction, TuiActionOutcome, TuiSnapshot, WaitOutcome,
-    WaitReason,
+    AgentControlMode, DiscoveredTerminal, InterruptOutcome, InterruptReport, KeyChord,
+    RawPlainSnapshot, RawStyledSnapshot, TerminalLiveState, TuiAction, TuiActionOutcome,
+    TuiSnapshot, WaitOutcome, WaitReason,
 };
 use spawn_host::herdr_global::{
     DiscoveryScope, GlobalErrorKind, GlobalHerdrError, HerdrAttachFrame, HerdrAttachStream,
@@ -81,8 +81,8 @@ use spawn_host::herdr_global::{
 };
 use spawn_node_proto::terminal_bridge::{
     ADMIN_RELAY_SUBPROTOCOL, AdminRpcBody, BridgeRpcCommand, BridgeRpcResult, BridgeScope,
-    RemoteRawSnapshot, WIRE_CLOSE, WIRE_CREDIT, WIRE_DATA, WIRE_RESIZE, is_safe_local_terminal,
-    is_safe_node_name,
+    RemoteRawSnapshot, WIRE_CLOSE, WIRE_CREDIT, WIRE_DATA, WIRE_INPUT, WIRE_RESIZE,
+    is_safe_local_terminal, is_safe_node_name,
 };
 
 use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
@@ -506,11 +506,44 @@ pub(super) fn wait_drained(timeout: Duration) {
         .unwrap_or_else(PoisonError::into_inner);
 }
 
-/// The only attach mode in PR 2A: passive observation. Recorded in tickets so
-/// a later mode cannot be silently accepted by an old ticket.
+/// Attach session mode: passive observation or explicit ephemeral ttyd PTY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttachMode {
     Observe,
+    InteractiveTtyd,
+}
+
+impl AttachMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::InteractiveTtyd => "ttyd",
+        }
+    }
+}
+
+fn parse_attach_mode(query: &str) -> Result<Option<AttachMode>, (u16, String)> {
+    let mut found = None;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "mode"
+        {
+            let decoded = super::percent_decoded(v)
+                .ok_or_else(|| (400, "invalid mode query parameter".to_string()))?;
+            let parsed = match decoded.as_str() {
+                "observe" => AttachMode::Observe,
+                "ttyd" => AttachMode::InteractiveTtyd,
+                _ => {
+                    return Err((400, "mode query parameter must be observe or ttyd".to_string()));
+                }
+            };
+            if found.is_some() {
+                return Err((400, "duplicate mode query parameter".to_string()));
+            }
+            found = Some(parsed);
+        }
+    }
+    Ok(found)
 }
 
 /// A minted, single-use attach capability.
@@ -1407,7 +1440,7 @@ impl GatewayBridgeClient {
         }
     }
 
-    /// Upgrades to a live passive `observe: true` relay stream via gateway admin.
+    /// Upgrades to a live passive `observe: true` (or interactive ttyd) relay stream via gateway admin.
     pub(in crate::serve) fn open_attach(
         &self,
         node: &str,
@@ -1415,6 +1448,7 @@ impl GatewayBridgeClient {
         scope: DiscoveryScope,
         cols: u16,
         rows: u16,
+        interactive: bool,
     ) -> Result<RemoteAttachStream, (u16, String)> {
         if !is_safe_node_name(node) || !is_safe_local_terminal(local) {
             return Err((400, "invalid remote terminal address".to_string()));
@@ -1425,10 +1459,13 @@ impl GatewayBridgeClient {
         let _ = stream.set_read_timeout(Some(ADMIN_BRIDGE_DEFAULT_TIMEOUT));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-        let path = format!(
+        let mut path = format!(
             "/internal/v1/terminals/{node}/{local}/attach?scope={}&cols={cols}&rows={rows}",
             Self::scope_query(scope)
         );
+        if interactive {
+            path.push_str("&interactive=1");
+        }
         let head = format!(
             "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: Upgrade\r\nUpgrade: {ADMIN_RELAY_SUBPROTOCOL}\r\n\r\n",
             self.0.addr,
@@ -1612,6 +1649,8 @@ impl Drop for RemoteAttachStream {
 trait AttachStreamOps: AsFd {
     fn eof(&self) -> bool;
     fn queue_credit(&mut self, bytes: u32);
+    fn queue_input(&mut self, _bytes: &[u8]) {}
+    fn queue_resize(&mut self, _cols: u16, _rows: u16) {}
     fn queue_close(&mut self);
     fn outbound_pending(&self) -> bool;
     fn flush_outbound(&mut self) -> Result<bool, GlobalHerdrError>;
@@ -1645,6 +1684,17 @@ impl AttachStreamOps for RemoteAttachStream {
     }
     fn queue_credit(&mut self, bytes: u32) {
         self.queue_wire(WIRE_CREDIT, &bytes.to_le_bytes());
+    }
+    fn queue_input(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() && bytes.len() <= MAX_INBOUND_FRAME {
+            self.queue_wire(WIRE_INPUT, bytes);
+        }
+    }
+    fn queue_resize(&mut self, cols: u16, rows: u16) {
+        let mut payload = [0u8; 4];
+        payload[0..2].copy_from_slice(&cols.to_le_bytes());
+        payload[2..4].copy_from_slice(&rows.to_le_bytes());
+        self.queue_wire(WIRE_RESIZE, &payload);
     }
     fn queue_close(&mut self) {
         if !self.close_queued {
@@ -1739,6 +1789,18 @@ impl AttachStreamOps for UpstreamAttach {
             Self::Remote(s) => s.queue_credit(bytes),
         }
     }
+    fn queue_input(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Local(_) => {}
+            Self::Remote(s) => s.queue_input(bytes),
+        }
+    }
+    fn queue_resize(&mut self, cols: u16, rows: u16) {
+        match self {
+            Self::Local(_) => {}
+            Self::Remote(s) => s.queue_resize(cols, rows),
+        }
+    }
     fn queue_close(&mut self) {
         match self {
             Self::Local(s) => s.queue_close(),
@@ -1767,12 +1829,30 @@ impl AttachStreamOps for UpstreamAttach {
 
 /// Resolve the owning herdr client (or fall back to the gateway's remote node
 /// bridge for `<node>/<local>` addresses when no local core holds it), apply the
-/// visibility gate, and open the passive attach stream.
+/// visibility gate, and open the passive observe (or Owner interactive ttyd) stream.
 fn open_attach(
     shared: &Shared,
     address: &str,
     visibility: DiscoveryScope,
+    interactive: bool,
 ) -> Result<UpstreamAttach, (u16, String)> {
+    if interactive {
+        let Some(bridge) = shared.gateway_bridge.as_ref() else {
+            return Err((
+                409,
+                "ephemeral ttyd attach is supported only for tmux_pane targets".to_string(),
+            ));
+        };
+        let Some((node, local)) = GatewayBridgeClient::split_remote_address(address) else {
+            return Err((
+                409,
+                "ephemeral ttyd attach is supported only for remote tmux_pane targets".to_string(),
+            ));
+        };
+        return bridge
+            .open_attach(node, local, visibility, DEFAULT_COLS, DEFAULT_ROWS, true)
+            .map(UpstreamAttach::Remote);
+    }
     let local_err =
         match SocketScope::resolve(shared.agent_socket.as_deref(), &shared.herdr_discovery)
             .map_err(super::agent_queue::agent_error_tuple)
@@ -1805,10 +1885,46 @@ fn open_attach(
         && let Some((node, local)) = GatewayBridgeClient::split_remote_address(address)
     {
         return bridge
-            .open_attach(node, local, visibility, DEFAULT_COLS, DEFAULT_ROWS)
+            .open_attach(node, local, visibility, DEFAULT_COLS, DEFAULT_ROWS, false)
             .map(UpstreamAttach::Remote);
     }
     Err(local_err)
+}
+
+fn validate_ttyd_ticket_target(
+    shared: &Shared,
+    principal: &super::AuthPrincipal,
+    address_text: &str,
+) -> Result<(), (u16, String)> {
+    if !principal.can_mutate() {
+        return Err((
+            403,
+            "forbidden: read-only session cannot open interactive ttyd".to_string(),
+        ));
+    }
+    let Some(bridge) = shared.gateway_bridge.as_ref() else {
+        return Err((
+            409,
+            "ephemeral ttyd attach is supported only for remote tmux_pane targets".to_string(),
+        ));
+    };
+    let Some((_node, _local)) = GatewayBridgeClient::split_remote_address(address_text) else {
+        return Err((
+            409,
+            "ephemeral ttyd attach is supported only for remote tmux_pane targets".to_string(),
+        ));
+    };
+    let terminals = bridge.list_terminals(false, DiscoveryScope::All)?;
+    let Some(found) = terminals.into_iter().find(|t| t.address == address_text) else {
+        return Err((404, format!("terminal {address_text} not found")));
+    };
+    if !matches!(found.control_mode, AgentControlMode::ObserveWithTtyd { .. }) {
+        return Err((
+            409,
+            "interactive ttyd is only supported for observe_with_ttyd tmux targets".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Entry point wired from [`super::handle_api_request`]. The intact
@@ -1999,9 +2115,18 @@ fn handle_ticket(
     let Some(address) = super::decode_agent_address(raw_addr) else {
         return respond_json_error(request, 400, "invalid terminal address");
     };
+    let mode = match parse_attach_mode(query) {
+        Ok(m) => m.unwrap_or(AttachMode::Observe),
+        Err((status, message)) => return respond_json_error(request, status, &message),
+    };
     let visibility = super::agent_visibility(&principal);
     let address_text = address.as_str().to_owned();
-    if let Err((status, message)) = open_attach(shared, &address_text, visibility) {
+    let check_res = if mode == AttachMode::InteractiveTtyd {
+        validate_ttyd_ticket_target(shared, &principal, &address_text)
+    } else {
+        open_attach(shared, &address_text, visibility, false).map(|_| ())
+    };
+    if let Err((status, message)) = check_res {
         return respond_json_error(request, status, &message);
     }
     // The device hash is derived from the presented credential so redemption
@@ -2033,7 +2158,7 @@ fn handle_ticket(
             Ticket {
                 origin,
                 address: address_text,
-                mode: AttachMode::Observe,
+                mode,
                 visibility,
                 deadline,
                 device_hash,
@@ -2045,7 +2170,7 @@ fn handle_ticket(
         "ticket": token,
         "subprotocol": WS_SUBPROTOCOL,
         "protocol": "spawn-attach-ticket",
-        "mode": "observe",
+        "mode": mode.as_str(),
         "expires_in_secs": TICKET_TTL.as_secs(),
     });
     let no_store =
@@ -2149,7 +2274,7 @@ fn handle_stream(
     // consumed) and every binding is checked first; redemption happens only
     // after capacity is reserved, so a race loser gets a clean 401 and a
     // capacity refusal never burns a ticket.
-    let (address_text, visibility, deadline, ticket_token) = if let Some(token) =
+    let (address_text, visibility, deadline, mode, ticket_token) = if let Some(token) =
         ticket_tokens.first().copied()
     {
         if !valid_ticket_token(token) {
@@ -2197,13 +2322,21 @@ fn handle_stream(
                 )
             });
         }
-        if ticket.mode != AttachMode::Observe {
+        let query_mode = match parse_attach_mode(query) {
+            Ok(m) => m,
+            Err((status, msg)) => {
+                return guarded.handle(|request| {
+                    route_early_json(request, transport_client.as_ref(), status, &msg)
+                });
+            }
+        };
+        if query_mode.is_some_and(|m| m != ticket.mode) {
             return guarded.handle(|request| {
                 route_early_json(
                     request,
                     transport_client.as_ref(),
                     400,
-                    "unsupported attach mode",
+                    "attach query mode conflicts with ticket mode",
                 )
             });
         }
@@ -2279,6 +2412,7 @@ fn handle_stream(
             ticket.address,
             ticket.visibility,
             ticket.deadline,
+            ticket.mode,
             Some(token.to_owned()),
         )
     } else {
@@ -2290,6 +2424,24 @@ fn handle_stream(
                 });
             }
         };
+        let mode = match parse_attach_mode(query) {
+            Ok(m) => m.unwrap_or(AttachMode::Observe),
+            Err((status, msg)) => {
+                return guarded.handle(|request| {
+                    route_early_json(request, transport_client.as_ref(), status, &msg)
+                });
+            }
+        };
+        if mode == AttachMode::InteractiveTtyd && !principal.can_mutate() {
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    transport_client.as_ref(),
+                    403,
+                    "forbidden: read-only session cannot open interactive ttyd",
+                )
+            });
+        }
         let Some(address) = super::decode_agent_address(raw_addr) else {
             return guarded.handle(|request| {
                 route_early_json(
@@ -2302,12 +2454,18 @@ fn handle_stream(
         };
         let visibility = super::agent_visibility(&principal);
         let deadline = principal.stream_deadline(Instant::now());
-        (address.as_str().to_owned(), visibility, deadline, None)
+        (address.as_str().to_owned(), visibility, deadline, mode, None)
     };
 
-    // Open the passive herdr stream on the worker so every failure is still
-    // an ordinary JSON error before any session thread or capacity is taken.
-    let herdr = match open_attach(shared, &address_text, visibility) {
+    // Open the passive herdr stream (or Owner interactive ttyd) on the worker so
+    // every failure is still an ordinary JSON error before any session thread or
+    // capacity is taken.
+    let herdr = match open_attach(
+        shared,
+        &address_text,
+        visibility,
+        mode == AttachMode::InteractiveTtyd,
+    ) {
         Ok(stream) => stream,
         Err((status, message)) => {
             return guarded.handle(|request| {
@@ -2418,6 +2576,7 @@ fn handle_stream(
                     selects_main,
                     &address_text,
                     deadline,
+                    mode,
                 );
             });
         });
@@ -2696,6 +2855,7 @@ fn run_attach_thread(
     selects_main: bool,
     address: &str,
     deadline: StreamDeadline,
+    mode: AttachMode,
 ) {
     // Bind the principal deadline to the relay connection so the ordered 101
     // pump honours it too; run_session re-checks with fresh clocks before
@@ -2819,7 +2979,7 @@ fn run_attach_thread(
     // socket inside run_session.
     prefix.extend_from_slice(&lease.trailing);
 
-    run_session(lease.client, &mut session.herdr, prefix, address, deadline);
+    run_session_with_mode(lease.client, &mut session.herdr, prefix, address, deadline, mode);
     // `session` (ActiveSession) drops here on every return path: herdr's
     // boundary-safe Drop (finish partial outbound frame, queue ordered
     // CLOSE) runs first, then the AttachSlot release, then the SessionGuard
@@ -3415,6 +3575,22 @@ fn parse_ack(bytes: &[u8]) -> Option<u64> {
     object.get("bytes")?.as_u64()
 }
 
+/// Parse an interactive resize message: `{"type":"resize","cols":c,"rows":r}` with `1..=500`.
+fn parse_resize(bytes: &[u8]) -> Option<(u16, u16)> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let object = value.as_object()?;
+    if object.len() != 3 || object.get("type")?.as_str() != Some("resize") {
+        return None;
+    }
+    let cols = u16::try_from(object.get("cols")?.as_u64()?)
+        .ok()
+        .filter(|&c| (1..=500).contains(&c))?;
+    let rows = u16::try_from(object.get("rows")?.as_u64()?)
+        .ok()
+        .filter(|&r| (1..=500).contains(&r))?;
+    Some((cols, rows))
+}
+
 /// State of a close handshake we initiated.
 struct CloseDown {
     /// Anchor for the `CLOSE_GRACE` backstop. For a progress-extended
@@ -3728,6 +3904,7 @@ fn session_poll_interest(state: SessionPollState) -> (PollFlags, PollFlags, bool
 /// immediately after every chunk (and once before the first live read)
 /// without duplicating the event match or holding overlapping borrows.
 struct ClientEventCtx<'a, S: AttachStreamOps> {
+    mode: AttachMode,
     out: &'a mut WsOut,
     herdr: &'a mut S,
     close_sent: &'a mut bool,
@@ -3749,47 +3926,43 @@ impl<S: AttachStreamOps> ClientEventCtx<'_, S> {
                 if *self.close_sent {
                     return false;
                 }
-                match parse_ack(&data) {
-                    Some(ack)
-                        if ack >= 1 && ack <= *self.pending_ack && u32::try_from(ack).is_ok() =>
-                    {
+                if let Some(ack) = parse_ack(&data) {
+                    if ack >= 1 && ack <= *self.pending_ack && u32::try_from(ack).is_ok() {
                         *self.pending_ack -= ack;
                         let credit = u32::try_from(ack).expect("guard proved u32");
                         self.herdr.queue_credit(credit);
-                        // A valid ack is progress: restart the ack stall
-                        // window, or clear it once fully acked.
                         *self.ack_stall_since = if *self.pending_ack == 0 {
                             None
                         } else {
                             Some(Instant::now())
                         };
+                    } else {
+                        self.reject_policy(b"only {\"type\":\"ack\",\"bytes\":n} is accepted");
                     }
-                    _ => {
-                        self.herdr.queue_close();
-                        begin_close(
-                            self.out,
-                            self.close_sent,
-                            self.closing,
-                            CLOSE_POLICY,
-                            b"only {\"type\":\"ack\",\"bytes\":n} is accepted",
-                            Instant::now(),
-                            CloseQueue::TruncateToCurrentFrame,
-                        );
-                    }
+                } else if self.mode == AttachMode::InteractiveTtyd
+                    && let Some((cols, rows)) = parse_resize(&data)
+                {
+                    self.herdr.queue_resize(cols, rows);
+                } else {
+                    let msg: &[u8] = if self.mode == AttachMode::InteractiveTtyd {
+                        b"only ack or resize JSON is accepted"
+                    } else {
+                        b"only {\"type\":\"ack\",\"bytes\":n} is accepted"
+                    };
+                    self.reject_policy(msg);
                 }
             }
-            WsEvent::Binary(_) => {
+            WsEvent::Binary(data) => {
                 if !*self.close_sent {
-                    self.herdr.queue_close();
-                    begin_close(
-                        self.out,
-                        self.close_sent,
-                        self.closing,
-                        CLOSE_POLICY,
-                        b"binary frames are not accepted on an observe session",
-                        Instant::now(),
-                        CloseQueue::TruncateToCurrentFrame,
-                    );
+                    if self.mode == AttachMode::InteractiveTtyd {
+                        if data.is_empty() || data.len() > MAX_INBOUND_FRAME {
+                            self.reject_policy(b"invalid interactive binary payload");
+                        } else {
+                            self.herdr.queue_input(&data);
+                        }
+                    } else {
+                        self.reject_policy(b"binary frames are not accepted on an observe session");
+                    }
                 }
             }
             WsEvent::Ping(payload) => {
@@ -3833,6 +4006,19 @@ impl<S: AttachStreamOps> ClientEventCtx<'_, S> {
         self.protocol_failure.is_some()
     }
 
+    fn reject_policy(&mut self, reason: &[u8]) {
+        self.herdr.queue_close();
+        begin_close(
+            self.out,
+            self.close_sent,
+            self.closing,
+            CLOSE_POLICY,
+            reason,
+            Instant::now(),
+            CloseQueue::TruncateToCurrentFrame,
+        );
+    }
+
     /// Drain every complete event currently held by `decoder`. Returns
     /// `true` if a protocol failure was recorded (including a decoder parse
     /// error); the caller must break its read loop and take the failure
@@ -3868,13 +4054,25 @@ impl<S: AttachStreamOps> ClientEventCtx<'_, S> {
 }
 
 /// Run one observe session until the client or herdr side ends it.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 fn run_session<S: AttachStreamOps>(
+    client: std::net::TcpStream,
+    herdr: &mut S,
+    trailing: Vec<u8>,
+    address: &str,
+    deadline: StreamDeadline,
+) {
+    run_session_with_mode(client, herdr, trailing, address, deadline, AttachMode::Observe);
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_session_with_mode<S: AttachStreamOps>(
     mut client: std::net::TcpStream,
     herdr: &mut S,
     trailing: Vec<u8>,
     address: &str,
     deadline: StreamDeadline,
+    mode: AttachMode,
 ) {
     // `trailing` is the combined pre-upgrade prefix plus the relay's leased
     // trailing bytes; `run_attach_thread` enforces their sum <=
@@ -4232,6 +4430,7 @@ fn run_session<S: AttachStreamOps>(
         // wedged decoder and the unread client socket are never touched again.
         if !client_protocol_aborted {
             let mut event_ctx = ClientEventCtx {
+                mode,
                 out: &mut out,
                 herdr,
                 close_sent: &mut close_sent,
@@ -4468,7 +4667,7 @@ fn run_session<S: AttachStreamOps>(
                             } else {
                                 let ready = json!({
                                     "type": "ready",
-                                    "mode": "observe",
+                                    "mode": mode.as_str(),
                                     "address": address,
                                     "cols": cols,
                                     "rows": rows,
@@ -4487,7 +4686,7 @@ fn run_session<S: AttachStreamOps>(
                                 // RESIZE first; if it did not, announce defaults.
                                 let ready = json!({
                                     "type": "ready",
-                                    "mode": "observe",
+                                    "mode": mode.as_str(),
                                     "address": address,
                                     "cols": DEFAULT_COLS,
                                     "rows": DEFAULT_ROWS,
@@ -5672,6 +5871,7 @@ mod tests {
             let mut ctx = ClientEventCtx {
                 out: &mut out,
                 herdr: &mut herdr,
+                mode: AttachMode::Observe,
                 close_sent: &mut close_sent,
                 closing: &mut closing,
                 client_echoed_close: &mut client_echoed_close,
@@ -6742,6 +6942,7 @@ mod tests {
                     false,
                     ":address",
                     StreamDeadline::Unbounded,
+                    AttachMode::Observe,
                 );
             });
             session_thread
@@ -7232,6 +7433,7 @@ mod tests {
                         false,
                         address,
                         StreamDeadline::Unbounded,
+                        AttachMode::Observe,
                     );
                 });
 
@@ -9345,7 +9547,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         use spawn_core::port::AgentStatus;
-        use spawn_core::tui::TerminalOrigin;
+        use spawn_core::tui::{AgentCarrier, AgentControlMode, TerminalOrigin};
         use spawn_node_proto::terminal_bridge::{
             AdminRpcBody, BridgeRpcCommand, BridgeRpcResult, NodeTerminalSummary, RemoteRawSnapshot,
         };
@@ -9364,6 +9566,8 @@ mod tests {
                         terminal_name: "t1".to_string(),
                         workspace: None,
                     },
+                    carrier: AgentCarrier::HerdrTerminal {},
+                    control_mode: AgentControlMode::FullPty {},
                     state: TerminalLiveState::Live { pid: Some(55) },
                     cwd: "/ws".to_string(),
                     title: "Claude".to_string(),
@@ -9529,7 +9733,7 @@ mod tests {
 
         let mut upstream = UpstreamAttach::Remote(
             client
-                .open_attach("orb", "t1", DiscoveryScope::SpawnManagedOnly, 80, 24)
+                .open_attach("orb", "t1", DiscoveryScope::SpawnManagedOnly, 80, 24, false)
                 .unwrap(),
         );
         let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -9624,5 +9828,114 @@ mod tests {
         assert_eq!(full.address(), "orb/ext1");
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn parse_attach_mode_and_resize_enforces_strict_bounds() {
+        assert_eq!(parse_attach_mode("").unwrap(), None);
+        assert_eq!(parse_attach_mode("mode=observe").unwrap(), Some(AttachMode::Observe));
+        assert_eq!(
+            parse_attach_mode("foo=1&mode=ttyd").unwrap(),
+            Some(AttachMode::InteractiveTtyd)
+        );
+        assert!(parse_attach_mode("mode=evil").is_err());
+        assert!(parse_attach_mode("mode=observe&mode=ttyd").is_err());
+
+        assert_eq!(
+            parse_resize(br#"{"type":"resize","cols":120,"rows":40}"#),
+            Some((120, 40))
+        );
+        assert_eq!(parse_resize(br#"{"type":"resize","cols":0,"rows":24}"#), None);
+        assert_eq!(parse_resize(br#"{"type":"resize","cols":80,"rows":501}"#), None);
+        assert_eq!(
+            parse_resize(br#"{"type":"resize","cols":80,"rows":24,"extra":1}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn interactive_ttyd_session_forwards_binary_input_and_resize() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+
+        let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let relay_thread = std::thread::spawn(move || {
+            let (mut sock, _) = relay_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = sock.read(&mut req_buf).unwrap();
+            let head = std::str::from_utf8(&req_buf[..n]).unwrap();
+            assert!(head.contains("interactive=1"), "expected interactive=1: {head}");
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: spawn-herdr-relay.v1\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+            let mut hello_resize = vec![];
+            hello_resize.extend_from_slice(&1u32.to_le_bytes());
+            hello_resize.push(WIRE_RESIZE);
+            hello_resize.extend_from_slice(&4u32.to_le_bytes());
+            hello_resize.extend_from_slice(&[80, 0, 24, 0]);
+            sock.write_all(&hello_resize).unwrap();
+
+            let mut got = Vec::new();
+            let mut tmp = [0u8; 256];
+            for _ in 0..8 {
+                if let Ok(k) = sock.read(&mut tmp) {
+                    if k == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&tmp[..k]);
+                    if got.windows(4).any(|w| w == b"pwd\n") {
+                        break;
+                    }
+                }
+            }
+            got
+        });
+
+        let client = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{relay_addr}"),
+            token: crate::config::SecretString::new("tok-int-test-01234567890123456789"),
+        })
+        .unwrap();
+        let mut upstream = UpstreamAttach::Remote(
+            client
+                .open_attach("orb", "tmux-p4", DiscoveryScope::All, 80, 24, true)
+                .unwrap(),
+        );
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_client = std::thread::spawn(move || {
+            let mut browser = TcpStream::connect(ws_addr).unwrap();
+            browser.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (_, ready) = read_tcp_ws_frame(&mut browser);
+            assert!(std::str::from_utf8(&ready).unwrap().contains("\"mode\":\"ttyd\""));
+            let mask = [0x11, 0x22, 0x33, 0x44];
+            browser
+                .write_all(&masked_frame(OP_TEXT, true, br#"{"type":"resize","cols":100,"rows":30}"#, mask))
+                .unwrap();
+            browser
+                .write_all(&masked_frame(OP_BINARY, true, b"pwd\n", mask))
+                .unwrap();
+            browser
+                .write_all(&masked_frame(OP_CLOSE, true, &1000u16.to_be_bytes(), mask))
+                .unwrap();
+        });
+        let (server_ws, _) = ws_listener.accept().unwrap();
+        server_ws.set_nonblocking(true).unwrap();
+        run_session_with_mode(
+            server_ws,
+            &mut upstream,
+            Vec::new(),
+            "orb/tmux-p4",
+            StreamDeadline::Unbounded,
+            AttachMode::InteractiveTtyd,
+        );
+        drop(upstream);
+        ws_client.join().unwrap();
+        let relayed = relay_thread.join().unwrap();
+        assert!(relayed.windows(4).any(|w| w == b"pwd\n"), "relayed wire missing pwd\\n: {relayed:?}");
     }
 }

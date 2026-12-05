@@ -23,9 +23,9 @@ use spawn_core::agent_queue::{
     validate_queue_text,
 };
 use spawn_core::tui::{
-    DiscoveredTerminal, KeyChord, KeyChordSequence, ScreenGuard, SendPolicy, SnapshotFidelity,
-    TerminalAddress, TerminalLiveState, TerminalOrigin, TuiAction, TuiActionOutcome, TuiSnapshot,
-    WaitReason,
+    AgentCarrier, AgentControlMode, DiscoveredTerminal, KeyChord, KeyChordSequence, ScreenGuard,
+    SendPolicy, SnapshotFidelity, TerminalAddress, TerminalLiveState, TerminalOrigin, TuiAction,
+    TuiActionOutcome, TuiSnapshot, WaitReason,
 };
 use spawn_host::herdr_global::{DiscoveryScope, HerdrGlobalClient, SocketScope};
 use spawn_postgres::PostgresStore;
@@ -1798,6 +1798,7 @@ fn format_ls_human(terminals: &[DiscoveredTerminal]) -> String {
             }
             TerminalOrigin::External => "external".to_string(),
         };
+        let carrier = format_carrier_mode_tag(&term.carrier, &term.control_mode);
         let state = match &term.state {
             TerminalLiveState::Live { pid: Some(pid) } => format!("live(pid={pid})"),
             TerminalLiveState::Live { pid: None } => "live".to_string(),
@@ -1832,11 +1833,23 @@ fn format_ls_human(terminals: &[DiscoveredTerminal]) -> String {
         );
         let _ = writeln!(
             out,
-            "{}\t{origin}\t{state}\t{agent}\t{status}\tturn={}\tsession={session}\t{proc_col}\t{}",
+            "{}\t{origin}\t{carrier}\t{state}\t{agent}\t{status}\tturn={}\tsession={session}\t{proc_col}\t{}",
             term.address, term.turn, term.title
         );
     }
     out
+}
+
+fn format_carrier_mode_tag(carrier: &AgentCarrier, mode: &AgentControlMode) -> &'static str {
+    match (carrier, mode) {
+        (AgentCarrier::HerdrTerminal {}, AgentControlMode::FullPty {}) => "herdr",
+        (AgentCarrier::TmuxPane { .. }, AgentControlMode::ObserveWithTtyd { .. }) => "tmux(ttyd)",
+        (AgentCarrier::TmuxPane { .. }, _) => "tmux(ro)",
+        (AgentCarrier::T3Thread { .. }, _) => "t3(ro)",
+        (AgentCarrier::BareProcess { .. }, _) => "proc(ro)",
+        (AgentCarrier::ContainerProcess { .. }, _) => "ctr(ro)",
+        _ => "obs(ro)",
+    }
 }
 
 fn format_health(health: &AgentHealth) -> String {

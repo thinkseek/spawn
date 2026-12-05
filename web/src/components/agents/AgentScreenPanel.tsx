@@ -11,6 +11,12 @@ import {
 
 import {
   choiceClickChords,
+  isFullPtyTerminal,
+  isSafeHttpUrl,
+  supportsInteractiveTtyd,
+  supportsLiveAttach,
+  terminalCarrier,
+  terminalControlMode,
   type ActionCapabilities,
   type DirectKeyboardSupport,
   type DiscoveredTerminal,
@@ -34,6 +40,8 @@ import type { Locale } from "../../i18n.ts";
 import { Card, FOCUS_RING, cx, tr } from "../ui";
 import { Badge } from "../ui/badge";
 import {
+  carrierBadgeLabel,
+  controlModeBadge,
   fitScreenFontSize,
   measureCharAdvanceRatio,
   measureContentWidthPx,
@@ -47,16 +55,24 @@ import {
 import { AgentObserveViewport } from "./AgentObserveViewport";
 
 /** Short toolbar badge label for the attach state ADT (Track 2B). */
-function attachBadgeLabel(state: AttachConnectionState, locale: Locale): string {
+function attachBadgeLabel(
+  state: AttachConnectionState,
+  locale: Locale,
+  interactiveTtyd: boolean,
+): string {
   switch (state.kind) {
     case "idle":
       return tr(locale, "未连接", "Idle");
     case "connecting":
       return tr(locale, "连接中", "Connecting");
-    case "live":
-      return state.cols && state.rows
-        ? tr(locale, `实时 ${state.cols}×${state.rows}`, `Live ${state.cols}×${state.rows}`)
+    case "live": {
+      const prefix = interactiveTtyd
+        ? tr(locale, "临时 ttyd", "Temp ttyd")
         : tr(locale, "实时", "Live");
+      return state.cols && state.rows
+        ? `${prefix} ${state.cols}×${state.rows}`
+        : prefix;
+    }
     case "reconnecting":
       return tr(
         locale,
@@ -187,6 +203,17 @@ export function AgentScreenPanel({
 }: AgentScreenPanelProps) {
   const machine = terminalMachine(selectedAddress);
   const standaloneHref = hashFor({ view: "terminal", detail: selectedAddress });
+  const carrier = selectedSummary ? terminalCarrier(selectedSummary) : null;
+  const controlMode = selectedSummary ? terminalControlMode(selectedSummary) : null;
+  const isFullPty = selectedSummary === null || isFullPtyTerminal(selectedSummary);
+  const controlsReadOnly = isReadOnly || !isFullPty;
+  const canToggleTtyd =
+    !isReadOnly && selectedSummary !== null && supportsInteractiveTtyd(selectedSummary);
+  const supportsLive = selectedSummary === null || supportsLiveAttach(selectedSummary);
+  const carrierBadge = carrier ? carrierBadgeLabel(carrier) : null;
+  const modeBadge = controlMode ? controlModeBadge(controlMode, locale) : null;
+  const t3DeepLink =
+    carrier?.kind === "t3_thread" && isSafeHttpUrl(carrier.link) ? carrier.link : null;
   const directKeyboardHintId = useId();
   const directToggleRef = useRef<HTMLButtonElement>(null);
   const viewportNodeRef = useRef<HTMLDivElement | null>(null);
@@ -209,6 +236,7 @@ export function AgentScreenPanel({
     address: selectedAddress,
     generation: 0,
   });
+  const [interactiveTtyd, setInteractiveTtyd] = useState(false);
   const [attachState, setAttachState] = useState<AttachConnectionState>({
     kind: "connecting",
     reason: "connecting",
@@ -219,6 +247,9 @@ export function AgentScreenPanel({
   const prevSelectedAddressRef = useRef(selectedAddress);
   if (prevSelectedAddressRef.current !== selectedAddress) {
     prevSelectedAddressRef.current = selectedAddress;
+    if (interactiveTtyd) {
+      setInteractiveTtyd(false);
+    }
     setAttachScope((scope) => ({ address: selectedAddress, generation: scope.generation + 1 }));
     setAttachState({
       kind: "connecting",
@@ -228,19 +259,25 @@ export function AgentScreenPanel({
       maxAttempts: ATTACH_MAX_ATTEMPTS,
     });
   }
+  const effectiveInteractiveTtyd = canToggleTtyd && interactiveTtyd;
+  if (interactiveTtyd && !canToggleTtyd) {
+    setInteractiveTtyd(false);
+  }
+  const effectiveObserveLive = observeLive && supportsLive;
   // R3 P2-1: the toolbar badge / Retry / notice / layer all read the
   // EFFECTIVE state, and the effective live gate is exactly this prop-level
   // predicate (scope match is folded into effectiveAttachState below).
-  const attachGateOpen = observeLive && observeVisible && !directKeyboard;
+  const attachGateOpen = effectiveObserveLive && observeVisible && !directKeyboard;
   // Clear/bump the scoped attach on EVERY gate edge (Live<->Snapshot, the
-  // responsive visibility gate, Direct Keyboard arm/disarm). Closing the
-  // gate unmounts the keyed viewport; reopening starts a fresh scope at
-  // `connecting` so the toolbar can never flash the previous session's
-  // stale Live/Retry UI. The ref is seeded with the first render's gate so
-  // the initial deep-link mount does not burn a generation.
+  // responsive visibility gate, Direct Keyboard arm/disarm, or ttyd toggle).
   const prevAttachGateOpenRef = useRef(attachGateOpen);
-  if (prevAttachGateOpenRef.current !== attachGateOpen) {
+  const prevInteractiveTtydRef = useRef(effectiveInteractiveTtyd);
+  if (
+    prevAttachGateOpenRef.current !== attachGateOpen ||
+    prevInteractiveTtydRef.current !== effectiveInteractiveTtyd
+  ) {
     prevAttachGateOpenRef.current = attachGateOpen;
+    prevInteractiveTtydRef.current = effectiveInteractiveTtyd;
     setAttachState({
       kind: "connecting",
       reason: "connecting",
@@ -269,7 +306,7 @@ export function AgentScreenPanel({
   const effectiveAttach = effectiveAttachState({
     scopeAddress: attachScope.address,
     selectedAddress,
-    viewMode: observeLive ? "live" : "snapshot",
+    viewMode: effectiveObserveLive ? "live" : "snapshot",
     observeVisible,
     directKeyboard,
     state: attachState,
@@ -379,6 +416,30 @@ export function AgentScreenPanel({
             ) : selectedSummary?.origin.kind === "external" ? (
               <Badge tone="neutral" className="shrink-0">{tr(locale, "外部", "External")}</Badge>
             ) : null}
+            {carrierBadge && (
+              <Badge tone="info" className="shrink-0">
+                {carrierBadge}
+              </Badge>
+            )}
+            {modeBadge && (
+              <Badge tone={modeBadge.tone} className="shrink-0">
+                {modeBadge.label}
+              </Badge>
+            )}
+            {t3DeepLink && (
+              <a
+                href={t3DeepLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={cx(
+                  "inline-flex items-center gap-1 rounded border border-surface-border bg-surface px-2 py-0.5 font-mono text-micro text-info transition-colors hover:bg-surface-hover",
+                  FOCUS_RING,
+                )}
+              >
+                <ExternalLink size={11} aria-hidden="true" />
+                <span>{tr(locale, "打开 T3 线程", "Open in T3")}</span>
+              </a>
+            )}
             {status && (
               <Badge
                 tone={status.tone}
@@ -444,7 +505,7 @@ export function AgentScreenPanel({
               {tr(locale, "纯文本画面", "Plain-text screen")}
             </span>
           )}
-          {!isReadOnly && (
+          {!controlsReadOnly && (
             <button
               ref={directToggleRef}
               type="button"
@@ -474,7 +535,7 @@ export function AgentScreenPanel({
                 : tr(locale, "直接键盘已关闭", "Direct kbd off")}
             </button>
           )}
-          {!isReadOnly && directKeyboard && (
+          {!controlsReadOnly && directKeyboard && (
             <span
               data-direct-kbd-snapshot-hint=""
               className="inline-flex items-center rounded border border-info/40 bg-info-tint px-1.5 py-0.5 font-mono text-micro text-info"
@@ -486,7 +547,7 @@ export function AgentScreenPanel({
               )}
             </span>
           )}
-          {!isReadOnly && directKeyboard && (
+          {!controlsReadOnly && directKeyboard && (
             <span
               id={directKeyboardHintId}
               className="font-mono text-micro text-muted-foreground"
@@ -528,6 +589,37 @@ export function AgentScreenPanel({
               )}
             </span>
           )}
+          {canToggleTtyd && (
+            <button
+              type="button"
+              data-ttyd-toggle=""
+              aria-pressed={effectiveInteractiveTtyd}
+              onClick={() => {
+                const next = !effectiveInteractiveTtyd;
+                setInteractiveTtyd(next);
+                if (next && !observeLive) {
+                  onObserveModeChange(true);
+                }
+              }}
+              className={cx(
+                "inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-micro transition-colors pointer-coarse:h-9",
+                effectiveInteractiveTtyd
+                  ? "border-warning bg-wait-tint text-warning"
+                  : "border-white/15 text-muted-foreground hover:text-foreground",
+                FOCUS_RING,
+              )}
+              title={tr(
+                locale,
+                "按需为该 tmux 面板拉起临时 ttyd 交互终端（关闭即销毁）",
+                "Launch an ephemeral on-demand ttyd PTY for this tmux pane (destroyed on close)",
+              )}
+            >
+              <SquareTerminal size={11} aria-hidden="true" />
+              {effectiveInteractiveTtyd
+                ? tr(locale, "关闭临时 ttyd", "Close ttyd")
+                : tr(locale, "开启临时 ttyd", "Temp ttyd")}
+            </button>
+          )}
           {directKeyNotice !== null && (
             <span
               role="status"
@@ -545,54 +637,60 @@ export function AgentScreenPanel({
                 Default is Live when a WebSocket exists (AgentsConsoleView).
                 A plain segmented pair (aria-pressed) keeps the screen group
                 as the only role="group" in this panel for the rendered harness. */}
-            <div className="inline-flex items-center rounded border border-white/15 p-px font-mono text-micro">
-              <button
-                type="button"
-                data-observe-mode="live"
-                aria-pressed={observeLive}
-                onClick={() => onObserveModeChange(true)}
-                title={tr(
-                  locale,
-                  "实时：通过只读 WebSocket 观看终端画面，浏览器只回传 ack；按键仍走下方直接键盘/指令框",
-                  "Live: watch the terminal over a read-only WebSocket; the browser only sends acks. Keys still go through Direct Keyboard / the composer below",
-                )}
-                className={cx(
-                  "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
-                  observeLive
-                    ? "bg-info-tint font-semibold text-info"
-                    : "text-muted-foreground hover:text-foreground",
-                  FOCUS_RING,
-                )}
-              >
-                {tr(locale, "实时", "Live")}
-              </button>
-              <button
-                type="button"
+            {supportsLive ? (
+              <div className="inline-flex items-center rounded border border-white/15 p-px font-mono text-micro">
+                <button
+                  type="button"
+                  data-observe-mode="live"
+                  aria-pressed={observeLive}
+                  onClick={() => onObserveModeChange(true)}
+                  title={tr(
+                    locale,
+                    "实时：通过只读 WebSocket 观看终端画面，浏览器只回传 ack；按键仍走下方直接键盘/指令框",
+                    "Live: watch the terminal over a read-only WebSocket; the browser only sends acks. Keys still go through Direct Keyboard / the composer below",
+                  )}
+                  className={cx(
+                    "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
+                    observeLive
+                      ? "bg-info-tint font-semibold text-info"
+                      : "text-muted-foreground hover:text-foreground",
+                    FOCUS_RING,
+                  )}
+                >
+                  {tr(locale, "实时", "Live")}
+                </button>
+                <button
+                  type="button"
+                  data-observe-mode="snapshot"
+                  aria-pressed={!observeLive}
+                  onClick={() => {
+                    setInteractiveTtyd(false);
+                    onObserveModeChange(false);
+                  }}
+                  title={tr(
+                    locale,
+                    "快照：只显示轮询得到的终端画面文本（2 秒刷新），不建立实时连接",
+                    "Snapshot: show polled terminal screen text only (2s refresh) with no live connection",
+                  )}
+                  className={cx(
+                    "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
+                    !observeLive
+                      ? "bg-info-tint font-semibold text-info"
+                      : "text-muted-foreground hover:text-foreground",
+                    FOCUS_RING,
+                  )}
+                >
+                  {tr(locale, "快照", "Snapshot")}
+                </button>
+              </div>
+            ) : (
+              <span
                 data-observe-mode="snapshot"
-                aria-pressed={!observeLive}
-                onClick={() => onObserveModeChange(false)}
-                title={tr(
-                  locale,
-                  "快照：只显示轮询得到的终端画面文本（2 秒刷新），不建立实时连接",
-                  "Snapshot: show polled terminal screen text only (2s refresh) with no live connection",
-                )}
-                className={cx(
-                  "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
-                  !observeLive
-                    ? "bg-info-tint font-semibold text-info"
-                    : "text-muted-foreground hover:text-foreground",
-                  FOCUS_RING,
-                )}
+                className="inline-flex items-center rounded border border-white/15 px-1.5 py-0.5 font-mono text-micro text-muted-foreground"
               >
-                {tr(locale, "快照", "Snapshot")}
-              </button>
-            </div>
-            {/* R3 P2-1: the badge/Retry are part of the effective live gate
-                only. In Snapshot mode, with the responsive gate closed
-                (mobile list/hidden detail) or while Direct Keyboard owns
-                the guarded snapshot, NO stale Live/Retry UI is rendered;
-                every hook reads effectiveAttach (scope-folded), never the
-                raw attachState. */}
+                {tr(locale, "快照观测", "Snapshot observe")}
+              </span>
+            )}
             {attachGateOpen && (() => {
               const safeDetail = sanitizeAttachDetail(effectiveAttach.reason, effectiveAttach.detail);
               return (
@@ -607,7 +705,7 @@ export function AgentScreenPanel({
                     data-attach-dot={effectiveAttach.kind}
                     aria-hidden="true"
                   />
-                  {attachBadgeLabel(effectiveAttach, locale)}
+                  {attachBadgeLabel(effectiveAttach, locale, effectiveInteractiveTtyd)}
                 </span>
               );
             })()}
@@ -825,9 +923,9 @@ export function AgentScreenPanel({
             role="group"
             aria-label={tr(locale, "终端屏幕", "Terminal screen")}
             aria-describedby={
-              directKeyboard && !isReadOnly ? directKeyboardHintId : undefined
+              directKeyboard && !controlsReadOnly ? directKeyboardHintId : undefined
             }
-            tabIndex={directKeyboard && !isReadOnly ? 0 : -1}
+            tabIndex={directKeyboard && !controlsReadOnly ? 0 : -1}
             onFocus={() => onViewportFocusChange(true)}
             onBlur={handleViewportBlur}
             onKeyDown={onViewportKeyDown}
@@ -905,9 +1003,10 @@ export function AgentScreenPanel({
               data-attach-reason={effectiveAttach.reason}
             >
               <AgentObserveViewport
-                key={`${attachScope.address}:${attachScope.generation}`}
+                key={`${attachScope.address}:${attachScope.generation}:${effectiveInteractiveTtyd ? "ttyd" : "observe"}`}
                 address={attachScope.address}
                 widthMode={widthMode}
+                interactive={effectiveInteractiveTtyd}
                 onStateChange={setAttachState}
                 onTerminalExited={onAttachTerminalExited}
               />
@@ -931,6 +1030,12 @@ export function AgentScreenPanel({
                   : capabilities.guarded.message;
                 const disabledReason = isReadOnly
                   ? tr(locale, "只读会话不能发送按键", "Keys cannot be sent in a read-only session")
+                  : !isFullPty
+                    ? tr(
+                        locale,
+                        "外部观测终端不支持审批/按键注入",
+                        "External observed agents do not support approvals or key injection",
+                      )
                   : actionSubmitting
                     ? tr(locale, "上一个动作仍在送达，请稍候", "The previous action is still being delivered")
                     : guardReason

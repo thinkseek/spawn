@@ -28,12 +28,18 @@ import {
   capabilitiesOfLatestSnapshot,
   defaultSendPolicyMode,
   evaluateActionCapabilities,
+  isFullPtyTerminal,
+  isSafeHttpUrl,
   isStaleSnapshotFetch,
   parseStyledLine,
   pinnedGuardRefusal,
   reduceSnapshot,
   snapshotFromState,
   snapshotPredatesAction,
+  supportsInteractiveTtyd,
+  supportsLiveAttach,
+  terminalCarrier,
+  terminalControlMode,
   validateTerminalAddress,
   visibleAgentsForRole,
   withStaleGuard,
@@ -66,6 +72,8 @@ import {
   MONO_CHAR_ADVANCE_RATIO,
   SNAPSHOT_POLL_LIVE_MS,
   SNAPSHOT_POLL_MS,
+  carrierBadgeLabel,
+  controlModeBadge,
   fitScreenFontSize,
   spanClassName,
   terminalStatusPill,
@@ -146,6 +154,7 @@ export function StandaloneTerminalView({
   const [observeLive, setObserveLive] = useState<boolean>(
     () => typeof WebSocket !== "undefined",
   );
+  const [interactiveTtyd, setInteractiveTtyd] = useState(false);
   const [widthMode, setWidthMode] = useState<ObserveWidthMode>("fit");
   const [attachmentId, setAttachmentId] = useState(0);
   const [attachState, setAttachState] = useState<AttachConnectionState>(INITIAL_CONNECTING_STATE);
@@ -196,6 +205,7 @@ export function StandaloneTerminalView({
       answeredSeqRef.current.clear();
       liveAttachKindRef.current = "connecting";
       setServerReadOnlyRefused(false);
+      setInteractiveTtyd(false);
       setDraftsByAddress({});
       setActionFeedback(null);
       setStaleGuardAddress(null);
@@ -220,6 +230,7 @@ export function StandaloneTerminalView({
     prevAddressRef.current = activeAddress;
     selectionEpochRef.current += 1;
     liveAttachKindRef.current = "connecting";
+    setInteractiveTtyd(false);
     setAttachState(INITIAL_CONNECTING_STATE);
     setAttachmentId((id) => id + 1);
     setSnapshotState((curr) =>
@@ -279,7 +290,27 @@ export function StandaloneTerminalView({
     };
   }, [role, refreshSeq, locale]);
 
-  const effectiveLive = observeLive && attachState.kind === "live";
+  const selectedSummary = useMemo(
+    () => terminals.find((entry) => entry.address === activeAddress) ?? null,
+    [terminals, activeAddress],
+  );
+  const carrier = selectedSummary ? terminalCarrier(selectedSummary) : null;
+  const controlMode = selectedSummary ? terminalControlMode(selectedSummary) : null;
+  const isFullPty = selectedSummary === null || isFullPtyTerminal(selectedSummary);
+  const controlsReadOnly = isReadOnly || !isFullPty;
+  const canToggleTtyd =
+    !isReadOnly && selectedSummary !== null && supportsInteractiveTtyd(selectedSummary);
+  const supportsLive = selectedSummary === null || supportsLiveAttach(selectedSummary);
+  const carrierBadge = carrier ? carrierBadgeLabel(carrier) : null;
+  const modeBadge = controlMode ? controlModeBadge(controlMode, locale) : null;
+  const t3DeepLink =
+    carrier?.kind === "t3_thread" && isSafeHttpUrl(carrier.link) ? carrier.link : null;
+  const effectiveInteractiveTtyd = canToggleTtyd && interactiveTtyd;
+  if (interactiveTtyd && !canToggleTtyd) {
+    setInteractiveTtyd(false);
+  }
+  const effectiveObserveLive = observeLive && supportsLive;
+  const effectiveLive = effectiveObserveLive && attachState.kind === "live";
 
   const applySnapshotResult = useCallback(
     (
@@ -427,10 +458,6 @@ export function StandaloneTerminalView({
     [role, serverReadOnlyRefused],
   );
 
-  const selectedSummary = useMemo(
-    () => terminals.find((entry) => entry.address === activeAddress) ?? null,
-    [terminals, activeAddress],
-  );
   const machine = activeAddress ? terminalMachine(activeAddress) : null;
   const statusPill = selectedSummary ? terminalStatusPill(selectedSummary, locale) : null;
 
@@ -452,6 +479,7 @@ export function StandaloneTerminalView({
   const switchToSnapshotMode = useCallback(() => {
     observeLiveRef.current = false;
     liveAttachKindRef.current = "connecting";
+    setInteractiveTtyd(false);
     setObserveLive(false);
     setAttachState(INITIAL_CONNECTING_STATE);
   }, []);
@@ -479,7 +507,7 @@ export function StandaloneTerminalView({
       | { action: "send_keys"; keys: string[] }
       | { action: "interrupt" },
   ) => {
-    if (!activeAddress || isReadOnly || actionBusy) return;
+    if (!activeAddress || controlsReadOnly || actionBusy) return;
     const targetAddress = activeAddress;
     const epoch = selectionEpochRef.current;
     const requestAuthEpoch = getAuthEpoch();
@@ -660,7 +688,7 @@ export function StandaloneTerminalView({
   };
 
   const diagnostic =
-    activeAddress && observeLive && attachState.kind !== "live"
+    activeAddress && effectiveObserveLive && attachState.kind !== "live"
       ? diagnoseAttachFailure(attachState, activeAddress, locale)
       : null;
 
@@ -721,6 +749,22 @@ export function StandaloneTerminalView({
               {machine ?? tr(locale, "本地", "Local")}
             </Badge>
           )}
+          {carrierBadge && <Badge tone="info">{carrierBadge}</Badge>}
+          {modeBadge && <Badge tone={modeBadge.tone}>{modeBadge.label}</Badge>}
+          {t3DeepLink && (
+            <a
+              href={t3DeepLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={cx(
+                "inline-flex h-7 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 text-caption text-info hover:bg-surface-hover",
+                FOCUS_RING,
+              )}
+            >
+              <ExternalLink size={11} aria-hidden="true" />
+              <span>{tr(locale, "打开 T3 线程", "Open in T3")}</span>
+            </a>
+          )}
           {statusPill && (
             <Badge tone={statusPill.tone} dot live={statusPill.live} title={statusPill.detail ?? undefined}>
               {statusPill.label}
@@ -730,39 +774,70 @@ export function StandaloneTerminalView({
 
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
           <LinkHealthBadge compact />
-          <div className="inline-flex items-center rounded-control border border-surface-border bg-inset p-0.5 font-mono text-micro">
+          {canToggleTtyd && (
             <button
               type="button"
+              data-ttyd-toggle=""
+              aria-pressed={effectiveInteractiveTtyd}
               onClick={() => {
-                if (!observeLive || attachState.kind === "fallback") {
-                  handleRetryAttach();
-                } else {
+                const next = !effectiveInteractiveTtyd;
+                setInteractiveTtyd(next);
+                if (next && !observeLive) {
                   observeLiveRef.current = true;
                   setObserveLive(true);
                 }
+                setAttachmentId((id) => id + 1);
               }}
-              aria-pressed={observeLive}
               className={cx(
-                "rounded px-2 py-0.5 transition-colors",
-                observeLive ? "bg-surface font-semibold text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
+                "inline-flex h-7 items-center gap-1 rounded-control border px-2 font-mono text-micro transition-colors",
+                effectiveInteractiveTtyd
+                  ? "border-warning bg-wait-tint text-warning"
+                  : "border-surface-border bg-surface text-muted-foreground hover:text-foreground",
                 FOCUS_RING,
               )}
             >
-              {tr(locale, "实时流", "Live")}
+              {effectiveInteractiveTtyd
+                ? tr(locale, "关闭临时 ttyd", "Close ttyd")
+                : tr(locale, "开启临时 ttyd", "Temp ttyd")}
             </button>
-            <button
-              type="button"
-              onClick={switchToSnapshotMode}
-              aria-pressed={!observeLive}
-              className={cx(
-                "rounded px-2 py-0.5 transition-colors",
-                !observeLive ? "bg-surface font-semibold text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
-                FOCUS_RING,
-              )}
-            >
-              {tr(locale, "快照模式", "Snapshot")}
-            </button>
-          </div>
+          )}
+          {supportsLive ? (
+            <div className="inline-flex items-center rounded-control border border-surface-border bg-inset p-0.5 font-mono text-micro">
+              <button
+                type="button"
+                onClick={() => {
+                  if (!observeLive || attachState.kind === "fallback") {
+                    handleRetryAttach();
+                  } else {
+                    observeLiveRef.current = true;
+                    setObserveLive(true);
+                  }
+                }}
+                aria-pressed={observeLive}
+                className={cx(
+                  "rounded px-2 py-0.5 transition-colors",
+                  observeLive ? "bg-surface font-semibold text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                {tr(locale, "实时流", "Live")}
+              </button>
+              <button
+                type="button"
+                onClick={switchToSnapshotMode}
+                aria-pressed={!observeLive}
+                className={cx(
+                  "rounded px-2 py-0.5 transition-colors",
+                  !observeLive ? "bg-surface font-semibold text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                {tr(locale, "快照模式", "Snapshot")}
+              </button>
+            </div>
+          ) : (
+            <Badge tone="neutral">{tr(locale, "快照观测", "Snapshot observe")}</Badge>
+          )}
 
           <div className="inline-flex items-center rounded-control border border-surface-border bg-inset p-0.5 font-mono text-micro">
             <button
@@ -793,21 +868,23 @@ export function StandaloneTerminalView({
 
           {activeAddress && (
             <>
-              <button
-                type="button"
-                onClick={handleRetryAttach}
-                className={cx(
-                  "inline-flex h-7 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                  FOCUS_RING,
-                )}
-                title={tr(locale, "重新连接实时终端流", "Reconnect live terminal stream")}
-              >
-                <RefreshCw
-                  size={12}
-                  className={attachState.kind === "reconnecting" ? "animate-spin" : undefined}
-                />
-                <span>{tr(locale, "重连", "Reconnect")}</span>
-              </button>
+              {supportsLive && (
+                <button
+                  type="button"
+                  onClick={handleRetryAttach}
+                  className={cx(
+                    "inline-flex h-7 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                    FOCUS_RING,
+                  )}
+                  title={tr(locale, "重新连接实时终端流", "Reconnect live terminal stream")}
+                >
+                  <RefreshCw
+                    size={12}
+                    className={attachState.kind === "reconnecting" ? "animate-spin" : undefined}
+                  />
+                  <span>{tr(locale, "重连", "Reconnect")}</span>
+                </button>
+              )}
               <a
                 href={hashFor({ view: "terminal", detail: activeAddress })}
                 target="_blank"
@@ -988,7 +1065,7 @@ export function StandaloneTerminalView({
               )}
             </div>
 
-            {observeLive &&
+            {effectiveObserveLive &&
               (attachState.kind === "connecting" ||
                 attachState.kind === "live" ||
                 attachState.kind === "reconnecting") && (
@@ -999,9 +1076,10 @@ export function StandaloneTerminalView({
                   data-attach-reason={attachState.reason}
                 >
                   <AgentObserveViewport
-                    key={`${activeAddress}:${attachmentId}`}
+                    key={`${activeAddress}:${attachmentId}:${effectiveInteractiveTtyd ? "ttyd" : "observe"}`}
                     address={activeAddress}
                     widthMode={widthMode}
+                    interactive={effectiveInteractiveTtyd}
                     onStateChange={handleAttachStateChange}
                     onTerminalExited={() => setRefreshSeq((s) => s + 1)}
                   />
@@ -1009,7 +1087,7 @@ export function StandaloneTerminalView({
               )}
           </div>
 
-          {!isReadOnly && (
+          {!controlsReadOnly ? (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1134,7 +1212,15 @@ export function StandaloneTerminalView({
                 </span>
               )}
             </form>
-          )}
+          ) : !isFullPty ? (
+            <div className="flex shrink-0 items-center gap-2 border-t border-white/10 bg-white/[0.02] px-4 py-2 text-caption text-muted-foreground">
+              {tr(
+                locale,
+                "外部观测终端（非 Herdr PTY）：不带审批/动作注入，仅支持观测（tmux 面板可开启临时 ttyd）。",
+                "External observed agent (non-Herdr PTY): observe-only without action injection (tmux panes support ephemeral ttyd).",
+              )}
+            </div>
+          ) : null}
         </div>
       )}
     </main>

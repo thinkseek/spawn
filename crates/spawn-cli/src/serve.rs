@@ -21961,6 +21961,8 @@ mod tests {
                         terminal_name: "t1".to_string(),
                         workspace: None,
                     },
+                    carrier: spawn_core::tui::AgentCarrier::HerdrTerminal {},
+                    control_mode: spawn_core::tui::AgentControlMode::FullPty {},
                     state: TerminalLiveState::Live { pid: Some(99) },
                     cwd: "/ws".to_string(),
                     title: "Supervisor".to_string(),

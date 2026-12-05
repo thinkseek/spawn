@@ -54,7 +54,9 @@ import {
   formatTokenCount,
   freshQueueKey,
   generateQueueIdempotencyKey,
+  isFullPtyTerminal,
   isQueueStatusOpen,
+  isSafeHttpUrl,
   isStaleSnapshotFetch,
   isValidScreenGuard,
   MAX_QUEUE_KEY_BYTES,
@@ -97,8 +99,12 @@ import {
   resetDirectKeyQueue,
   snapshotFromState,
   snapshotPredatesAction,
+  supportsInteractiveTtyd,
+  supportsLiveAttach,
   SUPPORTED_NAMED_KEYS,
   takeDirectKeyBatch,
+  terminalCarrier,
+  terminalControlMode,
   validateAfterKey,
   validateQueueItemId,
   validateQueueKey,
@@ -5888,4 +5894,107 @@ test("PR #513 CR R2: epoch cutoff blocks stale ETags/401s and cache strips secre
       globalThis.fetch = prevFetch;
     }
   }
+});
+
+test("parseAgentsListResponse validates carrier/control_mode variants, defaults, and rejects invalid pairs", () => {
+  const baseTerminal = (address: string, extra: Record<string, unknown> = {}) => ({
+    address,
+    machine: "mac24",
+    name: address,
+    origin: { kind: "external" },
+    state: { state: "live", pid: 1234 },
+    cwd: "/tmp",
+    title: address,
+    argv: ["agent"],
+    labels: {},
+    cols: 80,
+    rows: 24,
+    agent: "claude",
+    agent_status: "idle",
+    turn: 1,
+    keep: false,
+    ...extra,
+  });
+
+  const parsed = parseAgentsListResponse({
+    count: 5,
+    agents: [
+      baseTerminal("mac24/herdr-default"),
+      baseTerminal("mac24/tmux-1", {
+        carrier: { kind: "tmux_pane", pane_id: "%4", target: "work:1.0" },
+        control_mode: { mode: "observe_with_ttyd", target_kind: "tmux_attach" },
+      }),
+      baseTerminal("mac24/t3-1", {
+        carrier: { kind: "t3_thread", thread_id: "thr-1", link: "https://t3.local/threads/thr-1" },
+        control_mode: { mode: "observe_only", reason: "read-only MCP observe" },
+      }),
+      baseTerminal("mac24/proc-1", {
+        carrier: { kind: "bare_process", start_id: "boot-123", entrypoint: "cli" },
+        control_mode: { mode: "observe_only" },
+      }),
+      baseTerminal("mac24/ctr-1", {
+        carrier: { kind: "container_process", runtime: "docker", container: "claude-box" },
+        control_mode: { mode: "observe_only" },
+      }),
+    ],
+  });
+
+  assert.equal(parsed.agents.length, 5);
+  assert.deepEqual(terminalCarrier(parsed.agents[0]), { kind: "herdr_terminal" });
+  assert.deepEqual(terminalControlMode(parsed.agents[0]), { mode: "full_pty" });
+  assert.equal(isFullPtyTerminal(parsed.agents[0]), true);
+  assert.equal(supportsLiveAttach(parsed.agents[0]), true);
+  assert.equal(supportsInteractiveTtyd(parsed.agents[0]), false);
+
+  assert.equal(isFullPtyTerminal(parsed.agents[1]), false);
+  assert.equal(supportsLiveAttach(parsed.agents[1]), true);
+  assert.equal(supportsInteractiveTtyd(parsed.agents[1]), true);
+
+  assert.equal(isFullPtyTerminal(parsed.agents[2]), false);
+  assert.equal(supportsLiveAttach(parsed.agents[2]), false);
+  assert.equal(supportsInteractiveTtyd(parsed.agents[2]), false);
+
+  assert.equal(isFullPtyTerminal(parsed.agents[3]), false);
+  assert.equal(supportsLiveAttach(parsed.agents[3]), false);
+  assert.equal(isFullPtyTerminal(parsed.agents[4]), false);
+  assert.equal(supportsLiveAttach(parsed.agents[4]), false);
+
+  assert.equal(isSafeHttpUrl("https://t3.local/threads/1"), true);
+  assert.equal(isSafeHttpUrl("http://127.0.0.1:3333/t/1"), true);
+  assert.equal(isSafeHttpUrl("javascript:alert(1)"), false);
+  assert.equal(isSafeHttpUrl(null), false);
+
+  assert.throws(() =>
+    parseAgentsListResponse({
+      count: 1,
+      agents: [
+        baseTerminal("mac24/bad-1", {
+          carrier: { kind: "bare_process" },
+          control_mode: { mode: "full_pty" },
+        }),
+      ],
+    }),
+  );
+  assert.throws(() =>
+    parseAgentsListResponse({
+      count: 1,
+      agents: [
+        baseTerminal("mac24/bad-2", {
+          carrier: { kind: "t3_thread", thread_id: "thr-1" },
+          control_mode: { mode: "observe_with_ttyd", target_kind: "tmux_attach" },
+        }),
+      ],
+    }),
+  );
+  assert.throws(() =>
+    parseAgentsListResponse({
+      count: 1,
+      agents: [
+        baseTerminal("mac24/bad-3", {
+          carrier: { kind: "tmux_pane", pane_id: "%4" },
+          control_mode: { mode: "observe_with_ttyd", target_kind: "ssh" },
+        }),
+      ],
+    }),
+  );
 });

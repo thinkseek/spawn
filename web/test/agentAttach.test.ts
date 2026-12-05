@@ -88,6 +88,7 @@ class FakeWebSocket implements AttachWebSocketLike {
   readyState = 0; // CONNECTING
   binaryType?: string;
   readonly sent: string[] = [];
+  readonly sentBinary: Uint8Array[] = [];
   readonly closed: Array<{ code?: number; reason?: string }> = [];
   onopen: ((event?: unknown) => void) | null = null;
   onmessage: ((event: { data: unknown }) => void) | null = null;
@@ -100,9 +101,13 @@ class FakeWebSocket implements AttachWebSocketLike {
     FakeWebSocket.instances.push(this);
   }
 
-  send(data: string): void {
+  send(data: string | Uint8Array): void {
     if (this.readyState !== 1) throw new Error("send on non-open fake socket");
-    this.sent.push(data);
+    if (typeof data === "string") {
+      this.sent.push(data);
+    } else {
+      this.sentBinary.push(data);
+    }
   }
 
   /** WHATWG CloseEvent code grammar: omitted, 1000, or 3000–4999.
@@ -1500,4 +1505,74 @@ test("terminalMachine and diagnoseAttachFailure classify remote bridge and auth 
     "en",
   );
   assert.equal(forbidden.suggestSnapshot, false);
+});
+
+test("ttyd attach mode validates URLs/tickets/ready cross-mode rejection and gates sendInput/sendResize", async () => {
+  assert.equal(
+    attachTicketPath("mac24/tmux:1", "ttyd"),
+    "/api/agents/mac24%2Ftmux%3A1/attach-ticket?mode=ttyd",
+  );
+  assert.equal(
+    attachStreamPath("mac24/tmux:1", "ttyd"),
+    "/api/agents/mac24%2Ftmux%3A1/attach?mode=ttyd",
+  );
+
+  const observeTicket = {
+    ticket: "obs-ticket-1",
+    subprotocol: ATTACH_WS_PROTOCOL,
+    protocol: "spawn-attach-ticket",
+    mode: "observe" as const,
+    expires_in_secs: 30,
+  };
+  const ttydTicket = {
+    ticket: "ttyd-ticket-1",
+    subprotocol: ATTACH_WS_PROTOCOL,
+    protocol: "spawn-attach-ticket",
+    mode: "ttyd" as const,
+    expires_in_secs: 30,
+  };
+  assert.equal(parseAttachTicketResponse(observeTicket, "ttyd"), null);
+  assert.equal(parseAttachTicketResponse(ttydTicket, "observe"), null);
+  assert.ok(parseAttachTicketResponse(ttydTicket, "ttyd"));
+
+  const obsReady = { type: "ready", mode: "observe", address: "mac24/tmux:1", cols: 80, rows: 24 };
+  const ttydReady = { type: "ready", mode: "ttyd", address: "mac24/tmux:1", cols: 100, rows: 30 };
+  assert.equal(parseReadyMessage(obsReady, "ttyd"), null);
+  assert.equal(parseReadyMessage(ttydReady, "observe"), null);
+  assert.ok(parseReadyMessage(ttydReady, "ttyd"));
+
+  // Passive observe controller refuses input & resize fail-closed.
+  const obsHarness = makeHarness();
+  obsHarness.controller.start("t1");
+  await flushMicrotasks();
+  const obsWs = FakeWebSocket.instances.at(-1)!;
+  obsWs.open();
+  obsWs.receiveText(JSON.stringify({ type: "ready", mode: "observe", address: "t1", cols: 80, rows: 24 }));
+  assert.equal(obsHarness.controller.sendInput("ls\n"), false);
+  assert.equal(obsHarness.controller.sendResize(120, 40), false);
+  assert.equal(obsWs.sentBinary.length, 0);
+  assert.equal(obsWs.sent.length, 0);
+  obsHarness.controller.stop();
+
+  // Interactive ttyd controller forwards binary input & resize JSON.
+  const ttydHarness = makeHarness({
+    mode: "ttyd",
+    mintTicket: async () => ttydTicket as AttachTicketResponse,
+  });
+  ttydHarness.controller.start("mac24/tmux:1");
+  await flushMicrotasks();
+  const ttydWs = FakeWebSocket.instances.at(-1)!;
+  assert.equal(ttydWs.url, "ws://console.test/api/agents/mac24%2Ftmux%3A1/attach?mode=ttyd");
+  ttydWs.open();
+  ttydWs.receiveText(JSON.stringify(ttydReady));
+  assert.equal(ttydHarness.readyMessages.length, 1);
+  assert.equal(ttydHarness.readyMessages[0].mode, "ttyd");
+  assert.equal(ttydHarness.controller.sendInput("pwd\n"), true);
+  assert.equal(ttydHarness.controller.sendResize(120, 40), true);
+  assert.equal(ttydHarness.controller.sendInput(""), false);
+  assert.equal(ttydHarness.controller.sendResize(0, 40), false);
+  assert.equal(ttydWs.sentBinary.length, 1);
+  assert.equal(new TextDecoder().decode(ttydWs.sentBinary[0]), "pwd\n");
+  assert.deepEqual(ttydWs.sent, [JSON.stringify({ type: "resize", cols: 120, rows: 40 })]);
+  ttydHarness.controller.stop();
 });

@@ -36,6 +36,7 @@ import {
   ATTACH_MAX_ATTEMPTS,
   OrderedTerminalWriter,
   type AttachConnectionState,
+  type AttachMode,
   type AttachReadyMessage,
   type AttachSizeMessage,
   type AttachWebSocketLike,
@@ -60,6 +61,8 @@ export interface AgentObserveViewportProps {
   /** Font presentation mode. Fit scales inside 9.5–12px to the host width;
    *  one-to-one pins 12px and scrolls. Neither resizes the PTY. */
   widthMode: ObserveWidthMode;
+  /** Explicitly opt into interactive ttyd mode (Owner-only tmux pane). Defaults to passive observe. */
+  interactive?: boolean;
   /** State ADT transitions from the controller (forwarded to the panel). */
   onStateChange: (state: AttachConnectionState) => void;
   /** Server closed the stream with 1000 because the PTY exited: the panel
@@ -112,7 +115,7 @@ function createBrowserAttachSocket(
     set binaryType(value: string | undefined) {
       if (value !== undefined) socket.binaryType = value as BinaryType;
     },
-    send: (data: string) => {
+    send: (data: string | Uint8Array) => {
       socket.send(data);
     },
     close: (code?: number, reason?: string) => {
@@ -147,6 +150,7 @@ const BUFFER_HOOK_MAX_CHARS = 4000;
 export function AgentObserveViewport({
   address,
   widthMode,
+  interactive = false,
   onStateChange,
   onTerminalExited,
 }: AgentObserveViewportProps) {
@@ -280,17 +284,19 @@ export function AgentObserveViewport({
         charRatioRef.current = measureCharAdvanceRatio();
         const theme = resolveXtermTheme(host);
 
-        // Build one isolated xterm session. The custom key handler is
-        // uniformly passive (return false): xterm skips its key mapping and
-        // its cancel/preventDefault path, so no key is trapped and the
-        // native copy event still reaches xterm's selection-copy listener.
+        const attachMode: AttachMode = interactive ? "ttyd" : "observe";
+
+        // Build one isolated xterm session. In passive observe mode the key
+        // handler always returns false (only copying selection on copy chord);
+        // in explicit interactive ttyd mode xterm processes keystrokes and
+        // forwards them over binary WebSocket frames.
         const createSession = (cols: number, rows: number): ViewSession => {
           const id = (sessionSeq += 1);
           const term = new TerminalCtor({
             cols,
             rows,
-            disableStdin: true,
-            cursorBlink: false,
+            disableStdin: !interactive,
+            cursorBlink: Boolean(interactive),
             convertEol: false,
             scrollback: 5000,
             fontFamily: MONO_FONT_STACK,
@@ -305,9 +311,22 @@ export function AgentObserveViewport({
                 // Best-effort mirror; the native copy event is authoritative.
                 navigator.clipboard.writeText(selected).catch(() => undefined);
               }
+              return false;
             }
-            return false;
+            return Boolean(interactive);
           });
+          if (interactive) {
+            term.onData((data: string) => {
+              if (!disposed && activeSession?.id === id) {
+                controller?.sendInput(data);
+              }
+            });
+            term.onResize(({ cols: nextCols, rows: nextRows }) => {
+              if (!disposed && activeSession?.id === id) {
+                controller?.sendResize(nextCols, nextRows);
+              }
+            });
+          }
           term.open(host);
           return { id, term, writer: new OrderedTerminalWriter(), tracker: new AckCreditTracker() };
         };
@@ -326,7 +345,8 @@ export function AgentObserveViewport({
             protocol: window.location.protocol,
             host: window.location.host,
           },
-          mintTicket: (addr, signal) => postGlobalAgentAttachTicket(addr, signal),
+          mode: attachMode,
+          mintTicket: (addr, signal) => postGlobalAgentAttachTicket(addr, signal, attachMode),
           createWebSocket: createBrowserAttachSocket,
           setTimer: (fn, delayMs) => window.setTimeout(fn, delayMs),
           clearTimer: (handle) => window.clearTimeout(handle),
@@ -366,6 +386,9 @@ export function AgentObserveViewport({
             host.dataset.xtermLive = "1";
             applyCurrentFont();
             publishBufferHook();
+            if (interactive) {
+              activeSession?.term.focus();
+            }
           },
           onSize: (message: AttachSizeMessage) => {
             if (disposed) return;
@@ -443,7 +466,7 @@ export function AgentObserveViewport({
         activeSession = null;
       }
     };
-  }, [address]);
+  }, [address, interactive]);
 
   // Re-apply font when the width-mode radio changes. The boot effect owns
   // the session; this effect only invokes its latest font closure.

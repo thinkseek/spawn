@@ -1,6 +1,8 @@
 import {
   describeAgentHealth,
   describeSessionDiscovery,
+  type AgentCarrier,
+  type AgentControlMode,
   type AgentHealth,
   type AgentQueueMode,
   type AgentStatus,
@@ -524,12 +526,42 @@ export function utf8ByteLength(text: string): number {
   return utf8Encoder.encode(text).byteLength;
 }
 
+export function carrierBadgeLabel(carrier: AgentCarrier): string | null {
+  switch (carrier.kind) {
+    case "herdr_terminal":
+      return null;
+    case "tmux_pane":
+      return "tmux";
+    case "t3_thread":
+      return "T3";
+    case "bare_process":
+      return "Process";
+    case "container_process":
+      return carrier.runtime === "podman" ? "Podman" : "Docker";
+  }
+}
+
+export function controlModeBadge(
+  mode: AgentControlMode,
+  locale: Locale,
+): { tone: BadgeTone; label: string } | null {
+  switch (mode.mode) {
+    case "full_pty":
+      return null;
+    case "observe_with_ttyd":
+      return { tone: "warning", label: "ttyd" };
+    case "observe_only":
+      return { tone: "neutral", label: tr(locale, "只读", "RO") };
+  }
+}
+
 export function matchesSearch(
   agent: DiscoveredTerminal,
   query: string,
 ): boolean {
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
+  const carrierLabel = agent.carrier ? (carrierBadgeLabel(agent.carrier) ?? "") : "";
   const hay = [
     agent.address,
     agent.name ?? "",
@@ -539,6 +571,7 @@ export function matchesSearch(
     agent.cwd,
     agent.telemetry?.active_command ?? "",
     agent.session?.native_session_id ?? "",
+    carrierLabel,
     agent.origin.kind === "spawn_managed"
       ? agent.origin.owner_session
       : "external",

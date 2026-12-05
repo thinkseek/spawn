@@ -662,6 +662,7 @@ impl Admin {
                 scope,
                 cols,
                 rows,
+                interactive,
             } => self.handle_terminal_attach(
                 bridge,
                 request,
@@ -673,6 +674,7 @@ impl Admin {
                     scope,
                     cols,
                     rows,
+                    interactive,
                 },
             ),
         }
@@ -748,6 +750,7 @@ impl Admin {
             scope,
             cols,
             rows,
+            interactive,
         } = *attach;
         if method != "GET" {
             return HandleOutcome::Response(error(405, "method_not_allowed"));
@@ -770,7 +773,15 @@ impl Admin {
         else {
             return HandleOutcome::Response(error(503, "terminal_busy"));
         };
-        match bridge.prepare_attach(node, local, scope, cols, rows, Duration::from_secs(10)) {
+        match bridge.prepare_attach(
+            node,
+            local,
+            scope,
+            cols,
+            rows,
+            interactive,
+            Duration::from_secs(10),
+        ) {
             Ok(pending) => {
                 let resize_flag = if pending.resize_notifications {
                     "1"
@@ -1256,6 +1267,7 @@ enum TerminalAdminRoute<'a> {
         scope: BridgeScope,
         cols: u16,
         rows: u16,
+        interactive: bool,
     },
 }
 
@@ -1266,6 +1278,26 @@ struct TerminalAttachParams<'a> {
     scope: BridgeScope,
     cols: u16,
     rows: u16,
+    interactive: bool,
+}
+
+fn parse_attach_interactive(query: &str) -> Result<bool, ()> {
+    let mut interactive = None;
+    for part in query.split('&').filter(|p| !p.is_empty()) {
+        if let Some((k, v)) = part.split_once('=')
+            && k == "interactive"
+        {
+            if interactive.is_some() {
+                return Err(());
+            }
+            interactive = Some(match v {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => return Err(()),
+            });
+        }
+    }
+    Ok(interactive.unwrap_or(false))
 }
 
 fn parse_scope_query(query: &str) -> Result<BridgeScope, ()> {
@@ -1324,6 +1356,7 @@ fn parse_terminal_route(target: &str) -> Option<TerminalAdminRoute<'_>> {
         "rpc" if query.is_empty() => Some(TerminalAdminRoute::Rpc { node, local }),
         "attach" => {
             let scope = parse_scope_query(query).ok()?;
+            let interactive = parse_attach_interactive(query).ok()?;
             let (cols, rows) = parse_attach_dims(query);
             Some(TerminalAdminRoute::Attach {
                 node,
@@ -1331,6 +1364,7 @@ fn parse_terminal_route(target: &str) -> Option<TerminalAdminRoute<'_>> {
                 scope,
                 cols,
                 rows,
+                interactive,
             })
         }
         _ => None,
@@ -1677,5 +1711,17 @@ mod tests {
         std::fs::remove_file(&linked).unwrap();
         std::fs::remove_dir_all(&elsewhere).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_terminal_route_handles_interactive_query() {
+        let Some(TerminalAdminRoute::Attach { interactive, cols, rows, .. }) =
+            parse_terminal_route("/internal/v1/terminals/orb/tmux-p4/attach?scope=all&cols=120&rows=40&interactive=1")
+        else {
+            panic!("expected attach route");
+        };
+        assert!(interactive);
+        assert_eq!((cols, rows), (120, 40));
+        assert!(parse_terminal_route("/internal/v1/terminals/orb/tmux-p4/attach?scope=all&interactive=bogus").is_none());
     }
 }

@@ -1915,6 +1915,8 @@ mod tests {
                     local: local.to_string(),
                     name: None,
                     origin: spawn_core::tui::TerminalOrigin::External,
+                    carrier: spawn_core::tui::AgentCarrier::HerdrTerminal {},
+                    control_mode: spawn_core::tui::AgentControlMode::FullPty {},
                     state: spawn_core::tui::TerminalLiveState::Live { pid: Some(1) },
                     cwd: String::new(),
                     title: String::new(),

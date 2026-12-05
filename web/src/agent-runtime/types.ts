@@ -305,6 +305,35 @@ export type TerminalOrigin =
     }
   | { kind: "external" };
 
+export type AgentCarrier =
+  | { kind: "herdr_terminal" }
+  | {
+      kind: "tmux_pane";
+      socket?: string | null;
+      pane_id: string;
+      target?: string | null;
+    }
+  | {
+      kind: "t3_thread";
+      thread_id: string;
+      link?: string | null;
+    }
+  | {
+      kind: "bare_process";
+      start_id?: string | null;
+      entrypoint?: string | null;
+    }
+  | {
+      kind: "container_process";
+      runtime: string;
+      container: string;
+    };
+
+export type AgentControlMode =
+  | { mode: "full_pty" }
+  | { mode: "observe_only"; reason?: string | null }
+  | { mode: "observe_with_ttyd"; target_kind: string };
+
 export type ExitCause =
   | { kind: "code"; code: number }
   | { kind: "signal"; signal: number }
@@ -319,6 +348,8 @@ export interface DiscoveredTerminal {
   machine: string | null;
   name: string | null;
   origin: TerminalOrigin;
+  carrier?: AgentCarrier;
+  control_mode?: AgentControlMode;
   state: TerminalLiveState;
   cwd: string;
   title: string;

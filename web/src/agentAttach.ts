@@ -45,6 +45,8 @@ export const ATTACH_CLOSE_NORMAL = 1000;
 
 export const ATTACH_ACK_FRAME_TYPE = "ack" as const;
 
+export type AttachMode = "observe" | "ttyd";
+
 // ---------------------------------------------------------------------------
 // State ADT
 // ---------------------------------------------------------------------------
@@ -122,31 +124,37 @@ export interface AttachTicketResponse {
   ticket: string;
   subprotocol?: string;
   protocol?: string;
-  mode?: string;
+  mode?: AttachMode;
   expires_in_secs?: number;
 }
 
-/** POST endpoint that mints a one-shot observe ticket. */
-export function attachTicketPath(address: string): string {
+/** POST endpoint that mints a one-shot observe (or owner interactive ttyd) ticket. */
+export function attachTicketPath(address: string, mode: AttachMode = "observe"): string {
   if (!validateTerminalAddress(address)) {
     throw new Error(`invalid terminal address for attach ticket: ${JSON.stringify(address)}`);
   }
-  return `/api/agents/${encodeURIComponent(address)}/attach-ticket`;
+  const base = `/api/agents/${encodeURIComponent(address)}/attach-ticket`;
+  return mode === "ttyd" ? `${base}?mode=ttyd` : base;
 }
 
-/** WebSocket upgrade path for the observe stream. */
-export function attachStreamPath(address: string): string {
+/** WebSocket upgrade path for the observe (or owner interactive ttyd) stream. */
+export function attachStreamPath(address: string, mode: AttachMode = "observe"): string {
   if (!validateTerminalAddress(address)) {
     throw new Error(`invalid terminal address for attach stream: ${JSON.stringify(address)}`);
   }
-  return `/api/agents/${encodeURIComponent(address)}/attach`;
+  const base = `/api/agents/${encodeURIComponent(address)}/attach`;
+  return mode === "ttyd" ? `${base}?mode=ttyd` : base;
 }
 
 /** Build the ws/wss URL from the page location so the stream is same-origin
  * in both http and https deployments. */
-export function attachWebSocketUrl(location: AttachLocation, address: string): string {
+export function attachWebSocketUrl(
+  location: AttachLocation,
+  address: string,
+  mode: AttachMode = "observe",
+): string {
   const scheme = location.protocol === "https:" || location.protocol === "wss:" ? "wss:" : "ws:";
-  return `${scheme}//${location.host}${attachStreamPath(address)}`;
+  return `${scheme}//${location.host}${attachStreamPath(address, mode)}`;
 }
 
 /** The exact subprotocol offer list: the stable protocol first, then the
@@ -192,7 +200,10 @@ const ATTACH_TICKET_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
  * chars), or a non-integer/non-positive TTL — fails closed as a protocol
  * error instead of opening a socket with a malformed offer.
  */
-export function parseAttachTicketResponse(raw: unknown): AttachTicketResponse | null {
+export function parseAttachTicketResponse(
+  raw: unknown,
+  expectedMode: AttachMode = "observe",
+): AttachTicketResponse | null {
   if (!isRecord(raw)) return null;
   const { ticket, subprotocol, protocol, mode, expires_in_secs } = raw;
   if (typeof ticket !== "string" || ticket.length === 0) return null;
@@ -202,7 +213,7 @@ export function parseAttachTicketResponse(raw: unknown): AttachTicketResponse | 
   if (!ATTACH_TICKET_TOKEN_RE.test(ticket)) return null;
   if (subprotocol !== ATTACH_WS_PROTOCOL) return null;
   if (protocol !== ATTACH_TICKET_KIND_PROTOCOL) return null;
-  if (mode !== "observe") return null;
+  if (mode !== expectedMode) return null;
   // R3 P2-3: the TTL is an integer second count; fractional values such as
   // 1.5 cannot be honored by the one-shot ticket expiry contract.
   if (!isPositiveInteger(expires_in_secs)) {
@@ -213,7 +224,7 @@ export function parseAttachTicketResponse(raw: unknown): AttachTicketResponse | 
 
 export interface AttachReadyMessage {
   type: "ready";
-  mode: "observe";
+  mode: AttachMode;
   address: string;
   cols: number;
   rows: number;
@@ -227,14 +238,17 @@ export interface AttachSizeMessage {
 
 /** Parse and validate a `ready` frame. Malformed frames return null and are
  * ignored by the controller (the server never sends them). */
-export function parseReadyMessage(raw: unknown): AttachReadyMessage | null {
+export function parseReadyMessage(
+  raw: unknown,
+  expectedMode: AttachMode = "observe",
+): AttachReadyMessage | null {
   if (!isRecord(raw) || raw.type !== "ready") return null;
-  if (raw.mode !== "observe") return null;
+  if (raw.mode !== expectedMode) return null;
   if (typeof raw.address !== "string" || raw.address.length === 0) return null;
   if (!isPositiveInteger(raw.cols) || !isPositiveInteger(raw.rows)) return null;
   return {
     type: "ready",
-    mode: "observe",
+    mode: expectedMode,
     address: raw.address,
     cols: raw.cols,
     rows: raw.rows,
@@ -250,14 +264,17 @@ export function parseSizeMessage(raw: unknown): AttachSizeMessage | null {
 
 /** Parse a raw WS text payload (JSON string). Unparseable / unknown shapes
  * return null; callers ignore them rather than tearing the session down. */
-export function parseAttachTextMessage(text: string): AttachReadyMessage | AttachSizeMessage | null {
+export function parseAttachTextMessage(
+  text: string,
+  expectedMode: AttachMode = "observe",
+): AttachReadyMessage | AttachSizeMessage | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
     return null;
   }
-  return parseReadyMessage(parsed) ?? parseSizeMessage(parsed);
+  return parseReadyMessage(parsed, expectedMode) ?? parseSizeMessage(parsed);
 }
 
 /** Build the ONLY client frame this observe session is allowed to send. */
@@ -595,7 +612,7 @@ export interface AttachWebSocketLike {
   protocol: string;
   readyState: number;
   binaryType?: string;
-  send(data: string): void;
+  send(data: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
   onopen: ((event?: unknown) => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
@@ -628,6 +645,8 @@ export type AttachTimerHandle = number;
 export interface AgentAttachPorts {
   /** Page location used to derive ws/wss + host. */
   location: AttachLocation;
+  /** Session mode (`"observe"` default passive, or `"ttyd"` for owner interactive tmux PTY). */
+  mode?: AttachMode;
   /** Mint a fresh one-shot ticket. Respects the per-epoch AbortSignal. */
   mintTicket: (address: string, signal: AbortSignal) => Promise<AttachTicketResponse>;
   /** Construct the transport socket (browser: `new WebSocket(url, protos)`). */
@@ -686,6 +705,8 @@ function errorDetail(error: unknown): string {
  */
 export class AgentAttachController {
   private readonly ports: AgentAttachPorts;
+  private readonly mode: AttachMode;
+  private readonly textEncoder = new TextEncoder();
   private readonly unsubscribeVisibility: (() => void) | null;
 
   private generation = 0;
@@ -703,6 +724,7 @@ export class AgentAttachController {
 
   constructor(ports: AgentAttachPorts) {
     this.ports = ports;
+    this.mode = ports.mode ?? "observe";
     this.unsubscribeVisibility =
       ports.onVisibilityChange?.(() => this.handleVisibilityChange()) ?? null;
   }
@@ -774,6 +796,37 @@ export class AgentAttachController {
     const ws = this.ws;
     if (!ws) return false;
     return this.sendAckOn(ws, bytes);
+  }
+
+  /** Forward raw terminal input ONLY when this session is explicitly in interactive `ttyd` mode. */
+  sendInput(data: string | Uint8Array): boolean {
+    if (this.destroyed || this.mode !== "ttyd") return false;
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WS_READY_STATE_OPEN) return false;
+    const bytes = typeof data === "string" ? this.textEncoder.encode(data) : data;
+    if (bytes.byteLength === 0) return false;
+    try {
+      ws.send(bytes);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Forward PTY resize ONLY when this session is explicitly in interactive `ttyd` mode. */
+  sendResize(cols: number, rows: number): boolean {
+    if (this.destroyed || this.mode !== "ttyd") return false;
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WS_READY_STATE_OPEN) return false;
+    if (!isPositiveInteger(cols) || !isPositiveInteger(rows) || cols > 65535 || rows > 65535) {
+      return false;
+    }
+    try {
+      ws.send(JSON.stringify({ type: "resize", cols, rows }));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // -- internals -----------------------------------------------------------
@@ -906,7 +959,7 @@ export class AgentAttachController {
     if (epoch !== this.generation) return;
     this.abort = null;
 
-    const parsedTicket = parseAttachTicketResponse(ticket);
+    const parsedTicket = parseAttachTicketResponse(ticket, this.mode);
     if (parsedTicket === null) {
       this.handleFailure(
         epoch,
@@ -916,7 +969,7 @@ export class AgentAttachController {
       return;
     }
 
-    const url = attachWebSocketUrl(this.ports.location, this.address);
+    const url = attachWebSocketUrl(this.ports.location, this.address, this.mode);
     const protocols = attachSubprotocols(parsedTicket.ticket);
 
     let ws: AttachWebSocketLike;
@@ -990,7 +1043,7 @@ export class AgentAttachController {
     if (epoch !== this.generation || this.destroyed) return;
 
     if (typeof data === "string") {
-      const message = parseAttachTextMessage(data);
+      const message = parseAttachTextMessage(data, this.mode);
       if (message === null) return; // malformed/unknown text: ignore
       if (message.type === "ready") {
         // A confirmed observe session resets the reconnect budget.

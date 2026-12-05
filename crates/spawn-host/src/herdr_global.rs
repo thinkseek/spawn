@@ -23,10 +23,10 @@ use spawn_core::agent_events::{
 };
 use spawn_core::port::{AgentReading, AgentStatus, KeyGuard, KeySendError, TerminalError};
 use spawn_core::tui::{
-    DiscoveredTerminal, ExitCause, InterruptOutcome, InterruptReport, KeyChord, KeyChordSequence,
-    RawPlainSnapshot, RawStyledSnapshot, ScreenGuard, SnapshotObservation, TerminalAddress,
-    TerminalLiveState, TerminalOrigin, TuiAction, TuiActionOutcome, TuiSnapshot, WaitOutcome,
-    WaitReason, is_reserved_spawn_label,
+    AgentCarrier, AgentControlMode, DiscoveredTerminal, ExitCause, InterruptOutcome,
+    InterruptReport, KeyChord, KeyChordSequence, RawPlainSnapshot, RawStyledSnapshot, ScreenGuard,
+    SnapshotObservation, TerminalAddress, TerminalLiveState, TerminalOrigin, TuiAction,
+    TuiActionOutcome, TuiSnapshot, WaitOutcome, WaitReason, is_reserved_spawn_label,
 };
 
 use crate::herdr_witness::{OscStatus, ProcSnapshot, inspect_process_tree_in, observe_in};
@@ -592,6 +592,8 @@ impl HerdrGlobalClient {
             machine,
             name: item["name"].as_str().map(str::to_string),
             origin,
+            carrier: AgentCarrier::HerdrTerminal {},
+            control_mode: AgentControlMode::FullPty {},
             state,
             cwd: item["cwd"].as_str().unwrap_or_default().to_string(),
             title: item["title"].as_str().unwrap_or_default().to_string(),

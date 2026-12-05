@@ -14,6 +14,7 @@ export type { AgentStatus, SessionFileFormat, SessionDiscoveryMethod, DiscoveryC
   AgentQueueEditRequest, AgentQueueReorderRequest, AgentQueueReorderResult,
   AgentQueuePromoteRequest, AgentQueueDrainRequest, AgentEventsSyncRequest,
   AgentQueueDispatchOutcome, AgentQueueDrainOutcome, AgentLedgerSyncSummary, TerminalOrigin,
+  AgentCarrier, AgentControlMode,
   ExitCause, TerminalLiveState, DiscoveredTerminal, AgentsListResponse, ReadMode, CursorPos,
   SnapshotFidelity, TuiChoice, TuiSnapshot, StatusPrecondition, SendPolicy, TuiAction,
   InterruptOutcome, WaitReason, TuiActionOutcome, AgentHttpError, AgentResult, AgentResponseLike,
@@ -30,6 +31,8 @@ export { SUPPORTED_NAMED_KEYS, normalizeKeyChord, parseKeyChordList } from "./ag
 // Validators
 export { validateTerminalAddress, isValidScreenGuard, validateAfterKey, validateQueueItemId,
   validateQueueText, validateQueueKey, generateQueueIdempotencyKey, parseAgentsListResponse,
+  terminalCarrier, terminalControlMode, isFullPtyTerminal, supportsLiveAttach,
+  supportsInteractiveTtyd, isSafeHttpUrl,
   parseTuiSnapshot, parseTuiActionOutcome, parseFusedEventsReport, parseAgentQueueItem,
   parseAgentQueueList, parseAgentQueueItemEnvelope, parseAgentQueueReorderResult,
   parseAgentQueueDispatchOutcome, parseAgentQueueDrainOutcome, parseAgentLedgerSyncSummary } from "./agent-runtime/validators.ts";

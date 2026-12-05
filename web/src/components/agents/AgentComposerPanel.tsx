@@ -39,6 +39,7 @@ export interface AgentComposerPanelProps {
    * override resets when the operator switches terminals. */
   selectedAddress: string;
   isReadOnly: boolean;
+  readOnlyMessage?: string;
   activeSnapshot: TuiSnapshot | null;
   capabilities: ActionCapabilities;
   visibleActionState: ActionSubmissionState;
@@ -91,7 +92,8 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
         <div className="flex items-start gap-2 text-caption text-muted-foreground">
           <Lock size={14} className="mt-0.5 shrink-0 text-info" />
           <span>
-            {capabilities.readOnlyReason ??
+            {props.readOnlyMessage ??
+              capabilities.readOnlyReason ??
               tr(
                 locale,
                 "只读会话：发送、中断与队列操作均不可用。",

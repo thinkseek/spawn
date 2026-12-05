@@ -13,6 +13,8 @@ import {
   UTF8_ENCODER,
 } from "./constants.ts";
 import type {
+  AgentCarrier,
+  AgentControlMode,
   AgentHealth,
   AgentLedgerSyncSummary,
   AgentObservabilitySummary,
@@ -173,6 +175,14 @@ function requireString(obj: JsonObj, key: string, label: string): string {
   return val;
 }
 
+function requireNonEmptyString(obj: JsonObj, key: string, label: string): string {
+  const val = requireString(obj, key, label);
+  if (val.length === 0) {
+    throw new Error(`expected non-empty string ${label}.${key}`);
+  }
+  return val;
+}
+
 function requireOptionalString(obj: JsonObj, key: string, label: string): string | null {
   const val = obj[key];
   if (val === undefined || val === null) return null;
@@ -245,6 +255,131 @@ function parseTerminalOrigin(value: unknown, label: string): TerminalOrigin {
     };
   }
   throw new Error(`unexpected TerminalOrigin kind at ${label}: ${kind}`);
+}
+
+export function parseAgentCarrier(value: unknown, label: string): AgentCarrier {
+  const obj = requireObject(value, label);
+  const kind = requireString(obj, "kind", label);
+  if (kind === "herdr_terminal") {
+    return { kind: "herdr_terminal" };
+  }
+  if (kind === "tmux_pane") {
+    return {
+      kind: "tmux_pane",
+      socket: requireOptionalString(obj, "socket", label),
+      pane_id: requireNonEmptyString(obj, "pane_id", label),
+      target: requireOptionalString(obj, "target", label),
+    };
+  }
+  if (kind === "t3_thread") {
+    return {
+      kind: "t3_thread",
+      thread_id: requireNonEmptyString(obj, "thread_id", label),
+      link: requireOptionalString(obj, "link", label),
+    };
+  }
+  if (kind === "bare_process") {
+    return {
+      kind: "bare_process",
+      start_id: requireOptionalString(obj, "start_id", label),
+      entrypoint: requireOptionalString(obj, "entrypoint", label),
+    };
+  }
+  if (kind === "container_process") {
+    return {
+      kind: "container_process",
+      runtime: requireNonEmptyString(obj, "runtime", label),
+      container: requireNonEmptyString(obj, "container", label),
+    };
+  }
+  throw new Error(`unexpected AgentCarrier kind at ${label}: ${kind}`);
+}
+
+export function parseAgentControlMode(value: unknown, label: string): AgentControlMode {
+  const obj = requireObject(value, label);
+  const mode = requireString(obj, "mode", label);
+  if (mode === "full_pty") {
+    return { mode: "full_pty" };
+  }
+  if (mode === "observe_only") {
+    return {
+      mode: "observe_only",
+      reason: requireOptionalString(obj, "reason", label),
+    };
+  }
+  if (mode === "observe_with_ttyd") {
+    return {
+      mode: "observe_with_ttyd",
+      target_kind: requireNonEmptyString(obj, "target_kind", label),
+    };
+  }
+  throw new Error(`unexpected AgentControlMode at ${label}: ${mode}`);
+}
+
+/** Mirrors `validate_carrier_control_pair` in `crates/spawn-core/src/tui.rs`. */
+export function validateCarrierControlPair(
+  carrier: AgentCarrier,
+  controlMode: AgentControlMode,
+  label: string,
+): void {
+  if (carrier.kind === "herdr_terminal" && controlMode.mode === "full_pty") {
+    return;
+  }
+  if (carrier.kind === "tmux_pane") {
+    if (controlMode.mode === "observe_only") return;
+    if (controlMode.mode === "observe_with_ttyd" && controlMode.target_kind === "tmux_attach") {
+      return;
+    }
+    throw new Error(
+      `incompatible AgentControlMode for tmux_pane at ${label}: ${JSON.stringify(controlMode)}`,
+    );
+  }
+  if (
+    (carrier.kind === "t3_thread" ||
+      carrier.kind === "bare_process" ||
+      carrier.kind === "container_process") &&
+    controlMode.mode === "observe_only"
+  ) {
+    return;
+  }
+  throw new Error(
+    `incompatible AgentCarrier (${carrier.kind}) and AgentControlMode (${controlMode.mode}) at ${label}`,
+  );
+}
+
+export function terminalCarrier(t: Pick<DiscoveredTerminal, "carrier">): AgentCarrier {
+  return t.carrier ?? { kind: "herdr_terminal" };
+}
+
+export function terminalControlMode(
+  t: Pick<DiscoveredTerminal, "control_mode">,
+): AgentControlMode {
+  return t.control_mode ?? { mode: "full_pty" };
+}
+
+export function isFullPtyTerminal(t: Pick<DiscoveredTerminal, "control_mode">): boolean {
+  return terminalControlMode(t).mode === "full_pty";
+}
+
+export function supportsLiveAttach(t: Pick<DiscoveredTerminal, "carrier">): boolean {
+  const kind = terminalCarrier(t).kind;
+  return kind === "herdr_terminal" || kind === "tmux_pane";
+}
+
+export function supportsInteractiveTtyd(
+  t: Pick<DiscoveredTerminal, "control_mode">,
+): boolean {
+  return terminalControlMode(t).mode === "observe_with_ttyd";
+}
+
+export function isSafeHttpUrl(raw: string | null | undefined): raw is string {
+  if (typeof raw !== "string" || raw.trim().length === 0) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 function parseExitCause(value: unknown, label: string): ExitCause {
@@ -395,11 +530,22 @@ function parseDiscoveredTerminal(value: unknown, label: string): DiscoveredTermi
   if (!validateTerminalAddress(address)) {
     throw new Error(`invalid terminal address at ${label}: ${address}`);
   }
+  const carrier: AgentCarrier =
+    obj.carrier !== undefined && obj.carrier !== null
+      ? parseAgentCarrier(obj.carrier, `${label}.carrier`)
+      : { kind: "herdr_terminal" };
+  const controlMode: AgentControlMode =
+    obj.control_mode !== undefined && obj.control_mode !== null
+      ? parseAgentControlMode(obj.control_mode, `${label}.control_mode`)
+      : { mode: "full_pty" };
+  validateCarrierControlPair(carrier, controlMode, label);
   const parsed: DiscoveredTerminal = {
     address,
     machine: requireOptionalString(obj, "machine", label),
     name: requireOptionalString(obj, "name", label),
     origin: parseTerminalOrigin(obj.origin, `${label}.origin`),
+    carrier,
+    control_mode: controlMode,
     state: parseTerminalLiveState(obj.state, `${label}.state`),
     cwd: requireString(obj, "cwd", label),
     title: requireString(obj, "title", label),

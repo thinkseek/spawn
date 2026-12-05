@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use spawn_core::agent_events::{SessionAttachment, TerminalTelemetrySummary};
 use spawn_core::port::AgentStatus;
-use spawn_core::tui::{DiscoveredTerminal, TerminalLiveState, TerminalOrigin};
+use spawn_core::tui::{
+    AgentCarrier, AgentControlMode, DiscoveredTerminal, TerminalLiveState, TerminalOrigin,
+    default_agent_carrier, default_agent_control_mode, validate_carrier_control_pair,
+};
 
 use crate::keys::decode_signature;
 use crate::response::{RequestId, response_signing_input};
@@ -57,6 +60,9 @@ pub const WIRE_CLOSE: u8 = 2;
 
 /// `herdr-core` wire frame type for passive PTY resize notifications (`cols: u16le, rows: u16le`).
 pub const WIRE_RESIZE: u8 = 3;
+
+/// Wire frame type for interactive stdin bytes forwarded ONLY to ephemeral `ttyd` streams.
+pub const WIRE_INPUT: u8 = 4;
 
 /// Returns `true` when `value` is a safe ASCII identifier matching
 /// `^[A-Za-z0-9][A-Za-z0-9._-]*$` with no `".."` path traversal and length at
@@ -178,6 +184,12 @@ pub struct NodeTerminalSummary {
     pub name: Option<String>,
     /// Spawn-managed vs external terminal origin derived from labels.
     pub origin: TerminalOrigin,
+    /// Underlying execution or observation carrier hosting this agent.
+    #[serde(default = "default_agent_carrier")]
+    pub carrier: AgentCarrier,
+    /// Explicit control capabilities exposed for this agent.
+    #[serde(default = "default_agent_control_mode")]
+    pub control_mode: AgentControlMode,
     /// Current live vs exited execution state.
     pub state: TerminalLiveState,
     /// Terminal working directory.
@@ -215,6 +227,72 @@ pub struct NodeTerminalSummary {
     pub keep: bool,
 }
 
+fn is_valid_opt_bounded(value: Option<&str>, max_len: usize) -> bool {
+    value.is_none_or(|v| !v.is_empty() && v.len() <= max_len && !has_nul(v))
+}
+
+fn is_valid_http_link(link: &str) -> bool {
+    (link.starts_with("http://") || link.starts_with("https://"))
+        && link.len() <= 512
+        && !link.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn validate_carrier_and_mode(
+    carrier: &AgentCarrier,
+    control_mode: &AgentControlMode,
+) -> Result<(), Error> {
+    let valid_carrier = match carrier {
+        AgentCarrier::HerdrTerminal {} => true,
+        AgentCarrier::TmuxPane {
+            socket,
+            pane_id,
+            target,
+        } => {
+            !pane_id.is_empty()
+                && pane_id.len() <= 64
+                && !has_nul(pane_id)
+                && is_valid_opt_bounded(socket.as_deref(), 256)
+                && is_valid_opt_bounded(target.as_deref(), 256)
+        }
+        AgentCarrier::T3Thread { thread_id, link } => {
+            !thread_id.is_empty()
+                && thread_id.len() <= 128
+                && !has_nul(thread_id)
+                && link.as_deref().is_none_or(is_valid_http_link)
+        }
+        AgentCarrier::BareProcess {
+            start_id,
+            entrypoint,
+        } => {
+            is_valid_opt_bounded(start_id.as_deref(), 128)
+                && is_valid_opt_bounded(entrypoint.as_deref(), 64)
+        }
+        AgentCarrier::ContainerProcess { runtime, container } => {
+            !runtime.is_empty()
+                && runtime.len() <= 64
+                && !has_nul(runtime)
+                && !container.is_empty()
+                && container.len() <= 256
+                && !has_nul(container)
+        }
+    };
+    if !valid_carrier {
+        return Err(Error::Body("invalid terminal carrier field"));
+    }
+    let valid_mode = match control_mode {
+        AgentControlMode::FullPty {} => true,
+        AgentControlMode::ObserveOnly { reason } => is_valid_opt_bounded(reason.as_deref(), 256),
+        AgentControlMode::ObserveWithTtyd { target_kind } => {
+            !target_kind.is_empty() && target_kind.len() <= 64 && !has_nul(target_kind)
+        }
+    };
+    if !valid_mode {
+        return Err(Error::Body("invalid terminal control_mode field"));
+    }
+    validate_carrier_control_pair(carrier, control_mode)
+        .map_err(|_| Error::Body("incompatible carrier and control_mode"))
+}
+
 impl NodeTerminalSummary {
     /// Validates structural bounds and safe naming before indexing into cache.
     pub fn validate(&self) -> Result<(), Error> {
@@ -228,6 +306,7 @@ impl NodeTerminalSummary {
         {
             return Err(Error::Body("invalid terminal summary field"));
         }
+        validate_carrier_and_mode(&self.carrier, &self.control_mode)?;
         Ok(())
     }
 
@@ -239,6 +318,8 @@ impl NodeTerminalSummary {
             machine: Some(node_name.to_string()),
             name: self.name.clone(),
             origin: self.origin.clone(),
+            carrier: self.carrier.clone(),
+            control_mode: self.control_mode.clone(),
             state: self.state.clone(),
             cwd: self.cwd.clone(),
             title: self.title.clone(),
@@ -691,7 +772,8 @@ impl BridgeRpcResponse {
     }
 }
 
-/// Control-plane request to open a passive `observe: true` attach stream.
+/// Control-plane request to open a passive `observe: true` attach stream
+/// (or an explicit ephemeral interactive `ttyd` stream when `interactive` is true).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeAttachOpen {
@@ -705,6 +787,9 @@ pub struct BridgeAttachOpen {
     pub cols: u16,
     /// Observer hint row height (never alters remote PTY size under `observe: true`).
     pub rows: u16,
+    /// Explicit ephemeral interactive `ttyd` stream flag (`false` = strictly passive observe).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interactive: bool,
 }
 
 impl BridgeAttachOpen {
@@ -862,12 +947,12 @@ pub fn encode_bridge_frame(frame: &BridgeFrame) -> Result<Vec<u8>, Error> {
 }
 
 /// Decoded binary WebSocket bridge frame carrying one `herdr-core` channel
-/// payload (`WIRE_DATA`, `WIRE_CREDIT`, `WIRE_CLOSE`, or `WIRE_RESIZE`).
+/// payload (`WIRE_DATA`, `WIRE_CREDIT`, `WIRE_CLOSE`, `WIRE_RESIZE`, or `WIRE_INPUT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedBinaryFrame<'a> {
     /// Validated ASCII attach stream identifier.
     pub stream_id: &'a str,
-    /// `herdr-core` wire frame type (`WIRE_DATA..=WIRE_RESIZE`).
+    /// Wire frame type (`WIRE_DATA..=WIRE_INPUT`).
     pub wire_type: u8,
     /// Raw payload bytes belonging to that wire frame.
     pub payload: &'a [u8],
@@ -880,11 +965,14 @@ pub fn encode_binary_frame(
     wire_type: u8,
     payload: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    if !is_safe_stream_id(stream_id) || wire_type > WIRE_RESIZE {
+    if !is_safe_stream_id(stream_id) || wire_type > WIRE_INPUT {
         return Err(Error::Body("invalid binary bridge header"));
     }
     if (wire_type == WIRE_CREDIT || wire_type == WIRE_RESIZE) && payload.len() != 4 {
         return Err(Error::Body("invalid binary bridge control length"));
+    }
+    if wire_type == WIRE_INPUT && payload.is_empty() {
+        return Err(Error::Body("empty binary input payload"));
     }
     let id_bytes = stream_id.as_bytes();
     let total = 3usize
@@ -921,12 +1009,15 @@ pub fn decode_binary_frame(bytes: &[u8]) -> Result<DecodedBinaryFrame<'_>, Error
         return Err(Error::Body("unsafe binary bridge stream_id"));
     }
     let wire_type = bytes[2 + id_len];
-    if wire_type > WIRE_RESIZE {
+    if wire_type > WIRE_INPUT {
         return Err(Error::Body("unknown binary bridge wire_type"));
     }
     let payload = &bytes[3 + id_len..];
     if (wire_type == WIRE_CREDIT || wire_type == WIRE_RESIZE) && payload.len() != 4 {
         return Err(Error::Body("invalid binary bridge control payload length"));
+    }
+    if wire_type == WIRE_INPUT && payload.is_empty() {
+        return Err(Error::Body("empty binary bridge input payload"));
     }
     Ok(DecodedBinaryFrame {
         stream_id,
@@ -987,6 +1078,8 @@ mod tests {
             local: local.to_string(),
             name: Some(local.to_string()),
             origin,
+            carrier: AgentCarrier::HerdrTerminal {},
+            control_mode: AgentControlMode::FullPty {},
             state: TerminalLiveState::Live { pid: Some(4242) },
             cwd: "/Users/flora/ws".to_string(),
             title: "Claude Code".to_string(),
@@ -1080,9 +1173,73 @@ mod tests {
             decode_binary_frame(&resize).unwrap().payload,
             &[120, 0, 40, 0]
         );
+        let input = encode_binary_frame("s1", WIRE_INPUT, b"ls\n").unwrap();
+        let dec_input = decode_binary_frame(&input).unwrap();
+        assert_eq!(dec_input.wire_type, WIRE_INPUT);
+        assert_eq!(dec_input.payload, b"ls\n");
+        assert!(encode_binary_frame("s1", WIRE_INPUT, b"").is_err());
         assert!(encode_binary_frame("s1", WIRE_RESIZE, &[120, 0]).is_err());
         assert!(encode_binary_frame("../bad", WIRE_DATA, b"x").is_err());
         assert!(decode_binary_frame(&[2, 2, b's', b'1', 0, b'x']).is_err());
+    }
+
+    #[test]
+    fn carrier_control_mode_and_interactive_attach_open_wire_contracts() {
+        let mut tmux = sample_summary("tmux-abc-p4", false);
+        tmux.carrier = AgentCarrier::TmuxPane {
+            socket: None,
+            pane_id: "%4".to_string(),
+            target: Some("hostcc:0.0".to_string()),
+        };
+        tmux.control_mode = AgentControlMode::ObserveWithTtyd {
+            target_kind: "tmux_attach".to_string(),
+        };
+        let inv = BridgeFrame::Inventory(TerminalInventoryPush {
+            seq: 2,
+            terminals: vec![tmux.clone()],
+        });
+        let raw = encode_bridge_frame(&inv).unwrap();
+        assert_eq!(parse_bridge_frame(&raw).unwrap(), inv);
+
+        let mut incompatible = tmux.clone();
+        incompatible.control_mode = AgentControlMode::FullPty {};
+        assert!(incompatible.validate().is_err());
+
+        let mut bad_link = tmux;
+        bad_link.carrier = AgentCarrier::T3Thread {
+            thread_id: "th1".to_string(),
+            link: Some("javascript:alert(1)".to_string()),
+        };
+        bad_link.control_mode = AgentControlMode::ObserveOnly { reason: None };
+        assert!(bad_link.validate().is_err());
+
+        let open_passive = BridgeFrame::AttachOpen(BridgeAttachOpen {
+            stream_id: "att_1".to_string(),
+            local: "t1".to_string(),
+            scope: BridgeScope::SpawnManagedOnly,
+            cols: 80,
+            rows: 24,
+            interactive: false,
+        });
+        let passive_json = std::str::from_utf8(&encode_bridge_frame(&open_passive).unwrap())
+            .unwrap()
+            .to_owned();
+        assert!(!passive_json.contains("interactive"));
+        assert_eq!(
+            parse_bridge_frame(passive_json.as_bytes()).unwrap(),
+            open_passive
+        );
+
+        let open_ttyd = BridgeFrame::AttachOpen(BridgeAttachOpen {
+            stream_id: "att_2".to_string(),
+            local: "tmux-abc-p4".to_string(),
+            scope: BridgeScope::All,
+            cols: 120,
+            rows: 40,
+            interactive: true,
+        });
+        let ttyd_raw = encode_bridge_frame(&open_ttyd).unwrap();
+        assert_eq!(parse_bridge_frame(&ttyd_raw).unwrap(), open_ttyd);
     }
 
     #[test]
@@ -1118,5 +1275,124 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    const GO_UNIVERSAL_WIRE_JSON: &str = r#"{
+        "kind": "inventory",
+        "seq": 9,
+        "terminals": [
+            {
+                "local": "tmux-default-p4",
+                "origin": {"kind": "external"},
+                "carrier": {"kind": "tmux_pane", "pane_id": "%4", "target": "hostcc:0.0"},
+                "control_mode": {"mode": "observe_with_ttyd", "target_kind": "tmux_attach"},
+                "state": {"state": "live", "pid": 80160},
+                "cwd": "/Users/flora/repo",
+                "title": "claude [hostcc:0.0]",
+                "argv": ["claude.exe"],
+                "labels": {},
+                "cols": 120,
+                "rows": 40,
+                "agent": "claude",
+                "agent_status": "working",
+                "session": {
+                    "path": "/Users/flora/.claude/projects/-Users-flora-repo/sess.jsonl",
+                    "format": "claude_jsonl",
+                    "method": "process_env_and_cwd",
+                    "confidence": "matched_metadata",
+                    "native_session_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "cwd": "/Users/flora/repo"
+                },
+                "telemetry": {
+                    "process_count": 2,
+                    "child_count": 1,
+                    "total_rss_kib": 123456,
+                    "active_command": "claude.exe",
+                    "discovery_status": {
+                        "status": "attached",
+                        "method": "process_env_and_cwd",
+                        "confidence": "matched_metadata"
+                    },
+                    "session_bytes": 4096,
+                    "session_mtime_ms": 1700000000000
+                },
+                "turn": 0,
+                "keep": false
+            },
+            {
+                "local": "t3-thr-1",
+                "origin": {"kind": "external"},
+                "carrier": {"kind": "t3_thread", "thread_id": "thr-1", "link": "https://app.t3.codes/threads/1"},
+                "control_mode": {"mode": "observe_only", "reason": "T3 Code thread"},
+                "state": {"state": "live", "pid": 88223},
+                "cwd": "",
+                "title": "Review repo",
+                "argv": ["t3-thread"],
+                "labels": {},
+                "cols": 80,
+                "rows": 24,
+                "agent": "gemini",
+                "agent_status": "working",
+                "telemetry": {
+                    "process_count": 1,
+                    "child_count": 0,
+                    "total_rss_kib": 0,
+                    "discovery_status": {"status": "remote_terminal_unscanned"}
+                },
+                "turn": 0,
+                "keep": false
+            },
+            {
+                "local": "proc-100-abcd",
+                "origin": {"kind": "external"},
+                "carrier": {"kind": "bare_process", "start_id": "darwin:1", "entrypoint": "cli"},
+                "control_mode": {"mode": "observe_only"},
+                "state": {"state": "live", "pid": 100},
+                "cwd": "/tmp",
+                "title": "codex",
+                "argv": ["codex"],
+                "labels": {},
+                "cols": 80,
+                "rows": 24,
+                "agent": "codex",
+                "agent_status": "idle",
+                "telemetry": {
+                    "process_count": 1,
+                    "child_count": 0,
+                    "total_rss_kib": 1024,
+                    "discovery_status": {"status": "no_matching_session_file", "scanned_roots": 0}
+                },
+                "turn": 0,
+                "keep": false
+            },
+            {
+                "local": "ctr-docker-1234-10",
+                "origin": {"kind": "external"},
+                "carrier": {"kind": "container_process", "runtime": "docker", "container": "dev"},
+                "control_mode": {"mode": "observe_only"},
+                "state": {"state": "live", "pid": 10},
+                "cwd": "",
+                "title": "gemini [docker:dev]",
+                "argv": ["gemini"],
+                "labels": {},
+                "cols": 80,
+                "rows": 24,
+                "agent": "gemini",
+                "agent_status": "unknown",
+                "turn": 0,
+                "keep": false
+            }
+        ]
+    }"#;
+
+    #[test]
+    fn parses_go_universal_discovery_wire_json_with_session_and_telemetry() {
+        let frame =
+            parse_bridge_frame(GO_UNIVERSAL_WIRE_JSON.as_bytes()).expect("Go wire JSON must decode");
+        let BridgeFrame::Inventory(inv) = frame else {
+            panic!("expected inventory frame");
+        };
+        assert_eq!(inv.terminals.len(), 4);
+        assert!(inv.validate().is_ok());
     }
 }

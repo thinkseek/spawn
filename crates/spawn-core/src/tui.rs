@@ -793,6 +793,112 @@ pub enum TerminalLiveState {
     },
 }
 
+/// Underlying execution or observation carrier hosting a discovered agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentCarrier {
+    /// Managed or unmanaged terminal hosted inside a local `herdr-core` socket.
+    HerdrTerminal {},
+    /// Pane hosted inside an external host `tmux` server.
+    TmuxPane {
+        /// Optional `tmux` server socket path (`None` for the default server).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        socket: Option<String>,
+        /// Native tmux pane identifier (e.g. `"%4"`).
+        pane_id: String,
+        /// Optional human-readable `session:window.pane` target label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
+    /// Thread managed by a local T3 Code server.
+    T3Thread {
+        /// T3 thread identifier.
+        thread_id: String,
+        /// Optional deep link URL for opening the thread in T3 Code.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<String>,
+    },
+    /// Unmanaged agent running directly as an OS process outside supported terminal muxes.
+    BareProcess {
+        /// OS process start-time token used for anti-PID-reuse verification.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_id: Option<String>,
+        /// Optional agent entrypoint classification (`cli`, `claude-desktop`, `bg`, ...).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entrypoint: Option<String>,
+    },
+    /// Unmanaged agent process detected inside a local container runtime.
+    ContainerProcess {
+        /// Container runtime (`docker` or `podman`).
+        runtime: String,
+        /// Container name or truncated identifier.
+        container: String,
+    },
+}
+
+/// Default [`AgentCarrier`] when wire payloads omit `carrier` (rolling-upgrade compatibility).
+#[must_use]
+pub fn default_agent_carrier() -> AgentCarrier {
+    AgentCarrier::HerdrTerminal {}
+}
+
+/// Control capabilities exposed for a discovered agent (never silently escalated).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentControlMode {
+    /// Full `herdr-core` PTY: passive observe, snapshots, and guarded text/key/interrupt actions.
+    FullPty {},
+    /// Strictly read-only observation (screenshots/transcript/status only; actions disabled).
+    ObserveOnly {
+        /// Optional machine/UI explanation of why interactive control is unavailable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Passive observation by default, plus on-demand ephemeral `ttyd` terminal attach for Owners.
+    ObserveWithTtyd {
+        /// Underlying attach target kind (currently `"tmux_attach"`).
+        target_kind: String,
+    },
+}
+
+/// Default [`AgentControlMode`] when wire payloads omit `control_mode` (rolling-upgrade compatibility).
+#[must_use]
+pub fn default_agent_control_mode() -> AgentControlMode {
+    AgentControlMode::FullPty {}
+}
+
+/// Validates that `(carrier, control_mode)` belongs to the closed legal subset.
+///
+/// Prevents invalid Cartesian combinations such as claiming `FullPty` for a
+/// bare OS process or `ObserveWithTtyd` for a T3 Code thread.
+pub fn validate_carrier_control_pair(
+    carrier: &AgentCarrier,
+    mode: &AgentControlMode,
+) -> Result<(), String> {
+    match (carrier, mode) {
+        (AgentCarrier::HerdrTerminal {}, AgentControlMode::FullPty {})
+        | (AgentCarrier::TmuxPane { .. }, AgentControlMode::ObserveOnly { .. })
+        | (
+            AgentCarrier::T3Thread { .. }
+            | AgentCarrier::BareProcess { .. }
+            | AgentCarrier::ContainerProcess { .. },
+            AgentControlMode::ObserveOnly { .. },
+        ) => Ok(()),
+        (AgentCarrier::TmuxPane { .. }, AgentControlMode::ObserveWithTtyd { target_kind }) => {
+            if target_kind == "tmux_attach" {
+                Ok(())
+            } else {
+                Err(format!(
+                    "unsupported ObserveWithTtyd target_kind for tmux_pane: {target_kind}"
+                ))
+            }
+        }
+        _ => Err(format!(
+            "incompatible carrier and control_mode combination: {carrier:?} with {mode:?}"
+        )),
+    }
+}
+
 /// Global terminal record discovered directly from `herdr-core` without label filtering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredTerminal {
@@ -804,6 +910,12 @@ pub struct DiscoveredTerminal {
     pub name: Option<String>,
     /// Whether this terminal is Spawn-managed or externally launched.
     pub origin: TerminalOrigin,
+    /// Underlying execution or observation carrier hosting this agent.
+    #[serde(default = "default_agent_carrier")]
+    pub carrier: AgentCarrier,
+    /// Explicit control capabilities exposed for this agent.
+    #[serde(default = "default_agent_control_mode")]
+    pub control_mode: AgentControlMode,
     /// Current runtime liveness state (with `pid` nested in `Live`).
     pub state: TerminalLiveState,
     /// Working directory of the terminal.
@@ -3521,5 +3633,109 @@ mod tests {
             fake_indented_only.dialog_guard().is_none(),
             "indented horizontal line inside command must not forge top border"
         );
+    }
+
+    #[test]
+    fn carrier_and_control_mode_reject_unknown_fields_and_illegal_pairs() {
+        assert!(
+            serde_json::from_str::<AgentCarrier>(r#"{"kind":"herdr_terminal","rogue":1}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<AgentControlMode>(r#"{"mode":"full_pty","rogue":1}"#).is_err()
+        );
+
+        let herdr = AgentCarrier::HerdrTerminal {};
+        let tmux = AgentCarrier::TmuxPane {
+            socket: None,
+            pane_id: "%4".to_string(),
+            target: Some("hostcc:0.0".to_string()),
+        };
+        let t3 = AgentCarrier::T3Thread {
+            thread_id: "th_1".to_string(),
+            link: Some("https://app.t3.codes/threads/1".to_string()),
+        };
+        let bare = AgentCarrier::BareProcess {
+            start_id: Some("12345".to_string()),
+            entrypoint: Some("cli".to_string()),
+        };
+        let ctr = AgentCarrier::ContainerProcess {
+            runtime: "docker".to_string(),
+            container: "devbox".to_string(),
+        };
+
+        assert!(validate_carrier_control_pair(&herdr, &AgentControlMode::FullPty {}).is_ok());
+        assert!(
+            validate_carrier_control_pair(
+                &tmux,
+                &AgentControlMode::ObserveWithTtyd {
+                    target_kind: "tmux_attach".to_string()
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_carrier_control_pair(&tmux, &AgentControlMode::ObserveOnly { reason: None })
+                .is_ok()
+        );
+        assert!(
+            validate_carrier_control_pair(&t3, &AgentControlMode::ObserveOnly { reason: None })
+                .is_ok()
+        );
+        assert!(
+            validate_carrier_control_pair(&bare, &AgentControlMode::ObserveOnly { reason: None })
+                .is_ok()
+        );
+        assert!(
+            validate_carrier_control_pair(&ctr, &AgentControlMode::ObserveOnly { reason: None })
+                .is_ok()
+        );
+
+        assert!(validate_carrier_control_pair(&herdr, &AgentControlMode::ObserveOnly { reason: None }).is_err());
+        assert!(validate_carrier_control_pair(&tmux, &AgentControlMode::FullPty {}).is_err());
+        assert!(
+            validate_carrier_control_pair(
+                &tmux,
+                &AgentControlMode::ObserveWithTtyd {
+                    target_kind: "ssh".to_string()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            validate_carrier_control_pair(
+                &t3,
+                &AgentControlMode::ObserveWithTtyd {
+                    target_kind: "tmux_attach".to_string()
+                }
+            )
+            .is_err()
+        );
+        assert!(validate_carrier_control_pair(&bare, &AgentControlMode::FullPty {}).is_err());
+        assert!(validate_carrier_control_pair(&ctr, &AgentControlMode::FullPty {}).is_err());
+    }
+
+    #[test]
+    fn legacy_discovered_terminal_defaults_carrier_and_control_mode() {
+        let legacy_json = r#"{
+            "address": "t1",
+            "machine": null,
+            "name": "dev",
+            "origin": { "kind": "external" },
+            "state": { "state": "live", "pid": 42 },
+            "cwd": "/tmp",
+            "title": "bash",
+            "argv": ["bash"],
+            "labels": {},
+            "cols": 80,
+            "rows": 24,
+            "agent": null,
+            "agent_status": "unknown",
+            "turn": 0,
+            "keep": false
+        }"#;
+        let parsed: DiscoveredTerminal =
+            serde_json::from_str(legacy_json).expect("legacy DiscoveredTerminal parses");
+        assert_eq!(parsed.carrier, AgentCarrier::HerdrTerminal {});
+        assert_eq!(parsed.control_mode, AgentControlMode::FullPty {});
     }
 }

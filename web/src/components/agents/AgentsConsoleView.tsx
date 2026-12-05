@@ -38,6 +38,7 @@ import {
   evaluateActionCapabilities,
   eventsDataFromState,
   freshQueueKey,
+  isFullPtyTerminal,
   isStaleSnapshotFetch,
   parseKeyChordList,
   parseStyledLine,
@@ -1053,6 +1054,8 @@ export function AgentsConsoleView({
     () => rawAgents.find((a) => a.address === selectedAddress) ?? null,
     [rawAgents, selectedAddress],
   );
+  const selectedFullPty = selectedSummary === null || isFullPtyTerminal(selectedSummary);
+  const composerReadOnly = isReadOnly || !selectedFullPty;
   const capabilities = useMemo(() => {
     const evaluated = evaluateActionCapabilities(
       role,
@@ -1292,6 +1295,7 @@ export function AgentsConsoleView({
    * only in the effect above, so a batch waiting its turn on the chain finds
    * nothing to send the moment the operator leaves. */
   const switchDirectKeyboard = (on: boolean) => {
+    if (on && !selectedFullPty) return;
     directKeyboardRef.current = on;
     if (!on) {
       directKeysRef.current = resetDirectKeyQueue(directKeysRef.current);
@@ -1299,6 +1303,15 @@ export function AgentsConsoleView({
     }
     setDirectKeyboard(on);
   };
+
+  useEffect(() => {
+    if (!selectedFullPty && directKeyboard) {
+      directKeyboardRef.current = false;
+      directKeysRef.current = resetDirectKeyQueue(directKeysRef.current);
+      setDirectKeyNotice(null);
+      setDirectKeyboard(false);
+    }
+  }, [selectedFullPty, directKeyboard]);
 
   // A notice fades by itself; no action result ever clears or replaces it.
   useEffect(() => {
@@ -1413,7 +1426,7 @@ export function AgentsConsoleView({
   };
 
   const handleSendText = async () => {
-    if (!selectedAddress || actionSubmitting) return;
+    if (!selectedAddress || actionSubmitting || composerReadOnly) return;
     const targetAddress = selectedAddress;
     const text = textDraft.text;
     const draftVersion = textDraft.version();
@@ -1460,7 +1473,7 @@ export function AgentsConsoleView({
   };
 
   const sendGuardedChords = (keys: string[], taken?: () => void) => {
-    if (!selectedAddress || actionSubmitting) return;
+    if (!selectedAddress || actionSubmitting || composerReadOnly) return;
     void dispatchAction(
       selectedAddress,
       (fresh) => buildSendKeysAction({ keys, useGuard: true, capabilities: fresh }),
@@ -1475,7 +1488,7 @@ export function AgentsConsoleView({
    * a reload/poll that moved the menu before the action's turn refuses with
    * no POST instead of answering the new screen with the old chords. */
   const handleChoiceClick = (choice: TuiChoice) => {
-    if (!selectedAddress || actionSubmitting || isReadOnly) return;
+    if (!selectedAddress || actionSubmitting || composerReadOnly) return;
     const targetAddress = selectedAddress;
     const clickedSnapshot =
       activeSnapshot !== null && activeSnapshot.address === targetAddress
@@ -1513,7 +1526,7 @@ export function AgentsConsoleView({
   };
 
   const handleSendCustomChords = () => {
-    if (!selectedAddress || actionSubmitting) return;
+    if (!selectedAddress || actionSubmitting || composerReadOnly) return;
     const draftVersion = chordDraft.version();
     const parsed = parseKeyChordList(chordDraft.text);
     if (!parsed.ok) {
@@ -1531,7 +1544,7 @@ export function AgentsConsoleView({
     if (
       !selectedAddress ||
       actionSubmitting ||
-      isReadOnly ||
+      composerReadOnly ||
       capabilities.terminalExited
     ) {
       return;
@@ -1700,7 +1713,7 @@ export function AgentsConsoleView({
   };
 
   const handleQueueDispatch = async () => {
-    if (!selectedAddress || queueSubmitting || isReadOnly) return;
+    if (!selectedAddress || queueSubmitting || composerReadOnly) return;
     const targetAddress = selectedAddress;
     // The unified Send only reaches the queue handler for a queue-backed
     // intent; `direct` routes to handleSendText. The ternary keeps the mapping
@@ -2279,7 +2292,16 @@ export function AgentsConsoleView({
               <AgentComposerPanel
                 locale={locale}
                 selectedAddress={selectedAddress}
-                isReadOnly={isReadOnly}
+                isReadOnly={composerReadOnly}
+                readOnlyMessage={
+                  !selectedFullPty
+                    ? tr(
+                        locale,
+                        "外部观测终端（非 Herdr PTY）：不带审批/动作注入，仅支持观测（tmux 面板可开启临时 ttyd）。",
+                        "External observed agent (non-Herdr PTY): observe-only without action injection (tmux panes support ephemeral ttyd).",
+                      )
+                    : undefined
+                }
                 activeSnapshot={activeSnapshot}
                 capabilities={capabilities}
                 visibleActionState={visibleActionState}
@@ -2310,7 +2332,7 @@ export function AgentsConsoleView({
                 queue={
                   <AgentQueueList
                     locale={locale}
-                    isReadOnly={isReadOnly}
+                    isReadOnly={composerReadOnly}
                     capabilities={capabilities}
                     screenCheck={screenCheck}
                     open={queueOpen ?? (queueData?.items.length ?? 0) > 0}

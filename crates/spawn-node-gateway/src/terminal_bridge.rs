@@ -17,14 +17,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use sha1::{Digest as _, Sha1};
-use spawn_core::tui::{DiscoveredTerminal, TerminalOrigin};
+use spawn_core::tui::{AgentControlMode, DiscoveredTerminal, TerminalOrigin};
 use spawn_node_proto::terminal_bridge::{
     BridgeAttachClose, BridgeAttachCredit, BridgeAttachOpen, BridgeAttachReady, BridgeFrame,
     BridgeRpcCommand, BridgeRpcError, BridgeRpcRequest, BridgeRpcResult, BridgeScope,
     BridgeSnapshotRequest, INVENTORY_TTL_SECS, MAX_BRIDGE_WS_PAYLOAD, NodeTerminalSummary,
-    RemoteRawSnapshot, WIRE_CLOSE, WIRE_CREDIT, WIRE_DATA, WIRE_RESIZE, decode_binary_frame,
-    encode_bridge_frame, is_safe_local_terminal, is_safe_node_name, is_safe_stream_id,
-    parse_bridge_frame,
+    RemoteRawSnapshot, WIRE_CLOSE, WIRE_CREDIT, WIRE_DATA, WIRE_INPUT, WIRE_RESIZE,
+    decode_binary_frame, encode_binary_frame, encode_bridge_frame, is_safe_local_terminal,
+    is_safe_node_name, is_safe_stream_id, parse_bridge_frame,
 };
 
 use crate::http::BridgeSocket;
@@ -274,6 +274,7 @@ pub struct PendingAttach {
     stream_id: String,
     /// Whether `herdr-core` emits `WIRE_RESIZE` frames for this passive observe stream.
     pub resize_notifications: bool,
+    interactive: bool,
     armed: bool,
 }
 
@@ -308,6 +309,7 @@ enum SessionCmd {
         stream_id: String,
         sock: Box<dyn BridgeSocket>,
         leftover: Vec<u8>,
+        interactive: bool,
     },
     CancelStream {
         stream_id: String,
@@ -946,6 +948,22 @@ impl TerminalBridge {
         out
     }
 
+    fn cached_terminal(&self, node_name: &str, local: &str) -> Option<NodeTerminalSummary> {
+        let max_age = Duration::from_secs(INVENTORY_TTL_SECS);
+        let reg = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let sess = reg.sessions_by_name.get(node_name)?;
+        let entry = reg.inventories.get(node_name)?;
+        if entry.session_id == sess.session_id && entry.updated_at.elapsed() <= max_age {
+            entry.terminals.iter().find(|t| t.local == local).cloned()
+        } else {
+            None
+        }
+    }
+
     /// Enforces cached `SpawnManagedOnly` inventory guard early if known before RPC.
     fn precheck_scope(
         &self,
@@ -956,17 +974,7 @@ impl TerminalBridge {
         if scope == BridgeScope::All {
             return Ok(());
         }
-        let max_age = Duration::from_secs(INVENTORY_TTL_SECS);
-        let reg = self
-            .inner
-            .registry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(sess) = reg.sessions_by_name.get(node_name)
-            && let Some(entry) = reg.inventories.get(node_name)
-            && entry.session_id == sess.session_id
-            && entry.updated_at.elapsed() <= max_age
-            && let Some(found) = entry.terminals.iter().find(|t| t.local == local)
+        if let Some(found) = self.cached_terminal(node_name, local)
             && !matches!(found.origin, TerminalOrigin::SpawnManaged { .. })
         {
             return Err(BridgeRpcError {
@@ -1133,6 +1141,15 @@ impl TerminalBridge {
             });
         }
         self.precheck_scope(node_name, local, scope)?;
+        if let Some(found) = self.cached_terminal(node_name, local)
+            && !matches!(found.control_mode, AgentControlMode::FullPty {})
+        {
+            return Err(BridgeRpcError {
+                status: 409,
+                kind: "read_only".to_string(),
+                message: "unmanaged agent is observe-only; actions are disabled".to_string(),
+            });
+        }
         let id = self.inner.next_ident("rpc_");
         let frame = BridgeFrame::RpcReq(BridgeRpcRequest {
             id: id.clone(),
@@ -1151,8 +1168,9 @@ impl TerminalBridge {
         }
     }
 
-    /// Opens and verifies a passive `observe: true` remote attach stream BEFORE
-    /// writing HTTP `101 Switching Protocols` to the admin caller.
+    /// Opens and verifies a passive observe (or Owner interactive ttyd) remote
+    /// attach stream BEFORE writing HTTP `101 Switching Protocols` to the admin caller.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_attach(
         &self,
         node_name: &str,
@@ -1160,6 +1178,7 @@ impl TerminalBridge {
         scope: BridgeScope,
         cols: u16,
         rows: u16,
+        interactive: bool,
         timeout: Duration,
     ) -> Result<PendingAttach, BridgeRpcError> {
         if !is_safe_node_name(node_name) || !is_safe_local_terminal(local) {
@@ -1168,6 +1187,24 @@ impl TerminalBridge {
                 kind: "invalid_params".to_string(),
                 message: "invalid attach address".to_string(),
             });
+        }
+        if interactive {
+            if scope != BridgeScope::All {
+                return Err(BridgeRpcError {
+                    status: 403,
+                    kind: "forbidden_external".to_string(),
+                    message: "interactive ttyd requires full owner access".to_string(),
+                });
+            }
+            if let Some(found) = self.cached_terminal(node_name, local)
+                && !matches!(found.control_mode, AgentControlMode::ObserveWithTtyd { .. })
+            {
+                return Err(BridgeRpcError {
+                    status: 409,
+                    kind: "unsupported_interactive".to_string(),
+                    message: "terminal does not support ephemeral interactive ttyd".to_string(),
+                });
+            }
         }
         self.precheck_scope(node_name, local, scope)?;
         let Some(session) = self.inner.current_session(node_name) else {
@@ -1184,6 +1221,7 @@ impl TerminalBridge {
             scope,
             cols,
             rows,
+            interactive,
         });
         let cancel_on_session = |reason: &str| {
             let _ = session.send_cmd(SessionCmd::CancelStream {
@@ -1222,6 +1260,7 @@ impl TerminalBridge {
             session,
             stream_id,
             resize_notifications: ready.resize_notifications,
+            interactive,
             armed: true,
         })
     }
@@ -1236,6 +1275,7 @@ impl TerminalBridge {
     ) {
         pending.armed = false;
         let stream_id = pending.stream_id.clone();
+        let interactive = pending.interactive;
         if socket.set_nonblocking(true).is_err() {
             let _ = socket.shutdown_both();
             let _ = pending.session.send_cmd(SessionCmd::CancelStream {
@@ -1263,6 +1303,7 @@ impl TerminalBridge {
             stream_id: stream_id.clone(),
             sock: socket,
             leftover,
+            interactive,
         }) {
             let _ = pending.session.send_cmd(SessionCmd::CancelStream {
                 stream_id,
@@ -1276,6 +1317,7 @@ struct RelayStream {
     sock: Box<dyn BridgeSocket>,
     admin_rx: Vec<u8>,
     admin_tx: VecDeque<u8>,
+    interactive: bool,
     close_after_flush: bool,
 }
 
@@ -1701,6 +1743,7 @@ impl NodeLoopState {
         stream_id: String,
         sock: Box<dyn BridgeSocket>,
         leftover: Vec<u8>,
+        interactive: bool,
     ) {
         let Some(buffered) = self.pending_streams.remove(&stream_id) else {
             let _ = sock.shutdown_both();
@@ -1718,6 +1761,7 @@ impl NodeLoopState {
             sock,
             admin_rx: leftover,
             admin_tx: VecDeque::new(),
+            interactive,
             close_after_flush: false,
         };
         for (wire_type, payload) in buffered {
@@ -1794,7 +1838,8 @@ impl NodeLoopState {
                     stream_id,
                     sock,
                     leftover,
-                } => self.activate_stream(stream_id, sock, leftover),
+                    interactive,
+                } => self.activate_stream(stream_id, sock, leftover, interactive),
                 SessionCmd::CancelStream { stream_id, reason } => {
                     self.pending_streams.remove(&stream_id);
                     if let Some(stream) = self.streams.remove(&stream_id) {
@@ -1843,6 +1888,25 @@ impl NodeLoopState {
                             stream_id: stream_id.to_string(),
                             bytes: credit,
                         }));
+                    }
+                }
+                WIRE_INPUT => {
+                    if !stream.interactive
+                        || payload.is_empty()
+                        || payload.len() > MAX_BRIDGE_WS_PAYLOAD.saturating_sub(256)
+                    {
+                        return Some("unsupported upstream frame from admin relay".to_string());
+                    }
+                    if let Ok(bin) = encode_binary_frame(stream_id, WIRE_INPUT, &payload) {
+                        self.enqueue_ws_frame(OPCODE_BINARY, &bin);
+                    }
+                }
+                WIRE_RESIZE => {
+                    if !stream.interactive || payload.len() != 4 {
+                        return Some("unsupported upstream frame from admin relay".to_string());
+                    }
+                    if let Ok(bin) = encode_binary_frame(stream_id, WIRE_RESIZE, &payload) {
+                        self.enqueue_ws_frame(OPCODE_BINARY, &bin);
                     }
                 }
                 WIRE_CLOSE => {
@@ -2151,7 +2215,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use spawn_core::port::AgentStatus;
-    use spawn_core::tui::TerminalLiveState;
+    use spawn_core::tui::{AgentCarrier, TerminalLiveState};
     use spawn_node_proto::terminal_bridge::{TerminalInventoryPush, encode_binary_frame};
 
     use super::*;
@@ -2212,6 +2276,8 @@ mod tests {
             local: local.to_string(),
             name: Some(local.to_string()),
             origin,
+            carrier: AgentCarrier::HerdrTerminal {},
+            control_mode: AgentControlMode::FullPty {},
             state: TerminalLiveState::Live { pid: Some(777) },
             cwd: "/ws".to_string(),
             title: "Claude".to_string(),
@@ -2384,6 +2450,7 @@ mod tests {
                 BridgeScope::SpawnManagedOnly,
                 80,
                 24,
+                false,
                 Duration::from_secs(2),
             )
             .unwrap();
@@ -2760,6 +2827,7 @@ mod tests {
                 BridgeScope::All,
                 80,
                 24,
+                false,
                 Duration::from_secs(2),
             )
             .unwrap();
@@ -3259,6 +3327,7 @@ mod tests {
                 BridgeScope::All,
                 80,
                 24,
+                false,
                 Duration::from_millis(15),
             ) else {
                 panic!("timed-out prepare_attach must return 504");
@@ -3273,6 +3342,7 @@ mod tests {
                 BridgeScope::All,
                 80,
                 24,
+                false,
                 Duration::from_secs(2),
             )
             .expect("timed-out pending_streams must not exhaust 32-stream cap");
@@ -3352,6 +3422,7 @@ mod tests {
                 BridgeScope::All,
                 80,
                 24,
+                false,
                 Duration::from_secs(2),
             )
             .unwrap();
@@ -3818,6 +3889,7 @@ mod tests {
                 BridgeScope::All,
                 80,
                 24,
+                false,
                 Duration::from_secs(2),
             )
             .unwrap();
@@ -3829,6 +3901,7 @@ mod tests {
                 BridgeScope::All,
                 80,
                 24,
+                false,
                 Duration::from_secs(2),
             )
             .unwrap();
@@ -3964,5 +4037,132 @@ mod tests {
             rest.is_empty(),
             "unexpected trailing bytes after Close(1001): {rest:?}"
         );
+    }
+
+    #[test]
+    fn non_full_pty_rpc_and_interactive_gates_fail_closed() {
+        let bridge = Arc::new(TerminalBridge::new());
+        let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
+        node_sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut tmux = sample_node_terminal("tmux-p4", false);
+        tmux.origin = TerminalOrigin::External;
+        tmux.carrier = AgentCarrier::TmuxPane {
+            socket: None,
+            pane_id: "%4".to_string(),
+            target: None,
+        };
+        tmux.control_mode = AgentControlMode::ObserveWithTtyd {
+            target_kind: "tmux_attach".to_string(),
+        };
+        let mut t3 = sample_node_terminal("t3-1", false);
+        t3.origin = TerminalOrigin::External;
+        t3.carrier = AgentCarrier::T3Thread {
+            thread_id: "t1".to_string(),
+            link: None,
+        };
+        t3.control_mode = AgentControlMode::ObserveOnly { reason: None };
+        let inv = BridgeFrame::Inventory(TerminalInventoryPush {
+            seq: 1,
+            terminals: vec![tmux, t3],
+        });
+        node_sock
+            .write_all(&mask_client_frame(OPCODE_TEXT, &encode_bridge_frame(&inv).unwrap()))
+            .unwrap();
+        bridge.attach_node(&"a".repeat(64), &"b".repeat(32), "orb", Box::new(gw_sock), Vec::new());
+        wait_for_marker(&bridge, "orb/tmux-p4");
+
+        let rpc_err = bridge
+            .rpc(
+                "orb",
+                "tmux-p4",
+                BridgeScope::All,
+                BridgeRpcCommand::Interrupt { timeout_ms: None },
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert_eq!((rpc_err.status, rpc_err.kind.as_str()), (409, "read_only"));
+
+        let scope_err = bridge
+            .prepare_attach(
+                "orb",
+                "tmux-p4",
+                BridgeScope::SpawnManagedOnly,
+                80,
+                24,
+                true,
+                Duration::from_secs(1),
+            )
+            .err()
+            .expect("must refuse interactive with narrow scope");
+        assert_eq!(scope_err.status, 403);
+
+        let unsup_err = bridge
+            .prepare_attach(
+                "orb",
+                "t3-1",
+                BridgeScope::All,
+                80,
+                24,
+                true,
+                Duration::from_secs(1),
+            )
+            .err()
+            .expect("must refuse interactive on ObserveOnly");
+        assert_eq!((unsup_err.status, unsup_err.kind.as_str()), (409, "unsupported_interactive"));
+        bridge.drain(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn interactive_relay_forwards_input_and_resize_and_passive_rejects_input() {
+        let bridge = Arc::new(TerminalBridge::new());
+        let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
+        node_sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        bridge.attach_node(&"a".repeat(64), &"b".repeat(32), "orb", Box::new(gw_sock), Vec::new());
+
+        let node_thread = thread::spawn(move || {
+            let mut got_input = None;
+            let mut saw_passive_close = false;
+            for _ in 0..8 {
+                let (op, bytes) = read_server_ws_frame(&mut node_sock);
+                if op == OPCODE_TEXT {
+                    match parse_bridge_frame(&bytes).unwrap() {
+                        BridgeFrame::AttachOpen(open) => {
+                            let ready = BridgeFrame::AttachReady(BridgeAttachReady {
+                                stream_id: open.stream_id,
+                                resize_notifications: open.interactive,
+                                error: None,
+                            });
+                            let enc = encode_bridge_frame(&ready).unwrap();
+                            node_sock.write_all(&mask_client_frame(OPCODE_TEXT, &enc)).unwrap();
+                        }
+                        BridgeFrame::AttachClose(_) => saw_passive_close = true,
+                        _ => {}
+                    }
+                } else if op == OPCODE_BINARY {
+                    let dec = decode_binary_frame(&bytes).unwrap();
+                    if dec.wire_type == WIRE_INPUT {
+                        got_input = Some(dec.payload.to_vec());
+                        break;
+                    }
+                }
+            }
+            (got_input, saw_passive_close)
+        });
+
+        let p_obs = bridge.prepare_attach("orb", "t1", BridgeScope::All, 80, 24, false, Duration::from_secs(2)).unwrap();
+        let (gw_obs, mut admin_obs) = UnixStream::pair().unwrap();
+        bridge.activate_attach(p_obs, Box::new(gw_obs), Vec::new());
+        admin_obs.write_all(&encode_herdr_wire(WIRE_INPUT, b"nope").unwrap()).unwrap();
+
+        let p_int = bridge.prepare_attach("orb", "t1", BridgeScope::All, 80, 24, true, Duration::from_secs(2)).unwrap();
+        let (gw_int, mut admin_int) = UnixStream::pair().unwrap();
+        bridge.activate_attach(p_int, Box::new(gw_int), Vec::new());
+        admin_int.write_all(&encode_herdr_wire(WIRE_RESIZE, &[100, 0, 40, 0]).unwrap()).unwrap();
+        admin_int.write_all(&encode_herdr_wire(WIRE_INPUT, b"pwd\n").unwrap()).unwrap();
+
+        let (got_input, saw_passive_close) = node_thread.join().unwrap();
+        assert!(saw_passive_close, "passive observe stream must reject WIRE_INPUT");
+        assert_eq!(got_input.as_deref(), Some(b"pwd\n".as_slice()));
+        bridge.drain(Duration::from_secs(1));
     }
 }

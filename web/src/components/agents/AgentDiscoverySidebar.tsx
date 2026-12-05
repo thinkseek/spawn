@@ -4,6 +4,8 @@ import { terminalMachine } from "../../agentAttach.ts";
 import type { ReadState, Roster, RosterAgent } from "../../agentRoster.ts";
 import {
   formatRssKib,
+  terminalCarrier,
+  terminalControlMode,
   visibleAgentsForRole,
   type DiscoveredTerminal,
 } from "../../agentRuntime.ts";
@@ -16,6 +18,8 @@ import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, chip, cx, tr } from "../ui";
 import { Badge, type BadgeTone } from "../ui/badge";
 import { Skeleton } from "../ui/skeleton";
 import {
+  carrierBadgeLabel,
+  controlModeBadge,
   terminalStatusPill,
   type OriginFilter,
 } from "./agentConsoleHelpers";
@@ -357,6 +361,8 @@ export function AgentDiscoverySidebar({
                   const selected = terminal.address === selectedAddress;
                   const status = terminalStatusPill(terminal, locale);
                   const machine = terminalMachine(terminal.address);
+                  const carrierLabel = carrierBadgeLabel(terminalCarrier(terminal));
+                  const modeBadge = controlModeBadge(terminalControlMode(terminal), locale);
                   return (
                     <li key={terminal.address} className="flex items-stretch gap-1">
                       <button
@@ -377,11 +383,14 @@ export function AgentDiscoverySidebar({
                             {terminal.address}
                           </span>
                           {machine && <Badge tone="info">{machine}</Badge>}
-                          {terminal.origin.kind === "spawn_managed" ? (
+                          {carrierLabel ? (
+                            <Badge tone="info">{carrierLabel}</Badge>
+                          ) : terminal.origin.kind === "spawn_managed" ? (
                             <Badge tone="purple">Spawn</Badge>
                           ) : (
                             <Badge tone="neutral">{tr(locale, "外部", "External")}</Badge>
                           )}
+                          {modeBadge && <Badge tone={modeBadge.tone}>{modeBadge.label}</Badge>}
                           <Badge
                             tone={status.tone}
                             dot
