@@ -1479,16 +1479,6 @@ fn build_code_graph_from_inventory(
     Ok((graph, build_ms))
 }
 
-/// The text of the in-scope source `rel`, or why it is not read. Never
-/// through a symlink (the link's own path passed the boundary, not its
-/// target's): the file itself and every directory on its way must be what
-/// the path says, it is opened with `O_NOFOLLOW`, and the size limit is
-/// checked on the opened file, then enforced while reading.
-#[cfg_attr(not(test), allow(dead_code))]
-fn read_source(canonical_root: &Path, rel: &str) -> Result<String, String> {
-    read_source_with_parents(canonical_root, rel, None)
-}
-
 fn read_source_with_parents(
     canonical_root: &Path,
     rel: &str,
