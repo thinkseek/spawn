@@ -8,8 +8,10 @@
 //!   create` of the candidate with the base as its prerequisite), the
 //!   `baseline_bundle` (a whole bundle of the base, cached per base), the
 //!   `controller_pack` (a deterministic pax tar archive of the controller's
-//!   `scripts/`, its scenarios directory and `web/package-lock.json`,
-//!   cached per controller and set) and the registry pack with its
+//!   `scripts/`, its scenarios directory and the controller web lockfile
+//!   `web/package-lock.json` (precedence) or `web/pnpm-lock.yaml`,
+//!   detected in the same order as `spawn-node/mirror/controller.go`
+//!   `detectWebLock`; cached per controller and set) and the registry pack with its
 //!   `registry-manifest.json` (`tree_sha256_v1` of `$CARGO_HOME/registry` and
 //!   `$CARGO_HOME/git`, cargo's lock files skipped).
 //! - **The grant's environment** ([`grant_env`]): [`gate::GATE_ENV`] and
@@ -1873,8 +1875,9 @@ impl Artifacts {
 
     /// A copy of what `file` reads (a descriptor its caller opened and
     /// checked, [`open_regular_within`]) as an artifact: what a node fetches
-    /// by a digest the job names, such as the controller's
-    /// `web/package-lock.json` for `requires.web_lock`. The bytes published
+    /// by a digest the job names, such as the controller's web lockfile
+    /// (`web/package-lock.json` or `web/pnpm-lock.yaml`, detected by
+    /// [`open_web_lock`]) for `requires.web_lock`. The bytes published
     /// are the ones that descriptor reads, never a path opened again, so
     /// nothing swapped in after the check is published instead.
     pub(super) fn put_open_copy(
@@ -2498,7 +2501,8 @@ impl Artifacts {
     /// The `controller_pack`: a deterministic pax tar archive (sorted names,
     /// mtime 0, owner and group 0) of the controller's `scripts/`, the scenario
     /// set `scenarios` under its place in the controller `scenarios_at` (e.g.
-    /// `rsi/scenarios`), `web/package-lock.json`, the gate slots under
+    /// `rsi/scenarios`), the web lockfile `web/package-lock.json` (precedence)
+    /// or `web/pnpm-lock.yaml`, the gate slots under
     /// `bin/` and `deploy/gate/pin-manifest.json` (when the controller
     /// revision carries them). Cached under `key` when one is given (built by
     /// [`controller_pack_key`] from every packed input).
@@ -2628,9 +2632,9 @@ impl Artifacts {
         }
         copy(scenarios, &stage.join(scenarios_at))?;
         members.push(scenarios_at.to_path_buf());
-        if let Some(mut lock) = open_regular_within(controller, &WEB_LOCK)? {
-            copy_open(&mut lock, &stage.join("web/package-lock.json"))?;
-            members.push(PathBuf::from("web/package-lock.json"));
+        if let Some((rel_path, mut lock)) = open_web_lock(controller)? {
+            copy_open(&mut lock, &stage.join(rel_path))?;
+            members.push(PathBuf::from(rel_path));
         }
         // Gate slots are staged from the exact whole-file byte buffers read
         // once by verify_controller_gate_inputs and hashed in that same pass;
@@ -2918,8 +2922,32 @@ const GATE_SLOTS: [GateSlot; 3] = [
 /// is part of the pack key.
 const GATE_PIN_MANIFEST: [&str; 3] = ["deploy", "gate", "pin-manifest.json"];
 
-/// The controller's web lockfile, as [`open_regular_within`] names it.
-const WEB_LOCK: [&str; 2] = ["web", "package-lock.json"];
+/// Supported controller web lockfiles, in the same precedence order as
+/// `spawn-node/mirror/controller.go` (`detectWebLock`).
+const WEB_LOCKS: [(&str, [&str; 2]); 2] = [
+    ("web/package-lock.json", ["web", "package-lock.json"]),
+    ("web/pnpm-lock.yaml", ["web", "pnpm-lock.yaml"]),
+];
+
+/// Open the controller's supported web lockfile in [`WEB_LOCKS`] precedence
+/// order, returning its controller-relative path label and the descriptor
+/// opened and checked by [`open_regular_within`]. The first candidate that is
+/// a regular file wins — `web/package-lock.json` before
+/// `web/pnpm-lock.yaml`, matching `spawn-node/mirror/controller.go`
+/// `detectWebLock`. A candidate that is present but cannot be opened as a
+/// regular file (a symlinked lockfile or `web/`, a directory/FIFO/socket at
+/// the path) is a fail-closed error immediately, even when a later
+/// candidate could be read; only a candidate that is simply absent
+/// (`Ok(None)`) advances to the next. `Ok(None)` when every candidate is
+/// absent.
+fn open_web_lock(controller: &Path) -> Result<Option<(&'static str, std::fs::File)>, String> {
+    for (rel_path, parts) in WEB_LOCKS {
+        if let Some(file) = open_regular_within(controller, &parts)? {
+            return Ok(Some((rel_path, file)));
+        }
+    }
+    Ok(None)
+}
 
 /// The operating system a packaged `bin/spawn-gate` was built for, read
 /// from its executable header.
@@ -3918,22 +3946,19 @@ fn assert_named_slots_match_pins(
     Ok(())
 }
 
-/// The sha256 of the controller's `web/package-lock.json`, when it has one
-/// ([`open_regular_within`]: a symlink is an error, never followed): what
-/// `requires.web_lock` names ([`Primary::requires_of`] publishes it).
+/// The sha256 of the controller's web lockfile in [`WEB_LOCKS`] precedence
+/// order (`web/package-lock.json` when present, else `web/pnpm-lock.yaml`),
+/// when it has one ([`open_web_lock`] and [`open_regular_within`]: a
+/// symlink is an error, never followed): what `requires.web_lock` names
+/// ([`Primary::requires_of`] publishes it).
 #[cfg(test)]
 pub(super) fn web_lock(controller: &Path) -> Result<Option<String>, String> {
-    let Some(mut file) = open_regular_within(controller, &WEB_LOCK)? else {
+    let Some((rel_path, mut file)) = open_web_lock(controller)? else {
         return Ok(None);
     };
     hash_reader(&mut file)
         .map(|(digest, _)| Some(digest))
-        .map_err(|error| {
-            format!(
-                "{}: {error}",
-                controller.join("web/package-lock.json").display()
-            )
-        })
+        .map_err(|error| format!("{}: {error}", controller.join(rel_path).display()))
 }
 
 /// The controller's `scripts/` when it is a directory (what is packed),
@@ -4126,14 +4151,17 @@ fn encode_controller_pack_key(inputs: &ControllerKeyInputs<'_>) -> Result<String
         &mut key,
         pack_tree_digest(scenarios, Path::new("scenarios"))?.as_bytes(),
     );
-    if let Some(mut lock) = open_regular_within(controller, &WEB_LOCK)? {
-        let shown = controller.join("web/package-lock.json");
+    if let Some((rel_path, mut lock)) = open_web_lock(controller)? {
+        let shown = controller.join(rel_path);
         let descriptor = key_descriptor_from_file(&mut lock, &shown)?;
         key_field(&mut key, b"web-lock:present");
+        // The relative path is part of the record: a swap between
+        // `web/package-lock.json` and `web/pnpm-lock.yaml` (even with
+        // identical bytes, mode and size) derives a different key.
         key_field(
             &mut key,
             format!(
-                "present\0{:o}\0{}\0{}",
+                "{rel_path}\0{:o}\0{}\0{}",
                 descriptor.mode, descriptor.size, descriptor.digest
             )
             .as_bytes(),
@@ -4193,8 +4221,10 @@ fn encode_controller_pack_key(inputs: &ControllerKeyInputs<'_>) -> Result<String
 /// digest of the controller's `scripts/` (kinds, modes, contents and link
 /// targets, walked in bytewise path order; absent marked as such), a digest
 /// of the `scenarios` tree (kinds, modes, contents and link targets), the
-/// mode, size and sha256 of `web/package-lock.json` (absent marked as such),
-/// the mode, size and sha256-or-absent of EACH of the three gate slots in
+/// detected web lockfile record — its controller-relative path
+/// (`web/package-lock.json` in precedence over `web/pnpm-lock.yaml`), mode,
+/// size and sha256 (absent marked as such) — the mode, size and
+/// sha256-or-absent of EACH of the three gate slots in
 /// [`GATE_SLOTS`] (`bin/spawn-gate`, `bin/spawn-gate-linux-x86_64`,
 /// `bin/spawn-gate-linux-aarch64`), and the mode, size and sha256-or-absent
 /// of `deploy/gate/pin-manifest.json`.
@@ -5747,7 +5777,8 @@ impl Primary {
     }
 
     /// What a node must hold for a gate of `controller`: the registry, the
-    /// gate's PostgreSQL, the web lockfile (published for the node to
+    /// gate's PostgreSQL, the web lockfile (`web/package-lock.json` with
+    /// precedence, else `web/pnpm-lock.yaml`; published for the node to
     /// fetch by its digest) and the toolchain, when the controller names
     /// them. The gate placement map is the one validated once by
     /// [`verify_controller_gate_inputs`] while packing and threaded in as
@@ -5767,9 +5798,11 @@ impl Primary {
             ("pg".to_string(), PG_MAJOR.to_string()),
         ]);
         // Read from one descriptor opened without following a link
-        // ([`open_regular_within`]): a symlinked lockfile, or one under a
-        // symlinked `web/`, fails the judging before any job is queued.
-        if let Some(mut lock) = open_regular_within(controller, &WEB_LOCK)? {
+        // ([`open_web_lock`] / [`open_regular_within`]): a symlinked
+        // lockfile, or one under a symlinked `web/`, fails the judging
+        // before any job is queued. The detected lockfile is published by
+        // its content digest under the stable `web_lock` requirement key.
+        if let Some((_, mut lock)) = open_web_lock(controller)? {
             let published = self.artifacts.put_open_copy(&mut lock, stopped)?;
             requires.insert("web_lock".to_string(), published.digest.hex().to_string());
         }
@@ -7538,7 +7571,11 @@ pub(super) mod tests {
             let scenarios = ctl.join("rsi/scenarios");
             let error = web_lock(ctl).expect_err(what);
             assert!(error.contains("symbolic link"), "{what}: {error}");
-            assert!(open_regular_within(ctl, &WEB_LOCK).is_err(), "{what}");
+            assert!(open_web_lock(ctl).is_err(), "{what}: open_web_lock");
+            assert!(
+                open_regular_within(ctl, &WEB_LOCKS[0].1).is_err(),
+                "{what}: the package-lock candidate"
+            );
             assert!(
                 controller_pack_key(ctl, CONTROLLER, &scenarios, at, "d").is_err(),
                 "{what}: no key"
@@ -7590,8 +7627,221 @@ pub(super) mod tests {
         std::fs::remove_file(ctl.join("web/package-lock.json")).unwrap();
         std::fs::create_dir(ctl.join("web/package-lock.json")).unwrap();
         assert!(
-            open_regular_within(&ctl, &WEB_LOCK)
+            open_regular_within(&ctl, &WEB_LOCKS[0].1)
                 .is_err_and(|error| error.contains("not a regular file"))
+        );
+        assert!(
+            open_web_lock(&ctl)
+                .expect_err("a directory at the package-lock path must fail closed")
+                .contains("not a regular file")
+        );
+
+        assert!(
+            !artifacts.path_of(&outside_digest).exists(),
+            "nothing from outside the controller published"
+        );
+    }
+
+    /// `web/pnpm-lock.yaml` is a first-class controller web lockfile: with
+    /// no `package-lock.json`, [`web_lock`] reports its SHA-256, the
+    /// `controller_pack` tar carries it at its real path with its bytes, and
+    /// [`controller_pack_key`] invalidates on edit, removal or a format swap
+    /// (the relative path is hashed even when bytes/mode/size match). When
+    /// both lockfiles exist, `package-lock.json` wins in the same precedence
+    /// order as `spawn-node/mirror/controller.go` `detectWebLock`.
+    #[test]
+    fn the_web_lock_detects_pnpm_packs_it_keys_it_and_package_lock_wins() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Scratch::new("web-pnpm-lock");
+        let ctl = controller(&dir.0);
+        let scenarios = ctl.join("rsi/scenarios");
+        let at = Path::new("rsi/scenarios");
+        let scenarios_digest = super::super::inputs::scenarios_sha256(&scenarios).unwrap();
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+
+        // The fixture ships web/package-lock.json; replace it with a
+        // pnpm lockfile only, with a fixed mode so the swap comparison is
+        // about the path record alone.
+        let pnpm_bytes = b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      react:\n        specifier: 18.3.1\n        version: 18.3.1\n";
+        let pnpm_path = ctl.join("web/pnpm-lock.yaml");
+        std::fs::remove_file(ctl.join("web/package-lock.json")).unwrap();
+        std::fs::write(&pnpm_path, pnpm_bytes).unwrap();
+        std::fs::set_permissions(&pnpm_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (pnpm_hex, pnpm_size) = hash_reader(&mut &pnpm_bytes[..]).unwrap();
+        assert_eq!(pnpm_hex.len(), 64);
+        assert_eq!(pnpm_size, pnpm_bytes.len() as u64);
+
+        // Detection reports the pnpm digest and its relative label.
+        assert_eq!(web_lock(&ctl).unwrap().as_deref(), Some(pnpm_hex.as_str()));
+        assert_eq!(
+            open_web_lock(&ctl).unwrap().map(|(rel, _)| rel),
+            Some("web/pnpm-lock.yaml")
+        );
+
+        // The pack carries the pnpm lock at its real path with the exact
+        // bytes and never invents the absent package-lock.
+        let pack = artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .unwrap()
+            .published;
+        let listing = tar_list(&artifacts.path_of(&pack.digest));
+        let packed = names(&listing);
+        assert!(
+            packed.contains(&"web/pnpm-lock.yaml".to_string()),
+            "the pnpm lock is packed: {listing:?}"
+        );
+        assert!(
+            !packed.contains(&"web/package-lock.json".to_string()),
+            "the absent package-lock is not packed: {listing:?}"
+        );
+        let extracted = Command::new("tar")
+            .args(["-xOf"])
+            .arg(artifacts.path_of(&pack.digest))
+            .arg("web/pnpm-lock.yaml")
+            .output()
+            .unwrap();
+        assert!(extracted.status.success());
+        assert_eq!(extracted.stdout, pnpm_bytes);
+
+        // The key covers the pnpm record and is deterministic.
+        let key_pnpm =
+            controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &scenarios_digest).unwrap();
+        assert_eq!(key_pnpm.len(), 64);
+        assert_eq!(
+            controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &scenarios_digest).unwrap(),
+            key_pnpm
+        );
+
+        // Editing the pnpm lock invalidates the key.
+        let edited = b"lockfileVersion: '9.0'\nimporters: {}\n";
+        std::fs::write(&pnpm_path, edited).unwrap();
+        let key_edited =
+            controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &scenarios_digest).unwrap();
+        assert_ne!(key_edited, key_pnpm);
+
+        // Removing the pnpm lock moves the web record to absent.
+        std::fs::remove_file(&pnpm_path).unwrap();
+        let key_absent =
+            controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &scenarios_digest).unwrap();
+        assert_ne!(key_absent, key_edited);
+        assert_ne!(key_absent, key_pnpm);
+        assert_eq!(web_lock(&ctl).unwrap(), None);
+
+        // Swapping the pnpm lock for a package-lock with the SAME bytes,
+        // mode and size changes the key anyway: the relative path is hashed.
+        let package_path = ctl.join("web/package-lock.json");
+        std::fs::write(&package_path, pnpm_bytes).unwrap();
+        std::fs::set_permissions(&package_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let key_swap =
+            controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &scenarios_digest).unwrap();
+        assert_ne!(
+            key_swap, key_pnpm,
+            "the lockfile format swap must invalidate the key"
+        );
+        assert_eq!(web_lock(&ctl).unwrap().as_deref(), Some(pnpm_hex.as_str()));
+        assert_eq!(
+            open_web_lock(&ctl).unwrap().map(|(rel, _)| rel),
+            Some("web/package-lock.json")
+        );
+        let swapped_pack = artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .unwrap()
+            .published;
+        let swapped_names = names(&tar_list(&artifacts.path_of(&swapped_pack.digest)));
+        assert!(swapped_names.contains(&"web/package-lock.json".to_string()));
+        assert!(!swapped_names.contains(&"web/pnpm-lock.yaml".to_string()));
+
+        // Precedence: with both lockfiles present, package-lock.json wins
+        // (its digest is reported and packed); the pnpm candidate is not
+        // opened for the key or pack, so the key is unchanged by adding it.
+        std::fs::write(&pnpm_path, b"lockfileVersion: '9.0'\nother: true\n").unwrap();
+        let key_both =
+            controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &scenarios_digest).unwrap();
+        assert_eq!(
+            key_both, key_swap,
+            "the precedence winner alone keys the pack"
+        );
+        assert_eq!(web_lock(&ctl).unwrap().as_deref(), Some(pnpm_hex.as_str()));
+        let both_pack = artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .unwrap()
+            .published;
+        let both_names = names(&tar_list(&artifacts.path_of(&both_pack.digest)));
+        assert!(both_names.contains(&"web/package-lock.json".to_string()));
+        assert!(
+            !both_names.contains(&"web/pnpm-lock.yaml".to_string()),
+            "only the precedence winner is packed: {both_names:?}"
+        );
+    }
+
+    /// The pnpm lock path is held to the same no-follow, fail-closed boundary
+    /// as package-lock: a symlinked `web/pnpm-lock.yaml`, a symlinked `web/`
+    /// and a directory at `web/pnpm-lock.yaml` all error from
+    /// [`open_web_lock`], [`web_lock`], the pack key and the pack, and the
+    /// bytes outside the controller are never published.
+    #[test]
+    fn a_pnpm_web_lock_symlink_or_directory_is_refused_never_followed() {
+        let dir = Scratch::new("web-pnpm-links");
+        let outside = dir.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = b"{\"lockfileVersion\":\"9\",\"outside\":true}\n";
+        std::fs::write(outside.join("pnpm-lock.yaml"), secret).unwrap();
+        let (outside_hex, _) = hash_reader(&mut &secret[..]).unwrap();
+        let outside_digest = Digest::parse(&format!("sha256:{outside_hex}")).unwrap();
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let at = Path::new("rsi/scenarios");
+
+        // A symlinked web/pnpm-lock.yaml, with no package-lock candidate.
+        let ctl = controller(&dir.0.join("pnpm-link"));
+        std::fs::remove_file(ctl.join("web/package-lock.json")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("pnpm-lock.yaml"),
+            ctl.join("web/pnpm-lock.yaml"),
+        )
+        .unwrap();
+        let error = open_web_lock(&ctl).expect_err("a symlinked pnpm lock must fail closed");
+        assert!(error.contains("symbolic link"), "{error}");
+        assert!(web_lock(&ctl).is_err());
+        let scenarios = ctl.join("rsi/scenarios");
+        assert!(
+            controller_pack_key(&ctl, CONTROLLER, &scenarios, at, "d").is_err(),
+            "a symlinked pnpm lock must fail the key"
+        );
+        assert!(
+            artifacts
+                .controller_pack(&ctl, &scenarios, at, None, &|| false)
+                .is_err(),
+            "a symlinked pnpm lock must fail the pack"
+        );
+
+        // A symlinked web/ directory: the first candidate's parent link.
+        let ctl = controller(&dir.0.join("web-link"));
+        std::fs::remove_dir_all(ctl.join("web")).unwrap();
+        std::os::unix::fs::symlink(&outside, ctl.join("web")).unwrap();
+        let error = open_web_lock(&ctl).expect_err("a symlinked web/ must fail closed");
+        assert!(error.contains("symbolic link"), "{error}");
+        assert!(web_lock(&ctl).is_err());
+        let scenarios = ctl.join("rsi/scenarios");
+        assert!(controller_pack_key(&ctl, CONTROLLER, &scenarios, at, "d").is_err());
+        assert!(
+            artifacts
+                .controller_pack(&ctl, &scenarios, at, None, &|| false)
+                .is_err()
+        );
+
+        // A directory (not a regular file) at web/pnpm-lock.yaml.
+        let ctl = controller(&dir.0.join("pnpm-dir"));
+        std::fs::remove_file(ctl.join("web/package-lock.json")).unwrap();
+        std::fs::create_dir(ctl.join("web/pnpm-lock.yaml")).unwrap();
+        let error = open_web_lock(&ctl).expect_err("a directory at the pnpm path must fail");
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(web_lock(&ctl).is_err());
+        let scenarios = ctl.join("rsi/scenarios");
+        assert!(controller_pack_key(&ctl, CONTROLLER, &scenarios, at, "d").is_err());
+        assert!(
+            artifacts
+                .controller_pack(&ctl, &scenarios, at, None, &|| false)
+                .is_err()
         );
 
         assert!(
@@ -10976,6 +11226,65 @@ pub(super) mod tests {
         assert_eq!(requires_again["os"], "linux");
         assert_eq!(requires_again["arch"], "x86_64");
         assert_eq!(requires_again["registry"], "registry.example");
+    }
+
+    /// `Primary::requires_of` publishes the detected web lockfile through the
+    /// artifact store and names its digest under the stable `web_lock` key:
+    /// a controller carrying only `web/pnpm-lock.yaml` yields
+    /// `requires["web_lock"]` equal to that file's SHA-256, and the published
+    /// artifact blob holds exactly the lockfile bytes. A symlinked pnpm lock
+    /// makes the same call fail closed before any requirement map is returned.
+    #[test]
+    fn primary_requires_of_publishes_the_detected_pnpm_web_lock_digest() {
+        let dir = Scratch::new("cr2-requires-pnpm-web-lock");
+        let ctl = controller(&dir.0);
+        let pnpm_bytes = b"lockfileVersion: '9.0'\nname: spawn-web\n";
+        let pnpm_path = ctl.join("web/pnpm-lock.yaml");
+        std::fs::remove_file(ctl.join("web/package-lock.json")).unwrap();
+        std::fs::write(&pnpm_path, pnpm_bytes).unwrap();
+        let expected_hex = hash_reader(&mut &pnpm_bytes[..]).unwrap().0;
+        assert_eq!(expected_hex.len(), 64);
+
+        let primary = Primary::new(
+            PrimarySettings {
+                fallback: Fallback::RemoteRequired,
+                believe_reject: false,
+                spool: Spool::Shared {
+                    artifacts: dir.0.join("artifacts"),
+                    results: dir.0.join("results"),
+                },
+                cargo_home: dir.0.join("cargo"),
+                queue_wait: Duration::from_millis(200),
+                every: Duration::from_millis(20),
+                limit: Duration::from_mins(1),
+            },
+            dir.0.join("work"),
+        );
+        let requires = primary
+            .requires_of(&ctl, "registry.example".to_string(), None, &|| false)
+            .unwrap();
+        assert_eq!(requires["web_lock"], expected_hex);
+        assert_eq!(requires["pg"], PG_MAJOR);
+        assert_eq!(requires["toolchain"], "1.95.0");
+
+        // The digest names the artifact the primary published; its bytes are
+        // exactly the pnpm lockfile the checked descriptor read.
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let digest = Digest::parse(&format!("sha256:{expected_hex}")).unwrap();
+        let blob = artifacts.path_of(&digest);
+        assert!(
+            blob.is_file(),
+            "the web lock artifact was published at {blob:?}"
+        );
+        assert_eq!(std::fs::read(&blob).unwrap(), pnpm_bytes);
+
+        // Fail closed on a symlinked pnpm lock in the production path too.
+        std::fs::remove_file(&pnpm_path).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", &pnpm_path).unwrap();
+        let error = primary
+            .requires_of(&ctl, "registry.example".to_string(), None, &|| false)
+            .expect_err("a symlinked pnpm lock must fail requires_of");
+        assert!(error.contains("symbolic link"), "{error}");
     }
 
     #[test]
