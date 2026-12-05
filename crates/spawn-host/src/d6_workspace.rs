@@ -6379,7 +6379,7 @@ fn validate_pin_worker_head_args<'a>(
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
     use spawn_cas::Tree;
 
@@ -9029,9 +9029,12 @@ MemAvailable:   2087943188 kB
 
     /// Ledger whose closure prefetch fails while the per-id batch succeeds, so
     /// the walk reaches `depth >= 2` and the prefetch error is the one
-    /// `is_ancestor` must ignore.
+    /// `is_ancestor` must ignore. `closure_calls` counts every
+    /// `reachable_snapshot_rows` invocation, so a test can prove the prefetch
+    /// actually ran.
     struct ClosureFailLedger {
         inner: InMemoryRefLedger,
+        closure_calls: AtomicUsize,
     }
 
     impl RefLedger for ClosureFailLedger {
@@ -9070,6 +9073,7 @@ MemAvailable:   2087943188 kB
             &self,
             _roots: &[Digest],
         ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+            self.closure_calls.fetch_add(1, Ordering::SeqCst);
             Err(D6StoreError::Ledger(
                 "transient reachable_snapshot_rows failure".to_string(),
             ))
@@ -9191,24 +9195,27 @@ MemAvailable:   2087943188 kB
         );
     }
 
-    /// At `depth >= 2` the optional closure prefetch fails. The chain is
-    /// entirely in CAS and a CAS-missing sibling is recorded in the ledger,
-    /// so the walk reaches the prefetch and ancestry is still `Ok(true)`.
+    /// At `depth >= 2` the optional closure prefetch fails while a CAS-missing
+    /// sibling is still on that level. The chain is in CAS, so ancestry is
+    /// `Ok(true)` and the prefetch error is ignored — and the counter proves
+    /// `reachable_snapshot_rows` was actually called.
     #[test]
     fn is_ancestor_ignores_closure_prefetch_error_when_cas_proves_ancestry() {
         let (scratch, cas, _ledger, _ws, _clock) = test_workspace();
         let tree = cas.cas().put_empty_tree().expect("empty tree");
         let ancestor = cas_only_commit(&cas, &tree, Vec::new(), "ancestor");
-        // Three generations past `ancestor`: the walk is at depth >= 2, where
-        // the closure prefetch runs, with a CAS-missing sibling still on the
-        // frontier so the prefetch is actually attempted.
+        // `desc -> [grandchild]` at depth 0, `grandchild -> [child, absent]`
+        // at depth 1, so the level at depth 2 is `[child, absent]`. `child`
+        // is in CAS and names `ancestor`; `absent` is not, so `cas_missing`
+        // is non-empty exactly when `depth >= 2` makes the prefetch fire.
         let child = cas_only_commit(&cas, &tree, vec![ancestor.clone()], "child");
-        let grandchild = cas_only_commit(&cas, &tree, vec![child], "grandchild");
         let absent = Digest::from_raw_sha256([0xef; 32]);
-        let desc = cas_only_commit(&cas, &tree, vec![grandchild, absent.clone()], "desc");
+        let grandchild = cas_only_commit(&cas, &tree, vec![child, absent.clone()], "grandchild");
+        let desc = cas_only_commit(&cas, &tree, vec![grandchild], "desc");
 
         let ledger = Arc::new(ClosureFailLedger {
             inner: InMemoryRefLedger::new(),
+            closure_calls: AtomicUsize::new(0),
         });
         ledger
             .record_snapshot(&absent, &GitOid::from_bytes([0; 20]), &tree, &[], "proj", 0)
@@ -9217,10 +9224,11 @@ MemAvailable:   2087943188 kB
             "proj",
             scratch.join("work-prefetch"),
             cas.clone(),
-            ledger,
+            ledger.clone(),
             crate::workspace_rules::DEFAULT_MAX_FILE_BYTES,
         );
 
         assert!(store.is_ancestor(&ancestor, &desc).expect("proved"));
+        assert_eq!(ledger.closure_calls.load(Ordering::SeqCst), 1);
     }
 }
