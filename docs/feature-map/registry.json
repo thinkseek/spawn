@@ -2108,6 +2108,8 @@
         "crates/spawn-core/src/coord/chain.rs",
         "crates/spawn-core/src/coord/classify.rs",
         "crates/spawn-core/src/coord/contract.rs",
+        "crates/spawn-core/src/coord/dag/mod.rs",
+        "crates/spawn-core/src/coord/dag/types.rs",
         "crates/spawn-core/src/coord/digest.rs",
         "crates/spawn-core/src/coord/drift.rs",
         "crates/spawn-core/src/coord/error.rs",
