@@ -292,10 +292,10 @@ reap_worker_trees() {
   if [ "${#ACTIVE_BG_STARTS[@]}" -gt 0 ]; then
     for pid in "${!ACTIVE_BG_STARTS[@]}"; do
       start=${ACTIVE_BG_STARTS[$pid]}
+      # Never pass unpinned bare PIDs: if spawn-time starttime could not be read,
+      # workers are still identified via SPAWN_RELEASE_WORKER_TOKEN in environ.
       if [ -n "$start" ]; then
         root_specs+=("${pid}:${start}")
-      else
-        root_specs+=("$pid")
       fi
     done
   fi
@@ -304,14 +304,11 @@ import os, signal, sys, time
 
 token = f"SPAWN_RELEASE_WORKER_TOKEN={sys.argv[1]}".encode()
 tracked = {}
-unpinned_roots = set()
 for raw in sys.argv[2:]:
     if ":" in raw:
         p_str, s_str = raw.split(":", 1)
         if p_str.isdigit() and s_str:
             tracked[int(p_str)] = s_str.encode()
-    elif raw.isdigit():
-        unpinned_roots.add(int(raw))
 my_pid = os.getpid()
 my_uid = os.getuid()
 
@@ -330,7 +327,7 @@ def proc_info(pid):
     except (OSError, IndexError, ValueError):
         return None
 
-def find_targets(tracked, initial_roots):
+def find_targets(tracked):
     children = {}
     tagged = set()
     all_pids = {}
@@ -363,8 +360,6 @@ def find_targets(tracked, initial_roots):
         if all_pids.get(p) != tracked[p]:
             del tracked[p]
     seed = set(tracked) | (tagged & set(all_pids))
-    if initial_roots:
-        seed |= initial_roots & set(all_pids)
     targets = set(seed)
     stack = list(targets)
     while stack:
@@ -388,22 +383,21 @@ def send_sig(pids, sig, tracked):
         except OSError:
             pass
 
-targets = find_targets(tracked, unpinned_roots)
-unpinned_roots.clear()
+targets = find_targets(tracked)
 if not targets:
     raise SystemExit(0)
 send_sig(targets, signal.SIGTERM, tracked)
 deadline = time.monotonic() + 3.0
 while time.monotonic() < deadline:
-    alive = find_targets(tracked, None)
+    alive = find_targets(tracked)
     if not alive:
         raise SystemExit(0)
     time.sleep(0.05)
-alive = find_targets(tracked, None)
+alive = find_targets(tracked)
 if alive:
     send_sig(alive, signal.SIGKILL, tracked)
     deadline2 = time.monotonic() + 2.0
-    while time.monotonic() < deadline2 and find_targets(tracked, None):
+    while time.monotonic() < deadline2 and find_targets(tracked):
         time.sleep(0.05)
 PYEOF
   if [ "${#ACTIVE_BG_STARTS[@]}" -gt 0 ]; then
@@ -500,12 +494,19 @@ import os, re, sys
 
 token = sys.argv[1]
 args = sys.argv[2:]
-overrides = {}
+overrides = []
 idx = 0
 while idx < len(args) and "=" in args[idx] and not args[idx].startswith("/") and not args[idx].startswith("."):
-    k, v = args[idx].split("=", 1)
-    if k.replace("_", "").isalnum():
-        overrides[k] = v
+    raw = args[idx]
+    if "+=" in raw and raw.index("+=") < raw.index("="):
+        k, v = raw.split("+=", 1)
+        if k and k.replace("_", "").isalnum():
+            overrides.append(("append", k, v))
+            idx += 1
+            continue
+    k, v = raw.split("=", 1)
+    if k and k.replace("_", "").isalnum():
+        overrides.append(("set", k, v))
         idx += 1
     else:
         break
@@ -523,8 +524,9 @@ exact_allow = {
 }
 proxy_vars = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
 prefix_allow = ("LC_", "XDG_", "CARGO_", "RUSTUP_", "CC_", "CXX_", "AR_", "ZIG_")
-secret_markers = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "API_KEY", "APIKEY", "PRIVATE_KEY", "COOKIE")
-url_userinfo_re = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s]*@")
+secret_markers = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH")
+# Match embedded userinfo strictly inside URL authority (before '/', '?', or '#').
+url_userinfo_re = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s?#]*@")
 
 clean = {}
 for k, v in os.environ.items():
@@ -539,7 +541,15 @@ for k, v in os.environ.items():
         # Never forward URLs carrying embedded userinfo (e.g. private registry indexes).
         if not url_userinfo_re.search(v):
             clean[k] = v
-clean.update(overrides)
+
+for op, k, v in overrides:
+    if url_userinfo_re.search(v):
+        continue
+    if op == "append":
+        prev = clean.get(k, "")
+        clean[k] = f"{prev} {v}" if prev else v
+    else:
+        clean[k] = v
 clean["SPAWN_RELEASE_WORKER_TOKEN"] = token
 os.execvpe(cmd[0], cmd, clean)
 PYEOF
@@ -912,9 +922,7 @@ build_rust_target() {
       )
     fi
   elif [ -n "$bundled_lld_dir" ]; then
-    local rf="${RUSTFLAGS:-}"
-    rf="${rf:+$rf }-C link-arg=-fuse-ld=lld -C link-arg=-B$bundled_lld_dir"
-    env_args+=("RUSTFLAGS=$rf")
+    env_args+=("RUSTFLAGS+=-C link-arg=-fuse-ld=lld -C link-arg=-B$bundled_lld_dir")
   fi
 
   t0=$(now_ms)

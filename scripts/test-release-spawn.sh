@@ -21,7 +21,14 @@ out=""
 rc=0
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/test-release-spawn.XXXXXX")
+REAPER_TEST_PIDS=()
 cleanup() {
+  local p
+  if [ "${#REAPER_TEST_PIDS[@]}" -gt 0 ]; then
+    for p in "${REAPER_TEST_PIDS[@]}"; do
+      kill -9 "$p" 2>/dev/null || true
+    done
+  fi
   python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$tmp"
 }
 trap cleanup EXIT
@@ -269,12 +276,13 @@ done
 # Verify lock FD 9 was NOT leaked into cargo subprocess.
 fd9_open="no"
 if [ -e /proc/self/fd/9 ]; then fd9_open="yes"; fi
-printf 'cargo target=%s jobs=%s incr=%s lto=%s cgu=%s strip=%s sha=%s gh_token=%s cargo_proxy=%s https_proxy=%s reg_idx=%s fd9=%s rustflags=%s cc_arm=%s\n' \
+printf 'cargo target=%s jobs=%s incr=%s lto=%s cgu=%s strip=%s sha=%s gh_token=%s cargo_proxy=%s https_proxy=%s reg_idx=%s cookie_idx=%s fd9=%s rustflags=%s cc_arm=%s\n' \
   "\${target:-missing}" "\${CARGO_BUILD_JOBS:-}" "\${CARGO_INCREMENTAL:-}" \
   "\${CARGO_PROFILE_RELEASE_LTO:-}" "\${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-}" \
   "\${CARGO_PROFILE_RELEASE_STRIP:-}" "\${SPAWN_BUILD_SHA:-}" "\${GH_TOKEN:-}" \
   "\${CARGO_HTTP_PROXY:-}" "\${HTTPS_PROXY:-}" "\${CARGO_REGISTRIES_CORP_INDEX:-}" \
-  "\$fd9_open" "\${RUSTFLAGS:-}" "\${CC_aarch64_unknown_linux_gnu:-}" >> "$log_file"
+  "\${CARGO_REGISTRIES_COOKIE_INDEX:-}" "\$fd9_open" "\${RUSTFLAGS:-}" \
+  "\${CC_aarch64_unknown_linux_gnu:-}" >> "$log_file"
 
 out_dir="\$CARGO_TARGET_DIR/\$target/release"
 mkdir -p "\$out_dir"
@@ -485,6 +493,8 @@ out=$(GH_TOKEN="ghp_should_not_leak_to_builds" AWS_PROFILE="prod-secret" \
   HTTPS_PROXY="http://user:httpssecret@proxy.invalid:8080" \
   CARGO_HTTP_PROXY="http://user:cargoproxysecret@proxy.invalid:8080" \
   CARGO_REGISTRIES_CORP_INDEX="https://user:regsecret@registry.invalid/index" \
+  CARGO_REGISTRIES_COOKIE_INDEX="https://registry.example/index?contact=ops@example.com" \
+  RUSTFLAGS="https://user:rustflagsecret@evil.invalid/flag" \
   PATH="$fake_bin:$PATH" "$release_sh" \
   --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$out_fast" \
   --mode fast --targets "$build_targets" --jobs 16 --offline 2>&1)
@@ -493,8 +503,8 @@ set -e
 check "fast build exits 0 (including non-executable 0644 web-install.sh and historical commit without manifest script)" '[ "$rc" -eq 0 ]'
 check "fast build passes explicit --target, incremental=1, lto=off, cgu=64, strip=symbols, build_sha" \
   'grep -q "target=$host_triple jobs=.* incr=1 lto=off cgu=64 strip=symbols sha=$fixture_short12" "$log_file"'
-check "fast build strips GH_TOKEN/AWS_PROFILE/DB URLs/credentialed proxies across cargo, node, pnpm, and staging spawn" \
-  'grep -q "gh_token= cargo_proxy= https_proxy= reg_idx= fd9=no" "$log_file" && grep -q "spawn_exec gh_token= aws_profile= test_db= " "$log_file" && ! grep -q "ghp_should_not_leak\|prod-secret\|httpssecret\|cargoproxysecret\|regsecret" "$log_file"'
+check "fast build strips secrets/credentialed proxies/userinfo RUSTFLAGS while preserving clean COOKIE registry with query @" \
+  'grep -q "gh_token= cargo_proxy= https_proxy= reg_idx= cookie_idx=https://registry.example/index?contact=ops@example.com fd9=no" "$log_file" && grep -q "spawn_exec gh_token= aws_profile= test_db= " "$log_file" && ! grep -q "ghp_should_not_leak\|prod-secret\|httpssecret\|cargoproxysecret\|regsecret\|rustflagsecret" "$log_file"'
 check "web build runs through web-install.sh with pnpm-workspace.yaml" \
   'grep -q "pnpm .*workspace=yes gh_token= args=install --frozen-lockfile --offline --ignore-scripts" "$log_file"'
 check "fast build enables bundled lld on native target" \
@@ -545,9 +555,15 @@ fixture_sha2=$(git -C "$src_repo" rev-parse HEAD)
 fixture_short12_2=${fixture_sha2:0:12}
 : > "$log_file"
 out_warm="$tmp/out-warm"
-run_rel --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$out_warm" \
-  --mode fast --targets "$host_target" --jobs 8 --offline
+set +e
+out=$(RUSTFLAGS="-C debuginfo=0" PATH="$fake_bin:$PATH" "$release_sh" \
+  --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$out_warm" \
+  --mode fast --targets "$host_target" --jobs 8 --offline 2>&1)
+rc=$?
+set -e
 check "warm run exits 0 and reports web_hit=1" '[ "$rc" -eq 0 ] && printf "%s" "$out" | grep -q "web_hit=1"'
+check "warm run preserves clean inherited RUSTFLAGS alongside bundled lld" \
+  'grep -q "rustflags=-C debuginfo=0 -C link-arg=-fuse-ld=lld" "$log_file"'
 check "warm run resolves advancing HEAD commit instead of stale cache HEAD" \
   'grep -q "sha=$fixture_short12_2" "$log_file"'
 check "warm run skips pnpm on cached web tree" '! grep -q "^pnpm " "$log_file"'
@@ -614,6 +630,44 @@ run_rel --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$tmp/out-a
   --mode fast --targets "$host_target" --publish --repo "thinkseek/spawn" --tag "v0.1.0-api-500"
 check "publish fails closed on non-404 tag API error before cargo" \
   '[ "$rc" -eq 1 ] && ! grep -q "^cargo " "$log_file"'
+
+# 8. Reaper regression: kills reparented SIGTERM-ignoring worker descendants
+# while refusing to signal an unrelated process whose PID matches a stale
+# starttime or bare PID.
+reaper_py="$tmp/reaper.py"
+python3 - "$release_sh" "$reaper_py" <<'PYEOF'
+import pathlib, re, sys
+src = pathlib.Path(sys.argv[1]).read_text()
+m = re.search(r"reap_worker_trees\(\).*?<<'PYEOF' \|\| true\n(.*?)\nPYEOF", src, re.S)
+assert m, "reap_worker_trees python block not found"
+pathlib.Path(sys.argv[2]).write_text(m.group(1) + "\n")
+PYEOF
+
+sleep 60 &
+decoy_pid=$!
+REAPER_TEST_PIDS+=("$decoy_pid")
+
+reaper_tok="spawn-rel-test-$$"
+gc_pid_file="$tmp/gc.pid"
+SPAWN_RELEASE_WORKER_TOKEN="$reaper_tok" bash -c '
+  (
+    trap "" TERM
+    printf "%s" "$BASHPID" > "$1"
+    exec sleep 60
+  ) &
+' _ "$gc_pid_file"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  [ -s "$gc_pid_file" ] && break
+  sleep 0.05
+done
+gc_pid=$(cat "$gc_pid_file")
+REAPER_TEST_PIDS+=("$gc_pid")
+
+python3 "$reaper_py" "$reaper_tok" "${decoy_pid}:999999999999" "$decoy_pid"
+check "reaper SIGKILLs reparented SIGTERM-ignoring worker descendant" '! kill -0 "$gc_pid" 2>/dev/null'
+check "reaper spares unrelated process on mismatched starttime or bare PID" 'kill -0 "$decoy_pid" 2>/dev/null'
+kill -9 "$decoy_pid" 2>/dev/null || true
+wait "$decoy_pid" 2>/dev/null || true
 
 printf '\ntest-release-spawn: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
