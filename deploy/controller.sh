@@ -3,16 +3,28 @@
 # the gate, its scenarios, the objective backlog and the maintenance script.
 # Never the owner's checkout: an owner edit is live only after its deploy.
 #
-#   deploy/controller.sh build    <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]
+#   deploy/controller.sh build    <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>] [--gate-linux-x86_64 <p>] [--gate-linux-aarch64 <p>]
 #   deploy/controller.sh activate <name> <built-directory>
 #   deploy/controller.sh switch   <name> <commit>
-#   deploy/controller.sh update   <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]
+#   deploy/controller.sh update   <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>] [--gate-linux-x86_64 <p>] [--gate-linux-aarch64 <p>]
 #   deploy/controller.sh list     <name>
 #   deploy/controller.sh verify   <name>
 #   deploy/controller.sh gc       <name>
 #   deploy/controller.sh deps     <name> <git-dir> <commit>
 #   deploy/controller.sh deps-prune <name>
 #   deploy/controller.sh path     <name>
+#
+# The two --gate-linux-* flags are optional and may appear anywhere among the
+# positional arguments (and as --flag=value). Each names a strict regular
+# non-symlink executable installed at bin/spawn-gate-linux-<arch>; the fifth
+# positional <gate-bin> stays the legacy host-native slot bin/spawn-gate. A
+# build may supply any subset: legacy only (the historical single-slot
+# form, whose generation suffix is the legacy gate's SHA-256 prefix exactly
+# as before), or any platform slots (the generation suffix is then an
+# 8-hex content fingerprint of a labeled descriptor of EVERY supplied slot,
+# so a legacy-only and a dual-arch build of the same commit never share a
+# generation name, and the reuse predicate checks every requested slot: a
+# dual-arch request never reuses a generation missing one of its slots).
 #
 # Layout, in $SPAWN_LIVE/controllers (default ~/.local/share/spawn-rsi):
 #
@@ -25,16 +37,22 @@
 #                                  the SAME commit carrying a gate the primary
 #                                  does not already carry strictly (missing,
 #                                  non-executable, symlink or different
-#                                  bytes). It is named by the first 8 hex
-#                                  chars of the supplied gate's SHA-256. The
-#                                  primary is NEVER renamed, removed or
+#                                  bytes). For the legacy-only fifth-argument
+#                                  form <gate8> is the first 8 hex chars of the
+#                                  supplied gate's SHA-256 (unchanged); when any
+#                                  --gate-linux-* slot is supplied <gate8> is
+#                                  the first 8 hex of a labeled SHA-256
+#                                  descriptor covering all supplied slots
+#                                  (legacy + the two platform slots, with
+#                                  size/full hash/presence). The primary is
+#                                  NEVER renamed, removed or
 #                                  mutated by such a rebuild: it stays a
 #                                  complete read-only tree for every reader
 #                                  still on it (Codex R3 P1 #2);
 #   <name>-<commit>-<gate8>.g<N>/  collision/tamper fallback when the
 #                                  content-addressed name is already taken by
-#                                  a generation whose installed gate does not
-#                                  match the supplied one;
+#                                  a generation whose installed gate set does
+#                                  not match the supplied one;
 #   <name>                         symlink to the current generation: what
 #                                  everything live names (the integrator's
 #                                  SPAWN_GATE, the missions' --gate and
@@ -82,8 +100,12 @@
 # the current link matching it, then the newest surviving
 # <name>-<commit>-* generation (Codex R4 P1 #2b); update builds and activates
 # the printed directory.
-# list enumerates a name's generations with their role and gate hash; verify
-# checks the active generation's .controller and strict bin/spawn-gate; gc
+# list enumerates a name's generations with their role and gate hashes (the
+# legacy bin/spawn-gate SHA-16 plus, when present, the two
+# bin/spawn-gate-linux-<arch> slot hashes); verify checks the active
+# generation's .controller and every installed gate slot strictly (the
+# legacy slot and any present platform slot must be a regular non-symlink
+# executable) and prints each slot's full SHA-256; gc
 # runs the stale-pin prune plus the reference/holder/judging/pin-aware
 # pruning that switch/activate run.
 #
@@ -141,15 +163,22 @@
 # gate would judge with other dependencies than the commit names.
 #
 # [<gate-bin>], the optional fifth argument of build/update: the standalone
-# pinned-release `spawn-gate` binary this controller revision runs. When
-# non-empty it must be a regular executable file (`[ -f ] && [ -x ]`,
-# validated before any temporary directory is made); it is installed as
-# `bin/spawn-gate` with mode 0755 before the tree is made read-only, so
-# `set_mode a-w` leaves it 0555: read-only like every controller file, still
-# executable. The gate resolves `$gate_root/bin/spawn-gate` first, so a
-# deployed controller and an unpacked remote controller tarball both run the
-# exact supplied release bytes instead of a PATH lookup. A fourth argument of
-# `""` keeps the no-web-node-modules form while passing the gate as the fifth.
+# pinned-release `spawn-gate` binary this controller revision runs as the
+# legacy host-native slot `bin/spawn-gate`. When non-empty it must be a
+# regular, NON-SYMLINK executable file (`[ ! -L ] && [ -f ] && [ -x ]`,
+# validated before any temporary directory is made); it is installed with
+# mode 0755 before the tree is made read-only, so `set_mode a-w` leaves it
+# 0555: read-only like every controller file, still executable. The optional
+# `--gate-linux-x86_64 <p>` and `--gate-linux-aarch64 <p>` flags supply the
+# two explicit architecture slots `bin/spawn-gate-linux-x86_64` and
+# `bin/spawn-gate-linux-aarch64`, validated and installed the same way.
+# scripts/rsi/gate-bin.sh resolves the slot matching the running kernel
+# FIRST (so an aarch64 node runs the aarch64 asset, never the x86_64 legacy
+# binary) and falls back to bin/spawn-gate only when the platform slot is
+# absent; a present-but-invalid platform slot fails closed. A fourth
+# argument of `""` keeps the no-web-node-modules form while passing the gate
+# as the fifth. deploy/deploy.sh stages all three slots (auto host-native
+# legacy plus both explicit platforms) and passes them together.
 #
 # One build or switch per name at a time (flock on controllers/.<name>.lock).
 set -euo pipefail
@@ -172,7 +201,55 @@ deps=$live/deps
 # defaults to this process (whose marker is stale once the invocation exits).
 pin_pid=${SPAWN_CONTROLLER_PIN_PID:-$$}
 
-usage() { die "usage: deploy/controller.sh build|update <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>] | activate <name> <built-directory> | switch <name> <commit> | list <name> | verify <name> | gc <name> | deps <name> <git-dir> <commit> | deps-prune <name> | path <name>"; }
+usage() { die "usage: deploy/controller.sh build|update <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>] [--gate-linux-x86_64 <path>] [--gate-linux-aarch64 <path>] | activate <name> <built-directory> | switch <name> <commit> | list <name> | verify <name> | gc <name> | deps <name> <git-dir> <commit> | deps-prune <name> | path <name>"; }
+
+# parse_build_args: split build/update arguments into the five positional
+# slots (BUILD_POS array: name, git-dir, commit, web-node-modules, gate-bin)
+# and the two optional platform gate paths (OPT_GATE_X86_64 /
+# OPT_GATE_AARCH64 globals). The flags may be interspersed with the
+# positionals and accept both `--flag value` and `--flag=value`; `--` ends
+# option parsing. The positional arity (3..5) is checked by the dispatch.
+parse_build_args() {
+  BUILD_POS=()
+  OPT_GATE_X86_64=''
+  OPT_GATE_AARCH64=''
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --gate-linux-x86_64)
+        [ "$#" -ge 2 ] || die "--gate-linux-x86_64 requires a path"
+        OPT_GATE_X86_64=$2
+        shift 2
+        ;;
+      --gate-linux-x86_64=*)
+        OPT_GATE_X86_64="${1#--gate-linux-x86_64=}"
+        shift
+        ;;
+      --gate-linux-aarch64)
+        [ "$#" -ge 2 ] || die "--gate-linux-aarch64 requires a path"
+        OPT_GATE_AARCH64=$2
+        shift 2
+        ;;
+      --gate-linux-aarch64=*)
+        OPT_GATE_AARCH64="${1#--gate-linux-aarch64=}"
+        shift
+        ;;
+      --)
+        shift
+        while [ "$#" -gt 0 ]; do
+          BUILD_POS+=("$1")
+          shift
+        done
+        ;;
+      -*)
+        die "unknown build/update option: $1"
+        ;;
+      *)
+        BUILD_POS+=("$1")
+        shift
+        ;;
+    esac
+  done
+}
 
 valid_name() {
   [[ $1 =~ ^[a-z][a-z0-9-]*$ ]] || die "a controller name is lowercase letters, digits and dashes, not $1"
@@ -408,17 +485,104 @@ gate_sha() {
   sha256sum -- "$1" | awk '{print $1}'
 }
 
-# installed_gate_matches <final> <gate-bin>: the already-built controller's
-# bin/spawn-gate is a NON-symlink regular executable whose bytes are exactly
-# the supplied gate binary's. Returns 0 only on that strict hash match; a
-# missing gate, a symlink or other non-regular entry, a non-executable file
-# or any byte difference returns 1 so build rebuilds the revision.
+# installed_gate_matches <final> <gate-bin>: the legacy single-slot form of
+# installed_slot_matches — the already-built controller's bin/spawn-gate is a
+# NON-symlink regular executable whose bytes are exactly the supplied gate
+# binary's. Returns 0 only on that strict hash match; a missing gate, a
+# symlink or other non-regular entry, a non-executable file or any byte
+# difference returns 1 so build rebuilds the revision.
 installed_gate_matches() {
-  local final=$1 gate_bin=$2 installed=$1/bin/spawn-gate want have
+  local final=$1 gate_bin=$2
+  installed_slot_matches "$final" bin/spawn-gate "$gate_bin"
+}
+
+# gate_src_strict <path>: a build-supplied gate source must be a non-empty
+# ABSOLUTE? No — callers may pass relative paths as given on the command line
+# (the test harness passes absolute scratch paths, deploy.sh passes staged
+# absolute paths); the contract is a regular, NON-SYMLINK, executable file.
+# The installed slot is always an absolute $tmp path produced by install.
+gate_src_strict() {
+  local p=$1
+  [ -n "$p" ] && [ ! -L "$p" ] && [ -f "$p" ] && [ -x "$p" ]
+}
+
+# installed_slot_matches <generation> <slot-relative> <src>: the generation's
+# installed <slot-relative> (e.g. bin/spawn-gate-linux-aarch64) is a strict
+# regular executable whose bytes equal the supplied source.
+installed_slot_matches() {
+  local g=$1 rel=$2 src=$3
+  local installed=$g/$rel want have
   [ ! -L "$installed" ] && [ -f "$installed" ] && [ -x "$installed" ] || return 1
-  want=$(gate_sha "$gate_bin") || return 1
+  want=$(gate_sha "$src") || return 1
   have=$(gate_sha "$installed") || return 1
   [ -n "$want" ] && [ "$want" = "$have" ]
+}
+
+# gate_descriptor_slot <label> <slot-relative> <src>: one labeled line of the
+# gate-set fingerprint descriptor. A supplied source is hashed with its size;
+# an empty source is recorded as absent so the descriptor covers the exact
+# requested set (legacy-only vs. one-platform vs. dual-arch differ).
+gate_descriptor_slot() {
+  local label=$1 rel=$2 src=$3 sha size
+  if [ -z "$src" ]; then
+    printf '%s\t%s\tabsent\n' "$label" "$rel"
+    return 0
+  fi
+  sha=$(gate_sha "$src") || return 1
+  size=$(stat -c %s -- "$src" 2>/dev/null) || return 1
+  printf '%s\t%s\t%s\t%s\n' "$label" "$rel" "$size" "$sha"
+}
+
+# gate_request_fingerprint <legacy> <x86_64> <aarch64>: the 8-hex suffix of
+# a same-commit gate rebuild generation.
+#
+# Backward-compatible form: when NO platform slot is supplied (the historical
+# fifth-positional-only invocation), the suffix is exactly the legacy gate's
+# SHA-256 prefix — every pre-existing generation name and test contract is
+# byte-identical.
+#
+# Multi-arch form: when any --gate-linux-* flag is present, the suffix is an
+# 8-hex prefix of the SHA-256 over a versioned labeled descriptor of EVERY
+# requested slot (including absent ones), so a legacy-only build and a dual-arch
+# build of the same commit get distinct names, and changing any slot's bytes
+# or the requested set changes the generation.
+gate_request_fingerprint() {
+  local legacy=$1 x86=$2 arm=$3 fp
+  if [ -z "$x86" ] && [ -z "$arm" ]; then
+    gate_sha "$legacy" | awk '{ print substr($1,1,8) }'
+    return 0
+  fi
+  fp=$(
+    {
+      printf 'spawn-controller-gate-set-v1\n'
+      gate_descriptor_slot legacy bin/spawn-gate "$legacy"
+      gate_descriptor_slot x86_64 bin/spawn-gate-linux-x86_64 "$x86"
+      gate_descriptor_slot aarch64 bin/spawn-gate-linux-aarch64 "$arm"
+    } | sha256sum | awk '{ print substr($1,1,8) }'
+  ) || return 1
+  printf '%s\n' "$fp"
+}
+
+# gate_slot_summary <generation> <slot-relative>: the list/verify column
+# summary for one installed slot: `-` when absent, `symlink` for a symlink
+# (or other non-regular entry), `unreadable` when the hash fails, otherwise
+# the 16-hex SHA-256 prefix.
+gate_slot_summary() {
+  local g=$1 rel=$2
+  local p=$g/$rel sha
+  if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+    printf '%s\n' '-'
+    return 0
+  fi
+  if [ -L "$p" ] || [ ! -f "$p" ] || [ ! -x "$p" ]; then
+    printf '%s\n' symlink
+    return 0
+  fi
+  sha=$(gate_sha "$p" 2>/dev/null) || {
+    printf '%s\n' unreadable
+    return 0
+  }
+  printf '%s\n' "${sha:0:16}"
 }
 
 # path_occupied <path>: a generation name is already taken by any directory,
@@ -429,23 +593,26 @@ path_occupied() {
   [ -e "$1" ] || [ -L "$1" ]
 }
 
-# candidate_reusable <dir> <commit> <gate-bin>: the ONLY occupant a target
-# may resolve to is a COMPLETE read-only generation naming <commit> whose
-# installed gate exactly matches the request (generation_complete +
-# generation_gate_ok). A writable nonempty tree that merely carries matching
-# gate bytes and a .controller (a synthetic plant, a tampered/half-repaired
-# tree) is occupied but NOT reusable, so the allocator advances to .g<N>.
+# candidate_reusable <dir> <commit> <legacy-gate> <x86_64-gate> <aarch64-gate>:
+# the ONLY occupant a target may resolve to is a COMPLETE read-only generation
+# naming <commit> whose installed gate SET exactly matches the request
+# (generation_complete + generation_gate_ok). A writable nonempty tree that
+# merely carries matching gate bytes and a .controller (a synthetic plant, a
+# tampered/half-repaired tree) is occupied but NOT reusable, so the allocator
+# advances to .g<N>.
 candidate_reusable() {
-  local cand=$1 commit=$2 gate_bin=$3
-  generation_complete "$cand" "$commit" && generation_gate_ok "$cand" "$gate_bin"
+  local cand=$1 commit=$2 gate_legacy=$3 gate_x86=$4 gate_arm=$5
+  generation_complete "$cand" "$commit" &&
+    generation_gate_ok "$cand" "$gate_legacy" "$gate_x86" "$gate_arm"
 }
 
-# generation_target <name> <commit> <gate-bin>: the absolute directory a
-# same-commit gate rebuild publishes. The name is content-addressed by the
-# supplied gate's SHA-256 prefix (<name>-<commit>-<gate8>), so re-calling
-# build with the same commit and gate lands on the same generation and the
-# caller's strict match reuses it. When that name is occupied by anything
-# that is not a complete read-only matching generation (a hash-prefix
+# generation_target <name> <commit> <legacy-gate> <x86_64-gate> <aarch64-gate>:
+# the absolute directory a same-commit gate rebuild publishes. The name is
+# content-addressed by the requested gate set's fingerprint
+# (<name>-<commit>-<gate8>; legacy-only keeps the legacy SHA-256 prefix), so
+# re-calling build with the same commit and gate set lands on the same
+# generation and the strict match reuses it. When that name is occupied by
+# anything that is not a complete read-only matching generation (a hash-prefix
 # collision, a tampered/partial tree, or a WRITABLE plant with matching gate
 # bytes that the survivor scan already rejected), allocate a free
 # <gate8>.g<N> name instead; a matching read-only occupant is returned for
@@ -454,11 +621,11 @@ candidate_reusable() {
 # occupied suffixes is skipped until a reusable generation or a free name is
 # found.
 generation_target() {
-  local name=$1 commit=$2 gate_bin=$3 gate8 base cand n
-  gate8=$(gate_sha "$gate_bin") || die "cannot hash gate binary $gate_bin"
-  gate8=${gate8:0:8}
+  local name=$1 commit=$2 gate_legacy=$3 gate_x86=$4 gate_arm=$5 gate8 base cand n
+  gate8=$(gate_request_fingerprint "$gate_legacy" "$gate_x86" "$gate_arm") ||
+    die "cannot fingerprint the requested gate set"
   base=$dir/$name-$commit-$gate8
-  if candidate_reusable "$base" "$commit" "$gate_bin"; then
+  if candidate_reusable "$base" "$commit" "$gate_legacy" "$gate_x86" "$gate_arm"; then
     printf '%s\n' "$base"
     return
   fi
@@ -469,7 +636,7 @@ generation_target() {
   n=2
   while :; do
     cand=$base.g$n
-    if candidate_reusable "$cand" "$commit" "$gate_bin"; then
+    if candidate_reusable "$cand" "$commit" "$gate_legacy" "$gate_x86" "$gate_arm"; then
       printf '%s\n' "$cand"
       return
     fi
@@ -503,17 +670,28 @@ generation_complete() {
   generation_readonly "$g"
 }
 
-# generation_gate_ok <dir> <gate-bin>: for a non-empty supplied gate the
-# generation's installed gate must be the strict regular non-symlink
-# executable with exactly the supplied bytes (installed_gate_matches); for
-# an empty gate-bin (the 4-arg build form) any complete generation is a
-# valid reuse candidate.
+# generation_gate_ok <dir> <legacy-gate> <x86_64-gate> <aarch64-gate>: every
+# non-empty supplied gate source must match the generation's corresponding
+# strict installed slot (installed_slot_matches). An empty source means that
+# slot was not part of the request and is not checked; when ALL THREE are
+# empty (the 4-arg build form) any complete generation is a valid reuse
+# candidate. A dual-arch request therefore never reuses a generation missing
+# one of its requested slots.
 generation_gate_ok() {
-  local g=$1 gate_bin=$2
-  if [ -z "$gate_bin" ]; then
+  local g=$1 gate_legacy=$2 gate_x86=$3 gate_arm=$4
+  if [ -z "$gate_legacy$gate_x86$gate_arm" ]; then
     return 0
   fi
-  installed_gate_matches "$g" "$gate_bin"
+  if [ -n "$gate_legacy" ] && ! installed_slot_matches "$g" bin/spawn-gate "$gate_legacy"; then
+    return 1
+  fi
+  if [ -n "$gate_x86" ] && ! installed_slot_matches "$g" bin/spawn-gate-linux-x86_64 "$gate_x86"; then
+    return 1
+  fi
+  if [ -n "$gate_arm" ] && ! installed_slot_matches "$g" bin/spawn-gate-linux-aarch64 "$gate_arm"; then
+    return 1
+  fi
+  return 0
 }
 
 # write_pin <generation-dir>: stamp a build->activate pin marker for the
@@ -610,9 +788,10 @@ mtime_ns() {
   fi
 }
 
-# find_surviving_generation <name> <commit> <gate-bin>: print the basename of
-# the best surviving complete read-only generation of <commit> that satisfies
-# the gate request, or nothing when none exists. Preference (Codex R4 P1 #2a):
+# find_surviving_generation <name> <commit> <legacy-gate> <x86_64-gate> <aarch64-gate>:
+# print the basename of the best surviving complete read-only generation of
+# <commit> that satisfies the requested gate SET, or nothing when none exists.
+# Preference (Codex R4 P1 #2a):
 #   1. the current <name> link target;
 #   2. the <name>.prev link target;
 #   3. the newest matching <name>-<commit> / <name>-<commit>-<gate8>[.g<N>]
@@ -622,18 +801,18 @@ mtime_ns() {
 # generation after the plain primary was pruned, instead of recreating the
 # primary.
 find_surviving_generation() {
-  local name=$1 commit=$2 gate_bin=$3
+  local name=$1 commit=$2 gate_legacy=$3 gate_x86=$4 gate_arm=$5
   local current="" prev="" base entry mt best="" best_mtime=0
   [ -L "$dir/$name" ] && current=$(readlink "$dir/$name")
   [ -L "$dir/$name.prev" ] && prev=$(readlink "$dir/$name.prev")
   if [ -n "$current" ] && generation_complete "$dir/$current" "$commit" &&
-    generation_gate_ok "$dir/$current" "$gate_bin"; then
+    generation_gate_ok "$dir/$current" "$gate_legacy" "$gate_x86" "$gate_arm"; then
     printf '%s\n' "$current"
     return 0
   fi
   if [ -n "$prev" ] && [ "$prev" != "$current" ] &&
     generation_complete "$dir/$prev" "$commit" &&
-    generation_gate_ok "$dir/$prev" "$gate_bin"; then
+    generation_gate_ok "$dir/$prev" "$gate_legacy" "$gate_x86" "$gate_arm"; then
     printf '%s\n' "$prev"
     return 0
   fi
@@ -645,7 +824,7 @@ find_surviving_generation() {
       continue
     fi
     generation_complete "$entry" "$commit" || continue
-    generation_gate_ok "$entry" "$gate_bin" || continue
+    generation_gate_ok "$entry" "$gate_legacy" "$gate_x86" "$gate_arm" || continue
     mt=$(mtime_ns "$entry")
     if [ "$mt" -ge "$best_mtime" ]; then
       best_mtime=$mt
@@ -657,23 +836,34 @@ find_surviving_generation() {
 }
 
 # newest_commit_generation <name> <commit>: the newest surviving complete
-# read-only <name>-<commit>-* gate generation (the switch resolver's last
-# resort after the exact primary and the current/previous links). Prints the
-# basename or nothing.
+# read-only <name>-<commit>-* generation (the switch resolver's last resort
+# after the exact primary and the current/previous links). It asks for no
+# gate match (all three gate sources empty), so any complete generation of
+# the commit qualifies. Prints the basename or nothing.
 newest_commit_generation() {
-  find_surviving_generation "$1" "$2" ""
+  find_surviving_generation "$1" "$2" "" "" ""
 }
 
-# build <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]: prints the directory.
+# build <name> <git-dir> <commit> [<web-node-modules>] [<legacy-gate-bin>]
+# (plus OPT_GATE_X86_64 / OPT_GATE_AARCH64 globals set by parse_build_args):
+# prints the published generation directory.
 build() {
   local name=$1 git_dir=$2 commit=$3 modules=${4-} gate_bin=${5-}
-  # Validate the optional gate binary before the lock, a temp directory or
-  # any archive work: a non-empty path must name a regular executable file.
-  # A directory, a missing path or a non-executable file is refused here so
-  # no half controller is ever assembled without its gate.
-  if [ -n "$gate_bin" ]; then
-    [ -f "$gate_bin" ] && [ -x "$gate_bin" ] ||
-      die "gate binary $gate_bin is not a regular executable file (fetch it with scripts/rsi/gate-fetch.sh spawn-gate and pass its path as the fifth argument)"
+  local gate_x86=${OPT_GATE_X86_64-} gate_arm=${OPT_GATE_AARCH64-}
+  # Validate every supplied gate source BEFORE the lock, a temp directory or
+  # any archive work: each non-empty path must name a regular, NON-SYMLINK,
+  # executable file (gate_src_strict). A directory, a missing path, a symlink
+  # or a non-executable file is refused here so no half controller is ever
+  # assembled without its gate. The fifth positional is the legacy host-native
+  # slot bin/spawn-gate; the two flags name the per-arch slots.
+  if [ -n "$gate_bin" ] && ! gate_src_strict "$gate_bin"; then
+    die "gate binary $gate_bin is not a regular executable file (it must be a regular, non-symlink, executable file; fetch it with scripts/rsi/gate-fetch.sh spawn-gate and pass its path as the fifth argument)"
+  fi
+  if [ -n "$gate_x86" ] && ! gate_src_strict "$gate_x86"; then
+    die "--gate-linux-x86_64 path $gate_x86 is not a regular executable file (it must be a regular, non-symlink, executable file fetched with scripts/rsi/gate-fetch.sh --platform linux-x86_64 spawn-gate)"
+  fi
+  if [ -n "$gate_arm" ] && ! gate_src_strict "$gate_arm"; then
+    die "--gate-linux-aarch64 path $gate_arm is not a regular executable file (it must be a regular, non-symlink, executable file fetched with scripts/rsi/gate-fetch.sh --platform linux-aarch64 spawn-gate)"
   fi
   valid_name "$name"
   commit=$(git --git-dir="$git_dir" rev-parse --verify --quiet "$commit^{commit}") ||
@@ -694,16 +884,22 @@ build() {
   # survives as current/previous; reusing it avoids recreating the primary
   # (and any duplicate/`.prev` rotation).
   local reused
-  reused=$(find_surviving_generation "$name" "$commit" "$gate_bin")
+  reused=$(find_surviving_generation "$name" "$commit" "$gate_bin" "$gate_x86" "$gate_arm")
   if [ -n "$reused" ]; then
-    if [ "$reused" = "$name-$commit" ]; then
-      if [ -n "$gate_bin" ]; then
-        say "$name-$commit is already built with the supplied bin/spawn-gate"
+    if [ -z "$gate_x86$gate_arm" ]; then
+      # Historical legacy-only wording, kept byte-stable for the suite's
+      # reuse assertions.
+      if [ "$reused" = "$name-$commit" ]; then
+        if [ -n "$gate_bin" ]; then
+          say "$name-$commit is already built with the supplied bin/spawn-gate"
+        else
+          say "$name-$commit is already built"
+        fi
       else
-        say "$name-$commit is already built"
+        say "$reused is already built with the supplied bin/spawn-gate"
       fi
     else
-      say "$reused is already built with the supplied bin/spawn-gate"
+      say "$reused is already built with the supplied gate set (bin/spawn-gate${gate_bin:+ legacy}${gate_x86:+ linux-x86_64}${gate_arm:+ linux-aarch64})"
     fi
     write_pin "$dir/$reused"
     printf '%s\n' "$dir/$reused"
@@ -717,18 +913,27 @@ build() {
   # P1 #3); the same fresh-generation path publishes a proper read-only tree
   # and leaves the anomalous directory untouched.
   if [ -f "$final/.controller" ] && [ "$(cat "$final/.controller")" = "$commit" ]; then
-    if [ -z "$gate_bin" ]; then
+    if [ -z "$gate_bin$gate_x86$gate_arm" ]; then
       die "$final has the commit's .controller but no read-only root to reuse: look at it and remove or repair it"
     fi
-    target=$(generation_target "$name" "$commit" "$gate_bin")
-    if [ -f "$target/.controller" ] && installed_gate_matches "$target" "$gate_bin" &&
+    target=$(generation_target "$name" "$commit" "$gate_bin" "$gate_x86" "$gate_arm")
+    if [ -f "$target/.controller" ] &&
+      generation_gate_ok "$target" "$gate_bin" "$gate_x86" "$gate_arm" &&
       generation_readonly "$target"; then
-      say "$(basename "$target") is already built with the supplied bin/spawn-gate"
+      if [ -z "$gate_x86$gate_arm" ]; then
+        say "$(basename "$target") is already built with the supplied bin/spawn-gate"
+      else
+        say "$(basename "$target") is already built with the supplied gate set"
+      fi
       write_pin "$target"
       printf '%s\n' "$target"
       return
     fi
-    say "$name-$commit exists but its bin/spawn-gate is missing, not a regular non-symlink executable, differs from the supplied gate, or its root is writable: publishing fresh generation $(basename "$target") while keeping $name-$commit intact"
+    if [ -z "$gate_x86$gate_arm" ]; then
+      say "$name-$commit exists but its bin/spawn-gate is missing, not a regular non-symlink executable, differs from the supplied gate, or its root is writable: publishing fresh generation $(basename "$target") while keeping $name-$commit intact"
+    else
+      say "$name-$commit exists but its installed gate set does not satisfy the request (a requested platform slot is missing, non-strict or differs, or its root is writable): publishing fresh generation $(basename "$target") while keeping $name-$commit intact"
+    fi
   else
     if [ -e "$final" ] || [ -L "$final" ]; then
       die "$final exists but is not a complete controller (no .controller naming $commit): look at it and remove it"
@@ -757,13 +962,26 @@ build() {
     [ ! -e "$tmp/web/node_modules" ] || die "$commit tracks web/node_modules"
     copy_modules "$modules" "$tmp/web/node_modules"
   fi
-  if [ -n "$gate_bin" ]; then
-    # The controller's gate, from the release build of this revision.
-    # install sets 0755 explicitly; the set_mode a-w pass below then makes
-    # it 0555 (read-only, executable) like every script in the tree.
+  if [ -n "$gate_bin$gate_x86$gate_arm" ]; then
+    # The controller's gate set, from the owner-pinned release assets (or
+    # test doubles). install sets 0755 explicitly; the set_mode a-w pass
+    # below then makes every slot 0555 (read-only, executable) like every
+    # script in the tree. The legacy fifth positional is the host-native
+    # bin/spawn-gate; the two flags add the closed per-arch slots the
+    # gate-bin.sh resolver prefers on the matching kernel.
     mkdir -p "$tmp/bin"
-    install -m 0755 -- "$gate_bin" "$tmp/bin/spawn-gate"
-    say "installed bin/spawn-gate from $gate_bin"
+    if [ -n "$gate_bin" ]; then
+      install -m 0755 -- "$gate_bin" "$tmp/bin/spawn-gate"
+      say "installed bin/spawn-gate from $gate_bin"
+    fi
+    if [ -n "$gate_x86" ]; then
+      install -m 0755 -- "$gate_x86" "$tmp/bin/spawn-gate-linux-x86_64"
+      say "installed bin/spawn-gate-linux-x86_64 from $gate_x86"
+    fi
+    if [ -n "$gate_arm" ]; then
+      install -m 0755 -- "$gate_arm" "$tmp/bin/spawn-gate-linux-aarch64"
+      say "installed bin/spawn-gate-linux-aarch64 from $gate_arm"
+    fi
   fi
   printf '%s\n' "$commit" >"$tmp/.controller"
   if [ -n "$sha" ]; then printf '%s\n' "$sha" >"$tmp/.deps"; fi
@@ -913,11 +1131,15 @@ cleanup() {
 }
 
 # list <name>: print every built generation of <name> as
-# "<role>\t<basename>\tcommit=<sha>\tgate=<sha16|-|symlink>". The commit is
-# read from .controller (written last by build); the 40-hex prefix of the
-# directory name is the fallback. Roles mark the current and previous links.
+# "<role>\t<basename>\tcommit=<sha>\tgate=<legacy-sha16|-|symlink>[;x86_64=<...>;aarch64=<...>]".
+# The commit is read from .controller (written last by build); the 40-hex
+# prefix of the directory name is the fallback. Roles mark the current and
+# previous links. The fourth tab field stays a single `gate=...` value with
+# the per-arch slot summaries appended after semicolons, so existing
+# four-field TSV consumers keep working.
 list_generations() {
   local name=$1 current="" prev="" entry base commit gate role found=0
+  local sum_x86 sum_arm
   valid_name "$name"
   [ -L "$dir/$name" ] && current=$(readlink "$dir/$name")
   [ -L "$dir/$name.prev" ] && prev=$(readlink "$dir/$name.prev")
@@ -941,33 +1163,51 @@ list_generations() {
     elif [ -f "$entry/bin/spawn-gate" ]; then
       gate=$(gate_sha "$entry/bin/spawn-gate" 2>/dev/null | cut -c1-16) || gate=unreadable
     fi
+    sum_x86=$(gate_slot_summary "$entry" bin/spawn-gate-linux-x86_64)
+    sum_arm=$(gate_slot_summary "$entry" bin/spawn-gate-linux-aarch64)
+    gate="$gate;x86_64=$sum_x86;aarch64=$sum_arm"
     printf '%s\t%s\tcommit=%s\tgate=%s\n' "$role" "$base" "$commit" "$gate"
   done
   [ "$found" = 1 ] || say "no generations for $name under $dir"
 }
 
 # verify <name>: fail unless the active symlink resolves to a complete built
-# generation whose .controller names a full commit and whose bin/spawn-gate,
-# when the generation carries one, is the strict non-symlink regular
-# executable the installer creates. The 4-arg build form (no gate) is valid.
+# generation whose .controller names a full commit and whose every installed
+# gate slot is the strict non-symlink regular executable the installer
+# creates. The legacy slot bin/spawn-gate is reported with its full SHA-256
+# when present (the historical output line is preserved for legacy-only
+# generations); a generation built without any gate (the 4-arg build form)
+# prints the "(no bin/spawn-gate: 4-arg build form)" note. Each platform slot
+# present is strictly checked and reported as gate-linux-<arch>-sha256=<full>.
+# A present-but-invalid platform slot is a hard failure naming the slot.
 verify() {
-  local name=$1 target commit installed want
+  local name=$1 target commit line installed want arch
   valid_name "$name"
   [ -L "$dir/$name" ] || die "$dir/$name is not a symlink: no active controller for $name"
   target=$(readlink "$dir/$name")
   [ -f "$dir/$target/.controller" ] || die "active generation $target has no .controller"
   commit=$(cat "$dir/$target/.controller")
   [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "active generation $target has a bad .controller: $commit"
+  line="verify $name -> $target commit=$commit"
   installed=$dir/$target/bin/spawn-gate
   if [ -e "$installed" ] || [ -L "$installed" ]; then
     [ ! -L "$installed" ] && [ -f "$installed" ] && [ -x "$installed" ] ||
       die "active generation $target: bin/spawn-gate is not a regular non-symlink executable"
     want=$(gate_sha "$installed") || die "cannot hash $installed"
-    printf 'verify %s -> %s commit=%s gate-sha256=%s\n' "$name" "$target" "$commit" "$want"
+    line="$line gate-sha256=$want"
   else
-    printf 'verify %s -> %s commit=%s (no bin/spawn-gate: 4-arg build form)\n' \
-      "$name" "$target" "$commit"
+    line="$line (no bin/spawn-gate: 4-arg build form)"
   fi
+  for arch in linux-x86_64 linux-aarch64; do
+    installed=$dir/$target/bin/spawn-gate-$arch
+    if [ -e "$installed" ] || [ -L "$installed" ]; then
+      [ ! -L "$installed" ] && [ -f "$installed" ] && [ -x "$installed" ] ||
+        die "active generation $target: bin/spawn-gate-$arch is not a regular non-symlink executable"
+      want=$(gate_sha "$installed") || die "cannot hash $installed"
+      line="$line gate-$arch-sha256=$want"
+    fi
+  done
+  printf '%s\n' "$line"
 }
 
 # gc <name>: prune generations neither the current nor the previous target
@@ -985,8 +1225,9 @@ verb=$1
 shift
 case $verb in
 build)
-  if [ $# -lt 3 ] || [ $# -gt 5 ]; then usage; fi
-  build "$@"
+  parse_build_args "$@"
+  [ "${#BUILD_POS[@]}" -ge 3 ] && [ "${#BUILD_POS[@]}" -le 5 ] || usage
+  build "${BUILD_POS[@]}"
   ;;
 activate)
   [ $# -eq 2 ] || usage
@@ -997,19 +1238,20 @@ switch)
   switch "$@"
   ;;
 update)
-  if [ $# -lt 3 ] || [ $# -gt 5 ]; then usage; fi
+  parse_build_args "$@"
+  [ "${#BUILD_POS[@]}" -ge 3 ] && [ "${#BUILD_POS[@]}" -le 5 ] || usage
   # A commit with a root pnpm-lock.yaml needs its deps tree first: install it
   # when this is the first update to that lockfile (the owner's procedure is
   # allowed the network), and refuse rather than switch to a controller the
-  # gate cannot build.
-  sha=$(deps_sha "$2" "$3")
-  if [ -n "$sha" ] && [ ! -f "$deps/$1/$sha/.deps" ]; then
-    deps "$1" "$2" "$3" >/dev/null
+  # gate cannot build. The positional slots are name git-dir commit ...
+  sha=$(deps_sha "${BUILD_POS[1]}" "${BUILD_POS[2]}")
+  if [ -n "$sha" ] && [ ! -f "$deps/${BUILD_POS[0]}/$sha/.deps" ]; then
+    deps "${BUILD_POS[0]}" "${BUILD_POS[1]}" "${BUILD_POS[2]}" >/dev/null
   fi
   # build prints the absolute directory it published or reused, which may be
   # a <commit>-<gate8> generation; activate takes that path directly.
-  built=$(build "$@")
-  activate "$1" "$built"
+  built=$(build "${BUILD_POS[@]}")
+  activate "${BUILD_POS[0]}" "$built"
   ;;
 list)
   [ $# -eq 1 ] || usage

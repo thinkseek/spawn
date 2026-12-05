@@ -70,16 +70,38 @@ use super::{
 };
 use crate::backup::{Settings, sha256_file};
 
+/// The three generated gate slots `deploy/controller.sh build` installs
+/// under a controller's `bin/`: the host-native legacy slot
+/// `bin/spawn-gate` (the fifth build argument, kept for older callers and
+/// host-native deploys) and the two pinned per-architecture slots
+/// `bin/spawn-gate-linux-x86_64` / `bin/spawn-gate-linux-aarch64` that the
+/// multi-arch controller generation carries. Every slot is a generated
+/// artifact git does not hold.
+pub(super) const GATE_SLOTS: [&str; 3] = [
+    "bin/spawn-gate",
+    "bin/spawn-gate-linux-x86_64",
+    "bin/spawn-gate-linux-aarch64",
+];
+
 /// What deploy/controller.sh adds to a controller and git does not hold:
-/// never compared (a directory's whole subtree). `bin/spawn-gate` is the
-/// generated gate binary installed by `controller.sh build`'s fifth
-/// argument; [`entries`] only skips it when it is the regular non-symlink
-/// file with an execute bit that the installer creates (`install -m 0755`),
-/// so a non-executable regular file, a symlink, another special entry or a
-/// directory at that path is still compared and reported as drift (Codex R3
-/// P2a; the earlier R2 rule only excluded non-regular entries).
-pub(super) const LEFT_OUT: [&str; 4] =
-    [".controller", ".deps", "web/node_modules", "bin/spawn-gate"];
+/// never compared (a directory's whole subtree). The three [`GATE_SLOTS`]
+/// are the generated gate binaries installed by `controller.sh build`;
+/// [`entries`] only skips each one when it is the regular non-symlink file
+/// with an execute bit that the installer creates (`install -m 0755`), so a
+/// non-executable regular file, a symlink, another special entry or a
+/// directory at any gate-slot path is still compared and reported as drift
+/// (Codex R3 P2a; the earlier R2 rule only excluded non-regular entries; the
+/// multi-arch gate change generalized the rule from the legacy slot to all
+/// three slots). The array order is serialized into drill records'
+/// `left_out` JSON and pinned by `rsi/scenarios/nightly/198.sh`.
+pub(super) const LEFT_OUT: [&str; 6] = [
+    ".controller",
+    ".deps",
+    "web/node_modules",
+    "bin/spawn-gate",
+    "bin/spawn-gate-linux-x86_64",
+    "bin/spawn-gate-linux-aarch64",
+];
 
 /// `--only`'s value for this drill.
 pub(super) const CONTROLLERS: &str = "controllers";
@@ -1081,16 +1103,20 @@ fn left_out(path: &str) -> bool {
     })
 }
 
-/// The generated `bin/spawn-gate` artifact is allowlisted only when the
-/// live entry is the regular non-symlink **executable** file
-/// `controller.sh` installs (`install -m 0755` always produces a regular
-/// file with an execute bit). A non-executable regular file (for example a
-/// truncated or hand-copied gate), a symlink, FIFO, socket or directory at
-/// that path must still be compared (and therefore reported as drift
-/// against the commit's tree); an unreadable entry is left to the normal
-/// `symlink_metadata` error path.
+/// Whether `relative` is one of the generated gate slots in [`GATE_SLOTS`].
+fn is_gate_slot(relative: &str) -> bool {
+    GATE_SLOTS.contains(&relative)
+}
+
+/// A generated gate slot is allowlisted only when the live entry is the
+/// regular non-symlink **executable** file `controller.sh` installs
+/// (`install -m 0755` always produces a regular file with an execute bit).
+/// A non-executable regular file (for example a truncated or hand-copied
+/// gate), a symlink, FIFO, socket or directory at that path must still be
+/// compared (and therefore reported as drift against the commit's tree); an
+/// unreadable entry is left to the normal `symlink_metadata` error path.
 fn generated_gate_needs_compare(relative: &str, path: &Path) -> bool {
-    if relative != "bin/spawn-gate" {
+    if !is_gate_slot(relative) {
         return false;
     }
     match fs::symlink_metadata(path) {
@@ -1123,12 +1149,12 @@ fn entries(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             let kind = meta.file_type();
             let entry = if kind.is_dir() {
-                // A directory exactly at the generated gate path is not the
-                // installed executable artifact: record it as `Other` so the
-                // compare reports drift instead of silently treating the
-                // path as absent. Its contents stay under the LEFT_OUT
+                // A directory exactly at a generated gate-slot path is not
+                // the installed executable artifact: record it as `Other`
+                // so the compare reports drift instead of silently treating
+                // the path as absent. Its contents stay under the LEFT_OUT
                 // prefix and are skipped while walking.
-                if relative == "bin/spawn-gate" {
+                if is_gate_slot(&relative) {
                     found.insert(relative.clone(), Entry::Other);
                 }
                 pending.push((path, relative));
@@ -1248,7 +1274,7 @@ fn differences(live: &BTreeMap<String, Entry>, archived: &BTreeMap<String, Entry
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, differences, entries, is_built_name, left_out};
+    use super::{Entry, GATE_SLOTS, LEFT_OUT, differences, entries, is_built_name, left_out};
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
@@ -1476,6 +1502,170 @@ mod tests {
         assert!(
             differences(&live_entries, &archived_entries).is_empty(),
             "the real generated binary alone must not be drift"
+        );
+        fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    #[test]
+    fn gate_slots_constants_match_the_recorded_left_out_contract() {
+        // The record serializes LEFT_OUT in array order and the nightly
+        // 198.sh pins the exact JSON; the three gate slots must be the
+        // trailing entries in GATE_SLOTS order.
+        assert_eq!(GATE_SLOTS.len(), 3);
+        assert_eq!(LEFT_OUT.len(), 6);
+        for slot in GATE_SLOTS {
+            assert!(
+                LEFT_OUT.contains(&slot),
+                "gate slot {slot} must be in LEFT_OUT"
+            );
+            assert!(left_out(slot), "left_out({slot}) must be true");
+            assert!(
+                left_out(&format!("{slot}/inner")),
+                "the subtree under {slot} must be left out"
+            );
+        }
+        assert_eq!(
+            &LEFT_OUT[3..6],
+            GATE_SLOTS.as_slice(),
+            "LEFT_OUT's trailing three entries must be GATE_SLOTS in order"
+        );
+        // The legacy prefix rule must not accidentally claim the arch slots
+        // through the `bin/spawn-gate` prefix: the dash suffix is not a path
+        // separator, so each arch slot is matched by its own exact entry.
+        assert!(!left_out("bin/spawn-gate-extra"));
+        assert!(left_out("bin/spawn-gate-linux-x86_64"));
+        assert!(left_out("bin/spawn-gate-linux-aarch64"));
+    }
+
+    #[test]
+    fn per_arch_gate_slots_use_the_same_strict_allowlist_rule() {
+        // The two pinned per-architecture slots must behave exactly like the
+        // legacy `bin/spawn-gate` slot: strict regular 0755 artifact is
+        // allowlisted; a symlink, a 0644 regular file or a directory at the
+        // slot path is compared and named as drift (fail-closed).
+        for slot in [
+            "bin/spawn-gate-linux-x86_64",
+            "bin/spawn-gate-linux-aarch64",
+        ] {
+            let base = std::env::temp_dir().join(format!(
+                "spawn-198-gate-arch-{}-{}-{}",
+                std::process::id(),
+                slot.replace('/', "-"),
+                super::super::super::random_hex(4).expect("random")
+            ));
+            let live = base.join("live");
+            let archived = base.join("archived");
+            fs::create_dir_all(&live).expect("live dir");
+            fs::create_dir_all(&archived).expect("archived dir");
+            write(&live, "README.md", "readme\n", 0o644);
+            write(&archived, "README.md", "readme\n", 0o644);
+
+            // Strict installed artifact: skipped, no drift.
+            write(&live, slot, "#!/bin/sh\necho arch-gate\n", 0o755);
+            let live_entries = entries(&live).expect("live entries");
+            assert!(
+                !live_entries.contains_key(slot),
+                "{slot}: the regular generated binary must be left out"
+            );
+            assert!(
+                differences(&live_entries, &entries(&archived).expect("archived")).is_empty(),
+                "{slot}: the generated binary alone must not be drift"
+            );
+
+            // Symlink at the slot: compared and named.
+            fs::remove_file(live.join(slot)).expect("remove regular slot");
+            symlink("../../etc/hosts", live.join(slot))
+                .unwrap_or_else(|e| panic!("symlink at {slot}: {e}"));
+            let live_entries = entries(&live).expect("live entries with symlink");
+            assert!(
+                live_entries.contains_key(slot),
+                "{slot}: a symlink must be compared, not allowlisted"
+            );
+            let differing = differences(&live_entries, &entries(&archived).expect("archived"));
+            assert!(
+                differing
+                    .iter()
+                    .any(|line| line == &format!("{slot}: not in the commit")),
+                "{slot}: expected the slot drift line, got {differing:?}"
+            );
+
+            // 0644 regular file: compared as non-executable File and named.
+            fs::remove_file(live.join(slot)).expect("remove symlink slot");
+            write(&live, slot, "#!/bin/sh\necho arch-gate\n", 0o644);
+            let live_entries = entries(&live).expect("live entries with 0644 slot");
+            assert!(
+                matches!(
+                    live_entries.get(slot),
+                    Some(Entry::File {
+                        executable: false,
+                        ..
+                    })
+                ),
+                "{slot}: a 0644 regular gate must be compared as non-executable"
+            );
+            let differing = differences(&live_entries, &entries(&archived).expect("archived"));
+            assert!(
+                differing
+                    .iter()
+                    .any(|line| line == &format!("{slot}: not in the commit")),
+                "{slot}: a non-executable gate must be drift, got {differing:?}"
+            );
+
+            // Directory at the slot: Other drift, children stay skipped.
+            fs::remove_file(live.join(slot)).expect("remove 0644 slot");
+            fs::create_dir_all(live.join(slot)).expect("slot directory");
+            write(&live, &format!("{slot}/inner"), "not a gate\n", 0o644);
+            let live_entries = entries(&live).expect("live entries with slot directory");
+            assert!(
+                matches!(live_entries.get(slot), Some(Entry::Other)),
+                "{slot}: a directory must be an Other entry, got {:?}",
+                live_entries.get(slot)
+            );
+            assert!(
+                !live_entries.contains_key(&format!("{slot}/inner")),
+                "{slot}/inner must stay left out"
+            );
+            let differing = differences(&live_entries, &entries(&archived).expect("archived"));
+            assert!(
+                differing
+                    .iter()
+                    .any(|line| line == &format!("{slot}: not in the commit")),
+                "{slot}: a directory at the slot must be drift, got {differing:?}"
+            );
+
+            fs::remove_dir_all(&base).expect("clean up");
+        }
+    }
+
+    #[test]
+    fn all_three_gate_slots_together_are_allowlisted() {
+        // A real multi-arch controller generation carries the legacy slot
+        // plus both arch slots as strict 0755 regular files: the drill must
+        // see zero gate drift and no gate keys in the compared entries.
+        let base = std::env::temp_dir().join(format!(
+            "spawn-198-gate-all-{}-{}",
+            std::process::id(),
+            super::super::super::random_hex(4).expect("random")
+        ));
+        let live = base.join("live");
+        let archived = base.join("archived");
+        fs::create_dir_all(&live).expect("live dir");
+        fs::create_dir_all(&archived).expect("archived dir");
+        write(&live, "README.md", "readme\n", 0o644);
+        write(&archived, "README.md", "readme\n", 0o644);
+        for (i, slot) in GATE_SLOTS.into_iter().enumerate() {
+            write(&live, slot, &format!("#!/bin/sh\necho gate-{i}\n"), 0o755);
+        }
+        let live_entries = entries(&live).expect("live entries");
+        for slot in GATE_SLOTS {
+            assert!(
+                !live_entries.contains_key(slot),
+                "strict installed slot {slot} must be skipped"
+            );
+        }
+        assert!(
+            differences(&live_entries, &entries(&archived).expect("archived")).is_empty(),
+            "all three installed gate slots together must not be drift"
         );
         fs::remove_dir_all(&base).expect("clean up");
     }

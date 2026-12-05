@@ -57,6 +57,24 @@
 # planting .g2.. .g12 as occupied leaves .g13 free and a real `ctl build`
 # publishes <base>.g13 instead of dying with the old hardcoded cap.
 #
+# R7 multi-arch gate slots: build accepts --gate-linux-x86_64/
+# --gate-linux-aarch64 flags (interspersed with the 3..5 positionals and as
+# --flag=value) naming strict regular non-symlink executables installed at
+# bin/spawn-gate-linux-<arch> alongside the legacy fifth-positional
+# bin/spawn-gate (all mode 0555, byte-identical, executable). A first build
+# of a fresh commit lands at the plain primary carrying every supplied slot;
+# activate/verify/list report all slot SHA-256s and the list TSV keeps four
+# tab fields. Legacy-only requests keep the exact <commit>-<legacy-sha8>
+# naming and wording; any platform flag switches the generation suffix to an
+# 8-hex fingerprint of a versioned descriptor of the whole requested gate set,
+# so a legacy-only and a dual-arch build of one commit get distinct
+# generations, a one-arch generation is never reused for a full three-slot
+# request (the missing arch is published as a new content-addressed
+# generation while the old primary stays intact), identical requests reuse
+# idempotently, bad flag paths/modes/symlinks/unknown options/missing values
+# are refused before any temp dir, and verify fails closed naming a
+# symlinked platform slot.
+#
 # TEST_CONTROLLER_SCRIPT=<path> runs that script instead of the checkout's.
 set -euo pipefail
 
@@ -1184,6 +1202,324 @@ check "R6#2 the planted .g12 occupant is untouched" [ -d "$r6g13_base.g12" ]
 check "R6#2 the planted .g2 occupant is untouched" [ -d "$r6g13_base.g2" ]
 check "R6#2 no allocation-cap failure is logged" \
   bash -c '! grep -q "cannot allocate a free generation name" "$1"' _ "$scratch/r6-g13-build"
+
+# --- R7: per-arch gate slots (--gate-linux-x86_64 / --gate-linux-aarch64).
+#     Three distinct executable fixture gates stand in for the pinned
+#     legacy host-native asset and the two closed platform slots. The arm
+#     fixture is a POSIX shell script too (controller.sh never parses ELF;
+#     the Rust pack side owns the header/OS assertions), so all three slots
+#     can be executed here and prove their installed bytes.
+echo "== R7: dual-arch gate slots, composite fingerprints, per-slot reuse"
+r7src=$scratch/r7src
+git init -q "$r7src"
+r7commit() { # r7commit <label> -> full commit sha on stdout
+  mkdir -p "$r7src/rsi/scenarios"
+  echo "$1" >"$r7src/rsi/scenarios/which"
+  git -C "$r7src" add -A
+  git -C "$r7src" -c user.name=t -c user.email=t@t commit -q -m "$1"
+  git -C "$r7src" rev-parse HEAD
+}
+r7git=$r7src/.git
+R7A=$(r7commit R7-A)
+
+r7legacy=$scratch/r7-legacy-gate
+r7x86=$scratch/r7-x86-gate
+r7arm=$scratch/r7-arm-gate
+printf '#!/bin/sh\nprintf "r7-legacy-marker\\n"\n' >"$r7legacy"
+printf '#!/bin/sh\nprintf "r7-x86-marker\\n"\n' >"$r7x86"
+printf '#!/bin/sh\nprintf "r7-arm-marker\\n"\n' >"$r7arm"
+chmod 0755 "$r7legacy" "$r7x86" "$r7arm"
+r7_leg_sha=$(sha256sum "$r7legacy" | awk '{ print $1 }')
+r7_x86_sha=$(sha256sum "$r7x86" | awk '{ print $1 }')
+r7_arm_sha=$(sha256sum "$r7arm" | awk '{ print $1 }')
+r7_leg8=${r7_leg_sha:0:8}
+# The expected composite suffix, computed with the same versioned descriptor
+# gate_request_fingerprint hashes (label<TAB>slot<TAB>size<TAB>sha lines).
+r7_full8=$(
+  {
+    printf 'spawn-controller-gate-set-v1\n'
+    printf 'legacy\tbin/spawn-gate\t%s\t%s\n' "$(stat -c %s "$r7legacy")" "$r7_leg_sha"
+    printf 'x86_64\tbin/spawn-gate-linux-x86_64\t%s\t%s\n' "$(stat -c %s "$r7x86")" "$r7_x86_sha"
+    printf 'aarch64\tbin/spawn-gate-linux-aarch64\t%s\t%s\n' "$(stat -c %s "$r7arm")" "$r7_arm_sha"
+  } | sha256sum | awk '{ print substr($1,1,8) }'
+)
+check "R7 the three fixture gates have distinct sha256 prefixes" \
+  bash -c 'a=$1; b=$2; c=$3; [ "$a" != "$b" ] && [ "$a" != "$c" ] && [ "$b" != "$c" ]' \
+  _ "$r7_leg8" "${r7_x86_sha:0:8}" "${r7_arm_sha:0:8}"
+check "R7 the composite fingerprint differs from the legacy-only sha8" \
+  [ "$r7_full8" != "$r7_leg8" ]
+
+# R7.1: a first dual-arch build of a fresh name lands at the plain primary
+# carrying all three slots. One flag uses the space form, the other the
+# --flag=value form; both sit after the positionals here (R7.2 covers flags
+# before the positionals).
+r7dual_primary=$dir/r7dual-$R7A
+set +e
+r7dual_out=$(ctl build r7dual "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-x86_64 "$r7x86" --gate-linux-aarch64="$r7arm" \
+  2>"$scratch/r7-dual-build")
+r7dual_st=$?
+set -e
+check "R7.1 dual-arch build rc0" [ "$r7dual_st" -eq 0 ]
+check "R7.1 first gated build of a fresh commit publishes the plain primary" \
+  [ "$r7dual_out" = "$r7dual_primary" ]
+for r7slot in spawn-gate spawn-gate-linux-x86_64 spawn-gate-linux-aarch64; do
+  check "R7.1 slot $r7slot is a strict regular executable with mode 0555" \
+    bash -c 'p=$1; [ ! -L "$p" ] && [ -f "$p" ] && [ -x "$p" ] && [ "$(stat -c %a "$p")" = 555 ]' \
+    _ "$r7dual_primary/bin/$r7slot"
+done
+check "R7.1 legacy slot bytes match the source" cmp -s "$r7legacy" "$r7dual_primary/bin/spawn-gate"
+check "R7.1 x86_64 slot bytes match the source" cmp -s "$r7x86" "$r7dual_primary/bin/spawn-gate-linux-x86_64"
+check "R7.1 aarch64 slot bytes match the source" cmp -s "$r7arm" "$r7dual_primary/bin/spawn-gate-linux-aarch64"
+check "R7.1 legacy slot executes its own marker" \
+  bash -c '"$1" | grep -q r7-legacy-marker' _ "$r7dual_primary/bin/spawn-gate"
+check "R7.1 x86_64 slot executes its own marker" \
+  bash -c '"$1" | grep -q r7-x86-marker' _ "$r7dual_primary/bin/spawn-gate-linux-x86_64"
+check "R7.1 aarch64 slot executes its own marker" \
+  bash -c '"$1" | grep -q r7-arm-marker' _ "$r7dual_primary/bin/spawn-gate-linux-aarch64"
+check "R7.1 build log records the legacy slot install" \
+  grep -q "installed bin/spawn-gate from $r7legacy" "$scratch/r7-dual-build"
+check "R7.1 build log records the x86_64 slot install" \
+  grep -q "installed bin/spawn-gate-linux-x86_64 from $r7x86" "$scratch/r7-dual-build"
+check "R7.1 build log records the aarch64 slot install" \
+  grep -q "installed bin/spawn-gate-linux-aarch64 from $r7arm" "$scratch/r7-dual-build"
+
+set +e
+ctl activate r7dual "$r7dual_primary" >"$scratch/r7-dual-activate.out" 2>"$scratch/r7-dual-activate.err"
+r7activate_st=$?
+set -e
+check "R7.1 activate the dual-arch primary rc0" [ "$r7activate_st" -eq 0 ]
+check "R7.1 the active pointer names the dual primary" \
+  [ "$(readlink "$dir/r7dual" 2>/dev/null)" = "r7dual-$R7A" ]
+
+set +e
+ctl verify r7dual >"$scratch/r7-dual-verify.out" 2>"$scratch/r7-dual-verify.err"
+r7verify_st=$?
+set -e
+check "R7.1 verify rc0 on the dual-arch active generation" [ "$r7verify_st" -eq 0 ]
+check "R7.1 verify reports the legacy full SHA-256" \
+  grep -q "gate-sha256=$r7_leg_sha" "$scratch/r7-dual-verify.out"
+check "R7.1 verify reports the linux-x86_64 full SHA-256" \
+  grep -q "gate-linux-x86_64-sha256=$r7_x86_sha" "$scratch/r7-dual-verify.out"
+check "R7.1 verify reports the linux-aarch64 full SHA-256" \
+  grep -q "gate-linux-aarch64-sha256=$r7_arm_sha" "$scratch/r7-dual-verify.out"
+
+set +e
+ctl list r7dual >"$scratch/r7-dual-list.out" 2>"$scratch/r7-dual-list.err"
+r7list_st=$?
+set -e
+check "R7.1 list rc0" [ "$r7list_st" -eq 0 ]
+check "R7.1 list keeps the legacy sha16 in field 4" \
+  grep -q "gate=${r7_leg_sha:0:16};" "$scratch/r7-dual-list.out"
+check "R7.1 list appends the x86_64 sha16 summary" \
+  grep -q "x86_64=${r7_x86_sha:0:16}" "$scratch/r7-dual-list.out"
+check "R7.1 list appends the aarch64 sha16 summary" \
+  grep -q "aarch64=${r7_arm_sha:0:16}" "$scratch/r7-dual-list.out"
+check "R7.1 list keeps exactly four tab-separated fields per line" \
+  awk -F '\t' 'NF != 4 { bad=1 } END { exit bad+0 }' "$scratch/r7-dual-list.out"
+
+# R7.1 idempotency: the identical dual request reuses the active primary via
+# the current-link survivor preference and never mutates the generation.
+r7dual_mt_before=$(stat -c '%Y:%y' "$r7dual_primary")
+set +e
+r7dual_reout=$(ctl build r7dual "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-x86_64 "$r7x86" --gate-linux-aarch64 "$r7arm" \
+  2>"$scratch/r7-dual-rebuild")
+r7dual_rest=$?
+set -e
+r7dual_mt_after=$(stat -c '%Y:%y' "$r7dual_primary")
+check "R7.1 identical dual rebuild rc0" [ "$r7dual_rest" -eq 0 ]
+check "R7.1 identical dual rebuild reuses the same primary path" \
+  [ "$r7dual_reout" = "$r7dual_primary" ]
+check "R7.1 identical dual rebuild logs the gate-set reuse message" \
+  grep -q "already built with the supplied gate set" "$scratch/r7-dual-rebuild"
+check "R7.1 reuse does not mutate the published generation" \
+  [ "$r7dual_mt_before" = "$r7dual_mt_after" ]
+
+# R7.2 parser coverage: a platform flag BEFORE the controller name and the
+# --flag=value form after the positionals both parse and build all slots.
+r7parse_primary=$dir/r7parse-$R7A
+set +e
+r7parse_out=$(ctl build --gate-linux-x86_64 "$r7x86" r7parse "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-aarch64="$r7arm" 2>"$scratch/r7-parse-build")
+r7parse_st=$?
+set -e
+check "R7.2 flags interspersed before/after positionals parse and build rc0" \
+  [ "$r7parse_st" -eq 0 ]
+check "R7.2 interspersed build publishes the r7parse primary" \
+  [ "$r7parse_out" = "$r7parse_primary" ]
+check "R7.2 interspersed build installs all three strict slots" \
+  bash -c 'd="$1"; [ ! -L "$d/bin/spawn-gate" ] && [ -x "$d/bin/spawn-gate" ] && [ ! -L "$d/bin/spawn-gate-linux-x86_64" ] && [ -x "$d/bin/spawn-gate-linux-x86_64" ] && [ ! -L "$d/bin/spawn-gate-linux-aarch64" ] && [ -x "$d/bin/spawn-gate-linux-aarch64" ]' \
+  _ "$r7parse_primary"
+
+# R7.3 the legacy-only form keeps the historical plain-primary first build
+# and the exact legacy sha8 suffix contract; a later dual request of the
+# SAME commit must publish a DISTINCT composite generation and leave the
+# legacy-only primary (with only its one slot) intact.
+r7single_primary=$dir/r7single-$R7A
+set +e
+r7single_out=$(ctl build r7single "$r7git" "$R7A" "" "$r7legacy" \
+  2>"$scratch/r7-single-legacy")
+r7single_st=$?
+set -e
+check "R7.3 legacy-only first build rc0" [ "$r7single_st" -eq 0 ]
+check "R7.3 legacy-only first build lands at the plain primary" \
+  [ "$r7single_out" = "$r7single_primary" ]
+check "R7.3 legacy-only primary carries the legacy slot and no platform slots" \
+  bash -c 'd="$1"; [ -f "$d/bin/spawn-gate" ] && [ ! -e "$d/bin/spawn-gate-linux-x86_64" ] && [ ! -e "$d/bin/spawn-gate-linux-aarch64" ]' \
+  _ "$r7single_primary"
+r7single_dual=$dir/r7single-$R7A-$r7_full8
+set +e
+r7single_dual_out=$(ctl build r7single "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-x86_64 "$r7x86" --gate-linux-aarch64 "$r7arm" \
+  2>"$scratch/r7-single-dual")
+r7single_dual_st=$?
+set -e
+check "R7.3 same-commit dual rebuild rc0" [ "$r7single_dual_st" -eq 0 ]
+check "R7.3 dual rebuild publishes the composite-fingerprint generation" \
+  [ "$r7single_dual_out" = "$r7single_dual" ]
+check "R7.3 composite generation basename matches the 8-hex suffix contract" \
+  bash -c '[[ "$1" =~ ^r7single-'"$R7A"'-[0-9a-f]{8}$ ]]' _ "${r7single_dual##*/}"
+check "R7.3 the fresh-generation log names the composite target" \
+  grep -q "publishing fresh generation ${r7single_dual##*/}" "$scratch/r7-single-dual"
+for r7slot in spawn-gate spawn-gate-linux-x86_64 spawn-gate-linux-aarch64; do
+  check "R7.3 composite generation slot $r7slot is strict mode 0555" \
+    bash -c 'p=$1; [ ! -L "$p" ] && [ -f "$p" ] && [ -x "$p" ] && [ "$(stat -c %a "$p")" = 555 ]' \
+    _ "$r7single_dual/bin/$r7slot"
+done
+check "R7.3 composite legacy bytes match" cmp -s "$r7legacy" "$r7single_dual/bin/spawn-gate"
+check "R7.3 composite x86_64 bytes match" cmp -s "$r7x86" "$r7single_dual/bin/spawn-gate-linux-x86_64"
+check "R7.3 composite aarch64 bytes match" cmp -s "$r7arm" "$r7single_dual/bin/spawn-gate-linux-aarch64"
+check "R7.3 the old legacy-only primary still has only the legacy slot" \
+  bash -c 'd="$1"; [ -f "$d/bin/spawn-gate" ] && [ ! -e "$d/bin/spawn-gate-linux-x86_64" ] && [ ! -e "$d/bin/spawn-gate-linux-aarch64" ]' \
+  _ "$r7single_primary"
+check "R7.3 the old legacy-only primary bytes are unchanged" \
+  cmp -s "$r7legacy" "$r7single_primary/bin/spawn-gate"
+check "R7.3 the old legacy-only primary stays read-only" \
+  [ "$(find "$r7single_primary" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ]
+
+# R7.4 a one-arch generation must never be reused for a full three-slot
+# request: the missing arm slot forces a new content-addressed generation,
+# and the old two-slot primary is left without the arm slot.
+r7miss_primary=$dir/r7miss-$R7A
+set +e
+ctl build r7miss "$r7git" "$R7A" "" "$r7legacy" --gate-linux-x86_64 "$r7x86" \
+  2>"$scratch/r7-miss-2slot"
+r7miss1_st=$?
+set -e
+check "R7.4 legacy+x86 only build rc0" [ "$r7miss1_st" -eq 0 ]
+check "R7.4 two-slot first build lands at the plain primary" \
+  [ -f "$r7miss_primary/bin/spawn-gate" ] && \
+  [ -f "$r7miss_primary/bin/spawn-gate-linux-x86_64" ] && \
+  [ ! -e "$r7miss_primary/bin/spawn-gate-linux-aarch64" ]
+r7miss_full=$dir/r7miss-$R7A-$r7_full8
+set +e
+r7miss_full_out=$(ctl build r7miss "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-x86_64 "$r7x86" --gate-linux-aarch64 "$r7arm" \
+  2>"$scratch/r7-miss-full")
+r7miss2_st=$?
+set -e
+check "R7.4 full three-slot rebuild after a two-slot primary rc0" [ "$r7miss2_st" -eq 0 ]
+check "R7.4 the missing-arch request publishes the composite generation" \
+  [ "$r7miss_full_out" = "$r7miss_full" ]
+check "R7.4 the new composite generation carries the arm slot bytes" \
+  cmp -s "$r7arm" "$r7miss_full/bin/spawn-gate-linux-aarch64"
+check "R7.4 the old two-slot primary still lacks the arm slot" \
+  [ ! -e "$r7miss_primary/bin/spawn-gate-linux-aarch64" ]
+set +e
+r7miss_re_out=$(ctl build r7miss "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-x86_64 "$r7x86" --gate-linux-aarch64 "$r7arm" \
+  2>"$scratch/r7-miss-reuse")
+r7miss_re_st=$?
+set -e
+check "R7.4 identical full request rebuild rc0" [ "$r7miss_re_st" -eq 0 ]
+check "R7.4 identical full request reuses the composite generation" \
+  [ "$r7miss_re_out" = "$r7miss_full" ]
+check "R7.4 the reuse logs the gate-set message" \
+  grep -q "already built with the supplied gate set" "$scratch/r7-miss-reuse"
+
+# R7.5 refusals: parser and strict-source validation run before valid_name's
+# controller work, the lock, a temp dir or any archive extraction.
+r7mode644=$scratch/r7-x86-gate-0644
+printf 'not executable\n' >"$r7mode644"
+chmod 0644 "$r7mode644"
+r7armsym=$scratch/r7-arm-gate-symlink
+ln -s "$r7arm" "$r7armsym"
+
+set +e
+ctl build r7badval "$r7git" "$R7A" "" "$r7legacy" --gate-linux-x86_64 \
+  2>"$scratch/r7-bad-val"
+r7badval_st=$?
+set -e
+check "R7.5 --gate-linux-x86_64 without a value is refused" [ "$r7badval_st" -ne 0 ]
+check "R7.5 missing flag value diagnostic names the flag" \
+  grep -q "requires a path" "$scratch/r7-bad-val"
+
+set +e
+ctl build r7badopt "$r7git" "$R7A" "" "$r7legacy" --bogus-gate-flag \
+  2>"$scratch/r7-bad-opt"
+r7badopt_st=$?
+set -e
+check "R7.5 an unknown build option is refused" [ "$r7badopt_st" -ne 0 ]
+check "R7.5 unknown option diagnostic names the option" \
+  grep -q "unknown build/update option: --bogus-gate-flag" "$scratch/r7-bad-opt"
+
+set +e
+ctl build r7badarm "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-aarch64 "$scratch/r7-no-such-arm-gate" \
+  2>"$scratch/r7-bad-arm-missing"
+r7badarm_st=$?
+set -e
+check "R7.5 a missing --gate-linux-aarch64 path is refused" [ "$r7badarm_st" -ne 0 ]
+check "R7.5 missing arm refusal names the flag and regular-executable rule" \
+  grep -q -- "--gate-linux-aarch64 path .* is not a regular executable file" "$scratch/r7-bad-arm-missing"
+
+set +e
+ctl build r7badmode "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-x86_64 "$r7mode644" \
+  2>"$scratch/r7-bad-x86-mode"
+r7badmode_st=$?
+set -e
+check "R7.5 a 0644 --gate-linux-x86_64 source is refused" [ "$r7badmode_st" -ne 0 ]
+check "R7.5 0644 flag refusal names the regular-executable requirement" \
+  grep -q "regular executable file" "$scratch/r7-bad-x86-mode"
+
+set +e
+ctl build r7badsym "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-aarch64 "$r7armsym" \
+  2>"$scratch/r7-bad-arm-symlink"
+r7badsym_st=$?
+set -e
+check "R7.5 a symlink --gate-linux-aarch64 source is refused" [ "$r7badsym_st" -ne 0 ]
+check "R7.5 symlink flag refusal names the regular-executable requirement" \
+  grep -q "regular executable file" "$scratch/r7-bad-arm-symlink"
+for r7badname in r7badval r7badopt r7badarm r7badmode r7badsym; do
+  check "R7.5 refusal of $r7badname leaves no controller directory" \
+    [ ! -e "$dir/$r7badname-$R7A" ]
+  check "R7.5 refusal of $r7badname leaves no staging temp directory" \
+    [ -z "$(find "$dir" -maxdepth 1 -name ".$r7badname-$R7A.tmp.*" -print -quit)" ]
+done
+
+# R7.6 fail-closed verification of a tampered slot: replace the active dual
+# generation's arm slot with a symlink. list summarizes it as `symlink` and
+# verify exits non-zero naming the exact slot (the generation is left
+# tampered for the trap's scratch cleanup).
+chmod -R u+w "$r7dual_primary"
+rm -f -- "$r7dual_primary/bin/spawn-gate-linux-aarch64"
+ln -s /etc/hosts "$r7dual_primary/bin/spawn-gate-linux-aarch64"
+set +e
+ctl list r7dual >"$scratch/r7-dual-list-tampered.out" 2>&1
+r7list_tamper_st=$?
+ctl verify r7dual >"$scratch/r7-dual-verify-bad.out" 2>"$scratch/r7-dual-verify-bad.err"
+r7verify_bad_st=$?
+set -e
+check "R7.6 list still rc0 with a tampered slot" [ "$r7list_tamper_st" -eq 0 ]
+check "R7.6 list marks the swapped arm slot as symlink" \
+  grep -q "aarch64=symlink" "$scratch/r7-dual-list-tampered.out"
+check "R7.6 verify fails on the symlinked platform slot" [ "$r7verify_bad_st" -ne 0 ]
+check "R7.6 verify failure names bin/spawn-gate-linux-aarch64" \
+  grep -q "bin/spawn-gate-linux-aarch64 is not a regular non-symlink executable" \
+    "$scratch/r7-dual-verify-bad.err"
 
 echo
 if [ "$failures" -eq 0 ]; then echo "test-controller: all passed"; else

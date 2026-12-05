@@ -7,6 +7,12 @@
 # into a private temporary directory. Both byte size and SHA-256 must match the
 # owner-protected manifest before the binary is installed with an atomic rename.
 # Downloaded content is never sourced or passed to a shell interpreter.
+#
+# `--platform <linux-x86_64|linux-aarch64>` strictly selects one pinned
+# architecture asset (used by the dual-arch controller packaging); when omitted
+# the host architecture is detected with `uname -m`. An explicit platform never
+# consults the host SPAWN_GATE_BIN/SPAWN_CHECK_BIN override, so a native-arch
+# override cannot be copied into the other architecture's slot.
 set -eu
 
 # Core verification tools must not come from a candidate checkout's PATH. The
@@ -17,9 +23,15 @@ PATH=/usr/local/bin:/usr/bin:/bin
 export PATH
 
 usage() {
-    echo "usage: gate-fetch.sh [--check-manifest] | <spawn-gate|spawn-check>" >&2
-    echo "       gate-fetch.sh --verify-file <spawn-gate|spawn-check> <absolute-path>" >&2
-    echo "       gate-fetch.sh --install-to <spawn-gate|spawn-check> <absolute-destination>" >&2
+    cat >&2 <<'EOF'
+usage: gate-fetch.sh [--platform <linux-x86_64|linux-aarch64>] [--check-manifest]
+       gate-fetch.sh [--platform <linux-x86_64|linux-aarch64>]
+           --verify-file <spawn-gate|spawn-check> <absolute-path>
+       gate-fetch.sh [--platform <linux-x86_64|linux-aarch64>]
+           --install-to <spawn-gate|spawn-check> <absolute-destination>
+       gate-fetch.sh [--platform <linux-x86_64|linux-aarch64>]
+           <spawn-gate|spawn-check>
+EOF
     exit 2
 }
 
@@ -42,35 +54,81 @@ manifest=$script_dir/../../deploy/gate/pin-manifest.json
 mode=fetch
 tool=
 platform=
+platform_explicit=0
 verify_path=
 install_dest=
-if [ "$#" -eq 1 ] && [ "$1" = "--check-manifest" ]; then
-    mode=manifest
-elif [ "$#" -eq 3 ] && [ "$1" = "--verify-file" ]; then
-    mode=verify
-    tool=$2
-    verify_path=$3
-elif [ "$#" -eq 3 ] && [ "$1" = "--install-to" ]; then
-    mode=install
-    tool=$2
-    install_dest=$3
-elif [ "$#" -eq 1 ]; then
-    tool=$1
-else
-    usage
-fi
+# Options may appear in any order and alongside any mode; `--platform` is a
+# closed set that strictly selects one pinned architecture asset.
+while [ "$#" -gt 0 ]; do
+    arg=$1
+    shift
+    case "$arg" in
+    --platform)
+        [ "$#" -gt 0 ] || usage
+        platform=$1
+        shift
+        platform_explicit=1
+        ;;
+    --platform=*)
+        platform=${arg#--platform=}
+        platform_explicit=1
+        ;;
+    --check-manifest)
+        mode=manifest
+        ;;
+    --verify-file)
+        mode=verify
+        [ "$#" -ge 2 ] || usage
+        tool=$1
+        verify_path=$2
+        shift 2
+        ;;
+    --install-to)
+        mode=install
+        [ "$#" -ge 2 ] || usage
+        tool=$1
+        install_dest=$2
+        shift 2
+        ;;
+    --)
+        [ "$#" -eq 1 ] || usage
+        if [ -n "$tool" ] || [ "$mode" != fetch ]; then usage; fi
+        tool=$1
+        shift
+        ;;
+    -*)
+        usage
+        ;;
+    *)
+        # The only bare positional is the tool name in fetch mode.
+        if [ -n "$tool" ] || [ "$mode" != fetch ]; then
+            usage
+        fi
+        tool=$arg
+        ;;
+    esac
+done
 case "$mode:$tool" in
 manifest:) ;;
 fetch:spawn-gate | fetch:spawn-check | verify:spawn-gate | verify:spawn-check | install:spawn-gate | install:spawn-check) ;;
 *) usage ;;
 esac
+if [ "$platform_explicit" = 1 ]; then
+    case "$platform" in
+    linux-x86_64 | linux-aarch64) ;;
+    *) fail "--platform must be one of: linux-x86_64 linux-aarch64 (got: $platform)" ;;
+    esac
+fi
 
 # Explicit injection is part of the ordinary fetch trust contract, not a PATH
 # lookup. Install mode is stronger: even an override must match the release
 # before its bytes are copied into a controller or invocation-private staging
-# directory. Verify mode never consults an override or the cache.
+# directory. Verify mode never consults an override or the cache. An explicit
+# --platform strictly resolves that architecture's pin and ignores the host
+# SPAWN_GATE_BIN/SPAWN_CHECK_BIN override: an override is the controller host's
+# native-arch pin path and must never be copied into the other arch's slot.
 override=
-if [ "$mode" = fetch ] || [ "$mode" = install ]; then
+if [ "$platform_explicit" = 0 ] && { [ "$mode" = fetch ] || [ "$mode" = install ]; }; then
     case "$tool" in
     spawn-gate) override=${SPAWN_GATE_BIN:-} ;;
     spawn-check) override=${SPAWN_CHECK_BIN:-} ;;
@@ -83,7 +141,7 @@ if [ "$mode" = fetch ] || [ "$mode" = install ]; then
     fi
 fi
 
-if [ "$mode" != manifest ]; then
+if [ "$mode" != manifest ] && [ "$platform_explicit" = 0 ]; then
     host_os=$(uname -s) || fail "cannot detect the host operating system"
     host_arch=$(uname -m) || fail "cannot detect the host architecture"
     [ "$host_os" = Linux ] || fail "unsupported operating system: $host_os (only Linux is pinned)"
@@ -92,6 +150,11 @@ if [ "$mode" != manifest ]; then
     aarch64 | arm64) platform=linux-aarch64 ;;
     *) fail "unsupported Linux architecture: $host_arch (only x86_64 and aarch64 are pinned)" ;;
     esac
+fi
+# Manifest mode with no explicit platform leaves platform empty; the Python
+# validator then reports all four pins. Every other mode now has a platform.
+if [ "$mode" != manifest ] && [ -z "$platform" ]; then
+    fail "cannot select a pinned platform for $tool"
 fi
 
 # Python's isolated mode keeps a candidate checkout's json.py or other local
