@@ -77,7 +77,7 @@ fn dependency_order<'a>(plan: &'a DagPlan, by_id: &BTreeMap<&str, &'a NodeSpec>)
         order.push(id);
         for follower in followers.get(id).into_iter().flatten() {
             let left = pending.get_mut(follower).expect("follower indexed");
-            left.remove(*id);
+            left.remove(id);
             if left.is_empty() {
                 ready.insert(follower);
             }
