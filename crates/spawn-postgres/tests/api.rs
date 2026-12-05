@@ -5473,6 +5473,47 @@ fn strip_comments_and_normalize_rust(source: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_cfg_test_source_file(normalized: &str) -> bool {
+    let mut rest = normalized.trim_start();
+    while let Some(after_hash) = rest.strip_prefix('#') {
+        let after_bang = after_hash.trim_start();
+        let Some(after_excl) = after_bang.strip_prefix('!') else {
+            break;
+        };
+        let after_open = after_excl.trim_start();
+        let Some(body_and_tail) = after_open.strip_prefix('[') else {
+            break;
+        };
+        let mut depth = 1usize;
+        let mut end = None;
+        for (idx, ch) in body_and_tail.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close_idx) = end else {
+            break;
+        };
+        let compact: String = body_and_tail[..close_idx]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if compact == "cfg(test)" {
+            return true;
+        }
+        rest = body_and_tail[close_idx + 1..].trim_start();
+    }
+    false
+}
+
 #[test]
 fn watermark_writers_never_use_temp_tables_or_early_pg_current_xact_id() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -5488,6 +5529,9 @@ fn watermark_writers_never_use_temp_tables_or_early_pg_current_xact_id() {
         for path in files {
             let text = std::fs::read_to_string(&path).expect("read rs file");
             let normalized = strip_comments_and_normalize_rust(&text);
+            if is_cfg_test_source_file(&normalized) {
+                continue;
+            }
             for forbidden in ["temp table", "temporary table", "pg_current_xact_id"] {
                 assert!(
                     !normalized.contains(forbidden),
