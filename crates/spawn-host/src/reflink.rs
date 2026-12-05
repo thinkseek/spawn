@@ -35,6 +35,9 @@ fn unsupported_clone_devs() -> &'static Mutex<HashSet<(u64, u64)>> {
 fn clone_dev_pair(from: &fs::File, directory: &impl AsFd) -> Option<(u64, u64)> {
     let src_dev = from.metadata().ok()?.dev();
     let dst_stat = rustix::fs::fstat(directory).ok()?;
+    #[cfg(target_os = "linux")]
+    let dst_dev = dst_stat.st_dev;
+    #[cfg(not(target_os = "linux"))]
     let dst_dev = u64::try_from(dst_stat.st_dev).ok()?;
     Some((src_dev, dst_dev))
 }
@@ -120,8 +123,7 @@ fn copy_from_start(from: &fs::File, to: &fs::File) -> io::Result<()> {
                 1 << 20,
             ) {
                 Ok(0) => return Ok(()),
-                Ok(_) => {}
-                Err(Errno::INTR) => {}
+                Ok(_) | Err(Errno::INTR) => {}
                 Err(Errno::XDEV | Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL)
                     if in_off == 0 =>
                 {
