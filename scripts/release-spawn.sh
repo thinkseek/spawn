@@ -260,31 +260,77 @@ OUT_LOCK_FD=8
 LOCK_FALLBACK_DIR=""
 OUT_LOCK_FALLBACK_DIR=""
 SCRATCH_DIRS=()
-ACTIVE_BG_PIDS=()
+declare -A ACTIVE_BG_STARTS=()
+WORKERS_SPAWNED=0
 RUN_WORKER_TOKEN="spawn-rel-${$}-$(now_ms)"
 
+proc_starttime_of() {
+  local pid=$1 stat_line rest
+  [ -r "/proc/$pid/stat" ] || return 1
+  IFS= read -r stat_line < "/proc/$pid/stat" 2>/dev/null || return 1
+  case "$stat_line" in
+    *') '*) rest=${stat_line##*') '} ;;
+    *) return 1 ;;
+  esac
+  local -a fields=()
+  IFS=' ' read -r -a fields <<< "$rest"
+  [ "${#fields[@]}" -ge 20 ] || return 1
+  printf '%s' "${fields[19]}"
+}
+
+record_bg_pid() {
+  local pid=$1 start=""
+  start=$(proc_starttime_of "$pid" || true)
+  ACTIVE_BG_STARTS["$pid"]="$start"
+  WORKERS_SPAWNED=1
+}
+
 reap_worker_trees() {
-  [ "${#ACTIVE_BG_PIDS[@]}" -gt 0 ] || return 0
-  python3 - "$RUN_WORKER_TOKEN" "${ACTIVE_BG_PIDS[@]}" <<'PYEOF' || true
+  [ "$WORKERS_SPAWNED" -eq 1 ] || [ "${#ACTIVE_BG_STARTS[@]}" -gt 0 ] || return 0
+  local -a root_specs=()
+  local pid start
+  if [ "${#ACTIVE_BG_STARTS[@]}" -gt 0 ]; then
+    for pid in "${!ACTIVE_BG_STARTS[@]}"; do
+      start=${ACTIVE_BG_STARTS[$pid]}
+      if [ -n "$start" ]; then
+        root_specs+=("${pid}:${start}")
+      else
+        root_specs+=("$pid")
+      fi
+    done
+  fi
+  python3 - "$RUN_WORKER_TOKEN" ${root_specs[@]+"${root_specs[@]}"} <<'PYEOF' || true
 import os, signal, sys, time
 
 token = f"SPAWN_RELEASE_WORKER_TOKEN={sys.argv[1]}".encode()
-roots = {int(x) for x in sys.argv[2:] if x.isdigit()}
+tracked = {}
+unpinned_roots = set()
+for raw in sys.argv[2:]:
+    if ":" in raw:
+        p_str, s_str = raw.split(":", 1)
+        if p_str.isdigit() and s_str:
+            tracked[int(p_str)] = s_str.encode()
+    elif raw.isdigit():
+        unpinned_roots.add(int(raw))
 my_pid = os.getpid()
 my_uid = os.getuid()
 
-def proc_starttime(pid):
+def proc_info(pid):
     try:
         stat_txt = open(f"/proc/{pid}/stat", "rb").read()
         rparen = stat_txt.rfind(b")")
         if rparen < 0:
             return None
         fields = stat_txt[rparen + 2:].split()
+        # Skip zombies/dead tasks (state Z/X/x) so exited children waiting for
+        # parent wait() neither stall the loop nor mask later PID reuse.
+        if fields[0] in (b"Z", b"X", b"x"):
+            return None
         return (int(fields[1]), fields[19])
     except (OSError, IndexError, ValueError):
         return None
 
-def find_targets(tracked):
+def find_targets(tracked, initial_roots):
     children = {}
     tagged = set()
     all_pids = {}
@@ -299,7 +345,7 @@ def find_targets(tracked):
                 continue
         except OSError:
             continue
-        info = proc_starttime(pid)
+        info = proc_info(pid)
         if info is None:
             continue
         ppid, start = info
@@ -311,9 +357,14 @@ def find_targets(tracked):
                 tagged.add(pid)
         except OSError:
             pass
-    # Keep previously discovered pids whose starttime still matches (even if reparented).
-    seed = {p for p, s in tracked.items() if all_pids.get(p) == s}
-    seed |= (roots | tagged) & set(all_pids)
+    # Prune dead/reused PIDs whose starttime no longer matches so an unrelated
+    # replacement process reusing a former worker PID can never inherit tracking.
+    for p in list(tracked):
+        if all_pids.get(p) != tracked[p]:
+            del tracked[p]
+    seed = set(tracked) | (tagged & set(all_pids))
+    if initial_roots:
+        seed |= initial_roots & set(all_pids)
     targets = set(seed)
     stack = list(targets)
     while stack:
@@ -326,36 +377,42 @@ def find_targets(tracked):
         tracked[p] = all_pids[p]
     return targets
 
-def send_sig(pids, sig):
+def send_sig(pids, sig, tracked):
     for p in pids:
+        expected = tracked.get(p)
+        info = proc_info(p)
+        if expected is not None and (info is None or info[1] != expected):
+            continue
         try:
             os.kill(p, sig)
         except OSError:
             pass
 
-tracked = {}
-targets = find_targets(tracked)
+targets = find_targets(tracked, unpinned_roots)
+unpinned_roots.clear()
 if not targets:
     raise SystemExit(0)
-send_sig(targets, signal.SIGTERM)
+send_sig(targets, signal.SIGTERM, tracked)
 deadline = time.monotonic() + 3.0
 while time.monotonic() < deadline:
-    alive = find_targets(tracked)
+    alive = find_targets(tracked, None)
     if not alive:
         raise SystemExit(0)
     time.sleep(0.05)
-alive = find_targets(tracked)
+alive = find_targets(tracked, None)
 if alive:
-    send_sig(alive, signal.SIGKILL)
+    send_sig(alive, signal.SIGKILL, tracked)
     deadline2 = time.monotonic() + 2.0
-    while time.monotonic() < deadline2 and find_targets(tracked):
+    while time.monotonic() < deadline2 and find_targets(tracked, None):
         time.sleep(0.05)
 PYEOF
-  local pid
-  for pid in "${ACTIVE_BG_PIDS[@]}"; do
-    [ -z "$pid" ] || wait "$pid" 2>/dev/null || true
-  done
-  ACTIVE_BG_PIDS=()
+  if [ "${#ACTIVE_BG_STARTS[@]}" -gt 0 ]; then
+    for pid in "${!ACTIVE_BG_STARTS[@]}"; do
+      [ -z "$pid" ] || wait "$pid" 2>/dev/null || true
+    done
+  fi
+  ACTIVE_BG_STARTS=()
+  WORKERS_SPAWNED=0
 }
 
 cleanup() {
@@ -439,7 +496,7 @@ run_net() {
 # can never leak into cargo, node, pnpm, vite, or staged spawn invocations.
 run_build_env() {
   run_unlocked python3 - "$RUN_WORKER_TOKEN" "$@" <<'PYEOF'
-import os, sys
+import os, re, sys
 
 token = sys.argv[1]
 args = sys.argv[2:]
@@ -466,16 +523,22 @@ exact_allow = {
 }
 proxy_vars = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
 prefix_allow = ("LC_", "XDG_", "CARGO_", "RUSTUP_", "CC_", "CXX_", "AR_", "ZIG_")
-secret_markers = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH")
+secret_markers = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "API_KEY", "APIKEY", "PRIVATE_KEY", "COOKIE")
+url_userinfo_re = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s]*@")
 
 clean = {}
 for k, v in os.environ.items():
-    if k in proxy_vars:
-        # Never forward credential-bearing proxy URLs into build subprocesses.
+    ku = k.upper()
+    if any(m in ku for m in secret_markers):
+        continue
+    if k in proxy_vars or ("PROXY" in ku and ku != "NO_PROXY" and k.startswith(prefix_allow)):
+        # Never forward credential-bearing proxy specs (including CARGO_HTTP_PROXY).
         if "@" not in v:
             clean[k] = v
-    elif (k in exact_allow or k.startswith(prefix_allow)) and not any(m in k.upper() for m in secret_markers):
-        clean[k] = v
+    elif k in exact_allow or k.startswith(prefix_allow):
+        # Never forward URLs carrying embedded userinfo (e.g. private registry indexes).
+        if not url_userinfo_re.search(v):
+            clean[k] = v
 clean.update(overrides)
 clean["SPAWN_RELEASE_WORKER_TOKEN"] = token
 os.execvpe(cmd[0], cmd, clean)
@@ -805,6 +868,7 @@ fi
 
 build_rust_target() {
   exec 8>&- 9>&-
+  export SPAWN_RELEASE_WORKER_TOKEN="$RUN_WORKER_TOKEN"
   local target=$1 triple tgt_dir t0 elapsed
   local -a cargo_args=(build --release --locked --bin spawn --bin spawn-hc --bin spawn-node-gateway)
   local -a env_args=()
@@ -864,6 +928,7 @@ build_rust_target() {
 
 build_web_if_needed() {
   exec 8>&- 9>&-
+  export SPAWN_RELEASE_WORKER_TOKEN="$RUN_WORKER_TOKEN"
   local t0 elapsed
   t0=$(now_ms)
 
@@ -949,24 +1014,25 @@ for t in "${targets[@]}"; do
   slug=$(arch_slug_for "$t")
   build_rust_target "$t" >"$log_dir/cargo-$slug.log" 2>&1 &
   build_pids["cargo-$slug"]=$!
-  ACTIVE_BG_PIDS+=("${build_pids["cargo-$slug"]}")
+  record_bg_pid "${build_pids["cargo-$slug"]}"
 done
 
 build_web_if_needed >"$log_dir/web.log" 2>&1 &
 build_pids["web"]=$!
-ACTIVE_BG_PIDS+=("${build_pids["web"]}")
+record_bg_pid "${build_pids["web"]}"
 
 build_failed=0
 for key in "${!build_pids[@]}"; do
   rc=0
-  wait "${build_pids[$key]}" || rc=$?
+  pid=${build_pids[$key]}
+  wait "$pid" || rc=$?
+  unset "ACTIVE_BG_STARTS[$pid]"
   if [ "$rc" -ne 0 ]; then
     warn "build step '$key' failed (rc=$rc); tail of log:"
     tail -n 40 "$log_dir/$key.log" >&2 || true
     build_failed=1
   fi
 done
-ACTIVE_BG_PIDS=()
 [ "$build_failed" -eq 0 ] || die "one or more parallel build jobs failed"
 
 t_build_ms=$(($(now_ms) - t_build_start))

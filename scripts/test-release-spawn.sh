@@ -269,11 +269,12 @@ done
 # Verify lock FD 9 was NOT leaked into cargo subprocess.
 fd9_open="no"
 if [ -e /proc/self/fd/9 ]; then fd9_open="yes"; fi
-printf 'cargo target=%s jobs=%s incr=%s lto=%s cgu=%s strip=%s sha=%s gh_token=%s fd9=%s rustflags=%s cc_arm=%s\n' \
+printf 'cargo target=%s jobs=%s incr=%s lto=%s cgu=%s strip=%s sha=%s gh_token=%s cargo_proxy=%s https_proxy=%s reg_idx=%s fd9=%s rustflags=%s cc_arm=%s\n' \
   "\${target:-missing}" "\${CARGO_BUILD_JOBS:-}" "\${CARGO_INCREMENTAL:-}" \
   "\${CARGO_PROFILE_RELEASE_LTO:-}" "\${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-}" \
-  "\${CARGO_PROFILE_RELEASE_STRIP:-}" "\${SPAWN_BUILD_SHA:-}" "\${GH_TOKEN:-}" "\$fd9_open" \
-  "\${RUSTFLAGS:-}" "\${CC_aarch64_unknown_linux_gnu:-}" >> "$log_file"
+  "\${CARGO_PROFILE_RELEASE_STRIP:-}" "\${SPAWN_BUILD_SHA:-}" "\${GH_TOKEN:-}" \
+  "\${CARGO_HTTP_PROXY:-}" "\${HTTPS_PROXY:-}" "\${CARGO_REGISTRIES_CORP_INDEX:-}" \
+  "\$fd9_open" "\${RUSTFLAGS:-}" "\${CC_aarch64_unknown_linux_gnu:-}" >> "$log_file"
 
 out_dir="\$CARGO_TARGET_DIR/\$target/release"
 mkdir -p "\$out_dir"
@@ -437,8 +438,9 @@ run_rel --source-repo "https://user:secret@github.com/thinkseek/spawn.git" --cac
 check "refuses credential-bearing --source-repo URL without echoing secret" \
   '[ "$rc" -eq 1 ] && ! printf "%s" "$out" | grep -q "secret"'
 
-run_rel --source-repo "https://github.com/thinkseek/spawn.git?token=leak" --cache-dir "$cache_dir"
-check "refuses query-bearing --source-repo URL" '[ "$rc" -eq 1 ]'
+run_rel --source-repo "https://github.com/thinkseek/spawn.git?token=a'b_secret_tail" --cache-dir "$cache_dir"
+check "refuses query-bearing --source-repo URL without leaking past single quotes" \
+  '[ "$rc" -eq 1 ] && ! printf "%s" "$out" | grep -q "secret_tail"'
 
 run_rel --sha "--all" --source-repo "$src_repo" --cache-dir "$cache_dir"
 check "rejects option-shaped --sha" '[ "$rc" -eq 2 ]'
@@ -480,6 +482,9 @@ out=$(GH_TOKEN="ghp_should_not_leak_to_builds" AWS_PROFILE="prod-secret" \
   AWS_WEB_IDENTITY_TOKEN_FILE="/tmp/fake-aws-token" \
   SPAWN_SERVE_DATABASE_URL="postgres://secret@localhost/serve" \
   SPAWN_TEST_DATABASE_URL="postgres://secret@localhost/db" \
+  HTTPS_PROXY="http://user:httpssecret@proxy.invalid:8080" \
+  CARGO_HTTP_PROXY="http://user:cargoproxysecret@proxy.invalid:8080" \
+  CARGO_REGISTRIES_CORP_INDEX="https://user:regsecret@registry.invalid/index" \
   PATH="$fake_bin:$PATH" "$release_sh" \
   --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$out_fast" \
   --mode fast --targets "$build_targets" --jobs 16 --offline 2>&1)
@@ -488,8 +493,8 @@ set -e
 check "fast build exits 0 (including non-executable 0644 web-install.sh and historical commit without manifest script)" '[ "$rc" -eq 0 ]'
 check "fast build passes explicit --target, incremental=1, lto=off, cgu=64, strip=symbols, build_sha" \
   'grep -q "target=$host_triple jobs=.* incr=1 lto=off cgu=64 strip=symbols sha=$fixture_short12" "$log_file"'
-check "fast build strips GH_TOKEN/AWS_PROFILE/SPAWN_TEST_DATABASE_URL across cargo, node, pnpm, and staging spawn" \
-  'grep -q "gh_token= fd9=no" "$log_file" && grep -q "spawn_exec gh_token= aws_profile= test_db= " "$log_file" && ! grep -q "ghp_should_not_leak\|prod-secret" "$log_file"'
+check "fast build strips GH_TOKEN/AWS_PROFILE/DB URLs/credentialed proxies across cargo, node, pnpm, and staging spawn" \
+  'grep -q "gh_token= cargo_proxy= https_proxy= reg_idx= fd9=no" "$log_file" && grep -q "spawn_exec gh_token= aws_profile= test_db= " "$log_file" && ! grep -q "ghp_should_not_leak\|prod-secret\|httpssecret\|cargoproxysecret\|regsecret" "$log_file"'
 check "web build runs through web-install.sh with pnpm-workspace.yaml" \
   'grep -q "pnpm .*workspace=yes gh_token= args=install --frozen-lockfile --offline --ignore-scripts" "$log_file"'
 check "fast build enables bundled lld on native target" \
