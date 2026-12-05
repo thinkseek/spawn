@@ -136,10 +136,7 @@ fn fanout(width: usize) -> Vec<NodeSpec> {
 /// [`MAX_DAG_FANOUT`]. `total` must be at least 6.
 fn max_cap_tree(total: usize) -> Vec<NodeSpec> {
     const PARENTS: usize = 5;
-    assert!(
-        total >= 1 + PARENTS,
-        "max_cap_tree needs a root and its parents"
-    );
+    assert!(total > PARENTS, "max_cap_tree needs a root and its parents");
     let mut nodes = vec![root_node()];
     let parents: Vec<String> = (0..PARENTS).map(|index| format!("p{index}")).collect();
     for parent in &parents {
