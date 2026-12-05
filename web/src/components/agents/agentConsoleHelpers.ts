@@ -539,6 +539,7 @@ export function matchesSearch(
     agent.cwd,
     agent.telemetry?.active_command ?? "",
     agent.session?.native_session_id ?? "",
+    agent.labels?.["spawn.carrier"] ?? "",
     agent.origin.kind === "spawn_managed"
       ? agent.origin.owner_session
       : "external",
@@ -546,4 +547,25 @@ export function matchesSearch(
     .join(" ")
     .toLowerCase();
   return hay.includes(needle);
+}
+
+/**
+ * True only when a carrier has no controllable input channel (`spawn.control === "observe_only"`,
+ * e.g. bare host processes); interactive terminal carriers stay controllable.
+ */
+export function isObserveOnlyTerminal(
+  agent: DiscoveredTerminal | null | undefined,
+): boolean {
+  return agent?.labels?.["spawn.control"] === "observe_only";
+}
+
+/** Short carrier badge label for non-Herdr observe carriers, else `null`. */
+export function terminalCarrierLabel(
+  agent: DiscoveredTerminal | null | undefined,
+  locale: Locale,
+): string | null {
+  const carrier = agent?.labels?.["spawn.carrier"];
+  if (!carrier) return null;
+  if (carrier === "process") return tr(locale, "进程", "process");
+  return tr(locale, "外部终端", "external-pty");
 }

@@ -2403,7 +2403,8 @@ fn collect_session_events_in(
     }
 }
 
-fn herdr_events_from_snapshot(snap: &TuiSnapshot, is_live: bool) -> Vec<FusedAgentEvent> {
+/// Synthesizes screen-only [`FusedAgentEvent`] entries from a captured [`TuiSnapshot`].
+pub fn herdr_events_from_snapshot(snap: &TuiSnapshot, is_live: bool) -> Vec<FusedAgentEvent> {
     let mut events = Vec::new();
     let digest = snap.guard().as_u64();
     let addr = Some(snap.address().to_string());

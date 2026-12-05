@@ -27,12 +27,15 @@ use spawn_core::tui::{
     TerminalAddress, TerminalLiveState, TerminalOrigin, TuiAction, TuiActionOutcome, TuiSnapshot,
     WaitReason,
 };
-use spawn_host::herdr_global::{DiscoveryScope, HerdrGlobalClient, SocketScope};
+use spawn_host::herdr_global::{
+    DiscoveryScope, GlobalErrorKind, GlobalHerdrError, HerdrGlobalClient, SocketScope,
+};
 use spawn_postgres::PostgresStore;
 
 use crate::serve::agent_queue::{
     QueueHerdrTarget, QueueStoreAccess, dispatch_queue, drain_queue, promote_queue_item,
 };
+use crate::serve::attach::GatewayBridgeClient;
 
 macro_rules! agent_usage_body {
     ($first_prefix:literal) => {
@@ -82,10 +85,112 @@ impl SocketArg {
         }
     }
 
-    fn resolve(&self) -> Result<SocketScope, String> {
+    fn resolve_raw(&self) -> Result<SocketScope, GlobalHerdrError> {
         SocketScope::resolve(self.explicit_path(), &crate::config::herdr_discovery_env())
-            .map_err(|err| err.to_string())
     }
+}
+
+enum CliAgentClient {
+    Local(HerdrGlobalClient),
+    Remote {
+        bridge: GatewayBridgeClient,
+        node: String,
+        local: String,
+    },
+}
+
+impl CliAgentClient {
+    fn snapshot(&self, addr: &str) -> Result<TuiSnapshot, String> {
+        match self {
+            Self::Local(c) => c.snapshot(addr).map_err(|err| err.to_string()),
+            Self::Remote {
+                bridge,
+                node,
+                local,
+            } => bridge
+                .snapshot(node, local, DiscoveryScope::All)
+                .map_err(|(_, msg)| msg),
+        }
+    }
+
+    fn terminal_origin(&self, addr: &str) -> Result<TerminalOrigin, String> {
+        match self {
+            Self::Local(c) => c
+                .terminal_origin_scoped(addr, DiscoveryScope::All)
+                .map_err(|err| err.to_string()),
+            Self::Remote {
+                bridge,
+                node,
+                local,
+            } => bridge
+                .fetch_raw_snapshot(node, local, DiscoveryScope::All)
+                .map(|raw| raw.origin)
+                .map_err(|(_, msg)| msg),
+        }
+    }
+
+    fn events_since(
+        &self,
+        addr: &str,
+        limit: usize,
+        after_key: Option<&str>,
+    ) -> Result<FusedEventsReport, String> {
+        match self {
+            Self::Local(c) => c
+                .events_scoped_since(addr, DiscoveryScope::All, limit, after_key)
+                .map_err(|err| err.to_string()),
+            Self::Remote {
+                bridge,
+                node,
+                local,
+            } => bridge
+                .events(node, local, DiscoveryScope::All, limit, after_key)
+                .map_err(|(_, msg)| msg),
+        }
+    }
+
+    fn execute(&self, addr: &str, action: &TuiAction) -> Result<TuiActionOutcome, String> {
+        match self {
+            Self::Local(c) => c.execute(addr, action).map_err(|err| err.to_string()),
+            Self::Remote {
+                bridge,
+                node,
+                local,
+            } => bridge.execute(node, local, action).map_err(|(_, msg)| msg),
+        }
+    }
+}
+
+fn load_gateway_bridge() -> Result<Option<GatewayBridgeClient>, String> {
+    crate::config::gateway_admin_bridge_config()?
+        .map(GatewayBridgeClient::from_config)
+        .transpose()
+}
+
+fn resolve_cli_client(socket: &SocketArg, addr: &str) -> Result<CliAgentClient, String> {
+    let local_err = match socket
+        .resolve_raw()
+        .and_then(|scope| HerdrGlobalClient::client_for_address(&scope, addr))
+    {
+        Ok(client) => return Ok(CliAgentClient::Local(client)),
+        Err(err) => err,
+    };
+    if !matches!(
+        local_err.kind,
+        GlobalErrorKind::NotFound | GlobalErrorKind::Unavailable
+    ) {
+        return Err(local_err.to_string());
+    }
+    if let Some(bridge) = load_gateway_bridge()?
+        && let Some((node, local)) = GatewayBridgeClient::split_remote_address(addr)
+    {
+        return Ok(CliAgentClient::Remote {
+            bridge,
+            node: node.to_string(),
+            local: local.to_string(),
+        });
+    }
+    Err(local_err.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,21 +323,18 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             follow,
             interval_ms,
             persist,
-        } => {
-            let scope = parsed.socket.resolve()?;
-            run_events_command(
-                &scope,
-                parsed.format,
-                &EventsRequest {
-                    addr: &addr,
-                    limit,
-                    after_key: after_key.as_deref(),
-                    follow,
-                    interval_ms,
-                    persist,
-                },
-            )
-        }
+        } => run_events_command(
+            &parsed.socket,
+            parsed.format,
+            &EventsRequest {
+                addr: &addr,
+                limit,
+                after_key: after_key.as_deref(),
+                follow,
+                interval_ms,
+                persist,
+            },
+        ),
         AgentAction::Send {
             addr,
             text,
@@ -259,17 +361,15 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             keys,
             expected_guard,
         } => {
-            let scope = parsed.socket.resolve()?;
             let action = TuiAction::SendKeys {
                 keys,
                 expected_guard,
             };
-            execute_and_print(&scope, addr.as_str(), &action, parsed.format)
+            execute_and_print(&parsed.socket, addr.as_str(), &action, parsed.format)
         }
         AgentAction::Interrupt { addr, timeout_ms } => {
-            let scope = parsed.socket.resolve()?;
             let action = TuiAction::Interrupt { timeout_ms };
-            execute_and_print(&scope, addr.as_str(), &action, parsed.format)
+            execute_and_print(&parsed.socket, addr.as_str(), &action, parsed.format)
         }
         AgentAction::Wait {
             addr,
@@ -277,22 +377,46 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             after_turn,
             output_contains,
         } => {
-            let scope = parsed.socket.resolve()?;
             let action = TuiAction::WaitSettled {
                 after_turn,
                 output_contains,
                 timeout_ms,
             };
-            execute_and_print(&scope, addr.as_str(), &action, parsed.format)
+            execute_and_print(&parsed.socket, addr.as_str(), &action, parsed.format)
         }
         AgentAction::Queue(action) => run_queue_command(&parsed.socket, parsed.format, action),
     }
 }
 
 fn run_ls_command(socket: &SocketArg, all: bool, format: OutputFormat) -> Result<i32, String> {
-    let scope = socket.resolve()?;
-    let terminals = HerdrGlobalClient::discover_in_scope(&scope, all, DiscoveryScope::All)
-        .map_err(|err| err.to_string())?;
+    let local_res = socket
+        .resolve_raw()
+        .and_then(|scope| HerdrGlobalClient::discover_in_scope(&scope, all, DiscoveryScope::All));
+    let bridge = load_gateway_bridge()?;
+    let terminals = match (
+        local_res,
+        bridge
+            .as_ref()
+            .map(|b| b.list_terminals(all, DiscoveryScope::All)),
+    ) {
+        (Ok(mut local), Some(Ok(remote))) => {
+            let mut seen: std::collections::HashSet<String> =
+                local.iter().map(|t| t.address.clone()).collect();
+            for term in remote {
+                if seen.insert(term.address.clone()) {
+                    local.push(term);
+                }
+            }
+            local
+        }
+        (Ok(local), Some(Err((status, msg)))) => {
+            eprintln!("warn: remote agent discovery failed ({status}): {msg}");
+            local
+        }
+        (Ok(local), None) => local,
+        (Err(_), Some(Ok(remote))) => remote,
+        (Err(local_err), _) => return Err(local_err.to_string()),
+    };
     match format {
         OutputFormat::Json => {
             let payload = json!({ "agents": terminals, "count": terminals.len() });
@@ -308,12 +432,8 @@ fn run_snapshot_command(
     addr: &TerminalAddress,
     format: OutputFormat,
 ) -> Result<i32, String> {
-    let scope = socket.resolve()?;
-    let client = HerdrGlobalClient::client_for_address(&scope, addr.as_str())
-        .map_err(|err| err.to_string())?;
-    let snap = client
-        .snapshot(addr.as_str())
-        .map_err(|err| err.to_string())?;
+    let client = resolve_cli_client(socket, addr.as_str())?;
+    let snap = client.snapshot(addr.as_str())?;
     match format {
         OutputFormat::Json => print_pretty_json(&snap)?,
         OutputFormat::Human => print!("{}", format_snapshot_human(&snap)),
@@ -337,13 +457,12 @@ fn run_send_command(
     args: SendArgs,
 ) -> Result<i32, String> {
     if args.queue_mode.is_none() && args.key.is_none() {
-        let scope = socket.resolve()?;
         let action = TuiAction::SendText {
             text: args.text,
             policy: args.policy,
             wait_timeout_ms: None,
         };
-        return execute_and_print(&scope, args.addr.as_str(), &action, format);
+        return execute_and_print(socket, args.addr.as_str(), &action, format);
     }
     let store = crate::config::open_store()?;
     let key = match args.key {
@@ -371,10 +490,12 @@ fn run_dispatch_with_store(
     format: OutputFormat,
 ) -> Result<i32, String> {
     let env = crate::config::herdr_discovery_env();
+    let bridge = load_gateway_bridge()?;
     let target = QueueHerdrTarget {
         address: addr,
         agent_socket: socket.explicit_path(),
         discovery_env: &env,
+        gateway_bridge: bridge.as_ref(),
     };
     let (_, outcome) = dispatch_queue(QueueStoreAccess::Direct(store), target, req, key, "owner")
         .map_err(|(_, msg)| msg)?;
@@ -510,10 +631,12 @@ fn run_queue_live_mutation(
     action: QueueLiveAction,
 ) -> Result<i32, String> {
     let env = crate::config::herdr_discovery_env();
+    let bridge = load_gateway_bridge()?;
     let target_for = |addr| QueueHerdrTarget {
         address: addr,
         agent_socket: socket.explicit_path(),
         discovery_env: &env,
+        gateway_bridge: bridge.as_ref(),
     };
     match action {
         QueueLiveAction::Add {
@@ -581,16 +704,13 @@ fn run_queue_live_mutation(
 }
 
 fn execute_and_print(
-    scope: &SocketScope,
+    socket: &SocketArg,
     addr: &str,
     action: &TuiAction,
     format: OutputFormat,
 ) -> Result<i32, String> {
-    let client =
-        HerdrGlobalClient::client_for_address(scope, addr).map_err(|err| err.to_string())?;
-    let outcome = client
-        .execute(addr, action)
-        .map_err(|err| err.to_string())?;
+    let client = resolve_cli_client(socket, addr)?;
+    let outcome = client.execute(addr, action)?;
     match format {
         OutputFormat::Json => {
             println!(
@@ -764,17 +884,14 @@ struct EventsRequest<'a> {
 }
 
 fn run_events_command(
-    scope: &SocketScope,
+    socket: &SocketArg,
     format: OutputFormat,
     req: &EventsRequest<'_>,
 ) -> Result<i32, String> {
-    let client = HerdrGlobalClient::client_for_address(scope, req.addr.as_str())
-        .map_err(|err| err.to_string())?;
+    let client = resolve_cli_client(socket, req.addr.as_str())?;
     let ledger = if req.persist {
         let store = crate::config::open_store()?;
-        let origin = client
-            .terminal_origin_scoped(req.addr.as_str(), DiscoveryScope::All)
-            .map_err(|err| err.to_string())?;
+        let origin = client.terminal_origin(req.addr.as_str())?;
         let identity = resolve_terminal_ledger_identity(req.addr, &origin);
         Some((store, identity))
     } else {
@@ -782,14 +899,7 @@ fn run_events_command(
     };
 
     if !req.follow {
-        let report = client
-            .events_scoped_since(
-                req.addr.as_str(),
-                DiscoveryScope::All,
-                req.limit,
-                req.after_key,
-            )
-            .map_err(|err| err.to_string())?;
+        let report = client.events_since(req.addr.as_str(), req.limit, req.after_key)?;
         if let Some((store, identity)) = ledger {
             let batch = build_ledger_batch(&report, req.addr, req.limit);
             let summary = store
@@ -827,7 +937,7 @@ fn run_events_command(
 }
 
 fn run_events_follow(
-    client: &HerdrGlobalClient,
+    client: &CliAgentClient,
     format: OutputFormat,
     req: &EventsRequest<'_>,
     ledger: Option<&(PostgresStore, spawn_core::agent_queue::AgentLedgerIdentity)>,
@@ -838,14 +948,7 @@ fn run_events_follow(
     let mut last_screen_keys: Option<Vec<String>> = None;
     let mut first_batch = true;
     loop {
-        let raw_report = client
-            .events_scoped_since(
-                req.addr.as_str(),
-                DiscoveryScope::All,
-                req.limit,
-                cursor.as_deref(),
-            )
-            .map_err(|err| err.to_string())?;
+        let raw_report = client.events_since(req.addr.as_str(), req.limit, cursor.as_deref())?;
         let ingested = if let Some((store, identity)) = ledger
             && (first_batch || !raw_report.events.is_empty())
         {

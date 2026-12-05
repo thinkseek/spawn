@@ -408,7 +408,31 @@ fn ipc_queue_target<'a>(
         address,
         agent_socket: state.agent_socket.as_deref(),
         discovery_env,
+        gateway_bridge: state.gateway_bridge.as_ref(),
     }
+}
+
+fn ipc_agent_get(
+    req: &IpcRequest,
+    op: impl FnOnce() -> Result<serve::answers::Answer, (u16, String)>,
+) -> IpcResponse {
+    if !matches!(req.method.as_str(), "GET" | "HEAD") {
+        return ipc_not_allowed("GET");
+    }
+    ipc_agent_answer_response(req, op())
+}
+
+fn ipc_agent_post(
+    req: &IpcRequest,
+    op: impl FnOnce() -> Result<(u16, Value), (u16, String)>,
+) -> IpcResponse {
+    if req.method != "POST" {
+        return ipc_not_allowed("POST");
+    }
+    if req.body.len() > 16 * 1024 {
+        return IpcResponse::json(413, &json!({ "error": "body exceeds 16384 bytes" }));
+    }
+    ipc_result_json(op())
 }
 
 fn handle_agent_ipc_route(
@@ -424,7 +448,8 @@ fn handle_agent_ipc_route(
         );
     }
     let discovery_env = crate::config::herdr_discovery_env();
-    let agent_socket = state.agent_socket.as_deref();
+    let sock = state.agent_socket.as_deref();
+    let bridge = state.gateway_bridge.as_ref();
     match agent_route {
         serve::AgentRoute::InvalidAddress => IpcResponse::json(
             400,
@@ -434,69 +459,46 @@ fn handle_agent_ipc_route(
             400,
             &json!({ "error": format!("{BAD_REQUEST}invalid queue item id") }),
         ),
-        serve::AgentRoute::List => {
-            if !matches!(req.method.as_str(), "GET" | "HEAD") {
-                return ipc_not_allowed("GET");
-            }
-            ipc_agent_answer_response(
-                req,
-                serve::agent_list_answer(&req.query, &access, agent_socket, &discovery_env),
+        serve::AgentRoute::List => ipc_agent_get(req, || {
+            serve::agent_list_answer_with_bridge(&req.query, &access, sock, &discovery_env, bridge)
+        }),
+        serve::AgentRoute::Snapshot { address } => ipc_agent_get(req, || {
+            serve::agent_snapshot_answer_with_bridge(
+                &address,
+                &access,
+                sock,
+                &discovery_env,
+                bridge,
             )
-        }
-        serve::AgentRoute::Snapshot { address } => {
-            if !matches!(req.method.as_str(), "GET" | "HEAD") {
-                return ipc_not_allowed("GET");
-            }
-            ipc_agent_answer_response(
-                req,
-                serve::agent_snapshot_answer(&address, &access, agent_socket, &discovery_env),
+        }),
+        serve::AgentRoute::Events { address } => ipc_agent_get(req, || {
+            serve::agent_events_answer_with_bridge(
+                &address,
+                &req.query,
+                &access,
+                sock,
+                &discovery_env,
+                bridge,
             )
-        }
-        serve::AgentRoute::Events { address } => {
-            if !matches!(req.method.as_str(), "GET" | "HEAD") {
-                return ipc_not_allowed("GET");
-            }
-            ipc_agent_answer_response(
-                req,
-                serve::agent_events_answer(
-                    &address,
-                    &req.query,
-                    &access,
-                    agent_socket,
-                    &discovery_env,
-                ),
-            )
-        }
-        serve::AgentRoute::EventsSync { address } => {
-            if req.method != "POST" {
-                return ipc_not_allowed("POST");
-            }
-            if req.body.len() > 16 * 1024 {
-                return IpcResponse::json(413, &json!({ "error": "body exceeds 16384 bytes" }));
-            }
-            let res = ipc_agent_queue_pools(state).and_then(|pools| {
+        }),
+        serve::AgentRoute::EventsSync { address } => ipc_agent_post(req, || {
+            ipc_agent_queue_pools(state).and_then(|pools| {
                 serve::agent_queue::sync_events_bytes(
                     pools.human,
                     ipc_queue_target(&address, state, &discovery_env),
                     &req.body,
                 )
-            });
-            ipc_result_json(res)
-        }
-        serve::AgentRoute::Action { address } => {
-            if req.method != "POST" {
-                return ipc_not_allowed("POST");
-            }
-            if req.body.len() > 16 * 1024 {
-                return IpcResponse::json(413, &json!({ "error": "body exceeds 16384 bytes" }));
-            }
-            ipc_result_json(serve::agent_action_checked_bytes(
+            })
+        }),
+        serve::AgentRoute::Action { address } => ipc_agent_post(req, || {
+            serve::agent_action_checked_bytes_with_bridge(
                 &req.body,
                 &address,
-                agent_socket,
+                sock,
                 &discovery_env,
-            ))
-        }
+                bridge,
+            )
+        }),
         serve::AgentRoute::Queue(queue_route) => {
             handle_agent_ipc_queue_route(queue_route, req, state, &access, &discovery_env)
         }
@@ -1063,6 +1065,7 @@ pub(in crate::serve) fn dispatch_ipc_with_pools_for_test(
         cas_root: std::env::temp_dir(),
         epoch: "test-epoch".to_string(),
         agent_socket: None,
+        gateway_bridge: None,
         admissions: Arc::new(super::admit::Admissions::default()),
     };
     let req = IpcRequest {

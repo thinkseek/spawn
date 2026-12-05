@@ -58,7 +58,7 @@ use std::net::IpAddr;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -70,14 +70,19 @@ use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
 use tiny_http::{Header, Method, Request, Response};
 
+use spawn_core::agent_events::{
+    EventFidelity, FusedEventsReport, SessionDiscoveryStatus, SummaryInput, slice_events_after_key,
+    summarize_agent_observability,
+};
 use spawn_core::tui::{
     DiscoveredTerminal, InterruptOutcome, InterruptReport, KeyChord, RawPlainSnapshot,
-    RawStyledSnapshot, TerminalLiveState, TuiAction, TuiActionOutcome, TuiSnapshot, WaitOutcome,
-    WaitReason,
+    RawStyledSnapshot, TerminalLiveState, TerminalOrigin, TuiAction, TuiActionOutcome, TuiSnapshot,
+    WaitOutcome, WaitReason,
 };
 use spawn_host::herdr_global::{
     DiscoveryScope, GlobalErrorKind, GlobalHerdrError, HerdrAttachFrame, HerdrAttachStream,
-    HerdrGlobalClient, SocketScope, resolve_remote_snapshot_observation,
+    HerdrGlobalClient, SocketScope, herdr_events_from_snapshot,
+    resolve_remote_snapshot_observation,
 };
 use spawn_node_proto::terminal_bridge::{
     ADMIN_RELAY_SUBPROTOCOL, AdminRpcBody, BridgeRpcCommand, BridgeRpcResult, BridgeScope,
@@ -988,7 +993,7 @@ struct GatewayBridgeInner {
 /// endpoints so `spawn-serve` can inspect and observe terminals hosted on
 /// remote outbound-connected `spawn-node` hosts.
 #[derive(Clone)]
-pub(in crate::serve) struct GatewayBridgeClient(Arc<GatewayBridgeInner>);
+pub(crate) struct GatewayBridgeClient(Arc<GatewayBridgeInner>);
 
 impl std::fmt::Debug for GatewayBridgeClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1001,7 +1006,7 @@ impl std::fmt::Debug for GatewayBridgeClient {
 impl GatewayBridgeClient {
     /// Parses `config.url` (`http://<loopback ip>:<port>`) and refuses any
     /// non-loopback or malformed address.
-    pub(in crate::serve) fn from_config(
+    pub(crate) fn from_config(
         config: crate::config::GatewayAdminBridgeConfig,
     ) -> Result<Self, String> {
         let shape = || {
@@ -1026,7 +1031,7 @@ impl GatewayBridgeClient {
 
     /// Splits `"<node>/<local>"` only when both components pass strict
     /// bridge identifier validation.
-    pub(in crate::serve) fn split_remote_address(address: &str) -> Option<(&str, &str)> {
+    pub(crate) fn split_remote_address(address: &str) -> Option<(&str, &str)> {
         let (node, local) = address.split_once('/')?;
         if is_safe_node_name(node) && is_safe_local_terminal(local) {
             Some((node, local))
@@ -1124,7 +1129,7 @@ impl GatewayBridgeClient {
     }
 
     /// Discovers remote node terminals visible under `scope`.
-    pub(in crate::serve) fn list_terminals(
+    pub(crate) fn list_terminals(
         &self,
         include_exited: bool,
         scope: DiscoveryScope,
@@ -1149,13 +1154,13 @@ impl GatewayBridgeClient {
         Ok(terminals)
     }
 
-    /// Captures and authenticates a [`TuiSnapshot`] from a remote node terminal.
-    pub(in crate::serve) fn snapshot(
+    /// Captures and validates the raw bridge snapshot from a remote node terminal.
+    pub(crate) fn fetch_raw_snapshot(
         &self,
         node: &str,
         local: &str,
         scope: DiscoveryScope,
-    ) -> Result<TuiSnapshot, (u16, String)> {
+    ) -> Result<RemoteRawSnapshot, (u16, String)> {
         if !is_safe_node_name(node) || !is_safe_local_terminal(local) {
             return Err((400, "invalid remote terminal address".to_string()));
         }
@@ -1173,10 +1178,7 @@ impl GatewayBridgeClient {
             ));
         }
         if scope == DiscoveryScope::SpawnManagedOnly
-            && !matches!(
-                raw.origin,
-                spawn_core::tui::TerminalOrigin::SpawnManaged { .. }
-            )
+            && !matches!(raw.origin, TerminalOrigin::SpawnManaged { .. })
         {
             return Err((
                 403,
@@ -1185,6 +1187,11 @@ impl GatewayBridgeClient {
                 ),
             ));
         }
+        Ok(raw)
+    }
+
+    /// Converts a validated [`RemoteRawSnapshot`] into an authenticated [`TuiSnapshot`].
+    pub(crate) fn raw_snapshot_to_tui(node: &str, raw: RemoteRawSnapshot) -> TuiSnapshot {
         let canonical = format!("{node}/{}", raw.local);
         let osc_json = raw
             .osc_status
@@ -1193,7 +1200,7 @@ impl GatewayBridgeClient {
         if let Some(vt) = raw.raw_vt.as_deref()
             && matches!(raw.state, TerminalLiveState::Live { .. })
         {
-            return Ok(TuiSnapshot::from_styled_vt_observed(
+            return TuiSnapshot::from_styled_vt_observed(
                 RawStyledSnapshot {
                     address: &canonical,
                     cols: raw.cols,
@@ -1210,7 +1217,7 @@ impl GatewayBridgeClient {
                         raw.agent_status,
                     )
                 },
-            ));
+            );
         }
         let plain_text = raw.raw_text.as_deref().unwrap_or("");
         let obs = resolve_remote_snapshot_observation(
@@ -1219,7 +1226,7 @@ impl GatewayBridgeClient {
             raw.agent.as_deref(),
             raw.agent_status,
         );
-        Ok(TuiSnapshot::from_plain_text(RawPlainSnapshot {
+        TuiSnapshot::from_plain_text(RawPlainSnapshot {
             address: &canonical,
             cols: raw.cols,
             rows: raw.rows,
@@ -1233,7 +1240,93 @@ impl GatewayBridgeClient {
             agent_status: obs.agent_status,
             rule: obs.rule.as_deref(),
             blocker_visible: obs.blocker_visible,
-        }))
+        })
+    }
+
+    /// Captures and authenticates a [`TuiSnapshot`] from a remote node terminal.
+    pub(crate) fn snapshot(
+        &self,
+        node: &str,
+        local: &str,
+        scope: DiscoveryScope,
+    ) -> Result<TuiSnapshot, (u16, String)> {
+        let raw = self.fetch_raw_snapshot(node, local, scope)?;
+        Ok(Self::raw_snapshot_to_tui(node, raw))
+    }
+
+    /// Returns `true` when `{node}/{local}` reports no controllable input channel
+    /// (`spawn.control=observe_only`, e.g. bare host processes).
+    pub(crate) fn is_observe_only_remote(&self, node: &str, local: &str) -> bool {
+        let canonical = format!("{node}/{local}");
+        self.list_terminals(true, DiscoveryScope::All)
+            .is_ok_and(|list| {
+                list.into_iter().any(|t| {
+                    t.address == canonical
+                        && t.labels.get("spawn.control").map(String::as_str) == Some("observe_only")
+                })
+            })
+    }
+
+    /// Captures screen-derived remote events alongside resolved terminal origin.
+    pub(crate) fn events_with_origin(
+        &self,
+        node: &str,
+        local: &str,
+        scope: DiscoveryScope,
+        limit: usize,
+        after_key: Option<&str>,
+    ) -> Result<(TerminalOrigin, FusedEventsReport), (u16, String)> {
+        let raw = self.fetch_raw_snapshot(node, local, scope)?;
+        let origin = raw.origin.clone();
+        let is_live = matches!(raw.state, TerminalLiveState::Live { .. });
+        let has_osc = raw.osc_status.is_some();
+        let snap = Self::raw_snapshot_to_tui(node, raw);
+        let full_events = herdr_events_from_snapshot(&snap, is_live);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok());
+        let summary = summarize_agent_observability(&SummaryInput {
+            events: &full_events,
+            is_live,
+            agent_status: snap.agent_status(),
+            active_rule: snap.rule(),
+            has_osc_signal: has_osc,
+            process_tree: None,
+            discovery_status: SessionDiscoveryStatus::RemoteTerminalUnscanned,
+            now_ms,
+        });
+        let (events, latest_key, truncated, cursor_reset) =
+            slice_events_after_key(full_events, after_key, limit.clamp(1, 1000));
+        Ok((
+            origin,
+            FusedEventsReport {
+                address: snap.address().to_string(),
+                engine: snap.agent().map(str::to_string),
+                session: None,
+                fidelity: EventFidelity::ScreenOnly,
+                summary,
+                process_tree: None,
+                latest_key,
+                cursor_reset,
+                count: events.len(),
+                truncated,
+                events,
+            },
+        ))
+    }
+
+    /// Captures screen-derived events for a remote node terminal.
+    pub(crate) fn events(
+        &self,
+        node: &str,
+        local: &str,
+        scope: DiscoveryScope,
+        limit: usize,
+        after_key: Option<&str>,
+    ) -> Result<FusedEventsReport, (u16, String)> {
+        self.events_with_origin(node, local, scope, limit, after_key)
+            .map(|(_, report)| report)
     }
 
     fn verify_remote_guard(
@@ -1267,7 +1360,7 @@ impl GatewayBridgeClient {
     }
 
     /// Executes an allowlisted [`TuiAction`] against a remote node terminal.
-    pub(in crate::serve) fn execute(
+    pub(crate) fn execute(
         &self,
         node: &str,
         local: &str,
@@ -1798,7 +1891,7 @@ fn open_attach(
             },
             Err(err) => err,
         };
-    if matches!(local_err.0, 400 | 403) {
+    if !matches!(local_err.0, 404 | 503) {
         return Err(local_err);
     }
     if let Some(bridge) = shared.gateway_bridge.as_ref()
