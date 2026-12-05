@@ -219,7 +219,7 @@ export function parseAttachTicketResponse(
   if (!isPositiveInteger(expires_in_secs)) {
     return null;
   }
-  return { ticket, subprotocol, protocol, mode, expires_in_secs };
+  return { ticket, subprotocol, protocol, mode: expectedMode, expires_in_secs };
 }
 
 export interface AttachReadyMessage {

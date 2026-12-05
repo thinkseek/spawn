@@ -136,6 +136,8 @@ export interface AgentScreenPanelProps {
   /** The terminal's one status pill, or null before its first screen. */
   status: AgentStatusPill | null;
   isReadOnly: boolean;
+  /** Override whether Owner can open ephemeral interactive ttyd (independent of composer read-only). */
+  canOpenTtyd?: boolean;
   directKeyboard: boolean;
   /** What the screen on show can take from Direct Keyboard. */
   directKeyboardSupport: DirectKeyboardSupport;
@@ -183,6 +185,7 @@ export function AgentScreenPanel({
   parsedStyledLines,
   status,
   isReadOnly,
+  canOpenTtyd,
   directKeyboard,
   directKeyboardSupport,
   directKeyNotice,
@@ -206,9 +209,9 @@ export function AgentScreenPanel({
   const carrier = selectedSummary ? terminalCarrier(selectedSummary) : null;
   const controlMode = selectedSummary ? terminalControlMode(selectedSummary) : null;
   const isFullPty = selectedSummary === null || isFullPtyTerminal(selectedSummary);
-  const controlsReadOnly = isReadOnly || !isFullPty;
   const canToggleTtyd =
-    !isReadOnly && selectedSummary !== null && supportsInteractiveTtyd(selectedSummary);
+    canOpenTtyd ??
+    (!isReadOnly && selectedSummary !== null && supportsInteractiveTtyd(selectedSummary));
   const supportsLive = selectedSummary === null || supportsLiveAttach(selectedSummary);
   const carrierBadge = carrier ? carrierBadgeLabel(carrier) : null;
   const modeBadge = controlMode ? controlModeBadge(controlMode, locale) : null;
@@ -505,7 +508,7 @@ export function AgentScreenPanel({
               {tr(locale, "纯文本画面", "Plain-text screen")}
             </span>
           )}
-          {!controlsReadOnly && (
+          {!isReadOnly && (
             <button
               ref={directToggleRef}
               type="button"
@@ -535,7 +538,7 @@ export function AgentScreenPanel({
                 : tr(locale, "直接键盘已关闭", "Direct kbd off")}
             </button>
           )}
-          {!controlsReadOnly && directKeyboard && (
+          {!isReadOnly && directKeyboard && (
             <span
               data-direct-kbd-snapshot-hint=""
               className="inline-flex items-center rounded border border-info/40 bg-info-tint px-1.5 py-0.5 font-mono text-micro text-info"
@@ -547,7 +550,7 @@ export function AgentScreenPanel({
               )}
             </span>
           )}
-          {!controlsReadOnly && directKeyboard && (
+          {!isReadOnly && directKeyboard && (
             <span
               id={directKeyboardHintId}
               className="font-mono text-micro text-muted-foreground"
@@ -923,9 +926,9 @@ export function AgentScreenPanel({
             role="group"
             aria-label={tr(locale, "终端屏幕", "Terminal screen")}
             aria-describedby={
-              directKeyboard && !controlsReadOnly ? directKeyboardHintId : undefined
+              directKeyboard && !isReadOnly ? directKeyboardHintId : undefined
             }
-            tabIndex={directKeyboard && !controlsReadOnly ? 0 : -1}
+            tabIndex={directKeyboard && !isReadOnly ? 0 : -1}
             onFocus={() => onViewportFocusChange(true)}
             onBlur={handleViewportBlur}
             onKeyDown={onViewportKeyDown}
@@ -1028,15 +1031,15 @@ export function AgentScreenPanel({
                 const guardReason = capabilities.guarded.allowed
                   ? null
                   : capabilities.guarded.message;
-                const disabledReason = isReadOnly
-                  ? tr(locale, "只读会话不能发送按键", "Keys cannot be sent in a read-only session")
-                  : !isFullPty
-                    ? tr(
-                        locale,
-                        "外部观测终端不支持审批/按键注入",
-                        "External observed agents do not support approvals or key injection",
-                      )
-                  : actionSubmitting
+                const disabledReason = !isFullPty
+                  ? tr(
+                      locale,
+                      "外部观测终端不支持审批/按键注入",
+                      "External observed agents do not support approvals or key injection",
+                    )
+                  : isReadOnly
+                    ? tr(locale, "只读会话不能发送按键", "Keys cannot be sent in a read-only session")
+                    : actionSubmitting
                     ? tr(locale, "上一个动作仍在送达，请稍候", "The previous action is still being delivered")
                     : guardReason
                       ? guardReason

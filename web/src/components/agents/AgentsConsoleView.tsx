@@ -55,6 +55,7 @@ import {
   resetDirectKeyQueue,
   snapshotFromState,
   snapshotPredatesAction,
+  supportsInteractiveTtyd,
   visibleAgentsForRole,
   withStaleGuard,
   type ActionSubmissionState,
@@ -2267,7 +2268,12 @@ export function AgentsConsoleView({
                 activeSnapshot={activeSnapshot}
                 parsedStyledLines={parsedStyledLines}
                 status={statusPill}
-                isReadOnly={isReadOnly}
+                isReadOnly={composerReadOnly}
+                canOpenTtyd={
+                  !isReadOnly &&
+                  selectedSummary !== null &&
+                  supportsInteractiveTtyd(selectedSummary)
+                }
                 directKeyboard={directKeyboard}
                 directKeyboardSupport={directKeyboardSupport(capabilities)}
                 directKeyNotice={visibleDirectKeyNotice}
