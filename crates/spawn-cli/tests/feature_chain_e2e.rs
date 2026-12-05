@@ -38,9 +38,7 @@ impl Drop for TempWorkspace {
     }
 }
 
-#[test]
-fn cli_plan_waves_excludes_test_only_cycle_and_orders_production_waves() {
-    let ws = TempWorkspace::new("prod-waves");
+fn write_demo_workspace(ws: &TempWorkspace) {
     ws.write(
         "crates/core/Cargo.toml",
         "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\ndemo-app = { path = \"../app\" }\n",
@@ -72,7 +70,12 @@ fn cli_plan_waves_excludes_test_only_cycle_and_orders_production_waves() {
             "project_name": "DemoWorkspace",
             "description": "Production-only wave scheduling E2E",
             "included_categories": ["src"],
-            "exclusions": ["target/**"]
+            "exclusions": [{
+                "id": "target-build-output",
+                "pattern": "target/**",
+                "category": "build-artifact",
+                "reason": "Cargo build output"
+            }]
         },
         "features": [
             {
@@ -97,6 +100,12 @@ fn cli_plan_waves_excludes_test_only_cycle_and_orders_production_waves() {
         "docs/feature-map/registry.json",
         &serde_json::to_string_pretty(&registry).expect("serialize registry"),
     );
+}
+
+#[test]
+fn cli_plan_waves_excludes_test_only_cycle_and_orders_production_waves() {
+    let ws = TempWorkspace::new("prod-waves");
+    write_demo_workspace(&ws);
 
     let output = Command::new(env!("CARGO_BIN_EXE_spawn"))
         .args(["features", "plan-waves", "--root"])

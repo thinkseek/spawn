@@ -457,6 +457,80 @@ fn valid_single_leaf_and_split_chain_verify_and_are_idempotent() {
     assert_eq!(receipt_a.head, expected_head);
 }
 
+fn with_split_ref(
+    mut contract: TaskContract,
+    parent_contract: Sha256,
+    parent_depth: u8,
+    parent_budget: u64,
+    allocated_budget: u64,
+) -> TaskContract {
+    contract.split_from = Some(crate::coord::ContractSplitRef {
+        parent_contract,
+        parent_depth,
+        parent_budget,
+        allocated_budget,
+    });
+    contract
+}
+
+fn single_child_split(parent_contract: Sha256, parent_depth: u8, child: Sha256) -> SplitEdge {
+    SplitEdge {
+        parent_contract,
+        parent_depth,
+        parent_budget: 100,
+        children: vec![child],
+        child_budgets: vec![100],
+    }
+}
+
+fn sealed_split_link(
+    contract: TaskContract,
+    result: BaseRef,
+    rel: &str,
+    producer: &str,
+    tag: &str,
+) -> ChainLink {
+    let ch = vec![modified_change(rel, SAMPLE_PROD_CODE)];
+    let src = sources_for_changes(&ch, SAMPLE_PROD_CODE);
+    seal_with_gate(
+        SealParams {
+            contract,
+            result,
+            result_merge: ResultMerge::Direct {},
+            producer,
+            merkle_changes: ch,
+            sources: src,
+        },
+        "gate-n252",
+        tag,
+    )
+}
+
+fn split_child_contract(
+    task: i64,
+    base: BaseRef,
+    goal: &str,
+    lease_item: FileLockLease,
+    accept: Acceptance,
+    parent_digest: Sha256,
+    allocated_budget: u64,
+) -> TaskContract {
+    with_split_ref(
+        make_contract(
+            task,
+            base,
+            goal,
+            BTreeSet::from([lease_item]),
+            full_invariants(),
+            vec![accept],
+        ),
+        parent_digest,
+        0,
+        100,
+        allocated_budget,
+    )
+}
+
 fn build_three_child_split_bundle() -> (ChainBundle, BaseRef) {
     let s0 = base_ref("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "s0");
     let s1 = base_ref("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "s1");
@@ -480,82 +554,51 @@ fn build_three_child_split_bundle() -> (ChainBundle, BaseRef) {
     let c1_path = "crates/spawn-core/src/coord/chain.rs";
     let c2_path = "crates/spawn-core/src/coord/mod.rs";
     let c3_path = "crates/spawn-core/src/coord/tests/chain.rs";
-    let mut child1 = make_contract(
+    let child1 = split_child_contract(
         201,
         s0.clone(),
         "Core verifier",
-        BTreeSet::from([lease(LeasePath::File(path(c1_path)), LeaseMode::Exclusive)]),
-        full_invariants(),
-        vec![Acceptance::Check {
+        lease(LeasePath::File(path(c1_path)), LeaseMode::Exclusive),
+        Acceptance::Check {
             name: text("clippy"),
-        }],
+        },
+        parent_digest,
+        40,
     );
-    child1.split_from = Some(crate::coord::ContractSplitRef {
-        parent_contract: parent_digest,
-        parent_depth: 0,
-        parent_budget: 100,
-        allocated_budget: 40,
-    });
-    let mut child2 = make_contract(
+    let child2 = split_child_contract(
         202,
         s1.clone(),
         "Wire exports",
-        BTreeSet::from([lease(LeasePath::File(path(c2_path)), LeaseMode::Exclusive)]),
-        full_invariants(),
-        vec![Acceptance::Check {
+        lease(LeasePath::File(path(c2_path)), LeaseMode::Exclusive),
+        Acceptance::Check {
             name: text("clippy"),
-        }],
+        },
+        parent_digest,
+        30,
     );
-    child2.split_from = Some(crate::coord::ContractSplitRef {
-        parent_contract: parent_digest,
-        parent_depth: 0,
-        parent_budget: 100,
-        allocated_budget: 30,
-    });
-    let mut child3 = make_contract(
+    let child3 = split_child_contract(
         203,
         s2.clone(),
         "Unit tests",
-        BTreeSet::from([lease(
+        lease(
             LeasePath::Dir(path("crates/spawn-core/src/coord/tests")),
             LeaseMode::Exclusive,
-        )]),
-        full_invariants(),
-        vec![Acceptance::Test {
+        ),
+        Acceptance::Test {
             name: text("coord::tests::chain"),
-        }],
+        },
+        parent_digest,
+        30,
     );
-    child3.split_from = Some(crate::coord::ContractSplitRef {
-        parent_contract: parent_digest,
-        parent_depth: 0,
-        parent_budget: 100,
-        allocated_budget: 30,
-    });
     let child_digests = vec![
         child1.digest().expect("c1"),
         child2.digest().expect("c2"),
         child3.digest().expect("c3"),
     ];
-    let mk_link = |contract: TaskContract, res: BaseRef, rel: &str, prod: &str, tag: &str| {
-        let ch = vec![modified_change(rel, SAMPLE_PROD_CODE)];
-        let src = sources_for_changes(&ch, SAMPLE_PROD_CODE);
-        seal_with_gate(
-            SealParams {
-                contract,
-                result: res,
-                result_merge: ResultMerge::Direct {},
-                producer: prod,
-                merkle_changes: ch,
-                sources: src,
-            },
-            "gate-n252",
-            tag,
-        )
-    };
     let links = vec![
-        mk_link(child1, s1.clone(), c1_path, "resident-a", "c1"),
-        mk_link(child2, s2.clone(), c2_path, "ephemeral-b", "c2"),
-        mk_link(child3, s3.clone(), c3_path, "resident-c", "c3"),
+        sealed_split_link(child1, s1.clone(), c1_path, "resident-a", "c1"),
+        sealed_split_link(child2, s2.clone(), c2_path, "ephemeral-b", "c2"),
+        sealed_split_link(child3, s3.clone(), c3_path, "resident-c", "c3"),
     ];
     let bundle = ChainBundle {
         anchor: s0,
@@ -1321,27 +1364,9 @@ fn assert_depth_lie_refused_while_two_level_tree_passes() {
     let dishonest = ChainBundle {
         parent_contracts: vec![p0.clone(), c1.clone(), c2.clone()],
         splits: vec![
-            SplitEdge {
-                parent_contract: p0_d,
-                parent_depth: 0,
-                parent_budget: 100,
-                children: vec![c1_d],
-                child_budgets: vec![100],
-            },
-            SplitEdge {
-                parent_contract: c1_d,
-                parent_depth: 0,
-                parent_budget: 100,
-                children: vec![c2_d],
-                child_budgets: vec![100],
-            },
-            SplitEdge {
-                parent_contract: c2_d,
-                parent_depth: 0,
-                parent_budget: 100,
-                children: vec![c3_d],
-                child_budgets: vec![100],
-            },
+            single_child_split(p0_d, 0, c1_d),
+            single_child_split(c1_d, 0, c2_d),
+            single_child_split(c2_d, 0, c3_d),
         ],
         ..base_leaf.clone()
     };
@@ -1358,21 +1383,9 @@ fn assert_depth_lie_refused_while_two_level_tree_passes() {
         max_depth: 2,
     }));
 
-    let mut honest_c1 = c1;
-    honest_c1.split_from = Some(crate::coord::ContractSplitRef {
-        parent_contract: p0_d,
-        parent_depth: 0,
-        parent_budget: 100,
-        allocated_budget: 100,
-    });
+    let honest_c1 = with_split_ref(c1, p0_d, 0, 100, 100);
     let honest_c1_d = honest_c1.digest().expect("honest c1");
-    let mut honest_c3 = c3;
-    honest_c3.split_from = Some(crate::coord::ContractSplitRef {
-        parent_contract: honest_c1_d,
-        parent_depth: 1,
-        parent_budget: 100,
-        allocated_budget: 100,
-    });
+    let honest_c3 = with_split_ref(c3, honest_c1_d, 1, 100, 100);
     let honest_c3_d = honest_c3.digest().expect("honest c3");
     let honest_link = seal_with_gate(
         SealParams {
@@ -1390,20 +1403,8 @@ fn assert_depth_lie_refused_while_two_level_tree_passes() {
         links: NonEmpty::new(vec![honest_link]).expect("honest link"),
         parent_contracts: vec![p0, honest_c1],
         splits: vec![
-            SplitEdge {
-                parent_contract: p0_d,
-                parent_depth: 0,
-                parent_budget: 100,
-                children: vec![honest_c1_d],
-                child_budgets: vec![100],
-            },
-            SplitEdge {
-                parent_contract: honest_c1_d,
-                parent_depth: 1,
-                parent_budget: 100,
-                children: vec![honest_c3_d],
-                child_budgets: vec![100],
-            },
+            single_child_split(p0_d, 0, honest_c1_d),
+            single_child_split(honest_c1_d, 1, honest_c3_d),
         ],
         ..base_leaf
     };
@@ -2252,9 +2253,7 @@ fn seal_with_gate_and_review(
     finalize_link(params, handoff, handoff_digest, attestation)
 }
 
-#[test]
-fn gate_and_review_mixed_contract_verification_and_refusals() {
-    let trust = default_trust();
+fn mixed_contract_bundle() -> (ChainBundle, ChainLink, ResultMerge) {
     let anchor = base_ref("1000000000000000000000000000000000000001", "mix-0");
     let h_ref = base_ref("2000000000000000000000000000000000000002", "mix-h");
     let res = base_ref("3000000000000000000000000000000000000003", "mix-1");
@@ -2277,18 +2276,18 @@ fn gate_and_review_mixed_contract_verification_and_refusals() {
     let merge = ResultMerge::Merged(crate::coord::MergeCandidateBinding {
         base_snapshot: anchor.snapshot,
         judged_base: anchor.clone(),
-        handoff_commit: h_ref.commit.clone(),
+        handoff_commit: h_ref.commit,
         handoff_snapshot: h_ref.snapshot,
         result_parents: NonEmpty::new(vec![anchor.snapshot, h_ref.snapshot]).expect("parents"),
     });
     let good_link = seal_with_gate_and_review(
         SealParams {
-            contract: contract.clone(),
-            result: res.clone(),
+            contract,
+            result: res,
             result_merge: merge.clone(),
             producer: "worker-alpha",
-            merkle_changes: ch.clone(),
-            sources: src.clone(),
+            merkle_changes: ch,
+            sources: src,
         },
         "gate-n252",
         "independent-human",
@@ -2296,23 +2295,30 @@ fn gate_and_review_mixed_contract_verification_and_refusals() {
         "mixed-gate",
     );
     let bundle = ChainBundle {
-        anchor: anchor.clone(),
+        anchor,
         links: NonEmpty::new(vec![good_link.clone()]).expect("1"),
         parent_contracts: Vec::new(),
         splits: Vec::new(),
         protected_paths: Vec::new(),
         protected_lists: default_protected_lists(),
     };
+    (bundle, good_link, merge)
+}
+
+#[test]
+fn gate_and_review_mixed_contract_verification_and_refusals() {
+    let trust = default_trust();
+    let (bundle, good_link, merge) = mixed_contract_bundle();
     assert!(verify_chain(&bundle, &trust, test_verify_sig).is_ok());
 
     let gate_only_link = seal_with_gate(
         SealParams {
-            contract: contract.clone(),
-            result: res.clone(),
+            contract: good_link.contract.clone(),
+            result: good_link.result.clone(),
             result_merge: merge,
             producer: "worker-alpha",
-            merkle_changes: ch.clone(),
-            sources: src.clone(),
+            merkle_changes: good_link.merkle_changes.clone(),
+            sources: good_link.touched_production_sources.clone(),
         },
         "gate-n252",
         "mixed-gate",
@@ -2330,12 +2336,12 @@ fn gate_and_review_mixed_contract_verification_and_refusals() {
 
     let rev_only_link = seal_with_review(
         SealParams {
-            contract,
-            result: res,
+            contract: good_link.contract.clone(),
+            result: good_link.result.clone(),
             result_merge: ResultMerge::Direct {},
             producer: "worker-alpha",
-            merkle_changes: ch,
-            sources: src,
+            merkle_changes: good_link.merkle_changes.clone(),
+            sources: good_link.touched_production_sources.clone(),
         },
         "independent-human",
         "independent-human",
