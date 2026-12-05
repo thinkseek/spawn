@@ -449,6 +449,9 @@ check "rejects wildcard --sha" '[ "$rc" -eq 2 ]'
 run_rel --sha "HEAD:refs/heads/foo" --source-repo "$src_repo" --cache-dir "$cache_dir"
 check "rejects refspec --sha" '[ "$rc" -eq 2 ]'
 
+run_rel --sha "+HEAD" --source-repo "$src_repo" --cache-dir "$cache_dir"
+check "rejects forced-refspec + prefix in --sha" '[ "$rc" -eq 2 ]'
+
 run_rel --source-repo "$src_repo" --cache-dir "$src_repo/nested-cache"
 check "refuses --cache-dir inside --source-repo" '[ "$rc" -eq 1 ]'
 
@@ -474,6 +477,8 @@ fi
 out_fast="$tmp/out-fast"
 set +e
 out=$(GH_TOKEN="ghp_should_not_leak_to_builds" AWS_PROFILE="prod-secret" \
+  AWS_WEB_IDENTITY_TOKEN_FILE="/tmp/fake-aws-token" \
+  SPAWN_SERVE_DATABASE_URL="postgres://secret@localhost/serve" \
   SPAWN_TEST_DATABASE_URL="postgres://secret@localhost/db" \
   PATH="$fake_bin:$PATH" "$release_sh" \
   --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$out_fast" \

@@ -77,7 +77,7 @@ now_ms() {
 redact_url() {
   printf '%s' "$1" | sed -E \
     -e 's#(://)[^/@[:space:]]+@#\1<redacted>@#g' \
-    -e 's#[?#][^[:space:]]*$##'
+    -e 's#([A-Za-z][A-Za-z0-9+.-]*://[^[:space:]"'\''?#]+)[?#][^[:space:]"'\'']*#\1#g'
 }
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -173,10 +173,10 @@ if [ -n "$tag" ]; then
   [[ "$tag" != */* ]] || die_usage "invalid --tag '$tag'"
 fi
 
-# Strictly validate --sha as a single commit/ref token (never an option, refspec,
-# range, reflog, or wildcard glob).
+# Strictly validate --sha as a single commit/ref token (never an option, forced
+# refspec, range, reflog, or wildcard glob).
 case "$sha_arg" in
-  "" | -* | *:* | *\** | *\?* | *\[* | *..* | *@\{* | *[[:space:]]* | *[[:cntrl:]]*)
+  "" | -* | +* | *:* | *\** | *\?* | *\[* | *..* | *@\{* | *[[:space:]]* | *[[:cntrl:]]*)
     die_usage "invalid --sha '$sha_arg' (must be a single commit SHA or ref name)"
     ;;
 esac
@@ -303,13 +303,10 @@ def find_targets():
                 tagged.add(pid)
         except OSError:
             pass
-    targets = set(tagged)
-    stack = [p for p in roots | tagged if p in all_pids]
+    targets = (roots | tagged) & all_pids
+    stack = list(targets)
     while stack:
         cur = stack.pop()
-        if cur in targets and cur not in roots and cur not in tagged:
-            continue
-        targets.add(cur)
         for ch in children.get(cur, ()):
             if ch not in targets:
                 targets.add(ch)
@@ -422,17 +419,48 @@ run_net() {
   fi
 }
 
-# Strip publish/cloud/database secrets from build & staging subprocesses.
+# Run build & staging subprocesses with an explicit allowlisted environment so
+# publishing, cloud, and database credentials (GH_*, AWS_*, *_DATABASE_URL, etc.)
+# can never leak into cargo, node, pnpm, vite, or staged spawn invocations.
 run_build_env() {
-  run_unlocked env \
-    -u GH_TOKEN -u GITHUB_TOKEN -u GITHUB_PAT -u GH_ENTERPRISE_TOKEN \
-    -u NPM_TOKEN -u NODE_AUTH_TOKEN \
-    -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
-    -u AWS_PROFILE -u AWS_SHARED_CREDENTIALS_FILE -u AWS_CONFIG_FILE \
-    -u SPAWN_DATABASE_URL -u SPAWN_TEST_DATABASE_URL -u SPAWN_FLEET_TEST_DATABASE_URL \
-    -u DATABASE_URL -u PGPASSWORD \
-    "SPAWN_RELEASE_WORKER_TOKEN=$RUN_WORKER_TOKEN" \
-    "$@"
+  run_unlocked python3 - "$RUN_WORKER_TOKEN" "$@" <<'PYEOF'
+import os, sys
+
+token = sys.argv[1]
+args = sys.argv[2:]
+overrides = {}
+idx = 0
+while idx < len(args) and "=" in args[idx] and not args[idx].startswith("/") and not args[idx].startswith("."):
+    k, v = args[idx].split("=", 1)
+    if k.replace("_", "").isalnum():
+        overrides[k] = v
+        idx += 1
+    else:
+        break
+cmd = args[idx:]
+if not cmd:
+    raise SystemExit("run_build_env: missing command")
+
+exact_allow = {
+    "PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TZ",
+    "SPAWN_BUILD_SHA", "SPAWN_PNPM", "PNPM_HOME", "COREPACK_HOME", "RUSTFLAGS",
+    "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "LD_LIBRARY_PATH",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "CC", "CXX", "AR", "LD", "CFLAGS", "CXXFLAGS", "LDFLAGS",
+}
+prefix_allow = ("LC_", "XDG_", "CARGO_", "RUSTUP_", "CC_", "CXX_", "AR_", "ZIG_")
+secret_markers = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH")
+
+clean = {}
+for k, v in os.environ.items():
+    if (k in exact_allow or k.startswith(prefix_allow)) and not any(m in k.upper() for m in secret_markers):
+        clean[k] = v
+clean.update(overrides)
+clean["SPAWN_RELEASE_WORKER_TOKEN"] = token
+os.execvpe(cmd[0], cmd, clean)
+PYEOF
 }
 
 rust_triple_for() {
@@ -581,7 +609,7 @@ gh_release_state() {
     printf 'exists'
     return 0
   fi
-  if printf '%s' "$out_msg" | grep -qiE 'release not found|HTTP 404|(^|[^0-9])404([^0-9]|$)'; then
+  if printf '%s' "$out_msg" | grep -qiE 'release not found|HTTP 404'; then
     printf 'missing'
     return 0
   fi
@@ -595,7 +623,7 @@ gh_tag_state() {
     printf 'exists'
     return 0
   fi
-  if printf '%s' "$out_msg" | grep -qiE 'Not Found|HTTP 404|(^|[^0-9])404([^0-9]|$)'; then
+  if printf '%s' "$out_msg" | grep -qiE 'HTTP 404|"status"[[:space:]]*:[[:space:]]*"404"|"message"[[:space:]]*:[[:space:]]*"Not Found"'; then
     printf 'missing'
     return 0
   fi
@@ -645,12 +673,12 @@ target_commit=""
 if [[ "$sha_arg" =~ ^[0-9a-fA-F]{40}$ ]]; then
   target_commit=$(printf '%s' "$sha_arg" | tr '[:upper:]' '[:lower:]')
 elif [ "$source_is_local" -eq 1 ]; then
-  target_commit=$(run_unlocked git -C "$source_repo" rev-parse --verify -- "${sha_arg}^{commit}" 2>/dev/null) ||
+  target_commit=$(run_unlocked git -C "$source_repo" rev-parse --verify --end-of-options "${sha_arg}^{commit}" 2>/dev/null) ||
     die "could not resolve ref '$sha_arg' in local --source-repo $source_repo_safe"
 fi
 
 if [ -n "$target_commit" ]; then
-  if ! full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify -- "${target_commit}^{commit}" 2>/dev/null); then
+  if ! full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify --end-of-options "${target_commit}^{commit}" 2>/dev/null); then
     say "fetching $target_commit from $source_repo_safe"
     if [ "$source_is_local" -eq 1 ]; then
       run_unlocked git -C "$repo_dir" fetch --no-tags -- origin "$target_commit" 2>/dev/null ||
@@ -660,7 +688,7 @@ if [ -n "$target_commit" ]; then
       run_net git -C "$repo_dir" fetch --no-tags -- origin "$target_commit" ||
         die "could not fetch commit '$target_commit' from $source_repo_safe"
     fi
-    full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify -- "${target_commit}^{commit}" 2>/dev/null) ||
+    full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify --end-of-options "${target_commit}^{commit}" 2>/dev/null) ||
       die "commit '$target_commit' unavailable after fetching $source_repo_safe"
   fi
 else
@@ -671,7 +699,7 @@ else
   [ -f "$fetch_head_file" ] || die "missing FETCH_HEAD after fetching '$sha_arg'"
   fetch_lines=$(awk 'NF > 0 { c++ } END { print c + 0 }' "$fetch_head_file")
   [ "$fetch_lines" -eq 1 ] || die "ref '$sha_arg' resolved to $fetch_lines fetch entries (expected exactly 1)"
-  full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify -- "FETCH_HEAD^{commit}" 2>/dev/null) ||
+  full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify --end-of-options "FETCH_HEAD^{commit}" 2>/dev/null) ||
     die "fetched ref '$sha_arg' did not resolve to a commit"
 fi
 
@@ -736,10 +764,12 @@ fi
 # Pre-flight: if publishing, refuse BEFORE building if either the GitHub release
 # OR the remote Git tag already exists, and fail closed on any non-404 API error.
 if [ "$publish" -eq 1 ]; then
-  if [ "$(gh_release_state "$gh_repo" "$tag")" = "exists" ]; then
+  rel_state=$(gh_release_state "$gh_repo" "$tag") || exit 1
+  if [ "$rel_state" = "exists" ]; then
     die "GitHub release '$tag' already exists in $gh_repo"
   fi
-  if [ "$(gh_tag_state "$gh_repo" "$tag")" = "exists" ]; then
+  tag_state=$(gh_tag_state "$gh_repo" "$tag") || exit 1
+  if [ "$tag_state" = "exists" ]; then
     die "remote Git tag '$tag' already exists in $gh_repo; refusing to bind release to an existing tag"
   fi
 fi
