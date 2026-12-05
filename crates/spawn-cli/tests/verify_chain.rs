@@ -43,20 +43,33 @@ fn gate_signing_key() -> SigningKey {
     SigningKey::from_seed(&[42u8; 32]).expect("signing key")
 }
 
-fn write_trust_anchors(gate_identity: &str, key: &SigningKey) -> ScratchFile {
-    let anchors = serde_json::json!({
+fn write_trust_anchors_with_digests(
+    gate_identity: &str,
+    key: &SigningKey,
+    verifier_digest: Option<Sha256>,
+) -> ScratchFile {
+    let mut anchors = serde_json::json!({
         "gate_keys": {
             gate_identity: key.public_key().to_b64u(),
         },
         "review_keys": {},
         "producer_keys": {},
     });
+    if let Some(digest) = verifier_digest {
+        anchors["gate_verifier_digests"] = serde_json::json!({
+            gate_identity: [digest.to_string()],
+        });
+    }
     ScratchFile::new(
         "trust-anchors",
         serde_json::to_vec(&anchors)
             .expect("serialize trust anchors")
             .as_slice(),
     )
+}
+
+fn write_trust_anchors(gate_identity: &str, key: &SigningKey) -> ScratchFile {
+    write_trust_anchors_with_digests(gate_identity, key, Some(Sha256::of(b"gate-bin")))
 }
 
 fn build_contract_and_handoff(
@@ -128,9 +141,11 @@ fn build_signed_bundle(
     let verifier_digest = Sha256::of(b"gate-bin");
     let evidence_digest = Sha256::of(b"gate-log");
     let verifier = Text::new("gate-cli").expect("verifier");
+    let producer = Text::new("worker-cli").expect("producer");
     let statement = AttestationStatement {
         contract: contract_digest,
         handoff: handoff_digest,
+        producer: producer.clone(),
         result: result.clone(),
         result_merge: ResultMerge::Direct {},
         acceptance: contract.acceptance.clone(),
@@ -148,7 +163,6 @@ fn build_signed_bundle(
         evidence_digest,
         signature: Text::new(sig).expect("signature"),
     };
-    let producer = Text::new("worker-cli").expect("producer");
     let proof = compute_proof_digest(&ProofInputs {
         contract: &contract_digest,
         handoff: &handoff_digest,
@@ -360,4 +374,19 @@ fn cli_verify_chain_accepts_bundle_above_one_mib_and_refuses_above_cap() {
     assert!(!oversize_out.status.success());
     let stderr = String::from_utf8_lossy(&oversize_out.stderr);
     assert!(stderr.contains("at most"), "unexpected stderr: {stderr}");
+}
+
+#[test]
+fn cli_verify_chain_refuses_gate_key_without_gate_verifier_digests() {
+    let key = gate_signing_key();
+    let bad_anchors = write_trust_anchors_with_digests("gate-cli", &key, None);
+    let (bundle, _, _) = build_signed_bundle("pub fn clean() {}\n", &key);
+    let bundle_json = serde_json::to_vec(&bundle).expect("serialize bundle");
+    let out = run_verify_stdin(&bad_anchors.0, &bundle_json);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("gate_verifier_digests"),
+        "expected gate_verifier_digests error, got stderr: {stderr}"
+    );
 }

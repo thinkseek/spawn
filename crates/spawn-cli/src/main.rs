@@ -781,7 +781,20 @@ pub(crate) fn dispatch() -> Result<i32, String> {
             if row.name == "auth" {
                 return auth::command_with_config(cli_config.as_deref(), &rest);
             }
-            let effective_config = cli_config.or_else(|| env_value("SPAWN_CONFIG"));
+            let stateless_context_subcmd = row.name == "context"
+                && rest.first().is_some_and(|sub| {
+                    matches!(
+                        sub.as_str(),
+                        "preflight" | "plan-waves" | "verify-dag" | "verify-chain"
+                    )
+                });
+            let effective_config = cli_config.or_else(|| {
+                if stateless_context_subcmd {
+                    None
+                } else {
+                    env_value("SPAWN_CONFIG")
+                }
+            });
             if let Some(config_path) = effective_config
                 && !matches!(row.name, "version" | "run" | "ack" | "mask" | "mask-hook")
                 && env_value(CONFIG_APPLIED_ENV).as_deref() != Some(config_path.as_str())

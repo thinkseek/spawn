@@ -87,6 +87,9 @@ pub(crate) fn build_bundle(
     Ok(ChainBundle {
         anchor,
         links,
+        // Persistent PG storage does not yet record fission split edges or
+        // non-leaf parent contracts; exported chains verify leaf provenance
+        // and contracts directly.
         parent_contracts: Vec::new(),
         splits: Vec::new(),
         protected_paths: Vec::new(),
@@ -96,7 +99,12 @@ pub(crate) fn build_bundle(
 
 fn merge_binding_for(evidence: &TaskChainEvidence) -> Result<ResultMerge, String> {
     if evidence.result_commit == evidence.handoff.commit {
-        return Ok(ResultMerge::Direct {});
+        if evidence.judged_base == evidence.held.contract.base {
+            return Ok(ResultMerge::Direct {});
+        }
+        return Ok(ResultMerge::Rebased {
+            judged_base: evidence.judged_base.clone(),
+        });
     }
     let result_parents = NonEmpty::new(evidence.result_parents.clone()).map_err(|error| {
         format!(
@@ -106,6 +114,7 @@ fn merge_binding_for(evidence: &TaskChainEvidence) -> Result<ResultMerge, String
     })?;
     Ok(ResultMerge::Merged(MergeCandidateBinding {
         base_snapshot: evidence.held.contract.base.snapshot,
+        judged_base: evidence.judged_base.clone(),
         handoff_commit: evidence.handoff.commit.clone(),
         handoff_snapshot: evidence.handoff_snapshot,
         result_parents,
@@ -222,8 +231,11 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     for (id, opt_ev) in task_ids.into_iter().zip(maybe_evidences) {
         let evidence =
             opt_ev.ok_or_else(|| format!("task {id} has no contract or sealed handoff"))?;
-        let merkle_changes =
-            compute_d6_merkle_changes(&cas_merkle, &evidence.base_tree, &evidence.result_tree)?;
+        let merkle_changes = compute_d6_merkle_changes(
+            &cas_merkle,
+            &evidence.judged_base_tree,
+            &evidence.result_tree,
+        )?;
         let sources =
             read_d6_production_sources(&cas_merkle, id, &evidence.result_tree, &merkle_changes)?;
         evidences.push(evidence);
@@ -278,6 +290,7 @@ mod tests {
         let stmt = AttestationStatement {
             contract: ev.held.digest,
             handoff: ev.handoff_digest,
+            producer: Text::new(&ev.producer).expect("producer"),
             result: BaseRef {
                 commit: ev.result_commit.clone(),
                 snapshot: ev.result_snapshot,
@@ -337,6 +350,7 @@ mod tests {
             open: Vec::new(),
         };
         let handoff_digest = handoff.digest().expect("handoff digest");
+        let base_tree = Sha256::of(b"base-tree").to_string();
         TaskChainEvidence {
             held: HeldContract {
                 revision: 1,
@@ -344,7 +358,12 @@ mod tests {
                 contract,
                 prior_bundle: None,
             },
-            base_tree: Sha256::of(b"base-tree").to_string(),
+            base_tree: base_tree.clone(),
+            judged_base: BaseRef {
+                commit: CommitId::new(base_hex).expect("base commit"),
+                snapshot: base_snap,
+            },
+            judged_base_tree: base_tree,
             producer: producer.to_string(),
             handoff_digest,
             handoff,
@@ -360,8 +379,10 @@ mod tests {
     #[test]
     fn build_bundle_two_signed_gate_links_verify_cleanly() {
         let gate_key = test_signing_key(7);
+        let vd = Sha256::of(b"gate-bin");
         let mut trust = TrustPolicy::default();
         trust.insert_gate_key("gate-runner-1", gate_key.public_key().0);
+        trust.insert_gate_verifier_digest("gate-runner-1", vd);
 
         let gate_acc = NonEmpty::new(vec![Acceptance::Check {
             name: Text::new("tests").expect("check"),
@@ -386,7 +407,6 @@ mod tests {
             "worker-1",
             gate_acc.clone(),
         );
-        let vd = Sha256::of(b"gate-bin");
         let ed1 = Sha256::of(b"gate-1");
         let sig1 = sign_link_statement(
             &gate_key,
@@ -516,5 +536,86 @@ mod tests {
         let receipt =
             verify_chain(&bundle, &trust, verify_ed25519_raw).expect("independent review verifies");
         assert_eq!(receipt.link_count, 1);
+    }
+
+    #[test]
+    fn build_bundle_wave_advance_merged_and_rebased_verify() {
+        let gate_key = test_signing_key(7);
+        let vd = Sha256::of(b"gate-bin");
+        let mut trust = TrustPolicy::default();
+        trust.insert_gate_key("gate-runner-1", gate_key.public_key().0);
+        trust.insert_gate_verifier_digest("gate-runner-1", vd);
+        let acc = NonEmpty::new(vec![Acceptance::Check {
+            name: Text::new("tests").expect("check"),
+        }])
+        .expect("acc");
+        let src_bytes = b"pub fn wave() {}\n";
+        let merkle = vec![MerkleFileChange::Added {
+            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
+            result_blob: Sha256::of(src_bytes),
+        }];
+        let src = vec![ProductionSource {
+            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
+            content: String::from_utf8_lossy(src_bytes).into_owned(),
+        }];
+        let m0 = "a".repeat(40);
+        let m1 = "b".repeat(40);
+        let m2 = "c".repeat(40);
+        let h2 = "d".repeat(40);
+        let (s0, s1, s2, hs2) = (
+            Sha256::of(b"s0"),
+            Sha256::of(b"s1"),
+            Sha256::of(b"s2"),
+            Sha256::of(b"hs2"),
+        );
+
+        let sign_gate = |ev: &mut TaskChainEvidence, tag: &[u8]| {
+            let ed = Sha256::of(tag);
+            ev.acceptance = TaskAcceptanceEvidence::Gate {
+                verifier: "gate-runner-1".to_string(),
+                verifier_digest: vd,
+                evidence_digest: ed,
+                signature: sign_link_statement(
+                    &gate_key,
+                    ev,
+                    &merkle,
+                    "gate-runner-1",
+                    AttestationKind::Gate {
+                        verifier_digest: vd,
+                        evidence_digest: ed,
+                    },
+                ),
+            };
+        };
+
+        let mut e1 = sample_evidence(1, &m0, &m1, s0, s1, "w1", acc.clone());
+        sign_gate(&mut e1, b"g1");
+        for merged_path in [true, false] {
+            let mut e2 = sample_evidence(2, &m0, &m2, s0, s2, "w2", acc.clone());
+            e2.judged_base = BaseRef {
+                commit: CommitId::new(m1.clone()).expect("m1"),
+                snapshot: s1,
+            };
+            if merged_path {
+                e2.handoff.commit = CommitId::new(h2.clone()).expect("h2");
+                e2.handoff_digest = e2.handoff.digest().expect("hd");
+                e2.handoff_snapshot = hs2;
+                e2.result_parents = vec![s1, hs2];
+            }
+            sign_gate(&mut e2, if merged_path { b"g2m" } else { b"g2r" });
+            let bundle = build_bundle(
+                &[e1.clone(), e2],
+                &[merkle.clone(), merkle.clone()],
+                &[src.clone(), src.clone()],
+                BTreeMap::new(),
+            )
+            .expect("build wave bundle");
+            assert_eq!(
+                verify_chain(&bundle, &trust, verify_ed25519_raw)
+                    .expect("wave bundle verifies")
+                    .link_count,
+                2
+            );
+        }
     }
 }

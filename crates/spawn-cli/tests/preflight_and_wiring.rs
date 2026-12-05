@@ -346,3 +346,139 @@ fn preflight_slices_changed_node_impact() {
     let unchanged = string_list(&body["dag_impact"]["unchanged"]);
     assert!(unchanged.iter().any(|n| n == "c"), "{body}");
 }
+
+#[test]
+fn preflight_enforces_both_protected_flag_and_contract_protected_and_missing_list() {
+    use spawn_core::coord::Sha256;
+
+    let scratch = ScratchDir::new("both-prot");
+    let flag_prot = scratch.write("flag-prot.txt", b"vendor/\n");
+    scratch.write("contract-prot.txt", b"scripts/\n");
+    let contract_bytes = b"scripts/\n";
+    let list_digest = Sha256::of(contract_bytes);
+    let contract_json = serde_json::to_vec(&json!({
+        "goal": "enforce both protected flag and contract protected file",
+        "protected": "contract-prot.txt",
+        "leases": [{ "path": { "dir": "scripts" }, "mode": "exclusive" }],
+        "invariants": [{ "type": "protected_paths_untouched", "list": list_digest.to_string() }]
+    }))
+    .expect("contract json");
+    let contract_path = scratch.write("contract.json", &contract_json);
+    scratch.write("scripts/gate.sh", b"#!/bin/sh\necho hi\n");
+
+    let (code, body, stderr) = run_preflight(
+        &[
+            "--contract",
+            contract_path.to_str().expect("contract"),
+            "--protected",
+            flag_prot.to_str().expect("flag"),
+            "--touched",
+            "scripts/gate.sh",
+            "--repo-root",
+            scratch.0.to_str().expect("root"),
+        ],
+        None,
+    );
+    assert_eq!(code, 1, "stderr: {stderr}, body: {body}");
+    assert!(
+        body["violations"]
+            .as_array()
+            .expect("violations")
+            .iter()
+            .any(|v| v["code"] == "protected_path_touched"),
+        "{body}"
+    );
+
+    let missing_contract_json = serde_json::to_vec(&json!({
+        "goal": "missing protected list fails closed",
+        "leases": [{ "path": { "file": "src/a.rs" }, "mode": "exclusive" }],
+        "invariants": [{
+            "type": "protected_paths_untouched",
+            "list": Sha256::of(b"unregistered-list").to_string()
+        }]
+    }))
+    .expect("missing list contract");
+    let missing_contract = scratch.write("missing-list-contract.json", &missing_contract_json);
+    scratch.write("src/a.rs", b"pub fn ok() {}\n");
+    let (m_code, m_body, _) = run_preflight(
+        &[
+            "--contract",
+            missing_contract.to_str().expect("contract"),
+            "--protected",
+            flag_prot.to_str().expect("flag"),
+            "--touched",
+            "src/a.rs",
+            "--repo-root",
+            scratch.0.to_str().expect("root"),
+        ],
+        None,
+    );
+    assert_eq!(m_code, 1, "{m_body}");
+    assert!(
+        m_body["violations"]
+            .as_array()
+            .expect("violations")
+            .iter()
+            .any(|v| v["code"] == "missing_protected_list"),
+        "{m_body}"
+    );
+}
+
+#[test]
+fn preflight_fails_closed_when_registry_missing_under_invariant() {
+    let scratch = ScratchDir::new("missing-reg");
+    let contract_json = serde_json::to_vec(&json!({
+        "goal": "require registry when invariant is set",
+        "leases": [{ "path": { "file": "src/ok.rs" }, "mode": "exclusive" }],
+        "invariants": [{ "type": "registry_covers_files" }]
+    }))
+    .expect("contract");
+    let contract_path = scratch.write("contract.json", &contract_json);
+    scratch.write("src/ok.rs", b"pub fn ok() {}\n");
+
+    let (code, body, stderr) = run_preflight(
+        &[
+            "--contract",
+            contract_path.to_str().expect("contract"),
+            "--touched",
+            "src/ok.rs",
+            "--repo-root",
+            scratch.0.to_str().expect("root"),
+        ],
+        None,
+    );
+    assert_eq!(code, 1, "stderr: {stderr}, body: {body}");
+    assert!(
+        body["violations"]
+            .as_array()
+            .expect("violations")
+            .iter()
+            .any(|v| v["code"] == "missing_feature_registry"),
+        "{body}"
+    );
+}
+
+#[test]
+fn preflight_ignores_broken_spawn_config_env() {
+    let scratch = ScratchDir::new("broken-cfg");
+    scratch.write("src/clean.rs", b"pub fn ok() {}\n");
+    let output = Command::new(env!("CARGO_BIN_EXE_spawn"))
+        .env_clear()
+        .env("SPAWN_CONFIG", "/nonexistent/broken-config.toml")
+        .args([
+            "context",
+            "preflight",
+            "--touched",
+            "src/clean.rs",
+            "--repo-root",
+            scratch.0.to_str().expect("root"),
+        ])
+        .output()
+        .expect("run preflight with broken SPAWN_CONFIG");
+    let code = output.status.code().expect("exit code");
+    let stdout = String::from_utf8(output.stdout).expect("utf8");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    let body: Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(body["ok"], true);
+}

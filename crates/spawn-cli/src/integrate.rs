@@ -6978,13 +6978,11 @@ impl Judge {
         match try_pre_gate_contract_hygiene(&PreGateHygieneRequest {
             store: store.as_ref(),
             repo: &repo,
-            root: &self.root,
             mirror,
             mirror_path: &mirror_path,
             task_id: task.id,
             main,
             candidate: &candidate,
-            enforce_contract: self.adopted.is_none(),
         })? {
             PreGateHygieneOutcome::Pass { impacted } => {
                 impacted_crates.replace(impacted);
@@ -8862,19 +8860,28 @@ fn attach_gate_attestation(
                 .map(ToOwned::to_owned)
         })
         .unwrap_or_else(|| "spawn-integrator".to_string());
-    let verifier_digest = resolve_gate_verifier_digest(&record_value["inputs"])?;
-    record_value["handoff_digest"] = json!(ctx.handoff_digest.to_string());
-    record_value["handoff_commit"] = json!(ctx.handoff.commit.as_str());
-    record_value["verifier"] = json!(verifier);
-    record_value["verifier_digest"] = json!(verifier_digest.to_string());
-    let Some(key_path) = crate::config::env_value("SPAWN_GATE_SIGNING_KEY_FILE")
+    let key_path = crate::config::env_value("SPAWN_GATE_SIGNING_KEY_FILE")
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-    else {
+        .map(ToOwned::to_owned);
+    let verifier_digest = match resolve_gate_verifier_digest(&record_value["inputs"]) {
+        Ok(vd) => Some(vd),
+        Err(error) if key_path.is_some() => return Err(error),
+        Err(_) => None,
+    };
+    record_value["handoff_digest"] = json!(ctx.handoff_digest.to_string());
+    record_value["handoff_commit"] = json!(ctx.handoff.commit.as_str());
+    record_value["verifier"] = json!(verifier);
+    if let Some(vd) = verifier_digest {
+        record_value["verifier_digest"] = json!(vd.to_string());
+    }
+    let Some(key_path) = key_path else {
         return Ok(());
     };
+    let verifier_digest = verifier_digest.ok_or_else(|| {
+        format!("task {task_id} gate attestation signing requires valid scenarios_sha256")
+    })?;
     let sig = sign_gate_attestation(&GateSigningRequest {
         store,
         d6_store,
@@ -8889,14 +8896,128 @@ fn attach_gate_attestation(
     Ok(())
 }
 
-fn resolve_gate_verifier_digest(inputs: &Value) -> Result<spawn_core::coord::Sha256, String> {
-    if let Some(hex) = inputs.get("scenarios_sha256").and_then(Value::as_str)
-        && let Ok(parsed) = format!("sha256:{}", hex.trim()).parse()
-    {
-        return Ok(parsed);
+pub(super) fn resolve_gate_verifier_digest(
+    inputs: &Value,
+) -> Result<spawn_core::coord::Sha256, String> {
+    let hex = inputs
+        .get("scenarios_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "gate inputs missing scenarios_sha256 required for verifier_digest".to_string()
+        })?;
+    format!("sha256:{hex}")
+        .parse()
+        .map_err(|error| format!("gate inputs invalid scenarios_sha256 {hex:?}: {error}"))
+}
+
+fn normalize_scenario_token(raw: &str) -> String {
+    let base = raw.trim().rsplit('/').next().unwrap_or(raw.trim());
+    base.strip_suffix(".sh").unwrap_or(base).to_owned()
+}
+
+fn collect_norm_set(value: Option<&Value>) -> std::collections::BTreeSet<String> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(normalize_scenario_token)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn matches_test_token(entry: &str, expected: &str) -> bool {
+    let entry = entry.trim();
+    let expected = expected.trim();
+    entry == expected
+        || entry
+            .strip_prefix(expected)
+            .is_some_and(|rest| rest.starts_with("::"))
+        || entry
+            .strip_suffix(expected)
+            .is_some_and(|prefix| prefix.ends_with("::"))
+}
+
+pub(super) fn verify_gate_acceptance_evidence(
+    acceptance: &[spawn_core::coord::Acceptance],
+    record_value: &Value,
+) -> Result<(), String> {
+    use spawn_core::coord::Acceptance;
+
+    if record_value.get("verdict").and_then(Value::as_str) != Some("accepted") {
+        return Err("cannot sign gate attestation unless verdict is accepted".to_string());
     }
-    let bytes = serde_json::to_vec(inputs).map_err(|error| error.to_string())?;
-    Ok(spawn_core::coord::Sha256::of(&bytes))
+    if record_value.get("probe").and_then(Value::as_bool) == Some(true) {
+        return Err("cannot sign full gate acceptance on a red-main probe verdict".to_string());
+    }
+    let mut excluded = collect_norm_set(record_value.get("quarantined"));
+    excluded.extend(collect_norm_set(record_value.get("main_red_scenarios")));
+    let passed: std::collections::BTreeSet<String> = collect_norm_set(record_value.get("passed"))
+        .difference(&excluded)
+        .cloned()
+        .collect();
+    let reused: std::collections::BTreeSet<String> = collect_norm_set(record_value.get("reused"))
+        .difference(&excluded)
+        .cloned()
+        .collect();
+    let task_scenario = record_value
+        .get("inputs")
+        .and_then(|inputs| inputs.get("scenario"))
+        .and_then(Value::as_str)
+        .map(normalize_scenario_token)
+        .filter(|s| !s.is_empty() && !excluded.contains(s));
+    let verified_tests: Vec<&str> = record_value
+        .get("verified_tests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+
+    for item in acceptance {
+        match item {
+            Acceptance::Check { name } => {
+                let norm = normalize_scenario_token(name.as_str());
+                let ok = passed.contains(&norm) || passed.contains(&format!("check-{norm}"));
+                if !ok {
+                    return Err(format!(
+                        "gate verdict lacks passed check evidence for Check({})",
+                        name.as_str()
+                    ));
+                }
+            }
+            Acceptance::Scenario { name } => {
+                let norm = normalize_scenario_token(name.as_str());
+                let ok = passed.contains(&norm)
+                    || reused.contains(&norm)
+                    || task_scenario.as_deref() == Some(norm.as_str());
+                if !ok {
+                    return Err(format!(
+                        "gate verdict lacks executed Scenario({}) evidence",
+                        name.as_str()
+                    ));
+                }
+            }
+            Acceptance::Test { name } => {
+                let ran_tests = passed.contains("check-tests");
+                let has_test = verified_tests
+                    .iter()
+                    .any(|entry| matches_test_token(entry, name.as_str()));
+                if !ran_tests || !has_test {
+                    return Err(format!(
+                        "gate verdict lacks verified test evidence for Test({})",
+                        name.as_str()
+                    ));
+                }
+            }
+            Acceptance::Review {} => {
+                return Err("machine gate cannot sign Review acceptance criterion".to_string());
+            }
+        }
+    }
+    Ok(())
 }
 
 struct GateSigningRequest<'a> {
@@ -8910,14 +9031,84 @@ struct GateSigningRequest<'a> {
     key_path: &'a std::path::Path,
 }
 
+fn resolve_judged_base(
+    store: &PostgresStore,
+    task_id: i64,
+    record_value: &Value,
+) -> Result<(spawn_core::coord::BaseRef, String), String> {
+    let base_str = record_value
+        .get("base")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("task {task_id} accepted record lacks base commit"))?;
+    let commit = spawn_core::id::CommitId::new(base_str)
+        .map_err(|error| format!("task {task_id} judged base commit: {error}"))?;
+    let snap = store
+        .get_snapshot_by_oid(base_str)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("task {task_id} judged base {base_str} has no D6 snapshot"))?;
+    let snapshot = snap
+        .id
+        .parse()
+        .map_err(|error| format!("task {task_id} judged base snapshot {}: {error}", snap.id))?;
+    Ok((spawn_core::coord::BaseRef { commit, snapshot }, snap.tree))
+}
+
+fn build_gate_result_merge(
+    ctx: &spawn_postgres::TaskSigningContext,
+    result_commit: &spawn_core::id::CommitId,
+    judged_base: spawn_core::coord::BaseRef,
+    snap_parents: &[String],
+) -> Result<spawn_core::coord::ResultMerge, String> {
+    use spawn_core::coord::{MergeCandidateBinding, NonEmpty, ResultMerge, Sha256};
+
+    if *result_commit == ctx.handoff.commit {
+        return Ok(if judged_base == ctx.held.contract.base {
+            ResultMerge::Direct {}
+        } else {
+            ResultMerge::Rebased { judged_base }
+        });
+    }
+    let parents = snap_parents
+        .iter()
+        .map(|p| {
+            p.parse::<Sha256>()
+                .map_err(|error| format!("candidate parent {p}: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let result_parents = NonEmpty::new(parents)
+        .map_err(|error| format!("task {} merge parents: {error}", ctx.held.contract.task))?;
+    Ok(ResultMerge::Merged(MergeCandidateBinding {
+        base_snapshot: ctx.held.contract.base.snapshot,
+        judged_base,
+        handoff_commit: ctx.handoff.commit.clone(),
+        handoff_snapshot: ctx.handoff_snapshot,
+        result_parents,
+    }))
+}
+
 fn sign_gate_attestation(req: &GateSigningRequest<'_>) -> Result<String, String> {
     use spawn_core::coord::{
-        AttestationKind, AttestationStatement, BaseRef, MergeCandidateBinding, NonEmpty,
-        ResultMerge, Sha256, Text, attestation_statement_bytes, merkle_changes_digest,
+        AttestationKind, AttestationStatement, BaseRef, Sha256, Text, attestation_statement_bytes,
+        merkle_changes_digest,
     };
 
     let task_id = req.ctx.held.contract.task;
+    if req
+        .verifier
+        .trim()
+        .eq_ignore_ascii_case(req.ctx.producer.trim())
+    {
+        return Err(format!(
+            "self-verification refused: verifier {:?} matches task {task_id} producer {:?}",
+            req.verifier, req.ctx.producer
+        ));
+    }
+    verify_gate_acceptance_evidence(&req.ctx.held.contract.acceptance, req.record_value)?;
     let key = crate::coord_store::keys::load_signing_key(req.key_path)?;
+    let (judged_base, judged_base_tree) =
+        resolve_judged_base(req.store, task_id, req.record_value)?;
     let snap_row = req
         .store
         .get_snapshot_by_oid(req.candidate_str)
@@ -8936,34 +9127,27 @@ fn sign_gate_attestation(req: &GateSigningRequest<'_>) -> Result<String, String>
         .map_err(|error| format!("task {task_id} candidate snapshot {}: {error}", snap_row.id))?;
     let merkle_changes = crate::coord_store::keys::compute_d6_merkle_changes(
         req.d6_store,
-        &req.ctx.base_tree,
+        &judged_base_tree,
         &snap_row.tree,
     )?;
+    let merkle_paths: std::collections::BTreeSet<spawn_core::coord::RepoPath> = merkle_changes
+        .iter()
+        .map(|change| change.path().clone())
+        .collect();
+    if merkle_paths != req.ctx.handoff.touched {
+        return Err(format!(
+            "task {task_id} judged D6 Merkle diff paths do not match sealed handoff.touched"
+        ));
+    }
     let evidence_digest = spawn_postgres::evidence_record_digest("task.gated", req.record_value)
         .map_err(|error| error.to_string())?;
-    let result_merge = if result_commit == req.ctx.handoff.commit {
-        ResultMerge::Direct {}
-    } else {
-        let parents = snap_row
-            .parents
-            .iter()
-            .map(|p| {
-                p.parse::<Sha256>()
-                    .map_err(|error| format!("candidate parent {p}: {error}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let result_parents = NonEmpty::new(parents)
-            .map_err(|error| format!("task {task_id} merge parents: {error}"))?;
-        ResultMerge::Merged(MergeCandidateBinding {
-            base_snapshot: req.ctx.held.contract.base.snapshot,
-            handoff_commit: req.ctx.handoff.commit.clone(),
-            handoff_snapshot: req.ctx.handoff_snapshot,
-            result_parents,
-        })
-    };
+    let result_merge =
+        build_gate_result_merge(req.ctx, &result_commit, judged_base, &snap_row.parents)?;
     let statement = AttestationStatement {
         contract: req.ctx.held.digest,
         handoff: req.ctx.handoff_digest,
+        producer: Text::new(&req.ctx.producer)
+            .map_err(|error| format!("task {task_id} producer {:?}: {error}", req.ctx.producer))?,
         result: BaseRef {
             commit: result_commit,
             snapshot: result_snapshot,
@@ -8985,13 +9169,11 @@ fn sign_gate_attestation(req: &GateSigningRequest<'_>) -> Result<String, String>
 struct PreGateHygieneRequest<'a> {
     store: &'a PostgresStore,
     repo: &'a LocalWorkspaceStore,
-    root: &'a Path,
     mirror: &'a Path,
     mirror_path: &'a str,
     task_id: i64,
     main: &'a str,
     candidate: &'a str,
-    enforce_contract: bool,
 }
 
 enum PreGateHygieneOutcome {
@@ -9114,20 +9296,40 @@ fn is_pure_binary_asset(path: &spawn_core::coord::RepoPath) -> bool {
     )
 }
 
-fn compute_candidate_workspace_impact(
-    root: &Path,
+fn filter_impact_crates(
+    impact_result: Result<crate::coord_store::dag::WorkspaceImpact, String>,
+) -> Vec<String> {
+    match impact_result {
+        Ok(impact) if !impact.root_wide => impact.impacted_crates,
+        _ => Vec::new(),
+    }
+}
+
+fn compute_d6_workspace_impact(
+    cas: &spawn_host::CasMerkleStore,
+    cand_tree: &str,
     touched: &[spawn_core::coord::RepoPath],
 ) -> Vec<String> {
     if touched.is_empty() {
         return Vec::new();
     }
-    crate::coord_store::dag::compute_workspace_impact(root, touched)
-        .map(|impact| impact.impacted_crates)
-        .unwrap_or_default()
+    let result = crate::coord_store::dag::compute_workspace_impact_with_reader(
+        |rel| {
+            let path = spawn_core::coord::RepoPath::new(rel).map_err(|e| e.to_string())?;
+            crate::coord_store::keys::read_d6_tree_text_file(
+                cas,
+                cand_tree,
+                &path,
+                crate::coord_store::dag::MAX_MANIFEST_BYTES,
+            )
+        },
+        touched,
+    );
+    filter_impact_crates(result)
 }
 
 fn load_contract_protected_lists(
-    cas: &spawn_host::CasMerkleStore,
+    cas_root: &Path,
     contract: &spawn_core::coord::TaskContract,
 ) -> Result<
     std::collections::BTreeMap<spawn_core::coord::Sha256, spawn_core::coord::ProtectedList>,
@@ -9145,7 +9347,7 @@ fn load_contract_protected_lists(
     if needed.is_empty() {
         return Ok(loaded);
     }
-    let ctx_cas = crate::coord_store::cas::ContextCas::open(cas.cas().root())?;
+    let ctx_cas = crate::coord_store::cas::ContextCas::open(cas_root)?;
     for digest in needed {
         let bytes = ctx_cas
             .get(&digest)?
@@ -9162,53 +9364,321 @@ fn load_contract_protected_lists(
     Ok(loaded)
 }
 
-fn git_mirror_touched_paths(
-    mirror: &Path,
+fn read_git_blob_capped(
     mirror_path: &str,
-    main: &str,
+    spec: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let size_out = sources::controller_git()
+        .args(["--git-dir", mirror_path, "cat-file", "-s", spec])
+        .output()
+        .map_err(|error| format!("git cat-file -s {spec}: {error}"))?;
+    if !size_out.status.success() {
+        return Err(format!(
+            "unreadable git object for {label} ({spec}): {}",
+            String::from_utf8_lossy(&size_out.stderr).trim()
+        ));
+    }
+    let size: usize = std::str::from_utf8(&size_out.stdout)
+        .unwrap_or("")
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid git object size for {label} ({spec})"))?;
+    if size > max_bytes {
+        return Err(format!(
+            "{label} is {size} bytes, exceeding the {max_bytes}-byte hygiene limit"
+        ));
+    }
+    let blob_out = sources::controller_git()
+        .args(["--git-dir", mirror_path, "cat-file", "blob", spec])
+        .output()
+        .map_err(|error| format!("git cat-file blob {spec}: {error}"))?;
+    if !blob_out.status.success() {
+        return Err(format!("failed reading git blob {label} ({spec})"));
+    }
+    if blob_out.stdout.len() > max_bytes {
+        return Err(format!("{label} exceeded {max_bytes}-byte hygiene limit"));
+    }
+    Ok(blob_out.stdout)
+}
+
+fn read_git_candidate_manifest(
+    mirror_path: &str,
     candidate: &str,
-) -> Vec<spawn_core::coord::RepoPath> {
-    let Ok(_hold) = sources::hold_safe_mirror(mirror) else {
-        return Vec::new();
-    };
-    let Ok(diff) = sources::controller_git()
+    rel: &str,
+) -> Result<Option<String>, String> {
+    let list_out = sources::controller_git()
         .args([
             "--git-dir",
             mirror_path,
-            "diff",
-            "--name-only",
+            "ls-tree",
             "-z",
-            main,
             candidate,
+            "--",
+            rel,
         ])
         .output()
-    else {
-        return Vec::new();
-    };
-    if !diff.status.success() {
-        return Vec::new();
+        .map_err(|error| format!("git ls-tree {candidate} {rel}: {error}"))?;
+    if !list_out.status.success() {
+        return Err(format!("git ls-tree failed for {rel}"));
     }
-    diff.stdout
-        .split(|&byte| byte == 0)
-        .filter(|raw| !raw.is_empty())
-        .filter_map(|raw| std::str::from_utf8(raw).ok())
-        .filter_map(|rel| spawn_core::coord::RepoPath::new(rel).ok())
-        .collect()
+    if list_out.stdout.is_empty() {
+        return Ok(None);
+    }
+    let rec = list_out
+        .stdout
+        .split(|&b| b == 0)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    let line = std::str::from_utf8(rec).map_err(|_| format!("{rel} git ls-tree not UTF-8"))?;
+    let meta = line.split('\t').next().unwrap_or("");
+    let mut parts = meta.split_whitespace();
+    let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(format!("malformed ls-tree entry for {rel}"));
+    };
+    if kind != "blob" || !matches!(mode, "100644" | "100755") {
+        return Err(format!("manifest {rel} has non-regular mode {mode}/{kind}"));
+    }
+    let bytes = read_git_blob_capped(
+        mirror_path,
+        oid,
+        crate::coord_store::dag::MAX_MANIFEST_BYTES,
+        rel,
+    )?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| format!("manifest {rel} is not valid UTF-8"))
+}
+
+fn parse_git_file_mode(
+    mode: &str,
+    path: &spawn_core::coord::RepoPath,
+) -> Result<Option<spawn_core::coord::FileMode>, String> {
+    use spawn_core::coord::FileMode;
+
+    match mode {
+        "000000" => Ok(None),
+        "100644" => Ok(Some(FileMode::Regular)),
+        "100755" => Ok(Some(FileMode::Executable)),
+        other => Err(format!(
+            "unsupported non-regular git Merkle entry mode {other} at {path}"
+        )),
+    }
+}
+
+fn parse_git_diff_entry(
+    mirror_path: &str,
+    header: &str,
+    path: spawn_core::coord::RepoPath,
+) -> Result<
+    (
+        spawn_core::coord::MerkleFileChange,
+        Option<spawn_core::coord::ProductionSource>,
+    ),
+    String,
+> {
+    use spawn_core::coord::{MerkleFileChange, ProductionSource, Sha256, is_documentation_path};
+
+    let meta = header
+        .strip_prefix(':')
+        .ok_or_else(|| format!("unexpected git diff header {header:?}"))?;
+    let parts: Vec<&str> = meta.split_whitespace().collect();
+    if parts.len() != 5 {
+        return Err(format!("malformed git diff header {header:?}"));
+    }
+    let (old_mode, new_mode, old_oid, new_oid, status) =
+        (parts[0], parts[1], parts[2], parts[3], parts[4]);
+    let base_mode = parse_git_file_mode(old_mode, &path)?;
+    let res_mode = parse_git_file_mode(new_mode, &path)?;
+    if status == "D" {
+        let _ = base_mode.ok_or_else(|| format!("deleted git path {path} missing old mode"))?;
+        return Ok((
+            MerkleFileChange::Deleted {
+                path,
+                base_blob: Sha256::of(old_oid.as_bytes()),
+            },
+            None,
+        ));
+    }
+    if !matches!(status, "A" | "M") {
+        return Err(format!("unsupported git diff status {status:?} at {path}"));
+    }
+    let need_source = !is_documentation_path(&path) && !is_pure_binary_asset(&path);
+    let (result_blob, source) = if need_source {
+        let bytes = read_git_blob_capped(
+            mirror_path,
+            new_oid,
+            crate::coord_store::keys::MAX_SOURCE_BLOB_BYTES,
+            path.as_str(),
+        )?;
+        let content = String::from_utf8(bytes)
+            .map_err(|_| format!("production file {path} is not valid UTF-8"))?;
+        let blob = Sha256::of(content.as_bytes());
+        (
+            blob,
+            Some(ProductionSource {
+                path: path.clone(),
+                content,
+            }),
+        )
+    } else {
+        (Sha256::of(new_oid.as_bytes()), None)
+    };
+    let change = if status == "A" {
+        MerkleFileChange::Added { path, result_blob }
+    } else if old_oid == new_oid {
+        let bm = base_mode.ok_or_else(|| format!("modified path {path} missing base mode"))?;
+        let rm = res_mode.ok_or_else(|| format!("modified path {path} missing result mode"))?;
+        if bm == rm {
+            return Err(format!("git diff reported no-op change at {path}"));
+        }
+        MerkleFileChange::ModeChanged {
+            path,
+            blob: result_blob,
+            base_mode: bm,
+            result_mode: rm,
+        }
+    } else {
+        MerkleFileChange::Modified {
+            path,
+            base_blob: Sha256::of(old_oid.as_bytes()),
+            result_blob,
+        }
+    };
+    Ok((change, source))
+}
+
+fn git_fallback_merkle_and_impact(
+    req: &PreGateHygieneRequest<'_>,
+) -> Result<
+    (
+        Vec<spawn_core::coord::MerkleFileChange>,
+        Vec<spawn_core::coord::ProductionSource>,
+        Vec<String>,
+    ),
+    String,
+> {
+    let _hold = sources::hold_safe_mirror(req.mirror)?;
+    let diff = sources::controller_git()
+        .args([
+            "--git-dir",
+            req.mirror_path,
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            req.main,
+            req.candidate,
+        ])
+        .output()
+        .map_err(|error| format!("git diff --raw: {error}"))?;
+    if !diff.status.success() {
+        return Err(format!(
+            "git diff --raw failed: {}",
+            String::from_utf8_lossy(&diff.stderr).trim()
+        ));
+    }
+    let mut changes = Vec::new();
+    let mut prod_sources = Vec::new();
+    let mut fields = diff.stdout.split(|&byte| byte == 0);
+    while let Some(header_raw) = fields.next() {
+        if header_raw.is_empty() {
+            continue;
+        }
+        let header = std::str::from_utf8(header_raw)
+            .map_err(|_| "git diff header is not valid UTF-8".to_string())?;
+        let path_raw = fields
+            .next()
+            .ok_or_else(|| "truncated git diff -z output".to_string())?;
+        let path_str = std::str::from_utf8(path_raw)
+            .map_err(|_| "git diff path is not valid UTF-8".to_string())?;
+        let path = spawn_core::coord::RepoPath::new(path_str)
+            .map_err(|error| format!("invalid repo path {path_str:?}: {error}"))?;
+        let (change, source) = parse_git_diff_entry(req.mirror_path, header, path)?;
+        changes.push(change);
+        if let Some(src) = source {
+            prod_sources.push(src);
+        }
+    }
+    let touched: Vec<spawn_core::coord::RepoPath> =
+        changes.iter().map(|c| c.path().clone()).collect();
+    let impacted = if touched.is_empty() {
+        Vec::new()
+    } else {
+        filter_impact_crates(
+            crate::coord_store::dag::compute_workspace_impact_with_reader(
+                |rel| read_git_candidate_manifest(req.mirror_path, req.candidate, rel),
+                &touched,
+            ),
+        )
+    };
+    Ok((changes, prod_sources, impacted))
+}
+
+fn evaluate_held_contract_hygiene(
+    cas_root: &Path,
+    store: &PostgresStore,
+    task_id: i64,
+    merkle_changes: &[spawn_core::coord::MerkleFileChange],
+    production_sources: &[spawn_core::coord::ProductionSource],
+    impacted: Vec<String>,
+) -> Result<PreGateHygieneOutcome, String> {
+    let Some(held) = store
+        .task_contract_held(task_id)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(PreGateHygieneOutcome::Pass { impacted });
+    };
+    let protected_lists = match load_contract_protected_lists(cas_root, &held.contract) {
+        Ok(lists) => lists,
+        Err(msg) => {
+            return Ok(PreGateHygieneOutcome::Rejected(format!(
+                "pre-gate contract hygiene violation: {msg}"
+            )));
+        }
+    };
+    let violations = evaluate_pre_gate_contract_hygiene(
+        &held.contract,
+        merkle_changes,
+        &protected_lists,
+        production_sources,
+    );
+    if violations.is_empty() {
+        Ok(PreGateHygieneOutcome::Pass { impacted })
+    } else {
+        Ok(PreGateHygieneOutcome::Rejected(format_hygiene_violations(
+            &violations,
+        )))
+    }
 }
 
 fn try_pre_gate_contract_hygiene(
     req: &PreGateHygieneRequest<'_>,
 ) -> Result<PreGateHygieneOutcome, String> {
+    let cas = req.repo.d6_workspace().store().as_ref();
+    let cas_root = cas.cas().root();
     let (D6SnapshotLookup::Found(base_snap), D6SnapshotLookup::Found(cand_snap)) = (
         Judge::lookup_d6_snapshot(req.repo.d6_workspace(), req.main)?,
         Judge::lookup_d6_snapshot(req.repo.d6_workspace(), req.candidate)?,
     ) else {
-        let touched =
-            git_mirror_touched_paths(req.mirror, req.mirror_path, req.main, req.candidate);
-        let impacted = compute_candidate_workspace_impact(req.root, &touched);
-        return Ok(PreGateHygieneOutcome::Pass { impacted });
+        let (merkle_changes, prod_sources, impacted) = match git_fallback_merkle_and_impact(req) {
+            Ok(res) => res,
+            Err(msg) => {
+                return Ok(PreGateHygieneOutcome::Rejected(format!(
+                    "pre-gate contract hygiene violation: {msg}"
+                )));
+            }
+        };
+        return evaluate_held_contract_hygiene(
+            cas_root,
+            req.store,
+            req.task_id,
+            &merkle_changes,
+            &prod_sources,
+            impacted,
+        );
     };
-    let cas = req.repo.d6_workspace().store().as_ref();
     let merkle_changes = crate::coord_store::keys::compute_d6_merkle_changes(
         cas,
         &base_snap.tree.to_string(),
@@ -9218,25 +9688,7 @@ fn try_pre_gate_contract_hygiene(
         .iter()
         .map(|change| change.path().clone())
         .collect();
-    let impacted = compute_candidate_workspace_impact(req.root, &touched);
-    if !req.enforce_contract {
-        return Ok(PreGateHygieneOutcome::Pass { impacted });
-    }
-    let Some(held) = req
-        .store
-        .task_contract_held(req.task_id)
-        .map_err(|error| error.to_string())?
-    else {
-        return Ok(PreGateHygieneOutcome::Pass { impacted });
-    };
-    let protected_lists = match load_contract_protected_lists(cas, &held.contract) {
-        Ok(lists) => lists,
-        Err(msg) => {
-            return Ok(PreGateHygieneOutcome::Rejected(format!(
-                "pre-gate contract hygiene violation: {msg}"
-            )));
-        }
-    };
+    let impacted = compute_d6_workspace_impact(cas, &cand_snap.tree.to_string(), &touched);
     let text_changes: Vec<spawn_core::coord::MerkleFileChange> = merkle_changes
         .iter()
         .filter(|change| !is_pure_binary_asset(change.path()))
@@ -9255,19 +9707,14 @@ fn try_pre_gate_contract_hygiene(
             )));
         }
     };
-    let violations = evaluate_pre_gate_contract_hygiene(
-        &held.contract,
+    evaluate_held_contract_hygiene(
+        cas_root,
+        req.store,
+        req.task_id,
         &merkle_changes,
-        &protected_lists,
         &production_sources,
-    );
-    if violations.is_empty() {
-        Ok(PreGateHygieneOutcome::Pass { impacted })
-    } else {
-        Ok(PreGateHygieneOutcome::Rejected(format_hygiene_violations(
-            &violations,
-        )))
-    }
+        impacted,
+    )
 }
 
 fn halt(store: &PostgresStore, mission: &Mission, reason: &str) -> Result<(), String> {

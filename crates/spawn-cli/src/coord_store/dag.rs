@@ -18,6 +18,8 @@ use spawn_core::coord::dag::{
 };
 use spawn_core::coord::{FileLockLease, LeaseMode, LeasePath, RepoPath, leases_conflict};
 use spawn_core::id::CommitId;
+use spawn_host::agent_files::read_regular;
+use spawn_host::tree_path::TreePath;
 
 /// Maximum open tasks folded into a single [`LiveDagProjection`] so the
 /// underlying [`DagPlan`] stays within `MAX_DAG_NODES` (leaving room for the
@@ -26,7 +28,7 @@ const MAX_VIEW_DAG_TASKS: usize = 240;
 
 /// Maximum bytes read from a single `Cargo.toml` when constructing the
 /// workspace crate DAG (1 MiB).
-const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 /// A contracted open task submitted to [`wave_ready_assigned`].
 pub(crate) struct WaveCandidate<'a> {
@@ -430,46 +432,129 @@ pub(crate) struct WorkspaceImpact {
     pub(crate) recommended_fast_commands: Vec<String>,
 }
 
-fn read_toml_capped(path: &Path) -> Result<serde_json::Value, String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("stat {}: {error}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    if usize::try_from(meta.len()).unwrap_or(usize::MAX) > MAX_MANIFEST_BYTES {
+fn read_manifest_from_fs(repo_root: &Path, rel: &str) -> Result<Option<String>, String> {
+    let limit = u64::try_from(MAX_MANIFEST_BYTES).unwrap_or(u64::MAX);
+    let Some((bytes, _meta, more)) = read_regular(repo_root, &TreePath::from(rel), limit)
+        .map_err(|error| format!("read {rel}: {error}"))?
+    else {
+        return Ok(None);
+    };
+    if more {
         return Err(format!(
-            "{} exceeds {MAX_MANIFEST_BYTES} byte manifest cap",
-            path.display()
+            "{rel} exceeds {MAX_MANIFEST_BYTES} byte manifest cap"
         ));
     }
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("read {}: {error}", path.display()))?;
-    crate::toml_parser::parse(&text).map_err(|error| format!("parse {}: {error}", path.display()))
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| format!("{rel} is not valid UTF-8"))
+}
+
+fn parse_manifest_toml(rel: &str, text: &str) -> Result<serde_json::Value, String> {
+    if text.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "{rel} exceeds {MAX_MANIFEST_BYTES} byte manifest cap"
+        ));
+    }
+    crate::toml_parser::parse(text).map_err(|error| format!("parse {rel}: {error}"))
 }
 
 fn is_root_wide_path(path: &RepoPath) -> bool {
     let raw = path.as_str();
-    matches!(raw, "Cargo.toml" | "Cargo.lock" | "rustfmt.toml")
-        || raw == ".cargo"
+    matches!(
+        raw,
+        "Cargo.toml" | "Cargo.lock" | "rustfmt.toml" | "clippy.toml" | ".clippy.toml"
+    ) || raw == ".cargo"
         || raw.starts_with(".cargo/")
 }
 
 struct ParsedMember {
     package_name: String,
     member_rel: String,
-    raw_deps: BTreeSet<String>,
+    build_deps: BTreeSet<String>,
+    dev_deps: BTreeSet<String>,
 }
 
-/// Parse `<repo_root>/Cargo.toml` and member manifests into a validated
-/// workspace crate dependency [`DagPlan`].
-pub(crate) fn load_workspace_crate_dag(repo_root: &Path) -> Result<DagPlan, String> {
-    let root_manifest = read_toml_capped(&repo_root.join("Cargo.toml"))?;
+fn collect_dep_table(
+    table: Option<&serde_json::Map<String, serde_json::Value>>,
+    out: &mut BTreeSet<String>,
+) {
+    let Some(map) = table else {
+        return;
+    };
+    for (alias, spec) in map {
+        let pkg = spec
+            .get("package")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(alias.as_str());
+        out.insert(pkg.to_owned());
+    }
+}
+
+fn parse_manifest_deps(manifest: &serde_json::Value) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut build_deps = BTreeSet::new();
+    let mut dev_deps = BTreeSet::new();
+    collect_dep_table(
+        manifest
+            .get("dependencies")
+            .and_then(serde_json::Value::as_object),
+        &mut build_deps,
+    );
+    collect_dep_table(
+        manifest
+            .get("build-dependencies")
+            .and_then(serde_json::Value::as_object),
+        &mut build_deps,
+    );
+    collect_dep_table(
+        manifest
+            .get("dev-dependencies")
+            .and_then(serde_json::Value::as_object),
+        &mut dev_deps,
+    );
+    if let Some(targets) = manifest
+        .get("target")
+        .and_then(serde_json::Value::as_object)
+    {
+        for target_table in targets.values() {
+            let Some(obj) = target_table.as_object() else {
+                continue;
+            };
+            collect_dep_table(
+                obj.get("dependencies")
+                    .and_then(serde_json::Value::as_object),
+                &mut build_deps,
+            );
+            collect_dep_table(
+                obj.get("build-dependencies")
+                    .and_then(serde_json::Value::as_object),
+                &mut build_deps,
+            );
+            collect_dep_table(
+                obj.get("dev-dependencies")
+                    .and_then(serde_json::Value::as_object),
+                &mut dev_deps,
+            );
+        }
+    }
+    (build_deps, dev_deps)
+}
+
+fn read_parsed_members<F>(
+    read_manifest: &mut F,
+) -> Result<(Vec<ParsedMember>, BTreeSet<String>), String>
+where
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let root_text =
+        read_manifest("Cargo.toml")?.ok_or_else(|| "Cargo.toml is missing".to_owned())?;
+    let root_manifest = parse_manifest_toml("Cargo.toml", &root_text)?;
     let members = root_manifest
         .get("workspace")
         .and_then(|w| w.get("members"))
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "Cargo.toml has no [workspace].members array".to_owned())?;
-
     let mut parsed = Vec::with_capacity(members.len());
     let mut pkg_names = BTreeSet::new();
     for entry in members {
@@ -480,7 +565,10 @@ pub(crate) fn load_workspace_crate_dag(repo_root: &Path) -> Result<DagPlan, Stri
         if RepoPath::new(&member_rel).is_err() {
             continue;
         }
-        let manifest = read_toml_capped(&repo_root.join(&member_rel).join("Cargo.toml"))?;
+        let manifest_rel = format!("{member_rel}/Cargo.toml");
+        let manifest_text = read_manifest(&manifest_rel)?
+            .ok_or_else(|| format!("workspace member manifest {manifest_rel} is missing"))?;
+        let manifest = parse_manifest_toml(&manifest_rel, &manifest_text)?;
         let Some(package_name) = manifest
             .get("package")
             .and_then(|p| p.get("name"))
@@ -489,34 +577,49 @@ pub(crate) fn load_workspace_crate_dag(repo_root: &Path) -> Result<DagPlan, Stri
         else {
             continue;
         };
-        let mut raw_deps = BTreeSet::new();
-        for section in ["dependencies", "build-dependencies"] {
-            if let Some(table) = manifest.get(section).and_then(serde_json::Value::as_object) {
-                raw_deps.extend(table.keys().cloned());
-            }
-        }
+        let (build_deps, dev_deps) = parse_manifest_deps(&manifest);
         pkg_names.insert(package_name.clone());
         parsed.push(ParsedMember {
             package_name,
             member_rel,
-            raw_deps,
+            build_deps,
+            dev_deps,
         });
     }
     if parsed.is_empty() {
         return Err("workspace Cargo.toml yielded no valid member crates".to_owned());
     }
+    Ok((parsed, pkg_names))
+}
 
+fn build_workspace_crate_dag<F>(
+    mut read_manifest: F,
+) -> Result<(DagPlan, BTreeMap<String, BTreeSet<String>>), String>
+where
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let (parsed, pkg_names) = read_parsed_members(&mut read_manifest)?;
+    let mut dev_dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let root_base = synthetic_commit();
     let crate_nodes: Vec<NodeSpec> = parsed
         .into_iter()
         .map(|member| {
+            let pkg = member.package_name;
             let depends_on = member
-                .raw_deps
+                .build_deps
                 .into_iter()
-                .filter(|dep| *dep != member.package_name && pkg_names.contains(dep))
+                .filter(|dep| *dep != pkg && pkg_names.contains(dep))
                 .collect();
+            for dev_dep in member.dev_deps {
+                if dev_dep != pkg && pkg_names.contains(&dev_dep) {
+                    dev_dependents
+                        .entry(dev_dep)
+                        .or_default()
+                        .insert(pkg.clone());
+                }
+            }
             NodeSpec {
-                id: member.package_name,
+                id: pkg,
                 parent: None,
                 layer: 1,
                 kind: NodeKind::DomainCore,
@@ -541,8 +644,7 @@ pub(crate) fn load_workspace_crate_dag(repo_root: &Path) -> Result<DagPlan, Stri
         base_commit: root_base.clone(),
     }];
     append_sharded_nodes(&mut nodes, "workspace", crate_nodes);
-
-    Ok(DagPlan {
+    let plan = DagPlan {
         schema_version: DAG_SCHEMA_VERSION.to_owned(),
         plan_id: "workspace-crates".to_owned(),
         root_base,
@@ -553,7 +655,8 @@ pub(crate) fn load_workspace_crate_dag(repo_root: &Path) -> Result<DagPlan, Stri
             max_rework: MAX_DAG_REWORK,
         },
         nodes,
-    })
+    };
+    Ok((plan, dev_dependents))
 }
 
 fn is_synthetic_workspace_id(id: &str) -> bool {
@@ -561,12 +664,15 @@ fn is_synthetic_workspace_id(id: &str) -> bool {
 }
 
 /// Compute which workspace crates are directly or transitively impacted by
-/// `touched` paths, leaving unrelated crates in `unaffected_crates`.
-pub(crate) fn compute_workspace_impact(
-    repo_root: &Path,
+/// `touched` paths using manifests read through `read_manifest`.
+pub(crate) fn compute_workspace_impact_with_reader<F>(
+    read_manifest: F,
     touched: &[RepoPath],
-) -> Result<WorkspaceImpact, String> {
-    let plan = load_workspace_crate_dag(repo_root)?;
+) -> Result<WorkspaceImpact, String>
+where
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let (plan, dev_dependents) = build_workspace_crate_dag(read_manifest)?;
     let all_crates: BTreeSet<String> = plan
         .nodes
         .iter()
@@ -592,17 +698,24 @@ pub(crate) fn compute_workspace_impact(
         .into_iter()
         .filter(|id| !is_synthetic_workspace_id(id))
         .collect();
-    let downstream_crates: BTreeSet<String> = sliced
+    let mut downstream_crates: BTreeSet<String> = sliced
         .downstream
         .into_iter()
         .filter(|id| !is_synthetic_workspace_id(id))
         .collect();
-    let impacted_crates: Vec<String> = direct_crates.union(&downstream_crates).cloned().collect();
-    let unaffected_crates: Vec<String> = sliced
-        .unaffected
-        .into_iter()
-        .filter(|id| !is_synthetic_workspace_id(id))
-        .collect();
+    let affected: Vec<String> = direct_crates.union(&downstream_crates).cloned().collect();
+    for pkg in &affected {
+        if let Some(users) = dev_dependents.get(pkg) {
+            for user in users {
+                if !direct_crates.contains(user) {
+                    downstream_crates.insert(user.clone());
+                }
+            }
+        }
+    }
+    let impacted_set: BTreeSet<String> = direct_crates.union(&downstream_crates).cloned().collect();
+    let impacted_crates: Vec<String> = impacted_set.iter().cloned().collect();
+    let unaffected_crates: Vec<String> = all_crates.difference(&impacted_set).cloned().collect();
     let recommended_fast_commands = impacted_crates
         .iter()
         .map(|crate_name| format!("cargo test -p {crate_name} --locked"))
@@ -616,6 +729,15 @@ pub(crate) fn compute_workspace_impact(
         unaffected_crates,
         recommended_fast_commands,
     })
+}
+
+/// Compute which workspace crates are directly or transitively impacted by
+/// `touched` paths, leaving unrelated crates in `unaffected_crates`.
+pub(crate) fn compute_workspace_impact(
+    repo_root: &Path,
+    touched: &[RepoPath],
+) -> Result<WorkspaceImpact, String> {
+    compute_workspace_impact_with_reader(|rel| read_manifest_from_fs(repo_root, rel), touched)
 }
 
 #[cfg(test)]
@@ -800,5 +922,74 @@ mod tests {
                 .iter()
                 .any(|c| c == "spawn-kdf")
         );
+    }
+
+    #[test]
+    fn workspace_impact_handles_renamed_dev_target_deps_and_blocks_symlinks() {
+        use std::collections::BTreeMap;
+
+        let manifests: BTreeMap<&str, &str> = BTreeMap::from([
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/a\", \"crates/b\", \"crates/c\", \"crates/d\"]\n",
+            ),
+            (
+                "crates/a/Cargo.toml",
+                "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\n\
+                 [dev-dependencies]\npkg-b = { path = \"../b\" }\n",
+            ),
+            (
+                "crates/b/Cargo.toml",
+                "[package]\nname = \"pkg-b\"\nversion = \"0.1.0\"\n\
+                 [target.'cfg(unix)'.dependencies]\nrenamed = { package = \"pkg-a\", version = \"0.1\" }\n",
+            ),
+            (
+                "crates/c/Cargo.toml",
+                "[package]\nname = \"pkg-c\"\nversion = \"0.1.0\"\n\
+                 [dev-dependencies]\npkg-b = { path = \"../b\" }\n",
+            ),
+            (
+                "crates/d/Cargo.toml",
+                "[package]\nname = \"pkg-d\"\nversion = \"0.1.0\"\n",
+            ),
+        ]);
+        let impact = super::compute_workspace_impact_with_reader(
+            |rel| Ok(manifests.get(rel).map(|s| (*s).to_owned())),
+            &[RepoPath::new("crates/a/src/lib.rs").expect("path")],
+        )
+        .expect("impact");
+        assert!(impact.direct_crates.contains("pkg-a"));
+        assert!(impact.downstream_crates.contains("pkg-b"));
+        assert!(impact.downstream_crates.contains("pkg-c"));
+        assert!(impact.unaffected_crates.iter().any(|c| c == "pkg-d"));
+
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir().join(format!("spawn-dag-sym-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(tmp.join("real_member")).expect("real");
+            std::fs::write(
+                tmp.join("real_member/Cargo.toml"),
+                "[package]\nname=\"x\"\n",
+            )
+            .expect("w");
+            std::fs::write(
+                tmp.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"sym_member\"]\n",
+            )
+            .expect("root w");
+            std::os::unix::fs::symlink(tmp.join("real_member"), tmp.join("sym_member"))
+                .expect("sym");
+            let sym_err = super::compute_workspace_impact(
+                &tmp,
+                &[RepoPath::new("sym_member/src/lib.rs").expect("p")],
+            )
+            .expect_err("symlink workspace member dir must be refused");
+            assert!(
+                sym_err.contains("sym_member") || sym_err.contains("symlink"),
+                "{sym_err}"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

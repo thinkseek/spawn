@@ -15,8 +15,8 @@
 use serde::Deserialize;
 use serde_json::Value;
 use spawn_core::coord::{
-    Canonical, CoordError, DecisionRecord, FileLockLease, HandoffPacket, LeaseMode, LeasePath,
-    RepoPath, Sha256, Sibling, TaskContract,
+    BaseRef, Canonical, CoordError, DecisionRecord, FileLockLease, HandoffPacket, LeaseMode,
+    LeasePath, RepoPath, Sha256, Sibling, TaskContract,
 };
 use spawn_core::id::CommitId;
 use spawn_core::port::StoreError;
@@ -330,6 +330,10 @@ pub struct TaskChainEvidence {
     pub held: HeldContract,
     /// D6 root tree digest (`spawn_snapshots.tree`) for `held.contract.base.snapshot`.
     pub base_tree: String,
+    /// Judged baseline commit (`record.base` for `Gate`, else `handoff_base`).
+    pub judged_base: BaseRef,
+    /// D6 root tree digest (`spawn_snapshots.tree`) for `judged_base`.
+    pub judged_base_tree: String,
     /// Worker/agent identity that executed the task (`mission_tasks.agent_id`).
     pub producer: String,
     /// Digest of the task's latest verified [`HandoffPacket`].
@@ -360,6 +364,12 @@ pub struct TaskSigningContext {
     pub held: HeldContract,
     /// D6 root tree digest for `held.contract.base.snapshot`.
     pub base_tree: String,
+    /// Worker/agent identity that executed the task (`mission_tasks.agent_id`).
+    pub producer: String,
+    /// Effective handoff baseline (`held.contract.base`, or merged `main` if `base_merged`).
+    pub handoff_base: BaseRef,
+    /// D6 root tree digest for `handoff_base`.
+    pub handoff_base_tree: String,
     /// Canonical digest of `handoff`.
     pub handoff_digest: Sha256,
     /// Latest sealed [`HandoffPacket`] matching `held.digest`.
@@ -397,7 +407,7 @@ select e.session_seq,
  order by e.session_seq desc limit 1";
 
 /// Latest accepted `task.gated` control record for task `$1` recorded after
-/// `task.reported` sequence `$2` matching `handoff_digest` `$3` and `base` `$4`.
+/// `task.reported` sequence `$2` matching `handoff_digest` `$3`.
 const TASK_CHAIN_GATED: &str = r"
 select e.kind -> 'detail' -> 'record'
   from spawn_events e
@@ -407,7 +417,6 @@ select e.kind -> 'detail' -> 'record'
    and e.kind -> 'detail' -> 'record' ->> 'id' = $1
    and e.kind -> 'detail' -> 'record' ->> 'verdict' = 'accepted'
    and e.kind -> 'detail' -> 'record' ->> 'handoff_digest' = $3
-   and e.kind -> 'detail' -> 'record' ->> 'base' = $4
  order by e.session_seq desc limit 1";
 
 /// Latest accepted `task.reviewed` control record for task `$1` recorded after
@@ -649,6 +658,9 @@ impl PostgresStore {
             revisions: base.revisions,
             held: base.held,
             base_tree: base.base_tree,
+            producer: base.producer,
+            handoff_base: base.handoff_base,
+            handoff_base_tree: base.handoff_base_tree,
             handoff_digest: base.handoff_digest,
             handoff: base.handoff,
             handoff_snapshot: base.handoff_snap.id,
@@ -659,6 +671,7 @@ impl PostgresStore {
 
 struct SnapshotMeta {
     id: Sha256,
+    git_oid: String,
     tree: String,
     parents: Vec<Sha256>,
 }
@@ -667,6 +680,8 @@ struct TaskBaseTx {
     revisions: i32,
     held: HeldContract,
     base_tree: String,
+    handoff_base: BaseRef,
+    handoff_base_tree: String,
     producer: String,
     reported_seq: i64,
     handoff_digest: Sha256,
@@ -687,6 +702,7 @@ fn read_snapshot_tx(
         return Ok(None);
     };
     let id_raw: String = row.get(0);
+    let git_oid: String = row.get(1);
     let tree: String = row.get(2);
     let parents_raw: Vec<String> = row.get(3);
     let id: Sha256 = id_raw
@@ -699,7 +715,61 @@ fn read_snapshot_tx(
                 .map_err(|error| StoreError::Backend(format!("{label} parent {raw}: {error}")))
         })
         .collect::<Result<Vec<Sha256>, _>>()?;
-    Ok(Some(SnapshotMeta { id, tree, parents }))
+    Ok(Some(SnapshotMeta {
+        id,
+        git_oid,
+        tree,
+        parents,
+    }))
+}
+
+fn resolve_handoff_base_tx(
+    tx: &mut postgres::Transaction<'_>,
+    task: i64,
+    held: &HeldContract,
+    base_snap: &SnapshotMeta,
+    handoff_commit: &CommitId,
+) -> Result<(BaseRef, String), StoreError> {
+    let row = tx
+        .query_one(TASK_MERGE, &[&task, &handoff_commit.as_str()])
+        .map_err(|error| crate::backend(&error))?;
+    let known_checkpoint: bool = row.get(0);
+    let merge_commit: Option<String> = row.get(1);
+    let Some(merge_oid) = known_checkpoint.then_some(merge_commit).flatten() else {
+        return Ok((held.contract.base.clone(), base_snap.tree.clone()));
+    };
+    let merge_snap =
+        read_snapshot_tx(tx, SNAPSHOT_BY_OID, &merge_oid, "base_merge")?.ok_or_else(|| {
+            StoreError::Backend(format!(
+                "task {task}'s base_merged commit {merge_oid} has no D6 snapshot"
+            ))
+        })?;
+    let main_parent_id = merge_snap.parents.get(1).ok_or_else(|| {
+        StoreError::Backend(format!(
+            "task {task}'s base_merged snapshot {} lacks main parent",
+            merge_snap.id
+        ))
+    })?;
+    let main_parent_str = main_parent_id.to_string();
+    let main_snap = read_snapshot_tx(tx, SNAPSHOT_BY_ID, &main_parent_str, "base_merged_main")?
+        .ok_or_else(|| {
+            StoreError::Backend(format!(
+                "task {task}'s base_merged main snapshot {main_parent_str} has no D6 snapshot"
+            ))
+        })?;
+    let commit = CommitId::new(&main_snap.git_oid).map_err(|error| {
+        StoreError::Backend(format!(
+            "task {task}'s base_merged main commit {:?}: {error}",
+            main_snap.git_oid
+        ))
+    })?;
+    Ok((
+        BaseRef {
+            commit,
+            snapshot: main_snap.id,
+        },
+        main_snap.tree,
+    ))
 }
 
 fn read_task_base_tx(
@@ -752,6 +822,8 @@ fn read_task_base_tx(
                 "task {task}'s base snapshot {base_snap_str} has no D6 snapshot"
             ))
         })?;
+    let (handoff_base, handoff_base_tree) =
+        resolve_handoff_base_tx(tx, task, &held, &base_snap, &handoff.commit)?;
     let handoff_snap = read_snapshot_tx(tx, SNAPSHOT_BY_OID, handoff.commit.as_str(), "handoff")?
         .ok_or_else(|| {
         StoreError::Backend(format!(
@@ -763,6 +835,8 @@ fn read_task_base_tx(
         revisions,
         held,
         base_tree: base_snap.tree,
+        handoff_base,
+        handoff_base_tree,
         producer,
         reported_seq,
         handoff_digest,
@@ -780,11 +854,19 @@ fn trimmed_field(record: &Value, key: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+struct GateAcceptanceResolved {
+    judged_base: BaseRef,
+    judged_base_tree: String,
+    result_commit: CommitId,
+    result_snap: SnapshotMeta,
+    acceptance: TaskAcceptanceEvidence,
+}
+
 fn resolve_gate_acceptance_tx(
     tx: &mut postgres::Transaction<'_>,
     base: &TaskBaseTx,
     record: &Value,
-) -> Result<Option<(CommitId, SnapshotMeta, TaskAcceptanceEvidence)>, StoreError> {
+) -> Result<Option<GateAcceptanceResolved>, StoreError> {
     let Some(candidate_str) = trimmed_field(record, "candidate") else {
         return Ok(None);
     };
@@ -807,26 +889,47 @@ fn resolve_gate_acceptance_tx(
     let Ok(verifier_digest) = vd_str.parse::<Sha256>() else {
         return Ok(None);
     };
+    let task_id = base.held.contract.task;
+    let base_str = trimmed_field(record, "base")
+        .ok_or_else(|| StoreError::Backend(format!("task {task_id}'s gated record lacks base")))?;
+    let judged_base_commit = CommitId::new(&base_str)
+        .map_err(|error| StoreError::Backend(format!("task {task_id}'s gated base: {error}")))?;
+    let judged_base_snap = read_snapshot_tx(
+        tx,
+        SNAPSHOT_BY_OID,
+        judged_base_commit.as_str(),
+        "judged_base",
+    )?
+    .ok_or_else(|| {
+        StoreError::Backend(format!(
+            "task {task_id}'s gated base {} has no D6 snapshot",
+            judged_base_commit.as_str()
+        ))
+    })?;
     let Some(result_snap) =
         read_snapshot_tx(tx, SNAPSHOT_BY_OID, candidate_commit.as_str(), "result")?
     else {
         return Err(StoreError::Backend(format!(
-            "task {}'s gated candidate {} has no D6 snapshot",
-            base.held.contract.task,
+            "task {task_id}'s gated candidate {} has no D6 snapshot",
             candidate_commit.as_str()
         )));
     };
     let evidence_digest = evidence_record_digest("task.gated", record)?;
-    Ok(Some((
-        candidate_commit,
+    Ok(Some(GateAcceptanceResolved {
+        judged_base: BaseRef {
+            commit: judged_base_commit,
+            snapshot: judged_base_snap.id,
+        },
+        judged_base_tree: judged_base_snap.tree,
+        result_commit: candidate_commit,
         result_snap,
-        TaskAcceptanceEvidence::Gate {
+        acceptance: TaskAcceptanceEvidence::Gate {
             verifier,
             verifier_digest,
             evidence_digest,
             signature,
         },
-    )))
+    }))
 }
 
 fn resolve_review_acceptance(record: &Value) -> Result<TaskAcceptanceEvidence, StoreError> {
@@ -853,7 +956,8 @@ fn read_task_evidence_tx(
     };
     let task_text = task.to_string();
     let handoff_digest_text = base.handoff_digest.to_string();
-    let base_commit_text = base.held.contract.base.commit.as_str().to_string();
+    let mut judged_base = base.handoff_base.clone();
+    let mut judged_base_tree = base.handoff_base_tree.clone();
     let mut result_commit = base.handoff.commit.clone();
     let mut result_snapshot = base.handoff_snap.id;
     let mut result_tree = base.handoff_snap.tree.clone();
@@ -861,22 +965,18 @@ fn read_task_evidence_tx(
     let acceptance = if let Some(row) = tx
         .query_opt(
             TASK_CHAIN_GATED,
-            &[
-                &task_text,
-                &base.reported_seq,
-                &handoff_digest_text,
-                &base_commit_text,
-            ],
+            &[&task_text, &base.reported_seq, &handoff_digest_text],
         )
         .map_err(|error| crate::backend(&error))?
-        && let Some((commit, snap, acc)) =
-            resolve_gate_acceptance_tx(tx, &base, &row.get::<_, Value>(0))?
+        && let Some(resolved) = resolve_gate_acceptance_tx(tx, &base, &row.get::<_, Value>(0))?
     {
-        result_commit = commit;
-        result_snapshot = snap.id;
-        result_tree = snap.tree;
-        result_parents = snap.parents;
-        acc
+        judged_base = resolved.judged_base;
+        judged_base_tree = resolved.judged_base_tree;
+        result_commit = resolved.result_commit;
+        result_snapshot = resolved.result_snap.id;
+        result_tree = resolved.result_snap.tree;
+        result_parents = resolved.result_snap.parents;
+        resolved.acceptance
     } else if let Some(row) = tx
         .query_opt(
             TASK_CHAIN_REVIEWED,
@@ -891,6 +991,8 @@ fn read_task_evidence_tx(
     Ok(Some(TaskChainEvidence {
         held: base.held,
         base_tree: base.base_tree,
+        judged_base,
+        judged_base_tree,
         producer: base.producer,
         handoff_digest: base.handoff_digest,
         handoff: base.handoff,

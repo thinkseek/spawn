@@ -1187,38 +1187,58 @@ fn accept(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value,
     Ok(json!({ "task": task, "accepted": true }))
 }
 
-fn accept_signed(
-    store: &spawn_postgres::PostgresStore,
+fn sign_review_attestation(
+    ctx: &spawn_postgres::TaskSigningContext,
     task: i64,
-    rev: Option<i32>,
     reviewer: &str,
-    key_path: &std::path::Path,
+    key: &spawn_node_proto::SigningKey,
     cas_dir: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<(String, String), String> {
     use spawn_core::coord::{
-        AttestationKind, AttestationStatement, BaseRef, ResultMerge, Text,
+        Acceptance, AttestationKind, AttestationStatement, BaseRef, ResultMerge, Text,
         attestation_statement_bytes, merkle_changes_digest,
     };
 
-    let key = crate::coord_store::keys::load_signing_key(key_path)?;
-    let ctx = store
-        .task_signing_context(task)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("task {task} has no contract or sealed handoff to sign"))?;
-    if rev.is_some_and(|given| given != ctx.revisions) {
+    if reviewer.trim().eq_ignore_ascii_case(ctx.producer.trim()) {
         return Err(format!(
-            "task {task} is at revision {}, not {}: read its report again",
-            ctx.revisions,
-            rev.unwrap_or_default()
+            "self-review refused: reviewer {reviewer:?} matches task {task} producer {:?}",
+            ctx.producer
+        ));
+    }
+    if ctx
+        .held
+        .contract
+        .acceptance
+        .iter()
+        .any(|item| !matches!(item, Acceptance::Review {}))
+    {
+        return Err(format!(
+            "task {task} requires machine gate acceptance and cannot be signed as Review-only"
         ));
     }
     let cas_root = crate::coord_store::cas::ContextCas::locate(cas_dir)?;
     let cas = crate::coord_store::keys::open_existing_d6_cas(&cas_root)?;
     let merkle_changes = crate::coord_store::keys::compute_d6_merkle_changes(
         &cas,
-        &ctx.base_tree,
+        &ctx.handoff_base_tree,
         &ctx.handoff_tree,
     )?;
+    let merkle_paths: std::collections::BTreeSet<spawn_core::coord::RepoPath> = merkle_changes
+        .iter()
+        .map(|change| change.path().clone())
+        .collect();
+    if merkle_paths != ctx.handoff.touched {
+        return Err(format!(
+            "task {task} D6 Merkle diff paths do not match sealed handoff.touched"
+        ));
+    }
+    let result_merge = if ctx.handoff_base == ctx.held.contract.base {
+        ResultMerge::Direct {}
+    } else {
+        ResultMerge::Rebased {
+            judged_base: ctx.handoff_base.clone(),
+        }
+    };
     let handoff_str = ctx.handoff_digest.to_string();
     let pre_sig = json!({
         "type": "task.reviewed",
@@ -1234,11 +1254,13 @@ fn accept_signed(
     let statement = AttestationStatement {
         contract: ctx.held.digest,
         handoff: ctx.handoff_digest,
+        producer: Text::new(&ctx.producer)
+            .map_err(|error| format!("producer identity {:?}: {error}", ctx.producer))?,
         result: BaseRef {
             commit: ctx.handoff.commit.clone(),
             snapshot: ctx.handoff_snapshot,
         },
-        result_merge: ResultMerge::Direct {},
+        result_merge,
         acceptance: ctx.held.contract.acceptance.clone(),
         merkle_changes_digest: merkle_changes_digest(&merkle_changes),
         signer: Text::new(reviewer)
@@ -1246,7 +1268,33 @@ fn accept_signed(
         kind: AttestationKind::Review { evidence_digest },
     };
     let msg = attestation_statement_bytes(&statement).map_err(|error| error.to_string())?;
-    let sig = key.sign_b64u(&msg);
+    Ok((handoff_str, key.sign_b64u(&msg)))
+}
+
+fn accept_signed(
+    store: &spawn_postgres::PostgresStore,
+    task: i64,
+    rev: Option<i32>,
+    reviewer: &str,
+    key_path: &std::path::Path,
+    cas_dir: Option<&str>,
+) -> Result<Value, String> {
+    if reviewer.trim().is_empty() {
+        return Err("reviewer identity cannot be empty".to_string());
+    }
+    let key = crate::coord_store::keys::load_signing_key(key_path)?;
+    let ctx = store
+        .task_signing_context(task)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("task {task} has no contract or sealed handoff to sign"))?;
+    if rev.is_some_and(|given| given != ctx.revisions) {
+        return Err(format!(
+            "task {task} is at revision {}, not {}: read its report again",
+            ctx.revisions,
+            rev.unwrap_or_default()
+        ));
+    }
+    let (handoff_str, sig) = sign_review_attestation(&ctx, task, reviewer, &key, cas_dir)?;
     store
         .task_review_attributed(
             task,

@@ -119,10 +119,11 @@ pub(super) const REQUIRED_QUEUE_WAIT: Duration = Duration::from_mins(30);
 /// owner's own candidate. The integrator sets them per judging; a node's
 /// gate reads them as a local one does. The head's re-judging never carries
 /// either red flag (the base check or red-unsolved).
-pub(super) const GATE_FLAGS: [&str; 3] = [
+pub(super) const GATE_FLAGS: [&str; 4] = [
     "SPAWN_GATE_BASE_CHECK",
     "SPAWN_GATE_RED_UNSOLVED",
     "SPAWN_GATE_OWNER_CANDIDATE",
+    "SPAWN_GATE_IMPACTED_CRATES",
 ];
 
 /// What a node sizes for itself and a grant never carries (AR-5C §3.2 item
@@ -9098,12 +9099,14 @@ pub(super) mod tests {
             ("SPAWN_GATE_BASE_CHECK".into(), "check-tests.sh".into()),
             ("SPAWN_GATE_RED_UNSOLVED".into(), "1".into()),
             ("SPAWN_GATE_OWNER_CANDIDATE".into(), "1".into()),
+            ("SPAWN_GATE_IMPACTED_CRATES".into(), "spawn-cli".into()),
         ];
         gate_env.extend(NODE_SIZED_ENV.map(|name| (name.to_string(), "64".to_string())));
         let env = grant_env(&gate_env);
         assert_eq!(env["SPAWN_GATE_BASE_CHECK"], "check-tests.sh");
         assert_eq!(env["SPAWN_GATE_RED_UNSOLVED"], "1");
         assert_eq!(env["SPAWN_GATE_OWNER_CANDIDATE"], "1");
+        assert_eq!(env["SPAWN_GATE_IMPACTED_CRATES"], "spawn-cli");
         for sized in NODE_SIZED_ENV {
             assert!(!env.contains_key(sized), "{sized} reaches the node");
         }

@@ -447,6 +447,9 @@ fn chain_evidences_read_in_repeatable_read_and_resolve_d6_merge_candidate() {
         .expect("signing ctx query")
         .expect("signing ctx");
     assert_eq!(ctx.handoff_digest, h1_digest);
+    assert_eq!(ctx.producer, "gate-worker");
+    assert_eq!(ctx.handoff_base, c1.base);
+    assert_eq!(ctx.handoff_base_tree, base_tree);
 
     let verifier_digest = Sha256::of(b"gate-harness");
     let dummy_sig = "A".repeat(86);
@@ -475,6 +478,8 @@ fn chain_evidences_read_in_repeatable_read_and_resolve_d6_merge_candidate() {
     assert!(ev[1].is_none());
     let got = ev[0].as_ref().expect("task evidence");
     assert_eq!(got.base_tree, base_tree);
+    assert_eq!(got.judged_base, c1.base);
+    assert_eq!(got.judged_base_tree, base_tree);
     assert_eq!(got.result_commit.as_str(), "c".repeat(40));
     assert_eq!(got.result_snapshot, merge_snap);
     assert_eq!(got.result_tree, merge_tree);
@@ -611,4 +616,136 @@ fn spawn_task_review_binds_handoff_digest_and_legacy_review_is_unverified() {
         evs[1].as_ref().expect("legacy").acceptance,
         TaskAcceptanceEvidence::Unverified
     );
+}
+
+#[test]
+fn task_chain_evidences_links_multi_wave_advanced_gate_base() {
+    let (store, _schema) = store("coord_reads_multi_wave");
+    let m = mission(&store);
+    store
+        .mission_configure(m, Some("/bin/true"), "gate", None, None)
+        .expect("gate mode");
+    let m0 = CommitId::new("1".repeat(40)).expect("m0");
+    let m1 = CommitId::new("2".repeat(40)).expect("m1");
+    let h2 = CommitId::new("3".repeat(40)).expect("h2");
+    let m2 = CommitId::new("4".repeat(40)).expect("m2");
+    let m0_snap = Sha256::of(b"mw-m0-snap");
+    let m1_snap = Sha256::of(b"mw-m1-snap");
+    let h2_snap = Sha256::of(b"mw-h2-snap");
+    let m2_snap = Sha256::of(b"mw-m2-snap");
+    let m0_tree = Sha256::of(b"mw-m0-tree").to_string();
+    let m1_tree = Sha256::of(b"mw-m1-tree").to_string();
+    let h2_tree = Sha256::of(b"mw-h2-tree").to_string();
+    let m2_tree = Sha256::of(b"mw-m2-tree").to_string();
+    for (snap, oid, tree, parents, rev) in [
+        (
+            m0_snap.to_string(),
+            m0.as_str(),
+            m0_tree.as_str(),
+            vec![],
+            1,
+        ),
+        (
+            m1_snap.to_string(),
+            m1.as_str(),
+            m1_tree.as_str(),
+            vec![m0_snap.to_string()],
+            2,
+        ),
+        (
+            h2_snap.to_string(),
+            h2.as_str(),
+            h2_tree.as_str(),
+            vec![m0_snap.to_string()],
+            3,
+        ),
+        (
+            m2_snap.to_string(),
+            m2.as_str(),
+            m2_tree.as_str(),
+            vec![m1_snap.to_string(), h2_snap.to_string()],
+            4,
+        ),
+    ] {
+        store
+            .record_snapshot(&snap, oid, tree, &parents, "spawn", rev)
+            .expect("record snap");
+    }
+
+    let t1 = task(&store, m, "wave-w1");
+    let mut c1 = contract(t1, m, SOURCE, 1, &[lease("src/w1.rs", Exclusive)]);
+    c1.base = spawn_core::coord::BaseRef {
+        commit: m0.clone(),
+        snapshot: m0_snap,
+    };
+    store.task_contract(&c1).expect("c1");
+    store.task_delivered(t1, 1).expect("d1");
+    let mut pkt1 = packet(t1, &c1);
+    pkt1.commit = m1.clone();
+    let pkt1_digest = pkt1.digest().expect("p1");
+    assert!(store.task_reported_handoff(&pkt1).expect("r1"));
+
+    let t2 = task(&store, m, "wave-w2");
+    let mut c2 = contract(t2, m, SOURCE, 1, &[lease("src/w2.rs", Exclusive)]);
+    c2.base = spawn_core::coord::BaseRef {
+        commit: m0.clone(),
+        snapshot: m0_snap,
+    };
+    store.task_contract(&c2).expect("c2");
+    store.task_delivered(t2, 1).expect("d2");
+    let mut pkt2 = packet(t2, &c2);
+    pkt2.commit = h2.clone();
+    let pkt2_digest = pkt2.digest().expect("p2");
+    assert!(store.task_reported_handoff(&pkt2).expect("r2"));
+
+    let vd = Sha256::of(b"mw-verifier").to_string();
+    let sig = "C".repeat(86);
+    for (tid, base, cand, hc, hd) in [
+        (
+            t1,
+            m0.as_str(),
+            m1.as_str(),
+            m1.as_str(),
+            pkt1_digest.to_string(),
+        ),
+        (
+            t2,
+            m1.as_str(),
+            m2.as_str(),
+            h2.as_str(),
+            pkt2_digest.to_string(),
+        ),
+    ] {
+        store
+            .integrator_record(&json!({
+                "type": "task.gated",
+                "id": tid,
+                "verdict": "accepted",
+                "revision": 1,
+                "base": base,
+                "candidate": cand,
+                "handoff_commit": hc,
+                "handoff_digest": hd,
+                "verifier": "gate-node-mw",
+                "verifier_digest": vd,
+                "attestation_signature": sig,
+            }))
+            .expect("gate rec");
+    }
+    let evs = store.task_chain_evidences(&[t1, t2]).expect("evidences");
+    let ev2 = evs[1].as_ref().expect("ev2");
+    assert_eq!(ev2.held.contract.base.commit, m0);
+    assert_eq!(
+        ev2.judged_base,
+        spawn_core::coord::BaseRef {
+            commit: m1,
+            snapshot: m1_snap
+        }
+    );
+    assert_eq!(ev2.judged_base_tree, m1_tree);
+    assert_eq!(ev2.result_commit, m2);
+    assert!(matches!(
+        ev2.acceptance,
+        TaskAcceptanceEvidence::Gate { .. }
+    ));
 }

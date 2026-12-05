@@ -49,10 +49,10 @@ mod tests;
 pub use bundle::{ContextBundle, DecisionRecord, Sibling, Subject, Supersedes};
 pub use chain::{
     AttestationKind, AttestationStatement, ChainAttestation, ChainBundle, ChainLink, ChainReceipt,
-    ChainViolation, MergeCandidateBinding, MerkleFileChange, PrincipalRole, ProductionSource,
-    ProofInputs, ResultMerge, SplitEdge, TrustPolicy, attestation_statement_bytes,
-    compute_proof_digest, find_test_env_in_production, is_documentation_path,
-    merkle_changes_digest, verify_chain,
+    ChainViolation, FileMode, MergeCandidateBinding, MerkleFileChange, PrincipalRole,
+    ProductionSource, ProofInputs, ResultMerge, SplitEdge, TrustPolicy,
+    attestation_statement_bytes, compute_proof_digest, find_test_env_in_production,
+    is_documentation_path, merkle_changes_digest, verify_chain,
 };
 pub use classify::classify;
 pub use contract::{Acceptance, BaseRef, ContextRef, Invariant, TaskContract};

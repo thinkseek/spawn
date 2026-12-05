@@ -13,7 +13,7 @@ use spawn_core::coord::dag::{
     DagPlan, analyze_critical_path, audit_leases, impacted_nodes, plan_waves,
 };
 use spawn_core::coord::{
-    Invariant, ProtectedList, RECORD_CAP, RepoPath, find_test_env_in_production,
+    Invariant, ProtectedList, RECORD_CAP, RepoPath, Sha256, find_test_env_in_production,
     is_documentation_path,
 };
 use spawn_core::feature_coverage::{FeatureRegistry, InventoryEntry, scan_coverage};
@@ -258,27 +258,55 @@ fn evaluate_dag(
 fn load_contract_and_protected(
     contract_path: Option<&Path>,
     protected_path: Option<&Path>,
-) -> Result<(Option<ContractInput>, Vec<ProtectedList>), String> {
+) -> Result<(Option<ContractInput>, Vec<ProtectedList>, BTreeSet<Sha256>), String> {
     let contract = match contract_path {
         Some(path) => Some(ContractInput::read(path)?),
         None => None,
     };
     let mut lists = Vec::new();
+    let mut loaded_digests = BTreeSet::new();
     if let Some(path) = protected_path {
         let file = File::open(path).map_err(|error| format!("read {}: {error}", path.display()))?;
         let bytes = read_capped(file, RECORD_CAP, "a protected list")
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        loaded_digests.insert(Sha256::of(&bytes));
         lists.push(ProtectedList::parse(&bytes)?);
-    } else if let (Some(c_path), Some(c)) = (contract_path, contract.as_ref()) {
+    }
+    if let (Some(c_path), Some(c)) = (contract_path, contract.as_ref()) {
         let dir = c_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         if let Some(protected_bytes) = c.protected_bytes(dir)? {
+            loaded_digests.insert(protected_bytes.digest);
             lists.push(ProtectedList::parse(&protected_bytes.bytes)?);
         }
     }
-    Ok((contract, lists))
+    Ok((contract, lists, loaded_digests))
+}
+
+fn check_required_protected_lists(
+    contract: Option<&ContractInput>,
+    loaded_digests: &BTreeSet<Sha256>,
+    violations: &mut Vec<PreflightViolation>,
+) {
+    let Some(contract) = contract else {
+        return;
+    };
+    for invariant in &contract.invariants {
+        if let Invariant::ProtectedPathsUntouched { list } = invariant
+            && !loaded_digests.contains(list)
+        {
+            violations.push(PreflightViolation {
+                check: "protected_paths_untouched",
+                code: "missing_protected_list".to_owned(),
+                path: None,
+                message: format!(
+                    "contract declares protected_paths_untouched ({list}) but matching protected list bytes were not supplied"
+                ),
+            });
+        }
+    }
 }
 
 fn check_scope_and_protected(
@@ -387,10 +415,9 @@ fn check_registry_coverage(
     let Some(contract) = contract else {
         return Ok(());
     };
-    if inventory.is_empty()
-        || !contract
-            .invariants
-            .contains(&Invariant::RegistryCoversFiles {})
+    if !contract
+        .invariants
+        .contains(&Invariant::RegistryCoversFiles {})
     {
         return Ok(());
     }
@@ -402,6 +429,14 @@ fn check_registry_coverage(
     )
     .map_err(|error| format!("read docs/feature-map/registry.json: {error}"))?
     else {
+        violations.push(PreflightViolation {
+            check: "registry_covers_files",
+            code: "missing_feature_registry".to_owned(),
+            path: Some("docs/feature-map/registry.json".to_owned()),
+            message:
+                "contract declares registry_covers_files but docs/feature-map/registry.json is missing"
+                    .to_owned(),
+        });
         return Ok(());
     };
     if more {
@@ -411,6 +446,9 @@ fn check_registry_coverage(
     }
     let registry: FeatureRegistry = serde_json::from_slice(&bytes)
         .map_err(|error| format!("parse docs/feature-map/registry.json: {error}"))?;
+    if inventory.is_empty() {
+        return Ok(());
+    }
     let report = scan_coverage(&registry, inventory, 0);
     for finding in report.unassociated_files {
         violations.push(PreflightViolation {
@@ -434,8 +472,9 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         Some(source) => evaluate_dag(source, args.changed_node.as_deref(), &mut violations)?,
         None => (None, None),
     };
-    let (contract, protected_lists) =
+    let (contract, protected_lists, loaded_digests) =
         load_contract_and_protected(args.contract.as_deref(), args.protected.as_deref())?;
+    check_required_protected_lists(contract.as_ref(), &loaded_digests, &mut violations);
 
     let workspace_impact = if args.touched.is_empty() {
         None

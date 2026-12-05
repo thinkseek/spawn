@@ -6950,3 +6950,132 @@ fn pre_gate_contract_hygiene_rejects_out_of_lease_protected_and_adr013() {
         "{missing_protected:?}"
     );
 }
+
+#[test]
+fn verify_gate_acceptance_evidence_enforces_checks_scenarios_tests_and_quarantine() {
+    use spawn_core::coord::{Acceptance, NonEmpty};
+
+    let text = |s: &str| spawn_core::coord::Text::new(s).expect("text");
+    let acceptance = NonEmpty::new(vec![
+        Acceptance::Check {
+            name: text("tests"),
+        },
+        Acceptance::Scenario { name: text("040") },
+        Acceptance::Test {
+            name: text("coord::tests::chain"),
+        },
+    ])
+    .expect("acc");
+    let good = json!({
+        "verdict": "accepted",
+        "passed": ["check-tests.sh", "040.sh"],
+        "verified_tests": ["coord::tests::chain::valid_leaf"],
+        "inputs": { "scenarios_sha256": "a".repeat(64) },
+    });
+    super::verify_gate_acceptance_evidence(&acceptance, &good).expect("valid verdict passes");
+    assert!(super::resolve_gate_verifier_digest(&good["inputs"]).is_ok());
+
+    let quarantined = json!({
+        "verdict": "accepted",
+        "passed": ["check-tests.sh", "040.sh"],
+        "quarantined": ["040.sh"],
+        "verified_tests": ["coord::tests::chain::valid_leaf"],
+    });
+    assert!(super::verify_gate_acceptance_evidence(&acceptance, &quarantined).is_err());
+
+    let unverified_test = json!({
+        "verdict": "accepted",
+        "passed": ["check-tests.sh", "040.sh"],
+    });
+    assert!(super::verify_gate_acceptance_evidence(&acceptance, &unverified_test).is_err());
+
+    let probe_verdict = json!({
+        "verdict": "accepted",
+        "probe": true,
+        "passed": ["check-tests.sh", "040.sh"],
+        "verified_tests": ["coord::tests::chain::valid_leaf"],
+    });
+    assert!(super::verify_gate_acceptance_evidence(&acceptance, &probe_verdict).is_err());
+
+    let rev = NonEmpty::new(vec![Acceptance::Review {}]).expect("rev");
+    assert!(super::verify_gate_acceptance_evidence(&rev, &good).is_err());
+    assert!(super::resolve_gate_verifier_digest(&json!({"base": "abc"})).is_err());
+}
+
+#[test]
+fn pre_gate_hygiene_blocks_mode_changed_out_of_scope_and_protected() {
+    use spawn_core::coord::{
+        FileMode, Invariant, MerkleFileChange, ProtectedList, RepoPath, Sha256,
+    };
+
+    let prot_bytes = b"scripts/\n";
+    let list_digest = Sha256::of(prot_bytes);
+    let protected_lists = std::collections::BTreeMap::from([(
+        list_digest,
+        ProtectedList::parse(prot_bytes).expect("protected"),
+    )]);
+    let contract = hygiene_test_contract(
+        "src",
+        [
+            Invariant::LeasesRespected {},
+            Invariant::ProtectedPathsUntouched { list: list_digest },
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let ch = vec![MerkleFileChange::ModeChanged {
+        path: RepoPath::new("scripts/gate.sh").expect("path"),
+        blob: Sha256::of(b"#!/bin/sh\necho ok\n"),
+        base_mode: FileMode::Regular,
+        result_mode: FileMode::Executable,
+    }];
+    let violations =
+        super::evaluate_pre_gate_contract_hygiene(&contract, &ch, &protected_lists, &[]);
+    let kinds: Vec<&str> = violations.iter().map(|v| v.invariant).collect();
+    assert!(kinds.contains(&"leases_respected"), "{violations:?}");
+    assert!(
+        kinds.contains(&"protected_paths_untouched"),
+        "{violations:?}"
+    );
+}
+
+#[test]
+fn candidate_d6_tree_impact_uses_snapshot_manifests_not_host_root() {
+    use spawn_cas::{Tree, TreeEntry, TreeEntryKind};
+
+    let dir = std::env::temp_dir().join(format!("spawn-d6-impact-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cas = spawn_host::CasMerkleStore::open(dir.join("cas")).expect("open cas");
+    let put_blob = |text: &str| cas.put_bytes_blob(text.as_bytes()).expect("blob");
+    let put_dir = |entries: Vec<TreeEntry>| {
+        cas.put_tree_cached(&Tree::from_entries(entries).expect("tree"))
+            .expect("put tree")
+    };
+    let (rb, rl) =
+        put_blob("[workspace]\nmembers = [\"crates/c1\", \"crates/c2\", \"crates/c3\"]\n");
+    let (c1b, c1l) = put_blob("[package]\nname = \"c1\"\nversion = \"0.1.0\"\n");
+    let (c2b, c2l) =
+        put_blob("[package]\nname = \"c2\"\nversion = \"0.1.0\"\n[dependencies]\nc1 = \"*\"\n");
+    let (c3b, c3l) = put_blob("[package]\nname = \"c3\"\nversion = \"0.1.0\"\n");
+    let d1 = put_dir(vec![TreeEntry::file(b"Cargo.toml", &c1b, c1l)]);
+    let d2 = put_dir(vec![TreeEntry::file(b"Cargo.toml", &c2b, c2l)]);
+    let d3 = put_dir(vec![TreeEntry::file(b"Cargo.toml", &c3b, c3l)]);
+    let crates_dir = put_dir(vec![
+        TreeEntry::dir(b"c1", &d1),
+        TreeEntry::dir(b"c2", &d2),
+        TreeEntry::dir(b"c3", &d3),
+    ]);
+    let root_tree = put_dir(vec![
+        TreeEntry {
+            kind: TreeEntryKind::File,
+            name: b"Cargo.toml".to_vec(),
+            id: rb.as_bytes(),
+            size: rl,
+        },
+        TreeEntry::dir(b"crates", &crates_dir),
+    ]);
+    let touched = [spawn_core::coord::RepoPath::new("crates/c1/src/lib.rs").expect("p")];
+    let impacted = super::compute_d6_workspace_impact(&cas, &root_tree.to_string(), &touched);
+    assert_eq!(impacted, ["c1", "c2"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

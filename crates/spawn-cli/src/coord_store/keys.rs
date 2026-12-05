@@ -10,7 +10,8 @@ use std::path::Path;
 use serde::Deserialize;
 use spawn_cas::{CAS_MARKER, Digest, OnDamage, TreeEntry, TreeEntryKind};
 use spawn_core::coord::{
-    MerkleFileChange, ProductionSource, RepoPath, Sha256, TrustPolicy, is_documentation_path,
+    FileMode, MerkleFileChange, ProductionSource, RepoPath, Sha256, TrustPolicy,
+    is_documentation_path,
 };
 use spawn_host::CasMerkleStore;
 use spawn_node_proto::{PublicKey, SigningKey};
@@ -23,6 +24,8 @@ pub(crate) const MAX_SOURCE_BLOB_BYTES: usize = 4 * 1024 * 1024;
 struct TrustPolicyFile {
     #[serde(default, rename = "gate_keys")]
     gate: BTreeMap<String, String>,
+    #[serde(default, rename = "gate_verifier_digests")]
+    gate_verifier_digests: BTreeMap<String, Vec<String>>,
     #[serde(default, rename = "review_keys")]
     review: BTreeMap<String, String>,
     #[serde(default, rename = "producer_keys")]
@@ -76,8 +79,9 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 }
 
 /// Load an out-of-bundle Ed25519 [`TrustPolicy`] JSON file (`gate_keys`,
-/// `review_keys`, and optional `producer_keys` mapped to unpadded base64url
-/// 32-byte verifying keys). Refuses empty or malformed policies.
+/// `gate_verifier_digests`, `review_keys`, and optional `producer_keys` mapped
+/// to unpadded base64url 32-byte verifying keys and `sha256:...` digests).
+/// Refuses empty, malformed, or digest-unbound gate verifier policies.
 pub(crate) fn load_trust_policy(path: &Path) -> Result<TrustPolicy, String> {
     let bytes = std::fs::read(path)
         .map_err(|error| format!("read trust anchors {}: {error}", path.display()))?;
@@ -94,6 +98,31 @@ pub(crate) fn load_trust_policy(path: &Path) -> Result<TrustPolicy, String> {
         let pk = PublicKey::from_b64u(b64.trim())
             .map_err(|_| format!("trust anchors: invalid gate key for {id:?}"))?;
         policy.insert_gate_key(id, pk.0);
+    }
+    for (id, digests) in &wire.gate_verifier_digests {
+        if digests.is_empty() {
+            return Err(format!(
+                "trust anchors: gate_verifier_digests list for {id:?} cannot be empty"
+            ));
+        }
+        for raw in digests {
+            let parsed: Sha256 = raw.trim().parse().map_err(|error| {
+                format!("trust anchors: invalid gate_verifier_digests entry for {id:?}: {error}")
+            })?;
+            policy.insert_gate_verifier_digest(id, parsed);
+        }
+    }
+    for gate_id in policy.gate_keys.keys() {
+        let bound = policy
+            .gate_verifier_digests
+            .get(gate_id)
+            .is_some_and(|set| !set.is_empty());
+        if !bound {
+            return Err(format!(
+                "trust anchors {} gate verifier {gate_id:?} lacks required gate_verifier_digests",
+                path.display()
+            ));
+        }
     }
     for (id, b64) in &wire.review {
         let pk = PublicKey::from_b64u(b64.trim())
@@ -214,6 +243,14 @@ fn emit_subtree_leaf_or_dir(
     }
 }
 
+fn entry_file_mode(kind: TreeEntryKind) -> Option<FileMode> {
+    match kind {
+        TreeEntryKind::File => Some(FileMode::Regular),
+        TreeEntryKind::Executable => Some(FileMode::Executable),
+        TreeEntryKind::Dir | TreeEntryKind::Symlink | TreeEntryKind::Gitlink => None,
+    }
+}
+
 fn diff_matching_entries(
     cas: &CasMerkleStore,
     prefix: &str,
@@ -242,6 +279,16 @@ fn diff_matching_entries(
                     path,
                     base_blob,
                     result_blob,
+                });
+            } else if let (Some(base_mode), Some(result_mode)) =
+                (entry_file_mode(base.kind), entry_file_mode(res.kind))
+                && base_mode != result_mode
+            {
+                out.push(MerkleFileChange::ModeChanged {
+                    path,
+                    blob: result_blob,
+                    base_mode,
+                    result_mode,
                 });
             }
             Ok(())
@@ -310,14 +357,17 @@ fn diff_trees(
     Ok(())
 }
 
-struct CappedSourceWriter(Vec<u8>);
+struct CappedBlobWriter {
+    buf: Vec<u8>,
+    cap: usize,
+}
 
-impl Write for CappedSourceWriter {
+impl Write for CappedBlobWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.0.len().saturating_add(buf.len()) > MAX_SOURCE_BLOB_BYTES {
-            return Err(std::io::Error::other("blob exceeds max source size"));
+        if self.buf.len().saturating_add(buf.len()) > self.cap {
+            return Err(std::io::Error::other("blob exceeds max read size"));
         }
-        self.0.extend_from_slice(buf);
+        self.buf.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -326,11 +376,12 @@ impl Write for CappedSourceWriter {
     }
 }
 
-fn read_d6_blob_id(
+fn lookup_d6_blob_id(
     cas: &CasMerkleStore,
     tree_raw: &str,
     path: &RepoPath,
-) -> Result<Digest, String> {
+    max_bytes: usize,
+) -> Result<Option<Digest>, String> {
     let mut tree =
         Digest::parse(tree_raw).map_err(|error| format!("parse D6 tree {tree_raw}: {error}"))?;
     let components: Vec<&str> = path.as_str().split('/').collect();
@@ -338,37 +389,70 @@ fn read_d6_blob_id(
         let listing = cas
             .read_tree_cached_with(&tree, OnDamage::Keep)
             .map_err(|error| format!("read D6 tree {tree} for {path}: {error}"))?;
-        let found = listing
+        let Ok(found) = listing
             .entries
             .binary_search_by(|entry| entry.name.as_slice().cmp(name.as_bytes()))
-            .map_err(|_| format!("result tree {tree_raw} missing {path}"))?;
+        else {
+            return Ok(None);
+        };
         let entry = &listing.entries[found];
         let is_last = idx + 1 == components.len();
         match (entry.kind, is_last) {
             (TreeEntryKind::File | TreeEntryKind::Executable, true) => {
                 let sz = usize::try_from(entry.size)
                     .map_err(|_| format!("{path} size {} overflows usize", entry.size))?;
-                if sz > MAX_SOURCE_BLOB_BYTES {
+                if sz > max_bytes {
                     return Err(format!(
-                        "{path} is {sz} bytes, exceeding the {MAX_SOURCE_BLOB_BYTES}-byte export limit"
+                        "{path} is {sz} bytes, exceeding the {max_bytes}-byte read limit"
                     ));
                 }
-                return Ok(Digest::from_raw_sha256(entry.id));
+                return Ok(Some(Digest::from_raw_sha256(entry.id)));
             }
             (TreeEntryKind::Dir, false) => tree = Digest::from_raw_sha256(entry.id),
             (other, _) => {
                 return Err(format!(
-                    "result tree {tree_raw} has unexpected {other:?} at {path}"
+                    "D6 tree {tree_raw} has unexpected {other:?} at {path}"
                 ));
             }
         }
     }
-    Err(format!("empty path {path}"))
+    Ok(None)
 }
 
-/// Strictly read every non-documentation `Added` or `Modified` source file from
-/// `result_tree` via `OnDamage::Keep`, verifying blob hash agreement, size cap,
-/// and UTF-8 text validity.
+fn stream_d6_utf8_blob(
+    cas: &CasMerkleStore,
+    blob_id: &Digest,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, String> {
+    let mut sink = CappedBlobWriter {
+        buf: Vec::new(),
+        cap: max_bytes,
+    };
+    cas.cas()
+        .stream_blob_with(blob_id, &mut sink, OnDamage::Keep)
+        .map_err(|error| format!("{label} read blob {blob_id}: {error}"))?;
+    String::from_utf8(sink.buf).map_err(|_| format!("{label} ({blob_id}) is not valid UTF-8 text"))
+}
+
+/// Read an optional UTF-8 regular file from a D6 candidate `tree_raw` under
+/// `OnDamage::Keep`, returning `Ok(None)` when absent and failing closed on
+/// symlinks, directories, oversized blobs (> `max_bytes`), or invalid UTF-8.
+pub(crate) fn read_d6_tree_text_file(
+    cas: &CasMerkleStore,
+    tree_raw: &str,
+    path: &RepoPath,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let Some(blob_id) = lookup_d6_blob_id(cas, tree_raw, path, max_bytes)? else {
+        return Ok(None);
+    };
+    stream_d6_utf8_blob(cas, &blob_id, max_bytes, path.as_str()).map(Some)
+}
+
+/// Strictly read every non-documentation `Added`, `Modified`, or `ModeChanged`
+/// source file from `result_tree` via `OnDamage::Keep`, verifying blob hash
+/// agreement, size cap, and UTF-8 text validity.
 pub(crate) fn read_d6_production_sources(
     cas: &CasMerkleStore,
     task: i64,
@@ -377,30 +461,37 @@ pub(crate) fn read_d6_production_sources(
 ) -> Result<Vec<ProductionSource>, String> {
     let mut sources = Vec::new();
     for change in merkle_changes {
-        let (MerkleFileChange::Added { path, result_blob }
-        | MerkleFileChange::Modified {
-            path, result_blob, ..
-        }) = change
-        else {
-            continue;
+        let (path, result_blob) = match change {
+            MerkleFileChange::Added { path, result_blob }
+            | MerkleFileChange::Modified {
+                path, result_blob, ..
+            }
+            | MerkleFileChange::ModeChanged {
+                path,
+                blob: result_blob,
+                ..
+            } => (path, result_blob),
+            MerkleFileChange::Deleted { .. } => continue,
         };
         if is_documentation_path(path) {
             continue;
         }
-        let blob_id = read_d6_blob_id(cas, result_tree, path)
-            .map_err(|error| format!("task {task} source {path}: {error}"))?;
+        let blob_id = lookup_d6_blob_id(cas, result_tree, path, MAX_SOURCE_BLOB_BYTES)
+            .map_err(|error| format!("task {task} source {path}: {error}"))?
+            .ok_or_else(|| {
+                format!("task {task} source {path}: missing from result tree {result_tree}")
+            })?;
         if blob_id.to_string() != result_blob.to_string() {
             return Err(format!(
                 "task {task} source {path}: tree entry {blob_id} disagrees with merkle {result_blob}"
             ));
         }
-        let mut sink = CappedSourceWriter(Vec::new());
-        cas.cas()
-            .stream_blob_with(&blob_id, &mut sink, OnDamage::Keep)
-            .map_err(|error| format!("task {task} read blob {blob_id} ({path}): {error}"))?;
-        let content = String::from_utf8(sink.0).map_err(|_| {
-            format!("task {task} source {path} ({blob_id}) is not valid UTF-8 text")
-        })?;
+        let content = stream_d6_utf8_blob(
+            cas,
+            &blob_id,
+            MAX_SOURCE_BLOB_BYTES,
+            &format!("task {task} source {path}"),
+        )?;
         let actual = Sha256::of(content.as_bytes());
         if actual != *result_blob {
             return Err(format!(
@@ -413,4 +504,154 @@ pub(crate) fn read_d6_production_sources(
         });
     }
     Ok(sources)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use spawn_cas::{Tree, TreeEntry, TreeEntryKind};
+    use spawn_core::coord::{FileMode, MerkleFileChange, RepoPath, Sha256};
+    use spawn_node_proto::SigningKey;
+
+    use super::{
+        compute_d6_merkle_changes, load_trust_policy, read_d6_production_sources,
+        read_d6_tree_text_file,
+    };
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("spawn-keys-{tag}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create scratch");
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn load_trust_policy_requires_gate_verifier_digests_for_each_gate_key() {
+        let dir = Scratch::new("trust");
+        let key = SigningKey::from_seed(&[7u8; 32]).expect("key");
+        let missing_path = dir.0.join("missing.json");
+        std::fs::write(
+            &missing_path,
+            serde_json::to_vec(&serde_json::json!({
+                "gate_keys": { "gate-n252": key.public_key().to_b64u() },
+                "review_keys": {},
+                "producer_keys": {}
+            }))
+            .expect("json"),
+        )
+        .expect("write");
+        let err =
+            load_trust_policy(&missing_path).expect_err("missing gate_verifier_digests must fail");
+        assert!(err.contains("gate_verifier_digests"), "{err}");
+
+        let ok_digest = Sha256::of(b"approved-scenarios");
+        let ok_path = dir.0.join("ok.json");
+        std::fs::write(
+            &ok_path,
+            serde_json::to_vec(&serde_json::json!({
+                "gate_keys": { "gate-n252": key.public_key().to_b64u() },
+                "gate_verifier_digests": { "gate-n252": [ok_digest.to_string()] },
+                "review_keys": {},
+                "producer_keys": {}
+            }))
+            .expect("json"),
+        )
+        .expect("write");
+        let policy = load_trust_policy(&ok_path).expect("valid policy");
+        assert!(
+            policy
+                .gate_verifier_digests
+                .get("gate-n252")
+                .is_some_and(|set| set.contains(&ok_digest))
+        );
+    }
+
+    #[test]
+    fn d6_mode_changed_and_tree_text_reader() {
+        let dir = Scratch::new("d6");
+        let cas = spawn_host::CasMerkleStore::open(dir.0.join("cas")).expect("open cas");
+        let body = b"#!/bin/sh\necho ok\n";
+        let (blob, len) = cas.put_bytes_blob(body).expect("put blob");
+        let put_file_tree = |kind: TreeEntryKind| {
+            let src = cas
+                .put_tree_cached(
+                    &Tree::from_entries(vec![TreeEntry {
+                        kind,
+                        name: b"run.sh".to_vec(),
+                        id: blob.as_bytes(),
+                        size: len,
+                    }])
+                    .expect("sub"),
+                )
+                .expect("put sub");
+            cas.put_tree_cached(
+                &Tree::from_entries(vec![TreeEntry {
+                    kind: TreeEntryKind::Dir,
+                    name: b"scripts".to_vec(),
+                    id: src.as_bytes(),
+                    size: 0,
+                }])
+                .expect("root"),
+            )
+            .expect("put root")
+        };
+        let t_base = put_file_tree(TreeEntryKind::File);
+        let t_exec = put_file_tree(TreeEntryKind::Executable);
+        let changes = compute_d6_merkle_changes(&cas, &t_base.to_string(), &t_exec.to_string())
+            .expect("diff");
+        let expected_blob = Sha256::of(body);
+        assert_eq!(
+            changes,
+            vec![MerkleFileChange::ModeChanged {
+                path: RepoPath::new("scripts/run.sh").expect("path"),
+                blob: expected_blob,
+                base_mode: FileMode::Regular,
+                result_mode: FileMode::Executable,
+            }]
+        );
+        let sources =
+            read_d6_production_sources(&cas, 1, &t_exec.to_string(), &changes).expect("sources");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].content, "#!/bin/sh\necho ok\n");
+
+        let found = read_d6_tree_text_file(
+            &cas,
+            &t_exec.to_string(),
+            &RepoPath::new("scripts/run.sh").expect("path"),
+            1024,
+        )
+        .expect("read");
+        assert_eq!(found.as_deref(), Some("#!/bin/sh\necho ok\n"));
+        assert_eq!(
+            read_d6_tree_text_file(
+                &cas,
+                &t_exec.to_string(),
+                &RepoPath::new("scripts/missing.sh").expect("path"),
+                1024,
+            )
+            .expect("missing"),
+            None
+        );
+        assert!(
+            read_d6_tree_text_file(
+                &cas,
+                &t_exec.to_string(),
+                &RepoPath::new("scripts/run.sh").expect("path"),
+                4,
+            )
+            .is_err()
+        );
+    }
 }

@@ -1832,6 +1832,10 @@ sandbox_once() {
         eval "value=\${$name-}"
         [ -n "$value" ] && set -- "$@" --setenv "$name" "$value"
     done
+    if [ -n "${SPAWN_GATE_IMPACTED_CRATES-}" ] && [ "$tree" = "$work/candidate" ] &&
+        [ -z "${SPAWN_GATE_RED_UNSOLVED-}" ] && [ -z "${SPAWN_GATE_BASE_CHECK-}" ]; then
+        set -- "$@" --setenv SPAWN_GATE_IMPACTED_CRATES "$SPAWN_GATE_IMPACTED_CRATES"
+    fi
     [ -z "$sandbox_gate_bin" ] || set -- "$@" --setenv SPAWN_GATE_BIN /tmp/spawn-gate-pin/spawn-gate
     [ -n "$sandbox_db_url" ] && set -- "$@" --args 9
     set -- "$@" --chdir "$tree" --

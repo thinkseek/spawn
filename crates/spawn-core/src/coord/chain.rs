@@ -95,6 +95,16 @@ pub enum ChainAttestation {
     },
 }
 
+/// File permission mode tracked in D6 Merkle tree diffs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileMode {
+    /// Regular non-executable file (`100644`).
+    Regular,
+    /// Executable file (`100755`).
+    Executable,
+}
+
 /// One changed path in a link's base-to-result Merkle tree diff.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
@@ -115,6 +125,17 @@ pub enum MerkleFileChange {
         /// Digest of the blob in `result`.
         result_blob: Sha256,
     },
+    /// File permission bit changed (`100644 <-> 100755`) with identical blob contents.
+    ModeChanged {
+        /// Repository-relative path whose mode bit changed.
+        path: RepoPath,
+        /// Blob digest shared by contract `base` and `result`.
+        blob: Sha256,
+        /// File mode at baseline.
+        base_mode: FileMode,
+        /// File mode at `result`.
+        result_mode: FileMode,
+    },
     /// File removed in `result` (present in contract `base`).
     Deleted {
         /// Repository-relative path deleted.
@@ -128,34 +149,42 @@ impl MerkleFileChange {
     /// Repository-relative path affected by this Merkle change.
     pub fn path(&self) -> &RepoPath {
         match self {
-            Self::Added { path, .. } | Self::Modified { path, .. } | Self::Deleted { path, .. } => {
-                path
-            }
+            Self::Added { path, .. }
+            | Self::Modified { path, .. }
+            | Self::ModeChanged { path, .. }
+            | Self::Deleted { path, .. } => path,
         }
     }
 }
 
-/// Provenance binding a D6 merge candidate back to both contract `base` and worker `handoff`.
+/// Provenance binding a D6 merge candidate back to contract `base`, `judged_base`, and worker `handoff`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeCandidateBinding {
     /// D6 snapshot digest of contract `base`.
     pub base_snapshot: Sha256,
+    /// Actual chain baseline (`commit` + D6 `snapshot`) on which the gate judged and landed `handoff`.
+    pub judged_base: BaseRef,
     /// Worker checkpoint commit OID carried in `handoff.commit`.
     pub handoff_commit: CommitId,
     /// D6 snapshot digest matching `handoff.commit`.
     pub handoff_snapshot: Sha256,
-    /// Parent D6 snapshots recorded on `result.snapshot` (must include both base and handoff).
+    /// Parent D6 snapshots recorded on `result.snapshot` (must include both `judged_base` and `handoff`).
     pub result_parents: NonEmpty<Vec<Sha256>>,
 }
 
-/// Relationship between `handoff.commit` and the landed `result` snapshot.
+/// Relationship between `handoff.commit`, `judged_base`, and the landed `result` snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResultMerge {
-    /// `result.commit == handoff.commit`; no merge step changed the candidate commit.
+    /// `result.commit == handoff.commit` on top of `contract.base`; no merge or wave rebase intervened.
     Direct {},
-    /// `result.commit != handoff.commit`; D6 merged contract `base` and worker `handoff`.
+    /// `result.commit == handoff.commit` judged/rebased atop an advanced chain head `judged_base`.
+    Rebased {
+        /// Actual chain baseline (`commit` + D6 `snapshot`) on which this candidate was judged.
+        judged_base: BaseRef,
+    },
+    /// `result.commit != handoff.commit`; D6 merged `judged_base` and worker `handoff`.
     Merged(MergeCandidateBinding),
 }
 
@@ -185,6 +214,8 @@ pub struct AttestationStatement {
     pub contract: Sha256,
     /// Canonical digest of the sealed [`HandoffPacket`].
     pub handoff: Sha256,
+    /// Producer identity bound under the verifier/reviewer signature to prevent post-sign mutation.
+    pub producer: Text<200>,
     /// Resulting commit and D6 snapshot attested by this verdict.
     pub result: BaseRef,
     /// Relationship between `handoff.commit` and `result`.
@@ -217,11 +248,13 @@ pub fn merkle_changes_digest(changes: &[MerkleFileChange]) -> Sha256 {
     Sha256::of(&preimage)
 }
 
-/// Out-of-bundle public-key trust anchors required by [`verify_chain`].
+/// Out-of-bundle public-key and verifier-digest trust anchors required by [`verify_chain`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TrustPolicy {
     /// Trusted Ed25519 verifying keys for machine gate verifiers (`canonical_principal` keys).
     pub gate_keys: BTreeMap<String, [u8; 32]>,
+    /// Approved `verifier_digest` values per machine gate verifier (`canonical_principal` keys).
+    pub gate_verifier_digests: BTreeMap<String, BTreeSet<Sha256>>,
     /// Trusted Ed25519 verifying keys for independent reviewers (`canonical_principal` keys).
     pub review_keys: BTreeMap<String, [u8; 32]>,
     /// Known Ed25519 public keys for producers (`canonical_principal` keys) to block key-reuse self-review.
@@ -232,6 +265,14 @@ impl TrustPolicy {
     /// Register a trusted machine gate verifier public key under normalized `identity`.
     pub fn insert_gate_key(&mut self, identity: &str, pubkey: [u8; 32]) {
         self.gate_keys.insert(canonical_principal(identity), pubkey);
+    }
+
+    /// Register an approved gate harness/scenarios digest (`verifier_digest`) under normalized `identity`.
+    pub fn insert_gate_verifier_digest(&mut self, identity: &str, verifier_digest: Sha256) {
+        self.gate_verifier_digests
+            .entry(canonical_principal(identity))
+            .or_default()
+            .insert(verifier_digest);
     }
 
     /// Register a trusted independent reviewer public key under normalized `identity`.
@@ -252,6 +293,18 @@ impl TrustPolicy {
             map.iter()
                 .find_map(|(k, pk)| (canonical_principal(k) == canonical).then_some(pk))
         })
+    }
+
+    fn is_trusted_verifier_digest(&self, identity: &str, verifier_digest: &Sha256) -> bool {
+        let canonical = canonical_principal(identity);
+        self.gate_verifier_digests
+            .get(&canonical)
+            .or_else(|| {
+                self.gate_verifier_digests.iter().find_map(|(k, digests)| {
+                    (canonical_principal(k) == canonical).then_some(digests)
+                })
+            })
+            .is_some_and(|digests| digests.contains(verifier_digest))
     }
 }
 
@@ -285,9 +338,20 @@ pub struct ChainLink {
     pub proof: Sha256,
     /// Base-to-result Merkle file changes verified against `handoff.touched`, leases, and sources.
     pub merkle_changes: Vec<MerkleFileChange>,
-    /// Source snapshots for non-documentation `Added`/`Modified` paths checked against `ADR-013`.
+    /// Source snapshots for non-documentation `Added`/`Modified`/`ModeChanged` paths checked against `ADR-013`.
     #[serde(default)]
     pub touched_production_sources: Vec<ProductionSource>,
+}
+
+impl ChainLink {
+    /// Baseline (`commit` + D6 `snapshot`) against which this link's `result` was judged and applied.
+    pub fn judged_base(&self) -> &BaseRef {
+        match &self.result_merge {
+            ResultMerge::Direct {} => &self.contract.base,
+            ResultMerge::Rebased { judged_base } => judged_base,
+            ResultMerge::Merged(binding) => &binding.judged_base,
+        }
+    }
 }
 
 /// One recursive split edge connecting a parent contract to its child tasks.
@@ -595,6 +659,15 @@ pub enum ChainViolation {
         /// Untrusted signer identity.
         identity: Text<200>,
     },
+    /// Gate attestation carries a `verifier_digest` not allowlisted for that verifier in [`TrustPolicy`].
+    UntrustedVerifierDigest {
+        /// Zero-based link index.
+        index: usize,
+        /// Gate verifier identity.
+        verifier: Text<200>,
+        /// Unapproved `verifier_digest` carried in the gate attestation.
+        verifier_digest: Sha256,
+    },
     /// Attestation Ed25519 signature encoding or cryptographic verification failed.
     InvalidAttestationSignature {
         /// Zero-based link index.
@@ -828,17 +901,23 @@ where
         }
     }
 
+    let mut seen_heads = BTreeSet::new();
+    seen_heads.insert(bundle.anchor.clone());
     for (index, link) in bundle.links.iter().enumerate() {
-        let prev_result = index.checked_sub(1).map(|prev| &bundle.links[prev].result);
+        let continuity = LinkContinuity {
+            prev_result: index.checked_sub(1).map(|prev| &bundle.links[prev].result),
+            seen_heads: &seen_heads,
+        };
         verify_link(
             index,
             link,
             bundle,
-            prev_result,
+            &continuity,
             trust,
             &verify_ed25519,
             &mut violations,
         );
+        seen_heads.insert(link.result.clone());
     }
 
     verify_all_splits(&bundle.splits, &contracts, &mut violations);
@@ -871,18 +950,23 @@ where
     })
 }
 
+struct LinkContinuity<'a> {
+    prev_result: Option<&'a BaseRef>,
+    seen_heads: &'a BTreeSet<BaseRef>,
+}
+
 fn verify_link<F>(
     index: usize,
     link: &ChainLink,
     bundle: &ChainBundle,
-    prev_result: Option<&BaseRef>,
+    continuity: &LinkContinuity<'_>,
     trust: &TrustPolicy,
     verify_ed25519: &F,
     violations: &mut Vec<ChainViolation>,
 ) where
     F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
 {
-    verify_link_continuity(index, link, &bundle.anchor, prev_result, violations);
+    verify_link_continuity(index, link, &bundle.anchor, continuity, violations);
     verify_merge_binding(index, link, violations);
 
     let merkle_map = verify_merkle_and_protected(
@@ -910,24 +994,39 @@ fn verify_link_continuity(
     index: usize,
     link: &ChainLink,
     anchor: &BaseRef,
-    prev_result: Option<&BaseRef>,
+    continuity: &LinkContinuity<'_>,
     violations: &mut Vec<ChainViolation>,
 ) {
-    match prev_result {
-        None if link.contract.base != *anchor => {
-            violations.push(ChainViolation::AnchorMismatch {
-                expected: anchor.clone(),
-                actual: link.contract.base.clone(),
-            });
+    match continuity.prev_result {
+        None => {
+            if link.contract.base != *anchor {
+                violations.push(ChainViolation::AnchorMismatch {
+                    expected: anchor.clone(),
+                    actual: link.contract.base.clone(),
+                });
+            }
+            if link.judged_base() != anchor {
+                violations.push(ChainViolation::InvalidMergeBinding {
+                    index,
+                    reason: "link 0 judged_base must match bundle anchor".to_string(),
+                });
+            }
         }
-        Some(expected_base) if link.contract.base != *expected_base => {
-            violations.push(ChainViolation::BrokenChainLink {
-                index,
-                expected_base: expected_base.clone(),
-                actual_base: link.contract.base.clone(),
-            });
+        Some(expected_base) => {
+            if link.judged_base() != expected_base {
+                violations.push(ChainViolation::BrokenChainLink {
+                    index,
+                    expected_base: expected_base.clone(),
+                    actual_base: link.judged_base().clone(),
+                });
+            } else if !continuity.seen_heads.contains(&link.contract.base) {
+                violations.push(ChainViolation::BrokenChainLink {
+                    index,
+                    expected_base: expected_base.clone(),
+                    actual_base: link.contract.base.clone(),
+                });
+            }
         }
-        _ => {}
     }
     if link.handoff.task != link.contract.task {
         violations.push(ChainViolation::HandoffTaskMismatch {
@@ -953,6 +1052,21 @@ fn verify_merge_binding(index: usize, link: &ChainLink, violations: &mut Vec<Cha
                 });
             }
         }
+        ResultMerge::Rebased { judged_base } => {
+            if link.handoff.commit != link.result.commit {
+                violations.push(ChainViolation::ResultCommitMismatch {
+                    index,
+                    handoff_commit: link.handoff.commit.clone(),
+                    result_commit: link.result.commit.clone(),
+                });
+            }
+            if judged_base == &link.contract.base {
+                violations.push(invalid(
+                    "rebased result binding requires judged_base distinct from contract.base"
+                        .to_string(),
+                ));
+            }
+        }
         ResultMerge::Merged(binding) => {
             if !matches!(link.attestation, ChainAttestation::Gate { .. }) {
                 violations.push(invalid(
@@ -976,11 +1090,11 @@ fn verify_merge_binding(index: usize, link: &ChainLink, violations: &mut Vec<Cha
             }
             let has_base = binding
                 .result_parents
-                .contains(&link.contract.base.snapshot);
+                .contains(&binding.judged_base.snapshot);
             let has_handoff = binding.result_parents.contains(&binding.handoff_snapshot);
             if !has_base || !has_handoff {
                 violations.push(invalid(
-                    "merge binding result_parents must include both base_snapshot and handoff_snapshot".to_string(),
+                    "merge binding result_parents must include both judged_base.snapshot and handoff_snapshot".to_string(),
                 ));
             }
         }
@@ -1044,17 +1158,28 @@ fn verify_merkle_and_protected<'a>(
             });
             continue;
         }
-        if let MerkleFileChange::Modified {
-            base_blob,
-            result_blob,
-            ..
-        } = change
-            && base_blob == result_blob
-        {
-            violations.push(ChainViolation::MerkleDiffMismatch {
-                index,
-                path: path.clone(),
-            });
+        match change {
+            MerkleFileChange::Modified {
+                base_blob,
+                result_blob,
+                ..
+            } if base_blob == result_blob => {
+                violations.push(ChainViolation::MerkleDiffMismatch {
+                    index,
+                    path: path.clone(),
+                });
+            }
+            MerkleFileChange::ModeChanged {
+                base_mode,
+                result_mode,
+                ..
+            } if base_mode == result_mode => {
+                violations.push(ChainViolation::MerkleDiffMismatch {
+                    index,
+                    path: path.clone(),
+                });
+            }
+            _ => {}
         }
         check_path_scope_and_protection(
             index,
@@ -1134,7 +1259,11 @@ fn verify_production_sources(
     for (path, content) in &by_path {
         if !matches!(
             merkle_map.get(path),
-            Some(MerkleFileChange::Added { .. } | MerkleFileChange::Modified { .. })
+            Some(
+                MerkleFileChange::Added { .. }
+                    | MerkleFileChange::Modified { .. }
+                    | MerkleFileChange::ModeChanged { .. }
+            )
         ) {
             violations.push(ChainViolation::UnexpectedProductionSource {
                 index,
@@ -1150,10 +1279,13 @@ fn verify_production_sources(
         }
     }
     for (&path, &change) in merkle_map {
-        let (MerkleFileChange::Added { result_blob, .. }
-        | MerkleFileChange::Modified { result_blob, .. }) = change
-        else {
-            continue;
+        let result_blob = match change {
+            MerkleFileChange::Added { result_blob, .. }
+            | MerkleFileChange::Modified { result_blob, .. }
+            | MerkleFileChange::ModeChanged {
+                blob: result_blob, ..
+            } => result_blob,
+            MerkleFileChange::Deleted { .. } => continue,
         };
         if let Some(&content) = by_path.get(path) {
             let actual = Sha256::of(content.as_bytes());
@@ -1314,6 +1446,13 @@ fn verify_attestation<F>(
             evidence_digest,
             signature,
         } => {
+            if !trust.is_trusted_verifier_digest(verifier.as_str(), verifier_digest) {
+                violations.push(ChainViolation::UntrustedVerifierDigest {
+                    index,
+                    verifier: verifier.clone(),
+                    verifier_digest: *verifier_digest,
+                });
+            }
             let check = SignedAttestationCheck {
                 link,
                 role: PrincipalRole::Verifier,
@@ -1418,6 +1557,7 @@ fn verify_signed_statement<F>(
     let statement = AttestationStatement {
         contract,
         handoff,
+        producer: check.link.producer.clone(),
         result: check.link.result.clone(),
         result_merge: check.link.result_merge.clone(),
         acceptance: check.link.contract.acceptance.clone(),
@@ -1782,14 +1922,15 @@ fn leases_overlap_conflict(left: &TaskContract, right: &TaskContract) -> bool {
 /// Scan `content` of `path` for any `SPAWN_*_TEST*` environment token in
 /// non-test production code (`ADR-013`).
 ///
-/// Structural test directories (`tests/`, `testdata/`, `test/`,
-/// `rsi/scenarios/`), JS/TS/shell test files (`*.test.ts*`, `*.spec.ts`,
-/// `test-*.sh`), non-executable documentation files (`.md`, `.markdown`,
-/// `.txt`, `.rst`, `.adoc`), `#![cfg(test)]` / `#[cfg(test)]` Rust items, and
-/// lexically valid comments per file extension are ignored; Rust `*_tests.rs`
-/// / `tests.rs` files without `#![cfg(test)]` and decoded Rust string escapes
-/// are scanned strictly, and unclosed comments or unclosed/malformed strings
-/// fail closed.
+/// Structural test directories outside `src/` (such as integration `tests/`,
+/// `testdata/`, `test/`, and `rsi/scenarios/`), non-`.rs` test directories,
+/// JS/TS/shell test files (`*.test.ts*`, `*.spec.ts`, `test-*.sh`),
+/// non-executable documentation files (`.md`, `.markdown`, `.txt`, `.rst`,
+/// `.adoc`), `#![cfg(test)]` / `#[cfg(test)]` Rust items, and lexically valid
+/// comments per file extension are ignored; `.rs` files under `src/` (even
+/// under `src/tests/` or `*_tests.rs`) are never path-exempt without
+/// `#![cfg(test)]`/`#[cfg(test)]`, decoded Rust string escapes are scanned
+/// strictly, and unclosed comments or unclosed/malformed strings fail closed.
 pub fn find_test_env_in_production(path: &RepoPath, content: &str) -> Option<String> {
     if is_test_only_path(path) || is_documentation_path(path) {
         return None;
@@ -1824,6 +1965,12 @@ fn is_test_only_path(path: &RepoPath) -> bool {
     let raw = path.as_str();
     if raw == "rsi/scenarios" || raw.starts_with("rsi/scenarios/") {
         return true;
+    }
+    let ext_is_rs = std::path::Path::new(raw)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
+    if ext_is_rs && raw.split('/').any(|component| component == "src") {
+        return false;
     }
     let mut file = "";
     for component in raw.split('/') {

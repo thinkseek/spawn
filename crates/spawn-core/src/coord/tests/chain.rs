@@ -10,7 +10,7 @@ use crate::coord::fission::MAX_CHILDREN_PER_SPLIT;
 use crate::coord::{
     Acceptance, Artifact, AttestationKind, AttestationStatement, BaseRef, Canonical,
     ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation, ContextRef,
-    FileLockLease, HandoffPacket, Invariant, LeaseMode, LeasePath, MergeCandidateBinding,
+    FileLockLease, FileMode, HandoffPacket, Invariant, LeaseMode, LeasePath, MergeCandidateBinding,
     MerkleFileChange, NonEmpty, Outcome, PrincipalRole, ProductionSource, ProofInputs, RepoPath,
     ResultMerge, Sha256, SplitEdge, TaskContract, Text, TrustPolicy, attestation_statement_bytes,
     compute_proof_digest, find_test_env_in_production, is_documentation_path,
@@ -106,6 +106,25 @@ fn sign_statement(pubkey_label: &str, statement: &AttestationStatement) -> Text<
 fn default_trust() -> TrustPolicy {
     let mut trust = TrustPolicy::default();
     trust.insert_gate_key("gate-n252", test_pubkey("gate-n252"));
+    for tag in [
+        "leaf-101",
+        "c1",
+        "c2",
+        "c3",
+        "1",
+        "2",
+        "scope",
+        "401",
+        "600",
+        "600-clean",
+        "m0",
+        "m1",
+        "mode-0",
+        "wave-0",
+        "wave-1",
+    ] {
+        trust.insert_gate_verifier_digest("gate-n252", sha(&format!("verifier:{tag}")));
+    }
     trust.insert_review_key("codex-reviewer", test_pubkey("codex-reviewer"));
     trust.insert_review_key("independent-reviewer", test_pubkey("independent-reviewer"));
     trust.insert_review_key("independent-human", test_pubkey("independent-human"));
@@ -153,7 +172,9 @@ struct SealParams<'a> {
 fn sources_for_changes(changes: &[MerkleFileChange], content: &str) -> Vec<ProductionSource> {
     let mut out = Vec::new();
     for ch in changes {
-        if let MerkleFileChange::Added { path, .. } | MerkleFileChange::Modified { path, .. } = ch
+        if let MerkleFileChange::Added { path, .. }
+        | MerkleFileChange::Modified { path, .. }
+        | MerkleFileChange::ModeChanged { path, .. } = ch
             && !is_documentation_path(path)
         {
             out.push(ProductionSource {
@@ -175,7 +196,7 @@ fn modified_change(rel: &str, content: &str) -> MerkleFileChange {
 
 fn seal_with_gate(params: SealParams<'_>, verifier: &str, tag: &str) -> ChainLink {
     let handoff_commit = match &params.result_merge {
-        ResultMerge::Direct {} => params.result.commit.clone(),
+        ResultMerge::Direct {} | ResultMerge::Rebased { .. } => params.result.commit.clone(),
         ResultMerge::Merged(m) => m.handoff_commit.clone(),
     };
     let touched: BTreeSet<RepoPath> = params
@@ -209,6 +230,7 @@ fn seal_with_gate(params: SealParams<'_>, verifier: &str, tag: &str) -> ChainLin
     let statement = AttestationStatement {
         contract: contract_digest,
         handoff: handoff_digest,
+        producer: text(params.producer),
         result: params.result.clone(),
         result_merge: params.result_merge.clone(),
         acceptance: params.contract.acceptance.clone(),
@@ -257,6 +279,7 @@ fn seal_with_review(
     let statement = AttestationStatement {
         contract: contract_digest,
         handoff: handoff_digest,
+        producer: text(params.producer),
         result: params.result.clone(),
         result_merge: params.result_merge.clone(),
         acceptance: params.contract.acceptance.clone(),
@@ -1568,6 +1591,7 @@ fn merkle_deletions_protected_list_and_d6_merge_continuity() {
             result: s1.clone(),
             result_merge: ResultMerge::Merged(MergeCandidateBinding {
                 base_snapshot: s0.snapshot,
+                judged_base: s0.clone(),
                 handoff_commit: handoff_c0,
                 handoff_snapshot: handoff_snap0,
                 result_parents: NonEmpty::new(vec![s0.snapshot, handoff_snap0]).expect("parents"),
@@ -1707,5 +1731,378 @@ fn adr013_scanner_blocks_shell_ts_go_py_and_ignores_docs() {
         find_test_env_in_production(&path("docs/helper.sh"), "SPAWN_GATE_TEST_PG_FAIL=1\n")
             .as_deref(),
         Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+}
+
+#[test]
+fn producer_mutation_invalidates_attestation_signature() {
+    let trust = default_trust();
+    let mut bundle = single_leaf_bundle();
+    bundle.links[0].producer = text("spoofed-worker");
+    let contract_digest = bundle.links[0].contract.digest().expect("c");
+    let handoff_digest = bundle.links[0].handoff.digest().expect("h");
+    bundle.links[0].proof = compute_proof_digest(&ProofInputs {
+        contract: &contract_digest,
+        handoff: &handoff_digest,
+        result: &bundle.links[0].result,
+        result_merge: &bundle.links[0].result_merge,
+        producer: &bundle.links[0].producer,
+        attestation: &bundle.links[0].attestation,
+        merkle_changes: &bundle.links[0].merkle_changes,
+        sources: &bundle.links[0].touched_production_sources,
+    })
+    .expect("recompute proof");
+    let errs = verify_chain(&bundle, &trust, test_verify_sig)
+        .expect_err("mutating producer after signing must break Ed25519 signature");
+    assert!(errs.contains(&ChainViolation::InvalidAttestationSignature {
+        index: 0,
+        role: PrincipalRole::Verifier,
+        identity: text("gate-n252"),
+    }));
+}
+
+#[test]
+fn untrusted_gate_verifier_digest_refused() {
+    let mut trust = TrustPolicy::default();
+    trust.insert_gate_key("gate-n252", test_pubkey("gate-n252"));
+    let bundle = single_leaf_bundle();
+    let expected_digest = sha("verifier:leaf-101");
+    let errs = verify_chain(&bundle, &trust, test_verify_sig)
+        .expect_err("unapproved verifier_digest must be rejected even with valid gate key");
+    assert!(errs.contains(&ChainViolation::UntrustedVerifierDigest {
+        index: 0,
+        verifier: text("gate-n252"),
+        verifier_digest: expected_digest,
+    }));
+}
+
+#[test]
+fn mode_changed_merkle_checks_and_noop_refused() {
+    let trust = default_trust();
+    let s0 = base_ref("0000000000000000000000000000000000000070", "mode-0");
+    let s1 = base_ref("0000000000000000000000000000000000000071", "mode-1");
+    let blob = Sha256::of(SAMPLE_PROD_CODE.as_bytes());
+    let target = "crates/spawn-core/src/coord/chain.rs";
+    let contract = scoped_contract(771, s0.clone(), LeasePath::File(path(target)));
+    let mode_ch = vec![MerkleFileChange::ModeChanged {
+        path: path(target),
+        blob,
+        base_mode: FileMode::Regular,
+        result_mode: FileMode::Executable,
+    }];
+    let ok_bundle = ChainBundle {
+        anchor: s0.clone(),
+        links: NonEmpty::new(vec![seal_with_gate(
+            SealParams {
+                contract: contract.clone(),
+                result: s1.clone(),
+                result_merge: ResultMerge::Direct {},
+                producer: "worker-alpha",
+                merkle_changes: mode_ch.clone(),
+                sources: sources_for_changes(&mode_ch, SAMPLE_PROD_CODE),
+            },
+            "gate-n252",
+            "mode-0",
+        )])
+        .expect("non-empty"),
+        parent_contracts: Vec::new(),
+        splits: Vec::new(),
+        protected_paths: Vec::new(),
+        protected_lists: default_protected_lists(),
+    };
+    assert!(verify_chain(&ok_bundle, &trust, test_verify_sig).is_ok());
+
+    let noop_ch = vec![MerkleFileChange::ModeChanged {
+        path: path(target),
+        blob,
+        base_mode: FileMode::Regular,
+        result_mode: FileMode::Regular,
+    }];
+    let noop_bundle = ChainBundle {
+        anchor: s0.clone(),
+        links: NonEmpty::new(vec![seal_with_gate(
+            SealParams {
+                contract,
+                result: s1.clone(),
+                result_merge: ResultMerge::Direct {},
+                producer: "worker-alpha",
+                merkle_changes: noop_ch.clone(),
+                sources: sources_for_changes(&noop_ch, SAMPLE_PROD_CODE),
+            },
+            "gate-n252",
+            "mode-0",
+        )])
+        .expect("non-empty"),
+        ..ok_bundle
+    };
+    let noop_errs = verify_chain(&noop_bundle, &trust, test_verify_sig)
+        .expect_err("no-op ModeChanged must fail");
+    assert!(noop_errs.contains(&ChainViolation::MerkleDiffMismatch {
+        index: 0,
+        path: path(target),
+    }));
+}
+
+#[test]
+fn mode_changed_protected_path_refused() {
+    let trust = default_trust();
+    let s0 = base_ref("0000000000000000000000000000000000000072", "mode-p0");
+    let s1 = base_ref("0000000000000000000000000000000000000073", "mode-p1");
+    let blob = Sha256::of(SAMPLE_PROD_CODE.as_bytes());
+    let mode_ch = vec![MerkleFileChange::ModeChanged {
+        path: path("scripts/rsi/gate.sh"),
+        blob,
+        base_mode: FileMode::Regular,
+        result_mode: FileMode::Executable,
+    }];
+    let prot_bundle = ChainBundle {
+        anchor: s0.clone(),
+        links: NonEmpty::new(vec![seal_with_gate(
+            SealParams {
+                contract: scoped_contract(772, s0, LeasePath::File(path("scripts/rsi/gate.sh"))),
+                result: s1,
+                result_merge: ResultMerge::Direct {},
+                producer: "worker-alpha",
+                merkle_changes: mode_ch.clone(),
+                sources: sources_for_changes(&mode_ch, SAMPLE_PROD_CODE),
+            },
+            "gate-n252",
+            "mode-0",
+        )])
+        .expect("non-empty"),
+        parent_contracts: Vec::new(),
+        splits: Vec::new(),
+        protected_paths: Vec::new(),
+        protected_lists: default_protected_lists(),
+    };
+    let prot_errs =
+        verify_chain(&prot_bundle, &trust, test_verify_sig).expect_err("protected chmod must fail");
+    assert!(prot_errs.contains(&ChainViolation::ProtectedPathTouched {
+        index: 0,
+        path: path("scripts/rsi/gate.sh"),
+    }));
+}
+
+fn wave_advance_bundle(
+    trust: &TrustPolicy,
+    rebased: bool,
+) -> Result<ChainReceipt, Vec<ChainViolation>> {
+    let m0 = base_ref("a000000000000000000000000000000000000000", "wave-m0");
+    let m1 = base_ref("a100000000000000000000000000000000000000", "wave-m1");
+    let m2 = base_ref("a200000000000000000000000000000000000000", "wave-m2");
+    let h2_c = commit("b200000000000000000000000000000000000000");
+    let h2_s = sha("wave-h2-snap");
+    let ch0 = vec![modified_change(
+        "crates/spawn-core/src/coord/mod.rs",
+        SAMPLE_PROD_CODE,
+    )];
+    let ch1 = vec![modified_change(
+        "crates/spawn-core/src/coord/chain.rs",
+        SAMPLE_PROD_CODE,
+    )];
+    let l0 = seal_with_gate(
+        SealParams {
+            contract: scoped_contract(
+                801,
+                m0.clone(),
+                LeasePath::File(path("crates/spawn-core/src/coord/mod.rs")),
+            ),
+            result: m1.clone(),
+            result_merge: ResultMerge::Direct {},
+            producer: "worker-alpha",
+            merkle_changes: ch0.clone(),
+            sources: sources_for_changes(&ch0, SAMPLE_PROD_CODE),
+        },
+        "gate-n252",
+        "wave-0",
+    );
+    let merge_mode = if rebased {
+        ResultMerge::Rebased {
+            judged_base: m1.clone(),
+        }
+    } else {
+        ResultMerge::Merged(MergeCandidateBinding {
+            base_snapshot: m0.snapshot,
+            judged_base: m1.clone(),
+            handoff_commit: h2_c,
+            handoff_snapshot: h2_s,
+            result_parents: NonEmpty::new(vec![m1.snapshot, h2_s]).expect("parents"),
+        })
+    };
+    let l1 = seal_with_gate(
+        SealParams {
+            contract: scoped_contract(
+                802,
+                m0.clone(),
+                LeasePath::File(path("crates/spawn-core/src/coord/chain.rs")),
+            ),
+            result: m2,
+            result_merge: merge_mode,
+            producer: "worker-cli",
+            merkle_changes: ch1.clone(),
+            sources: sources_for_changes(&ch1, SAMPLE_PROD_CODE),
+        },
+        "gate-n252",
+        "wave-1",
+    );
+    verify_chain(
+        &ChainBundle {
+            anchor: m0,
+            links: NonEmpty::new(vec![l0, l1]).expect("2 links"),
+            parent_contracts: Vec::new(),
+            splits: Vec::new(),
+            protected_paths: Vec::new(),
+            protected_lists: default_protected_lists(),
+        },
+        trust,
+        test_verify_sig,
+    )
+}
+
+#[test]
+fn multi_wave_advance_continuity_rebased_and_merged() {
+    let trust = default_trust();
+    assert_eq!(
+        wave_advance_bundle(&trust, false)
+            .expect("wave Merged verifies")
+            .link_count,
+        2
+    );
+    assert_eq!(
+        wave_advance_bundle(&trust, true)
+            .expect("wave Rebased verifies")
+            .link_count,
+        2
+    );
+
+    let m0 = base_ref("c000000000000000000000000000000000000000", "c-m0");
+    let rogue = base_ref("cf00000000000000000000000000000000000000", "c-rogue");
+    let ch = vec![modified_change(
+        "crates/spawn-core/src/coord/mod.rs",
+        SAMPLE_PROD_CODE,
+    )];
+    let bad_rebased = ChainBundle {
+        anchor: m0.clone(),
+        links: NonEmpty::new(vec![seal_with_gate(
+            SealParams {
+                contract: scoped_contract(
+                    803,
+                    m0.clone(),
+                    LeasePath::File(path("crates/spawn-core/src/coord/mod.rs")),
+                ),
+                result: rogue,
+                result_merge: ResultMerge::Rebased { judged_base: m0 },
+                producer: "worker-alpha",
+                merkle_changes: ch.clone(),
+                sources: sources_for_changes(&ch, SAMPLE_PROD_CODE),
+            },
+            "gate-n252",
+            "wave-0",
+        )])
+        .expect("1 link"),
+        parent_contracts: Vec::new(),
+        splits: Vec::new(),
+        protected_paths: Vec::new(),
+        protected_lists: default_protected_lists(),
+    };
+    let errs = verify_chain(&bad_rebased, &trust, test_verify_sig)
+        .expect_err("Rebased with judged_base == contract.base must fail");
+    assert!(
+        errs.iter()
+            .any(|e| matches!(e, ChainViolation::InvalidMergeBinding { index: 0, .. }))
+    );
+
+    let m0 = base_ref("d000000000000000000000000000000000000000", "d-m0");
+    let m1 = base_ref("d100000000000000000000000000000000000000", "d-m1");
+    let m2 = base_ref("d200000000000000000000000000000000000000", "d-m2");
+    let unknown_base = base_ref("df00000000000000000000000000000000000000", "d-unknown");
+    let ch0 = vec![modified_change(
+        "crates/spawn-core/src/coord/mod.rs",
+        SAMPLE_PROD_CODE,
+    )];
+    let ch1 = vec![modified_change(
+        "crates/spawn-core/src/coord/chain.rs",
+        SAMPLE_PROD_CODE,
+    )];
+    let l0 = seal_with_gate(
+        SealParams {
+            contract: scoped_contract(
+                804,
+                m0.clone(),
+                LeasePath::File(path("crates/spawn-core/src/coord/mod.rs")),
+            ),
+            result: m1.clone(),
+            result_merge: ResultMerge::Direct {},
+            producer: "worker-alpha",
+            merkle_changes: ch0.clone(),
+            sources: sources_for_changes(&ch0, SAMPLE_PROD_CODE),
+        },
+        "gate-n252",
+        "wave-0",
+    );
+    let l1_foreign_contract_base = seal_with_gate(
+        SealParams {
+            contract: scoped_contract(
+                805,
+                unknown_base.clone(),
+                LeasePath::File(path("crates/spawn-core/src/coord/chain.rs")),
+            ),
+            result: m2,
+            result_merge: ResultMerge::Rebased {
+                judged_base: m1.clone(),
+            },
+            producer: "worker-cli",
+            merkle_changes: ch1.clone(),
+            sources: sources_for_changes(&ch1, SAMPLE_PROD_CODE),
+        },
+        "gate-n252",
+        "wave-1",
+    );
+    let foreign_errs = verify_chain(
+        &ChainBundle {
+            anchor: m0,
+            links: NonEmpty::new(vec![l0, l1_foreign_contract_base]).expect("2 links"),
+            parent_contracts: Vec::new(),
+            splits: Vec::new(),
+            protected_paths: Vec::new(),
+            protected_lists: default_protected_lists(),
+        },
+        &trust,
+        test_verify_sig,
+    )
+    .expect_err("foreign contract.base outside seen_heads must fail");
+    assert!(foreign_errs.contains(&ChainViolation::BrokenChainLink {
+        index: 1,
+        expected_base: m1,
+        actual_base: unknown_base,
+    }));
+}
+
+#[test]
+fn adr013_rust_under_src_tests_requires_cfg_test() {
+    let rogue = path("crates/spawn-core/src/tests/rogue.rs");
+    assert_eq!(
+        find_test_env_in_production(
+            &rogue,
+            "pub fn leak() -> &'static str { \"SPAWN_GATE_TEST_PG_FAIL\" }\n"
+        )
+        .as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+    let inner_cfg = path("crates/spawn-core/src/tests/unit.rs");
+    assert_eq!(
+        find_test_env_in_production(
+            &inner_cfg,
+            "#![cfg(test)]\nconst K: &str = \"SPAWN_GATE_TEST_PG_FAIL\";\n"
+        ),
+        None
+    );
+    let integ_test = path("crates/spawn-cli/tests/helper.rs");
+    assert_eq!(
+        find_test_env_in_production(
+            &integ_test,
+            "const K: &str = \"SPAWN_GATE_TEST_PG_FAIL\";\n"
+        ),
+        None
     );
 }
