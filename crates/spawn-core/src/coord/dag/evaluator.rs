@@ -53,7 +53,7 @@ pub fn evaluate_dag_json(input: &str) -> Result<String, String> {
         return schema_mismatch(&request.schema_version);
     }
     match fold_dag_events(request.plan, &request.events) {
-        Ok(summary) => verify_ok(summary),
+        Ok(summary) => verify_ok(&summary),
         Err(err) => error_json(&err),
     }
 }
@@ -73,7 +73,7 @@ fn wave_ok(schedule: WaveSchedule) -> Result<String, String> {
 }
 
 /// A passing verify response for one folded `summary`.
-fn verify_ok(summary: FoldSummary) -> Result<String, String> {
+fn verify_ok(summary: &FoldSummary) -> Result<String, String> {
     let response = DagVerifyOkResponse::from_outcomes(
         &summary.ledger.plan().plan_id,
         summary.processed_events,
