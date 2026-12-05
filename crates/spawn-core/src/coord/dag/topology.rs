@@ -333,7 +333,7 @@ mod tests {
             node("a", Some("root"), 1, NodeKind::LeafUnit, &["b"]),
         ]);
         let error = validate_plan_topology(&looped).expect_err("cycle");
-        assert!(matches!(error, DagError::CycleDetected { node_id } if node_id == "a"));
+        assert!(matches!(&error, DagError::CycleDetected { node_id } if node_id == "a"));
         assert_code(&error, "cycle_detected");
     }
 
