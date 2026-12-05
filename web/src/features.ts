@@ -22,6 +22,12 @@ import {
 export const STATES = ["planned", "implemented", "verified", "live"] as const;
 export type FeatureState = (typeof STATES)[number];
 
+/** Where a capability sits in the work, apart from how far its evidence got
+ * (`FeatureState`): a task in flight, verified and clear, or still wanting
+ * verification or work. */
+export const ITERATIONS = ["iterating", "stable", "pending"] as const;
+export type FeatureIteration = (typeof ITERATIONS)[number];
+
 export const FEATURE_KINDS = [
   "domain",
   "capability",
@@ -239,6 +245,8 @@ export interface Feature {
   files: string[];
   relations: FeatureRelation[];
   state: FeatureState;
+  /** Where the work sits, apart from `state`: iterating, stable, or pending. */
+  iteration: FeatureIteration;
   /** Whether a landing exists: planned is its negation, not a fact of its
    * own (the server still writes `planned` for older readers). */
   implemented: boolean;
@@ -307,6 +315,12 @@ export interface FeatureMap {
 
 function stateOf(value: unknown): FeatureState {
   return STATES.includes(value as FeatureState) ? (value as FeatureState) : "planned";
+}
+
+/** The server's iteration, or pending when a reader predates the field: a
+ * capability is never shown as stable without the server saying so. */
+function iterationOf(value: unknown): FeatureIteration {
+  return ITERATIONS.includes(value as FeatureIteration) ? (value as FeatureIteration) : "pending";
 }
 
 function featureKindOf(value: unknown): FeatureKind {
@@ -520,6 +534,7 @@ function normalizeFeature(value: unknown): Feature {
       .map(normalizeRelation)
       .filter((rel): rel is FeatureRelation => rel !== null),
     state,
+    iteration: iterationOf(raw.iteration),
     // The server's booleans, not the state's: live does not imply verified.
     implemented: bool(raw.implemented),
     verified: bool(raw.verified),
@@ -653,6 +668,30 @@ export function stateLabel(state: FeatureState, locale: FeatureLocale): string {
 
 export function stateBlurb(state: FeatureState, locale: FeatureLocale): string {
   return locale === "zh" ? STATE_ZH[state].blurb : STATE_INFO[state].blurb;
+}
+
+const ITERATION_INFO: Record<FeatureIteration, { zh: string; en: string }> = {
+  iterating: { zh: "迭代中", en: "Iterating" },
+  stable: { zh: "已稳定", en: "Stable" },
+  pending: { zh: "待验证", en: "Unverified" },
+};
+
+/** Where the capability sits in the work, in the reader's language. */
+export function iterationLabel(iteration: FeatureIteration, locale: FeatureLocale): string {
+  const info = ITERATION_INFO[iteration];
+  return locale === "zh" ? info.zh : info.en;
+}
+
+/** The capabilities in one layer, iterating first; an unknown iteration is
+ * pending, so a capability never disappears from the page. */
+export function groupByIteration(features: Feature[]): Array<{
+  iteration: FeatureIteration;
+  features: Feature[];
+}> {
+  return ITERATIONS.map((iteration) => ({
+    iteration,
+    features: features.filter((feature) => feature.iteration === iteration),
+  }));
 }
 
 const RELATION_ZH: Record<RelationKind, { label: string; inverseLabel: string }> = {

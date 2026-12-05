@@ -47,6 +47,18 @@ fn planned_implemented_verified_and_live_never_collapse() {
     assert_eq!(live["state"], "live");
     assert_eq!(live["verified"], true);
     assert_eq!(live["evidence"]["deploy"]["event"], 400);
+
+    // The iteration layer is not the evidence state. A task in flight is
+    // iterating whatever the evidence says; verified with nothing in flight
+    // and nothing blocking it is stable; the rest still wants work.
+    assert_eq!(accepted["iteration"], "iterating", "{accepted}");
+    assert_eq!(planned["iteration"], "pending", "{planned}");
+    assert_eq!(verified["iteration"], "stable", "{verified}");
+    assert_eq!(live["iteration"], "stable", "{live}");
+    assert_eq!(
+        live_unverified["iteration"], "pending",
+        "shipped but never verified still wants verification: {live_unverified}"
+    );
 }
 
 /// A capability is only as far as its least advanced objective: one that

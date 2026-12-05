@@ -7,14 +7,16 @@ import { useStorePoll } from "../../storePoll";
 import { buildArchitectureModel } from "../../architectureModel";
 import { relativeTime } from "../../format";
 import { freshAt } from "../../validated";
-import type { Feature, FeatureMission } from "../../features";
+import type { Feature, FeatureIteration, FeatureMission } from "../../features";
 import {
+  ITERATIONS,
   backlogExplanation,
   blockerText,
   featureSummary,
   featureTitle,
   gapText,
   groupByState,
+  iterationLabel,
   missionText,
   objectiveName,
   ownerText,
@@ -100,6 +102,9 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   // previous mission's banner/report while the new read is in flight.
   const [truthKeyed, setTruthKeyed] = useState<KeyedTruthRead>(EMPTY_KEYED_TRUTH);
   const [mindMapFullscreen, setMindMapFullscreen] = useState(false);
+  // The list's layer: all, or one of iterating / stable / pending. The four
+  // evidence columns stay; this only narrows which capabilities they show.
+  const [layer, setLayer] = useState<FeatureIteration | null>(null);
   const onOpenCoverage = useCallback(() => onCoverageChange(true), [onCoverageChange]);
   const showMap = useCallback(
     (mode: ViewMode) => {
@@ -466,9 +471,10 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex max-w-[1600px] flex-col gap-3 px-4 py-4 sm:px-5">
             <MissionHeaderStack mission={mission} graphIssues={graphIssues} onOpenCoverage={onOpenCoverage} />
+            <LayerFilter features={mission.features} layer={layer} onLayer={setLayer} />
             <div className="flex min-w-0 flex-col gap-3 lg:flex-row lg:items-start">
               <div className="grid min-w-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
-                {groupByState(mission.features).map((column) => (
+                {groupByState(layer ? mission.features.filter((feature) => feature.iteration === layer) : mission.features).map((column) => (
                   <section
                     key={column.state}
                     aria-label={stateLabel(column.state, locale)}
@@ -526,6 +532,49 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
         </div>
       )}
     </main>
+  );
+}
+
+/** The list's one filter: all, or one layer. Each button carries its count,
+ * so the split reads in a glance and an empty layer says so. */
+function LayerFilter({
+  features,
+  layer,
+  onLayer,
+}: {
+  features: Feature[];
+  layer: FeatureIteration | null;
+  onLayer: (next: FeatureIteration | null) => void;
+}) {
+  const { locale } = useLocale();
+  const count = (iteration: FeatureIteration) =>
+    features.filter((feature) => feature.iteration === iteration).length;
+  const options: Array<{ id: FeatureIteration | null; label: string; total: number }> = [
+    { id: null, label: tr(locale, "全部", "All"), total: features.length },
+    ...ITERATIONS.map((iteration) => ({
+      id: iteration,
+      label: iterationLabel(iteration, locale),
+      total: count(iteration),
+    })),
+  ];
+  return (
+    <div role="group" aria-label={tr(locale, "迭代分层", "Iteration layer")} className="flex flex-wrap gap-1.5">
+      {options.map((option) => {
+        const on = layer === option.id;
+        return (
+          <button
+            key={option.id ?? "all"}
+            type="button"
+            aria-pressed={on}
+            onClick={() => onLayer(option.id)}
+            className={chip(on)}
+          >
+            {option.label}
+            <span className="tnum ml-1.5">{option.total}</span>
+          </button>
+        );
+      })}
+    </div>
   );
 }
 

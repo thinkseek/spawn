@@ -1170,7 +1170,11 @@ export function subjectWords(
     case "escalation": {
       const short = oneLine(subject.line, locale);
       const told = item.tone === "know";
-      const detail = told ? tr(locale, `${short} · 已通知主控`, `${short} · the supervisor was told`) : short;
+      // One line: who is stuck, where, and that it was already told when it was.
+      // `label` is the server's name for the agent; the raw id only when it has none.
+      const who = subject.label || item.agent_id || "";
+      const where = told ? tr(locale, `${short} · 已通知主控`, `${short} · the supervisor was told`) : short;
+      const detail = who !== "" ? `${who} · ${where}` : where;
       return { title: escalationTitle(subject.why, locale), detail, full: subject.line !== short ? subject.line : null };
     }
     case "mission_halted": {

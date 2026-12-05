@@ -1193,3 +1193,167 @@ fn a_turns_end_closes_its_calls_and_a_judgement_moves_no_clock() {
         "a judgement is no record of the engine"
     );
 }
+
+/// The idle supervisor's standing `attention: true` is its opinion, not a fact
+/// a person must answer. The live board of 2026-12-05 flagged it while
+/// `/api/attention` was empty, so the mark opened onto nothing. A turn still
+/// running, a tool call still open, or a permission on its screen is a fact
+/// and stays flagged; a worker's flag is untouched.
+#[test]
+fn an_idle_supervisor_with_nothing_pending_is_not_flagged() {
+    let (store, _schema) = store("board_idle_supervisor");
+    let execution = ExecutionId::new("exec_idle_supervisor").expect("valid execution");
+    let supervisor = NewEvent {
+        agent_id: AgentId::new("agent_supervisor").expect("valid agent"),
+        session_id: SessionId::new("session_idle_supervisor").expect("valid session"),
+        ..event(Some(&execution), Source::Bridge, None, started())
+    };
+    let append = |key: &str, kind: EventKind| {
+        store
+            .append(NewEvent {
+                source_event_id: Some(key.to_string()),
+                kind,
+                ..supervisor.clone()
+            })
+            .expect("append succeeds");
+    };
+    let flag = |session: &str| {
+        store
+            .fleet_board()
+            .expect("the board reads")
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["session_id"] == session)
+                    .cloned()
+            })
+            .expect("the row")
+    };
+
+    // Waiting at its prompt, the judge's standing opinion set, nothing open.
+    append("s1", started());
+    append("m1", EventKind::MessageReceived);
+    append(
+        "e1",
+        EventKind::TurnStopped {
+            input_tokens: None,
+            output_tokens: None,
+        },
+    );
+    append(
+        "r1",
+        EventKind::ScreenObserved {
+            state: ScreenState::Ready,
+            evidence: "❯".to_string(),
+        },
+    );
+    let mut opinion = Observation::basic(
+        SemanticState::Waiting,
+        Some(spawn_core::observation::WaitReason::WaitingForUserInput),
+        SessionSeq(1),
+        Confidence::new(0.5).expect("valid confidence"),
+        "jev",
+    );
+    opinion.attention = true;
+    opinion.attention_reason = Some("needs_human".to_string());
+    store
+        .append(NewEvent {
+            source: Source::Observer,
+            kind: EventKind::ObservationRecorded {
+                observation: opinion.clone(),
+            },
+            ..supervisor.clone()
+        })
+        .expect("the judgement");
+    let idle = flag("session_idle_supervisor");
+    assert_eq!(idle["attention"], false, "nothing is pending: {idle}");
+    assert!(
+        idle["attention_since_ms"].is_null(),
+        "a cleared flag has no clock: {idle}"
+    );
+
+    // A permission dialog is a fact: the flag and its clock come back.
+    append(
+        "p1",
+        EventKind::ScreenObserved {
+            state: ScreenState::Permission,
+            evidence: "allow?".to_string(),
+        },
+    );
+    let asking = flag("session_idle_supervisor");
+    assert_eq!(asking["attention"], true, "a permission waits: {asking}");
+    assert!(
+        asking["attention_since_ms"].is_number(),
+        "the clock starts with the flag: {asking}"
+    );
+
+    // Back to idle, then a turn opens: that is a fact too.
+    append(
+        "r2",
+        EventKind::ScreenObserved {
+            state: ScreenState::Ready,
+            evidence: "❯".to_string(),
+        },
+    );
+    assert_eq!(
+        flag("session_idle_supervisor")["attention"],
+        false,
+        "idle again"
+    );
+    append("m2", EventKind::MessageReceived);
+    assert_eq!(
+        flag("session_idle_supervisor")["attention"],
+        true,
+        "its turn is open"
+    );
+}
+
+/// Only the supervisor's idle opinion is dropped. A worker carrying the same
+/// `attention: true` with nothing open stays flagged: that flag is the judge's.
+#[test]
+fn a_workers_attention_flag_is_kept() {
+    let (store, _schema) = store("board_flagged_worker");
+    let worker = ExecutionId::new("exec_flagged_worker").expect("valid execution");
+    let mut opinion = Observation::basic(
+        SemanticState::Waiting,
+        Some(spawn_core::observation::WaitReason::WaitingForUserInput),
+        SessionSeq(1),
+        Confidence::new(0.5).expect("valid confidence"),
+        "jev",
+    );
+    opinion.attention = true;
+    let event = |source: Source, key: Option<&str>, kind: EventKind| NewEvent {
+        agent_id: AgentId::new("agent_worker_flagged").expect("valid agent"),
+        session_id: SessionId::new("session_flagged_worker").expect("valid session"),
+        execution_id: Some(worker.clone()),
+        source,
+        source_event_id: key.map(str::to_string),
+        kind,
+    };
+    store
+        .append(event(Source::Bridge, Some("ws"), started()))
+        .expect("the worker starts");
+    store
+        .append(event(
+            Source::Observer,
+            None,
+            EventKind::ObservationRecorded {
+                observation: opinion,
+            },
+        ))
+        .expect("the worker's judgement");
+    let row = store
+        .fleet_board()
+        .expect("the board reads")
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["session_id"] == "session_flagged_worker")
+                .cloned()
+        })
+        .expect("the worker's row");
+    assert_eq!(
+        row["attention"], true,
+        "a worker's flag is the judge's: {row}"
+    );
+}

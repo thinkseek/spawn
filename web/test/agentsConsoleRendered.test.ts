@@ -2760,7 +2760,13 @@ test("a control plane with no terminals of its own lists every agent of the log,
     view.container
       .find("the agents list", (element) => element.nodeName === "SECTION" && element.getAttribute("aria-label") === "智能体")
       .findAll((element) => element.nodeName === "BUTTON" && element.parentNode?.nodeName === "LI");
-  const listed = () => rows().map((row) => /^agent_[a-z0-9_]+/.exec(row.textContent)?.[0]);
+  const listed = () =>
+    rows().map(
+      (row) =>
+        row
+          .find("the agent's id", (element) => element.getAttribute("title")?.startsWith("agent_") === true)
+          .getAttribute("title"),
+    );
 
   assert.deepEqual(listed(), [
     "agent_supervisor",
@@ -2783,7 +2789,7 @@ test("a control plane with no terminals of its own lists every agent of the log,
   assert.deepEqual(listed(), fleet.map((agent) => agent.agent_id));
   assert.match(rows()[4].textContent, /离线它被停止了查看它做过什么/);
   assert.match(rows()[5].textContent, /离线它从未启动查看它做过什么/);
-  const labels = new Set(rows().map((row) => /^agent_[a-z0-9_]+(工作中|空闲|等你处理|离线)/.exec(row.textContent)?.[1]));
+  const labels = new Set(rows().map((row) => /^(supervisor|resident flake|resident rsi|worker tests 599|worker docs 590|worker old 12)(工作中|空闲|等你处理|离线)/.exec(row.textContent)?.[1]));
   assert.ok(!labels.has(undefined), [...labels].join(", "));
   assert.doesNotMatch(view.container.textContent, /另有 \d+ 个已退出的智能体/);
 
@@ -2822,7 +2828,7 @@ test("a failed fleet read says so and how old the list is, never 'reading' forev
     fleet: { agents: fleet, error: "HTTP 502", checkedAt: Date.now() - 5 * 60_000 },
   });
   assert.match(stale.container.textContent, /读不到服务器上的智能体记录 · 下面是 .+ 读到的/);
-  assert.match(stale.container.textContent, /agent_supervisor/, "the last list stays, marked old");
+  assert.match(stale.container.textContent, /supervisor/, "the last list stays, marked old");
   await stale.unmount();
 });
 

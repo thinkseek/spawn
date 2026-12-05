@@ -114,6 +114,17 @@ pub(super) fn derive(spec: &Spec, mission: &Value, facts: &Facts) -> Value {
     ));
     gaps.extend(accepted_gaps(spec, mission));
     let complete = live && verified && missing.is_empty() && landed.len() == spec.objectives.len();
+    // Where the capability sits in the work, apart from how far its evidence
+    // got (`state` above): a task in flight is iterating it now; verified, with
+    // nothing in flight and nothing blocking it, it is stable; otherwise it
+    // still wants verification or work.
+    let iteration = if newest_in_flight.is_some() {
+        "iterating"
+    } else if verified && blocker.is_null() {
+        "stable"
+    } else {
+        "pending"
+    };
     let mut sources = sources_json(
         spec,
         mission,
@@ -149,6 +160,7 @@ pub(super) fn derive(spec: &Spec, mission: &Value, facts: &Facts) -> Value {
             "label": rel.label,
         })).collect::<Vec<_>>(),
         "state": state,
+        "iteration": iteration,
         // `planned` is `!implemented`, no evidence of its own: written for
         // spawn-android's inspector, which reads it (the web derives it).
         // The other three are separate evidence, not synonyms: a live

@@ -34,7 +34,7 @@ use spawn_host::{
     CasMerkleStore, D6RefKind, D6StoreError, D6Workspace, LedgerRef, LedgerSnapshot,
     LocalTranscriptArchive, RefLedger, format_commit_body, git_command, reconcile_refs_journal,
 };
-use spawn_postgres::{ConnectOptions, PostgresStore, RefKind};
+use spawn_postgres::{ConnectOptions, PostgresStore, RefKind, resolve_passfile_path};
 
 const USAGE: &str = "spawn storage benchmark\n\
 \n\
@@ -630,9 +630,8 @@ struct PgRefLedger {
 
 impl PgRefLedger {
     fn connect_schema(url: &str, schema: &str) -> Result<Self, String> {
-        let pg =
-            PostgresStore::connect_in_schema_with_options(url, schema, &ConnectOptions::default())
-                .map_err(|e| format!("connect benchmark schema {schema}: {e}"))?;
+        let pg = PostgresStore::connect_in_schema_with_options(url, schema, &bench_connect())
+            .map_err(|e| format!("connect benchmark schema {schema}: {e}"))?;
         Ok(Self { pg: Arc::new(pg) })
     }
 
@@ -804,6 +803,7 @@ impl RefLedger for PgRefLedger {
 fn setup_accepted_task(
     store: &PostgresStore,
     source: &str,
+    project: &str,
     base_oid: &GitOid,
     candidate_oid: &GitOid,
 ) -> Result<i64, String> {
@@ -813,13 +813,14 @@ fn setup_accepted_task(
     store
         .mission_configure(mission, Some("/scenarios"), "gate", None, None)
         .map_err(|e| format!("mission_configure: {e}"))?;
-    create_accepted_landing_task(store, mission, "w_bench", base_oid, candidate_oid)
+    create_accepted_landing_task(store, mission, "w_bench", project, base_oid, candidate_oid)
 }
 
 fn create_accepted_landing_task(
     store: &PostgresStore,
     mission: i64,
     worker: &str,
+    project: &str,
     base_oid: &GitOid,
     candidate_oid: &GitOid,
 ) -> Result<i64, String> {
@@ -846,6 +847,9 @@ fn create_accepted_landing_task(
             "verdict": "accepted",
             "base": base_oid.to_hex(),
             "candidate": candidate_oid.to_hex(),
+            // `spawn_task_landing_bound` compares this byte for byte with the
+            // project the main ref lands under; a record without it never binds.
+            "project": project,
         }))
         .map_err(|e| format!("integrator_record: {e}"))?;
     Ok(task)
@@ -943,7 +947,13 @@ fn d6_seed_initial_main(
             1_700_000_010_000,
         )
         .map_err(|e| e.to_string())?;
-    let task_id = setup_accepted_task(&ledger.pg, "/tmp/d6-bench-seed.git", &main0.git_oid, &oid)?;
+    let task_id = setup_accepted_task(
+        &ledger.pg,
+        "/tmp/d6-bench-seed.git",
+        project,
+        &main0.git_oid,
+        &oid,
+    )?;
     let _ = store
         .land_main_snapshot(Some(&main0.id), &snap_id, Some(task_id), "seed main")
         .map_err(|e| e.to_string())?;
@@ -1009,6 +1019,7 @@ fn d6_advance_main_step(
     let task_id = setup_accepted_task(
         &ledger.pg,
         &format!("/tmp/d6-bench-merge-{step}.git"),
+        project,
         &main_now.git_oid,
         &oid,
     )?;
@@ -2466,6 +2477,9 @@ impl D6Driver {
                 "verdict": "accepted",
                 "base": main_now.git_oid.to_hex(),
                 "candidate": oid.to_hex(),
+                // The project the main ref lands under, or the landing bound
+                // rejects the record (`spawn_task_landing_bound`).
+                "project": &self.project,
             }))
             .map_err(|e| format!("land integrator_record: {e}"))?;
         match store.land_main_snapshot(Some(&main_now.id), &snap_id, Some(task_id), "bench land") {
@@ -3215,14 +3229,28 @@ fn run_worker_cycles(
     Ok(())
 }
 
+/// The benchmark connects with a URL that carries no password: the password
+/// comes from `PGPASSFILE`, else `$HOME/.pgpass`. Nothing here names a home
+/// path or a credential. The example binary is its own top-level boundary,
+/// as the other env reads in this file are.
+#[allow(clippy::disallowed_methods)]
+fn bench_connect() -> ConnectOptions {
+    ConnectOptions {
+        passfile: resolve_passfile_path(
+            env::var_os("PGPASSFILE").as_deref(),
+            env::var_os("HOME").as_deref(),
+        ),
+        statement_timeout: None,
+    }
+}
+
 fn connect_pg_pool(
     url: &str,
     schema: &str,
     count: usize,
 ) -> Result<Vec<Arc<PostgresStore>>, String> {
-    let first =
-        PostgresStore::connect_in_schema_with_options(url, schema, &ConnectOptions::default())
-            .map_err(|e| format!("connect benchmark schema {schema}: {e}"))?;
+    let first = PostgresStore::connect_in_schema_with_options(url, schema, &bench_connect())
+        .map_err(|e| format!("connect benchmark schema {schema}: {e}"))?;
     let mut pool = Vec::with_capacity(count.max(1));
     for _ in 1..count.max(1) {
         let conn = first

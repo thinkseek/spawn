@@ -19,6 +19,7 @@ import {
   agentSearchFields,
   alertTitle,
   conflictText,
+  shortAgentId,
   taskLabelText,
   oneLine,
 } from "../src/home.ts";
@@ -161,6 +162,14 @@ test("a resident on a task is named by its mission, as a worker is; without one,
   assert.equal(agentName(agent("session_resident_supply", { role: "rsi" }), context), "resident · Supply PA T221");
   const idle = fleetContext({ ...raw, missions: [] });
   assert.equal(agentName(agent("session_resident_supply", { role: "rsi" }), idle), "resident · supply");
+});
+
+test("a raw id shortens to its words, and a hex run of eight or more is dropped", () => {
+  assert.equal(shortAgentId("agent_term_n252_agent-e645f_2e5c874c4dfd8834"), "term n252 agent e645f");
+  assert.equal(shortAgentId("agent_worker_objective_2"), "worker objective 2");
+  // Nothing but a hex run: dropping it would leave the row nameless.
+  assert.equal(shortAgentId("agent_deadbeefcafebabe"), "deadbeefcafebabe");
+  assert.equal(shortAgentId("session_supervisor"), "supervisor");
 });
 
 test("an open tool reads as its key input; a call recorded without one reads as the tool alone", () => {

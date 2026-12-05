@@ -9,6 +9,7 @@ import {
 } from "../../agentRuntime.ts";
 import { statusSince, statusWords, type StatusTone } from "../../agentStatus.ts";
 import { relativeTime } from "../../format.ts";
+import { shortAgentId } from "../../home.ts";
 import type { Locale } from "../../i18n.ts";
 import { hashFor } from "../../navigation.ts";
 import type { SessionRole } from "../../token.ts";
@@ -187,7 +188,7 @@ function RosterAgentRow({
       >
         <div className="flex min-w-0 items-center gap-1.5">
           <Bot size={13} aria-hidden="true" className="shrink-0 text-muted-foreground" />
-          <span className="truncate font-mono text-label font-semibold text-foreground">{agent.agent_id}</span>
+          <span className="truncate font-mono text-label font-semibold text-foreground" title={agent.agent_id}>{shortAgentId(agent.agent_id)}</span>
           {machine && (
             <Badge tone="info" className="shrink-0">
               {machine}
@@ -403,8 +404,8 @@ export function AgentDiscoverySidebar({
                         </div>
                         <div className="flex min-w-0 items-center gap-1.5 text-micro text-faint-foreground">
                           {terminal.agent && (
-                            <span className="shrink-0 font-mono text-muted-foreground">
-                              {terminal.agent}
+                            <span className="shrink-0 font-mono text-muted-foreground" title={terminal.agent}>
+                              {shortAgentId(terminal.agent)}
                             </span>
                           )}
                           <span className="min-w-0 flex-1 truncate font-mono">

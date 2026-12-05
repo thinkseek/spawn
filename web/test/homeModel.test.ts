@@ -329,6 +329,18 @@ test("an action item's words come from its subject", () => {
     NOW,
   );
   assert.equal(told.detail, "T221 waiting for its judgement 1h31m (bound 1h) · the supervisor was told");
+  // With an agent, the line says who is stuck and where, in one line.
+  const named = subjectWords(
+    {
+      tone: "act",
+      agent_id: "agent_worker_objective_2",
+      session_id: "session_worker_objective_2",
+      subject: { kind: "escalation", why: "blocked", line: "waiting on a permission", label: "Supply PA · Implement extras" },
+    },
+    "en",
+    NOW,
+  );
+  assert.equal(named.detail, "Supply PA · Implement extras · waiting on a permission");
   const hold = subjectWords(
     {
       tone: "act",
