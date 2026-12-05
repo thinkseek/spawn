@@ -253,12 +253,12 @@ mod tests {
     #[test]
     fn plan_waves_bytes_reports_a_fold_refusal() {
         let mut broken = plan();
-        broken.nodes[0].id = "not a token".to_owned();
+        broken.nodes[0].id = " padded ".to_owned();
         let bytes = serde_json::to_vec(&broken).expect("plan json");
         let (code, answer) = plan_waves_bytes(&bytes).expect("answered");
         assert_eq!(code, 1);
         assert_eq!(answer["ok"], false);
-        assert!(answer["error_code"].is_string());
+        assert_eq!(answer["error_code"], "invalid_input");
         assert!(answer["message"].is_string());
     }
 
