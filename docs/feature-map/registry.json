@@ -2060,6 +2060,7 @@
         "crates/spawn-cli/tests/data/mission-4-outcomes-2026-11-07T23-05-46.json",
         "crates/spawn-cli/tests/data/mission-4-outcomes-2026-11-08T04-47-05.json",
         "crates/spawn-cli/tests/follow_up_contract.rs",
+        "crates/spawn-cli/tests/module_boundary_guard.rs",
         "crates/spawn-cli/tests/verify_chain.rs",
         "crates/spawn-core/src/control/backup_drill_records.rs",
         "crates/spawn-core/src/control/backup_records.rs",
