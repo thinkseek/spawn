@@ -751,6 +751,27 @@ function MissionHead({
           >
             {tr(locale, `已上线 ${counts.live}/${counts.features}`, `Live ${counts.live}/${counts.features}`)}
           </span>
+          {(mission.graph.chain_verified_count ?? 0) + (mission.graph.chain_pending_count ?? 0) > 0 && (
+            <span
+              className={cx(
+                "tnum rounded-chip px-1.5 py-px",
+                (mission.graph.chain_pending_count ?? 0) === 0
+                  ? "bg-ok-tint text-success"
+                  : "bg-muted text-muted-foreground",
+              )}
+              title={mission.graph.root_proof_hash ?? tr(locale, "链式验证树进度", "Chain verification tree progress")}
+            >
+              {tr(
+                locale,
+                `链式证明 ${mission.graph.chain_verified_count ?? 0}/${
+                  (mission.graph.chain_verified_count ?? 0) + (mission.graph.chain_pending_count ?? 0)
+                }`,
+                `Chain ${mission.graph.chain_verified_count ?? 0}/${
+                  (mission.graph.chain_verified_count ?? 0) + (mission.graph.chain_pending_count ?? 0)
+                }`,
+              )}
+            </span>
+          )}
           {counts.blocked > 0 && (
             <span className="tnum rounded-chip bg-fail-tint px-1.5 py-px text-destructive">
               {tr(locale, `${counts.blocked} 个阻塞`, `${counts.blocked} blocked`)}

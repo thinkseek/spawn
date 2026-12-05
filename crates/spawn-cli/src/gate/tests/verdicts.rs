@@ -228,3 +228,18 @@ fn the_file_outranks_stdout() {
     assert!(!verdict.accepted);
     assert_eq!(verdict.reason, "a \"quoted\" reason");
 }
+
+#[test]
+fn a_verdict_extracts_verified_tests_from_json_and_fallback_output() {
+    let gate = FakeGate::new(
+        "echo '{\"verdict\":\"accepted\",\"verified_tests\":[\"a::b\",\"bad space\",\"\",\"c::d\",\"a::b\"]}' >\"$SPAWN_GATE_VERDICT\"\n",
+    );
+    let verdict = gate.judge(&path_only()).expect("verdict");
+    assert_eq!(verdict.verified_tests, ["a::b", "c::d"]);
+
+    let fallback = FakeGate::new(
+        "echo 'VERIFIED_TESTS unit::one unit::two'\necho 'VERIFIED_TESTS bad/slash unit::three' >&2\necho '{\"verdict\":\"accepted\"}' >\"$SPAWN_GATE_VERDICT\"\n",
+    );
+    let verdict = fallback.judge(&path_only()).expect("verdict");
+    assert_eq!(verdict.verified_tests, ["unit::one", "unit::two"]);
+}

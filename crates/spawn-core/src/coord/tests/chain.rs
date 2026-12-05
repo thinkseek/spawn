@@ -103,6 +103,16 @@ fn sign_statement(pubkey_label: &str, statement: &AttestationStatement) -> Text<
     text(&b64u_encode_64(&tag))
 }
 
+fn sign_review_statement(
+    pubkey_label: &str,
+    statement: &crate::coord::ReviewAttestationStatement,
+) -> Text<128> {
+    let bytes = crate::coord::review_attestation_statement_bytes(statement)
+        .expect("review statement bytes");
+    let tag = keyed_tag(&test_pubkey(pubkey_label), &bytes);
+    text(&b64u_encode_64(&tag))
+}
+
 fn default_trust() -> TrustPolicy {
     let mut trust = TrustPolicy::default();
     trust.insert_gate_key("gate-n252", test_pubkey("gate-n252"));
@@ -122,6 +132,10 @@ fn default_trust() -> TrustPolicy {
         "mode-0",
         "wave-0",
         "wave-1",
+        "honest-c3",
+        "mixed-gate",
+        "eq-1",
+        "bin-1",
     ] {
         trust.insert_gate_verifier_digest("gate-n252", sha(&format!("verifier:{tag}")));
     }
@@ -157,6 +171,7 @@ fn make_contract(
             bundle: sha("bundle mission 11"),
             through_event: 42,
         },
+        split_from: None,
     }
 }
 
@@ -465,7 +480,7 @@ fn build_three_child_split_bundle() -> (ChainBundle, BaseRef) {
     let c1_path = "crates/spawn-core/src/coord/chain.rs";
     let c2_path = "crates/spawn-core/src/coord/mod.rs";
     let c3_path = "crates/spawn-core/src/coord/tests/chain.rs";
-    let child1 = make_contract(
+    let mut child1 = make_contract(
         201,
         s0.clone(),
         "Core verifier",
@@ -475,7 +490,13 @@ fn build_three_child_split_bundle() -> (ChainBundle, BaseRef) {
             name: text("clippy"),
         }],
     );
-    let child2 = make_contract(
+    child1.split_from = Some(crate::coord::ContractSplitRef {
+        parent_contract: parent_digest,
+        parent_depth: 0,
+        parent_budget: 100,
+        allocated_budget: 40,
+    });
+    let mut child2 = make_contract(
         202,
         s1.clone(),
         "Wire exports",
@@ -485,7 +506,13 @@ fn build_three_child_split_bundle() -> (ChainBundle, BaseRef) {
             name: text("clippy"),
         }],
     );
-    let child3 = make_contract(
+    child2.split_from = Some(crate::coord::ContractSplitRef {
+        parent_contract: parent_digest,
+        parent_depth: 0,
+        parent_budget: 100,
+        allocated_budget: 30,
+    });
+    let mut child3 = make_contract(
         203,
         s2.clone(),
         "Unit tests",
@@ -498,6 +525,12 @@ fn build_three_child_split_bundle() -> (ChainBundle, BaseRef) {
             name: text("coord::tests::chain"),
         }],
     );
+    child3.split_from = Some(crate::coord::ContractSplitRef {
+        parent_contract: parent_digest,
+        parent_depth: 0,
+        parent_budget: 100,
+        allocated_budget: 30,
+    });
     let child_digests = vec![
         child1.digest().expect("c1"),
         child2.digest().expect("c2"),
@@ -1325,21 +1358,50 @@ fn assert_depth_lie_refused_while_two_level_tree_passes() {
         max_depth: 2,
     }));
 
+    let mut honest_c1 = c1;
+    honest_c1.split_from = Some(crate::coord::ContractSplitRef {
+        parent_contract: p0_d,
+        parent_depth: 0,
+        parent_budget: 100,
+        allocated_budget: 100,
+    });
+    let honest_c1_d = honest_c1.digest().expect("honest c1");
+    let mut honest_c3 = c3;
+    honest_c3.split_from = Some(crate::coord::ContractSplitRef {
+        parent_contract: honest_c1_d,
+        parent_depth: 1,
+        parent_budget: 100,
+        allocated_budget: 100,
+    });
+    let honest_c3_d = honest_c3.digest().expect("honest c3");
+    let honest_link = seal_with_gate(
+        SealParams {
+            contract: honest_c3,
+            result: base_leaf.links[0].result.clone(),
+            result_merge: ResultMerge::Direct {},
+            producer: base_leaf.links[0].producer.as_str(),
+            merkle_changes: base_leaf.links[0].merkle_changes.clone(),
+            sources: base_leaf.links[0].touched_production_sources.clone(),
+        },
+        "gate-n252",
+        "honest-c3",
+    );
     let honest = ChainBundle {
-        parent_contracts: vec![p0, c1],
+        links: NonEmpty::new(vec![honest_link]).expect("honest link"),
+        parent_contracts: vec![p0, honest_c1],
         splits: vec![
             SplitEdge {
                 parent_contract: p0_d,
                 parent_depth: 0,
                 parent_budget: 100,
-                children: vec![c1_d],
+                children: vec![honest_c1_d],
                 child_budgets: vec![100],
             },
             SplitEdge {
-                parent_contract: c1_d,
+                parent_contract: honest_c1_d,
                 parent_depth: 1,
                 parent_budget: 100,
-                children: vec![c3_d],
+                children: vec![honest_c3_d],
                 child_budgets: vec![100],
             },
         ],
@@ -2114,4 +2176,347 @@ fn adr013_rust_under_src_tests_requires_cfg_test() {
         ),
         None
     );
+}
+
+fn seal_with_gate_and_review(
+    params: SealParams<'_>,
+    verifier: &str,
+    reviewer: &str,
+    reviewer_key_label: &str,
+    tag: &str,
+) -> ChainLink {
+    let handoff_commit = match &params.result_merge {
+        ResultMerge::Direct {} | ResultMerge::Rebased { .. } => params.result.commit.clone(),
+        ResultMerge::Merged(m) => m.handoff_commit.clone(),
+    };
+    let handoff_ref = match &params.result_merge {
+        ResultMerge::Merged(m) => BaseRef {
+            commit: m.handoff_commit.clone(),
+            snapshot: m.handoff_snapshot,
+        },
+        ResultMerge::Direct {} | ResultMerge::Rebased { .. } => params.result.clone(),
+    };
+    let touched: BTreeSet<RepoPath> = params
+        .merkle_changes
+        .iter()
+        .map(|c| c.path().clone())
+        .collect();
+    let contract_digest = params.contract.digest().expect("contract digest");
+    let handoff = HandoffPacket {
+        task: params.contract.task,
+        contract: contract_digest,
+        commit: handoff_commit,
+        outcome: Outcome::Done {},
+        summary: text("completed mixed slice"),
+        facts: Vec::new(),
+        artifacts: Vec::new(),
+        touched,
+        open: Vec::new(),
+    };
+    let handoff_digest = handoff.digest().expect("handoff digest");
+    let verifier_digest = sha(&format!("verifier:{tag}"));
+    let gate_evidence_digest = sha(&format!("evidence:{tag}"));
+    let gate_stmt = AttestationStatement {
+        contract: contract_digest,
+        handoff: handoff_digest,
+        producer: text(params.producer),
+        result: params.result.clone(),
+        result_merge: params.result_merge.clone(),
+        acceptance: params.contract.acceptance.clone(),
+        merkle_changes_digest: merkle_changes_digest(&params.merkle_changes),
+        signer: text(verifier),
+        kind: AttestationKind::Gate {
+            verifier_digest,
+            evidence_digest: gate_evidence_digest,
+        },
+    };
+    let review_evidence_digest = sha(&format!("review:{tag}"));
+    let rev_stmt = crate::coord::ReviewAttestationStatement {
+        contract: contract_digest,
+        handoff: handoff_digest,
+        producer: text(params.producer),
+        handoff_ref,
+        acceptance: params.contract.acceptance.clone(),
+        reviewer: text(reviewer),
+        evidence_digest: review_evidence_digest,
+    };
+    let attestation = ChainAttestation::GateAndReview {
+        verifier: text(verifier),
+        verifier_digest,
+        gate_evidence_digest,
+        gate_signature: sign_statement(verifier, &gate_stmt),
+        reviewer: text(reviewer),
+        review_evidence_digest,
+        review_signature: sign_review_statement(reviewer_key_label, &rev_stmt),
+    };
+    finalize_link(params, handoff, handoff_digest, attestation)
+}
+
+#[test]
+fn gate_and_review_mixed_contract_verification_and_refusals() {
+    let trust = default_trust();
+    let anchor = base_ref("1000000000000000000000000000000000000001", "mix-0");
+    let h_ref = base_ref("2000000000000000000000000000000000000002", "mix-h");
+    let res = base_ref("3000000000000000000000000000000000000003", "mix-1");
+    let target = "crates/spawn-core/src/coord/chain.rs";
+    let contract = make_contract(
+        901,
+        anchor.clone(),
+        "Mixed check + review",
+        BTreeSet::from([lease(LeasePath::File(path(target)), LeaseMode::Exclusive)]),
+        full_invariants(),
+        vec![
+            Acceptance::Check {
+                name: text("tests"),
+            },
+            Acceptance::Review {},
+        ],
+    );
+    let ch = vec![modified_change(target, SAMPLE_PROD_CODE)];
+    let src = sources_for_changes(&ch, SAMPLE_PROD_CODE);
+    let merge = ResultMerge::Merged(crate::coord::MergeCandidateBinding {
+        base_snapshot: anchor.snapshot,
+        judged_base: anchor.clone(),
+        handoff_commit: h_ref.commit.clone(),
+        handoff_snapshot: h_ref.snapshot,
+        result_parents: NonEmpty::new(vec![anchor.snapshot, h_ref.snapshot]).expect("parents"),
+    });
+    let good_link = seal_with_gate_and_review(
+        SealParams {
+            contract: contract.clone(),
+            result: res.clone(),
+            result_merge: merge.clone(),
+            producer: "worker-alpha",
+            merkle_changes: ch.clone(),
+            sources: src.clone(),
+        },
+        "gate-n252",
+        "independent-human",
+        "independent-human",
+        "mixed-gate",
+    );
+    let bundle = ChainBundle {
+        anchor: anchor.clone(),
+        links: NonEmpty::new(vec![good_link.clone()]).expect("1"),
+        parent_contracts: Vec::new(),
+        splits: Vec::new(),
+        protected_paths: Vec::new(),
+        protected_lists: default_protected_lists(),
+    };
+    assert!(verify_chain(&bundle, &trust, test_verify_sig).is_ok());
+
+    let gate_only_link = seal_with_gate(
+        SealParams {
+            contract: contract.clone(),
+            result: res.clone(),
+            result_merge: merge,
+            producer: "worker-alpha",
+            merkle_changes: ch.clone(),
+            sources: src.clone(),
+        },
+        "gate-n252",
+        "mixed-gate",
+    );
+    let gate_only_err = verify_chain(
+        &ChainBundle {
+            links: NonEmpty::new(vec![gate_only_link]).expect("1"),
+            ..bundle.clone()
+        },
+        &trust,
+        test_verify_sig,
+    )
+    .expect_err("Gate alone on mixed contract must fail");
+    assert!(gate_only_err.contains(&ChainViolation::ReviewAcceptanceNotReviewed { index: 0 }));
+
+    let rev_only_link = seal_with_review(
+        SealParams {
+            contract,
+            result: res,
+            result_merge: ResultMerge::Direct {},
+            producer: "worker-alpha",
+            merkle_changes: ch,
+            sources: src,
+        },
+        "independent-human",
+        "independent-human",
+        "mixed-rev",
+    );
+    let rev_only_err = verify_chain(
+        &ChainBundle {
+            links: NonEmpty::new(vec![rev_only_link]).expect("1"),
+            ..bundle.clone()
+        },
+        &trust,
+        test_verify_sig,
+    )
+    .expect_err("Review alone on mixed contract must fail");
+    assert!(rev_only_err.contains(&ChainViolation::MachineAcceptanceNotGated { index: 0 }));
+
+    let self_rev_link = seal_with_gate_and_review(
+        SealParams {
+            contract: good_link.contract,
+            result: good_link.result,
+            result_merge: good_link.result_merge,
+            producer: "worker-alpha",
+            merkle_changes: good_link.merkle_changes,
+            sources: good_link.touched_production_sources,
+        },
+        "gate-n252",
+        "worker-alpha",
+        "worker-alpha",
+        "mixed-gate",
+    );
+    let self_err = verify_chain(
+        &ChainBundle {
+            links: NonEmpty::new(vec![self_rev_link]).expect("1"),
+            ..bundle
+        },
+        &trust,
+        test_verify_sig,
+    )
+    .expect_err("self-review in GateAndReview must fail");
+    assert!(self_err.contains(&ChainViolation::SelfVerification {
+        index: 0,
+        producer: text("worker-alpha"),
+    }));
+}
+
+#[test]
+fn snapshot_equivocation_across_links_and_handoff_is_refused() {
+    let trust = default_trust();
+    let base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let anchor = BaseRef {
+        commit: commit(base_commit),
+        snapshot: sha("snap-a"),
+    };
+    let equivocal = BaseRef {
+        commit: commit(base_commit),
+        snapshot: sha("snap-b"),
+    };
+    let target = "crates/spawn-core/src/coord/chain.rs";
+    let contract = scoped_contract(902, anchor.clone(), LeasePath::File(path(target)));
+    let ch = vec![modified_change(target, SAMPLE_PROD_CODE)];
+    let link = seal_with_gate(
+        SealParams {
+            contract,
+            result: equivocal,
+            result_merge: ResultMerge::Direct {},
+            producer: "worker-alpha",
+            merkle_changes: ch.clone(),
+            sources: sources_for_changes(&ch, SAMPLE_PROD_CODE),
+        },
+        "gate-n252",
+        "eq-1",
+    );
+    let errs = verify_chain(
+        &ChainBundle {
+            anchor,
+            links: NonEmpty::new(vec![link]).expect("1"),
+            parent_contracts: Vec::new(),
+            splits: Vec::new(),
+            protected_paths: Vec::new(),
+            protected_lists: default_protected_lists(),
+        },
+        &trust,
+        test_verify_sig,
+    )
+    .expect_err("same commit with two snapshots must fail");
+    assert!(errs.contains(&ChainViolation::SnapshotEquivocation {
+        index: 0,
+        role: "result".to_owned(),
+        commit: commit(base_commit),
+        first_snapshot: sha("snap-a"),
+        second_snapshot: sha("snap-b"),
+    }));
+}
+
+#[test]
+fn split_from_missing_proof_and_ref_mismatch_are_refused() {
+    let trust = default_trust();
+    let mut bundle = single_leaf_bundle();
+    let parent_digest = sha("fake-parent-contract");
+    let mut forged_child = bundle.links[0].contract.clone();
+    forged_child.split_from = Some(crate::coord::ContractSplitRef {
+        parent_contract: parent_digest,
+        parent_depth: 0,
+        parent_budget: 50,
+        allocated_budget: 25,
+    });
+    let forged_digest = forged_child.digest().expect("digest");
+    let link = seal_with_gate(
+        SealParams {
+            contract: forged_child,
+            result: bundle.links[0].result.clone(),
+            result_merge: ResultMerge::Direct {},
+            producer: "worker-alpha",
+            merkle_changes: bundle.links[0].merkle_changes.clone(),
+            sources: bundle.links[0].touched_production_sources.clone(),
+        },
+        "gate-n252",
+        "leaf-101",
+    );
+    bundle.links = NonEmpty::new(vec![link]).expect("1");
+    let missing_errs =
+        verify_chain(&bundle, &trust, test_verify_sig).expect_err("missing SplitEdge fails");
+    assert!(missing_errs.contains(&ChainViolation::MissingSplitProof {
+        contract: forged_digest,
+        parent_contract: parent_digest,
+    }));
+
+    let parent = scoped_contract(
+        903,
+        bundle.anchor.clone(),
+        LeasePath::Dir(path("crates/spawn-core/src/coord")),
+    );
+    let real_parent_d = parent.digest().expect("p");
+    bundle.parent_contracts = vec![parent];
+    bundle.splits = vec![SplitEdge {
+        parent_contract: real_parent_d,
+        parent_depth: 0,
+        parent_budget: 50,
+        children: vec![forged_digest],
+        child_budgets: vec![25],
+    }];
+    let mismatch_errs =
+        verify_chain(&bundle, &trust, test_verify_sig).expect_err("wrong parent ref fails");
+    assert!(
+        mismatch_errs.contains(&ChainViolation::SplitParentRefMismatch {
+            parent: real_parent_d,
+            child: forged_digest,
+        })
+    );
+}
+
+#[test]
+fn binary_assets_are_exempt_from_production_source_snapshots() {
+    let trust = default_trust();
+    let anchor = base_ref("4000000000000000000000000000000000000001", "bin-0");
+    let res = base_ref("4000000000000000000000000000000000000002", "bin-1");
+    let png = "web/public/logo.png";
+    let contract = scoped_contract(904, anchor.clone(), LeasePath::File(path(png)));
+    let ch = vec![MerkleFileChange::Added {
+        path: path(png),
+        result_blob: sha("png-bytes"),
+    }];
+    let link = seal_with_gate(
+        SealParams {
+            contract,
+            result: res,
+            result_merge: ResultMerge::Direct {},
+            producer: "worker-alpha",
+            merkle_changes: ch,
+            sources: Vec::new(),
+        },
+        "gate-n252",
+        "bin-1",
+    );
+    let bundle = ChainBundle {
+        anchor,
+        links: NonEmpty::new(vec![link]).expect("1"),
+        parent_contracts: Vec::new(),
+        splits: Vec::new(),
+        protected_paths: Vec::new(),
+        protected_lists: default_protected_lists(),
+    };
+    assert!(verify_chain(&bundle, &trust, test_verify_sig).is_ok());
 }

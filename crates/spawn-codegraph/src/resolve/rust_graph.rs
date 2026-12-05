@@ -12,6 +12,18 @@ use super::MAX_REEXPORT_DEPTH;
 use super::graph::{diagnostic, finish as finish_graph};
 use super::paths::{dir_of, join, normalize};
 
+/// Whether `path` follows Rust test-only directory or filename conventions
+/// (`tests/`, `benches/`, `examples/`, `tests.rs`, `*_test.rs`, `*_tests.rs`).
+pub(super) fn is_rust_test_file_name(path: &str) -> bool {
+    let name = crate::file_name(path);
+    name == "tests.rs"
+        || name.ends_with("_test.rs")
+        || name.ends_with("_tests.rs")
+        || path
+            .split('/')
+            .any(|seg| matches!(seg, "tests" | "benches" | "examples"))
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Krate {
     pub(super) unit: usize,
@@ -458,6 +470,9 @@ impl Graph<'_> {
         }
 
         // Crate names: in-repo dependencies and the package's own library.
+        // Only normal dependencies contribute to `Unit::declared_units` and
+        // `Scope::Prod` crate externs; dev/build dependencies stay scoped to
+        // test and build targets respectively.
         let mut declared: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
         for krate in &mut self.crates {
             let unit = &self.units[krate.unit];
@@ -468,11 +483,22 @@ impl Graph<'_> {
                 if target_unit == krate.unit {
                     continue;
                 }
-                declared
-                    .entry(krate.unit)
-                    .or_default()
-                    .insert(self.units[target_unit].unit.id.clone());
-                if let Some(&lib) = lib_of.get(&target_unit) {
+                if dep.kind == manifest::DepKind::Normal {
+                    declared
+                        .entry(krate.unit)
+                        .or_default()
+                        .insert(self.units[target_unit].unit.id.clone());
+                }
+                let dep_allowed = match krate.scope {
+                    Scope::Prod => dep.kind == manifest::DepKind::Normal,
+                    Scope::Test => {
+                        matches!(dep.kind, manifest::DepKind::Normal | manifest::DepKind::Dev)
+                    }
+                    Scope::Build => {
+                        matches!(dep.kind, manifest::DepKind::Normal | manifest::DepKind::Build)
+                    }
+                };
+                if dep_allowed && let Some(&lib) = lib_of.get(&target_unit) {
                     krate.externs.insert(dep.alias.replace('-', "_"), lib);
                 }
             }
@@ -532,7 +558,8 @@ impl Graph<'_> {
                         } else {
                             join(&module.child_dir, &decl.name)
                         };
-                        let scope = self.scope_of(at, decl.test);
+                        let target_is_test = decl.test || is_rust_test_file_name(&file);
+                        let scope = self.scope_of(at, target_is_test);
                         if file != module.file {
                             self.edges.insert(FileEdge {
                                 from: module.file.clone(),
@@ -554,6 +581,7 @@ impl Graph<'_> {
                         ));
                         continue;
                     };
+                    let child_is_test = module.test || decl.test || is_rust_test_file_name(&file);
                     let child = self.modules.len();
                     self.modules.push(Module {
                         krate: krate_index,
@@ -562,7 +590,7 @@ impl Graph<'_> {
                         parent: Some(at),
                         children: BTreeMap::new(),
                         child_dir,
-                        test: module.test || decl.test,
+                        test: child_is_test,
                     });
                     self.modules[at].children.insert(decl.name.clone(), child);
                     queue.push_back(child);
@@ -1064,7 +1092,7 @@ impl Graph<'_> {
                 FileInfo {
                     language: Language::Rust,
                     unit: unit.map(|unit| self.units[unit].unit.id.clone()),
-                    class: if test_dir || only_test {
+                    class: if test_dir || only_test || is_rust_test_file_name(path) {
                         FileClass::Test
                     } else {
                         FileClass::Source

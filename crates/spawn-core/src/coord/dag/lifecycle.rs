@@ -93,6 +93,17 @@ impl DagLedger {
             ) => return Err(refused(node_id)),
             None => return Err(unknown(node_id)),
         };
+        for (active_id, outcome) in &self.outcomes {
+            if active_id != node_id && matches!(outcome, NodeOutcome::Running { .. }) {
+                let active_spec = self.node_spec(active_id)?;
+                if super::lease_matrix::nodes_leases_conflict(node, active_spec)? {
+                    return Err(DagError::LeaseConflict {
+                        left: node_id.to_owned(),
+                        right: active_id.clone(),
+                    });
+                }
+            }
+        }
         self.outcomes.insert(node_id.to_owned(), next);
         Ok(())
     }
@@ -591,5 +602,55 @@ mod tests {
             ledger.escalate_node("leaf", "too late"),
             Err(DagError::InvalidTransition { .. })
         ));
+    }
+
+    #[test]
+    fn concurrent_running_nodes_with_conflicting_leases_are_refused() {
+        let conflicting_plan = DagPlan {
+            schema_version: DAG_SCHEMA_VERSION.to_owned(),
+            plan_id: "plan-conflict".to_owned(),
+            root_base: commit("base"),
+            budget: DagBudget {
+                max_depth: 7,
+                max_fanout: 64,
+                max_nodes: 256,
+                max_rework: 2,
+            },
+            nodes: vec![
+                NodeSpec {
+                    id: "left".to_owned(),
+                    parent: None,
+                    layer: 0,
+                    kind: NodeKind::ContractRoot,
+                    depends_on: Vec::new(),
+                    leases: vec![lease("crates/shared", DagLeaseKind::Dir, LeaseMode::Exclusive)],
+                    base_commit: commit("base"),
+                },
+                NodeSpec {
+                    id: "right".to_owned(),
+                    parent: None,
+                    layer: 0,
+                    kind: NodeKind::ContractRoot,
+                    depends_on: Vec::new(),
+                    leases: vec![lease("crates/shared/a.rs", DagLeaseKind::File, LeaseMode::Shared)],
+                    base_commit: commit("base"),
+                },
+            ],
+        };
+        let mut ledger = DagLedger::new(conflicting_plan);
+        ledger.start_node("left", "w1").expect("left starts");
+        let conflict = ledger
+            .start_node("right", "w2")
+            .expect_err("conflicting concurrent running node refused");
+        assert!(matches!(
+            conflict,
+            DagError::LeaseConflict { ref left, ref right } if left == "right" && right == "left"
+        ));
+        ledger
+            .record_gate("left", "w1", &commit("left-1"), &[], &passed(b"ok"))
+            .expect("verify left");
+        ledger
+            .start_node("right", "w2")
+            .expect("right may start once left is verified");
     }
 }

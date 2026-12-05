@@ -998,6 +998,9 @@ pub(crate) struct PackageJson {
     /// Every package named in `dependencies`, `devDependencies`,
     /// `peerDependencies` and `optionalDependencies`.
     pub dependencies: Vec<String>,
+    /// Production-only dependencies (`dependencies`, `peerDependencies`,
+    /// `optionalDependencies`), excluding `devDependencies`.
+    pub prod_dependencies: Vec<String>,
 }
 
 fn json_string(value: &Json, key: &str) -> Option<String> {
@@ -1019,6 +1022,7 @@ pub(crate) fn read_package_json(text: &str) -> Result<PackageJson, String> {
         _ => Vec::new(),
     };
     let mut dependencies = Vec::new();
+    let mut prod_dependencies = Vec::new();
     for table in [
         "dependencies",
         "devDependencies",
@@ -1026,11 +1030,18 @@ pub(crate) fn read_package_json(text: &str) -> Result<PackageJson, String> {
         "optionalDependencies",
     ] {
         if let Some(Json::Obj(entries)) = value.get(table) {
-            dependencies.extend(entries.iter().map(|(name, _)| name.clone()));
+            for (name, _) in entries {
+                dependencies.push(name.clone());
+                if table != "devDependencies" {
+                    prod_dependencies.push(name.clone());
+                }
+            }
         }
     }
     dependencies.sort();
     dependencies.dedup();
+    prod_dependencies.sort();
+    prod_dependencies.dedup();
     Ok(PackageJson {
         name: json_string(&value, "name").filter(|name| !name.is_empty()),
         exports: value.get("exports").cloned(),
@@ -1040,6 +1051,7 @@ pub(crate) fn read_package_json(text: &str) -> Result<PackageJson, String> {
         types: json_string(&value, "types").or_else(|| json_string(&value, "typings")),
         bin,
         dependencies,
+        prod_dependencies,
     })
 }
 
@@ -1209,6 +1221,10 @@ pub(crate) struct PyProjectManifest {
     pub script_modules: Vec<String>,
     /// PEP 503 normalized dependency distribution names.
     pub dependencies: Vec<String>,
+    /// Production-only PEP 503 normalized dependency distribution names
+    /// (`[project].dependencies` and `[tool.poetry].dependencies`), excluding
+    /// dev/test dependency groups and optional extras.
+    pub prod_dependencies: Vec<String>,
 }
 
 /// Normalize a Python distribution name per PEP 503: lowercase ASCII and
@@ -1296,6 +1312,7 @@ fn read_pyproject_project(root: &Table, manifest: &mut PyProjectManifest) {
         }
         if let Some(Value::Array(deps)) = project.get("dependencies") {
             push_pep508_array(deps, &mut manifest.dependencies);
+            push_pep508_array(deps, &mut manifest.prod_dependencies);
         }
         if let Some(Value::Table(opt)) = project.get("optional-dependencies") {
             for val in opt.values() {
@@ -1412,7 +1429,10 @@ fn read_pyproject_poetry(tool: &Table, manifest: &mut PyProjectManifest) {
             for dep_key in deps.keys() {
                 let norm = normalize_py_name(dep_key);
                 if !norm.is_empty() && norm != "python" {
-                    push_unique_str(&mut manifest.dependencies, norm);
+                    push_unique_str(&mut manifest.dependencies, norm.clone());
+                    if key == "dependencies" {
+                        push_unique_str(&mut manifest.prod_dependencies, norm);
+                    }
                 }
             }
         }

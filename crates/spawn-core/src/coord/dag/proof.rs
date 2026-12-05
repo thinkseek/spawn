@@ -1,7 +1,7 @@
-//! Pure digests of a coordination DAG: one node, one wave, one rollup.
+//! Pure digests of a coordination DAG: causal events and plan rollups.
 //!
 //! Each digest is SHA-256 of a length-prefixed preimage that starts with a
-//! domain tag, so a node, a wave and a rollup can never collide, and neither
+//! domain tag, so an event and a rollup can never collide, and neither
 //! can two values that differ in a single field. Nothing here reads a file,
 //! a clock, an environment variable or another spawn crate: callers hand in
 //! the strings and digests they already hold.
@@ -10,12 +10,7 @@ use std::collections::BTreeMap;
 
 use super::super::digest::Sha256;
 use super::types::{DagEventKind, GateEvidence, NodeOutcome};
-use crate::id::CommitId;
 
-/// Domain tag of a node digest.
-const NODE_DOMAIN: &[u8] = b"spawn-dag-node-v1";
-/// Domain tag of a wave digest.
-const WAVE_DOMAIN: &[u8] = b"spawn-dag-wave-v1";
 /// Domain tag of a rollup digest.
 const ROLLUP_DOMAIN: &[u8] = b"spawn-dag-rollup-v1";
 /// Domain tag of a causal event envelope digest.
@@ -74,46 +69,6 @@ fn preimage(tag: &[u8], fields: &[&[u8]]) -> Vec<u8> {
         push_len_prefixed(&mut bytes, field);
     }
     bytes
-}
-
-/// Digest of one node: its identifier, the commit it produced, and the digest
-/// of the gate that judged it.
-///
-/// The preimage is the domain tag `spawn-dag-node-v1` followed by `node_id`,
-/// `head_commit` and `gate_digest`, each behind an 8-byte big-endian length.
-/// The same three values always hash to the same digest.
-pub fn compute_node_digest(node_id: &str, head_commit: &CommitId, gate_digest: &Sha256) -> Sha256 {
-    let commit = head_commit.as_str().as_bytes();
-    Sha256::of(&preimage(
-        NODE_DOMAIN,
-        &[node_id.as_bytes(), commit, gate_digest.as_bytes()],
-    ))
-}
-
-/// Digest of one wave: the plan, the wave number, and each node's digest.
-///
-/// The preimage is the domain tag `spawn-dag-wave-v1`, then `plan_id`, then
-/// `wave` as 4 big-endian bytes, then one pair per entry of `node_digests`.
-/// A [`BTreeMap`] yields those pairs in key order, so the order the caller
-/// inserted them never changes the digest.
-pub fn compute_wave_digest(
-    plan_id: &str,
-    wave: u32,
-    node_digests: &BTreeMap<String, Sha256>,
-) -> Sha256 {
-    let wave_bytes = wave.to_be_bytes();
-    let mut fields: Vec<&[u8]> = Vec::with_capacity(2 + node_digests.len().saturating_mul(2));
-    fields.push(plan_id.as_bytes());
-    fields.push(&wave_bytes);
-    let pairs: Vec<(Vec<u8>, [u8; 32])> = node_digests
-        .iter()
-        .map(|(node_id, digest)| (node_id.as_bytes().to_vec(), *digest.as_bytes()))
-        .collect();
-    for (node_id, digest) in &pairs {
-        fields.push(node_id);
-        fields.push(digest);
-    }
-    Sha256::of(&preimage(WAVE_DOMAIN, &fields))
 }
 
 /// Append the fields only [`NodeOutcome::Running`] carries.
@@ -341,9 +296,7 @@ mod tests {
 
     use super::super::super::digest::Sha256;
     use super::super::types::{DagEventKind, GateEvidence, NodeOutcome};
-    use super::{
-        compute_event_digest, compute_node_digest, compute_rollup_digest, compute_wave_digest,
-    };
+    use super::{compute_event_digest, compute_rollup_digest};
     use crate::id::CommitId;
 
     fn commit(raw: &str) -> CommitId {
@@ -352,49 +305,6 @@ mod tests {
 
     fn digest(raw: &[u8]) -> Sha256 {
         Sha256::of(raw)
-    }
-
-    fn node(id: &str, head: &str, gate: &[u8]) -> Sha256 {
-        compute_node_digest(id, &commit(head), &digest(gate))
-    }
-
-    #[test]
-    fn node_digest_is_stable_and_every_field_moves_it() {
-        let first = node("leaf", "abc", b"gate");
-        assert_eq!(first, node("leaf", "abc", b"gate"), "pure");
-        assert_ne!(first, node("root", "abc", b"gate"), "node id");
-        assert_ne!(first, node("leaf", "abd", b"gate"), "commit");
-        assert_ne!(first, node("leaf", "abc", b"gait"), "gate");
-        assert_ne!(first, node("lea", "fabc", b"gate"), "no concatenation");
-    }
-
-    fn wave_of(entries: &[(&str, &[u8])]) -> Sha256 {
-        let digests = entries
-            .iter()
-            .map(|(id, gate)| ((*id).to_owned(), digest(gate)))
-            .collect::<BTreeMap<_, _>>();
-        compute_wave_digest("plan", 1, &digests)
-    }
-
-    #[test]
-    fn wave_digest_ignores_insertion_order_and_sees_every_field() {
-        let forward = [("b", &b"one"[..]), ("a", &b"two"[..])];
-        let backward = [("a", &b"two"[..]), ("b", &b"one"[..])];
-        assert_eq!(wave_of(&forward), wave_of(&backward), "key order");
-
-        let base = wave_of(&forward);
-        assert_ne!(base, wave_of(&[("b", b"one"), ("a", b"too")]), "digest");
-        let digests = [("a", digest(b"two")), ("b", digest(b"one"))]
-            .into_iter()
-            .map(|(id, digest)| (id.to_owned(), digest))
-            .collect::<BTreeMap<_, _>>();
-        assert_ne!(base, compute_wave_digest("plans", 1, &digests), "plan");
-        assert_ne!(base, compute_wave_digest("plan", 2, &digests), "wave");
-        assert_ne!(
-            base,
-            compute_wave_digest("plan", 1, &BTreeMap::new()),
-            "entries"
-        );
     }
 
     fn rollup(entries: &[(&str, NodeOutcome)]) -> Sha256 {
@@ -477,16 +387,10 @@ mod tests {
     }
 
     #[test]
-    fn domain_tags_keep_the_three_digests_apart() {
-        let node = node("plan", "abc", b"");
-        let wave = compute_wave_digest("plan", 0, &BTreeMap::new());
+    fn domain_tags_keep_the_two_digests_apart() {
         let rollup = compute_rollup_digest("plan", &BTreeMap::new());
-        assert_ne!(node, wave);
-        assert_ne!(wave, rollup);
-        assert_ne!(rollup, node);
-
-        let parsed = Sha256::from_str(&node.to_string()).expect("wire");
-        assert_eq!(parsed, node, "a digest round-trips through its wire text");
+        let parsed = Sha256::from_str(&rollup.to_string()).expect("wire");
+        assert_eq!(parsed, rollup, "a digest round-trips through its wire text");
 
         let event = compute_event_digest(
             1,
@@ -496,8 +400,6 @@ mod tests {
                 worker: "w".to_owned(),
             },
         );
-        assert_ne!(event, node);
-        assert_ne!(event, wave);
         assert_ne!(event, rollup);
     }
 

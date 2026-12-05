@@ -611,18 +611,6 @@ pub enum DagEventKind {
     },
 }
 
-/// The attestation a finished plan's rollup carries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RollupAttestation {
-    /// Plan the rollup closes.
-    pub plan_id: String,
-    /// Nodes that verified.
-    pub verified_nodes: usize,
-    /// Digest of the rollup itself.
-    pub rollup_digest: Sha256,
-}
-
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;

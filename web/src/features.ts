@@ -56,6 +56,39 @@ export interface FeatureMissionGraph {
   files_indexed: number;
   shared_files: Record<string, string[]>;
   hierarchy_roots: string[];
+  production_edges?: number;
+  excluded_test_edges?: number;
+  chain_verified_count?: number;
+  chain_pending_count?: number;
+  root_proof_hash?: string | null;
+}
+
+export interface FeatureChainLeafProof {
+  task_id: number;
+  base_commit: string;
+  candidate_commit: string;
+  changed_files: string[];
+  contract_digest: string;
+  handoff_digest: string;
+  verifier_digest: string | null;
+  gate_verdict: string;
+  attestation_kind: string;
+  attested_by: string;
+  has_signature: boolean;
+  proof_hash: string;
+}
+
+export interface FeatureChainProof {
+  kind: "verified" | "pending";
+  proof_hash: string | null;
+  base_commit: string | null;
+  changed_files: string[];
+  verified_children: string[];
+  missing_children: string[];
+  production_dependencies: string[];
+  unverified_dependencies: string[];
+  reason: string | null;
+  leaf_proofs: FeatureChainLeafProof[];
 }
 
 export interface StateInfo {
@@ -254,6 +287,8 @@ export interface Feature {
   blocked: FeatureBlocker | null;
   gaps: FeatureGap[];
   evidence: FeatureEvidence;
+  chain_verified?: boolean;
+  chain_proof?: FeatureChainProof | null;
 }
 
 export interface FeatureMapping {
@@ -340,6 +375,57 @@ function normalizeMissionGraph(value: unknown): FeatureMissionGraph {
     files_indexed: number(raw.files_indexed),
     shared_files,
     hierarchy_roots: strings(raw.hierarchy_roots),
+    ...(raw.production_edges !== undefined ? { production_edges: number(raw.production_edges) } : {}),
+    ...(raw.excluded_test_edges !== undefined
+      ? { excluded_test_edges: number(raw.excluded_test_edges) }
+      : {}),
+    ...(raw.chain_verified_count !== undefined
+      ? { chain_verified_count: number(raw.chain_verified_count) }
+      : {}),
+    ...(raw.chain_pending_count !== undefined
+      ? { chain_pending_count: number(raw.chain_pending_count) }
+      : {}),
+    ...(raw.root_proof_hash !== undefined
+      ? { root_proof_hash: optionalText(raw.root_proof_hash) }
+      : {}),
+  };
+}
+
+function normalizeLeafChainProof(value: unknown): FeatureChainLeafProof {
+  const raw = object(value);
+  return {
+    task_id: number(raw.task_id),
+    base_commit: text(raw.base_commit),
+    candidate_commit: text(raw.candidate_commit),
+    changed_files: strings(raw.changed_files),
+    contract_digest: text(raw.contract_digest),
+    handoff_digest: text(raw.handoff_digest),
+    verifier_digest: optionalText(raw.verifier_digest),
+    gate_verdict: text(raw.gate_verdict, "none"),
+    attestation_kind: text(raw.attestation_kind, "unverified"),
+    attested_by: text(raw.attested_by),
+    has_signature: bool(raw.has_signature),
+    proof_hash: text(raw.proof_hash),
+  };
+}
+
+function normalizeChainProof(value: unknown): FeatureChainProof | null {
+  if (value === null || value === undefined || typeof value !== "object") return null;
+  const raw = object(value);
+  const kind = raw.kind === "verified" ? "verified" : raw.kind === "pending" ? "pending" : null;
+  if (kind === null) return null;
+  const leafList = kind === "verified" ? list(raw.leaf_proofs) : list(raw.partial_leaf_proofs);
+  return {
+    kind,
+    proof_hash: optionalText(raw.proof_hash),
+    base_commit: optionalText(raw.base_commit),
+    changed_files: strings(raw.changed_files),
+    verified_children: strings(raw.verified_children),
+    missing_children: strings(raw.missing_children),
+    production_dependencies: strings(raw.production_dependencies),
+    unverified_dependencies: strings(raw.unverified_dependencies),
+    reason: optionalText(raw.reason),
+    leaf_proofs: leafList.map(normalizeLeafChainProof),
   };
 }
 
@@ -542,6 +628,8 @@ function normalizeFeature(value: unknown): Feature {
       last_deploy: normalizeDeploy(evidence.last_deploy),
       newest_landing_at_ms: optionalNumber(evidence.newest_landing_at_ms),
     },
+    ...(raw.chain_verified !== undefined ? { chain_verified: bool(raw.chain_verified) } : {}),
+    ...(raw.chain_proof !== undefined ? { chain_proof: normalizeChainProof(raw.chain_proof) } : {}),
   };
 }
 

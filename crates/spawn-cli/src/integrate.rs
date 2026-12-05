@@ -6900,6 +6900,7 @@ impl Judge {
         // clear a validator alert (crate::alerts, `validator_defect`).
         let passed: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         let reused: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        let verified_tests: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         let impacted_crates: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         // A gate on a main that is red (design-main-red.md) runs only as a
         // probe ([`Integrator::red_holds`]): its record says so.
@@ -7038,6 +7039,9 @@ impl Judge {
             }
             if !reused.borrow().is_empty() {
                 record_value["reused"] = json!(*reused.borrow());
+            }
+            if !verified_tests.borrow().is_empty() {
+                record_value["verified_tests"] = json!(*verified_tests.borrow());
             }
             if !impacted_crates.borrow().is_empty() {
                 record_value["impacted_crates"] = json!(*impacted_crates.borrow());
@@ -7350,6 +7354,7 @@ impl Judge {
             }
             D6SnapshotLookup::NotInD6 => None,
         };
+        let gate_script_sha256 = inputs::gate_script_sha256(&gate_path);
         let remote = self.remote_primary(
             store,
             mirror,
@@ -7362,7 +7367,8 @@ impl Judge {
             test_database,
             d6_border,
         );
-        let (judged, base_check) = if let Some(remote) = remote {
+        let (judged, base_check) = if let Some(mut remote) = remote {
+            inputs::with_gate_script_sha256(&mut remote.env, gate_script_sha256.as_deref());
             bound.replace(Some((remote.given, remote.env)));
             (remote.judged, remote.base_check)
         } else {
@@ -7377,7 +7383,9 @@ impl Judge {
                 gate_wall_clock(),
                 &self.host_load_env,
             );
-            bound.replace(Some((given, inputs::env_here(gate_log(&judged)))));
+            let mut env = inputs::env_here(gate_log(&judged));
+            inputs::with_gate_script_sha256(&mut env, gate_script_sha256.as_deref());
+            bound.replace(Some((given, env)));
             (judged, base_check)
         };
         let ended = now_ms();
@@ -7397,6 +7405,7 @@ impl Judge {
             quarantined.replace(verdict.quarantined.clone());
             passed.replace(verdict.passed.clone());
             reused.replace(verdict.reused.clone());
+            verified_tests.replace(verdict.verified_tests.clone());
         }
         // The red check passed on this base before the candidate ran: main
         // of the source is green on it again, whatever the gate ended with
@@ -9069,10 +9078,19 @@ fn attach_gate_attestation(
     task_id: i64,
     record_value: &mut Value,
 ) -> Result<(), String> {
+    let has_contract = store
+        .task_contract_held(task_id)
+        .map_err(|error| error.to_string())?
+        .is_some();
     let Some(ctx) = store
         .task_signing_context(task_id)
         .map_err(|error| error.to_string())?
     else {
+        if has_contract {
+            return Err(format!(
+                "contracted task {task_id} lacks sealed handoff or D6 snapshots for gate attestation"
+            ));
+        }
         return Ok(());
     };
     let candidate_str = record_value
@@ -9099,24 +9117,16 @@ fn attach_gate_attestation(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let verifier_digest = match resolve_gate_verifier_digest(&record_value["inputs"]) {
-        Ok(vd) => Some(vd),
-        Err(error) if key_path.is_some() => return Err(error),
-        Err(_) => None,
-    };
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            format!("contracted task {task_id} requires SPAWN_GATE_SIGNING_KEY_FILE for gate attestation")
+        })?;
+    let verifier_digest =
+        resolve_gate_verifier_digest(&record_value["inputs"], &record_value["env"])?;
     record_value["handoff_digest"] = json!(ctx.handoff_digest.to_string());
     record_value["handoff_commit"] = json!(ctx.handoff.commit.as_str());
     record_value["verifier"] = json!(verifier);
-    if let Some(vd) = verifier_digest {
-        record_value["verifier_digest"] = json!(vd.to_string());
-    }
-    let Some(key_path) = key_path else {
-        return Ok(());
-    };
-    let verifier_digest = verifier_digest.ok_or_else(|| {
-        format!("task {task_id} gate attestation signing requires valid scenarios_sha256")
-    })?;
+    record_value["verifier_digest"] = json!(verifier_digest.to_string());
     let sig = sign_gate_attestation(&GateSigningRequest {
         store,
         d6_store,
@@ -9133,6 +9143,7 @@ fn attach_gate_attestation(
 
 pub(super) fn resolve_gate_verifier_digest(
     inputs: &Value,
+    env: &Value,
 ) -> Result<spawn_core::coord::Sha256, String> {
     let hex = inputs
         .get("scenarios_sha256")
@@ -9142,9 +9153,24 @@ pub(super) fn resolve_gate_verifier_digest(
         .ok_or_else(|| {
             "gate inputs missing scenarios_sha256 required for verifier_digest".to_string()
         })?;
-    format!("sha256:{hex}")
+    let scenarios_digest: spawn_core::coord::Sha256 = format!("sha256:{hex}")
         .parse()
-        .map_err(|error| format!("gate inputs invalid scenarios_sha256 {hex:?}: {error}"))
+        .map_err(|error| format!("gate inputs invalid scenarios_sha256 {hex:?}: {error}"))?;
+    let gate_hex = env
+        .get("gate_script_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "gate env missing gate_script_sha256 required for verifier_digest".to_string()
+        })?;
+    let gate_digest: spawn_core::coord::Sha256 = format!("sha256:{gate_hex}")
+        .parse()
+        .map_err(|error| format!("gate env invalid gate_script_sha256 {gate_hex:?}: {error}"))?;
+    let mut preimage = Vec::from(b"spawn-gate-verifier-v1".as_slice());
+    preimage.extend_from_slice(scenarios_digest.as_bytes());
+    preimage.extend_from_slice(gate_digest.as_bytes());
+    Ok(spawn_core::coord::Sha256::of(&preimage))
 }
 
 fn normalize_scenario_token(raw: &str) -> String {
@@ -9175,9 +9201,18 @@ fn matches_test_token(entry: &str, expected: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with("::"))
 }
 
+#[cfg(test)]
 pub(super) fn verify_gate_acceptance_evidence(
     acceptance: &[spawn_core::coord::Acceptance],
     record_value: &Value,
+) -> Result<(), String> {
+    verify_gate_acceptance_evidence_with_review(acceptance, record_value, false)
+}
+
+pub(super) fn verify_gate_acceptance_evidence_with_review(
+    acceptance: &[spawn_core::coord::Acceptance],
+    record_value: &Value,
+    has_signed_review: bool,
 ) -> Result<(), String> {
     use spawn_core::coord::Acceptance;
 
@@ -9190,10 +9225,6 @@ pub(super) fn verify_gate_acceptance_evidence(
     let mut excluded = collect_norm_set(record_value.get("quarantined"));
     excluded.extend(collect_norm_set(record_value.get("main_red_scenarios")));
     let passed: std::collections::BTreeSet<String> = collect_norm_set(record_value.get("passed"))
-        .difference(&excluded)
-        .cloned()
-        .collect();
-    let reused: std::collections::BTreeSet<String> = collect_norm_set(record_value.get("reused"))
         .difference(&excluded)
         .cloned()
         .collect();
@@ -9225,9 +9256,8 @@ pub(super) fn verify_gate_acceptance_evidence(
             }
             Acceptance::Scenario { name } => {
                 let norm = normalize_scenario_token(name.as_str());
-                let ok = passed.contains(&norm)
-                    || reused.contains(&norm)
-                    || task_scenario.as_deref() == Some(norm.as_str());
+                let ok =
+                    passed.contains(&norm) || task_scenario.as_deref() == Some(norm.as_str());
                 if !ok {
                     return Err(format!(
                         "gate verdict lacks executed Scenario({}) evidence",
@@ -9248,7 +9278,12 @@ pub(super) fn verify_gate_acceptance_evidence(
                 }
             }
             Acceptance::Review {} => {
-                return Err("machine gate cannot sign Review acceptance criterion".to_string());
+                if !has_signed_review {
+                    return Err(
+                        "contract requires independent signed Review acceptance before gate landing"
+                            .to_string(),
+                    );
+                }
             }
         }
     }
@@ -9340,7 +9375,25 @@ fn sign_gate_attestation(req: &GateSigningRequest<'_>) -> Result<String, String>
             req.verifier, req.ctx.producer
         ));
     }
-    verify_gate_acceptance_evidence(&req.ctx.held.contract.acceptance, req.record_value)?;
+    let needs_review = req
+        .ctx
+        .held
+        .contract
+        .acceptance
+        .iter()
+        .any(|item| matches!(item, spawn_core::coord::Acceptance::Review {}));
+    let has_signed_review = if needs_review {
+        req.store
+            .has_signed_review_for_handoff(task_id, &req.ctx.handoff_digest)
+            .map_err(|error| error.to_string())?
+    } else {
+        false
+    };
+    verify_gate_acceptance_evidence_with_review(
+        &req.ctx.held.contract.acceptance,
+        req.record_value,
+        has_signed_review,
+    )?;
     let key = crate::coord_store::keys::load_signing_key(req.key_path)?;
     let (judged_base, judged_base_tree) =
         resolve_judged_base(req.store, task_id, req.record_value)?;
@@ -9504,31 +9557,6 @@ fn format_hygiene_violations(violations: &[PreGateHygieneViolation]) -> String {
             shown.join("; ")
         ),
     }
-}
-
-fn is_pure_binary_asset(path: &spawn_core::coord::RepoPath) -> bool {
-    let Some(ext) = std::path::Path::new(path.as_str())
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-    else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "ico"
-            | "bmp"
-            | "woff"
-            | "woff2"
-            | "ttf"
-            | "otf"
-            | "eot"
-            | "pdf"
-    )
 }
 
 fn filter_impact_crates(
@@ -9739,7 +9767,8 @@ fn parse_git_diff_entry(
     if !matches!(status, "A" | "M") {
         return Err(format!("unsupported git diff status {status:?} at {path}"));
     }
-    let need_source = !is_documentation_path(&path) && !is_pure_binary_asset(&path);
+    let need_source =
+        !is_documentation_path(&path) && !spawn_core::coord::is_pure_binary_asset(&path);
     let (result_blob, source) = if need_source {
         let bytes = read_git_blob_capped(
             mirror_path,
@@ -9933,7 +9962,7 @@ fn try_pre_gate_contract_hygiene(
     let impacted = compute_d6_workspace_impact(cas, &cand_snap.tree.to_string(), &touched);
     let text_changes: Vec<spawn_core::coord::MerkleFileChange> = merkle_changes
         .iter()
-        .filter(|change| !is_pure_binary_asset(change.path()))
+        .filter(|change| !spawn_core::coord::is_pure_binary_asset(change.path()))
         .cloned()
         .collect();
     let production_sources = match crate::coord_store::keys::read_d6_production_sources(

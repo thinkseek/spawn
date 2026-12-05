@@ -818,3 +818,82 @@ test("blockers format active and stale main_red contexts in Chinese and English"
     "任务 #7 已退回修改：补测试",
   );
 });
+
+test("chain verification proof fields normalize 1-to-1 on features and mission graph", () => {
+  const proofHash = "sha256:" + "a".repeat(64);
+  const rootHash = "sha256:" + "b".repeat(64);
+  const map = normalizeFeatureMap({
+    missions: [
+      {
+        id: 7,
+        graph: {
+          relations_total: 2,
+          files_indexed: 3,
+          shared_files: {},
+          hierarchy_roots: ["dom"],
+          production_edges: 1,
+          excluded_test_edges: 2,
+          chain_verified_count: 1,
+          chain_pending_count: 1,
+          root_proof_hash: rootHash,
+        },
+        features: [
+          feature({
+            id: "leaf-a",
+            chain_verified: true,
+            chain_proof: {
+              kind: "verified",
+              proof_hash: proofHash,
+              base_commit: "1".repeat(40),
+              changed_files: ["src/a.rs"],
+              verified_children: [],
+              production_dependencies: [],
+              leaf_proofs: [
+                {
+                  task_id: 11,
+                  base_commit: "1".repeat(40),
+                  candidate_commit: "2".repeat(40),
+                  changed_files: ["src/a.rs"],
+                  contract_digest: "sha256:" + "c".repeat(64),
+                  handoff_digest: "sha256:" + "d".repeat(64),
+                  verifier_digest: null,
+                  gate_verdict: "accepted",
+                  attestation_kind: "gate",
+                  attested_by: "gate-1",
+                  has_signature: true,
+                  proof_hash: proofHash,
+                },
+              ],
+            },
+          }),
+          feature({
+            id: "dom",
+            kind: "domain",
+            chain_verified: false,
+            chain_proof: {
+              kind: "pending",
+              reason: "waiting on child chain proofs: leaf-b",
+              missing_children: ["leaf-b"],
+              unverified_dependencies: [],
+              partial_leaf_proofs: [],
+              production_dependencies: [],
+            },
+          }),
+        ],
+      },
+    ],
+  });
+  const m = map.missions[0];
+  assert.equal(m.graph.production_edges, 1);
+  assert.equal(m.graph.excluded_test_edges, 2);
+  assert.equal(m.graph.chain_verified_count, 1);
+  assert.equal(m.graph.chain_pending_count, 1);
+  assert.equal(m.graph.root_proof_hash, rootHash);
+  assert.equal(m.features[0].chain_verified, true);
+  assert.equal(m.features[0].chain_proof?.kind, "verified");
+  assert.equal(m.features[0].chain_proof?.proof_hash, proofHash);
+  assert.equal(m.features[0].chain_proof?.leaf_proofs.length, 1);
+  assert.equal(m.features[1].chain_verified, false);
+  assert.equal(m.features[1].chain_proof?.kind, "pending");
+  assert.deepEqual(m.features[1].chain_proof?.missing_children, ["leaf-b"]);
+});

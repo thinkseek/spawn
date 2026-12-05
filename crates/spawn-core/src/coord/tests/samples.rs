@@ -95,6 +95,7 @@ pub(super) fn contract() -> TaskContract {
             bundle: sha("bundle mission 7 through 918211"),
             through_event: 918_211,
         },
+        split_from: None,
     }
 }
 

@@ -520,6 +520,9 @@ fn setup_reported_review_task(
         1,
         &[lease(&format!("src/task_{seed}.rs"), Exclusive)],
     );
+    c.acceptance =
+        spawn_core::coord::NonEmpty::new(vec![spawn_core::coord::Acceptance::Review {}])
+            .expect("review acceptance");
     let suffix = char::from_digit(seed, 10).expect("digit");
     let h_char = char::from_digit(seed + 2, 10).expect("digit");
     c.base.commit = CommitId::new(suffix.to_string().repeat(40)).expect("base");
@@ -608,9 +611,12 @@ fn spawn_task_review_binds_handoff_digest_and_legacy_review_is_unverified() {
             },
         )
         .expect("attributed signed review");
-    store
-        .task_review(t_legacy, true, "", None)
-        .expect("legacy unattributed review");
+    assert!(
+        store
+            .task_review(t_legacy, true, "", None)
+            .is_err(),
+        "unsigned legacy review on contracted task must be refused by SQL"
+    );
 
     let evs = store
         .task_chain_evidences(&[t_signed, t_legacy])
@@ -624,7 +630,7 @@ fn spawn_task_review_binds_handoff_digest_and_legacy_review_is_unverified() {
         }
     );
     assert_eq!(
-        evs[1].as_ref().expect("legacy").acceptance,
+        evs[1].as_ref().expect("unreviewed").acceptance,
         TaskAcceptanceEvidence::Unverified
     );
 }
@@ -788,4 +794,132 @@ fn task_chain_evidences_links_multi_wave_advanced_gate_base() {
         ev2.acceptance,
         TaskAcceptanceEvidence::Gate { .. }
     ));
+}
+
+#[test]
+fn chain_evidences_combines_gate_and_review_and_checks_signed_handoff_review() {
+    let (store, _schema) = store("coord_reads_gate_and_review");
+    let m = store
+        .mission_add("gated review chain", &json!([SOURCE]), "human")
+        .expect("mission");
+    store
+        .mission_configure(m, Some("/bin/true"), "review", None, None)
+        .expect("review mode with gate");
+    let t = task(&store, m, "mixed-worker");
+    let mut c = contract(t, m, SOURCE, 1, &[lease("src/mix.rs", Exclusive)]);
+    c.base.commit = CommitId::new("a".repeat(40)).expect("base");
+    c.base.snapshot = Sha256::of(b"mix-base");
+    store.task_contract(&c).expect("contracted");
+    store.task_delivered(t, 1).expect("delivered");
+    let mut h = packet(t, &c);
+    h.commit = CommitId::new("b".repeat(40)).expect("handoff commit");
+    let h_digest = h.digest().expect("handoff digest");
+    assert!(store.task_reported_handoff(&h).expect("reported"));
+
+    let merge_commit = "c".repeat(40);
+    record_gate_chain_snapshots(&store, &c.base, &h.commit, &merge_commit);
+
+    assert!(
+        !store
+            .has_signed_review_for_handoff(t, &h_digest, "agent_worker_mixed_worker")
+            .expect("no review yet")
+    );
+    let rev_sig = "R".repeat(86);
+    store
+        .task_review_attributed(
+            t,
+            true,
+            "",
+            None,
+            ReviewAttribution {
+                by: "human-reviewer",
+                handoff_digest: Some(&h_digest.to_string()),
+                attestation_signature: Some(&rev_sig),
+            },
+        )
+        .expect("signed review recorded");
+    assert!(
+        store
+            .has_signed_review_for_handoff(t, &h_digest, "other-producer")
+            .expect("signed review present")
+    );
+    assert!(
+        !store
+            .has_signed_review_for_handoff(t, &h_digest, " HUMAN-REVIEWER ")
+            .expect("self-review excluded")
+    );
+
+    let ctx = store.task_signing_context(t).expect("ctx query").expect("ctx");
+    let gate_sig = "G".repeat(86);
+    let verifier_digest = Sha256::of(b"mix-harness");
+    let mut gate_rec = json!({
+        "type": "task.gated",
+        "id": t,
+        "verdict": "accepted",
+        "revision": ctx.revisions,
+        "base": c.base.commit.as_str(),
+        "candidate": merge_commit,
+        "handoff_commit": h.commit.as_str(),
+        "handoff_digest": h_digest.to_string(),
+        "verifier": "gate-mix",
+        "verifier_digest": verifier_digest.to_string(),
+    });
+    let expected_gate_digest =
+        evidence_record_digest("task.gated", &gate_rec).expect("gate digest");
+    gate_rec["attestation_signature"] = json!(gate_sig);
+    store.integrator_record(&gate_rec).expect("gate recorded");
+
+    let ev = store.task_chain_evidence(t).expect("query").expect("evidence");
+    assert!(matches!(
+        ev.acceptance,
+        TaskAcceptanceEvidence::GateAndReview {
+            ref verifier,
+            verifier_digest: vd,
+            gate_evidence_digest: ged,
+            ref gate_signature,
+            ref reviewer,
+            ref review_signature,
+            ..
+        } if verifier == "gate-mix"
+            && vd == verifier_digest
+            && ged == expected_gate_digest
+            && gate_signature == &gate_sig
+            && reviewer == "human-reviewer"
+            && review_signature == &rev_sig
+    ));
+}
+
+#[test]
+fn contracted_task_refuses_unsigned_gate_record_and_landing_bound() {
+    let (store, schema) = store("coord_reads_unsigned_gate");
+    let mut client = admin(&schema);
+    let m = store
+        .mission_add("strict gate", &json!([SOURCE]), "human")
+        .expect("mission");
+    store
+        .mission_configure(m, Some("/bin/true"), "gate", None, None)
+        .expect("gate mode");
+    let t = setup_reported_review_task(&store, m, "unsigned-gate", 1);
+
+    let unsigned = store.integrator_record(&json!({
+        "type": "task.gated",
+        "id": t,
+        "verdict": "accepted",
+        "revision": 0,
+        "base": "1".repeat(40),
+        "candidate": "3".repeat(40),
+        "metric": "1.0",
+    }));
+    assert!(
+        unsigned.is_err(),
+        "contracted task cannot accept unsigned task.gated: {unsigned:?}"
+    );
+    let bound: bool = client
+        .query_one(
+            "select spawn_task_landing_bound($1, $2)",
+            &[&"spawn", &t],
+        )
+        .expect("landing bound check")
+        .get(0);
+    assert!(!bound, "unsigned contracted task must never be landing-bound");
 }

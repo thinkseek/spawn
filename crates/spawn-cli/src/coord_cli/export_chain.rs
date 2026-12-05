@@ -149,6 +149,27 @@ fn attestation_for(evidence: &TaskChainEvidence) -> Result<ChainAttestation, Str
             signature: Text::new(signature)
                 .map_err(|error| format!("task {task} review signature: {error}"))?,
         }),
+        TaskAcceptanceEvidence::GateAndReview {
+            verifier,
+            verifier_digest,
+            gate_evidence_digest,
+            gate_signature,
+            reviewer,
+            review_evidence_digest,
+            review_signature,
+        } => Ok(ChainAttestation::GateAndReview {
+            verifier: Text::new(verifier)
+                .map_err(|error| format!("task {task} verifier {verifier:?}: {error}"))?,
+            verifier_digest: *verifier_digest,
+            gate_evidence_digest: *gate_evidence_digest,
+            gate_signature: Text::new(gate_signature)
+                .map_err(|error| format!("task {task} gate signature: {error}"))?,
+            reviewer: Text::new(reviewer)
+                .map_err(|error| format!("task {task} reviewer {reviewer:?}: {error}"))?,
+            review_evidence_digest: *review_evidence_digest,
+            review_signature: Text::new(review_signature)
+                .map_err(|error| format!("task {task} review signature: {error}"))?,
+        }),
     }
 }
 
@@ -266,8 +287,9 @@ mod tests {
 
     use spawn_core::coord::{
         Acceptance, AttestationKind, AttestationStatement, Canonical, ChainViolation, ContextRef,
-        FileLockLease, HandoffPacket, LeaseMode, LeasePath, Outcome, RepoPath, TaskContract,
-        TrustPolicy, attestation_statement_bytes, merkle_changes_digest, verify_chain,
+        FileLockLease, HandoffPacket, LeaseMode, LeasePath, Outcome, RepoPath,
+        ReviewAttestationStatement, TaskContract, TrustPolicy, attestation_statement_bytes,
+        merkle_changes_digest, review_attestation_statement_bytes, verify_chain,
     };
     use spawn_core::id::CommitId;
     use spawn_node_proto::SigningKey;
@@ -336,6 +358,7 @@ mod tests {
                 bundle: Sha256::of(b"bundle"),
                 through_event: task,
             },
+            split_from: None,
         };
         let contract_digest = contract.digest().expect("contract digest");
         let handoff = HandoffPacket {
@@ -617,5 +640,80 @@ mod tests {
                 2
             );
         }
+    }
+
+    #[test]
+    fn build_bundle_gate_and_review_verifies() {
+        let gate_key = test_signing_key(8);
+        let review_key = test_signing_key(9);
+        let vd = Sha256::of(b"gate-bin");
+        let mut trust = TrustPolicy::default();
+        trust.insert_gate_key("gate-runner-1", gate_key.public_key().0);
+        trust.insert_gate_verifier_digest("gate-runner-1", vd);
+        trust.insert_review_key("reviewer-1", review_key.public_key().0);
+        let acc = NonEmpty::new(vec![
+            Acceptance::Check {
+                name: Text::new("tests").expect("check"),
+            },
+            Acceptance::Review {},
+        ])
+        .expect("acc");
+        let src_bytes = b"pub fn mixed() {}\n";
+        let merkle = vec![MerkleFileChange::Added {
+            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
+            result_blob: Sha256::of(src_bytes),
+        }];
+        let src = vec![ProductionSource {
+            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
+            content: String::from_utf8_lossy(src_bytes).into_owned(),
+        }];
+        let mut ev = sample_evidence(
+            1,
+            &"a".repeat(40),
+            &"b".repeat(40),
+            Sha256::of(b"s0"),
+            Sha256::of(b"s1"),
+            "worker-1",
+            acc.clone(),
+        );
+        let gate_ed = Sha256::of(b"gated-1");
+        let gate_sig = sign_link_statement(
+            &gate_key,
+            &ev,
+            &merkle,
+            "gate-runner-1",
+            AttestationKind::Gate {
+                verifier_digest: vd,
+                evidence_digest: gate_ed,
+            },
+        );
+        let review_ed = Sha256::of(b"reviewed-1");
+        let rev_stmt = ReviewAttestationStatement {
+            contract: ev.held.digest,
+            handoff: ev.handoff_digest,
+            producer: Text::new(&ev.producer).expect("producer"),
+            handoff_ref: BaseRef {
+                commit: ev.handoff.commit.clone(),
+                snapshot: ev.handoff_snapshot,
+            },
+            acceptance: acc,
+            reviewer: Text::new("reviewer-1").expect("reviewer"),
+            evidence_digest: review_ed,
+        };
+        let rev_msg = review_attestation_statement_bytes(&rev_stmt).expect("rev msg");
+        let rev_sig = review_key.sign_b64u(&rev_msg);
+        ev.acceptance = TaskAcceptanceEvidence::GateAndReview {
+            verifier: "gate-runner-1".to_string(),
+            verifier_digest: vd,
+            gate_evidence_digest: gate_ed,
+            gate_signature: gate_sig,
+            reviewer: "reviewer-1".to_string(),
+            review_evidence_digest: review_ed,
+            review_signature: rev_sig,
+        };
+        let bundle = build_bundle(&[ev], &[merkle], &[src], BTreeMap::new()).expect("mixed bundle");
+        let receipt = verify_chain(&bundle, &trust, verify_ed25519_raw)
+            .expect("gate-and-review mixed bundle verifies");
+        assert_eq!(receipt.link_count, 1);
     }
 }

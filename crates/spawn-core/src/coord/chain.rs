@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use super::contract::{Acceptance, BaseRef, Invariant, TaskContract};
+use super::contract::{Acceptance, BaseRef, ContractSplitRef, Invariant, TaskContract};
 use super::digest::Sha256;
 use super::error::CoordError;
 use super::fission::{MAX_CHILDREN_PER_SPLIT, MAX_FISSION_DEPTH, lease_subset_of};
@@ -92,6 +92,24 @@ pub enum ChainAttestation {
         evidence_digest: Sha256,
         /// Unpadded base64url 64-byte Ed25519 signature over canonical [`AttestationStatement`].
         signature: Text<128>,
+    },
+    /// Verified by both an independent machine gate and an independent human/model reviewer
+    /// (for contracts combining machine criteria and `Acceptance::Review {}`).
+    GateAndReview {
+        /// Trusted machine gate verifier identity (`canonical_principal` must differ from `producer`).
+        verifier: Text<200>,
+        /// Digest of the gate script and scenarios that judged the candidate.
+        verifier_digest: Sha256,
+        /// Digest of the sealed `task.gated` record.
+        gate_evidence_digest: Sha256,
+        /// Unpadded base64url 64-byte Ed25519 signature over canonical [`AttestationStatement`].
+        gate_signature: Text<128>,
+        /// Independent reviewer identity (`canonical_principal` must differ from `producer`).
+        reviewer: Text<200>,
+        /// Digest of the sealed `task.reviewed` record.
+        review_evidence_digest: Sha256,
+        /// Unpadded base64url 64-byte Ed25519 signature over canonical [`ReviewAttestationStatement`].
+        review_signature: Text<128>,
     },
 }
 
@@ -235,6 +253,36 @@ impl Canonical for AttestationStatement {}
 /// Canonical `spawn-context-v1` bytes signed by a gate verifier or reviewer.
 pub fn attestation_statement_bytes(
     statement: &AttestationStatement,
+) -> Result<Vec<u8>, CoordError> {
+    statement.encode()
+}
+
+/// Canonical statement signed by an independent reviewer over a worker handoff
+/// for [`ChainAttestation::GateAndReview`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewAttestationStatement {
+    /// Canonical digest of the governing [`TaskContract`].
+    pub contract: Sha256,
+    /// Canonical digest of the sealed [`HandoffPacket`].
+    pub handoff: Sha256,
+    /// Producer identity bound under the reviewer signature to prevent post-sign mutation.
+    pub producer: Text<200>,
+    /// Sealed worker handoff baseline (`handoff.commit` + `handoff_snapshot`).
+    pub handoff_ref: BaseRef,
+    /// Contract acceptance criteria attested by this reviewer.
+    pub acceptance: NonEmpty<Vec<Acceptance>>,
+    /// Canonical reviewer identity signing this statement.
+    pub reviewer: Text<200>,
+    /// Digest of the sealed `task.reviewed` record.
+    pub evidence_digest: Sha256,
+}
+
+impl Canonical for ReviewAttestationStatement {}
+
+/// Canonical `spawn-context-v1` bytes signed by an independent reviewer over a handoff.
+pub fn review_attestation_statement_bytes(
+    statement: &ReviewAttestationStatement,
 ) -> Result<Vec<u8>, CoordError> {
     statement.encode()
 }
@@ -523,6 +571,38 @@ pub enum ChainViolation {
     MachineAcceptanceNotGated {
         /// Zero-based link index.
         index: usize,
+    },
+    /// Contract requires human/model `Review` acceptance without a valid review attestation.
+    ReviewAcceptanceNotReviewed {
+        /// Zero-based link index.
+        index: usize,
+    },
+    /// Same commit OID maps to two conflicting D6 snapshot digests within the chain.
+    SnapshotEquivocation {
+        /// Zero-based link index where the conflicting snapshot was observed.
+        index: usize,
+        /// Head role carrying the conflicting snapshot (`contract_base`, `judged_base`, `result`, `handoff`).
+        role: String,
+        /// Commit OID claimed across multiple snapshots.
+        commit: CommitId,
+        /// First D6 snapshot digest observed for `commit`.
+        first_snapshot: Sha256,
+        /// Second conflicting D6 snapshot digest observed for `commit`.
+        second_snapshot: Sha256,
+    },
+    /// Contract binds a parent `split_from`, but no matching `SplitEdge` proving the split is in the bundle.
+    MissingSplitProof {
+        /// Digest of the child contract naming `split_from`.
+        contract: Sha256,
+        /// Parent contract digest claimed by `split_from.parent_contract`.
+        parent_contract: Sha256,
+    },
+    /// `SplitEdge` and child `TaskContract::split_from` disagree on parent, depth, or allocated budget.
+    SplitParentRefMismatch {
+        /// Parent contract digest.
+        parent: Sha256,
+        /// Child contract digest.
+        child: Sha256,
     },
     /// Proof or bundle digest preimage failed canonical encoding.
     ProofEncoding {
@@ -901,8 +981,11 @@ where
         }
     }
 
-    let mut seen_heads = BTreeSet::new();
-    seen_heads.insert(seen_head_key(&bundle.anchor));
+    let mut seen_heads = BTreeMap::new();
+    seen_heads.insert(
+        bundle.anchor.commit.as_str().to_owned(),
+        bundle.anchor.snapshot,
+    );
     for (index, link) in bundle.links.iter().enumerate() {
         let continuity = LinkContinuity {
             prev_result: index.checked_sub(1).map(|prev| &bundle.links[prev].result),
@@ -917,7 +1000,7 @@ where
             &verify_ed25519,
             &mut violations,
         );
-        seen_heads.insert(seen_head_key(&link.result));
+        record_link_heads(index, link, &mut seen_heads, &mut violations);
     }
 
     verify_all_splits(&bundle.splits, &contracts, &mut violations);
@@ -950,13 +1033,69 @@ where
     })
 }
 
-fn seen_head_key(base: &BaseRef) -> (String, Sha256) {
-    (base.commit.as_str().to_owned(), base.snapshot)
+fn check_head_snapshot(
+    index: usize,
+    role: &str,
+    base: &BaseRef,
+    seen_heads: &BTreeMap<String, Sha256>,
+    violations: &mut Vec<ChainViolation>,
+) {
+    if let Some(&first_snapshot) = seen_heads.get(base.commit.as_str())
+        && first_snapshot != base.snapshot
+    {
+        violations.push(ChainViolation::SnapshotEquivocation {
+            index,
+            role: role.to_owned(),
+            commit: base.commit.clone(),
+            first_snapshot,
+            second_snapshot: base.snapshot,
+        });
+    }
+}
+
+fn record_head_snapshot(
+    index: usize,
+    role: &str,
+    base: &BaseRef,
+    seen_heads: &mut BTreeMap<String, Sha256>,
+    violations: &mut Vec<ChainViolation>,
+) {
+    match seen_heads.get(base.commit.as_str()) {
+        Some(&first_snapshot) if first_snapshot != base.snapshot => {
+            violations.push(ChainViolation::SnapshotEquivocation {
+                index,
+                role: role.to_owned(),
+                commit: base.commit.clone(),
+                first_snapshot,
+                second_snapshot: base.snapshot,
+            });
+        }
+        Some(_) => {}
+        None => {
+            seen_heads.insert(base.commit.as_str().to_owned(), base.snapshot);
+        }
+    }
+}
+
+fn record_link_heads(
+    index: usize,
+    link: &ChainLink,
+    seen_heads: &mut BTreeMap<String, Sha256>,
+    violations: &mut Vec<ChainViolation>,
+) {
+    record_head_snapshot(index, "result", &link.result, seen_heads, violations);
+    if let ResultMerge::Merged(binding) = &link.result_merge {
+        let handoff_ref = BaseRef {
+            commit: binding.handoff_commit.clone(),
+            snapshot: binding.handoff_snapshot,
+        };
+        record_head_snapshot(index, "handoff", &handoff_ref, seen_heads, violations);
+    }
 }
 
 struct LinkContinuity<'a> {
     prev_result: Option<&'a BaseRef>,
-    seen_heads: &'a BTreeSet<(String, Sha256)>,
+    seen_heads: &'a BTreeMap<String, Sha256>,
 }
 
 fn verify_link<F>(
@@ -1001,6 +1140,22 @@ fn verify_link_continuity(
     continuity: &LinkContinuity<'_>,
     violations: &mut Vec<ChainViolation>,
 ) {
+    check_head_snapshot(
+        index,
+        "contract_base",
+        &link.contract.base,
+        continuity.seen_heads,
+        violations,
+    );
+    if link.judged_base() != &link.contract.base {
+        check_head_snapshot(
+            index,
+            "judged_base",
+            link.judged_base(),
+            continuity.seen_heads,
+            violations,
+        );
+    }
     match continuity.prev_result {
         None => {
             if link.contract.base != *anchor {
@@ -1023,9 +1178,10 @@ fn verify_link_continuity(
                     expected_base: expected_base.clone(),
                     actual_base: link.judged_base().clone(),
                 });
-            } else if !continuity
+            } else if continuity
                 .seen_heads
-                .contains(&seen_head_key(&link.contract.base))
+                .get(link.contract.base.commit.as_str())
+                != Some(&link.contract.base.snapshot)
             {
                 violations.push(ChainViolation::BrokenChainLink {
                     index,
@@ -1075,7 +1231,10 @@ fn verify_merge_binding(index: usize, link: &ChainLink, violations: &mut Vec<Cha
             }
         }
         ResultMerge::Merged(binding) => {
-            if !matches!(link.attestation, ChainAttestation::Gate { .. }) {
+            if !matches!(
+                link.attestation,
+                ChainAttestation::Gate { .. } | ChainAttestation::GateAndReview { .. }
+            ) {
                 violations.push(invalid(
                     "merge candidate binding is valid only on a Gate attestation".to_string(),
                 ));
@@ -1304,7 +1463,7 @@ fn verify_production_sources(
                     actual,
                 });
             }
-        } else if !is_documentation_path(path) {
+        } else if !is_documentation_path(path) && !is_pure_binary_asset(path) {
             violations.push(ChainViolation::MissingProductionSource {
                 index,
                 path: path.clone(),
@@ -1425,6 +1584,108 @@ struct SignedAttestationCheck<'a> {
     handoff_digest: Option<Sha256>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn verify_gate_portion<F>(
+    index: usize,
+    link: &ChainLink,
+    verifier: &Text<200>,
+    verifier_digest: &Sha256,
+    evidence_digest: &Sha256,
+    signature: &Text<128>,
+    contract_digest: Option<Sha256>,
+    handoff_digest: Option<Sha256>,
+    trust: &TrustPolicy,
+    verify_ed25519: &F,
+    violations: &mut Vec<ChainViolation>,
+) where
+    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
+{
+    if !trust.is_trusted_verifier_digest(verifier.as_str(), verifier_digest) {
+        violations.push(ChainViolation::UntrustedVerifierDigest {
+            index,
+            verifier: verifier.clone(),
+            verifier_digest: *verifier_digest,
+        });
+    }
+    let check = SignedAttestationCheck {
+        link,
+        role: PrincipalRole::Verifier,
+        signer: verifier,
+        signature,
+        kind: AttestationKind::Gate {
+            verifier_digest: *verifier_digest,
+            evidence_digest: *evidence_digest,
+        },
+        contract_digest,
+        handoff_digest,
+    };
+    verify_signed_statement(index, &check, trust, verify_ed25519, violations);
+}
+
+fn handoff_ref_for_link(link: &ChainLink) -> BaseRef {
+    match &link.result_merge {
+        ResultMerge::Merged(binding) => BaseRef {
+            commit: binding.handoff_commit.clone(),
+            snapshot: binding.handoff_snapshot,
+        },
+        ResultMerge::Direct {} | ResultMerge::Rebased { .. } => link.result.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_signed_review_statement<F>(
+    index: usize,
+    link: &ChainLink,
+    reviewer: &Text<200>,
+    evidence_digest: Sha256,
+    signature: &Text<128>,
+    contract_digest: Option<Sha256>,
+    handoff_digest: Option<Sha256>,
+    trust: &TrustPolicy,
+    verify_ed25519: &F,
+    violations: &mut Vec<ChainViolation>,
+) where
+    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
+{
+    let Some((signer_pk, sig_bytes)) = verify_signer_and_decode_sig(
+        index,
+        &link.producer,
+        PrincipalRole::Reviewer,
+        reviewer,
+        signature,
+        trust,
+        violations,
+    ) else {
+        return;
+    };
+    let (Some(contract), Some(handoff)) = (contract_digest, handoff_digest) else {
+        return;
+    };
+    let statement = ReviewAttestationStatement {
+        contract,
+        handoff,
+        producer: link.producer.clone(),
+        handoff_ref: handoff_ref_for_link(link),
+        acceptance: link.contract.acceptance.clone(),
+        reviewer: reviewer.clone(),
+        evidence_digest,
+    };
+    let Ok(message) = review_attestation_statement_bytes(&statement) else {
+        violations.push(ChainViolation::ProofEncoding {
+            index,
+            reason: "review attestation statement exceeds canonical cap".to_string(),
+        });
+        return;
+    };
+    if !verify_ed25519(signer_pk, &message, &sig_bytes) {
+        violations.push(ChainViolation::InvalidAttestationSignature {
+            index,
+            role: PrincipalRole::Reviewer,
+            identity: reviewer.clone(),
+        });
+    }
+}
+
 fn verify_attestation<F>(
     index: usize,
     link: &ChainLink,
@@ -1443,6 +1704,16 @@ fn verify_attestation<F>(
             identity: link.producer.clone(),
         });
     }
+    let has_machine = link
+        .contract
+        .acceptance
+        .iter()
+        .any(|item| !matches!(item, Acceptance::Review {}));
+    let has_review = link
+        .contract
+        .acceptance
+        .iter()
+        .any(|item| matches!(item, Acceptance::Review {}));
     match &link.attestation {
         ChainAttestation::Unverified {} => {
             violations.push(ChainViolation::MissingIndependentVerification { index });
@@ -1453,38 +1724,29 @@ fn verify_attestation<F>(
             evidence_digest,
             signature,
         } => {
-            if !trust.is_trusted_verifier_digest(verifier.as_str(), verifier_digest) {
-                violations.push(ChainViolation::UntrustedVerifierDigest {
-                    index,
-                    verifier: verifier.clone(),
-                    verifier_digest: *verifier_digest,
-                });
+            if has_review {
+                violations.push(ChainViolation::ReviewAcceptanceNotReviewed { index });
             }
-            let check = SignedAttestationCheck {
+            verify_gate_portion(
+                index,
                 link,
-                role: PrincipalRole::Verifier,
-                signer: verifier,
+                verifier,
+                verifier_digest,
+                evidence_digest,
                 signature,
-                kind: AttestationKind::Gate {
-                    verifier_digest: *verifier_digest,
-                    evidence_digest: *evidence_digest,
-                },
                 contract_digest,
                 handoff_digest,
-            };
-            verify_signed_statement(index, &check, trust, verify_ed25519, violations);
+                trust,
+                verify_ed25519,
+                violations,
+            );
         }
         ChainAttestation::Review {
             reviewer,
             evidence_digest,
             signature,
         } => {
-            if link
-                .contract
-                .acceptance
-                .iter()
-                .any(|item| !matches!(item, Acceptance::Review {}))
-            {
+            if has_machine {
                 violations.push(ChainViolation::MachineAcceptanceNotGated { index });
             }
             let check = SignedAttestationCheck {
@@ -1500,7 +1762,97 @@ fn verify_attestation<F>(
             };
             verify_signed_statement(index, &check, trust, verify_ed25519, violations);
         }
+        ChainAttestation::GateAndReview {
+            verifier,
+            verifier_digest,
+            gate_evidence_digest,
+            gate_signature,
+            reviewer,
+            review_evidence_digest,
+            review_signature,
+        } => {
+            verify_gate_portion(
+                index,
+                link,
+                verifier,
+                verifier_digest,
+                gate_evidence_digest,
+                gate_signature,
+                contract_digest,
+                handoff_digest,
+                trust,
+                verify_ed25519,
+                violations,
+            );
+            verify_signed_review_statement(
+                index,
+                link,
+                reviewer,
+                *review_evidence_digest,
+                review_signature,
+                contract_digest,
+                handoff_digest,
+                trust,
+                verify_ed25519,
+                violations,
+            );
+        }
     }
+}
+
+fn verify_signer_and_decode_sig<'a>(
+    index: usize,
+    producer: &Text<200>,
+    role: PrincipalRole,
+    signer: &Text<200>,
+    signature: &Text<128>,
+    trust: &'a TrustPolicy,
+    violations: &mut Vec<ChainViolation>,
+) -> Option<(&'a [u8; 32], [u8; 64])> {
+    if !is_valid_principal_identity(signer.as_str()) {
+        violations.push(ChainViolation::InvalidPrincipalIdentity {
+            index,
+            role,
+            identity: signer.clone(),
+        });
+    }
+    if canonical_principal(signer.as_str()) == canonical_principal(producer.as_str()) {
+        violations.push(ChainViolation::SelfVerification {
+            index,
+            producer: producer.clone(),
+        });
+    }
+    let trusted_map = match role {
+        PrincipalRole::Verifier => &trust.gate_keys,
+        PrincipalRole::Reviewer => &trust.review_keys,
+        PrincipalRole::Producer => &trust.producer_keys,
+    };
+    let Some(signer_pk) = TrustPolicy::lookup_key(trusted_map, signer.as_str()) else {
+        violations.push(ChainViolation::UntrustedAttestationSigner {
+            index,
+            role,
+            identity: signer.clone(),
+        });
+        return None;
+    };
+    if let Some(producer_pk) = TrustPolicy::lookup_key(&trust.producer_keys, producer.as_str())
+        && producer_pk == signer_pk
+    {
+        violations.push(ChainViolation::SelfVerification {
+            index,
+            producer: producer.clone(),
+        });
+        return None;
+    }
+    let Some(sig_bytes) = decode_b64u_64(signature.as_str()) else {
+        violations.push(ChainViolation::InvalidAttestationSignature {
+            index,
+            role,
+            identity: signer.clone(),
+        });
+        return None;
+    };
+    Some((signer_pk, sig_bytes))
 }
 
 fn verify_signed_statement<F>(
@@ -1512,50 +1864,15 @@ fn verify_signed_statement<F>(
 ) where
     F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
 {
-    if !is_valid_principal_identity(check.signer.as_str()) {
-        violations.push(ChainViolation::InvalidPrincipalIdentity {
-            index,
-            role: check.role,
-            identity: check.signer.clone(),
-        });
-    }
-    if canonical_principal(check.signer.as_str())
-        == canonical_principal(check.link.producer.as_str())
-    {
-        violations.push(ChainViolation::SelfVerification {
-            index,
-            producer: check.link.producer.clone(),
-        });
-    }
-    let trusted_map = match check.role {
-        PrincipalRole::Verifier => &trust.gate_keys,
-        PrincipalRole::Reviewer => &trust.review_keys,
-        PrincipalRole::Producer => &trust.producer_keys,
-    };
-    let Some(signer_pk) = TrustPolicy::lookup_key(trusted_map, check.signer.as_str()) else {
-        violations.push(ChainViolation::UntrustedAttestationSigner {
-            index,
-            role: check.role,
-            identity: check.signer.clone(),
-        });
-        return;
-    };
-    if let Some(producer_pk) =
-        TrustPolicy::lookup_key(&trust.producer_keys, check.link.producer.as_str())
-        && producer_pk == signer_pk
-    {
-        violations.push(ChainViolation::SelfVerification {
-            index,
-            producer: check.link.producer.clone(),
-        });
-        return;
-    }
-    let Some(sig_bytes) = decode_b64u_64(check.signature.as_str()) else {
-        violations.push(ChainViolation::InvalidAttestationSignature {
-            index,
-            role: check.role,
-            identity: check.signer.clone(),
-        });
+    let Some((signer_pk, sig_bytes)) = verify_signer_and_decode_sig(
+        index,
+        &check.link.producer,
+        check.role,
+        check.signer,
+        check.signature,
+        trust,
+        violations,
+    ) else {
         return;
     };
     let (Some(contract), Some(handoff)) = (check.contract_digest, check.handoff_digest) else {
@@ -1626,6 +1943,55 @@ fn decode_b64u_64(raw: &str) -> Option<[u8; 64]> {
     Some(out)
 }
 
+fn contract_matches_split_edge(
+    child_digest: Sha256,
+    split_ref: &ContractSplitRef,
+    edge: &SplitEdge,
+) -> bool {
+    let Some(pos) = edge.children.iter().position(|child| *child == child_digest) else {
+        return false;
+    };
+    split_ref.allocated_budget > 0
+        && split_ref.parent_depth == edge.parent_depth
+        && split_ref.parent_budget == edge.parent_budget
+        && edge.child_budgets.get(pos).copied() == Some(split_ref.allocated_budget)
+}
+
+fn verify_contract_split_refs(
+    contracts: &BTreeMap<Sha256, &TaskContract>,
+    split_by_parent: &BTreeMap<Sha256, &SplitEdge>,
+    mismatch_reported: &mut BTreeSet<(Sha256, Sha256)>,
+    violations: &mut Vec<ChainViolation>,
+) {
+    for (&contract_digest, &contract) in contracts {
+        let Some(split_ref) = &contract.split_from else {
+            continue;
+        };
+        let Some(edge) = split_by_parent.get(&split_ref.parent_contract) else {
+            violations.push(ChainViolation::MissingSplitProof {
+                contract: contract_digest,
+                parent_contract: split_ref.parent_contract,
+            });
+            continue;
+        };
+        if !edge.children.contains(&contract_digest) {
+            violations.push(ChainViolation::MissingSplitProof {
+                contract: contract_digest,
+                parent_contract: split_ref.parent_contract,
+            });
+            continue;
+        }
+        if !contract_matches_split_edge(contract_digest, split_ref, edge)
+            && mismatch_reported.insert((split_ref.parent_contract, contract_digest))
+        {
+            violations.push(ChainViolation::SplitParentRefMismatch {
+                parent: split_ref.parent_contract,
+                child: contract_digest,
+            });
+        }
+    }
+}
+
 fn verify_all_splits(
     splits: &[SplitEdge],
     contracts: &BTreeMap<Sha256, &TaskContract>,
@@ -1633,12 +1999,24 @@ fn verify_all_splits(
 ) {
     let effective_depths = verify_split_graph(splits, violations);
     verify_split_budgets(splits, violations);
+    let mut split_by_parent: BTreeMap<Sha256, &SplitEdge> = BTreeMap::new();
+    for edge in splits {
+        split_by_parent.entry(edge.parent_contract).or_insert(edge);
+    }
+    let mut mismatch_reported = BTreeSet::new();
+    verify_contract_split_refs(contracts, &split_by_parent, &mut mismatch_reported, violations);
     for edge in splits {
         let effective_depth = effective_depths
             .get(&edge.parent_contract)
             .copied()
             .unwrap_or(edge.parent_depth);
-        verify_split(edge, effective_depth, contracts, violations);
+        verify_split(
+            edge,
+            effective_depth,
+            contracts,
+            &mut mismatch_reported,
+            violations,
+        );
     }
 }
 
@@ -1814,6 +2192,7 @@ fn verify_split(
     edge: &SplitEdge,
     effective_depth: u8,
     contracts: &BTreeMap<Sha256, &TaskContract>,
+    mismatch_reported: &mut BTreeSet<(Sha256, Sha256)>,
     violations: &mut Vec<ChainViolation>,
 ) {
     let Some(&parent) = contracts.get(&edge.parent_contract) else {
@@ -1862,16 +2241,28 @@ fn verify_split(
         }
     }
 
-    verify_split_children(edge.parent_contract, parent, &resolved, violations);
+    verify_split_children(edge, parent, &resolved, mismatch_reported, violations);
 }
 
 fn verify_split_children(
-    parent_digest: Sha256,
+    edge: &SplitEdge,
     parent: &TaskContract,
     resolved: &[(Sha256, &TaskContract)],
+    mismatch_reported: &mut BTreeSet<(Sha256, Sha256)>,
     violations: &mut Vec<ChainViolation>,
 ) {
+    let parent_digest = edge.parent_contract;
     for &(child_digest, child) in resolved {
+        let matches_edge = child.split_from.as_ref().is_some_and(|split_ref| {
+            split_ref.parent_contract == parent_digest
+                && contract_matches_split_edge(child_digest, split_ref, edge)
+        });
+        if !matches_edge && mismatch_reported.insert((parent_digest, child_digest)) {
+            violations.push(ChainViolation::SplitParentRefMismatch {
+                parent: parent_digest,
+                child: child_digest,
+            });
+        }
         if child.leases.is_empty() {
             violations.push(ChainViolation::EmptyChildScope {
                 parent: parent_digest,
@@ -2007,6 +2398,34 @@ pub fn is_documentation_path(path: &RepoPath) -> bool {
                 "md" | "markdown" | "txt" | "rst" | "adoc"
             )
         })
+}
+
+/// Whether `path` is a known non-UTF-8 binary asset exempt from UTF-8
+/// `touched_production_sources` snapshots (still hash-verified in Merkle diffs
+/// and scope-checked against contract leases).
+pub fn is_pure_binary_asset(path: &RepoPath) -> bool {
+    let Some(ext) = std::path::Path::new(path.as_str())
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+    else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "bmp"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+            | "pdf"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

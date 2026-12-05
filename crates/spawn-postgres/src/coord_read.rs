@@ -319,6 +319,23 @@ pub enum TaskAcceptanceEvidence {
         /// Unpadded base64url Ed25519 signature (`attestation_signature`).
         signature: String,
     },
+    /// Accepted by both a signed gate and a signed reviewer for a mixed contract.
+    GateAndReview {
+        /// Verifier identity (`verifier`).
+        verifier: String,
+        /// Digest of the gate script and scenarios (`verifier_digest`).
+        verifier_digest: Sha256,
+        /// Canonical JSON digest of `task.gated` via [`evidence_record_digest`].
+        gate_evidence_digest: Sha256,
+        /// Unpadded base64url Ed25519 gate signature (`attestation_signature`).
+        gate_signature: String,
+        /// Independent reviewer identity (`by`).
+        reviewer: String,
+        /// Canonical JSON digest of `task.reviewed` via [`evidence_record_digest`].
+        review_evidence_digest: Sha256,
+        /// Unpadded base64url Ed25519 review signature (`attestation_signature`).
+        review_signature: String,
+    },
 }
 
 /// Complete persisted coordination evidence for one task assembled in a
@@ -378,6 +395,8 @@ pub struct TaskSigningContext {
     pub handoff_snapshot: Sha256,
     /// D6 root tree digest matching `handoff.commit`.
     pub handoff_tree: String,
+    /// Whether the task's mission enforces a gate (`mission_missions.gate is not null`).
+    pub has_mission_gate: bool,
 }
 
 /// Canonical digest of a control evidence record (`task.gated` / `task.reviewed`),
@@ -613,6 +632,49 @@ impl PostgresStore {
         Ok(results.pop().flatten())
     }
 
+    /// Whether `task` has a signed post-report acceptance review (`task.reviewed`
+    /// with `accepted = true` and `session_seq > reported_seq`) bound to
+    /// `handoff_digest` from a reviewer distinct from `producer`.
+    pub fn has_signed_review_for_handoff(
+        &self,
+        task: i64,
+        handoff_digest: &Sha256,
+        producer: &str,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.lock();
+        let mut tx = client
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .map_err(|error| crate::backend(&error))?;
+        let Some(base) = read_task_base_tx(&mut tx, task)? else {
+            return Ok(false);
+        };
+        if base.handoff_digest != *handoff_digest {
+            return Ok(false);
+        }
+        let task_text = task.to_string();
+        let handoff_text = handoff_digest.to_string();
+        let Some(row) = tx
+            .query_opt(
+                TASK_CHAIN_REVIEWED,
+                &[&task_text, &base.reported_seq, &handoff_text],
+            )
+            .map_err(|error| crate::backend(&error))?
+        else {
+            return Ok(false);
+        };
+        let record: Value = row.get(0);
+        let Some(reviewer) = trimmed_field(&record, "by") else {
+            return Ok(false);
+        };
+        if trimmed_field(&record, "attestation_signature").is_none() {
+            return Ok(false);
+        }
+        Ok(!reviewer.trim().eq_ignore_ascii_case(producer.trim()))
+    }
+
     /// Assemble [`TaskChainEvidence`] for all `tasks` in a single `REPEATABLE READ`
     /// read-only PostgreSQL transaction so multi-link exports see one consistent
     /// snapshot across contracts, handoffs, verdicts, and D6 trees.
@@ -665,6 +727,7 @@ impl PostgresStore {
             handoff: base.handoff,
             handoff_snapshot: base.handoff_snap.id,
             handoff_tree: base.handoff_snap.tree,
+            has_mission_gate: base.has_mission_gate,
         }))
     }
 }
@@ -687,6 +750,7 @@ struct TaskBaseTx {
     handoff_digest: Sha256,
     handoff: HandoffPacket,
     handoff_snap: SnapshotMeta,
+    has_mission_gate: bool,
 }
 
 fn read_snapshot_tx(
@@ -788,13 +852,17 @@ fn read_task_base_tx(
     held.check(task).map_err(StoreError::Backend)?;
     let task_row = tx
         .query_opt(
-            "select agent_id, revisions from mission_tasks where id = $1",
+            "select k.agent_id, k.revisions, (m.gate is not null)
+               from mission_tasks k
+               join mission_missions m on m.id = k.mission_id
+              where k.id = $1",
             &[&task],
         )
         .map_err(|error| crate::backend(&error))?
         .ok_or_else(|| StoreError::Backend(format!("task {task} has no row in mission_tasks")))?;
     let producer: String = task_row.get(0);
     let revisions: i32 = task_row.get(1);
+    let has_mission_gate: bool = task_row.get(2);
     let task_text = task.to_string();
     let held_digest_text = held.digest.to_string();
     let Some(reported_row) = tx
@@ -842,6 +910,7 @@ fn read_task_base_tx(
         handoff_digest,
         handoff,
         handoff_snap,
+        has_mission_gate,
     }))
 }
 
@@ -962,31 +1031,58 @@ fn read_task_evidence_tx(
     let mut result_snapshot = base.handoff_snap.id;
     let mut result_tree = base.handoff_snap.tree.clone();
     let mut result_parents = base.handoff_snap.parents.clone();
-    let acceptance = if let Some(row) = tx
+    let gated = tx
         .query_opt(
             TASK_CHAIN_GATED,
             &[&task_text, &base.reported_seq, &handoff_digest_text],
         )
         .map_err(|error| crate::backend(&error))?
-        && let Some(resolved) = resolve_gate_acceptance_tx(tx, &base, &row.get::<_, Value>(0))?
-    {
-        judged_base = resolved.judged_base;
-        judged_base_tree = resolved.judged_base_tree;
-        result_commit = resolved.result_commit;
-        result_snapshot = resolved.result_snap.id;
-        result_tree = resolved.result_snap.tree;
-        result_parents = resolved.result_snap.parents;
-        resolved.acceptance
-    } else if let Some(row) = tx
+        .map(|row| resolve_gate_acceptance_tx(tx, &base, &row.get::<_, Value>(0)))
+        .transpose()?
+        .flatten();
+    let reviewed = tx
         .query_opt(
             TASK_CHAIN_REVIEWED,
             &[&task_text, &base.reported_seq, &handoff_digest_text],
         )
         .map_err(|error| crate::backend(&error))?
-    {
-        resolve_review_acceptance(&row.get::<_, Value>(0))?
-    } else {
-        TaskAcceptanceEvidence::Unverified
+        .map(|row| resolve_review_acceptance(&row.get::<_, Value>(0)))
+        .transpose()?;
+    let acceptance = match (gated, reviewed) {
+        (Some(resolved), maybe_review) => {
+            judged_base = resolved.judged_base;
+            judged_base_tree = resolved.judged_base_tree;
+            result_commit = resolved.result_commit;
+            result_snapshot = resolved.result_snap.id;
+            result_tree = resolved.result_snap.tree;
+            result_parents = resolved.result_snap.parents;
+            match (resolved.acceptance, maybe_review) {
+                (
+                    TaskAcceptanceEvidence::Gate {
+                        verifier,
+                        verifier_digest,
+                        evidence_digest: gate_evidence_digest,
+                        signature: gate_signature,
+                    },
+                    Some(TaskAcceptanceEvidence::Review {
+                        reviewer,
+                        evidence_digest: review_evidence_digest,
+                        signature: review_signature,
+                    }),
+                ) => TaskAcceptanceEvidence::GateAndReview {
+                    verifier,
+                    verifier_digest,
+                    gate_evidence_digest,
+                    gate_signature,
+                    reviewer,
+                    review_evidence_digest,
+                    review_signature,
+                },
+                (gate_acc, _) => gate_acc,
+            }
+        }
+        (None, Some(review_acc)) => review_acc,
+        (None, None) => TaskAcceptanceEvidence::Unverified,
     };
     Ok(Some(TaskChainEvidence {
         held: base.held,

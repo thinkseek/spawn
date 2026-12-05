@@ -6832,6 +6832,7 @@ fn hygiene_test_contract(
             bundle: Sha256::of(b"ctx"),
             through_event: 1,
         },
+        split_from: None,
     }
 }
 
@@ -6971,9 +6972,28 @@ fn verify_gate_acceptance_evidence_enforces_checks_scenarios_tests_and_quarantin
         "passed": ["check-tests.sh", "040.sh"],
         "verified_tests": ["coord::tests::chain::valid_leaf"],
         "inputs": { "scenarios_sha256": "a".repeat(64) },
+        "env": { "gate_script_sha256": "b".repeat(64) },
     });
     super::verify_gate_acceptance_evidence(&acceptance, &good).expect("valid verdict passes");
-    assert!(super::resolve_gate_verifier_digest(&good["inputs"]).is_ok());
+    let d1 = super::resolve_gate_verifier_digest(&good["inputs"], &good["env"])
+        .expect("verifier digest");
+    let d2 = super::resolve_gate_verifier_digest(
+        &good["inputs"],
+        &json!({ "gate_script_sha256": "c".repeat(64) }),
+    )
+    .expect("updated gate script digest");
+    assert_ne!(d1, d2, "gate.sh change must alter verifier_digest");
+
+    let reused_only = json!({
+        "verdict": "accepted",
+        "passed": ["check-tests.sh"],
+        "reused": ["040.sh"],
+        "verified_tests": ["coord::tests::chain::valid_leaf"],
+    });
+    assert!(
+        super::verify_gate_acceptance_evidence(&acceptance, &reused_only).is_err(),
+        "reused scenario from base cache must not satisfy Scenario acceptance"
+    );
 
     let quarantined = json!({
         "verdict": "accepted",
@@ -6999,7 +7019,10 @@ fn verify_gate_acceptance_evidence_enforces_checks_scenarios_tests_and_quarantin
 
     let rev = NonEmpty::new(vec![Acceptance::Review {}]).expect("rev");
     assert!(super::verify_gate_acceptance_evidence(&rev, &good).is_err());
-    assert!(super::resolve_gate_verifier_digest(&json!({"base": "abc"})).is_err());
+    super::verify_gate_acceptance_evidence_with_review(&rev, &good, true)
+        .expect("signed handoff review unblocks mixed/review gate acceptance");
+    assert!(super::resolve_gate_verifier_digest(&json!({"base": "abc"}), &good["env"]).is_err());
+    assert!(super::resolve_gate_verifier_digest(&good["inputs"], &json!({})).is_err());
 }
 
 #[test]

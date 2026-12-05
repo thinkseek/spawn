@@ -856,6 +856,229 @@ pub fn project(graph: &CodeGraph, registry: &FeatureRegistry) -> FeatureGraph {
     project_with(graph, &FeatureIndex::new(registry))
 }
 
+/// Whether `path` belongs to test, bench, or example sources (`tests/`, `test/`,
+/// `__tests__/`, `benches/`, `examples/`, `tests.rs`, `*_test.rs`, `*_tests.rs`,
+/// `*.test.*`, `*.spec.*`, `test_*.py`, `*_test.py`, `*_test.go`).
+pub fn is_test_only_path(path: &str) -> bool {
+    let trimmed = path.trim_start_matches("./");
+    if trimmed.split('/').any(|seg| {
+        matches!(
+            seg,
+            "tests" | "test" | "__tests__" | "benches" | "examples"
+        )
+    }) {
+        return true;
+    }
+    let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    name == "tests.rs"
+        || name.ends_with("_test.rs")
+        || name.ends_with("_tests.rs")
+        || name.ends_with("_test.py")
+        || (name.starts_with("test_") && (name.ends_with(".py") || name.ends_with(".pyi")))
+        || name.ends_with("_test.go")
+        || [
+            ".test.ts",
+            ".test.tsx",
+            ".spec.ts",
+            ".spec.tsx",
+            ".test.js",
+            ".test.jsx",
+            ".spec.js",
+            ".spec.jsx",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+fn is_prod_file(graph: &CodeGraph, path: &str) -> bool {
+    !is_test_only_path(path)
+        && graph
+            .files
+            .get(path)
+            .is_none_or(|info| info.class != FileClass::Test)
+}
+
+/// Filter `graph` down to strictly production files and `Scope::Prod` edges,
+/// returning `(production_graph, excluded_test_edges)`.
+pub fn production_code_graph(graph: &CodeGraph) -> (CodeGraph, usize) {
+    let files: BTreeMap<String, FileInfo> = graph
+        .files
+        .iter()
+        .filter(|(path, info)| info.class != FileClass::Test && !is_test_only_path(path))
+        .map(|(path, info)| (path.clone(), info.clone()))
+        .collect();
+    let edges: Vec<FileEdge> = graph
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.scope == Scope::Prod
+                && is_prod_file(graph, &edge.from)
+                && is_prod_file(graph, &edge.to)
+        })
+        .cloned()
+        .collect();
+    let excluded_test_edges = graph.edges.len().saturating_sub(edges.len());
+    (
+        CodeGraph {
+            units: graph.units.clone(),
+            edges,
+            files,
+            diagnostics: graph.diagnostics.clone(),
+            external_imports: graph.external_imports,
+        },
+        excluded_test_edges,
+    )
+}
+
+/// One directed production dependency edge between two features (`from` depends
+/// on `to`). `file_edges` counts non-structural production code edges backing it
+/// (`0` when declared solely in the registry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProductionFeatureEdge {
+    /// Dependent feature identifier.
+    pub from: String,
+    /// Dependency feature identifier (must be verified before `from`).
+    pub to: String,
+    /// Number of non-structural `Scope::Prod` file edges backing this dependency.
+    pub file_edges: usize,
+}
+
+/// Bottom-up execution wave schedule computed solely from production feature
+/// dependencies (all test-only edges excluded).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProductionDependencyTree {
+    /// Number of non-production / test edges excluded before planning waves.
+    pub excluded_test_edges: usize,
+    /// Deduplicated directed production feature dependency edges (`from -> to`).
+    pub edges: Vec<ProductionFeatureEdge>,
+    /// Topological waves ordered bottom-up: wave 0 has no unmet dependencies.
+    pub waves: Vec<Vec<String>>,
+    /// Any features involved in a remaining production dependency cycle.
+    pub cycle_nodes: Vec<String>,
+}
+
+/// Build the strict `ProductionOnly` feature dependency tree and bottom-up
+/// topological wave schedule from `graph` and `registry`, excluding all
+/// `Scope::Test` / `Scope::Build` / test-path edges.
+pub fn production_dependency_tree(
+    graph: &CodeGraph,
+    registry: &FeatureRegistry,
+) -> ProductionDependencyTree {
+    let (prod_graph, excluded_test_edges) = production_code_graph(graph);
+    let index = FeatureIndex::new(registry);
+    let mut edge_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+
+    for edge in &prod_graph.edges {
+        if edge.kind.is_structural() || edge.from == edge.to {
+            continue;
+        }
+        let from_owners = index.owners(&edge.from);
+        let to_owners = index.owners(&edge.to);
+        if from_owners.len() != 1 || to_owners.len() != 1 {
+            continue;
+        }
+        let Some(from_id) = from_owners.iter().next() else {
+            continue;
+        };
+        let Some(to_id) = to_owners.iter().next() else {
+            continue;
+        };
+        if from_id != to_id && !index.related(from_id, to_id) {
+            *edge_counts
+                .entry((from_id.clone(), to_id.clone()))
+                .or_insert(0) += 1;
+        }
+    }
+
+    for node in &registry.features {
+        for rel in &node.relations {
+            if rel.kind == RelationKind::DependsOn
+                && index.contains(&rel.target)
+                && node.id != rel.target
+            {
+                edge_counts
+                    .entry((node.id.clone(), rel.target.clone()))
+                    .or_insert(0);
+            }
+        }
+    }
+
+    let mut deps_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut reverse_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for node in &registry.features {
+        deps_of.entry(node.id.clone()).or_default();
+        reverse_deps.entry(node.id.clone()).or_default();
+    }
+    let edges: Vec<ProductionFeatureEdge> = edge_counts
+        .into_iter()
+        .map(|((from, to), file_edges)| {
+            deps_of.entry(from.clone()).or_default().insert(to.clone());
+            reverse_deps.entry(to.clone()).or_default().insert(from.clone());
+            ProductionFeatureEdge {
+                from,
+                to,
+                file_edges,
+            }
+        })
+        .collect();
+
+    let (waves, cycle_nodes) = schedule_bottom_up_waves(&deps_of, &reverse_deps);
+    ProductionDependencyTree {
+        excluded_test_edges,
+        edges,
+        waves,
+        cycle_nodes,
+    }
+}
+
+fn schedule_bottom_up_waves(
+    deps_of: &BTreeMap<String, BTreeSet<String>>,
+    reverse_deps: &BTreeMap<String, BTreeSet<String>>,
+) -> (Vec<Vec<String>>, Vec<String>) {
+    let mut in_degree: BTreeMap<String, usize> = deps_of
+        .iter()
+        .map(|(id, deps)| (id.clone(), deps.len()))
+        .collect();
+    let mut ready: BTreeSet<String> = in_degree
+        .iter()
+        .filter_map(|(id, &deg)| (deg == 0).then(|| id.clone()))
+        .collect();
+    let mut waves = Vec::new();
+    let mut placed = BTreeSet::new();
+
+    while !ready.is_empty() {
+        let wave: Vec<String> = ready.iter().cloned().collect();
+        ready.clear();
+        for id in &wave {
+            placed.insert(id.clone());
+        }
+        for id in &wave {
+            if let Some(dependents) = reverse_deps.get(id) {
+                for dep in dependents {
+                    if let Some(deg) = in_degree.get_mut(dep)
+                        && *deg > 0
+                    {
+                        *deg -= 1;
+                        if *deg == 0 && !placed.contains(dep) {
+                            ready.insert(dep.clone());
+                        }
+                    }
+                }
+            }
+        }
+        waves.push(wave);
+    }
+
+    let cycle_nodes: Vec<String> = deps_of
+        .keys()
+        .filter(|id| !placed.contains(*id))
+        .cloned()
+        .collect();
+    (waves, cycle_nodes)
+}
+
 fn project_with(graph: &CodeGraph, index: &FeatureIndex) -> FeatureGraph {
     let mut summary = ProjectionSummary {
         file_edges: graph.edges.len(),
@@ -2840,5 +3063,39 @@ mod tests {
         reg.features[0].files.clear();
         let clean = check_purity(&reg, Some(&code));
         assert!(clean.is_clean(), "{:?}", clean.findings);
+    }
+
+    #[test]
+    fn production_dependency_tree_excludes_test_edges_and_schedules_bottom_up() {
+        let reg = registry(&[
+            ("dom-x", None, &[], &[]),
+            ("cap-core", Some("dom-x"), &["crates/core/src/lib.rs", "crates/core/src/lib_tests.rs"], &[]),
+            ("cap-app", Some("dom-x"), &["crates/app/src/lib.rs"], &[]),
+        ]);
+        let code = graph(&[
+            ("crates/app/src/lib.rs", "crates/core/src/lib.rs", 1, Prod),
+            // Test-only reverse edges that must be excluded even if Scope were mislabeled.
+            ("crates/core/tests/it.rs", "crates/app/src/lib.rs", 2, Test),
+            ("crates/core/src/lib_tests.rs", "crates/app/src/lib.rs", 3, Prod),
+        ]);
+
+        let tree = production_dependency_tree(&code, &reg);
+        assert_eq!(tree.excluded_test_edges, 2);
+        assert!(tree.cycle_nodes.is_empty(), "{:?}", tree.cycle_nodes);
+        assert_eq!(
+            tree.edges,
+            vec![ProductionFeatureEdge {
+                from: "cap-app".to_string(),
+                to: "cap-core".to_string(),
+                file_edges: 1,
+            }]
+        );
+        assert_eq!(
+            tree.waves,
+            vec![
+                vec!["cap-core".to_string(), "dom-x".to_string()],
+                vec!["cap-app".to_string()],
+            ]
+        );
     }
 }

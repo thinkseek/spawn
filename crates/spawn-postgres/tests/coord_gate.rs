@@ -12,10 +12,10 @@
 
 use postgres::Client;
 use serde_json::json;
-use spawn_core::coord::FileLockLease;
 use spawn_core::coord::LeaseMode::{Exclusive, Shared};
+use spawn_core::coord::{Acceptance, FileLockLease, NonEmpty};
 use spawn_core::port::StoreError;
-use spawn_postgres::PostgresStore;
+use spawn_postgres::{PostgresStore, ReviewAttribution};
 
 mod common;
 use common::coord::{contract, lease, refusal, report};
@@ -46,7 +46,35 @@ fn hold(
     source: &str,
     leases: &[FileLockLease],
 ) -> Result<i64, StoreError> {
-    store.task_contract(&contract(task, mission, source, 1, leases))
+    let mut c = contract(task, mission, source, 1, leases);
+    c.acceptance = NonEmpty::new(vec![Acceptance::Review {}]).expect("review acceptance");
+    store.task_contract(&c)
+}
+
+/// Accept an already-reported task using signed attribution when contracted.
+fn accept_reported(store: &PostgresStore, task: i64) {
+    if let Some(held) = store.task_contract_held(task).expect("contract") {
+        let handoff_digest = common::coord::sealed(task, &held.contract)
+            .digest()
+            .expect("handoff digest")
+            .to_string();
+        let sig = "R".repeat(86);
+        store
+            .task_review_attributed(
+                task,
+                true,
+                "",
+                None,
+                ReviewAttribution {
+                    by: "human-reviewer",
+                    handoff_digest: Some(&handoff_digest),
+                    attestation_signature: Some(&sig),
+                },
+            )
+            .expect("accept contracted");
+    } else {
+        store.task_review(task, true, "", None).expect("accept");
+    }
 }
 
 /// Delivered, reported (sealed, when it has a contract) and accepted by
@@ -54,7 +82,7 @@ fn hold(
 fn accept(store: &PostgresStore, task: i64) {
     store.task_delivered(task, 1).expect("deliver");
     assert!(report(store, task));
-    store.task_review(task, true, "", None).expect("accept");
+    accept_reported(store, task);
 }
 
 /// `spawn_mission_configure` with `gate`, by review, as the owner.
@@ -263,7 +291,7 @@ fn a_late_acceptance_after_the_gate_is_gone_is_refused() {
     assert_eq!(state_of(&mut client, reported), "reported");
     assert_eq!(leases_of(&mut client, reported), 1);
     // A person judges it instead: accepted, it closes and lets its path go.
-    store.task_review(reported, true, "", None).expect("accept");
+    accept_reported(&store, reported);
     assert_eq!(state_of(&mut client, reported), "accepted");
     assert_freed(&store, &mut client, reported);
 }

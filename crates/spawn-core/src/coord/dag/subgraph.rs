@@ -59,7 +59,7 @@ pub fn impacted_nodes(plan: &DagPlan, changed_node_id: &str) -> Result<ImpactedS
 ///
 /// Validates `plan` topology and ensures every identifier in `changed_node_ids`
 /// exists in the plan before computing transitive downstream closure.
-pub fn impacted_nodes_multi(
+fn impacted_nodes_multi(
     plan: &DagPlan,
     changed_node_ids: &[String],
 ) -> Result<MultiImpactedSubgraph, DagError> {

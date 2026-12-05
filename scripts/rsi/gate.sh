@@ -899,6 +899,7 @@ metric=""
 : >"$work/list-validator-defects"
 : >"$work/list-quarantined"
 : >"$work/list-red-scenarios"
+: >"$work/list-verified-tests"
 : >"$work/list-load-sensitive.jsonl"
 
 # gate_ensure_bin: point SPAWN_GATE_BIN at the trusted spawn-gate binary for
@@ -967,6 +968,7 @@ verdict() {
     gate_times
     stage_emit gate "$1" "$(($(stage_now) - gate_started))" total
     gate_ensure_bin
+    emit_rc=0
     "$SPAWN_GATE_BIN" emit-verdict "$1" \
         --base "$base_commit" \
         --candidate "$candidate_commit" \
@@ -978,8 +980,37 @@ verdict() {
         --validator-defects-file "$work/list-validator-defects" \
         --quarantined-file "$work/list-quarantined" \
         --main-red-file "$work/list-red-scenarios" \
-        --base-check "${base_check_passed-}"
-    exit $?
+        --base-check "${base_check_passed-}" || emit_rc=$?
+    if [ "$emit_rc" -eq 0 ] && [ "$1" = accepted ] && [ -n "${SPAWN_GATE_VERDICT-}" ] &&
+        [ -f "$SPAWN_GATE_VERDICT" ] && [ -s "$work/list-verified-tests" ]; then
+        LC_ALL=C sort -u "$work/list-verified-tests" >"$work/list-verified-tests.sorted"
+        if [ -s "$work/list-verified-tests.sorted" ] &&
+            awk '
+                NR == FNR {
+                    if ($0 ~ /^[A-Za-z0-9_:-]+$/) {
+                        arr = arr (arr ? "," : "") "\"" $0 "\""
+                    }
+                    next
+                }
+                {
+                    if (arr != "" && sub(/}[[:space:]]*$/, "")) {
+                        if ($0 ~ /^\{[[:space:]]*$/) {
+                            print $0 "\"verified_tests\":[" arr "]}"
+                        } else {
+                            print $0 ",\"verified_tests\":[" arr "]}"
+                        }
+                    } else {
+                        print $0
+                    }
+                }
+            ' "$work/list-verified-tests.sorted" "$SPAWN_GATE_VERDICT" >"$SPAWN_GATE_VERDICT.new" &&
+            [ -s "$SPAWN_GATE_VERDICT.new" ]; then
+            mv -f "$SPAWN_GATE_VERDICT.new" "$SPAWN_GATE_VERDICT"
+        else
+            rm -f "$SPAWN_GATE_VERDICT.new"
+        fi
+    fi
+    exit "$emit_rc"
 }
 
 # host_fault <scenario> <on> <runs> <reason> [<evidence> [<tree>]]: no verdict on the candidate,
@@ -5033,6 +5064,10 @@ candidate_printed() {
     if [ ! -e "$1/task" ]; then
         printf '%s\n' "$(basename "$printed_scenario")" >>"$work/list-passed"
     fi
+    for out_file in "$1"/out.[0-9]*; do
+        [ -f "$out_file" ] || continue
+        awk '/^VERIFIED_TESTS / { for (i = 2; i <= NF; i++) if ($i ~ /^[A-Za-z0-9_:-]+$/) print $i }' "$out_file" >>"$work/list-verified-tests"
+    done
     run_stage "ok|$printed_name" "$printed_ms"
 }
 # Seeds from the accepting gate (design-gate-time.md §2). The commit a gate

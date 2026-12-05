@@ -8,6 +8,7 @@ import {
   GitBranch,
   Link2,
   OctagonAlert,
+  ShieldCheck,
   UserRoundX,
   X,
 } from "lucide-react";
@@ -133,6 +134,22 @@ export function FeatureInspector({
                 {node.feature.live && !node.feature.verified && (
                   <span className="rounded-chip bg-wait-tint px-1.5 py-px text-micro text-warning">
                     {tr(locale, "已上线但未验证", "Live, not verified")}
+                  </span>
+                )}
+                {node.feature.chain_proof && (
+                  <span
+                    className={cx(
+                      "inline-flex items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium",
+                      node.feature.chain_proof.kind === "verified"
+                        ? "bg-ok-tint text-success"
+                        : "bg-wait-tint text-warning",
+                    )}
+                    title={node.feature.chain_proof.proof_hash ?? node.feature.chain_proof.reason ?? undefined}
+                  >
+                    <ShieldCheck size={10} />
+                    {node.feature.chain_proof.kind === "verified"
+                      ? tr(locale, "链式已验", "Chain verified")
+                      : tr(locale, "待链式验证", "Chain pending")}
                   </span>
                 )}
                 {truthSummary && truthSummary.status !== "clean" && (
@@ -294,6 +311,84 @@ function FeatureDetailBody({
           )}
         </dl>
       </InspectorSection>
+
+      {feature.chain_proof && (
+        <InspectorSection
+          title={tr(locale, "链式验证证明", "Chain Verification Proof")}
+          icon={<ShieldCheck size={12} />}
+        >
+          <div className="flex flex-col gap-1.5 rounded-control border border-surface-border bg-page-canvas px-2.5 py-2 text-caption">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={cx(
+                  "rounded-chip px-1.5 py-px text-micro font-medium",
+                  feature.chain_proof.kind === "verified"
+                    ? "bg-ok-tint text-success"
+                    : "bg-wait-tint text-warning",
+                )}
+              >
+                {feature.chain_proof.kind === "verified"
+                  ? tr(locale, "已闭环", "Verified")
+                  : tr(locale, "待闭环", "Pending")}
+              </span>
+              {feature.chain_proof.proof_hash && (
+                <span
+                  className="truncate font-mono text-micro text-foreground"
+                  title={feature.chain_proof.proof_hash}
+                >
+                  {feature.chain_proof.proof_hash.slice(0, 19)}…
+                </span>
+              )}
+            </div>
+            {feature.chain_proof.reason && (
+              <p className="text-micro text-muted-foreground">{feature.chain_proof.reason}</p>
+            )}
+            {feature.chain_proof.base_commit && (
+              <p className="font-mono text-micro text-faint-foreground">
+                Base {feature.chain_proof.base_commit.slice(0, 12)} · {feature.chain_proof.changed_files.length}{" "}
+                {tr(locale, "个生产变更文件", "prod file(s)")}
+              </p>
+            )}
+            {(feature.chain_proof.verified_children.length > 0 || feature.chain_proof.missing_children.length > 0) && (
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="text-micro text-faint-foreground">{tr(locale, "子模块：", "Children:")}</span>
+                {feature.chain_proof.verified_children.map((cid) => (
+                  <button
+                    key={`ok:${cid}`}
+                    type="button"
+                    onClick={() => onSelectNode(cid)}
+                    className={cx(
+                      "rounded-chip bg-ok-tint px-1.5 py-px text-micro text-success hover:underline",
+                      FOCUS_RING,
+                    )}
+                  >
+                    {cid}
+                  </button>
+                ))}
+                {feature.chain_proof.missing_children.map((cid) => (
+                  <button
+                    key={`miss:${cid}`}
+                    type="button"
+                    onClick={() => onSelectNode(cid)}
+                    className={cx(
+                      "rounded-chip bg-wait-tint px-1.5 py-px text-micro text-warning hover:underline",
+                      FOCUS_RING,
+                    )}
+                  >
+                    {cid}
+                  </button>
+                ))}
+              </div>
+            )}
+            {feature.chain_proof.production_dependencies.length > 0 && (
+              <p className="text-micro text-faint-foreground">
+                {tr(locale, "生产依赖：", "Production deps: ")}
+                <span className="font-mono">{feature.chain_proof.production_dependencies.join(", ")}</span>
+              </p>
+            )}
+          </div>
+        </InspectorSection>
+      )}
 
       {feature.gaps.length > 0 && (
         <InspectorSection title={tr(locale, `待补缺口（${feature.gaps.length}）`, `Gaps (${feature.gaps.length})`)}>

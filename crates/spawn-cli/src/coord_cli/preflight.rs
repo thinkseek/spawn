@@ -14,7 +14,7 @@ use spawn_core::coord::dag::{
 };
 use spawn_core::coord::{
     Invariant, ProtectedList, RECORD_CAP, RepoPath, Sha256, find_test_env_in_production,
-    is_documentation_path,
+    is_documentation_path, is_pure_binary_asset,
 };
 use spawn_core::feature_coverage::{FeatureRegistry, InventoryEntry, scan_coverage};
 use spawn_host::agent_files::read_regular;
@@ -171,31 +171,6 @@ fn read_source(source: &str, cap: usize, what: &str) -> Result<Vec<u8>, String> 
         let file = File::open(source).map_err(|error| format!("read {source}: {error}"))?;
         read_capped(file, cap, what)
     }
-}
-
-fn is_pure_binary_asset(path: &RepoPath) -> bool {
-    let Some(ext) = Path::new(path.as_str())
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-    else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "ico"
-            | "bmp"
-            | "woff"
-            | "woff2"
-            | "ttf"
-            | "otf"
-            | "eot"
-            | "pdf"
-    )
 }
 
 fn evaluate_dag(

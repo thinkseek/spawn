@@ -1159,6 +1159,15 @@ fn accept(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value,
             cas_dir.as_deref(),
         );
     }
+    if store
+        .task_contract_held(task)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err(format!(
+            "contracted task {task} requires --signing-key or SPAWN_REVIEW_SIGNING_KEY_FILE"
+        ));
+    }
     match by {
         Some(reviewer) => {
             let handoff_digest = store
@@ -1195,8 +1204,9 @@ fn sign_review_attestation(
     cas_dir: Option<&str>,
 ) -> Result<(String, String), String> {
     use spawn_core::coord::{
-        Acceptance, AttestationKind, AttestationStatement, BaseRef, ResultMerge, Text,
-        attestation_statement_bytes, merkle_changes_digest,
+        Acceptance, AttestationKind, AttestationStatement, BaseRef, ResultMerge,
+        ReviewAttestationStatement, Text, attestation_statement_bytes, merkle_changes_digest,
+        review_attestation_statement_bytes,
     };
 
     if reviewer.trim().eq_ignore_ascii_case(ctx.producer.trim()) {
@@ -1205,17 +1215,23 @@ fn sign_review_attestation(
             ctx.producer
         ));
     }
-    if ctx
+    let has_review = ctx
         .held
         .contract
         .acceptance
         .iter()
-        .any(|item| !matches!(item, Acceptance::Review {}))
-    {
+        .any(|item| matches!(item, Acceptance::Review {}));
+    if !has_review {
         return Err(format!(
-            "task {task} requires machine gate acceptance and cannot be signed as Review-only"
+            "task {task} contract has no Review acceptance criterion"
         ));
     }
+    let has_machine = ctx
+        .held
+        .contract
+        .acceptance
+        .iter()
+        .any(|item| !matches!(item, Acceptance::Review {}));
     let cas_root = crate::coord_store::cas::ContextCas::locate(cas_dir)?;
     let cas = crate::coord_store::keys::open_existing_d6_cas(&cas_root)?;
     let merkle_changes = crate::coord_store::keys::compute_d6_merkle_changes(
@@ -1232,13 +1248,6 @@ fn sign_review_attestation(
             "task {task} D6 Merkle diff paths do not match sealed handoff.touched"
         ));
     }
-    let result_merge = if ctx.handoff_base == ctx.held.contract.base {
-        ResultMerge::Direct {}
-    } else {
-        ResultMerge::Rebased {
-            judged_base: ctx.handoff_base.clone(),
-        }
-    };
     let handoff_str = ctx.handoff_digest.to_string();
     let pre_sig = json!({
         "type": "task.reviewed",
@@ -1251,23 +1260,46 @@ fn sign_review_attestation(
     });
     let evidence_digest = spawn_postgres::evidence_record_digest("task.reviewed", &pre_sig)
         .map_err(|error| error.to_string())?;
-    let statement = AttestationStatement {
-        contract: ctx.held.digest,
-        handoff: ctx.handoff_digest,
-        producer: Text::new(&ctx.producer)
-            .map_err(|error| format!("producer identity {:?}: {error}", ctx.producer))?,
-        result: BaseRef {
-            commit: ctx.handoff.commit.clone(),
-            snapshot: ctx.handoff_snapshot,
-        },
-        result_merge,
-        acceptance: ctx.held.contract.acceptance.clone(),
-        merkle_changes_digest: merkle_changes_digest(&merkle_changes),
-        signer: Text::new(reviewer)
-            .map_err(|error| format!("reviewer identity {reviewer:?}: {error}"))?,
-        kind: AttestationKind::Review { evidence_digest },
+    let producer = Text::new(&ctx.producer)
+        .map_err(|error| format!("producer identity {:?}: {error}", ctx.producer))?;
+    let reviewer_text =
+        Text::new(reviewer).map_err(|error| format!("reviewer identity {reviewer:?}: {error}"))?;
+    let handoff_ref = BaseRef {
+        commit: ctx.handoff.commit.clone(),
+        snapshot: ctx.handoff_snapshot,
     };
-    let msg = attestation_statement_bytes(&statement).map_err(|error| error.to_string())?;
+    let msg = if has_machine || ctx.has_mission_gate {
+        let statement = ReviewAttestationStatement {
+            contract: ctx.held.digest,
+            handoff: ctx.handoff_digest,
+            producer,
+            handoff_ref,
+            acceptance: ctx.held.contract.acceptance.clone(),
+            reviewer: reviewer_text,
+            evidence_digest,
+        };
+        review_attestation_statement_bytes(&statement).map_err(|error| error.to_string())?
+    } else {
+        let result_merge = if ctx.handoff_base == ctx.held.contract.base {
+            ResultMerge::Direct {}
+        } else {
+            ResultMerge::Rebased {
+                judged_base: ctx.handoff_base.clone(),
+            }
+        };
+        let statement = AttestationStatement {
+            contract: ctx.held.digest,
+            handoff: ctx.handoff_digest,
+            producer,
+            result: handoff_ref,
+            result_merge,
+            acceptance: ctx.held.contract.acceptance.clone(),
+            merkle_changes_digest: merkle_changes_digest(&merkle_changes),
+            signer: reviewer_text,
+            kind: AttestationKind::Review { evidence_digest },
+        };
+        attestation_statement_bytes(&statement).map_err(|error| error.to_string())?
+    };
     Ok((handoff_str, key.sign_b64u(&msg)))
 }
 

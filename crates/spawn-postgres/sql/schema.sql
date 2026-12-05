@@ -7354,6 +7354,26 @@ begin
                             p_task, coalesce(v_reported_digest, '<none>'), trim(p_handoff_digest);
         end if;
     end if;
+    if p_accept and exists (select 1 from coord_contracts where task = p_task) then
+        if coalesce(trim(p_by), '') = ''
+           or coalesce(trim(p_handoff_digest), '') = ''
+           or coalesce(trim(p_attestation_signature), '') = '' then
+            raise exception 'contracted task % cannot be accepted without reviewer identity, handoff digest, and attestation signature',
+                            p_task;
+        end if;
+        if not exists (
+            select 1 from mission_tasks k join mission_missions m on m.id = k.mission_id
+             where k.id = p_task and m.gate is not null
+        ) and exists (
+            select 1
+              from (select contract from coord_contracts where task = p_task order by revision desc limit 1) c,
+                   jsonb_array_elements(c.contract -> 'acceptance') elem
+             where elem ->> 'type' <> 'review'
+        ) then
+            raise exception 'contracted task % requires machine gate acceptance and cannot be accepted without a mission gate',
+                            p_task;
+        end if;
+    end if;
     -- A closed mission, or a retired resident, takes no new work: the
     -- report is accepted (when its mission still lands work) or cancelled.
     if not spawn_task_may_move(p_task, case when p_accept then 'accepted' else 'revise' end) then
@@ -9738,6 +9758,18 @@ begin
          where k.id = (p_record ->> 'id')::bigint and m.gate is not null) then
         raise exception 'task % is of a mission with no gate: no gate''s acceptance lands it',
                         p_record ->> 'id';
+    end if;
+    if p_record ->> 'type' = 'task.gated' and p_record ->> 'verdict' = 'accepted'
+       and exists (
+        select 1 from coord_contracts cc where cc.task = (p_record ->> 'id')::bigint) then
+        if coalesce(trim(p_record ->> 'verifier'), '') = ''
+           or coalesce(trim(p_record ->> 'verifier_digest'), '') = ''
+           or coalesce(trim(p_record ->> 'handoff_digest'), '') = ''
+           or coalesce(trim(p_record ->> 'handoff_commit'), '') = ''
+           or coalesce(trim(p_record ->> 'attestation_signature'), '') = '' then
+            raise exception 'contracted task % cannot accept gate verdict without verifier, verifier_digest, handoff_digest, handoff_commit, and attestation_signature',
+                            p_record ->> 'id';
+        end if;
     end if;
     -- A landing moves the baseline of the other missions on its source
     -- whose baseline was its `from` (they saw the same main), never a halted
@@ -16463,6 +16495,12 @@ language sql stable security definer as $$
            and x.r ->> 'project' = p_project
            and (x.r ->> 'revision' is null
                 or (x.r ->> 'revision')::integer = t.revisions)
+           and (not exists (select 1 from coord_contracts cc where cc.task = p_task_id)
+                or (coalesce(trim(x.r ->> 'verifier'), '') <> ''
+                    and coalesce(trim(x.r ->> 'verifier_digest'), '') <> ''
+                    and coalesce(trim(x.r ->> 'handoff_digest'), '') <> ''
+                    and coalesce(trim(x.r ->> 'handoff_commit'), '') <> ''
+                    and coalesce(trim(x.r ->> 'attestation_signature'), '') <> ''))
     )
 $$;
 

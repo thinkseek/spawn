@@ -34,6 +34,9 @@ pub(crate) struct Verdict {
     /// The regressions not run, taken from the base's cache as solved (the
     /// verdict's `reused`). Script file names only.
     pub(crate) reused: Vec<String>,
+    /// Named unit/integration test targets verified during this gate run
+    /// (from `SPAWN_GATE_ACCEPTANCE_UNITS` / `verified-tests:`).
+    pub(crate) verified_tests: Vec<String>,
     /// Everything the gate printed, stderr marked `! `, the verdict last.
     pub(crate) output: String,
 }

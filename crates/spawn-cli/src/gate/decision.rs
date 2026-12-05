@@ -5,7 +5,7 @@ use super::disagree::base_disagrees;
 use super::facts::{host_fact, no_room};
 use super::failing::extract_failing_tests;
 use super::failure::{GateFailure, Verdict};
-use super::names::{flakes, main_red_scenarios, script_names};
+use super::names::{flakes, main_red_scenarios, script_names, verified_tests_of};
 use super::{BASE_DISAGREES_EXIT, HOST_FAULT_EXIT, NO_ROOM_EXIT};
 use std::fmt::Write as _;
 
@@ -135,6 +135,7 @@ pub(crate) fn decide(run: &Run, verdict: Option<&str>) -> Result<Verdict, GateFa
         quarantined: script_names(&value, "quarantined"),
         passed: script_names(&value, "passed"),
         reused: script_names(&value, "reused"),
+        verified_tests: verified_tests_of(&value, &output),
         output,
     })
 }

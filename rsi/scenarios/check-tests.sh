@@ -157,7 +157,7 @@ if ! cargo test --quiet "$@" --no-run >"$log" 2>&1; then
     exit 1
 fi
 if ! SPAWN_TEST_DATABASE_URL="$server_url/$db${pg_url_query:+?$pg_url_query}" TMPDIR="$scratch" \
-    cargo test --quiet "$@" --no-fail-fast >"$log" 2>&1; then
+    cargo test "$@" --no-fail-fast >"$log" 2>&1; then
     awk -f "$controller/scripts/rsi/failed-tests.awk" "$log"
     grep -E 'FAILED|panicked|^error' -A5 "$log" | head -n 40
     exit 1
@@ -184,3 +184,19 @@ if [ -n "$(added "$work/public" "$now")" ]; then
     leftover=1
 fi
 [ -z "$leftover" ] || exit 1
+awk '/^test [A-Za-z0-9_:-]+ \.\.\. ok$/ { print $2 }' "$log" | LC_ALL=C sort -u |
+    awk '
+        {
+            line = (n == 0) ? ("VERIFIED_TESTS " $0) : (line " " $0)
+            n++
+            if (n == 40) {
+                print line
+                n = 0
+            }
+        }
+        END {
+            if (n > 0) {
+                print line
+            }
+        }
+    '

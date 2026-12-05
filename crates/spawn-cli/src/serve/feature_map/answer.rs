@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::serve::{BAD_REQUEST, now_ms, objective_missions, open_store, parameter};
 
 use super::ControlPlaneFallback;
+use super::chain_proof::{attach_chain_proofs, merge_into_graph};
 use super::evidence::blocker_for_mission;
 use super::main_landings::{MainFacts, MainLandings};
 use super::model::Facts;
@@ -222,6 +223,7 @@ fn mission_row(
         .map(|spec| derive(spec, mission, facts))
         .collect();
     roll_up_domains(&specs, &mut features);
+    let chain_summary = attach_chain_proofs(&specs, mission, &mut features);
     // Planned first, then implemented, verified, live: the page's columns.
     features.sort_by(|left, right| {
         state_rank(&left["state"])
@@ -319,7 +321,7 @@ fn mission_row(
         "blocker": blocker,
         "shipped_by_deploy": shipped_by_deploy(mission),
         "counts": counts(&features),
-        "graph": graph_summary(&specs),
+        "graph": merge_into_graph(graph_summary(&specs), &chain_summary),
         "features": features,
         "unmapped": unmapped,
     })

@@ -98,6 +98,7 @@ fn build_contract_and_handoff(
             bundle: Sha256::of(b"bundle"),
             through_event: 1,
         },
+        split_from: None,
     };
     let contract_digest = contract.digest().expect("digest");
     let handoff = HandoffPacket {

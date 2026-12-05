@@ -11,7 +11,7 @@ use serde::Deserialize;
 use spawn_cas::{CAS_MARKER, Digest, OnDamage, TreeEntry, TreeEntryKind};
 use spawn_core::coord::{
     FileMode, MerkleFileChange, ProductionSource, RepoPath, Sha256, TrustPolicy,
-    is_documentation_path,
+    is_documentation_path, is_pure_binary_asset,
 };
 use spawn_host::CasMerkleStore;
 use spawn_node_proto::{PublicKey, SigningKey};
@@ -473,7 +473,7 @@ pub(crate) fn read_d6_production_sources(
             } => (path, result_blob),
             MerkleFileChange::Deleted { .. } => continue,
         };
-        if is_documentation_path(path) {
+        if is_documentation_path(path) || is_pure_binary_asset(path) {
             continue;
         }
         let blob_id = lookup_d6_blob_id(cas, result_tree, path, MAX_SOURCE_BLOB_BYTES)

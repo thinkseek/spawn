@@ -84,6 +84,7 @@
 use std::path::Path;
 
 mod answer;
+mod chain_proof;
 mod evidence;
 mod fields;
 mod file_landing;

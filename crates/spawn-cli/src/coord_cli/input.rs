@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use spawn_core::coord::{
-    Acceptance, BaseRef, ContextRef, FileLockLease, Invariant, NonEmpty, RECORD_CAP, Sha256,
-    TaskContract, Text,
+    Acceptance, BaseRef, ContextRef, ContractSplitRef, FileLockLease, Invariant, NonEmpty,
+    RECORD_CAP, Sha256, TaskContract, Text,
 };
 
 use spawn_host::tree_path::TreePath;
@@ -50,6 +50,9 @@ pub(crate) struct ContractInput {
     /// How it is accepted, in order; a review when empty.
     #[serde(default)]
     pub(crate) acceptance: Vec<Acceptance>,
+    /// Optional fission parent contract lineage when split from a parent task.
+    #[serde(default)]
+    pub(crate) split_from: Option<ContractSplitRef>,
 }
 
 /// A protected list read from a contract file: its bytes, which the
@@ -169,6 +172,7 @@ impl ContractInput {
             invariants,
             acceptance: NonEmpty::new(acceptance).map_err(|error| error.to_string())?,
             context: binding.context,
+            split_from: self.split_from.clone(),
         })
     }
 }

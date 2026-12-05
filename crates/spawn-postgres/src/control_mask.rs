@@ -122,6 +122,7 @@ const VERBATIM: &[&str] = &[
     "sensitive",
     "validator_defects",
     "scenario_names",
+    "verified_tests",
     "exits",
     "unequal",
     // A gate's fact: the host-fault cap reads on, tree and scenario

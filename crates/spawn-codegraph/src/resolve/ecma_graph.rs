@@ -838,7 +838,7 @@ impl EcmaGraph<'_> {
                 root: root.clone(),
                 entry_files: entries.into_iter().collect(),
                 declared_units: manifest
-                    .dependencies
+                    .prod_dependencies
                     .iter()
                     .filter(|dep| {
                         names.contains(dep.as_str()) && Some(format!("npm:{dep}")) != package.unit

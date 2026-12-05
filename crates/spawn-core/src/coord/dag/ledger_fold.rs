@@ -105,19 +105,27 @@ pub struct FoldSummary {
     pub rollup_digest: Sha256,
 }
 
+/// Incremental wave verification state tracked across [`DagEventKind::VerifyWave`]
+/// and checked in [`DagEventKind::FinalizeRollup`].
+#[derive(Default)]
+struct WaveReplayState {
+    last_wave: Option<u32>,
+    verified_nodes: BTreeSet<String>,
+}
+
 /// Replay `events` onto a fresh ledger of `plan`.
 ///
 /// The chain is checked first, then the plan's topology. Each event is applied
-/// in order and the first refusal stops the fold. A wave event names nodes
-/// that are pairwise distinct, free of a lease conflict, and already verified.
-/// A rollup event closes only when every node verified and the count it
-/// records is the plan's own node count.
+/// in order and the first refusal stops the fold. Wave events must advance
+/// strictly monotonically, verify each node at most once with non-conflicting
+/// leases, and collectively verify all plan nodes before `FinalizeRollup`.
 ///
 /// # Errors
 ///
 /// [`DagError::BrokenChain`] when the chain skips, repeats or misnames a
-/// digest. [`DagError::InvalidInput`] when the chain is empty or a wave names
-/// no nodes or one node twice. Whatever [`validate_plan_topology`] and the
+/// digest. [`DagError::InvalidInput`] when the chain is empty, a wave names
+/// no nodes or one node twice, wave numbers fail to increase strictly, or a
+/// node repeats across waves. Whatever [`validate_plan_topology`] and the
 /// ledger refuse, plus [`DagError::UnknownNode`], [`DagError::LeaseConflict`],
 /// [`DagError::GateNotVerified`], [`DagError::IncompleteRollup`] and
 /// [`DagError::RollupMismatch`] from the wave and rollup events.
@@ -128,8 +136,9 @@ pub fn fold_dag_events(
     validate_event_chain(events)?;
     validate_plan_topology(&plan)?;
     let mut ledger = DagLedger::new(plan);
+    let mut waves = WaveReplayState::default();
     for envelope in events {
-        apply_event(&mut ledger, &envelope.kind)?;
+        apply_event(&mut ledger, &mut waves, &envelope.kind)?;
     }
     let rollup_digest = compute_rollup_digest(&ledger.plan().plan_id, ledger.outcomes());
     Ok(FoldSummary {
@@ -140,7 +149,11 @@ pub fn fold_dag_events(
 }
 
 /// Apply one event, or the refusal it earns.
-fn apply_event(ledger: &mut DagLedger, kind: &DagEventKind) -> Result<(), DagError> {
+fn apply_event(
+    ledger: &mut DagLedger,
+    waves: &mut WaveReplayState,
+    kind: &DagEventKind,
+) -> Result<(), DagError> {
     match kind {
         DagEventKind::StartNode { node_id, worker } => ledger.start_node(node_id, worker),
         DagEventKind::RecordGate {
@@ -151,10 +164,10 @@ fn apply_event(ledger: &mut DagLedger, kind: &DagEventKind) -> Result<(), DagErr
             gate,
         } => ledger.record_gate(node_id, worker, head_commit, touched_paths, gate),
         DagEventKind::EscalateNode { node_id, reason } => ledger.escalate_node(node_id, reason),
-        DagEventKind::VerifyWave { node_ids, .. } => verify_wave(ledger, node_ids),
+        DagEventKind::VerifyWave { wave, node_ids } => verify_wave(ledger, waves, *wave, node_ids),
         DagEventKind::FinalizeRollup {
             expected_verified_count,
-        } => finalize_rollup(ledger, *expected_verified_count),
+        } => finalize_rollup(ledger, waves, *expected_verified_count),
     }
 }
 
@@ -187,9 +200,31 @@ fn wave_specs<'a>(
     Ok(specs)
 }
 
-/// Whether every node of `node_ids` is verified, and none of their leases collide.
-fn verify_wave(ledger: &DagLedger, node_ids: &[String]) -> Result<(), DagError> {
+/// Whether `wave` advances strictly monotonically, `node_ids` are disjoint from
+/// earlier waves, all nodes are verified, and none of their leases collide.
+fn verify_wave(
+    ledger: &DagLedger,
+    waves: &mut WaveReplayState,
+    wave: u32,
+    node_ids: &[String],
+) -> Result<(), DagError> {
+    if let Some(prev) = waves.last_wave
+        && wave <= prev
+    {
+        return Err(invalid(
+            "wave",
+            &format!("wave {wave} must exceed previous wave {prev}"),
+        ));
+    }
     let specs = wave_specs(ledger, node_ids)?;
+    for node_id in node_ids {
+        if waves.verified_nodes.contains(node_id) {
+            return Err(invalid(
+                "node_ids",
+                &format!("node {node_id} already verified in an earlier wave"),
+            ));
+        }
+    }
     if let Some((left, right)) = find_wave_lease_conflict(&specs)? {
         return Err(DagError::LeaseConflict { left, right });
     }
@@ -200,16 +235,28 @@ fn verify_wave(ledger: &DagLedger, node_ids: &[String]) -> Result<(), DagError> 
             });
         }
     }
+    waves.last_wave = Some(wave);
+    waves.verified_nodes.extend(node_ids.iter().cloned());
     Ok(())
 }
 
-/// Close the rollup when every node verified and the count matches the plan.
-fn finalize_rollup(ledger: &DagLedger, expected_verified_count: u32) -> Result<(), DagError> {
+/// Close the rollup when every node verified and every node appeared in a `VerifyWave`.
+fn finalize_rollup(
+    ledger: &DagLedger,
+    waves: &WaveReplayState,
+    expected_verified_count: u32,
+) -> Result<(), DagError> {
     let node_count = ledger.plan().nodes.len();
     let verified = ledger.verified_count();
     if verified != node_count {
         return Err(DagError::IncompleteRollup {
             verified,
+            expected: node_count,
+        });
+    }
+    if waves.verified_nodes.len() != node_count {
+        return Err(DagError::IncompleteRollup {
+            verified: waves.verified_nodes.len(),
             expected: node_count,
         });
     }
@@ -490,5 +537,100 @@ mod tests {
         mid[3].prev_digest = Some(mid[2].event_digest);
         let forged = fold_dag_events(two_node_plan(), &mid).expect_err("forged digest");
         assert!(matches!(forged, DagError::BrokenChain { .. }), "{forged:?}");
+    }
+
+    #[test]
+    fn non_monotonic_wave_and_repeated_node_across_waves_are_refused() {
+        let non_monotonic = chain(vec![
+            start("root"),
+            record("root", "root-head", "root"),
+            start("leaf"),
+            record("leaf", "leaf-head", "leaf"),
+            DagEventKind::VerifyWave {
+                wave: 2,
+                node_ids: vec!["root".to_owned()],
+            },
+            DagEventKind::VerifyWave {
+                wave: 2,
+                node_ids: vec!["leaf".to_owned()],
+            },
+        ]);
+        let wave_err = fold_dag_events(two_node_plan(), &non_monotonic)
+            .expect_err("equal wave number must be refused");
+        assert!(
+            matches!(wave_err, DagError::InvalidInput { what: "wave", .. }),
+            "{wave_err:?}"
+        );
+
+        let decreasing = chain(vec![
+            start("root"),
+            record("root", "root-head", "root"),
+            start("leaf"),
+            record("leaf", "leaf-head", "leaf"),
+            DagEventKind::VerifyWave {
+                wave: 2,
+                node_ids: vec!["root".to_owned()],
+            },
+            DagEventKind::VerifyWave {
+                wave: 1,
+                node_ids: vec!["leaf".to_owned()],
+            },
+        ]);
+        let dec_err = fold_dag_events(two_node_plan(), &decreasing)
+            .expect_err("decreasing wave number must be refused");
+        assert!(
+            matches!(dec_err, DagError::InvalidInput { what: "wave", .. }),
+            "{dec_err:?}"
+        );
+
+        let repeated_node = chain(vec![
+            start("root"),
+            record("root", "root-head", "root"),
+            start("leaf"),
+            record("leaf", "leaf-head", "leaf"),
+            DagEventKind::VerifyWave {
+                wave: 1,
+                node_ids: vec!["root".to_owned()],
+            },
+            DagEventKind::VerifyWave {
+                wave: 2,
+                node_ids: vec!["root".to_owned(), "leaf".to_owned()],
+            },
+        ]);
+        let rep_err = fold_dag_events(two_node_plan(), &repeated_node)
+            .expect_err("node appearing in two waves must be refused");
+        assert!(
+            matches!(rep_err, DagError::InvalidInput { what: "node_ids", .. }),
+            "{rep_err:?}"
+        );
+    }
+
+    #[test]
+    fn finalize_rollup_without_covering_every_node_in_waves_is_refused() {
+        let missing_wave = chain(vec![
+            start("root"),
+            record("root", "root-head", "root"),
+            start("leaf"),
+            record("leaf", "leaf-head", "leaf"),
+            DagEventKind::VerifyWave {
+                wave: 1,
+                node_ids: vec!["root".to_owned()],
+            },
+            DagEventKind::FinalizeRollup {
+                expected_verified_count: 2,
+            },
+        ]);
+        let err = fold_dag_events(two_node_plan(), &missing_wave)
+            .expect_err("rollup without 100% wave coverage must fail");
+        assert!(
+            matches!(
+                err,
+                DagError::IncompleteRollup {
+                    verified: 1,
+                    expected: 2
+                }
+            ),
+            "{err:?}"
+        );
     }
 }
