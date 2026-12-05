@@ -82,6 +82,7 @@ fn write_demo_workspace(ws: &TempWorkspace) {
                 "id": "feat-core",
                 "title": "Core library",
                 "kind": "capability",
+                "summary": "Core library capability",
                 "files": ["crates/core/src/lib.rs", "crates/core/src/unit_tests.rs"],
                 "relations": [],
                 "provenance": {}
@@ -90,6 +91,7 @@ fn write_demo_workspace(ws: &TempWorkspace) {
                 "id": "feat-app",
                 "title": "Application",
                 "kind": "capability",
+                "summary": "Application capability",
                 "files": ["crates/app/src/lib.rs"],
                 "relations": [],
                 "provenance": {}
@@ -139,5 +141,6 @@ fn cli_plan_waves_excludes_test_only_cycle_and_orders_production_waves() {
         }])
     );
     assert_eq!(body["waves"], json!([["feat-core"], ["feat-app"]]));
-    assert_eq!(body["dag_wave_count"], 2);
+    assert_eq!(body["dag_wave_count"], 3);
+    assert_eq!(body["dag_critical_path_len"], 3);
 }
