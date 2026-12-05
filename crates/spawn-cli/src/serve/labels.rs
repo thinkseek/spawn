@@ -564,13 +564,29 @@ pub(super) fn clip(text: &str, max: usize) -> String {
     format!("{}…", cut.trim_end_matches([' ', ',', ';', ':', '·']))
 }
 
-/// An id read as words: `agent_smoke_transcript` is `smoke transcript`.
+/// An id read as words: `agent_smoke_transcript` is `smoke transcript`. A raw
+/// hex run of eight or more (`agent_term_n252_agent-e645f_2e5c874c4dfd8834`)
+/// is an address, not a name, so it is dropped; what is left is the name, and
+/// an id that was nothing but hex stays the id.
 fn humanized(id: &str) -> String {
     let bare = id
         .strip_prefix("agent_")
         .or_else(|| id.strip_prefix("session_"))
         .unwrap_or(id);
-    bare.replace('_', " ")
+    let words: Vec<&str> = bare
+        .split(['_', '-'])
+        .filter(|word| !word.is_empty() && !is_hex_run(word))
+        .collect();
+    if words.is_empty() {
+        bare.replace('_', " ")
+    } else {
+        words.join(" ")
+    }
+}
+
+/// A token of eight or more hex digits: an address fragment, not a word.
+fn is_hex_run(word: &str) -> bool {
+    word.len() >= 8 && word.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The project a source names: `/…/missions/supply-pa.git` is `Supply PA`
@@ -652,9 +668,16 @@ pub(super) fn task_title(brief: &str, objective: Option<u64>, fallback: Option<&
     let mut rest = lines.as_slice();
     if let Some(n) = objective {
         let marker = format!("Objective {n}:");
+        // The tag is stripped before the marker is read, so `[workspace:media]
+        // Objective 19: …` still carries its title instead of being clipped on
+        // the tag's space.
         let carried = rest
             .first()
-            .and_then(|line| line.trim().strip_prefix(&marker))
+            .and_then(|line| {
+                spawn_core::mission::WorkspaceKind::strip_workspace_tags(line.trim())
+                    .trim()
+                    .strip_prefix(&marker)
+            })
             .map(str::trim);
         if carried.is_some() {
             rest = &rest[1..];
@@ -802,9 +825,11 @@ fn without_parentheses(text: &str) -> String {
 }
 
 /// A line without its markdown: heading, quote and list marks in front,
-/// emphasis and code marks, links reduced to their text.
+/// emphasis and code marks, links reduced to their text. A leading
+/// `[workspace:<kind>]` tag is a routing mark, not words, so it goes too —
+/// left in, a clip on the tag's space reads `Media [workspace · …`.
 fn unmarked(line: &str) -> String {
-    let mut text = line.trim();
+    let mut text = spawn_core::mission::WorkspaceKind::strip_workspace_tags(line).trim();
     loop {
         let before = text;
         text = text.trim_start_matches('#').trim_start();
@@ -1331,6 +1356,52 @@ mod tests {
             "Spawn RSI · A delivery whose retries are spent without typing is re-issued, not left for a human · objective 19"
         );
         assert!(!label.contains('…'));
+    }
+
+    /// A `[workspace:<kind>]` tag is routing, not a title: clipped on the tag's
+    /// space it used to read `Media [workspace · …`. A hex run of eight or more
+    /// in an id is an address, not a word.
+    #[test]
+    fn a_workspace_tag_and_a_hex_run_are_not_part_of_a_name() {
+        let mut tagged = board();
+        let task = tagged["missions"]
+            .as_array_mut()
+            .and_then(|missions| {
+                missions.iter_mut().find_map(|mission| {
+                    mission["tasks"]
+                        .as_array_mut()
+                        .and_then(|tasks| tasks.iter_mut().find(|task| task["id"] == 160))
+                })
+            })
+            .expect("task 160");
+        task["state"] = json!("delivered");
+        task["brief"] = json!("[workspace:media] Objective 58: Cost card\n\nRead it.");
+        let context = Context::from_board(&tagged, &Titles::new());
+        let label = label_of(&context, "session_resident_rsi", None, Some("WORKING"));
+        assert_eq!(label, "Spawn RSI · Cost card · objective 58");
+        assert!(!label.contains("[workspace"), "{label}");
+
+        let context = Context::from_board(&board(), &Titles::new());
+        assert_eq!(
+            label_of(
+                &context,
+                "session_term_n252",
+                Some("agent_term_n252_agent-e645f_2e5c874c4dfd8834"),
+                Some("COMPLETED")
+            ),
+            "term n252 agent e645f · completed"
+        );
+        // An id that is nothing but a hex run keeps it: dropping it would
+        // leave no name at all.
+        assert_eq!(
+            label_of(
+                &context,
+                "session_deadbeefcafebabe",
+                Some("agent_deadbeefcafebabe"),
+                None
+            ),
+            "deadbeefcafebabe"
+        );
     }
 
     #[test]

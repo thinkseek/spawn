@@ -288,6 +288,18 @@ export function agentNameText(name: string, locale: Locale = "en"): string {
   return name;
 }
 
+/** An id as the shortest name it holds, for a row that has no task to name it
+ * by: `agent_` / `session_` dropped, `_` and `-` read as spaces, and a hex run
+ * of eight or more dropped (an address, not a word —
+ * `agent_term_n252_agent-e645f_2e5c874c4dfd8834` is `term n252 agent e645f`).
+ * An id that is nothing but such a run keeps it, so a row is never nameless.
+ * The raw id stays on the row's tooltip. */
+export function shortAgentId(id: string): string {
+  const bare = id.replace(/^(?:agent|session)_/, "");
+  const words = bare.split(/[_-]/).filter((word) => word !== "" && !/^[0-9a-f]{8,}$/i.test(word));
+  return (words.length > 0 ? words : bare.split(/[_-]/).filter(Boolean)).join(" ");
+}
+
 /** The open tool call in one line: `Bash · cargo test -p spawn-cli`, or the
  * tool alone when its call carries no summary; null when no tool is open. */
 export function currentToolText(activity: Activity): string | null {

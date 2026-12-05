@@ -11,7 +11,9 @@ import {
   featureSummary,
   featureTitle,
   gapText,
+  groupByIteration,
   groupByState,
+  iterationLabel,
   landingLabel,
   missionText,
   normalizeFeatureMap,
@@ -660,6 +662,43 @@ test("zh translation cache fields, backlog_mode, i18n stats, and localized helpe
   assert.match(stateBlurb("planned", "zh"), /尚未落地/);
   assert.equal(relationLabel("depends_on", "zh"), "依赖");
   assert.equal(relationLabel("depends_on", "zh", true), "被依赖");
+});
+
+test("the iteration layer is read apart from the evidence state", () => {
+  const map = normalizeFeatureMap({
+    missions: [
+      {
+        id: 4,
+        text: "Spawn RSI",
+        features: [
+          feature({ id: "now", iteration: "iterating" }),
+          feature({ id: "done", state: "verified", iteration: "stable" }),
+          feature({ id: "old" }),
+          feature({ id: "odd", iteration: "shipped" }),
+        ],
+      },
+    ],
+  });
+  const [now, done, old, odd] = map.missions[0].features;
+  assert.equal(now.iteration, "iterating");
+  assert.equal(done.iteration, "stable");
+  // A row from a server that predates the field, and one with a value this
+  // reader does not know, are both pending: never shown as stable unasked.
+  assert.equal(old.iteration, "pending");
+  assert.equal(odd.iteration, "pending");
+  const layers = groupByIteration(map.missions[0].features);
+  assert.deepEqual(
+    layers.map((layer) => [layer.iteration, layer.features.map((item) => item.id)]),
+    [
+      ["iterating", ["now"]],
+      ["stable", ["done"]],
+      ["pending", ["old", "odd"]],
+    ],
+  );
+  assert.equal(iterationLabel("iterating", "zh"), "迭代中");
+  assert.equal(iterationLabel("stable", "zh"), "已稳定");
+  assert.equal(iterationLabel("pending", "zh"), "待验证");
+  assert.equal(iterationLabel("pending", "en"), "Unverified");
 });
 
 test("a control-plane registry snapshot raises no alert and reads as a quiet read-only fact", () => {

@@ -60,7 +60,23 @@ from (
     coalesce(s.state, 'UNKNOWN') as state,
     p.observation as judgement,
     p.observation_at_ms as judged_at_ms,
-    coalesce((p.observation ->> 'attention')::boolean, false) as attention,
+    -- The judge's `attention` flag, except for the idle supervisor. The
+    -- supervisor's WAITING judgement carries `attention: true` as its standing
+    -- opinion even when its turn has ended and nothing is pending (the live
+    -- board of 2026-12-05: `/api/attention` empty, the row still flagged), so
+    -- the board would light a mark that opens onto nothing. A fact still
+    -- counts: a turn running, a tool call open, or a permission on its screen.
+    -- `attention_since_ms` repeats this predicate, so a cleared flag has no clock.
+    (case when s.agent_id = 'agent_supervisor'
+               and not coalesce(s.live, false)
+          then false
+          when s.agent_id = 'agent_supervisor'
+               and not coalesce(t.event_name = 'message.received', false)
+               and ot.tool_name is null
+               and coalesce(sc.state, '') <> 'permission'
+          then false
+          else coalesce((p.observation ->> 'attention')::boolean, false)
+     end) as attention,
     -- Since the judgement after the latest one of another state. That one
     -- is found newest first (spawn_events_observation_time), so a session
     -- reads its current run of judgements, not every judgement it has.
@@ -71,7 +87,17 @@ from (
                where k.session_id = s.session_id and k.state is distinct from s.state
                order by k.recorded_at_ms desc limit 1), 0)
     ) as state_since_ms,
-    case when coalesce((p.observation ->> 'attention')::boolean, false) then
+    -- The same predicate as `attention` above: a cleared idle supervisor has no clock.
+    case when (case when s.agent_id = 'agent_supervisor'
+                         and not coalesce(s.live, false)
+                    then false
+                    when s.agent_id = 'agent_supervisor'
+                         and not coalesce(t.event_name = 'message.received', false)
+                         and ot.tool_name is null
+                         and coalesce(sc.state, '') <> 'permission'
+                    then false
+                    else coalesce((p.observation ->> 'attention')::boolean, false)
+               end) then
       (select min(j.recorded_at_ms) from agent_judgements j
         where j.session_id = s.session_id
           and j.recorded_at_ms > coalesce((
