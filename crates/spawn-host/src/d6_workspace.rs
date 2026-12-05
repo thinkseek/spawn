@@ -3992,32 +3992,43 @@ impl<L: RefLedger> D6Workspace<L> {
             }
             // CAS-missing ids are resolved through batched ledger reads. A
             // `None` row is not an error yet: Phase 2 applies the failure in
-            // FIFO order, exactly as the per-node walk did.
+            // FIFO order, exactly as the per-node walk did. A ledger error on
+            // this batch is held the same way (`batch_err` is per level): an
+            // earlier CAS-present sibling in this level that already names
+            // `ancestor` must return `Ok(true)` before the error is applied
+            // to a later sibling.
             let missing_ids: Vec<Digest> = cas_missing
                 .iter()
                 .filter(|id| !ledger_rows.contains_key(id))
                 .cloned()
                 .collect();
-            if !missing_ids.is_empty() {
-                let fetched = self
-                    .ledger
-                    .snapshots_by_ids(&missing_ids)
-                    .map_err(map_store_err)?;
-                for (id, row) in fetched {
-                    ledger_rows.insert(id, row);
+            let batch_err = if missing_ids.is_empty() {
+                None
+            } else {
+                match self.ledger.snapshots_by_ids(&missing_ids) {
+                    Ok(fetched) => {
+                        for (id, row) in fetched {
+                            ledger_rows.insert(id, row);
+                        }
+                        None
+                    }
+                    // Mapped once, up front: Phase 2 returns this for every id
+                    // of the failed batch, and a clone does not consume it
+                    // before a later sibling of the same batch is reached.
+                    Err(err) => Some(map_store_err(err)),
                 }
-            }
+            };
             // A deep stretch of CAS-missing, ledger-recorded commits is one
             // chain: after the second level prefetch the whole closure once
-            // so the fallback stays O(1) ledger round trips.
+            // so the fallback stays O(1) ledger round trips. The prefetch is
+            // optional: a transient ledger error must not abort an ancestry
+            // the CAS walk or already-cached rows can still prove.
             if depth >= 2 && !ledger_prefetched && !cas_missing.is_empty() {
                 ledger_prefetched = true;
-                let closure = self
-                    .ledger
-                    .reachable_snapshot_rows(&cas_missing)
-                    .map_err(map_store_err)?;
-                for (id, row) in closure {
-                    ledger_rows.entry(id).or_insert(row);
+                if let Ok(closure) = self.ledger.reachable_snapshot_rows(&cas_missing) {
+                    for (id, row) in closure {
+                        ledger_rows.entry(id).or_insert(row);
+                    }
                 }
             }
             // Phase 2: replay in strict FIFO order — identity check, error
@@ -4031,6 +4042,14 @@ impl<L: RefLedger> D6Workspace<L> {
                     Err(cas_error) if cas_error.is_not_found() => {
                         match ledger_rows.get(&id) {
                             Some(row) => row.parents.clone(),
+                            None if missing_ids.contains(&id) => match &batch_err {
+                                // The id was in this level's failed batch and
+                                // has no cached row: the deferred ledger error
+                                // applies now, after every earlier sibling has
+                                // been inspected.
+                                Some(err) => return Err(err.clone()),
+                                None => return Err(map_cas_err(cas_error)),
+                            },
                             // Absent from both ledger and CAS: preserve the
                             // exact CAS error the previous per-node walk
                             // propagated.
@@ -8935,5 +8954,273 @@ MemAvailable:   2087943188 kB
             .expect_err("never Existing without its subtree")
             .to_string();
         named(existing.as_str(), docs.to_string().as_str());
+    }
+
+    /// Ledger whose `snapshots_by_ids` always fails, standing in for a
+    /// transient PostgreSQL error on the batched fallback read.
+    struct FailingBatchLedger {
+        inner: InMemoryRefLedger,
+    }
+
+    impl RefLedger for FailingBatchLedger {
+        fn record_snapshot(
+            &self,
+            id: &Digest,
+            git_oid: &GitOid,
+            tree: &Digest,
+            parents: &[Digest],
+            project: &str,
+            created_at_ms: i64,
+        ) -> Result<Digest, D6StoreError> {
+            self.inner
+                .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+        }
+
+        fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+            self.inner.get_snapshot(id)
+        }
+
+        fn get_snapshot_by_oid(
+            &self,
+            git_oid: &GitOid,
+        ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+            self.inner.get_snapshot_by_oid(git_oid)
+        }
+
+        fn snapshots_by_ids(
+            &self,
+            _ids: &[Digest],
+        ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+            Err(D6StoreError::Ledger(
+                "transient snapshots_by_ids failure".to_string(),
+            ))
+        }
+
+        fn cas_ref(
+            &self,
+            project: &str,
+            name: &str,
+            kind: D6RefKind,
+            expected: Option<&Digest>,
+            new_snapshot: &Digest,
+            reason: &str,
+        ) -> Result<u64, D6StoreError> {
+            self.inner
+                .cas_ref(project, name, kind, expected, new_snapshot, reason)
+        }
+
+        fn land_main_ref(
+            &self,
+            project: &str,
+            name: &str,
+            expected_base: Option<&Digest>,
+            new_snapshot: &Digest,
+            task_id: Option<i64>,
+            reason: &str,
+        ) -> Result<u64, D6StoreError> {
+            self.inner
+                .land_main_ref(project, name, expected_base, new_snapshot, task_id, reason)
+        }
+
+        fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
+            self.inner.list_refs(project)
+        }
+    }
+
+    /// Ledger whose closure prefetch fails while the per-id batch succeeds, so
+    /// the walk reaches `depth >= 2` and the prefetch error is the one
+    /// `is_ancestor` must ignore.
+    struct ClosureFailLedger {
+        inner: InMemoryRefLedger,
+    }
+
+    impl RefLedger for ClosureFailLedger {
+        fn record_snapshot(
+            &self,
+            id: &Digest,
+            git_oid: &GitOid,
+            tree: &Digest,
+            parents: &[Digest],
+            project: &str,
+            created_at_ms: i64,
+        ) -> Result<Digest, D6StoreError> {
+            self.inner
+                .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+        }
+
+        fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+            self.inner.get_snapshot(id)
+        }
+
+        fn get_snapshot_by_oid(
+            &self,
+            git_oid: &GitOid,
+        ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+            self.inner.get_snapshot_by_oid(git_oid)
+        }
+
+        fn snapshots_by_ids(
+            &self,
+            ids: &[Digest],
+        ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+            self.inner.snapshots_by_ids(ids)
+        }
+
+        fn reachable_snapshot_rows(
+            &self,
+            _roots: &[Digest],
+        ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+            Err(D6StoreError::Ledger(
+                "transient reachable_snapshot_rows failure".to_string(),
+            ))
+        }
+
+        fn cas_ref(
+            &self,
+            project: &str,
+            name: &str,
+            kind: D6RefKind,
+            expected: Option<&Digest>,
+            new_snapshot: &Digest,
+            reason: &str,
+        ) -> Result<u64, D6StoreError> {
+            self.inner
+                .cas_ref(project, name, kind, expected, new_snapshot, reason)
+        }
+
+        fn land_main_ref(
+            &self,
+            project: &str,
+            name: &str,
+            expected_base: Option<&Digest>,
+            new_snapshot: &Digest,
+            task_id: Option<i64>,
+            reason: &str,
+        ) -> Result<u64, D6StoreError> {
+            self.inner
+                .land_main_ref(project, name, expected_base, new_snapshot, task_id, reason)
+        }
+
+        fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
+            self.inner.list_refs(project)
+        }
+    }
+
+    /// A commit object stored only in CAS (no ledger row), of `tree` over
+    /// `parents`, distinguished by `label` so two commits of the same shape
+    /// never collide on one digest. `snapshot_reaches` therefore answers
+    /// `Ok(false)` and the ancestry question falls through to the CAS walk.
+    fn cas_only_commit(
+        cas: &CasMerkleStore,
+        tree: &Digest,
+        parents: Vec<Digest>,
+        label: &str,
+    ) -> Digest {
+        cas.cas()
+            .put_merkle_snapshot(&Snapshot {
+                tree: tree.clone(),
+                parents,
+                commit_body: format_commit_body(
+                    "spawn <s@l> 1700000090 +0000",
+                    "spawn <s@l> 1700000090 +0000",
+                    &format!("cas only {label}\n"),
+                ),
+            })
+            .expect("put cas-only commit")
+    }
+
+    /// Parent 1 of `desc` is present in CAS and names `ancestor` directly; a
+    /// later sibling of the same level is absent from CAS. A
+    /// `snapshots_by_ids` error on that later sibling must not hide the
+    /// earlier sibling's `Ok(true)`.
+    #[test]
+    fn is_ancestor_defers_ledger_batch_error_behind_earlier_cas_sibling() {
+        let (scratch, cas, _ledger, _ws, _clock) = test_workspace();
+        let store = D6Workspace::new(
+            "proj",
+            scratch.join("work-batch"),
+            cas.clone(),
+            Arc::new(FailingBatchLedger {
+                inner: InMemoryRefLedger::new(),
+            }),
+            crate::workspace_rules::DEFAULT_MAX_FILE_BYTES,
+        );
+        let tree = cas.cas().put_empty_tree().expect("empty tree");
+        let ancestor = cas_only_commit(&cas, &tree, Vec::new(), "ancestor");
+        let earlier = cas_only_commit(&cas, &tree, vec![ancestor.clone()], "earlier");
+        let absent = Digest::from_raw_sha256([0xab; 32]);
+        let desc = cas_only_commit(&cas, &tree, vec![earlier, absent], "desc");
+
+        assert!(store.is_ancestor(&ancestor, &desc).expect("proved"));
+    }
+
+    /// No earlier sibling names `ancestor`, so FIFO replay reaches the
+    /// CAS-missing sibling and the deferred `snapshots_by_ids` error is
+    /// propagated instead of the CAS not-found.
+    #[test]
+    fn is_ancestor_propagates_deferred_ledger_error_when_no_sibling_matches() {
+        let (scratch, cas, _ledger, _ws, _clock) = test_workspace();
+        let store = D6Workspace::new(
+            "proj",
+            scratch.join("work-batch-neg"),
+            cas.clone(),
+            Arc::new(FailingBatchLedger {
+                inner: InMemoryRefLedger::new(),
+            }),
+            crate::workspace_rules::DEFAULT_MAX_FILE_BYTES,
+        );
+        let tree = cas.cas().put_empty_tree().expect("empty tree");
+        let ancestor = cas_only_commit(&cas, &tree, Vec::new(), "ancestor");
+        // The earlier sibling is present in CAS but names something other
+        // than `ancestor`, so FIFO replay must continue to the absent sibling
+        // and apply the deferred ledger error there.
+        let other = cas_only_commit(&cas, &tree, Vec::new(), "other");
+        let earlier = cas_only_commit(&cas, &tree, vec![other.clone()], "earlier");
+        let absent = Digest::from_raw_sha256([0xcd; 32]);
+        let desc = cas_only_commit(&cas, &tree, vec![earlier.clone(), absent.clone()], "desc");
+
+        let err = store
+            .is_ancestor(&ancestor, &desc)
+            .expect_err("the batch error survives until the missing sibling");
+        let WorkspaceError::Unavailable(message) = err else {
+            panic!("ledger error maps to Unavailable, got {err}");
+        };
+        assert!(
+            message.contains("transient snapshots_by_ids failure"),
+            "{message}"
+        );
+    }
+
+    /// At `depth >= 2` the optional closure prefetch fails. The chain is
+    /// entirely in CAS and a CAS-missing sibling is recorded in the ledger,
+    /// so the walk reaches the prefetch and ancestry is still `Ok(true)`.
+    #[test]
+    fn is_ancestor_ignores_closure_prefetch_error_when_cas_proves_ancestry() {
+        let (scratch, cas, _ledger, _ws, _clock) = test_workspace();
+        let tree = cas.cas().put_empty_tree().expect("empty tree");
+        let ancestor = cas_only_commit(&cas, &tree, Vec::new(), "ancestor");
+        // Three generations past `ancestor`: the walk is at depth >= 2, where
+        // the closure prefetch runs, with a CAS-missing sibling still on the
+        // frontier so the prefetch is actually attempted.
+        let child = cas_only_commit(&cas, &tree, vec![ancestor.clone()], "child");
+        let grandchild = cas_only_commit(&cas, &tree, vec![child], "grandchild");
+        let absent = Digest::from_raw_sha256([0xef; 32]);
+        let desc = cas_only_commit(&cas, &tree, vec![grandchild, absent.clone()], "desc");
+
+        let ledger = Arc::new(ClosureFailLedger {
+            inner: InMemoryRefLedger::new(),
+        });
+        ledger
+            .record_snapshot(&absent, &GitOid::from_bytes([0; 20]), &tree, &[], "proj", 0)
+            .expect("record the dangling sibling so the walk continues");
+        let store = D6Workspace::new(
+            "proj",
+            scratch.join("work-prefetch"),
+            cas.clone(),
+            ledger,
+            crate::workspace_rules::DEFAULT_MAX_FILE_BYTES,
+        );
+
+        assert!(store.is_ancestor(&ancestor, &desc).expect("proved"));
     }
 }
