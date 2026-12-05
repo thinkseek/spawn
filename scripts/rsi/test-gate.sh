@@ -1454,16 +1454,16 @@ printf '%s\n' "$v4_port" >"$seed/tcp-port"
 tcp_candidate=$(commit tcp-db)
 for host in 127.0.0.1 localhost; do
     expect "a TCP test URL to $host reaches the test server, through the forwarder only" \
-        "$(SPAWN_TEST_DATABASE_URL="postgres://u:p%40ss@$host:$v4_port/spawn_test?sslmode=disable" \
+        "$(export SPAWN_TEST_DATABASE_URL="postgres://u:p%40ss@$host:$v4_port/spawn_test?sslmode=disable"; \
             judge "$tcp_candidate")" 'exit=0 {"verdict":"accepted"}'
 done
 if [ "$v6_port" != none ]; then
     expect "a TCP test URL to [::1] reaches the test server" \
-        "$(SPAWN_TEST_DATABASE_URL="postgres://u:p%40ss@[::1]:$v6_port/spawn_test?sslmode=disable" \
+        "$(export SPAWN_TEST_DATABASE_URL="postgres://u:p%40ss@[::1]:$v6_port/spawn_test?sslmode=disable"; \
             judge "$tcp_candidate")" 'exit=0 {"verdict":"accepted"}'
 fi
 expect "a socket URL whose socket is missing is no verdict" \
-    "$(SPAWN_TEST_DATABASE_URL="postgres://u:p@%2Fnonexistent%2Fdir/db" judge "$tcp_candidate")" 'exit=3 '
+    "$(export SPAWN_TEST_DATABASE_URL="postgres://u:p@%2Fnonexistent%2Fdir/db"; judge "$tcp_candidate")" 'exit=3 '
 expect "and says why" "$(cat "$work/gate.out")" 'no test database socket at /nonexistent/dir/.s.PGSQL.5432'
 
 # 4. A build script by another name: `build = ` in any Cargo.toml, however

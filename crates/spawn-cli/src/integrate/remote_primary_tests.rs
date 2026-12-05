@@ -1933,6 +1933,7 @@ fn a_gate_on_a_red_main_is_judged_here_and_finds_it_green() {
                 printf '{\"verdict\":\"accepted\",\"base_check\":\"check-tests.sh\"}\\n' \
                 >\"$SPAWN_GATE_VERDICT\"\n";
     let mut world = World::new("red_main", gate, None);
+    ensure_check_tests_present(&world);
     let main =
         crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
             .expect("main")
@@ -2297,6 +2298,22 @@ fn required_world(case: &str, wait: Duration) -> World {
     })
 }
 
+/// Materialize the `check-tests.sh` scenario in a `World`'s pinned scenarios
+/// directory for the tests that exercise an ACTIVE `check-tests.sh` red
+/// episode (the stub here/node verdict names that `base_check` and the real
+/// red-unsolved judging finds it green). The shared `fixtures::controller`
+/// tree deliberately ships only `check-ok.sh` and `sub/001.sh` (the
+/// controller-pack list test pins that exact tree), so without this file the
+/// #523 retired-check scan — which runs at the top of the mission pass before
+/// judging — sees `check-tests.sh` absent from the non-empty dir and retires
+/// the episode, short-circuiting the judging these tests exist to cover. A
+/// real controller checkout judging `check-tests.sh` contains the file.
+fn ensure_check_tests_present(world: &World) {
+    let check = world.controller.join("rsi/scenarios/check-tests.sh");
+    std::fs::write(&check, "#!/bin/sh\nexit 0\n")
+        .expect("create the active check-tests.sh fixture");
+}
+
 /// Its only verdict: an abort naming remote_required, and nothing judged,
 /// built or landed here.
 fn judged_nothing_here(world: &World, case: &str) {
@@ -2344,6 +2361,7 @@ fn node_required_with_an_unknown_mode_or_m3a_judges_nothing_here() {
 #[test]
 fn node_required_sends_a_red_mains_red_unsolved_probe_to_a_node_and_finds_it_green() {
     let mut world = required_world("required_red", Duration::from_secs(30));
+    ensure_check_tests_present(&world);
     let main =
         crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
             .expect("main")
@@ -2479,6 +2497,7 @@ fn node_required_records_a_red_main_a_node_found_on_the_jobs_own_inputs() {
 #[test]
 fn node_required_keeps_a_base_check_passed_before_a_run_without_a_verdict() {
     let mut world = required_world("req_green_unjudged", Duration::from_secs(30));
+    ensure_check_tests_present(&world);
     let main =
         crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
             .expect("main")

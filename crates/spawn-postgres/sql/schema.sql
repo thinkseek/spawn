@@ -3027,6 +3027,12 @@ begin
 end
 $migrate_mission_source_reds_r2$;
 
+-- Issue #523: the idempotent upgrade reconcile of red ledgers orphaned by
+-- missions that closed before the fold gained source-red cleanup runs with
+-- the canonical gating predicate `spawn_source_has_gating_mission`. The
+-- predicate and the reconcile statements are defined together just after
+-- `spawn_task_may_continue` below, because the predicate calls that function.
+
 -- What went wrong, in the record (docs/fleet-architecture.md, "Alerts";
 -- docs/storage.md, "Alerts"). One row per occurrence, keyed by the key its
 -- `alert.fired` and `alert.cleared` records share: an alert fires once and
@@ -3897,6 +3903,107 @@ returns boolean language sql immutable as $$
             and p_resident_state is distinct from 'retired')
 $$;
 
+-- The ONE canonical definition of whether a source still has a mission that
+-- can gate its red-main condition. It matches the GATED projection in
+-- spawn-postgres `missions.rs` exactly: a mission is gating while it is
+-- `open`/`active`, or while it is `done` but still has a task the closure
+-- rule lets continue (a non-cancelled/non-landed task for which
+-- `spawn_task_may_continue` holds, e.g. a `delivered`/`reported` task whose
+-- resident is not retired). Every red-ledger lifecycle site — the upgrade
+-- reconcile, `mission.closed`, terminal task/resident transitions and the
+-- `source.main_red`/`source.main_probe` inserts — uses this predicate so the
+-- fold, the read projection and the integrator's retirement scan agree.
+create or replace function spawn_source_has_gating_mission(p_source text)
+returns boolean language sql stable as $$
+    select exists (
+        select 1
+          from mission_missions m
+         where m.sources ->> 0 = p_source
+           and (
+             m.state in ('open', 'active')
+             or exists (
+               select 1
+                 from mission_tasks k
+                 left join mission_residents r on r.agent_id = k.agent_id
+                where k.mission_id = m.id
+                  and k.state not in ('cancelled', 'landed')
+                  and spawn_task_may_continue(k.state, m.state, true, r.state)
+             )
+           )
+    );
+$$;
+
+-- Reap one source's red episode and probe ledger once the canonical
+-- gating predicate is false. Called from the `mission.closed` and terminal
+-- task branches after their state updates, so the ledger is removed the
+-- instant the last continuing task ends; `spawn_control_refold` replays the
+-- same branches and reproduces the empty ledger.
+create or replace function spawn_reap_source_reds_if_ungated(p_source text)
+returns void language plpgsql as $$
+begin
+    perform spawn_lock_migrate_shared();
+    if p_source is not null and not spawn_source_has_gating_mission(p_source) then
+        delete from mission_source_reds where source = p_source;
+        delete from mission_source_red_probes where source = p_source;
+    end if;
+end $$;
+
+-- Resolve a task's source and reap its ledger when that source no longer has
+-- a gating mission. Used by every task transition that can end a continuing
+-- task (gate verdict, landing, abort, over-budget, human decision, cancel).
+create or replace function spawn_reap_source_reds_for_task(p_task bigint)
+returns void language plpgsql as $$
+declare
+    v_source text;
+begin
+    select m.sources ->> 0 into v_source
+      from mission_tasks k
+      join mission_missions m on m.id = k.mission_id
+     where k.id = p_task;
+    perform spawn_reap_source_reds_if_ungated(v_source);
+end $$;
+
+-- Set-based reconcile for transitions that can affect many sources at once
+-- (a resident retirement cancels that resident's tasks across missions):
+-- reap red episodes for sources that have mission rows but no gating
+-- mission, then probe ledgers for such sources once no red row remains.
+-- Sources with no mission rows (mission-less standalone fixtures) keep both
+-- their red and probe rows.
+create or replace function spawn_reap_ungated_source_reds()
+returns void language plpgsql as $$
+begin
+    perform spawn_lock_migrate_shared();
+    delete from mission_source_reds r
+     where exists (select 1 from mission_missions m
+                   where m.sources ->> 0 = r.source)
+       and not spawn_source_has_gating_mission(r.source);
+    delete from mission_source_red_probes p
+     where exists (select 1 from mission_missions m
+                   where m.sources ->> 0 = p.source)
+       and not exists (select 1 from mission_source_reds r where r.source = p.source);
+end $$;
+
+-- These lifecycle helpers are internal to the control fold (the store never
+-- calls them directly); keep them out of the PUBLIC executable inventory
+-- pinned by the api.rs ACL test, like the other fold internals.
+revoke execute on function spawn_source_has_gating_mission(text) from public;
+revoke execute on function spawn_reap_source_reds_if_ungated(text) from public;
+revoke execute on function spawn_reap_source_reds_for_task(bigint) from public;
+revoke execute on function spawn_reap_ungated_source_reds() from public;
+
+-- Idempotent upgrade reconcile (moved here so it can call the canonical
+-- predicate above): reap red episodes orphaned by missions that closed
+-- before the fold gained this cleanup, then their probe ledgers. Runs on
+-- every schema apply; a fresh schema has empty tables.
+delete from mission_source_reds r
+ where exists (select 1 from mission_missions m
+               where m.sources ->> 0 = r.source)
+   and not spawn_source_has_gating_mission(r.source);
+delete from mission_source_red_probes p
+ where exists (select 1 from mission_missions m
+               where m.sources ->> 0 = p.source)
+   and not exists (select 1 from mission_source_reds r where r.source = p.source);
+
 -- Whether task `p_task` may move to `p_to` under the closure rule: its
 -- current state and `p_to` both hold. False for a task that does not exist.
 create or replace function spawn_task_may_move(p_task bigint, p_to text)
@@ -3943,6 +4050,7 @@ declare
     v_verdict text;
     v_mission bigint;
     v_accept text;
+    v_source text;
 begin
     perform spawn_lock_migrate_shared();
     case v_type
@@ -3964,6 +4072,18 @@ begin
         -- budget: no task of a closed mission continues it.
         delete from coord_leases l using mission_tasks k
          where l.task = k.id and k.mission_id = v_id and not spawn_coord_task_open(k.id);
+        -- Issue #523 exit path A: reap the source-wide red ledger exactly
+        -- when closing this mission leaves the source with no gating mission
+        -- under the canonical invariant. A `done` mission that still has a
+        -- continuing delivered/reported task keeps gating (the GATED
+        -- projection still lists it), so its red episode and probe ledger
+        -- stay and the red condition keeps the normal backoff path; the
+        -- terminal task transition reaps them. Replaying the control log
+        -- through `spawn_control_refold` runs the same fold and reproduces
+        -- the ledger. A second gating mission sharing the source keeps both
+        -- tables untouched.
+        v_source := (select m.sources ->> 0 from mission_missions m where m.id = v_id);
+        perform spawn_reap_source_reds_if_ungated(v_source);
     when 'task.assigned' then
         insert into mission_tasks (id, mission_id, kind, agent_id, session_id, brief,
                                    created_by, objective, scenario, model, reissue_of,
@@ -4125,6 +4245,23 @@ begin
         -- the same way) moves `main` and `failures` on and keeps
         -- `since_ms` and `event`. A red on a second scenario is a separate
         -- row with its own identity, not an overwrite.
+        --
+        -- The insert is skipped only when the source has mission rows but
+        -- none of them still gate it under the canonical
+        -- `spawn_source_has_gating_mission` invariant: no `open`/`active`
+        -- mission and no `done` mission with a task the closure rule keeps
+        -- continuing (delivered/reported, or accepted/landing). Such a
+        -- ledger would have no later close to reap it and refold replays the
+        -- same guard. A source with no mission rows (standalone fixtures
+        -- that record a red directly) keeps the historical insert path; a
+        -- `done` mission with a continuing reported task still gates, so the
+        -- episode is inserted and the red condition keeps its normal
+        -- backoff instead of spinning on a suppressed ledger.
+        if not (
+            exists (select 1 from mission_missions m
+                     where m.sources ->> 0 = p_record ->> 'source')
+            and not spawn_source_has_gating_mission(p_record ->> 'source')
+        ) then
         insert into mission_source_reds (source, scenario, event, main, failures, since_ms,
                                          red_ms, tasks)
         values (p_record ->> 'source', p_record ->> 'scenario', p_event, p_record ->> 'main',
@@ -4134,6 +4271,7 @@ begin
            set main = excluded.main,
                failures = excluded.failures, red_ms = excluded.red_ms,
                tasks = mission_source_reds.tasks || excluded.tasks;
+        end if;
     when 'source.main_probe' then
         -- A task candidate is judged while the source's main is red on a
         -- check, under red-unsolved diff semantics (issue #373): the next
@@ -4145,6 +4283,15 @@ begin
         -- probe. Records without a candidate (the legacy interval-only
         -- probe) leave the candidate list alone but still advance
         -- `probed_ms`.
+        --
+        -- Same canonical gating guard as `source.main_red`: never create a
+        -- source probe ledger for a source that has mission rows but no
+        -- gating mission under `spawn_source_has_gating_mission`.
+        if not (
+            exists (select 1 from mission_missions m
+                     where m.sources ->> 0 = p_record ->> 'source')
+            and not spawn_source_has_gating_mission(p_record ->> 'source')
+        ) then
         insert into mission_source_red_probes (source, probed_ms, probed_candidates)
         values (p_record ->> 'source', p_at,
                 case when coalesce(p_record ->> 'candidate', '') = ''
@@ -4166,6 +4313,7 @@ begin
                    else mission_source_red_probes.probed_candidates
                         || jsonb_build_array(p_record ->> 'candidate')
                end;
+        end if;
     when 'source.main_green' then
         -- The red check passed on main's base (a probe's, or a later main's):
         -- green is SCENARIO-SCOPED — the producer emits this only when the
@@ -4255,7 +4403,16 @@ begin
                    when v_verdict = 'host_fault'
                         and p_record ->> 'evidence' = 'load_sensitive_parked'
                        then p_record ->> 'pushed' end,
-               updated_at_ms = p_at
+               -- A source-wide `main_red` observation (`host_fault` with
+               -- evidence `main_red`, backoff 0) holds every gate on the
+               -- source; it is not a per-task host fault and must not bump
+               -- this task's wait timestamp, or the `(updated_at_ms, id)`
+               -- fairness order would reorder two ready tasks across passes
+               -- and starve the older one (issue: baseline database tests).
+               updated_at_ms = case
+                   when v_verdict = 'host_fault' and p_record ->> 'evidence' = 'main_red'
+                       then updated_at_ms
+                   else p_at end
          where id = v_id;
         -- A verdict that leaves the task closed (a stale one accepting it by
         -- review once its mission's gate is gone) takes its leases with it.
@@ -4382,6 +4539,10 @@ begin
                    else scenario_names end,
                updated_at_ms = p_at
          where id = v_mission;
+        -- A gate verdict can move the last continuing task of a done
+        -- mission out of the gating set (e.g. reported -> revise); reap
+        -- the source ledger through the canonical invariant.
+        perform spawn_reap_source_reds_for_task(v_id);
     when 'task.landed' then
         -- A closed task gives its leases up.
         delete from coord_leases where task = v_id;
@@ -4410,6 +4571,9 @@ begin
                     and m.baseline is not null and m.sources ->> 0 = own.sources ->> 0)
                 or m.id in (select x::bigint
                               from jsonb_array_elements_text(p_record -> 'missions') x));
+        -- The landed task is no longer continuing; reap if its source has
+        -- no gating mission left.
+        perform spawn_reap_source_reds_for_task(v_id);
     when 'task.aborted' then
         -- A closed task gives its leases up.
         delete from coord_leases where task = v_id;
@@ -4426,6 +4590,7 @@ begin
                                     gate_room_last_ms = null, gate_room_waits = 0,
                                     gate_room_escalated = false, updated_at_ms = p_at
          where gate_room_task = v_id;
+        perform spawn_reap_source_reds_for_task(v_id);
     when 'task.over_budget' then
         -- Over budget: the task is bigger than its budget, not a failed
         -- gate. Its work is kept on its branch and its objective's next
@@ -4447,6 +4612,7 @@ begin
                                     gate_room_last_ms = null, gate_room_waits = 0,
                                     gate_room_escalated = false, updated_at_ms = p_at
          where gate_room_task = v_id;
+        perform spawn_reap_source_reds_for_task(v_id);
     when 'task.reported' then
         update mission_tasks set state = 'reported', report = p_record ->> 'report',
                                  report_contract = p_record -> 'handoff' ->> 'contract',
@@ -4467,6 +4633,9 @@ begin
                 or revisions = (p_record ->> 'revision')::integer);
         -- Accepted with no gate to land it, the task is closed: its leases go.
         delete from coord_leases where task = v_id and not spawn_coord_task_open(v_id);
+        -- A human accept/reject verdict can move the task to accepted/revise
+        -- and thus out of the done-mission continuing set.
+        perform spawn_reap_source_reds_for_task(v_id);
     when 'task.released' then
         -- A person releases a task the load-sensitive bound parked
         -- (`spawn task release`): its next gate judges it, and the count
@@ -4501,6 +4670,7 @@ begin
                                     gate_room_last_ms = null, gate_room_waits = 0,
                                     gate_room_escalated = false, updated_at_ms = p_at
          where gate_room_task = v_id;
+        perform spawn_reap_source_reds_for_task(v_id);
     when 'task.stolen' then
         -- A queued task moved, unstarted, to an idle resident of its pool
         -- (objective 239, spawn_task_steal): its worker is the taker now.
@@ -4532,6 +4702,9 @@ begin
         delete from coord_leases l using mission_tasks k, mission_residents r
          where l.task = k.id and r.agent_id = k.agent_id and r.name = p_record ->> 'name'
            and not spawn_coord_task_open(k.id);
+        -- Retiring a resident can end the continuing-task predicate for
+        -- sources across its tasks; run the set-based reconcile.
+        perform spawn_reap_ungated_source_reds();
     when 'host.disk' then
         -- A fact about this host's free disk (spawn loop, crate disk.rs):
         -- read from the log, folded into no table.
