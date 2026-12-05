@@ -777,7 +777,7 @@ fn list_direct_rs_files(dir: &Path) -> Vec<PathBuf> {
 fn assert_anchor_nonempty(dir: &Path, name: &str) {
     let path = dir.join(name);
     let text =
-        fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
     assert!(
         !text.trim().is_empty(),
         "{} must be non-empty",
