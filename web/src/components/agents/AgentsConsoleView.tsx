@@ -2059,12 +2059,17 @@ export function AgentsConsoleView({
                 icon={<Lock size={11} />}
                 title={tr(
                   locale,
-                  "仅支持只读观察，不接收队列或输入控制",
-                  "Observe-only carrier; input and queue controls are disabled",
+                  "该后台进程无终端输入通道，仅支持查看",
+                  "Background process has no terminal input channel; view-only",
                 )}
               >
-                {tr(locale, "只读观察", "Observe-only")}
+                {tr(locale, "无输入通道", "No input channel")}
                 {selectedCarrierLabel ? ` · ${selectedCarrierLabel}` : ""}
+              </Badge>
+            )}
+            {selectedCarrierLabel && !selectedObserveOnly && !isReadOnly && (
+              <Badge tone="neutral" size="md">
+                {selectedCarrierLabel}
               </Badge>
             )}
           </>

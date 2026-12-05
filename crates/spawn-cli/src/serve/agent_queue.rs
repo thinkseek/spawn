@@ -259,7 +259,7 @@ fn inspect_live_client(
             return Err((
                 409,
                 format!(
-                    "observe_only: terminal {} does not accept queued input",
+                    "observe_only: terminal {} has no controllable input channel",
                     target.address
                 ),
             ));

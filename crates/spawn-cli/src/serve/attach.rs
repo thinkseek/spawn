@@ -1254,7 +1254,8 @@ impl GatewayBridgeClient {
         Ok(Self::raw_snapshot_to_tui(node, raw))
     }
 
-    /// Returns `true` when `{node}/{local}` bears `spawn.control=observe_only`.
+    /// Returns `true` when `{node}/{local}` reports no controllable input channel
+    /// (`spawn.control=observe_only`, e.g. bare host processes).
     pub(crate) fn is_observe_only_remote(&self, node: &str, local: &str) -> bool {
         let canonical = format!("{node}/{local}");
         self.list_terminals(true, DiscoveryScope::All)

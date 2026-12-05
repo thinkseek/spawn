@@ -338,7 +338,7 @@ test("PR #485 CR: observe host permits vertical scrolling to bottom rows without
 test("observe-only carrier detection and UI queue guard", () => {
   const muxTerm = {
     address: "n1/mux-p3",
-    labels: { "spawn.carrier": "multiplexer", "spawn.control": "observe_only" },
+    labels: { "spawn.carrier": "multiplexer" },
   } as never;
   const procTerm = {
     address: "n1/proc-77",
@@ -346,7 +346,7 @@ test("observe-only carrier detection and UI queue guard", () => {
   } as never;
   const herdrTerm = { address: "n1/t1", labels: {} } as never;
 
-  assert.equal(isObserveOnlyTerminal(muxTerm), true);
+  assert.equal(isObserveOnlyTerminal(muxTerm), false);
   assert.equal(isObserveOnlyTerminal(procTerm), true);
   assert.equal(isObserveOnlyTerminal(herdrTerm), false);
   assert.equal(isObserveOnlyTerminal(null), false);

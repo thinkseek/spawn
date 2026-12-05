@@ -549,7 +549,10 @@ export function matchesSearch(
   return hay.includes(needle);
 }
 
-/** True when the node reported an observe-only carrier (`spawn.control === "observe_only"`). */
+/**
+ * True only when a carrier has no controllable input channel (`spawn.control === "observe_only"`,
+ * e.g. bare host processes); interactive terminal carriers stay controllable.
+ */
 export function isObserveOnlyTerminal(
   agent: DiscoveredTerminal | null | undefined,
 ): boolean {
