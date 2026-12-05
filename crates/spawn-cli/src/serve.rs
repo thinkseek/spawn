@@ -3972,7 +3972,7 @@ fn validate_agent_action(action: &TuiAction) -> Result<(), (u16, String)> {
     }
 }
 
-pub(super) fn agent_list_answer_with_bridge(
+pub(in crate::serve) fn agent_list_answer_with_bridge(
     query: &str,
     access: &AuthPrincipal,
     agent_socket: Option<&Path>,
@@ -4023,7 +4023,7 @@ pub(super) fn agent_list_answer_with_bridge(
     ))
 }
 
-pub(super) fn agent_snapshot_answer_with_bridge(
+pub(in crate::serve) fn agent_snapshot_answer_with_bridge(
     address: &TerminalAddress,
     access: &AuthPrincipal,
     agent_socket: Option<&Path>,
@@ -4053,7 +4053,7 @@ pub(super) fn agent_snapshot_answer_with_bridge(
         }
         Err(err) => err,
     };
-    if matches!(local_err.0, 400 | 403) {
+    if !matches!(local_err.0, 404 | 503) {
         return Err(local_err);
     }
     if let Some(bridge) = gateway_bridge
@@ -4088,7 +4088,7 @@ fn parse_agent_after_key_query(query: &str) -> Result<Option<String>, String> {
     }
 }
 
-pub(super) fn agent_events_answer_with_bridge(
+pub(in crate::serve) fn agent_events_answer_with_bridge(
     address: &TerminalAddress,
     query: &str,
     access: &AuthPrincipal,
@@ -4121,7 +4121,7 @@ pub(super) fn agent_events_answer_with_bridge(
         }
         Err(err) => err,
     };
-    if matches!(local_err.0, 400 | 403) {
+    if !matches!(local_err.0, 404 | 503) {
         return Err(local_err);
     }
     if let Some(bridge) = gateway_bridge
@@ -4140,7 +4140,7 @@ pub(super) fn agent_events_answer_with_bridge(
     Err(local_err)
 }
 
-pub(super) fn agent_action_checked_bytes_with_bridge(
+pub(in crate::serve) fn agent_action_checked_bytes_with_bridge(
     raw_body: &[u8],
     address: &TerminalAddress,
     agent_socket: Option<&Path>,
@@ -22222,7 +22222,9 @@ mod tests {
         .unwrap();
         assert_eq!(ok.status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&ok.body).unwrap();
-        assert_eq!(parsed["count"], 3);
+        assert_eq!(parsed["fidelity"], "screen_only");
+        assert_eq!(parsed["count"], 1);
+        assert!(parsed["latest_key"].is_null());
         let ext = spawn_core::tui::TerminalAddress::parse("orb/ext1").unwrap();
         let denied = crate::serve::agent_events_answer_with_bridge(
             &ext,

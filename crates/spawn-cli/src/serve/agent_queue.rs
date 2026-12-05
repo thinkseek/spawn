@@ -165,7 +165,7 @@ fn ensure_viewer_origin(
             Ok(()) => return Ok(()),
             Err(err) => agent_error_tuple(err),
         };
-    if !matches!(local_err.0, 400 | 403)
+    if matches!(local_err.0, 404 | 503)
         && let Some(bridge) = target.gateway_bridge
         && let Some((node, local)) =
             super::attach::GatewayBridgeClient::split_remote_address(target.address.as_str())
@@ -189,7 +189,7 @@ fn inspect_live_client(
             Ok(found) => return Ok(found),
             Err(err) => agent_error_tuple(err),
         };
-    if !matches!(local_err.0, 400 | 403)
+    if matches!(local_err.0, 404 | 503)
         && let Some(bridge) = target.gateway_bridge
         && let Some((node, local)) =
             super::attach::GatewayBridgeClient::split_remote_address(target.address.as_str())
@@ -782,7 +782,7 @@ fn fetch_events_for_sync(
             Ok(res) => return Ok(res),
             Err(err) => agent_error_tuple(err),
         };
-    if !matches!(local_err.0, 400 | 403)
+    if matches!(local_err.0, 404 | 503)
         && let Some(bridge) = target.gateway_bridge
         && let Some((node, local)) =
             super::attach::GatewayBridgeClient::split_remote_address(target.address.as_str())

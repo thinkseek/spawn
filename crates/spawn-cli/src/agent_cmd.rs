@@ -27,7 +27,9 @@ use spawn_core::tui::{
     SendPolicy, SnapshotFidelity, TerminalAddress, TerminalLiveState, TerminalOrigin, TuiAction,
     TuiActionOutcome, TuiSnapshot, WaitReason,
 };
-use spawn_host::herdr_global::{DiscoveryScope, HerdrGlobalClient, SocketScope};
+use spawn_host::herdr_global::{
+    DiscoveryScope, GlobalErrorKind, GlobalHerdrError, HerdrGlobalClient, SocketScope,
+};
 use spawn_postgres::PostgresStore;
 
 use crate::serve::agent_queue::{
@@ -83,10 +85,20 @@ impl SocketArg {
         }
     }
 
-    fn resolve(&self) -> Result<SocketScope, String> {
+    fn resolve_typed(&self) -> Result<SocketScope, GlobalHerdrError> {
         SocketScope::resolve(self.explicit_path(), &crate::config::herdr_discovery_env())
-            .map_err(|err| err.to_string())
     }
+
+    fn resolve(&self) -> Result<SocketScope, String> {
+        self.resolve_typed().map_err(|err| err.to_string())
+    }
+}
+
+const fn can_fallback_to_gateway(kind: GlobalErrorKind) -> bool {
+    matches!(
+        kind,
+        GlobalErrorKind::NotFound | GlobalErrorKind::Unavailable
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,20 +355,20 @@ fn run_ls_command(socket: &SocketArg, all: bool, format: OutputFormat) -> Result
     Ok(0)
 }
 
-fn snapshot_with_bridge(
-    socket: &SocketArg,
+fn snapshot_with_scope_and_bridge(
+    scope_res: Result<SocketScope, GlobalHerdrError>,
     addr: &TerminalAddress,
     bridge: Option<&GatewayBridgeClient>,
 ) -> Result<TuiSnapshot, String> {
-    let local_res = socket.resolve().and_then(|scope| {
-        let client = HerdrGlobalClient::client_for_address(&scope, addr.as_str())
-            .map_err(|err| err.to_string())?;
-        client
-            .snapshot(addr.as_str())
-            .map_err(|err| err.to_string())
-    });
-    if local_res.is_ok() {
-        return local_res;
+    let local_err = match scope_res.and_then(|scope| {
+        let client = HerdrGlobalClient::client_for_address(&scope, addr.as_str())?;
+        client.snapshot(addr.as_str())
+    }) {
+        Ok(snap) => return Ok(snap),
+        Err(err) => err,
+    };
+    if !can_fallback_to_gateway(local_err.kind) {
+        return Err(local_err.to_string());
     }
     if let Some(bridge) = bridge
         && let Some((node, local)) = GatewayBridgeClient::split_remote_address(addr.as_str())
@@ -365,7 +377,15 @@ fn snapshot_with_bridge(
             .snapshot(node, local, DiscoveryScope::All)
             .map_err(|(status, msg)| format!("gateway bridge error ({status}): {msg}"));
     }
-    local_res
+    Err(local_err.to_string())
+}
+
+fn snapshot_with_bridge(
+    socket: &SocketArg,
+    addr: &TerminalAddress,
+    bridge: Option<&GatewayBridgeClient>,
+) -> Result<TuiSnapshot, String> {
+    snapshot_with_scope_and_bridge(socket.resolve_typed(), addr, bridge)
 }
 
 fn run_snapshot_command(
@@ -644,16 +664,15 @@ fn run_queue_live_mutation(
     }
 }
 
-fn execute_action_with_bridge(
-    socket: &SocketArg,
+fn execute_action_with_scope_and_bridge(
+    scope_res: Result<SocketScope, GlobalHerdrError>,
     addr: &str,
     action: &TuiAction,
     bridge: Option<&GatewayBridgeClient>,
 ) -> Result<TuiActionOutcome, String> {
-    let local_err = match socket.resolve().and_then(|scope| {
-        let client =
-            HerdrGlobalClient::client_for_address(&scope, addr).map_err(|err| err.to_string())?;
-        if client.probe_address(addr).map_err(|err| err.to_string())? {
+    let local_err = match scope_res.and_then(|scope| {
+        let client = HerdrGlobalClient::client_for_address(&scope, addr)?;
+        if client.probe_address(addr)? {
             return Ok(Some(
                 client.execute(addr, action).map_err(|err| err.to_string()),
             ));
@@ -661,9 +680,15 @@ fn execute_action_with_bridge(
         Ok(None)
     }) {
         Ok(Some(outcome)) => return outcome,
-        Ok(None) => format!("terminal {addr} not found on local herdr socket"),
+        Ok(None) => GlobalHerdrError::new(
+            GlobalErrorKind::NotFound,
+            format!("terminal {addr} not found on local herdr socket"),
+        ),
         Err(err) => err,
     };
+    if !can_fallback_to_gateway(local_err.kind) {
+        return Err(local_err.to_string());
+    }
     if let Some(bridge) = bridge
         && let Some((node, local)) = GatewayBridgeClient::split_remote_address(addr)
     {
@@ -671,7 +696,16 @@ fn execute_action_with_bridge(
             .execute(node, local, action)
             .map_err(|(status, msg)| format!("gateway bridge error ({status}): {msg}"));
     }
-    Err(local_err)
+    Err(local_err.to_string())
+}
+
+fn execute_action_with_bridge(
+    socket: &SocketArg,
+    addr: &str,
+    action: &TuiAction,
+    bridge: Option<&GatewayBridgeClient>,
+) -> Result<TuiActionOutcome, String> {
+    execute_action_with_scope_and_bridge(socket.resolve_typed(), addr, action, bridge)
 }
 
 fn run_execute_command(
@@ -895,24 +929,21 @@ impl EventsSource<'_> {
     }
 }
 
-fn resolve_events_source<'a>(
-    socket: &SocketArg,
+fn resolve_events_source_with_scope<'a>(
+    scope_res: Result<SocketScope, GlobalHerdrError>,
     addr: &str,
     bridge: Option<&'a GatewayBridgeClient>,
 ) -> Result<EventsSource<'a>, String> {
-    let local_res = socket
-        .resolve()
-        .and_then(|scope| {
-            HerdrGlobalClient::client_for_address(&scope, addr).map_err(|err| err.to_string())
-        })
-        .and_then(|client| {
-            client
-                .terminal_origin_scoped(addr, DiscoveryScope::All)
-                .map(|_| client)
-                .map_err(|err| err.to_string())
-        });
-    if let Ok(client) = local_res {
-        return Ok(EventsSource::Local(client));
+    let local_err = match scope_res.and_then(|scope| {
+        let client = HerdrGlobalClient::client_for_address(&scope, addr)?;
+        client.terminal_origin_scoped(addr, DiscoveryScope::All)?;
+        Ok(client)
+    }) {
+        Ok(client) => return Ok(EventsSource::Local(client)),
+        Err(err) => err,
+    };
+    if !can_fallback_to_gateway(local_err.kind) {
+        return Err(local_err.to_string());
     }
     if let Some(bridge) = bridge
         && let Some((node, local)) = GatewayBridgeClient::split_remote_address(addr)
@@ -923,9 +954,15 @@ fn resolve_events_source<'a>(
             local: local.to_string(),
         });
     }
-    Err(local_res
-        .err()
-        .unwrap_or_else(|| "no agent socket available".to_string()))
+    Err(local_err.to_string())
+}
+
+fn resolve_events_source<'a>(
+    socket: &SocketArg,
+    addr: &str,
+    bridge: Option<&'a GatewayBridgeClient>,
+) -> Result<EventsSource<'a>, String> {
+    resolve_events_source_with_scope(socket.resolve_typed(), addr, bridge)
 }
 
 fn run_events_command(
@@ -3191,8 +3228,9 @@ mod tests {
 
         let src = resolve_events_source(&explicit_missing, "n252/t3-abc", Some(&bridge)).unwrap();
         let report = src.events_since("n252/t3-abc", 20, None).unwrap();
-        assert_eq!(report.fidelity, EventFidelity::SessionEnriched);
-        assert_eq!(report.count, 3);
+        assert_eq!(report.fidelity, EventFidelity::ScreenOnly);
+        assert_eq!(report.count, 1);
+        assert!(report.latest_key.is_none());
 
         let act = TuiAction::Interrupt { timeout_ms: None };
         let err = execute_action_with_bridge(&explicit_missing, "n252/t3-abc", &act, Some(&bridge))
@@ -3200,5 +3238,113 @@ mod tests {
         assert!(err.contains("409"), "expected 409 bridge error, got: {err}");
 
         server.join().unwrap();
+    }
+
+    fn spawn_mock_herdr_ambiguous_uds(
+        sock_path: &std::path::Path,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::Ordering;
+
+        let listener = UnixListener::bind(sock_path).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let reader = std::io::BufReader::new(&stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    if line.is_empty() {
+                        break;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let result = match req["method"].as_str().unwrap_or_default() {
+                        "hello" => json!({ "generation": 1, "framed": false }),
+                        "terminal.get" => json!({
+                            "address": req["params"]["terminal"],
+                            "labels": {},
+                            "state": "live",
+                            "pid": 1,
+                            "cols": 80,
+                            "rows": 24,
+                            "title": "ambiguous"
+                        }),
+                        other => panic!("unexpected rpc method {other}"),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                    let _ = (&stream).write_all(format!("{resp}\n").as_bytes());
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn local_ambiguous_address_never_falls_back_to_gateway_bridge() {
+        use std::net::TcpListener;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        assert!(!can_fallback_to_gateway(GlobalErrorKind::AmbiguousAddress));
+        assert!(!can_fallback_to_gateway(GlobalErrorKind::ForbiddenExternal));
+        assert!(can_fallback_to_gateway(GlobalErrorKind::NotFound));
+        assert!(can_fallback_to_gateway(GlobalErrorKind::Unavailable));
+
+        let dir = std::env::temp_dir().join(format!("spawn-agent-ambig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s1 = dir.join("s1.sock");
+        let s2 = dir.join("s2.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let h1 = spawn_mock_herdr_ambiguous_uds(&s1, Arc::clone(&stop));
+        let h2 = spawn_mock_herdr_ambiguous_uds(&s2, Arc::clone(&stop));
+
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp.local_addr().unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let bridge_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&bridge_hits);
+        let stop_bg = Arc::clone(&stop);
+        let tcp_srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                if tcp.accept().is_ok() {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+        let bridge = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{tcp_addr}"),
+            token: crate::config::SecretString::new("agent-cmd-ambig-test-token-0123456"),
+        })
+        .unwrap();
+
+        let scope = SocketScope::Discovered(vec![s1.clone(), s2.clone()]);
+        let act = TuiAction::Interrupt { timeout_ms: None };
+        let act_err =
+            execute_action_with_scope_and_bridge(Ok(scope.clone()), "n252/t1", &act, Some(&bridge))
+                .unwrap_err();
+        let ev_err =
+            match resolve_events_source_with_scope(Ok(scope.clone()), "n252/t1", Some(&bridge)) {
+                Ok(_) => panic!("expected AmbiguousAddress error on events"),
+                Err(err) => err,
+            };
+        let addr = TerminalAddress::parse("n252/t1").unwrap();
+        let snap_err = snapshot_with_scope_and_bridge(Ok(scope), &addr, Some(&bridge)).unwrap_err();
+        for err in [&act_err, &ev_err, &snap_err] {
+            assert!(err.contains("ambiguous_address"), "got: {err}");
+        }
+        assert_eq!(bridge_hits.load(Ordering::SeqCst), 0);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&s1);
+        let _ = UnixStream::connect(&s2);
+        h1.join().unwrap();
+        h2.join().unwrap();
+        tcp_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
