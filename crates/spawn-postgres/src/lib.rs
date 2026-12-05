@@ -285,8 +285,8 @@ pub use coord::credential_free;
 pub use coord_assign::{Assignment, Contracted};
 pub use coord_drift::{DriftTarget, PendingDrift};
 pub use coord_read::{
-    AgentHandoffs, BundleSource, BundleTotals, ContextRecord, HeldContract, TaskChainEvidence,
-    TaskMerge,
+    AgentHandoffs, BundleSource, BundleTotals, ContextRecord, HeldContract, TaskAcceptanceEvidence,
+    TaskChainEvidence, TaskMerge,
 };
 pub use cost::{
     ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, SessionCounted, SessionFile,

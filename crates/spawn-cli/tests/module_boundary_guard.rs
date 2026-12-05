@@ -441,7 +441,12 @@ fn skip_visibility(tokens: &[Token], mut i: usize) -> usize {
     i
 }
 
-fn cfg_test_mod_header(tokens: &[Token], mut i: usize) -> Option<(bool, Option<String>, usize)> {
+struct CfgTestModHeader {
+    custom_path: Option<String>,
+    after_name: usize,
+}
+
+fn cfg_test_mod_header(tokens: &[Token], mut i: usize) -> Option<CfgTestModHeader> {
     let mut has_cfg_test = false;
     let mut custom_path = None;
     while tokens.get(i).is_some_and(|t| t.kind == TokenKind::Pound)
@@ -470,16 +475,19 @@ fn cfg_test_mod_header(tokens: &[Token], mut i: usize) -> Option<(bool, Option<S
     if !name_ok {
         return None;
     }
-    Some((has_cfg_test, custom_path, i + 2))
+    Some(CfgTestModHeader {
+        custom_path,
+        after_name: i + 2,
+    })
 }
 
 fn cfg_test_inline_mod_end(tokens: &[Token], i: usize) -> Option<usize> {
-    let (_, _, after_name) = cfg_test_mod_header(tokens, i)?;
+    let header = cfg_test_mod_header(tokens, i)?;
     if tokens
-        .get(after_name)
+        .get(header.after_name)
         .is_some_and(|t| t.kind == TokenKind::Open(Delim::Brace))
     {
-        return matching_close(tokens, after_name).map(|close| close + 1);
+        return matching_close(tokens, header.after_name).map(|close| close + 1);
     }
     None
 }
@@ -606,14 +614,14 @@ fn collect_external_test_files(all_files: &[PathBuf]) -> BTreeSet<PathBuf> {
                 && tokens
                     .get(i + 1)
                     .is_some_and(|t| t.kind == TokenKind::Open(Delim::Bracket))
-                && let Some((_, custom_path, after_name)) = cfg_test_mod_header(&tokens, i)
+                && let Some(header) = cfg_test_mod_header(&tokens, i)
                 && tokens
-                    .get(after_name)
+                    .get(header.after_name)
                     .is_some_and(|t| t.kind == TokenKind::Semi)
-                && let Some(ident) = tokens[after_name - 1].ident_name()
+                && let Some(ident) = tokens[header.after_name - 1].ident_name()
             {
-                mark_test_target(file, ident, custom_path.as_deref(), &mut test_files);
-                i = after_name + 1;
+                mark_test_target(file, ident, header.custom_path.as_deref(), &mut test_files);
+                i = header.after_name + 1;
                 continue;
             }
             i += 1;
@@ -781,11 +789,16 @@ fn normalize_crate_path(path: &[String], module_parents: &[String]) -> Option<Ve
     None
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ForbiddenCrateScope {
+    Modules(&'static [&'static str]),
+    AnyCrateRef,
+}
+
 fn scan_crate_boundary_lines(
     src: &str,
     module_parents: &[String],
-    forbidden_top_modules: &[&str],
-    forbid_all_crate: bool,
+    scope: ForbiddenCrateScope,
 ) -> BTreeSet<usize> {
     let stripped = strip_cfg_test_tokens(&tokenize(src));
     let mut refs = Vec::new();
@@ -799,14 +812,14 @@ fn scan_crate_boundary_lines(
         let Some(from_crate) = normalize_crate_path(&item.path, module_parents) else {
             continue;
         };
-        let Some(top) = from_crate.first().map(String::as_str) else {
-            if forbid_all_crate {
+        match (scope, from_crate.first().map(String::as_str)) {
+            (ForbiddenCrateScope::AnyCrateRef, _) => {
                 lines.insert(item.line);
             }
-            continue;
-        };
-        if forbid_all_crate || forbidden_top_modules.contains(&top) {
-            lines.insert(item.line);
+            (ForbiddenCrateScope::Modules(mods), Some(top)) if mods.contains(&top) => {
+                lines.insert(item.line);
+            }
+            (ForbiddenCrateScope::Modules(_), _) => {}
         }
     }
     lines
@@ -834,58 +847,49 @@ fn module_parents_from_cli_src(cli_src_root: &Path, file: &Path) -> Vec<String> 
 struct CliBoundaryRule {
     name: &'static str,
     roots: &'static [&'static str],
-    forbid_crate_mods: &'static [&'static str],
-    forbid_all_crate: bool,
+    forbid: ForbiddenCrateScope,
 }
 
 const CLI_BOUNDARY_RULES: &[CliBoundaryRule] = &[
     CliBoundaryRule {
         name: "deliver must not depend on coord_cli",
         roots: &["deliver"],
-        forbid_crate_mods: &["coord_cli"],
-        forbid_all_crate: false,
+        forbid: ForbiddenCrateScope::Modules(&["coord_cli"]),
     },
     CliBoundaryRule {
         name: "coord_store must not depend on coord_cli, deliver, or integrate",
         roots: &["coord_store"],
-        forbid_crate_mods: &["coord_cli", "deliver", "integrate"],
-        forbid_all_crate: false,
+        forbid: ForbiddenCrateScope::Modules(&["coord_cli", "deliver", "integrate"]),
     },
     CliBoundaryRule {
         name: "drift must not depend on coord_cli",
         roots: &["drift"],
-        forbid_crate_mods: &["coord_cli"],
-        forbid_all_crate: false,
+        forbid: ForbiddenCrateScope::Modules(&["coord_cli"]),
     },
     CliBoundaryRule {
         name: "dispatch must not depend on coord_cli",
         roots: &["dispatch.rs", "dispatch"],
-        forbid_crate_mods: &["coord_cli"],
-        forbid_all_crate: false,
+        forbid: ForbiddenCrateScope::Modules(&["coord_cli"]),
     },
     CliBoundaryRule {
         name: "coord_view must not depend on coord_cli or deliver",
         roots: &["coord_view"],
-        forbid_crate_mods: &["coord_cli", "deliver"],
-        forbid_all_crate: false,
+        forbid: ForbiddenCrateScope::Modules(&["coord_cli", "deliver"]),
     },
     CliBoundaryRule {
         name: "coord_cli must not depend on integrate or deliver",
         roots: &["coord_cli"],
-        forbid_crate_mods: &["integrate", "deliver"],
-        forbid_all_crate: false,
+        forbid: ForbiddenCrateScope::Modules(&["integrate", "deliver"]),
     },
     CliBoundaryRule {
         name: "integrate must not depend on deliver",
         roots: &["integrate.rs", "integrate"],
-        forbid_crate_mods: &["deliver"],
-        forbid_all_crate: false,
+        forbid: ForbiddenCrateScope::Modules(&["deliver"]),
     },
     CliBoundaryRule {
         name: "text_util is a pure leaf with zero crate:: imports",
         roots: &["text_util.rs"],
-        forbid_crate_mods: &[],
-        forbid_all_crate: true,
+        forbid: ForbiddenCrateScope::AnyCrateRef,
     },
 ];
 
@@ -925,12 +929,7 @@ fn spawn_cli_module_boundaries_stay_acyclic_and_isolated() {
             let src =
                 fs::read_to_string(file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
             let parents = module_parents_from_cli_src(&cli_src_root, file);
-            let bad_lines = scan_crate_boundary_lines(
-                &src,
-                &parents,
-                rule.forbid_crate_mods,
-                rule.forbid_all_crate,
-            );
+            let bad_lines = scan_crate_boundary_lines(&src, &parents, rule.forbid);
             for line in bad_lines {
                 let rel = file.strip_prefix(&root).unwrap_or(file).display();
                 findings.push(format!("{rel}:{line} violates [{}]", rule.name));
@@ -1093,49 +1092,66 @@ fn parse_workspace_members(root_toml: &str) -> Vec<String> {
     members
 }
 
+#[derive(Clone, Copy)]
+enum CrateDepPolicy {
+    LeafZeroInternal,
+    Forbid(&'static [&'static str]),
+}
+
 #[test]
 fn workspace_crate_dag_forbids_forbidden_normal_edges() {
     let root = repo_root();
-    let rules: &[(&str, &[&str], bool)] = &[
-        ("crates/spawn-core/Cargo.toml", &[], true),
-        ("crates/spawn-cas/Cargo.toml", &[], true),
-        ("crates/spawn-kdf/Cargo.toml", &[], true),
+    let rules: &[(&str, CrateDepPolicy)] = &[
+        (
+            "crates/spawn-core/Cargo.toml",
+            CrateDepPolicy::LeafZeroInternal,
+        ),
+        (
+            "crates/spawn-cas/Cargo.toml",
+            CrateDepPolicy::LeafZeroInternal,
+        ),
+        (
+            "crates/spawn-kdf/Cargo.toml",
+            CrateDepPolicy::LeafZeroInternal,
+        ),
         (
             "crates/spawn-host/Cargo.toml",
-            &["spawn-postgres", "spawn-cli", "spawn-node-gateway"],
-            false,
+            CrateDepPolicy::Forbid(&["spawn-postgres", "spawn-cli", "spawn-node-gateway"]),
         ),
         (
             "crates/spawn-postgres/Cargo.toml",
-            &["spawn-host", "spawn-cli", "spawn-node-gateway"],
-            false,
+            CrateDepPolicy::Forbid(&["spawn-host", "spawn-cli", "spawn-node-gateway"]),
         ),
         (
             "crates/spawn-node-proto/Cargo.toml",
-            &[
+            CrateDepPolicy::Forbid(&[
                 "spawn-postgres",
                 "spawn-host",
                 "spawn-cli",
                 "spawn-node-gateway",
-            ],
-            false,
+            ]),
         ),
     ];
 
-    for &(manifest_rel, forbidden, forbid_any_spawn) in rules {
+    for &(manifest_rel, policy) in rules {
         let text = fs::read_to_string(root.join(manifest_rel))
             .unwrap_or_else(|e| panic!("read {manifest_rel}: {e}"));
-        let deps = parse_normal_dependencies(&text);
-        for dep in deps {
-            let is_internal = dep.starts_with("spawn-") || dep == "ghostty-vt";
-            assert!(
-                !(forbid_any_spawn && is_internal),
-                "{manifest_rel} must remain a leaf crate with 0 internal normal deps, found {dep}"
-            );
-            assert!(
-                !forbidden.contains(&dep.as_str()),
-                "{manifest_rel} has forbidden normal dependency on {dep}"
-            );
+        for dep in parse_normal_dependencies(&text) {
+            match policy {
+                CrateDepPolicy::LeafZeroInternal => {
+                    let is_internal = dep.starts_with("spawn-") || dep == "ghostty-vt";
+                    assert!(
+                        !is_internal,
+                        "{manifest_rel} must remain a leaf crate with 0 internal normal deps, found {dep}"
+                    );
+                }
+                CrateDepPolicy::Forbid(forbidden) => {
+                    assert!(
+                        !forbidden.contains(&dep.as_str()),
+                        "{manifest_rel} has forbidden normal dependency on {dep}"
+                    );
+                }
+            }
         }
     }
 }
@@ -1229,7 +1245,11 @@ fn scanner_self_tests_catch_evasions_and_ignore_comments_strings_and_cfg_test() 
         "fn f() { let _ = crate::coord_cli::bar(); }\n",
         "use super::super::coord_cli::sneaky;\n",
     ] {
-        let hits = scan_crate_boundary_lines(sample, &parents, &["coord_cli"], false);
+        let hits = scan_crate_boundary_lines(
+            sample,
+            &parents,
+            ForbiddenCrateScope::Modules(&["coord_cli"]),
+        );
         assert!(!hits.is_empty(), "expected violation on sample:\n{sample}");
     }
 
@@ -1266,7 +1286,11 @@ fn scanner_self_tests_catch_evasions_and_ignore_comments_strings_and_cfg_test() 
             use super::super::coord_cli::allowed_in_cfg_all;
         }
     "##;
-    let hits = scan_crate_boundary_lines(clean_sample, &parents, &["coord_cli"], false);
+    let hits = scan_crate_boundary_lines(
+        clean_sample,
+        &parents,
+        ForbiddenCrateScope::Modules(&["coord_cli"]),
+    );
     assert!(
         hits.is_empty(),
         "unexpected false positive line(s) {hits:?} in clean sample"

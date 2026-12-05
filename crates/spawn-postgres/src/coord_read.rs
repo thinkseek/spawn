@@ -292,6 +292,26 @@ pub enum TaskMerge {
     Merged(String),
 }
 
+/// Mutually exclusive post-report acceptance evidence for a task's latest
+/// sealed handoff (`session_seq > reported_seq`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskAcceptanceEvidence {
+    /// No independent post-report acceptance has been recorded yet.
+    Unverified,
+    /// Accepted by the gate (`task.gated` with `verdict = 'accepted'`).
+    Gate {
+        /// Canonical JSON digest of the accepted `task.gated` record.
+        evidence_digest: Sha256,
+    },
+    /// Accepted by an attributed reviewer (`task.reviewed` with `accepted = true` and non-empty `by`).
+    Review {
+        /// Independent reviewer identity (`by`).
+        reviewer: String,
+        /// Canonical JSON digest of the accepted `task.reviewed` record.
+        evidence_digest: Sha256,
+    },
+}
+
 /// Complete persisted coordination evidence for one task assembled from
 /// PostgreSQL (`coord_contracts`, `mission_tasks`, `spawn_events`, and
 /// `spawn_snapshots`) for chain export (`spawn context export-chain`).
@@ -309,12 +329,8 @@ pub struct TaskChainEvidence {
     pub result_snapshot: Sha256,
     /// D6 root tree digest (`spawn_snapshots.tree`) for `handoff.commit`.
     pub result_tree: String,
-    /// Canonical JSON digest of the latest accepted `task.gated` record, if any.
-    pub accepted_gate_digest: Option<Sha256>,
-    /// Independent reviewer identity from an accepted `task.reviewed` record, if present.
-    pub accepted_reviewer: Option<String>,
-    /// Canonical JSON digest of the latest accepted `task.reviewed` record, if attributed.
-    pub accepted_review_digest: Option<Sha256>,
+    /// Mutually exclusive post-report acceptance evidence (`Gate` | `Review` | `Unverified`).
+    pub acceptance: TaskAcceptanceEvidence,
 }
 
 /// Latest sealed `task.reported` handoff for task `$1`.
@@ -566,27 +582,28 @@ impl PostgresStore {
                 snapshot_row.id
             ))
         })?;
-        let accepted_gate_digest = self
-            .query_opt_json(TASK_CHAIN_GATED, &[&task_text, &reported_seq])?
-            .map(|record| json_record_digest("task.gated", &record))
-            .transpose()?;
-        let (accepted_reviewer, accepted_review_digest) =
-            match self.query_opt_json(TASK_CHAIN_REVIEWED, &[&task_text, &reported_seq])? {
-                Some(record) => {
-                    let reviewer = record
-                        .get("by")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|by| !by.is_empty())
-                        .map(ToOwned::to_owned);
-                    let digest = reviewer
-                        .as_ref()
-                        .map(|_| json_record_digest("task.reviewed", &record))
-                        .transpose()?;
-                    (reviewer, digest)
-                }
-                None => (None, None),
-            };
+        let acceptance = if let Some(record) =
+            self.query_opt_json(TASK_CHAIN_GATED, &[&task_text, &reported_seq])?
+        {
+            TaskAcceptanceEvidence::Gate {
+                evidence_digest: json_record_digest("task.gated", &record)?,
+            }
+        } else if let Some(record) =
+            self.query_opt_json(TASK_CHAIN_REVIEWED, &[&task_text, &reported_seq])?
+            && let Some(reviewer) = record
+                .get("by")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|by| !by.is_empty())
+                .map(ToOwned::to_owned)
+        {
+            TaskAcceptanceEvidence::Review {
+                reviewer,
+                evidence_digest: json_record_digest("task.reviewed", &record)?,
+            }
+        } else {
+            TaskAcceptanceEvidence::Unverified
+        };
         Ok(Some(TaskChainEvidence {
             held,
             producer,
@@ -594,9 +611,7 @@ impl PostgresStore {
             handoff,
             result_snapshot,
             result_tree: snapshot_row.tree,
-            accepted_gate_digest,
-            accepted_reviewer,
-            accepted_review_digest,
+            acceptance,
         }))
     }
 }

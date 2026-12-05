@@ -12,7 +12,7 @@ use spawn_core::coord::{
     compute_proof_digest,
 };
 use spawn_host::CasMerkleStore;
-use spawn_postgres::TaskChainEvidence;
+use spawn_postgres::{TaskAcceptanceEvidence, TaskChainEvidence};
 
 use crate::coord_store::cas::ContextCas;
 
@@ -88,29 +88,31 @@ fn attestation_for(
     verifier_digest: Option<Sha256>,
 ) -> Result<ChainAttestation, String> {
     let task = evidence.held.contract.task;
-    if let Some(evidence_digest) = evidence.accepted_gate_digest {
-        let Some(verifier_digest) = verifier_digest else {
-            return Err(format!(
-                "task {task} was gate-accepted; pass --verifier-digest sha256:<hex>"
-            ));
-        };
-        return Ok(ChainAttestation::Gate {
-            verifier_digest,
-            evidence_digest,
-        });
-    }
-    if let (Some(reviewer_raw), Some(evidence_digest)) = (
-        evidence.accepted_reviewer.as_deref(),
-        evidence.accepted_review_digest,
-    ) {
-        let reviewer = Text::new(reviewer_raw)
-            .map_err(|error| format!("task {task} reviewer {reviewer_raw:?}: {error}"))?;
-        return Ok(ChainAttestation::Review {
+    match &evidence.acceptance {
+        TaskAcceptanceEvidence::Unverified => Ok(ChainAttestation::Unverified),
+        TaskAcceptanceEvidence::Gate { evidence_digest } => {
+            let Some(verifier_digest) = verifier_digest else {
+                return Err(format!(
+                    "task {task} was gate-accepted; pass --verifier-digest sha256:<hex>"
+                ));
+            };
+            Ok(ChainAttestation::Gate {
+                verifier_digest,
+                evidence_digest: *evidence_digest,
+            })
+        }
+        TaskAcceptanceEvidence::Review {
             reviewer,
             evidence_digest,
-        });
+        } => {
+            let reviewer = Text::new(reviewer)
+                .map_err(|error| format!("task {task} reviewer {reviewer:?}: {error}"))?;
+            Ok(ChainAttestation::Review {
+                reviewer,
+                evidence_digest: *evidence_digest,
+            })
+        }
     }
-    Ok(ChainAttestation::Unverified)
 }
 
 fn parse_tasks(raw: &str) -> Result<Vec<i64>, String> {
@@ -134,27 +136,14 @@ fn parse_tasks(raw: &str) -> Result<Vec<i64>, String> {
     Ok(ids)
 }
 
-struct CappedSourceWriter {
-    bytes: Vec<u8>,
-    over: bool,
-}
-
-impl CappedSourceWriter {
-    const fn new() -> Self {
-        Self {
-            bytes: Vec::new(),
-            over: false,
-        }
-    }
-}
+struct CappedSourceWriter(Vec<u8>);
 
 impl Write for CappedSourceWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.bytes.len().saturating_add(buf.len()) > MAX_SOURCE_BLOB_BYTES {
-            self.over = true;
+        if self.0.len().saturating_add(buf.len()) > MAX_SOURCE_BLOB_BYTES {
             return Err(std::io::Error::other("blob exceeds max source size"));
         }
-        self.bytes.extend_from_slice(buf);
+        self.0.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -194,13 +183,12 @@ fn read_d6_sources(cas: &CasMerkleStore, evidence: &TaskChainEvidence) -> Vec<Pr
         let Some(blob_id) = read_d6_blob_id(cas, &evidence.result_tree, path) else {
             continue;
         };
-        let mut sink = CappedSourceWriter::new();
+        let mut sink = CappedSourceWriter(Vec::new());
         if cas
             .cas()
             .stream_blob_with(&blob_id, &mut sink, OnDamage::Keep)
             .is_ok()
-            && !sink.over
-            && let Ok(content) = String::from_utf8(sink.bytes)
+            && let Ok(content) = String::from_utf8(sink.0)
         {
             sources.push(ProductionSource {
                 path: path.clone(),
@@ -331,9 +319,7 @@ mod tests {
             handoff,
             result_snapshot: result_snap,
             result_tree: Sha256::of(b"tree").to_string(),
-            accepted_gate_digest: None,
-            accepted_reviewer: None,
-            accepted_review_digest: None,
+            acceptance: TaskAcceptanceEvidence::Unverified,
         }
     }
 
@@ -355,7 +341,9 @@ mod tests {
             "worker-1",
             gate_acc.clone(),
         );
-        e1.accepted_gate_digest = Some(Sha256::of(b"gate-1"));
+        e1.acceptance = TaskAcceptanceEvidence::Gate {
+            evidence_digest: Sha256::of(b"gate-1"),
+        };
         let mut e2 = sample_evidence(
             2,
             s1,
@@ -365,7 +353,9 @@ mod tests {
             "worker-2",
             gate_acc,
         );
-        e2.accepted_gate_digest = Some(Sha256::of(b"gate-2"));
+        e2.acceptance = TaskAcceptanceEvidence::Gate {
+            evidence_digest: Sha256::of(b"gate-2"),
+        };
         let src = vec![ProductionSource {
             path: RepoPath::new("crates/demo/lib.rs").expect("path"),
             content: "pub fn ok() {}\n".to_string(),
@@ -394,7 +384,9 @@ mod tests {
             }])
             .expect("acceptance"),
         );
-        e1.accepted_gate_digest = Some(Sha256::of(b"gate-1"));
+        e1.acceptance = TaskAcceptanceEvidence::Gate {
+            evidence_digest: Sha256::of(b"gate-1"),
+        };
         let err = build_bundle(&[e1], &[Vec::new()], None).expect_err("must require verifier");
         assert!(err.contains("--verifier-digest"), "{err}");
     }
@@ -432,8 +424,10 @@ mod tests {
             "worker-1",
             NonEmpty::new(vec![Acceptance::Review]).expect("acceptance"),
         );
-        e1.accepted_reviewer = Some("independent-reviewer".to_string());
-        e1.accepted_review_digest = Some(Sha256::of(b"review-1"));
+        e1.acceptance = TaskAcceptanceEvidence::Review {
+            reviewer: "independent-reviewer".to_string(),
+            evidence_digest: Sha256::of(b"review-1"),
+        };
         let bundle = build_bundle(&[e1], &[Vec::new()], None).expect("build review bundle");
         let receipt = verify_chain(&bundle).expect("independent review verifies");
         assert_eq!(receipt.link_count, 1);
