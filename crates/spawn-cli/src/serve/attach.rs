@@ -4838,6 +4838,33 @@ mod tests {
         frame
     }
 
+    fn masked_frame_any_len(opcode: u8, fin: bool, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+        let ext_len = if payload.len() <= 125 {
+            0
+        } else if payload.len() <= usize::from(u16::MAX) {
+            2
+        } else {
+            8
+        };
+        let mut frame = Vec::with_capacity(2 + ext_len + 4 + payload.len());
+        frame.push(if fin { 0x80 } else { 0 } | opcode);
+        if let Ok(short) = u8::try_from(payload.len()) {
+            frame.push(0x80 | short);
+        } else if let Ok(mid) = u16::try_from(payload.len()) {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&mid.to_be_bytes());
+        } else {
+            let long = u64::try_from(payload.len()).expect("test payload fits u64");
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&long.to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (index, byte) in payload.iter().enumerate() {
+            frame.push(byte ^ mask[index % 4]);
+        }
+        frame
+    }
+
     #[test]
     fn websocket_accept_matches_rfc_vector() {
         assert_eq!(
@@ -9998,167 +10025,72 @@ mod tests {
         );
     }
 
-    #[test]
-    fn interactive_ttyd_rejects_device_operator_and_allows_owner() {
-        use std::io::Write as _;
-        use std::net::TcpStream;
-        use std::sync::Arc;
-
-        let devices = Arc::new(crate::serve::device_auth::TestDeviceStore::new());
-        let server = crate::serve::transport::BoundServer::bind("127.0.0.1:0").unwrap();
-        let port = server.address().port();
-        let shared = Shared {
-            web: std::env::temp_dir(),
-            token: Some("master-secret".to_string()),
-            port: Some(port),
-            hosts: crate::serve::server_hosts("127.0.0.1:0", port),
-            open: Vec::new(),
-            pools: Shared::pools_from_owner(None),
-            agent_socket: None,
-            local_open: false,
-            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
-            gateway_bridge: None,
-            device_cache: Arc::new(crate::serve::device_auth::DeviceAuthCache::new()),
-            test_devices: Some(Arc::clone(&devices)),
-            peers: server.peers(),
-        };
-
-        // 1. Bind a paired DeviceOperator token using the real AdminToken auth route.
-        let mut bind_raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let bind_body =
-            r#"{"label":"Tablet","role":"operator","set_cookie":false,"mint_new":true}"#;
-        let bind_req = format!(
-            "POST /api/auth/device/bind HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer master-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bind_body}",
-            bind_body.len()
-        );
-        bind_raw.write_all(bind_req.as_bytes()).unwrap();
-        let req = server.recv().unwrap();
-        let route = crate::serve::device_auth::parse_auth_route("/api/auth/device/bind").unwrap();
-        crate::serve::device_auth::respond_auth_route(
-            req,
-            route,
-            "",
-            &crate::serve::AuthPrincipal::AdminToken,
-            &shared,
-        )
-        .unwrap();
-        let bind_resp = r7_read_one_http_response(&mut bind_raw);
-        let bind_text = String::from_utf8_lossy(&bind_resp);
-        let (_, bind_json_str) = bind_text.split_once("\r\n\r\n").unwrap();
-        let bind_json: Value = serde_json::from_str(bind_json_str).unwrap();
-        let op_tok = bind_json["token"].as_str().expect("minted operator token");
-
-        // 2. DeviceOperator must be rejected (403) on BOTH ttyd ticket mint and direct WS upgrade.
-        let mut ticket_raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let ticket_req = format!(
-            "POST /api/agents/orb%2Ftmux-p4/attach-ticket?mode=ttyd HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {op_tok}\r\nContent-Length: 0\r\n\r\n"
-        );
-        ticket_raw.write_all(ticket_req.as_bytes()).unwrap();
-        let req = server.recv().unwrap();
-        handle_route(
-            crate::serve::GuardedRequest::test_wrap(req),
-            "/api/agents/orb%2Ftmux-p4/attach-ticket",
-            "mode=ttyd",
-            &shared,
-        )
-        .unwrap();
-        let ticket_resp =
-            String::from_utf8_lossy(&r7_read_one_http_response(&mut ticket_raw)).into_owned();
-        assert!(
-            ticket_resp.starts_with("HTTP/1.1 403") && ticket_resp.contains("owner/admin"),
-            "expected 403 owner/admin refusal on ttyd ticket for DeviceOperator: {ticket_resp}"
-        );
-
-        let mut ws_raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let ws_req = format!(
-            "GET /api/agents/orb%2Ftmux-p4/attach?mode=ttyd HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {op_tok}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {WS_SUBPROTOCOL}\r\n\r\n"
-        );
-        ws_raw.write_all(ws_req.as_bytes()).unwrap();
-        let req = server.recv().unwrap();
-        handle_route(
-            crate::serve::GuardedRequest::test_wrap(req),
-            "/api/agents/orb%2Ftmux-p4/attach",
-            "mode=ttyd",
-            &shared,
-        )
-        .unwrap();
-        let ws_resp = String::from_utf8_lossy(&r7_read_one_http_response(&mut ws_raw)).into_owned();
-        assert!(
-            ws_resp.starts_with("HTTP/1.1 403") && ws_resp.contains("owner/admin"),
-            "expected 403 owner/admin refusal on direct ttyd WS upgrade for DeviceOperator: {ws_resp}"
-        );
-
-        // 3. Direct helper confirms LocalOwner/AdminToken pass owner gate (409 no bridge rather than 403).
-        assert_eq!(
-            validate_ttyd_ticket_target(
-                &shared,
-                &crate::serve::AuthPrincipal::LocalOwner,
-                "orb/tmux-p4"
-            )
-            .unwrap_err()
-            .0,
-            409
-        );
-        assert_eq!(
-            validate_ttyd_ticket_target(
-                &shared,
-                &crate::serve::AuthPrincipal::AdminToken,
-                "orb/tmux-p4"
-            )
-            .unwrap_err()
-            .0,
-            409
-        );
+    struct FullInputAttachStream {
+        fd_holder: std::net::TcpStream,
+        sent_resize: bool,
     }
 
-    #[test]
-    fn remote_attach_stream_accepts_max_frame_and_fails_closed_on_overflow() {
-        use std::io::{Read as _, Write as _};
-        use std::net::{TcpListener, TcpStream};
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = std::thread::spawn(move || {
-            let (_s, _) = listener.accept().unwrap();
-            std::thread::sleep(Duration::from_millis(150));
-        });
-        let stream = TcpStream::connect(addr).unwrap();
-        stream.set_nonblocking(true).unwrap();
-        let mut remote = RemoteAttachStream {
-            stream,
-            eof: false,
-            inbound: Vec::new(),
-            outbound: std::collections::VecDeque::new(),
-            close_queued: false,
-        };
-
-        let max_payload = vec![b'x'; MAX_INBOUND_FRAME];
-        assert!(
-            remote.queue_input(&max_payload),
-            "single MAX_INBOUND_FRAME input must fit inside REMOTE_ATTACH_MAX_OUTBOUND"
-        );
-        assert_eq!(remote.outbound.len(), 9 + MAX_INBOUND_FRAME);
-
-        // Saturate buffer and assert next enqueue returns false rather than dropping silently.
-        let mut rejected = false;
-        for _ in 0..8 {
-            if !remote.queue_input(&max_payload) {
-                rejected = true;
-                break;
-            }
+    impl std::os::fd::AsFd for FullInputAttachStream {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.fd_holder.as_fd()
         }
-        assert!(
-            rejected,
-            "expected queue_input to fail closed when outbound buffer is full"
-        );
-        drop(remote);
-        srv.join().unwrap();
+    }
 
-        // Part B: Full WS -> RemoteAttachStream -> mock relay round-trip of MAX_INBOUND_FRAME
-        // (65,536 bytes + 9-byte wire header) proves 64 KiB inputs are delivered intact.
+    impl AttachStreamOps for FullInputAttachStream {
+        fn eof(&self) -> bool {
+            false
+        }
+        fn queue_credit(&mut self, _bytes: u32) {}
+        fn queue_input(&mut self, _bytes: &[u8]) -> bool {
+            false
+        }
+        fn queue_close(&mut self) {}
+        fn outbound_pending(&self) -> bool {
+            false
+        }
+        fn flush_outbound(&mut self) -> Result<bool, GlobalHerdrError> {
+            Ok(false)
+        }
+        fn poll_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
+            if !self.sent_resize {
+                self.sent_resize = true;
+                return Ok(Some(HerdrAttachFrame::Resize { cols: 80, rows: 24 }));
+            }
+            Ok(None)
+        }
+    }
+
+    fn send_bound_http_route(
+        server: &crate::serve::transport::BoundServer,
+        shared: &Shared,
+        raw_request: &str,
+        path: &str,
+        query: &str,
+    ) -> String {
+        use std::io::Write as _;
+        use std::net::TcpStream;
+
+        let port = server.address().port();
+        let mut raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        raw.write_all(raw_request.as_bytes()).unwrap();
+        let req = server.recv().unwrap();
+        handle_route(
+            crate::serve::GuardedRequest::test_wrap(req),
+            path,
+            query,
+            shared,
+        )
+        .unwrap();
+        String::from_utf8_lossy(&r7_read_one_http_response(&mut raw)).into_owned()
+    }
+
+    fn spawn_mock_ttyd_relay() -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
         let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let relay_addr = relay_listener.local_addr().unwrap();
-        let relay_srv = std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let (mut sock, _) = relay_listener.accept().unwrap();
             sock.write_all(
                 b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: spawn-herdr-relay.v1\r\nConnection: Upgrade\r\n\r\n",
@@ -10184,6 +10116,171 @@ mod tests {
             }
             got
         });
+        (relay_addr, handle)
+    }
+
+    fn bind_operator_token(
+        server: &crate::serve::transport::BoundServer,
+        shared: &Shared,
+    ) -> String {
+        use std::io::Write as _;
+        use std::net::TcpStream;
+
+        let port = server.address().port();
+        let mut bind_raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let bind_body =
+            r#"{"label":"Tablet","role":"operator","set_cookie":false,"mint_new":true}"#;
+        let bind_req = format!(
+            "POST /api/auth/device/bind HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer master-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bind_body}",
+            bind_body.len()
+        );
+        bind_raw.write_all(bind_req.as_bytes()).unwrap();
+        let req = server.recv().unwrap();
+        let route = crate::serve::device_auth::parse_auth_route("/api/auth/device/bind").unwrap();
+        crate::serve::device_auth::respond_auth_route(
+            req,
+            route,
+            "",
+            &crate::serve::AuthPrincipal::AdminToken,
+            shared,
+        )
+        .unwrap();
+        let bind_resp = r7_read_one_http_response(&mut bind_raw);
+        let (_, bind_json_str) = String::from_utf8_lossy(&bind_resp)
+            .split_once("\r\n\r\n")
+            .unwrap()
+            .to_owned();
+        let bind_json: Value = serde_json::from_str(&bind_json_str).unwrap();
+        bind_json["token"]
+            .as_str()
+            .expect("minted operator token")
+            .to_string()
+    }
+
+    #[test]
+    fn interactive_ttyd_rejects_device_operator_and_allows_owner() {
+        use std::sync::Arc;
+
+        let devices = Arc::new(crate::serve::device_auth::TestDeviceStore::new());
+        let server = crate::serve::transport::BoundServer::bind("127.0.0.1:0").unwrap();
+        let port = server.address().port();
+        let shared = Shared {
+            web: std::env::temp_dir(),
+            token: Some("master-secret".to_string()),
+            port: Some(port),
+            hosts: crate::serve::server_hosts("127.0.0.1:0", port),
+            open: Vec::new(),
+            pools: Shared::pools_from_owner(None),
+            agent_socket: None,
+            local_open: false,
+            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            gateway_bridge: None,
+            device_cache: Arc::new(crate::serve::device_auth::DeviceAuthCache::new()),
+            test_devices: Some(Arc::clone(&devices)),
+            peers: server.peers(),
+        };
+        let op_tok = bind_operator_token(&server, &shared);
+
+        let ticket_req = format!(
+            "POST /api/agents/orb%2Ftmux-p4/attach-ticket?mode=ttyd HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {op_tok}\r\nContent-Length: 0\r\n\r\n"
+        );
+        let ticket_resp = send_bound_http_route(
+            &server,
+            &shared,
+            &ticket_req,
+            "/api/agents/orb%2Ftmux-p4/attach-ticket",
+            "mode=ttyd",
+        );
+        assert!(
+            ticket_resp.starts_with("HTTP/1.1 403") && ticket_resp.contains("owner/admin"),
+            "expected 403 owner/admin refusal on ttyd ticket for DeviceOperator: {ticket_resp}"
+        );
+
+        let ws_req = format!(
+            "GET /api/agents/orb%2Ftmux-p4/attach?mode=ttyd HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {op_tok}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {WS_SUBPROTOCOL}\r\n\r\n"
+        );
+        let ws_resp = send_bound_http_route(
+            &server,
+            &shared,
+            &ws_req,
+            "/api/agents/orb%2Ftmux-p4/attach",
+            "mode=ttyd",
+        );
+        assert!(
+            ws_resp.starts_with("HTTP/1.1 403") && ws_resp.contains("owner/admin"),
+            "expected 403 owner/admin refusal on direct ttyd WS upgrade for DeviceOperator: {ws_resp}"
+        );
+
+        assert_eq!(
+            validate_ttyd_ticket_target(
+                &shared,
+                &crate::serve::AuthPrincipal::LocalOwner,
+                "orb/tmux-p4"
+            )
+            .unwrap_err()
+            .0,
+            409
+        );
+        assert_eq!(
+            validate_ttyd_ticket_target(
+                &shared,
+                &crate::serve::AuthPrincipal::AdminToken,
+                "orb/tmux-p4"
+            )
+            .unwrap_err()
+            .0,
+            409
+        );
+    }
+
+    #[test]
+    fn remote_attach_stream_accepts_max_frame_and_rejects_saturation() {
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (_s, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut remote = RemoteAttachStream {
+            stream,
+            eof: false,
+            inbound: Vec::new(),
+            outbound: std::collections::VecDeque::new(),
+            close_queued: false,
+        };
+
+        let max_payload = vec![b'x'; MAX_INBOUND_FRAME];
+        assert!(
+            remote.queue_input(&max_payload),
+            "single MAX_INBOUND_FRAME input must fit inside REMOTE_ATTACH_MAX_OUTBOUND"
+        );
+        assert_eq!(remote.outbound.len(), 9 + MAX_INBOUND_FRAME);
+
+        let mut rejected = false;
+        for _ in 0..8 {
+            if !remote.queue_input(&max_payload) {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(
+            rejected,
+            "expected queue_input to fail closed when outbound buffer is full"
+        );
+        drop(remote);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn remote_attach_stream_delivers_max_frame_over_ws() {
+        use std::io::Write as _;
+        use std::net::{TcpListener, TcpStream};
+
+        let (relay_addr, relay_srv) = spawn_mock_ttyd_relay();
         let client = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
             url: format!("http://{relay_addr}"),
             token: crate::config::SecretString::new("tok-int-test-01234567890123456789"),
@@ -10210,7 +10307,7 @@ mod tests {
             let mask = [0x21, 0x32, 0x43, 0x54];
             let chunk = vec![b'A'; MAX_INBOUND_FRAME];
             browser
-                .write_all(&masked_frame(OP_BINARY, true, &chunk, mask))
+                .write_all(&masked_frame_any_len(OP_BINARY, true, &chunk, mask))
                 .unwrap();
             browser
                 .write_all(&masked_frame(OP_CLOSE, true, &1000u16.to_be_bytes(), mask))
@@ -10238,41 +10335,13 @@ mod tests {
             "expected full 64 KiB WIRE_INPUT frame intact on relay, got len={}",
             relayed.len()
         );
+    }
 
-        // Part C: Deterministically exercise queue_input returning false inside
-        // run_session_with_mode -> must close WS with CLOSE_POLICY (1008), not silently drop.
-        struct FullInputAttachStream {
-            fd_holder: TcpStream,
-            sent_resize: bool,
-        }
-        impl std::os::fd::AsFd for FullInputAttachStream {
-            fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-                self.fd_holder.as_fd()
-            }
-        }
-        impl AttachStreamOps for FullInputAttachStream {
-            fn eof(&self) -> bool {
-                false
-            }
-            fn queue_credit(&mut self, _bytes: u32) {}
-            fn queue_input(&mut self, _bytes: &[u8]) -> bool {
-                false
-            }
-            fn queue_close(&mut self) {}
-            fn outbound_pending(&self) -> bool {
-                false
-            }
-            fn flush_outbound(&mut self) -> Result<bool, GlobalHerdrError> {
-                Ok(false)
-            }
-            fn poll_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
-                if !self.sent_resize {
-                    self.sent_resize = true;
-                    return Ok(Some(HerdrAttachFrame::Resize { cols: 80, rows: 24 }));
-                }
-                Ok(None)
-            }
-        }
+    #[test]
+    fn interactive_ws_session_closes_1008_when_outbound_buffer_full() {
+        use std::io::Write as _;
+        use std::net::{TcpListener, TcpStream};
+
         let dummy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let dummy_addr = dummy_listener.local_addr().unwrap();
         let dummy_srv = std::thread::spawn(move || {

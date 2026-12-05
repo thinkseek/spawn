@@ -2875,93 +2875,90 @@ mod tests {
         );
     }
 
-    #[test]
-    fn agent_ls_and_snapshot_surface_remote_universal_carriers_via_bridge() {
+    fn mock_universal_carrier_list_json() -> Vec<u8> {
+        use spawn_node_proto::terminal_bridge::NodeTerminalSummary;
         use std::collections::BTreeMap;
+
+        let mk =
+            |local: &str, carrier: AgentCarrier, control_mode: AgentControlMode, agent: &str| {
+                NodeTerminalSummary {
+                    local: local.to_string(),
+                    name: None,
+                    origin: TerminalOrigin::External,
+                    carrier,
+                    control_mode,
+                    state: TerminalLiveState::Live { pid: Some(700) },
+                    cwd: "/work".to_string(),
+                    title: format!("{agent} on {local}"),
+                    argv: vec![agent.to_string()],
+                    labels: BTreeMap::new(),
+                    cols: 80,
+                    rows: 24,
+                    agent: Some(agent.to_string()),
+                    agent_status: spawn_core::port::AgentStatus::Idle,
+                    session: None,
+                    telemetry: None,
+                    turn: 0,
+                    keep: false,
+                }
+                .to_discovered("n252")
+            };
+        let list = vec![
+            mk(
+                "tmux-default-p4",
+                AgentCarrier::TmuxPane {
+                    socket: None,
+                    pane_id: "%4".to_string(),
+                    target: Some("main:0.0".to_string()),
+                },
+                AgentControlMode::ObserveWithTtyd {
+                    target_kind: "tmux_attach".to_string(),
+                },
+                "claude",
+            ),
+            mk(
+                "t3-abc",
+                AgentCarrier::T3Thread {
+                    thread_id: "abc".to_string(),
+                    link: None,
+                },
+                AgentControlMode::ObserveOnly { reason: None },
+                "gemini",
+            ),
+            mk(
+                "proc-700",
+                AgentCarrier::BareProcess {
+                    start_id: Some("100".to_string()),
+                    entrypoint: Some("cli".to_string()),
+                },
+                AgentControlMode::ObserveOnly { reason: None },
+                "codex",
+            ),
+            mk(
+                "ctr-c1",
+                AgentCarrier::ContainerProcess {
+                    runtime: "docker".to_string(),
+                    container: "c1".to_string(),
+                },
+                AgentControlMode::ObserveOnly { reason: None },
+                "claude",
+            ),
+        ];
+        serde_json::to_vec(&json!({ "terminals": list })).unwrap()
+    }
+
+    fn spawn_mock_universal_bridge(listener: std::net::TcpListener) -> std::thread::JoinHandle<()> {
+        use spawn_node_proto::terminal_bridge::RemoteRawSnapshot;
         use std::io::{Read as _, Write as _};
-        use std::net::TcpListener;
 
-        use spawn_node_proto::terminal_bridge::{NodeTerminalSummary, RemoteRawSnapshot};
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let token = "agent-cmd-bridge-test-token-0123456789";
-
-        let server = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             for step in 0..2 {
                 let (mut sock, _) = listener.accept().unwrap();
                 sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                 let mut raw = [0u8; 4096];
                 let _ = sock.read(&mut raw);
                 let body_bytes = if step == 0 {
-                    let mk = |local: &str,
-                              carrier: AgentCarrier,
-                              control_mode: AgentControlMode,
-                              agent: &str| {
-                        NodeTerminalSummary {
-                            local: local.to_string(),
-                            name: None,
-                            origin: TerminalOrigin::External,
-                            carrier,
-                            control_mode,
-                            state: TerminalLiveState::Live { pid: Some(700) },
-                            cwd: "/work".to_string(),
-                            title: format!("{agent} on {local}"),
-                            argv: vec![agent.to_string()],
-                            labels: BTreeMap::new(),
-                            cols: 80,
-                            rows: 24,
-                            agent: Some(agent.to_string()),
-                            agent_status: spawn_core::port::AgentStatus::Idle,
-                            session: None,
-                            telemetry: None,
-                            turn: 0,
-                            keep: false,
-                        }
-                        .to_discovered("n252")
-                    };
-                    let list = vec![
-                        mk(
-                            "tmux-default-p4",
-                            AgentCarrier::TmuxPane {
-                                socket: None,
-                                pane_id: "%4".to_string(),
-                                target: Some("main:0.0".to_string()),
-                            },
-                            AgentControlMode::ObserveWithTtyd {
-                                target_kind: "tmux_attach".to_string(),
-                            },
-                            "claude",
-                        ),
-                        mk(
-                            "t3-abc",
-                            AgentCarrier::T3Thread {
-                                thread_id: "abc".to_string(),
-                                link: None,
-                            },
-                            AgentControlMode::ObserveOnly { reason: None },
-                            "gemini",
-                        ),
-                        mk(
-                            "proc-700",
-                            AgentCarrier::BareProcess {
-                                start_id: Some("100".to_string()),
-                                entrypoint: Some("cli".to_string()),
-                            },
-                            AgentControlMode::ObserveOnly { reason: None },
-                            "codex",
-                        ),
-                        mk(
-                            "ctr-c1",
-                            AgentCarrier::ContainerProcess {
-                                runtime: "docker".to_string(),
-                                container: "c1".to_string(),
-                            },
-                            AgentControlMode::ObserveOnly { reason: None },
-                            "claude",
-                        ),
-                    ];
-                    serde_json::to_vec(&json!({ "terminals": list })).unwrap()
+                    mock_universal_carrier_list_json()
                 } else {
                     let raw_snap = RemoteRawSnapshot {
                         local: "t3-abc".to_string(),
@@ -2989,7 +2986,17 @@ mod tests {
                 sock.write_all(resp.as_bytes()).unwrap();
                 sock.write_all(&body_bytes).unwrap();
             }
-        });
+        })
+    }
+
+    #[test]
+    fn agent_ls_and_snapshot_surface_remote_universal_carriers_via_bridge() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = "agent-cmd-bridge-test-token-0123456789";
+        let server = spawn_mock_universal_bridge(listener);
 
         let bridge = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
             url: format!("http://{addr}"),
