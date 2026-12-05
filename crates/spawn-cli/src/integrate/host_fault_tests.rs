@@ -628,6 +628,70 @@ fn a_host_fault_holds_its_task_until_its_due_time() {
     assert_eq!(host_wait(&with_host_faults(2, Some(4), None), 4, 0), None);
 }
 
+/// Two low-id ready tasks that both take `host_fault` must not ping-pong.
+///
+/// `mission_missions` stores one `gate_host_task`. After task A (id 3) faults,
+/// task B (id 7) faults and overwrites that slot, which drops A's backoff.
+/// Both verdicts stamp `updated_at_ms` (schema `task.gated`), so A and B have
+/// waited less long than task C (id 12), whose stamp is older. The pass that
+/// used to walk ready tasks by ascending id would judge A again and erase B,
+/// forever, starving C. Fairness order considers C first, and the backoff
+/// still holding B does not put A ahead of C either.
+#[test]
+fn two_host_faults_do_not_ping_pong_ahead_of_an_older_ready_task() {
+    let reported = |id: i64, updated_at_ms: i64| {
+        json!({
+            "id": id, "agent_id": format!("agent-{id}"), "session_id": format!("session-{id}"),
+            "state": "reported", "updated_at_ms": updated_at_ms,
+        })
+    };
+    // C was ready first. A faulted, then B faulted and overwrote
+    // `gate_host_task`, so only B's backoff remains.
+    let c_at = 1_000;
+    let a_at = 2_000;
+    let b_at = 3_000;
+    let now = 4_000;
+    let due = now + 60 * 60 * 1_000;
+    let mut mission = with_host_faults(2, Some(7), Some(due));
+    mission.accept = "gate".to_string();
+    mission.now_ms = Some(now);
+    mission.tasks = serde_json::from_value(json!([
+        reported(3, a_at),
+        reported(7, b_at),
+        reported(12, c_at),
+    ]))
+    .expect("tasks");
+
+    let order: Vec<i64> = mission
+        .ready_in_fairness_order()
+        .iter()
+        .map(|task| task.id)
+        .collect();
+    assert_eq!(order, vec![12, 3, 7], "longest wait first, id breaks ties");
+
+    let mut selected = None;
+    for task in mission.ready_in_fairness_order() {
+        if super::gate_wait(&mission, task).is_some() {
+            continue;
+        }
+        selected = Some(task.id);
+        break;
+    }
+    assert_eq!(selected, Some(12), "C is judged, not the 3↔7 ping-pong");
+
+    // Id order, the old walk, would pick A: B's backoff does not cover A
+    // once B overwrote `gate_host_task`.
+    let mut by_id = None;
+    for task in mission.ready_tasks() {
+        if super::gate_wait(&mission, task).is_some() {
+            continue;
+        }
+        by_id = Some(task.id);
+        break;
+    }
+    assert_eq!(by_id, Some(3), "id order still ping-pongs onto A");
+}
+
 fn connection_fault() -> host::HostFault {
     host::host_fault(
         host::CHECK_TESTS_REGRESSION,
