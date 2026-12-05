@@ -13862,3 +13862,1011 @@ fn a_linked_mirror_is_never_landed_in_imported_from_or_bundled() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// ── Issue #523 exit path B: retired/renamed red checks are auto-greened ──
+
+/// Build the alert Monitor with the noisy resource/controller readers
+/// neutralised, as the other database alert tests do.
+fn retire_test_monitor() -> crate::alerts::Monitor {
+    let (mut settings, _) = crate::alerts::Settings::from_env();
+    settings.check_ms = 1;
+    settings.integrator_down_ms = 0;
+    settings.controller_behind_ms = 300;
+    settings.memory_low_mb = 0;
+    settings.tmpfs_high_mb = 0;
+    settings.disk_low_gb = 0;
+    settings.test_log = None;
+    settings.live_log = None;
+    crate::alerts::Monitor::with(settings)
+}
+
+/// The `source_main_red` alert rows the store currently holds.
+fn source_main_red_alerts(db: &Db) -> Vec<Value> {
+    db.store
+        .alerts(0)
+        .expect("alerts read")
+        .as_array()
+        .expect("alerts array")
+        .iter()
+        .filter(|row| row["kind"] == "source_main_red")
+        .cloned()
+        .collect()
+}
+
+/// Record one `source.main_red` episode plus a source probe ledger row for
+/// `scenario` on `source`'s current main, driven by `task`/`mission`.
+fn seed_red_episode(db: &Db, source: &str, mission: i64, task: i64, scenario: &str) {
+    let main = source_main(source);
+    db.record(&json!({
+        "type": "source.main_red", "source": source, "main": main,
+        "scenario": scenario,
+        "failures": [{"test": "check_old::case_00", "message": "assertion failed", "class": "Class::Work"}],
+        "task": task, "mission": mission,
+    }));
+    db.record(&json!({
+        "type": "source.main_probe", "source": source, "main": main,
+        "scenario": scenario, "task": task, "mission": mission,
+        "probe_ms": 3_600_000, "candidate": "d4".repeat(20),
+    }));
+}
+
+/// Like [`seed_red_episode`], but names an explicit red `main` (e.g. an old
+/// SHA before `main_moves` advanced the source) so the GATED baseline filter
+/// can exclude the episode while the source-wide ledger still lists it.
+fn seed_red_episode_on_main(
+    db: &Db,
+    source: &str,
+    mission: i64,
+    task: i64,
+    scenario: &str,
+    main: &str,
+    candidate: &str,
+) {
+    db.record(&json!({
+        "type": "source.main_red", "source": source, "main": main,
+        "scenario": scenario,
+        "failures": [{"test": "check_old::case_00", "message": "assertion failed", "class": "Class::Work"}],
+        "task": task, "mission": mission,
+    }));
+    db.record(&json!({
+        "type": "source.main_probe", "source": source, "main": main,
+        "scenario": scenario, "task": task, "mission": mission,
+        "probe_ms": 3_600_000, "candidate": candidate,
+    }));
+}
+
+fn red_table_count(db: &Db) -> i64 {
+    db.admin()
+        .query_one("select count(*) from mission_source_reds", &[])
+        .expect("red count")
+        .get(0)
+}
+
+fn probe_table_count(db: &Db) -> i64 {
+    db.admin()
+        .query_one("select count(*) from mission_source_red_probes", &[])
+        .expect("probe count")
+        .get(0)
+}
+
+/// #523 (B-1): a red episode naming `check-old.sh` whose file was deleted and
+/// renamed away in the mission's scenarios dir is auto-retired on the next
+/// pass: the integrator emits a scenario-scoped `source.main_green` with
+/// `retired: true` / `reason: scenario_retired`, the fold deletes the red row
+/// and reaps the last episode's probe ledger, and the alert Monitor clears
+/// the open `source_main_red` alert. No gate runs (the mission has no ready
+/// task); the retirement is the pass's outcome.
+#[test]
+fn a_retired_check_deleted_from_every_live_mission_is_auto_greened_and_clears_the_alert() {
+    let base = std::env::temp_dir().join(format!(
+        "spawn-db-retire-check-deleted-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base dir");
+    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
+    let (world_base, source, scenarios, integrator) = world("retire-check-deleted", gate);
+    assert_eq!(world_base, base);
+    // The owner renamed check-old.sh to check-renamed.sh before this pass:
+    // the red's named check no longer exists, but the dir is readable and
+    // still holds scenario files (so the empty/broken-dir guard does not fire).
+    std::fs::write(scenarios.join("check-old.sh"), "#!/bin/sh\n").expect("old check");
+    std::fs::rename(
+        scenarios.join("check-old.sh"),
+        scenarios.join("check-renamed.sh"),
+    )
+    .expect("rename the retired check");
+    assert!(!scenarios.join("check-old.sh").exists());
+    assert!(scenarios.join("check-renamed.sh").is_file());
+
+    let db = Db::new("retire_check_deleted_523");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db
+        .store
+        .task_assign(mission, "ephemeral", "worker-retire", "brief", "default")
+        .expect("assign a task to name the red record");
+    seed_red_episode(&db, &source, mission, task, "check-old.sh");
+    assert_eq!(red_table_count(&db), 1);
+    assert_eq!(probe_table_count(&db), 1);
+    assert_eq!(
+        gated(&db, mission).red.expect("red projected").scenario,
+        "check-old.sh"
+    );
+
+    // The alert is open while the ledger lists the episode.
+    let mut monitor = retire_test_monitor();
+    monitor
+        .check(&db.store)
+        .expect("first monitor check fires the red alert");
+    let fired = source_main_red_alerts(&db);
+    assert_eq!(fired.len(), 1, "one source_main_red alert: {fired:?}");
+    assert_eq!(fired[0]["state"], "open");
+
+    // The pass retires the missing check and returns Ok(true) for the mission.
+    integrator.pass_on(&db.store).expect("the retirement pass");
+    integrator.settle();
+
+    let greens = control_records(&db, "source.main_green");
+    assert_eq!(greens.len(), 1, "exactly one retired green: {greens:?}");
+    assert_eq!(greens[0]["type"], json!("source.main_green"));
+    assert_eq!(greens[0]["retired"], json!(true), "marked retired");
+    assert_eq!(greens[0]["reason"], json!("scenario_retired"));
+    assert_eq!(greens[0]["scenario"], json!("check-old.sh"));
+    assert_eq!(greens[0]["mission"], json!(mission));
+    assert_eq!(greens[0]["source"], json!(source));
+    // The validator enriched the record with the episode's stable since/main.
+    assert!(
+        greens[0]["since_ms"].as_i64().is_some(),
+        "since_ms enriched"
+    );
+    assert_eq!(greens[0]["red_main"], json!(source_main(&source)));
+
+    // The fold removed the episode and, as the last for the source, the probe
+    // ledger (the source.main_probe EVENT remains in the control log).
+    assert_eq!(
+        red_table_count(&db),
+        0,
+        "red row deleted by the retired green"
+    );
+    assert_eq!(
+        probe_table_count(&db),
+        0,
+        "probe ledger reaped with the last episode"
+    );
+    assert_eq!(
+        db.store.alert_source_reds().expect("red read")["reds"],
+        json!([]),
+        "the alert read is empty"
+    );
+
+    // The next Monitor reconciliation clears the open alert by its stable key.
+    monitor
+        .check(&db.store)
+        .expect("second monitor check clears the alert");
+    let after = source_main_red_alerts(&db);
+    assert_eq!(
+        after.len(),
+        1,
+        "the episode's alert row is reconciled: {after:?}"
+    );
+    assert_eq!(
+        after[0]["state"], "cleared",
+        "the source_main_red alert clears after retirement: {after:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #523 (B-2): a red episode naming a check that STILL EXISTS in the
+/// mission's pinned scenarios dir is never retired: no `source.main_green`
+/// is emitted and the red + probe ledger stay.
+#[test]
+fn a_red_check_still_present_in_its_mission_is_never_retired() {
+    let base = std::env::temp_dir().join(format!(
+        "spawn-db-retire-check-existing-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base dir");
+    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
+    let (world_base, source, scenarios, integrator) = world("retire-check-existing", gate);
+    assert_eq!(world_base, base);
+    std::fs::write(scenarios.join("check-old.sh"), "#!/bin/sh\n").expect("the check still exists");
+    std::fs::write(scenarios.join("check-keep.sh"), "#!/bin/sh\n").expect("a sibling check");
+
+    let db = Db::new("retire_check_existing_523");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db
+        .store
+        .task_assign(mission, "ephemeral", "worker-keep", "brief", "default")
+        .expect("assign a task");
+    seed_red_episode(&db, &source, mission, task, "check-old.sh");
+
+    integrator
+        .pass_on(&db.store)
+        .expect("a pass that must not retire");
+    integrator.settle();
+
+    assert!(
+        control_records(&db, "source.main_green").is_empty(),
+        "an existing check file is never retired"
+    );
+    assert_eq!(red_table_count(&db), 1, "the red episode survives");
+    assert_eq!(probe_table_count(&db), 1, "the probe ledger survives");
+    assert_eq!(
+        db.store.alert_source_reds().expect("red read")["reds"]
+            .as_array()
+            .expect("reds")
+            .len(),
+        1,
+        "the red remains alertable"
+    );
+
+    // A second pass is equally conservative.
+    integrator.pass_on(&db.store).expect("a second pass");
+    integrator.settle();
+    assert!(control_records(&db, "source.main_green").is_empty());
+    assert_eq!(red_table_count(&db), 1);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #523 (B-3): two live missions share a source. Mission A's scenarios dir
+/// lacks `check-foo.sh` (it was renamed away), but Mission B's dir still
+/// contains it. The cross-mission presence scan must find B's file and refuse
+/// the retirement for both missions; the shared red stays.
+#[test]
+fn a_shared_source_check_present_in_another_live_mission_is_not_retired() {
+    let base = std::env::temp_dir().join(format!(
+        "spawn-db-retire-check-shared-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base dir");
+    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
+    let (world_base, source, _scenarios, integrator) = world("retire-check-shared", gate);
+    assert_eq!(world_base, base);
+
+    let dir_a = base.join("scenarios-a");
+    let dir_b = base.join("scenarios-b");
+    std::fs::create_dir_all(&dir_a).expect("dir a");
+    std::fs::create_dir_all(&dir_b).expect("dir b");
+    // A: check-foo.sh was renamed to check-other.sh (foo absent, dir non-empty).
+    std::fs::write(dir_a.join("check-foo.sh"), "#!/bin/sh\n").expect("foo in A initially");
+    std::fs::rename(dir_a.join("check-foo.sh"), dir_a.join("check-other.sh")).expect("rename in A");
+    // B: check-foo.sh is still present.
+    std::fs::write(dir_b.join("check-foo.sh"), "#!/bin/sh\n").expect("foo in B");
+    std::fs::write(dir_b.join("check-other.sh"), "#!/bin/sh\n").expect("sibling in B");
+
+    let db = Db::new("retire_check_shared_523");
+    let mission_a = db
+        .store
+        .mission_add("shared source mission A", &json!([source]), "human")
+        .expect("add A");
+    db.store
+        .mission_configure(
+            mission_a,
+            Some(&dir_a.to_string_lossy()),
+            "gate",
+            None,
+            None,
+        )
+        .expect("configure A");
+    let mission_b = db
+        .store
+        .mission_add("shared source mission B", &json!([source]), "human")
+        .expect("add B");
+    db.store
+        .mission_configure(
+            mission_b,
+            Some(&dir_b.to_string_lossy()),
+            "gate",
+            None,
+            None,
+        )
+        .expect("configure B");
+    let task_a = db
+        .store
+        .task_assign(
+            mission_a,
+            "ephemeral",
+            "worker-shared-a",
+            "brief",
+            "default",
+        )
+        .expect("assign task to A");
+    seed_red_episode(&db, &source, mission_a, task_a, "check-foo.sh");
+
+    // Both missions project the shared episode.
+    assert_eq!(
+        gated(&db, mission_a).red.expect("A red").scenario,
+        "check-foo.sh"
+    );
+    assert_eq!(
+        gated(&db, mission_b).red.expect("B red").scenario,
+        "check-foo.sh"
+    );
+
+    integrator
+        .pass_on(&db.store)
+        .expect("the shared-source pass");
+    integrator.settle();
+
+    assert!(
+        control_records(&db, "source.main_green").is_empty(),
+        "the check still exists in mission B, so no mission may retire it"
+    );
+    assert_eq!(red_table_count(&db), 1, "the shared red survives");
+    assert_eq!(
+        probe_table_count(&db),
+        1,
+        "the shared probe ledger survives"
+    );
+    assert!(
+        dir_b.join("check-foo.sh").is_file(),
+        "B's check is untouched"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #466 focused test: the red-probe stale recovery outcome helper is the
+/// exact branch `Integrator::red_probe_decision` runs after
+/// `recover_stale_candidate`. When recovery returns `Nothing` or `Err`, the
+/// skip is recorded as a `task.gated` `stale` carrying the INITIAL reason
+/// (not a recovery-specific or fallback SHA reason), the helper returns
+/// `Err(())` so no probe/gate is selected, and no probe ledger/record is
+/// spent. The reachable `Stale` recovery arm keeps recording its own reason
+/// and is covered by the R3/R4 end-to-end tests.
+#[test]
+fn stale_recovery_nothing_or_error_records_the_initial_reason_and_skips() {
+    let db = Db::new("stale_recovery_466");
+    let scenarios = std::env::temp_dir().join(format!(
+        "spawn-db-stale-recovery-466-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&scenarios).expect("scenarios dir");
+    // A source path that need not exist on disk: the helper only writes the
+    // stale record through the store and never touches git.
+    let mission = db.gated_mission("/data01/spawn-stale-recovery-466-source", &scenarios);
+    let task_nothing = db.reported_task(mission, "worker-nothing-466");
+    let task_error = db.reported_task(mission, "worker-error-466");
+    let view_nothing = ready_task(&db, task_nothing);
+    let view_error = ready_task(&db, task_error);
+    let main = "a1".repeat(20);
+    let initial_reason = "the pushed branch (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) is behind the \
+                         report's checkpoint (bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)";
+
+    let nothing_outcome = super::stale_recovery_decision(
+        &db.store,
+        &main,
+        &view_nothing,
+        mission,
+        initial_reason,
+        Ok(super::Freshness::Nothing),
+    );
+    assert!(
+        nothing_outcome.is_err(),
+        "Nothing recovery must skip the task"
+    );
+
+    let error_outcome = super::stale_recovery_decision(
+        &db.store,
+        &main,
+        &view_error,
+        mission,
+        initial_reason,
+        Err("the mirror fetch failed".to_string()),
+    );
+    assert!(error_outcome.is_err(), "an Err recovery must skip the task");
+
+    let stale_records = control_records(&db, "task.gated");
+    let reason_for = |task_id: i64| -> Option<String> {
+        stale_records
+            .iter()
+            .find(|record| record["id"] == json!(task_id) && record["verdict"] == json!("stale"))
+            .and_then(|record| record["reason"].as_str().map(str::to_string))
+    };
+    assert_eq!(
+        reason_for(task_nothing).as_deref(),
+        Some(initial_reason),
+        "the Nothing arm records the initial stale reason"
+    );
+    assert_eq!(
+        reason_for(task_error).as_deref(),
+        Some(initial_reason),
+        "the Err arm records the initial stale reason"
+    );
+    // No probe spend and no probe ledger row: the tasks never reach a gate.
+    assert_eq!(control_records(&db, "source.main_probe").len(), 0);
+    assert_eq!(probe_table_count(&db), 0);
+
+    let _ = std::fs::remove_dir_all(&scenarios);
+}
+
+/// Issue #523: the retirement shared-set must include the CURRENT
+/// mission even when it is already `done`. A done gated mission keeps a
+/// delivered/reported task under the closure rule and stays in the GATED
+/// projection; its own pinned dir may still contain `check-foo.sh` (its
+/// deployed controller was never switched). Skipping `done` missions
+/// `open`/`active` peers and never stat'd the done current dir, so it falsely
+/// retired the episode. Here the mission is flipped to `done` directly (a real
+/// `mission.closed` of the sole mission would run exit-path A and reap the
+/// red first); its own check is present, so no green is emitted and the ledger
+/// survives two passes.
+#[test]
+fn a_done_current_mission_still_scans_its_own_dir_and_keeps_a_present_check() {
+    let base =
+        std::env::temp_dir().join(format!("spawn-db-done-owns-check-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base dir");
+    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
+    let (world_base, source, _world_scenarios, integrator) = world("done-owns-check", gate);
+    assert_eq!(world_base, base);
+
+    let dir = base.join("scenarios-done");
+    std::fs::create_dir_all(&dir).expect("done mission dir");
+    std::fs::write(dir.join("check-foo.sh"), "#!/bin/sh\n").expect("the owned check");
+    std::fs::write(dir.join("check-other.sh"), "#!/bin/sh\n").expect("a sibling");
+
+    let db = Db::new("done_owns_check");
+    let mission = db.gated_mission(&source, &dir);
+    // A delivered (not yet reported) task keeps the done mission in GATED via
+    // `spawn_task_may_continue` but is not ready for gate judging, so no gate
+    // runs in this focused pass.
+    let task = db
+        .store
+        .task_assign(mission, "ephemeral", "worker-done-owns", "brief", "default")
+        .expect("assign a task");
+    db.store.task_delivered(task, 1).expect("deliver the task");
+    seed_red_episode(&db, &source, mission, task, "check-foo.sh");
+    assert_eq!(red_table_count(&db), 1);
+    assert_eq!(probe_table_count(&db), 1);
+
+    // The mission is done while its gate and continuing task remain.
+    let mut admin = db.admin();
+    admin
+        .execute(
+            "update mission_missions set state = 'done' where id = $1",
+            &[&mission],
+        )
+        .expect("flip the mission to done");
+    let gated_mission = gated(&db, mission);
+    assert_eq!(gated_mission.state, super::MissionState::Done);
+    assert_eq!(
+        gated_mission
+            .red
+            .expect("the done mission still projects the red")
+            .scenario,
+        "check-foo.sh"
+    );
+
+    integrator
+        .pass_on(&db.store)
+        .expect("the done-mission retirement pass");
+    integrator.settle();
+    assert!(
+        control_records(&db, "source.main_green").is_empty(),
+        "the done current mission's own surviving check blocks retirement"
+    );
+    assert_eq!(red_table_count(&db), 1, "the red episode survives");
+    assert_eq!(probe_table_count(&db), 1, "the probe ledger survives");
+    assert!(
+        dir.join("check-foo.sh").is_file(),
+        "the owned check is untouched"
+    );
+
+    // A second pass is equally conservative.
+    integrator.pass_on(&db.store).expect("a second pass");
+    integrator.settle();
+    assert!(control_records(&db, "source.main_green").is_empty());
+    assert_eq!(red_table_count(&db), 1);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #523: a peer shared mission whose controller is
+/// behind the judged main (or whose controller commit is unknown) must block
+/// retirement for every shared dir, even when the named check is absent from
+/// both dirs. The controller freshness comparison now runs per shared mission.
+fn peer_controller_freshness_blocks(unknown: bool) {
+    let tag = if unknown {
+        "peer-unknown"
+    } else {
+        "peer-behind"
+    };
+    let base = std::env::temp_dir().join(format!("spawn-db-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base dir");
+    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
+    let (world_base, source, _world_scenarios, integrator) = world(tag, gate);
+    assert_eq!(world_base, base);
+
+    let main_old = source_main(&source);
+    let controller_commit = if unknown {
+        // A 40-hex commit in neither the commit map nor the mirror.
+        "0123456789abcdef0123456789abcdef01234567".to_string()
+    } else {
+        // Advance the source main so the peer controller's commit is an
+        // ancestor of the judged main.
+        main_moves(&base, &source, "peer-behind-move");
+        main_old
+    };
+
+    // Current mission A's dir: check-foo.sh absent, but the listing is
+    // readable and non-empty.
+    let dir_a = base.join("scenarios-a");
+    std::fs::create_dir_all(&dir_a).expect("dir a");
+    std::fs::write(dir_a.join("check-other.sh"), "#!/bin/sh\n").expect("A sibling");
+
+    // Peer mission B's dir is a deployed controller tree
+    // (`controllers/<name>-<40hex>`), the layout `controller_commit` parses.
+    let peer_dir = base
+        .join("controllers")
+        .join(format!("peer-{controller_commit}"));
+    std::fs::create_dir_all(&peer_dir).expect("peer controller dir");
+    std::fs::write(peer_dir.join("check-other.sh"), "#!/bin/sh\n").expect("peer sibling");
+
+    let db = Db::new(if unknown {
+        "peer_controller_unknown"
+    } else {
+        "peer_controller_behind"
+    });
+    let mission_a = db.gated_mission(&source, &dir_a);
+    let task_a = db
+        .store
+        .task_assign(mission_a, "ephemeral", "worker-peer-a", "brief", "default")
+        .expect("assign A");
+    let mission_b = db
+        .store
+        .mission_add("peer controller mission B", &json!([source]), "human")
+        .expect("add B");
+    db.store
+        .mission_configure(
+            mission_b,
+            Some(&peer_dir.to_string_lossy()),
+            "gate",
+            None,
+            None,
+        )
+        .expect("configure B");
+    db.store
+        .task_assign(mission_b, "ephemeral", "worker-peer-b", "brief", "default")
+        .expect("assign B task");
+    seed_red_episode(&db, &source, mission_a, task_a, "check-foo.sh");
+
+    integrator
+        .pass_on(&db.store)
+        .expect("the peer-controller pass");
+    integrator.settle();
+
+    assert!(
+        control_records(&db, "source.main_green").is_empty(),
+        "a {} peer controller must block retirement",
+        if unknown { "unknown" } else { "behind" }
+    );
+    assert_eq!(
+        red_table_count(&db),
+        1,
+        "the red survives the controller guard"
+    );
+    assert_eq!(probe_table_count(&db), 1, "the probe ledger survives");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #523: both controller-lag shapes — behind the judged main and
+/// an unknown/dropped commit — block the per-shared-mission freshness check.
+#[test]
+fn a_peer_controller_behind_or_unknown_blocks_red_retirement() {
+    peer_controller_freshness_blocks(false);
+    peer_controller_freshness_blocks(true);
+}
+
+/// Issue #523: check presence uses `std::fs::metadata`, so a stat error
+/// that is NOT `NotFound` (here EACCES from a scenarios dir with mode 0444:
+/// readable listing but no search permission for child stats) fails closed:
+/// no `source.main_green`, red and probe stay. The permissions are restored
+/// before the temp tree is removed.
+#[test]
+fn a_non_notfound_stat_error_on_a_check_blocks_retirement() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::temp_dir().join(format!("spawn-db-stat-error-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base dir");
+    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
+    let (world_base, source, _world_scenarios, integrator) = world("stat-error", gate);
+    assert_eq!(world_base, base);
+
+    let locked = base.join("scenarios-locked");
+    std::fs::create_dir_all(&locked).expect("locked dir");
+    std::fs::write(locked.join("check-other.sh"), "#!/bin/sh\n").expect("a sibling file");
+    // 0444: owner may read/list the directory but cannot search it, so
+    // `read_dir` succeeds while `metadata(<child>)` fails EACCES.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod the scenarios dir read-only");
+
+    // Fixture precondition: the listing guard still sees the non-empty dir.
+    let names = crate::gate::scenario_names(&locked).expect("read_dir under 0444");
+    assert!(
+        names.contains(&"check-other.sh".to_string()),
+        "the listing is readable: {names:?}"
+    );
+
+    let db = Db::new("stat_error_fail_closed");
+    let mission = db.gated_mission(&source, &locked);
+    let task = db
+        .store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "worker-stat-error",
+            "brief",
+            "default",
+        )
+        .expect("assign a task");
+    seed_red_episode(&db, &source, mission, task, "check-foo.sh");
+
+    // The pass must not error: the metadata error arm returns Ok(false).
+    integrator
+        .pass_on(&db.store)
+        .expect("the pass fails closed rather than propagating");
+    integrator.settle();
+
+    assert!(
+        control_records(&db, "source.main_green").is_empty(),
+        "a non-NotFound stat error must not retire the check"
+    );
+    assert_eq!(red_table_count(&db), 1, "the red survives the stat error");
+    assert_eq!(probe_table_count(&db), 1, "the probe ledger survives");
+
+    // Restore write/search permissions so the temp tree can be removed.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+        .expect("restore the scenarios dir permissions");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #523: main advances past an old red episode whose
+/// `check-old.sh` was deleted. The GATED projection filters the old-main row
+/// out once the mission baseline moves to the new main, so scanning only
+/// only considered `mission.red`) never saw it; the new source-wide read
+/// iterates every row and retires the old episode with its OWN main, clearing
+/// the source alert.
+#[allow(clippy::too_many_lines)] // setup, baseline projection, retirement and alert reconciliation
+#[test]
+fn an_old_main_red_episode_with_a_deleted_check_is_retired_after_main_advances() {
+    let base =
+        std::env::temp_dir().join(format!("spawn-db-old-main-retire-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base dir");
+    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
+    let (world_base, source, scenarios, integrator) = world("old-main-retire", gate);
+    assert_eq!(world_base, base);
+
+    let main_old = source_main(&source);
+    std::fs::write(scenarios.join("check-old.sh"), "#!/bin/sh\n").expect("the old check");
+    std::fs::write(scenarios.join("check-other.sh"), "#!/bin/sh\n").expect("a sibling");
+
+    let db = Db::new("old_main_baseline");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db
+        .store
+        .task_assign(mission, "ephemeral", "worker-old-main", "brief", "default")
+        .expect("assign a task");
+    seed_red_episode_on_main(
+        &db,
+        &source,
+        mission,
+        task,
+        "check-old.sh",
+        &main_old,
+        &"e1".repeat(20),
+    );
+    assert_eq!(red_table_count(&db), 1);
+    assert_eq!(probe_table_count(&db), 1);
+
+    // Main advances and the mission baseline takes the new main (the
+    // production `source.moved` / gate-base path); the old row is outside the
+    // GATED baseline projection.
+    let main_new = main_moves(&base, &source, "old-advance");
+    let mut admin = db.admin();
+    admin
+        .execute(
+            "update mission_missions set baseline = $1 where id = $2",
+            &[&main_new, &mission],
+        )
+        .expect("move the mission baseline to the new main");
+    assert!(
+        gated(&db, mission).red.is_none(),
+        "the old-main episode is not the GATED representative"
+    );
+
+    // The old check is deleted; the dir still holds a sibling.
+    std::fs::remove_file(scenarios.join("check-old.sh")).expect("delete the old check");
+    assert!(scenarios.join("check-other.sh").is_file());
+
+    // The source-wide alert read lists the old episode regardless of baseline.
+    let mut monitor = retire_test_monitor();
+    monitor
+        .check(&db.store)
+        .expect("the first monitor check fires");
+    assert_eq!(
+        source_main_red_alerts(&db).len(),
+        1,
+        "one open source_main_red alert"
+    );
+
+    integrator
+        .pass_on(&db.store)
+        .expect("the old-episode retirement pass");
+    integrator.settle();
+
+    let greens = control_records(&db, "source.main_green");
+    assert_eq!(greens.len(), 1, "exactly one retired green: {greens:?}");
+    assert_eq!(greens[0]["scenario"], json!("check-old.sh"));
+    assert_eq!(greens[0]["retired"], json!(true));
+    assert_eq!(
+        greens[0]["main"],
+        json!(main_old),
+        "the green names the episode's own old main"
+    );
+    assert_eq!(
+        greens[0]["red_main"],
+        json!(main_old),
+        "the validator enriches red_main from the deleted row"
+    );
+
+    assert_eq!(red_table_count(&db), 0, "the old episode row is deleted");
+    assert_eq!(
+        probe_table_count(&db),
+        0,
+        "the last episode reaps the probe ledger"
+    );
+    assert_eq!(
+        db.store.alert_source_reds().expect("red read")["reds"],
+        json!([]),
+        "the source-wide red read is empty"
+    );
+
+    monitor
+        .check(&db.store)
+        .expect("the second monitor check reconciles");
+    let after = source_main_red_alerts(&db);
+    assert_eq!(after.len(), 1, "the alert row is reconciled: {after:?}");
+    assert_eq!(after[0]["state"], "cleared", "the old-main alert clears");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #523: on the same main two episodes coexist. The GATED
+/// representative is the newer-tie `check-keep.sh`, whose file is present;
+/// `check-old.sh` was deleted and is shadowed as the representative. The
+/// all-rows iteration retires ONLY the deleted old scenario; the keep row,
+/// its check file and the source probe ledger survive.
+#[allow(clippy::too_many_lines)] // two-episode setup, representative normalization and ledger assertions
+#[test]
+fn a_shadowed_deleted_scenario_is_retired_while_a_present_sibling_stays() {
+    let base = std::env::temp_dir().join(format!("spawn-db-shadow-keep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base dir");
+    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
+    let (world_base, source, scenarios, integrator) = world("shadow-keep", gate);
+    assert_eq!(world_base, base);
+
+    let main = source_main(&source);
+    std::fs::write(scenarios.join("check-keep.sh"), "#!/bin/sh\n").expect("the kept check");
+    std::fs::write(scenarios.join("check-old.sh"), "#!/bin/sh\n").expect("the old check");
+    std::fs::remove_file(scenarios.join("check-old.sh")).expect("delete the old check");
+
+    let db = Db::new("shadow_keep");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db
+        .store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "worker-shadow-keep",
+            "brief",
+            "default",
+        )
+        .expect("assign a task");
+    seed_red_episode_on_main(
+        &db,
+        &source,
+        mission,
+        task,
+        "check-keep.sh",
+        &main,
+        &"k1".repeat(20),
+    );
+    seed_red_episode_on_main(
+        &db,
+        &source,
+        mission,
+        task,
+        "check-old.sh",
+        &main,
+        &"o1".repeat(20),
+    );
+    assert_eq!(red_table_count(&db), 2);
+    assert_eq!(
+        probe_table_count(&db),
+        1,
+        "the probe ledger is source-level upserted"
+    );
+
+    // Normalize the episode timestamps so the GATED pick's deterministic
+    // tie-break (`red_ms desc, since_ms desc, scenario asc`) chooses
+    // `check-keep.sh` as the representative — the shadowing condition.
+    let mut admin = db.admin();
+    admin
+        .execute(
+            "update mission_source_reds set red_ms = 1_700_000_000_000, \
+             since_ms = 1_700_000_000_000 where source = $1",
+            &[&source],
+        )
+        .expect("normalize episode timestamps");
+    assert_eq!(
+        gated(&db, mission)
+            .red
+            .expect("the representative")
+            .scenario,
+        "check-keep.sh",
+        "the present keep episode is the GATED representative"
+    );
+
+    integrator
+        .pass_on(&db.store)
+        .expect("the shadow-retirement pass");
+    integrator.settle();
+
+    let greens = control_records(&db, "source.main_green");
+    assert_eq!(
+        greens.len(),
+        1,
+        "only the deleted old scenario is retired: {greens:?}"
+    );
+    assert_eq!(greens[0]["scenario"], json!("check-old.sh"));
+    assert_eq!(greens[0]["retired"], json!(true));
+
+    let remaining: Vec<String> = admin
+        .query(
+            "select scenario from mission_source_reds order by scenario",
+            &[],
+        )
+        .expect("remaining reds")
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    assert_eq!(
+        remaining,
+        vec!["check-keep.sh".to_string()],
+        "the present keep episode stays"
+    );
+    assert_eq!(
+        probe_table_count(&db),
+        1,
+        "the probe ledger survives while the keep episode remains"
+    );
+    assert!(
+        scenarios.join("check-keep.sh").is_file(),
+        "the keep check is untouched"
+    );
+    assert!(!scenarios.join("check-old.sh").exists());
+    let alert_scenarios: Vec<String> = db.store.alert_source_reds().expect("alert read")["reds"]
+        .as_array()
+        .expect("reds array")
+        .iter()
+        .map(|row| row["scenario"].as_str().expect("scenario").to_string())
+        .collect();
+    assert_eq!(alert_scenarios, vec!["check-keep.sh".to_string()]);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #523 lifecycle invariant: the retirement scan must use the SAME
+/// gating set as the GATED projection. An active Mission A shares a source
+/// with a `done` Peer Mission B that still has a `reported` task (the closure
+/// rule keeps it gating) and whose pinned dir still contains
+/// `check-foo.sh`. When Mission A's pass scans the shared source, B is a
+/// member of `missions` (the GATED set) and its surviving check blocks the
+/// retirement; the episode stays. The earlier open/active-only peer filter
+/// skipped this done peer and could retire the check it still owned.
+#[allow(clippy::too_many_lines)] // two-mission shared-source scan with GATED projection setup
+#[test]
+fn an_active_mission_does_not_retire_a_check_still_owned_by_a_done_peer() {
+    let base = std::env::temp_dir().join(format!(
+        "spawn-db-done-peer-owns-check-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base dir");
+    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
+    let (world_base, source, _world_scenarios, integrator) = world("done-peer-owns-check", gate);
+    assert_eq!(world_base, base);
+
+    // Active Mission A's dir lacks check-foo.sh (renamed away), but keeps a
+    // sibling so the listing is readable and non-empty.
+    let dir_a = base.join("scenarios-active-a");
+    std::fs::create_dir_all(&dir_a).expect("dir a");
+    std::fs::write(dir_a.join("check-other.sh"), "#!/bin/sh\n").expect("A sibling");
+
+    // Done Peer Mission B still gates via a reported task and its deployed
+    // dir still owns check-foo.sh.
+    let dir_b = base.join("scenarios-done-b");
+    std::fs::create_dir_all(&dir_b).expect("dir b");
+    std::fs::write(dir_b.join("check-foo.sh"), "#!/bin/sh\n").expect("B owns foo");
+    std::fs::write(dir_b.join("check-other.sh"), "#!/bin/sh\n").expect("B sibling");
+
+    let db = Db::new("done_peer_owns_check");
+    let mission_a = db.gated_mission(&source, &dir_a);
+    db.store
+        .task_assign(
+            mission_a,
+            "ephemeral",
+            "worker-active-a",
+            "brief",
+            "default",
+        )
+        .expect("assign A");
+
+    // B uses the default gate accept: its reported task is judged by the
+    // stub gate below, whose accepted verdict names no base check and so
+    // never emits a green; the GATED projection keeps B either way.
+    let mission_b = db.gated_mission(&source, &dir_b);
+    let task_b = db
+        .store
+        .task_assign(mission_b, "ephemeral", "worker-done-b", "brief", "default")
+        .expect("assign B");
+    db.store.task_delivered(task_b, 1).expect("deliver B");
+    assert!(db.store.task_reported(task_b, "done").expect("report B"));
+
+    seed_red_episode(&db, &source, mission_b, task_b, "check-foo.sh");
+    assert_eq!(red_table_count(&db), 1);
+
+    // Flip B to `done` directly in the fold table; the SQL lifecycle of a
+    // close with a continuing reported task is covered in alert_reds. The
+    // reported task survives the closure rule and keeps B in the GATED set.
+    let mut admin = db.admin();
+    admin
+        .execute(
+            "update mission_missions set state = 'done' where id = $1",
+            &[&mission_b],
+        )
+        .expect("flip B to done");
+    let gated_b = gated(&db, mission_b);
+    assert_eq!(gated_b.state, super::MissionState::Done);
+    assert!(
+        gated_b
+            .tasks
+            .iter()
+            .any(|task| matches!(task.state, super::TaskState::Reported)),
+        "B's reported task keeps it in the GATED set"
+    );
+    assert_eq!(
+        gated(&db, mission_a)
+            .red
+            .expect("A projects the shared red")
+            .scenario,
+        "check-foo.sh"
+    );
+
+    integrator
+        .pass_on(&db.store)
+        .expect("the shared-source pass");
+    integrator.settle();
+
+    assert!(
+        control_records(&db, "source.main_green").is_empty(),
+        "the done peer's surviving check blocks retirement by active A"
+    );
+    assert_eq!(red_table_count(&db), 1, "the shared red survives");
+    assert_eq!(probe_table_count(&db), 1, "the probe ledger survives");
+    assert!(
+        dir_b.join("check-foo.sh").is_file(),
+        "B's check is untouched"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

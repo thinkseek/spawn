@@ -50,6 +50,7 @@ const LOOK: Duration = Duration::from_millis(100);
 fn main() -> ExitCode {
     // Issue #444: redacted server-error spool + panic note hook for the
     // gateway's request boundary (see `http::connection`).
+    spawn_core::server_error::register_compiled_build_sha(option_env!("SPAWN_BUILD_SHA"));
     spawn_core::server_error::install_default();
     match run() {
         Ok(()) => ExitCode::SUCCESS,

@@ -4,7 +4,7 @@
 use std::path::Path;
 
 /// Whether `name` is a check's file name, `check-<name>.sh` with no path.
-pub(super) fn is_check_name(name: &str) -> bool {
+pub(crate) fn is_check_name(name: &str) -> bool {
     name.strip_prefix("check-")
         .and_then(|rest| rest.strip_suffix(".sh"))
         .is_some_and(|stem| !stem.is_empty())

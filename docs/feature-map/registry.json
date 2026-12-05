@@ -3533,11 +3533,13 @@
         "scripts/fleet-build-manifest.sh",
         "scripts/fleet-sync-node.sh",
         "scripts/maintenance.sh",
+        "scripts/release-spawn.sh",
         "scripts/sandbox.sh",
         "scripts/stage.sh",
         "scripts/test-fleet-build-manifest.sh",
         "scripts/test-fleet-sync-node.sh",
-        "scripts/test-maintenance.sh"
+        "scripts/test-maintenance.sh",
+        "scripts/test-release-spawn.sh"
       ],
       "relations": [],
       "provenance": {

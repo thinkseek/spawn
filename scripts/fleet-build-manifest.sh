@@ -10,7 +10,8 @@
 #       scripts/fleet-build-manifest.sh --mode control-plane --bin-dir <dir> \
 #           --web-dir <dir> --out-dir <dir> \
 #           (--feature-root <dir> | --feature-coverage <file> --feature-registry <file> \
-#            --feature-landings <file>) [--feature-registry <file>] [--spawn-bin <path>]
+#            --feature-landings <file>) [--feature-registry <file>] [--spawn-bin <path>] \
+#           [--scanned-at-ms <unix-ms>]
 #
 # Steps, each one stops the build on failure:
 #   1. check the arguments: SHAs (when node|full) 40 lowercase hex, every input present;
@@ -68,6 +69,7 @@ feature_registry=""
 feature_coverage=""
 feature_landings=""
 spawn_bin=""
+scanned_at_ms=""
 
 need_arg() { if [ "$#" -lt 2 ] || [ -z "$2" ]; then warn "$1 needs a value"; exit 2; fi; }
 while [ "$#" -gt 0 ]; do
@@ -83,6 +85,7 @@ while [ "$#" -gt 0 ]; do
     --feature-coverage) need_arg "$@"; feature_coverage=$2; shift ;;
     --feature-landings) need_arg "$@"; feature_landings=$2; shift ;;
     --spawn-bin) need_arg "$@"; spawn_bin=$2; shift ;;
+    --scanned-at-ms) need_arg "$@"; scanned_at_ms=$2; shift ;;
     --mode) need_arg "$@"; mode=$2; shift ;;
     -h | --help) usage ;;
     *) warn "unknown argument: $1"; exit 2 ;;
@@ -139,6 +142,9 @@ if [ -n "$feature_landings" ] && [ -z "$feature_coverage" ]; then
   exit 2
 fi
 
+if [ -n "$scanned_at_ms" ]; then
+  [[ "$scanned_at_ms" =~ ^[0-9]+$ ]] || { warn "--scanned-at-ms must be a non-negative integer"; exit 2; }
+fi
 if [ -n "$spawn_sha" ]; then
   [[ "$spawn_sha" =~ ^[0-9a-f]{40}$ ]] || die "spawn sha is not 40 lowercase hex"
 fi
@@ -570,23 +576,40 @@ if [ "$want_features" = 1 ]; then
     (
       cd -- "$abs_feature_root"
       "$abs_snap_bin" features scan --root . --registry "$scan_reg" --snapshot --out "$out_dir/feature-coverage.json.raw"
-    ) || {
-      rm -f -- "$out_dir/feature-coverage.json.raw"
-      die "failed to generate feature-coverage.json via $snap_bin features scan --snapshot"
-    }
-    jq -c '.root = "." | .registry_path = "docs/feature-map/registry.json"' \
-      "$out_dir/feature-coverage.json.raw" > "$out_dir/feature-coverage.json.tmp" || {
-      rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-coverage.json.tmp"
-      die "failed to normalize generated feature-coverage.json portable metadata"
-    }
-    rm -f -- "$out_dir/feature-coverage.json.raw"
+    ) &
+    scan_pid=$!
     (
       cd -- "$abs_feature_root"
       "$abs_snap_bin" features landings --root . --registry "$scan_reg" --out "$out_dir/feature-landings.json.tmp"
-    ) || {
-      rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+    ) &
+    landings_pid=$!
+    scan_rc=0
+    landings_rc=0
+    wait "$scan_pid" || scan_rc=$?
+    wait "$landings_pid" || landings_rc=$?
+    if [ "$scan_rc" -ne 0 ]; then
+      rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-landings.json.tmp"
+      die "failed to generate feature-coverage.json via $snap_bin features scan --snapshot"
+    fi
+    if [ "$landings_rc" -ne 0 ]; then
+      rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-landings.json.tmp"
       die "failed to generate feature-landings.json via $snap_bin features landings (the feature root must be a full git clone)"
-    }
+    fi
+    if [ -n "$scanned_at_ms" ]; then
+      jq -c --argjson ts "$scanned_at_ms" \
+        '.root = "." | .registry_path = "docs/feature-map/registry.json" | .report.scanned_at_ms = $ts' \
+        "$out_dir/feature-coverage.json.raw" > "$out_dir/feature-coverage.json.tmp" || {
+        rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+        die "failed to normalize generated feature-coverage.json portable metadata"
+      }
+    else
+      jq -c '.root = "." | .registry_path = "docs/feature-map/registry.json"' \
+        "$out_dir/feature-coverage.json.raw" > "$out_dir/feature-coverage.json.tmp" || {
+        rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+        die "failed to normalize generated feature-coverage.json portable metadata"
+      }
+    fi
+    rm -f -- "$out_dir/feature-coverage.json.raw"
   fi
   chmod 0644 "$out_dir/feature-coverage.json.tmp"
   [ -s "$out_dir/feature-coverage.json.tmp" ] || {

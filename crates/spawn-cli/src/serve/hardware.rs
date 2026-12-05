@@ -980,7 +980,7 @@ fn card_from_local_host(host: &LocalHostSnapshot) -> NodeHardwareCard {
         ephemeral_ram_budget_bytes: None,
         gpu: Value::Null,
         power: Value::Null,
-        build_sha: option_env!("SPAWN_BUILD_SHA").map(str::to_string),
+        build_sha: spawn_core::server_error::compiled_build_sha().map(str::to_string),
         node_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         last_seen_ms: Some(host.at_ms),
         rollout: Value::Null,

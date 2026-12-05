@@ -513,6 +513,7 @@ fn main() {
     // note hook before any subcommand runs. Capture is a no-op until a serve
     // boundary calls `capture_http`/`capture_panic`; the resolved path is the
     // shared `SPAWN_SERVER_ERRORS_LOG` or the per-user spawn-rsi state file.
+    spawn_core::server_error::register_compiled_build_sha(option_env!("SPAWN_BUILD_SHA"));
     spawn_core::server_error::install_default();
     let code = match dispatch() {
         Ok(code) => code,

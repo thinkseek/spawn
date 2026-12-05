@@ -94,7 +94,8 @@ inherits = "dev"
 [profile.release]
 debug = false
 lto = "thin"
-codegen-units = 1
+codegen-units = 32
+strip = "symbols"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

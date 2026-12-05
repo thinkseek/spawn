@@ -5328,9 +5328,26 @@ fn init_db_migration_lock_excludes_concurrent_append_without_blocking_other_sche
 fn collect_rs_paths(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("read source dir") {
         let path = entry.expect("dir entry").path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
         if path.is_dir() {
+            // Test-only module trees (`src/<module>/tests/`, each a
+            // `#![cfg(test)]` tree): their fixtures may use the guarded SQL
+            // constructs (e.g. `pg_current_xact_id()` to fabricate commit
+            // xids), so the production-code scan does not descend into them.
+            if name == "tests" {
+                continue;
+            }
             collect_rs_paths(&path, out);
         } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            // Test-only files: the crate's `tests.rs` modules and the
+            // `*_tests.rs` modules (`#[cfg(test)]`). The guard pins
+            // production `.rs` code, so these are excluded too.
+            if name == "tests.rs" || name.ends_with("_tests.rs") {
+                continue;
+            }
             out.push(path);
         }
     }

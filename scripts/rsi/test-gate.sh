@@ -1454,16 +1454,16 @@ printf '%s\n' "$v4_port" >"$seed/tcp-port"
 tcp_candidate=$(commit tcp-db)
 for host in 127.0.0.1 localhost; do
     expect "a TCP test URL to $host reaches the test server, through the forwarder only" \
-        "$(SPAWN_TEST_DATABASE_URL="postgres://u:p%40ss@$host:$v4_port/spawn_test?sslmode=disable" \
+        "$(export SPAWN_TEST_DATABASE_URL="postgres://u:p%40ss@$host:$v4_port/spawn_test?sslmode=disable"; \
             judge "$tcp_candidate")" 'exit=0 {"verdict":"accepted"}'
 done
 if [ "$v6_port" != none ]; then
     expect "a TCP test URL to [::1] reaches the test server" \
-        "$(SPAWN_TEST_DATABASE_URL="postgres://u:p%40ss@[::1]:$v6_port/spawn_test?sslmode=disable" \
+        "$(export SPAWN_TEST_DATABASE_URL="postgres://u:p%40ss@[::1]:$v6_port/spawn_test?sslmode=disable"; \
             judge "$tcp_candidate")" 'exit=0 {"verdict":"accepted"}'
 fi
 expect "a socket URL whose socket is missing is no verdict" \
-    "$(SPAWN_TEST_DATABASE_URL="postgres://u:p@%2Fnonexistent%2Fdir/db" judge "$tcp_candidate")" 'exit=3 '
+    "$(export SPAWN_TEST_DATABASE_URL="postgres://u:p@%2Fnonexistent%2Fdir/db"; judge "$tcp_candidate")" 'exit=3 '
 expect "and says why" "$(cat "$work/gate.out")" 'no test database socket at /nonexistent/dir/.s.PGSQL.5432'
 
 # 4. A build script by another name: `build = ` in any Cargo.toml, however
@@ -5191,5 +5191,296 @@ nofile_seen=$(grep '^| NOFILE_RECORD' "$work/gate.out" |
 expect "every nofile scenario run sees the hard limit $nofile_hard, not the pinned parent soft 1024" \
     "$nofile_seen" "$nofile_hard"
 refuse "no nofile scenario run stayed at the pinned soft limit 1024" "$nofile_seen" '1024'
+
+# 33. Host ENOSPC during a build or the test listing is classified no_room
+# (exit 5, {"v":1,"no_room":true,"free_kb":<n>,"min_gb":<n>,"tmpdir":"<dir>"})
+# only when the evidence is trustworthy:
+# - the BASE tree is owner-landed main (trusted): its upfront build and its
+#   async base listing may classify from the toolchain ENOSPC log signature
+#   alone (the live N252 gate-b15254b60b15-7ag13rey failure: rustc "IO
+#   failure on output stream: No space left on device" (os error 28) + ld
+#   "signal 7 [Bus error]" on the full tmpfs, misread as `verdict rejected
+#   "base tests do not build"` and a wasted 90-minute head-only rerun);
+# - the CANDIDATE tree is untrusted: candidate-controlled code can print the
+#   same signature (compile_error!, a build-hook echo), so the candidate
+#   build/listing paths additionally require an independent `df` proof that
+#   the scratch filesystem is genuinely under the room floor. A forged
+#   signature on an adequate disk stays an ordinary rejection (exit 0).
+# The positive candidate cases inject a nearly-full `df` through a PATH test
+# double only; gate.sh has no test-only env hook (SPAWN_GATE_MIN_FREE_GB is
+# the real production floor, and the suite runs it at 0).
+enospc_dir=$work/enospc
+mkdir -p "$enospc_dir"
+enospc_real_cargo=$(command -v cargo)
+enospc_fact_re='^\{"v":1,"no_room":true,"free_kb":[0-9]+,"min_gb":[0-9]+,"tmpdir":"[^"]+"\}$'
+# enospc_judge <repo> <base> <candidate> <scenarios> <gate-tmp> <shim-dir|-> <out-base>:
+# run the gate like judge() but against a chosen repo, with a private TMPDIR
+# (the gate's sandbox tmpfs-masks its TMPDIR, so a PATH shim lives in a
+# SIBLING directory, never under the gate TMPDIR) and an optional PATH shim
+# directory. stdout and stderr are captured separately (<out-base> and
+# <out-base>.err) so the last stdout line can be checked exactly. Prints the
+# same `exit=<n> <verdict summary>` line.
+enospc_judge() {
+    ej_repo=$1 ej_base=$2 ej_cand=$3 ej_scen=$4 ej_tmp=$5 ej_shim=$6 ej_out=$7
+    rm -rf "$integrator"
+    mkdir -m 700 "$integrator"
+    mkdir -p "$ej_tmp"
+    ej_path=$PATH
+    [ "$ej_shim" = - ] || ej_path="$ej_shim:$PATH"
+    ej_status=0
+    PATH="$ej_path" TMPDIR="$ej_tmp" SPAWN_GATE_VERDICT="$integrator/verdict" \
+        sh "$gate" "$ej_repo" "$ej_base" "$ej_cand" "$ej_scen" \
+        >"$ej_out" 2>"$ej_out.err" || ej_status=$?
+    echo "exit=$ej_status $(without_commits 2>/dev/null <"$integrator/verdict" || true)"
+}
+# enospc_df_shim <dir>: a `df` test double whose Available KiB (field 4 of
+# the `df -Pk` data row that scripts/disk.sh's awk reads) is 2048, genuinely
+# under the 64 MiB headroom guard the candidate proof uses when
+# SPAWN_GATE_MIN_FREE_GB=0.
+enospc_df_shim() {
+    mkdir -p "$1"
+    cat >"$1/df" <<'ENOSPC_DF_SHIM'
+#!/bin/sh
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf '/dev/fake-tmpfs 1048576 1046528 2048 100%% /fake/room\n'
+ENOSPC_DF_SHIM
+    chmod +x "$1/df"
+}
+# enospc_last_stdout <file>: the last nonempty line of a stdout capture.
+enospc_last_stdout() {
+    awk 'NF { line=$0 } END { print line }' "$1" 2>/dev/null || true
+}
+# A scenarios dir whose build hook fails with the toolchain ENOSPC text (a
+# stand-in for candidate-controlled compiler/linker diagnostics).
+enospc_build_scen=$enospc_dir/scen-build
+mkdir -p "$enospc_build_scen"
+cat >"$enospc_build_scen/build" <<'ENOSPC_BUILD_HOOK'
+#!/bin/sh
+echo '   Compiling t v0.1.0 (/srv/spawn/t)' >&2
+echo 'error: IO failure on output stream: No space left on device' >&2
+echo 'error: could not compile `t` (lib) due to previous error' >&2
+echo 'ld: final link failed: No space left on device' >&2
+exit 1
+ENOSPC_BUILD_HOOK
+chmod +x "$enospc_build_scen/build"
+printf 'judge/\n# protected paths the candidate must not touch\n' >"$enospc_build_scen/protected"
+# 33a. Candidate build ENOSPC WITH independent disk proof (the df shim reports
+#      2 KiB free): exit 5 with the fact, not "candidate does not build".
+enospc_shim_df_build=$enospc_dir/shim-df-build
+enospc_df_shim "$enospc_shim_df_build"
+enospc_a=$(enospc_judge "$repo" "$base" "$good" "$enospc_build_scen" \
+    "$enospc_dir/tmp-a" "$enospc_shim_df_build" "$enospc_dir/a.out")
+expect "ENOSPC candidate build with disk proof: exit 5 with the no-room fact" \
+    "$enospc_a" 'exit=5 {"no_room":true,"free_kb":'
+expect "ENOSPC candidate build: the verdict file is the one valid no-room line" \
+    "$(grep -Ec "$enospc_fact_re" "$integrator/verdict" 2>/dev/null || true)" 1
+refuse "ENOSPC candidate build: no false candidate-does-not-build rejection" \
+    "$(cat "$enospc_dir/a.out")" 'candidate does not build'
+expect "ENOSPC candidate build: the no-room JSON is the last stdout line" \
+    "$(enospc_last_stdout "$enospc_dir/a.out")" "$(head -n 1 "$integrator/verdict")"
+# 33b. The TRUSTED base build (an objective with a cold cache key makes the
+#      gate build the base first) carrying ENOSPC classifies from the log
+#      signature alone on an adequate real disk: exit 5, not "base does not
+#      build".
+enospc_base_build_scen=$enospc_dir/scen-base-build
+cp -r "$enospc_build_scen" "$enospc_base_build_scen"
+cat >"$enospc_base_build_scen/007.sh" <<'ENOSPC_BASE_007'
+#!/bin/sh
+exit 0
+ENOSPC_BASE_007
+chmod +x "$enospc_base_build_scen/build" "$enospc_base_build_scen/007.sh"
+enospc_b=$(judge "$good" "" "$enospc_base_build_scen")
+expect "ENOSPC trusted base build: exit 5 with the no-room fact" \
+    "$enospc_b" 'exit=5 {"no_room":true,"free_kb":'
+expect "ENOSPC base build: the verdict file is the one valid no-room line" \
+    "$(grep -Ec "$enospc_fact_re" "$integrator/verdict" 2>/dev/null || true)" 1
+refuse "ENOSPC base build: no false base-does-not-build rejection" \
+    "$(cat "$work/gate.out")" 'base does not build'
+# A tiny no-dependency Rust workspace for the two test-listing cases.
+enospc_rust=$enospc_dir/rust
+enospc_rust_git=$enospc_dir/rust.git
+mkdir -p "$enospc_rust/src" "$enospc_rust/judge"
+printf 'keep\n' >"$enospc_rust/judge/rule"
+git init -q --bare "$enospc_rust_git"
+git init -q --initial-branch=main "$enospc_rust"
+cat >"$enospc_rust/Cargo.toml" <<'ENOSPC_CARGO_TOML'
+[package]
+name = "enospc"
+version = "0.1.0"
+edition = "2021"
+ENOSPC_CARGO_TOML
+cat >"$enospc_rust/src/lib.rs" <<'ENOSPC_LIB_RS'
+//! Tiny crate for the ENOSPC listing regression.
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn one() {}
+}
+ENOSPC_LIB_RS
+git -C "$enospc_rust" add -A
+git -C "$enospc_rust" -c user.name=t -c user.email=t@localhost commit -qm enospc-base
+enospc_rbase=$(git -C "$enospc_rust" rev-parse HEAD)
+git -C "$enospc_rust" push -q -f "$enospc_rust_git" "HEAD:refs/heads/enospc-base"
+printf 'two\n' >"$enospc_rust/value"
+git -C "$enospc_rust" add -A
+git -C "$enospc_rust" -c user.name=t -c user.email=t@localhost commit -qm enospc-candidate
+enospc_rcand=$(git -C "$enospc_rust" rev-parse HEAD)
+git -C "$enospc_rust" push -q -f "$enospc_rust_git" "HEAD:refs/heads/enospc-candidate"
+enospc_list_scen=$enospc_dir/scen-listing
+mkdir -p "$enospc_list_scen"
+cat >"$enospc_list_scen/build" <<'ENOSPC_LIST_BUILD'
+#!/bin/sh
+cp value built 2>/dev/null || true
+ENOSPC_LIST_BUILD
+chmod +x "$enospc_list_scen/build"
+printf 'judge/\n' >"$enospc_list_scen/protected"
+# 33c. Candidate test listing ENOSPC WITH disk proof: a cargo shim fails
+#      every `cargo test` with the signature and the df shim reports the slot
+#      full; version probes and other cargo calls delegate to real cargo.
+enospc_shim_cand=$enospc_dir/shim-cand-list
+mkdir -p "$enospc_shim_cand"
+cat >"$enospc_shim_cand/cargo" <<'ENOSPC_SHIM_ALL'
+#!/bin/sh
+case "$1" in
+  test)
+    echo 'error: IO failure on output stream: No space left on device (os error 28)' >&2
+    echo 'error: could not compile `enospc` (lib test) due to previous error' >&2
+    exit 1
+    ;;
+  *)
+    exec "__ENOSPC_REAL_CARGO__" "$@"
+    ;;
+esac
+ENOSPC_SHIM_ALL
+sed -i "s|__ENOSPC_REAL_CARGO__|$enospc_real_cargo|" "$enospc_shim_cand/cargo"
+chmod +x "$enospc_shim_cand/cargo"
+enospc_df_shim "$enospc_shim_cand"
+enospc_c=$(enospc_judge "$enospc_rust_git" "$enospc_rbase" "$enospc_rcand" \
+    "$enospc_list_scen" "$enospc_dir/tmp-c" "$enospc_shim_cand" "$enospc_dir/c.out")
+expect "ENOSPC candidate listing with disk proof: exit 5 with the no-room fact" \
+    "$enospc_c" 'exit=5 {"no_room":true,"free_kb":'
+expect "ENOSPC candidate listing: the verdict file is the one valid no-room line" \
+    "$(grep -Ec "$enospc_fact_re" "$integrator/verdict" 2>/dev/null || true)" 1
+refuse "ENOSPC candidate listing: no false candidate-tests-do-not-build rejection" \
+    "$(cat "$enospc_dir/c.out")" 'candidate tests do not build'
+expect "ENOSPC candidate listing: the injected ENOSPC signature is barred into stdout" \
+    "$(grep -q 'No space left on device' "$enospc_dir/c.out" 2>/dev/null && echo 1 || echo 0)" 1
+expect "ENOSPC candidate listing: the no-room JSON is the last stdout line" \
+    "$(enospc_last_stdout "$enospc_dir/c.out")" "$(head -n 1 "$integrator/verdict")"
+# 33d. The exact live path: the TRUSTED BASE listing runs as the candidate
+#      phase's first job beside the runs (a cold listing key). The cargo shim
+#      fails only the base listing (CARGO_TARGET_DIR=.../base-target); the
+#      candidate listing delegates to real cargo and succeeds. No df shim:
+#      the trusted base signature is enough. listing_run reclaims base-target
+#      before the job result writes; emit reclaims targets before the verdict
+#      write; the no-room JSON is the last stdout line.
+enospc_shim_base=$enospc_dir/shim-base
+mkdir -p "$enospc_shim_base"
+cat >"$enospc_shim_base/cargo" <<'ENOSPC_SHIM_BASE'
+#!/bin/sh
+case "$1" in
+  test)
+    case "$CARGO_TARGET_DIR" in
+      *base-target*)
+        echo '   Compiling enospc v0.1.0' >&2
+        echo 'error: LLVM ERROR: IO failure on output stream: No space left on device' >&2
+        echo 'error: rustc: No space left on device (os error 28)' >&2
+        echo 'ld: signal 7 [Bus error] while writing output' >&2
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+exec "__ENOSPC_REAL_CARGO__" "$@"
+ENOSPC_SHIM_BASE
+sed -i "s|__ENOSPC_REAL_CARGO__|$enospc_real_cargo|" "$enospc_shim_base/cargo"
+chmod +x "$enospc_shim_base/cargo"
+enospc_d=$(enospc_judge "$enospc_rust_git" "$enospc_rbase" "$enospc_rcand" \
+    "$enospc_list_scen" "$enospc_dir/tmp-d" "$enospc_shim_base" "$enospc_dir/d.out")
+expect "ENOSPC trusted async base listing (the N252 live path): exit 5 with the no-room fact" \
+    "$enospc_d" 'exit=5 {"no_room":true,"free_kb":'
+expect "ENOSPC base listing: the verdict file is the one valid no-room line" \
+    "$(grep -Ec "$enospc_fact_re" "$integrator/verdict" 2>/dev/null || true)" 1
+refuse "ENOSPC base listing: no false base-tests-do-not-build rejection" \
+    "$(cat "$enospc_dir/d.out")" 'base tests do not build'
+expect "ENOSPC base listing: the rustc ENOSPC evidence is barred into stdout" \
+    "$(grep -q 'No space left on device' "$enospc_dir/d.out" 2>/dev/null && echo 1 || echo 0)" 1
+expect "ENOSPC base listing: the linker bus-error evidence is barred too" \
+    "$(grep -q 'Bus error' "$enospc_dir/d.out" 2>/dev/null && echo 1 || echo 0)" 1
+expect "ENOSPC base listing: the no-room JSON is the last stdout line" \
+    "$(enospc_last_stdout "$enospc_dir/d.out")" "$(head -n 1 "$integrator/verdict")"
+# 33e. Negative control: an ordinary build failure with no ENOSPC signature
+#      still produces the candidate rejection; the classifier never fires.
+enospc_generic_scen=$enospc_dir/scen-generic
+mkdir -p "$enospc_generic_scen"
+cat >"$enospc_generic_scen/build" <<'ENOSPC_GENERIC_BUILD'
+#!/bin/sh
+echo 'boom: the candidate build broke for an ordinary reason' >&2
+exit 1
+ENOSPC_GENERIC_BUILD
+chmod +x "$enospc_generic_scen/build"
+printf 'judge/\n' >"$enospc_generic_scen/protected"
+enospc_e=$(judge "$good" "" "$enospc_generic_scen")
+expect "a non-ENOSPC build failure still rejects the candidate" \
+    "$enospc_e" 'exit=0 {"verdict":"rejected","reason":"candidate does not build"}'
+refuse "the ordinary build rejection writes no no-room fact" \
+    "$(cat "$integrator/verdict")" 'no_room'
+# 33f. Forgery control at the CANDIDATE BUILD site: the same ENOSPC signature
+#      in candidate-controlled build output on an adequate real disk (no df
+#      shim) must NOT forge no_room: ordinary rejection, exit 0. This is the
+#      A/B pair of 33a (same hook, df proof absent vs present).
+enospc_f=$(enospc_judge "$repo" "$base" "$good" "$enospc_build_scen" \
+    "$enospc_dir/tmp-f" - "$enospc_dir/f.out")
+expect "forged ENOSPC in the candidate build on a non-full disk: still rejected" \
+    "$enospc_f" 'exit=0 {"verdict":"rejected","reason":"candidate does not build"}'
+refuse "the forged candidate build writes no no-room fact" \
+    "$(cat "$integrator/verdict")" 'no_room'
+refuse "the forged candidate build prints no no-room JSON" \
+    "$(cat "$enospc_dir/f.out")" '{"v":1,"no_room":true'
+# 33g. Forgery control at the CANDIDATE LISTING site with real candidate Rust
+#      code: a compile_error! carrying the ENOSPC text fails compilation on an
+#      adequate disk. The signature is visible in the barred log but the
+#      independent df proof fails, so the gate rejects "candidate tests do not
+#      build" (exit 0), never exit 5.
+enospc_forge=$enospc_dir/rust-forge
+enospc_forge_git=$enospc_dir/rust-forge.git
+mkdir -p "$enospc_forge/src" "$enospc_forge/judge"
+printf 'keep\n' >"$enospc_forge/judge/rule"
+git init -q --bare "$enospc_forge_git"
+git init -q --initial-branch=main "$enospc_forge"
+cat >"$enospc_forge/Cargo.toml" <<'ENOSPC_FORGE_TOML'
+[package]
+name = "enospcforge"
+version = "0.1.0"
+edition = "2021"
+ENOSPC_FORGE_TOML
+cat >"$enospc_forge/src/lib.rs" <<'ENOSPC_FORGE_BASE_RS'
+//! Normal base crate for the forgery listing case.
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn one() {}
+}
+ENOSPC_FORGE_BASE_RS
+git -C "$enospc_forge" add -A
+git -C "$enospc_forge" -c user.name=t -c user.email=t@localhost commit -qm enospc-forge-base
+enospc_fbase=$(git -C "$enospc_forge" rev-parse HEAD)
+git -C "$enospc_forge" push -q -f "$enospc_forge_git" "HEAD:refs/heads/enospc-forge-base"
+cat >"$enospc_forge/src/lib.rs" <<'ENOSPC_FORGE_RS'
+//! Candidate code that forges the host ENOSPC diagnostic.
+compile_error!("rustc: IO failure on output stream: No space left on device (os error 28)");
+ENOSPC_FORGE_RS
+git -C "$enospc_forge" add -A
+git -C "$enospc_forge" -c user.name=t -c user.email=t@localhost commit -qm enospc-forge-candidate
+enospc_fcand=$(git -C "$enospc_forge" rev-parse HEAD)
+git -C "$enospc_forge" push -q -f "$enospc_forge_git" "HEAD:refs/heads/enospc-forge-candidate"
+enospc_g=$(enospc_judge "$enospc_forge_git" "$enospc_fbase" "$enospc_fcand" \
+    "$enospc_list_scen" "$enospc_dir/tmp-g" - "$enospc_dir/g.out")
+expect "forged compile_error ENOSPC in the candidate listing on a non-full disk: rejected" \
+    "$enospc_g" 'exit=0 {"verdict":"rejected","reason":"candidate tests do not build"}'
+refuse "the forged listing writes no no-room fact" \
+    "$(cat "$integrator/verdict")" 'no_room'
+expect "the forged signature is barred into stdout as evidence, not trusted" \
+    "$(grep -q 'No space left on device' "$enospc_dir/g.out" 2>/dev/null && echo 1 || echo 0)" 1
 
 echo "gate: all cases pass"

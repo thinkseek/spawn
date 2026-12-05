@@ -16,7 +16,8 @@ pub struct Holds {
     /// `tree_sha256_v1` of the cargo registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
-    /// SHA-256 of `web/package-lock.json`.
+    /// SHA-256 of the controller's web lockfile (`web/package-lock.json` with
+    /// precedence, else `web/pnpm-lock.yaml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_lock: Option<String>,
     /// The `channel` of `rust-toolchain.toml`.
