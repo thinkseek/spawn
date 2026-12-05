@@ -15,11 +15,24 @@
 #   - gate_pin_binary snapshots the resolved binary into a private 0500 copy
 #     that stays byte-identical after the source is mutated/rebuilt;
 #   - when run inside the real checkout, the production resolver resolves
-#     and the resolved spawn-gate answers --version.
+#     and the resolved spawn-gate answers --version;
+#   - section 11 pins the multi-arch slot contract: gate_host_platform's
+#     closed Linux mapping (real kernel plus a fake uname PATH wrapper),
+#     gate_packaged_resolve's host-arch-slot-first truth table for both
+#     pinned arches (preferred slot wins; absent platform -> legacy; a
+#     present-but-invalid slot fails closed with no legacy/other-arch
+#     fallback in immutable and unpacked trees), gate-fetch's closed
+#     --platform set, cross-arch pin mismatch, and explicit --platform
+#     ignoring the host SPAWN_GATE_BIN override via a seeded cache, and a
+#     real bwrap regression with a tmpfs-masked HOME and no network proving
+#     SPAWN_GATE_BIN is forwarded and executed (positive) and that the
+#     resolver fails closed with the pinned-fetch diagnostic (negative).
 #
 # Self-contained: only POSIX sh, coreutils, and the sourced library. The fake
 # fetcher is a scratch executable; no network is needed except the final
-# real-tree smoke (which reuses the verified cache when available).
+# real-tree smoke (which reuses the verified cache when available) and the
+# section 11 negative bwrap case, where network isolation makes the pinned
+# fetch fail immediately and the suite asserts the fail-closed diagnostic.
 set -eu
 
 self_dir=$(cd "$(dirname "$0")" && pwd)
@@ -954,6 +967,585 @@ PRODUCTION_SANDBOX_PROBE_EOF
     else
         bad "production sandbox_once nested probe failed: $(cat "$work/production-sandbox.err")"
     fi
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 11. Multi-arch gate slots (fix/multiarch-gate-and-nested-bin).
+#     The controller pack and the remote node tree carry three slots:
+#     bin/spawn-gate (legacy host-native), bin/spawn-gate-linux-x86_64 and
+#     bin/spawn-gate-linux-aarch64. The resolver must select the kernel's
+#     arch slot first, fall back to the legacy slot only when the platform
+#     slot was never installed, and fail closed when the preferred slot
+#     exists but is not a strict regular executable. gate-fetch's explicit
+#     --platform must select that arch's pin and ignore the host override.
+# ---------------------------------------------------------------------------
+
+# 11.1 gate_host_platform: the closed Linux x86_64/aarch64 mapping. The real
+#      kernel is checked first; a fake `uname` directory on PATH exercises
+#      every accepted and rejected OS/arch pair without touching the host.
+b11_real_os=$(uname -s)
+b11_real_arch=$(uname -m)
+b11_hp=
+case "$b11_real_os:$b11_real_arch" in
+Linux:x86_64 | Linux:aarch64 | Linux:arm64)
+    b11_hp=$(gate_host_platform)
+    if [ "$b11_hp" = linux-x86_64 ] || [ "$b11_hp" = linux-aarch64 ]; then
+        ok "gate_host_platform maps the real kernel ($b11_real_os/$b11_real_arch) to $b11_hp"
+    else
+        bad "gate_host_platform returned unexpected '$b11_hp' on $b11_real_os/$b11_real_arch"
+    fi
+    ;;
+*)
+    b11_real_hp_status=0
+    gate_host_platform >"$work/b11-real-hp.out" 2>"$work/b11-real-hp.err" ||
+        b11_real_hp_status=$?
+    assert_status "gate_host_platform rejects an unsupported real host" 1 "$b11_real_hp_status"
+    ;;
+esac
+
+# b11_hp_fake <label> <os> <arch> <want-rc> <want-stdout> <want-stderr-grep>
+b11_hp_fake() {
+    b11_label=$1
+    b11_fake_os=$2
+    b11_fake_arch=$3
+    b11_want_rc=$4
+    b11_want_out=$5
+    b11_want_err=$6
+    b11_fake_bin=$work/b11-uname-$b11_label
+    mkdir -p -- "$b11_fake_bin"
+    cat >"$b11_fake_bin/uname" <<'B11_UNAME_EOF'
+#!/bin/sh
+# Test double for uname: answers the controlled OS/arch pair from the env.
+case "$1" in
+-s) printf '%s\n' "$B11_FAKE_OS" ;;
+-m) printf '%s\n' "$B11_FAKE_ARCH" ;;
+*) printf '%s\n' "$B11_FAKE_ARCH" ;;
+esac
+B11_UNAME_EOF
+    chmod 0755 -- "$b11_fake_bin/uname"
+    b11_fake_rc=0
+    # The wrapper is an external process, so the controlled pair must be
+    # exported into the command-substitution subshell rather than passed as
+    # temporary assignments on the gate_host_platform function call.
+    b11_fake_out=$(
+        export PATH="$b11_fake_bin:$PATH"
+        export B11_FAKE_OS="$b11_fake_os"
+        export B11_FAKE_ARCH="$b11_fake_arch"
+        gate_host_platform 2>"$work/b11-hp-$b11_label.err"
+    ) || b11_fake_rc=$?
+    assert_status "gate_host_platform fake $b11_label status" "$b11_want_rc" "$b11_fake_rc"
+    if [ "$b11_want_rc" = 0 ]; then
+        if [ "$b11_fake_out" = "$b11_want_out" ]; then
+            ok "gate_host_platform fake $b11_label prints $b11_want_out"
+        else
+            bad "gate_host_platform fake $b11_label printed '$b11_fake_out', want '$b11_want_out'"
+        fi
+    elif grep -Fq "$b11_want_err" "$work/b11-hp-$b11_label.err"; then
+        ok "gate_host_platform fake $b11_label diagnostic names the closed-set rejection"
+    else
+        bad "gate_host_platform fake $b11_label missing '$b11_want_err': $(cat "$work/b11-hp-$b11_label.err")"
+    fi
+}
+b11_hp_fake x86_64 Linux x86_64 0 linux-x86_64 ''
+b11_hp_fake aarch64 Linux aarch64 0 linux-aarch64 ''
+b11_hp_fake arm64 Linux arm64 0 linux-aarch64 ''
+b11_hp_fake darwin Darwin x86_64 1 '' 'unsupported operating system: Darwin'
+b11_hp_fake riscv64 Linux riscv64 1 '' 'unsupported Linux architecture: riscv64'
+
+# 11.2 gate_packaged_resolve truth table. The helper is the strict predicate
+#     core shared by the immutable and unpacked controller paths.
+b11_slots=$work/b11-slots
+mkdir -p -- "$b11_slots"
+mk_exec "$b11_slots/full/bin/spawn-gate" 'legacy-host-native-marker'
+mk_exec "$b11_slots/full/bin/spawn-gate-linux-x86_64" 'x86-slot-marker'
+mk_exec "$b11_slots/full/bin/spawn-gate-linux-aarch64" 'arm-slot-marker'
+mk_exec "$b11_slots/legacy-only/bin/spawn-gate" 'legacy-only-marker'
+mk_exec "$b11_slots/arm-only/bin/spawn-gate-linux-aarch64" 'arm-only-marker'
+mk_exec "$b11_slots/bad-symlink/bin/spawn-gate" 'legacy-strict-marker'
+ln -s -- "$b11_slots/bad-symlink/bin/spawn-gate" \
+    "$b11_slots/bad-symlink/bin/spawn-gate-linux-x86_64"
+mk_exec "$b11_slots/bad-mode/bin/spawn-gate" 'legacy-strict-marker'
+printf 'not an executable platform slot\n' >"$b11_slots/bad-mode/bin/spawn-gate-linux-x86_64"
+chmod 0644 -- "$b11_slots/bad-mode/bin/spawn-gate-linux-x86_64"
+mk_exec "$b11_slots/mixed-bad-arm/bin/spawn-gate" 'legacy-strict-marker'
+mk_exec "$b11_slots/mixed-bad-arm/bin/spawn-gate-linux-x86_64" 'x86-strict-marker'
+ln -s -- /etc/hosts "$b11_slots/mixed-bad-arm/bin/spawn-gate-linux-aarch64"
+mkdir -p -- "$b11_slots/empty/bin"
+mkdir -p -- "$b11_slots/legacy-symlink/bin"
+ln -s -- "$b11_slots/legacy-symlink/bin/spawn-gate-target" \
+    "$b11_slots/legacy-symlink/bin/spawn-gate"
+mk_exec "$b11_slots/legacy-symlink/bin/spawn-gate-target" 'legacy-target-marker'
+
+# b11_resolve_expect <label> <tree> <platform> <want-rel|-> <want-bad-rel|->
+b11_resolve_expect() {
+    b11_label=$1
+    b11_tree=$2
+    b11_platform=$3
+    b11_want_rel=$4
+    b11_want_bad=$5
+    gate_packaged_path=
+    gate_packaged_slot_bad=
+    b11_resolve_rc=0
+    gate_packaged_resolve "$b11_tree" "$b11_platform" || b11_resolve_rc=$?
+    if [ "$b11_want_rel" != - ]; then
+        assert_status "$b11_label returns a trusted slot" 0 "$b11_resolve_rc"
+        b11_want_path=$b11_tree/$b11_want_rel
+        if [ "$gate_packaged_path" = "$b11_want_path" ]; then
+            ok "$b11_label selects $b11_want_rel"
+        else
+            bad "$b11_label selected '$gate_packaged_path', want '$b11_want_path'"
+        fi
+        if [ -z "$gate_packaged_slot_bad" ]; then
+            ok "$b11_label does not mark any slot bad"
+        else
+            bad "$b11_label unexpectedly marked slot bad: $gate_packaged_slot_bad"
+        fi
+        # Byte identity for the full three-slot tree; the other trees' marker
+        # wording is checked through the gate_rust_bin wiring cases below.
+        case "$b11_tree" in
+        *"/full")
+            b11_want_bytes=x86-slot-marker
+            case "$b11_want_rel" in
+            *aarch64) b11_want_bytes=arm-slot-marker ;;
+            */spawn-gate) b11_want_bytes=legacy-host-native-marker ;;
+            esac
+            if [ "$(cat "$gate_packaged_path" 2>/dev/null || true)" = "$b11_want_bytes" ]; then
+                ok "$b11_label resolves the exact fixture bytes"
+            else
+                bad "$b11_label full-tree bytes mismatch: $(cat "$gate_packaged_path" 2>/dev/null)"
+            fi
+            ;;
+        esac
+    else
+        assert_status "$b11_label fails closed" 1 "$b11_resolve_rc"
+        if [ -z "$gate_packaged_path" ]; then
+            ok "$b11_label prints no trusted path"
+        else
+            bad "$b11_label printed a path after failure: $gate_packaged_path"
+        fi
+        if [ "$b11_want_bad" = - ]; then
+            if [ -z "$gate_packaged_slot_bad" ]; then
+                ok "$b11_label leaves the bad-slot marker empty (platform slot absent)"
+            else
+                bad "$b11_label unexpected bad slot: $gate_packaged_slot_bad"
+            fi
+        elif [ "$gate_packaged_slot_bad" = "$b11_tree/$b11_want_bad" ]; then
+            ok "$b11_label records the present-but-invalid slot $b11_want_bad"
+        else
+            bad "$b11_label slot_bad='$gate_packaged_slot_bad', want '$b11_tree/$b11_want_bad'"
+        fi
+    fi
+}
+b11_resolve_expect full-x86 "$b11_slots/full" linux-x86_64 \
+    bin/spawn-gate-linux-x86_64 -
+b11_resolve_expect full-arm "$b11_slots/full" linux-aarch64 \
+    bin/spawn-gate-linux-aarch64 -
+b11_resolve_expect legacy-only-falls-back "$b11_slots/legacy-only" linux-x86_64 \
+    bin/spawn-gate -
+b11_resolve_expect arm-only-selects-arm "$b11_slots/arm-only" linux-aarch64 \
+    bin/spawn-gate-linux-aarch64 -
+b11_resolve_expect arm-only-on-x86-request-fails "$b11_slots/arm-only" linux-x86_64 \
+    - -
+b11_resolve_expect symlink-platform-slot-fails "$b11_slots/bad-symlink" linux-x86_64 \
+    - bin/spawn-gate-linux-x86_64
+b11_resolve_expect nonexec-platform-slot-fails "$b11_slots/bad-mode" linux-x86_64 \
+    - bin/spawn-gate-linux-x86_64
+b11_resolve_expect bad-arm-no-other-arch-fallback "$b11_slots/mixed-bad-arm" linux-aarch64 \
+    - bin/spawn-gate-linux-aarch64
+b11_resolve_expect empty-tree-fails "$b11_slots/empty" linux-x86_64 - -
+b11_resolve_expect legacy-symlink-only-fails "$b11_slots/legacy-symlink" linux-x86_64 - -
+
+# 11.3 gate_rust_bin wiring through the two packaged-tree shapes. The probe
+#     always unsets SPAWN_GATE_BIN inside its subshell so the inherited
+#     environment (including the nested production run's exported pin) cannot
+#     short-circuit the packaged resolution under test.
+b11_probe_resolver() {
+    b11_pr_root=$1
+    b11_pr_out=$2
+    b11_pr_err=$3
+    (
+        unset SPAWN_GATE_BIN
+        gate_root=$b11_pr_root
+        gate_rust_bin
+    ) >"$b11_pr_out" 2>"$b11_pr_err"
+}
+if [ -n "$b11_hp" ]; then
+    b11_hp_slot=bin/spawn-gate-$b11_hp
+    case "$b11_hp" in
+    linux-x86_64) b11_other_hp=linux-aarch64 ;;
+    *) b11_other_hp=linux-x86_64 ;;
+    esac
+
+    # Immutable controller with a symlinked host-arch slot and a strict
+    # legacy slot: the immutable fail-closed diagnostic must name the slot
+    # and refuse every fallback.
+    b11_imm_bad=$work/b11-imm-bad
+    mkdir -p -- "$b11_imm_bad/bin"
+    mk_exec "$b11_imm_bad/bin/spawn-gate" 'immutable-legacy-marker'
+    ln -s -- "$b11_imm_bad/bin/spawn-gate" "$b11_imm_bad/$b11_hp_slot"
+    : >"$b11_imm_bad/.controller"
+    b11_status=0
+    b11_probe_resolver "$b11_imm_bad" "$work/b11-imm-bad.out" "$work/b11-imm-bad.err" ||
+        b11_status=$?
+    assert_status "immutable tree with a non-strict host slot fails closed" 1 "$b11_status"
+    if grep -Fq 'immutable controller' "$work/b11-imm-bad.err" &&
+        grep -Fq 'non-strict host-arch slot' "$work/b11-imm-bad.err" &&
+        grep -Fq 'refusing to fall back' "$work/b11-imm-bad.err"; then
+        ok "immutable bad-slot diagnostic names the controller, slot and no-fallback rule"
+    else
+        bad "immutable bad-slot diagnostic unexpected: $(cat "$work/b11-imm-bad.err")"
+    fi
+    if [ ! -s "$work/b11-imm-bad.out" ]; then
+        ok "immutable bad-slot case prints no resolved path"
+    else
+        bad "immutable bad-slot case printed $(cat "$work/b11-imm-bad.out")"
+    fi
+
+    # Unpacked controller pack (no .controller marker) with the same tampered
+    # host slot: the non-immutable diagnostic has its own wording and also
+    # refuses the legacy/target fallback.
+    b11_pack_bad=$work/b11-pack-bad
+    mkdir -p -- "$b11_pack_bad/bin"
+    mk_exec "$b11_pack_bad/bin/spawn-gate" 'pack-legacy-marker'
+    printf 'not executable\n' >"$b11_pack_bad/$b11_hp_slot"
+    chmod 0644 -- "$b11_pack_bad/$b11_hp_slot"
+    b11_status=0
+    b11_probe_resolver "$b11_pack_bad" "$work/b11-pack-bad.out" "$work/b11-pack-bad.err" ||
+        b11_status=$?
+    assert_status "unpacked pack with a non-strict host slot fails closed" 1 "$b11_status"
+    if grep -Fq 'packaged host-arch gate slot' "$work/b11-pack-bad.err" &&
+        grep -Fq 'present but not a regular non-symlink executable' "$work/b11-pack-bad.err" &&
+        grep -Fq 'refusing to fall back to the legacy slot' "$work/b11-pack-bad.err"; then
+        ok "unpacked bad-slot diagnostic names the slot and the legacy fallback refusal"
+    else
+        bad "unpacked bad-slot diagnostic unexpected: $(cat "$work/b11-pack-bad.err")"
+    fi
+
+    # Immutable dual-arch generation: the kernel's slot wins over both the
+    # legacy slot and the other architecture's slot.
+    b11_imm_ok=$work/b11-imm-ok
+    mkdir -p -- "$b11_imm_ok/bin"
+    mk_exec "$b11_imm_ok/bin/spawn-gate" 'immutable-legacy-wins-never'
+    mk_exec "$b11_imm_ok/$b11_hp_slot" "immutable-host-$b11_hp-marker"
+    mk_exec "$b11_imm_ok/bin/spawn-gate-$b11_other_hp" "immutable-other-$b11_other_hp-marker"
+    : >"$b11_imm_ok/.controller"
+    b11_status=0
+    b11_probe_resolver "$b11_imm_ok" "$work/b11-imm-ok.out" "$work/b11-imm-ok.err" ||
+        b11_status=$?
+    assert_status "immutable dual-arch tree resolves the host slot" 0 "$b11_status"
+    b11_resolved=$(cat "$work/b11-imm-ok.out" 2>/dev/null || true)
+    if [ "$b11_resolved" = "$b11_imm_ok/$b11_hp_slot" ] &&
+        [ "$(cat "$b11_resolved" 2>/dev/null || true)" = "immutable-host-$b11_hp-marker" ]; then
+        ok "immutable resolver executes the kernel-arch slot bytes"
+    else
+        bad "immutable host-slot selection wrong: path='$b11_resolved' err=$(cat "$work/b11-imm-ok.err")"
+    fi
+
+    # Immutable legacy-only generation (the pre-multiarch naming contract):
+    # with no platform slot the strict legacy bin/spawn-gate is selected.
+    b11_imm_legacy=$work/b11-imm-legacy
+    mkdir -p -- "$b11_imm_legacy/bin"
+    mk_exec "$b11_imm_legacy/bin/spawn-gate" 'immutable-legacy-only-marker'
+    : >"$b11_imm_legacy/.controller"
+    b11_status=0
+    b11_probe_resolver "$b11_imm_legacy" "$work/b11-imm-legacy.out" "$work/b11-imm-legacy.err" ||
+        b11_status=$?
+    assert_status "immutable legacy-only generation resolves bin/spawn-gate" 0 "$b11_status"
+    b11_resolved=$(cat "$work/b11-imm-legacy.out" 2>/dev/null || true)
+    if [ "$b11_resolved" = "$b11_imm_legacy/bin/spawn-gate" ]; then
+        ok "legacy-only immutable generation keeps the legacy slot order"
+    else
+        bad "legacy-only immutable selection wrong: '$b11_resolved' err=$(cat "$work/b11-imm-legacy.err")"
+    fi
+
+    # Unpacked dual-arch pack (the remote-node path) selects the host slot.
+    b11_pack_ok=$work/b11-pack-ok
+    mkdir -p -- "$b11_pack_ok/bin"
+    mk_exec "$b11_pack_ok/bin/spawn-gate" 'pack-legacy-marker'
+    mk_exec "$b11_pack_ok/$b11_hp_slot" "pack-host-$b11_hp-marker"
+    mk_exec "$b11_pack_ok/bin/spawn-gate-$b11_other_hp" "pack-other-$b11_other_hp-marker"
+    b11_status=0
+    b11_probe_resolver "$b11_pack_ok" "$work/b11-pack-ok.out" "$work/b11-pack-ok.err" ||
+        b11_status=$?
+    assert_status "unpacked dual-arch pack resolves the host slot" 0 "$b11_status"
+    b11_resolved=$(cat "$work/b11-pack-ok.out" 2>/dev/null || true)
+    if [ "$b11_resolved" = "$b11_pack_ok/$b11_hp_slot" ]; then
+        ok "unpacked pack selects bin/spawn-gate-$b11_hp on this kernel"
+    else
+        bad "unpacked pack host-slot selection wrong: '$b11_resolved' err=$(cat "$work/b11-pack-ok.err")"
+    fi
+fi
+
+# A manifest-less tree with no trusted slot scans the conventional targets
+# and then fails with the top-level no-trusted-binary diagnostic.
+b11_scan_empty=$work/b11-scan-empty
+mkdir -p -- "$b11_scan_empty"
+b11_status=0
+b11_probe_resolver "$b11_scan_empty" "$work/b11-scan-empty.out" "$work/b11-scan-empty.err" ||
+    b11_status=$?
+assert_status "manifest-less empty tree fails closed" 1 "$b11_status"
+if grep -Fq 'no trusted spawn-gate binary under' "$work/b11-scan-empty.err"; then
+    ok "manifest-less failure names the resolver and the SPAWN_GATE_BIN remedy"
+else
+    bad "manifest-less diagnostic unexpected: $(cat "$work/b11-scan-empty.err")"
+fi
+
+# 11.4 gate-fetch --platform contract against the real owner-pinned manifest
+#     and the verified release fixture. Verify mode never touches the cache or
+#     the override, so these cases are also safe in the nested re-run.
+if [ -n "$release_ready" ]; then
+    b11_pf_status=0
+    "$release_fetcher" --platform darwin --verify-file spawn-gate "$release_bin" \
+        >"$work/b11-pf-bad.out" 2>"$work/b11-pf-bad.err" || b11_pf_status=$?
+    assert_status "--platform closed set rejects an invalid space-form value" 1 "$b11_pf_status"
+    if grep -Fq -- '--platform must be one of: linux-x86_64 linux-aarch64 (got: darwin)' \
+        "$work/b11-pf-bad.err"; then
+        ok "invalid --platform space form prints the exact closed-set diagnostic"
+    else
+        bad "space-form platform diagnostic unexpected: $(cat "$work/b11-pf-bad.err")"
+    fi
+
+    b11_pf_eq_status=0
+    "$release_fetcher" --platform=linux-ppc64le --verify-file spawn-gate "$release_bin" \
+        >"$work/b11-pf-eq.out" 2>"$work/b11-pf-eq.err" || b11_pf_eq_status=$?
+    assert_status "--platform closed set rejects an invalid equals-form value" 1 "$b11_pf_eq_status"
+    if grep -Fq -- '--platform must be one of: linux-x86_64 linux-aarch64 (got: linux-ppc64le)' \
+        "$work/b11-pf-eq.err"; then
+        ok "invalid --platform= form prints the exact closed-set diagnostic"
+    else
+        bad "equals-form platform diagnostic unexpected: $(cat "$work/b11-pf-eq.err")"
+    fi
+
+    b11_pf_missing_status=0
+    "$release_fetcher" --platform >"$work/b11-pf-missing.out" 2>"$work/b11-pf-missing.err" ||
+        b11_pf_missing_status=$?
+    assert_status "--platform without a value uses the usage exit (2)" 2 "$b11_pf_missing_status"
+    if grep -Fq 'usage: gate-fetch.sh' "$work/b11-pf-missing.err"; then
+        ok "missing --platform value prints usage"
+    else
+        bad "missing --platform usage unexpected: $(cat "$work/b11-pf-missing.err")"
+    fi
+
+    # The host-native pin verifies under the explicit native platform; the
+    # other architecture's pin rejects the same bytes as a size/SHA mismatch.
+    case "$b11_real_os:$b11_real_arch" in
+    Linux:x86_64 | Linux:amd64)
+        b11_native_platform=linux-x86_64
+        b11_foreign_platform=linux-aarch64
+        ;;
+    Linux:aarch64 | Linux:arm64)
+        b11_native_platform=linux-aarch64
+        b11_foreign_platform=linux-x86_64
+        ;;
+    *)
+        b11_native_platform=
+        b11_foreign_platform=
+        ;;
+    esac
+    if [ -n "$b11_native_platform" ]; then
+        b11_vnative_status=0
+        "$release_fetcher" --platform "$b11_native_platform" \
+            --verify-file spawn-gate "$release_bin" \
+            >"$work/b11-vnative.out" 2>"$work/b11-vnative.err" || b11_vnative_status=$?
+        assert_status "explicit --platform $b11_native_platform verifies the host pin" 0 \
+            "$b11_vnative_status"
+
+        b11_veq_status=0
+        "$release_fetcher" --platform="$b11_native_platform" \
+            --verify-file spawn-gate "$release_bin" \
+            >"$work/b11-veq.out" 2>"$work/b11-veq.err" || b11_veq_status=$?
+        assert_status "explicit --platform=$b11_native_platform equals form verifies" 0 \
+            "$b11_veq_status"
+
+        b11_vforeign_status=0
+        "$release_fetcher" --platform "$b11_foreign_platform" \
+            --verify-file spawn-gate "$release_bin" \
+            >"$work/b11-vforeign.out" 2>"$work/b11-vforeign.err" || b11_vforeign_status=$?
+        assert_status "verifying host bytes against the $b11_foreign_platform pin fails" 1 \
+            "$b11_vforeign_status"
+        if grep -Fq 'does not match the pinned size and SHA-256' "$work/b11-vforeign.err"; then
+            ok "cross-arch verification reports the exact pin mismatch"
+        else
+            bad "cross-arch mismatch diagnostic unexpected: $(cat "$work/b11-vforeign.err")"
+        fi
+    fi
+
+    # An explicit platform must ignore the host SPAWN_GATE_BIN override even
+    # in install mode: seed a private cache with the real native-arch asset
+    # and point SPAWN_GATE_BIN at a different strict executable. The install
+    # must contain the pinned cache bytes, never the override bytes. The seed
+    # cache lives under cache_work (the same /tmp fixture root the existing
+    # cache-ancestry cases use and that is proven safe in the nested run).
+    b11_fake_override=$work/b11-fake-override/spawn-gate
+    mk_exec "$b11_fake_override" 'this override is not the pinned release bytes'
+    b11_seed_cache=$cache_work/b11-platform-override-cache
+    b11_seed_dir=$b11_seed_cache/v0.1.0
+    mkdir -p -- "$b11_seed_dir"
+    chmod 0700 -- "$b11_seed_dir"
+    cp -- "$release_bin" "$b11_seed_dir/spawn-gate-linux-x86_64"
+    chmod 0755 -- "$b11_seed_dir/spawn-gate-linux-x86_64"
+    b11_platform_dest_dir=$work/b11-platform-install
+    mkdir -p -- "$b11_platform_dest_dir"
+    b11_platform_dest=$b11_platform_dest_dir/spawn-gate
+    b11_pinstall_status=0
+    SPAWN_GATE_BIN=$b11_fake_override SPAWN_GATE_CACHE=$b11_seed_cache \
+        "$release_fetcher" --platform linux-x86_64 \
+        --install-to spawn-gate "$b11_platform_dest" \
+        >"$work/b11-pinstall.out" 2>"$work/b11-pinstall.err" || b11_pinstall_status=$?
+    b11_pinstall_out=$(cat "$work/b11-pinstall.out" 2>/dev/null || true)
+    assert_status "explicit --platform install ignores SPAWN_GATE_BIN and uses the pinned cache" 0 \
+        "$b11_pinstall_status"
+    if [ "$b11_pinstall_out" = "$b11_platform_dest" ] &&
+        cmp -s -- "$b11_platform_dest" "$release_bin" &&
+        ! cmp -s -- "$b11_platform_dest" "$b11_fake_override"; then
+        ok "explicit-platform install contains the pinned arch bytes, not the override"
+    else
+        bad "explicit-platform override isolation failed: out='$b11_pinstall_out' err=$(cat "$work/b11-pinstall.err")"
+    fi
+
+    # Contrast: without --platform the same override is live in install mode
+    # and a non-pinned override is rejected by the manifest match.
+    b11_contrast_dest=$b11_platform_dest_dir/contrast-spawn-gate
+    b11_contrast_status=0
+    SPAWN_GATE_BIN=$b11_fake_override \
+        "$release_fetcher" --install-to spawn-gate "$b11_contrast_dest" \
+        >"$work/b11-contrast.out" 2>"$work/b11-contrast.err" || b11_contrast_status=$?
+    assert_status "bare install still validates a SPAWN_GATE_BIN override against the pin" 1 \
+        "$b11_contrast_status"
+    if grep -Fq 'spawn-gate override does not match the pinned release' "$work/b11-contrast.err"; then
+        ok "the override isolation is specific to an explicit --platform selection"
+    else
+        bad "override contrast diagnostic unexpected: $(cat "$work/b11-contrast.err")"
+    fi
+fi
+
+# 11.5 Real bwrap regression for the nested factory boundary. A tmpfs masks
+#     HOME, the network namespace is unshared, and SPAWN_GATE_BIN points at a
+#     copied verified pin outside the masked home; a probe sources the real
+#     gate-bin.sh and must resolve and execute it. The negative twin removes
+#     the override and gives the resolver a manifest-bearing tree with a cold
+#     cache: the real pinned fetcher runs, fails offline, and gate_rust_bin
+#     fails closed with the pinned-fetch diagnostic. Skipped in the nested
+#     self-run (this whole file is re-executed inside the production sandbox
+#     probe, which already covers the forwarding chain) and where bwrap is
+#     absent.
+if [ -z "${SPAWN_GATE_BIN_TEST_NESTED-}" ] && command -v bwrap >/dev/null 2>&1 &&
+    [ -n "$release_ready" ]; then
+    b11_bw=$work/b11-bwrap
+    mkdir -p -- "$b11_bw/pos/home" "$b11_bw/pos/pin" "$b11_bw/pos/tree" \
+        "$b11_bw/neg/home" "$b11_bw/neg/empty-tmp" \
+        "$b11_bw/neg/tree/scripts/rsi" "$b11_bw/neg/tree/deploy/gate"
+    cp -- "$release_bin" "$b11_bw/pos/pin/spawn-gate"
+    chmod 0755 -- "$b11_bw/pos/pin/spawn-gate"
+
+    cat >"$b11_bw/pos-probe.sh" <<'B11_POS_PROBE_EOF'
+#!/bin/sh
+set -eu
+# Exercise the exact resolver library under test inside the masked sandbox.
+. "$B11_GATE_LIB"
+gate_root=$B11_TREE
+resolved=$(gate_rust_bin)
+[ "$resolved" = "$SPAWN_GATE_BIN" ] || {
+    echo "b11 positive probe: resolved='$resolved' want='$SPAWN_GATE_BIN'" >&2
+    exit 90
+}
+version=$("$resolved" --version)
+{
+    printf 'resolved=%s\n' "$resolved"
+    printf 'version=%s\n' "$version"
+} >"$B11_MARKER"
+printf 'b11-positive-ok\n' >>"$B11_MARKER"
+B11_POS_PROBE_EOF
+    chmod 0755 -- "$b11_bw/pos-probe.sh"
+
+    b11_pos_status=0
+    bwrap --dev-bind / / --unshare-net --die-with-parent \
+        --tmpfs "$b11_bw/pos/home" \
+        --clearenv \
+        --setenv PATH /usr/local/bin:/usr/bin:/bin \
+        --setenv HOME "$b11_bw/pos/home" \
+        --setenv TMPDIR /tmp \
+        --setenv SPAWN_GATE_BIN "$b11_bw/pos/pin/spawn-gate" \
+        --setenv B11_GATE_LIB "$self_dir/gate-bin.sh" \
+        --setenv B11_TREE "$b11_bw/pos/tree" \
+        --setenv B11_MARKER "$b11_bw/pos/marker" \
+        sh "$b11_bw/pos-probe.sh" >"$work/b11-pos.out" 2>"$work/b11-pos.err" ||
+        b11_pos_status=$?
+    assert_status "bwrap masked-HOME SPAWN_GATE_BIN positive probe exits 0" 0 "$b11_pos_status"
+    if grep -Fq "resolved=$b11_bw/pos/pin/spawn-gate" "$b11_bw/pos/marker" 2>/dev/null &&
+        grep -Eq '^version=spawn-gate [0-9]' "$b11_bw/pos/marker" 2>/dev/null &&
+        grep -Fq 'b11-positive-ok' "$b11_bw/pos/marker" 2>/dev/null; then
+        ok "masked-HOME net-isolated bwrap resolves and runs the forwarded SPAWN_GATE_BIN pin"
+    else
+        bad "positive bwrap forwarding probe failed: rc=$b11_pos_status marker=$(cat "$b11_bw/pos/marker" 2>/dev/null) err=$(cat "$work/b11-pos.err")"
+    fi
+
+    # Negative tree: real fetcher + manifest + Cargo.toml, no packaged slots.
+    cp -- "$release_fetcher" "$b11_bw/neg/tree/scripts/rsi/gate-fetch.sh"
+    chmod 0755 -- "$b11_bw/neg/tree/scripts/rsi/gate-fetch.sh"
+    cp -- "$release_manifest" "$b11_bw/neg/tree/deploy/gate/pin-manifest.json"
+    printf '[package]\nname = "b11-negative-probe"\nversion = "0.1.0"\n' \
+        >"$b11_bw/neg/tree/Cargo.toml"
+    cat >"$b11_bw/neg-probe.sh" <<'B11_NEG_PROBE_EOF'
+#!/bin/sh
+set -eu
+. "$B11_GATE_LIB"
+gate_root=$B11_NEG_TREE
+b11_neg_rc=0
+resolved=$(gate_rust_bin 2>"$B11_RESOLVER_ERR") || b11_neg_rc=$?
+printf '%s\n' "$b11_neg_rc" >"$B11_RC_MARKER"
+if [ "$b11_neg_rc" -ne 0 ]; then
+    printf 'b11-negative-fail-closed\n' >"$B11_FAIL_MARKER"
+fi
+exit 0
+B11_NEG_PROBE_EOF
+    chmod 0755 -- "$b11_bw/neg-probe.sh"
+
+    b11_neg_status=0
+    bwrap --dev-bind / / \
+        --bind "$b11_bw/neg/empty-tmp" /tmp \
+        --tmpfs "$b11_bw/neg/home" \
+        --unshare-net --die-with-parent --clearenv \
+        --setenv PATH /usr/local/bin:/usr/bin:/bin \
+        --setenv HOME "$b11_bw/neg/home" \
+        --setenv TMPDIR /tmp \
+        --setenv SPAWN_GATE_CACHE /tmp/b11-cold-cache \
+        --unsetenv SPAWN_GATE_BIN \
+        --setenv B11_GATE_LIB "$self_dir/gate-bin.sh" \
+        --setenv B11_NEG_TREE "$b11_bw/neg/tree" \
+        --setenv B11_RESOLVER_ERR "$b11_bw/neg/resolver.err" \
+        --setenv B11_RC_MARKER "$b11_bw/neg/rc.marker" \
+        --setenv B11_FAIL_MARKER "$b11_bw/neg/fail.marker" \
+        sh "$b11_bw/neg-probe.sh" >"$work/b11-neg.out" 2>"$work/b11-neg.bwrap.err" ||
+        b11_neg_status=$?
+    assert_status "bwrap negative probe records the resolver failure and exits 0" 0 \
+        "$b11_neg_status"
+    b11_neg_rc_seen=$(cat "$b11_bw/neg/rc.marker" 2>/dev/null || echo missing)
+    if [ "$b11_neg_rc_seen" = 1 ]; then
+        ok "the masked sandbox resolver returned status 1 with no trusted gate"
+    else
+        bad "negative probe resolver rc marker is '$b11_neg_rc_seen': $(cat "$work/b11-neg.bwrap.err")"
+    fi
+    if [ "$(cat "$b11_bw/neg/fail.marker" 2>/dev/null || true)" = b11-negative-fail-closed ]; then
+        ok "the negative probe wrote its fail-closed marker"
+    else
+        bad "negative probe missing fail-closed marker: $(cat "$work/b11-neg.bwrap.err")"
+    fi
+    if grep -Fq 'pinned spawn-gate fetch failed' "$b11_bw/neg/resolver.err" 2>/dev/null; then
+        ok "the offline masked sandbox reports the pinned-fetch fail-closed diagnostic"
+    else
+        bad "negative resolver diagnostic missing: $(cat "$b11_bw/neg/resolver.err" 2>/dev/null || cat "$work/b11-neg.bwrap.err")"
+    fi
+    if grep -Fq 'cannot download spawn-gate-' "$b11_bw/neg/resolver.err" 2>/dev/null; then
+        ok "the real pinned fetcher was attempted and failed without network/cache"
+    else
+        bad "negative case did not reach the real fetcher download failure: $(cat "$b11_bw/neg/resolver.err" 2>/dev/null)"
+    fi
+    if [ ! -s "$work/b11-neg.out" ]; then
+        ok "the failed negative resolver printed no gate path"
+    else
+        bad "negative resolver unexpectedly printed: $(cat "$work/b11-neg.out")"
     fi
 fi
 

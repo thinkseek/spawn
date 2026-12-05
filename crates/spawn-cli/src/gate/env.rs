@@ -39,6 +39,18 @@ pub(crate) const GATE_ENV: &[&str] = &[
     "SPAWN_GATE_BUILD_JOBS",
     "SPAWN_GATE_PG_IMAGE",
     "SPAWN_GATE_PG_BIN",
+    // The host-pinned gate binary an outer gate.sh resolved and snapshotted
+    // into its invocation-private pin (`/tmp/spawn-gate-pin/spawn-gate`,
+    // bind-mounted into the outer bwrap at the fixed path). When the
+    // integrator runs an inner `spawn integrate` (scripts/e2e.sh's nested
+    // gate chain), the inner gate.sh must reuse that exact pinned bytes
+    // instead of re-resolving under the masked `$HOME` tmpfs, where the
+    // checkout's fetcher cache and the dev fallback are invisible. The
+    // remote grant path strips this host-local variable
+    // (`integrate::remote::LOCAL_ONLY_GATE_ENV`): a node grant carries the
+    // node's own packed per-arch gate slots, never the controller host's
+    // pin path.
+    "SPAWN_GATE_BIN",
     // A tree's deps store (Supply PA's `gate/scenarios/build`, `bind` and
     // `owner-deps.mjs`): a path the owner installs, never the owner's
     // checkout. Without it those scripts use the store's default under

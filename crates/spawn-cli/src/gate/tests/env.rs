@@ -141,6 +141,7 @@ fn the_allowlist_passes_what_gate_sh_reads_and_nothing_else() {
         "SPAWN_GATE_SLOT_PRIORITY" => Some("low".into()),
         "SPAWN_GATE_PG_IMAGE" => Some("postgres:16-alpine".into()),
         "SPAWN_GATE_PG_BIN" => Some("/usr/lib/postgresql/16/bin".into()),
+        "SPAWN_GATE_BIN" => Some("/tmp/spawn-gate-pin/spawn-gate".into()),
         "SUPPLY_PA_DEPS" => Some("/home/o/.local/share/spawn-rsi/deps/supply-pa/current".into()),
         "SPAWN_DATABASE_URL" => Some("postgres://o:p@127.0.0.1:15433/spawn".into()),
         "SPAWN_JUDGE_URL" | "http_proxy" | "SSH_AUTH_SOCK" => Some("secret".into()),
@@ -164,11 +165,38 @@ fn the_allowlist_passes_what_gate_sh_reads_and_nothing_else() {
             "SPAWN_GATE_BUILD_JOBS",
             "SPAWN_GATE_PG_IMAGE",
             "SPAWN_GATE_PG_BIN",
+            "SPAWN_GATE_BIN",
             "SUPPLY_PA_DEPS"
         ]
     );
     let unset = |name: &str| (name == "PATH").then(|| "/usr/bin".to_string());
     assert_eq!(gate_env(unset).len(), 1, "unset names are left out");
+}
+
+#[test]
+fn gate_env_forwards_spawn_gate_bin_when_set() {
+    // The nested bwrap chain: the outer gate.sh pins its resolved binary at
+    // the fixed /tmp path and exports SPAWN_GATE_BIN; the inner
+    // `spawn integrate` -> gate.sh must receive that exact path even though
+    // the sandbox masks $HOME with an empty tmpfs.
+    let lookup = |name: &str| match name {
+        "SPAWN_GATE_BIN" => Some("/tmp/spawn-gate-pin/spawn-gate".to_string()),
+        _ => None,
+    };
+    let env = gate_env(lookup);
+    assert_eq!(
+        env.iter().find(|(name, _)| name == "SPAWN_GATE_BIN"),
+        Some(&(
+            "SPAWN_GATE_BIN".to_string(),
+            "/tmp/spawn-gate-pin/spawn-gate".to_string()
+        ))
+    );
+    // An empty value is not forwarded.
+    let empty = gate_env(|name| (name == "SPAWN_GATE_BIN").then(String::new));
+    assert!(
+        !empty.iter().any(|(name, _)| name == "SPAWN_GATE_BIN"),
+        "empty SPAWN_GATE_BIN must be dropped"
+    );
 }
 
 #[test]

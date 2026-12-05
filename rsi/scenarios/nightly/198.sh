@@ -746,31 +746,38 @@ cmp -s "$WORK/live-before.txt" "$WORK/live-after.txt" ||
 note "(1) checked: the controllers unit drilled each controller, current and previous, and recorded one record each"
 
 # --- (2) what the controller adds is left out ------------------------------------------
+want_left_out='[".controller",".deps","web/node_modules","bin/spawn-gate","bin/spawn-gate-linux-x86_64","bin/spawn-gate-linux-aarch64"]'
 for rec in "$spawn_rec" "$flake_rec"; do
-    [ "$(gotj "$rec" '.left_out | tojson')" = '[".controller",".deps","web/node_modules","bin/spawn-gate"]' ] ||
-        fail "(2) a record's left_out is $(gotj "$rec" '.left_out | tojson'), not .controller, .deps, web/node_modules and bin/spawn-gate"
+    [ "$(gotj "$rec" '.left_out | tojson')" = "$want_left_out" ] ||
+        fail "(2) a record's left_out is $(gotj "$rec" '.left_out | tojson'), not $want_left_out"
 done
-note "(2) checked: .deps, web/node_modules and the generated bin/spawn-gate were there and not compared; left_out names them"
+note "(2) checked: .deps, web/node_modules and the three generated gate slots (bin/spawn-gate plus the linux-x86_64 and linux-aarch64 slots) were there and not compared; left_out names them"
 
-# A deployed controller ships the built gate binary at bin/spawn-gate (the
-# fifth controller.sh build argument). It is a generated artifact git does
-# not hold: planting the regular executable must NOT make the drill fail.
+# A deployed controller ships the built gate binaries at the three gate
+# slots (the legacy bin/spawn-gate fifth controller.sh build argument plus
+# the two pinned per-architecture slots the multi-arch generation carries).
+# They are generated artifacts git does not hold: planting regular
+# executable files at all three must NOT make the drill fail.
 writable spawn
 live_spawn_link=$(readlink -f "$controllers/spawn")
 mkdir -p "$live_spawn_link/bin"
-printf '#!/bin/sh\necho spawn-gate\n' >"$live_spawn_link/bin/spawn-gate"
-chmod 0755 "$live_spawn_link/bin/spawn-gate"
+for gate_slot in spawn-gate spawn-gate-linux-x86_64 spawn-gate-linux-aarch64; do
+    printf '#!/bin/sh\necho %s\n' "$gate_slot" >"$live_spawn_link/bin/$gate_slot"
+    chmod 0755 "$live_spawn_link/bin/$gate_slot"
+done
 readonly_again spawn
 drill_only "$WORK/drill2b.log" --only controllers
-[ "$status" -eq 0 ] || fail "(2b) the drill over a controller with the generated bin/spawn-gate exited $status: $(tail -n 6 "$WORK/drill2b.log" | tr '\n' ' ')"
+[ "$status" -eq 0 ] || fail "(2b) the drill over a controller with the generated gate slots exited $status: $(tail -n 6 "$WORK/drill2b.log" | tr '\n' ' ')"
 rec=$(of spawn)
 [ "$(gotj "$rec" '.ok')" = true ] && [ "$(gotj "$rec" '.current.live.ok')" = true ] ||
-    fail "(2b) spawn's record with bin/spawn-gate is not ok: $(printf '%s' "$rec" | head -c 500)"
-if gotj "$rec" '.current.live.differing[]' | grep -qF 'bin/spawn-gate'; then
-    fail "(2b) the generated bin/spawn-gate was reported as drift: $(gotj "$rec" '.current.live.differing | tojson')"
-fi
-# A symlink at that path is not the installed regular artifact: the drill
-# must compare it and name the drift (fail-closed).
+    fail "(2b) spawn's record with the generated gate slots is not ok: $(printf '%s' "$rec" | head -c 500)"
+for gate_slot in spawn-gate spawn-gate-linux-x86_64 spawn-gate-linux-aarch64; do
+    if gotj "$rec" '.current.live.differing[]' | grep -qF "bin/$gate_slot"; then
+        fail "(2b) the generated bin/$gate_slot was reported as drift: $(gotj "$rec" '.current.live.differing | tojson')"
+    fi
+done
+# A symlink at the legacy slot is not the installed regular artifact: the
+# drill must compare it and name the drift (fail-closed).
 writable spawn
 rm -f "$live_spawn_link/bin/spawn-gate"
 ln -s ../../../../etc/hosts "$live_spawn_link/bin/spawn-gate"
@@ -781,11 +788,23 @@ rec=$(of spawn)
 [ "$(gotj "$rec" '.ok')" = false ] || fail "(2c) spawn's record over a symlinked bin/spawn-gate is ok"
 gotj "$rec" '.current.live.differing[]' | grep -qF 'bin/spawn-gate' ||
     fail "(2c) the symlinked bin/spawn-gate drift was not named: $(gotj "$rec" '.current.live.differing | tojson')"
+# A tampered per-architecture slot (symlink at the x86_64 path) is likewise
+# compared and named even though its strict regular form is allowlisted.
+writable spawn
+rm -f "$live_spawn_link/bin/spawn-gate-linux-x86_64"
+ln -s ../../../../etc/hosts "$live_spawn_link/bin/spawn-gate-linux-x86_64"
+readonly_again spawn
+drill_only "$WORK/drill2d.log" --only controllers
+[ "$status" -eq 1 ] || fail "(2d) the drill over a symlinked bin/spawn-gate-linux-x86_64 exited $status, not 1"
+rec=$(of spawn)
+[ "$(gotj "$rec" '.ok')" = false ] || fail "(2d) spawn's record over a symlinked arch slot is ok"
+gotj "$rec" '.current.live.differing[]' | grep -qF 'bin/spawn-gate-linux-x86_64' ||
+    fail "(2d) the symlinked arch-slot drift was not named: $(gotj "$rec" '.current.live.differing | tojson')"
 # Remove the planted bin directory so later sections see the original tree.
 writable spawn
 rm -rf "$live_spawn_link/bin"
 readonly_again spawn
-note "(2b) checked: the regular generated bin/spawn-gate is allowlisted; a symlink at it is reported as drift"
+note "(2b) checked: the regular generated gate slots (legacy plus both arch slots) are allowlisted; symlinks at the legacy and x86_64 slots are reported as drift"
 
 # --- (3) a deploy -------------------------------------------------------
 printf 'spawn, as deployed third\n' >"$WORK/seed/README.md"

@@ -58,7 +58,7 @@
 //! `judging` (the unique index `spawn_events_control_judging_outcome` keys
 //! on `record.judging`, F11).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::ffi::OsStrExt as _;
@@ -134,6 +134,16 @@ pub(super) const NODE_SIZED_ENV: [&str; 3] = [
     "SPAWN_GATE_BUILD_JOBS",
 ];
 
+/// Gate variables that name a path local to the controller host's own gate
+/// invocation and must never reach a remote node grant. `SPAWN_GATE_BIN` is
+/// the outer gate.sh's invocation-private pin (`/tmp/spawn-gate-pin/
+/// spawn-gate`, bind-mounted inside the controller's bwrap with a masked
+/// `$HOME`); that path exists only in that local sandbox. A remote node runs
+/// its own unpacked controller pack with the per-arch `bin/spawn-gate*`
+/// slots and resolves the host-arch slot itself. Forwarding the controller's
+/// pin path would make the node's nested gate fail with a missing binary.
+pub(super) const LOCAL_ONLY_GATE_ENV: [&str; 1] = ["SPAWN_GATE_BIN"];
+
 /// The priority of an owner's landing gate on the queue (AR-5C §3.1 item
 /// 2): ahead of the tasks' gates (0), as the owner's requests take their
 /// source's slot first here.
@@ -200,7 +210,8 @@ fn names_a_database(value: &str) -> bool {
 /// read into `gate_env` by [`gate::gate_env`]) and the judging's flags
 /// ([`GATE_FLAGS`]), minus every variable the node sets itself
 /// ([`NODE_OWNED_ENV`]; a grant naming one is refused by the node) or sizes
-/// itself ([`NODE_SIZED_ENV`]), minus anything that names a database; with
+/// itself ([`NODE_SIZED_ENV`]), minus the controller-host-local pin path
+/// ([`LOCAL_ONLY_GATE_ENV`]), minus anything that names a database; with
 /// the node's floor ([`NODE_MIN_FREE_GB`]) and a `LANG`.
 pub(super) fn grant_env(gate_env: &[(String, String)]) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = gate_env
@@ -210,6 +221,7 @@ pub(super) fn grant_env(gate_env: &[(String, String)]) -> BTreeMap<String, Strin
         })
         .filter(|(name, _)| !NODE_OWNED_ENV.contains(&name.as_str()))
         .filter(|(name, _)| !NODE_SIZED_ENV.contains(&name.as_str()))
+        .filter(|(name, _)| !LOCAL_ONLY_GATE_ENV.contains(&name.as_str()))
         .filter(|(_, value)| !names_a_database(value))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
@@ -2527,13 +2539,28 @@ impl Artifacts {
             copy_open(&mut lock, &stage.join("web/package-lock.json"))?;
             members.push(PathBuf::from("web/package-lock.json"));
         }
-        // The controller revision carries the gate binary deploy/controller.sh
-        // installed at bin/spawn-gate (mode 0755 before the read-only pass,
-        // 0555 after): pack it with its permission bits so an unpacked remote
-        // controller resolves `$gate_root/bin/spawn-gate` first.
-        if let Some(mut gate) = open_regular_within(controller, &GATE_BIN)? {
-            copy_open(&mut gate, &stage.join("bin/spawn-gate"))?;
-            members.push(PathBuf::from("bin/spawn-gate"));
+        // The controller revision carries the gate set deploy/controller.sh
+        // installed under bin/ (mode 0755 before the read-only pass, 0555
+        // after): the legacy host-native bin/spawn-gate plus the two pinned
+        // per-architecture slots. Pack every present slot with its permission
+        // bits so an unpacked remote controller's gate resolver
+        // (scripts/rsi/gate-bin.sh) selects `bin/spawn-gate-linux-<arch>`
+        // on the matching kernel and falls back to the legacy slot. A
+        // symlink or non-regular slot is an error from the no-follow opener
+        // and fails the pack closed.
+        for slot in GATE_SLOTS {
+            if let Some(mut gate) = open_regular_within(controller, slot.components)? {
+                copy_open(&mut gate, &stage.join(slot.relative))?;
+                members.push(PathBuf::from(slot.relative));
+            }
+        }
+        // The pin manifest the slots were fetched and verified against rides
+        // the pack at its tracked path so the node-side resolver and any
+        // offline verification see the same pin.
+        if let Some(mut manifest) = open_regular_within(controller, &GATE_PIN_MANIFEST)? {
+            let manifest_member = PathBuf::from("deploy/gate/pin-manifest.json");
+            copy_open(&mut manifest, &stage.join(&manifest_member))?;
+            members.push(manifest_member);
         }
         // A deployed controller is read-only and cp keeps the modes: the
         // stage must stay removable.
@@ -2729,17 +2756,63 @@ pub(super) fn toolchain_channel(controller: &Path) -> Result<Option<String>, Str
     }))
 }
 
-/// The controller's packaged gate binary, as [`open_regular_within`] names
-/// it: `deploy/controller.sh build <name> <git-dir> <commit> <modules>
-/// <gate-bin>` installs the release binary there.
-const GATE_BIN: [&str; 2] = ["bin", "spawn-gate"];
+/// One packaged gate slot in a controller generation, as
+/// `deploy/controller.sh build` installs it under the generation root.
+/// One slot of the controller's gate set. All fields are `Copy` (a static
+/// path slice and a small enum), so the table can be iterated by value and
+/// reused in aggregation tests.
+#[derive(Debug, Clone, Copy)]
+struct GateSlot {
+    /// Path components under the controller root, as [`open_regular_within`]
+    /// names the file.
+    components: &'static [&'static str],
+    /// The slot's path relative to the controller root, used in pack member
+    /// names, key descriptors and diagnostics.
+    relative: &'static str,
+    /// The architecture the slot's filename declares for a per-arch slot;
+    /// `None` for the legacy host-native `bin/spawn-gate` positional, whose
+    /// parsed header is the only target truth.
+    named_arch: Option<GateTargetArch>,
+}
+
+/// The three gate slots a current multi-arch controller generation carries.
+/// Order is the pack-key descriptor and requirement-aggregation order. The
+/// legacy `bin/spawn-gate` is the host-native slot (the fifth
+/// `controller.sh build` argument, kept for older callers and host-native
+/// deploys); the two named slots are the pinned linux-x86_64 and
+/// linux-aarch64 release assets `deploy/deploy.sh` fetches with
+/// `scripts/rsi/gate-fetch.sh --platform`.
+const GATE_SLOTS: [GateSlot; 3] = [
+    GateSlot {
+        components: &["bin", "spawn-gate"],
+        relative: "bin/spawn-gate",
+        named_arch: None,
+    },
+    GateSlot {
+        components: &["bin", "spawn-gate-linux-x86_64"],
+        relative: "bin/spawn-gate-linux-x86_64",
+        named_arch: Some(GateTargetArch::X86_64),
+    },
+    GateSlot {
+        components: &["bin", "spawn-gate-linux-aarch64"],
+        relative: "bin/spawn-gate-linux-aarch64",
+        named_arch: Some(GateTargetArch::Aarch64),
+    },
+];
+
+/// The pinned gate manifest tracked at `deploy/gate/pin-manifest.json` in
+/// the spawn checkout the controller is archived from (`git archive` of the
+/// controller commit). It rides the controller pack so a node's gate resolver
+/// has the pin the slots were built from, and its mode/size/sha256-or-absent
+/// is part of the pack key.
+const GATE_PIN_MANIFEST: [&str; 3] = ["deploy", "gate", "pin-manifest.json"];
 
 /// The controller's web lockfile, as [`open_regular_within`] names it.
 const WEB_LOCK: [&str; 2] = ["web", "package-lock.json"];
 
 /// The operating system a packaged `bin/spawn-gate` was built for, read
 /// from its executable header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum GateTargetOs {
     /// A Linux ELF executable.
     Linux,
@@ -2759,7 +2832,7 @@ impl GateTargetOs {
 }
 
 /// The CPU architecture a packaged `bin/spawn-gate` was built for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum GateTargetArch {
     /// x86-64 / AMD64 (`EM_X86_64`, Mach-O `CPU_TYPE_X86_64`).
     X86_64,
@@ -3033,27 +3106,130 @@ fn gate_target_requires(target: PackedGateTarget) -> BTreeMap<String, String> {
     ])
 }
 
-/// Read the controller's packaged `bin/spawn-gate` through the no-follow
-/// regular-file opener and return the scheduling requirements its target
-/// imposes. `None` when the controller ships no gate binary (older
-/// controllers keep the pre-R2 requirement set); a present but
-/// unidentifiable or corrupt binary is an error so the judging fails
-/// before any job is queued for a worker that cannot execute the gate.
-fn packaged_gate_requires(controller: &Path) -> Result<Option<BTreeMap<String, String>>, String> {
-    let Some(mut gate) = open_regular_within(controller, &GATE_BIN)? else {
+/// Read one packaged gate slot through the no-follow regular-file opener and
+/// parse its executable header. `None` when the slot is absent; a symlink,
+/// non-regular file, unreadable header or unidentifiable/corrupt binary is
+/// an error so the judging fails before any job is queued for a worker that
+/// cannot execute the gate.
+fn read_gate_slot_target(
+    controller: &Path,
+    slot: GateSlot,
+) -> Result<Option<PackedGateTarget>, String> {
+    let shown = controller.join(slot.relative);
+    let Some(mut gate) = open_regular_within(controller, slot.components)? else {
         return Ok(None);
     };
     let mut header = [0u8; GATE_HEADER_PROBE];
     let read = gate
         .read(&mut header)
-        .map_err(|error| format!("{}: {error}", controller.join("bin/spawn-gate").display()))?;
-    let target = parse_packed_gate_target(&header[..read]).map_err(|why| {
-        format!(
-            "{}: cannot determine the packaged spawn-gate target: {why}",
-            controller.join("bin/spawn-gate").display()
-        )
-    })?;
-    Ok(Some(gate_target_requires(target)))
+        .map_err(|error| format!("{}: {error}", shown.display()))?;
+    parse_packed_gate_target(&header[..read])
+        .map(Some)
+        .map_err(|why| {
+            format!(
+                "{}: cannot determine the packaged spawn-gate target: {why}",
+                shown.display()
+            )
+        })
+}
+
+/// One line naming a present slot and the target its header declares, for
+/// aggregation diagnostics.
+fn describe_gate_slot_target(slot: GateSlot, target: PackedGateTarget) -> String {
+    format!(
+        "{}={}/{}",
+        slot.relative,
+        target.os.holds_value(),
+        target.arch.holds_value()
+    )
+}
+
+/// Aggregate the parsed targets of the controller's present gate slots into
+/// the queue `requires` map. The slot contract is [`GATE_SLOTS`].
+///
+/// * No slot present -> `None` (an older controller keeps the pre-R2
+///   requirement set).
+/// * A per-arch slot's filename must name exactly the OS/arch its header
+///   declares (`bin/spawn-gate-linux-x86_64` is a Linux x86_64 ELF,
+///   `bin/spawn-gate-linux-aarch64` a Linux aarch64 ELF); a mismatch is a
+///   packaging error and fails closed.
+/// * Linux slots covering both pinned arches -> `{"os":"linux"}` only: every
+///   Linux node can run the generation because the node-side resolver
+///   (`scripts/rsi/gate-bin.sh`) selects the slot matching its kernel.
+/// * Linux slots covering one arch -> `{"os":"linux","arch":<arch>}`.
+/// * A single macOS target (the legacy positional from a macOS build) ->
+///   `{"os":"macos","arch":<arch>}`; a mixed-OS or mixed-macOS-arch set is
+///   contradictory and errors.
+fn aggregate_gate_requires(
+    observed: &[(GateSlot, PackedGateTarget)],
+) -> Result<Option<BTreeMap<String, String>>, String> {
+    if observed.is_empty() {
+        return Ok(None);
+    }
+    for (slot, target) in observed {
+        if let Some(named_arch) = slot.named_arch
+            && (target.os != GateTargetOs::Linux || target.arch != named_arch)
+        {
+            return Err(format!(
+                "{}: the slot filename names linux-{} but its header is {}/{}",
+                slot.relative,
+                named_arch.holds_value(),
+                target.os.holds_value(),
+                target.arch.holds_value()
+            ));
+        }
+    }
+    let describe = || {
+        observed
+            .iter()
+            .map(|(slot, target)| describe_gate_slot_target(*slot, *target))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let oses: BTreeSet<GateTargetOs> = observed.iter().map(|(_, target)| target.os).collect();
+    let arches: BTreeSet<GateTargetArch> = observed.iter().map(|(_, target)| target.arch).collect();
+    if oses.len() > 1 {
+        return Err(format!(
+            "controller gate slots mix operating systems ({}); a generation must target one OS family",
+            describe()
+        ));
+    }
+    let os = *oses.iter().next().expect("observed is non-empty");
+    match os {
+        GateTargetOs::Linux if arches.len() >= 2 => Ok(Some(BTreeMap::from([(
+            "os".to_string(),
+            GateTargetOs::Linux.holds_value().to_string(),
+        )]))),
+        GateTargetOs::Linux => {
+            let arch = *arches.iter().next().expect("observed is non-empty");
+            Ok(Some(gate_target_requires(PackedGateTarget { os, arch })))
+        }
+        GateTargetOs::MacOs if arches.len() == 1 => {
+            let arch = *arches.iter().next().expect("observed is non-empty");
+            Ok(Some(gate_target_requires(PackedGateTarget { os, arch })))
+        }
+        GateTargetOs::MacOs => Err(format!(
+            "controller gate slots mix macOS architectures ({}); a generation must target one architecture",
+            describe()
+        )),
+    }
+}
+
+/// Read the controller's packaged gate slots through the no-follow regular
+/// file opener and return the scheduling requirements their aggregated
+/// targets impose. `None` when the controller ships no gate slot (older
+/// controllers keep the pre-R2 requirement set); a present but
+/// unidentifiable, corrupt or internally inconsistent slot set is an error
+/// so the judging fails before any job is queued for a worker that cannot
+/// execute the gate.
+fn packaged_gate_requires(controller: &Path) -> Result<Option<BTreeMap<String, String>>, String> {
+    let mut observed = Vec::new();
+    for slot in GATE_SLOTS {
+        if let Some(target) = read_gate_slot_target(controller, slot)? {
+            observed.push((slot, target));
+        }
+    }
+    aggregate_gate_requires(&observed)
 }
 
 /// The sha256 of the controller's `web/package-lock.json`, when it has one
@@ -3185,17 +3361,21 @@ fn copy_open(file: &mut std::fs::File, to: &Path) -> Result<(), String> {
 /// The cache key of a `controller_pack` ([`Artifacts::controller_pack`]):
 /// a sha256 over everything the pack holds, so no change the pack would
 /// carry can be served from a stale cache entry. Fields, each
-/// length-prefixed, under the `controller-pack-key-v2` domain label: the
+/// length-prefixed, under the `controller-pack-key-v3` domain label: the
 /// controller's commit, `scenarios_at`, the set's `scenarios_sha256`, a
 /// digest of the controller's `scripts/` (kinds, modes, contents and link
 /// targets, walked in bytewise path order; absent marked as such), a digest
 /// of the `scenarios` tree (kinds, modes, contents and link targets), the
 /// mode, size and sha256 of `web/package-lock.json` (absent marked as such),
-/// and the mode, size and sha256 of `bin/spawn-gate` (the packaged gate
-/// binary; absent marked as such). The v2 label exists because v1 keys did
-/// not cover the gate binary: a controller that gains or changes
-/// `bin/spawn-gate` must never reuse a v1-era cached tarball. Cargo
-/// lockfiles listed in [`TREE_SKIP_REGISTRY`] are skipped to match
+/// the mode, size and sha256-or-absent of EACH of the three gate slots in
+/// [`GATE_SLOTS`] (`bin/spawn-gate`, `bin/spawn-gate-linux-x86_64`,
+/// `bin/spawn-gate-linux-aarch64`), and the mode, size and sha256-or-absent
+/// of `deploy/gate/pin-manifest.json`. The v3 label exists because v2 keys
+/// covered only the legacy `bin/spawn-gate`: a multi-arch generation adds
+/// two arch slots and the pin manifest, and any of them gaining, changing
+/// or disappearing must never reuse a v2-era cached tarball. The v2 label
+/// in turn existed because v1 keys did not cover the gate binary at all.
+/// Cargo lockfiles listed in [`TREE_SKIP_REGISTRY`] are skipped to match
 /// `tar --exclude`. An entry that cannot be read is an error: the caller
 /// packs uncached then.
 pub(super) fn controller_pack_key(
@@ -3209,8 +3389,31 @@ pub(super) fn controller_pack_key(
         hasher.update((bytes.len() as u64).to_be_bytes());
         hasher.update(bytes);
     }
+    /// Append the `mode\0size\0sha256` descriptor of an opened regular file,
+    /// or the fixed absent marker when the slot has no file. The caller
+    /// supplies the marker label so each slot's stream is self-describing.
+    fn gate_descriptor(
+        key: &mut Sha256,
+        label: &[u8],
+        file: Option<std::fs::File>,
+        shown: &Path,
+    ) -> Result<(), String> {
+        field(key, label);
+        let Some(mut gate) = file else {
+            field(key, b"absent");
+            return Ok(());
+        };
+        let unread = |error: std::io::Error| format!("{}: {error}", shown.display());
+        let mode = gate.metadata().map_err(unread)?.mode() & 0o7777;
+        let (digest, size) = hash_reader(&mut gate).map_err(unread)?;
+        field(
+            key,
+            format!("present\0{mode:o}\0{size}\0{digest}").as_bytes(),
+        );
+        Ok(())
+    }
     let mut key = Sha256::new();
-    field(&mut key, b"controller-pack-key-v2");
+    field(&mut key, b"controller-pack-key-v3");
     field(&mut key, controller_commit.as_bytes());
     field(&mut key, scenarios_at.as_os_str().as_bytes());
     field(&mut key, scenarios_sha256.as_bytes());
@@ -3240,18 +3443,29 @@ pub(super) fn controller_pack_key(
     } else {
         field(&mut key, b"web-lock:absent");
     }
-    // The packaged gate binary is part of every controller revision's pack:
-    // its presence, mode and bytes all invalidate the key.
-    if let Some(mut gate) = open_regular_within(controller, &GATE_BIN)? {
-        let shown = controller.join("bin/spawn-gate");
-        let unread = |error: std::io::Error| format!("{}: {error}", shown.display());
-        let mode = gate.metadata().map_err(unread)?.mode() & 0o7777;
-        let (digest, size) = hash_reader(&mut gate).map_err(unread)?;
-        field(&mut key, b"gate-bin:present");
-        field(&mut key, format!("{mode:o}\0{size}\0{digest}").as_bytes());
-    } else {
-        field(&mut key, b"gate-bin:absent");
+    // Every gate slot is part of the controller revision's pack: each
+    // slot's presence, mode and bytes invalidate the key independently, so
+    // adding or changing one arch slot never reuses a pack keyed without it.
+    for slot in GATE_SLOTS {
+        let shown = controller.join(slot.relative);
+        let gate = open_regular_within(controller, slot.components)?;
+        gate_descriptor(
+            &mut key,
+            format!("gate-slot:{}", slot.relative).as_bytes(),
+            gate,
+            &shown,
+        )?;
     }
+    // The pin manifest the slots were built from rides the pack and is
+    // covered by the key the same way (presence, mode, size, digest).
+    let manifest_shown = controller.join("deploy/gate/pin-manifest.json");
+    let manifest = open_regular_within(controller, &GATE_PIN_MANIFEST)?;
+    gate_descriptor(
+        &mut key,
+        b"gate-manifest:deploy/gate/pin-manifest.json",
+        manifest,
+        &manifest_shown,
+    )?;
     Ok(hex(&key.finalize()))
 }
 
@@ -5754,6 +5968,16 @@ pub(super) mod tests {
         for sized in NODE_SIZED_ENV {
             assert!(!env.contains_key(sized), "{sized} reaches the node");
         }
+        // The controller host's nested-sandbox pin path is local-only and
+        // must never reach a node grant (the node resolves its own packed
+        // per-arch gate slots).
+        for local_only in LOCAL_ONLY_GATE_ENV {
+            assert!(
+                !env.contains_key(local_only),
+                "{local_only} reaches the node"
+            );
+        }
+        assert!(!env.contains_key("SPAWN_GATE_BIN"));
         assert_eq!(env["LANG"], "value-of-LANG");
         // The node's floor (F4), whatever the primary's.
         assert_eq!(env["SPAWN_GATE_MIN_FREE_GB"], NODE_MIN_FREE_GB);
@@ -5778,6 +6002,72 @@ pub(super) mod tests {
         let bare = grant_env(&[]);
         assert_eq!(bare["LANG"], "C.UTF-8");
         assert_eq!(bare.len(), 2);
+    }
+
+    #[test]
+    fn grant_env_omits_spawn_gate_bin_even_when_gate_env_carries_it() {
+        // Part A regression: GATE_ENV now forwards SPAWN_GATE_BIN through the
+        // local nested integrate->gate chain, but grant_env is the remote
+        // node boundary and must strip the controller's private pin path.
+        let gate_env = vec![
+            (
+                "SPAWN_GATE_BIN".to_string(),
+                "/tmp/spawn-gate-pin/spawn-gate".to_string(),
+            ),
+            // PATH/HOME are GATE_ENV names but NODE_OWNED_ENV: the node sets
+            // its own and a grant naming one is refused, so grant_env strips
+            // them before the LOCAL_ONLY filter even matters.
+            (
+                "PATH".to_string(),
+                "/usr/local/bin:/usr/bin:/bin".to_string(),
+            ),
+            ("HOME".to_string(), "/home/tiger".to_string()),
+            // A gate variable the node neither owns nor sizes keeps its value.
+            ("LANG".to_string(), "en_US.UTF-8".to_string()),
+            (
+                "SUPPLY_PA_DEPS".to_string(),
+                "/data01/spawn-deps/supply-pa/current".to_string(),
+            ),
+        ];
+        let env = grant_env(&gate_env);
+        assert!(
+            !env.contains_key("SPAWN_GATE_BIN"),
+            "the controller-local SPAWN_GATE_BIN pin must not be granted to a node: {env:?}"
+        );
+        assert!(
+            !env.contains_key("PATH") && !env.contains_key("HOME"),
+            "node-owned PATH/HOME must be stripped: {env:?}"
+        );
+        assert_eq!(env["LANG"], "en_US.UTF-8");
+        assert_eq!(
+            env["SUPPLY_PA_DEPS"],
+            "/data01/spawn-deps/supply-pa/current"
+        );
+        // The grant the node validates carries no such key.
+        let grant = Grant {
+            v: 1,
+            job_id: "gate-0123456789ab-k3x9q2ma".into(),
+            lease_epoch: 1,
+            node_id: "a".repeat(64),
+            kind: JobKind::Gate,
+            expires_ms: 1,
+            attempt: None,
+            cost: None,
+            timeout_s: None,
+            inputs: None,
+            env: Some(env.clone().into_iter().collect()),
+            requires: None,
+            artifact_urls: None,
+        };
+        grant.validate().unwrap();
+        let grant_env_map = grant.env.expect("a grant carries its env");
+        assert!(
+            grant_env_map
+                .0
+                .iter()
+                .all(|(name, _)| name != "SPAWN_GATE_BIN"),
+            "the validated grant still carries SPAWN_GATE_BIN: {grant_env_map:?}"
+        );
     }
 
     #[test]
@@ -8514,5 +8804,410 @@ pub(super) mod tests {
         assert_eq!(std::fs::read(&extracted).unwrap(), payload);
         let mode = std::fs::metadata(&extracted).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
+    }
+
+    // --- R8: the three-slot multi-arch gate contract (key v3 + requires) ---
+
+    fn linux_gate_target(arch: GateTargetArch) -> PackedGateTarget {
+        PackedGateTarget {
+            os: GateTargetOs::Linux,
+            arch,
+        }
+    }
+
+    fn macos_gate_target(arch: GateTargetArch) -> PackedGateTarget {
+        PackedGateTarget {
+            os: GateTargetOs::MacOs,
+            arch,
+        }
+    }
+
+    #[test]
+    fn aggregate_gate_requires_truth_table_for_the_three_slot_contract() {
+        let legacy = GATE_SLOTS[0];
+        let x86_slot = GATE_SLOTS[1];
+        let arm_slot = GATE_SLOTS[2];
+        let linux_x86 = linux_gate_target(GateTargetArch::X86_64);
+        let linux_arm = linux_gate_target(GateTargetArch::Aarch64);
+        let mac_x86 = macos_gate_target(GateTargetArch::X86_64);
+        let mac_arm = macos_gate_target(GateTargetArch::Aarch64);
+
+        // No slot present: an older controller keeps the pre-R2 requirement
+        // set (`None` means "no requires" at the call site).
+        assert_eq!(aggregate_gate_requires(&[]).unwrap(), None);
+
+        // The production dual-arch generation: the legacy host-native x86_64
+        // slot plus both pinned named slots -> placement on ANY Linux node
+        // (the node-side gate-bin.sh selects the matching slot).
+        let dual_linux = vec![
+            (legacy, linux_x86),
+            (x86_slot, linux_x86),
+            (arm_slot, linux_arm),
+        ];
+        assert_eq!(
+            aggregate_gate_requires(&dual_linux).unwrap(),
+            Some(std::collections::BTreeMap::from([(
+                "os".to_string(),
+                "linux".to_string()
+            )]))
+        );
+
+        // x86_64-only set (legacy and the x86 named slot agree).
+        let x86_only = vec![(legacy, linux_x86), (x86_slot, linux_x86)];
+        assert_eq!(
+            aggregate_gate_requires(&x86_only).unwrap(),
+            Some(std::collections::BTreeMap::from([
+                ("os".to_string(), "linux".to_string()),
+                ("arch".to_string(), "x86_64".to_string()),
+            ]))
+        );
+
+        // A single aarch64 named slot constrains to aarch64 Linux nodes.
+        let arm_only = vec![(arm_slot, linux_arm)];
+        assert_eq!(
+            aggregate_gate_requires(&arm_only).unwrap(),
+            Some(std::collections::BTreeMap::from([
+                ("os".to_string(), "linux".to_string()),
+                ("arch".to_string(), "aarch64".to_string()),
+            ]))
+        );
+
+        // A single macOS legacy positional keeps the exact os/arch pair.
+        let mac_only = vec![(legacy, mac_x86)];
+        assert_eq!(
+            aggregate_gate_requires(&mac_only).unwrap(),
+            Some(std::collections::BTreeMap::from([
+                ("os".to_string(), "macos".to_string()),
+                ("arch".to_string(), "x86_64".to_string()),
+            ]))
+        );
+
+        // A per-arch filename must name exactly the header's target; every
+        // contradiction fails closed and names the offending slot.
+        let mismatch_x86 = vec![(x86_slot, linux_arm)];
+        let err = aggregate_gate_requires(&mismatch_x86).unwrap_err();
+        assert!(
+            err.contains(
+                "bin/spawn-gate-linux-x86_64: the slot filename names linux-x86_64 \
+                 but its header is linux/aarch64"
+            ),
+            "{err}"
+        );
+        let mismatch_arm = vec![(arm_slot, linux_x86)];
+        let err = aggregate_gate_requires(&mismatch_arm).unwrap_err();
+        assert!(
+            err.contains(
+                "bin/spawn-gate-linux-aarch64: the slot filename names linux-aarch64 \
+                 but its header is linux/x86_64"
+            ),
+            "{err}"
+        );
+        // A Mach-O header inside a linux-named slot reports the real OS.
+        let mismatch_os = vec![(x86_slot, mac_arm)];
+        let err = aggregate_gate_requires(&mismatch_os).unwrap_err();
+        assert!(
+            err.contains("names linux-x86_64 but its header is macos/aarch64"),
+            "{err}"
+        );
+
+        // Mixing OS families in one generation is contradictory.
+        let mixed_os = vec![
+            (legacy, mac_x86),
+            (x86_slot, linux_x86),
+            (arm_slot, linux_arm),
+        ];
+        let err = aggregate_gate_requires(&mixed_os).unwrap_err();
+        assert!(err.contains("mix operating systems"), "{err}");
+        assert!(err.contains("bin/spawn-gate=macos/x86_64"), "{err}");
+        assert!(
+            err.contains("bin/spawn-gate-linux-aarch64=linux/aarch64"),
+            "{err}"
+        );
+
+        // Mixing macOS architectures is rejected too (defensive branch; the
+        // shipped GATE_SLOTS table cannot reach it because the named slots
+        // are Linux-only and the filename check fires first).
+        let mixed_mac_arch = vec![(legacy, mac_x86), (legacy, mac_arm)];
+        let err = aggregate_gate_requires(&mixed_mac_arch).unwrap_err();
+        assert!(err.contains("mix macOS architectures"), "{err}");
+    }
+
+    #[test]
+    fn packaged_gate_requires_aggregates_the_three_packed_slots() {
+        let dir = Scratch::new("gate-slots-requires");
+        let ctl = dir.0.join("ctl");
+        std::fs::create_dir_all(ctl.join("bin")).unwrap();
+        std::fs::create_dir_all(ctl.join("deploy/gate")).unwrap();
+
+        let write_slot = |name: &str, bytes: Vec<u8>| {
+            std::fs::write(ctl.join("bin").join(name), bytes).unwrap();
+        };
+        let x86_elf = || elf_header(EM_X86_64, ELFCLASS64, ELFDATA2LSB);
+        let arm_elf = || elf_header(EM_AARCH64, ELFCLASS64, ELFDATA2LSB);
+
+        // The full current contract: legacy host-native x86_64 plus both
+        // pinned per-arch Linux slots and the tracked pin manifest.
+        write_slot("spawn-gate", x86_elf());
+        write_slot("spawn-gate-linux-x86_64", x86_elf());
+        write_slot("spawn-gate-linux-aarch64", arm_elf());
+        std::fs::write(
+            ctl.join("deploy/gate/pin-manifest.json"),
+            br#"{"schema":1,"version":"v0.1.0","assets":[]}"#,
+        )
+        .unwrap();
+
+        let requires = packaged_gate_requires(&ctl)
+            .unwrap()
+            .expect("the three slots yield requirements");
+        assert_eq!(
+            requires,
+            std::collections::BTreeMap::from([("os".to_string(), "linux".to_string())]),
+            "a dual-arch generation places on any Linux node"
+        );
+
+        // Dropping the aarch64 named slot leaves the x86_64 constraint.
+        std::fs::remove_file(ctl.join("bin/spawn-gate-linux-aarch64")).unwrap();
+        let requires = packaged_gate_requires(&ctl)
+            .unwrap()
+            .expect("the x86 set yields requirements");
+        assert_eq!(requires.get("os").map(String::as_str), Some("linux"));
+        assert_eq!(requires.get("arch").map(String::as_str), Some("x86_64"));
+
+        // An aarch64-only named slot constrains to aarch64.
+        std::fs::remove_file(ctl.join("bin/spawn-gate")).unwrap();
+        std::fs::remove_file(ctl.join("bin/spawn-gate-linux-x86_64")).unwrap();
+        write_slot("spawn-gate-linux-aarch64", arm_elf());
+        let requires = packaged_gate_requires(&ctl)
+            .unwrap()
+            .expect("the arm set yields requirements");
+        assert_eq!(requires.get("arch").map(String::as_str), Some("aarch64"));
+
+        // A filename/header mismatch fails closed and names the slot.
+        write_slot("spawn-gate-linux-x86_64", arm_elf());
+        let err = packaged_gate_requires(&ctl).unwrap_err();
+        assert!(
+            err.contains(
+                "bin/spawn-gate-linux-x86_64: the slot filename names linux-x86_64 \
+                 but its header is linux/aarch64"
+            ),
+            "{err}"
+        );
+
+        // A mixed-OS set (a Mach-O legacy slot beside Linux named slots)
+        // fails closed.
+        std::fs::remove_file(ctl.join("bin/spawn-gate-linux-x86_64")).unwrap();
+        write_slot(
+            "spawn-gate",
+            macho_header(MH_MAGIC_64, CPU_TYPE_X86_64, false, true),
+        );
+        write_slot("spawn-gate-linux-x86_64", x86_elf());
+        let err = packaged_gate_requires(&ctl).unwrap_err();
+        assert!(err.contains("mix operating systems"), "{err}");
+
+        // A symlinked per-arch slot is refused by the no-follow opener.
+        std::fs::remove_file(ctl.join("bin/spawn-gate-linux-aarch64")).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", ctl.join("bin/spawn-gate-linux-aarch64")).unwrap();
+        assert!(packaged_gate_requires(&ctl).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // full v3 key matrix: three slots + manifest, per-field invalidation and restore arms
+    fn controller_pack_key_v3_covers_all_three_gate_slots_and_manifest() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = Scratch::new("gate-slots-key-v3");
+        let ctl = controller(&dir.0);
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let at = Path::new("rsi/scenarios");
+        let scenarios = ctl.join("rsi/scenarios");
+        let digest = super::super::inputs::scenarios_sha256(&scenarios).unwrap();
+        let key_of = || {
+            controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &digest)
+                .expect("the v3 key is computable")
+        };
+
+        let members = [
+            "bin/spawn-gate",
+            "bin/spawn-gate-linux-x86_64",
+            "bin/spawn-gate-linux-aarch64",
+            "deploy/gate/pin-manifest.json",
+        ];
+
+        // A bare controller: every slot and the manifest are absent; the v3
+        // stream still yields a deterministic 64-hex key and packs no gate
+        // member.
+        let key_absent = key_of();
+        assert_eq!(key_absent.len(), 64);
+        let (key_packed, published) = keyed_pack(&artifacts, &ctl, at);
+        assert_eq!(key_packed, key_absent);
+        let pack_path = artifacts.path_of(&published.digest);
+        let listing = tar_list(&pack_path);
+        let packed_names = names(&listing);
+        for member in members {
+            assert!(
+                !packed_names.contains(&member.to_string()),
+                "a bare controller omits {member}: {listing:?}"
+            );
+        }
+
+        // Plant the full multi-arch gate set exactly as deploy.sh fetches and
+        // controller.sh installs it: three regular executable slots plus the
+        // tracked pin manifest.
+        let bin = ctl.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let deploy_gate = ctl.join("deploy/gate");
+        std::fs::create_dir_all(&deploy_gate).unwrap();
+        let legacy_bytes = b"#!/bin/sh\necho legacy-host-native-slot-v3\n";
+        let x86_bytes = b"#!/bin/sh\necho spawn-gate-linux-x86_64-slot-v3\n";
+        let arm_bytes = b"#!/bin/sh\necho spawn-gate-linux-aarch64-slot-v3\n";
+        let manifest_bytes =
+            br#"{"schema":1,"version":"v0.1.0","commit":"46fd90466cc9c50ba9d4f02e169d48f1237c7f7c"}"#;
+        for (name, bytes) in [
+            ("spawn-gate", &legacy_bytes[..]),
+            ("spawn-gate-linux-x86_64", &x86_bytes[..]),
+            ("spawn-gate-linux-aarch64", &arm_bytes[..]),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manifest = deploy_gate.join("pin-manifest.json");
+        std::fs::write(&manifest, manifest_bytes).unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let key_all = key_of();
+        assert_ne!(key_all, key_absent, "the gate set changes the v3 key");
+        let (key_packed, published) = keyed_pack(&artifacts, &ctl, at);
+        assert_eq!(key_packed, key_all, "the pack is keyed by the v3 key");
+        let pack_path = artifacts.path_of(&published.digest);
+        let listing = tar_list(&pack_path);
+        let packed_names = names(&listing);
+        for member in members {
+            assert!(
+                packed_names.contains(&member.to_string()),
+                "the pack carries {member}: {listing:?}"
+            );
+        }
+        // The stage's owner-write chmod normalizes executable slots to 0755;
+        // the non-executable manifest keeps 0644. Every member's bytes are
+        // the planted bytes.
+        for (member, mode_prefix, expected) in [
+            ("bin/spawn-gate", "-rwxr-xr-x", &legacy_bytes[..]),
+            ("bin/spawn-gate-linux-x86_64", "-rwxr-xr-x", &x86_bytes[..]),
+            ("bin/spawn-gate-linux-aarch64", "-rwxr-xr-x", &arm_bytes[..]),
+            (
+                "deploy/gate/pin-manifest.json",
+                "-rw-r--r--",
+                &manifest_bytes[..],
+            ),
+        ] {
+            let line = listing
+                .iter()
+                .find(|line| line.ends_with(member))
+                .unwrap_or_else(|| panic!("{member} present in {listing:?}"));
+            assert!(line.starts_with(mode_prefix), "{member} mode line: {line}");
+            let extracted = Command::new("tar")
+                .args(["-xOf"])
+                .arg(&pack_path)
+                .arg(member)
+                .output()
+                .unwrap();
+            assert!(extracted.status.success(), "extract {member}");
+            assert_eq!(extracted.stdout, expected, "{member} packed bytes");
+        }
+
+        // Each slot and the manifest independently invalidate the key via
+        // bytes, mode and presence; restoring the exact descriptor restores
+        // the key.
+        std::fs::write(bin.join("spawn-gate"), b"#!/bin/sh\necho legacy-changed\n").unwrap();
+        assert_ne!(key_of(), key_all, "legacy bytes invalidate the key");
+        std::fs::write(bin.join("spawn-gate"), legacy_bytes).unwrap();
+        assert_eq!(key_of(), key_all, "restoring legacy bytes restores the key");
+
+        std::fs::set_permissions(
+            bin.join("spawn-gate-linux-x86_64"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert_ne!(key_of(), key_all, "x86 slot mode invalidates the key");
+        std::fs::set_permissions(
+            bin.join("spawn-gate-linux-x86_64"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(key_of(), key_all, "restoring x86 mode restores the key");
+
+        std::fs::write(
+            bin.join("spawn-gate-linux-aarch64"),
+            b"#!/bin/sh\necho arm-changed\n",
+        )
+        .unwrap();
+        assert_ne!(key_of(), key_all, "aarch64 bytes invalidate the key");
+        std::fs::write(bin.join("spawn-gate-linux-aarch64"), arm_bytes).unwrap();
+        assert_eq!(key_of(), key_all, "restoring arm bytes restores the key");
+
+        std::fs::write(&manifest, br#"{"schema":1,"version":"v0.1.1"}"#).unwrap();
+        assert_ne!(key_of(), key_all, "manifest bytes invalidate the key");
+        std::fs::write(&manifest, manifest_bytes).unwrap();
+        assert_eq!(key_of(), key_all, "restoring the manifest restores the key");
+
+        std::fs::remove_file(bin.join("spawn-gate-linux-aarch64")).unwrap();
+        assert_ne!(
+            key_of(),
+            key_all,
+            "removing the arm slot invalidates the key"
+        );
+        std::fs::write(bin.join("spawn-gate-linux-aarch64"), arm_bytes).unwrap();
+        std::fs::set_permissions(
+            bin.join("spawn-gate-linux-aarch64"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(
+            key_of(),
+            key_all,
+            "re-planting the identical arm slot restores the key"
+        );
+
+        // Removing the whole gate set and the manifest returns the all-absent
+        // v3 stream (the legacy-only pack test asserts the same equality for
+        // its single slot).
+        for name in [
+            "spawn-gate",
+            "spawn-gate-linux-x86_64",
+            "spawn-gate-linux-aarch64",
+        ] {
+            std::fs::remove_file(bin.join(name)).unwrap();
+        }
+        std::fs::remove_file(&manifest).unwrap();
+        assert_eq!(
+            key_of(),
+            key_absent,
+            "all slots and manifest absent restore the absent key"
+        );
+
+        // A symlink at a per-arch slot is refused fail-closed by both the key
+        // and the pack, never followed out of the controller.
+        std::os::unix::fs::symlink(
+            dir.0.join("outside-gate-arm"),
+            bin.join("spawn-gate-linux-aarch64"),
+        )
+        .unwrap();
+        assert!(controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &digest).is_err());
+        assert!(
+            artifacts
+                .controller_pack(&ctl, &scenarios, at, None, &|| false)
+                .is_err()
+        );
+
+        // A symlinked pin manifest is refused the same way.
+        std::fs::remove_file(bin.join("spawn-gate-linux-aarch64")).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("outside-manifest"), &manifest).unwrap();
+        assert!(controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &digest).is_err());
+        assert!(
+            artifacts
+                .controller_pack(&ctl, &scenarios, at, None, &|| false)
+                .is_err()
+        );
     }
 }

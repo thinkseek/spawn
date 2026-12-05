@@ -851,6 +851,21 @@ gate_ensure_bin() {
     }
     export SPAWN_GATE_BIN="$gate_lazy_pin"
 }
+# Early strict validation of an explicit SPAWN_GATE_BIN injection. The
+# setup phase's socket scan (below) is the gate's first sandbox call and
+# builds its bwrap pin bind from this value; a relative, missing or
+# symlinked pin is a caller configuration error that must abort here with
+# exit 3 and gate-bin.sh's exact rule phrase (the scripts/rsi/test-gate.sh
+# trust-chain cases). Without this, sandbox_once's pin rejection returns
+# before sandbox_started is initialized, and sandbox()'s
+# `[ -z "$sandbox_started" ]` tripped `set -u` (dash exits 2) while the
+# scan's `2>/dev/null` swallowed the rule phrase. gate_ensure_bin's inline
+# predicate is the same strict test gate-bin.sh uses, so the masked-root
+# fixtures that copy only gate.sh and already exited at the root refusal
+# above never need the library sourced at this point.
+if [ -n "${SPAWN_GATE_BIN-}" ]; then
+    gate_ensure_bin
+fi
 
 # verdict <accepted|rejected> [reason]: the verdict names the commits it
 # judged, resolved, so a reader can check what it is about (deploy.sh does).
@@ -1945,6 +1960,13 @@ sandbox_retry() {
 # on) is the candidate's doing, so that is a rejection quoting bwrap, else
 # a candidate could make itself unjudgeable.
 sandbox_note=""
+# sandbox_started is reset to "" inside sandbox_once on every full start, but
+# the pin-validation early returns happen before that reset; the first sandbox
+# call in a gate is the socket scan, so this top-level init keeps sandbox()'s
+# `[ -z "$sandbox_started" ]` test well-defined on those early returns (without
+# it `set -u` aborted the gate with status 2 and hid the diagnostic behind the
+# call's stderr redirection).
+sandbox_started=""
 # sandbox_never <tree> <command...>: the note of a start that never ran the
 # command: the tree, what was to run (the command's first words, past `env`
 # and its assignments: never a value of those), bwrap's first line.

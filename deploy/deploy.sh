@@ -99,15 +99,21 @@
 #      (spawn.staged, spawn-hc.staged, spawn-node-gateway.staged, web.staged),
 #      not installed. The host then resolves the standalone spawn-gate
 #      through scripts/rsi/gate-fetch.sh, outside the network-disabled build
-#      sandbox, with exact release size and SHA-256 verification. Only after
-#      that strict executable check is the controller for HEAD built beside
-#      the current one
+#      sandbox, with exact release size and SHA-256 verification for ALL
+#      THREE pinned slots: the host-native legacy `spawn-gate` (auto platform
+#      detection) plus `spawn-gate-linux-x86_64` and
+#      `spawn-gate-linux-aarch64` (explicit --platform). Only after each
+#      strict executable check is the controller for HEAD built beside the
+#      current one
 #      ($live/controllers/spawn-<head>, its web/node_modules a reflink copy
 #      of the checkout's, which must be installed from HEAD's lockfile),
-#      passing that gate binary as controller.sh's optional fifth argument
-#      so the revision switched to in step 6 carries bin/spawn-gate and
-#      gate.sh resolves it first; the export and anything still staged are
-#      removed on every exit;
+#      passing the legacy gate binary as controller.sh's optional fifth
+#      argument and the two platform slots via
+#      --gate-linux-x86_64/--gate-linux-aarch64, so the revision switched to
+#      in step 6 carries bin/spawn-gate plus the two arch slots and
+#      gate.sh's gate-bin.sh resolver selects the slot matching the running
+#      kernel first (fail-closed on a tampered preferred slot); the export
+#      and anything still staged are removed on every exit;
 #   6. the integrator is stopped, its gates left running in their units
 #      (below, "Gates outlive the integrator"), or drained and stopped
 #      (below, "Draining") when its binary runs them as children, main is
@@ -2176,31 +2182,56 @@ sandbox_run "$export_dir/web" sh -c 'node --test test/liveTopics.test.ts &&
 cp "$target/release/spawn" "$live/bin/spawn.staged"
 cp "$target/release/spawn-hc" "$live/bin/spawn-hc.staged"
 cp "$target/release/spawn-node-gateway" "$live/bin/spawn-node-gateway.staged"
-# Resolve the owner-pinned standalone gate on the host, outside the build
-# sandbox's network namespace. Install it through a private sibling temporary
-# directory into this private export, then verify the actual staged destination
-# bytes against the release manifest. The controller consumes only this stable
-# staged copy, never a shared-cache pathname that could be swapped mid-build.
+# Resolve the owner-pinned standalone gate set on the host, outside the build
+# sandbox's network namespace. Each slot is installed through the private
+# 0700 staging directory into a stable destination and then re-verified
+# byte-for-byte against deploy/gate/pin-manifest.json. The controller
+# consumes only these staged copies, never a shared-cache pathname that could
+# be swapped mid-build. The three slots are:
+#   * spawn-gate                — legacy host-native slot (auto platform);
+#   * spawn-gate-linux-x86_64   — explicit pinned x86_64 asset;
+#   * spawn-gate-linux-aarch64  — explicit pinned aarch64 asset.
+# An explicit --platform strictly resolves that architecture's pin and ignores
+# any host SPAWN_GATE_BIN override, so the cross-arch slots can never be
+# accidentally fed the controller host's native binary.
 gate_stage_dir=$export_dir/.gate-stage
 mkdir -m 0700 "$gate_stage_dir" || die "cannot create the private gate staging directory"
+gate_fetcher=$repo/scripts/rsi/gate-fetch.sh
 gate_staged=$gate_stage_dir/spawn-gate
-gate_bin=$("$repo/scripts/rsi/gate-fetch.sh" --install-to spawn-gate "$gate_staged") ||
+gate_bin=$("$gate_fetcher" --install-to spawn-gate "$gate_staged") ||
   die "could not fetch, stage, and reverify the pinned standalone spawn-gate"
 [ "$gate_bin" = "$gate_staged" ] || die "gate-fetch staged an unexpected path: $gate_bin"
-"$repo/scripts/rsi/gate-fetch.sh" --verify-file spawn-gate "$gate_staged" ||
+"$gate_fetcher" --verify-file spawn-gate "$gate_staged" ||
   die "the staged spawn-gate does not match the protected release size and SHA-256"
+gate_x86_staged=$gate_stage_dir/spawn-gate-linux-x86_64
+gate_x86_bin=$("$gate_fetcher" --platform linux-x86_64 --install-to spawn-gate "$gate_x86_staged") ||
+  die "could not fetch, stage, and reverify the pinned linux-x86_64 spawn-gate"
+[ "$gate_x86_bin" = "$gate_x86_staged" ] || die "gate-fetch staged an unexpected linux-x86_64 path: $gate_x86_bin"
+"$gate_fetcher" --platform linux-x86_64 --verify-file spawn-gate "$gate_x86_staged" ||
+  die "the staged spawn-gate-linux-x86_64 does not match the protected release size and SHA-256"
+gate_arm_staged=$gate_stage_dir/spawn-gate-linux-aarch64
+gate_arm_bin=$("$gate_fetcher" --platform linux-aarch64 --install-to spawn-gate "$gate_arm_staged") ||
+  die "could not fetch, stage, and reverify the pinned linux-aarch64 spawn-gate"
+[ "$gate_arm_bin" = "$gate_arm_staged" ] || die "gate-fetch staged an unexpected linux-aarch64 path: $gate_arm_bin"
+"$gate_fetcher" --platform linux-aarch64 --verify-file spawn-gate "$gate_arm_staged" ||
+  die "the staged spawn-gate-linux-aarch64 does not match the protected release size and SHA-256"
 # Publish the controller generation BEFORE stopping the integrator. build
 # only writes a fresh read-only generation directory (the primary
-# spawn-<head>, or a content-addressed spawn-<head>-<gate8> generation for
-# a same-commit rebuild) and prints its path; it never renames or mutates
-# the directory the live spawn symlink points at, so gates and the
-# integrator keep running on the old generation until the cutover activate
-# below flips the pointer with one atomic symlink rename (Codex R3 P1 #2).
+# spawn-<head> carrying all three gate slots for a first gated build, or a
+# content-addressed spawn-<head>-<gate8> generation for a same-commit
+# rebuild) and prints its path; it never renames or mutates the directory
+# the live spawn symlink points at, so gates and the integrator keep
+# running on the old generation until the cutover activate below flips the
+# pointer with one atomic symlink rename (Codex R3 P1 #2). The legacy gate
+# stays the fifth positional (its sha8 is the legacy-only generation suffix
+# contract); the two platform slots travel as the new flags.
 # SPAWN_CONTROLLER_PIN_PID stamps the build->activate pin markers with this
 # long-lived deploy PID: a concurrent gc keeps the published generation
 # until the activate below clears the markers (Codex R4 P1 #1).
 controller_dir=$(SPAWN_CONTROLLER_PIN_PID=$$ bash "$repo/deploy/controller.sh" build spawn \
-  "$(git rev-parse --absolute-git-dir)" "$head" "$node_modules" "$gate_bin")
+  "$(git rev-parse --absolute-git-dir)" "$head" "$node_modules" "$gate_bin" \
+  --gate-linux-x86_64 "$gate_x86_staged" \
+  --gate-linux-aarch64 "$gate_arm_staged")
 [ -n "$controller_dir" ] && [ -f "$controller_dir/.controller" ] ||
   die "controller build did not print a built controller directory"
 rm -rf "$live/web.staged"
