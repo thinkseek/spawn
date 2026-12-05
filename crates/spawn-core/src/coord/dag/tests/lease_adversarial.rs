@@ -253,7 +253,7 @@ fn a_disjoint_verified_wave_returns_a_certificate_in_digest_order() {
         ledger.outcome("a"),
         Some(NodeOutcome::Verified { .. })
     ));
-    let _typed: WaveMergeCertificate = certificate;
+    let _: WaveMergeCertificate = certificate;
 }
 
 #[test]
