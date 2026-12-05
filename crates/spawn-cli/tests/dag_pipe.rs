@@ -110,7 +110,7 @@ fn passing_gate() -> GateEvidence {
 fn envelope(seq: u64, previous: Option<&Sha256>, kind: DagEventKind) -> DagEventEnvelope {
     DagEventEnvelope {
         seq,
-        prev_digest: previous.cloned(),
+        prev_digest: previous.copied(),
         event_digest: Sha256::of(&[u8::try_from(seq).unwrap_or(u8::MAX)]),
         kind,
     }
