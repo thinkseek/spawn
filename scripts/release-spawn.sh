@@ -77,7 +77,7 @@ now_ms() {
 redact_url() {
   printf '%s' "$1" | sed -E \
     -e 's#(://)[^/@[:space:]]+@#\1<redacted>@#g' \
-    -e 's#([A-Za-z][A-Za-z0-9+.-]*://[^[:space:]"'\''?#]+)[?#][^[:space:]"'\'']*#\1#g'
+    -e 's#([A-Za-z][A-Za-z0-9+.-]*://[^[:space:]?#]+)[?#][^[:space:]]*#\1#g'
 }
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -273,10 +273,21 @@ roots = {int(x) for x in sys.argv[2:] if x.isdigit()}
 my_pid = os.getpid()
 my_uid = os.getuid()
 
-def find_targets():
+def proc_starttime(pid):
+    try:
+        stat_txt = open(f"/proc/{pid}/stat", "rb").read()
+        rparen = stat_txt.rfind(b")")
+        if rparen < 0:
+            return None
+        fields = stat_txt[rparen + 2:].split()
+        return (int(fields[1]), fields[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+def find_targets(tracked):
     children = {}
     tagged = set()
-    all_pids = set()
+    all_pids = {}
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
@@ -284,26 +295,26 @@ def find_targets():
         if pid == my_pid:
             continue
         try:
-            st = os.stat(f"/proc/{pid}")
-            if st.st_uid != my_uid:
+            if os.stat(f"/proc/{pid}").st_uid != my_uid:
                 continue
-            stat_txt = open(f"/proc/{pid}/stat", "rb").read()
-            rparen = stat_txt.rfind(b")")
-            if rparen < 0:
-                continue
-            fields = stat_txt[rparen + 2:].split()
-            ppid = int(fields[1])
-            children.setdefault(ppid, []).append(pid)
-            all_pids.add(pid)
         except OSError:
             continue
+        info = proc_starttime(pid)
+        if info is None:
+            continue
+        ppid, start = info
+        children.setdefault(ppid, []).append(pid)
+        all_pids[pid] = start
         try:
             env_bytes = open(f"/proc/{pid}/environ", "rb").read()
             if token in env_bytes.split(b"\x00"):
                 tagged.add(pid)
         except OSError:
             pass
-    targets = (roots | tagged) & all_pids
+    # Keep previously discovered pids whose starttime still matches (even if reparented).
+    seed = {p for p, s in tracked.items() if all_pids.get(p) == s}
+    seed |= (roots | tagged) & set(all_pids)
+    targets = set(seed)
     stack = list(targets)
     while stack:
         cur = stack.pop()
@@ -311,6 +322,8 @@ def find_targets():
             if ch not in targets:
                 targets.add(ch)
                 stack.append(ch)
+    for p in targets:
+        tracked[p] = all_pids[p]
     return targets
 
 def send_sig(pids, sig):
@@ -320,21 +333,22 @@ def send_sig(pids, sig):
         except OSError:
             pass
 
-targets = find_targets()
+tracked = {}
+targets = find_targets(tracked)
 if not targets:
     raise SystemExit(0)
 send_sig(targets, signal.SIGTERM)
 deadline = time.monotonic() + 3.0
 while time.monotonic() < deadline:
-    alive = find_targets()
+    alive = find_targets(tracked)
     if not alive:
         raise SystemExit(0)
     time.sleep(0.05)
-alive = find_targets()
+alive = find_targets(tracked)
 if alive:
     send_sig(alive, signal.SIGKILL)
     deadline2 = time.monotonic() + 2.0
-    while time.monotonic() < deadline2 and find_targets():
+    while time.monotonic() < deadline2 and find_targets(tracked):
         time.sleep(0.05)
 PYEOF
   local pid
@@ -396,17 +410,18 @@ acquire_out_lock() {
 
 release_out_lock() {
   if command -v flock >/dev/null 2>&1; then
-    exec 8>&- 2>/dev/null || true
+    exec 8>&-
   elif [ -n "$OUT_LOCK_FALLBACK_DIR" ] && [ -d "$OUT_LOCK_FALLBACK_DIR" ]; then
     rmdir "$OUT_LOCK_FALLBACK_DIR" 2>/dev/null || true
     OUT_LOCK_FALLBACK_DIR=""
   fi
 }
 
-# Execute external commands without leaking the parent's flock file descriptors.
+# Execute external commands without leaking the parent's flock file descriptors
+# and without redirecting stderr away from the caller.
 run_unlocked() {
   (
-    exec 8>&- 9>&- 2>/dev/null || true
+    exec 8>&- 9>&-
     "$@"
   )
 }
@@ -446,16 +461,20 @@ exact_allow = {
     "SPAWN_BUILD_SHA", "SPAWN_PNPM", "PNPM_HOME", "COREPACK_HOME", "RUSTFLAGS",
     "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "LD_LIBRARY_PATH",
-    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "NO_PROXY", "no_proxy",
     "CC", "CXX", "AR", "LD", "CFLAGS", "CXXFLAGS", "LDFLAGS",
 }
+proxy_vars = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
 prefix_allow = ("LC_", "XDG_", "CARGO_", "RUSTUP_", "CC_", "CXX_", "AR_", "ZIG_")
 secret_markers = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH")
 
 clean = {}
 for k, v in os.environ.items():
-    if (k in exact_allow or k.startswith(prefix_allow)) and not any(m in k.upper() for m in secret_markers):
+    if k in proxy_vars:
+        # Never forward credential-bearing proxy URLs into build subprocesses.
+        if "@" not in v:
+            clean[k] = v
+    elif (k in exact_allow or k.startswith(prefix_allow)) and not any(m in k.upper() for m in secret_markers):
         clean[k] = v
 clean.update(overrides)
 clean["SPAWN_RELEASE_WORKER_TOKEN"] = token
@@ -785,7 +804,7 @@ if bundled_lld_dir=$(detect_bundled_lld_dir); then
 fi
 
 build_rust_target() {
-  exec 8>&- 9>&- 2>/dev/null || true
+  exec 8>&- 9>&-
   local target=$1 triple tgt_dir t0 elapsed
   local -a cargo_args=(build --release --locked --bin spawn --bin spawn-hc --bin spawn-node-gateway)
   local -a env_args=()
@@ -844,7 +863,7 @@ build_rust_target() {
 }
 
 build_web_if_needed() {
-  exec 8>&- 9>&- 2>/dev/null || true
+  exec 8>&- 9>&-
   local t0 elapsed
   t0=$(now_ms)
 
