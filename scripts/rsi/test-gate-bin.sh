@@ -36,6 +36,15 @@
 #     Section 11's platform-cache seed selects the native platform and the
 #     negative bwrap binds its masked fixtures back after masking /tmp
 #     (P1 #5a/P1 #5b, so the suite also passes on aarch64 and with TMPDIR=/tmp).
+#   - section 13 is the round-2 review regression block for P1 #2 (the
+#     legacy fallback skipped pin verification inside a packaged multi-arch
+#     tree): every gate_root call rejects a symlink/non-regular pin manifest
+#     unconditionally; a legacy bin/spawn-gate source in a tree carrying ANY
+#     named per-arch slot requires the regular manifest and executable
+#     fetcher and is verified with the host-default pin (no --platform);
+#     the zero-named-slot + absent-manifest scratch carve-out still pins and
+#     returns the private copy byte-identical. A logging stub fetcher records
+#     its argv so the no---platform invocation is asserted directly.
 #
 # Self-contained: only POSIX sh, coreutils, and the sourced library. The fake
 # fetcher is a scratch executable; no network is needed except the final
@@ -1827,6 +1836,215 @@ if [ -n "$release_ready" ] && [ -n "$s12_pin_platform" ]; then
     fi
 else
     echo "ok - Section 12 named-slot pin enforcement skipped (no release fixture or native platform)"
+fi
+
+# ---------------------------------------------------------------------------
+# 13. CR round-2 P1 #2: the legacy bin/spawn-gate fallback must not skip pin
+#     verification inside a packaged multi-arch tree. Every fixture here is
+#     self-contained: the release fetcher is a logging stub, so there is no
+#     network, no real release and no dependence on the checkout's manifest.
+# ---------------------------------------------------------------------------
+s13_host_platform=$(gate_host_platform 2>/dev/null) || s13_host_platform=
+case "$s13_host_platform" in
+linux-x86_64) s13_foreign_platform=linux-aarch64 ;;
+linux-aarch64) s13_foreign_platform=linux-x86_64 ;;
+*) s13_foreign_platform=linux-x86_64 ;;
+esac
+
+# s13_run_pin <gate_root> <source> <pin_dir> <out> <err>: run gate_pin_binary
+# in a fresh subshell with SPAWN_GATE_BIN unset; the status lands in
+# s13_run_rc. The helper itself returns 0 so `set -e` never aborts the suite
+# on an expected non-zero probe.
+s13_run_rc=0
+s13_run_pin() {
+    s13_run_rc=0
+    (
+        unset SPAWN_GATE_BIN
+        # gate_root is the global read by the sourced gate-bin.sh callee;
+        # ShellCheck cannot see that cross-function global reference.
+        # shellcheck disable=SC2034
+        gate_root=$1
+        gate_pin_binary "$2" "$3"
+    ) >"$4" 2>"$5" || s13_run_rc=$?
+}
+
+# s13_plant_stub_fetcher <tree>: install a regular executable gate-fetch.sh
+# that appends its argv as one line to the file named by the exported
+# S13_STUB_CALL_LOG and succeeds. The quoted heredoc keeps the stub literal.
+s13_plant_stub_fetcher() {
+    mkdir -p -- "$1/scripts/rsi"
+    cat >"$1/scripts/rsi/gate-fetch.sh" <<'S13_STUB_EOF'
+#!/bin/sh
+# Section 13 verification double: record the argv, then succeed.
+printf '%s\n' "$*" >>"$S13_STUB_CALL_LOG"
+exit 0
+S13_STUB_EOF
+    chmod 0755 -- "$1/scripts/rsi/gate-fetch.sh"
+}
+
+s13_assert_grep() {
+    if grep -Fq -- "$2" "$3" 2>/dev/null; then
+        ok "$1"
+    else
+        bad "$1 (missing '$2' in $3): $(cat "$3" 2>/dev/null || true)"
+    fi
+}
+
+s13_assert_empty_file() {
+    if [ ! -s "$2" ]; then
+        ok "$1"
+    else
+        bad "$1 (file $2 is non-empty): $(cat "$2" 2>/dev/null || true)"
+    fi
+}
+
+# S13#1: legacy source + a named foreign slot in the tree + NO manifest.
+# The new named-tree branch must fail closed with the dedicated phrase and
+# must never invoke the fetcher.
+s13_c1_tree=$work/s13-case1-tree
+mkdir -p -- "$s13_c1_tree/bin"
+mk_exec "$s13_c1_tree/bin/spawn-gate" "s13-case1-legacy-source-bytes"
+mk_exec "$s13_c1_tree/bin/spawn-gate-$s13_foreign_platform" \
+    "s13-case1-foreign-named-slot-$s13_foreign_platform"
+s13_c1_log=$work/s13-case1-call.log
+S13_STUB_CALL_LOG=$s13_c1_log
+export S13_STUB_CALL_LOG
+s13_plant_stub_fetcher "$s13_c1_tree"
+s13_c1_out=$work/s13-case1.out
+s13_c1_err=$work/s13-case1.err
+s13_run_pin "$s13_c1_tree" "$s13_c1_tree/bin/spawn-gate" \
+    "$work/s13-case1-pin" "$s13_c1_out" "$s13_c1_err"
+assert_status "S13#1 legacy source in a named-slot tree without a manifest fails closed" \
+    1 "$s13_run_rc"
+s13_assert_grep "S13#1 the named-tree legacy branch names the missing regular pin manifest" \
+    'carries named gate slots but no regular pin manifest' "$s13_c1_err"
+s13_assert_empty_file "S13#1 the failed legacy pin prints no pinned path" "$s13_c1_out"
+s13_assert_empty_file "S13#1 the stub fetcher is never invoked on the missing-manifest path" \
+    "$s13_c1_log"
+
+# S13#2: same multi-arch topology, but the manifest is a SYMLINK. The
+# unconditional guard fires before branch selection.
+s13_c2_tree=$work/s13-case2-tree
+mkdir -p -- "$s13_c2_tree/bin" "$s13_c2_tree/deploy/gate"
+mk_exec "$s13_c2_tree/bin/spawn-gate" "s13-case2-legacy-source-bytes"
+mk_exec "$s13_c2_tree/bin/spawn-gate-$s13_foreign_platform" \
+    "s13-case2-foreign-named-slot-$s13_foreign_platform"
+s13_c2_target=$work/s13-case2-manifest-target.json
+printf '{"closed":"s13-case2-manifest"}\n' >"$s13_c2_target"
+ln -s -- "$s13_c2_target" "$s13_c2_tree/deploy/gate/pin-manifest.json"
+s13_c2_log=$work/s13-case2-call.log
+S13_STUB_CALL_LOG=$s13_c2_log
+export S13_STUB_CALL_LOG
+s13_plant_stub_fetcher "$s13_c2_tree"
+s13_c2_out=$work/s13-case2.out
+s13_c2_err=$work/s13-case2.err
+s13_run_pin "$s13_c2_tree" "$s13_c2_tree/bin/spawn-gate" \
+    "$work/s13-case2-pin" "$s13_c2_out" "$s13_c2_err"
+assert_status "S13#2 a symlinked pin manifest in a named-slot tree is rejected" \
+    1 "$s13_run_rc"
+s13_assert_grep "S13#2 the unconditional manifest guard names the symlink/non-regular entry" \
+    'symlink or non-regular file' "$s13_c2_err"
+s13_assert_empty_file "S13#2 the guarded pin prints no pinned path" "$s13_c2_out"
+s13_assert_empty_file "S13#2 the stub fetcher is never invoked behind the manifest guard" \
+    "$s13_c2_log"
+
+# S13#3: ZERO named slots and a strict legacy source, but the manifest is a
+# symlink. The unconditional guard still rejects it (the old generic branch
+# only accepted `[ -f ] && [ ! -L ]` and silently skipped verification).
+s13_c3_tree=$work/s13-case3-tree
+mkdir -p -- "$s13_c3_tree/bin" "$s13_c3_tree/deploy/gate"
+mk_exec "$s13_c3_tree/bin/spawn-gate" "s13-case3-legacy-source-bytes"
+s13_c3_target=$work/s13-case3-manifest-target.json
+printf '{"closed":"s13-case3-manifest"}\n' >"$s13_c3_target"
+ln -s -- "$s13_c3_target" "$s13_c3_tree/deploy/gate/pin-manifest.json"
+s13_c3_log=$work/s13-case3-call.log
+S13_STUB_CALL_LOG=$s13_c3_log
+export S13_STUB_CALL_LOG
+s13_plant_stub_fetcher "$s13_c3_tree"
+s13_c3_out=$work/s13-case3.out
+s13_c3_err=$work/s13-case3.err
+s13_run_pin "$s13_c3_tree" "$s13_c3_tree/bin/spawn-gate" \
+    "$work/s13-case3-pin" "$s13_c3_out" "$s13_c3_err"
+assert_status "S13#3 a symlinked manifest in a zero-named-slot tree is rejected" \
+    1 "$s13_run_rc"
+s13_assert_grep "S13#3 the unconditional manifest guard fires without named slots" \
+    'symlink or non-regular file' "$s13_c3_err"
+s13_assert_empty_file "S13#3 the guarded pin prints no pinned path" "$s13_c3_out"
+s13_assert_empty_file "S13#3 the stub fetcher is never invoked behind the manifest guard" \
+    "$s13_c3_log"
+
+# S13#4: ZERO named slots and NO manifest: the manifest-less scratch/checkout
+# carve-out must survive — rc 0, the private 0500 copy is byte-identical and
+# no fetcher runs.
+s13_c4_tree=$work/s13-case4-tree
+mkdir -p -- "$s13_c4_tree/bin"
+s13_c4_src=$s13_c4_tree/bin/spawn-gate
+mk_exec "$s13_c4_src" "s13-case4-legacy-pinned-bytes"
+s13_c4_log=$work/s13-case4-call.log
+S13_STUB_CALL_LOG=$s13_c4_log
+export S13_STUB_CALL_LOG
+s13_plant_stub_fetcher "$s13_c4_tree"
+s13_c4_pin=$work/s13-case4-pin
+s13_c4_out=$work/s13-case4.out
+s13_c4_err=$work/s13-case4.err
+s13_run_pin "$s13_c4_tree" "$s13_c4_src" "$s13_c4_pin" "$s13_c4_out" "$s13_c4_err"
+assert_status "S13#4 a manifest-less tree with no named slots keeps the scratch carve-out" \
+    0 "$s13_run_rc"
+s13_c4_path=$(cat "$s13_c4_out" 2>/dev/null || true)
+if [ "$s13_c4_path" = "$s13_c4_pin/spawn-gate" ]; then
+    ok "S13#4 the carve-out prints the private pin path"
+else
+    bad "S13#4 unexpected pin path '$s13_c4_path': $(cat "$s13_c4_err" 2>/dev/null || true)"
+fi
+if cmp -s -- "$s13_c4_path" "$s13_c4_src"; then
+    ok "S13#4 the carve-out private copy is byte-identical to the strict source"
+else
+    bad "S13#4 the carve-out copy differs from the source"
+fi
+s13_assert_empty_file "S13#4 no fetcher verification runs when no manifest exists" "$s13_c4_log"
+
+# S13#5 (happy arm): a complete named-slot tree with a REGULAR manifest and
+# the logging stub fetcher. The legacy source takes the new named-tree branch
+# and is verified with the host-default pin invocation: --verify-file
+# spawn-gate against the private copy, with NO --platform argument.
+s13_c5_tree=$work/s13-case5-tree
+mkdir -p -- "$s13_c5_tree/bin" "$s13_c5_tree/deploy/gate"
+s13_c5_src=$s13_c5_tree/bin/spawn-gate
+mk_exec "$s13_c5_src" "s13-case5-happy-legacy-bytes"
+mk_exec "$s13_c5_tree/bin/spawn-gate-linux-x86_64" "s13-case5-x86-named-slot"
+mk_exec "$s13_c5_tree/bin/spawn-gate-linux-aarch64" "s13-case5-arm-named-slot"
+printf '{"repo":"thinkseek/spawn-gate","note":"s13 stub closed-domain manifest"}\n' \
+    >"$s13_c5_tree/deploy/gate/pin-manifest.json"
+chmod 0644 -- "$s13_c5_tree/deploy/gate/pin-manifest.json"
+s13_c5_log=$work/s13-case5-call.log
+S13_STUB_CALL_LOG=$s13_c5_log
+export S13_STUB_CALL_LOG
+s13_plant_stub_fetcher "$s13_c5_tree"
+s13_c5_pin=$work/s13-case5-pin
+s13_c5_out=$work/s13-case5.out
+s13_c5_err=$work/s13-case5.err
+s13_run_pin "$s13_c5_tree" "$s13_c5_src" "$s13_c5_pin" "$s13_c5_out" "$s13_c5_err"
+assert_status "S13#5 the legacy source in a regular-manifest named-slot tree verifies" \
+    0 "$s13_run_rc"
+s13_c5_path=$(cat "$s13_c5_out" 2>/dev/null || true)
+if [ "$s13_c5_path" = "$s13_c5_pin/spawn-gate" ]; then
+    ok "S13#5 the named-tree legacy branch prints the private pin path"
+else
+    bad "S13#5 unexpected pin path '$s13_c5_path': $(cat "$s13_c5_err" 2>/dev/null || true)"
+fi
+if cmp -s -- "$s13_c5_path" "$s13_c5_src"; then
+    ok "S13#5 the verified legacy private copy is byte-identical to the source"
+else
+    bad "S13#5 the verified legacy copy differs from the source"
+fi
+s13_assert_grep "S13#5 the stub recorded the host-default --verify-file spawn-gate invocation" \
+    '--verify-file spawn-gate' "$s13_c5_log"
+s13_assert_grep "S13#5 the verification targeted the private 0500 pin copy" \
+    "$s13_c5_pin/spawn-gate" "$s13_c5_log"
+if grep -Fq -- '--platform' "$s13_c5_log" 2>/dev/null; then
+    bad "S13#5 the legacy named-tree branch must not pass --platform: $(cat "$s13_c5_log")"
+else
+    ok "S13#5 the legacy named-tree branch verifies without an explicit --platform"
 fi
 
 if [ "$fail_count" -ne 0 ]; then

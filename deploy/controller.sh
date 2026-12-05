@@ -518,14 +518,17 @@ installed_slot_matches() {
   [ -n "$want" ] && [ "$want" = "$have" ]
 }
 
-# staged_gate_slot_verified <stage> <slot-relative> <src>: the pre-rename
-# gate verification (Codex CR P1 #3). It runs AFTER the staging tree's a-w
-# read-only pass and BEFORE mv -T publishes the generation. The requested
-# destination must be a regular NON-SYMLINK file with execute bits and NO
-# write bits (an installed 0755 slot becomes 0555 under set_mode a-w), and
-# its SHA-256 must equal the validated source byte-for-byte. Any failure
-# returns 1 with a stderr diagnostic so build's explicit `|| die` aborts
-# before the rename; the live controller is never switched to a bad slot.
+# staged_gate_slot_verified <stage> <slot-relative> <src>: the gate slot
+# verification (round-1 review P1 #3; ordering moved EARLY in round-2 review
+# P1 #4). It runs immediately after the slot install and the caller's per-slot
+# `chmod a-w`, BEFORE the staging tree's .controller/.deps markers are
+# written and before the whole-tree a-w pass, and long before mv -T publishes
+# the generation. The requested destination must be a regular NON-SYMLINK
+# file with execute bits and NO write bits (the caller's chmod a-w turns the
+# installed 0755 slot into 0555), and its SHA-256 must equal the validated
+# source byte-for-byte. Any failure returns 1 with a stderr diagnostic so
+# build's explicit `|| die` aborts before any marker write or rename; the
+# live controller is never switched to a bad slot.
 staged_gate_slot_verified() {
   local stage=$1 rel=$2 src=$3
   local p=$stage/$rel m
@@ -743,14 +746,19 @@ generation_gate_ok() {
 # generation under $dir/.pins, named <generation-basename>.<pin_pid>. The
 # caller holds the per-name flock. Every successful build emission calls this,
 # including reuse paths, because the deploying process still needs the
-# generation protected until its activate (Codex R4 P1 #1).
+# generation protected until its activate (earlier review R4 P1 #1).
+# Round-2 review P2 #5: the directory creation and marker write are guarded
+# and return non-zero when
+# the pin cannot be stamped (e.g. $dir/.pins was replaced by a regular file);
+# every call site must propagate that failure with `|| die` instead of
+# printing a generation path for a build whose protection marker is missing.
 write_pin() {
   local target=$1 pdir base marker
   pdir=$dir/.pins
-  mkdir -p "$pdir"
+  mkdir -p -- "$pdir" || return 1
   base=${target##*/}
   marker=$pdir/$base.$pin_pid
-  printf 'pin-pid=%s\ngeneration=%s\n' "$pin_pid" "$base" >"$marker"
+  printf 'pin-pid=%s\ngeneration=%s\n' "$pin_pid" "$base" >"$marker" || return 1
 }
 
 # clear_pins <generation-basename>: remove ONLY this controller invocation's
@@ -946,7 +954,7 @@ build() {
     else
       say "$reused is already built with the supplied gate set (bin/spawn-gate${gate_bin:+ legacy}${gate_x86:+ linux-x86_64}${gate_arm:+ linux-aarch64})"
     fi
-    write_pin "$dir/$reused"
+    write_pin "$dir/$reused" || die "failed to write the build pin for $reused"
     printf '%s\n' "$dir/$reused"
     return
   fi
@@ -970,7 +978,7 @@ build() {
       else
         say "$(basename "$target") is already built with the supplied gate set"
       fi
-      write_pin "$target"
+      write_pin "$target" || die "failed to write the build pin for $target"
       printf '%s\n' "$target"
       return
     fi
@@ -1029,10 +1037,23 @@ build() {
       die "commit $commit already supplies $archived_slot in the archive; generated gate slots must be installed from the validated gate sources, never taken from the archived tree"
     fi
   done
+  # CR round 2 P1 #4: the archive must not supply the staging marker paths
+  # either. An archive-supplied .controller/.deps that is a symlink (or any
+  # other non-regular entry) would be followed by the marker writes below,
+  # redirecting the commit/deps marker OUTSIDE the staging tree (for example
+  # onto the live generation's .controller). The build writes both markers
+  # itself only after gate verification, so any archive-supplied entry at
+  # these paths is rejected here, before any write can be redirected.
+  for archived_marker in .controller .deps; do
+    if [ -e "$tmp/$archived_marker" ] || [ -L "$tmp/$archived_marker" ]; then
+      die "commit $commit already supplies $archived_marker in the archive; the build writes its own staging markers and an archive-supplied marker could redirect writes outside staging"
+    fi
+  done
   if [ -n "$modules" ]; then
     [ -d "$tmp/web" ] || die "$commit has no web/ for $modules"
     [ ! -e "$tmp/web/node_modules" ] || die "$commit tracks web/node_modules"
-    copy_modules "$modules" "$tmp/web/node_modules"
+    copy_modules "$modules" "$tmp/web/node_modules" ||
+      die "failed to copy node_modules into staging $tmp/web/node_modules"
   fi
   if [ -n "$gate_bin$gate_x86$gate_arm" ]; then
     # The controller's gate set, from the owner-pinned release assets (or
@@ -1058,6 +1079,26 @@ build() {
         die "failed to install aarch64 named slot bin/spawn-gate-linux-aarch64 from $gate_arm"
       say "installed bin/spawn-gate-linux-aarch64 from $gate_arm"
     fi
+    # CR round 2 P1 #4/#3 ordering: verify every requested slot immediately
+    # after its install, BEFORE the .controller/.deps staging markers are
+    # written and before the whole-tree set_mode a-w pass. Each slot is locked
+    # a-w first (install left it 0755); staged_gate_slot_verified then proves
+    # a regular non-symlink executable with no write bits and byte equality
+    # with the validated source. A failure aborts here: the EXIT trap removes
+    # the stage, no staging marker exists yet, no generation is renamed and
+    # update never activates.
+    for verify_rel in bin/spawn-gate bin/spawn-gate-linux-x86_64 bin/spawn-gate-linux-aarch64; do
+      case "$verify_rel" in
+        bin/spawn-gate) verify_src=$gate_bin ;;
+        bin/spawn-gate-linux-x86_64) verify_src=$gate_x86 ;;
+        *) verify_src=$gate_arm ;;
+      esac
+      [ -n "$verify_src" ] || continue
+      chmod a-w -- "$tmp/$verify_rel" ||
+        die "failed to lock staged gate slot $verify_rel read-only before verification"
+      staged_gate_slot_verified "$tmp" "$verify_rel" "$verify_src" ||
+        die "early gate verification failed for $verify_rel before writing staging markers; no generation was published and the active controller was not changed"
+    done
   fi
   printf '%s\n' "$commit" >"$tmp/.controller" ||
     die "failed to write $tmp/.controller"
@@ -1073,21 +1114,11 @@ build() {
   # root already has zero write bits when build prints it, which is exactly
   # what generation_readonly tests.
   set_mode "$tmp" a-w || die "failed to lock staging tree $tmp read-only"
-  # Codex CR P1 #3: verify every requested gate destination against the
-  # expected source bytes (SHA-256) and the regular/non-symlink/executable/
-  # read-only mode BEFORE the atomic rename. A wrong-byte or mode-tampered
-  # install aborts here with the stage removed by the EXIT trap; no
-  # generation is published and update never activates it.
-  for verify_rel in bin/spawn-gate bin/spawn-gate-linux-x86_64 bin/spawn-gate-linux-aarch64; do
-    case "$verify_rel" in
-      bin/spawn-gate) verify_src=$gate_bin ;;
-      bin/spawn-gate-linux-x86_64) verify_src=$gate_x86 ;;
-      *) verify_src=$gate_arm ;;
-    esac
-    [ -n "$verify_src" ] || continue
-    staged_gate_slot_verified "$tmp" "$verify_rel" "$verify_src" ||
-      die "pre-rename gate verification failed for $verify_rel; no generation was published and the active controller was not changed"
-  done
+  # The requested gate slots were already verified immediately after install
+  # (CR round 2 P1 #4: before the .controller/.deps marker writes and before
+  # this whole-tree read-only pass; each slot was chmod a-w individually).
+  # This pass locks every remaining tree entry; the verified slots stay 0555
+  # and their bytes are untouched by chmod.
   # One rename publishes the complete generation at its final name. The
   # target is guaranteed absent (the primary for a first build, or a fresh
   # generation name from generation_target); no live directory is ever

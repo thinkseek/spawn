@@ -91,6 +91,22 @@
 # symlinked-bin case additionally proves no bytes escape to the symlink
 # target. A clean all-three-slot update still succeeds and activates.
 #
+# R9 regressions (round-2 review, P1 #4 + P2 #5): the gate verification
+# loop moves EARLY — immediately after the slot installs and a per-slot
+# `chmod a-w`, BEFORE the .controller/.deps staging markers are written and
+# before the whole-tree a-w pass — with the new
+# "early gate verification failed for <rel> before writing staging markers"
+# phrase; a sha256sum PATH shim proves the marker is absent when the staged
+# slot is hashed and that a forced digest mismatch aborts before any marker
+# write/rename. The archive-marker hole is closed by rejecting any
+# archive-supplied .controller/.deps entry (symlink or otherwise) before the
+# marker writes can redirect them outside staging (both-markers and
+# single-marker arms with outside sentinels). Finally write_pin is guarded
+# (mkdir/printf failures return 1) and all three call sites propagate it:
+# replacing $dir/.pins with a regular file after a good build+activate+update
+# makes both build and update fail with empty stdout and pin/build
+# diagnostics while the live symlink and the blocker file are unchanged.
+#
 # TEST_CONTROLLER_SCRIPT=<path> runs that script instead of the checkout's.
 set -euo pipefail
 
@@ -1735,8 +1751,8 @@ PATH="$r8tampershim:$PATH" bash "$script" update r8wrongbytes "$r8okgit" "$R8OK"
 r8wrong_st=$?
 set -e
 check "R8#3b update with wrong installed bytes fails rc!=0" [ "$r8wrong_st" -ne 0 ]
-check "R8#3b pre-rename verification names the legacy slot" \
-  grep -q "pre-rename gate verification failed for bin/spawn-gate" "$scratch/r8-wrongbytes.err"
+check "R8#3b early verification names the legacy slot" \
+  grep -q "early gate verification failed for bin/spawn-gate" "$scratch/r8-wrongbytes.err"
 check "R8#3b the SHA mismatch diagnostic names the source" \
   grep -q "bytes do not match the requested source" "$scratch/r8-wrongbytes.err"
 check "R8#3b the tampering shim is visible in the log" \
@@ -1774,6 +1790,200 @@ check "R8.5 arm slot bytes are the trusted source" cmp -s "$r8g2" "$r8good_prima
 check "R8.5 the update log records all three slot installs" \
   bash -c 'grep -q "installed bin/spawn-gate from $1" "$2" && grep -q "installed bin/spawn-gate-linux-x86_64 from $3" "$2" && grep -q "installed bin/spawn-gate-linux-aarch64 from $4" "$2"' \
   _ "$r8g0" "$scratch/r8-good-update.err" "$r8g1" "$r8g2"
+
+# --- R9: round-2 review P1 #4 (archive marker redirect + early verify
+#     ordering) and P2 #5 (write_pin failure propagation). ---
+echo "== R9: CR2 P1#4 marker redirect / early verification ordering, P2#5 pin guard"
+r9root=$scratch/r9
+mkdir -p "$r9root"
+
+# A strict executable fixture gate (POSIX shell stand-in for a release asset;
+# controller.sh never parses ELF itself).
+r9g0=$r9root/g0-legacy
+printf '#!/bin/sh\nprintf "r9-legacy-good\\n"\n' >"$r9g0"
+chmod 0755 "$r9g0"
+
+# R9.1 (P1 #4): an archive that supplies .controller/.deps as symlinks to
+# outside sentinel files must be rejected by the new marker guard BEFORE the
+# marker writes can follow the links and redirect bytes outside staging.
+# r9_mark_arm <arm-name> <marker-list> <expected-diagnostic-marker>
+r9_mark_arm() {
+  local arm=$1 markers=$2 expect=$3
+  local src=$r9root/mark-$arm-src gitdir sentinel needle sha err out st
+  src=$r9root/mark-$arm-src
+  gitdir=$(r8_git_init "$src")
+  for m in $markers; do
+    sentinel=$r9root/mark-$arm-$m.sentinel
+    needle="r9-$arm-$m-outside-sentinel-bytes"
+    printf '%s\n' "$needle" >"$sentinel"
+    ln -s -- "$sentinel" "$src/$m"
+  done
+  sha=$(r8_commit "$src" "R9-mark-$arm")
+  err=$scratch/r9-mark-$arm.err
+  out=$scratch/r9-mark-$arm.out
+  st=0
+  set +e
+  ctl build "r9mark$arm" "$gitdir" "$sha" "" "$r9g0" >"$out" 2>"$err"
+  st=$?
+  set -e
+  check "R9#1$arm archive marker symlink(s) ($markers) rejected rc!=0" \
+    [ "$st" -ne 0 ]
+  check "R9#1$arm the marker guard names the archived $expect entry" \
+    grep -q "already supplies $expect in the archive" "$err"
+  for m in $markers; do
+    sentinel=$r9root/mark-$arm-$m.sentinel
+    needle="r9-$arm-$m-outside-sentinel-bytes"
+    check "R9#1$arm outside $m sentinel remains a regular file with its bytes" \
+      bash -c 'p=$1; needle=$2; [ -f "$p" ] && [ ! -L "$p" ] && grep -Fq -- "$needle" "$p"' \
+      _ "$sentinel" "$needle"
+  done
+  check "R9#1$arm no generation is published" [ ! -e "$dir/r9mark$arm-$sha" ]
+  check "R9#1$arm no staging temp survives" \
+    [ -z "$(find "$dir" -maxdepth 1 -name ".r9mark$arm-$sha.tmp.*" -print -quit)" ]
+}
+r9_mark_arm both ".controller .deps" ".controller"
+r9_mark_arm c ".controller" ".controller"
+r9_mark_arm d ".deps" ".deps"
+
+# R9.2 (P1 #4 ordering): a sha256sum PATH shim returns a wrong digest for
+# hashes of staged gate slots while exec'ing the real sha256sum for every
+# other argument (source gates, git pipe input). It logs whether the staging
+# root's .controller marker exists at each staged hash. The early loop runs
+# before the marker write, so the log must contain marker=marker-absent and
+# never marker=marker-present; the build must abort with the new early
+# phrase plus the helper's own mismatch phrase, publishing nothing.
+r9shimsrc=$r9root/shimsrc
+r9shimgit=$(r8_git_init "$r9shimsrc")
+mkdir -p "$r9shimsrc/rsi/scenarios"
+echo R9-SHIM >"$r9shimsrc/rsi/scenarios/which"
+R9SHIM=$(r8_commit "$r9shimsrc" R9-shim-order)
+
+r9shimdir=$r9root/sha-shim
+mkdir -p "$r9shimdir"
+r9_real_sha=$(command -v sha256sum)
+r9_shim_log=$scratch/r9-sha-shim.log
+: >"$r9_shim_log"
+cat >"$r9shimdir/sha256sum" <<'R9_SHA_SHIM_EOF'
+#!/bin/bash
+# R9#2 test double: observe the early-verify ordering and force a staged
+# digest mismatch. Staged slot paths live under a mktemp staging dir whose
+# basename contains ".tmp."; everything else delegates to the real sha256sum.
+for arg in "$@"; do
+  case "$arg" in
+    *".tmp."*"/bin/spawn-gate"|*".tmp."*"/bin/spawn-gate-linux-"*)
+      stage=${arg%/bin/*}
+      if [ -e "$stage/.controller" ] || [ -L "$stage/.controller" ]; then
+        printf '%s\n' 'marker=marker-present' >>"$R9_SHIM_LOG"
+      else
+        printf '%s\n' 'marker=marker-absent' >>"$R9_SHIM_LOG"
+      fi
+      printf '%s  %s\n' '0000000000000000000000000000000000000000000000000000000000000000' "$arg"
+      exit 0
+      ;;
+  esac
+done
+exec "$R9_REAL_SHA256" "$@"
+R9_SHA_SHIM_EOF
+chmod 0755 "$r9shimdir/sha256sum"
+
+r9shim_err=$scratch/r9-shim-order.err
+r9shim_out=$scratch/r9-shim-order.out
+r9shim_st=0
+export R9_SHIM_LOG="$r9_shim_log" R9_REAL_SHA256="$r9_real_sha"
+set +e
+PATH="$r9shimdir:$PATH" ctl build r9shim "$r9shimgit" "$R9SHIM" "" "$r9g0" \
+  >"$r9shim_out" 2>"$r9shim_err"
+r9shim_st=$?
+set -e
+unset R9_SHIM_LOG R9_REAL_SHA256
+check "R9#2 the sha-shim forced staged mismatch fails rc!=0" [ "$r9shim_st" -ne 0 ]
+check "R9#2 the new early verification phrase names the legacy slot" \
+  grep -q "early gate verification failed for bin/spawn-gate" "$r9shim_err"
+check "R9#2 the helper's SHA mismatch diagnostic is present" \
+  grep -q "bytes do not match the requested source" "$r9shim_err"
+check "R9#2 the shim observed marker-absent while hashing the staged slot" \
+  grep -q "marker=marker-absent" "$r9_shim_log"
+check "R9#2 the staging marker was never present during slot hashing" \
+  bash -c '! grep -q "marker=marker-present" "$1"' _ "$r9_shim_log"
+check "R9#2 exactly one staged-slot hash was attempted before the abort" \
+  [ "$(wc -l <"$r9_shim_log")" -eq 1 ]
+check "R9#2 no active pointer is created" [ ! -e "$dir/r9shim" ]
+check "R9#2 no generation is published" [ ! -e "$dir/r9shim-$R9SHIM" ]
+check "R9#2 no staging temp survives" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r9shim-$R9SHIM.tmp.*" -print -quit)" ]
+check "R9#2 the trusted source gate is untouched" grep -Fq "r9-legacy-good" "$r9g0"
+
+# R9.3 (P2 #5): after a good build+activate+update, replace $dir/.pins (a
+# directory holding pin markers) with a regular file. The same-commit build
+# takes the surviving-generation reuse path and reaches the hardened
+# write_pin, whose mkdir now fails and returns 1; the guarded call site dies
+# with the build-pin diagnostic and prints no path. The update dispatch must
+# propagate that failure. The live symlink and the regular-file blocker must
+# both survive unchanged.
+r9pinsrc=$r9root/pinsrc
+r9pinsgit=$(r8_git_init "$r9pinsrc")
+mkdir -p "$r9pinsrc/rsi/scenarios"
+echo R9-PINS >"$r9pinsrc/rsi/scenarios/which"
+R9PINS=$(r8_commit "$r9pinsrc" R9-pins-blocker)
+r9pinsprimary=$dir/r9pins-$R9PINS
+
+set +e
+ctl build r9pins "$r9pinsgit" "$R9PINS" "" "$r9g0" \
+  >"$scratch/r9-pins-build-good.out" 2>"$scratch/r9-pins-build-good.err"
+r9pins_build_good_st=$?
+ctl activate r9pins "$r9pinsprimary" \
+  >"$scratch/r9-pins-activate.out" 2>"$scratch/r9-pins-activate.err"
+r9pins_act_st=$?
+ctl update r9pins "$r9pinsgit" "$R9PINS" "" "$r9g0" \
+  >"$scratch/r9-pins-update-good.out" 2>"$scratch/r9-pins-update-good.err"
+r9pins_update_good_st=$?
+set -e
+check "R9#3 good initial build rc0" [ "$r9pins_build_good_st" -eq 0 ]
+check "R9#3 good activate rc0" [ "$r9pins_act_st" -eq 0 ]
+check "R9#3 good update rc0" [ "$r9pins_update_good_st" -eq 0 ]
+r9_live_before=$(readlink "$dir/r9pins" 2>/dev/null || true)
+check "R9#3 the live pointer names the plain primary before sabotage" \
+  [ "$r9_live_before" = "r9pins-$R9PINS" ]
+
+# Sabotage: .pins is a directory with markers; replace it with a regular
+# file (the suite's own scratch tree; the EXIT cleanup removes all of it).
+rm -rf -- "$dir/.pins"
+printf 'r9-pins-blocker-regular-file\n' >"$dir/.pins"
+check "R9#3 the .pins blocker is a regular non-symlink file" \
+  bash -c 'p=$1; [ -f "$p" ] && [ ! -L "$p" ]' _ "$dir/.pins"
+
+set +e
+ctl build r9pins "$r9pinsgit" "$R9PINS" "" "$r9g0" \
+  >"$scratch/r9-pins-build-bad.out" 2>"$scratch/r9-pins-build-bad.err"
+r9pins_build_bad_st=$?
+ctl update r9pins "$r9pinsgit" "$R9PINS" "" "$r9g0" \
+  >"$scratch/r9-pins-update-bad.out" 2>"$scratch/r9-pins-update-bad.err"
+r9pins_update_bad_st=$?
+set -e
+check "R9#3 build with a regular file at .pins fails rc!=0" \
+  [ "$r9pins_build_bad_st" -ne 0 ]
+check "R9#3 the failed reuse build prints no generation path" \
+  [ ! -s "$scratch/r9-pins-build-bad.out" ]
+check "R9#3 build reports the write-pin failure for the reused generation" \
+  grep -q "failed to write the build pin for r9pins-$R9PINS" \
+    "$scratch/r9-pins-build-bad.err"
+check "R9#3 update with a regular file at .pins fails rc!=0" \
+  [ "$r9pins_update_bad_st" -ne 0 ]
+check "R9#3 the failed update prints nothing to stdout" \
+  [ ! -s "$scratch/r9-pins-update-bad.out" ]
+check "R9#3 update propagates the failed build" \
+  grep -q "controller update: build failed for r9pins" \
+    "$scratch/r9-pins-update-bad.err"
+check "R9#3 the update stderr also carries the write-pin diagnostic" \
+  grep -q "failed to write the build pin for r9pins-$R9PINS" \
+    "$scratch/r9-pins-update-bad.err"
+check "R9#3 the live symlink still names the recorded generation" \
+  [ "$(readlink "$dir/r9pins" 2>/dev/null || true)" = "$r9_live_before" ]
+check "R9#3 the .pins blocker remains the regular file with its bytes" \
+  bash -c 'p=$1; [ -f "$p" ] && [ ! -L "$p" ] && grep -Fq "r9-pins-blocker-regular-file" "$p"' \
+  _ "$dir/.pins"
+check "R9#3 the failed reuse build leaves no staging temp" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r9pins-$R9PINS.tmp.*" -print -quit)" ]
 
 echo
 if [ "$failures" -eq 0 ]; then echo "test-controller: all passed"; else

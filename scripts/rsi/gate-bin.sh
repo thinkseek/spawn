@@ -63,8 +63,16 @@
 # P1 #1). The legacy bin/spawn-gate source keeps the fetcher's host-platform
 # default verification when the manifest is present, which is correct because
 # step 2 selects the slot matching this kernel (and the legacy slot is by
-# construction the build host's native asset). An explicit SPAWN_GATE_BIN
-# injection remains the trusted test-double boundary and is exempt.
+# construction the build host's native asset). CR round 2 P1 #2 closes the
+# remaining legacy-skip hole: for EVERY call rooted at a gate_root the pin
+# manifest, when present as a symlink or non-regular entry, is rejected
+# unconditionally; and a legacy source inside a tree that carries ANY named
+# per-arch slot (`gate_tree_has_named_slots`) is packaged multi-arch evidence
+# too, so it requires the regular manifest and executable fetcher and is
+# verified with the host-default pin (no `--platform`). Only a tree with zero
+# named slots AND no manifest keeps the manifest-less scratch/checkout
+# carve-out. An explicit SPAWN_GATE_BIN injection remains the trusted
+# test-double boundary and is exempt.
 #
 # The caller must set `gate_root` (the directory two levels above this
 # file's location in the gate tree) before calling gate_rust_bin. This file
@@ -149,6 +157,26 @@ gate_packaged_resolve() {
     return 1
 }
 
+# gate_tree_has_named_slots <gate_root>: true when the tree carries at least
+# one named per-arch slot path (a regular file OR a symlink, matching the
+# resolver's packaged-tree evidence predicate). This stays true even when host
+# detection or slot selection fell back to the legacy bin/spawn-gate source,
+# so gate_pin_binary can treat a legacy pin inside a multi-arch tree as
+# protected evidence instead of taking the manifest-less carve-out (round-2
+# review P1 #2). Returns false for an empty root or a tree with no named
+# slot path.
+gate_tree_has_named_slots() {
+    gth_root=$1
+    [ -n "$gth_root" ] || return 1
+    if [ -e "$gth_root/bin/spawn-gate-linux-x86_64" ] || [ -L "$gth_root/bin/spawn-gate-linux-x86_64" ]; then
+        return 0
+    fi
+    if [ -e "$gth_root/bin/spawn-gate-linux-aarch64" ] || [ -L "$gth_root/bin/spawn-gate-linux-aarch64" ]; then
+        return 0
+    fi
+    return 1
+}
+
 # gate_target_dir: the absolute conventional target directory used only by
 # manifest-less compatibility fixtures. CARGO_TARGET_DIR, when set, must be
 # absolute so resolution is independent of the caller's working directory.
@@ -210,6 +238,15 @@ gate_pin_binary() {
         esac
         pin_manifest=${gate_root:-}/deploy/gate/pin-manifest.json
         pin_fetcher=${gate_root:-}/scripts/rsi/gate-fetch.sh
+        # CR round 2 P1 #2, guard (i): for every call rooted in a gate tree
+        # the manifest path must be a regular non-symlink entry. A symlinked
+        # manifest (even to a regular file) or a non-regular entry (FIFO,
+        # directory, socket, device) is rejected unconditionally, before any
+        # source-basename branch can take a verification skip.
+        if [ -n "${gate_root:-}" ] && { [ -L "$pin_manifest" ] || { [ -e "$pin_manifest" ] && [ ! -f "$pin_manifest" ]; }; }; then
+            echo "gate: pin manifest $pin_manifest is a symlink or non-regular file; refusing to pin unverified bytes" >&2
+            return 1
+        fi
         if [ -n "$pin_slot_platform" ]; then
             # A named per-arch slot is part of the protected three-slot pack.
             # Its private copy MUST be checked against that exact platform's
@@ -229,8 +266,28 @@ gate_pin_binary() {
                 echo "gate: copied $pin_slot_platform named slot bytes do not match the protected release pin" >&2
                 return 1
             }
+        elif [ -n "${gate_root:-}" ] && gate_tree_has_named_slots "${gate_root:-}"; then
+            # CR round 2 P1 #2, branch (iii): the selected source is the
+            # legacy bin/spawn-gate, but the tree carries named per-arch slots
+            # (host detection fell back to the legacy positional, or the tree
+            # is a complete multi-arch pack). That is packaged-tree evidence:
+            # a missing manifest fails closed and the private copy is checked
+            # through the fetcher's host-default platform pin (no --platform).
+            if [ ! -f "$pin_manifest" ] || [ -L "$pin_manifest" ]; then
+                echo "gate: packaged multi-arch tree $gate_root carries named gate slots but no regular pin manifest $pin_manifest; refusing to pin unverified legacy bytes" >&2
+                return 1
+            fi
+            if [ ! -f "$pin_fetcher" ] || [ -L "$pin_fetcher" ] || [ ! -x "$pin_fetcher" ]; then
+                echo "gate: cannot verify the pinned legacy copy in a named-slot tree without the regular executable release fetcher: $pin_fetcher" >&2
+                return 1
+            fi
+            "$pin_fetcher" --verify-file spawn-gate "$pin_dest" || {
+                echo "gate: copied spawn-gate bytes in a named-slot tree do not match the protected release pin" >&2
+                return 1
+            }
         elif [ -n "${gate_root:-}" ] && [ -f "$pin_manifest" ] && [ ! -L "$pin_manifest" ]; then
-            # The legacy host-native slot keeps the host-default verification:
+            # Branch (iv): a legacy host-native source in a tree with NO named
+            # slots and a regular manifest keeps the host-default verification:
             # the resolver selected the kernel-matching asset and the legacy
             # slot is by construction the build host's native binary.
             if [ ! -f "$pin_fetcher" ] || [ -L "$pin_fetcher" ] || [ ! -x "$pin_fetcher" ]; then
@@ -242,6 +299,10 @@ gate_pin_binary() {
                 return 1
             }
         fi
+        # The remaining case — zero named slots and no manifest in gate_root —
+        # keeps the manifest-less scratch/checkout carve-out: there is no
+        # protected pin to verify against, and the strict source predicate
+        # above already proved the copy is a regular executable.
     fi
     printf '%s\n' "$pin_dest"
 }
