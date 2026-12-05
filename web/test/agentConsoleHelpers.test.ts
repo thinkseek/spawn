@@ -57,6 +57,8 @@ const {
   measureCharAdvanceRatio,
   measureContentWidthPx,
   observePassiveKey,
+  isObserveOnlyTerminal,
+  terminalCarrierLabel,
 } = await import("../src/components/agents/agentConsoleHelpers.ts");
 
 // ---------------------------------------------------------------------------
@@ -331,4 +333,34 @@ test("PR #485 CR: observe host permits vertical scrolling to bottom rows without
   assert.ok(xtermRule, ".agent-observe-host .xterm rule exists");
   assert.match(xtermRule[1], /min-height:\s*100%/);
   assert.match(xtermRule[1], /height:\s*auto/);
+});
+
+test("observe-only carrier detection and UI queue guard", () => {
+  const muxTerm = {
+    address: "n1/mux-p3",
+    labels: { "spawn.carrier": "multiplexer", "spawn.control": "observe_only" },
+  } as never;
+  const procTerm = {
+    address: "n1/proc-77",
+    labels: { "spawn.carrier": "process", "spawn.control": "observe_only" },
+  } as never;
+  const herdrTerm = { address: "n1/t1", labels: {} } as never;
+
+  assert.equal(isObserveOnlyTerminal(muxTerm), true);
+  assert.equal(isObserveOnlyTerminal(procTerm), true);
+  assert.equal(isObserveOnlyTerminal(herdrTerm), false);
+  assert.equal(isObserveOnlyTerminal(null), false);
+  assert.equal(terminalCarrierLabel(muxTerm, "en"), "external-pty");
+  assert.equal(terminalCarrierLabel(procTerm, "zh"), "进程");
+  assert.equal(terminalCarrierLabel(herdrTerm, "en"), null);
+
+  const view = readFileSync(
+    new URL("../src/components/agents/AgentsConsoleView.tsx", import.meta.url),
+    "utf8",
+  );
+  const idxSummary = view.indexOf("const selectedSummary = useMemo(");
+  const idxObs = view.indexOf("const selectedObserveOnly = isObserveOnlyTerminal(selectedSummary)");
+  const idxQueueEffect = view.indexOf("if (!selectedAddress || selectedObserveOnly)");
+  assert.ok(idxSummary > 0 && idxObs > idxSummary, "selectedObserveOnly must follow selectedSummary (no TDZ)");
+  assert.ok(idxQueueEffect > idxObs, "queue polling effect suppresses observe-only after selectedObserveOnly");
 });

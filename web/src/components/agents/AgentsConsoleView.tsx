@@ -123,9 +123,11 @@ import {
   QUEUE_POLL_MS,
   SNAPSHOT_POLL_MS,
   SNAPSHOT_POLL_LIVE_MS,
+  isObserveOnlyTerminal,
   matchesSearch,
   primaryAgentStatus,
   queueModeForComposerIntent,
+  terminalCarrierLabel,
   type ComposerIntent,
   type OriginFilter,
 } from "./agentConsoleHelpers";
@@ -916,45 +918,6 @@ export function AgentsConsoleView({
     };
   }, [selectedAddress, refreshSeq, refreshEventsOnce]);
 
-  // Persistent queue polling
-  useEffect(() => {
-    if (!selectedAddress) return;
-    let cancelled = false;
-    let inFlight = false;
-    let controller: AbortController | null = null;
-    const tick = async () => {
-      if (pageHidden(document) || inFlight) return;
-      inFlight = true;
-      controller = new AbortController();
-      try {
-        await refreshQueueOnce(
-          selectedAddress,
-          queueIncludeClosed,
-          false,
-          controller.signal,
-        );
-      } catch (cause) {
-        if (cause instanceof DOMException && cause.name === "AbortError") {
-          return;
-        }
-      } finally {
-        if (!cancelled) inFlight = false;
-      }
-    };
-    const onVisibility = () => {
-      if (!pageHidden(document)) void tick();
-    };
-    void tick();
-    const timer = window.setInterval(() => void tick(), QUEUE_POLL_MS);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      cancelled = true;
-      controller?.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [selectedAddress, queueIncludeClosed, refreshSeq, refreshQueueOnce]);
-
   const scopedSnapshotState: SnapshotLoadState = useMemo(() => {
     if (selectedAddress === null) return { kind: "idle" };
     if (
@@ -1053,6 +1016,57 @@ export function AgentsConsoleView({
     () => rawAgents.find((a) => a.address === selectedAddress) ?? null,
     [rawAgents, selectedAddress],
   );
+  const selectedObserveOnly = isObserveOnlyTerminal(selectedSummary);
+  const selectedCarrierLabel = terminalCarrierLabel(selectedSummary, locale);
+  const composerReadOnly = isReadOnly || selectedObserveOnly;
+
+  // Persistent queue polling (suppressed completely on observe-only carriers)
+  useEffect(() => {
+    if (!selectedAddress || selectedObserveOnly) {
+      setQueueState({ kind: "idle" });
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    let controller: AbortController | null = null;
+    const tick = async () => {
+      if (pageHidden(document) || inFlight) return;
+      inFlight = true;
+      controller = new AbortController();
+      try {
+        await refreshQueueOnce(
+          selectedAddress,
+          queueIncludeClosed,
+          false,
+          controller.signal,
+        );
+      } catch (cause) {
+        if (cause instanceof DOMException && cause.name === "AbortError") {
+          return;
+        }
+      } finally {
+        if (!cancelled) inFlight = false;
+      }
+    };
+    const onVisibility = () => {
+      if (!pageHidden(document)) void tick();
+    };
+    void tick();
+    const timer = window.setInterval(() => void tick(), QUEUE_POLL_MS);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      controller?.abort();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [
+    selectedAddress,
+    selectedObserveOnly,
+    queueIncludeClosed,
+    refreshSeq,
+    refreshQueueOnce,
+  ]);
   const capabilities = useMemo(() => {
     const evaluated = evaluateActionCapabilities(
       role,
@@ -1350,7 +1364,7 @@ export function AgentsConsoleView({
   }, [actionPorts, capabilitiesNow, showStaleGuard]);
 
   const handleViewportKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
-    if (!directKeyboard || !selectedAddress) return;
+    if (!directKeyboard || !selectedAddress || composerReadOnly) return;
     const decision = directKeyFromEvent(
       {
         key: ev.key,
@@ -1413,7 +1427,7 @@ export function AgentsConsoleView({
   };
 
   const handleSendText = async () => {
-    if (!selectedAddress || actionSubmitting) return;
+    if (!selectedAddress || actionSubmitting || composerReadOnly) return;
     const targetAddress = selectedAddress;
     const text = textDraft.text;
     const draftVersion = textDraft.version();
@@ -1460,7 +1474,7 @@ export function AgentsConsoleView({
   };
 
   const sendGuardedChords = (keys: string[], taken?: () => void) => {
-    if (!selectedAddress || actionSubmitting) return;
+    if (!selectedAddress || actionSubmitting || composerReadOnly) return;
     void dispatchAction(
       selectedAddress,
       (fresh) => buildSendKeysAction({ keys, useGuard: true, capabilities: fresh }),
@@ -1475,7 +1489,7 @@ export function AgentsConsoleView({
    * a reload/poll that moved the menu before the action's turn refuses with
    * no POST instead of answering the new screen with the old chords. */
   const handleChoiceClick = (choice: TuiChoice) => {
-    if (!selectedAddress || actionSubmitting || isReadOnly) return;
+    if (!selectedAddress || actionSubmitting || composerReadOnly) return;
     const targetAddress = selectedAddress;
     const clickedSnapshot =
       activeSnapshot !== null && activeSnapshot.address === targetAddress
@@ -1513,7 +1527,7 @@ export function AgentsConsoleView({
   };
 
   const handleSendCustomChords = () => {
-    if (!selectedAddress || actionSubmitting) return;
+    if (!selectedAddress || actionSubmitting || composerReadOnly) return;
     const draftVersion = chordDraft.version();
     const parsed = parseKeyChordList(chordDraft.text);
     if (!parsed.ok) {
@@ -1531,7 +1545,7 @@ export function AgentsConsoleView({
     if (
       !selectedAddress ||
       actionSubmitting ||
-      isReadOnly ||
+      composerReadOnly ||
       capabilities.terminalExited
     ) {
       return;
@@ -1700,7 +1714,7 @@ export function AgentsConsoleView({
   };
 
   const handleQueueDispatch = async () => {
-    if (!selectedAddress || queueSubmitting || isReadOnly) return;
+    if (!selectedAddress || queueSubmitting || composerReadOnly) return;
     const targetAddress = selectedAddress;
     // The unified Send only reaches the queue handler for a queue-backed
     // intent; `direct` routes to handleSendText. The ternary keeps the mapping
@@ -1776,7 +1790,7 @@ export function AgentsConsoleView({
     if (
       !selectedAddress ||
       queueSubmitting ||
-      isReadOnly ||
+      composerReadOnly ||
       capabilities.terminalExited
     ) {
       return;
@@ -1822,7 +1836,7 @@ export function AgentsConsoleView({
   };
 
   const handleQueueEditSave = async (id: number) => {
-    if (!selectedAddress || queueSubmitting || isReadOnly) return;
+    if (!selectedAddress || queueSubmitting || composerReadOnly) return;
     const targetAddress = selectedAddress;
     const draftVersion = editDraft.version();
     beginQueueMutation(targetAddress, "edit");
@@ -1845,7 +1859,7 @@ export function AgentsConsoleView({
   };
 
   const handleQueueCancel = async (id: number) => {
-    if (!selectedAddress || queueSubmitting || isReadOnly) return;
+    if (!selectedAddress || queueSubmitting || composerReadOnly) return;
     const targetAddress = selectedAddress;
     beginQueueMutation(targetAddress, "cancel");
     const epoch = selectionEpochRef.current;
@@ -1879,7 +1893,7 @@ export function AgentsConsoleView({
     id: number,
     direction: ReorderDirection,
   ) => {
-    if (!selectedAddress || queueSubmitting || isReadOnly || !queueData) return;
+    if (!selectedAddress || queueSubmitting || composerReadOnly || !queueData) return;
     const target = computeReorderTargetBeforeId(queueData.items, id, direction);
     if (!target.ok) return;
     const targetAddress = selectedAddress;
@@ -1919,7 +1933,7 @@ export function AgentsConsoleView({
     if (
       !selectedAddress ||
       queueSubmitting ||
-      isReadOnly ||
+      composerReadOnly ||
       capabilities.terminalExited
     ) {
       return;
@@ -1959,7 +1973,7 @@ export function AgentsConsoleView({
   };
 
   const handleQueueRequeue = async (id: number) => {
-    if (!selectedAddress || queueSubmitting || isReadOnly) return;
+    if (!selectedAddress || queueSubmitting || composerReadOnly) return;
     if (requeueConfirmItemId !== id) {
       setRequeueConfirmItemId(id);
       return;
@@ -2036,6 +2050,21 @@ export function AgentsConsoleView({
                 {role.kind === "viewer"
                   ? ` · ${relativeTime(role.expiresAtMs, locale)}`
                   : ""}
+              </Badge>
+            )}
+            {selectedObserveOnly && !isReadOnly && (
+              <Badge
+                tone="info"
+                size="md"
+                icon={<Lock size={11} />}
+                title={tr(
+                  locale,
+                  "仅支持只读观察，不接收队列或输入控制",
+                  "Observe-only carrier; input and queue controls are disabled",
+                )}
+              >
+                {tr(locale, "只读观察", "Observe-only")}
+                {selectedCarrierLabel ? ` · ${selectedCarrierLabel}` : ""}
               </Badge>
             )}
           </>
@@ -2254,7 +2283,7 @@ export function AgentsConsoleView({
                 activeSnapshot={activeSnapshot}
                 parsedStyledLines={parsedStyledLines}
                 status={statusPill}
-                isReadOnly={isReadOnly}
+                isReadOnly={composerReadOnly}
                 directKeyboard={directKeyboard}
                 directKeyboardSupport={directKeyboardSupport(capabilities)}
                 directKeyNotice={visibleDirectKeyNotice}
@@ -2279,7 +2308,7 @@ export function AgentsConsoleView({
               <AgentComposerPanel
                 locale={locale}
                 selectedAddress={selectedAddress}
-                isReadOnly={isReadOnly}
+                isReadOnly={composerReadOnly}
                 activeSnapshot={activeSnapshot}
                 capabilities={capabilities}
                 visibleActionState={visibleActionState}
@@ -2310,7 +2339,7 @@ export function AgentsConsoleView({
                 queue={
                   <AgentQueueList
                     locale={locale}
-                    isReadOnly={isReadOnly}
+                    isReadOnly={composerReadOnly}
                     capabilities={capabilities}
                     screenCheck={screenCheck}
                     open={queueOpen ?? (queueData?.items.length ?? 0) > 0}

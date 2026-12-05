@@ -668,6 +668,7 @@ pub(super) struct IpcState {
     pub(super) cas_root: PathBuf,
     pub(super) epoch: String,
     pub(super) agent_socket: Option<PathBuf>,
+    pub(super) gateway_bridge: Option<crate::serve::attach::GatewayBridgeClient>,
     /// Requests being answered now ([`admit`]): a drain waits for them.
     admissions: Arc<Admissions>,
 }
@@ -717,8 +718,17 @@ impl IpcState {
             cas_root,
             epoch,
             agent_socket: None,
+            gateway_bridge: None,
             admissions: Arc::new(Admissions::default()),
         }
+    }
+
+    fn with_gateway_bridge(
+        mut self,
+        bridge: Option<crate::serve::attach::GatewayBridgeClient>,
+    ) -> Self {
+        self.gateway_bridge = bridge;
+        self
     }
 }
 
@@ -1321,7 +1331,13 @@ fn set_up(
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("serve ipc: a listener that does not block: {e}"))?;
-    let state = Arc::new(IpcState::with_config(urls, cas_root, None, pool_config));
+    let gateway_bridge = crate::config::gateway_admin_bridge_config()?
+        .map(crate::serve::attach::GatewayBridgeClient::from_config)
+        .transpose()?;
+    let state = Arc::new(
+        IpcState::with_config(urls, cas_root, None, pool_config)
+            .with_gateway_bridge(gateway_bridge),
+    );
     let signals = drain::Signals::register()?;
     let shutdown = signals.stop();
     let notify = Notify::new(crate::config::notify_socket().as_deref());

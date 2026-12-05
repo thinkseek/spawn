@@ -38,6 +38,7 @@ pub(crate) struct QueueHerdrTarget<'a> {
     pub(crate) address: &'a TerminalAddress,
     pub(crate) agent_socket: Option<&'a Path>,
     pub(crate) discovery_env: &'a HerdrDiscoveryEnv,
+    pub(crate) gateway_bridge: Option<&'a super::attach::GatewayBridgeClient>,
 }
 
 /// Pool pair (`reads` + `writes`) shared by HTTP `serve.rs` and UDS `ipc/routes.rs`.
@@ -148,6 +149,48 @@ pub(super) fn parse_queue_list_query(query: &str) -> Result<(bool, usize), Strin
     Ok((all, limit))
 }
 
+fn global_error_from_http(status: u16, message: String) -> GlobalHerdrError {
+    let kind = match status {
+        400 => GlobalErrorKind::InvalidParams,
+        403 => GlobalErrorKind::ForbiddenExternal,
+        404 => GlobalErrorKind::NotFound,
+        409 if message.contains("guard_mismatch") => GlobalErrorKind::GuardMismatch,
+        409 if message.contains("unobservable_selection") => GlobalErrorKind::UnobservableSelection,
+        409 => GlobalErrorKind::StateConflict,
+        503 => GlobalErrorKind::Unavailable,
+        _ => GlobalErrorKind::Internal,
+    };
+    GlobalHerdrError::new(kind, message)
+}
+
+enum QueueTargetClient<'a> {
+    Local(HerdrGlobalClient),
+    Remote {
+        bridge: &'a super::attach::GatewayBridgeClient,
+        node: &'a str,
+        local: &'a str,
+    },
+}
+
+impl QueueTargetClient<'_> {
+    fn execute(
+        &self,
+        address: &str,
+        action: &TuiAction,
+    ) -> Result<TuiActionOutcome, GlobalHerdrError> {
+        match self {
+            Self::Local(client) => client.execute(address, action),
+            Self::Remote {
+                bridge,
+                node,
+                local,
+            } => bridge
+                .execute(node, local, action)
+                .map_err(|(status, msg)| global_error_from_http(status, msg)),
+        }
+    }
+}
+
 fn ensure_viewer_origin(
     target: QueueHerdrTarget<'_>,
     visibility: DiscoveryScope,
@@ -157,19 +200,38 @@ fn ensure_viewer_origin(
     }
     let scope = SocketScope::resolve(target.agent_socket, target.discovery_env)
         .map_err(agent_error_tuple)?;
-    let client = HerdrGlobalClient::client_for_address(&scope, target.address.as_str())
-        .map_err(agent_error_tuple)?;
-    client
-        .terminal_origin_scoped(target.address.as_str(), visibility)
-        .map(|_| ())
-        .map_err(agent_error_tuple)
+    match HerdrGlobalClient::client_for_address(&scope, target.address.as_str()) {
+        Ok(client) => client
+            .terminal_origin_scoped(target.address.as_str(), visibility)
+            .map(|_| ())
+            .map_err(agent_error_tuple),
+        Err(err)
+            if matches!(
+                err.kind,
+                GlobalErrorKind::NotFound | GlobalErrorKind::Unavailable
+            ) && target.gateway_bridge.is_some() =>
+        {
+            let Some(bridge) = target.gateway_bridge else {
+                return Err(agent_error_tuple(err));
+            };
+            let Some((node, local)) =
+                super::attach::GatewayBridgeClient::split_remote_address(target.address.as_str())
+            else {
+                return Err(agent_error_tuple(err));
+            };
+            bridge
+                .fetch_raw_snapshot(node, local, visibility)
+                .map(|_| ())
+        }
+        Err(err) => Err(agent_error_tuple(err)),
+    }
 }
 
 fn inspect_live_client(
     target: QueueHerdrTarget<'_>,
 ) -> Result<
     (
-        HerdrGlobalClient,
+        QueueTargetClient<'_>,
         TuiSnapshot,
         spawn_core::tui::TerminalOrigin,
     ),
@@ -177,12 +239,45 @@ fn inspect_live_client(
 > {
     let scope = SocketScope::resolve(target.agent_socket, target.discovery_env)
         .map_err(agent_error_tuple)?;
-    let client = HerdrGlobalClient::client_for_address(&scope, target.address.as_str())
-        .map_err(agent_error_tuple)?;
-    let (snap, origin) = client
-        .inspect_terminal_scoped(target.address.as_str(), DiscoveryScope::All)
-        .map_err(agent_error_tuple)?;
-    Ok((client, snap, origin))
+    let local_err = match HerdrGlobalClient::client_for_address(&scope, target.address.as_str()) {
+        Ok(client) => {
+            match client.inspect_terminal_scoped(target.address.as_str(), DiscoveryScope::All) {
+                Ok((snap, origin)) => return Ok((QueueTargetClient::Local(client), snap, origin)),
+                Err(err) => err,
+            }
+        }
+        Err(err) => err,
+    };
+    if matches!(
+        local_err.kind,
+        GlobalErrorKind::NotFound | GlobalErrorKind::Unavailable
+    ) && let Some(bridge) = target.gateway_bridge
+        && let Some((node, local)) =
+            super::attach::GatewayBridgeClient::split_remote_address(target.address.as_str())
+    {
+        if bridge.is_observe_only_remote(node, local) {
+            return Err((
+                409,
+                format!(
+                    "observe_only: terminal {} does not accept queued input",
+                    target.address
+                ),
+            ));
+        }
+        let raw = bridge.fetch_raw_snapshot(node, local, DiscoveryScope::All)?;
+        let origin = raw.origin.clone();
+        let snap = super::attach::GatewayBridgeClient::raw_snapshot_to_tui(node, raw);
+        return Ok((
+            QueueTargetClient::Remote {
+                bridge,
+                node,
+                local,
+            },
+            snap,
+            origin,
+        ));
+    }
+    Err(agent_error_tuple(local_err))
 }
 
 fn verify_guard(
@@ -378,7 +473,7 @@ fn should_claim_immediately(
 }
 
 struct ClaimedTarget<'a> {
-    client: &'a HerdrGlobalClient,
+    client: &'a QueueTargetClient<'a>,
     addr: &'a TerminalAddress,
     snap: &'a TuiSnapshot,
 }
@@ -466,7 +561,7 @@ fn send_policy(expected_guard: Option<ScreenGuard>, force: bool, idle_only: bool
 /// later delivery attempt may send it again.
 fn execute_auto_claimed(
     access: QueueStoreAccess<'_>,
-    client: &HerdrGlobalClient,
+    client: &QueueTargetClient<'_>,
     addr: &TerminalAddress,
     item: &AgentQueueItem,
     req: &AgentQueueDispatchRequest,
@@ -520,7 +615,7 @@ struct SteerDelivery<'a> {
 
 fn execute_steer_delivery(
     access: QueueStoreAccess<'_>,
-    client: &HerdrGlobalClient,
+    client: &QueueTargetClient<'_>,
     steer: &SteerDelivery<'_>,
 ) -> Result<(AgentQueueItem, TuiActionOutcome, Option<TuiActionOutcome>), (u16, String)> {
     let interrupt = if steer.was_idle {
@@ -557,7 +652,7 @@ fn execute_steer_delivery(
 
 fn execute_interrupt_claimed(
     access: QueueStoreAccess<'_>,
-    client: &HerdrGlobalClient,
+    client: &QueueTargetClient<'_>,
     addr: &TerminalAddress,
     item: &AgentQueueItem,
     force: bool,
@@ -691,7 +786,7 @@ fn empty_drain(reason: &str) -> AgentQueueDrainOutcome {
 
 fn execute_drained_item(
     access: QueueStoreAccess<'_>,
-    client: &HerdrGlobalClient,
+    client: &QueueTargetClient<'_>,
     addr: &TerminalAddress,
     claimed: &AgentQueueItem,
     req: &AgentQueueDrainRequest,
@@ -759,19 +854,46 @@ pub(crate) fn sync_agent_events(
     }
     let scope = SocketScope::resolve(target.agent_socket, target.discovery_env)
         .map_err(agent_error_tuple)?;
-    let client = HerdrGlobalClient::client_for_address(&scope, target.address.as_str())
-        .map_err(agent_error_tuple)?;
-    let origin = client
-        .terminal_origin_scoped(target.address.as_str(), DiscoveryScope::All)
-        .map_err(agent_error_tuple)?;
-    let report = client
-        .events_scoped_since(
-            target.address.as_str(),
-            DiscoveryScope::All,
-            limit,
-            req.after_key.as_deref(),
-        )
-        .map_err(agent_error_tuple)?;
+    let (origin, report) =
+        match HerdrGlobalClient::client_for_address(&scope, target.address.as_str()) {
+            Ok(client) => {
+                let origin = client
+                    .terminal_origin_scoped(target.address.as_str(), DiscoveryScope::All)
+                    .map_err(agent_error_tuple)?;
+                let report = client
+                    .events_scoped_since(
+                        target.address.as_str(),
+                        DiscoveryScope::All,
+                        limit,
+                        req.after_key.as_deref(),
+                    )
+                    .map_err(agent_error_tuple)?;
+                (origin, report)
+            }
+            Err(err)
+                if matches!(
+                    err.kind,
+                    GlobalErrorKind::NotFound | GlobalErrorKind::Unavailable
+                ) && target.gateway_bridge.is_some() =>
+            {
+                let Some(bridge) = target.gateway_bridge else {
+                    return Err(agent_error_tuple(err));
+                };
+                let Some((node, local)) = super::attach::GatewayBridgeClient::split_remote_address(
+                    target.address.as_str(),
+                ) else {
+                    return Err(agent_error_tuple(err));
+                };
+                bridge.events_with_origin(
+                    node,
+                    local,
+                    DiscoveryScope::All,
+                    limit,
+                    req.after_key.as_deref(),
+                )?
+            }
+            Err(err) => return Err(agent_error_tuple(err)),
+        };
     let identity = resolve_terminal_ledger_identity(target.address, &origin);
     let batch = build_ledger_batch(&report, target.address, limit);
     access.write(|s| {

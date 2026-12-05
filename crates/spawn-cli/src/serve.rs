@@ -162,7 +162,7 @@ pub(crate) mod agent_queue;
 mod agent_status;
 mod answers;
 pub(crate) mod approvals;
-mod attach;
+pub(crate) mod attach;
 pub(crate) mod attention;
 mod auth_token;
 pub(crate) mod capabilities;
@@ -3996,16 +3996,7 @@ fn validate_agent_action(action: &TuiAction) -> Result<(), (u16, String)> {
     }
 }
 
-fn agent_list_answer(
-    query: &str,
-    access: &AuthPrincipal,
-    agent_socket: Option<&Path>,
-    discovery_env: &spawn_host::HerdrDiscoveryEnv,
-) -> Result<answers::Answer, (u16, String)> {
-    agent_list_answer_with_bridge(query, access, agent_socket, discovery_env, None)
-}
-
-fn agent_list_answer_with_bridge(
+pub(in crate::serve) fn agent_list_answer_with_bridge(
     query: &str,
     access: &AuthPrincipal,
     agent_socket: Option<&Path>,
@@ -4056,16 +4047,7 @@ fn agent_list_answer_with_bridge(
     ))
 }
 
-fn agent_snapshot_answer(
-    address: &TerminalAddress,
-    access: &AuthPrincipal,
-    agent_socket: Option<&Path>,
-    discovery_env: &spawn_host::HerdrDiscoveryEnv,
-) -> Result<answers::Answer, (u16, String)> {
-    agent_snapshot_answer_with_bridge(address, access, agent_socket, discovery_env, None)
-}
-
-fn agent_snapshot_answer_with_bridge(
+pub(in crate::serve) fn agent_snapshot_answer_with_bridge(
     address: &TerminalAddress,
     access: &AuthPrincipal,
     agent_socket: Option<&Path>,
@@ -4095,7 +4077,7 @@ fn agent_snapshot_answer_with_bridge(
         }
         Err(err) => err,
     };
-    if matches!(local_err.0, 400 | 403) {
+    if !matches!(local_err.0, 404 | 503) {
         return Err(local_err);
     }
     if let Some(bridge) = gateway_bridge
@@ -4130,41 +4112,59 @@ fn parse_agent_after_key_query(query: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn agent_events_answer(
+pub(in crate::serve) fn agent_events_answer_with_bridge(
     address: &TerminalAddress,
     query: &str,
     access: &AuthPrincipal,
     agent_socket: Option<&Path>,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
+    gateway_bridge: Option<&attach::GatewayBridgeClient>,
 ) -> Result<answers::Answer, (u16, String)> {
     let limit = parse_agent_events_limit_query(query).map_err(|err| (400, err))?;
     let after_key = parse_agent_after_key_query(query).map_err(|err| (400, err))?;
     let visibility = agent_visibility(access);
-    let scope = SocketScope::resolve(agent_socket, discovery_env).map_err(agent_error_tuple)?;
-    let client = HerdrGlobalClient::client_for_address(&scope, address.as_str())
-        .map_err(agent_error_tuple)?;
-    let report = client
-        .events_scoped_since(address.as_str(), visibility, limit, after_key.as_deref())
-        .map_err(agent_error_tuple)?;
-    let value = serde_json::to_value(&report)
-        .map_err(|err| (500, format!("serialize agent events: {err}")))?;
-    Ok(answers::answer(
-        "/api/agents/*/events",
-        Ok(value),
-        BAD_REQUEST,
-    ))
+    let local_err = match SocketScope::resolve(agent_socket, discovery_env)
+        .map_err(agent_error_tuple)
+        .and_then(|scope| {
+            HerdrGlobalClient::client_for_address(&scope, address.as_str())
+                .map_err(agent_error_tuple)
+        })
+        .and_then(|client| {
+            client
+                .events_scoped_since(address.as_str(), visibility, limit, after_key.as_deref())
+                .map_err(agent_error_tuple)
+        }) {
+        Ok(report) => {
+            let value = serde_json::to_value(&report)
+                .map_err(|err| (500, format!("serialize agent events: {err}")))?;
+            return Ok(answers::answer(
+                "/api/agents/*/events",
+                Ok(value),
+                BAD_REQUEST,
+            ));
+        }
+        Err(err) => err,
+    };
+    if !matches!(local_err.0, 404 | 503) {
+        return Err(local_err);
+    }
+    if let Some(bridge) = gateway_bridge
+        && let Some((node, local)) =
+            attach::GatewayBridgeClient::split_remote_address(address.as_str())
+    {
+        let report = bridge.events(node, local, visibility, limit, after_key.as_deref())?;
+        let value = serde_json::to_value(&report)
+            .map_err(|err| (500, format!("serialize agent events: {err}")))?;
+        return Ok(answers::answer(
+            "/api/agents/*/events",
+            Ok(value),
+            BAD_REQUEST,
+        ));
+    }
+    Err(local_err)
 }
 
-pub(super) fn agent_action_checked_bytes(
-    raw_body: &[u8],
-    address: &TerminalAddress,
-    agent_socket: Option<&Path>,
-    discovery_env: &spawn_host::HerdrDiscoveryEnv,
-) -> Result<(u16, Value), (u16, String)> {
-    agent_action_checked_bytes_with_bridge(raw_body, address, agent_socket, discovery_env, None)
-}
-
-fn agent_action_checked_bytes_with_bridge(
+pub(in crate::serve) fn agent_action_checked_bytes_with_bridge(
     raw_body: &[u8],
     address: &TerminalAddress,
     agent_socket: Option<&Path>,
@@ -4188,7 +4188,13 @@ fn agent_action_checked_bytes_with_bridge(
             SocketScope::Discovered(_) => {
                 match HerdrGlobalClient::client_for_address(&scope, address.as_str()) {
                     Ok(client) => Some(client),
-                    Err(err) if err.kind == spawn_host::herdr_global::GlobalErrorKind::NotFound => {
+                    Err(err)
+                        if matches!(
+                            err.kind,
+                            spawn_host::herdr_global::GlobalErrorKind::NotFound
+                                | spawn_host::herdr_global::GlobalErrorKind::Unavailable
+                        ) =>
+                    {
                         None
                     }
                     Err(err) => return Err(agent_error_tuple(err)),
@@ -4278,6 +4284,7 @@ fn queue_target<'a>(
         address,
         agent_socket: shared.agent_socket.as_deref(),
         discovery_env: &shared.herdr_discovery,
+        gateway_bridge: shared.gateway_bridge.as_ref(),
     }
 }
 
@@ -4356,12 +4363,13 @@ fn respond_agent_route(
             }
             respond_agent_answer(
                 request,
-                agent_events_answer(
+                agent_events_answer_with_bridge(
                     &address,
                     query,
                     access,
                     shared.agent_socket.as_deref(),
                     &shared.herdr_discovery,
+                    shared.gateway_bridge.as_ref(),
                 ),
             )
         }
