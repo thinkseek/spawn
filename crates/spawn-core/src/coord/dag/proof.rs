@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use super::super::digest::Sha256;
 use super::types::{DagEventKind, GateEvidence, NodeOutcome};
+use crate::id::CommitId;
 
 /// Domain tag of a rollup digest.
 const ROLLUP_DOMAIN: &[u8] = b"spawn-dag-rollup-v1";

@@ -1686,6 +1686,88 @@ fn verify_signed_review_statement<F>(
     }
 }
 
+struct ReviewAttestationCheck<'a> {
+    link: &'a ChainLink,
+    signer: &'a Text<200>,
+    evidence_digest: Sha256,
+    signature: &'a Text<128>,
+    contract_digest: Option<Sha256>,
+    handoff_digest: Option<Sha256>,
+}
+
+fn verify_review_portion<F>(
+    index: usize,
+    review: &ReviewAttestationCheck<'_>,
+    trust: &TrustPolicy,
+    verify_ed25519: &F,
+    violations: &mut Vec<ChainViolation>,
+) where
+    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
+{
+    let check = SignedAttestationCheck {
+        link: review.link,
+        role: PrincipalRole::Reviewer,
+        signer: review.signer,
+        signature: review.signature,
+        kind: AttestationKind::Review {
+            evidence_digest: review.evidence_digest,
+        },
+        contract_digest: review.contract_digest,
+        handoff_digest: review.handoff_digest,
+    };
+    verify_signed_statement(index, &check, trust, verify_ed25519, violations);
+}
+
+fn verify_gate_and_review_portion<F>(
+    index: usize,
+    link: &ChainLink,
+    contract_digest: Option<Sha256>,
+    handoff_digest: Option<Sha256>,
+    trust: &TrustPolicy,
+    verify_ed25519: &F,
+    violations: &mut Vec<ChainViolation>,
+) where
+    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
+{
+    let ChainAttestation::GateAndReview {
+        verifier,
+        verifier_digest,
+        gate_evidence_digest,
+        gate_signature,
+        reviewer,
+        review_evidence_digest,
+        review_signature,
+    } = &link.attestation
+    else {
+        return;
+    };
+    verify_gate_portion(
+        index,
+        link,
+        verifier,
+        verifier_digest,
+        gate_evidence_digest,
+        gate_signature,
+        contract_digest,
+        handoff_digest,
+        trust,
+        verify_ed25519,
+        violations,
+    );
+    verify_signed_review_statement(
+        index,
+        link,
+        reviewer,
+        *review_evidence_digest,
+        review_signature,
+        contract_digest,
+        handoff_digest,
+        trust,
+        verify_ed25519,
+        violations,
+    );
+}
+
 fn verify_attestation<F>(
     index: usize,
     link: &ChainLink,
@@ -1749,47 +1831,20 @@ fn verify_attestation<F>(
             if has_machine {
                 violations.push(ChainViolation::MachineAcceptanceNotGated { index });
             }
-            let check = SignedAttestationCheck {
+            let review = ReviewAttestationCheck {
                 link,
-                role: PrincipalRole::Reviewer,
                 signer: reviewer,
+                evidence_digest: *evidence_digest,
                 signature,
-                kind: AttestationKind::Review {
-                    evidence_digest: *evidence_digest,
-                },
                 contract_digest,
                 handoff_digest,
             };
-            verify_signed_statement(index, &check, trust, verify_ed25519, violations);
+            verify_review_portion(index, &review, trust, verify_ed25519, violations);
         }
-        ChainAttestation::GateAndReview {
-            verifier,
-            verifier_digest,
-            gate_evidence_digest,
-            gate_signature,
-            reviewer,
-            review_evidence_digest,
-            review_signature,
-        } => {
-            verify_gate_portion(
+        ChainAttestation::GateAndReview { .. } => {
+            verify_gate_and_review_portion(
                 index,
                 link,
-                verifier,
-                verifier_digest,
-                gate_evidence_digest,
-                gate_signature,
-                contract_digest,
-                handoff_digest,
-                trust,
-                verify_ed25519,
-                violations,
-            );
-            verify_signed_review_statement(
-                index,
-                link,
-                reviewer,
-                *review_evidence_digest,
-                review_signature,
                 contract_digest,
                 handoff_digest,
                 trust,

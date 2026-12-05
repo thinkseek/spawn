@@ -124,22 +124,10 @@ fn record_signed_gate_for_file(
     store.integrator_record(&gate_rec).expect("record signed gate");
 }
 
-#[test]
-fn live_pg_chain_proofs_roll_up_bottom_up_in_three_stages() {
-    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
-        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip");
-    let schema = spawn_postgres::testing::TestSchema::new("feature_map_chain_e2e");
-    let store = PostgresStore::connect_in_schema_with_options(
-        &url,
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("schema migrated");
-
-    let dir = TempDir::new("pg-rollup");
-    let backlog = dir.0.join("backlog");
+fn write_chain_features_fixture(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    let backlog = dir.join("backlog");
     fs::create_dir_all(&backlog).expect("create backlog dir");
-    let features_path = dir.0.join("features.json");
+    let features_path = dir.join("features.json");
     fs::write(
         &features_path,
         json!({
@@ -173,6 +161,75 @@ fn live_pg_chain_proofs_roll_up_bottom_up_in_three_stages() {
         .to_string(),
     )
     .expect("write features.json");
+    (backlog, features_path)
+}
+
+fn assert_stage1_pending(stage1: &Value) {
+    assert_eq!(stage1["missions"][0]["graph"]["production_edges"], 1);
+    assert_eq!(stage1["missions"][0]["graph"]["chain_verified_count"], 0);
+    assert_eq!(stage1["missions"][0]["graph"]["chain_pending_count"], 3);
+    assert_eq!(stage1["missions"][0]["graph"]["root_proof_hash"], Value::Null);
+    assert_eq!(feature_row(stage1, "leaf-a")["chain_verified"], false);
+    assert_eq!(feature_row(stage1, "leaf-b")["chain_verified"], false);
+    assert_eq!(feature_row(stage1, "domain-root")["chain_verified"], false);
+    assert_eq!(
+        feature_row(stage1, "domain-root")["chain_proof"]["missing_children"],
+        json!(["leaf-a", "leaf-b"])
+    );
+}
+
+fn assert_stage2_partial(stage2: &Value) {
+    assert_eq!(stage2["missions"][0]["graph"]["chain_verified_count"], 1);
+    assert_eq!(stage2["missions"][0]["graph"]["chain_pending_count"], 2);
+    assert_eq!(stage2["missions"][0]["graph"]["root_proof_hash"], Value::Null);
+    assert_eq!(feature_row(stage2, "leaf-a")["chain_verified"], true);
+    assert_eq!(feature_row(stage2, "leaf-a")["chain_proof"]["kind"], "verified");
+    assert!(
+        feature_row(stage2, "leaf-a")["chain_proof"]["proof_hash"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("sha256:"))
+    );
+    assert_eq!(feature_row(stage2, "leaf-b")["chain_verified"], false);
+    assert_eq!(
+        feature_row(stage2, "domain-root")["chain_proof"]["missing_children"],
+        json!(["leaf-b"])
+    );
+}
+
+fn assert_stage3_complete(stage3: &Value) {
+    assert_eq!(stage3["missions"][0]["graph"]["chain_verified_count"], 3);
+    assert_eq!(stage3["missions"][0]["graph"]["chain_pending_count"], 0);
+    assert!(
+        stage3["missions"][0]["graph"]["root_proof_hash"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("sha256:"))
+    );
+    assert_eq!(feature_row(stage3, "leaf-b")["chain_verified"], true);
+    assert_eq!(feature_row(stage3, "domain-root")["chain_verified"], true);
+    assert_eq!(
+        feature_row(stage3, "domain-root")["chain_proof"]["verified_children"],
+        json!(["leaf-a", "leaf-b"])
+    );
+    assert_ne!(
+        feature_row(stage3, "domain-root")["chain_proof"]["proof_hash"],
+        feature_row(stage3, "leaf-a")["chain_proof"]["proof_hash"]
+    );
+}
+
+#[test]
+fn live_pg_chain_proofs_roll_up_bottom_up_in_three_stages() {
+    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
+        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip");
+    let schema = spawn_postgres::testing::TestSchema::new("feature_map_chain_e2e");
+    let store = PostgresStore::connect_in_schema_with_options(
+        &url,
+        &schema,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("schema migrated");
+
+    let dir = TempDir::new("pg-rollup");
+    let (backlog, features_path) = write_chain_features_fixture(&dir.0);
 
     let mission_id = store
         .mission_add(
@@ -195,21 +252,9 @@ fn live_pg_chain_proofs_roll_up_bottom_up_in_three_stages() {
         )
         .expect("configure mission");
 
-    // Stage 1: initial map — all 3 nodes present 1-to-1 and pending.
     let stage1 = read_map(&store, Some(mission_id), 50).expect("stage 1 read_map");
-    assert_eq!(stage1["missions"][0]["graph"]["production_edges"], 1);
-    assert_eq!(stage1["missions"][0]["graph"]["chain_verified_count"], 0);
-    assert_eq!(stage1["missions"][0]["graph"]["chain_pending_count"], 3);
-    assert_eq!(stage1["missions"][0]["graph"]["root_proof_hash"], Value::Null);
-    assert_eq!(feature_row(&stage1, "leaf-a")["chain_verified"], false);
-    assert_eq!(feature_row(&stage1, "leaf-b")["chain_verified"], false);
-    assert_eq!(feature_row(&stage1, "domain-root")["chain_verified"], false);
-    assert_eq!(
-        feature_row(&stage1, "domain-root")["chain_proof"]["missing_children"],
-        json!(["leaf-a", "leaf-b"])
-    );
+    assert_stage1_pending(&stage1);
 
-    // Stage 2: leaf-a earns contract -> sealed handoff -> signed accepted gate.
     record_signed_gate_for_file(
         &store,
         mission_id,
@@ -219,23 +264,8 @@ fn live_pg_chain_proofs_roll_up_bottom_up_in_three_stages() {
         &"b".repeat(40),
     );
     let stage2 = read_map(&store, Some(mission_id), 50).expect("stage 2 read_map");
-    assert_eq!(stage2["missions"][0]["graph"]["chain_verified_count"], 1);
-    assert_eq!(stage2["missions"][0]["graph"]["chain_pending_count"], 2);
-    assert_eq!(stage2["missions"][0]["graph"]["root_proof_hash"], Value::Null);
-    assert_eq!(feature_row(&stage2, "leaf-a")["chain_verified"], true);
-    assert_eq!(feature_row(&stage2, "leaf-a")["chain_proof"]["kind"], "verified");
-    assert!(
-        feature_row(&stage2, "leaf-a")["chain_proof"]["proof_hash"]
-            .as_str()
-            .is_some_and(|h| h.starts_with("sha256:"))
-    );
-    assert_eq!(feature_row(&stage2, "leaf-b")["chain_verified"], false);
-    assert_eq!(
-        feature_row(&stage2, "domain-root")["chain_proof"]["missing_children"],
-        json!(["leaf-b"])
-    );
+    assert_stage2_partial(&stage2);
 
-    // Stage 3: leaf-b completes -> domain-root rolls up bottom-up + root_proof_hash seals.
     record_signed_gate_for_file(
         &store,
         mission_id,
@@ -245,21 +275,5 @@ fn live_pg_chain_proofs_roll_up_bottom_up_in_three_stages() {
         &"d".repeat(40),
     );
     let stage3 = read_map(&store, Some(mission_id), 50).expect("stage 3 read_map");
-    assert_eq!(stage3["missions"][0]["graph"]["chain_verified_count"], 3);
-    assert_eq!(stage3["missions"][0]["graph"]["chain_pending_count"], 0);
-    assert!(
-        stage3["missions"][0]["graph"]["root_proof_hash"]
-            .as_str()
-            .is_some_and(|h| h.starts_with("sha256:"))
-    );
-    assert_eq!(feature_row(&stage3, "leaf-b")["chain_verified"], true);
-    assert_eq!(feature_row(&stage3, "domain-root")["chain_verified"], true);
-    assert_eq!(
-        feature_row(&stage3, "domain-root")["chain_proof"]["verified_children"],
-        json!(["leaf-a", "leaf-b"])
-    );
-    assert_ne!(
-        feature_row(&stage3, "domain-root")["chain_proof"]["proof_hash"],
-        feature_row(&stage3, "leaf-a")["chain_proof"]["proof_hash"]
-    );
+    assert_stage3_complete(&stage3);
 }
