@@ -96,14 +96,13 @@ impl Server {
     fn host_with(&self, program: &str) -> HerdrCoreHost {
         let host_env = TerminalHostEnv {
             home: std::env::var_os("HOME").map(PathBuf::from),
+            runtime_base: Some(self.runtime()),
             scrubbed_env_keys: TerminalHostEnv::collect_scrubbed_keys(
                 std::env::vars_os().map(|(k, _)| k),
             ),
             ..TerminalHostEnv::default()
         };
-        HerdrCoreHost::on_session(program, &self.session, host_env)
-            .expect("valid session")
-            .with_runtime_under(self.runtime())
+        HerdrCoreHost::on_session(program, &self.session, host_env).expect("valid session")
     }
 
     fn hc_cmd(&self, arguments: &[&str]) -> Command {

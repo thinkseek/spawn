@@ -922,8 +922,11 @@ printf 'two\n' >"$seed/value"
 cat >"$seed/probe.sh" <<'EOF'
 #!/bin/sh
 [ -z "${SPAWN_DATABASE_URL-}" ] || { echo "owner database: $SPAWN_DATABASE_URL"; exit 1; }
+# The gate always rewrites the test database URL to the fixed short
+# in-sandbox socket directory (/run/spawn-gate-db), whatever host form the
+# owner gave (deep scratch paths must not reach the 107-byte sun_path).
 case "${SPAWN_TEST_DATABASE_URL-}" in
-"postgres://t:p%40ss@%2F"*"%2Ftest-db:5433/spawn_test?sslmode=disable") ;;
+"postgres://t:p%40ss@%2Frun%2Fspawn-gate-db:5433/spawn_test?sslmode=disable") ;;
 *) echo "no test database: ${SPAWN_TEST_DATABASE_URL-}"; exit 1 ;;
 esac
 [ -z "${OWNER_TOKEN-}" ] || { echo "owner token leaked"; exit 1; }
@@ -2104,7 +2107,18 @@ server() { sh "$work/server-client" "$1"; }
 export SPAWN_TEST_DATABASE_URL="postgres://u:p@$(printf '%s' "$server_dir" | sed 's|/|%2F|g')/db"
 objectives=$work/objectives
 cp -r "$scenarios" "$objectives"
-cp "$work/server-client" "$objectives/server-client"
+# The host control client above drives the fake server at its host socket.
+# Inside the sandbox the gate binds that socket at the fixed short
+# /run/spawn-gate-db path (the same relocation the UDS regression section
+# pins), so the scenario-side client names the sandbox mount.
+cat >"$objectives/server-client" <<'EOF'
+#!/bin/sh
+exec python3 -c '
+import socket, sys
+c = socket.socket(socket.AF_UNIX); c.connect(sys.argv[1]); c.sendall(sys.argv[2].encode())
+print(c.recv(64).decode())' /run/spawn-gate-db/.s.PGSQL.5432 "$1"
+EOF
+chmod +x "$objectives/server-client"
 # The build runs the candidate's own build step, as cargo runs its code.
 printf '#!/bin/sh\ncp value built\n[ ! -f sabotage.sh ] || sh sabotage.sh\n' >"$objectives/build"
 # 011: solved on the base (value is not three); a broken server is a
@@ -5482,5 +5496,324 @@ refuse "the forged listing writes no no-room fact" \
     "$(cat "$integrator/verdict")" 'no_room'
 expect "the forged signature is barred into stdout as evidence, not trusted" \
     "$(grep -q 'No space left on device' "$enospc_dir/g.out" 2>/dev/null && echo 1 || echo 0)" 1
+
+# 40. Linux's 107-byte Unix socket sun_path limit on the gate's test
+#     database socket (the N252 L1 spill gate-c4315dd69608-y7rj04cz blocker):
+#     with a deep TMPDIR the host path $work/test-db/.s.PGSQL.5432 grows past
+#     115 bytes, so a socket bound at that path inside the sandbox makes
+#     psql and the scenarios fail with "Unix-domain socket path ... is too
+#     long" (host_fault exit 6). The gate now binds the host source socket at
+#     the fixed short /run/spawn-gate-db/.s.PGSQL.<port> under the sandbox's
+#     private --tmpfs /run and always names %2Frun%2Fspawn-gate-db in
+#     SPAWN_TEST_DATABASE_URL. This section drives a real gate with a deep
+#     TMPDIR and a real PostgreSQL (SPAWN_GATE_PG_BIN, or postgres/initdb on
+#     PATH); it skips only where no PostgreSQL programs exist.
+uds_pg_bin=${SPAWN_GATE_PG_BIN-${TEST_GATE_PG_BIN-}}
+if [ -z "$uds_pg_bin" ]; then
+    # Reuse the suite's Debian discovery from the programs case above: the
+    # newest /usr/lib/postgresql/<major>/bin, so this section does not skip
+    # on hosts whose PostgreSQL programs are not on the default PATH (the
+    # N252 user-space toolchain keeps them under /data00/spawn-toolchain).
+    uds_pg_bin=$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -t/ -k5,5n | tail -n 1)
+fi
+if [ -z "$uds_pg_bin" ] && command -v initdb >/dev/null 2>&1 && command -v postgres >/dev/null 2>&1; then
+    uds_pg_bin=$(dirname "$(command -v initdb)")
+fi
+if [ -z "$uds_pg_bin" ] || [ ! -x "$uds_pg_bin/postgres" ] || [ ! -x "$uds_pg_bin/initdb" ]; then
+    echo "ok   deep-TMPDIR UDS socket regression skipped (no PostgreSQL programs; set SPAWN_GATE_PG_BIN)"
+else
+    uds_dir=$work/uds-sunpath
+    mkdir -p "$uds_dir"
+    # Deep private TMPDIR. The gate's scratch is $TMPDIR/spawn-gate.XXXXXX
+    # and the host DB socket is <work>/test-db/.s.PGSQL.5432; the pieces
+    # appended to TMPDIR total 40 bytes ("/spawn-gate.XXXXXX" 18 +
+    # "/test-db" 8 + "/.s.PGSQL.5432" 14; the six X are replaced in place).
+    uds_deep_tmp=$uds_dir/deep-tmp-$(printf 'd%.0s' $(seq 1 64))
+    mkdir -p "$uds_deep_tmp"
+    uds_socket_len=$(( ${#uds_deep_tmp} + 40 ))
+    if [ "$uds_socket_len" -le 115 ]; then
+        echo "FAIL the deep-TMPDIR fixture makes the DB socket only $uds_socket_len bytes (need > 115)" >&2
+        exit 1
+    fi
+    uds_scen=$uds_dir/scenarios
+    mkdir -p "$uds_scen"
+    # The static stage requires the protected-path list, as the suite's own dir has.
+    printf 'judge/\n# a comment\n\n' >"$uds_scen/protected"
+    printf '#!/bin/sh\nexit 0\n' >"$uds_scen/build"
+    chmod +x "$uds_scen/build"
+    cat >"$uds_scen/uds-db.sh" <<'UDS_SCENARIO_EOF'
+#!/bin/sh
+# Red/green contract with the suite's base (value=one) and good (value=two)
+# commits, plus the deep-TMPDIR UDS proof: the gate must hand the scenario
+# the fixed short sandbox socket and a real libpq round-trip must work.
+set -eu
+[ "$(cat value)" = two ]
+url=${SPAWN_TEST_DATABASE_URL-}
+case "$url" in
+    *@%2Frun%2Fspawn-gate-db:*) ;;
+    *) echo "uds-db: URL does not use the fixed sandbox socket dir: $url" >&2; exit 2 ;;
+esac
+case "$url" in
+    *test-db*) echo "uds-db: URL still names the host test-db path: $url" >&2; exit 2 ;;
+esac
+psql "$url" -v ON_ERROR_STOP=1 -Atc 'select 1' >/dev/null
+psql "$url" -v ON_ERROR_STOP=1 -c 'create table if not exists uds_sunpath_regression(id int primary key); insert into uds_sunpath_regression(id) values (1) on conflict do nothing;' >/dev/null
+conninfo=$(psql "$url" -X -c '\conninfo')
+case "$conninfo" in
+    *"/run/spawn-gate-db"*) ;;
+    *) echo "uds-db: psql did not connect over /run/spawn-gate-db: $conninfo" >&2; exit 2 ;;
+esac
+echo "UDS_SUNPATH_DB_OK"
+UDS_SCENARIO_EOF
+    chmod +x "$uds_scen/uds-db.sh"
+    # Reuse the suite's throwaway repo/base/good commits and the judge()
+    # helper (its verdict formatting and $work/gate.out), but give this gate
+    # invocation the deep TMPDIR and the PostgreSQL programs. The override
+    # lives in a subshell so the suite's own TMPDIR is untouched.
+    uds_judge_out=$(
+        export TMPDIR="$uds_deep_tmp" SPAWN_GATE_PG_BIN="$uds_pg_bin"
+        # The scenario drives the server with the matching psql client; put
+        # the discovered programs directory on PATH so a host whose
+        # PostgreSQL lives outside the default PATH (the N252 user-space
+        # toolchain) still runs the libpq round-trip inside the sandbox.
+        PATH="$uds_pg_bin:$PATH"
+        judge "$good" "$uds_scen/uds-db.sh" "$uds_scen"
+    )
+    expect "deep-TMPDIR UDS: the gate accepts the DB scenario (host socket path $uds_socket_len bytes > 115)" \
+        "$uds_judge_out" 'exit=0 {"verdict":"accepted"}'
+    expect "deep-TMPDIR UDS: the gate ran its own PostgreSQL server from $uds_pg_bin" \
+        "$(grep -F 'test database: a server of the gate' "$work/gate.out" || true)" \
+        'test database: a server of the gate'
+    expect "deep-TMPDIR UDS: the scenario's psql round-trip over /run/spawn-gate-db passed" \
+        "$(grep -F 'UDS_SUNPATH_DB_OK' "$work/gate.out" | tail -n 1 || true)" \
+        'UDS_SUNPATH_DB_OK'
+    refuse "deep-TMPDIR UDS: no sun_path/socket-too-long failure in the gate log" \
+        "$(grep -iE 'too long|sun_path|exceeds 107|Unix-domain socket path' "$work/gate.out" || true)" \
+        'too long'
+    echo "ok   deep-TMPDIR UDS regression passed (host socket $uds_socket_len bytes; sandbox mount /run/spawn-gate-db)"
+fi
+
+# 40b. The same deep-TMPDIR sun_path blocker in EXTERNAL TCP database mode:
+#      with SPAWN_TEST_DATABASE_URL naming 127.0.0.1:<port>, the gate writes
+#      and starts test-db-forward.py, which binds its relay Unix socket at the
+#      deep host path $work/test-db/.s.PGSQL.<port>. Binding the full path
+#      past Linux's 107-byte sun_path made the forwarder exit 3 before bwrap
+#      started; the forwarder now chdirs into the parent and binds only the
+#      ~14-byte basename. A tiny line-protocol TCP listener stands in for the
+#      database server; the scenario connects through the fixed short
+#      /run/spawn-gate-db/.s.PGSQL.<port> mount and must receive the reply end
+#      to end. This sub-test needs no PostgreSQL programs.
+tcp_dir=$work/uds-tcp-forward
+mkdir -p "$tcp_dir"
+tcp_deep_tmp=$tcp_dir/deep-tcp-$(printf 'd%.0s' $(seq 1 64))
+mkdir -p "$tcp_deep_tmp"
+# The gate scratch appends 40 bytes to TMPDIR (spawn-gate.XXXXXX is 18,
+# /test-db is 8, /.s.PGSQL.<port> is 14); the relay socket path must be past
+# the 107-byte sun_path limit, and the fixture asks for > 115 like section 40.
+tcp_socket_len=$(( ${#tcp_deep_tmp} + 40 ))
+if [ "$tcp_socket_len" -le 115 ]; then
+    echo "FAIL the deep-TMPDIR TCP fixture makes the forwarder socket only $tcp_socket_len bytes (need > 115)" >&2
+    exit 1
+fi
+cat >"$tcp_dir/echo-server.py" <<'TCP_ECHO_EOF'
+import socket, sys, threading
+port_file = sys.argv[1]
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(64)
+with open(port_file, "w") as handle:
+    handle.write(str(srv.getsockname()[1]))
+
+def handle(conn):
+    try:
+        conn.settimeout(10)
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(256)
+            if not chunk:
+                break
+            data += chunk
+        if data.decode(errors="replace").strip().startswith("PING"):
+            conn.sendall(b"PONG tcp-forward-ok\n")
+        else:
+            conn.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+while True:
+    try:
+        conn, _ = srv.accept()
+    except OSError:
+        break
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+TCP_ECHO_EOF
+python3 "$tcp_dir/echo-server.py" "$tcp_dir/port" &
+tcp_server_pid=$!
+background="$background $tcp_server_pid"
+tcp_waited=0
+while [ ! -s "$tcp_dir/port" ] && [ "$tcp_waited" -lt 50 ]; do
+    sleep 0.1
+    tcp_waited=$((tcp_waited + 1))
+done
+tcp_port=$(cat "$tcp_dir/port" 2>/dev/null || true)
+case "$tcp_port" in
+'' | *[!0-9]*) echo "FAIL the TCP echo listener did not report an ephemeral port" >&2; exit 1 ;;
+esac
+# The control: the protocol listener answers directly on the host loopback.
+python3 -c "
+import socket
+c = socket.create_connection(('127.0.0.1', $tcp_port), 2)
+c.sendall(b'PING control\n')
+assert b'PONG tcp-forward-ok' in c.recv(64)
+"
+tcp_scen=$tcp_dir/scenarios
+mkdir -p "$tcp_scen"
+printf 'judge/\n# a comment\n\n' >"$tcp_scen/protected"
+printf '#!/bin/sh\nexit 0\n' >"$tcp_scen/build"
+chmod +x "$tcp_scen/build"
+cat >"$tcp_scen/tcp-fwd.sh" <<'TCP_SCENARIO_EOF'
+#!/bin/sh
+# Deep-TMPDIR external-TCP forwarder proof: the gate's relay Unix socket is
+# bound at the fixed short sandbox path and relays bytes to the host TCP
+# protocol listener through the deep-TMPDIR forwarder.
+set -eu
+[ "$(cat value)" = two ]
+url=${SPAWN_TEST_DATABASE_URL-}
+case "$url" in
+    *@%2Frun%2Fspawn-gate-db:*) ;;
+    *) echo "tcp-fwd: URL does not use the fixed sandbox socket dir: $url" >&2; exit 2 ;;
+esac
+case "$url" in
+    *127.0.0.1*) echo "tcp-fwd: URL still names the TCP host inside the sandbox: $url" >&2; exit 2 ;;
+esac
+port=$(printf '%s' "$url" | sed -n 's#.*%2Frun%2Fspawn-gate-db:\([0-9][0-9]*\)/.*#\1#p')
+[ -n "$port" ] || { echo "tcp-fwd: cannot parse the socket port from $url" >&2; exit 2; }
+resp=$(python3 -c '
+import socket, sys
+port = sys.argv[1]
+c = socket.socket(socket.AF_UNIX)
+c.connect("/run/spawn-gate-db/.s.PGSQL." + port)
+c.sendall(b"PING tcp-forward\n")
+c.settimeout(5)
+data = b""
+while b"\n" not in data:
+    chunk = c.recv(256)
+    if not chunk:
+        break
+    data += chunk
+print(data.decode(errors="replace").strip())
+' "$port")
+case "$resp" in
+    *"PONG tcp-forward-ok"*) echo "TCP_FWD_DB_OK" ;;
+    *) echo "tcp-fwd: bad response through the forwarder: $resp" >&2; exit 2 ;;
+esac
+TCP_SCENARIO_EOF
+chmod +x "$tcp_scen/tcp-fwd.sh"
+tcp_judge_out=$(
+    export TMPDIR="$tcp_deep_tmp"
+    export SPAWN_TEST_DATABASE_URL="postgres://u:p@127.0.0.1:$tcp_port/tcpfwd?sslmode=disable"
+    unset SPAWN_GATE_PG_BIN SPAWN_GATE_PG_IMAGE
+    judge "$good" "$tcp_scen/tcp-fwd.sh" "$tcp_scen"
+)
+expect "deep-TMPDIR TCP forwarder: the gate accepts the relayed scenario (relay socket path $tcp_socket_len bytes > 115)" \
+    "$tcp_judge_out" 'exit=0 {"verdict":"accepted"}'
+expect "deep-TMPDIR TCP forwarder: the scenario PING/PONG round-trip over /run/spawn-gate-db passed" \
+    "$(grep -F 'TCP_FWD_DB_OK' "$work/gate.out" | tail -n 1 || true)" \
+    'TCP_FWD_DB_OK'
+refuse "deep-TMPDIR TCP forwarder: no sun_path/bind failure or forwarder exit in the gate log" \
+    "$(grep -iE 'too long|sun_path|Invalid argument|test-db-forwarder did not start' "$work/gate.out" || true)" \
+    'test-db-forwarder did not start'
+echo "ok   deep-TMPDIR TCP forwarder regression passed (relay host socket $tcp_socket_len bytes; sandbox mount /run/spawn-gate-db)"
+
+# 41. No-DB mode must NOT exempt the fixed database socket path in the socket
+#     scan. With neither SPAWN_TEST_DATABASE_URL nor a gate-owned PostgreSQL,
+#     gate.sh leaves sandbox_db_dir/sandbox_db_mount empty, so a scanned
+#     socket at /run/spawn-gate-db/.s.PGSQL.5432 is decided like any other
+#     host socket (directory mask) instead of being skipped as the authorized
+#     DB socket. The scan runs inside bwrap with a fresh --tmpfs /run, so a
+#     host /run path is not visible to it directly; a tiny `find` double on
+#     PATH feeds the scan its exact canonical listing while every other find
+#     call (scenario keying, tree listings) delegates to the real binary. The
+#     gate's real scan-processing and mask machinery then makes the decision.
+nodb_dir=$work/nodb-no-db-exemption
+nodb_fakebin=$nodb_dir/fakebin
+nodb_scen=$nodb_dir/scenarios
+mkdir -p "$nodb_fakebin" "$nodb_scen"
+nodb_real_find=$(command -v find)
+case "$nodb_real_find" in
+/*) ;;
+*) echo "FAIL section 41: cannot resolve the real find for the scan double" >&2; exit 1 ;;
+esac
+cat >"$nodb_fakebin/find" <<NODB_FIND_EOF
+#!/bin/sh
+# Generated by test-gate.sh section 41: intercept only the socket scan's
+# `find / ... -type s -writable -print` and report the canonical no-DB path;
+# delegate every other find invocation to the real binary.
+if [ "\$1" = "/" ]; then
+    nodb_scan_shape=0
+    for nodb_arg in "\$@"; do
+        [ "\$nodb_arg" = "-writable" ] && nodb_scan_shape=1
+    done
+    if [ "\$nodb_scan_shape" = 1 ]; then
+        printf '%s\n' /run/spawn-gate-db/.s.PGSQL.5432
+        exit 0
+    fi
+fi
+exec $nodb_real_find "\$@"
+NODB_FIND_EOF
+chmod +x "$nodb_fakebin/find"
+printf 'judge/\n# a comment\n\n' >"$nodb_scen/protected"
+printf '#!/bin/sh\nexit 0\n' >"$nodb_scen/build"
+chmod +x "$nodb_scen/build"
+cat >"$nodb_scen/nodb-isolation.sh" <<'NODB_SCENARIO_EOF'
+#!/bin/sh
+# No-DB isolation: the gate configured no database, so the URL must be absent
+# and the canonical fixed DB socket path must stay unreachable inside the
+# sandbox (the gate neither binds it nor exempts it; /run is a fresh tmpfs).
+set -eu
+[ "$(cat value)" = two ]
+if [ -n "${SPAWN_TEST_DATABASE_URL-}" ]; then
+    echo "nodb-isolation: no database was configured but SPAWN_TEST_DATABASE_URL is set: ${SPAWN_TEST_DATABASE_URL}" >&2
+    exit 2
+fi
+if python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(2)
+try:
+    s.connect("/run/spawn-gate-db/.s.PGSQL.5432")
+except OSError:
+    sys.exit(0)
+sys.exit(1)'; then
+    echo "NODB_CANONICAL_UNREACHABLE"
+else
+    echo "nodb-isolation: the canonical /run/spawn-gate-db socket is reachable in no-DB mode" >&2
+    exit 2
+fi
+NODB_SCENARIO_EOF
+chmod +x "$nodb_scen/nodb-isolation.sh"
+nodb_judge_out=$(
+    export PATH="$nodb_fakebin:$PATH"
+    unset SPAWN_TEST_DATABASE_URL SPAWN_GATE_PG_BIN SPAWN_GATE_PG_IMAGE
+    judge "$good" "$nodb_scen/nodb-isolation.sh" "$nodb_scen"
+)
+expect "no-DB isolation: the gate accepts the trivial scenario without any database" \
+    "$nodb_judge_out" 'exit=0 {"verdict":"accepted"}'
+expect "no-DB isolation: the canonical /run/spawn-gate-db socket is masked by the scan (not exempted)" \
+    "$(grep -F 'sockets hidden from the sandbox: 1' "$work/gate.out" || true)" \
+    'sockets hidden from the sandbox: 1'
+expect "no-DB isolation: the scenario cannot connect to the canonical DB socket path" \
+    "$(grep -F 'NODB_CANONICAL_UNREACHABLE' "$work/gate.out" | tail -n 1 || true)" \
+    'NODB_CANONICAL_UNREACHABLE'
+refuse "no-DB isolation: the gate did not treat the canonical path as the authorized DB socket" \
+    "$(grep -F 'test database:' "$work/gate.out" || true)" \
+    'test database:'
+echo "ok   no-DB socket exemption isolation passed (canonical path masked, scenario unreachable)"
 
 echo "gate: all cases pass"

@@ -203,7 +203,6 @@ struct HerdrCoreConfig {
     program: String,
     session: String,
     waits: (Duration, Duration),
-    runtime_base: Option<PathBuf>,
     host_env: TerminalHostEnv,
     beneath: Option<crate::beneath::Beneath>,
 }
@@ -247,12 +246,16 @@ impl HerdrCoreHost {
                 program: program.to_string(),
                 session: session.to_string(),
                 waits: (HANGUP_WAIT, KILL_WAIT),
-                runtime_base: None,
                 host_env,
                 beneath: None,
             }),
             events: Arc::new(EventState::default()),
         };
+        // Validate the EFFECTIVE socket paths at construction. `runtime_base`
+        // is part of `TerminalHostEnv`, so the short scratch base a caller
+        // supplies is already in force here; a deep `HOME` with no short
+        // runtime base (or an over-long `runtime_base` itself) fails cleanly
+        // instead of aborting later inside the spawned daemon.
         let _ = host.core_paths()?;
         Ok(host)
     }
@@ -268,13 +271,6 @@ impl HerdrCoreHost {
     #[must_use]
     pub fn with_terminate_waits(mut self, hangup: Duration, kill: Duration) -> Self {
         self.core.waits = (hangup, kill);
-        self
-    }
-
-    /// Stores host state and `herdr-core` sockets/state under `base` (for isolated tests).
-    #[must_use]
-    pub fn with_runtime_under(mut self, base: PathBuf) -> Self {
-        self.core.runtime_base = Some(base);
         self
     }
 
@@ -316,7 +312,21 @@ impl HerdrCoreHost {
     }
 
     fn core_paths(&self) -> Result<CorePaths, TerminalError> {
-        let paths = if let Some(base) = &self.core.runtime_base {
+        // An explicit runtime base must be absolute. An empty `PathBuf`
+        // (`PathBuf::new()`) or a relative path would be resolved against the
+        // spawned daemon's working directory, so the socket tree could land
+        // outside the short, controlled base the caller chose (and a deep
+        // relative base could still trip sun_path). Reject both eagerly at
+        // construction, for the single host and every pool shard.
+        if let Some(base) = &self.core.host_env.runtime_base
+            && !base.is_absolute()
+        {
+            return Err(TerminalError(format!(
+                "herdr-core runtime_base must be an absolute path, got {}",
+                base.display()
+            )));
+        }
+        let paths = if let Some(base) = &self.core.host_env.runtime_base {
             let state = base.join("hcs").join("herdr-core").join(&self.core.session);
             let config = base.join("hcc").join("herdr-core").join("config.toml");
             let runtime = base.join("hcr");
@@ -388,6 +398,7 @@ impl HerdrCoreHost {
     fn state_levels(&self) -> Result<(PathBuf, PathBuf, PathBuf), TerminalError> {
         let base = self
             .core
+            .host_env
             .runtime_base
             .clone()
             .or_else(|| {
@@ -447,7 +458,7 @@ impl HerdrCoreHost {
         let mut command = Command::new(&self.core.program);
         command.args(arguments);
         remove_scrubbed_env(&mut command, &self.core.host_env);
-        if let Some(base) = &self.core.runtime_base {
+        if let Some(base) = &self.core.host_env.runtime_base {
             command
                 .env("XDG_RUNTIME_DIR", &paths.runtime)
                 .env("XDG_STATE_HOME", base.join("hcs"))
@@ -1394,17 +1405,6 @@ impl HerdrPool {
         self
     }
 
-    /// Route every shard's runtime state, records, and server configs beneath `base`.
-    #[must_use]
-    pub fn with_runtime_under(mut self, base: &Path) -> Self {
-        self.shards = self
-            .shards
-            .into_iter()
-            .map(|shard| shard.with_runtime_under(base.to_path_buf()))
-            .collect();
-        self
-    }
-
     /// Number of shards in this pool.
     #[must_use]
     pub fn shard_count(&self) -> usize {
@@ -1953,16 +1953,114 @@ mod tests {
 
     #[test]
     fn valid_sessions_and_socket_bounds_are_enforced() {
-        let env = crate::TerminalHostEnv::default();
+        let env = crate::TerminalHostEnv {
+            runtime_base: Some(PathBuf::from("/tmp/hc")),
+            ..crate::TerminalHostEnv::default()
+        };
         assert!(HerdrCoreHost::on_session("spawn-hc", "default", env.clone()).is_err());
         assert!(HerdrCoreHost::on_session("spawn-hc", "a/b", env.clone()).is_err());
-        let host = HerdrCoreHost::on_session("spawn-hc", "spawn-hc-test", env)
-            .unwrap()
-            .with_runtime_under(PathBuf::from("/tmp/hc"));
+        let host = HerdrCoreHost::on_session("spawn-hc", "spawn-hc-test", env).unwrap();
         let paths = host.core_paths().unwrap();
         assert!(paths.socket.ends_with("hcr/spawn-hc-test.sock"));
         assert!(paths.state.ends_with("hcs/herdr-core/spawn-hc-test"));
         assert!(paths.config.ends_with("hcc/herdr-core/config.toml"));
+    }
+
+    /// Regression for the N252 L1 gate spill (`gate-c4315dd69608-y7rj04cz`):
+    /// a deep `HOME` (the gate's per-job home under
+    /// `/data01/spawn-node/l1/spawn-node/gate/<job>.<epoch>/h`) with
+    /// `XDG_RUNTIME_DIR` unset and a fresh sandbox `/run` made the
+    /// `$HOME/.local/state/herdr-core/<session>/<session>.holder.<id>.sock`
+    /// path exceed Linux's 107-byte `sun_path`, and `on_session` validated
+    /// that HOME-derived path BEFORE callers could redirect the runtime base.
+    /// `runtime_base` now travels inside [`TerminalHostEnv`], so the short
+    /// base is in force at construction for both a single host and a pool.
+    #[test]
+    fn runtime_base_in_env_beats_a_deep_home_and_is_validated_eagerly() {
+        let long_home = PathBuf::from(
+            "/data01/spawn-node/l1/spawn-node/gate/gate-c4315dd69608-y7rj04cz.3/home-xxxxxxxxxxxxxxxx",
+        );
+        assert!(
+            long_home.as_os_str().len() >= 80,
+            "the fixture home must stay in the 80+ byte deep-path class"
+        );
+        let short_base = PathBuf::from("/tmp/hc-uds-fix");
+        let env = crate::TerminalHostEnv {
+            home: Some(long_home),
+            xdg_state_home: None,
+            xdg_config_home: None,
+            xdg_runtime_dir: None,
+            runtime_base: Some(short_base),
+            scrubbed_env_keys: Vec::new(),
+        };
+
+        let host = HerdrCoreHost::on_session("spawn-hc", "hc-uds-long-home", env.clone())
+            .expect("a short runtime_base makes the deep HOME irrelevant");
+        let paths = host.core_paths().expect("core paths");
+        let longest_holder = paths.holder_socket.as_os_str().len() + 1 + HOLDER_ID;
+        assert!(
+            longest_holder <= MAX_SOCKET_PATH,
+            "short runtime base must keep the holder socket within sun_path: {longest_holder}"
+        );
+
+        let pool = HerdrPool::on_core_session("spawn-hc", "hc-uds-pool", 2, &env)
+            .expect("the pool constructs every shard with the same effective short paths");
+        assert_eq!(pool.shard_count(), 2);
+
+        // An over-long runtime_base is itself rejected at construction, with
+        // the 107-byte socket-path error, for the host and for the pool.
+        let deep_base = PathBuf::from(format!("/data01/tmp/uds-socket-limit/{}", "d".repeat(72)));
+        assert!(
+            deep_base.as_os_str().len() > 90,
+            "the over-long fixture base must exceed 90 bytes"
+        );
+        let deep_env = crate::TerminalHostEnv {
+            runtime_base: Some(deep_base),
+            ..crate::TerminalHostEnv::default()
+        };
+        let Err(host_err) = HerdrCoreHost::on_session("spawn-hc", "hc", deep_env.clone()) else {
+            panic!("an over-long runtime_base must fail at on_session");
+        };
+        assert!(
+            host_err.0.contains("exceeds 107 bytes"),
+            "unexpected host error: {}",
+            host_err.0
+        );
+        let Err(pool_err) = HerdrPool::on_core_session("spawn-hc", "hc", 1, &deep_env) else {
+            panic!("an over-long runtime_base must fail at on_core_session");
+        };
+        assert!(
+            pool_err.0.contains("exceeds 107 bytes"),
+            "unexpected pool error: {}",
+            pool_err.0
+        );
+
+        // An empty base (`PathBuf::new()`) and a relative base are rejected
+        // eagerly as non-absolute, at BOTH construction entry points: the
+        // single host's `on_session` and the pool's `on_core_session` (which
+        // builds every shard through `on_session`).
+        for bad_base in [PathBuf::new(), PathBuf::from("relative/hc")] {
+            let bad_env = crate::TerminalHostEnv {
+                runtime_base: Some(bad_base.clone()),
+                ..crate::TerminalHostEnv::default()
+            };
+            let Err(host_err) = HerdrCoreHost::on_session("spawn-hc", "hc", bad_env.clone()) else {
+                panic!("a non-absolute runtime_base {bad_base:?} must fail at on_session");
+            };
+            assert!(
+                host_err.0.contains("runtime_base must be an absolute path"),
+                "unexpected host error for {bad_base:?}: {}",
+                host_err.0
+            );
+            let Err(pool_err) = HerdrPool::on_core_session("spawn-hc", "hc", 1, &bad_env) else {
+                panic!("a non-absolute runtime_base {bad_base:?} must fail at on_core_session");
+            };
+            assert!(
+                pool_err.0.contains("runtime_base must be an absolute path"),
+                "unexpected pool error for {bad_base:?}: {}",
+                pool_err.0
+            );
+        }
     }
 
     struct TempDirGuard(PathBuf);
@@ -2119,14 +2217,16 @@ mod tests {
     #[test]
     fn two_owners_sharing_spawn_exec_name_never_cross_read_or_collide() {
         let base = mock_base("owners");
-        let host_a =
-            HerdrCoreHost::on_session("spawn-hc", "owner-a", crate::TerminalHostEnv::default())
-                .expect("host a")
-                .with_runtime_under(base.0.clone());
-        let host_b =
-            HerdrCoreHost::on_session("spawn-hc", "owner-b", crate::TerminalHostEnv::default())
-                .expect("host b")
-                .with_runtime_under(base.0.clone());
+        let env_a = crate::TerminalHostEnv {
+            runtime_base: Some(base.0.clone()),
+            ..crate::TerminalHostEnv::default()
+        };
+        let env_b = crate::TerminalHostEnv {
+            runtime_base: Some(base.0.clone()),
+            ..crate::TerminalHostEnv::default()
+        };
+        let host_a = HerdrCoreHost::on_session("spawn-hc", "owner-a", env_a).expect("host a");
+        let host_b = HerdrCoreHost::on_session("spawn-hc", "owner-b", env_b).expect("host b");
 
         let spec_a = MockServerSpec {
             owner: "owner-a".to_string(),
@@ -2178,10 +2278,11 @@ mod tests {
     #[test]
     fn mismatched_owner_label_refuses_and_send_key_chords_enforces_cas() {
         let base = mock_base("cas");
-        let host =
-            HerdrCoreHost::on_session("spawn-hc", "owner-a", crate::TerminalHostEnv::default())
-                .expect("host")
-                .with_runtime_under(base.0.clone());
+        let env = crate::TerminalHostEnv {
+            runtime_base: Some(base.0.clone()),
+            ..crate::TerminalHostEnv::default()
+        };
+        let host = HerdrCoreHost::on_session("spawn-hc", "owner-a", env).expect("host");
         let sock = host.core_paths().expect("paths").socket;
         let paint_vt = Arc::new(Mutex::new(
             "\x1b[H\x1b[2JSelect?\r\n  \x1b[0;7m1. Allow\x1b[0m\r\n  2. Deny\r\n\x1b[2;3H\x1b[?9001l".to_string(),
