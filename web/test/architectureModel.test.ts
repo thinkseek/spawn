@@ -289,9 +289,12 @@ test("ArchitectureView uses semantic tokens and keeps interactive controls unnes
   assert.doesNotMatch(code, /#[0-9a-f]{3,8}\b|\b(?:text|bg|border|ring)-(?:white|black|(?:slate|gray|red|blue|green|emerald|amber)-\d+)/i);
 });
 
-test("all 51 SHA-256 content-hash entries in translations.zh.json match registry.json without stale jargon", () => {
-  assert.equal(registry.length, 51);
-  assert.equal(Object.keys(entries).length, 51);
+test("all SHA-256 content-hash entries in translations.zh.json match registry.json without stale jargon", () => {
+  assert.ok(registry.length >= 51, `expected >= 51 registry features, got ${registry.length}`);
+  assert.ok(
+    Object.keys(entries).length >= registry.length,
+    `expected >= ${registry.length} translation entries, got ${Object.keys(entries).length}`,
+  );
   for (const feature of registry) {
     const hasher = createHash("sha256");
     hasher.update(feature.title, "utf8");

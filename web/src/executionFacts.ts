@@ -25,10 +25,11 @@ const FIELD = {
   cause: { zh: "原因", en: "Cause" },
 } as const;
 
-/** The header's line: "claude · running 12m", or "claude · exited 0 · 3m ·
+/** The header's line: "<engine> · running 12m", or "<engine> · exited 0 · 3m ·
  * stopped". `now` is the clock a running one is measured to. */
 export function executionLine(execution: Execution, now: number, locale: Locale = "en"): string[] {
-  const parts: string[] = [execution.engine || WORDS.execution[locale]];
+  const engine = execution.engine?.trim() ?? "";
+  const parts: string[] = [engine || WORDS.execution[locale]];
   if (execution.ended_at_ms === null) {
     parts.push(`${WORDS.running[locale]} ${formatDuration(now - execution.started_at_ms)}`);
   } else {
@@ -48,10 +49,11 @@ export function executionFields(
   now: number,
   locale: Locale = "en",
 ): Array<[string, string]> {
+  const engine = execution.engine?.trim() ?? "";
   const running = execution.ended_at_ms === null;
   const fields: Array<[string, string]> = [
     [FIELD.execution[locale], execution.execution_id],
-    [FIELD.engine[locale], execution.engine || "—"],
+    [FIELD.engine[locale], engine || "—"],
     [
       FIELD.started[locale],
       `${relativeTime(execution.started_at_ms, locale, now)} · ${clockTime(execution.started_at_ms)}`,

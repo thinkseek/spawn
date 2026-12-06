@@ -118,10 +118,10 @@ export function memoryBar(memory: Memory): { tone: MemoryTone; scale: number } {
 
 // What uses the disk, as `/api/fleet`'s `health.storage` reports it
 // (docs/storage.md, "What uses the disk"): the transcript archive (kept
-// whole, so the one steady grower), Claude Code's own transcripts, the
+// whole, so the one steady grower), agent CLI transcripts, the
 // workspaces, the database (with its event log's bytes) and the test
 // databases the server is given, with their schemas (objective 074); what the archive grows by a day, what
-// every grower that persists (the archive, Claude Code's transcripts, the
+// every grower that persists (the archive, agent transcripts, the
 // database) grows by, and how long the free space lasts at their sum
 // (objective 085). The sizes are read at most every
 // 10 minutes (`read_at_ms`); the free space at each request.
@@ -172,7 +172,7 @@ export interface Storage {
   read_at_ms: number | null;
   /** `<root>/.transcripts`; null without a workspace root. */
   archive: StoragePlace | null;
-  /** Claude Code's projects directory, with the count of the newest sample
+  /** Agent CLI projects directory, with the count of the newest sample
    * at least an hour old (`before`), null without one. */
   projects: (StoragePlace & { before: number | null }) | null;
   /** Everything under the root outside the archive and shared cache; null without a root. */
@@ -609,7 +609,7 @@ export interface StorageRow {
   name: string;
   size: string;
   note: string;
-  /** A grower's row (the archive, Claude Code's transcripts, the database,
+  /** A grower's row (the archive, agent transcripts, the database,
    * objective 098): the local date and time its own growth is first
    * measured, while that growth is null and the moment is after the sizes'
    * read; else null (and always null for a row with no growth part). */
@@ -618,8 +618,8 @@ export interface StorageRow {
 
 export interface StorageView {
   rows: StorageRow[];
-  /** "about <days> days at the growth of the archive, Claude Code's
-   * transcripts, the database and the session backups" when the session
+  /** "about <days> days at the growth of the archive, agent transcripts,
+   * the database and the session backups" when the session
    * backups are counted (objective 097), "... transcripts and the database"
    * when they are not (or from an older server); null without days left. */
   lasts: string | null;
@@ -673,7 +673,7 @@ export function storageView(value: unknown): StorageView {
       measured_from: lineFrom("archive"),
     },
     {
-      name: "Claude Code transcripts",
+      name: "Agent transcripts",
       size: storageSize(projects?.bytes),
       note:
         files === null
@@ -715,8 +715,8 @@ export function storageView(value: unknown): StorageView {
       days === null
         ? null
         : backups
-          ? `about ${count(days)} days at the growth of the archive, Claude Code's transcripts, the database and the session backups`
-          : `about ${count(days)} days at the growth of the archive, Claude Code's transcripts and the database`,
+          ? `about ${count(days)} days at the growth of the archive, agent transcripts, the database and the session backups`
+          : `about ${count(days)} days at the growth of the archive, agent transcripts and the database`,
     lasts_note: excluded ? "session backups are not counted" : null,
     measured_from: measuredFrom,
     lasts_from: lastsFrom,

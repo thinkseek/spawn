@@ -54,3 +54,18 @@ test("the header line and the fields read in Chinese when the page is zh", () =>
   assert.match(fields.get("开始") ?? "", /^1小时前 · \d\d:\d\d:\d\d$/);
   assert.equal(fields.get("已运行"), "1h 30m");
 });
+
+test("Issue #383: multi-engine executions and blank engine fallbacks stay neutral", () => {
+  for (const engine of ["claude", "agy", "codex", "gemini", "opencode"]) {
+    assert.deepEqual(executionLine(execution({ engine }), NOW, "en"), [engine, "running 1h 30m"]);
+    assert.deepEqual(executionLine(execution({ engine }), NOW, "zh"), [engine, "运行中 1h 30m"]);
+    const fields = new Map(executionFields(execution({ engine }), NOW, "en"));
+    assert.equal(fields.get("Engine"), engine);
+  }
+  for (const blank of ["", "   "]) {
+    assert.deepEqual(executionLine(execution({ engine: blank }), NOW, "en"), ["execution", "running 1h 30m"]);
+    assert.deepEqual(executionLine(execution({ engine: blank }), NOW, "zh"), ["执行", "运行中 1h 30m"]);
+    assert.equal(new Map(executionFields(execution({ engine: blank }), NOW, "en")).get("Engine"), "—");
+    assert.equal(new Map(executionFields(execution({ engine: blank }), NOW, "zh")).get("引擎"), "—");
+  }
+});

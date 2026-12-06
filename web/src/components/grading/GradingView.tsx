@@ -18,7 +18,7 @@ import {
 } from "../../episodes.ts";
 import { fetchGrading, peekGrading } from "../../gradingApi";
 import type { GradingCatalog, GradingPreset, TopDownTierGroup, TopDownTierId } from "../../grading.ts";
-import { gradeTone, groupByTopDownTier, presetStateTone } from "../../grading.ts";
+import { gradeTone, groupByTopDownTier, presetEngineModelLabel, presetStateTone } from "../../grading.ts";
 import type { Locale } from "../../i18n.ts";
 import { hashFor } from "../../navigation.ts";
 import { Badge } from "../ui/badge";
@@ -268,7 +268,7 @@ function PresetRow({
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-muted-foreground">
           <span className="min-w-0 truncate font-mono text-foreground/90">
-            {preset.engine_label}/{preset.model_label}
+            {presetEngineModelLabel(preset)}
           </span>
           <span aria-hidden="true">·</span>
           <span className="font-mono">{preset.profile}</span>

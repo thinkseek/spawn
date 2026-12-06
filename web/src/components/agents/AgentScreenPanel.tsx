@@ -845,7 +845,7 @@ export function AgentScreenPanel({
           );
         })()}
 
-        <div className="relative min-h-0 flex-1">
+        <div className="relative min-h-[200px] flex-1 md:min-h-[240px]">
           {/* Snapshot underlay — and the active Direct Keyboard surface
               (R2 P1-1/P1-2): while Direct Keyboard is on the xterm layer is
               unmounted and this guarded snapshot group is the sole screen and

@@ -405,7 +405,7 @@ function assertWidthGeometry(geo, where, { mode, mobile }) {
   assert.equal(geo.rows, "32", `${where}: the PTY grid stays 32 rows regardless of width mode`);
   assert.equal(geo.live, "1", `${where}: the host is marked live`);
   assert.equal(geo.overflowX, "auto", `${where}: host overflow-x is auto`);
-  assert.equal(geo.overflowY, "hidden", `${where}: host overflow-y is hidden`);
+  assert.equal(geo.overflowY, "auto", `${where}: host overflow-y is auto`);
   assert.equal(geo.minWidth, "0px", `${where}: host min-width is 0`);
   assert.equal(geo.maxWidth, "100%", `${where}: host max-width is 100%`);
   assert.match(geo.actionsClass, /min-w-0/, `${where}: toolbar actions carry min-w-0`);
@@ -496,11 +496,11 @@ async function runJUi09ObserveHappy(page, mobile) {
     "every upgrade accepted with the exact spawn-terminal.v1 subprotocol",
   );
 
-  // 2b. P2-2 wire contract: the ticket POST is query-free, sends Accept:
-  //     application/json and NO Content-Type (no body), and the WS offer is
-  //     the exact two-entry list (stable subprotocol + ticket entry). The
-  //     ticket envelope's `protocol` is the `spawn-attach-ticket` kind,
-  //     distinct from the echoed WS subprotocol.
+  // 2b. P2-2 + #558 wire contract: the ticket POST is query-free, sends Accept:
+  //     application/json, and for an operator + controllable carrier sends
+  //     the strict `{"mode":"interactive"}` JSON body (the fixture server
+  //     downgrades the ticket to `mode:"observe"`), and the WS offer is the
+  //     exact two-entry list (stable subprotocol + ticket entry).
   const ticketPosts = server.find(/\/attach-ticket$/, "POST");
   assert.equal(ticketPosts.length, 1, "exactly one ticket POST before the drain");
   const firstTicketPost = ticketPosts[0];
@@ -512,8 +512,13 @@ async function runJUi09ObserveHappy(page, mobile) {
   );
   assert.equal(
     firstTicketPost.headers["content-type"],
-    undefined,
-    "the ticket POST has no body and therefore no Content-Type header",
+    "application/json",
+    "an operator ticket POST for a controllable terminal carries application/json",
+  );
+  assert.deepEqual(
+    firstTicketPost.body,
+    { mode: "interactive" },
+    "the ticket POST body strictly requests interactive mode",
   );
   assert.equal(server.attach.tickets.length, 1, "the fixture minted one ticket");
   const firstTicket = server.attach.tickets[0];
@@ -1014,7 +1019,16 @@ async function runJUi09ObserveForbidden(page) {
     /application\/json/,
     `the forbidden ticket POST Accepts application/json: ${JSON.stringify(forbiddenPost.headers)}`,
   );
-  assert.equal(forbiddenPost.headers["content-type"], undefined, "the forbidden ticket POST carries no Content-Type");
+  assert.equal(
+    forbiddenPost.headers["content-type"],
+    "application/json",
+    "the operator ticket POST carries application/json",
+  );
+  assert.deepEqual(
+    forbiddenPost.body,
+    { mode: "interactive" },
+    "the ticket POST body strictly requests interactive mode",
+  );
   assert.equal(server.attach.tickets.length, 0, "the 403 ticket route never mints a ticket");
   assert.equal(server.attach.upgrades.length, 0, "no WebSocket upgrade is attempted after a 403 ticket");
   assert.deepEqual(server.attach.violations, [], "the attach simulator recorded no protocol violations");

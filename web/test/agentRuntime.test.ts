@@ -1656,6 +1656,64 @@ test("observability formatters describe all AgentHealth, SessionDiscoveryStatus,
   assert.equal(formattedTool.tone, "info");
   assert.match(formattedTool.badge, /Bash/);
   assert.equal(formattedTool.text, "cargo test -p spawn-core");
+
+  for (const [engine, format] of [
+    ["claude", "claude_jsonl"],
+    ["agy", "agy_full_jsonl"],
+    ["codex", "codex_rollout_jsonl"],
+    ["gemini", "generic_jsonl"],
+    ["opencode", "opencode_jsonl"],
+  ] as const) {
+    const parsed = parseFusedEventsReport(
+      makeSampleEventsReport({
+        engine,
+        session: {
+          path: `/tmp/${engine}/session.jsonl`,
+          format,
+          method: "driver_hint",
+          confidence: "matched_metadata",
+          native_session_id: `sess-${engine}`,
+          cwd: "/repo",
+        },
+        events: [
+          {
+            canonical_key: `meta:${engine}`,
+            timestamp_ms: 1_700_000_000_000,
+            fidelity: "session_enriched",
+            origins: ["native_session"],
+            kind: {
+              kind: "session_meta",
+              engine,
+              cli_version: "1.0.0",
+              cwd: "/repo",
+              model: `${engine}-model`,
+            },
+            session_id: `sess-${engine}`,
+            terminal_address: "t1",
+          },
+        ],
+        count: 1,
+      }),
+    );
+    assert.equal(parsed.engine, engine);
+    assert.equal(parsed.session?.format, format);
+    const metaView = describeFusedEvent(parsed.events[0], "en");
+    assert.equal(metaView.text, `${engine} · ${engine}-model · 1.0.0`);
+  }
+
+  const nullMeta = describeFusedEvent(
+    {
+      canonical_key: "meta:unknown",
+      timestamp_ms: null,
+      fidelity: "screen_only",
+      origins: ["herdr_pty"],
+      kind: { kind: "session_meta", engine: null, cli_version: null, cwd: null, model: null },
+      session_id: null,
+      terminal_address: "t1",
+    },
+    "en",
+  );
+  assert.equal(nullMeta.text, "Session metadata");
 });
 
 function makeSampleQueueItem(overrides: Partial<AgentQueueItem> = {}): AgentQueueItem {

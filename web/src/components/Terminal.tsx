@@ -105,7 +105,7 @@ export function WidthModeToggle({
   );
 }
 
-/** Light emphasis for Claude Code's screen-reader transcript. */
+/** Light emphasis for agent screen-reader transcripts. */
 function lineClass(line: string): string {
   if (/^you: /.test(line)) return "text-foreground font-semibold";
   if (/^tool: /.test(line)) return "text-info";

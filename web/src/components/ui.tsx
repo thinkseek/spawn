@@ -119,18 +119,25 @@ export function Eyebrow({
 export function PageHeader({
   title,
   repeatsNav = false,
+  leading,
   children,
 }: {
   title: ReactNode;
   /** The title only repeats the page's nav label: below `md` the mobile
    * header already says it, so it is not said twice. */
   repeatsNav?: boolean;
+  /** Primary controls anchored on the leading side so late-arriving
+   * trailing status pills cannot shift them horizontally. */
+  leading?: ReactNode;
   children?: ReactNode;
 }) {
   return (
     <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-surface-border bg-page-canvas px-4 py-2 sm:px-5">
       <div className={cx("min-w-0 items-center gap-2.5", repeatsNav ? "hidden md:flex" : "flex")}>{title}</div>
-      <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">{children}</div>
+      {leading}
+      <div className={cx("flex min-w-0 flex-wrap items-center gap-2", leading ? "md:ml-auto" : "ml-auto")}>
+        {children}
+      </div>
     </header>
   );
 }

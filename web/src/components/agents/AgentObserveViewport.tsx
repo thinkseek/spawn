@@ -227,6 +227,9 @@ export function AgentObserveViewport({
     let activeSession: ViewSession | null = null;
     let sessionSeq = 0;
     let readyCount = 0;
+    // Confirmed by the server's `ready.mode`; starts at the optimistic boot
+    // guess and flips cleanly if the server downgrades to `"observe"`.
+    let sessionInteractive = interactive;
     // The interactive grid currently applied to the active xterm + controller.
     let appliedGrid: InteractiveGrid | null = null;
 
@@ -331,7 +334,7 @@ export function AgentObserveViewport({
     };
 
     const applyCurrentFont = (): void => {
-      if (interactive) applyInteractiveGrid();
+      if (sessionInteractive) applyInteractiveGrid();
       else applyObserveFont();
     };
     applyFontRef.current = applyCurrentFont;
@@ -516,6 +519,13 @@ export function AgentObserveViewport({
           onReady: (message: AttachReadyMessage) => {
             if (disposed) return;
             readyCount += 1;
+            const confirmedInteractive = message.mode === "interactive";
+            sessionInteractive = confirmedInteractive;
+            host.dataset.interactive = confirmedInteractive ? "true" : "false";
+            if (!confirmedInteractive) {
+              appliedGrid = null;
+              clearGridDebounce();
+            }
             colsRef.current = message.cols;
             rowsRef.current = message.rows;
             host.dataset.xtermCols = String(message.cols);
@@ -524,12 +534,24 @@ export function AgentObserveViewport({
             if (readyCount === 1) {
               const session = activeSession;
               if (!session) return;
-              // Clear boot artifacts, then apply the real grid AFTER any
-              // queued output via the FIFO (ready is the first frame).
-              session.term.reset();
-              session.writer.enqueueSize(message.cols, message.rows, (c, r) => {
-                if (activeSession === session && !disposed) session.term.resize(c, r);
-              });
+              if (interactive && !confirmedInteractive) {
+                // Server downgraded the optimistic interactive boot to observe:
+                // replace the boot session with a clean passive observe terminal
+                // at the server's authoritative cols×rows.
+                teardownSession(session);
+                host.replaceChildren();
+                activeSession = createSession(message.cols, message.rows, {
+                  interactive: false,
+                  fontSize: FIT_FONT_MAX_PX,
+                });
+              } else {
+                // Clear boot artifacts, then apply the real grid AFTER any
+                // queued output via the FIFO (ready is the first frame).
+                session.term.reset();
+                session.writer.enqueueSize(message.cols, message.rows, (c, r) => {
+                  if (activeSession === session && !disposed) session.term.resize(c, r);
+                });
+              }
             } else {
               // Reconnect ready: isolate WriteBuffer/credit state with a
               // FRESH Terminal at the new dims. Dispose the old session and
@@ -537,7 +559,7 @@ export function AgentObserveViewport({
               const old = activeSession;
               if (old) teardownSession(old);
               host.replaceChildren();
-              const fresh = interactive
+              const fresh = confirmedInteractive
                 ? createSession(appliedGrid?.cols ?? message.cols, appliedGrid?.rows ?? message.rows, {
                     interactive: true,
                     fontSize: appliedGrid?.fontSize ?? INTERACTIVE_FONT_FALLBACK,
@@ -547,7 +569,7 @@ export function AgentObserveViewport({
                     fontSize: FIT_FONT_MAX_PX,
                   });
               activeSession = fresh;
-              if (interactive) {
+              if (confirmedInteractive) {
                 appliedGrid = computeInteractiveGrid({
                   widthPx: host.clientWidth,
                   heightPx: host.clientHeight,
@@ -616,7 +638,7 @@ export function AgentObserveViewport({
 
         resizeObserver = new ResizeObserver(() => {
           if (disposed) return;
-          if (!interactive) {
+          if (!sessionInteractive) {
             applyCurrentFont();
             return;
           }
@@ -625,7 +647,7 @@ export function AgentObserveViewport({
           clearGridDebounce();
           gridDebounceTimer = window.setTimeout(() => {
             gridDebounceTimer = null;
-            if (disposed) return;
+            if (disposed || !sessionInteractive) return;
             applyInteractiveGrid();
           }, GRID_RESIZE_DEBOUNCE_MS);
         });
