@@ -10,7 +10,10 @@ After=network-online.target
 # unit stays stopped, and `systemctl --user status spawn-jev-relay` says why.
 # A file that is there but empty or unreadable makes the relay exit with 78
 # (it logs why): not retried either. spawn-jev-relay.path (enabled beside
-# this unit) starts it again when Keep writes the file (objective 201 R4).
+# this unit) watches the delivery and triggers spawn-jev-relay-reload.service,
+# which restarts this unit whenever Keep writes or rotates the file
+# (objective 201 R4; issue #347: a direct path->service start is a no-op
+# while this relay runs, so the restart oneshot is what loads a rotated key).
 LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key
 RestartPreventExitStatus=243 78
 # The hosted API through the Mac host's proxy, as installed live (objective

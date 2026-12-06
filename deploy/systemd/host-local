@@ -27,3 +27,19 @@ spawn-node-gateway.socket.d/50-listen.conf
 # when a verified release stages both feature-coverage.json and registry.json.
 spawn-serve.service.d/50-feature-coverage-snapshot.conf
 spawn-core.service.d/50-feature-coverage-snapshot.conf
+
+# Issue #348 (2026-12-06): host-local PG17 client bin overrides for the six
+# backup verify/drill units. The shipped units run deploy/backup/pg-client-check.sh
+# as ExecStartPre and auto-discover /usr/lib/postgresql/<major>/bin and
+# /usr/pgsql-<major>/bin (newest major, floor 17); a drop-in is needed only
+# when the PG17 client lives outside those layouts (e.g. a versioned toolchain
+# dir). Each listed drop-in sets Environment=SPAWN_BACKUP_PG_BIN=<pg17-bin-dir>,
+# which both the gate and the Rust `spawn backup` pg_tool honor. The drop-ins
+# are this host's own and sync-units never changes them; the recipe is in
+# deploy/backup/README.md ("PG client version gate").
+spawn-backup-verify.service.d/50-pg17-client.conf
+spawn-backup-restore-drill.service.d/50-pg17-client.conf
+spawn-backup-restore-drill-controllers.service.d/50-pg17-client.conf
+spawn-backup-restore-drill-missions.service.d/50-pg17-client.conf
+spawn-backup-restore-drill-sync.service.d/50-pg17-client.conf
+spawn-backup-restore-drill-transcripts.service.d/50-pg17-client.conf

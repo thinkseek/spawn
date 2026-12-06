@@ -338,6 +338,57 @@ use, but nothing runs them on a schedule any more (running both would write
 the same tiers twice). The pre-existing `postgres/monthly/` objects still
 expire under their old rule and no new ones are written.
 
+## Unit runtime contract: PG17 client gate, disk scratch and memory (issue #348)
+
+The six verify/drill units (`spawn-backup-verify.service` and the five
+`spawn-backup-restore-drill{,-controllers,-missions,-sync,-transcripts}.service`)
+carry the 2026-11-30 VM backup fixes measured on the N252/gcp-edge hosts and
+moved into the repository:
+
+- **PG client major-version gate.** Each unit runs
+  `deploy/backup/pg-client-check.sh` as `ExecStartPre` before
+  `spawn backup verify|restore-drill`. The gate resolves the client bin
+  directory from `SPAWN_BACKUP_PG_BIN` (the same directory the Rust backup
+  uses for `pg_dump`/`pg_restore`/`psql`), then the newest versioned distro
+  directory (`/usr/lib/postgresql/<major>/bin`, `/usr/pgsql-<major>/bin`,
+  highest major wins), then `pg_dump` on `PATH`; it parses each tool's
+  `--version` and requires major `>= SPAWN_BACKUP_PG_MIN_MAJOR` (default
+  **17**, the PG17 client compatibility floor for the PG17 live/drill
+  servers). A missing or older client exits **2** with an actionable message
+  (install `postgresql-client-17` from the PGDG repo or set
+  `SPAWN_BACKUP_PG_BIN`); exit 2 is already in every unit's
+  `RestartPreventExitStatus`, so a bad client never retries. The container
+  drill uses a same-version container client and is unaffected. The gate
+  script lives in the deployed controller tree
+  (`~/.local/share/spawn-rsi/controllers/spawn/deploy/backup/...`), the same
+  convention `spawn-credential-health.service` uses for its script; a deploy
+  (`deploy/deploy.sh` -> `sync-units.sh`) puts the new units and script in
+  place together. `deploy/backup/test-pg-client-check.sh` covers the version
+  parse, the `>=17` floor, the min-major override, missing tools and the
+  versioned-directory discovery with fake clients.
+- **Disk-backed scratch.** Each unit sets `Environment=TMPDIR=/data/tmp` so
+  child temp files do not land on the RAM-backed `/tmp` tmpfs (which also
+  competes with the unit's memory cap); the drills' own scratch root is
+  `/data/tmp`, and the transcripts/sync drills enforce the 40 GB free floor
+  on that file system.
+- **Memory cap.** `MemoryMax=2G` (raised from `1G`) for the PG17 client
+  tools and the bundle fetch/decrypt/unpack working set.
+
+A PG17 client installed outside the discovered layouts is a genuinely
+host-local configuration: add a drop-in for each unit that runs on the host,
+for example `~/.config/systemd/user/spawn-backup-verify.service.d/50-pg17-client.conf`:
+
+```ini
+[Service]
+Environment=SPAWN_BACKUP_PG_BIN=/path/to/pg17/bin
+```
+
+and list the drop-in names in `deploy/systemd/host-local` (the manifest
+`deploy/sync-units.sh` reads; the six conventional
+`spawn-backup-*.service.d/50-pg17-client.conf` names are already listed
+there). The committed units stay unchanged; the gate and the Rust command
+honor the same `SPAWN_BACKUP_PG_BIN` variable.
+
 ## Restore drill
 
 `spawn backup verify` (daily, `spawn-backup-verify.timer`) takes the newest

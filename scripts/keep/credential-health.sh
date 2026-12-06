@@ -5,8 +5,11 @@
 # One level-triggered check, run every 5 minutes by spawn-credential-health.timer, over the rows of
 # credentials.manifest beside it (one per Keep-delivered credential; its header says the fields).
 # It reads only names, modes, sizes, times, unit text, each unit's health URL and its status lines
-# ("<tag>: <code> <ms> <bytes>"). It never opens a credential, an env file or a scanner source:
-# unit text is matched for names (grep -q), never printed.
+# ("<tag>: <code> <ms> <bytes>"), plus the SHA-256 digests of the delivered Keep file and of the
+# credential copy systemd placed in the active unit's credentials directory at its start (issue
+# #347). Credential bytes are read only by sha256sum and are never printed, logged or recorded:
+# fault reasons carry at most a 16-hex digest prefix. It never cats a credential, an env file or a
+# scanner source: unit text is matched for names (grep -q), never printed.
 #
 # Each fault class of a row is ONE owner alert (kind credential_health, subject the row's id, key
 # credential_health:<id>:<class>:<unix time it started>), recorded through the store's owner-only
@@ -16,9 +19,15 @@
 #   delivery_missing  /run/keep/<id> absent, empty or not mode 600, once the host has been up longer
 #                     than the boot grace (CH_BOOT_GRACE_S, 900 s): after a reboot Keep re-delivers
 #                     at the owner's login, so a short gap is normal
-#   not_loaded        the delivered file is newer than its unit's start (by > 60 s): the unit holds
-#                     an older delivery (a .path unit starts a stopped unit but never restarts a
-#                     running one; the fix is systemctl --user restart <unit>)
+#   not_loaded        the delivered file's SHA-256 differs from the copy the active unit loaded at
+#                     its start ($CH_CREDENTIALS_ROOT/<unit>/<id>, default
+#                     $XDG_RUNTIME_DIR/credentials or /run/user/<uid>/credentials): the running
+#                     unit holds a pre-rotation key (the spawn-jev-relay.path ->
+#                     spawn-jev-relay-reload.service chain restarts the relay on Keep writes).
+#                     Matching digests stay healthy even when Keep rewrote the same bytes with a
+#                     new mtime. When the loaded copy is not visible (older systemd layout), the
+#                     historical mtime heuristic (delivered mtime > unit start + 60 s) is the
+#                     fallback and its reason says so
 #   service_down      the unit is not active, or its health URL does not answer 200
 #   auth_failure      the running unit's newest status line is 401 or 403 (the provider refused it)
 #   call_failure      the running unit's 3 newest status lines are all non-200 (fewer than 3: none)
@@ -37,7 +46,8 @@
 #                     unit/drop-in is present: asserts zero spawn.env or *DATABASE_URL* references
 #
 # Test seams (scripts/keep/test-credential-health.sh): CH_MANIFEST, CH_KEEP_DIR, CH_LEGACY_FILE and
-# CH_HEALTH_URL (the first row's legacy file and health URL), CH_UNIT_DIR, CH_UPTIME_S,
+# CH_HEALTH_URL (the first row's legacy file and health URL), CH_UNIT_DIR, CH_CREDENTIALS_ROOT (the
+# root of the fake <unit>/<id> loaded-credential copies for the digest check), CH_UPTIME_S,
 # CH_BOOT_GRACE_S, CH_DEPLOY_SYSTEMD_DIR, CH_FAKE_ALERTS (a file standing in for the store: open
 # keys in, records appended). Without CH_FAKE_ALERTS it needs SPAWN_DATABASE_URL.
 #
@@ -65,6 +75,10 @@ controller=$(cd "$here/../.." && pwd)
 manifest=${CH_MANIFEST:-$here/credentials.manifest}
 keep_dir=${CH_KEEP_DIR:-/run/keep}
 unit_dir=${CH_UNIT_DIR:-$HOME/.config/systemd/user}
+# Root of the per-user credentials directories systemd fills from
+# LoadCredential=<id>:<path> at unit start: <root>/<unit>/<id> is the copy
+# the running unit reads via $CREDENTIALS_DIRECTORY. Overridable by tests.
+cred_root=${CH_CREDENTIALS_ROOT:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/credentials}
 grace=${CH_BOOT_GRACE_S:-900}
 deploy_units=${CH_DEPLOY_SYSTEMD_DIR-}
 host_subject=spawn-units
@@ -114,6 +128,24 @@ uptime_s() {
 }
 home_path() { case $1 in "~/"*) printf '%s\n' "$HOME/${1#"~/"}" ;; *) printf '%s\n' "$1" ;; esac; }
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; printf '%s' "${s%"${s##*[![:space:]]}"}"; }
+
+# sha256_hex <path>: the full SHA-256 of a file's bytes. The credential
+# bytes are read only by sha256sum; the hex digest is safe to compare and
+# to show as a short prefix in a fault reason, the value itself never is.
+sha256_hex() { sha256sum -- "$1" 2>/dev/null | awk '{ print $1 }'; }
+
+# loaded_credential_path <unit> <cred-id>: the copy systemd made for a
+# running --user unit's LoadCredential= at its start, at
+# $cred_root/<unit>/<id>. Prints the path only when it is a readable regular
+# non-symlink file; empty when the layout does not expose it (the caller
+# then uses the mtime fallback).
+loaded_credential_path() {
+  local ru=$1 id=$2 p
+  p="$cred_root/$ru/$id"
+  if [ ! -L "$p" ] && [ -f "$p" ] && [ -r "$p" ]; then
+    printf '%s\n' "$p"
+  fi
+}
 
 expand_socket_path() {
   local s=$1 rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
@@ -759,6 +791,7 @@ done < <(systemctl --user list-unit-files --no-legend 'spawn-*' 2>/dev/null | so
 check_row() {
   local id=$1 unit=$2 health_url=$3 tag=$4 legacy=$5 keys=$6 scanner=$7 legacy_raw=${8-}
   local file=$keep_dir/$id in_grace="" up active failed_state code started started_s delivered_s inv newest
+  local loaded digest_mismatch delivered_digest loaded_digest
   local legacy_why="" named="" own u ru unit_type down_msg="" fpath k base
   local -a jsel codes row_units=() down_reasons=()
   if [ ! -f "$file" ] || [ ! -s "$file" ] || [ "$(stat -c %a "$file" 2>/dev/null)" != 600 ]; then
@@ -794,11 +827,37 @@ check_row() {
       fi
 
       if [ "$active" = active ] && [ -s "$file" ]; then
-        started=$(systemctl --user show "$ru" -p ExecMainStartTimestamp --value 2>/dev/null)
-        started_s=$(date -d "$started" +%s 2>/dev/null || echo 0)
-        delivered_s=$(stat -c %Y "$file" 2>/dev/null || echo 0)
-        if [ "$started_s" -gt 0 ] && [ $((delivered_s - started_s)) -gt 60 ]; then
-          fault "$id" not_loaded "$file delivered $((delivered_s - started_s))s after $ru started"
+        # Issue #347: judge whether the running unit actually holds the
+        # delivered key by comparing SHA-256 digests — the delivered
+        # /run/keep/<id> against the copy systemd placed in this unit's
+        # credentials directory at its start. The mtime rule false-alarmed
+        # on a same-bytes rewrite and could not prove the loaded bytes; a
+        # digest mismatch is exactly "the relay still runs the old key".
+        # Only hex digest prefixes reach the alert reason; secret bytes do
+        # not. When the loaded copy is not visible, fall back to the
+        # historical mtime heuristic so older layouts stay covered.
+        loaded=$(loaded_credential_path "$ru" "$id")
+        digest_mismatch=""
+        delivered_digest=""
+        loaded_digest=""
+        if [ -n "$loaded" ]; then
+          delivered_digest=$(sha256_hex "$file")
+          loaded_digest=$(sha256_hex "$loaded")
+          if [ -n "$delivered_digest" ] && [ -n "$loaded_digest" ] &&
+             [ "$delivered_digest" != "$loaded_digest" ]; then
+            digest_mismatch=1
+            fault "$id" not_loaded \
+              "delivered credential digest ${delivered_digest:0:16} differs from the $ru loaded credential digest ${loaded_digest:0:16}: the running unit holds a pre-rotation key; the spawn-jev-relay.path reload chain restarts it on Keep writes"
+          fi
+        fi
+        if [ -z "$digest_mismatch" ] &&
+           { [ -z "$loaded" ] || [ -z "$delivered_digest" ] || [ -z "$loaded_digest" ]; }; then
+          started=$(systemctl --user show "$ru" -p ExecMainStartTimestamp --value 2>/dev/null)
+          started_s=$(date -d "$started" +%s 2>/dev/null || echo 0)
+          delivered_s=$(stat -c %Y "$file" 2>/dev/null || echo 0)
+          if [ "$started_s" -gt 0 ] && [ $((delivered_s - started_s)) -gt 60 ]; then
+            fault "$id" not_loaded "$file delivered $((delivered_s - started_s))s after $ru started (loaded credential digest unavailable; mtime fallback)"
+          fi
         fi
       fi
 

@@ -4,6 +4,9 @@ After=spawn-backup-bundle.service
 
 [Service]
 Type=oneshot
+# Issue #348: PG client major >= 17 gate before the drill (the restore uses
+# pg_restore/psql against the PG17 drill server); exit 2 is no-retry.
+ExecStartPre=%h/.local/share/spawn-rsi/controllers/spawn/deploy/backup/pg-client-check.sh
 ExecStart=%h/.local/share/spawn-rsi/bin/spawn backup restore-drill
 # The bundle's environment, so the drill's records (backup.drilled.transcripts
 # and backup.drilled.missions) go to the store the bundle records go to.
@@ -11,17 +14,23 @@ EnvironmentFile=%h/.local/share/spawn-rsi/spawn.env
 Environment=SPAWN_WORKSPACE_ROOT=%h/.local/share/spawn-rsi/ws
 Environment=PATH=%h/.local/share/spawn-rsi/bin:/usr/local/bin:/usr/bin:/bin
 Environment=no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
+# Issue #348: scratch (including any TMPDIR use by child tools) stays on the
+# disk-backed /data/tmp, never the RAM tmpfs mounted at /tmp.
+Environment=TMPDIR=/data/tmp
 # The scratch directory is made under /data/tmp (the drill's default; never
 # under $HOME, $SPAWN_LIVE or the workspace root) and removed by the drill at
 # the end; a run killed part way leaves it, named spawn-restore-drill-*.
 # A failed drill (exit 1) is the record's and a person's; 2 is a drill that
-# cannot run (settings, the key file, the store): neither is a retry's.
+# cannot run (settings, the key file, the store, the PG client gate): neither
+# is a retry's.
 Restart=on-failure
 RestartSec=1h
 RestartPreventExitStatus=1 2 78 243
 TimeoutStartSec=1h
 # Each bundle of the chain is fetched into memory before it is decrypted and
-# unpacked (a full one ~90 MB); the restored files go to disk.
-MemoryMax=1G
+# unpacked (a full one ~90 MB); the restored files go to disk. The 2026-11-30
+# VM fix raised the cap 1G -> 2G for the PG17 client and the unpack working
+# set.
+MemoryMax=2G
 Nice=15
 IOSchedulingClass=idle

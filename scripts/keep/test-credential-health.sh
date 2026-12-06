@@ -58,6 +58,13 @@ reset() {
   rm -f "$scratch/alerts" "$scratch/home/typesafe.env" "$scratch/units"/*
   printf 'made-up-test-value' >"$scratch/keep/typesafe.api-key"; chmod 600 "$scratch/keep/typesafe.api-key"
   touch -d '-10 min' "$scratch/keep/typesafe.api-key"
+  # The loaded credential copy systemd places in the unit's credentials
+  # directory at start; reset makes it byte-identical to the delivery (the
+  # healthy state). CH_CREDENTIALS_ROOT points the check at this tree.
+  mkdir -p "$scratch/credentials/spawn-jev-relay.service"
+  cp -- "$scratch/keep/typesafe.api-key" \
+    "$scratch/credentials/spawn-jev-relay.service/typesafe.api-key"
+  chmod 600 "$scratch/credentials/spawn-jev-relay.service/typesafe.api-key"
   good_unit
   printf 'jev-relay: 200 600ms 5000B\n' >"$scratch/journal"
   export FAKE_ACTIVE=active FAKE_STARTED="$(date -d '-5 min' '+%a %F %T %z')" FAKE_HEALTH=200 CH_UPTIME_S=100000
@@ -65,6 +72,7 @@ reset() {
 run() {
   PATH="$bin:$PATH" HOME="$scratch/home" FAKE_UNIT="$scratch/unit" FAKE_JOURNAL="$scratch/journal" \
     CH_KEEP_DIR="$scratch/keep" CH_LEGACY_FILE="$scratch/home/typesafe.env" CH_UNIT_DIR="$scratch/units" \
+    CH_CREDENTIALS_ROOT="${CH_CREDENTIALS_ROOT:-$scratch/credentials}" \
     CH_FAKE_ALERTS="$scratch/alerts" bash "$check"
 }
 fired() { grep -c "\"type\":\"alert.fired\".*credential_health:typesafe.api-key:$1:" "$scratch/alerts" 2>/dev/null; }
@@ -87,8 +95,41 @@ reset; rm "$scratch/keep/typesafe.api-key"; run >/dev/null; expect_only delivery
 reset; chmod 644 "$scratch/keep/typesafe.api-key"; run >/dev/null; expect_only delivery_missing "delivery with a wrong mode"
 reset; : >"$scratch/keep/typesafe.api-key"; run >/dev/null; expect_only delivery_missing "empty delivery"
 
-reset; touch "$scratch/keep/typesafe.api-key"; FAKE_STARTED="$(date -d '-10 min' '+%a %F %T %z')" run >/dev/null
-expect_only not_loaded "delivered after the relay started: not loaded"
+# Issue #347: not_loaded is a SHA-256 digest comparison, not an mtime rule.
+# A same-bytes rewrite with a newer mtime (the old false-alarm shape) stays
+# healthy because the loaded copy has the same digest.
+reset
+touch "$scratch/keep/typesafe.api-key"
+out=$(FAKE_STARTED="$(date -d '-10 min' '+%a %F %T %z')" run)
+[ ! -s "$scratch/alerts" ] && grep -q '^credential-health: ok' <<<"$out" &&
+  pass "same-bytes re-delivery with a newer mtime: digests match, no not_loaded (mtime false alarm fixed)" ||
+  { fail "same-bytes mtime rewrite should be healthy"; cat "$scratch/alerts" 2>/dev/null; }
+
+# A real rotation: the delivered bytes change while the unit's loaded copy
+# (systemd's credentials directory at start) stays the old key -> not_loaded
+# with digest evidence, and the rotated secret value never appears.
+reset
+printf 'rotated-typesafe-key-value-9981\n' >"$scratch/keep/typesafe.api-key"
+chmod 600 "$scratch/keep/typesafe.api-key"
+out=$(run)
+expect_only not_loaded "rotated delivered key differs from the loaded digest: not_loaded"
+grep -q "differs from the spawn-jev-relay.service loaded credential digest" <<<"$out" &&
+  pass "not_loaded reason compares the delivered and loaded SHA-256 prefixes" ||
+  fail "digest comparison reason missing: $out"
+! grep -q "rotated-typesafe-key-value-9981" <<<"$out" "$scratch/alerts" 2>/dev/null &&
+  pass "digest evidence never prints or records the rotated secret value" ||
+  fail "rotated secret leaked into output or alerts"
+
+# When the loaded credential copy is not visible (CH_CREDENTIALS_ROOT empty),
+# the mtime heuristic remains as a fallback and its reason says so.
+reset
+mkdir -p "$scratch/empty-credentials"
+touch "$scratch/keep/typesafe.api-key"
+out=$(CH_CREDENTIALS_ROOT="$scratch/empty-credentials" \
+  FAKE_STARTED="$(date -d '-10 min' '+%a %F %T %z')" run)
+expect_only not_loaded "no visible loaded copy: the mtime fallback still flags a newer delivery"
+grep -q "mtime fallback" <<<"$out" && pass "fallback not_loaded reason names the mtime heuristic" ||
+  fail "mtime fallback wording missing: $out"
 
 reset; FAKE_ACTIVE=failed run >/dev/null; expect_only service_down "relay unit not active"
 reset; FAKE_HEALTH=502 run >/dev/null; expect_only service_down "healthz not 200"
@@ -253,6 +294,11 @@ setup_uds_manifest() {
   reset2
   printf '200\n' >"$uds_dir/status"
   printf '[Service]\nLoadCredential=typesafe.api-key:/run/keep/typesafe.api-key\nExecStart=/usr/bin/spawn-node front --serve outbound\n' >"$scratch/unit"
+  # The UDS row's unit is spawn-node-out.service: seed its loaded copy too.
+  mkdir -p "$scratch/credentials/spawn-node-out.service"
+  cp -- "$scratch/keep/typesafe.api-key" \
+    "$scratch/credentials/spawn-node-out.service/typesafe.api-key"
+  chmod 600 "$scratch/credentials/spawn-node-out.service/typesafe.api-key"
   printf 'typesafe.api-key | spawn-node-out.service | unix://%s|/out/v1/health | jev-relay | ~/.config/spawn/typesafe.env | TYPESAFE_API_KEY | -\n' \
     "$uds_dir/out.sock" >"$scratch/manifest"
 }
@@ -565,10 +611,14 @@ rm -f "$scratch/alerts"
 # (pending_migration 20 -> 22). PR #556 (2026-12-05) adds
 # spawn-hc.service, the independent Herdr terminal host: it carries no
 # EnvironmentFile / LoadCredential / inline credential and is classified
-# no_secrets (4 -> 5), so the tree is now 29 = 2 keep_managed + 5
-# no_secrets + 22 pending_migration. Its Restart=always loop guard is the
-# unit-level StartLimit burst, not the 78/243 credential fail-closed
-# pair that only units consuming Keep/env credentials emit.
+# no_secrets (4 -> 5), so the tree was 29 = 2 keep_managed + 5
+# no_secrets + 22 pending_migration. Issue #347 (2026-12-06) adds
+# spawn-jev-relay-reload.service, the oneshot the Jev Keep path triggers to
+# restart the relay on re-delivery; it carries no credential directive of
+# its own and is classified no_secrets (5 -> 6), so the tree is now 30 =
+# 2 keep_managed + 6 no_secrets + 22 pending_migration. Its Restart=always
+# loop guard is the unit-level StartLimit burst, not the 78/243 credential
+# fail-closed pair that only units consuming Keep/env credentials emit.
 real_audit_json=$(CH_DEPLOY_SYSTEMD_DIR="" CH_UNIT_DIR="" CH_FAKE_ALERTS="$scratch/alerts" \
   SPAWN_DATABASE_URL="" bash "$check" --audit-keep-migration --json)
 st=$?
@@ -578,9 +628,10 @@ st=$?
   (.go_units_pg_isolation.violations | length == 0) and
   (.counts.total == .counts.keep_managed + .counts.no_secrets + .counts.pending_migration) and
   (.counts.keep_managed >= 2) and
-  (.counts.no_secrets == 5) and
+  (.counts.no_secrets == 6) and
   (.counts.pending_migration == 22) and
   (.units | map(select(.unit == "spawn-hc.service" and .status == "no_secrets" and .unit_type == "simple" and (.load_credentials | length == 0) and (.env_files | length == 0) and (.suggested_keep_ids | length == 0))) | length == 1) and
+  (.units | map(select(.unit == "spawn-jev-relay-reload.service" and .status == "no_secrets" and .unit_type == "oneshot" and (.load_credentials | length == 0) and (.env_files | length == 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-jev-relay.service" and .status == "keep_managed" and (.load_credentials | index("typesafe.api-key")) != null)) | length == 1) and
   (.units | map(select(.unit == "spawn-node-out.service" and .status == "keep_managed" and (.load_credentials | index("typesafe.api-key")) != null)) | length == 1) and
   (.units | map(select(.unit == "spawn-agent-presence.service" and .status == "no_secrets")) | length == 1) and

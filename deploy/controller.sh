@@ -31,8 +31,12 @@
 #   <name>-<commit>/               the primary generation of a commit:
 #                                  `git archive <commit>`, read-only (every
 #                                  file and directory but the node_modules
-#                                  below), with .controller naming the commit,
-#                                  written last;
+#                                  below), with .controller naming the commit
+#                                  and .controller-slots recording the
+#                                  build-time expected gate slot set with each
+#                                  slot's size and full SHA-256 (issue #534;
+#                                  written last-ish, after the slots are
+#                                  installed and verified), written last;
 #   <name>-<commit>-<gate8>/       a same-commit gate generation: a rebuild of
 #                                  the SAME commit carrying a gate the primary
 #                                  does not already carry strictly (missing,
@@ -105,7 +109,15 @@
 # bin/spawn-gate-linux-<arch> slot hashes); verify checks the active
 # generation's .controller and every installed gate slot strictly (the
 # legacy slot and any present platform slot must be a regular non-symlink
-# executable) and prints each slot's full SHA-256; gc
+# executable) and prints each slot's full SHA-256. A generation carrying
+# .controller-slots (every build since issue #534) is additionally checked
+# against that build-time record: every recorded slot must be present with
+# the recorded size and SHA-256, and no canonical slot may be installed
+# unrecorded; the reuse/complete predicate applies the same record check,
+# so a tampered generation is neither verified green nor reused. Generations
+# without .controller-slots (all pre-#534 builds, legacy single-slot
+# generations included) keep the historical present-slot checks and output;
+# gc
 # runs the stale-pin prune plus the reference/holder/judging/pin-aware
 # pruning that switch/activate run.
 #
@@ -633,6 +645,148 @@ gate_slot_summary() {
   printf '%s\n' "${sha:0:16}"
 }
 
+# --- build-time controller slot manifest (.controller-slots, issue #534) ---
+#
+# The manifest is the build's record of the EXPECTED controller slot set:
+# one versioned TSV file at the generation root, written from the installed
+# and early-verified staged slots before the whole-tree read-only pass:
+#
+#   spawn-controller-slots-v1
+#   <40-hex commit>
+#   <label>\t<slot-relative>\t<byte-size>\t<sha256>
+#
+# Labels and slot paths are a closed pairing (legacy -> bin/spawn-gate,
+# x86_64 -> bin/spawn-gate-linux-x86_64, aarch64 ->
+# bin/spawn-gate-linux-aarch64). A 4-arg build (no gate) writes only the
+# header and commit line, recording the empty slot set. verify compares the
+# active generation's installed slots with this record (presence, strict
+# regular non-symlink executable type, size and digest); the reuse/complete
+# predicate runs the same comparison on candidates. Generations without the
+# marker (every pre-#534 build, legacy single-slot generations included)
+# skip the record check and keep the historical present-slot behavior.
+SLOT_MANIFEST_HEADER=spawn-controller-slots-v1
+SLOT_REL_LEGACY=bin/spawn-gate
+SLOT_REL_X86_64=bin/spawn-gate-linux-x86_64
+SLOT_REL_AARCH64=bin/spawn-gate-linux-aarch64
+
+# slot_manifest_record <label> <rel> <installed-path>: one manifest line for
+# an installed slot, with its size and full SHA-256. The bytes are hashed,
+# never printed by this helper.
+slot_manifest_record() {
+  local label=$1 rel=$2 p=$3 size sha
+  size=$(LC_ALL=C stat -c %s -- "$p") || return 1
+  sha=$(gate_sha "$p") || return 1
+  printf '%s\t%s\t%s\t%s\n' "$label" "$rel" "$size" "$sha"
+}
+
+# write_slot_manifest <stage> <commit> <legacy-src> <x86-src> <arm-src>:
+# write $stage/.controller-slots from the INSTALLED staged slots for every
+# non-empty requested source (the early verification proved those bytes
+# equal the validated sources). Returns non-zero if any record cannot be
+# hashed; build aborts before the rename.
+write_slot_manifest() {
+  local stage=$1 commit=$2 gate_legacy=$3 gate_x86=$4 gate_arm=$5
+  local m=$stage/.controller-slots
+  {
+    printf '%s\n' "$SLOT_MANIFEST_HEADER"
+    printf '%s\n' "$commit"
+    [ -z "$gate_legacy" ] ||
+      slot_manifest_record legacy "$SLOT_REL_LEGACY" "$stage/$SLOT_REL_LEGACY"
+    [ -z "$gate_x86" ] ||
+      slot_manifest_record x86_64 "$SLOT_REL_X86_64" "$stage/$SLOT_REL_X86_64"
+    [ -z "$gate_arm" ] ||
+      slot_manifest_record aarch64 "$SLOT_REL_AARCH64" "$stage/$SLOT_REL_AARCH64"
+  } >"$m" || return 1
+}
+
+# parse_slot_manifest <manifest-path> <commit>: strict parse. On success the
+# parallel arrays META_LABELS / META_RELS / META_SIZES / META_SHAS hold the
+# recorded slots in file order. Returns 1 on any structural mismatch, a
+# commit that disagrees with the generation's .controller, a bad size/digest
+# or a duplicate/unknown slot pairing.
+parse_slot_manifest() {
+  local mp=$1 commit=$2 line lineno=0 label rel size sha j
+  META_LABELS=()
+  META_RELS=()
+  META_SIZES=()
+  META_SHAS=()
+  [ -f "$mp" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    case $lineno in
+      1)
+        [ "$line" = "$SLOT_MANIFEST_HEADER" ] || return 1
+        ;;
+      2)
+        [[ $line =~ ^[0-9a-f]{40}$ ]] || return 1
+        [ "$line" = "$commit" ] || return 1
+        ;;
+      *)
+        IFS=$'\t' read -r label rel size sha <<<"$line" || return 1
+        case "$label:$rel" in
+          "legacy:$SLOT_REL_LEGACY"|"x86_64:$SLOT_REL_X86_64"|"aarch64:$SLOT_REL_AARCH64") ;;
+          *) return 1 ;;
+        esac
+        [[ $size =~ ^[1-9][0-9]*$ ]] || return 1
+        [[ $sha =~ ^[0-9a-f]{64}$ ]] || return 1
+        for j in "${META_RELS[@]+"${META_RELS[@]}"}"; do
+          [ "$j" != "$rel" ] || return 1
+        done
+        META_LABELS+=("$label")
+        META_RELS+=("$rel")
+        META_SIZES+=("$size")
+        META_SHAS+=("$sha")
+        ;;
+    esac
+  done <"$mp"
+  [ "$lineno" -ge 2 ] || return 1
+  return 0
+}
+
+# meta_records_rel <slot-relative>: whether the parsed manifest records it.
+meta_records_rel() {
+  local rel=$1 j
+  for j in "${META_RELS[@]+"${META_RELS[@]}"}"; do
+    [ "$j" = "$rel" ] && return 0
+  done
+  return 1
+}
+
+# slot_record_matches <generation> <rel> <size> <sha>: the installed slot
+# is a strict non-symlink regular executable whose size and SHA-256 equal the
+# build-time record. Quiet on success; the caller owns the diagnostic wording.
+slot_record_matches() {
+  local g=$1 rel=$2 want_size=$3 want_sha=$4 p have
+  p=$g/$rel
+  [ ! -L "$p" ] && [ -f "$p" ] && [ -x "$p" ] || return 1
+  have=$(LC_ALL=C stat -c %s -- "$p" 2>/dev/null) || return 1
+  [ "$have" = "$want_size" ] || return 1
+  have=$(gate_sha "$p" 2>/dev/null) || return 1
+  [ "$have" = "$want_sha" ] || return 1
+  return 0
+}
+
+# generation_slots_metadata_ok <dir> <commit>: the reuse/complete predicate
+# for issue #534. A generation without .controller-slots (pre-#534) passes
+# unchanged. With the marker, every recorded slot must match its record and
+# every canonical slot present on disk must be recorded (the expected set is
+# enforced in both directions).
+generation_slots_metadata_ok() {
+  local g=$1 commit=$2 mp=$g/.controller-slots i rel
+  [ -f "$mp" ] || return 0
+  parse_slot_manifest "$mp" "$commit" || return 1
+  for i in "${!META_RELS[@]}"; do
+    slot_record_matches "$g" "${META_RELS[$i]}" "${META_SIZES[$i]}" "${META_SHAS[$i]}" ||
+      return 1
+  done
+  for rel in "$SLOT_REL_LEGACY" "$SLOT_REL_X86_64" "$SLOT_REL_AARCH64"; do
+    if { [ -e "$g/$rel" ] || [ -L "$g/$rel" ]; } && ! meta_records_rel "$rel"; then
+      return 1
+    fi
+  done
+  return 0
+}
+
 # path_occupied <path>: a generation name is already taken by any directory,
 # file or symlink. The allocator must never stage a rename over an occupied
 # path: `mv -T` onto a non-empty directory fails ("Directory not empty") and
@@ -715,7 +869,10 @@ generation_complete() {
   local g=$1 commit=$2
   [ -f "$g/.controller" ] || return 1
   [ "$(cat "$g/.controller" 2>/dev/null)" = "$commit" ] || return 1
-  generation_readonly "$g"
+  generation_readonly "$g" || return 1
+  # Issue #534: a generation carrying the build-time slot manifest must also
+  # match its recorded slot set/digests before it can be reused or switched.
+  generation_slots_metadata_ok "$g" "$commit"
 }
 
 # generation_gate_ok <dir> <legacy-gate> <x86_64-gate> <aarch64-gate>: every
@@ -1038,13 +1195,14 @@ build() {
     fi
   done
   # CR round 2 P1 #4: the archive must not supply the staging marker paths
-  # either. An archive-supplied .controller/.deps that is a symlink (or any
-  # other non-regular entry) would be followed by the marker writes below,
-  # redirecting the commit/deps marker OUTSIDE the staging tree (for example
-  # onto the live generation's .controller). The build writes both markers
-  # itself only after gate verification, so any archive-supplied entry at
-  # these paths is rejected here, before any write can be redirected.
-  for archived_marker in .controller .deps; do
+  # either. An archive-supplied .controller/.deps/.controller-slots that is a
+  # symlink (or any other non-regular entry) would be followed by the marker
+  # writes below, redirecting the commit/deps/slot-manifest marker OUTSIDE the
+  # staging tree (for example onto the live generation's .controller). The
+  # build writes all markers itself only after gate verification, so any
+  # archive-supplied entry at these paths is rejected here, before any write
+  # can be redirected.
+  for archived_marker in .controller .deps .controller-slots; do
     if [ -e "$tmp/$archived_marker" ] || [ -L "$tmp/$archived_marker" ]; then
       die "commit $commit already supplies $archived_marker in the archive; the build writes its own staging markers and an archive-supplied marker could redirect writes outside staging"
     fi
@@ -1106,6 +1264,14 @@ build() {
     printf '%s\n' "$sha" >"$tmp/.deps" ||
       die "failed to write $tmp/.deps"
   fi
+  # Issue #534: record the build-time expected controller slot set with each
+  # installed slot's size and full SHA-256. Written from the staged slots
+  # after the early strict verification and before the whole-tree a-w pass,
+  # so the published generation carries the record verify and reuse compare
+  # against. A failure here aborts before the rename (the EXIT trap removes
+  # the stage); no generation is published without its slot record.
+  write_slot_manifest "$tmp" "$commit" "$gate_bin" "$gate_x86" "$gate_arm" ||
+    die "failed to write the .controller-slots build record in $tmp"
   # Codex R4 P1 #3: make the whole stage — the staging root included —
   # read-only BEFORE the rename. The rename needs write+execute only on the
   # parent directory ($dir), never on $tmp itself; the EXIT trap's
@@ -1307,8 +1473,17 @@ list_generations() {
 # prints the "(no bin/spawn-gate: 4-arg build form)" note. Each platform slot
 # present is strictly checked and reported as gate-linux-<arch>-sha256=<full>.
 # A present-but-invalid platform slot is a hard failure naming the slot.
+#
+# Issue #534: a generation carrying .controller-slots (every build since
+# the slot manifest landed) is verified against that build-time record in
+# both directions — every recorded slot must be present, strict and
+# byte-identical in size/SHA-256, and every canonical slot installed must be
+# recorded. The output fields and order are unchanged. A generation without
+# the marker (pre-#534, legacy single-slot generations) runs the historical
+# present-slot checks below, so old generations stay verifiable.
 verify() {
   local name=$1 target commit line installed want arch
+  local gen rel size sha have i
   valid_name "$name"
   [ -L "$dir/$name" ] || die "$dir/$name is not a symlink: no active controller for $name"
   target=$(readlink "$dir/$name")
@@ -1316,7 +1491,43 @@ verify() {
   commit=$(cat "$dir/$target/.controller")
   [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "active generation $target has a bad .controller: $commit"
   line="verify $name -> $target commit=$commit"
-  installed=$dir/$target/bin/spawn-gate
+  gen=$dir/$target
+  if [ -f "$gen/.controller-slots" ]; then
+    parse_slot_manifest "$gen/.controller-slots" "$commit" ||
+      die "active generation $target has an invalid or inconsistent .controller-slots record"
+    for i in "${!META_RELS[@]}"; do
+      rel=${META_RELS[$i]}
+      size=${META_SIZES[$i]}
+      sha=${META_SHAS[$i]}
+      installed=$gen/$rel
+      if [ -L "$installed" ] || [ ! -f "$installed" ] || [ ! -x "$installed" ]; then
+        die "active generation $target: $rel is not a regular non-symlink executable"
+      fi
+      have=$(LC_ALL=C stat -c %s -- "$installed" 2>/dev/null) ||
+        die "cannot stat $installed"
+      [ "$have" = "$size" ] ||
+        die "active generation $target: $rel size $have does not match the build-time record $size"
+      want=$(gate_sha "$installed") || die "cannot hash $installed"
+      [ "$want" = "$sha" ] ||
+        die "active generation $target: $rel SHA-256 does not match the build-time .controller-slots record (tampered or incomplete)"
+      case "$rel" in
+        "$SLOT_REL_LEGACY") line="$line gate-sha256=$sha" ;;
+        "$SLOT_REL_X86_64") line="$line gate-linux-x86_64-sha256=$sha" ;;
+        "$SLOT_REL_AARCH64") line="$line gate-linux-aarch64-sha256=$sha" ;;
+      esac
+    done
+    for rel in "$SLOT_REL_LEGACY" "$SLOT_REL_X86_64" "$SLOT_REL_AARCH64"; do
+      if { [ -e "$gen/$rel" ] || [ -L "$gen/$rel" ]; } && ! meta_records_rel "$rel"; then
+        die "active generation $target: $rel is installed but absent from the build-time .controller-slots record"
+      fi
+    done
+    if [ "${#META_RELS[@]}" -eq 0 ]; then
+      line="$line (no bin/spawn-gate: 4-arg build form)"
+    fi
+    printf '%s\n' "$line"
+    return 0
+  fi
+  installed=$gen/bin/spawn-gate
   if [ -e "$installed" ] || [ -L "$installed" ]; then
     [ ! -L "$installed" ] && [ -f "$installed" ] && [ -x "$installed" ] ||
       die "active generation $target: bin/spawn-gate is not a regular non-symlink executable"
@@ -1326,7 +1537,7 @@ verify() {
     line="$line (no bin/spawn-gate: 4-arg build form)"
   fi
   for arch in linux-x86_64 linux-aarch64; do
-    installed=$dir/$target/bin/spawn-gate-$arch
+    installed=$gen/bin/spawn-gate-$arch
     if [ -e "$installed" ] || [ -L "$installed" ]; then
       [ ! -L "$installed" ] && [ -f "$installed" ] && [ -x "$installed" ] ||
         die "active generation $target: bin/spawn-gate-$arch is not a regular non-symlink executable"

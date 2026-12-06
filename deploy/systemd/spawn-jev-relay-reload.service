@@ -1,0 +1,25 @@
+[Unit]
+Description=Spawn: restart the Jev relay after Keep re-delivers its API key (#347)
+# Triggered by spawn-jev-relay.path whenever /run/keep/typesafe.api-key is
+# written or renamed (a Keep rotation/re-delivery). The path unit's Unit=
+# points at THIS oneshot rather than at spawn-jev-relay.service directly:
+# systemd starts an already-active service as a no-op, so a PathChanged
+# event while the relay runs would leave the process on the credential copy
+# systemd made in its credentials directory at its start (the old key after
+# a rotation). This oneshot runs `systemctl --user restart`, which stops the
+# relay and starts it again; the new start re-runs LoadCredential and reads
+# the delivered key. The same restart also covers the first delivery after a
+# boot, when the relay is stopped/failed with 243 because the key was not
+# there yet: `restart` starts a unit from any state.
+After=spawn-jev-relay.service
+
+[Service]
+Type=oneshot
+# Inside a --user unit the user manager's bus is reachable through
+# XDG_RUNTIME_DIR (/run/user/<uid>, set for user services); --user is
+# explicit. /usr/bin/systemctl is the path the other units assume (the
+# relay's ExecStart uses /usr/bin/python3 the same way). The restart is
+# idempotent and quick; the path unit's own event rate limiting bounds how
+# often this runs when Keep rewrites a bad file repeatedly.
+ExecStart=/usr/bin/systemctl --user restart spawn-jev-relay.service
+TimeoutStartSec=30s

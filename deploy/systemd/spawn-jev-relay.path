@@ -1,22 +1,29 @@
 [Unit]
-Description=Spawn: start the Jev relay when Keep delivers its API key
+Description=Spawn: restart the Jev relay when Keep delivers or rotates its API key
 
 [Path]
 # After a reboot /run/keep is empty until Keep delivers again (objective
 # 201 R4): the relay, enabled too, starts at boot without the file, fails
 # with 243 and stays stopped. When Keep then writes
 # /run/keep/typesafe.api-key (closed after a write, or renamed into place),
-# this unit starts spawn-jev-relay.service; it does nothing while the relay
-# runs. PathChanged alone, not PathExists: with PathExists systemd starts
-# the relay again each time it stops while the file is there, so an empty
-# file (the relay exits 78) would be retried until the start limit, which
-# leaves this unit failed and a later good write unheard.
+# this unit triggers spawn-jev-relay-reload.service, a oneshot that runs
+# `systemctl --user restart spawn-jev-relay.service`. The indirection is the
+# #347 fix: pointing Unit= at the relay service directly only STARTS it,
+# and systemd turns a start of an already-active service into a no-op, so a
+# key rotation while the relay runs would never reload the credential it
+# copied at start. The restart oneshot restarts the running relay (and
+# starts a stopped/failed one on first delivery), so every re-delivery is
+# loaded.
+# PathChanged alone, not PathExists: with PathExists systemd starts the
+# reload chain again each time the relay stops while the file is there, so
+# an empty file (the relay exits 78) would be retried until the start limit,
+# which leaves this unit failed and a later good write unheard.
 # PathChanged hits that limit too (5 starts in 10 s) only if Keep writes a
 # bad file over and over; then `systemctl --user reset-failed` and start
 # this unit again. /run/keep itself may be absent at first: systemd
 # watches the nearest parent that exists.
 PathChanged=/run/keep/typesafe.api-key
-Unit=spawn-jev-relay.service
+Unit=spawn-jev-relay-reload.service
 
 [Install]
 WantedBy=default.target
