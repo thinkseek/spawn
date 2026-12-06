@@ -932,7 +932,10 @@ function names(list: readonly string[], locale: Locale, shown = 3): string {
   return rest > 0 ? tr(locale, `${head} 等 ${list.length} 个`, `${head} +${rest}`) : head;
 }
 
-/** One reason in a pill's words, and the page that answers it. */
+/** One reason in a pill's words, and the page that answers it. Every pill
+ * carries a real destination: `#action-required` scrolls to the Action
+ * Required card on this same Overview (the hero handles that hash with a
+ * smooth scroll instead of routing), the rest are deep links. */
 export function reasonWords(reason: HealthReason, locale: Locale): { text: string; href: string | null } {
   switch (reason.kind) {
     case "outage_alert":
@@ -942,10 +945,13 @@ export function reasonWords(reason: HealthReason, locale: Locale): { text: strin
           `基础设施告警：${names(reason.alerts.map((alert) => alertTitle({ kind: alert.kind, subject: alert.subject }, null, "zh")), "zh", 2)}`,
           `Outage: ${names(reason.alerts.map((alert) => alertTitle({ kind: alert.kind, subject: alert.subject })), "en", 2)}`,
         ),
-        href: null,
+        href: "#action-required",
       };
     case "node_offline":
-      return { text: tr(locale, `节点离线：${names(reason.nodes, "zh")}`, `Node offline: ${names(reason.nodes, "en")}`), href: "#/hardware" };
+      return {
+        text: tr(locale, `节点离线：${names(reason.nodes, "zh")}`, `Node offline: ${names(reason.nodes, "en")}`),
+        href: reason.nodes[0] ? `#/hardware?node=${encodeURIComponent(reason.nodes[0])}` : "#/hardware",
+      };
     case "mission_halted":
       return {
         text: tr(
@@ -953,10 +959,13 @@ export function reasonWords(reason: HealthReason, locale: Locale): { text: strin
           `任务阻断：${names(reason.missions.map((m) => `#${m.id} ${m.name}`), "zh", 2)}`,
           `Mission halted: ${names(reason.missions.map((m) => `#${m.id} ${m.name}`), "en", 2)}`,
         ),
-        href: "#/missions",
+        href: reason.missions[0] ? `#/missions?mission=${reason.missions[0].id}` : "#/missions",
       };
     case "supervisor_down":
-      return { text: tr(locale, DOWN_WORDS[reason.cause].zh, DOWN_WORDS[reason.cause].en), href: null };
+      return {
+        text: tr(locale, DOWN_WORDS[reason.cause].zh, DOWN_WORDS[reason.cause].en),
+        href: "#/fleet/session_supervisor",
+      };
     case "disk_full":
       return {
         text: tr(locale, `磁盘 ${reason.label} 将满 · 剩 ${gib(reason.free_bytes)}，已停止新执行`, `Disk ${reason.label} full · ${gib(reason.free_bytes)} free, no new executions`),
@@ -965,11 +974,14 @@ export function reasonWords(reason: HealthReason, locale: Locale): { text: strin
     case "resident_missing":
       return { text: tr(locale, `常驻未运行：${names(reason.residents, "zh")}`, `Not running: ${names(reason.residents, "en")}`), href: "#/agents" };
     case "node_degraded":
-      return { text: tr(locale, `节点降级：${names(reason.nodes, "zh")}`, `Node degraded: ${names(reason.nodes, "en")}`), href: "#/hardware" };
+      return {
+        text: tr(locale, `节点降级：${names(reason.nodes, "zh")}`, `Node degraded: ${names(reason.nodes, "en")}`),
+        href: reason.nodes[0] ? `#/hardware?node=${encodeURIComponent(reason.nodes[0])}` : "#/hardware",
+      };
     case "agents_unreachable":
       return { text: tr(locale, `${reason.count} 个执行者失联`, `${reason.count} worker${reason.count === 1 ? "" : "s"} unreachable`), href: "#/agents" };
     case "human_action_needed":
-      return { text: tr(locale, `${reason.count} 项待你处理`, `${reason.count} to act on`), href: null };
+      return { text: tr(locale, `${reason.count} 项待你处理`, `${reason.count} to act on`), href: "#action-required" };
     case "low_memory":
       return { text: tr(locale, `内存不足 · 剩 ${gib(reason.available_bytes)}`, `Low memory · ${gib(reason.available_bytes)} free`), href: "#/hardware" };
     case "low_disk":
@@ -981,7 +993,7 @@ export function reasonWords(reason: HealthReason, locale: Locale): { text: strin
           `部分数据未读到：${reason.sources.map((source) => SOURCE_WORDS[source].zh).join("、")}`,
           `Not read now: ${reason.sources.map((source) => SOURCE_WORDS[source].en).join(", ")}`,
         ),
-        href: null,
+        href: "#/hardware",
       };
     default:
       return unknownKind("reason", reason);
@@ -1228,6 +1240,117 @@ export function subjectWords(
     }
     default:
       return unknownKind("action.subject", subject);
+  }
+}
+
+/** Where an Action Required row's deep link goes: a hash route (mission,
+ * task, hardware, scorecard) or an agent drawer/session. Pure and
+ * unit-tested (web/test/homeModel.test.ts); the row renders the hash
+ * destination as a link and already renders OpenAgent for `agent`
+ * destinations whenever `item.session_id` is set. */
+export type ActionDestination =
+  | { kind: "hash"; href: string; zh: string; en: string }
+  | { kind: "agent"; sessionId: string; zh: string; en: string };
+
+/** Leading integer after a `marker` (e.g. `"task #"`), or null. */
+function idAfterMarker(text: string, marker: string): number | null {
+  const at = text.indexOf(marker);
+  if (at < 0) return null;
+  const digits = /^\d+/.exec(text.slice(at + marker.length))?.[0];
+  return digits ? Number(digits) : null;
+}
+
+const AGENT_DEST_ZH = "打开 Agent";
+const AGENT_DEST_EN = "Open agent";
+
+/** The one deep destination an action item answers with. Every alert and
+ * escalation names its target (task/mission/session/hardware/scorecard);
+ * rows without a parseable target fall back to their session. */
+export function actionDestination(item: HomeActionItem): ActionDestination | null {
+  const subject = item.subject;
+  switch (subject.kind) {
+    case "mission_halted":
+      return {
+        kind: "hash",
+        href: `#/missions?mission=${subject.mission_id}`,
+        zh: "查看任务线",
+        en: "Open mission",
+      };
+    case "source_held":
+      return { kind: "hash", href: "#/missions", zh: "查看任务线", en: "Open missions" };
+    case "alert": {
+      const haystack = `${subject.subject} ${subject.alert_key}`;
+      const taskId = idAfterMarker(haystack, "task #");
+      if (taskId !== null) {
+        return {
+          kind: "hash",
+          href: `#/missions?task=${taskId}`,
+          zh: `查看任务 T${taskId}`,
+          en: `Open T${taskId}`,
+        };
+      }
+      const missionId = idAfterMarker(haystack, "mission #");
+      if (missionId !== null) {
+        return {
+          kind: "hash",
+          href: `#/missions?mission=${missionId}`,
+          zh: `查看任务线 #${missionId}`,
+          en: `Open mission #${missionId}`,
+        };
+      }
+      // An agent_stuck-style alert names the session itself as its subject.
+      if (subject.subject.startsWith("session_")) {
+        return { kind: "agent", sessionId: subject.subject, zh: AGENT_DEST_ZH, en: AGENT_DEST_EN };
+      }
+      const kind = subject.alert_kind;
+      if (
+        kind.startsWith("node_") ||
+        kind.startsWith("disk_") ||
+        kind.startsWith("memory_") ||
+        kind.startsWith("tmpfs_")
+      ) {
+        return { kind: "hash", href: "#/hardware", zh: "查看硬件", en: "Open hardware" };
+      }
+      if (kind === "drill_failed" || kind.startsWith("backup_")) {
+        return { kind: "hash", href: "#/scorecard", zh: "查看健康详情", en: "Open scorecard" };
+      }
+      if (item.session_id) {
+        return { kind: "agent", sessionId: item.session_id, zh: AGENT_DEST_ZH, en: AGENT_DEST_EN };
+      }
+      return null;
+    }
+    case "escalation": {
+      const taskId = idAfterMarker(subject.line, "task #");
+      if (taskId !== null) {
+        return {
+          kind: "hash",
+          href: `#/missions?task=${taskId}`,
+          zh: `查看任务 T${taskId}`,
+          en: `Open T${taskId}`,
+        };
+      }
+      const missionId = idAfterMarker(subject.line, "mission #");
+      if (missionId !== null) {
+        return {
+          kind: "hash",
+          href: `#/missions?mission=${missionId}`,
+          zh: `查看任务线 #${missionId}`,
+          en: `Open mission #${missionId}`,
+        };
+      }
+      if (item.session_id) {
+        return { kind: "agent", sessionId: item.session_id, zh: AGENT_DEST_ZH, en: AGENT_DEST_EN };
+      }
+      return null;
+    }
+    case "supervisor_question":
+    case "prompt":
+    case "agent_waiting":
+      return item.session_id
+        ? { kind: "agent", sessionId: item.session_id, zh: AGENT_DEST_ZH, en: AGENT_DEST_EN }
+        : null;
+    default:
+      return unknownKind("action.destination", subject);
   }
 }
 

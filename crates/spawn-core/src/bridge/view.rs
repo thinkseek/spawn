@@ -22,6 +22,13 @@ pub(super) struct SessionView {
     /// The native session the latest execution ran, which a resume
     /// continues.
     pub(super) native: Option<String>,
+    /// Every `Source::Claude` transcript event key (`source_event_id`) the
+    /// log has folded for this session. After a restart the transcript is
+    /// read again from offset 0; lines whose events are already in this set
+    /// are not appended a second time and do not re-arm a turn checkpoint
+    /// (incident 2026-12-06: a WAN restart replayed ~2,912 recorded events
+    /// serially at one RTT each, starving the engine check for ~9 minutes).
+    pub(super) seen_claude_events: HashSet<String>,
     /// Every native session an execution of this session was bound to: a
     /// fresh start never binds one of them again ([`Bridge::bind_reported`](super::state::Bridge::bind_reported)).
     pub(super) natives: HashSet<String>,
@@ -84,6 +91,7 @@ impl SessionView {
             agent_id: event.agent_id.clone(),
             unfinished: HashSet::new(),
             native: None,
+            seen_claude_events: HashSet::new(),
             natives: HashSet::new(),
             transcript_read: false,
             model: ModelProfile::Default,

@@ -46,6 +46,9 @@ pub(super) struct AdvancePrefetch<'a> {
     pub(super) parsed: Option<ParsedFollowed>,
     pub(super) precommitted: Option<&'a mut PrecommittedMap>,
     pub(super) newly_bound: &'a mut HashSet<String>,
+    /// `source_event_id`s appended during this session's advance, so the
+    /// ingest dedup sees keys earlier lines of the same pass just added.
+    pub(super) newly_seen: &'a mut Vec<String>,
 }
 
 /// Prefetched transcript read and pre-committed checkpoints passed into [`Bridge::follow_output`](super::state::Bridge::follow_output).
@@ -53,6 +56,9 @@ pub(super) struct FollowPrefetch<'a> {
     pub(super) read: Option<FollowedRead>,
     pub(super) parsed: Option<ParsedFollowed>,
     pub(super) precommitted: Option<&'a mut PrecommittedMap>,
+    /// Keys this pass's ingest has just appended; merged into the session
+    /// view's `seen_claude_events` by [`Bridge::advance_running`].
+    pub(super) newly_seen: &'a mut Vec<String>,
 }
 
 /// Session identity and transcript path passed into [`Bridge::ingest_followed_bytes`](super::state::Bridge::ingest_followed_bytes).

@@ -144,6 +144,7 @@ export function MissionTimeline({
   missionFilter,
   onMissionFilter,
   guards,
+  highlightTaskId = null,
 }: {
   missions: readonly Mission[];
   /** The owner's holds on sources: a held one shows on its mission's row. */
@@ -152,6 +153,9 @@ export function MissionTimeline({
   onMissionFilter: (mission: number | null) => void;
   /** Each objective mission's halt guards, by mission id. */
   guards: ReadonlyMap<number, HaltGuards>;
+  /** Deep-linked task (`#/missions?task=<id>`): select its row, open its
+   * panel, highlight it and scroll it into view once. */
+  highlightTaskId?: number | null;
 }) {
   const { locale } = useLocale();
   const reduceMotion = useReducedMotion() ?? false;
@@ -363,6 +367,29 @@ export function MissionTimeline({
     },
     [layout, rowIndexByKey, keyAnchor, rowKeys],
   );
+  // Deep-link task highlight: one shot per task id. The row may not exist on
+  // the first render (board still loading or a fold/layout commit pending),
+  // so the effect retries as `rows` changes until the task row appears.
+  const highlightHandledRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (highlightTaskId === null || highlightHandledRef.current === highlightTaskId) return;
+    const target = rows.list.find(
+      (row): row is Extract<Row, { kind: "task" }> =>
+        row.kind === "task" && row.bar.task.id === highlightTaskId,
+    );
+    if (!target) return;
+    highlightHandledRef.current = highlightTaskId;
+    setSelectedKey((current) => (current === target.key ? current : target.key));
+    revealRow(target);
+    // After the selection commit renders the row with its highlight, center
+    // the actual DOM label (the virtual viewport only mounts visible rows).
+    const timer = window.setTimeout(() => {
+      scrollRef.current
+        ?.querySelector<HTMLElement>(`[data-task-id="${highlightTaskId}"]`)
+        ?.scrollIntoView({ block: "center", behavior: "smooth" });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [highlightTaskId, rows, revealRow]);
   // Rows carry a title beside the id, so the label column grows on wide screens.
   const labelW = width < 640 ? 132 : width >= 1200 ? 330 : 236;
   const plotW = Math.max(0, width - labelW - 20);
@@ -737,6 +764,7 @@ export function MissionTimeline({
                       titled={labelW >= 200}
                       hovered={hover?.key === row.key}
                       selected={selected?.key === row.key}
+                      highlighted={highlightTaskId !== null && row.bar.task.id === highlightTaskId}
                       onSelect={() => choose(row)}
                     />
                   );
@@ -1264,6 +1292,7 @@ function TaskLabel({
   titled,
   hovered,
   selected,
+  highlighted,
   onSelect,
 }: {
   row: Extract<Row, { kind: "task" }>;
@@ -1272,6 +1301,8 @@ function TaskLabel({
   titled: boolean;
   hovered: boolean;
   selected: boolean;
+  /** Deep-linked task (`?task=<id>`): a persistent ring until another. */
+  highlighted: boolean;
   onSelect: () => void;
 }) {
   const { bar } = row;
@@ -1297,9 +1328,17 @@ function TaskLabel({
       role="treeitem"
       aria-level={nested ? 4 : 3}
       aria-selected={selected}
+      data-task-id={bar.task.id ?? undefined}
+      data-task-highlight={highlighted ? "true" : undefined}
       className={cx(
         "absolute inset-x-0 flex items-center transition-colors duration-150 motion-reduce:transition-none",
-        selected ? "bg-surface-selected" : hovered ? "bg-surface-hover" : "",
+        selected
+          ? "bg-surface-selected"
+          : highlighted
+            ? "bg-info-tint/60 ring-1 ring-inset ring-info/60"
+            : hovered
+              ? "bg-surface-hover"
+              : "",
         // Ended before the window, shown on the reader's ask (P10).
         row.dim && "opacity-55",
       )}

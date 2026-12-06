@@ -55,6 +55,7 @@ const {
   INTERACTIVE_FONT_SIZE_PX,
   INTERACTIVE_FONT_MIN_PX,
   QUICK_INPUT_KEYS,
+  quickKeyTitle,
   attachModeBadgeLabel,
   computeInteractiveGrid,
   estimateTextCols,
@@ -552,9 +553,26 @@ test("attachModeBadgeLabel is bilingual and QUICK_INPUT_KEYS carry the exact cho
   assert.equal(byId.get("ctrl-c")?.data, "\x03", "Ctrl+C -> ETX (SIGINT)");
   assert.equal(byId.get("esc")?.data, "\x1b", "Esc -> ESC");
   assert.equal(byId.get("tab")?.data, "\t", "Tab -> HT");
+  assert.equal(byId.get("up")?.data, "\x1b[A", "Up -> CSI A");
+  assert.equal(byId.get("down")?.data, "\x1b[B", "Down -> CSI B");
   assert.equal(byId.get("enter")?.data, "\r", "Enter -> CR (tty canonical)");
-  assert.equal(QUICK_INPUT_KEYS.length, 4);
+  // The mobile bar ships the six prescribed caps in chord order.
+  assert.deepEqual(
+    QUICK_INPUT_KEYS.map((key) => key.id),
+    ["ctrl-c", "esc", "tab", "up", "down", "enter"],
+  );
   for (const key of QUICK_INPUT_KEYS) {
     assert.ok(key.label.length > 0 && key.id.length > 0);
+    // Every cap has a bilingual tooltip (the shared QuickKeyBar uses these
+    // for title/aria-label in both AgentDetail and StandaloneTerminalView).
+    assert.ok(quickKeyTitle(key.id, "zh").length > 0, `zh title for ${key.id}`);
+    assert.ok(quickKeyTitle(key.id, "en").length > 0, `en title for ${key.id}`);
+    assert.notEqual(
+      quickKeyTitle(key.id, "zh"),
+      quickKeyTitle(key.id, "en"),
+      `bilingual title for ${key.id}`,
+    );
   }
+  // Unknown ids fall back to the id itself rather than crashing the bar.
+  assert.equal(quickKeyTitle("nope", "en"), "nope");
 });

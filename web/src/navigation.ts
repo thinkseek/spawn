@@ -149,6 +149,34 @@ function queryParam(hash: string, key: string): string | null {
   }
 }
 
+/** A positive integer query param, or null when absent/malformed. */
+function positiveIdParam(hash: string, key: string): number | null {
+  const raw = queryParam(hash, key);
+  if (raw === null) return null;
+  const value = Number(raw.trim());
+  return Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/** The mission/task target a Missions hash query names. */
+export interface MissionTarget {
+  missionId: number | null;
+  taskId: number | null;
+}
+
+/** The mission/task target a Missions hash query names
+ * (`#/missions?mission=1`, `#/missions?task=4`, both). This is deliberately
+ * separate from [`routeFromHash`]: the route grammar keeps `view` + a
+ * sub-path and drops query strings (and the App route sync rewrites the hash
+ * to the canonical `#/missions`), while the App captures this target at
+ * boot/hashchange and passes it to MissionsView so a cold deep link survives
+ * lazy-chunk loading and the canonicalizing replaceState. */
+export function missionTargetFromHash(hash: string): MissionTarget {
+  return {
+    missionId: positiveIdParam(hash, "mission"),
+    taskId: positiveIdParam(hash, "task"),
+  };
+}
+
 /** The route a location hash names; a retired route lands on its successor,
  * anything unknown on Overview. Sub-paths are URI-decoded; one that does
  * not decode, or names no Feature Map tab, is dropped. */

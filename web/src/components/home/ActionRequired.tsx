@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, CircleAlert, CircleCheck, Flag, Info, SendHorizontal, ShieldQuestion } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronUp, CircleAlert, CircleCheck, Flag, Info, SendHorizontal, ShieldQuestion } from "lucide-react";
 
 import { postApprovalAct, postResume } from "../../api";
 import type { ApprovalKind } from "../../approvals";
 import { actVerdict, kindText, probeWritable, textActBody } from "../../approvals";
-import type { ChoiceOption, HomeActionItem } from "../../homeModel";
+import { actionDestination, type ChoiceOption, type HomeActionItem } from "../../homeModel";
 import { subjectWords } from "../../homeModel";
 import { requestReplyFocus } from "../../replyFocus";
 import { newKey } from "../../input";
@@ -280,6 +280,9 @@ export function ActionRequired({
   const [clock, setClock] = useState(() => Date.now());
   const [outcomes, setOutcomes] = useState<Map<string, Outcome>>(() => new Map());
   const [knowOpen, setKnowOpen] = useState(false);
+  // Per-row inline preview expansion for the to-know rows (the act queue
+  // owns its expansion in the triage reducer so j/k/Enter keep working).
+  const [knowExpanded, setKnowExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const keys = useRef(new Map<string, string>());
   const shown = useMemo(
     () =>
@@ -330,6 +333,27 @@ export function ActionRequired({
     const at = Date.now();
     setAnswered((map) => new Map(map).set(key, at));
     setClock(at);
+  };
+
+  /** Whether a row's inline preview is open: the triage reducer for acts
+   * (shared with the keyboard layer), local state for to-know rows. */
+  const rowExpanded = (item: HomeActionItem, actIndex?: number): boolean =>
+    actIndex !== undefined ? triage.state.expanded.has(item.key) : knowExpanded.has(item.key);
+
+  /** Toggle a row's preview from the row body or its chevron. Act rows also
+   * become the keyboard-active row so j/k/Enter stay consistent. */
+  const toggleRow = (item: HomeActionItem, actIndex?: number) => {
+    if (actIndex !== undefined) {
+      triage.setActive(actIndex);
+      triage.toggle(item.key);
+      return;
+    }
+    setKnowExpanded((current) => {
+      const next = new Set(current);
+      if (next.has(item.key)) next.delete(item.key);
+      else next.add(item.key);
+      return next;
+    });
   };
 
   const answer = async (item: HomeActionItem, sessionId: string, approvalId: string, choice: ChoiceOption) => {
@@ -399,9 +423,11 @@ export function ActionRequired({
     const subject = item.subject;
     const prompt = subject.kind === "prompt" ? subject : null;
     // Triage wiring exists only for the act queue (actIndex passed by the
-    // acts map); to-know rows render exactly as before.
+    // acts map); to-know rows own their own expand state.
     const triageActive = actIndex !== undefined && actIndex === triage.activeIndex;
     const triageExpanded = triage.state.expanded.has(item.key);
+    const expanded = rowExpanded(item, actIndex);
+    const destination = actionDestination(item);
     const triageArmedVerdict =
       triage.state.armed?.itemKey === item.key ? triage.state.armed.verdict : null;
     const alertChain = subject.kind === "alert" ? chainFromAlertAction(item) : null;
@@ -418,9 +444,10 @@ export function ActionRequired({
         key={item.key}
         data-action-key={item.key}
         data-triage-active={actIndex !== undefined ? (triageActive ? "true" : "false") : undefined}
-        onClick={actIndex !== undefined ? () => triage.setActive(actIndex) : undefined}
+        data-row-expanded={expanded ? "true" : "false"}
+        onClick={() => toggleRow(item, actIndex)}
         className={cx(
-          "flex min-w-0 flex-wrap items-start gap-x-3 gap-y-2 rounded-md py-2.5 first:pt-0 last:pb-0",
+          "flex min-w-0 cursor-pointer flex-wrap items-start gap-x-3 gap-y-2 rounded-md py-2.5 first:pt-0 last:pb-0",
           triageActive && "relative z-10 bg-surface-hover/60 ring-2 ring-ring/70",
         )}
       >
@@ -434,9 +461,32 @@ export function ActionRequired({
               </span>
             )}
             {alertChain && <CausalStatusBadge status={alertChain.status} className="self-center" />}
-            {item.since_ms !== null && (
-              <span className="tnum ml-auto shrink-0 text-caption text-faint-foreground">{sinceText(item.since_ms, locale)}</span>
-            )}
+            <span className="ml-auto flex shrink-0 items-center gap-1.5">
+              {item.since_ms !== null && (
+                <span className="tnum text-caption text-faint-foreground">{sinceText(item.since_ms, locale)}</span>
+              )}
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  toggleRow(item, actIndex);
+                }}
+                aria-expanded={expanded}
+                aria-label={
+                  expanded
+                    ? tr(locale, `收起 ${words.title} 的详情`, `Collapse details for ${words.title}`)
+                    : tr(locale, `展开 ${words.title} 的详情`, `Expand details for ${words.title}`)
+                }
+                data-row-expand={item.key}
+                className={cx(
+                  "inline-flex h-6 items-center gap-0.5 rounded-chip px-1.5 text-micro font-medium text-faint-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                {expanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+                {expanded ? tr(locale, "收起", "Hide") : tr(locale, "详情", "Details")}
+              </button>
+            </span>
           </div>
           <Detail detail={words.detail} full={words.full} />
           {prompt?.excerpt && (
@@ -444,7 +494,12 @@ export function ActionRequired({
               {prompt.excerpt}
             </pre>
           )}
-          <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5">
+          <div
+            className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5"
+            // Every control here acts on the item itself; a click must not
+            // also toggle the row's inline preview.
+            onClick={(event) => event.stopPropagation()}
+          >
             {capability.kind === "choices" &&
               capability.options.map((choice) => (
                 <button
@@ -473,6 +528,33 @@ export function ActionRequired({
             {item.session_id && (
               <OpenAgent session={item.session_id} onOpenAgent={onOpenAgent} reply={capability.kind === "inline_text"} />
             )}
+            {/* The row's one deep destination: task/mission/hardware/
+                scorecard hash links, or an agent when the row has no
+                session button of its own. */}
+            {destination?.kind === "hash" && (
+              <a
+                href={destination.href}
+                data-action-destination={item.key}
+                title={locale === "zh" ? destination.zh : destination.en}
+                className={cx(
+                  "inline-flex h-7 items-center gap-1 rounded-control bg-surface px-2.5 text-caption font-medium text-foreground shadow-btn transition-colors hover:bg-surface-hover",
+                  FOCUS_RING,
+                )}
+              >
+                {locale === "zh" ? destination.zh : destination.en}
+                <ArrowRight size={12} aria-hidden="true" />
+              </a>
+            )}
+            {destination?.kind === "agent" && !item.session_id && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => onOpenAgent(destination.sessionId)}
+                iconRight={<ArrowRight size={12} aria-hidden="true" />}
+              >
+                {locale === "zh" ? destination.zh : destination.en}
+              </Button>
+            )}
             {actIndex !== undefined && (
               <button
                 type="button"
@@ -492,7 +574,7 @@ export function ActionRequired({
               </button>
             )}
           </div>
-          {actIndex !== undefined && triageExpanded && <TriagePreview item={item} />}
+          {expanded && <TriagePreview item={item} />}
           {actIndex !== undefined && triageArmedVerdict && (
             <TriageArmBar item={item} verdict={triageArmedVerdict} onCancel={triage.disarm} />
           )}
@@ -516,6 +598,7 @@ export function ActionRequired({
 
   return (
     <HomeCard
+      id="action-required"
       icon={<CircleAlert size={14} className={actCount ? "text-destructive" : undefined} />}
       title={tr(locale, "待你处理", "Action Required")}
       meta={<span className="tnum text-caption text-muted-foreground">{summary}</span>}

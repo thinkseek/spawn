@@ -52,6 +52,16 @@ impl Bridge {
             .sessions
             .entry(event.session_id.clone())
             .or_insert_with(|| SessionView::from_event(event));
+        // Every Claude transcript event the log already holds is a key the
+        // follow replay must treat as seen: a restarted Bridge reads the
+        // transcript from offset 0 and would otherwise append each recorded
+        // event again (the log dedupes by key, but the serial append round
+        // trips over a WAN can take minutes) and re-run its turn checkpoints.
+        if event.source == Source::Claude
+            && let Some(key) = event.source_event_id.as_deref()
+        {
+            view.seen_claude_events.insert(key.to_string());
+        }
         view.fold_branch(record);
         view.fold_steps(record);
         view.fold_progress(record);
@@ -149,6 +159,9 @@ impl Bridge {
         }
     }
 
+    // One pass's per-session watch/read/parse/precommit orchestration; the
+    // arms are the existing read and commit paths, kept in one loop.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn prefetch_and_precommit(
         &self,
         running: &mut [RunningSession],
@@ -199,7 +212,15 @@ impl Bridge {
                             bytes,
                         )
                     {
-                        has_ends_turn = chunk.ends_turn;
+                        // A turn end whose event key the log already folded
+                        // (the restart replay from offset 0) must not trigger
+                        // a wasteful workspace precommit: its checkpoint was
+                        // recorded by the Bridge that first ingested it.
+                        let seen = self
+                            .sessions
+                            .get(&item.session)
+                            .map(|view| &view.seen_claude_events);
+                        has_ends_turn = super::output::chunk_has_unseen_turn_stop(&chunk, seen);
                         parsed.insert(item.session.clone(), chunk);
                     }
                     reads.insert(item.session.clone(), read_res);

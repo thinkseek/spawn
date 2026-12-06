@@ -1,6 +1,8 @@
 //! Following an execution's transcript and the watches that say when to
 //! read it.
 
+use std::collections::HashSet;
+
 use super::active::Active;
 use super::files::{exit_file, watch_key};
 use super::prefetch::{FollowPrefetch, PrecommittedMap, TranscriptTarget};
@@ -15,15 +17,43 @@ use crate::port::{READ_LIMIT, StoreError, TerminalError};
 pub(super) struct ParsedLine {
     pub(super) start: usize,
     pub(super) facts: LineFacts,
-    pub(super) ends_turn: bool,
     pub(super) cursor_after: Option<LineCursor>,
 }
 
 /// Complete single-pass parse of the `\n`-terminated prefix of a followed read.
 pub(super) struct ParsedFollowed {
     pub(super) lines: Vec<ParsedLine>,
-    pub(super) ends_turn: bool,
     pub(super) final_cursor: LineCursor,
+}
+
+/// Whether a transcript event's key was already folded into the session view
+/// (`seen_in_log`) or appended earlier in this same advance (`newly_seen`).
+/// An event without a key is always treated as unseen: drivers that omit
+/// `source_event_id` keep the old append/checkpoint behavior.
+pub(super) fn event_key_is_seen(
+    key: Option<&str>,
+    seen_in_log: Option<&HashSet<String>>,
+    newly_seen: &[String],
+) -> bool {
+    let Some(key) = key else {
+        return false;
+    };
+    seen_in_log.is_some_and(|seen| seen.contains(key)) || newly_seen.iter().any(|seen| seen == key)
+}
+
+/// Whether a parsed chunk contains a `TurnStopped` event whose key is not
+/// already in the folded set. On a restart replay from offset 0 every old
+/// turn end is seen, so this is false and no precommit/checkpoint is wasted.
+pub(super) fn chunk_has_unseen_turn_stop(
+    chunk: &ParsedFollowed,
+    seen_in_log: Option<&HashSet<String>>,
+) -> bool {
+    chunk.lines.iter().any(|line| {
+        line.facts.events.iter().any(|event| {
+            event.kind.checkpoint_reason() == Some(CheckpointReason::TurnStopped)
+                && !event_key_is_seen(event.source_event_id.as_deref(), seen_in_log, &[])
+        })
+    })
 }
 
 impl Bridge {
@@ -59,7 +89,6 @@ impl Bridge {
         let mut probe = cursor.clone();
         let mut read = 0_usize;
         let mut lines = Vec::new();
-        let mut any_ends_turn = false;
         for raw_line in slice.split(|byte| *byte == b'\n') {
             let start = read;
             read += raw_line.len() + 1;
@@ -69,27 +98,23 @@ impl Bridge {
                 .events
                 .iter()
                 .any(|event| event.kind.checkpoint_reason() == Some(CheckpointReason::TurnStopped));
-            if ends_turn {
-                any_ends_turn = true;
-            }
             lines.push(ParsedLine {
                 start,
                 facts,
-                ends_turn,
                 cursor_after: ends_turn.then(|| probe.clone()),
             });
         }
         ParsedFollowed {
             lines,
-            ends_turn: any_ends_turn,
             final_cursor: probe,
         }
     }
 
     /// Parse every `\n`-terminated line in `bytes` once (returning `None` when
     /// `bytes` holds no newline), advancing a cloned `LineCursor` so callers can
-    /// inspect `ends_turn` during precommit and reuse the parsed [`LineFacts`]
-    /// during ingestion without double JSON parsing.
+    /// decide whether the chunk holds an unseen turn end during precommit and
+    /// reuse the parsed [`LineFacts`] during ingestion without double JSON
+    /// parsing.
     pub(super) fn parse_followed_bytes(
         driver: &dyn AgentDriver,
         cursor: &LineCursor,
@@ -99,6 +124,10 @@ impl Bridge {
         Some(Self::parse_followed_slice(driver, cursor, &bytes[..end]))
     }
 
+    // The follow ingest carries the target, the mutable follow state, the
+    // parsed chunk/precommit and the restart-dedup accumulator as separate
+    // contexts; grouping them would obscure the pass threading.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn ingest_followed_bytes(
         &self,
         target: &TranscriptTarget<'_>,
@@ -106,6 +135,7 @@ impl Bridge {
         bytes: &[u8],
         parsed: Option<ParsedFollowed>,
         mut precommitted: Option<&mut PrecommittedMap>,
+        newly_seen: &mut Vec<String>,
         report: &mut TickReport,
     ) -> Result<bool, StoreError> {
         // `bytes` is already the slice up to the trailing `\n` when `parsed` is absent.
@@ -116,6 +146,13 @@ impl Bridge {
         } = parsed.unwrap_or_else(|| {
             Self::parse_followed_slice(active.driver, &active.follow.cursor, bytes)
         });
+        // Keys the log already folded for this session (recovery or earlier
+        // passes). The shared borrow of `self.sessions` stays valid across the
+        // `&self` appends/checkpoints below.
+        let seen_in_log = self
+            .sessions
+            .get(target.session)
+            .map(|view| &view.seen_claude_events);
         // One checkpoint per read: the workspace does not change while the
         // lines are read, so a later turn end in the same read finds the
         // one taken for the first, and a transcript read again from the
@@ -124,8 +161,8 @@ impl Bridge {
         for ParsedLine {
             start,
             facts,
-            ends_turn,
             cursor_after,
+            ..
         } in lines
         {
             if let Some(cursor) = cursor_after {
@@ -138,12 +175,30 @@ impl Bridge {
             // reads the turn's end from the log also finds the checkpoint
             // of what it wrote. A commit that fails holds the line back: it
             // is read (and committed) again next tick.
-            if ends_turn {
+            //
+            // On a restart replay from offset 0 the turn lines are already
+            // in the log with their keys: they neither settle the screen nor
+            // run another checkpoint, and their events are not appended again
+            // (serial WAN append round-trips were the 9-minute replay storm).
+            let has_turn_stop = events
+                .iter()
+                .any(|event| event.kind.checkpoint_reason() == Some(CheckpointReason::TurnStopped));
+            let unseen_turn_stop = has_turn_stop
+                && events.iter().any(|event| {
+                    event.kind.checkpoint_reason() == Some(CheckpointReason::TurnStopped)
+                        && !event_key_is_seen(
+                            event.source_event_id.as_deref(),
+                            seen_in_log,
+                            newly_seen,
+                        )
+                });
+            let seen_turn_stop = has_turn_stop && !unseen_turn_stop;
+            if unseen_turn_stop {
                 // The screen has not shown this turn over yet, or this pass
                 // would not be reading it: see [`Follow::settling`].
                 active.follow.settling = Some(self.clock.now().0);
             }
-            if ends_turn && !checkpointed {
+            if unseen_turn_stop && !checkpointed {
                 let precommit = precommitted
                     .as_mut()
                     .and_then(|map| map.remove(target.session));
@@ -161,6 +216,13 @@ impl Bridge {
                 }
                 checkpointed = true;
                 active.checkpoint = None;
+            } else if seen_turn_stop {
+                // Recovery folded the old `turn.stopped` and re-armed
+                // `active.checkpoint`; that checkpoint was already recorded by
+                // the Bridge that first ingested the line. Drop the stale
+                // request so the end-of-pass checkpoint backstop does not
+                // commit the unchanged workspace again.
+                active.checkpoint = None;
             }
             if active.follow.version.is_none()
                 && let Some(version) = facts.version
@@ -175,6 +237,13 @@ impl Bridge {
                 )?;
             }
             for event in events {
+                if event_key_is_seen(event.source_event_id.as_deref(), seen_in_log, newly_seen) {
+                    // Already in the log (folded at recovery or appended
+                    // earlier in this pass): skip the append entirely rather
+                    // than pay the store round-trip and rely on key dedup.
+                    continue;
+                }
+                let key = event.source_event_id.clone();
                 self.log.append(NewEvent {
                     agent_id: target.agent_id.clone(),
                     session_id: target.session.clone(),
@@ -183,6 +252,9 @@ impl Bridge {
                     source_event_id: event.source_event_id,
                     kind: event.kind,
                 })?;
+                if let Some(key) = key {
+                    newly_seen.push(key);
+                }
             }
         }
         active.follow.cursor = final_cursor;
@@ -302,6 +374,7 @@ impl Bridge {
             &bytes[..end],
             prefetch.parsed,
             prefetch.precommitted,
+            prefetch.newly_seen,
             report,
         )? {
             active.follow.advance(&bytes[..=end]);

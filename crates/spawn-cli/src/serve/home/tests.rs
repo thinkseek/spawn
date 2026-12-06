@@ -1494,3 +1494,210 @@ fn a_lost_node_pins_no_degraded_on_an_idle_fleet_with_capacity() {
         home.system_status.reasons
     );
 }
+
+// ---------------------------------------------------------------------------
+// Stale duplicate escalation folding and task-scoped alert navigation
+// (2026-12-06 fleet cleanliness pass)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mission_stall_escalation_for_an_existing_halted_row_is_folded_out() {
+    let board = json!({
+        "missions": [{
+            "id": 4, "mission_name": "RSI", "state": "active",
+            "halted": "gone scenario", "halt": {"event": 91, "at_ms": NOW - 2_000, "gone": []},
+            "tasks": []
+        }],
+        "residents": [],
+        "holds": [],
+    });
+    let attention = json!({
+        // Production wire tag is `"{session_id} {escalation id}"`; the
+        // mission stall id is `stall-mission-<mission>-halted-<record>`.
+        "pending": [
+            {"session_id": "missions", "agent_id": null, "why": "stalled",
+             "line": "mission #4 has been halted for 2h; resume it",
+             "tag": "missions stall-mission-4-halted-91", "since_ms": NOW - 600_000},
+            // A bare id form for a mission with no halted act row stays.
+            {"session_id": "missions", "agent_id": null, "why": "stalled",
+             "line": "mission #9 has been halted for 3h",
+             "tag": "stall-mission-9-halted-7", "since_ms": NOW - 500_000},
+        ],
+        "told": [],
+        "holds": [],
+        "supervisor": null,
+    });
+    let summary = super::actions::action_required(&super::actions::Sources {
+        rows: &[],
+        attention: Some(&attention),
+        board: Some(&board),
+        alerts: None,
+        approvals: None,
+        now: NOW,
+    });
+    let keys: Vec<&str> = summary.items.iter().map(|item| item.key.as_str()).collect();
+    assert!(
+        keys.contains(&"halted:4"),
+        "the halted mission's own row stays: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|key| key.contains("stall-mission-4")),
+        "the duplicate mission-stall escalation for halted #4 goes: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|key| key.contains("stall-mission-9")),
+        "the mission stall without a halted row stays: {keys:?}"
+    );
+}
+
+#[test]
+fn task_stall_escalation_for_terminal_task_with_gone_worker_is_folded_out() {
+    let board = json!({
+        "missions": [{
+            "id": 4, "mission_name": "RSI", "state": "active", "halted": null, "halt": null,
+            "tasks": [
+                {"id": 22, "state": "landed", "session_id": "session_w2", "agent_id": "agent_w2"},
+                {"id": 23, "state": "reported", "session_id": "session_w3", "agent_id": "agent_w3"},
+                {"id": 24, "state": "accepted", "session_id": "session_w4", "agent_id": "agent_w4"},
+                {"id": 25, "state": "cancelled", "session_id": "session_w5", "agent_id": "agent_w5"},
+            ],
+        }],
+        "residents": [],
+        "holds": [],
+    });
+    let rows = vec![
+        // w4's task is accepted but its worker row ended and is unwatched.
+        json!({"session_id": "session_w4", "agent_id": "agent_w4", "live": false, "watched": false,
+               "status": {"kind": "ended", "at_ms": NOW, "end": {"how": "exited", "code": 0}}}),
+        // w3's task is still reported and its worker is live and watched.
+        json!({"session_id": "session_w3", "agent_id": "agent_w3", "live": true, "watched": true,
+               "status": {"kind": "working", "since_ms": NOW - 1_000}}),
+        // w5's task was cancelled but the worker session is still live and
+        // Bridge-watched: the escalation is kept (the conjunction matters).
+        json!({"session_id": "session_w5", "agent_id": "agent_w5", "live": true, "watched": true,
+               "status": {"kind": "idle", "since_ms": NOW - 2_000}}),
+    ];
+    let attention = json!({
+        "pending": [
+            {"session_id": "session_w2", "agent_id": "agent_w2", "why": "stalled",
+             "line": "task #22 has not moved", "tag": "session_w2 stall-22-judgement-3",
+             "since_ms": NOW - 600_000},
+            {"session_id": "session_w4", "agent_id": "agent_w4", "why": "stalled",
+             "line": "task #24 has not moved", "tag": "stall-24-activity-2",
+             "since_ms": NOW - 500_000},
+            {"session_id": "session_w3", "agent_id": "agent_w3", "why": "stalled",
+             "line": "task #23 has not moved", "tag": "stall-23-judgement-1",
+             "since_ms": NOW - 400_000},
+            {"session_id": "session_w5", "agent_id": "agent_w5", "why": "stalled",
+             "line": "task #25 has not moved", "tag": "stall-25-activity-1",
+             "since_ms": NOW - 300_000},
+        ],
+        "told": [],
+        "holds": [],
+        "supervisor": null,
+    });
+    let summary = super::actions::action_required(&super::actions::Sources {
+        rows: &rows,
+        attention: Some(&attention),
+        board: Some(&board),
+        alerts: None,
+        approvals: None,
+        now: NOW,
+    });
+    let keys: Vec<&str> = summary.items.iter().map(|item| item.key.as_str()).collect();
+    assert!(
+        !keys.iter().any(|key| key.contains("stall-22")),
+        "landed task whose worker has no board row is stale: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|key| key.contains("stall-24")),
+        "accepted task with an ended unwatched worker is stale: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|key| key.contains("stall-23")),
+        "reported task with a live watched worker stays: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|key| key.contains("stall-25")),
+        "cancelled task but a live watched worker still has a stall to explain: {keys:?}"
+    );
+}
+
+#[test]
+fn task_scoped_alert_resolves_worker_from_board_but_keeps_its_command_capability() {
+    let board = json!({
+        "missions": [{
+            "id": 4, "mission_name": "RSI", "state": "active", "halted": null,
+            "tasks": [
+                {"id": 22, "state": "reported", "session_id": "session_w2", "agent_id": "agent_w2"},
+            ],
+        }],
+        "residents": [],
+        "holds": [],
+    });
+    let alerts = json!([
+        {"key": "task_gate_wait_stalled:22:1799000000000", "kind": "task_gate_wait_stalled",
+         "subject": "task #22", "state": "open",
+         "text": "task #22 has been in reported for 130m; `spawn task restart --id 22` gives it a fresh execution",
+         "fired_at_ms": NOW - 60_000,
+         "evidence": {"task": 22, "mission": 4, "agent_id": "agent_w2",
+                      "command": "spawn task restart --id 22"}},
+    ]);
+    let summary = super::actions::action_required(&super::actions::Sources {
+        rows: &[],
+        attention: None,
+        board: Some(&board),
+        alerts: Some(&alerts),
+        approvals: None,
+        now: NOW,
+    });
+    assert_eq!(summary.items.len(), 1, "{:?}", summary.items);
+    let item = &summary.items[0];
+    assert_eq!(item.session_id.as_deref(), Some("session_w2"));
+    assert_eq!(item.agent_id.as_deref(), Some("agent_w2"));
+    // The CLI command capability is preserved: board resolution only fills
+    // navigation ids, it must not turn the ReadOnly command into InlineText.
+    assert_eq!(
+        item.capability,
+        ActionCapability::ReadOnly {
+            command: "spawn task restart --id 22".to_string()
+        }
+    );
+}
+
+#[test]
+fn task_scoped_alert_without_evidence_task_parses_the_subject() {
+    let board = json!({
+        "missions": [{
+            "id": 7, "mission_name": "Supply", "state": "active", "halted": null,
+            "tasks": [
+                {"id": 31, "state": "revise", "session_id": "session_resident_acme_core",
+                 "agent_id": "agent_resident_acme_core"},
+            ],
+        }],
+        "residents": [],
+        "holds": [],
+    });
+    let alerts = json!([
+        {"key": "task_revise_stalled:31:1799000000000", "kind": "task_revise_stalled",
+         "subject": "task #31", "state": "open", "text": "stalled", "fired_at_ms": NOW - 60_000,
+         "evidence": {"command": "spawn task restart --id 31"}},
+    ]);
+    let summary = super::actions::action_required(&super::actions::Sources {
+        rows: &[],
+        attention: None,
+        board: Some(&board),
+        alerts: Some(&alerts),
+        approvals: None,
+        now: NOW,
+    });
+    assert_eq!(summary.items.len(), 1);
+    assert_eq!(
+        summary.items[0].session_id.as_deref(),
+        Some("session_resident_acme_core")
+    );
+    assert_eq!(
+        summary.items[0].agent_id.as_deref(),
+        Some("agent_resident_acme_core")
+    );
+}

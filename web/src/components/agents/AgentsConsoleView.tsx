@@ -125,6 +125,7 @@ import {
   SNAPSHOT_POLL_LIVE_MS,
   isObserveOnlyTerminal,
   matchesSearch,
+  preferredDefaultTerminal,
   primaryAgentStatus,
   queueModeForComposerIntent,
   shouldUseInteractiveAttach,
@@ -657,7 +658,12 @@ export function AgentsConsoleView({
   useEffect(() => {
     if (discovery.kind !== "ready") return;
     if (selectedAddress === null && discovery.agents.length > 0) {
-      onSelectAddress(discovery.agents[0].address);
+      // No detail in the URL: open the first controllable LIVE terminal
+      // (the spawn/herdr agent terminal the operator can type into), not the
+      // first discovered row, which may be an observe-only `proc-*` host
+      // process. Fall back through live observe-only / exited controllable.
+      const preferred = preferredDefaultTerminal(discovery.agents) ?? discovery.agents[0];
+      onSelectAddress(preferred.address);
     }
   }, [discovery, selectedAddress, onSelectAddress]);
 

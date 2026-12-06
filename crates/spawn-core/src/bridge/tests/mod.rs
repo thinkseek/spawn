@@ -34,6 +34,7 @@ mod mount_cancel;
 mod mount_release;
 mod pane_excerpt;
 mod readings;
+mod replay_dedup;
 mod rig;
 mod runners;
 mod sandbox;

@@ -8233,6 +8233,11 @@ fn fleet(freshness: Freshness) -> Result<Value, String> {
     let mut agents = store.fleet_board().map_err(err)?;
     labels::label_fleet(&mut agents, &context);
     agent_status::with_status(&mut agents);
+    // Drop synthetic `agent_term_*`/`session_term_*` remote-terminal
+    // projections that never started: they are terminal projections, not
+    // agents, and must not pollute the Fleet list. Real prefixed rows with
+    // an execution survive (their status is not ended/never_started).
+    agent_status::filter_synthetic_ghosts(&mut agents);
     Ok(json!({
         "generated_at_ms": until,
         "agents": agents,
@@ -13391,17 +13396,23 @@ mod tests {
     }
 
     /// R5 required test (P1-6 contract tightening): three ticket POSTs using
-    /// Content-Length bodies only — a one-byte body, a body exactly at the
-    /// 4096 cap, and a bodyless `Content-Length: 0` — reuse ONE keep-alive
-    /// TCP connection through the front-door relay and its `ClientFraming`
-    /// automaton; each gets a 200 ticket with `Cache-Control: no-store`,
-    /// no `Connection: close`, and the three tickets are distinct. A
-    /// `Transfer-Encoding` request on this route is now a terminal 411 (see
+    /// Content-Length bodies only — a tiny `{}` object, a JSON object padded
+    /// to exactly the 4096 cap, and a bodyless `Content-Length: 0` — reuse
+    /// ONE keep-alive TCP connection through the front-door relay and its
+    /// `ClientFraming` automaton; each gets a 200 ticket with
+    /// `Cache-Control: no-store`, no `Connection: close`, and the three
+    /// tickets are distinct. Since the native-interactive upgrade (#558) the
+    /// ticket body is a strict optional `{"mode": "observe"|"interactive"}`
+    /// object: malformed bodies are a terminal 400 (covered by the
+    /// `parse_ticket_mode_body` unit tests), so the framing cases here use
+    /// contract-valid bodies. A `Transfer-Encoding` request on this route is
+    /// now a terminal 411 (see
     /// `ticket_transfer_encoding_gets_terminal_411_and_closes_wire`), so
     /// chunked reuse is no longer part of the keep-alive contract.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn ticket_cl_only_bodies_reuse_one_keep_alive_connection_with_distinct_tickets() {
+        use std::fmt::Write as _;
         use std::io::Write as _;
         let (port, mock_sock, _sock_dir, mock_handle, _mock_state) = ticket_mock_server();
         let mut client = std::io::BufReader::new(
@@ -13419,9 +13430,10 @@ mod tests {
              Authorization: Bearer secret\r\n"
         );
 
-        // Request 1: a one-byte Content-Length body.
+        // Request 1: a tiny valid JSON object (the optional mode defaults to
+        // observe), with a two-byte Content-Length.
         let mut req1 = base.clone();
-        req1.push_str("Content-Length: 1\r\n\r\nx");
+        req1.push_str("Content-Length: 2\r\n\r\n{}");
         client
             .get_mut()
             .write_all(req1.as_bytes())
@@ -13437,19 +13449,26 @@ mod tests {
         assert!(lower1.contains("cache-control: no-store"), "{head1}");
         assert!(!lower1.contains("connection: close"), "{head1}");
 
-        // Request 2: Content-Length exactly at the 4096 cap.
+        // Request 2: a contract-valid JSON object padded with whitespace to
+        // Content-Length exactly at the 4096 ticket body cap
+        // (`attach::TICKET_BODY_LIMIT`).
+        let mut body2 = br#"{"mode":"observe"}"#.to_vec();
+        body2.extend(std::iter::repeat_n(b' ', 4096 - body2.len()));
+        assert_eq!(body2.len(), 4096);
         let mut req2 = base.clone();
-        req2.push_str("Content-Length: 4096\r\n\r\n");
-        req2.push_str(&"z".repeat(4096));
+        let _ = write!(req2, "Content-Length: {}\r\n\r\n", body2.len());
+        req2.push_str(&String::from_utf8_lossy(&body2));
         client
             .get_mut()
             .write_all(req2.as_bytes())
             .expect("write ticket request 2");
-        let (status2, head2, body2) = read_one_http_response(&mut client);
-        assert_eq!(status2, 200, "req2 head: {head2} body: {body2:?}");
-        let json2: serde_json::Value = serde_json::from_slice(&body2).expect("ticket json 2");
+        let (status2, head2, body2_response) = read_one_http_response(&mut client);
+        assert_eq!(status2, 200, "req2 head: {head2} body: {body2_response:?}");
+        let json2: serde_json::Value =
+            serde_json::from_slice(&body2_response).expect("ticket json 2");
         let ticket2 = json2["ticket"].as_str().expect("ticket 2").to_owned();
         assert_ne!(ticket2, ticket1);
+        assert_eq!(json2["mode"], "observe");
         let lower2 = head2.to_ascii_lowercase();
         assert!(lower2.contains("cache-control: no-store"), "{head2}");
         assert!(!lower2.contains("connection: close"), "{head2}");

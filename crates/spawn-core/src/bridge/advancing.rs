@@ -35,6 +35,10 @@ impl Bridge {
             mut active,
         } in running
         {
+            // Keys this session's ingest appends this pass; merged into the
+            // view's folded set after `advance` so later passes (and the
+            // write-back below) treat them as seen.
+            let mut newly_seen: Vec<String> = Vec::new();
             if changed.contains(&active.terminal()) {
                 active.follow.again = true;
             }
@@ -44,6 +48,7 @@ impl Bridge {
                 parsed: prefetched.parsed.remove(&session),
                 precommitted: Some(&mut prefetched.precommitted),
                 newly_bound: &mut newly_bound,
+                newly_seen: &mut newly_seen,
             };
             let ended = self.advance(
                 &agent_id,
@@ -53,6 +58,11 @@ impl Bridge {
                 prefetch,
                 report,
             )?;
+            // Merge before the ended branch too: the final drain in `advance`
+            // may have appended the last transcript lines of the execution.
+            if let Some(view) = self.sessions.get_mut(&session) {
+                view.seen_claude_events.extend(newly_seen.drain(..));
+            }
             if ended {
                 // The Bridge's view of what runs changes only by folding the
                 // log (the end just recorded, read back below): it never
@@ -126,6 +136,7 @@ impl Bridge {
                 read: prefetch.read,
                 parsed: prefetch.parsed,
                 precommitted: prefetch.precommitted.as_deref_mut(),
+                newly_seen: &mut *prefetch.newly_seen,
             },
             report,
         )?;
@@ -177,6 +188,7 @@ impl Bridge {
                     read: None,
                     parsed: None,
                     precommitted: None,
+                    newly_seen: &mut *prefetch.newly_seen,
                 },
                 report,
             )?;

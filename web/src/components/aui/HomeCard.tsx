@@ -3,20 +3,24 @@ import type { ReactNode } from "react";
 import { Card, CardHeader, Loading, Skeleton } from "./kit";
 
 /** A Home block on the kit's card: its icon, title and what sits at the end
- * of the title line (a count, a toggle), then its content. */
+ * of the title line (a count, a toggle), then its content. `id` lands on the
+ * card section so in-page anchors (the System Status `#action-required`
+ * pill) can scroll to it. */
 export function HomeCard({
   icon,
   title,
   meta,
+  id,
   children,
 }: {
   icon?: ReactNode;
   title: ReactNode;
   meta?: ReactNode;
+  id?: string;
   children: ReactNode;
 }) {
   return (
-    <Card as="section">
+    <Card as="section" id={id}>
       <CardHeader titleAs="h2" icon={icon} title={title} action={meta || undefined} />
       {children}
     </Card>

@@ -429,6 +429,10 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
         let mut agents = store.fleet_board().map_err(super::err)?;
         super::labels::label_fleet(&mut agents, &label_ctx);
         super::agent_status::with_status(&mut agents);
+        // Same ghost projection filter as `/api/fleet`: Home's agent buckets,
+        // supervisor/always-on summaries and action queue must not count
+        // `agent_term_*` rows that never started.
+        super::agent_status::filter_synthetic_ghosts(&mut agents);
         let health = store.fleet_health().map_err(super::err)?;
         let facts = store.home_mission_facts().map_err(super::err);
         let now = health["generated_at_ms"]
