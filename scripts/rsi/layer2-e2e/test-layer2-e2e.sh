@@ -286,6 +286,84 @@ invoke_raw(
     json.dumps({"supervisor": {"state": {"kind": "running"}}, "telemetry": BASE}).encode("utf-8"),
     True,
 )
+
+# #498 regressions: outer `idle` / `idle_state` objects in dict, bool and
+# str forms are validated beside the wrapped telemetry. The headline
+# contradiction is an outer idle envelope claiming idle-but-unhealthy
+# while the wrapped telemetry is the healthy BASE: the fifth gate must
+# fail instead of trusting only the flat outer keys.
+outer_idle_negative = [
+    ("outer-idle-dict-unhealthy-false", {"idle": {"state": "idle", "healthy": False}}),
+    ("outer-idle-dict-kind-needs-human", {"idle": {"kind": "needs_human"}}),
+    ("outer-idle-dict-state-stuck", {"idle": {"state": "stuck"}}),
+    ("outer-idle-dict-state-unreachable", {"idle": {"state": "unreachable"}}),
+    ("outer-idle-dict-state-bad-type", {"idle": {"state": 7}}),
+    ("outer-idle-dict-health-string", {"idle": {"state": "idle", "healthy": "true"}}),
+    ("outer-idle-dict-allowed-false", {"idle": {"state": "idle", "allowed": False}}),
+    ("outer-idle-str-stalled", {"idle": "stalled"}),
+    ("outer-idle-str-empty", {"idle": "   "}),
+    ("outer-idle-wrong-type", {"idle": 123}),
+    ("outer-idle-null", {"idle": None}),
+    (
+        "outer-idle-state-dict-unhealthy-false",
+        {"idle_state": {"state": "idle", "healthy": False}},
+    ),
+    ("outer-idle-state-str-degraded", {"idle_state": "degraded"}),
+    ("outer-idle-state-dict-ok-false", {"idle_state": {"state": "idle", "ok": False}}),
+]
+for case_name, outer_fragment in outer_idle_negative:
+    payload = dict(outer_fragment)
+    payload["telemetry"] = BASE
+    outer_verdict = invoke_raw(
+        case_name, json.dumps(payload).encode("utf-8"), False
+    )
+    assert (
+        outer_verdict["gates"]["zero_stuck_healthy_idle"] is False
+    ), case_name
+
+# The same contradiction is caught when the wrapped record is under `run`.
+bad_run_outer = invoke_raw(
+    "outer-idle-run-wrapper-contradiction",
+    json.dumps({"idle": {"state": "idle", "healthy": False}, "run": BASE}).encode("utf-8"),
+    False,
+)
+assert bad_run_outer["gates"]["zero_stuck_healthy_idle"] is False
+
+outer_idle_positive = [
+    ("outer-idle-dict-healthy", {"idle": {"state": "idle", "healthy": True}}),
+    ("outer-idle-dict-active", {"idle": {"state": "running", "healthy": True}}),
+    (
+        "outer-idle-dict-full-aliases",
+        {"idle_state": {"state": "idle", "idle_healthy": True, "idle_allowed": True}},
+    ),
+    ("outer-idle-bool-true", {"idle": True}),
+    ("outer-idle-bool-false", {"idle": False}),
+    ("outer-idle-str-idle", {"idle": "idle"}),
+    ("outer-idle-state-str-healthy-idle", {"idle_state": "healthy_idle"}),
+    (
+        "outer-idle-both-forms-consistent",
+        {"idle": "idle", "idle_state": {"state": "idle", "healthy": True}},
+    ),
+]
+for case_name, outer_fragment in outer_idle_positive:
+    payload = dict(outer_fragment)
+    payload["telemetry"] = BASE
+    invoke_raw(case_name, json.dumps(payload).encode("utf-8"), True)
+
+# The exact #498 example shape: the gate fails and the diagnostic names the
+# contradictory outer field (input values are never echoed).
+headline_outer = invoke_raw(
+    "issue-498-headline-outer-idle-contradiction",
+    json.dumps(
+        {"idle": {"state": "idle", "healthy": False}, "telemetry": BASE}
+    ).encode("utf-8"),
+    False,
+)
+assert headline_outer["gates"]["zero_stuck_healthy_idle"] is False
+assert any("outer:idle.healthy" in error for error in headline_outer["errors"]), (
+    headline_outer["errors"]
+)
+
 invoke(
     "contradictory-p99-over-limit",
     {"tick_p99_ms": 12.5, "tick_latencies_ms": [10.0, 1200.0]},

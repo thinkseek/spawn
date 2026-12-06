@@ -119,6 +119,28 @@ impl Mission {
         task
     }
 
+    /// Publish `task`'s next contract revision with an empty lease set,
+    /// releasing every lease its latest revision held through the real
+    /// contract path (the schema replaces `coord_leases` per revision).
+    /// Used by the Sequence B timing pin after the delivered bundle is
+    /// staged, so a fresh fold has room for the fact again.
+    pub(crate) fn release_leases(&self, task: i64) {
+        let held = self
+            .store
+            .task_contract_held(task)
+            .expect("the held contract read")
+            .expect("the task has a held contract");
+        let mut next = held.contract;
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .expect("the contract revision advances");
+        next.leases = BTreeSet::new();
+        self.store
+            .task_contract(&next)
+            .expect("the lease-release contract is accepted");
+    }
+
     /// A task whose handoff is sealed with `facts`, closed after when
     /// `open` is false.
     pub(crate) fn reporter(&self, worker: &str, facts: &[Fact], open: bool) -> i64 {
