@@ -14,6 +14,8 @@ use super::records::{Recorded, Sent};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Execution {
     pub(crate) id: String,
+    pub(crate) engine: Option<String>,
+    pub(crate) model_label: Option<String>,
     pub(crate) started_at_ms: i64,
     pub(crate) workspace: Option<String>,
     /// The terminal server its terminal started on, as the Bridge recorded
@@ -40,6 +42,10 @@ impl Execution {
 #[derive(Deserialize)]
 struct RawExecution {
     id: String,
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    model_label: Option<String>,
     #[serde(default)]
     started_at_ms: i64,
     #[serde(default)]
@@ -96,6 +102,8 @@ impl<'de> Deserialize<'de> for Execution {
         };
         Ok(Self {
             id: raw.id,
+            engine: raw.engine,
+            model_label: raw.model_label,
             started_at_ms: raw.started_at_ms,
             workspace: raw.workspace,
             terminal_server: raw.terminal_server,

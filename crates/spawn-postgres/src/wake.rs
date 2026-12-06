@@ -163,6 +163,51 @@ pub struct WatermarkStatus {
     pub held: bool,
 }
 
+/// Combined loop watermarks (`WATERMARK` + `DISPATCH_WATERMARK` + `wm_held`)
+/// read in one round trip under a single `commit_watermark_cte!()` snapshot.
+pub(crate) const LOOP_WATERMARKS: &str = concat!(
+    "with ",
+    commit_watermark_cte!(),
+    "
+      select coalesce(top.id, 0) as watermark,
+             coalesce(dispatch.id, 0) as dispatch_watermark,
+             wm.wm_raced,
+             (wm.safe_xid < pg_snapshot_xmax(snap.s)) as wm_held
+        from wm
+        cross join snap
+        left join lateral (
+            select commit_xid, id
+              from spawn_events
+             where commit_xid < wm.safe_xid
+             order by commit_xid desc, id desc
+             limit 1
+        ) top on true
+        left join lateral (
+            select commit_xid, id
+              from spawn_events
+             where commit_xid < wm.safe_xid
+               and event_name <> 'agent.observed'
+               and not (
+                   event_name = 'node.recorded'
+                   and kind -> 'detail' -> 'record' ->> 'type' = 'node.heartbeat'
+               )
+             order by commit_xid desc, id desc
+             limit 1
+        ) dispatch on true"
+);
+
+/// Both committed frontiers read by [`PostgresStore::loop_watermarks`] in one
+/// round trip, together with the snapshot hold flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopWatermarks {
+    /// Unfiltered committed event watermark (`WATERMARK`).
+    pub watermark: i64,
+    /// Heartbeat/telemetry-filtered committed frontier (`DISPATCH_WATERMARK`).
+    pub dispatch_watermark: i64,
+    /// Whether an open transaction holds the safe watermark back.
+    pub held: bool,
+}
+
 /// The channel `spawn_append_trusted` notifies on every append.
 const CHANNEL: &str = "spawn_events";
 
@@ -217,6 +262,18 @@ impl PostgresStore {
     pub fn dispatch_watermark(&self) -> Result<i64, StoreError> {
         let row = self.query_one_watermark(DISPATCH_WATERMARK, &[])?;
         Ok(row.get("id"))
+    }
+
+    /// Read both the unfiltered [`Self::watermark_status`] frontier and the
+    /// heartbeat/telemetry-filtered [`Self::dispatch_watermark`] frontier in a
+    /// single database round trip (`LOOP_WATERMARKS`).
+    pub fn loop_watermarks(&self) -> Result<LoopWatermarks, StoreError> {
+        let row = self.query_one_watermark(LOOP_WATERMARKS, &[])?;
+        Ok(LoopWatermarks {
+            watermark: row.get("watermark"),
+            dispatch_watermark: row.get("dispatch_watermark"),
+            held: row.get("wm_held"),
+        })
     }
 
     /// The time the earliest unfinished command may be claimed

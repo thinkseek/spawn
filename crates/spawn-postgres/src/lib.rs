@@ -338,7 +338,10 @@ pub use sessions::{
     ExecutionRow, Freshness, LivenessFacts, LogEntry, OpenTool, SessionLatest, SessionState,
     TimelineEntry,
 };
-pub use wake::{COST_CHANNEL, CommittedWatermark, HEAR_BATCH_MAX, Hear, Listener, WatermarkStatus};
+pub use wake::{
+    COST_CHANNEL, CommittedWatermark, HEAR_BATCH_MAX, Hear, Listener, LoopWatermarks,
+    WatermarkStatus,
+};
 
 /// Schema installed by [`PostgresStore::migrate`].
 const SCHEMA: &str = include_str!("../sql/schema.sql");

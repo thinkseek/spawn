@@ -11,8 +11,14 @@ import { tr, type Locale } from "./i18n.ts";
 export type SseLinkState = "connected" | "connecting" | "reconnecting" | "offline";
 export type LinkTone = "live" | "slow" | "reconnecting" | "offline";
 
-/** HTTP read latency threshold (ms) above which the link is marked slow. */
+/** HTTP read latency threshold (ms) counting toward slow-read telemetry. */
 export const SLOW_RTT_MS = 1_500;
+/** EWMA latency threshold (ms) above which the link enters slow state. */
+export const SLOW_ENTER_MS = 2_000;
+/** Hysteresis exit threshold (ms); both latest and EWMA RTT must fall below this to recover. */
+export const SLOW_EXIT_MS = 1_200;
+/** Single-read latency spike (ms) severe enough to mark the link slow immediately. */
+export const SEVERE_RTT_MS = 4_000;
 
 export interface LinkHealthSnapshot {
   readonly sseState: SseLinkState;
@@ -25,6 +31,8 @@ export interface LinkHealthSnapshot {
   readonly lastError: string | null;
   readonly consecutiveFailures: number;
   readonly slowReads: number;
+  readonly consecutiveSlowReads: number;
+  readonly slowLatched: boolean;
   readonly browserOnline: boolean;
 }
 
@@ -50,6 +58,8 @@ function createInitialSnapshot(browserOnline = initialBrowserOnline()): LinkHeal
     lastError: null,
     consecutiveFailures: 0,
     slowReads: 0,
+    consecutiveSlowReads: 0,
+    slowLatched: false,
     browserOnline,
   };
 }
@@ -86,9 +96,12 @@ export function deriveLinkTone(snap: LinkHealthSnapshot): LinkTone {
   if (snap.sseState === "reconnecting" || snap.sseState === "connecting") {
     return "reconnecting";
   }
-  const slowLast = snap.lastRttMs !== null && snap.lastRttMs >= SLOW_RTT_MS;
-  const slowAvg = snap.avgRttMs !== null && snap.avgRttMs >= SLOW_RTT_MS;
-  if (slowLast || slowAvg || snap.consecutiveFailures > 0) {
+  if (
+    snap.consecutiveFailures > 0 ||
+    snap.slowLatched ||
+    (snap.avgRttMs !== null && snap.avgRttMs >= SLOW_ENTER_MS) ||
+    (snap.lastRttMs !== null && snap.lastRttMs >= SEVERE_RTT_MS)
+  ) {
     return "slow";
   }
   return "live";
@@ -142,6 +155,14 @@ export function recordReadSuccess(rttMs: number, now = Date.now()): void {
     snapshot.avgRttMs === null
       ? clampedRtt
       : Math.round(snapshot.avgRttMs * 0.65 + clampedRtt * 0.35);
+  const isSlowRead = clampedRtt >= SLOW_RTT_MS;
+  const consecutiveSlowReads = isSlowRead ? snapshot.consecutiveSlowReads + 1 : 0;
+  const slowLatched =
+    (snapshot.slowLatched ||
+      consecutiveSlowReads >= 2 ||
+      nextAvg >= SLOW_ENTER_MS ||
+      clampedRtt >= SEVERE_RTT_MS) &&
+    !(clampedRtt < SLOW_EXIT_MS && nextAvg < SLOW_EXIT_MS);
   commit({
     ...snapshot,
     inFlight: Math.max(0, snapshot.inFlight - 1),
@@ -150,7 +171,9 @@ export function recordReadSuccess(rttMs: number, now = Date.now()): void {
     lastSuccessAt: now,
     lastError: null,
     consecutiveFailures: 0,
-    slowReads: clampedRtt >= SLOW_RTT_MS ? snapshot.slowReads + 1 : snapshot.slowReads,
+    slowReads: isSlowRead ? snapshot.slowReads + 1 : snapshot.slowReads,
+    consecutiveSlowReads,
+    slowLatched,
   });
 }
 

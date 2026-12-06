@@ -4143,6 +4143,107 @@ fn a_revival_that_worked_before_it_was_lost_is_not_a_failure() {
     );
 }
 
+#[test]
+fn liveness_facts_exposes_engine_non_claude_model_label_and_recovered() {
+    use spawn_core::event::LaunchSummary;
+
+    let (store, _schema) = store("liveness_engine_recovered");
+    let agy_exec = ExecutionId::new("exec_agy_1").expect("valid execution");
+    let append_started = |exec: &ExecutionId, key: &str, engine: &str, model: Option<&str>| {
+        store
+            .append(NewEvent {
+                ..lifecycle(
+                    exec,
+                    Source::Bridge,
+                    key,
+                    EventKind::ExecutionStarted {
+                        engine: engine.to_string(),
+                        workspace: WorkspaceId::new("1:/workspaces/1").expect("valid"),
+                        command_id: CommandId(1),
+                        fork: None,
+                        model: ModelProfile::Default,
+                        transcript_from: None,
+                        launch: model.map(|label| LaunchSummary {
+                            relay_url: None,
+                            model: Some(label.to_string()),
+                            small_model: None,
+                            config_dir: None,
+                        }),
+                    },
+                )
+            })
+            .expect("append started");
+    };
+
+    append_started(
+        &agy_exec,
+        "exec_agy_1:started",
+        "agy",
+        Some("gemini-pro-orchestrator-neon"),
+    );
+    let facts = store
+        .liveness_facts(&session(), "spawn-liveness")
+        .expect("facts");
+    assert_eq!(facts.engine.as_deref(), Some("agy"));
+    assert_eq!(
+        facts.model_label.as_deref(),
+        Some("gemini-pro-orchestrator-neon")
+    );
+    assert!(!facts.recovered);
+
+    // Recording an execution.interrupted control record marks the latest execution recovered.
+    store
+        .host_record(&json!({
+            "type": "execution.interrupted",
+            "agent_id": "agent_one",
+            "session_id": "session_one",
+            "execution_id": "exec_agy_1",
+            "cause": "crashed",
+            "evidence": {"exit_code": 1},
+            "path": "resume",
+            "attempt": 1,
+            "due_ms": 1_000,
+            "fact_event_id": 1,
+        }))
+        .expect("record interruption");
+    let facts = store
+        .liveness_facts(&session(), "spawn-liveness")
+        .expect("facts");
+    assert!(facts.recovered);
+
+    // End exec_agy_1 before starting a second execution on the same session.
+    store
+        .append(NewEvent {
+            ..lifecycle(
+                &agy_exec,
+                Source::Bridge,
+                "exec_agy_1:ended",
+                EventKind::ExecutionEnded {
+                    cause: EndCause::Lost,
+                    exit_code: None,
+                    signal: None,
+                    evidence: None,
+                },
+            )
+        })
+        .expect("append ended");
+
+    // A newer Claude execution omits model_label even when launch.model is set, and resets recovered.
+    let claude_exec = ExecutionId::new("exec_claude_2").expect("valid execution");
+    append_started(
+        &claude_exec,
+        "exec_claude_2:started",
+        ENGINE,
+        Some("claude-sonnet"),
+    );
+    let facts = store
+        .liveness_facts(&session(), "spawn-liveness")
+        .expect("facts");
+    assert_eq!(facts.engine.as_deref(), Some(ENGINE));
+    assert_eq!(facts.model_label, None);
+    assert!(!facts.recovered);
+}
+
 /// Objective 032: a database restart breaks the store's connection. The
 /// pass that meets it says so (`Unreachable`: the loop paces it and never
 /// ends on it), and the loop's next pass opens a store of its own, which

@@ -306,6 +306,78 @@ fn the_facts_name_the_terminal_server_the_execution_started_on() {
     assert_eq!(facts["execution"]["terminal_server"], Value::Null);
 }
 
+#[test]
+fn recovery_facts_includes_engine_and_non_claude_model_label() {
+    use spawn_core::event::{
+        ENGINE, EndCause, EventKind, LaunchSummary, ModelProfile, NewEvent, Source,
+    };
+    use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
+    use spawn_core::port::EventLog;
+
+    let (store, _schema) = store("recovery_engine_model_label");
+    let session = SessionId::new("session_worker_engine").expect("valid session");
+    let append_kind = |execution: u64, key: &str, kind: EventKind| {
+        store
+            .append(NewEvent {
+                agent_id: AgentId::new("agent_worker_engine").expect("valid agent"),
+                session_id: session.clone(),
+                execution_id: Some(ExecutionId::for_command(CommandId(execution))),
+                source: Source::Bridge,
+                source_event_id: Some(key.to_string()),
+                kind,
+            })
+            .expect("append");
+    };
+    let append_started = |execution: u64, key: &str, engine: &str, model: Option<&str>| {
+        append_kind(
+            execution,
+            key,
+            EventKind::ExecutionStarted {
+                engine: engine.to_string(),
+                workspace: WorkspaceId::new("1:/workspaces/1").expect("valid"),
+                command_id: CommandId(execution),
+                fork: None,
+                model: ModelProfile::Default,
+                transcript_from: None,
+                launch: model.map(|label| LaunchSummary {
+                    relay_url: None,
+                    model: Some(label.to_string()),
+                    small_model: None,
+                    config_dir: None,
+                }),
+            },
+        );
+    };
+
+    append_started(
+        1,
+        "exec_1:started",
+        "agy",
+        Some("gemini-pro-orchestrator-neon"),
+    );
+    let facts = store.recovery_facts(&session).expect("read the facts");
+    assert_eq!(facts["execution"]["engine"], "agy");
+    assert_eq!(
+        facts["execution"]["model_label"],
+        "gemini-pro-orchestrator-neon"
+    );
+
+    append_kind(
+        1,
+        "exec_1:ended",
+        EventKind::ExecutionEnded {
+            cause: EndCause::Lost,
+            exit_code: None,
+            signal: None,
+            evidence: None,
+        },
+    );
+    append_started(2, "exec_2:started", ENGINE, Some("claude-sonnet"));
+    let facts = store.recovery_facts(&session).expect("read the facts");
+    assert_eq!(facts["execution"]["engine"], ENGINE);
+    assert_eq!(facts["execution"]["model_label"], Value::Null);
+}
+
 fn summarize_latency_ms(samples_us: &[u64]) -> (f64, f64, f64) {
     if samples_us.is_empty() {
         return (0.0, 0.0, 0.0);

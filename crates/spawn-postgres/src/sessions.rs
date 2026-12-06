@@ -145,7 +145,9 @@ pub(crate) const LIVENESS_FACTS: &str = concat!(
     // rather than once per question keeps the loop's liveness read to one
     // scan of the log per session.
     "with execs as materialized (
-                    select e.execution_id, e.session_id, e.started_at_ms, e.ended_at_ms,
+                    select e.execution_id, e.session_id, e.engine,
+                           case when e.engine <> 'claude' then e.launch ->> 'model' end as model_label,
+                           e.started_at_ms, e.ended_at_ms,
                            e.cause, e.duration_ms, e.exit_code, e.command_id
                       from agent_executions e
                      where e.session_id = $1
@@ -154,7 +156,7 @@ pub(crate) const LIVENESS_FACTS: &str = concat!(
                            c.created_at_ms, c.finished_at_ms
                       from spawn_commands c where c.session_id = $1
                  ), last_exec as (
-                    select execution_id, started_at_ms, ended_at_ms, cause from execs
+                    select execution_id, engine, model_label, started_at_ms, ended_at_ms, cause from execs
                      order by started_at_ms desc, execution_id desc limit 1
                  ), last_cmd as (
                     select c.action ->> 'type' as kind
@@ -192,7 +194,18 @@ pub(crate) const LIVENESS_FACTS: &str = concat!(
                       (select max(c.finished_at_ms) from cmds c
                         where c.principal = $2 and c.succeeded = false),
                       (select max(ended_at_ms) from died)
-                    ) as last_failure_ms"
+                    ) as last_failure_ms,
+                    (select engine from last_exec) as engine,
+                    (select model_label from last_exec) as model_label,
+                    exists (
+                      select 1
+                        from spawn_events r
+                        join last_exec on last_exec.execution_id = r.kind -> 'detail' -> 'record' ->> 'execution_id'
+                       where r.session_id = 'session_control'
+                         and r.event_name = 'control.recorded'
+                         and r.kind -> 'detail' -> 'record' ->> 'type' = 'execution.interrupted'
+                         and r.kind -> 'detail' -> 'record' ->> 'session_id' = $1
+                    ) as recovered"
 );
 
 /// Commands one principal submitted, newest first, as one JSON array.
@@ -328,6 +341,8 @@ pub struct SessionLatest {
 }
 
 /// What the supervisor's liveness rule knows about its session.
+// Four independent boolean columns returned directly by `LIVENESS_FACTS`.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivenessFacts {
     /// A command for the session is pending or leased.
@@ -346,6 +361,12 @@ pub struct LivenessFacts {
     pub failures: u32,
     /// When the latest failed revival finished.
     pub last_failure_ms: Option<i64>,
+    /// Engine wire name of the newest execution.
+    pub engine: Option<String>,
+    /// Launch model label of the newest execution when `engine` is not `claude`.
+    pub model_label: Option<String>,
+    /// Whether recovery recorded an interruption of the newest execution.
+    pub recovered: bool,
 }
 
 /// One execution, from `agent_executions`.
@@ -555,6 +576,9 @@ impl PostgresStore {
             native_bound: row.get("native_bound"),
             failures: u32::try_from(row.get::<_, i64>("failures")).unwrap_or(u32::MAX),
             last_failure_ms: row.get("last_failure_ms"),
+            engine: row.get("engine"),
+            model_label: row.get("model_label"),
+            recovered: row.get("recovered"),
         })
     }
 

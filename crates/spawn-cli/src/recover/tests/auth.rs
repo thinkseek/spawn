@@ -4,6 +4,7 @@ use super::super::config::Config;
 use super::super::credentials::Credentials;
 use super::super::plan::{
     AuthRetry, PlannedCommand, RevivalEnv, RevivalPlan, auth_retry_action, plan_auth_retry,
+    plan_handoff,
 };
 use super::super::prompts::resume_text_for;
 use super::super::records::{Interrupted, RecordedSchedule, RecoverySchedule, Sent, SentOutcome};
@@ -64,6 +65,24 @@ fn assert_start_action(
     expected_prompt: &str,
     expected_charter: Option<&str>,
 ) {
+    assert_start_action_for(
+        planned,
+        expected_key,
+        ENGINE,
+        None,
+        expected_prompt,
+        expected_charter,
+    );
+}
+
+fn assert_start_action_for(
+    planned: PlannedCommand,
+    expected_key: &str,
+    expected_engine: &str,
+    expected_model_label: Option<&str>,
+    expected_prompt: &str,
+    expected_charter: Option<&str>,
+) {
     assert_eq!(planned.key, expected_key);
     match planned.action {
         CommandAction::Start {
@@ -73,9 +92,10 @@ fn assert_start_action(
             from,
             model,
             charter,
-            model_label: None,
+            model_label,
         } => {
-            assert_eq!(engine, ENGINE);
+            assert_eq!(engine, expected_engine);
+            assert_eq!(model_label.as_deref(), expected_model_label);
             assert_eq!(prompt, expected_prompt);
             assert_eq!(parent_session_id, None);
             assert_eq!(from, None);
@@ -106,6 +126,8 @@ fn an_expired_logins_resume_of_the_supervisor_carries_the_cluster_capacity() {
     let last = auth_wait_interrupted();
     let env = RevivalEnv {
         execution_id: "exec_7",
+        engine: None,
+        model_label: None,
         commands: &[],
         config: &config,
         now_ms: auth_retry_due(&config, last.at_ms, None),
@@ -160,6 +182,8 @@ fn a_failed_model_auth_handoff_without_native_session_retries_as_start() {
 
     let early_env = RevivalEnv {
         execution_id: "exec_7",
+        engine: None,
+        model_label: None,
         commands: &commands,
         config: &config,
         now_ms: expected_due - 1,
@@ -174,6 +198,8 @@ fn a_failed_model_auth_handoff_without_native_session_retries_as_start() {
 
     let due_env = RevivalEnv {
         execution_id: "exec_7",
+        engine: None,
+        model_label: None,
         commands: &commands,
         config: &config,
         now_ms: expected_due,
@@ -214,6 +240,8 @@ fn a_failed_model_auth_handoff_after_spent_resumes_retries_as_start() {
     let expected_due = resume_due(config.resume_backoff, 1, Some(1_802_000), 1_802_000);
     let env = RevivalEnv {
         execution_id: "exec_7",
+        engine: None,
+        model_label: None,
         commands: &commands,
         config: &config,
         now_ms: expected_due,
@@ -239,6 +267,24 @@ fn a_failed_model_auth_handoff_after_spent_resumes_retries_as_start() {
             Some("charter-2"),
         ),
         other => panic!("spent-resumes failed handoff start should emit -r1, got {other:?}"),
+    }
+}
+
+fn auth_env_for<'a>(
+    engine: Option<&'a str>,
+    model_label: Option<&'a str>,
+    commands: &'a [Sent],
+    config: &'a Config,
+    now_ms: i64,
+) -> RevivalEnv<'a> {
+    RevivalEnv {
+        execution_id: "exec_7",
+        engine,
+        model_label,
+        commands,
+        config,
+        now_ms,
+        live: false,
     }
 }
 
@@ -272,13 +318,7 @@ fn a_pending_or_succeeded_handoff_retry_emits_nothing_and_a_failed_r1_schedules_
                 outcome,
             },
         ];
-        let env = RevivalEnv {
-            execution_id: "exec_7",
-            commands: &commands,
-            config: &config,
-            now_ms: 2_000_000,
-            live: false,
-        };
+        let env = auth_env_for(None, None, &commands, &config, 2_000_000);
         assert!(
             matches!(
                 plan_auth_retry(
@@ -306,13 +346,7 @@ fn a_pending_or_succeeded_handoff_retry_emits_nothing_and_a_failed_r1_schedules_
         },
     ];
     let due_r2 = resume_due(config.resume_backoff, 2, Some(1_825_000), 1_825_000);
-    let early_env = RevivalEnv {
-        execution_id: "exec_7",
-        commands: &failed_r1,
-        config: &config,
-        now_ms: due_r2 - 1,
-        live: false,
-    };
+    let early_env = auth_env_for(None, None, &failed_r1, &config, due_r2 - 1);
     assert!(matches!(
         plan_auth_retry(&early_env, &last, false, 0, || "unused resume".to_string(), || {
             ("second retry".to_string(), Some("charter-3".to_string()))
@@ -320,13 +354,7 @@ fn a_pending_or_succeeded_handoff_retry_emits_nothing_and_a_failed_r1_schedules_
         RevivalPlan::HoldUntil(due) if due == due_r2
     ));
 
-    let due_env = RevivalEnv {
-        execution_id: "exec_7",
-        commands: &failed_r1,
-        config: &config,
-        now_ms: due_r2,
-        live: false,
-    };
+    let due_env = auth_env_for(None, None, &failed_r1, &config, due_r2);
     match plan_auth_retry(
         &due_env,
         &last,
@@ -383,4 +411,120 @@ fn a_login_waits_for_the_credentials_to_change_or_the_slow_retry() {
     assert_ne!(before, renewed, "a renewed file clears the wait");
     assert_eq!(renewed.path, text);
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn plan_handoff_and_retry_preserve_engine_and_model_label() {
+    let config = Config::default();
+    let handoff_record = Interrupted {
+        event_id: 2,
+        at_ms: 1_000,
+        cause: Cause::ContextExhausted,
+        schedule: RecordedSchedule::Explicit(RecoverySchedule::Handoff { due_ms: 1_000 }),
+        attempt: 1,
+        fact_event_id: 0,
+        evidence: Value::Null,
+    };
+
+    let initial_env = auth_env_for(
+        Some("agy"),
+        Some("gemini-pro-orchestrator-neon"),
+        &[],
+        &config,
+        1_000,
+    );
+    match plan_handoff(&initial_env, &handoff_record, || {
+        ("initial handoff".to_string(), Some("charter-a".to_string()))
+    }) {
+        RevivalPlan::Submit(planned) => assert_start_action_for(
+            *planned,
+            "recover-exec_7-1",
+            "agy",
+            Some("gemini-pro-orchestrator-neon"),
+            "initial handoff",
+            Some("charter-a"),
+        ),
+        other => panic!("expected initial handoff Start, got {other:?}"),
+    }
+
+    let failed = vec![Sent {
+        key: "recover-exec_7-1".to_string(),
+        created_at_ms: 1_000,
+        outcome: SentOutcome::Failed {
+            finished_at_ms: 2_000,
+        },
+    }];
+    let due_r1 = resume_due(config.resume_backoff, 1, Some(2_000), 2_000);
+    let retry_env = auth_env_for(
+        Some("agy"),
+        Some("gemini-pro-orchestrator-neon"),
+        &failed,
+        &config,
+        due_r1,
+    );
+    match plan_handoff(&retry_env, &handoff_record, || {
+        ("retry handoff".to_string(), Some("charter-b".to_string()))
+    }) {
+        RevivalPlan::Submit(planned) => assert_start_action_for(
+            *planned,
+            "recover-exec_7-1-r1",
+            "agy",
+            Some("gemini-pro-orchestrator-neon"),
+            "retry handoff",
+            Some("charter-b"),
+        ),
+        other => panic!("expected -r1 handoff Start, got {other:?}"),
+    }
+}
+
+#[test]
+fn plan_auth_handoff_preserves_engine_and_defaults_to_claude() {
+    let config = Config::default();
+    let auth_last = auth_wait_interrupted();
+    let auth_due = auth_retry_due(&config, auth_last.at_ms, None);
+    let agy_auth_env = auth_env_for(
+        Some("agy"),
+        Some("gemini-pro-orchestrator-neon"),
+        &[],
+        &config,
+        auth_due,
+    );
+    match plan_auth_retry(
+        &agy_auth_env,
+        &auth_last,
+        false,
+        0,
+        || "unused resume".to_string(),
+        || ("auth handoff".to_string(), None),
+    ) {
+        RevivalPlan::Submit(planned) => assert_start_action_for(
+            *planned,
+            "recover-exec_7-1",
+            "agy",
+            Some("gemini-pro-orchestrator-neon"),
+            "auth handoff",
+            None,
+        ),
+        other => panic!("expected auth handoff Start for agy, got {other:?}"),
+    }
+
+    let default_auth_env = auth_env_for(None, Some("ignored"), &[], &config, auth_due);
+    match plan_auth_retry(
+        &default_auth_env,
+        &auth_last,
+        false,
+        0,
+        || "unused resume".to_string(),
+        || ("default handoff".to_string(), None),
+    ) {
+        RevivalPlan::Submit(planned) => assert_start_action_for(
+            *planned,
+            "recover-exec_7-1",
+            ENGINE,
+            None,
+            "default handoff",
+            None,
+        ),
+        other => panic!("expected auth handoff Start defaulting to claude, got {other:?}"),
+    }
 }

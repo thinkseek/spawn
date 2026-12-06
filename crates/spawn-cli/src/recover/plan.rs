@@ -2,7 +2,6 @@
 //! command, and an expired login's periodic retry.
 
 use spawn_core::command::CommandAction;
-use spawn_core::event::ENGINE;
 
 use super::Path;
 use super::config::Config;
@@ -50,6 +49,8 @@ pub(crate) enum RevivalPlan {
 #[derive(Clone, Copy)]
 pub(super) struct RevivalEnv<'a> {
     pub(super) execution_id: &'a str,
+    pub(super) engine: Option<&'a str>,
+    pub(super) model_label: Option<&'a str>,
     pub(super) commands: &'a [Sent],
     pub(super) config: &'a Config,
     pub(super) now_ms: i64,
@@ -62,15 +63,20 @@ fn is_retry_key(candidate: &str, retry_prefix: &str) -> bool {
     })
 }
 
-fn start_handoff_action(prompt: String, charter: Option<String>) -> CommandAction {
+fn start_handoff_action(
+    env: &RevivalEnv<'_>,
+    prompt: String,
+    charter: Option<String>,
+) -> CommandAction {
+    let (engine, model_label) = crate::supervise::revival_engine(env.engine, env.model_label);
     CommandAction::Start {
-        engine: ENGINE.to_string(),
+        engine,
         prompt,
         parent_session_id: None,
         from: None,
         model: None,
         charter,
-        model_label: None,
+        model_label,
     }
 }
 
@@ -148,7 +154,7 @@ pub(super) fn plan_handoff(
             SentOutcome::Failed { .. } => {
                 plan_retry_action(env.commands, env.config, env.now_ms, &key, || {
                     let (prompt, charter) = handoff_prompt();
-                    start_handoff_action(prompt, charter)
+                    start_handoff_action(env, prompt, charter)
                 })
             }
         };
@@ -160,7 +166,7 @@ pub(super) fn plan_handoff(
     let (prompt, charter) = handoff_prompt();
     RevivalPlan::Submit(Box::new(PlannedCommand {
         key,
-        action: start_handoff_action(prompt, charter),
+        action: start_handoff_action(env, prompt, charter),
         note: "starting a new native session for its handoff",
     }))
 }

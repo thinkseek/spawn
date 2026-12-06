@@ -139,3 +139,84 @@ fn collect(node: &Value, scans: &mut Vec<String>) {
         _ => {}
     }
 }
+
+/// `loop_watermarks()` matches `watermark_status()` and `dispatch_watermark()`
+/// in one round trip across empty, control, and `node.heartbeat` appends.
+#[test]
+fn loop_watermarks_matches_watermark_status_and_dispatch_watermark() {
+    use serde_json::json;
+
+    let (store, _schema) = store("loop_watermarks_consistency");
+    let assert_matches = |label: &str| {
+        let combined = store.loop_watermarks().expect("loop_watermarks");
+        let status = store.watermark_status().expect("watermark_status");
+        let dispatch = store.dispatch_watermark().expect("dispatch_watermark");
+        assert_eq!(combined.watermark, status.watermark, "{label}: watermark");
+        assert_eq!(combined.held, status.held, "{label}: held");
+        assert_eq!(
+            combined.dispatch_watermark, dispatch,
+            "{label}: dispatch_watermark"
+        );
+        combined
+    };
+
+    let empty = assert_matches("empty");
+    assert_eq!((empty.watermark, empty.dispatch_watermark), (0, 0));
+
+    let join = store
+        .node_record(&json!({
+            "type": "node.joined",
+            "name": "wake-n1",
+            "ssh": "host.example",
+            "arch": "x86_64",
+            "os": "linux",
+            "kernel": "6",
+            "cores": 4,
+            "mem_total": 1024,
+            "disk_free": 1024,
+            "cpu_max": null,
+            "mem_max": null,
+            "gpu": null,
+            "exit_country": null
+        }))
+        .expect("node.joined");
+    let after_join = assert_matches("after node.joined");
+    assert_eq!(after_join.watermark, join);
+    assert_eq!(after_join.dispatch_watermark, join);
+
+    let beat_id = store
+        .node_record(&json!({
+            "type": "node.heartbeat",
+            "name": "wake-n1",
+            "join": join,
+            "load1": 0.5,
+            "mem_available": 512,
+            "disk_free": 512
+        }))
+        .expect("node.heartbeat");
+    let after_beat = assert_matches("after node.heartbeat");
+    assert_eq!(after_beat.watermark, beat_id);
+    assert!(after_beat.watermark > after_join.watermark);
+    assert_eq!(
+        after_beat.dispatch_watermark, after_join.dispatch_watermark,
+        "node.heartbeat must not advance dispatch_watermark"
+    );
+
+    let control_id = store
+        .host_record(&json!({
+            "type": "execution.interrupted",
+            "agent_id": "agent_wake",
+            "session_id": "session_wake",
+            "execution_id": "exec_wake_1",
+            "cause": "crashed",
+            "evidence": {"exit_code": 1},
+            "path": "resume",
+            "attempt": 1,
+            "due_ms": 1_000,
+            "fact_event_id": 1
+        }))
+        .expect("control.recorded");
+    let after_control = assert_matches("after control.recorded");
+    assert_eq!(after_control.watermark, control_id);
+    assert_eq!(after_control.dispatch_watermark, control_id);
+}
