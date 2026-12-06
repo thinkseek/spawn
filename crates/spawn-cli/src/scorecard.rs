@@ -177,6 +177,25 @@ pub(crate) fn measure(
 /// `.transcripts` archive) reads an empty archive and answers HTTP 200 with
 /// `tokens_short: "window"` and null cost, exactly as a present but empty
 /// archive already did. Every Postgres-backed dimension still computes.
+///
+/// Two fallback contracts are pinned by `scorecard::tests` (R2):
+///
+/// - **Zero tokens per landing at enough landings.** Once a scope has at least
+///   [`measure::MIN_N`] (3) in-window landings (`cost.enough == true`,
+///   `cost.n >= 3`) but the archive reaches no call of the window
+///   (`tokens_short == "window"`, `cost.tokens == 0`), the cost dimension's
+///   `value` is the real ratio `0` tokens/landing — not null. The null
+///   per-landing value is reserved for `n < MIN_N` (the empty-fleet case the
+///   `tests/scorecard_api.rs` contract asserts).
+/// - **Settling from sibling progress.** `settling` is
+///   `spawn_core::transcripts::settling` over
+///   [`spawn_host::LocalTranscriptArchive::progress`], which reads the
+///   sibling `<workspace>/.transcripts-progress/<agent>/<native>.json`
+///   records (beside, not inside, `.transcripts`). The card reports
+///   `settling: true` even when `<workspace>/.transcripts` itself is absent,
+///   as long as one [`spawn_core::transcripts::ArchiveProgress::holds_open`]
+///   the window end (a missing line timestamp before the end, or a live
+///   execution last known before it).
 pub(crate) fn measure_api(
     store: &PostgresStore,
     root: Option<&Path>,

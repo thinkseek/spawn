@@ -625,6 +625,34 @@ fn budget_extreme_boundaries_and_negative_zero_classification() {
     ));
 }
 
+/// #489 R2 (Grok verification): the exact extreme triple — budget and spend
+/// both `f64::MAX`, estimated cost the smallest positive subnormal
+/// (`f64::from_bits(1)`) — must still be rejected as `BudgetExceeded`.
+/// The rounded sum `f64::MAX + subnormal` rounds back to `f64::MAX`, so a
+/// plain `sum > budget` comparison would miss the overage; Knuth's TwoSum
+/// error transformation in `exact_sum_exceeds` recovers the positive
+/// rounding error and flags it. This pins the subnormal-at-MAX boundary the
+/// R1 `f64::MAX`/`from_bits(1)` cases did not combine.
+#[test]
+fn budget_max_spend_plus_smallest_subnormal_estimate_is_exceeded_exactly() {
+    let subnormal = f64::from_bits(1);
+    // The IEEE-754 rounding the contract relies on: MAX + 2^-1074 == MAX.
+    assert_eq!((f64::MAX + subnormal).to_bits(), f64::MAX.to_bits());
+    assert!(subnormal > 0.0 && subnormal.is_sign_positive() && subnormal.is_finite());
+
+    let mut ctx = context();
+    ctx.daily_budget_usd = f64::MAX;
+    ctx.daily_spend_usd = f64::MAX;
+    let proposal = SplitProposal {
+        estimated_cost_usd: subnormal,
+        ..proposal(distinct_children(1, LeaseMode::Shared))
+    };
+    assert!(matches!(
+        admit_split(&ctx, &proposal),
+        Err(SplitRejection::BudgetExceeded { .. })
+    ));
+}
+
 #[test]
 fn every_non_finite_budget_value_fails_closed() {
     let proposal = proposal(distinct_children(1, LeaseMode::Shared));
