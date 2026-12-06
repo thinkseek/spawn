@@ -1442,6 +1442,48 @@ impl MissionWorkspaces {
         Ok(ref_commit(repo, "refs/heads/main"))
     }
 
+    /// Bootstrap a mirror-less store from the bare Git repository its D6
+    /// project names.
+    ///
+    /// The CLI's default store is built with `project = --repo` /
+    /// `SPAWN_GIT_REPO` (the operator's seed repository), but unlike a
+    /// mission source it has no mirror clone and no [`MissionWorkspaces::import_source`]
+    /// step. Without this hydration the D6 base is the empty seed tree and
+    /// the first agent branch mounts an empty workspace: the j05 `bb030`
+    /// scenario failed at `assert_file "$SPAWN_WORKSPACE_ROOT/agent_ws/README.md"`
+    /// while every tick counter and the command state looked green.
+    ///
+    /// This is the same idempotent border import the mission path uses: it
+    /// hydrates CAS and the ledger and lands D6 `main` from the repository's
+    /// `refs/heads/main` only when the project has no main yet (the caller
+    /// gates on [`MissionWorkspaces::d6_has_main`]). A project that is not
+    /// a readable bare repository (a pure-D6 scratch project such as
+    /// `.sources/scratch.git`) is left on the empty-base behaviour.
+    fn bootstrap_named_project_repo(store: &LocalWorkspaceStore) -> Result<(), WorkspaceError> {
+        let d6 = store.d6_workspace();
+        let project = d6.project_name();
+        let repo = Path::new(project);
+        let border = spawn_host::GitBorderAdapter::new();
+        if !border.is_importable_bare_repo(repo) {
+            return Ok(());
+        }
+        border
+            .import_bare_repo(
+                d6.store(),
+                d6.ledger().as_ref(),
+                project,
+                repo,
+                "default repository",
+            )
+            .map_err(|error| {
+                unavailable(format!(
+                    "import the default repository {} into D6 project {project}: {error}",
+                    repo.display()
+                ))
+            })?;
+        Ok(())
+    }
+
     /// Whether the routed project already has a D6 `main` to start from.
     fn d6_has_main(routed: &Routed) -> bool {
         routed
@@ -3001,6 +3043,15 @@ impl WorkspaceStore for MissionWorkspaces {
     ) -> Result<Branch, WorkspaceError> {
         let routed = self.route(branch.as_str())?;
         let Some((repo, source)) = routed.mirror.clone() else {
+            // Mirror-less routes are the default store built over
+            // `SPAWN_GIT_REPO` (and a source-less mission's scratch store).
+            // The default repository is the D6 project itself and has no
+            // mirror import of its own: hydrate it once, when this project
+            // has no D6 main, so the branch forks the repository's real base
+            // tree rather than the empty seed (j05 bb030).
+            if !Self::d6_has_main(&routed) {
+                Self::bootstrap_named_project_repo(&routed.store)?;
+            }
             return routed.store.ensure_branch(branch, from);
         };
         // A branch the mirror already has is an existing D6 branch too:
@@ -8212,6 +8263,110 @@ mod tests {
         assert_eq!(after.max_file_bytes(), cap);
         let policy = after.l1_policy().expect("l1_policy preserved");
         assert_eq!(policy.tmpfs_budget_mb, 64);
+    }
+
+    /// Regression for the j05 operator journey's `bb030` part
+    /// (`rsi/scenarios/check-j05-operator.sh`): a CLI `start` for an agent
+    /// with no mission source routes to the default store built with
+    /// `project = SPAWN_GIT_REPO`, a bare seed repository. The branch fork
+    /// must hydrate D6 `main` from that repository before creating the agent
+    /// branch, so the mounted workspace is the seed tree (`README.md` with
+    /// content `base`, no `.git`). Before the fix the default route seeded
+    /// an empty D6 main and the scenario failed at
+    /// `assert_file "$SPAWN_WORKSPACE_ROOT/agent_ws/README.md"` even though
+    /// `tick` reported `commands=1, sessions=1` and the command finished.
+    #[test]
+    fn default_route_imports_spawn_git_repo_before_forking_agent_workspace() {
+        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
+            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
+        );
+        let schema = spawn_postgres::testing::TestSchema::new("j05_bb030_default_repo");
+        let pg = std::sync::Arc::new(
+            spawn_postgres::PostgresStore::connect_in_schema_with_options(
+                &url,
+                &schema,
+                &spawn_postgres::testing::test_connect_options(),
+            )
+            .expect("connect"),
+        );
+        let base = TempDirGuard(std::env::temp_dir().join(format!(
+            "spawn-j05-bb030-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&base.0).expect("base dir");
+        // The exact world check-j05-operator.sh builds: a bare repository
+        // whose main has one commit adding README.md with content "base".
+        let (source_repo, head_oid) = seeded_source(&base.0);
+        let root = base.0.join("ws");
+        std::fs::create_dir_all(&root).expect("workspace root");
+
+        // WorkspaceSettings::store_with_pg builds the default store with the
+        // SPAWN_GIT_REPO path as its D6 project and the PG ref ledger.
+        let cas = std::sync::Arc::new(
+            spawn_host::CasMerkleStore::open(root.join(".d6/cas")).expect("open CAS"),
+        );
+        let ledger: super::DynRefLedger =
+            std::sync::Arc::new(super::PostgresRefLedger::new(std::sync::Arc::clone(&pg)));
+        let opts = spawn_host::workspace::D6StoreOptions::new(
+            cas,
+            ledger,
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        );
+        let default_store = super::LocalWorkspaceStore::d6(source_repo.clone(), &root, opts);
+        let factory: super::Factory = std::sync::Arc::new(|_repo| {
+            panic!("the agent has no mission source; the default store must serve it");
+        });
+        let workspaces = super::MissionWorkspaces::new(&default_store, &root, pg, factory);
+
+        let branch = BranchName::new("agent_ws").expect("branch name");
+        let made = workspaces
+            .ensure_branch(&branch, None)
+            .expect("ensure_branch forks from the imported main");
+        assert!(
+            matches!(made, spawn_core::port::Branch::Created(_)),
+            "a fresh agent branch is created, got {made:?}"
+        );
+
+        let workspace = workspaces
+            .mount(&branch)
+            .expect("mount the agent workspace");
+        let dir = std::path::PathBuf::from(workspace.path());
+        let readme = dir.join("README.md");
+        assert!(
+            readme.is_file(),
+            "the seed README must be materialized under {}; workspace entries: {:?}",
+            readme.display(),
+            std::fs::read_dir(&dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(std::result::Result::ok)
+                        .map(|entry| entry.file_name())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&readme).expect("read README.md"),
+            "base\n",
+            "the workspace holds the seed repository's base content"
+        );
+        assert!(
+            !dir.join(".git").exists(),
+            "the D6 workspace is a plain materialized tree without .git"
+        );
+
+        // The bootstrapped D6 main tracks the seed repository's main commit.
+        let main_snapshot = default_store
+            .d6_workspace()
+            .main_snapshot()
+            .expect("read main snapshot")
+            .expect("the imported main exists");
+        assert_eq!(
+            main_snapshot.git_oid.to_hex(),
+            head_oid,
+            "D6 main is the SPAWN_GIT_REPO main commit {head_oid}"
+        );
     }
 
     /// Phase 3: a mirror-backed read (a backlog, a registry) reads only a

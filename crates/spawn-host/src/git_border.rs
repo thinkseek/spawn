@@ -975,6 +975,24 @@ impl GitBorderAdapter {
         })
     }
 
+    /// Whether `repo` is a readable bare Git repository exposing at least one
+    /// branch or tag ref the importer can read.
+    ///
+    /// The D6 default workspace store names the operator's `SPAWN_GIT_REPO`
+    /// bare repository as its project; base seeding uses this probe to tell
+    /// that source repository apart from a pure-D6 scratch project (whose
+    /// project path does not exist or is not a Git directory). A probe error
+    /// (a non-bare working tree, an unreadable repository, a malformed ref
+    /// stream) answers `false`: the caller keeps the empty-base behaviour
+    /// and any later explicit import still reports the real error.
+    pub fn is_importable_bare_repo(&self, repo: &Path) -> bool {
+        if !repo.is_dir() {
+            return false;
+        }
+        self.list_bare_commit_refs(repo)
+            .is_ok_and(|refs| !refs.is_empty())
+    }
+
     /// Import one pinned commit and its unrecorded ancestors into CAS and the
     /// snapshot ledger without publishing any branch, tag, main, or private
     /// tracking ref. `reaching_ref` is used only to identify the source in
