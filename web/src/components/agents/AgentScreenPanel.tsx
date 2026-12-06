@@ -34,6 +34,12 @@ import type { Locale } from "../../i18n.ts";
 import { Card, FOCUS_RING, cx, tr } from "../ui";
 import { Badge } from "../ui/badge";
 import {
+  DARK_SEGMENTED_ACTIVE,
+  DARK_SEGMENTED_INACTIVE,
+  DARK_SEGMENTED_ITEM,
+  DARK_SEGMENTED_SHELL,
+  DARK_TOOLBAR_BUTTON,
+  DARK_TOOLBAR_HEIGHT,
   fitScreenFontSize,
   measureCharAdvanceRatio,
   measureContentWidthPx,
@@ -360,8 +366,8 @@ export function AgentScreenPanel({
     <>
       <Card>
         {/* Name and status lead and never give way; the screen's facts wrap
-            below them on a narrow screen. */}
-        <header className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
+            flush-left below them on a narrow screen. */}
+        <header className="flex min-h-10 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3.5 py-2">
           <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             <SquareTerminal size={14} className="shrink-0 text-faint-foreground" />
             <h2 className="min-w-0 truncate font-mono text-label font-semibold text-foreground">
@@ -393,25 +399,36 @@ export function AgentScreenPanel({
             )}
           </div>
           {activeSnapshot ? (
-            <div className="tnum ml-auto flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-muted-foreground">
-              {activeSnapshot.agent && <span>{activeSnapshot.agent}</span>}
+            <div
+              className="tnum flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-micro text-muted-foreground"
+              title={`${tr(
+                locale,
+                "屏幕版本：带校验的按键只在画面仍是这一版时生效",
+                "Screen version: checked keys only land while the screen is still this one",
+              )} · guard ${activeSnapshot.guard}`}
+            >
+              {activeSnapshot.agent && (
+                <>
+                  <span>{activeSnapshot.agent}</span>
+                  <span aria-hidden="true" className="text-faint-foreground">·</span>
+                </>
+              )}
               <span>
                 {activeSnapshot.cols}×{activeSnapshot.rows}
               </span>
-              {selectedSummary && <span>T{selectedSummary.turn}</span>}
-              <span
-                className="min-w-0 truncate text-faint-foreground select-all"
-                title={tr(
-                  locale,
-                  "屏幕版本：带校验的按键只在画面仍是这一版时生效",
-                  "Screen version: checked keys only land while the screen is still this one",
-                )}
-              >
+              {selectedSummary && (
+                <>
+                  <span aria-hidden="true" className="text-faint-foreground">·</span>
+                  <span>T{selectedSummary.turn}</span>
+                </>
+              )}
+              <span className="hidden min-w-0 truncate text-faint-foreground select-all xl:inline">
+                <span aria-hidden="true" className="mr-1.5">·</span>
                 guard {activeSnapshot.guard}
               </span>
             </div>
           ) : (
-            <span className="ml-auto text-caption text-muted-foreground">{tr(locale, "加载中…", "Loading…")}</span>
+            <span className="text-caption text-muted-foreground">{tr(locale, "加载中…", "Loading…")}</span>
           )}
         </header>
 
@@ -428,68 +445,268 @@ export function AgentScreenPanel({
         aria-label={tr(locale, "终端实时屏幕", "Live terminal screen")}
         className="flex min-h-[260px] flex-1 flex-col overflow-hidden rounded-card md:min-h-[320px] border border-surface-border bg-terminal shadow-card"
       >
-        <header className="flex min-h-9 shrink-0 flex-wrap items-center gap-2 border-b border-white/[0.08] px-3.5 py-1.5 text-caption">
-          <span className="font-medium text-foreground">
-            {tr(locale, "屏幕", "Screen")}
-          </span>
-          {activeSnapshot?.fidelity.fidelity === "plain_text_only" && (
-            <span
-              className="rounded border border-warning/40 px-1.5 py-px text-micro text-warning"
-              title={tr(
-                locale,
-                "此终端只提供纯文本画面，看不到当前选中项：需要画面校验的按键已停用。",
-                "This terminal only gives a plain-text screen, so the selection is not visible: keys that need a screen check are off.",
-              )}
-            >
-              {tr(locale, "纯文本画面", "Plain-text screen")}
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-white/[0.08] bg-white/[0.02] px-3 py-2 text-[11px]">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+            <span className={cx("inline-flex items-center text-xs font-medium text-foreground", DARK_TOOLBAR_HEIGHT)}>
+              {tr(locale, "屏幕", "Screen")}
             </span>
-          )}
-          {!isReadOnly && (
-            <button
-              ref={directToggleRef}
-              type="button"
-              data-direct-kbd-toggle=""
-              onClick={onToggleDirectKeyboard}
-              aria-pressed={directKeyboard}
-              className={cx(
-                "inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-micro transition-colors pointer-coarse:h-9",
-                directKeyboard
+            {/* R3 P2-1: the badge/Retry are part of the effective live gate
+                only. In Snapshot mode, with the responsive gate closed
+                (mobile list/hidden detail) or while Direct Keyboard owns
+                the guarded snapshot, NO stale Live/Retry UI is rendered;
+                every hook reads effectiveAttach (scope-folded), never the
+                raw attachState. */}
+            {attachGateOpen && (() => {
+              const safeDetail = sanitizeAttachDetail(effectiveAttach.reason, effectiveAttach.detail);
+              return (
+                <span
+                  className="agent-observe-badge"
+                  data-attach-state={effectiveAttach.kind}
+                  data-attach-reason={effectiveAttach.reason}
+                  title={safeDetail ?? undefined}
+                >
+                  <span
+                    className="agent-observe-dot"
+                    data-attach-dot={effectiveAttach.kind}
+                    aria-hidden="true"
+                  />
+                  {attachBadgeLabel(effectiveAttach, locale)}
+                </span>
+              );
+            })()}
+            {activeSnapshot?.fidelity.fidelity === "plain_text_only" && (
+              <span
+                className={cx(
+                  "inline-flex items-center rounded-md border border-warning/40 bg-wait-tint/40 px-2 font-mono text-[11px] leading-none whitespace-nowrap text-warning",
+                  DARK_TOOLBAR_HEIGHT,
+                )}
+                title={tr(
+                  locale,
+                  "此终端只提供纯文本画面，看不到当前选中项：需要画面校验的按键已停用。",
+                  "This terminal only gives a plain-text screen, so the selection is not visible: keys that need a screen check are off.",
+                )}
+              >
+                {tr(locale, "纯文本画面", "Plain-text screen")}
+              </span>
+            )}
+            {!isReadOnly && (
+              <button
+                ref={directToggleRef}
+                type="button"
+                data-direct-kbd-toggle=""
+                onClick={onToggleDirectKeyboard}
+                aria-pressed={directKeyboard}
+                className={cx(
+                  DARK_TOOLBAR_BUTTON,
+                  directKeyboard
+                    ? viewportFocused
+                      ? "border-success/60 bg-ok-tint font-medium text-success"
+                      : "border-info/60 bg-info-tint font-medium text-info"
+                    : "border-white/[0.12] bg-white/[0.03] text-muted-foreground hover:border-white/20 hover:bg-white/[0.07] hover:text-foreground",
+                  FOCUS_RING,
+                )}
+                title={tr(
+                  locale,
+                  "开启此开关并聚焦下方终端屏幕，可把按键（字母、数字、Enter/Tab/方向键、Ctrl 组合键）逐键透传给 Herdr 终端，绝不提交文本；带 Shift 的符号与非 ASCII 字符请用文本输入框。按 Esc 或 Shift+Tab 离开",
+                  "Turn this on and focus the terminal screen below to forward keys (letters, digits, Enter/Tab/arrows, Ctrl chords) to the Herdr terminal one key at a time; it never submits text. Use the text composer for shifted symbols and non-ASCII characters. Escape or Shift+Tab leaves",
+                )}
+              >
+                <Keyboard size={12} aria-hidden="true" />
+                {directKeyboard
                   ? viewportFocused
-                    ? "border-success bg-ok-tint text-success"
-                    : "border-info/50 bg-info-tint text-info"
-                  : "border-white/15 text-muted-foreground hover:text-foreground",
-                FOCUS_RING,
-              )}
-              title={tr(
-                locale,
-                "开启此开关并聚焦下方终端屏幕，可把按键（字母、数字、Enter/Tab/方向键、Ctrl 组合键）逐键透传给 Herdr 终端，绝不提交文本；带 Shift 的符号与非 ASCII 字符请用文本输入框。按 Esc 或 Shift+Tab 离开",
-                "Turn this on and focus the terminal screen below to forward keys (letters, digits, Enter/Tab/arrows, Ctrl chords) to the Herdr terminal one key at a time; it never submits text. Use the text composer for shifted symbols and non-ASCII characters. Escape or Shift+Tab leaves",
+                    ? tr(locale, "直接键盘已聚焦", "Direct kbd focused")
+                    : tr(locale, "直接键盘就绪", "Direct kbd ready")
+                  : tr(locale, "直接键盘已关闭", "Direct kbd off")}
+              </button>
+            )}
+            {!isReadOnly && directKeyboard && (
+              <span
+                data-direct-kbd-snapshot-hint=""
+                className={cx(
+                  "inline-flex items-center rounded-md border border-info/40 bg-info-tint px-2 font-mono text-[11px] leading-none whitespace-nowrap text-info",
+                  DARK_TOOLBAR_HEIGHT,
+                )}
+              >
+                {tr(
+                  locale,
+                  "直接键盘使用校验快照",
+                  "Direct kbd uses guarded snapshot",
+                )}
+              </span>
+            )}
+          </div>
+          <div
+            data-screen-toolbar-actions=""
+            className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 sm:gap-2"
+          >
+            {/* Track 2B: Live @xterm observe stream vs the classic snapshot.
+                Default is Live when a WebSocket exists (AgentsConsoleView).
+                A plain segmented pair (aria-pressed) keeps the screen group
+                as the only role="group" in this panel for the rendered harness. */}
+            <div className={DARK_SEGMENTED_SHELL}>
+              <button
+                type="button"
+                data-observe-mode="live"
+                aria-pressed={observeLive}
+                onClick={() => onObserveModeChange(true)}
+                title={tr(
+                  locale,
+                  "实时：通过只读 WebSocket 观看终端画面，浏览器只回传 ack；按键仍走下方直接键盘/指令框",
+                  "Live: watch the terminal over a read-only WebSocket; the browser only sends acks. Keys still go through Direct Keyboard / the composer below",
+                )}
+                className={cx(
+                  DARK_SEGMENTED_ITEM,
+                  observeLive ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
+                  FOCUS_RING,
+                )}
+              >
+                {tr(locale, "实时", "Live")}
+              </button>
+              <button
+                type="button"
+                data-observe-mode="snapshot"
+                aria-pressed={!observeLive}
+                onClick={() => onObserveModeChange(false)}
+                title={tr(
+                  locale,
+                  "快照：只显示轮询得到的终端画面文本（2 秒刷新），不建立实时连接",
+                  "Snapshot: show polled terminal screen text only (2s refresh) with no live connection",
+                )}
+                className={cx(
+                  DARK_SEGMENTED_ITEM,
+                  !observeLive ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
+                  FOCUS_RING,
+                )}
+              >
+                {tr(locale, "快照", "Snapshot")}
+              </button>
+            </div>
+            <div
+              role="radiogroup"
+              aria-label={tr(locale, "屏幕宽度模式", "Screen width mode")}
+              onKeyDown={handleWidthRadioKeyDown}
+              className={DARK_SEGMENTED_SHELL}
+            >
+              <button
+                ref={(node) => {
+                  widthRadioRefs.current.fit = node;
+                }}
+                type="button"
+                role="radio"
+                data-radio-value="fit"
+                aria-checked={widthMode === "fit"}
+                tabIndex={widthMode === "fit" ? 0 : -1}
+                onClick={() => setWidthMode("fit")}
+                title={tr(
+                  locale,
+                  "适应宽度：在 9.5–12px 间自动选择字号，让最宽的一行完整显示；仍放不下时可横向滚动",
+                  "Fit width: choose a font size between 9.5–12px so the widest line stays intact; scroll horizontally if it still does not fit",
+                )}
+                className={cx(
+                  DARK_SEGMENTED_ITEM,
+                  widthMode === "fit" ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
+                  FOCUS_RING,
+                )}
+              >
+                {tr(locale, "适应", "Fit")}
+              </button>
+              <button
+                ref={(node) => {
+                  widthRadioRefs.current["one-to-one"] = node;
+                }}
+                type="button"
+                role="radio"
+                data-radio-value="one-to-one"
+                aria-checked={widthMode === "one-to-one"}
+                tabIndex={widthMode === "one-to-one" ? 0 : -1}
+                onClick={() => setWidthMode("one-to-one")}
+                title={tr(
+                  locale,
+                  "1:1：固定 12px 原始字号，按终端列数横向滚动查看",
+                  "1:1: fixed 12px native size; scroll horizontally across the terminal columns",
+                )}
+                className={cx(
+                  DARK_SEGMENTED_ITEM,
+                  widthMode === "one-to-one" ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
+                  FOCUS_RING,
+                )}
+              >
+                1:1
+              </button>
+            </div>
+            {attachGateOpen && (effectiveAttach.kind === "fallback" || effectiveAttach.kind === "reconnecting") && (
+              <button
+                type="button"
+                data-attach-retry
+                onClick={handleAttachRetry}
+                disabled={effectiveAttach.kind !== "fallback" || !effectiveAttach.canRetry}
+                title={tr(locale, "重新连接实时屏幕（使用新票据）", "Reconnect the live screen with a fresh ticket")}
+                className={cx(
+                  DARK_TOOLBAR_BUTTON,
+                  "border-white/[0.14] bg-white/[0.05] text-foreground hover:bg-white/[0.1]",
+                  "disabled:cursor-not-allowed disabled:opacity-50",
+                  FOCUS_RING,
+                )}
+              >
+                <RefreshCw
+                  size={12}
+                  aria-hidden="true"
+                  className={effectiveAttach.kind === "reconnecting" ? "animate-spin" : undefined}
+                />
+                {tr(locale, "重连", "Retry")}
+              </button>
+            )}
+            <div
+              data-standalone-split=""
+              className={cx(
+                "inline-flex items-stretch overflow-hidden rounded-md border border-white/15 bg-white/[0.06] divide-x divide-white/15 font-mono text-[11px]",
+                DARK_TOOLBAR_HEIGHT,
               )}
             >
-              <Keyboard size={11} />
-              {directKeyboard
-                ? viewportFocused
-                  ? tr(locale, "直接键盘已聚焦", "Direct kbd focused")
-                  : tr(locale, "直接键盘就绪", "Direct kbd ready")
-                : tr(locale, "直接键盘已关闭", "Direct kbd off")}
-            </button>
-          )}
-          {!isReadOnly && directKeyboard && (
-            <span
-              data-direct-kbd-snapshot-hint=""
-              className="inline-flex items-center rounded border border-info/40 bg-info-tint px-1.5 py-0.5 font-mono text-micro text-info"
-            >
-              {tr(
-                locale,
-                "直接键盘使用校验快照",
-                "Direct kbd uses guarded snapshot",
-              )}
-            </span>
-          )}
+              <a
+                href={standaloneHref}
+                data-open-standalone-terminal=""
+                title={tr(locale, "全屏独立界面打开终端", "Open full-viewport standalone terminal")}
+                className={cx(
+                  "inline-flex items-center gap-1.5 px-2 leading-none whitespace-nowrap text-foreground/90 transition-colors hover:bg-white/[0.1] hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                <SquareTerminal size={12} aria-hidden="true" />
+                <span>{tr(locale, "独立界面", "Standalone")}</span>
+              </a>
+              <a
+                href={standaloneHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-open-terminal-tab=""
+                aria-label={tr(locale, "在新浏览器标签页打开终端", "Open terminal in a new tab")}
+                title={tr(locale, "在新浏览器标签页打开终端", "Open terminal in a new tab")}
+                className={cx(
+                  "inline-flex items-center justify-center px-1.5 leading-none whitespace-nowrap text-muted-foreground transition-colors hover:bg-white/[0.1] hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                <ExternalLink size={12} aria-hidden="true" />
+              </a>
+            </div>
+            {!observeLive && scopedSnapshotState.kind === "ready" && (
+              <span
+                data-snapshot-age=""
+                className={cx(
+                  "inline-flex items-center gap-1 px-1 font-mono text-[11px] leading-none whitespace-nowrap text-faint-foreground",
+                  DARK_TOOLBAR_HEIGHT,
+                )}
+              >
+                <Clock size={11} aria-hidden="true" />
+                {relativeTime(scopedSnapshotState.capturedAtMs, locale)}
+              </span>
+            )}
+          </div>
           {!isReadOnly && directKeyboard && (
             <span
               id={directKeyboardHintId}
-              className="font-mono text-micro text-muted-foreground"
+              className="basis-full font-mono text-micro text-muted-foreground"
             >
               {tr(
                 locale,
@@ -537,190 +754,6 @@ export function AgentScreenPanel({
               {directKeyNotice}
             </span>
           )}
-          <div
-            data-screen-toolbar-actions=""
-            className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2"
-          >
-            {/* Track 2B: Live @xterm observe stream vs the classic snapshot.
-                Default is Live when a WebSocket exists (AgentsConsoleView).
-                A plain segmented pair (aria-pressed) keeps the screen group
-                as the only role="group" in this panel for the rendered harness. */}
-            <div className="inline-flex items-center rounded border border-white/15 p-px font-mono text-micro">
-              <button
-                type="button"
-                data-observe-mode="live"
-                aria-pressed={observeLive}
-                onClick={() => onObserveModeChange(true)}
-                title={tr(
-                  locale,
-                  "实时：通过只读 WebSocket 观看终端画面，浏览器只回传 ack；按键仍走下方直接键盘/指令框",
-                  "Live: watch the terminal over a read-only WebSocket; the browser only sends acks. Keys still go through Direct Keyboard / the composer below",
-                )}
-                className={cx(
-                  "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
-                  observeLive
-                    ? "bg-info-tint font-semibold text-info"
-                    : "text-muted-foreground hover:text-foreground",
-                  FOCUS_RING,
-                )}
-              >
-                {tr(locale, "实时", "Live")}
-              </button>
-              <button
-                type="button"
-                data-observe-mode="snapshot"
-                aria-pressed={!observeLive}
-                onClick={() => onObserveModeChange(false)}
-                title={tr(
-                  locale,
-                  "快照：只显示轮询得到的终端画面文本（2 秒刷新），不建立实时连接",
-                  "Snapshot: show polled terminal screen text only (2s refresh) with no live connection",
-                )}
-                className={cx(
-                  "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
-                  !observeLive
-                    ? "bg-info-tint font-semibold text-info"
-                    : "text-muted-foreground hover:text-foreground",
-                  FOCUS_RING,
-                )}
-              >
-                {tr(locale, "快照", "Snapshot")}
-              </button>
-            </div>
-            {/* R3 P2-1: the badge/Retry are part of the effective live gate
-                only. In Snapshot mode, with the responsive gate closed
-                (mobile list/hidden detail) or while Direct Keyboard owns
-                the guarded snapshot, NO stale Live/Retry UI is rendered;
-                every hook reads effectiveAttach (scope-folded), never the
-                raw attachState. */}
-            {attachGateOpen && (() => {
-              const safeDetail = sanitizeAttachDetail(effectiveAttach.reason, effectiveAttach.detail);
-              return (
-                <span
-                  className="agent-observe-badge"
-                  data-attach-state={effectiveAttach.kind}
-                  data-attach-reason={effectiveAttach.reason}
-                  title={safeDetail ?? undefined}
-                >
-                  <span
-                    className="agent-observe-dot"
-                    data-attach-dot={effectiveAttach.kind}
-                    aria-hidden="true"
-                  />
-                  {attachBadgeLabel(effectiveAttach, locale)}
-                </span>
-              );
-            })()}
-            {attachGateOpen && (
-              <button
-                type="button"
-                data-attach-retry
-                onClick={handleAttachRetry}
-                disabled={effectiveAttach.kind !== "fallback" || !effectiveAttach.canRetry}
-                title={tr(locale, "重新连接实时屏幕（使用新票据）", "Reconnect the live screen with a fresh ticket")}
-                className={cx(
-                  "inline-flex items-center gap-1 rounded border border-white/15 px-2 py-0.5 font-mono text-micro text-muted-foreground transition-colors hover:text-foreground pointer-coarse:h-9",
-                  "disabled:cursor-not-allowed disabled:opacity-50",
-                  FOCUS_RING,
-                )}
-              >
-                <RefreshCw
-                  size={11}
-                  className={effectiveAttach.kind === "reconnecting" ? "animate-spin" : undefined}
-                />
-                {tr(locale, "重连", "Retry")}
-              </button>
-            )}
-            <a
-              href={standaloneHref}
-              data-open-standalone-terminal=""
-              title={tr(locale, "全屏独立界面打开终端", "Open full-viewport standalone terminal")}
-              className={cx(
-                "inline-flex items-center gap-1 rounded border border-white/15 px-2 py-0.5 font-mono text-micro text-muted-foreground transition-colors hover:text-foreground pointer-coarse:h-9",
-                FOCUS_RING,
-              )}
-            >
-              <SquareTerminal size={11} aria-hidden="true" />
-              <span>{tr(locale, "独立界面", "Standalone")}</span>
-            </a>
-            <a
-              href={standaloneHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              data-open-terminal-tab=""
-              title={tr(locale, "在新浏览器标签页打开终端", "Open terminal in a new tab")}
-              className={cx(
-                "inline-flex items-center gap-1 rounded border border-white/15 px-1.5 py-0.5 font-mono text-micro text-muted-foreground transition-colors hover:text-foreground pointer-coarse:h-9",
-                FOCUS_RING,
-              )}
-            >
-              <ExternalLink size={11} aria-hidden="true" />
-              <span className="hidden xl:inline">{tr(locale, "新标签", "Tab")}</span>
-            </a>
-            <div
-              role="radiogroup"
-              aria-label={tr(locale, "屏幕宽度模式", "Screen width mode")}
-              onKeyDown={handleWidthRadioKeyDown}
-              className="inline-flex items-center rounded border border-white/15 p-px font-mono text-micro"
-            >
-              <button
-                ref={(node) => {
-                  widthRadioRefs.current.fit = node;
-                }}
-                type="button"
-                role="radio"
-                data-radio-value="fit"
-                aria-checked={widthMode === "fit"}
-                tabIndex={widthMode === "fit" ? 0 : -1}
-                onClick={() => setWidthMode("fit")}
-                title={tr(
-                  locale,
-                  "适应宽度：在 9.5–12px 间自动选择字号，让最宽的一行完整显示；仍放不下时可横向滚动",
-                  "Fit width: choose a font size between 9.5–12px so the widest line stays intact; scroll horizontally if it still does not fit",
-                )}
-                className={cx(
-                  "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
-                  widthMode === "fit"
-                    ? "bg-info-tint font-semibold text-info"
-                    : "text-muted-foreground hover:text-foreground",
-                  FOCUS_RING,
-                )}
-              >
-                {tr(locale, "适应", "Fit")}
-              </button>
-              <button
-                ref={(node) => {
-                  widthRadioRefs.current["one-to-one"] = node;
-                }}
-                type="button"
-                role="radio"
-                data-radio-value="one-to-one"
-                aria-checked={widthMode === "one-to-one"}
-                tabIndex={widthMode === "one-to-one" ? 0 : -1}
-                onClick={() => setWidthMode("one-to-one")}
-                title={tr(
-                  locale,
-                  "1:1：固定 12px 原始字号，按终端列数横向滚动查看",
-                  "1:1: fixed 12px native size; scroll horizontally across the terminal columns",
-                )}
-                className={cx(
-                  "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
-                  widthMode === "one-to-one"
-                    ? "bg-info-tint font-semibold text-info"
-                    : "text-muted-foreground hover:text-foreground",
-                  FOCUS_RING,
-                )}
-              >
-                1:1
-              </button>
-            </div>
-            {scopedSnapshotState.kind === "ready" && (
-              <span className="inline-flex items-center gap-1 font-mono text-micro text-faint-foreground">
-                <Clock size={11} />
-                {relativeTime(scopedSnapshotState.capturedAtMs, locale)}
-              </span>
-            )}
-          </div>
         </header>
 
         {/* R2 P1-7: compact inline attach notice strip. The opaque fallback

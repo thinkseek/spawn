@@ -25,6 +25,12 @@ import { fetchGlobalAgents, peekGlobalAgents } from "../../agentRuntimeApi";
 import { hashFor } from "../../navigation";
 import { classifyTokenRole } from "../../token";
 import {
+  DARK_SEGMENTED_ACTIVE,
+  DARK_SEGMENTED_INACTIVE,
+  DARK_SEGMENTED_ITEM,
+  DARK_SEGMENTED_SHELL,
+  DARK_TOOLBAR_BUTTON,
+  DARK_TOOLBAR_HEIGHT,
   isObserveOnlyTerminal,
   shouldUseInteractiveAttach,
   type ObserveWidthMode,
@@ -1180,11 +1186,10 @@ function AgentScreen({
       title={title}
       onClick={() => onView(target)}
       className={cx(
-        "inline-flex h-6 shrink-0 items-center gap-1 rounded-chip px-2 text-caption transition-colors",
+        DARK_SEGMENTED_ITEM,
+        "shrink-0 font-sans",
+        view === target ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
         FOCUS_RING,
-        view === target
-          ? "bg-white/[0.1] font-medium text-terminal-foreground"
-          : "text-terminal-foreground/60 hover:bg-white/[0.05] hover:text-terminal-foreground",
       )}
     >
       {label}
@@ -1209,7 +1214,7 @@ function AgentScreen({
           role="tablist"
           aria-label={tr(locale, "屏幕", "Screen")}
           onKeyDown={onTabKey}
-          className="flex shrink-0 items-center gap-1"
+          className={cx(DARK_SEGMENTED_SHELL, "shrink-0 font-sans")}
         >
           {tab(
             "live",
@@ -1224,7 +1229,9 @@ function AgentScreen({
             "judged",
             <span className="tnum whitespace-nowrap">
               {tr(locale, "判断时", "As judged")}
-              {judged.at ? <> · {relativeTime(judged.at, locale)}</> : null}
+              {judged.at ? (
+                <span className="hidden sm:inline"> · {relativeTime(judged.at, locale)}</span>
+              ) : null}
             </span>,
             judged.seq !== null ? `seq ${judged.seq}` : undefined,
           )}
@@ -1232,20 +1239,21 @@ function AgentScreen({
       }
       controls={
         live && liveAddress !== null ? (
-          <div className="inline-flex items-center gap-1.5">
+          <>
             <a
               href={hashFor({ view: "terminal", detail: liveAddress })}
               data-interactive-fullscreen=""
               title={tr(locale, "在独立全屏终端中打开并直接交互", "Open the full-screen terminal and type directly")}
               className={cx(
-                "inline-flex h-6 items-center gap-1 rounded-control bg-primary px-2 font-mono text-micro font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 pointer-coarse:min-h-8",
+                "inline-flex items-center gap-1.5 rounded-md bg-primary px-2 font-mono text-[11px] leading-none font-semibold whitespace-nowrap text-primary-foreground shadow-btn transition-opacity hover:opacity-90 pointer-coarse:min-h-8",
+                DARK_TOOLBAR_HEIGHT,
                 FOCUS_RING,
               )}
             >
-              <SquareTerminal size={11} aria-hidden="true" />
+              <SquareTerminal size={12} aria-hidden="true" />
               {tr(locale, "交互全屏", "Interactive Terminal")}
             </a>
-            <div className="inline-flex items-center rounded border border-white/15 p-px font-mono text-micro">
+            <div className={DARK_SEGMENTED_SHELL}>
               <button
                 type="button"
                 data-detail-observe-mode="live"
@@ -1268,10 +1276,9 @@ function AgentScreen({
                   }
                 }}
                 className={cx(
-                  "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
-                  preferLiveStream
-                    ? "bg-info-tint font-semibold text-info"
-                    : "text-muted-foreground hover:text-foreground",
+                  DARK_SEGMENTED_ITEM,
+                  "px-1.5 sm:px-2",
+                  preferLiveStream ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
                   FOCUS_RING,
                 )}
               >
@@ -1295,10 +1302,9 @@ function AgentScreen({
                   });
                 }}
                 className={cx(
-                  "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
-                  !preferLiveStream
-                    ? "bg-info-tint font-semibold text-info"
-                    : "text-muted-foreground hover:text-foreground",
+                  DARK_SEGMENTED_ITEM,
+                  "px-1.5 sm:px-2",
+                  !preferLiveStream ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
                   FOCUS_RING,
                 )}
               >
@@ -1311,15 +1317,16 @@ function AgentScreen({
                 data-detail-attach-retry=""
                 onClick={handleRetryStream}
                 className={cx(
-                  "inline-flex items-center gap-1 rounded border border-white/15 px-1.5 py-0.5 font-mono text-micro text-muted-foreground transition-colors hover:text-foreground pointer-coarse:min-h-8",
+                  DARK_TOOLBAR_BUTTON,
+                  "border-white/[0.14] bg-white/[0.05] text-foreground hover:bg-white/[0.1]",
                   FOCUS_RING,
                 )}
               >
-                <RefreshCw size={10} />
+                <RefreshCw size={11} aria-hidden="true" />
                 {tr(locale, "重连", "Retry")}
               </button>
             )}
-          </div>
+          </>
         ) : null
       }
       liveLayer={
@@ -1396,9 +1403,14 @@ function AgentScreen({
             <LiveBadge
               live
               label={
-                matchedTerminal?.machine
-                  ? `${tr(locale, "屏幕实时", "Screen live")} · ${matchedTerminal.machine}`
-                  : tr(locale, "屏幕实时", "Screen live")
+                matchedTerminal?.machine ? (
+                  <>
+                    {tr(locale, "屏幕实时", "Screen live")}
+                    <span className="hidden sm:inline"> · {matchedTerminal.machine}</span>
+                  </>
+                ) : (
+                  tr(locale, "屏幕实时", "Screen live")
+                )
               }
             />
           ) : mountObserveLayer ? (
@@ -1415,7 +1427,10 @@ function AgentScreen({
             // Not an error: this host cannot read the pane, so the card
             // shows the screen the latest judgement kept, and says so.
             <span
-              className="inline-flex h-5 items-center gap-1.5 rounded-md bg-white/[0.04] px-1.5 text-caption text-muted-foreground ring-1 ring-inset ring-white/10"
+              className={cx(
+                "inline-flex items-center gap-1.5 rounded-md bg-white/[0.04] px-2 font-mono text-[11px] leading-none text-muted-foreground ring-1 ring-inset ring-white/[0.12]",
+                DARK_TOOLBAR_HEIGHT,
+              )}
               title={tr(
                 locale,
                 "这台主机读不到它的实时屏幕；这是最近一次判断保存的屏幕",
@@ -1431,7 +1446,12 @@ function AgentScreen({
           ) : (
             <>
               {screen.kind === "live" && data?.captured_at_ms ? (
-                <span className="tnum text-caption text-faint-foreground">
+                <span
+                  className={cx(
+                    "tnum inline-flex items-center font-mono text-[11px] leading-none text-faint-foreground",
+                    DARK_TOOLBAR_HEIGHT,
+                  )}
+                >
                   {relativeTime(freshAt(data.captured_at_ms, pane.checkedAt), locale)}
                 </span>
               ) : null}
