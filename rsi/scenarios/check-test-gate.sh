@@ -52,7 +52,7 @@ fi
 # older controller clears that override and provides no cache, so its offline
 # sandbox instead searches only host PATH/system-pin copies whose staged bytes
 # exactly match the protected release. It never downloads from that sandbox:
-# upgrade the controller or stage v0.1.0 on PATH / in the documented system
+# upgrade the controller or stage v0.1.1 on PATH / in the documented system
 # cache. Outside a gate sandbox the ordinary verified installer remains used.
 test_tmp=${SPAWN_GATE_TEST_TMPDIR:-/tmp}
 case "$test_tmp" in

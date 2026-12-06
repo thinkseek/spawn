@@ -23,7 +23,7 @@ Spawn 在隔离的 D6 工作区中运行编码 agent，并将每条 transcript�
 | [`thinkseek/spawn`](https://github.com/thinkseek/spawn)（本仓库） | Rust 核心：`spawn` CLI、事件日志、Bridge/Observer、mission、落地门禁、看板与 HTTP API |
 | [`thinkseek/spawn-node`](https://github.com/thinkseek/spawn-node) | Go `spawn-node`：工作节点守护进程，以及不接触数据库的 edge、节点网关、出站前端，经本地 socket 连接 `spawn serve --ipc` |
 | [`thinkseek/spawn-android`](https://github.com/thinkseek/spawn-android) | 看板 API 的 Android 客户端：简报、Feature Map、节点、只读 agent 视图 |
-| [`thinkseek/spawn-gate`](https://github.com/thinkseek/spawn-gate) [`v0.1.0`](https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0) | 独立门禁与静态分析工具：`spawn-gate` 与 `spawn-check`，由提交 `46fd90466cc9c50ba9d4f02e169d48f1237c7f7c` 编译为 Linux x86_64 与 aarch64 静态 musl 二进制 |
+| [`thinkseek/spawn-gate`](https://github.com/thinkseek/spawn-gate) [`v0.1.1`](https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.1) | 独立门禁与静态分析工具：`spawn-gate` 与 `spawn-check`，由提交 `a7ed7202c44538d7b07eef2c6751f139f8ea12c4` 编译为 Linux x86_64 与 aarch64 静态 musl 二进制 |
 | [`thinkseek/spawn-dsl`](https://github.com/thinkseek/spawn-dsl) [`v0.1.1`](https://github.com/thinkseek/spawn-dsl/releases/tag/v0.1.1) | 独立 DSL 发布，提供 Linux x86_64 与 aarch64 静态 musl 二进制 |
 
 上述独立仓库与本工作区之间没有任何 Cargo path/git 依赖或 submodule 耦合。`scripts/rsi/gate-fetch.sh spawn-gate`（或 `spawn-check`）依据 [`deploy/gate/pin-manifest.json`](./deploy/gate/pin-manifest.json) 解析宿主机二进制：严格校验精确字节数与 SHA-256，已校验缓存可离线复用，下载产物以非符号链接 `0755` 原子安装。
