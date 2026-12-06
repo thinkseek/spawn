@@ -10,9 +10,10 @@
 //! | `SPAWN_NODE_RESULTS` | required | `<job>.<epoch>/{log,meta.json}` |
 //! | `SPAWN_NODE_GATEWAY_CELLS` | `c0` | the cells served, comma separated |
 //! | `SPAWN_NODE_GATEWAY_PUBLIC_PREFIX` | empty | a path prefix a reverse proxy keeps |
-//! | `SPAWN_NODE_GATEWAY_WORKERS` | `6` | bounded worker threads & PostgreSQL connections |
-//! | `SPAWN_NODE_GATEWAY_API_PER_WINDOW` | `20` | API requests per 10 s, per source and per node (SIGHUP reloads it) |
-//! | `SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW` | `200` | artifact and manifest GETs per 10 s (SIGHUP reloads it) |
+//! | `SPAWN_NODE_GATEWAY_WORKERS` | `64` | bounded HTTP worker threads |
+//! | `SPAWN_NODE_GATEWAY_DB_POOL` | `6` | bounded shared PostgreSQL connections the workers borrow per ledger call |
+//! | `SPAWN_NODE_GATEWAY_API_PER_WINDOW` | `200` | API requests per 10 s, per source and per node (SIGHUP reloads it) |
+//! | `SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW` | `2000` | artifact and batch/CAS GETs per 10 s (SIGHUP reloads it) |
 //! | `SPAWN_RELOAD_FILE` | unset | the environment file a SIGHUP reads again (the unit's `EnvironmentFile=`) |
 //! | `SPAWN_NODE_GATEWAY_ADMIN_LISTEN` | unset | the loopback admin bridge's address ([`crate::admin`]); loopback only |
 //! | `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE` | unset | its bearer token's file (0400/0600, at least 16 bytes); set with the listen address or not at all |
@@ -26,6 +27,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use crate::dbpool::DEFAULT_DB_POOL;
 use crate::limits::{API_PER_WINDOW, ARTIFACT_PER_WINDOW, Rates};
 
 /// Environment variable holding the systemd `LoadCredential=` runtime directory.
@@ -60,8 +62,10 @@ pub const ENV_CAS_DIR: &str = "SPAWN_NODE_GATEWAY_CAS_DIR";
 pub const ENV_CELLS: &str = "SPAWN_NODE_GATEWAY_CELLS";
 /// Environment variable setting an optional reverse-proxy URL path prefix.
 pub const ENV_PUBLIC_PREFIX: &str = "SPAWN_NODE_GATEWAY_PUBLIC_PREFIX";
-/// Environment variable overriding the worker thread and DB connection pool count.
+/// Environment variable overriding the worker thread count.
 pub const ENV_WORKERS: &str = "SPAWN_NODE_GATEWAY_WORKERS";
+/// Environment variable overriding the shared PostgreSQL pool size.
+pub const ENV_DB_POOL: &str = "SPAWN_NODE_GATEWAY_DB_POOL";
 /// Environment variable setting the API requests per window
 /// ([`crate::limits::Rates::api`]).
 pub const ENV_API_PER_WINDOW: &str = "SPAWN_NODE_GATEWAY_API_PER_WINDOW";
@@ -84,8 +88,9 @@ pub const MAX_PER_WINDOW: u32 = 100_000;
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:18096";
 /// Default cell name when [`ENV_CELLS`] is unset.
 pub const DEFAULT_CELL: &str = "c0";
-/// Default worker thread (and per-worker DB connection) count safe for 1C/1G.
-pub const DEFAULT_WORKERS: usize = 6;
+/// Default worker thread count for the `spawn-cas-batch-v1` throughput
+/// target: 64 synchronous HTTP workers sharing one bounded DB pool.
+pub const DEFAULT_WORKERS: usize = 64;
 
 /// The loopback admin bridge ([`crate::admin`]): where it listens (a
 /// loopback address, checked) and the file of its bearer token (read at
@@ -117,8 +122,11 @@ pub struct Config {
     pub cells: Vec<String>,
     /// Empty, or `/` and path characters without a trailing `/`.
     pub public_prefix: String,
-    /// Number of synchronous worker threads (each holds at most one DB connection).
+    /// Number of synchronous worker threads.
     pub workers: usize,
+    /// Bounded shared PostgreSQL connection pool size (connections are
+    /// borrowed per ledger call, not pinned to a worker).
+    pub db_pool: usize,
     /// Optional libpq passfile path resolved from `PGPASSFILE` or `$HOME/.pgpass`.
     pub passfile: Option<PathBuf>,
     /// The pacing allowances: the only settings a SIGHUP reload changes.
@@ -143,6 +151,7 @@ impl std::fmt::Debug for Config {
             .field("cells", &self.cells)
             .field("public_prefix", &self.public_prefix)
             .field("workers", &self.workers)
+            .field("db_pool", &self.db_pool)
             .field("passfile", &self.passfile)
             .field("rates", &self.rates)
             .field("reload_file", &self.reload_file)
@@ -185,6 +194,7 @@ impl Config {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_with_db_override(
         env: impl Fn(&str) -> Option<String>,
         db_override: Option<String>,
@@ -248,6 +258,15 @@ impl Config {
                 .filter(|value| *value >= 1)
                 .ok_or_else(|| format!("{ENV_WORKERS} must be an integer >= 1"))?,
         };
+        let db_pool = match env(ENV_DB_POOL) {
+            None => DEFAULT_DB_POOL,
+            Some(raw) => raw
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|value| *value >= 1)
+                .ok_or_else(|| format!("{ENV_DB_POOL} must be an integer >= 1"))?,
+        };
         let rates = Rates {
             api: per_window(&env, ENV_API_PER_WINDOW, API_PER_WINDOW)?,
             artifact: per_window(&env, ENV_ARTIFACT_PER_WINDOW, ARTIFACT_PER_WINDOW)?,
@@ -276,6 +295,7 @@ impl Config {
             cells,
             public_prefix: normalize_prefix(&public_prefix)?,
             workers,
+            db_pool,
             passfile,
             rates,
             reload_file: env(ENV_RELOAD_FILE)
@@ -301,6 +321,7 @@ impl Config {
             (ENV_CELLS, self.cells != next.cells),
             (ENV_PUBLIC_PREFIX, self.public_prefix != next.public_prefix),
             (ENV_WORKERS, self.workers != next.workers),
+            (ENV_DB_POOL, self.db_pool != next.db_pool),
             ("PGPASSFILE", self.passfile != next.passfile),
             (
                 ENV_ADMIN_LISTEN,
@@ -529,7 +550,9 @@ mod tests {
         assert_eq!(config.public_prefix, "");
         assert_eq!(config.cas_dir, None);
         assert_eq!(config.workers, DEFAULT_WORKERS);
-        assert_eq!(DEFAULT_WORKERS, 6);
+        assert_eq!(DEFAULT_WORKERS, 64);
+        assert_eq!(config.db_pool, DEFAULT_DB_POOL);
+        assert_eq!(DEFAULT_DB_POOL, 6);
         assert!(
             !format!("{config:?}").contains("pw@"),
             "the URL is never printed"
@@ -542,6 +565,7 @@ mod tests {
         pairs.push((ENV_CAS_DIR, "/var/lib/spawn/cas-env"));
         pairs.push((ENV_LISTEN, "0.0.0.0:9"));
         pairs.push((ENV_WORKERS, " 12 "));
+        pairs.push((ENV_DB_POOL, " 9 "));
         let args = [
             "--public-prefix".to_string(),
             "/gw/".to_string(),
@@ -557,6 +581,7 @@ mod tests {
         );
         assert_eq!(config.listen.port(), 9);
         assert_eq!(config.workers, 12);
+        assert_eq!(config.db_pool, 9);
 
         let flag_eq_args = ["--cas-dir=/var/lib/spawn/cas-eq".to_string()];
         let eq_cfg = Config::from_env(env(&pairs), &flag_eq_args).unwrap();
@@ -620,6 +645,23 @@ mod tests {
             let err = Config::from_env(env(&pairs), &[]).expect_err("bad workers");
             assert!(err.contains(ENV_WORKERS), "{bad_workers:?}: {err}");
         }
+        for bad_pool in ["", "0", "-2", "abc", "1.0", "999999999999999999999999"] {
+            let mut pairs = BASE.to_vec();
+            pairs.push((ENV_DB_POOL, bad_pool));
+            let err = Config::from_env(env(&pairs), &[]).expect_err("bad db pool");
+            assert!(err.contains(ENV_DB_POOL), "{bad_pool:?}: {err}");
+        }
+
+        // The DB pool size is plumbing a restart changes, like workers.
+        let base = Config::from_env(env(&BASE), &[]).unwrap();
+        let mut moved = BASE.to_vec();
+        moved.push((ENV_DB_POOL, "12"));
+        let next = Config::from_env(env(&moved), &[]).unwrap();
+        assert_eq!(base.immutable_changes(&next), [ENV_DB_POOL]);
+        let mut moved_workers = BASE.to_vec();
+        moved_workers.push((ENV_WORKERS, "32"));
+        let next_workers = Config::from_env(env(&moved_workers), &[]).unwrap();
+        assert_eq!(base.immutable_changes(&next_workers), [ENV_WORKERS]);
     }
 
     #[test]

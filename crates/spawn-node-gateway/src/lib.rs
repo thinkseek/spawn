@@ -6,8 +6,9 @@
 //! and signs everything it answers with the primary's key.
 //!
 //! Synchronous throughout: a std-only HTTP/1.1 server ([`http`]) with a
-//! fixed pool of worker threads, each holding its own PostgreSQL
-//! connection. No async runtime, no unsafe code.
+//! fixed pool of worker threads sharing a bounded PostgreSQL connection
+//! pool ([`dbpool::PgPool`]); a worker borrows a connection only for one
+//! ledger call. No async runtime, no unsafe code.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -22,6 +23,9 @@ pub mod cache;
 /// Cross-host D6 CAS incremental sync and checkpoint handlers.
 pub mod cas_sync;
 pub use cas_sync::StagingLimits;
+/// Bounded shared PostgreSQL connection pool for the worker threads.
+pub mod dbpool;
+pub use dbpool::DEFAULT_DB_POOL;
 /// Environment and CLI configuration parsing.
 pub mod config;
 /// Request validation, signature checks, and PostgreSQL gateway handlers.

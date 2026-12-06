@@ -176,6 +176,7 @@ impl Harness {
                     fixed => fixed,
                 }),
                 connector,
+                db_pool: spawn_node_gateway::DEFAULT_DB_POOL,
             })
             .expect("the results spool is this gateway's"),
         );

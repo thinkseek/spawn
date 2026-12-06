@@ -92,6 +92,16 @@ pub enum Verb {
     },
     /// `POST /node/v1/cas/have`.
     CasHave,
+    /// `POST /node/v1/cas/batch-get`: signed JSON digest list, SCB1 binary
+    /// record stream answer (`spawn-cas-batch-v1`).
+    CasBatchGet,
+    /// `PUT /node/v1/cas/batch-put?job_id=...&lease_epoch=...`: SCB1 binary
+    /// entry stream, signed JSON counts answer. The query carries only the
+    /// lease binding (no `kind`: each binary entry carries its own tag).
+    CasBatchPut {
+        /// Lease-binding query parameters (strict `parse_get` grammar).
+        query: cas_sync::CasObjectQuery,
+    },
     /// `GET /node/v1/cas/objects/<sha256:64hex>?job_id=...&lease_epoch=...&kind=...`.
     CasObjectGet {
         /// Digest of the requested CAS object or chunk index.
@@ -136,6 +146,15 @@ impl Verb {
             }
             "registry-manifest" => Self::RegistryManifest,
             "cas/have" => Self::CasHave,
+            // SCB1 batch routes are exact tails: they never collide with
+            // the `cas/objects/<digest>` prefix arm below.
+            "cas/batch-get" => Self::CasBatchGet,
+            "cas/batch-put" => Self::CasBatchPut {
+                // The batch query carries only job_id + lease_epoch (strict
+                // GET grammar, exactly one `&`, no `kind`): each binary
+                // entry carries its own kind tag.
+                query: cas_sync::CasObjectQuery::parse_get(raw_query)?,
+            },
             _ => {
                 if let Some(digest) = tail.strip_prefix("artifacts/") {
                     Self::Artifact(Digest::parse(digest).map_err(|_| Error::Target)?)
@@ -190,7 +209,7 @@ impl Verb {
             | Self::RegistryManifest
             | Self::TerminalBridge
             | Self::CasObjectGet { .. } => Method::Get,
-            Self::CasObjectPut { .. } => Method::Put,
+            Self::CasObjectPut { .. } | Self::CasBatchPut { .. } => Method::Put,
             _ => Method::Post,
         }
     }
@@ -214,6 +233,8 @@ impl Verb {
                     + Limit::ResultBundle.bytes()
             }
             Self::CasHave => Limit::CasHave.bytes(),
+            Self::CasBatchGet => Limit::CasBatchGet.bytes(),
+            Self::CasBatchPut { .. } => Limit::CasBatch.bytes(),
             Self::CasObjectPut { .. } => Limit::CasObject.bytes(),
             Self::Checkpoint { .. } => Limit::Checkpoint.bytes(),
         }
@@ -429,6 +450,8 @@ pub fn check_request<'a, 'h>(
                         Verb::Spec => Limit::Spec,
                         Verb::AgentEvents => Limit::AgentEvents,
                         Verb::CasHave => Limit::CasHave,
+                        Verb::CasBatchGet => Limit::CasBatchGet,
+                        Verb::CasBatchPut { .. } => Limit::CasBatch,
                         Verb::CasObjectPut { .. } => Limit::CasObject,
                         Verb::Checkpoint { .. } => Limit::Checkpoint,
                         _ => Limit::GetBody,
@@ -655,5 +678,155 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.refusal(), crate::Refusal::TooLarge);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cas_batch_routes_match_the_scb1_contract() {
+        // batch-get is POST with the JSON request body.
+        assert_eq!(
+            Verb::route(Method::Post, "/node/v1/cas/batch-get").unwrap(),
+            Verb::CasBatchGet
+        );
+        assert_eq!(
+            Verb::route(Method::Get, "/node/v1/cas/batch-get"),
+            Err(Error::Method)
+        );
+        // The exact tail does not collide with the cas/objects prefix arm.
+        assert!(matches!(
+            Verb::route(Method::Post, "/node/v1/cas/batch-get-x"),
+            Err(Error::Target)
+        ));
+
+        // batch-put is PUT with the strict GET-style query (no kind).
+        let put_target =
+            "/node/v1/cas/batch-put?job_id=agent-1&lease_epoch=2";
+        assert_eq!(
+            Verb::route(Method::Put, put_target).unwrap(),
+            Verb::CasBatchPut {
+                query: cas_sync::CasObjectQuery {
+                    job_id: "agent-1".into(),
+                    lease_epoch: 2,
+                    kind: None,
+                }
+            }
+        );
+        assert_eq!(
+            Verb::route(Method::Post, put_target),
+            Err(Error::Method)
+        );
+        assert_eq!(Verb::route(Method::Get, put_target), Err(Error::Method));
+        // A `kind` parameter is rejected: kinds live in the binary entries.
+        assert!(Verb::route(
+            Method::Put,
+            "/node/v1/cas/batch-put?job_id=agent-1&lease_epoch=2&kind=blob"
+        )
+        .is_err());
+        // Exactly one `&`, two keys, no duplicates/unknown.
+        assert!(Verb::route(
+            Method::Put,
+            "/node/v1/cas/batch-put?job_id=agent-1&lease_epoch=2&x=1"
+        )
+        .is_err());
+        assert!(Verb::route(
+            Method::Put,
+            "/node/v1/cas/batch-put?job_id=agent-1&job_id=agent-2&lease_epoch=2"
+        )
+        .is_err());
+        // Key order is not pinned (Go url.ParseQuery is a map).
+        assert!(Verb::route(
+            Method::Put,
+            "/node/v1/cas/batch-put?lease_epoch=2&job_id=agent-1"
+        )
+        .is_ok());
+
+        let signer =
+            NodeSigner::new(SigningKey::from_seed(&[11; 32]).unwrap(), &"d".repeat(32)).unwrap();
+
+        // batch-get: signed strict JSON passes check_request; an over-cap
+        // body is the CasBatchGet limit and refuses 413.
+        let get_body = br#"{"v":1,"job_id":"agent-1","lease_epoch":2,"digests":[]}"#;
+        let env = signer
+            .sign(Method::Post, "/node/v1/cas/batch-get", 1, 1_000, get_body)
+            .unwrap();
+        let hdrs = env.to_headers();
+        let checked = check_request(
+            "POST",
+            "/node/v1/cas/batch-get",
+            |k| hdrs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str()),
+            get_body,
+        )
+        .expect("batch-get JSON checks");
+        assert!(matches!(checked.verb, Verb::CasBatchGet));
+        checked.verify(&signer.key.public_key()).unwrap();
+
+        let over_get = vec![b' '; Limit::CasBatchGet.bytes() + 1];
+        let env_over = signer
+            .sign(Method::Post, "/node/v1/cas/batch-get", 2, 1_000, &over_get)
+            .unwrap();
+        let hdrs_over = env_over.to_headers();
+        let err = check_request(
+            "POST",
+            "/node/v1/cas/batch-get",
+            |k| {
+                hdrs_over
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.as_str())
+            },
+            &over_get,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            Error::TooLarge {
+                limit: Limit::CasBatchGet,
+                size: over_get.len(),
+            }
+        );
+        assert_eq!(err.refusal(), crate::Refusal::TooLarge);
+
+        // batch-put: a binary body skips the JSON check; over the SCB1 body
+        // cap is Limit::CasBatch -> 413 too_large in Error::refusal.
+        let raw_batch = vec![0x5a; 16];
+        let env_put = signer
+            .sign(Method::Put, put_target, 3, 1_000, &raw_batch)
+            .unwrap();
+        let hdrs_put = env_put.to_headers();
+        let checked_put = check_request(
+            "PUT",
+            put_target,
+            |k| hdrs_put.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str()),
+            &raw_batch,
+        )
+        .expect("binary batch-put skips json check");
+        assert!(matches!(checked_put.verb, Verb::CasBatchPut { .. }));
+        checked_put.verify(&signer.key.public_key()).unwrap();
+
+        let over_put = vec![0x5a; Limit::CasBatch.bytes() + 1];
+        let env_over_put = signer
+            .sign(Method::Put, put_target, 4, 1_000, &over_put)
+            .unwrap();
+        let hdrs_over_put = env_over_put.to_headers();
+        let err_put = check_request(
+            "PUT",
+            put_target,
+            |k| {
+                hdrs_over_put
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.as_str())
+            },
+            &over_put,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_put,
+            Error::TooLarge {
+                limit: Limit::CasBatch,
+                ..
+            }
+        ));
+        assert_eq!(err_put.refusal(), crate::Refusal::TooLarge);
     }
 }

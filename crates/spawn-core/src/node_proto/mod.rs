@@ -8,6 +8,7 @@
 
 pub mod agent;
 pub mod agent_events;
+pub mod cas_batch;
 pub mod cas_sync;
 pub mod codec;
 pub mod grant;
@@ -33,6 +34,10 @@ pub enum Limit {
     CasHave,
     /// A single CAS object/chunk/tree/snapshot/commit/chunk-index transfer: 4 MiB.
     CasObject,
+    /// An SCB1 `batch-put` binary body: 16 MiB payload plus 64 KiB framing.
+    CasBatch,
+    /// An SCB1 `batch-get` signed JSON request: 256 KiB.
+    CasBatchGet,
     /// A workspace checkpoint declaration: 64 KiB.
     Checkpoint,
     /// A spec body: 64 KB.
@@ -62,6 +67,8 @@ impl Limit {
             Self::Beat => 4096,
             Self::CasHave => 512 * 1024,
             Self::CasObject => 4 * 1024 * 1024,
+            Self::CasBatch => cas_batch::CAS_BATCH_MAX_BODY,
+            Self::CasBatchGet => cas_batch::CAS_BATCH_GET_MAX_BODY,
             Self::Checkpoint | Self::Spec | Self::Verdict => 64 * 1024,
             Self::AgentEvents | Self::ResultMeta => 256 * 1024,
             Self::Enroll => 64 * 1024 + 1024,
@@ -151,7 +158,13 @@ impl Error {
         match self {
             Self::Signature | Self::Key => Refusal::BadSignature,
             Self::TooLarge {
-                limit: Limit::ResultMeta | Limit::ResultLog | Limit::ResultBundle | Limit::CasObject,
+                limit:
+                    Limit::ResultMeta
+                    | Limit::ResultLog
+                    | Limit::ResultBundle
+                    | Limit::CasObject
+                    | Limit::CasBatch
+                    | Limit::CasBatchGet,
                 ..
             } => Refusal::TooLarge,
             _ => Refusal::BadRequest,

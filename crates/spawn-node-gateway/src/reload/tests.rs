@@ -15,7 +15,7 @@ use spawn_postgres::PostgresStore;
 use super::{Live, Outcome, read_file, watch};
 use crate::config::Config;
 use crate::gateway::{Connector, Gateway, Settings, system_clock};
-use crate::limits::Rates;
+use crate::limits::{ARTIFACT_PER_WINDOW, Rates};
 
 const URL: &str = "postgres://spawn_node_gateway:old-secret@127.0.0.1/spawn";
 
@@ -68,6 +68,7 @@ fn gateway() -> (Gateway, SpoolGuard) {
         staging_limits: crate::cas_sync::StagingLimits::default(),
         clock: system_clock(),
         connector,
+        db_pool: crate::dbpool::DEFAULT_DB_POOL,
     })
     .expect("a spool of its own");
     (gateway, spool)
@@ -87,7 +88,7 @@ fn a_reload_swaps_the_allowances_and_refuses_any_other_change() {
     let outcome = live.apply(reloaded(&file), &gateway);
     let raised = Rates {
         api: 40,
-        artifact: 200,
+        artifact: ARTIFACT_PER_WINDOW,
     };
     assert_eq!(
         outcome,

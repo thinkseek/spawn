@@ -11,13 +11,16 @@ use spawn_cas::{
     NS_TREE, OnDamage, Snapshot, Store, Tree, TreeEntryKind, WriteBarrier, project_snapshot_oid,
     sha256_of,
 };
+use spawn_node_proto::cas_batch::{
+    CasBatchGetRecord, CasBatchGetRequest, CasBatchPutResponse, CAS_BATCH_MAX_PAYLOAD_BYTES,
+    decode_batch_put, encode_batch_get_response,
+};
 use spawn_node_proto::cas_sync::{
     CAS_GLOBAL_MAX_STAGED_BYTES, CAS_JOB_MAX_STAGED_BYTES, CAS_MAX_OBJECT_BYTES,
     CAS_STAGING_TTL_MS, CasHaveRequest, CasHaveResponse, CasObjectKind, CasObjectPutResponse,
     CasObjectQuery, CheckpointReason, CheckpointRequest, CheckpointResponse,
 };
 use spawn_node_proto::{Checked, Refusal, VERSION, json};
-use spawn_postgres::PostgresStore;
 
 use crate::gateway::{Answer, BAD, Flow, Gateway, Rid, ledger_key};
 use crate::http::Response;
@@ -516,6 +519,28 @@ fn decode_cas_put_payload(
             }
             Ok(None)
         }
+    }
+}
+
+/// Reads the bytes a CAS GET serves for `digest`, identical to
+/// [`Gateway::handle_cas_object_get`]: a whole stored object first, then
+/// the raw `spawn-chunks-v1` chunk-index bytes fallback for chunked files.
+///
+/// Returns `Ok(Some(bytes))` when either read succeeds, `Ok(None)` when both
+/// report not-found (the caller maps that to a 404 for the single GET or to
+/// a `not_found` batch record), and `Err(Answer)` for a storage failure
+/// (`503 busy`). Batch handlers map a per-entry `Err`/`None` to status `0`
+/// so an unauthorized, missing or corrupt digest is indistinguishable.
+fn read_cas_get_bytes(cas: &Store, digest: &Digest) -> Result<Option<Vec<u8>>, Answer> {
+    let read = match cas.read(digest) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.is_not_found() => cas.read_chunk_index_bytes(digest),
+        Err(err) => Err(err),
+    };
+    match read {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.is_not_found() => Ok(None),
+        Err(_) => Err(Refusal::Unavailable.into()),
     }
 }
 
@@ -1479,7 +1504,6 @@ impl Gateway {
     /// or prior-checkpoint OID is never re-derived differently.
     fn authorize_cas_lease(
         &self,
-        store: &mut Option<PostgresStore>,
         checked: &Checked<'_>,
         job_id: &str,
         lease_epoch: u64,
@@ -1492,7 +1516,7 @@ impl Gateway {
         let mut verified = None;
         let auth_result = {
             let _auth = self.lock_node_auth(&envelope.node_id);
-            let called = self.ledger(store, |ledger| {
+            let called = self.ledger(|ledger| {
                 ledger.node_gw_cas_auth(
                     &envelope.node_id,
                     &envelope.boot_id,
@@ -1569,7 +1593,6 @@ impl Gateway {
 
     pub(crate) fn handle_cas_have(
         &self,
-        store: &mut Option<PostgresStore>,
         checked: &Checked<'_>,
         now: u64,
         rid: &Rid,
@@ -1577,7 +1600,7 @@ impl Gateway {
         let req = CasHaveRequest::parse(checked.signed_body)
             .map_err(|error| Answer::Refuse(error.refusal()))?;
         let _known_oids =
-            self.authorize_cas_lease(store, checked, &req.job_id, req.lease_epoch, false, now)?;
+            self.authorize_cas_lease(checked, &req.job_id, req.lease_epoch, false, now)?;
         let cas = self.cas_store()?;
         // ONE Arc-shared view for the whole batch: the grant's roots and
         // uploaded sets plus cached closures are resolved once.
@@ -1609,14 +1632,13 @@ impl Gateway {
 
     pub(crate) fn handle_cas_object_get(
         &self,
-        store: &mut Option<PostgresStore>,
         checked: &Checked<'_>,
         digest: &Digest,
         query: &CasObjectQuery,
         now: u64,
     ) -> Flow {
         let _known_oids =
-            self.authorize_cas_lease(store, checked, &query.job_id, query.lease_epoch, false, now)?;
+            self.authorize_cas_lease(checked, &query.job_id, query.lease_epoch, false, now)?;
         let cas = self.cas_store()?;
         // Job-scoped authorization via one view BEFORE any disk read: a
         // digest outside this job's grant (uploaded set, ledger roots or
@@ -1631,44 +1653,38 @@ impl Gateway {
         // Strict GET query parity with the frozen Go client: no `kind` is
         // carried, so serve a verified whole object when present and fall
         // back to the raw `spawn-chunks-v1` index bytes for chunked files.
-        let read = match cas.read(digest) {
-            Ok(bytes) => Ok(bytes),
-            Err(err) if err.is_not_found() => cas.read_chunk_index_bytes(digest),
-            Err(err) => Err(err),
-        };
-        let bytes = match read {
-            Ok(bytes) => bytes,
-            Err(err) if err.is_not_found() => return Err(Answer::NotFound),
-            Err(_) => return Err(Refusal::Unavailable.into()),
+        let Some(bytes) = read_cas_get_bytes(cas, digest)? else {
+            return Err(Answer::NotFound);
         };
         Ok(Response::bytes(200, bytes).header("Content-Type", "application/octet-stream"))
     }
 
+    /// Shared post-authorization write pipeline for one structurally validated
+    /// CAS PUT entry, used by both the single-object route and the SCB1
+    /// `batch-put` route so the two paths cannot diverge in upload slots,
+    /// staging accounting, ChunkIndex verification, verification-aware
+    /// dedup/repair writes or closure-cache invalidation.
+    ///
+    /// `maybe_chunk_idx` is the decoded index from [`decode_cas_put_payload`]
+    /// (`Some` only for `ChunkIndex`). Returns `Ok(true)` when a new
+    /// object/index was installed and `Ok(false)` for a verified duplicate.
+    /// Every failure path releases its staging slice; the RAII upload slot
+    /// rolls back on drop unless [`UploadSlot::commit`] ran.
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn handle_cas_object_put(
+    #[allow(clippy::too_many_arguments)]
+    fn commit_cas_put_entry(
         &self,
-        store: &mut Option<PostgresStore>,
-        checked: &Checked<'_>,
+        cas: &Store,
+        node_id: &str,
+        job_id: &str,
+        lease_epoch: u64,
         digest: &Digest,
-        query: &CasObjectQuery,
+        kind: CasObjectKind,
+        body: &[u8],
+        maybe_chunk_idx: Option<ChunkIndex>,
         now: u64,
-        rid: &Rid,
-    ) -> Flow {
-        let kind = query.kind.ok_or(BAD)?;
-        let _known_oids =
-            self.authorize_cas_lease(store, checked, &query.job_id, query.lease_epoch, true, now)?;
-        let cas = self.cas_store()?;
-        let body = checked.signed_body;
-        // Hard single-object ceiling, identical to the Go client's
-        // `MaxCASObjectBytes` (4 MiB). Reject BEFORE any payload decode,
-        // budget reserve or CAS write so an oversized PUT leaves no disk trace.
-        if body.len() > CAS_MAX_OBJECT_BYTES {
-            return Err(Refusal::TooLarge.into());
-        }
+    ) -> Result<bool, Answer> {
         let len_u64 = u64::try_from(body.len()).map_err(|_| Answer::Refuse(Refusal::TooLarge))?;
-        // Structural validation (size/self-hash/wire-decode/file_id) first.
-        let maybe_chunk_idx = decode_cas_put_payload(kind, digest, body)?;
-
         // PR#399 R6 P1-7: reserve the per-job observed-upload cap slot
         // BEFORE any ChunkIndex branch, staging reservation or CAS write.
         // The reservation counts concurrent in-flight distinct digests
@@ -1678,7 +1694,7 @@ impl Gateway {
         // observation path below and rolls back on every early error return.
         let Some(upload_slot) =
             self.cas_grants
-                .reserve_upload_slot(&query.job_id, query.lease_epoch, digest, now)
+                .reserve_upload_slot(job_id, lease_epoch, digest, now)
         else {
             return Err(Refusal::TooLarge.into());
         };
@@ -1686,18 +1702,17 @@ impl Gateway {
         if kind == CasObjectKind::ChunkIndex {
             // F1b: reserve the index slice BEFORE the full candidate
             // verification against stored chunks; an unverifiable index
-            // releases the slice and returns 400 with no write.
-            let Some(reservation) = self.cas_staging.reserve(
-                &query.job_id,
-                &checked.envelope.node_id,
-                query.lease_epoch,
-                len_u64,
-                now,
-            ) else {
+            // releases the slice and returns 400 with no write. In a batch,
+            // earlier Chunk entries uploaded in the same request are already
+            // on disk, so an intra-batch index verifies naturally.
+            let Some(reservation) =
+                self.cas_staging
+                    .reserve(job_id, node_id, lease_epoch, len_u64, now)
+            else {
                 return Err(Refusal::TooLarge.into());
             };
-            let idx = maybe_chunk_idx.as_ref().expect("chunk index decoded");
-            if cas.verify_chunk_index(digest, idx).is_err() {
+            let idx = maybe_chunk_idx.expect("chunk index decoded");
+            if cas.verify_chunk_index(digest, &idx).is_err() {
                 self.cas_staging.release(&reservation);
                 return Err(BAD);
             }
@@ -1709,20 +1724,9 @@ impl Gateway {
             if cas.verify_stored_chunk_index(digest).is_ok() {
                 self.cas_staging.release(&reservation);
                 upload_slot.commit(now);
-                return Ok(self.signed(
-                    200,
-                    rid,
-                    now,
-                    json::to_vec(&CasObjectPutResponse {
-                        v: VERSION,
-                        digest: digest.to_string(),
-                        stored: false,
-                        bytes: len_u64,
-                        server_time_ms: now,
-                    }),
-                ));
+                return Ok(false);
             }
-            if cas.put_chunk_index(NS_BLOB, idx).is_err() {
+            if cas.put_chunk_index(NS_BLOB, &idx).is_err() {
                 self.cas_staging.release(&reservation);
                 return Err(Refusal::Unavailable.into());
             }
@@ -1733,14 +1737,7 @@ impl Gateway {
             // cached closure for this root (or containing this digest) must
             // re-expand to include every chunk.
             self.cas_grants.invalidate_closure(digest, false);
-            let resp = CasObjectPutResponse {
-                v: VERSION,
-                digest: digest.to_string(),
-                stored: true,
-                bytes: len_u64,
-                server_time_ms: now,
-            };
-            return Ok(self.signed(200, rid, now, json::to_vec(&resp)));
+            return Ok(true);
         }
 
         // Plain kinds (Blob/Chunk/Tree/Snapshot/Commit): a verification-aware
@@ -1759,23 +1756,13 @@ impl Gateway {
                 .is_ok();
         if already_verified {
             upload_slot.commit(now);
-            let resp = CasObjectPutResponse {
-                v: VERSION,
-                digest: digest.to_string(),
-                stored: false,
-                bytes: len_u64,
-                server_time_ms: now,
-            };
-            return Ok(self.signed(200, rid, now, json::to_vec(&resp)));
+            return Ok(false);
         }
 
-        let Some(reservation) = self.cas_staging.reserve(
-            &query.job_id,
-            &checked.envelope.node_id,
-            query.lease_epoch,
-            len_u64,
-            now,
-        ) else {
+        let Some(reservation) =
+            self.cas_staging
+                .reserve(job_id, node_id, lease_epoch, len_u64, now)
+        else {
             return Err(Refusal::TooLarge.into());
         };
         // F1d: verification-aware repair write. `put_or_repair_bytes`
@@ -1823,6 +1810,43 @@ impl Gateway {
             );
             self.cas_grants.invalidate_closure(digest, structural);
         }
+        Ok(stored)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn handle_cas_object_put(
+        &self,
+        checked: &Checked<'_>,
+        digest: &Digest,
+        query: &CasObjectQuery,
+        now: u64,
+        rid: &Rid,
+    ) -> Flow {
+        let kind = query.kind.ok_or(BAD)?;
+        let _known_oids =
+            self.authorize_cas_lease(checked, &query.job_id, query.lease_epoch, true, now)?;
+        let cas = self.cas_store()?;
+        let body = checked.signed_body;
+        // Hard single-object ceiling, identical to the Go client's
+        // `MaxCASObjectBytes` (4 MiB). Reject BEFORE any payload decode,
+        // budget reserve or CAS write so an oversized PUT leaves no disk trace.
+        if body.len() > CAS_MAX_OBJECT_BYTES {
+            return Err(Refusal::TooLarge.into());
+        }
+        let len_u64 = u64::try_from(body.len()).map_err(|_| Answer::Refuse(Refusal::TooLarge))?;
+        // Structural validation (size/self-hash/wire-decode/file_id) first.
+        let maybe_chunk_idx = decode_cas_put_payload(kind, digest, body)?;
+        let stored = self.commit_cas_put_entry(
+            cas,
+            &checked.envelope.node_id,
+            &query.job_id,
+            query.lease_epoch,
+            digest,
+            kind,
+            body,
+            maybe_chunk_idx,
+            now,
+        )?;
         let resp = CasObjectPutResponse {
             v: VERSION,
             digest: digest.to_string(),
@@ -1833,10 +1857,132 @@ impl Gateway {
         Ok(self.signed(200, rid, now, json::to_vec(&resp)))
     }
 
+    /// `POST /node/v1/cas/batch-get` (`spawn-cas-batch-v1`): the signed JSON
+    /// request authorizes the lease ONCE and builds ONE grant view; the
+    /// unsigned SCB1 binary answer carries one record per request digest in
+    /// strict order. Unauthorized, missing or corrupt digests are status `0`
+    /// (preserving PR#399's no-presence-oracle); the 16 MiB total payload
+    /// cap turns the first found object that would not fit and every later
+    /// digest into `2 = truncated_retry` with empty payload so the client
+    /// resumes from that position.
+    pub(crate) fn handle_cas_batch_get(
+        &self,
+        checked: &Checked<'_>,
+        now: u64,
+        _rid: &Rid,
+    ) -> Flow {
+        // The binary answer is unsigned (matching the single-object GET), so
+        // `_rid` only keeps the handler shape uniform with the signed verbs.
+        let req = CasBatchGetRequest::parse(checked.signed_body)
+            .map_err(|error| Answer::Refuse(error.refusal()))?;
+        let _known_oids =
+            self.authorize_cas_lease(checked, &req.job_id, req.lease_epoch, false, now)?;
+        let cas = self.cas_store()?;
+        // ONE Arc-shared view for the whole batch (roots/uploaded/closures).
+        let view = self
+            .cas_grants
+            .view(cas, &req.job_id, req.lease_epoch, now);
+        let mut records = Vec::with_capacity(req.digests.len());
+        let mut payload_total = 0u64;
+        let mut truncated = false;
+        for raw in req.raw_digests() {
+            let digest = Digest::from_raw_sha256(raw);
+            if truncated {
+                records.push(CasBatchGetRecord::truncated_retry(raw));
+                continue;
+            }
+            if !view.allows(&digest) {
+                records.push(CasBatchGetRecord::not_found(raw));
+                continue;
+            }
+            match read_cas_get_bytes(cas, &digest) {
+                Ok(Some(bytes)) => {
+                    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    if payload_total.saturating_add(len) > CAS_BATCH_MAX_PAYLOAD_BYTES as u64 {
+                        // Every protocol object is <= 4 MiB, so the first
+                        // found object always fits and at least one `found`
+                        // record is encoded when any object is present.
+                        truncated = true;
+                        records.push(CasBatchGetRecord::truncated_retry(raw));
+                    } else {
+                        payload_total += len;
+                        records.push(CasBatchGetRecord::found(raw, bytes));
+                    }
+                }
+                // Missing, corrupt or an individual storage read failure:
+                // status 0, indistinguishable from an unauthorized digest.
+                Ok(None) | Err(_) => records.push(CasBatchGetRecord::not_found(raw)),
+            }
+        }
+        let body = encode_batch_get_response(&records);
+        Ok(Response::bytes(200, body).header("Content-Type", "application/octet-stream"))
+    }
+
+    /// `PUT /node/v1/cas/batch-put?job_id=…&lease_epoch=…`
+    /// (`spawn-cas-batch-v1`): full binary framing validation and a
+    /// structural `decode_cas_put_payload` pass over EVERY entry run before
+    /// the single lease authorization and before any upload/staging
+    /// reservation or disk mutation (`400 bad_request` on any mismatch).
+    /// Entries then process strictly in order through the shared
+    /// [`Gateway::commit_cas_put_entry`] pipeline; the signed JSON answer
+    /// counts stored/deduped entries and summed payload bytes.
+    pub(crate) fn handle_cas_batch_put(
+        &self,
+        checked: &Checked<'_>,
+        query: &CasObjectQuery,
+        now: u64,
+        rid: &Rid,
+    ) -> Flow {
+        // 1. Full batch framing (magic, 1..=256, tags, lengths, sum, EOF).
+        let batch = decode_batch_put(checked.signed_body).map_err(|_| BAD)?;
+        // 2. Structural validation of every entry BEFORE any side effect.
+        let mut decoded: Vec<Option<ChunkIndex>> = Vec::with_capacity(batch.entries.len());
+        for entry in &batch.entries {
+            let digest = Digest::from_raw_sha256(entry.digest);
+            let maybe_chunk_idx = decode_cas_put_payload(entry.kind, &digest, &entry.payload)?;
+            decoded.push(maybe_chunk_idx);
+        }
+        // 3. Authorize the lease exactly once.
+        let _known_oids =
+            self.authorize_cas_lease(checked, &query.job_id, query.lease_epoch, true, now)?;
+        let cas = self.cas_store()?;
+        let node_id = checked.envelope.node_id.clone();
+        let mut stored = 0u64;
+        let mut deduped = 0u64;
+        let mut bytes = 0u64;
+        for (entry, maybe_chunk_idx) in batch.entries.iter().zip(decoded) {
+            let digest = Digest::from_raw_sha256(entry.digest);
+            bytes = bytes.saturating_add(u64::try_from(entry.payload.len()).unwrap_or(u64::MAX));
+            let was_stored = self.commit_cas_put_entry(
+                cas,
+                &node_id,
+                &query.job_id,
+                query.lease_epoch,
+                &digest,
+                entry.kind,
+                &entry.payload,
+                maybe_chunk_idx,
+                now,
+            )?;
+            if was_stored {
+                stored += 1;
+            } else {
+                deduped += 1;
+            }
+        }
+        let resp = CasBatchPutResponse {
+            v: VERSION,
+            stored,
+            deduped,
+            bytes,
+            server_time_ms: now,
+        };
+        Ok(self.signed(200, rid, now, json::to_vec(&resp)))
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn handle_checkpoint(
         &self,
-        store: &mut Option<PostgresStore>,
         checked: &Checked<'_>,
         job_id: &str,
         now: u64,
@@ -1851,7 +1997,7 @@ impl Gateway {
         // R5 P1-3: the answer also carries the ledger's authoritative
         // snapshot->git_oid rows for the canonical projection below.
         let known_oids =
-            self.authorize_cas_lease(store, checked, job_id, req.lease_epoch, true, now)?;
+            self.authorize_cas_lease(checked, job_id, req.lease_epoch, true, now)?;
         let cas = self.cas_store()?;
         // F2b: hold the unified refs-journal outer lock across the closure
         // walk, blob verification, store sync, the PostgreSQL checkpoint
@@ -2002,7 +2148,7 @@ impl Gateway {
         let mut verified = None;
         let auth_result = {
             let _auth = self.lock_node_auth(&envelope.node_id);
-            let called = self.ledger(store, |ledger| {
+            let called = self.ledger(|ledger| {
                 ledger.node_gw_checkpoint(
                     &envelope.node_id,
                     &envelope.boot_id,

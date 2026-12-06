@@ -32,6 +32,11 @@ use spawn_node_proto::cas_sync::{
     CasHaveResponse, CasObjectKind, CasObjectPutResponse, CheckpointResponse, cas_object_path,
     checkpoint_path,
 };
+use spawn_node_proto::cas_batch::{
+    CasBatchPutEntry, CasBatchPutResponse as Scb1PutResponse, CAS_BATCH_STATUS_FOUND,
+    CAS_BATCH_STATUS_NOT_FOUND, CAS_BATCH_STATUS_TRUNCATED_RETRY, decode_batch_get_response,
+    encode_batch_put,
+};
 use spawn_node_proto::enroll::EnrollToken;
 use spawn_node_proto::heartbeat::Ack;
 use spawn_node_proto::recovery::{
@@ -5061,4 +5066,359 @@ fn cross_host_minimal_bandwidth_failover_reconstructs_workspace_and_folds_usage(
     seq_b = client_b.seq;
     push_turn_usage(&h, &signer_b, &mut seq_b, job_b, "msg-b-2", (800, 210));
     assert_failover_cost_folded(&schema, &owner, job_a, job_b);
+}
+
+// ===== Track 2B: spawn-cas-batch-v1 (SCB1) DB-backed E2E =====
+
+const SCB1_BATCH_GET_PATH: &str = "/node/v1/cas/batch-get";
+
+/// Allocate the next wire sequence number for one test's signer.
+fn scb1_next_seq(seq: &mut u64) -> u64 {
+    let current = *seq;
+    *seq += 1;
+    current
+}
+
+/// Send one signed request through the golden harness with an explicit seq.
+fn scb1_send(
+    h: &Harness,
+    signer: &NodeSigner,
+    method: Method,
+    target: &str,
+    seq: u64,
+    body: &[u8],
+) -> Reply {
+    h.signed(
+        signer,
+        &common::Req {
+            method,
+            target,
+            seq,
+            ts_ms: now_ms(),
+            signed_body: body,
+            body: Some(body),
+        },
+        &[],
+    )
+}
+
+/// The signed strict-JSON `batch-get` request body.
+fn scb1_batch_get_json(job_id: &str, lease_epoch: u64, digests: &[Digest]) -> Vec<u8> {
+    wire_json::to_vec(&json!({
+        "v": 1,
+        "job_id": job_id,
+        "lease_epoch": lease_epoch,
+        "digests": digests
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// Encode SCB1 `batch-put` entries from `(digest, kind, payload)` triples.
+fn scb1_batch_put_frame(entries: &[(Digest, CasObjectKind, Vec<u8>)]) -> Vec<u8> {
+    encode_batch_put(
+        &entries
+            .iter()
+            .map(|(digest, kind, payload)| CasBatchPutEntry {
+                digest: digest.as_bytes(),
+                kind: *kind,
+                payload: payload.clone(),
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn scb1_batch_put_target(job_id: &str, epoch: u64) -> String {
+    format!("/node/v1/cas/batch-put?job_id={job_id}&lease_epoch={epoch}")
+}
+
+#[test]
+fn scb1_batch_put_dedup_and_batch_get_preserves_order_and_status() {
+    let job_id = "agent-scb1-roundtrip";
+    let (_schema, _owner, h, node, _spec_sha, epoch, mut seq) =
+        boot_golden("scb1_roundtrip", "node-scb1-rt", job_id);
+
+    let payloads: Vec<Vec<u8>> = vec![
+        b"blob-zero".to_vec(),
+        b"blob-one-content-".repeat(100),
+        vec![0x7eu8; 4096],
+    ];
+    let digests: Vec<Digest> = payloads.iter().map(|p| sha256_of(p)).collect();
+    let entries: Vec<_> = digests
+        .iter()
+        .cloned()
+        .zip(payloads.iter().cloned())
+        .map(|(d, p)| (d, CasObjectKind::Blob, p))
+        .collect();
+    let frame = scb1_batch_put_frame(&entries);
+    let target = scb1_batch_put_target(job_id, epoch);
+
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Put, &target, s, &frame);
+    assert_eq!(reply.status, 200, "batch put: {}", reply.json());
+    reply.verify(&node.node_id, &node.boot_id, s);
+    let resp: Scb1PutResponse = serde_json::from_slice(&reply.body).expect("batch put json");
+    assert_eq!(resp.v, 1);
+    assert_eq!(resp.stored, 3);
+    assert_eq!(resp.deduped, 0);
+    assert_eq!(
+        resp.bytes,
+        payloads.iter().map(|p| p.len() as u64).sum::<u64>()
+    );
+
+    // Re-send the identical batch: verification-aware dedup counts all three.
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Put, &target, s, &frame);
+    assert_eq!(reply.status, 200, "dedup batch: {}", reply.json());
+    reply.verify(&node.node_id, &node.boot_id, s);
+    let resp: Scb1PutResponse = serde_json::from_slice(&reply.body).expect("dedup json");
+    assert_eq!(resp.stored, 0);
+    assert_eq!(resp.deduped, 3);
+    // `bytes` sums every entry's payload length whether stored or deduped.
+    assert_eq!(
+        resp.bytes,
+        payloads.iter().map(|p| p.len() as u64).sum::<u64>()
+    );
+
+    // batch-get in request order with one unknown trailing digest.
+    let unknown = sha256_of(b"never-uploaded-scb1");
+    let mut get_digests = digests.clone();
+    get_digests.push(unknown.clone());
+    let get_body = scb1_batch_get_json(job_id, epoch, &get_digests);
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Post, SCB1_BATCH_GET_PATH, s, &get_body);
+    assert_eq!(reply.status, 200, "batch get status");
+    assert_eq!(
+        reply.header("Content-Type"),
+        Some("application/octet-stream")
+    );
+    assert!(
+        reply.header("Spawn-Primary-Sig").is_none(),
+        "batch-get is unsigned like the single GET"
+    );
+    let records = decode_batch_get_response(&reply.body).expect("decode SCB1 response");
+    assert_eq!(records.len(), 4);
+    for (i, payload) in payloads.iter().enumerate() {
+        assert_eq!(records[i].digest, digests[i].as_bytes());
+        assert_eq!(records[i].status, CAS_BATCH_STATUS_FOUND);
+        assert_eq!(records[i].payload, *payload);
+    }
+    assert_eq!(records[3].digest, unknown.as_bytes());
+    assert_eq!(records[3].status, CAS_BATCH_STATUS_NOT_FOUND);
+    assert!(records[3].payload.is_empty());
+}
+
+#[test]
+fn scb1_batch_get_truncates_at_16mib_payload_cap_with_status_2() {
+    let job_id = "agent-scb1-trunc";
+    let (_schema, _owner, h, node, _spec_sha, epoch, mut seq) =
+        boot_golden("scb1_trunc", "node-scb1-tr", job_id);
+
+    // Four 4 MiB blobs: exactly the 16 MiB payload cap, legal in one batch.
+    let big: Vec<Vec<u8>> = (0..4u8)
+        .map(|i| vec![0x40 + i; 4 * 1024 * 1024])
+        .collect();
+    let big_digests: Vec<Digest> = big.iter().map(|p| sha256_of(p)).collect();
+    let entries: Vec<_> = big_digests
+        .iter()
+        .cloned()
+        .zip(big.iter().cloned())
+        .map(|(d, p)| (d, CasObjectKind::Blob, p))
+        .collect();
+    let frame = scb1_batch_put_frame(&entries);
+    assert!(frame.len() <= spawn_node_proto::cas_batch::CAS_BATCH_MAX_BODY);
+    let target = scb1_batch_put_target(job_id, epoch);
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Put, &target, s, &frame);
+    assert_eq!(reply.status, 200, "big batch put: {}", reply.json());
+    let resp: Scb1PutResponse = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(resp.stored, 4);
+
+    // A fifth tiny blob pushes the found payload total one byte over the cap.
+    let tiny = b"fifth-tiny".to_vec();
+    let tiny_d = sha256_of(&tiny);
+    let tiny_frame = scb1_batch_put_frame(&[(tiny_d.clone(), CasObjectKind::Blob, tiny)]);
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Put, &target, s, &tiny_frame);
+    assert_eq!(reply.status, 200, "tiny put: {}", reply.json());
+    let resp: Scb1PutResponse = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(resp.stored, 1);
+
+    let mut get_digests = big_digests.clone();
+    get_digests.push(tiny_d.clone());
+    let get_body = scb1_batch_get_json(job_id, epoch, &get_digests);
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Post, SCB1_BATCH_GET_PATH, s, &get_body);
+    assert_eq!(reply.status, 200);
+    let records = decode_batch_get_response(&reply.body).expect("decode trunc response");
+    assert_eq!(records.len(), 5);
+    for i in 0..4 {
+        assert_eq!(records[i].digest, big_digests[i].as_bytes());
+        assert_eq!(records[i].status, CAS_BATCH_STATUS_FOUND);
+        assert_eq!(records[i].payload.len(), 4 * 1024 * 1024);
+    }
+    assert_eq!(records[4].digest, tiny_d.as_bytes());
+    assert_eq!(
+        records[4].status,
+        CAS_BATCH_STATUS_TRUNCATED_RETRY,
+        "the object that would cross the cap and all later digests are status 2"
+    );
+    assert!(records[4].payload.is_empty());
+    let encoded_payload: usize = records.iter().map(|r| r.payload.len()).sum();
+    assert_eq!(encoded_payload, 16 * 1024 * 1024);
+}
+
+#[test]
+fn scb1_batch_get_no_presence_oracle_for_unauthorized_disk_objects() {
+    let job_id = "agent-scb1-oracle";
+    let (_schema, _owner, h, node, _spec_sha, epoch, mut seq) =
+        boot_golden("scb1_oracle", "node-scb1-or", job_id);
+
+    let ours = b"authorized-batch-object".to_vec();
+    let ours_d = sha256_of(&ours);
+    let frame = scb1_batch_put_frame(&[(ours_d.clone(), CasObjectKind::Blob, ours.clone())]);
+    let target = scb1_batch_put_target(job_id, epoch);
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Put, &target, s, &frame);
+    assert_eq!(reply.status, 200, "ours put: {}", reply.json());
+
+    // A foreign object written straight into the shared CAS directory exists
+    // on disk but is outside this job's grant (no upload observation, no root).
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("gateway CAS handle");
+    let foreign_payload = b"foreign-object-sitting-on-disk".to_vec();
+    let foreign = gw_cas
+        .put_blob(NS_BLOB, &mut foreign_payload.as_slice())
+        .expect("foreign direct put");
+    assert!(!foreign.chunked);
+    let foreign_d = foreign.digest;
+    assert_eq!(gw_cas.read(&foreign_d).unwrap(), foreign_payload);
+
+    let random = sha256_of(b"does-not-exist-anywhere-scb1");
+    let get_body = scb1_batch_get_json(job_id, epoch, &[ours_d, foreign_d.clone(), random]);
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Post, SCB1_BATCH_GET_PATH, s, &get_body);
+    assert_eq!(reply.status, 200);
+    let records = decode_batch_get_response(&reply.body).expect("decode oracle response");
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].status, CAS_BATCH_STATUS_FOUND);
+    assert_eq!(records[0].payload, ours);
+    assert_eq!(
+        records[1].status, CAS_BATCH_STATUS_NOT_FOUND,
+        "a disk object outside the job grant must be reported not_found"
+    );
+    assert!(records[1].payload.is_empty());
+    assert_eq!(records[1].digest, foreign_d.as_bytes());
+    assert_eq!(records[2].status, CAS_BATCH_STATUS_NOT_FOUND);
+    assert!(records[2].payload.is_empty());
+}
+
+#[test]
+fn scb1_batch_put_chunks_before_chunk_index_verifies_in_order() {
+    let job_id = "agent-scb1-chunks";
+    let (_schema, _owner, h, node, _spec_sha, epoch, mut seq) =
+        boot_golden("scb1_chunks", "node-scb1-ch", job_id);
+
+    let (_scratch, local) = Scratch::open_store("scb1-chunk-client");
+    let payload = deterministic_large_blob(4_718_592);
+    let stored = local
+        .put_blob(NS_BLOB, &mut payload.as_slice())
+        .expect("local chunked put");
+    assert!(stored.chunked);
+    let file_d = stored.digest;
+    let raw_idx = local
+        .read_chunk_index_bytes(&file_d)
+        .expect("raw chunk index");
+    let idx = ChunkIndex::decode(&raw_idx).expect("decoded index");
+    assert!(idx.chunks.len() >= 2);
+
+    // Wire order: every Chunk entry first, the ChunkIndex last — the batch
+    // processes strictly in order, so the index verifies against chunks that
+    // earlier entries in the SAME batch just stored.
+    let mut entries: Vec<(Digest, CasObjectKind, Vec<u8>)> = Vec::new();
+    for chunk in &idx.chunks {
+        let cbytes = local.read(&chunk.id).expect("chunk bytes");
+        entries.push((chunk.id.clone(), CasObjectKind::Chunk, cbytes));
+    }
+    entries.push((file_d.clone(), CasObjectKind::ChunkIndex, raw_idx.clone()));
+    let frame = scb1_batch_put_frame(&entries);
+    let target = scb1_batch_put_target(job_id, epoch);
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Put, &target, s, &frame);
+    assert_eq!(reply.status, 200, "chunk batch: {}", reply.json());
+    reply.verify(&node.node_id, &node.boot_id, s);
+    let resp: Scb1PutResponse = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(resp.stored, entries.len() as u64);
+    assert_eq!(resp.deduped, 0);
+
+    // batch-get the logical file digest serves the raw chunk-index bytes via
+    // the same fallback as the single-object GET.
+    let get_body = scb1_batch_get_json(job_id, epoch, std::slice::from_ref(&file_d));
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Post, SCB1_BATCH_GET_PATH, s, &get_body);
+    assert_eq!(reply.status, 200);
+    let records = decode_batch_get_response(&reply.body).expect("decode chunk get");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].status, CAS_BATCH_STATUS_FOUND);
+    assert_eq!(records[0].payload, raw_idx);
+
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("gateway CAS handle");
+    assert!(
+        gw_cas.verify_stored_chunk_index(&file_d).is_ok(),
+        "the gateway must verify the batch-installed index against its chunks"
+    );
+}
+
+#[test]
+fn scb1_batch_put_staging_budget_refuses_413_without_mutation() {
+    let limits = StagingLimits::with_limits(64, 1024 * 1024, 600_000);
+    let job_id = "agent-scb1-budget";
+    let (_schema, _owner, h, node, _spec_sha, epoch, mut seq) =
+        boot_golden_staging("scb1_budget", limits, "node-scb1-bud", job_id);
+
+    let payload = vec![0x55u8; 128];
+    let digest = sha256_of(&payload);
+    let frame = scb1_batch_put_frame(&[(digest.clone(), CasObjectKind::Blob, payload)]);
+    let target = scb1_batch_put_target(job_id, epoch);
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Put, &target, s, &frame);
+    reply.assert_refused(Refusal::TooLarge, s);
+
+    assert_eq!(h.gateway.staging_charged_bytes(job_id), 0);
+    assert_eq!(h.gateway.cas_uploaded_len(job_id, epoch), 0);
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("gateway CAS handle");
+    assert!(!gw_cas.has(&digest), "a budget-rejected batch must leave no object");
+}
+
+#[test]
+fn scb1_batch_routes_are_fenced_with_lease_fenced() {
+    let job_id = "agent-scb1-fence";
+    let (schema, owner, h, node, _spec_sha, epoch, mut seq) =
+        boot_golden("scb1_fence", "node-scb1-fen", job_id);
+
+    // Warm the job's process-local grant with one successful batch put.
+    let payload = b"before-fence".to_vec();
+    let digest = sha256_of(&payload);
+    let frame = scb1_batch_put_frame(&[(digest.clone(), CasObjectKind::Blob, payload)]);
+    let target = scb1_batch_put_target(job_id, epoch);
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Put, &target, s, &frame);
+    assert_eq!(reply.status, 200, "warm put: {}", reply.json());
+
+    fence_job_twice(&schema, &owner, job_id);
+
+    // batch-get with the fenced epoch.
+    let get_body = scb1_batch_get_json(job_id, epoch, std::slice::from_ref(&digest));
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Post, SCB1_BATCH_GET_PATH, s, &get_body);
+    reply.assert_refused(Refusal::LeaseFenced, s);
+
+    // batch-put with the fenced epoch query and a fully valid frame.
+    let fenced_payload = b"after-fence".to_vec();
+    let fenced_d = sha256_of(&fenced_payload);
+    let fenced_frame =
+        scb1_batch_put_frame(&[(fenced_d, CasObjectKind::Blob, fenced_payload)]);
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Put, &target, s, &fenced_frame);
+    reply.assert_refused(Refusal::LeaseFenced, s);
 }
