@@ -948,7 +948,13 @@ impl Fleet {
                     }
                 }
             }
-            Err(error) => Fleet::fail(errors, "node-auto-undegrade", &error.to_string()),
+            // A transient/schema error here must NOT fail the pass via
+            // `Fleet::fail`: that tears down the Bridge ownership
+            // (`self.store = None`) and wipes `spawn_bridge_shards.checked_ms`,
+            // which makes every live agent report `unreachable`. Like the disk
+            // watch above, a failed undegrade is a non-fatal warning; the next
+            // pass retries on its own clock.
+            Err(error) => lines.push(format!("loop: node-auto-undegrade: {error}")),
         }
         laps.lap("node-auto-undegrade");
         // RC10: clear `remote_agent_dead_letter` alerts whose task was

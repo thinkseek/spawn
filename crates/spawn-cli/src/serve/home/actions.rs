@@ -284,6 +284,112 @@ fn row_of<'a>(rows: &'a [Value], session: &str) -> Option<&'a Value> {
         .find(|row| text(row, "session_id") == Some(session))
 }
 
+/// Find a task `id` across every mission of the board page
+/// (`/api/missions?summary=1` answers the newest missions with their tasks).
+fn board_task(board: Option<&Value>, task_id: i64) -> Option<&Value> {
+    items(board?, "missions")
+        .find_map(|mission| items(mission, "tasks").find(|task| int(task, "id") == Some(task_id)))
+}
+
+/// Terminal task states after which a stall escalation about the task is a
+/// stale duplicate of the board's own outcome.
+const TERMINAL_TASK_STATES: [&str; 3] = ["cancelled", "accepted", "landed"];
+
+/// Extract the mission id from a mission-stall tag
+/// (`stall-mission-<id>-halted-<record>`), accepting both the bare escalation
+/// id the dispatcher builds and the attention wire tag `"<session> <id>"`
+/// (production serializes `tag = "{session_id} {id}"`, e.g.
+/// `"missions stall-mission-3-halted-500"`).
+fn stall_mission_id(tag: &str) -> Option<i64> {
+    let token = tag
+        .split_whitespace()
+        .find(|part| part.starts_with("stall-mission-"))?;
+    let rest = token.strip_prefix("stall-mission-")?;
+    rest.split('-').next()?.parse::<i64>().ok()
+}
+
+/// Extract the task id from a task-stall tag `stall-<task>-<step>-<n>`
+/// (bare or `"<session> <id>"` wire form). A mission stall
+/// (`stall-mission-…`) yields `None`: the segment after `stall-` is not
+/// digits.
+fn stall_task_id(tag: &str) -> Option<i64> {
+    let token = tag
+        .split_whitespace()
+        .find(|part| part.starts_with("stall-"))?;
+    let rest = token.strip_prefix("stall-")?;
+    rest.split('-').next()?.parse::<i64>().ok()
+}
+
+/// Whether a task-stall escalation is stale: the board already places the
+/// task in a terminal state (`cancelled`/`accepted`/`landed`) and its worker
+/// session is no longer watched/live on the fleet board (or has no row at
+/// all). A terminal task whose worker still has a live, Bridge-watched
+/// session is kept: the stall may still describe that session's work.
+fn task_stall_is_settled(sources: &Sources, tag: &str, escalation_session: Option<&str>) -> bool {
+    let Some(task_id) = stall_task_id(tag) else {
+        return false;
+    };
+    let Some(task) = board_task(sources.board, task_id) else {
+        return false;
+    };
+    let state = text(task, "state").unwrap_or_default();
+    if !TERMINAL_TASK_STATES.contains(&state) {
+        return false;
+    }
+    let session = text(task, "session_id").or(escalation_session);
+    match session {
+        Some(session) => match row_of(sources.rows, session) {
+            Some(row) => {
+                row["watched"] != true
+                    || row["live"] != true
+                    || row["status"]["kind"].as_str() == Some("ended")
+            }
+            // The worker has left the fleet board entirely.
+            None => true,
+        },
+        // No worker named anywhere: nothing live can be stalled.
+        None => true,
+    }
+}
+
+/// Whether an escalation duplicates an item already in the act queue:
+/// - a `stall-mission-<id>-…` escalation for a halted mission whose own
+///   `halted:<id>` act row is present (the halt row carries the resume);
+/// - a `stall-<task>-…` escalation whose task reached a terminal state and
+///   whose worker session is gone/unwatched.
+fn escalation_is_duplicate(
+    escalation: &Value,
+    sources: &Sources,
+    halted_mission_ids: &BTreeSet<i64>,
+) -> bool {
+    let tag = text(escalation, "tag").unwrap_or_default();
+    if stall_mission_id(tag).is_some_and(|mission_id| halted_mission_ids.contains(&mission_id)) {
+        return true;
+    }
+    let session = text(escalation, "session_id");
+    task_stall_is_settled(sources, tag, session)
+}
+
+/// Parse the numeric id after a `task #<N>` mention.
+fn parse_task_hash(text: &str) -> Option<i64> {
+    let marker = "task #";
+    let at = text.find(marker)? + marker.len();
+    let digits: String = text[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<i64>().ok()
+}
+
+/// The task id a task-scoped alert names: `evidence.task` (the alert loop
+/// writes the numeric id) or `task #<N>` in its subject/key.
+fn alert_task_id(alert: &Value, subject: &str) -> Option<i64> {
+    if let Some(id) = alert["evidence"].get("task").and_then(Value::as_i64) {
+        return Some(id);
+    }
+    parse_task_hash(subject).or_else(|| parse_task_hash(text(alert, "key").unwrap_or_default()))
+}
+
 /// An `agent_stuck` alert about a session that ended: nothing is left to
 /// act on.
 fn moot(alert: &Value, rows: &[Value]) -> bool {
@@ -373,7 +479,10 @@ fn question(sources: &Sources) -> Option<HomeActionItem> {
 }
 
 /// The dispatcher's escalations: pending ones to act on, told ones to know.
-fn escalations(sources: &Sources) -> Vec<HomeActionItem> {
+/// Stale duplicates are folded out: a mission-stall escalation for a halted
+/// mission already represented by its `halted:<id>` act row, and a task-stall
+/// escalation whose task reached a terminal state with its worker gone.
+fn escalations(sources: &Sources, halted_mission_ids: &BTreeSet<i64>) -> Vec<HomeActionItem> {
     let Some(attention) = sources.attention else {
         return Vec::new();
     };
@@ -403,8 +512,15 @@ fn escalations(sources: &Sources) -> Vec<HomeActionItem> {
         }
     };
     items(attention, "pending")
+        .filter(|escalation| !escalation_is_duplicate(escalation, sources, halted_mission_ids))
         .map(|escalation| item(escalation, ActionTone::Act))
-        .chain(items(attention, "told").map(|escalation| item(escalation, ActionTone::Know)))
+        .chain(
+            items(attention, "told")
+                .filter(|escalation| {
+                    !escalation_is_duplicate(escalation, sources, halted_mission_ids)
+                })
+                .map(|escalation| item(escalation, ActionTone::Know)),
+        )
         .collect()
 }
 
@@ -514,16 +630,29 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
             if !CRITICAL_ALERT_KINDS.contains(&kind) && command.is_none() && known_kind {
                 return None;
             }
+            // A task-scoped alert (`task #N` subject or `evidence.task`)
+            // names no session: resolve its worker from the mission board so
+            // the web row can open the agent and deep-link the task. This
+            // fills navigation context ONLY: the capability keeps its old
+            // semantics — an InlineText reply exists only when the alert
+            // subject itself is a fleet-row session; a board-resolved task
+            // with a CLI command stays `ReadOnly { command }`.
             let row = row_of(sources.rows, subject);
-            let session = row.map(|_| subject);
+            let task = alert_task_id(alert, subject)
+                .and_then(|task_id| board_task(sources.board, task_id));
+            let nav_session = row
+                .map(|_| subject.to_string())
+                .or_else(|| task.and_then(|task| text(task, "session_id").map(str::to_string)));
+            let nav_agent = row
+                .and_then(|row| text(row, "agent_id").map(str::to_string))
+                .or_else(|| task.and_then(|task| text(task, "agent_id").map(str::to_string)));
+            let capability_session = row.map(|_| subject);
             Some(HomeActionItem {
                 key: format!("alert:{}", text(alert, "key").unwrap_or_default()),
                 tone: ActionTone::Act,
                 since_ms: int(alert, "fired_at_ms"),
-                session_id: session.map(str::to_string),
-                agent_id: row
-                    .and_then(|row| text(row, "agent_id"))
-                    .map(str::to_string),
+                session_id: nav_session,
+                agent_id: nav_agent,
                 subject: ActionSubject::Alert {
                     alert_key: text(alert, "key").unwrap_or_default().to_string(),
                     alert_kind: kind.to_string(),
@@ -535,7 +664,7 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
                         .filter(|value| !value.trim().is_empty())
                         .map(str::to_string),
                 },
-                capability: session_capability(session, command),
+                capability: session_capability(capability_session, command),
             })
         })
         .collect()
@@ -655,11 +784,13 @@ fn merge(needs: Vec<HomeActionItem>, approvals: Vec<HomeActionItem>) -> Vec<Home
 /// `action_required`.
 pub(in crate::serve) fn action_required(sources: &Sources) -> ActionRequiredSummary {
     let mut needs: Vec<HomeActionItem> = question(sources).into_iter().collect();
-    needs.extend(escalations(sources));
+    // Halted missions first: their ids fold the matching mission-stall
+    // escalations out of the queue (the halt row is the one act for it).
     let halted_items = halted(sources);
-    let halted_subjects: BTreeSet<String> = halted_items
+    let halted_ids: BTreeSet<i64> = halted_items.iter().filter_map(resumes).collect();
+    needs.extend(escalations(sources, &halted_ids));
+    let halted_subjects: BTreeSet<String> = halted_ids
         .iter()
-        .filter_map(resumes)
         .map(|id| format!("mission #{id}"))
         .collect();
     needs.extend(halted_items);

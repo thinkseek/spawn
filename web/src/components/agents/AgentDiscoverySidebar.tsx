@@ -1,7 +1,7 @@
 import { Bot, ExternalLink, Search, SquareTerminal } from "lucide-react";
 
 import { terminalMachine } from "../../agentAttach.ts";
-import type { ReadState, Roster, RosterAgent } from "../../agentRoster.ts";
+import { compareTerminalListOrder, type ReadState, type Roster, type RosterAgent } from "../../agentRoster.ts";
 import {
   formatRssKib,
   visibleAgentsForRole,
@@ -17,6 +17,7 @@ import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, chip, cx, tr } from "../ui";
 import { Badge, type BadgeTone } from "../ui/badge";
 import { Skeleton } from "../ui/skeleton";
 import {
+  terminalControlBadge,
   terminalStatusPill,
   type OriginFilter,
 } from "./agentConsoleHelpers";
@@ -173,6 +174,7 @@ function RosterAgentRow({
   const words = statusWords(agent.status, locale);
   const since = statusSince(agent.status);
   const machine = terminal ? terminalMachine(terminal.address) : null;
+  const control = terminal ? terminalControlBadge(terminal, locale) : null;
   return (
     <li className="flex items-stretch gap-1">
       <button
@@ -192,6 +194,11 @@ function RosterAgentRow({
           {machine && (
             <Badge tone="info" className="shrink-0">
               {machine}
+            </Badge>
+          )}
+          {control && (
+            <Badge tone={control.tone} className="shrink-0" title={control.label}>
+              {control.label}
             </Badge>
           )}
           <Badge tone={STATUS_TONE[words.tone]} dot className="ml-auto shrink-0" title={agent.session_id}>
@@ -242,6 +249,10 @@ export function AgentDiscoverySidebar({
   onSelectTerminal,
   onOpenAgent,
 }: AgentDiscoverySidebarProps) {
+  // Controllable live Herdr/PTY carriers first, then controllable exited,
+  // then observe-only `proc-*` screens, so the interactive agent terminals
+  // are never buried under read-only host processes.
+  const orderedTerminals = [...visibleAgents].sort(compareTerminalListOrder);
   return (
     <section
       aria-label={tr(locale, "终端列表", "Terminals")}
@@ -354,10 +365,11 @@ export function AgentDiscoverySidebar({
               />
             ) : (
               <ul className="space-y-1">
-                {visibleAgents.map((terminal) => {
+                {orderedTerminals.map((terminal) => {
                   const selected = terminal.address === selectedAddress;
                   const status = terminalStatusPill(terminal, locale);
                   const machine = terminalMachine(terminal.address);
+                  const control = terminalControlBadge(terminal, locale);
                   return (
                     <li key={terminal.address} className="flex items-stretch gap-1">
                       <button
@@ -383,6 +395,12 @@ export function AgentDiscoverySidebar({
                           ) : (
                             <Badge tone="neutral">{tr(locale, "外部", "External")}</Badge>
                           )}
+                          <Badge
+                            tone={control.tone}
+                            title={control.hint}
+                          >
+                            {control.label}
+                          </Badge>
                           <Badge
                             tone={status.tone}
                             dot

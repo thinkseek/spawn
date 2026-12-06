@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { agentRoster, matchAgentTerminal, noTerminalPicked, terminalsReadState, type FleetRead } from "../src/agentRoster.ts";
+import { agentRoster, matchAgentTerminal, noTerminalPicked, terminalsReadState, workspaceMatchesAgent, isSyntheticGhostAgent, compareTerminalListOrder, type FleetRead } from "../src/agentRoster.ts";
 import { reduceDiscovery, classifyAgentHttpError, type AgentDiscoveryState } from "../src/agentRuntime.ts";
 import type { DiscoveredTerminal } from "../src/agentRuntime.ts";
 import type { AgentStatus } from "../src/agentStatus.ts";
@@ -282,4 +282,181 @@ test("matchAgentTerminal matches remote federated spawn_managed terminals and pr
   assert.equal(matchAgentTerminal([ext, exitedSup, liveSup], "session_supervisor"), liveSup);
   assert.equal(matchAgentTerminal([ext, exitedSup], "session_supervisor"), exitedSup);
   assert.equal(matchAgentTerminal([ext], "session_supervisor"), null);
+});
+
+/** The live fleet shape of 2026-12-06: the spawn-loop's supervisor terminal
+ * is labelled with the loop owner `"spawn"` (not the ledger session
+ * `session_supervisor`), named `spawn-exec_20`, and its workspace carries
+ * the agent id. Tier 1 (owner session) misses; tiers 2/3 must match. */
+function loopSupervisorTerminal(overrides: Partial<DiscoveredTerminal> = {}): DiscoveredTerminal {
+  return {
+    address: "orb/t2x",
+    machine: "orb",
+    name: "spawn-exec_20",
+    origin: {
+      kind: "spawn_managed",
+      owner_session: "spawn",
+      terminal_name: "spawn-exec_20",
+      workspace: "agent_supervisor:/home/tiger/spawn-ws/agent_supervisor",
+    },
+    state: { state: "live", pid: 90210 },
+    cwd: "/home/tiger/spawn-ws/agent_supervisor",
+    title: "spawn-exec_20",
+    argv: ["claude"],
+    labels: {
+      "spawn.carrier": "herdr",
+      "spawn.control": "interactive",
+      "spawn_workspace": "agent_supervisor:/home/tiger/spawn-ws/agent_supervisor",
+    },
+    cols: 120,
+    rows: 32,
+    agent: "claude",
+    agent_status: "idle",
+    turn: 3,
+    keep: true,
+    ...overrides,
+  };
+}
+
+test("workspaceMatchesAgent recognizes the spawn workspace shapes", () => {
+  assert.equal(workspaceMatchesAgent("agent_supervisor", "agent_supervisor"), true);
+  assert.equal(
+    workspaceMatchesAgent("agent_supervisor:/home/tiger/ws/agent_supervisor", "agent_supervisor"),
+    true,
+  );
+  assert.equal(workspaceMatchesAgent("/data01/ws/agent_resident_rsi", "agent_resident_rsi"), true);
+  assert.equal(workspaceMatchesAgent("/data01/ws/agent_resident_rsi:sub", "agent_resident_rsi"), true);
+  assert.equal(workspaceMatchesAgent("agent_worker_7:/x", "agent_worker_7"), true);
+  assert.equal(workspaceMatchesAgent("agent_other:/x", "agent_supervisor"), false);
+  assert.equal(workspaceMatchesAgent(null, "agent_supervisor"), false);
+  assert.equal(workspaceMatchesAgent("", "agent_supervisor"), false);
+});
+
+test("matchAgentTerminal connects the loop supervisor via execution name and workspace tiers", () => {
+  const live = loopSupervisorTerminal();
+  const ghostProc: DiscoveredTerminal = {
+    ...terminal("proc/1234", null, true),
+    address: "proc/1234",
+    origin: { kind: "external" },
+    labels: { "spawn.carrier": "process", "spawn.control": "observe_only" },
+  };
+  const terminals = [ghostProc, live];
+  const sup = agent("session_supervisor", { kind: "idle", since_ms: T - 60_000 });
+  // The fixture agent() derives agent_id from the session and exec id from
+  // the session length; pin the production execution id.
+  const supFull: FleetAgent = { ...sup, agent_id: "agent_supervisor", execution_id: "exec_20" };
+
+  // Full agent target (what agentRoster and AgentDetail now pass).
+  assert.equal(matchAgentTerminal(terminals, supFull), live);
+  // A target carrying only ids works too.
+  assert.equal(
+    matchAgentTerminal(terminals, {
+      session_id: "session_supervisor",
+      agent_id: "agent_supervisor",
+      execution_id: "exec_20",
+    }),
+    live,
+  );
+  // The AgentDetail embedded panel passes the prescribed camelCase object
+  // `{ sessionId, agentId, executionId }`; the ledger session id is not the
+  // loop owner label ("spawn"), so tiers 2/3 (execution name, workspace)
+  // still land the exact terminal.
+  assert.equal(
+    matchAgentTerminal(terminals, {
+      sessionId: "session_supervisor",
+      agentId: "agent_supervisor",
+      executionId: "exec_20",
+    }),
+    live,
+  );
+  // Tier 2 also accepts the bare terminal name equal to the execution id.
+  const bareName = loopSupervisorTerminal({
+    origin: { kind: "spawn_managed", owner_session: "spawn", terminal_name: "exec_20", workspace: null },
+    labels: {},
+  });
+  assert.equal(matchAgentTerminal([bareName], supFull), bareName);
+  // Workspace-only match when the terminal name is unrelated.
+  const wsOnly = loopSupervisorTerminal({
+    origin: { kind: "spawn_managed", owner_session: "spawn", terminal_name: "spawn-other", workspace: "agent_supervisor:/ws/agent_supervisor" },
+  });
+  assert.equal(
+    matchAgentTerminal([wsOnly], { session_id: "session_supervisor", agent_id: "agent_supervisor" }),
+    wsOnly,
+  );
+  // camelCase keys with no execution id fall through to the workspace tier.
+  assert.equal(
+    matchAgentTerminal([wsOnly], { sessionId: "session_supervisor", agentId: "agent_supervisor" }),
+    wsOnly,
+  );
+  // The old string-only call (session id) no longer matches the loop label;
+  // callers must pass the full agent for the new fleet shape.
+  assert.equal(matchAgentTerminal(terminals, "session_supervisor"), null);
+});
+
+test("within a tier the live candidate wins over an exited one", () => {
+  const exited = loopSupervisorTerminal({
+    address: "orb/t1x",
+    state: { state: "exited", cause: { kind: "code", code: 0 } },
+  });
+  const live = loopSupervisorTerminal({ address: "orb/t2x" });
+  const sup: FleetAgent = {
+    ...agent("session_supervisor", { kind: "idle", since_ms: T }),
+    agent_id: "agent_supervisor",
+    execution_id: "exec_20",
+  };
+  assert.equal(matchAgentTerminal([exited, live], sup), live);
+  assert.equal(matchAgentTerminal([exited], sup), exited);
+});
+
+test("synthetic never_started agent_term_ ghosts are filtered from the roster", () => {
+  const ghost: FleetAgent = {
+    ...agent("session_term_n252_agent-e645f_2e5c874c4dfd8834", {
+      kind: "ended",
+      at_ms: null,
+      end: { how: "never_started" },
+    }),
+    agent_id: "agent_term_n252_agent-e645f_2e5c874c4dfd8834",
+  };
+  const real = agent("session_supervisor", { kind: "idle", since_ms: T });
+  assert.equal(isSyntheticGhostAgent(ghost), true);
+  assert.equal(isSyntheticGhostAgent(real), false);
+  // A prefixed row that really ran and ended another way is kept.
+  const realTerm = {
+    ...ghost,
+    status: { kind: "ended", at_ms: T - 60_000, end: { how: "exited", code: 0 } },
+  } as FleetAgent;
+  assert.equal(isSyntheticGhostAgent(realTerm), false);
+
+  const roster = agentRoster(read([real, ghost]), [], false, "en");
+  assert.deepEqual(sessions(roster), ["session_supervisor"]);
+  assert.equal(roster.exitedHidden, 0, "the ghost is removed, not counted as a hidden exited agent");
+  // Even with Include exited the ghost never appears.
+  const all = agentRoster(read([real, ghost]), [], true, "en");
+  assert.deepEqual(sessions(all), ["session_supervisor"]);
+});
+
+test("terminal list ordering puts controllable live carriers before observe-only proc rows", () => {
+  const interactiveLive = loopSupervisorTerminal();
+  const observeLive: DiscoveredTerminal = {
+    ...terminal("proc/99", null, true),
+    address: "proc/99",
+    origin: { kind: "external" },
+    labels: { "spawn.carrier": "process", "spawn.control": "observe_only" },
+  };
+  const interactiveExited = loopSupervisorTerminal({
+    address: "spawn-exec_1",
+    state: { state: "exited", cause: { kind: "stopped" } },
+  });
+  const observeExited: DiscoveredTerminal = {
+    ...observeLive,
+    address: "proc/100",
+    state: { state: "exited", cause: { kind: "code", code: 1 } },
+  };
+  const ordered = [observeExited, interactiveExited, observeLive, interactiveLive].sort(
+    compareTerminalListOrder,
+  );
+  assert.deepEqual(
+    ordered.map((t) => t.address),
+    ["orb/t2x", "spawn-exec_1", "proc/99", "proc/100"],
+  );
 });

@@ -7,8 +7,8 @@
 // `disableStdin: true`. After the native-interactive upgrade an operator
 // opening a controllable terminal gets:
 //   * a mode badge with data-attach-mode="interactive";
-//   * the compact quick-key bar (Ctrl+C/Esc/Tab/Enter) whose buttons call
-//     controllerRef.sendInput with the exact chord bytes;
+//   * the compact shared quick-key bar (Ctrl+C/Esc/Tab/↑/↓/Enter) whose
+//     buttons call controllerRef.sendInput with the exact chord bytes;
 //   * NO locked-blind-input copy in the rendered live tree.
 // Viewers (and observe_only carriers) instead get the explicit read-only
 // footer + data-attach-mode="observe".
@@ -144,7 +144,7 @@ test("operator standalone render upgrades the controllable terminal to the nativ
 
   // The compact quick-key bar replaces the big locked composer.
   assert.match(html, /data-quick-key-bar=""/, "quick-key bar container rendered");
-  for (const id of ["ctrl-c", "esc", "tab", "enter"]) {
+  for (const id of ["ctrl-c", "esc", "tab", "up", "down", "enter"]) {
     assert.match(
       html,
       new RegExp(`data-quick-key="${id}"`),
@@ -153,7 +153,7 @@ test("operator standalone render upgrades the controllable terminal to the nativ
   }
   // The language-neutral key caps are visible button labels; the bar's
   // live-state hint is localized to zh.
-  for (const label of ["Ctrl+C", "Esc", "Tab", "Enter"]) {
+  for (const label of ["Ctrl+C", "Esc", "Tab", "↑", "↓", "Enter"]) {
     assert.ok(html.includes(`>${label}<`), `quick-key cap ${label} rendered as button text`);
   }
   assert.ok(html.includes("原生交互"), "the bar's native-interactive hint renders in zh");
@@ -190,22 +190,44 @@ test("viewer standalone render keeps the explicit read-only footer and observe b
   );
 });
 
-test("Standalone source wires quick-key buttons to the controller input path and keeps the lock copy only in the snapshot fallback", () => {
+test("shared QuickKeyBar wires buttons to the controller input path; Standalone uses it and keeps the lock copy only in the snapshot fallback", () => {
   const source = readFileSync(
     new URL("../src/components/agents/StandaloneTerminalView.tsx", import.meta.url),
+    "utf8",
+  );
+  // The bar implementation is shared with the Fleet/Home AgentDetail panel.
+  const barSource = readFileSync(
+    new URL("../src/components/agents/QuickKeyBar.tsx", import.meta.url),
     "utf8",
   );
 
   // Each quick-key button writes its chord through the live controller WS.
   assert.ok(
-    /onClick=\{\(\) => controllerRef\.current\?\.sendInput\(key\.data\)\}/.test(source),
-    "quick-key onClick calls controllerRef.sendInput(key.data)",
+    /onClick=\{\(\) => controllerRef\.current\?\.sendInput\(key\.data\)\}/.test(barSource),
+    "QuickKeyBar onClick calls controllerRef.sendInput(key.data)",
   );
-  // The bar is disabled unless the attach state is live (interactiveLive).
-  assert.ok(/disabled=\{!live\}/.test(source), "quick-key buttons disable until live");
+  // The bar is disabled unless the attach state is live (the `live` prop).
+  assert.ok(/disabled=\{!live\}/.test(barSource), "quick-key buttons disable until live");
+  // All six prescribed chords come from the shared key table.
+  for (const id of ["ctrl-c", "esc", "tab", "up", "down", "enter"]) {
+    assert.ok(
+      new RegExp(`id: "${id}"`).test(
+        readFileSync(
+          new URL("../src/components/agents/agentConsoleHelpers.ts", import.meta.url),
+          "utf8",
+        ),
+      ),
+      `shared QUICK_INPUT_KEYS defines ${id}`,
+    );
+  }
+  // Standalone renders the shared bar with its live state and controller ref.
   assert.ok(
-    /<InteractiveQuickKeyBar[\s\S]*?live=\{interactiveLive\}/.test(source),
-    "the bar receives interactiveLive as its live prop",
+    /import \{ QuickKeyBar \} from "\.\/QuickKeyBar"/.test(source),
+    "Standalone imports the shared QuickKeyBar",
+  );
+  assert.ok(
+    /<QuickKeyBar[\s\S]*?live=\{interactiveLive\}[\s\S]*?controllerRef=\{attachControllerRef\}/.test(source),
+    "the shared bar receives interactiveLive and the attach controller ref",
   );
   // The viewport receives the explicit role-derived mode + shared ref.
   assert.ok(

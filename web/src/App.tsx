@@ -55,7 +55,7 @@ import type { Fleet } from "./fleet";
 import { fetchFleet, peekFleet } from "./fleet";
 import type { Missions } from "./missions";
 import { fetchMissions, fetchMissionsSummary, normalizeMissions } from "./missions";
-import { hashFor, routeFromHash, type NavView, type Route } from "./navigation";
+import { hashFor, missionTargetFromHash, routeFromHash, type MissionTarget, type NavView, type Route } from "./navigation";
 import { fleetContext } from "./ordering";
 import { agentNames } from "./home";
 import { useHomePoll } from "./homeResource";
@@ -662,6 +662,13 @@ function DashboardShell({
     return () => window.clearTimeout(timer);
   }, []);
   const [route, setRoute] = useState<Route>(currentRoute);
+  // The Missions deep-link query (`?mission=` / `?task=`) is captured here at
+  // App boot/hashchange: routeFromHash drops query params and the route-sync
+  // effect canonicalizes the hash via replaceState before the lazy MissionsView
+  // chunk finishes loading, so MissionsView must receive the target as a prop.
+  const [missionTarget, setMissionTarget] = useState<MissionTarget>(() =>
+    missionTargetFromHash(typeof window === "undefined" ? "" : window.location.hash),
+  );
   const view = route.view;
   const overview = useStorePoll(
     "overview",
@@ -899,7 +906,10 @@ function DashboardShell({
   }, [route]);
 
   useEffect(() => {
-    const onHash = () => setRoute(currentRoute());
+    const onHash = () => {
+      setRoute(currentRoute());
+      setMissionTarget(missionTargetFromHash(window.location.hash));
+    };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -1025,7 +1035,7 @@ function DashboardShell({
               initialAgents={peekGlobalAgents()}
             />
           ) : view === "missions" ? (
-            <MissionsView missions={missions} />
+            <MissionsView missions={missions} target={missionTarget} />
           ) : view === "grading" ? (
             <GradingView />
           ) : view === "features" ? (

@@ -426,7 +426,9 @@ export function attachModeBadgeLabel(
 /** Quick-key bar chords for touch/mobile: each maps to the raw bytes sent
  * through the interactive WS `input` frame (never the guarded HTTP action
  * path, so they work exactly like physical keys). Labels are language-neutral
- * key caps; the view supplies bilingual tooltips via `tr`. */
+ * key caps; the view supplies bilingual tooltips via {@link quickKeyTitle}.
+ * The six caps cover the mobile essentials for a live shell: interrupt,
+ * dismiss/escape, completion, history navigation and submit. */
 export const QUICK_INPUT_KEYS: readonly {
   id: string;
   label: string;
@@ -435,8 +437,36 @@ export const QUICK_INPUT_KEYS: readonly {
   { id: "ctrl-c", label: "Ctrl+C", data: "\x03" },
   { id: "esc", label: "Esc", data: "\x1b" },
   { id: "tab", label: "Tab", data: "\t" },
+  { id: "up", label: "↑", data: "\x1b[A" },
+  { id: "down", label: "↓", data: "\x1b[B" },
   { id: "enter", label: "Enter", data: "\r" },
 ];
+
+/** Bilingual tooltip for one mobile quick-key chord. Shared by the standalone
+ * full-screen terminal and the Fleet/Home AgentDetail embedded panel so the
+ * two surfaces never drift in wording or chord semantics. */
+export function quickKeyTitle(id: string, locale: Locale): string {
+  switch (id) {
+    case "ctrl-c":
+      return tr(
+        locale,
+        "发送 Ctrl+C：无选区时中断前台进程（SIGINT）；有选区时 Ctrl+C 复制选区",
+        "Send Ctrl+C: interrupts the foreground process (SIGINT) without a selection; with a selection it copies",
+      );
+    case "esc":
+      return tr(locale, "发送 Esc（退出弹窗/菜单）", "Send Esc (dismiss dialogs/menus)");
+    case "tab":
+      return tr(locale, "发送 Tab（补全/焦点切换）", "Send Tab (completion / focus)");
+    case "up":
+      return tr(locale, "发送 ↑（上一条历史）", "Send Up arrow (previous history)");
+    case "down":
+      return tr(locale, "发送 ↓（下一条历史）", "Send Down arrow (next history)");
+    case "enter":
+      return tr(locale, "发送 Enter（执行/换行）", "Send Enter (run / newline)");
+    default:
+      return id;
+  }
+}
 
 /**
  * WAI-ARIA roving-tabindex keyboard movement for a `role="radiogroup"`:
@@ -714,6 +744,63 @@ export function isObserveOnlyTerminal(
   agent: DiscoveredTerminal | null | undefined,
 ): boolean {
   return agent?.labels?.["spawn.control"] === "observe_only";
+}
+
+/**
+ * The terminal to open by default when the URL names no detail: the first
+ * controllable LIVE carrier (a Herdr spawn terminal the operator can type
+ * into), then any live carrier (including an observe-only `proc-*` screen),
+ * then a controllable exited carrier, then the first discovered terminal.
+ * Picking a `proc-*` observe-only row first made `#/agents` open a pane the
+ * user could not type into even though the live `spawn-*` agent terminal
+ * was right there.
+ */
+export function preferredDefaultTerminal(
+  terminals: readonly DiscoveredTerminal[],
+): DiscoveredTerminal | null {
+  const controllableLive = terminals.find(
+    (terminal) => !isObserveOnlyTerminal(terminal) && terminal.state.state === "live",
+  );
+  if (controllableLive) return controllableLive;
+  const anyLive = terminals.find((terminal) => terminal.state.state === "live");
+  if (anyLive) return anyLive;
+  const controllableExited = terminals.find((terminal) => !isObserveOnlyTerminal(terminal));
+  return controllableExited ?? terminals[0] ?? null;
+}
+
+/** A short badge word for a carrier's interactivity, bilingual, with a
+ * tooltip explaining why an observe-only row cannot be typed into. */
+export function terminalControlBadge(
+  terminal: DiscoveredTerminal,
+  locale: Locale,
+): { label: string; hint: string; tone: "success" | "neutral" | "warning" } {
+  if (isObserveOnlyTerminal(terminal)) {
+    return {
+      label: tr(locale, "仅观察", "Observe only"),
+      hint: tr(
+        locale,
+        "只读观察载体（如 proc-* 进程）：不能向它输入；可交互的 Herdr 终端标为「可交互」。",
+        "Observe-only carrier (e.g. a proc-* process): input is not possible; live Herdr terminals are badged Interactive.",
+      ),
+      tone: "neutral",
+    };
+  }
+  if (terminal.state.state === "live") {
+    return {
+      label: tr(locale, "可交互", "Interactive"),
+      hint: tr(
+        locale,
+        "实时 Herdr 终端：打开后可直接键盘输入。",
+        "Live Herdr terminal: open it to type directly.",
+      ),
+      tone: "success",
+    };
+  }
+  return {
+    label: tr(locale, "已退出", "Exited"),
+    hint: tr(locale, "该终端进程已退出。", "This terminal process has exited."),
+    tone: "neutral",
+  };
 }
 
 /** Short carrier badge label for non-Herdr observe carriers, else `null`. */

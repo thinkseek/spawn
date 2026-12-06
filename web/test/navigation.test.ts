@@ -10,6 +10,7 @@ import {
   SECONDARY_VIEWS,
   hashFor,
   isDiagnosticView,
+  missionTargetFromHash,
   retiredRoute,
   routeFromHash,
   shouldExpandDiagnostics,
@@ -316,4 +317,18 @@ test("#/terminal standalone route and #/hardware?node= deep links round-trip cle
   assert.equal(hashFor({ view: "hardware", detail: null }), "#/hardware");
   assert.deepEqual(routeFromHash("#/hardware?node=n252"), { view: "hardware", detail: "n252" });
   assert.equal(hashFor({ view: "hardware", detail: "n252" }), "#/hardware?node=n252");
+});
+
+test("missionTargetFromHash reads mission/task query params without changing routeFromHash", () => {
+  assert.deepEqual(missionTargetFromHash("#/missions?mission=4"), { missionId: 4, taskId: null });
+  assert.deepEqual(missionTargetFromHash("#/missions?task=22"), { missionId: null, taskId: 22 });
+  assert.deepEqual(missionTargetFromHash("#/missions?mission=4&task=22"), { missionId: 4, taskId: 22 });
+  assert.deepEqual(missionTargetFromHash("#/missions"), { missionId: null, taskId: null });
+  assert.deepEqual(missionTargetFromHash(""), { missionId: null, taskId: null });
+  // Malformed/non-positive ids are ignored.
+  assert.deepEqual(missionTargetFromHash("#/missions?mission=abc&task=0"), { missionId: null, taskId: null });
+  assert.deepEqual(missionTargetFromHash("#/missions?task=-3"), { missionId: null, taskId: null });
+  // The route grammar still drops the query (existing contract stays intact).
+  assert.deepEqual(routeFromHash("#/missions?task=22"), { view: "missions", detail: null });
+  assert.deepEqual(routeFromHash("#/missions?mission=4"), { view: "missions", detail: null });
 });

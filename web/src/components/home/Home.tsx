@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import {
   Activity,
   ArrowRight,
@@ -71,6 +71,26 @@ function TileHead({ icon, label }: { icon: ReactNode; label: string }) {
 }
 
 const PILL = "inline-flex max-w-full items-center truncate rounded-chip px-2 py-0.5 text-micro font-medium";
+
+/** A system-reason pill. `#action-required` is an in-page anchor on this
+ * Overview: intercept it and smooth-scroll to the Action Required card
+ * instead of letting the router parse a hash that is not a `#/view` route.
+ * Every other href is a real deep link (`#/hardware?node=…`,
+ * `#/missions?mission=…`, `#/fleet/<session>`). */
+function ReasonPill({ href, text, className }: { href: string; text: string; className: string }) {
+  const onClick = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (href !== "#action-required") return;
+    event.preventDefault();
+    document
+      .getElementById("action-required")
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  return (
+    <a href={href} title={text} onClick={onClick} className={cx(className, "hover:underline", FOCUS_RING)}>
+      {text}
+    </a>
+  );
+}
 
 function compactHeartbeatAge(ms: number | null, now: number, locale: Locale): string {
   if (ms === null || !Number.isFinite(ms) || ms <= 0) return tr(locale, "未上报", "never");
@@ -203,9 +223,7 @@ export function SystemStatusHero({
             return (
               <li key={`${reason.kind}:${index}`} className="min-w-0 max-w-full">
                 {words.href ? (
-                  <a href={words.href} title={words.text} className={cx(pill, "hover:underline", FOCUS_RING)}>
-                    {words.text}
-                  </a>
+                  <ReasonPill href={words.href} text={words.text} className={pill} />
                 ) : (
                   <span title={words.text} className={pill}>
                     {words.text}

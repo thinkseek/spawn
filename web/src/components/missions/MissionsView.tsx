@@ -1,5 +1,5 @@
 import { Hourglass, Info, Lock, OctagonAlert, PauseCircle, Target, Users } from "lucide-react";
-import { Suspense, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
@@ -9,6 +9,7 @@ import type { SourceHold } from "../../attention";
 import { absoluteTitle, formatDuration, relativeTime } from "../../format";
 import type { Mission, Missions, Resident } from "../../missions";
 import { approveCommand } from "../../missions";
+import { missionTargetFromHash, type MissionTarget } from "../../navigation";
 import { effectiveSnapshotFreshness, missionClass, missionName } from "../../ordering";
 import { fetchDashboard } from "../../rsi";
 import { freshAt } from "../../validated";
@@ -31,10 +32,30 @@ const MissionTimeline = retryableLazy(() =>
  * state asks for (resume a halt, release a held source). App polls
  * /api/missions and shares it with the rest of the page.
  */
-export function MissionsView({ missions }: { missions: PollResult<Missions> }) {
+export function MissionsView({
+  missions,
+  target: targetProp,
+}: {
+  missions: PollResult<Missions>;
+  /** Deep-link target captured by App at boot/hashchange (survives the
+   * canonicalizing replaceState and lazy chunk load). When omitted the
+   * component reads the hash itself (standalone/test usage). */
+  target?: MissionTarget;
+}) {
   const { locale } = useLocale();
   const now = useNow(15_000);
   const [residentsOpen, setResidentsOpen] = useState(false);
+  // Fallback hash read for standalone use; App passes the authoritative
+  // target so a cold deep link is not lost to the route-sync replaceState.
+  const [hashTarget, setHashTarget] = useState<MissionTarget>(() =>
+    missionTargetFromHash(typeof window === "undefined" ? "" : window.location.hash),
+  );
+  useEffect(() => {
+    const onHashChange = () => setHashTarget(missionTargetFromHash(window.location.hash));
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+  const target = targetProp ?? hashTarget;
   const data = missions.data;
   const generatedAt = data?.generated_at_ms ?? null;
   const freshnessAt = generatedAt !== null ? freshAt(generatedAt, missions.checkedAt) : null;
@@ -95,20 +116,40 @@ export function MissionsView({ missions }: { missions: PollResult<Missions> }) {
           </p>
         </div>
       ) : (
-        <MissionsBody data={data} />
+        <MissionsBody data={data} target={target} />
       )}
       {residentsOpen && <ResidentsDrawer residents={residents} onClose={() => setResidentsOpen(false)} />}
     </main>
   );
 }
 
-/** The page body for one snapshot of /api/missions. */
-function MissionsBody({ data }: { data: Missions }) {
+/** The page body for one snapshot of /api/missions. `target` is the
+ * deep-link mission/task parsed by the outer MissionsView from the hash
+ * (lifted there so a cold load whose missions poll resolves after the App
+ * canonicalizes the hash still applies the target). */
+function MissionsBody({
+  data,
+  target,
+}: {
+  data: Missions;
+  target: { missionId: number | null; taskId: number | null };
+}) {
   const { locale } = useLocale();
   const [picked, setPicked] = useState<number | null>(null);
   const objectives = useStorePoll("objectives", fetchDashboard, 15_000, { live: ["missions"] });
   // The mission in focus: the one picked, or the only one still open.
   const open = data.missions.filter((mission) => missionClass(mission) !== "closed");
+  const taskOwnerMissionId = useMemo(() => {
+    if (target.taskId === null) return null;
+    return (
+      data.missions.find((mission) => mission.tasks.some((task) => task.id === target.taskId))?.id ??
+      null
+    );
+  }, [data.missions, target.taskId]);
+  const deepMissionId = taskOwnerMissionId ?? target.missionId;
+  useEffect(() => {
+    if (deepMissionId !== null) setPicked(deepMissionId);
+  }, [deepMissionId]);
   const focus =
     data.missions.find((mission) => mission.id !== null && mission.id === picked) ??
     (picked === null && open.length === 1 ? open[0] : null);
@@ -151,6 +192,7 @@ function MissionsBody({ data }: { data: Missions }) {
             missionFilter={picked}
             onMissionFilter={setPicked}
             guards={guards}
+            highlightTaskId={target.taskId}
           />
         </Suspense>
       </RouteErrorBoundary>

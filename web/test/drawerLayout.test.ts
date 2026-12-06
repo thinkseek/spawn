@@ -83,3 +83,47 @@ test("AgentDetail puts the timeline button in the drawer's actions and its title
   assert.ok(!header.includes("onOpenTimeline"), "the header no longer holds the button");
   assert.ok(header.includes("cx(DRAWER_ROW,"), "the title row uses the control row's height");
 });
+
+test("AgentDetail matches the loop terminal with the camelCase target, shares the attach controller ref, and mounts the mobile QuickKeyBar", () => {
+  const detail = readFileSync(new URL("../src/components/fleet/AgentDetail.tsx", import.meta.url), "utf8");
+
+  // The prescribed camelCase match target: the drawer's ledger session id is
+  // not the loop owner label ("spawn"), so execution/workspace tiers match.
+  assert.ok(
+    /matchAgentTerminal\(terminals\.data,\s*\{[\s\S]*?sessionId:\s*sessionId,[\s\S]*?agentId:\s*agent\.agent_id \?\? null,[\s\S]*?executionId:\s*agent\.execution_id \?\? null,[\s\S]*?\}\)/.test(detail),
+    "AgentDetail passes { sessionId, agentId, executionId } to matchAgentTerminal",
+  );
+  // Controllability reuses the shared predicate (operator role + not observe-only).
+  assert.ok(
+    detail.includes("shouldUseInteractiveAttach(operatorCanMutate, observeOnlyTerminal)"),
+    "interactive mode reuses shouldUseInteractiveAttach with the observe-only flag",
+  );
+  // One stable controller ref is created and handed to the embedded viewport.
+  assert.ok(
+    detail.includes("useRef<AgentAttachController | null>(null)"),
+    "AgentScreen creates an AgentAttachController ref",
+  );
+  assert.ok(
+    /<AgentObserveViewport[\s\S]*?controllerRef=\{terminalControllerRef\}/.test(detail),
+    "the embedded AgentObserveViewport receives terminalControllerRef",
+  );
+  // The shared six-chord bar mounts in the TerminalPanel footer only while
+  // the stream is live and the attach is interactive; its buttons drive the
+  // same controller the viewport uses.
+  assert.ok(
+    /footer=\{\s*streamLive && interactiveAttach \?\s*\(\s*<QuickKeyBar[\s\S]*?live=\{streamLive\}[\s\S]*?controllerRef=\{terminalControllerRef\}/.test(detail),
+    "QuickKeyBar renders in the panel footer for live interactive streams",
+  );
+  assert.ok(
+    detail.includes('import { QuickKeyBar } from "../agents/QuickKeyBar"'),
+    "AgentDetail imports the shared QuickKeyBar (no duplicated bar logic)",
+  );
+  // The full-screen deep link stays a 32px+ touch target on coarse pointers.
+  const fsStart = detail.indexOf('data-interactive-fullscreen=""');
+  const fsEnd = detail.indexOf("</a>", fsStart);
+  assert.ok(fsStart >= 0 && fsEnd > fsStart, "the fullscreen link exists");
+  assert.ok(
+    detail.slice(fsStart, fsEnd).includes("pointer-coarse:min-h-8"),
+    "the #/terminal fullscreen link keeps min-h-8 on mobile",
+  );
+});

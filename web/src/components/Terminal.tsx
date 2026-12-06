@@ -200,6 +200,8 @@ interface TerminalPanelProps {
   colsHint?: number | null;
   /** Optional overlay (such as `.agent-observe-layer`) rendered inside the terminal body. */
   liveLayer?: ReactNode;
+  /** Optional card footer below the terminal body (e.g. the mobile quick-key bar). */
+  footer?: ReactNode;
   /** Named keys for the agent `to` (backlog P1, P11): once a click (or
    * Enter) has armed the focused body, Esc, the arrows, Enter, Y and N go to
    * `onKey`; the panel is outlined and says so, and `feedback` (the last
@@ -242,6 +244,7 @@ export function TerminalPanel({
   onWidthModeChange,
   colsHint = null,
   liveLayer,
+  footer,
   keys,
 }: TerminalPanelProps) {
   const { locale } = useLocale();
@@ -449,6 +452,7 @@ export function TerminalPanel({
           {keys.feedback ? <span className="ml-auto shrink-0 truncate">{keys.feedback}</span> : null}
         </div>
       ) : null}
+      {footer}
     </section>
   );
 }

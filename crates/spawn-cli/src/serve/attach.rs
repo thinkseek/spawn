@@ -5157,6 +5157,43 @@ mod tests {
     }
 
     #[test]
+    fn ticket_mode_body_strict_optional_object_contract() {
+        // Empty / absent body and `{}` default to observe (every existing
+        // client and the bodyless keep-alive test keep working).
+        assert_eq!(parse_ticket_mode_body(&[]).unwrap(), AttachMode::Observe);
+        assert_eq!(parse_ticket_mode_body(b"{}").unwrap(), AttachMode::Observe);
+        assert_eq!(
+            parse_ticket_mode_body(br#"{"mode":"observe"}"#).unwrap(),
+            AttachMode::Observe
+        );
+        assert_eq!(
+            parse_ticket_mode_body(br#"{"mode":""}"#).unwrap(),
+            AttachMode::Observe
+        );
+        assert_eq!(
+            parse_ticket_mode_body(br#"{"mode":"interactive"}"#).unwrap(),
+            AttachMode::Interactive
+        );
+        // Whitespace padding up to the 4096 cap still parses (the CL-cap
+        // keep-alive test sends exactly this shape).
+        let mut padded = br#"{"mode":"observe"}"#.to_vec();
+        padded.extend(std::iter::repeat_n(b' ', 4096 - padded.len()));
+        assert_eq!(
+            parse_ticket_mode_body(&padded).unwrap(),
+            AttachMode::Observe
+        );
+        // Malformed JSON, non-objects, unknown fields and unknown modes are
+        // a 400 (the R5 wire test used to send `x` / 4096 `z` bodies and
+        // expect 200 before the #558 strict contract).
+        assert!(parse_ticket_mode_body(b"x").is_err());
+        assert!(parse_ticket_mode_body(b"zzzz").is_err());
+        assert!(parse_ticket_mode_body(b"[]").is_err());
+        assert!(parse_ticket_mode_body(b"\"observe\"").is_err());
+        assert!(parse_ticket_mode_body(br#"{"mode":"bogus"}"#).is_err());
+        assert!(parse_ticket_mode_body(br#"{"mode":"observe","extra":1}"#).is_err());
+    }
+
+    #[test]
     fn attach_path_parsing() {
         assert_eq!(
             parse_attach_path("/api/agents/t1/attach-ticket"),

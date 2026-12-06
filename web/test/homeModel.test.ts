@@ -9,6 +9,7 @@ import { test } from "node:test";
 
 import {
   HomeSchemaError,
+  actionDestination,
   clusterWords,
   copyFreshness,
   doingText,
@@ -20,6 +21,7 @@ import {
   supervisorBadge,
   supervisorLine,
   type HealthReason,
+  type HomeActionItem,
   type SupervisorState,
 } from "../src/homeModel.ts";
 
@@ -400,4 +402,194 @@ test("an approval's label is said in words: a judge's reason code never shows ra
     NOW,
   );
   assert.ok(!JSON.stringify(prompt).includes("WAITING_FOR"), JSON.stringify(prompt));
+});
+
+// ---------------------------------------------------------------------------
+// Deep-link destinations: every system pill and action row answers somewhere
+// ---------------------------------------------------------------------------
+
+test("every system reason pill carries a real destination (no dead href: null)", () => {
+  const cases: Array<[HealthReason, string]> = [
+    [{ kind: "outage_alert", alerts: [{ key: "j", kind: "judge_down", subject: "judge" }] }, "#action-required"],
+    [{ kind: "human_action_needed", count: 3 }, "#action-required"],
+    [{ kind: "supervisor_down", cause: "unreachable" }, "#/fleet/session_supervisor"],
+    [{ kind: "node_offline", nodes: ["n252"] }, "#/hardware?node=n252"],
+    [{ kind: "node_offline", nodes: [] }, "#/hardware"],
+    [{ kind: "node_degraded", nodes: ["n199"] }, "#/hardware?node=n199"],
+    [{ kind: "node_degraded", nodes: [] }, "#/hardware"],
+    [{ kind: "mission_halted", missions: [{ id: 4, name: "RSI" }] }, "#/missions?mission=4"],
+    [{ kind: "mission_halted", missions: [] }, "#/missions"],
+    [{ kind: "freshness_stale", sources: ["nodes"] }, "#/hardware"],
+    [{ kind: "disk_full", label: "tmpdir", free_bytes: 1, floor_bytes: 2 }, "#/hardware"],
+    [{ kind: "low_memory", available_bytes: 1, warn_bytes: 2 }, "#/hardware"],
+    [{ kind: "low_disk", label: "workspace", free_bytes: 1, warn_bytes: 2 }, "#/hardware"],
+    [{ kind: "resident_missing", residents: ["Docs"] }, "#/agents"],
+    [{ kind: "agents_unreachable", count: 2 }, "#/agents"],
+  ];
+  for (const [reason, expectedHref] of cases) {
+    const words = reasonWords(reason, "en");
+    assert.equal(words.href, expectedHref, `${reason.kind} -> ${expectedHref}`);
+    assert.ok(words.text.length > 0);
+  }
+  // Node names are URI-encoded.
+  assert.equal(
+    reasonWords({ kind: "node_offline", nodes: ["node a/b"] }, "en").href,
+    "#/hardware?node=node%20a%2Fb",
+  );
+});
+
+function actionItem(overrides: Partial<HomeActionItem> & Pick<HomeActionItem, "subject">): HomeActionItem {
+  return {
+    key: "k",
+    tone: "act",
+    since_ms: NOW,
+    session_id: null,
+    agent_id: null,
+    capability: { kind: "info_only" },
+    ...overrides,
+  };
+}
+
+test("actionDestination routes halted missions and held sources", () => {
+  const halted = actionItem({
+    key: "halted:4",
+    subject: { kind: "mission_halted", mission_id: 4, mission_name: "RSI", reason: "x", gone: [] },
+  });
+  assert.deepEqual(actionDestination(halted), {
+    kind: "hash",
+    href: "#/missions?mission=4",
+    zh: "查看任务线",
+    en: "Open mission",
+  });
+  const held = actionItem({
+    key: "hold:5",
+    subject: { kind: "source_held", source: "spawn", waiting: 2, reason: null, expires_ms: null },
+  });
+  assert.equal(actionDestination(held)?.kind, "hash");
+  assert.equal((actionDestination(held) as { href: string }).href, "#/missions");
+});
+
+test("actionDestination routes task/mission alerts from subject and alert_key", () => {
+  const taskAlert = actionItem({
+    key: "alert:task_gate_wait_stalled:22:1799",
+    session_id: "session_w2",
+    agent_id: "agent_w2",
+    capability: { kind: "read_only", command: "spawn task restart --id 22" },
+    subject: {
+      kind: "alert",
+      alert_key: "task_gate_wait_stalled:22:1799",
+      alert_kind: "task_gate_wait_stalled",
+      subject: "task #22",
+      text: "stalled",
+    },
+  });
+  assert.deepEqual(actionDestination(taskAlert), {
+    kind: "hash",
+    href: "#/missions?task=22",
+    zh: "查看任务 T22",
+    en: "Open T22",
+  });
+
+  const missionAlert = actionItem({
+    subject: {
+      kind: "alert",
+      alert_key: "mission_halted:4",
+      alert_kind: "mission_halted",
+      subject: "mission #4",
+      text: "halted",
+    },
+  });
+  assert.equal((actionDestination(missionAlert) as { href: string }).href, "#/missions?mission=4");
+
+  // The id may live only in the alert key's prose form.
+  const keyOnly = actionItem({
+    subject: { kind: "alert", alert_key: "x", alert_kind: "task_stalled", subject: "task #7 has no output", text: "" },
+  });
+  assert.equal((actionDestination(keyOnly) as { href: string }).href, "#/missions?task=7");
+});
+
+test("actionDestination routes session-named alerts to the agent and infra kinds to hardware/scorecard", () => {
+  const stuck = actionItem({
+    subject: {
+      kind: "alert",
+      alert_key: "agent_stuck:session_gone",
+      alert_kind: "agent_stuck",
+      subject: "session_gone",
+      text: "stuck",
+    },
+  });
+  assert.deepEqual(actionDestination(stuck), {
+    kind: "agent",
+    sessionId: "session_gone",
+    zh: "打开 Agent",
+    en: "Open agent",
+  });
+
+  for (const kind of ["node_lost", "disk_low", "memory_low", "tmpfs_high"]) {
+    const item = actionItem({
+      subject: { kind: "alert", alert_key: `${kind}:1`, alert_kind: kind, subject: kind, text: "" },
+    });
+    assert.equal((actionDestination(item) as { href: string }).href, "#/hardware", kind);
+  }
+  for (const kind of ["drill_failed", "backup_budget"]) {
+    const item = actionItem({
+      subject: { kind: "alert", alert_key: `${kind}:1`, alert_kind: kind, subject: kind, text: "" },
+    });
+    assert.equal((actionDestination(item) as { href: string }).href, "#/scorecard", kind);
+  }
+
+  // An unknown alert with a resolved session falls back to the agent.
+  const fallback = actionItem({
+    session_id: "session_w1",
+    subject: { kind: "alert", alert_key: "future:1", alert_kind: "some_future_kind", subject: "host", text: "" },
+  });
+  assert.deepEqual(actionDestination(fallback), {
+    kind: "agent",
+    sessionId: "session_w1",
+    zh: "打开 Agent",
+    en: "Open agent",
+  });
+  // Nothing to route.
+  const nowhere = actionItem({
+    subject: { kind: "alert", alert_key: "future:2", alert_kind: "some_future_kind", subject: "x", text: "" },
+  });
+  assert.equal(actionDestination(nowhere), null);
+});
+
+test("actionDestination parses task/mission ids from escalation lines and falls back to the session", () => {
+  const taskEsc = actionItem({
+    key: "attention:stall-22:session_w2",
+    session_id: "session_w2",
+    agent_id: "agent_w2",
+    tone: "know",
+    capability: { kind: "info_only" },
+    subject: {
+      kind: "escalation",
+      why: "stalled",
+      line: "task #22 (mission #4) has not moved from step judgement for 1h31m",
+      label: "agent_w2",
+    },
+  });
+  assert.equal((actionDestination(taskEsc) as { href: string }).href, "#/missions?task=22");
+
+  const missionEsc = actionItem({
+    subject: {
+      kind: "escalation",
+      why: "stalled",
+      line: "mission #4 has been halted for 2h; only a human resumes it",
+      label: null,
+    },
+  });
+  assert.equal((actionDestination(missionEsc) as { href: string }).href, "#/missions?mission=4");
+
+  const diskEsc = actionItem({
+    session_id: "host",
+    subject: { kind: "escalation", why: "attention", line: "disk is low", label: null },
+  });
+  assert.deepEqual(actionDestination(diskEsc), {
+    kind: "agent",
+    sessionId: "host",
+    zh: "打开 Agent",
+    en: "Open agent",
+  });
 });

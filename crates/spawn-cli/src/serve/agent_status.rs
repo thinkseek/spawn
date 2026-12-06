@@ -445,6 +445,48 @@ pub(crate) fn with_status(agents: &mut Value) {
     }
 }
 
+/// A synthetic remote-terminal projection ghost: the Observer projects
+/// Herdr terminals that are not ledger sessions into the board with
+/// `agent_term_<slug>_<hash>` / `session_term_<slug>_<hash>` ids
+/// (`spawn-core/src/event.rs`). A projection whose terminal never produced
+/// a Spawn execution has no execution facts, so [`with_status`] closes it as
+/// `ended` / `end.how = "never_started"`. Those rows are not agents: they
+/// must never pollute `/api/fleet` or Home's counts and queues.
+///
+/// A prefixed row that did have a real execution is kept: its status is
+/// `running`/`idle`/… or `ended` with another `how` (`exited`, `lost`, …).
+pub(crate) fn is_synthetic_ghost(row: &Value) -> bool {
+    let synthetic = row
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with("agent_term_"))
+        || row
+            .get("session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.starts_with("session_term_"));
+    if !synthetic {
+        return false;
+    }
+    let status = row.get("status");
+    status
+        .and_then(|status| status.get("kind"))
+        .and_then(Value::as_str)
+        == Some("ended")
+        && status
+            .and_then(|status| status.get("end"))
+            .and_then(|end| end.get("how"))
+            .and_then(Value::as_str)
+            == Some("never_started")
+}
+
+/// Remove synthetic never-started projection ghosts from a fleet board array
+/// in place. Call after [`with_status`], which derives each row's `status`.
+pub(crate) fn filter_synthetic_ghosts(agents: &mut Value) {
+    if let Some(rows) = agents.as_array_mut() {
+        rows.retain(|row| !is_synthetic_ghost(row));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,5 +856,57 @@ mod tests {
         // A reading of an earlier turn (before seq 40) says nothing of this one.
         seen["activity"]["screen_seq"] = json!(30);
         assert_eq!(status_of(&seen)["kind"], "working");
+    }
+
+    #[test]
+    fn synthetic_never_started_term_projection_ghosts_are_filtered() {
+        let ghost = json!({
+            "session_id": "session_term_n252_agent-e645f_2e5c874c4dfd8834",
+            "agent_id": "agent_term_n252_agent-e645f_2e5c874c4dfd8834",
+            "live": false,
+            "execution_id": null,
+            "status": {"kind": "ended", "at_ms": null, "end": {"how": "never_started"}},
+        });
+        assert!(is_synthetic_ghost(&ghost));
+        // Either id prefix alone marks the projection.
+        let session_prefix_only = json!({
+            "session_id": "session_term_t1_0123456789abcdef",
+            "agent_id": "agent_real",
+            "status": {"kind": "ended", "at_ms": null, "end": {"how": "never_started"}},
+        });
+        assert!(is_synthetic_ghost(&session_prefix_only));
+        // A prefixed row with a real execution that exited is kept.
+        let real_ended = json!({
+            "session_id": "session_term_n252_agent_0123456789abcdef",
+            "agent_id": "agent_term_n252_agent_0123456789abcdef",
+            "status": {"kind": "ended", "at_ms": NOW - MIN, "end": {"how": "exited", "code": 0}},
+        });
+        assert!(!is_synthetic_ghost(&real_ended));
+        // A live prefixed projection with a running status is kept.
+        let live_prefixed = json!({
+            "session_id": "session_term_x",
+            "agent_id": "agent_term_x",
+            "status": {"kind": "idle", "since_ms": NOW},
+        });
+        assert!(!is_synthetic_ghost(&live_prefixed));
+        // Ordinary ledger agents are never touched.
+        let normal = idle_row(5 * MIN);
+        assert!(!is_synthetic_ghost(&normal));
+
+        let mut agents = json!([idle_row(5 * MIN), ghost, real_ended, session_prefix_only,]);
+        filter_synthetic_ghosts(&mut agents);
+        let ids: Vec<&str> = agents
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "session_supervisor",
+                "session_term_n252_agent_0123456789abcdef"
+            ]
+        );
     }
 }

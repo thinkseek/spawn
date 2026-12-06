@@ -10,20 +10,27 @@ import {
   RefreshCw,
   Send,
   Sparkles,
+  SquareTerminal,
 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 
-import { fetchSessionTail, postKey, postTaskMove } from "../../api";
+import { fetchSessionTail, getServeToken, postKey, postTaskMove } from "../../api";
 import { useStorePoll } from "../../storePoll";
 import type { SessionDetail } from "../../api";
-import { IDLE_ATTACH_STATE, type AttachConnectionState } from "../../agentAttach";
+import { IDLE_ATTACH_STATE, type AgentAttachController, type AttachConnectionState } from "../../agentAttach";
 import { matchAgentTerminal } from "../../agentRoster";
 import type { DiscoveredTerminal } from "../../agentRuntime";
 import { fetchGlobalAgents, peekGlobalAgents } from "../../agentRuntimeApi";
 import { hashFor } from "../../navigation";
-import type { ObserveWidthMode } from "../agents/agentConsoleHelpers";
+import { classifyTokenRole } from "../../token";
+import {
+  isObserveOnlyTerminal,
+  shouldUseInteractiveAttach,
+  type ObserveWidthMode,
+} from "../agents/agentConsoleHelpers";
 import { AgentObserveViewport } from "../agents/AgentObserveViewport";
+import { QuickKeyBar } from "../agents/QuickKeyBar";
 import { keepsKey, newKey } from "../../input";
 import type {
   CommandRecord,
@@ -153,7 +160,11 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
   }, [sessionId]);
 
   const cachedAgents = peekGlobalAgents()?.agents ?? null;
-  const cachedMatched = cachedAgents ? matchAgentTerminal(cachedAgents, sessionId) : null;
+  // Match with the full agent (session + agent + execution ids): the live
+  // spawn-loop terminal's owner_session is the loop label "spawn", so the
+  // execution name / workspace tiers are what connect agent_supervisor to
+  // its `spawn-exec_*` herdr terminal.
+  const cachedMatched = cachedAgents ? matchAgentTerminal(cachedAgents, agent) : null;
   const cachedLiveAddress =
     cachedMatched && cachedMatched.state.state === "live"
       ? cachedMatched.address
@@ -273,6 +284,7 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
             <div className="flex min-w-0 flex-col gap-2">
               <AgentScreen
                 sessionId={sessionId}
+                agent={agent}
                 keysTo={closed === null ? shownName : null}
                 view={screenView}
                 onView={setScreenView}
@@ -1005,12 +1017,16 @@ export function applyScopedAttachUpdate(
  */
 function AgentScreen({
   sessionId,
+  agent,
   keysTo,
   view,
   onView,
   judged,
 }: {
   sessionId: string;
+  /** The full fleet row, used for the session/execution/workspace terminal
+   * match (the spawn-loop terminal is not owned by the ledger session id). */
+  agent: FleetAgent;
   /** Who named keys go to, while the agent runs; null: no keys. */
   keysTo: string | null;
   view: ScreenView;
@@ -1018,6 +1034,10 @@ function AgentScreen({
   judged: { text: string | null; judged: boolean; seq: number | null; at: number | null };
 }) {
   const { locale } = useLocale();
+  // The embedded viewport registers its live attach controller on this ref;
+  // the mobile quick-key bar in the panel footer sends its chords through the
+  // same controller/WS `input` frame as physical xterm keystrokes.
+  const terminalControllerRef = useRef<AgentAttachController | null>(null);
   // A pane this host answered it cannot read (the agent runs on another
   // host), or a stopped agent's, is read every 30 s, not every 3 s.
   const [intervalMs, setIntervalMs] = useState(3_000);
@@ -1047,11 +1067,36 @@ function AgentScreen({
       initial: () => peekGlobalAgents()?.agents ?? null,
     },
   );
-  const matchedTerminal = terminals.data ? matchAgentTerminal(terminals.data, sessionId) : null;
+  // Pass the explicit camelCase target the terminal matcher documents: the
+  // loop-owned terminal matches on owner session ("spawn"), then the
+  // `spawn-<execution_id>` name, then the `<agent_id>:…` workspace label.
+  const matchedTerminal = terminals.data
+    ? matchAgentTerminal(terminals.data, {
+        sessionId: sessionId,
+        agentId: agent.agent_id ?? null,
+        executionId: agent.execution_id ?? null,
+      })
+    : null;
   const liveAddress =
     matchedTerminal && matchedTerminal.state.state === "live"
       ? matchedTerminal.address
       : null;
+  // Controllability for the embedded live view: an operator credential and a
+  // carrier that is not explicitly observe-only. The viewport would
+  // auto-resolve the same from its cache; passing it explicitly from the
+  // matched terminal keeps the drawer correct even before the global
+  // `/api/agents` cache is warm. The server repeats both checks at ticket
+  // mint and WS open.
+  const operatorCanMutate = classifyTokenRole(getServeToken()).kind !== "viewer";
+  const observeOnlyTerminal = matchedTerminal
+    ? isObserveOnlyTerminal(matchedTerminal)
+    : true;
+  // The same shared predicate the standalone terminal route uses: operator
+  // role AND a carrier that is not explicitly observe-only.
+  const interactiveAttach =
+    liveAddress !== null &&
+    matchedTerminal !== null &&
+    shouldUseInteractiveAttach(operatorCanMutate, observeOnlyTerminal);
 
   const [widthMode, setWidthMode] = useState<ObserveWidthMode>("fit");
   const scopeKey = `${sessionId}\0${liveAddress ?? ""}`;
@@ -1153,7 +1198,7 @@ function AgentScreen({
   };
   return (
     <TerminalPanel
-      className={compact ? "h-32" : "h-[26rem]"}
+      className={compact ? "h-32" : "h-[30rem]"}
       title={<span className="sr-only">{tr(locale, "屏幕", "Screen")}</span>}
       tag={liveAddress ?? data?.terminal ?? null}
       widthMode={widthMode}
@@ -1188,6 +1233,18 @@ function AgentScreen({
       controls={
         live && liveAddress !== null ? (
           <div className="inline-flex items-center gap-1.5">
+            <a
+              href={hashFor({ view: "terminal", detail: liveAddress })}
+              data-interactive-fullscreen=""
+              title={tr(locale, "在独立全屏终端中打开并直接交互", "Open the full-screen terminal and type directly")}
+              className={cx(
+                "inline-flex h-6 items-center gap-1 rounded-control bg-primary px-2 font-mono text-micro font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 pointer-coarse:min-h-8",
+                FOCUS_RING,
+              )}
+            >
+              <SquareTerminal size={11} aria-hidden="true" />
+              {tr(locale, "交互全屏", "Interactive Terminal")}
+            </a>
             <div className="inline-flex items-center rounded border border-white/15 p-px font-mono text-micro">
               <button
                 type="button"
@@ -1262,17 +1319,6 @@ function AgentScreen({
                 {tr(locale, "重连", "Retry")}
               </button>
             )}
-            <a
-              href={hashFor({ view: "terminal", detail: liveAddress })}
-              title={tr(locale, "独立全屏界面打开此终端", "Open standalone terminal view")}
-              className={cx(
-                "inline-flex items-center gap-1 rounded border border-white/15 px-1.5 py-0.5 font-mono text-micro text-muted-foreground transition-colors hover:text-foreground pointer-coarse:min-h-8",
-                FOCUS_RING,
-              )}
-            >
-              <ExternalLink size={10} />
-              {tr(locale, "独立界面", "Standalone")}
-            </a>
           </div>
         ) : null
       }
@@ -1283,11 +1329,14 @@ function AgentScreen({
             data-observe-layer={attachState.kind}
             data-attach-state={attachState.kind}
             data-attach-reason={attachState.reason}
+            data-interactive={interactiveAttach ? "true" : "false"}
           >
             <AgentObserveViewport
               key={`${liveAddress}:${activeAttachmentId}`}
               address={liveAddress}
               widthMode={widthMode}
+              interactive={interactiveAttach}
+              controllerRef={terminalControllerRef}
               onStateChange={(next) =>
                 updateStreamAttachFor(activeAttachmentId, scopeKey, next)
               }
@@ -1306,6 +1355,15 @@ function AgentScreen({
               }}
             />
           </div>
+        ) : undefined
+      }
+      footer={
+        streamLive && interactiveAttach ? (
+          <QuickKeyBar
+            locale={locale}
+            live={streamLive}
+            controllerRef={terminalControllerRef}
+          />
         ) : undefined
       }
       panel={{ id: panelId, labelledBy: tabId(view) }}
