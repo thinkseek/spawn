@@ -94,9 +94,11 @@ pub(super) const GATE_SLOTS: [&str; 3] = [
 /// multi-arch gate change generalized the rule from the legacy slot to all
 /// three slots). The array order is serialized into drill records'
 /// `left_out` JSON and pinned by `rsi/scenarios/nightly/198.sh`.
-pub(super) const LEFT_OUT: [&str; 6] = [
+/// `.controller-slots` (#585) uses the regular-file check without an exec bit.
+pub(super) const LEFT_OUT: [&str; 7] = [
     ".controller",
     ".deps",
+    ".controller-slots",
     "web/node_modules",
     "bin/spawn-gate",
     "bin/spawn-gate-linux-x86_64",
@@ -1103,26 +1105,18 @@ fn left_out(path: &str) -> bool {
     })
 }
 
-/// Whether `relative` is one of the generated gate slots in [`GATE_SLOTS`].
-fn is_gate_slot(relative: &str) -> bool {
-    GATE_SLOTS.contains(&relative)
-}
+/// Strict generated `LEFT_OUT` paths `(path, require_exec)` allowed only as regular files.
+const STRICT_GENERATED: [(&str, bool); 4] = [
+    (".controller-slots", false),
+    (GATE_SLOTS[0], true),
+    (GATE_SLOTS[1], true),
+    (GATE_SLOTS[2], true),
+];
 
-/// A generated gate slot is allowlisted only when the live entry is the
-/// regular non-symlink **executable** file `controller.sh` installs
-/// (`install -m 0755` always produces a regular file with an execute bit).
-/// A non-executable regular file (for example a truncated or hand-copied
-/// gate), a symlink, FIFO, socket or directory at that path must still be
-/// compared (and therefore reported as drift against the commit's tree); an
-/// unreadable entry is left to the normal `symlink_metadata` error path.
-fn generated_gate_needs_compare(relative: &str, path: &Path) -> bool {
-    if !is_gate_slot(relative) {
-        return false;
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => !(meta.file_type().is_file() && executable(&meta)),
-        Err(_) => false,
-    }
+fn strict_exec(relative: &str) -> Option<bool> {
+    STRICT_GENERATED
+        .iter()
+        .find_map(|&(p, r)| (p == relative).then_some(r))
 }
 
 /// Every file, symlink and other non-directory under `root`, by its path
@@ -1142,19 +1136,20 @@ fn entries(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
                 format!("{prefix}/{name}")
             };
             let path = item.path();
-            if left_out(&relative) && !generated_gate_needs_compare(&relative, &path) {
+            let strict = strict_exec(&relative);
+            let compare = strict.is_some_and(|req| {
+                fs::symlink_metadata(&path)
+                    .is_ok_and(|m| !(m.file_type().is_file() && (!req || executable(&m))))
+            });
+            if left_out(&relative) && !compare {
                 continue;
             }
             let meta = fs::symlink_metadata(&path)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             let kind = meta.file_type();
             let entry = if kind.is_dir() {
-                // A directory exactly at a generated gate-slot path is not
-                // the installed executable artifact: record it as `Other`
-                // so the compare reports drift instead of silently treating
-                // the path as absent. Its contents stay under the LEFT_OUT
-                // prefix and are skipped while walking.
-                if is_gate_slot(&relative) {
+                // A directory at a strict generated path is drift; its subtree stays skipped.
+                if strict.is_some() {
                     found.insert(relative.clone(), Entry::Other);
                 }
                 pending.push((path, relative));
@@ -1512,7 +1507,12 @@ mod tests {
         // 198.sh pins the exact JSON; the three gate slots must be the
         // trailing entries in GATE_SLOTS order.
         assert_eq!(GATE_SLOTS.len(), 3);
-        assert_eq!(LEFT_OUT.len(), 6);
+        assert_eq!(LEFT_OUT.len(), 7);
+        assert_eq!(
+            &LEFT_OUT[..3],
+            [".controller", ".deps", ".controller-slots"]
+        );
+        assert_eq!(LEFT_OUT[3], "web/node_modules");
         for slot in GATE_SLOTS {
             assert!(
                 LEFT_OUT.contains(&slot),
@@ -1525,7 +1525,7 @@ mod tests {
             );
         }
         assert_eq!(
-            &LEFT_OUT[3..6],
+            &LEFT_OUT[4..7],
             GATE_SLOTS.as_slice(),
             "LEFT_OUT's trailing three entries must be GATE_SLOTS in order"
         );
@@ -1535,6 +1535,8 @@ mod tests {
         assert!(!left_out("bin/spawn-gate-extra"));
         assert!(left_out("bin/spawn-gate-linux-x86_64"));
         assert!(left_out("bin/spawn-gate-linux-aarch64"));
+        assert!(left_out(".controller-slots") && left_out(".controller-slots/x"));
+        assert!(!left_out(".controller-slots-extra"));
     }
 
     #[test]
@@ -1667,6 +1669,35 @@ mod tests {
             differences(&live_entries, &entries(&archived).expect("archived")).is_empty(),
             "all three installed gate slots together must not be drift"
         );
+        fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    #[test]
+    fn controller_slots_manifest_regular_passes_but_symlink_and_dir_drift() {
+        let base = drill_base("controller-slots");
+        let (source, mirror, commit) = git_fixture(&base, &[("README.md", "readme\n", 0o644)]);
+        let src = source.display().to_string();
+        let ctrl = live_controller(&base, &commit, &[("README.md", "readme\n", 0o644)]);
+        let manifest = format!("spawn-controller-slots-v1\n{commit}\n");
+        write(&ctrl, ".controller-slots", &manifest, 0o444);
+        assert_eq!(entries(&ctrl).expect("ok").len(), 1);
+        let ok = super::drill_tree(&ctrl, &src, Ok(mirror.as_path()), &base.join("ok"));
+        assert!(ok.live_ok() && ok.category.is_none() && ok.counts == super::DiffCounts::default());
+
+        let bad = ctrl.join(".controller-slots");
+        fs::remove_file(&bad).expect("rm regular");
+        symlink("../../../../etc/hosts", &bad).expect("symlink");
+        let sym = super::drill_tree(&ctrl, &src, Ok(mirror.as_path()), &base.join("sym"));
+        assert_eq!(sym.category, Some(super::CATEGORY_TREE_MISMATCH));
+        assert_eq!(sym.differing, [".controller-slots: not in the commit"]);
+
+        fs::remove_file(&bad).expect("rm symlink");
+        write(&ctrl, ".controller-slots/inner", "x\n", 0o644);
+        let dir_entries = entries(&ctrl).expect("dir");
+        assert!(!dir_entries.contains_key(".controller-slots/inner"));
+        let dir = super::drill_tree(&ctrl, &src, Ok(mirror.as_path()), &base.join("dir"));
+        assert_eq!(dir.category, Some(super::CATEGORY_TREE_MISMATCH));
+        assert_eq!(dir.differing, [".controller-slots: not in the commit"]);
         fs::remove_dir_all(&base).expect("clean up");
     }
 

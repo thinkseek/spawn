@@ -746,7 +746,7 @@ cmp -s "$WORK/live-before.txt" "$WORK/live-after.txt" ||
 note "(1) checked: the controllers unit drilled each controller, current and previous, and recorded one record each"
 
 # --- (2) what the controller adds is left out ------------------------------------------
-want_left_out='[".controller",".deps","web/node_modules","bin/spawn-gate","bin/spawn-gate-linux-x86_64","bin/spawn-gate-linux-aarch64"]'
+want_left_out='[".controller",".deps",".controller-slots","web/node_modules","bin/spawn-gate","bin/spawn-gate-linux-x86_64","bin/spawn-gate-linux-aarch64"]'
 for rec in "$spawn_rec" "$flake_rec"; do
     [ "$(gotj "$rec" '.left_out | tojson')" = "$want_left_out" ] ||
         fail "(2) a record's left_out is $(gotj "$rec" '.left_out | tojson'), not $want_left_out"
@@ -805,6 +805,20 @@ writable spawn
 rm -rf "$live_spawn_link/bin"
 readonly_again spawn
 note "(2b) checked: the regular generated gate slots (legacy plus both arch slots) are allowlisted; symlinks at the legacy and x86_64 slots are reported as drift"
+
+# Symlinked .controller-slots must drift (fail-closed), then restore.
+writable spawn
+[ -f "$live_spawn_link/.controller-slots" ] && [ ! -L "$live_spawn_link/.controller-slots" ] || fail "(2e) missing regular .controller-slots"
+mv "$live_spawn_link/.controller-slots" "$WORK/controller-slots.orig"
+ln -s ../../../../etc/hosts "$live_spawn_link/.controller-slots"
+readonly_again spawn
+drill_only "$WORK/drill2e.log" --only controllers
+rec=$(of spawn)
+[ "$status" -eq 1 ] && [ "$(gotj "$rec" '.ok')" = false ] && gotj "$rec" '.current.live.differing[]' | grep -qF '.controller-slots' ||
+    fail "(2e) symlinked .controller-slots did not report drift (status=$status)"
+writable spawn
+rm -f "$live_spawn_link/.controller-slots" && mv "$WORK/controller-slots.orig" "$live_spawn_link/.controller-slots"
+readonly_again spawn
 
 # --- (3) a deploy -------------------------------------------------------
 printf 'spawn, as deployed third\n' >"$WORK/seed/README.md"
