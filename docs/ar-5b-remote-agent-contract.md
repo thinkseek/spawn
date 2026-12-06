@@ -1,11 +1,13 @@
-# AR-5B: remote `JobKind::Agent` contract (stage 1)
+# AR-5B: remote `JobKind::Agent` contract (stage 1) & live AR-5C / Phase 2A / Phase 3A status
 
-Status: **locked** for owner decisions 3A, 5A and 2A. Go side pinned to
-`thinkseek/spawn-node@94e5bc16`. Stage 1 lands the wire types, the
-placement and capability rules, and the contract tests. Stage 2 (AR-5C) is
-the ledger, gateway and dispatch work that Golden Demo #4 still needs.
-AR-5C PR-2 lands the ledger, the placement, the gateway and the protocol
-(agent runtime 2); section 6 lists what is left.
+Status: **live** on `main` (wire & eligibility contract frozen under AR-5B for owner decisions 3A, 5A and 2A; Stage 2 AR-5C + Phase 2A/3A remote dispatch, terminal bridge & self-healing recovery have shipped). Go side pinned to
+`thinkseek/spawn-node@94e5bc16` and newer. Stage 1 landed the wire types, the
+placement and capability rules, and the contract tests; AR-5C PR-2 (`#405`),
+AR-5C PR-3 (`#408`), cross-host D6 CAS incremental sync (`#399`), remote-agent
+recovery (`#400`), Phase 2A remote context pack wire & git-backed seal (`#495`),
+Phase 3A `placement=remote` dispatch & `spawn project up` (`#494`), the
+persistent node terminal bridge + native interactive attach (`#487`, `#549`, `#558`),
+and self-healing drain/brief/recovery fixes (`#559`) have landed on `main`.
 
 ## 1. Who runs what (3A, 5A)
 
@@ -244,35 +246,14 @@ integrate/remote.rs           spawn-node-gateway            serve.rs (/api/cost)
 integrate.rs: the 4 local paths of section 2      bridge.rs: untouched (no remote transcript)
 ```
 
-`crates/spawn-cli/src/remote_agent.rs` holds the control-plane contract
-tests. Nothing in the binary dispatches an agent job until stage 2.
+`crates/spawn-cli/src/remote_agent.rs` holds the control-plane CLI (`spawn remote-agent enqueue|status|recover`) and contract tests; `crates/spawn-cli/src/deliver/` and `crates/spawn-cli/src/integrate/` dispatch `placement=remote` tasks (`spawn task remote`) and collect remote agent completions.
 
-## 6. Stage 2 (AR-5C): what Golden Demo #4 (2A) still needs
+## 6. Stage 2 (AR-5C) & follow-on live delivery
 
-Done in PR-2 (this repo):
+Landed on `main`:
 
-1. `schema.sql`: `kind = 'agent'` and `attended_on` in `spawn_remote_jobs`
-   (migrated in place, idempotent); the placement of section 4 in
-   `spawn_node_gw_beat` (`spawn_node_beat_valid`, `spawn_node_fits`,
-   `spawn_node_avail`, `spawn_node_ready`, `spawn_node_place`, all closed
-   to public); the fault-time spill; agent-events tied to the job's
-   execution with their usage; the cost fold's job lookup;
-   `spawn_task_delivered_remote` (owner only, atomic: queues the task's
-   agent job and records `task.delivered` naming it).
-2. Gateway: `"agent" → JobKind::Agent` in `build_grant`; `ledger_payload`
-   at ingest; the bundle and the spool cap.
-
-Still to do:
-
-3. Go node (PR-1): agent runtime 2, the jail, the tiers, `model_usage`
-   entries, the returned bundle, the heartbeat's `scratch_budget_mb`.
-4. PR-3: `spawn task remote` and the collector; `integrate.rs`,
-   `owner.rs`, `warm.rs`: close the four local paths of section 2, and
-   queue the head's re-judging for a node. A remote `task.delivered`
-   carries `remote_job` and no `command_id`; the control-record readers
-   that require `command_id` (`TaskDeliveredRecord`, the episode views)
-   must accept it before PR-3 calls `task_delivered_remote`.
-
-Demo #4 passes when Spawn dispatches a real agent job to N252, the session
-lands a gate-passing change, `spawn_events` holds its events, and
-`/api/cost` is non-zero.
+1. `schema.sql` & gateway (`#405`, AR-5C PR-2): `kind = 'agent'` and `attended_on` in `spawn_remote_jobs`, `spawn_node_gw_beat` placement (`spawn_node_beat_valid`, `spawn_node_fits`, `spawn_node_avail`, `spawn_node_ready`, `spawn_node_place`), fault-time spill, execution-tied `agent-events` + `model.usage` cost fold, `spawn_task_delivered_remote`, and `"agent" -> JobKind::Agent` in `build_grant`.
+2. Thin control plane & recovery (`#399`, `#400`, `#408`): cross-host D6 CAS incremental sync, `spawn remote-agent enqueue|status|recover`, `spawn task remote`, agent collection, and closed `RemoteRequired` paths (`TaskDeliveredRecord` and episode views handle `remote_job` without `command_id`).
+3. Context packs & remote placement (`#494`, `#495`): Phase 2A remote context pack wire, git-backed seal, portable resident memory, `Placement { Local, Remote }` dispatch from first delivery, and `spawn project up --placement local|remote`.
+4. Terminal bridge & native attach (`#487`, `#549`, `#558`): persistent `/node/v1/terminal-bridge` WebSocket + loopback admin relay exposing `<node>/<local>` snapshots, RPC, queue operations, interactive external terminals, and ttyd-style interactive WebSocket attach (`mode=observe|interactive`, with `spawn_managed_only` enforcing read-only observe fail-closed).
+5. Self-healing resilience (`#559`): graceful `agent_drained` fault refunds the attempt (`drain_refunds` cap 6/job) without excluding the node; `spawn_node_auto_undegrade` clears degraded nodes on build/spec update or after `SPAWN_NODE_DEGRADED_COOLDOWN_SECS` (`900` s); over-cap remote briefs (`> 6144` B) externalize verbatim as `.spawn/context/brief.md` inside the ContextPack so the grant JSON stays `<= 8 KiB`; `spawn task restart` redispatches dead-lettered remote jobs; stale `remote_agent_dead_letter` alerts auto-reconcile on cancel/land/supersede.

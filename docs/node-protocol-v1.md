@@ -153,7 +153,7 @@ A new boot counter fences every lease of the old boot at once. A lease granted e
 
 #### Grants
 
-The gateway builds each grant from the ledger's lease. The grant contains `v`, `job_id`, `lease_epoch`, `node_id`, `kind` (`gate|build|de_batch`; historical `gate_shadow` jobs run as `gate`), `expires_ms` (the ledger's time + `lease_ttl_s`) and `attempt`. It also carries `cost` and, from the job's spec, `timeout_s`, `inputs`, `env`, `requires` and `artifact_urls`.
+The gateway builds each grant from the ledger's lease. The grant contains `v`, `job_id`, `lease_epoch`, `node_id`, `kind` (`gate|build|de_batch|agent`; historical `gate_shadow` jobs run as `gate`), `expires_ms` (the ledger's time + `lease_ttl_s`) and `attempt`. It also carries `cost` and, from the job's spec, `timeout_s`, `inputs`, `env`, `requires` and `artifact_urls`.
 It signs the grant's **exact JSON bytes**, apart from the response, so a node can store them and verify them again after a crash:
 
 ```
@@ -190,7 +190,7 @@ A beat may carry an optional `upgrade` block reporting the node's own progress:
 Every refusal whose reaction is "backoff" (section 2.4), and every transport failure (no answer, an unsigned answer, or one whose signature does not verify), is retried with **Full Jitter**: the n-th retry waits a uniformly random time in `[0, min(cap, base · 2^n))`. The daemon owns `base` and `cap` (design §3.2), and a signed success resets `n`.
 `429` and `503` are always `busy`, so a node cannot tell pacing from an outage, and backs off from both the same way.
 
-The gateway bounds every wait, so slow or idle peers cannot hold a worker for more than 15 s; enough of them can still fill the 16 workers and the 64-connection backlog:
+The gateway bounds every wait, so slow or idle peers cannot hold a worker for more than 15 s; enough of them can still fill the configured workers (`SPAWN_NODE_GATEWAY_WORKERS`, default `6`) and the 64-connection backlog:
 
 | Wait | Bound |
 | --- | --- |
@@ -209,7 +209,7 @@ The ledger takes it only from the node's current boot (`409 beat_first` otherwis
 
 ### 3.4 Holds and scheduling
 
-A node's `spec.holds` and a job's `requires` are maps over `registry` (`tree_sha256_v1` of the cargo registry), `web_lock` (SHA-256 of `web/package-lock.json`), `toolchain` (the `rust-toolchain.toml` channel) and `pg` (the gate's PostgreSQL major version).
+A node's `spec.holds` and a job's `requires` are maps over `registry` (`tree_sha256_v1` of the cargo registry), `web_lock` (SHA-256 of `web/package-lock.json` when present, else `web/pnpm-lock.yaml`), `toolchain` (the `rust-toolchain.toml` channel) and `pg` (the gate's PostgreSQL major version).
 A job is leased to a node only when `requires <@ holds`, key by key. Otherwise the answer's `need_sync` names what to fetch.
 Grants are given only when the node is not drained or degraded, needs no spec, and does not say `draining`. They go in priority order and then by age. Each grant must fit the `free` capacities and tmpfs the beat reports, after the grants before it in the same answer. Jobs are taken with `SKIP LOCKED`, so two beating nodes never share a job.
 
@@ -262,12 +262,12 @@ A missing file is a signed `404 not_found`. A file that is not a manifest is log
 
 - **Auth & key cache (zero DB calls):** Requires the five `Spawn-Node-*` request headers signed over `EMPTY_SHA256`, matching the active `(node_id, boot_id)` cached from `beat` with an authenticated `node_name` (`409 beat_first` on miss, `401` on bad signature, `400` on missing WebSocket headers). Upgrade `seq` must strictly increase within `(node_id, boot_id)` (`409 replay` otherwise). The `101 Switching Protocols` response headers carry `Spawn-Server-Time-Ms`, `Spawn-Primary-Key`, and `Spawn-Primary-Sig` signed over `EMPTY_SHA256`.
 - **Node identity stamping:** `spawn-node` sends only safe unprefixed `local` terminal identifiers (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, no `".."`). The gateway and `spawn-serve` authoritatively stamp `<node_name>/<local>` and drop stale inventories past `INVENTORY_TTL_SECS` (15 s) or upon node revocation/disconnection.
-- **Control & binary multiplexing:** WebSocket text messages carry strict float-free JSON [`BridgeFrame`](../crates/spawn-node-proto/src/terminal_bridge.rs) messages (`inventory`, `snapshot_req`/`snapshot_resp`, `rpc_req`/`rpc_resp` over allowlisted `terminal.send` / `terminal.keys` / `terminal.interrupt` / `terminal.wait`, `attach_open`/`attach_ready`, `attach_credit`, `attach_close`, `ping`/`pong`). WebSocket binary frames carry compact `[ver=1][stream_id_len][stream_id][wire_type][payload]` packets so live `observe: true` VT bytes and `WIRE_RESIZE` frames cross with zero base64 overhead and zero `SIGWINCH`.
-- **Loopback admin bridge (`/internal/v1/terminals*`):** Authenticated with the same bearer token over loopback `SPAWN_NODE_GATEWAY_ADMIN_URL` + `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE`:
+- **Control & binary multiplexing:** WebSocket text messages carry strict float-free JSON [`BridgeFrame`](../crates/spawn-node-proto/src/terminal_bridge.rs) messages (`inventory`, `snapshot_req`/`snapshot_resp`, `rpc_req`/`rpc_resp` over allowlisted `terminal.send` / `terminal.keys` / `terminal.interrupt` / `terminal.wait`, `attach_open` with optional `mode` `"observe"` | `"interactive"` defaulting to `"observe"`, `attach_ready`, `attach_credit`, `attach_close`, `ping`/`pong`). WebSocket binary frames carry compact `[ver=1][stream_id_len][stream_id][wire_type][payload]` packets so VT bytes, `WIRE_CREDIT`, `WIRE_CLOSE`, and — in `interactive` mode (`MAX_ATTACH_INPUT_PAYLOAD = 64 KiB`, `#558`) — client `WIRE_DATA` (`<= 64 KiB`) and `WIRE_RESIZE` (4-byte `u16le cols,rows`) cross with zero base64 overhead (observe relays reject `WIRE_DATA`/`WIRE_RESIZE` with a policy close and run `observe: true` with zero `SIGWINCH`).
+- **Loopback admin bridge (`/internal/v1/terminals*`):** Authenticated with the same bearer token over loopback `SPAWN_NODE_GATEWAY_ADMIN_URL` + `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE` (and routed identically across `/api/agents*` HTTP, UDS IPC, and `spawn agent` CLI while keeping controllable external terminals interactive, `#549` / `#558`):
   - `GET /internal/v1/terminals?scope=spawn_managed_only|all`
   - `GET /internal/v1/terminals/<node>/<local>/snapshot?scope=...`
   - `POST /internal/v1/terminals/<node>/<local>/rpc` (`AdminRpcBody`: `scope` + allowlisted `BridgeRpcCommand`)
-  - `GET /internal/v1/terminals/<node>/<local>/attach?scope=...&cols=...&rows=...` (`Upgrade: spawn-herdr-relay.v1`), preparing `AttachReady` before `101` and relaying 9-byte channel-1 `herdr-core` wire frames (`WIRE_DATA`, `WIRE_CREDIT`, `WIRE_CLOSE`, `WIRE_RESIZE`) to `spawn-serve`.
+  - `GET /internal/v1/terminals/<node>/<local>/attach?scope=...&cols=...&rows=...&mode=observe|interactive` (`Upgrade: spawn-herdr-relay.v1`; `mode` defaults to `observe`, and `scope=spawn_managed_only` + `mode=interactive` fails closed with `403 forbidden_interactive_scope`), preparing `AttachReady` before `101` and relaying channel-1 `herdr-core` wire frames (`WIRE_DATA`, `WIRE_CREDIT`, `WIRE_CLOSE`, `WIRE_RESIZE`) to `spawn-serve`.
 
 ## The primary remote gate (design §6.1, §6.2, §12.2 S5, §12.4 M3a/M3b)
 
@@ -294,6 +294,9 @@ This section is not wire. It says what the integrator (`crates/spawn-cli/src/int
 | `SPAWN_NODE_RESULTS` | required (made when absent) |
 | `SPAWN_NODE_GATEWAY_CELLS` | `c0` (comma separated) |
 | `SPAWN_NODE_GATEWAY_PUBLIC_PREFIX` | empty (`--public-prefix` overrides it) |
+| `SPAWN_NODE_GATEWAY_WORKERS` | `6` (synchronous worker threads, 1 PG connection each) |
+| `SPAWN_NODE_GATEWAY_ADMIN_LISTEN` / `SPAWN_NODE_GATEWAY_ADMIN_URL` | unset (loopback admin bridge listen / client URL, set with token file) |
+| `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE` | unset (`0400`/`0600` bearer-token file, `>= 16` bytes) |
 
-The gateway is synchronous. It runs a std-only HTTP/1.1 server with 16 worker threads, and each thread holds its own PostgreSQL connection. It links no async runtime and has no unsafe code.
+The gateway is synchronous. It runs a std-only HTTP/1.1 server with `SPAWN_NODE_GATEWAY_WORKERS` worker threads (default `6`, each holding its own PostgreSQL connection; the separate loopback admin listener runs `16` worker threads). It links no async runtime and has no unsafe code.
 It does not use `tiny_http`, for two reasons. When `tiny_http` answers a request without reading its body, dropping that body's reader allocates the whole declared `Content-Length` at once. It also silently treats a malformed `Content-Length` as no body.

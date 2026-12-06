@@ -17,7 +17,7 @@ capability identities to provenance sources, and it holds no status.
 | UI | `web/src/components/features/FeatureMapView.tsx`, `#/features` | Four columns, evidence and gaps |
 | Read model | `web/src/features.ts`, `web/test/features.test.ts` | Normalization and words only; never derives a state |
 | Store reads | `crates/spawn-postgres/src/features.rs` | `deploy_facts`, `live_deploy_fact`, `mission_blockers` |
-| Mission setting | `objectives.features` (`spawn mission configure --features <file>`) | The absolute path of a mapping file |
+| Mission setting | `objectives.features` (`spawn mission configure --features <file>`) | The absolute path of a mapping file (or mirror-backed `docs/feature-map/registry.json` at the source's `main` when `objectives.backlog` is source-relative, as provisioned by `spawn project up`) |
 | Mapping file | any JSON file the owner keeps in the project tree | Capability ids, titles and provenance sources |
 
 The map reuses the reads the RSI page and `spawn verify` already use: the
@@ -71,6 +71,12 @@ Two consequences worth stating:
   initiatives and sub-domains aside) and, when it names objectives, its own
   objectives; one planned child holds it at planned. The answer names the
   children it rolled up (`rollup`).
+- **Iteration layer (`iteration`, distinct from evidence state).** Each
+  feature row also carries a server-derived `iteration` tag: `"iterating"`
+  while an open task is in flight for it, `"stable"` when it is `verified`
+  with nothing in flight or blocking, and `"pending"` otherwise. The States
+  tab renders `iterating` / `stable` / `pending` filter chips with counts
+  without altering the four evidence columns.
 
 ## 3. The mapping (identity only)
 
@@ -155,6 +161,13 @@ children: the hierarchy shows the same work at two depths, it does not claim
 it twice. Within one node an entry named twice is one source. A plain map
 (no `schema_version`) keeps its rules: one objective, one capability.
 
+For missions with a mirror-backed backlog (`BacklogAt::Mirror`, where
+`objectives.backlog` is a relative directory such as
+`docs/feature-map/backlog/<domain>/` provisioned by `spawn project up`),
+`spawn serve` reads the registry from the mission source's `main` mirror
+(`docs/feature-map/registry.json`) rather than host disk or the control-plane
+registry.
+
 ### 3.3 What the page adds
 
 Whether or not the file names them, the map adds the native sources that
@@ -216,7 +229,7 @@ default 10) answers:
                "blocked": 0, "unowned": 3, "complete": 1},
     "features": [{
       "id": "objective-002", "title": "...", "summary": null,
-      "state": "verified", "planned": false, "implemented": true,
+      "state": "verified", "iteration": "stable", "planned": false, "implemented": true,
       "verified": true, "live": false, "complete": false,
       "objectives": [2], "objective_rows": [{...}],
       "sources": [{"kind": "objective", "ref": "objective:4/002", "native": true, "linked": true,

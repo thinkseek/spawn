@@ -6,6 +6,8 @@ user's own settings files. Any key Spawn leaves out comes from
 (issue #79: a rewrite to a raw provider model and an expired token stopped
 every worker). Spawn has two defences against this.
 
+Note: `SPAWN_ENGINES` defaults to `claude` alone (`crates/spawn-core/src/driver.rs::DEFAULT`); additional registered drivers (`agy`, `codex`) run only when named in `SPAWN_ENGINES` (for example `SPAWN_ENGINES=claude,agy` or `SPAWN_ENGINES=claude,agy,codex`).
+
 ## 1. Every model slot is pinned when a relay is configured
 
 With `SPAWN_MODEL_RELAY` set, the inline `env` of every engine names
@@ -155,3 +157,24 @@ knobs plus fail-closed horizontal sharding configuration read once at startup:
 Fail-closed rules enforced at Bridge startup and Postgres claim boundaries:
 - Non-empty invalid integer bounds, out-of-range values, whitespace around `SPAWN_BRIDGE_SHARD`, or unrecognized booleans in `SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS` fail closed before connecting or claiming work.
 - Mixed shard totals across workers on the same schema (`All` vs `N/M`, or `M != M'`) and duplicate live workers claiming the same `index/total` slot fail closed (`StoreError::Rejected`). Clean resharding to a new `total` is permitted once all previous shard workers have exited (verified live via PostgreSQL session advisory locks).
+
+## 5. Watchdog stall alerts, server-error spool & gateway admin bridge
+
+| Variable | Default | Component | Purpose & notes |
+| --- | --- | --- | --- |
+| `SPAWN_ALERT_TASK_REVISE_STALL_SECS` | `3600` | `spawn loop` alerts | Seconds a task may stay in `revise` without a new `task.delivered` before `task_revise_stalled` fires (`0` disables; see [architecture.md](./architecture.md) §7 and [fleet-architecture.md](./fleet-architecture.md)) |
+| `SPAWN_ALERT_TASK_GATE_WAIT_STALL_SECS` | `7800` | `spawn loop` alerts | Seconds a gated-mission task may stay in `reported` with no `task.gated` before `task_gate_wait_stalled` fires (`0` disables; above default 120-min gate wall clock) |
+| `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` | `1800` | `spawn loop` alerts | Quiet seconds without new HTTP `>=500` / caught-panic spool entries before an open `server_error:*` alert auto-clears |
+| `SPAWN_NODE_GATEWAY_ADMIN_URL` | unset | `spawn serve` / `integrate` | Loopback admin base URL (`http://127.0.0.1:<port>` or `http://[::1]:<port>`) for the gateway's persistent terminal bridge ([node-protocol-v1.md](./node-protocol-v1.md) §3.8) |
+| `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE` | unset | `spawn serve` / `spawn-node-gateway` | Mode `0400`/`0600` bearer-token file (>= 16 bytes) shared between `spawn serve` and `spawn-node-gateway`'s loopback admin bridge |
+
+## 6. Self-healing dispatch, gate recovery & node compatibility
+
+| Variable | Default | Component | Purpose & notes |
+| --- | --- | --- | --- |
+| `SPAWN_GATE_ABORT_BACKOFF_SECS` | `15,60,180` | `spawn integrate` | Comma-separated backoff delays (seconds, `0` allowed) between repeated infrastructure gate aborts (`exit 3`) before tripping a mission halt |
+| `SPAWN_MISSION_AUTO_RESUME_MAX` | `3` | `spawn integrate` / `loop` | Maximum automatic `mission.resumed(by='auto-recovery')` recoveries permitted per human-reset episode after an abort-streak halt (values `< 1` keep default) |
+| `SPAWN_MISSION_AUTO_RESUME_COOLDOWN_SECS` | `600` | `spawn integrate` / `loop` | Minimum cooldown (seconds, default 10 min) between consecutive automatic mission resumes |
+| `SPAWN_NODE_DEGRADED_COOLDOWN_SECS` | `900` | `spawn loop` / `integrate` | Healthy-beat cooldown (seconds, default 15 min) before `spawn_node_auto_undegrade` clears a degraded node whose `build_sha`/`spec_sha256` is unchanged (a changed build/spec recovers immediately without waiting) |
+| `SPAWN_REMOTE_GATE_NEW_ENV` | unset | `spawn integrate` | Rollout compatibility switch for newer gate env hints: unset strips `SPAWN_GATE_IMPACTED_CRATES` from remote grants so older `spawn-node` allowlists do not refuse; `1` enables forwarding |
+| `SPAWN_EXTERNAL_MAIN_POLL_SECS` | `15` | `spawn loop` | Independent cadence (seconds) for polling external mission `main` updates outside the `control.recorded`-gated dispatch planner pass |

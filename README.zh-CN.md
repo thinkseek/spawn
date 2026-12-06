@@ -1,8 +1,20 @@
-# Spawn
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/spawn-banner-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/spawn-banner-light.png">
+    <img alt="Spawn" src="./docs/assets/spawn-banner-dark.png" width="760">
+  </picture>
+</p>
 
-[English](./README.md) · 简体中文
+<div align="center">
 
-Spawn 在隔离的工作区中运行编码 agent，并把它们的全部行为记录到一个 PostgreSQL 事件日志。引擎注册表包含三个已注册驱动：`claude`（Claude Code，默认）、`agy`（Antigravity CLI）与 `codex`（OpenAI Codex CLI —— `crates/spawn-core/src/driver_codex.rs`；`command.rs` 接受 `agy`/`codex`，`driver.rs` 登记全部三个驱动）。出厂默认启用的引擎是 `claude` 与 `agy`，即 `SPAWN_ENGINES=claude,agy`；`codex` 是已注册的备选驱动，可通过 `SPAWN_ENGINES` 选择（例如 `SPAWN_ENGINES=claude,agy,codex`）。日志是唯一的状态：每个进程都从日志重建视图，进程崩溃不丢任何东西。
+运行在隔离工作区中的自主编码 agent，以单一防崩溃 PostgreSQL 事件日志为唯一真相。
+
+[English](./README.md) · 简体中文 · [架构总览](./docs/architecture.md) · [API](./docs/api.md) · [配置](./docs/config.md) · [快速开始](#快速开始)
+
+</div>
+
+Spawn 在隔离的 D6 工作区中运行编码 agent，并将每条 transcript、终端屏幕、决策与落地结果记录到同一个 PostgreSQL 事件日志。由于日志是唯一的状态真相，任何控制面进程崩溃重启后都能完整重建视图，不丢失任何状态。系统内置三个引擎驱动——`claude`（默认，未设置 `SPAWN_ENGINES` 时仅启用它）、`agy`（Antigravity CLI）与 `codex`（OpenAI Codex CLI）——可通过 `SPAWN_ENGINES` 按需启用。
 
 ## Spawn 生态
 
@@ -11,31 +23,37 @@ Spawn 在隔离的工作区中运行编码 agent，并把它们的全部行为�
 | [`thinkseek/spawn`](https://github.com/thinkseek/spawn)（本仓库） | Rust 核心：`spawn` CLI、事件日志、Bridge/Observer、mission、落地门禁、看板与 HTTP API |
 | [`thinkseek/spawn-node`](https://github.com/thinkseek/spawn-node) | Go `spawn-node`：工作节点守护进程，以及不接触数据库的 edge、节点网关、出站前端，经本地 socket 连接 `spawn serve --ipc` |
 | [`thinkseek/spawn-android`](https://github.com/thinkseek/spawn-android) | 看板 API 的 Android 客户端：简报、Feature Map、节点、只读 agent 视图 |
+| [`thinkseek/spawn-gate`](https://github.com/thinkseek/spawn-gate) [`v0.1.0`](https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0) | 独立门禁与静态分析工具：`spawn-gate` 与 `spawn-check`，由提交 `46fd90466cc9c50ba9d4f02e169d48f1237c7f7c` 编译为 Linux x86_64 与 aarch64 静态 musl 二进制 |
+| [`thinkseek/spawn-dsl`](https://github.com/thinkseek/spawn-dsl) [`v0.1.1`](https://github.com/thinkseek/spawn-dsl/releases/tag/v0.1.1) | 独立 DSL 发布，提供 Linux x86_64 与 aarch64 静态 musl 二进制 |
+
+上述独立仓库与本工作区之间没有任何 Cargo path/git 依赖或 submodule 耦合。`scripts/rsi/gate-fetch.sh spawn-gate`（或 `spawn-check`）依据 [`deploy/gate/pin-manifest.json`](./deploy/gate/pin-manifest.json) 解析宿主机二进制：严格校验精确字节数与 SHA-256，已校验缓存可离线复用，下载产物以非符号链接 `0755` 原子安装。
 
 ## 工作原理
 
-- 调用方向 PostgreSQL 队列提交命令（`start`、`input`、`resume`、`stop`）。
-- **Bridge**（`spawn tick` / `spawn loop`）领取命令，准备 agent 的工作区，在 Herdr 终端中启动引擎（经同级二进制 `spawn-hc` 内置 `herdr-core`）。
-- transcript、终端屏幕与退出状态转为类型化事件。引擎所在终端不持有数据库登录。
-- **Observer** 判定每个会话的状态（可输入、运行中、阻塞、失败），并把判定作为事件写回。
-- 在此之上，**mission** 把工作拆成任务交给 worker；`spawn integrate` 经同一个门禁落地已验收的工作。
-- **共享上下文层**（`spawn_core::coord`）让 worker 不靠长提示词也拿到所需信息：任务的契约、supervisor 与 owner 的决定、每个 worker 封存的交接，都是日志里的内容寻址记录，并复制到 D6 的 `context` 命名空间。main 或同级任务在一个未完成任务之下变动时，Spawn 当场判定漂移，而不是等到该任务的门禁。
+![Spawn 系统架构概览](./docs/assets/spawn-architecture.png)
+
+- **命令队列：** 调用方向 PostgreSQL 队列提交类型化命令（`start`、`input`、`resume`、`stop`）。
+- **Bridge 与终端隔离：** **Bridge**（`spawn tick` / `spawn loop`）领取命令、物化 D6 工作区，并在内置 Herdr 终端（`spawn-hc` / `herdr-core`）中启动引擎，agent 终端不持有任何数据库凭据。
+- **类型化事件日志与 Observer：** transcript、终端屏幕与退出状态转为类型化事件；**Observer** 判定每个会话的状态（可输入、运行中、阻塞、失败）并写回日志。
+- **Mission 与统一落地门禁：** mission 将目标拆分给 worker，由 `spawn integrate` 经同一门禁校验后合并推送。
+- **共享上下文层：** `spawn_core::coord` 将任务契约、owner/supervisor 决策与封存的 worker 交接存为内容寻址记录，复制到 D6 的 `context` 命名空间并打包为远端 Git 上下文包。
+- **可验证链、DAG 计划与漂移检测：** `spawn_core::coord::{chain, dag}`（`spawn context export-chain|verify-chain|plan-waves|verify-dag`）校验因果验收链与波次计划，镜像型 backlog 与 FeatureMap 直接从 mission 源的 `main` 镜像读取，并在 `main` 或同级任务变动时当场判定漂移。
 
 ## 核心能力
 
 | 领域 | Spawn 提供什么 |
 | --- | --- |
-| 引擎 | `claude`（默认）与 `agy`，用 `SPAWN_ENGINES=claude,agy` 启用（出厂默认快速开始配置）；`codex` 是第三个已注册引擎（`crates/spawn-core/src/driver_codex.rs`），把它加入 `SPAWN_ENGINES` 即可选用；由 start 动作或 `spawn task assign --engine` 选择 |
-| 沙箱 | 自身没有拒绝规则的引擎（agy）只在 `bwrap` 文件系统视图中运行（`SPAWN_ENGINE_VIEW=required`，默认）；`SPAWN_CLAUDE_SANDBOX=1` 让 Claude Code 也进入该视图 |
+| 引擎 | `claude`（`DEFAULT`，未设 `SPAWN_ENGINES` 时默认仅启用它）；`agy` 与 `codex`（`crates/spawn-core/src/driver_codex.rs`）在 `crates/spawn-core/src/driver.rs` 注册（`command.rs` 接受全部三者），可通过 `SPAWN_ENGINES` 启用 |
+| 沙箱 | 自身没有拒绝规则的引擎（agy）仅在 `bwrap` 文件系统视图中运行（`SPAWN_ENGINE_VIEW=required`）；`SPAWN_CLAUDE_SANDBOX=1` 让 Claude Code 同样隔离运行 |
 | 工作区 | 纯 Rust `d6`（`D6Workspace`：CAS Merkle 树、PG `RefLedger`、可选有界 `tmpfs` L1，见[存储后端](#存储后端)） |
-| Mission 与落地 | supervisor 规划并分派任务；`spawn integrate` 用 `scripts/rsi/gate.sh` 判定每个候选，以 compare-and-swap 推送落地 |
-| 上下文层 | `spawn task assign --contract-file` / `spawn task contract` 为任务写契约（目标、基线、租约、不变量、验收）；worker 以 `.spawn/context/` 下的文件和一段简短的桩提示词收到它，经 `.spawn/handoff.json` 交接，由 Spawn 封存并记录。`spawn decide` 记录一项决定；`spawn context show <digest>` 打印任一记录。supervisor 的 Claude 会话压缩上下文（`session.compacted`）后，派发器会把协调视图重新输入给它 |
-| 任务分级 | 三级（`l1`/`l2`/`l3`）：任务路由到按难度分级的最便宜 preset，返工屡次不过时升级（[docs/agent-grading.md](./docs/agent-grading.md)） |
-| Feature Map | `spawn features` 让 `docs/feature-map/registry.json` 与代码保持同步；`check --deps enforce` 用 Rust/TypeScript/Python/Go 代码图核对声明的功能依赖 |
-| 节点 | `spawn node enroll-token` 让 Go `spawn-node` v1 worker 加入（只出站，不用 ssh）；`spawn node` 还能列出、排空、吊销节点。`SPAWN_GATE_REMOTE=node` 把门禁交给节点执行，没有节点给出可信结论时回落到本机判定；`node-required` 拒绝这种回落。远程 agent 作业目前只有契约（[docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md)） |
-| 看板与 API | `spawn serve`：网页 UI（中英双语，以 PWA 形式提供）与 HTTP API（[docs/api.md](./docs/api.md)）；`--ipc` 经 `0600` Unix socket 为 `spawn-node front` 提供同一 API |
-| 网页 UI | Fleet、Missions（目标与门禁结果）、Agents（实时终端）、Features；Cost、Hardware（节点 CPU、内存与 token 遥测，`/api/hardware`）；Diagnostics 下的 Scorecard 与 Grading；Sessions |
-| 访问控制 | 非回环地址需 bearer token（`SPAWN_SERVE_TOKEN`）；`spawn serve viewer-token` 签发短期只读 token；`spawn serve device-token` 或页面本身签发持久、可吊销的单设备 cookie（`/api/auth/*`） |
+| Mission 与落地 | `spawn project up` 按 FeatureMap 域创建驻留与带门禁目标 mission（`local\|remote` 放置）；`spawn follow-up` 安排 Wake-on-Record 提醒；`spawn integrate` 运行 `scripts/rsi/gate.sh`、卡顿看门狗、`main_red` 修复账本及门禁中止退避/有界自动恢复，最后 compare-and-swap 推送落地 |
+| 上下文层 | 契约（`spawn task assign --contract-file` / `spawn task contract`）经 `.spawn/context/` 下发，超过 `6144` B 的远端任务简报外置到 ContextPack 的 `brief.md` 以保持 grant `<= 8 KiB`，并通过 `.spawn/handoff.json` 封存交接与可迁移驻留记忆；`spawn decide` / `spawn context` 检校因果链与 DAG，`session.compacted` 后自动重注入协调视图 |
+| 任务分级 | 三级（`l1`/`l2`/`l3`）：按难度路由至性价比最优 preset，屡次返工自动升级（[docs/agent-grading.md](./docs/agent-grading.md)） |
+| Feature Map | `spawn features` 同步 `docs/feature-map/registry.json` 并用 Rust/TS/Python/Go 代码图检查依赖（`check --deps enforce`）；`implemented` 从 `main` 第一父链推导，镜像型 mission 读取 `main` 注册表，`/api/features` 附带 `iteration` 标签（`iterating`/`stable`/`pending`） |
+| 节点 | 只出站 Go `spawn-node` v1 worker 通过 `spawn node enroll-token` 注册，支持排空/吊销/逐台自动升级（`spawn node release`），承担远端门禁（`SPAWN_GATE_REMOTE=node` 或 fail-closed `node-required`）与实时远端 agent（`spawn task remote`、`spawn remote-agent`、D6 CAS 同步、排空退还次数与自动恢复、`terminal-bridge`；[docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md)） |
+| 看板与 API | `spawn serve` 提供中英双语 PWA 控制台与 HTTP API（[docs/api.md](./docs/api.md)）；`--ipc` 通过 `0600` Unix socket 向 `spawn-node front` 暴露同一 API |
+| 网页 UI | 驾驶舱 Overview（`/api/home`、链路遥测与瞬时缓存、真实 supervisor 注意力、最短语义名称）、Missions、Agents（面向本地与跨节点可控终端的 ttyd 风格原生 `@xterm` 实时交互/IME/自适应尺寸与快捷按键条、viewer 只读观测降级、移动端 Fit/1:1 缩放）、独立 `#/terminal/<addr>`、Features（思维导图、依赖图、States、覆盖率）、Cost、Hardware（`/api/hardware`）、Diagnostics 与 Sessions |
+| 访问控制 | 非回环地址必须配置 `SPAWN_SERVE_TOKEN`；`spawn serve viewer-token` 签发短期只读 token；`spawn serve device-token` 或控制台签发可吊销的单设备持久 cookie（`/api/auth/*`） |
 
 ## 依赖
 
@@ -45,7 +63,7 @@ Spawn 在隔离的工作区中运行编码 agent，并把它们的全部行为�
 | PostgreSQL | 16+ | 事件日志、命令队列、视图 |
 | git | 2.43+（启动时检查） | 合并 main、落地、mission 源仓库 |
 | Claude Code | 当前版本 | 默认引擎 |
-| `agy`、`bwrap` | 可选 | 第二引擎及其沙箱 |
+| `agy`、`codex`、`bwrap` | 可选 | 备选引擎与沙箱视图 |
 
 ## 安装
 
@@ -68,7 +86,13 @@ spawn status                                                   # 会话、未完
 spawn say agent_demo "please also add a test"                  # 向运行中的会话输入
 ```
 
-生产环境用常驻进程代替 `tick`：`spawn loop`（Bridge、Observer、派发；`SPAWN_SUPERVISOR=1` 加上 supervisor）、`spawn integrate`（门禁与落地）和 `spawn serve`。对应的 user unit 在 [`deploy/systemd/`](./deploy/systemd/)。装上可选的 `.socket` unit 后，`spawn-serve`、`spawn-core`（`serve --ipc`）与 `spawn-node-gateway` 重启时端口不断开，收到 SIGTERM 时优雅排空，`systemctl --user reload` 时原地重载部分限额（[deploy/systemd/README.md](./deploy/systemd/README.md)，“Socket activation, drain and reload”）。
+生产环境使用常驻服务代替单次 `tick`：
+
+- **`spawn-hc.service`**（[`deploy/systemd/spawn-hc.service`](./deploy/systemd/spawn-hc.service)）：独立的 `herdr-core` 终端宿主，重启 `spawn-loop` 不中断在线 agent PTY。
+- **`spawn loop`**：运行 Bridge、Observer、派发器，以及（设置 `SPAWN_SUPERVISOR=1` 时）supervisor。
+- **`spawn integrate`**：运行门禁并落地已验收工作。
+- **`spawn serve`**：提供 Web UI 与 HTTP/IPC API。
+- **systemd user unit：** 配套 unit 位于 [`deploy/systemd/`](./deploy/systemd/)；启用可选 `.socket` unit 后，重启不断开监听端口、收到 SIGTERM 优雅排空，并支持通过 `systemctl --user reload` 原地重载部分限额（[deploy/systemd/README.md](./deploy/systemd/README.md)，“Socket activation, drain and reload”）。
 
 ## 配置
 
@@ -79,7 +103,7 @@ spawn say agent_demo "please also add a test"                  # 向运行中的
 | `SPAWN_DATABASE_URL` | 必填 | PostgreSQL 连接串 |
 | `SPAWN_GIT_REPO` | 必填 | 不属于任何 mission 的 agent 用的裸仓库 |
 | `SPAWN_WORKSPACE_ROOT` | 必填 | 工作区根目录（`--root` 覆盖） |
-| `SPAWN_ENGINES` | `claude` | 默认启用的引擎：`claude`、`agy`；已注册驱动还包括 `codex`（`crates/spawn-core/src/driver_codex.rs`），可经此变量选择 |
+| `SPAWN_ENGINES` | `claude` | 启用的引擎列表（逗号分隔）；已注册驱动为 `claude`（默认）、`agy` 与 `codex`（`crates/spawn-core/src/driver_codex.rs`） |
 | `SPAWN_AGY_MODEL` | 不设 | agy 的模型；不设时拒绝启动 agy |
 | `SPAWN_ENGINE_VIEW` | `required` | 沙箱策略：`required`、`container` 或 `off` |
 | `SPAWN_WORKSPACE_BACKEND` | `d6` | 仅接受 `d6`（或未设/空串）；已退役值（`git`、`auto`、`cow`、`overlay`、`d6-shadow`）fail-closed 拒绝 |
@@ -110,11 +134,11 @@ spawn say agent_demo "please also add a test"                  # 向运行中的
 | 运行舰队 | `tick`、`loop`、`integrate`、`serve [--ipc]`（及 `serve viewer-token`、`serve device-token`）；`run` 由 Bridge 在终端中启动 |
 | 与 agent 交互 | `submit`、`say`、`ack`、`agent`（Herdr 终端：`ls`、`snapshot`、`events`、`send`、`keys`、`interrupt`、`wait`、`queue`） |
 | 查看 | `status`、`fleet`、`tail`、`alerts`、`alert`、`scorecard` |
-| Mission 与上下文 | `mission`、`task`（含 `task commits`、`task diff`、`task land`、`task contract`）、`resident`、`objective`、`verify`、`decide`、`context show` |
-| 分级与代码图 | `grade`、`features`、`prov` |
-| 节点与存储 | `node`、`storage`（含 `storage disks`）、`gc`（`--host`、`--all`）、`backup`、`store`、`source`、`scratch`、`commit-map`、`mask`、`mask-hook` |
+| Mission 与上下文 | `mission`、`task`（含 `commits`、`diff`、`land`、`contract`、`remote`）、`resident`、`project`（`project up`）、`objective`、`verify`、`follow-up`、`decide`、`context`（`show`、`export-chain`、`verify-chain`、`plan-waves`、`verify-dag`、`preflight`） |
+| 分级与代码图 | `grade`、`features`（含 `graph`、`plan-waves`）、`prov` |
+| 节点与存储 | `node`（含 `enroll-token`、`release`、`drain`、`revoke`）、`remote-agent`（`enqueue`、`status`、`recover`）、`storage`（含 `disks`、`reconcile`、`gc`、`verify-bundle`）、`gc`（`--host`、`--all`）、`backup`、`store`、`source`、`scratch`、`commit-map`、`mask`、`mask-hook` |
 
-节点发布：`scripts/fleet-build-manifest.sh` 打包 `spawn-node`（或完整 Spawn）构建并写出带 checksum 的 `release.manifest`；`scripts/fleet-sync-node.sh --manifest <file|url>` 把它拉到节点上：校验 checksum、替换二进制、重启 unit，健康检查失败时回滚。`spawn node list` 显示每个节点上报的版本与构建 SHA（`--json`：`node_version`、`build_sha`）。
+节点发布：`spawn node release <tag>` / `spawn node release off` 经心跳协议阶段化推进逐台舰队自动升级（`#464`）；`scripts/fleet-build-manifest.sh` 打包 `spawn-node`（或完整 Spawn）构建并写出带 checksum 的 `release.manifest`；`scripts/fleet-sync-node.sh --manifest <file|url>` 把它拉到节点上：校验 checksum、替换二进制、重启 unit，健康检查失败时回滚。`spawn node list` 显示每个节点上报的版本与构建 SHA（`--json`：`node_version`、`build_sha`）。
 
 ## 开发
 
@@ -123,9 +147,10 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace            # PostgreSQL 测试需要 SPAWN_TEST_DATABASE_URL
 spawn features check --deps enforce
+python3 -I scripts/check-docs.py  # 文档链接、锚点、中英文一致、校验和与注册表门禁
 ```
 
-落地门禁对一棵树跑全部检查：`scripts/rsi/gate.sh $PWD/.git HEAD HEAD $PWD/rsi/scenarios`（构建、clippy、测试、`scripts/e2e.sh`、黑盒场景、web 构建）。
+落地门禁对一棵树跑全部检查：`scripts/rsi/gate.sh $PWD/.git HEAD HEAD $PWD/rsi/scenarios`（构建、clippy、测试、`scripts/e2e.sh`、黑盒场景、web 构建）；[`scripts/rsi/layer2-e2e/`](./scripts/rsi/layer2-e2e/README.md) 运行 Layer-2 端到端验收套件。
 
 ## 文档
 
@@ -139,7 +164,7 @@ spawn features check --deps enforce
 | [docs/agent-grading.md](./docs/agent-grading.md) | 任务分级与路由（英文） |
 | [docs/feature-map.md](./docs/feature-map.md)、[docs/provenance.md](./docs/provenance.md) | Feature 注册表与依赖检查；文件溯源（`spawn prov`）（英文） |
 | [docs/node-protocol-v1.md](./docs/node-protocol-v1.md)、[docs/spawn-ipc-v1.md](./docs/spawn-ipc-v1.md) | `spawn-node` 线协议与本地 IPC 契约（英文） |
-| [docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md) | 远程 agent 作业与 `RemoteRequired` 门禁：第一阶段契约（英文） |
+| [docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md) | 远程 `JobKind::Agent` 契约（`AR-5B` 第一阶段契约与 `AR-5C` / Phase 2A / Phase 3A 已落地能力）（英文） |
 | [deploy/systemd/README.md](./deploy/systemd/README.md) | user unit、socket 激活、排空与重载、部署（英文） |
 | [docs/rsi.md](./docs/rsi.md)、[docs/upgrading.md](./docs/upgrading.md)、[docs/glossary.md](./docs/glossary.md) | 自我迭代循环、升级与共享词汇（后两者英文） |
 
@@ -149,7 +174,7 @@ spawn features check --deps enforce
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/ui-blueprint.md](./docs/ui-blueprint.md) | Web 控制台蓝图：信息架构、每个 UI 变更都要对照的四层约定，以及八个无头 Chromium 浏览器旅程（`J-UI-01`–`J-UI-08`） |
+| [docs/ui-blueprint.md](./docs/ui-blueprint.md) | Web 控制台蓝图：信息架构、每个 UI 变更都要对照的四层约定，以及九个无头 Chromium 浏览器旅程（`J-UI-01`–`J-UI-09`） |
 | [docs/view-architecture.md](./docs/view-architecture.md) | 视图层（读模型）设计（中文）：SQL 读视图的 L0–L4 分层、粒度、主键、排序键与新鲜度 |
 | [docs/storage-benchmark.md](./docs/storage-benchmark.md) | 存储基准：端到端 checkpoint/CAS 主机适配器演练，以及大规模真实 agent 舰队黄金基准 |
 | [docs/recoverable-storage-keys.md](./docs/recoverable-storage-keys.md) | `fm-cas/v1` 可恢复内容寻址存储与确定性键规范，经 `spawn backup cas` 暴露 |
@@ -158,6 +183,9 @@ spawn features check --deps enforce
 | [docs/observe3-presence-upload.md](./docs/observe3-presence-upload.md) | observe3 在场上报：仅出站 HTTPS 投递在场文档，默认关闭并带严格的配置与令牌门槛 |
 | [docs/spawn-e2e-v2.md](./docs/spawn-e2e-v2.md) | `spawn-e2e-v2` 端到端加密浏览器/节点通道与 PKCS#8 Ed25519 密钥格式矩阵（Phase 0 冻结契约） |
 | [docs/feature-map-mindmap.md](./docs/feature-map-mindmap.md) | Feature Map 思维导图：交互式能力图谱、纯图/布局引擎与 React 画布分层 |
+| [docs/feature-map/coverage-spec.md](./docs/feature-map/coverage-spec.md) | Feature 注册表覆盖率规范：野文件统计、兄弟注册表对齐与发布三元组绑定 |
+| [deploy/backup/README.md](./deploy/backup/README.md) | 离机 PostgreSQL 备份、加密归档包、Cloudflare R2 对象锁与恢复演练 |
+| [scripts/rsi/layer2-e2e/README.md](./scripts/rsi/layer2-e2e/README.md) | Layer-2 端到端验收测试套、遥测契约与五重门禁判定口径 |
 
 ## 许可证
 

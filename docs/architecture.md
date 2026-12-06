@@ -2,7 +2,9 @@
 
 [English README](../README.md) · [中文 README](../README.zh-CN.md) · [技术方案与接口契约](./design.md) · [视图层设计](./view-architecture.md) · [舰队架构](./fleet-architecture.md) · [存储](./storage.md) · [RSI](./rsi.md) · [升级](./upgrading.md)
 
-结论：Spawn 用 12 个 Rust crate（`spawn-core`、`spawn-postgres`、`spawn-host`、`spawn-cas`、`spawn-jev`、`spawn-kdf`、`spawn-codegraph`、`spawn-node-proto`、`spawn-node-gateway`、`ghostty-vt`、`spawn-hc`、`spawn-cli`）与同仓 Go `spawn-node` 控制面前置单元连接现成组件，不实现 Agent 推理框架。Claude Code 提供计算，纯 Rust D6 CAS Merkle/Ledger 存储（`D6Workspace`，通过 `GitBorderAdapter` 与 `.sources/` 裸镜像对接）提供工作区，PostgreSQL 保存事件、对外提供 SQL 视图并以 `LISTEN/NOTIFY` 发出变更提示，Jev 判定语义状态，`spawn` 二进制提供控制核心与控制面（本地 UDS `spawn serve --ipc` 或直接 HTTP 服务，见 [spawn-ipc-v1.md](./spawn-ipc-v1.md)），独立 systemd Go 单元（`spawn-node-edge.service`、`spawn-node-gw.service`、`spawn-node-out.service`）分别承载 Thin Web + 外置 PWA 资源（`web/public/{manifest.webmanifest,sw.js,icon.svg}`）与浏览器端 WebCrypto `spawn-e2e-v2`、签名节点网关及私有出站 Jev RPC 代理，独立配套二进制 `spawn-hc` 承载内嵌 `herdr-core` 守护进程（`spawn` 自身不链接 `herdr-core` 与 `ghostty-vt`）。Spawn 自己的源码全部同步阻塞，不写 async（见第 10 节：`postgres` 驱动内部链接了 `tokio`；`herdr-core` 的异步运行时被严格隔离在独立的 `spawn-hc` 二进制中）。
+结论：Spawn 用 12 个 Rust crate（`spawn-core`、`spawn-postgres`、`spawn-host`、`spawn-cas`、`spawn-jev`、`spawn-kdf`、`spawn-codegraph`、`spawn-node-proto`、`spawn-node-gateway`、`ghostty-vt`、`spawn-hc`、`spawn-cli`）与同仓 Go `spawn-node` 控制面前置单元连接现成组件，不实现 Agent 推理框架。Claude Code 提供计算，纯 Rust D6 CAS Merkle/Ledger 存储（`D6Workspace`，通过 `GitBorderAdapter` 与 `.sources/` 裸镜像对接）提供工作区，PostgreSQL 保存事件、对外提供 SQL 视图并以 `LISTEN/NOTIFY` 发出变更提示，Jev 判定语义状态，`spawn` 二进制提供控制核心与控制面（本地 UDS `spawn serve --ipc` 或直接 HTTP 服务，见 [spawn-ipc-v1.md](./spawn-ipc-v1.md)），独立 systemd Go 单元（`spawn-node-edge.service`、`spawn-node-gw.service`、`spawn-node-out.service`）分别承载 Thin Web + 外置 PWA 资源（源码位于 `web/src/pwa/{manifest.webmanifest,sw.js,icon.svg}`，经 `web/vite.config.ts` 构建输出至 `web/dist/`）与浏览器端 WebCrypto `spawn-e2e-v2`、签名节点网关及私有出站 Jev RPC 代理，独立配套 systemd user unit `spawn-hc.service` 中的 `spawn-hc` 承载内嵌 `herdr-core` 守护进程（`spawn` 自身不链接 `herdr-core` 与 `ghostty-vt`）。Spawn 自己的源码全部同步阻塞，不写 async（见第 10 节：`postgres` 驱动内部链接了 `tokio`；`herdr-core` 的异步运行时被严格隔离在独立的 `spawn-hc` 二进制中）。
+
+![Spawn 系统架构概览](./assets/spawn-architecture.png)
 
 ## 1. 能力与边界
 
@@ -41,7 +43,7 @@ Spawn 不实现：Agent 框架、提示工程、文件系统、状态机引擎�
 
 | crate | 职责 | 依赖 |
 | --- | --- | --- |
-| `spawn-core` | 类型、端口、强类型 `ControlRecord`（67 变体）/ `GradingRecord` ADT（`control.rs`）、任务 episode 回放、Bridge、Observer、能力图与依赖纯度引擎（`feature_deps`）；内存实现与一致性套件在 `testing` feature 后。零 IO；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | serde、serde_json、sha2、thiserror |
+| `spawn-core` | 类型、端口、强类型 `ControlRecord`（74 变体）/ `GradingRecord` ADT（位于 `control/` 模块）、`follow_up`、`server_error`、可验证链与 DAG 编排核（`coord::{chain, dag}`）、任务 episode 回放、Bridge、Observer、能力图与依赖纯度引擎（`feature_deps`）；内存实现与一致性套件在 `testing` feature 后。零 IO；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | serde、serde_json、sha2、thiserror |
 | `spawn-postgres` | EventLog + CommandQueue + RefLedger 的 PG 实现、`sql/schema.sql`、只读与 episode 校验方法、`LISTEN spawn_events` 连接（`wake.rs`）；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | spawn-core、spawn-kdf、postgres、postgres-protocol、fallible-iterator、serde、serde_json、whoami |
 | `spawn-host` | 终端（`TerminalHost`：嵌入式 `HerdrCoreHost` 通过进程外 `spawn-hc` 运行，`HerdrPool` 按分片路由到 `<session>-s0..N`，共享 OS 辅助位于 `terminal_support`；legacy `herdr` 与 `tmux` 均已移除并显式拒绝；`herdr_witness` 宿主机第二证人；`BwrapView`/`ContainerView` 沙箱隔离）、工作区存储（`LocalWorkspaceStore`：纯 Rust `d6` `D6Workspace` 为默认且唯一后端，零工作区 `git` 子进程，统一 `WorkspaceStore` 契约，工作区复制隔离位于 `reflink.rs` 的 `clone_or_copy`；`GitWorkspace` 与双轨 cutover 已退役）、transcript 归档、inotify；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | spawn-core、spawn-cas、libc、rustix、serde_json |
 | `spawn-cas` | 统一内容寻址存储：带算法前缀的摘要（`sha256:<64 hex>`）、`objects/<algo>/<2 hex>/<hex>`（0444）、`pins/<owner>/<name>`、D6 Merkle 树/日志存储、按命名空间的 LRU GC（`access/<ns>/`）、`tmp/` 暂存；crash-only，不 fsync；与 Go `spawn-node/cas` 同一磁盘布局；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | sha2、thiserror、libc |
@@ -49,10 +51,10 @@ Spawn 不实现：Agent 框架、提示工程、文件系统、状态机引擎�
 | `spawn-kdf` | 受限登录口令的 PBKDF2-HMAC-SHA256 派生（单独一个 crate，开发构建也以 `opt-level = 3` 编译）；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | sha2、hmac |
 | `spawn-codegraph` | 能力图的代码依赖事实：从仓库文件（Rust / JS-TS / Python）抽取代码图；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | spawn-core、syn、proc-macro2 |
 | `spawn-node-proto` | spawn-node v1 线协议：签名请求信封与响应、大小上限、严格 JSON、heartbeat/spec/grant/result/enroll 报文、`tree_sha256_v1`（即 `scenarios_sha256`），以及与 Go 守护进程共用的 golden fixtures（`testdata/node-protocol-v1/`）；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | ring、sha2、base64、serde、serde_json、thiserror |
-| `spawn-node-gateway` | 二进制 `spawn-node-gateway`：spawn-node v1 网关，节点与账本之间唯一的门。同步的 std HTTP/1.1 服务（16 个 worker，各持一条 PG 连接），以受限登录 `spawn_node_gateway` 调用四个 `spawn_node_gw_*` 函数（先验签再提交），签名每个应答与 grant，流式落盘 result，按 Range 提供 artifact；协议见 `docs/node-protocol-v1.md` | spawn-node-proto、spawn-postgres、ring、sha2、base64、serde、serde_json、zeroize |
+| `spawn-node-gateway` | 二进制 `spawn-node-gateway`：spawn-node v1 网关，节点与账本之间唯一的门。同步的 std HTTP/1.1 服务（默认 6 个 worker，由 `SPAWN_NODE_GATEWAY_WORKERS` 配置，各持一条 PG 连接；回环管理桥单独使用 16 线程），以受限登录 `spawn_node_gateway` 调用 `spawn_node_gw_*` 函数（先验签再提交），签名每个应答与 grant，流式落盘 result，按 Range 提供 artifact，并承载节点自动升级发布 offer 与持久化节点终端桥（`/node/v1/terminal-bridge` 与 `/internal/v1/terminals*`）；协议见 `docs/node-protocol-v1.md` | spawn-node-proto、spawn-postgres、ring、sha2、base64、serde、serde_json、zeroize |
 | `ghostty-vt` | 供 `[patch."https://github.com/herdrdev/herdr-core"]` 使用的纯 Rust VT100/xterm/OSC-7501 仿真替代层（实现 `Terminal`、`StatusReport`、`Rgb`，零 Zig / 零 C FFI / 零 `build.rs`） | serde、serde_json |
-| `spawn-hc` | 独立配套二进制 `spawn-hc`：封装 `herdr-core` CLI/守护进程与 OpenRPC Unix socket 入口，将 `herdr-core` 及其 tokio 运行时与主 `spawn` 二进制进程外隔离 | herdr-core（及patched `ghostty-vt`） |
-| `spawn-cli` | 二进制 `spawn`，装配上述实现（不含 `herdr-core`/`ghostty-vt`，通过子进程与 Unix socket 驱动 `spawn-hc`）；`spawn serve` 的 HTTP 服务、SSH 节点管理与 `spawn-node` v1 运维命令 | 上述 core/host/pg 等实现层，以及 tiny_http、rustix、ring 等 |
+| `spawn-hc` | 独立配套二进制 `spawn-hc`（在独立 user unit `deploy/systemd/spawn-hc.service` 下常驻运行，重启 `spawn-loop` 不信号中断在线终端）：封装 `herdr-core` CLI/守护进程与 OpenRPC Unix socket 入口，将 `herdr-core` 及其 tokio 运行时与主 `spawn` 二进制进程外隔离 | herdr-core（及patched `ghostty-vt`） |
+| `spawn-cli` | 二进制 `spawn`，装配上述实现（不含 `herdr-core`/`ghostty-vt`，通过子进程与 Unix socket 驱动 `spawn-hc`）；`spawn serve` 的 HTTP/IPC 服务、`spawn-node` v1 节点运维与发布（`node release`）、`remote-agent`、`project up`、`follow-up` 及 `context export-chain\|verify-chain\|plan-waves\|verify-dag` | 上述 core/host/pg 等实现层，以及 tiny_http、rustix、ring 等 |
 
 独立工具不再占用本仓 crate 或 Cargo 依赖边。[`thinkseek/spawn-gate v0.1.0`](https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0)（commit `46fd90466cc9c50ba9d4f02e169d48f1237c7f7c`，annotated tag object `33903f6b6232a9d1fe68329497cbdc22a7cf173d`）提供 `spawn-gate` 与 `spawn-check` 的静态 musl Linux x86_64/aarch64 二进制；[`thinkseek/spawn-dsl v0.1.1`](https://github.com/thinkseek/spawn-dsl/releases/tag/v0.1.1) 同样提供静态 musl 双架构发布。二者均为独立仓库，无 path/git Cargo 依赖或 submodule 耦合。`deploy/gate/pin-manifest.json` 固定 gate 仓库、版本、commit、tag object 和四个资产的字节数与 SHA-256，`scripts/rsi/gate-fetch.sh` 负责 fail-closed 校验、离线缓存和原子安装。旧 controller 的本地 owner-gated rollout 会在清环境、断网沙箱中运行候选 `check-test-gate.sh`：升级 controller `gate.sh`，或预先把经验证的 `v0.1.0` 资产放在非 `$HOME` 的 `PATH` 目录、`/var/cache/spawn-gate/v0.1.0/<asset>` 或 `/usr/local/share/spawn-gate/v0.1.0/<asset>`；场景只接受复制后哈希匹配且位于候选树外的文件，旧沙箱内绝不尝试联网下载。
 
@@ -94,9 +96,9 @@ flowchart LR
 spawn_submit(principal, key, agent, session, action)
   → command.accepted          PG 事务，幂等
   → spawn_claim(worker, ttl)  单会话串行，租约 fencing
-  → git branch / archive 导出工作树
+  → D6Workspace 从 .d6/cas 物化工作区
   → spawn-hc 创建终端          运行 spawn run -- claude --ax-screen-reader --session-id <uuid>
-  → 屏尾判定 Ready             终端 read / agent.get 尾行解析
+  → 屏尾判定 Ready             spawn-hc OpenRPC 屏尾读取 + herdr_witness 解析
   → agent.prompt / send-keys   投递提示
   → Claude transcript         Bridge 每轮读 <projects>/<工作区解析后的路径>/<uuid>.jsonl，claude_line 归一为统一事件
   → 屏幕                      Bridge 每轮抓屏，两次读数一致才写 screen.observed

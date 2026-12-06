@@ -9,7 +9,7 @@
 | `spawn-core` | ADT、端口、控制流 episode 回放、分级路由、能力图纯度校验、事件归一、Bridge、Observer、内存实现、一致性套件 | 文件、网络、进程 IO；依赖驱动 |
 | `spawn-postgres` | `EventLog` 与 `CommandQueue` 实现、`schema.sql` | 编排逻辑、投影规则 |
 | `spawn-jev` | 判定 HTTP 客户端（直连或 `SPAWN_OUT_SOCK` UDS） | 持有会话状态 |
-| `spawn-host` | 嵌入式 `herdr-core`（`spawn-hc`）/ `HerdrPool` / legacy `herdr`（已移除并拒绝 `tmux`）、`herdr_witness`、`BwrapView`/`ContainerView`（`inherit_host=auto`）、纯 Rust `d6`（`D6Workspace`）工作区、extent 克隆与互斥拷贝（`reflink.rs`）与 transcript 归档适配 | 解释事件内容 |
+| `spawn-host` | 嵌入式 `herdr-core`（独立 `spawn-hc.service`）/ `HerdrPool`（legacy `herdr` 与 `tmux` 均已移除并 fail-closed 拒绝）、`herdr_witness`、`BwrapView`/`ContainerView`（`inherit_host=auto`）、纯 Rust `d6`（`D6Workspace`）工作区、extent 克隆与互斥拷贝（`reflink.rs`）与 transcript 归档适配 | 解释事件内容 |
 | `spawn-cas` / `spawn-kdf` / `spawn-codegraph` / `spawn-node-proto` / `spawn-node-gateway` / `ghostty-vt` / `spawn-hc` | CAS/Merkle 存储、KDF、代码图、v1 线协议与签名网关、VT 仿真、进程外 `herdr-core` 守护进程（完整 12 crate 清单见 [architecture.md](./architecture.md) §2） | 越权跨越控制核或持有主库直连（`spawn-node-gateway` 仅限受限网关角色） |
 | `spawn-cli` | 子命令、本地 IPC / 控制面服务端与配置装配 | 越过 `spawn-core` 端口边界解释内部业务规则 |
 
@@ -24,7 +24,7 @@ spawn-core
         ↑ 只有 spawn-cli 依赖上述全部同步实现层及 spawn-node-proto
 ```
 
-`spawn-core` 的 29 个模块（以 `crates/spawn-core/src/lib.rs` 的 `pub mod` 清单为权威）：`agent_events`、`agent_queue`、`bridge`、`command`、`contract`、`control`、`coord`、`driver`、`driver_codex`、`event`、`feature_coverage`、`feature_deps`、`grading`、`id`、`ingest`、`mask`、`memory`、`message`、`mission`、`node_proto`、`observation`、`observe`、`port`、`redact`、`screen`、`shell`、`time`、`transcripts`、`tui`。
+`spawn-core` 共 31 个公开模块（29 个常驻模块 + 2 个位于 `testing` feature 下的 `contract` 与 `memory`，以 `crates/spawn-core/src/lib.rs` 的 `pub mod` 清单为权威）：`agent_events`、`agent_queue`、`bridge`、`command`、`control`、`coord`（含 `coord::chain` 与 `coord::dag`）、`driver`、`driver_codex`、`event`、`feature_coverage`、`feature_deps`、`follow_up`、`grading`、`id`、`ingest`、`mask`、`message`、`mission`、`node_proto`、`observation`、`observe`、`port`、`redact`、`screen`、`server_error`、`shell`、`time`、`transcripts`、`tui`。
 
 ## 2. 身份与 ID
 
@@ -331,7 +331,7 @@ Herdr（唯一终端后端，PR #150 已彻底移除 `tmux` 并显式拒绝 `SPA
 | 依赖最小化 | 无 async 运行时、无 chrono/uuid/rand、无 HTTP 客户端库 |
 | 驱动隔离 | `postgres` 只在 `spawn-postgres`，HTTP 只在 `spawn-jev` |
 | 工具链 | edition 2024，`rust-version` 1.95 |
-| 调试信息 | dev `debug="line-tables-only"`、`split-debuginfo="packed"`；release `lto="thin"`、`codegen-units=1` |
+| 调试信息 | dev `debug="line-tables-only"`、`split-debuginfo="packed"`；release `lto="thin"`、`codegen-units=32`、`strip="symbols"` |
 | 编译缓存 | 开发时可用 kache；门禁沙箱清空环境，`deploy/deploy.sh` 置空 `RUSTC_WRAPPER`，二者都不用它 |
 | 登录开销 | dev profile 对 `sha2`、`hmac`、`postgres-protocol` 开 `opt-level = 3`，SCRAM 登录从约 50 ms 降到约 6 ms |
 | 目标目录 | 门禁的构建钩子把 `CARGO_TARGET_DIR` 固定在被测树内，两棵树不共用 |
@@ -354,8 +354,8 @@ Herdr（唯一终端后端，PR #150 已彻底移除 `tmux` 并显式拒绝 `SPA
 | 步骤 | 命令 |
 | --- | --- |
 | 唯一门禁 | `scripts/rsi/gate.sh <repo> <base> <candidate> rsi/scenarios`：`rsi/scenarios/build` 构建，`check-clippy`、`check-tests`（需 `SPAWN_TEST_DATABASE_URL`）、`check-e2e`、`check-blackbox`、`check-web` 逐个必过 |
-| 端到端 | `scripts/e2e.sh`：真 PG、真 git、嵌入式 `herdr-core`（`scripts/blackbox/lib-herdr.sh` 与 `scripts/blackbox/herdr-fault-proxy.py`）、脚本化引擎，覆盖整条决策链、任务、落地与目标任务 |
-| 黑盒 | `scripts/blackbox/run-scenarios.sh`：CLI 契约、工作区导出（不含 `.git`）、提示落屏、视图与授权 |
+| 端到端 | `scripts/e2e.sh`（真 PG、真 git、嵌入式 `herdr-core` 与脚本化引擎）；[`scripts/rsi/layer2-e2e/`](../scripts/rsi/layer2-e2e/README.md)（Layer-2 五重门禁验收测试套） |
+| 黑盒 | `scripts/blackbox/run-scenarios.sh`：CLI 契约、工作区导出（不含 `.git`）、提示落屏、视图与授权；`python3 -I scripts/check-docs.py`（文档一致性与注册表门禁）；`module_boundary_guard`（`spawn-cli` 层隔离与纯核 DAG 静态检查） |
 
 缺少 `SPAWN_TEST_DATABASE_URL` 时 PG 测试显式 panic，不静默跳过。
 

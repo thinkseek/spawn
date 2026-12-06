@@ -7,7 +7,8 @@ be replaced while it runs and which need the engine to stop.
 
 | Process | Started by | Lifetime | In-memory state |
 | --- | --- | --- | --- |
-| engine | `spawn run` in a Herdr terminal (`spawn-hc` / legacy `herdr`) | one execution | native session context |
+| engine | `spawn run` in a Herdr terminal (`spawn-hc`, embedded `herdr-core`; `legacy herdr` retired) | one execution | native session context |
+| terminal host | `spawn-hc serve` (`deploy/systemd/spawn-hc.service`, independent user unit/cgroup) | the host (survives `spawn-loop` restarts; `KillMode=process` + holder/adoption preserves PTYs across `spawn-hc` restarts) | open terminal PTYs |
 | runner | Bridge `launch` | parent of the engine; writes its exit file | none |
 | Bridge | `spawn tick` or `spawn loop` | one tick or the loop | session map, log cursor, transcript read offsets, last screen reading |
 | Observer | same process as the Bridge | same | log cursor, per-session tracking |
@@ -22,7 +23,7 @@ These hold no state that is not rebuildable.
 
 - **Bridge and Observer.** `recover()` replays `spawn_events` and rebuilds the
   cursor and the session map. A running execution keeps running in its
-  detached Herdr (`spawn-hc` / `herdr`) terminal while the Bridge is down; the next tick reads its transcript from the
+  detached Herdr (`spawn-hc` / `spawn-hc.service`) terminal while the Bridge is down; the next tick reads its transcript from the
   start (event keys make a second read a no-op) and its exit file, if the
   engine ended meanwhile.
 - **Dispatcher and liveness rule.** They decide from the log on every pass;

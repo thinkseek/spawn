@@ -1,6 +1,6 @@
 # Spawn Web UI Blueprint
 
-The web console's information architecture, the four layers every UI change is checked against, and the eight browser journeys (`J-UI-01` to `J-UI-08`) that hold those layers in a real headless Chromium. This is the front-end companion to [view-architecture.md](./view-architecture.md): that document fixes what the server's read models mean, and this one fixes what a person sees and can do with them.
+The web console's information architecture, the four layers every UI change is checked against, and the nine browser journeys (`J-UI-01` to `J-UI-09`) that hold those layers in a real headless Chromium. This is the front-end companion to [view-architecture.md](./view-architecture.md): that document fixes what the server's read models mean, and this one fixes what a person sees and can do with them.
 
 Scope: `web/src` (the React/Vite console that `spawn serve` serves) and the browser suite in `web/e2e/`. The wire contracts are the server's (`crates/spawn-cli/src/serve*`), as each read model in `web/src` documents them. This document does not restate them.
 
@@ -28,15 +28,16 @@ Scope: `web/src` (the React/Vite console that `spawn serve` serves) and the brow
 
 | Group | Route | View | Notes |
 | --- | --- | --- | --- |
-| Primary | `#/fleet` | Overview (`FleetView`: system status, Action Required, missions, agents now) | The only view in the entry chunk; `#/fleet/<session_id>` opens `AgentDetail` over it |
+| Primary | `#/fleet` | Overview (`FleetView`: cockpit status, link telemetry, instant cache, Action Required, missions, agents now) | The only view in the entry chunk; honest supervisor attention and shortest semantic agent names; `#/fleet/<session_id>` opens `AgentDetail` over it |
 | Primary | `#/missions` | Missions (timeline, objectives, gates) | Retired `#/rsi` lands here |
-| Primary | `#/agents` | Agents console (discovered terminals, queue, live screen) | `#/agents/<terminal address>` selects one |
-| Primary | `#/features` | Feature Map: Dependencies (default), Mind map, States | `#/features/coverage` is its Coverage tab; retired `#/coverage` lands there |
+| Primary | `#/agents` | Agents console (discovered terminals, queue, live `@xterm` viewport) | Native ttyd-style interactive attach (direct click/type/paste/IME/`ResizeObserver` + compact quick-key bar `Ctrl+C`/`Esc`/`Tab`/`Enter`) for operators on controllable local & remote terminals; explicit `observe` read-only badge + footer for viewers and `observe_only` carriers (Snapshot fallback one click away); mobile Fit/1:1 scaling; `#/agents/<terminal address>` selects one |
+| Primary | `#/features` | Feature Map: Mind Map, Dependencies, Architecture, States (with `iterating`/`stable`/`pending` chips) | `#/features/coverage` is its Coverage tab; retired `#/coverage` lands there |
 | Secondary | `#/cost` | Cost (24 h / 7 d) | |
 | Secondary | `#/hardware` | Hardware (node specs, CPU / memory / tokens over 1h, 6h, 24h, 7d) | Retired `#/storage` lands here |
 | Diagnostics | `#/scorecard` | Scorecard (with the Core lines card folded at its bottom) | Folded by default; opens on its own route |
 | Diagnostics | `#/grading` | Grading (difficulty tiers, presets) | Folded by default; opens on its own route |
 | Utility | `#/sessions` | Sessions (timeline, trace) | `#/sessions/<session_id>` |
+| Utility | `#/terminal/<addr>` | Standalone terminal viewport (`StandaloneTerminalView`) | Unlisted direct route to one terminal with the same interactive `@xterm` / quick-key bar (operator, controllable) or read-only `observe` footer behavior |
 | Utility | `#/show?present` | Wall screen | Unlisted; with `present`, no chrome at all |
 
 Retired routes are redirects, not views (`RETIRED_ROUTES`): `#/rsi` goes to `#/missions`, `#/coverage` to `#/features/coverage`, `#/alerts` to `#/fleet`, and `#/storage` to `#/hardware`. An unknown hash lands on Overview.
@@ -317,7 +318,7 @@ Round 2 final gate inventory (fresh sweep on the committed R2 tree; verbatim sum
 
 1. `cd web && node --test test/*.test.ts` → **1037 tests / 1037 pass / 0 fail / 0 cancelled / 0 skipped, rc 0** (R1 head was 1026; +11 = six `storePoll` + five `frameworkStore`).
 2. `./node_modules/.bin/tsc --noEmit` → rc 0, no diagnostics.
-3. `./node_modules/.bin/vite build` → rc 0 on the post-rebase final tree (`✓ 2673 modules transformed`, `✓ built in 891 ms`; 36 files under `dist/assets` with content hashes identical to the pre-rebase run, proving the web tree is unchanged by the rebase; the build's contrast plugin runs `scripts/contrast.mjs` at `buildStart` and gate 4 runs it standalone).
+3. `./node_modules/.bin/vite build` → rc 0 on the post-rebase final tree (`✓ 2673 modules transformed`, `✓ built in 891 ms`; 36 files under `dist/assets` with content hashes identical to the pre-rebase run, proving the web tree is unchanged by the rebase; the build's contrast plugin runs `web/scripts/contrast.mjs` at `buildStart` and gate 4 runs it standalone).
 4. `node scripts/contrast.mjs` → rc 0, `every pair meets its minimum` (light + dark token pairs and terminal surfaces).
 5. `python3 -I scripts/check-docs.py` from the repository root → rc 0 on the post-rebase tree: **33 markdown files, 361 links (22 anchors), 27 checksum entries, 51 registry features / 2539 file refs** (the 2529 → 2539 all-repo ref delta is the absorbed upstream `#496`/`#505`/`#507` registry churn; every web-scoped number is unchanged).
 6. Legacy-identifier hygiene: the word-boundary scan for the deleted legacy polling hook's exact identifier over `web/src` returns no matches (the distinct unified hook identifiers `useStorePoll` and `useHomePoll` are different tokens and are not matched by the legacy exact-name scan); the plain-substring scan for the deleted hook family's two exact identifiers — the legacy polling hook and the deleted live-status subscription hook — across `docs/` returns no matches, so this inventory deliberately spells neither legacy token.
