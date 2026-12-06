@@ -48,6 +48,12 @@ RestartSec=3
 # 78 = a Keep credential refused, or the socket systemd passed is not on
 # SPAWN_NODE_GATEWAY_LISTEN: do not retry-loop.
 RestartPreventExitStatus=78 243
+# Track 2B perf/network-100x: 64 HTTP workers share a bounded 6-connection
+# PostgreSQL pool (SPAWN_NODE_GATEWAY_DB_POOL); the SCB1 batch endpoints
+# stream bounded 16 MiB bodies. Cap the cgroup so a runaway batch or leak
+# cannot exhaust the host; the gateway fails requests under pressure instead
+# of taking the machine down.
+MemoryMax=256M
 
 [Install]
 WantedBy=default.target

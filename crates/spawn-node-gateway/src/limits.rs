@@ -1,7 +1,7 @@
 //! Pacing (section 2.6): token buckets per source address and per
-//! `node_id`, 20 requests per 10 s for the API verbs and 200 per 10 s for
-//! artifacts and the registry manifest (a job fetches several). Over it:
-//! `429 busy`, signed.
+//! `node_id`, 200 requests per 10 s for the API verbs and 2000 per 10 s for
+//! artifacts, CAS batch endpoints and the registry manifest (a job fetches
+//! several). Over it: `429 busy`, signed.
 //!
 //! The two allowances are [`crate::limits::Rates`]: set at start
 //! (`SPAWN_NODE_GATEWAY_API_PER_WINDOW`,
@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 /// The bucket's window.
 pub const WINDOW: Duration = Duration::from_secs(10);
 /// Requests per window of the API verbs.
-pub const API_PER_WINDOW: u32 = 20;
-/// Requests per window of artifact and manifest GETs.
-pub const ARTIFACT_PER_WINDOW: u32 = 200;
+pub const API_PER_WINDOW: u32 = 200;
+/// Requests per window of artifact, CAS batch and manifest GETs/PUTs.
+pub const ARTIFACT_PER_WINDOW: u32 = 2_000;
 /// Buckets held before the full (idle) ones are dropped.
 const PRUNE_AT: usize = 16 * 1024;
 /// Buckets held at most; a new subject past it is refused.
@@ -194,17 +194,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn twenty_api_requests_pass_then_the_twenty_first_waits() {
-        let limiter = Limiter::default();
+    fn the_shipped_allowances_are_the_track_2b_bumps() {
+        // Track 2B (perf/network-100x): the API allowance rose 20 -> 200 and
+        // the artifact/CAS-batch allowance 200 -> 2000 per 10 s window.
+        assert_eq!(API_PER_WINDOW, 200);
+        assert_eq!(ARTIFACT_PER_WINDOW, 2_000);
+        assert_eq!(
+            Rates::default(),
+            Rates {
+                api: API_PER_WINDOW,
+                artifact: ARTIFACT_PER_WINDOW,
+            }
+        );
+    }
+
+    #[test]
+    fn the_allowance_is_exactly_the_window_cap_then_the_next_waits() {
+        // Small explicit caps keep the consumption loop far below the window
+        // refill timescale, so the cap+1 verdict is deterministic (the default
+        // 2000-token bucket refills fast enough that a 2000-iteration loop
+        // itself can accrue a couple of tokens on a loaded host).
+        let limiter = Limiter::new(Rates {
+            api: 4,
+            artifact: 6,
+        });
         let source: IpAddr = "192.0.2.1".parse().unwrap();
-        for _ in 0..API_PER_WINDOW {
+        for _ in 0..4 {
             assert!(limiter.allow(Class::Api, source, "n1"));
         }
         assert!(!limiter.allow(Class::Api, source, "n1"));
-        // Another node from the same source is paced by the source.
+        // Another node from the same source is paced by the source bucket.
         assert!(!limiter.allow(Class::Api, source, "n2"));
         // Artifacts draw on their own, larger allowance.
-        for _ in 0..ARTIFACT_PER_WINDOW {
+        for _ in 0..6 {
             assert!(limiter.allow(Class::Artifact, source, "n1"));
         }
         assert!(!limiter.allow(Class::Artifact, source, "n1"));

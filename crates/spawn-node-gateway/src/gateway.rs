@@ -49,6 +49,7 @@ use spawn_postgres::{NodeEnroll, PostgresStore, ResultPreflight};
 use crate::artifacts::{self, Miss, REGISTRY_MANIFEST};
 use crate::cache::KeyCache;
 use crate::cas_sync::{JobGrants, StagingBudget};
+use crate::dbpool::PgPool;
 use crate::http::{self, HandleOutcome, Request, Response, UpgradeResponse};
 use crate::limits::{Class, Limiter, Rates};
 use crate::results::{self, InFlight, Stored};
@@ -89,8 +90,12 @@ pub struct Settings {
     pub staging_limits: crate::cas_sync::StagingLimits,
     /// Monotonic/wall clock source used for timestamps and signatures.
     pub clock: Clock,
-    /// Factory opening a synchronous PostgreSQL store connection per worker.
+    /// Factory opening a synchronous PostgreSQL store connection for the
+    /// shared bounded pool.
     pub connector: Connector,
+    /// Maximum live PostgreSQL connections in the shared pool
+    /// (`SPAWN_NODE_GATEWAY_DB_POOL`; the workers borrow per ledger call).
+    pub db_pool: usize,
 }
 
 const NODE_AUTH_LOCK_STRIPES: usize = 256;
@@ -107,7 +112,9 @@ pub struct Gateway {
     /// Process-local job-scoped CAS read/write grants (ledger roots + uploads).
     pub(crate) cas_grants: Arc<JobGrants>,
     clock: Clock,
-    connector: Connector,
+    /// Bounded shared PostgreSQL pool; workers borrow a store only inside
+    /// [`Gateway::ledger`] and return it (or drop a broken one).
+    db_pool: PgPool,
     pub(crate) keys: Arc<KeyCache>,
     auth_epoch_lock: RwLock<()>,
     node_auth_locks: Box<[Mutex<()>]>,
@@ -294,7 +301,7 @@ impl Gateway {
             cas_staging: Arc::new(StagingBudget::new(settings.staging_limits)),
             cas_grants: Arc::new(JobGrants::new()),
             clock: settings.clock,
-            connector: settings.connector,
+            db_pool: PgPool::new(settings.connector, settings.db_pool),
             keys,
             auth_epoch_lock: RwLock::new(()),
             node_auth_locks: (0..NODE_AUTH_LOCK_STRIPES)
@@ -437,9 +444,9 @@ impl Gateway {
         self.signed(404, rid, now, body.to_bytes())
     }
 
-    /// The answer to one request; `store` is the worker's connection.
-    pub fn handle(&self, store: &mut Option<PostgresStore>, request: &mut Request<'_>) -> Response {
-        match self.handle_or_upgrade(store, request) {
+    /// The answer to one request.
+    pub fn handle(&self, request: &mut Request<'_>) -> Response {
+        match self.handle_or_upgrade(request) {
             HandleOutcome::Response(response) => response,
             HandleOutcome::Upgrade(_) => {
                 let now = (self.clock)();
@@ -451,14 +458,10 @@ impl Gateway {
 
     /// Handles one request, upgrading `GET /node/v1/terminal-bridge` when
     /// authenticated and well-formed.
-    pub fn handle_or_upgrade(
-        &self,
-        store: &mut Option<PostgresStore>,
-        request: &mut Request<'_>,
-    ) -> HandleOutcome {
+    pub fn handle_or_upgrade(&self, request: &mut Request<'_>) -> HandleOutcome {
         let now = (self.clock)();
         let rid = Rid::of(request);
-        match self.route_outcome(store, request, now, &rid) {
+        match self.route_outcome(request, now, &rid) {
             Ok(outcome) => outcome,
             Err(Answer::Refuse(refusal)) => {
                 HandleOutcome::Response(self.refusal(refusal, &rid, now))
@@ -467,9 +470,9 @@ impl Gateway {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn route_outcome(
         &self,
-        store: &mut Option<PostgresStore>,
         request: &mut Request<'_>,
         now: u64,
         rid: &Rid,
@@ -505,7 +508,10 @@ impl Gateway {
         let len = content_length(request, method)?;
         if len > verb.body_cap() as u64 {
             return Err(match verb {
-                Verb::Result { .. } | Verb::CasObjectPut { .. } => Refusal::TooLarge.into(),
+                Verb::Result { .. }
+                | Verb::CasObjectPut { .. }
+                | Verb::CasBatchPut { .. }
+                | Verb::CasBatchGet => Refusal::TooLarge.into(),
                 _ => BAD,
             });
         }
@@ -516,7 +522,9 @@ impl Gateway {
             | Verb::RegistryManifest
             | Verb::CasHave
             | Verb::CasObjectGet { .. }
-            | Verb::CasObjectPut { .. } => Class::Artifact,
+            | Verb::CasObjectPut { .. }
+            | Verb::CasBatchGet
+            | Verb::CasBatchPut { .. } => Class::Artifact,
             _ => Class::Api,
         };
         if !self
@@ -537,17 +545,11 @@ impl Gateway {
             .map_err(|error| Answer::Refuse(error.refusal()))?;
 
         match &verb {
-            Verb::Enroll => self
-                .enroll(store, &checked, now, rid)
-                .map(HandleOutcome::Response),
-            Verb::Heartbeat => self
-                .beat(store, &checked, now, rid)
-                .map(HandleOutcome::Response),
-            Verb::Spec => self
-                .spec(store, &checked, now, rid)
-                .map(HandleOutcome::Response),
+            Verb::Enroll => self.enroll(&checked, now, rid).map(HandleOutcome::Response),
+            Verb::Heartbeat => self.beat(&checked, now, rid).map(HandleOutcome::Response),
+            Verb::Spec => self.spec(&checked, now, rid).map(HandleOutcome::Response),
             Verb::AgentEvents => self
-                .agent_events(store, &checked, now, rid)
+                .agent_events(&checked, now, rid)
                 .map(HandleOutcome::Response),
             Verb::TerminalBridge => self
                 .terminal_bridge_upgrade(request, &checked, now, rid)
@@ -558,7 +560,7 @@ impl Gateway {
                     now,
                     rid,
                 };
-                self.result(store, request, &call, len, job_id)
+                self.result(request, &call, len, job_id)
                     .map(HandleOutcome::Response)
             }
             Verb::Artifact(_) => self
@@ -568,16 +570,22 @@ impl Gateway {
                 .manifest(&checked, now, rid)
                 .map(HandleOutcome::Response),
             Verb::CasHave => self
-                .handle_cas_have(store, &checked, now, rid)
+                .handle_cas_have(&checked, now, rid)
                 .map(HandleOutcome::Response),
             Verb::CasObjectGet { digest, query } => self
-                .handle_cas_object_get(store, &checked, digest, query, now)
+                .handle_cas_object_get(&checked, digest, query, now)
                 .map(HandleOutcome::Response),
             Verb::CasObjectPut { digest, query } => self
-                .handle_cas_object_put(store, &checked, digest, query, now, rid)
+                .handle_cas_object_put(&checked, digest, query, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::CasBatchGet => self
+                .handle_cas_batch_get(&checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::CasBatchPut { query } => self
+                .handle_cas_batch_put(&checked, query, now, rid)
                 .map(HandleOutcome::Response),
             Verb::Checkpoint { job_id } => self
-                .handle_checkpoint(store, &checked, job_id, now, rid)
+                .handle_checkpoint(&checked, job_id, now, rid)
                 .map(HandleOutcome::Response),
         }
     }
@@ -689,32 +697,31 @@ impl Gateway {
         self.cells.iter().any(|cell| cell == cell_id)
     }
 
-    /// One ledger call on the worker's connection (made when absent); an
-    /// error drops the connection and is `503 busy`.
+    /// One ledger call on a connection borrowed from the shared pool for
+    /// the duration of the call only. The pool opens a connection when one
+    /// of its bounded slots is free and otherwise waits; on a connector
+    /// failure or a call error the borrowed store is discarded (its pool
+    /// slot is freed, so capacity never leaks) and the answer is `503 busy`.
     pub(crate) fn ledger<T, E: std::fmt::Display>(
         &self,
-        store: &mut Option<PostgresStore>,
         call: impl FnOnce(&PostgresStore) -> Result<T, E>,
     ) -> Result<T, Answer> {
-        if store.is_none() {
-            self.db_calls.fetch_add(1, Ordering::SeqCst);
-            match (self.connector)() {
-                Ok(connected) => *store = Some(connected),
-                Err(error) => {
-                    eprintln!("spawn-node-gateway: database: {error}");
-                    return Err(Refusal::Unavailable.into());
-                }
+        self.db_calls.fetch_add(1, Ordering::SeqCst);
+        let mut pooled = match self.db_pool.acquire() {
+            Ok(pooled) => pooled,
+            Err(error) => {
+                eprintln!("spawn-node-gateway: database: {error}");
+                return Err(Refusal::Unavailable.into());
+            }
+        };
+        match call(pooled.get()) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                eprintln!("spawn-node-gateway: database: {error}");
+                pooled.discard();
+                Err(Answer::Refuse(Refusal::Unavailable))
             }
         }
-        let Some(connected) = store.as_ref() else {
-            return Err(Refusal::Unavailable.into());
-        };
-        self.db_calls.fetch_add(1, Ordering::SeqCst);
-        call(connected).map_err(|error| {
-            eprintln!("spawn-node-gateway: database: {error}");
-            *store = None;
-            Answer::Refuse(Refusal::Unavailable)
-        })
     }
 
     /// The refusal a ledger answer means. `verified`: the request's
@@ -765,13 +772,7 @@ impl Gateway {
 
     /// `POST /node/v1/enroll`: proof of possession (the new key signs its
     /// own request, seq 0), then the token consumed and the key pinned.
-    fn enroll(
-        &self,
-        store: &mut Option<PostgresStore>,
-        checked: &Checked<'_>,
-        now: u64,
-        rid: &Rid,
-    ) -> Flow {
+    fn enroll(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let body = checked.signed_body;
         let enroll: EnrollRequest = json::parse(body).map_err(|_| BAD)?;
         enroll.validate().map_err(|_| BAD)?;
@@ -800,9 +801,8 @@ impl Gateway {
         };
         {
             let _auth = self.lock_enroll_auth();
-            let enrolled = self.ledger(store, |ledger| {
-                ledger.node_gw_enroll(&call, |answer| answer["ok"] == true)
-            })?;
+            let enrolled =
+                self.ledger(|ledger| ledger.node_gw_enroll(&call, |answer| answer["ok"] == true))?;
             if !enrolled.committed {
                 return Err(
                     match enrolled.answer["error"].as_str().unwrap_or_default() {
@@ -825,13 +825,7 @@ impl Gateway {
     }
 
     /// `POST /node/v1/heartbeat`.
-    fn beat(
-        &self,
-        store: &mut Option<PostgresStore>,
-        checked: &Checked<'_>,
-        now: u64,
-        rid: &Rid,
-    ) -> Flow {
+    fn beat(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let beat = Beat::parse(checked.signed_body).map_err(|_| BAD)?;
         if !self.serves(&beat.cell_id) {
             return Err(BAD);
@@ -844,7 +838,7 @@ impl Gateway {
             let _auth = self.lock_node_auth(&envelope.node_id);
             let mut verified = None;
             let mut built = None;
-            let called = self.ledger(store, |ledger| {
+            let called = self.ledger(|ledger| {
                 ledger.node_gw_beat(
                     &envelope.node_id,
                     &envelope.boot_id,
@@ -941,13 +935,7 @@ impl Gateway {
     }
 
     /// `POST /node/v1/spec`.
-    fn spec(
-        &self,
-        store: &mut Option<PostgresStore>,
-        checked: &Checked<'_>,
-        now: u64,
-        rid: &Rid,
-    ) -> Flow {
+    fn spec(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let body = checked.signed_body;
         let spec = NodeSpec::parse(body).map_err(|_| BAD)?;
         if !self.serves(&spec.cell_id) {
@@ -960,7 +948,7 @@ impl Gateway {
         let called = {
             let _auth = self.lock_node_auth(&envelope.node_id);
             let mut verified = None;
-            let called = self.ledger(store, |ledger| {
+            let called = self.ledger(|ledger| {
                 ledger.node_gw_spec(
                     &envelope.node_id,
                     &envelope.boot_id,
@@ -995,13 +983,7 @@ impl Gateway {
 
     /// `POST /node/v1/agent-events`: verify-then-commit ingest of locally fused
     /// `agent.observed` events under `<node_name>/<terminal>`.
-    fn agent_events(
-        &self,
-        store: &mut Option<PostgresStore>,
-        checked: &Checked<'_>,
-        now: u64,
-        rid: &Rid,
-    ) -> Flow {
+    fn agent_events(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let push = NodeAgentEventsPush::parse(checked.signed_body)
             .map_err(|error| Answer::Refuse(error.refusal()))?;
         if !self.serves(&push.cell_id) {
@@ -1014,7 +996,7 @@ impl Gateway {
         let called = {
             let _auth = self.lock_node_auth(&envelope.node_id);
             let mut verified = None;
-            let called = self.ledger(store, |ledger| {
+            let called = self.ledger(|ledger| {
                 ledger.node_gw_agent_events(
                     &envelope.node_id,
                     &envelope.boot_id,
@@ -1073,7 +1055,6 @@ impl Gateway {
     /// fenced completion.
     fn result(
         &self,
-        store: &mut Option<PostgresStore>,
         request: &mut Request<'_>,
         call: &Call<'_, '_>,
         len: u64,
@@ -1135,7 +1116,7 @@ impl Gateway {
         // lost) is answered as it was, a fenced one refused, so neither is
         // ever written back after a reclaim nor refused by a full spool; a
         // conflicting one is refused once its body checks.
-        let preflight = self.ledger(store, |ledger| {
+        let preflight = self.ledger(|ledger| {
             ledger.node_gw_result_preflight(node_id, job_id, epoch, &result_sha256)
         })?;
         match preflight {
@@ -1174,9 +1155,8 @@ impl Gateway {
             request.body(),
         )
         .map_err(|error| refused_result(job_id, error))?;
-        let done = self.ledger(store, |ledger| {
-            ledger.node_gw_result(node_id, job_id, epoch, &value, |done| *done)
-        })?;
+        let done = self
+            .ledger(|ledger| ledger.node_gw_result(node_id, job_id, epoch, &value, |done| *done))?;
         if !done.answer {
             if stored == Stored::Written {
                 results::remove(&dir);
@@ -1393,19 +1373,20 @@ fn read_signed_body(request: &mut Request<'_>, verb: &Verb, len: u64) -> Result<
     Ok(body)
 }
 
-/// A worker: the shared gateway and its own database connection.
+/// A worker: the shared gateway (and its bounded PostgreSQL pool). Each
+/// worker thread serves connections serially and borrows a pool connection
+/// only inside a ledger call.
 pub struct Worker {
     gateway: Arc<Gateway>,
-    store: Option<PostgresStore>,
 }
 
 impl http::Handler for Worker {
     fn handle(&mut self, request: &mut Request<'_>) -> Response {
-        self.gateway.handle(&mut self.store, request)
+        self.gateway.handle(request)
     }
 
     fn handle_or_upgrade(&mut self, request: &mut Request<'_>) -> HandleOutcome {
-        self.gateway.handle_or_upgrade(&mut self.store, request)
+        self.gateway.handle_or_upgrade(request)
     }
 
     fn malformed(&mut self, _peer: IpAddr) -> Response {
@@ -1434,7 +1415,6 @@ pub fn spawn_with(
 ) -> std::io::Result<http::Server> {
     http::spawn(listener, workers, timeouts, || Worker {
         gateway: Arc::clone(gateway),
-        store: None,
     })
 }
 
@@ -1734,6 +1714,7 @@ mod tests {
                 staging_limits: crate::cas_sync::StagingLimits::default(),
                 clock: system_clock(),
                 connector: Arc::new(|| Err("unused mock connector".to_string())),
+                db_pool: crate::dbpool::DEFAULT_DB_POOL,
             })
             .unwrap(),
         );
@@ -1822,6 +1803,7 @@ mod tests {
                 staging_limits: crate::cas_sync::StagingLimits::default(),
                 clock: system_clock(),
                 connector: Arc::new(|| Err("unused mock connector".to_string())),
+                db_pool: crate::dbpool::DEFAULT_DB_POOL,
             })
             .unwrap(),
         );

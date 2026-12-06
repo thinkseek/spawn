@@ -22,8 +22,8 @@ pub mod terminal_bridge;
 
 pub use spawn_cas::Digest;
 pub use spawn_core::node_proto::{
-    Error, Limit, Reaction, Refusal, VERSION, agent, agent_events, artifact_path, cas_sync,
-    check_target, is_job_id, json, recovery, refusal, result, spec, strip_public_prefix,
+    Error, Limit, Reaction, Refusal, VERSION, agent, agent_events, artifact_path, cas_batch,
+    cas_sync, check_target, is_job_id, json, recovery, refusal, result, spec, strip_public_prefix,
 };
 
 pub use envelope::{Checked, Envelope, Method, NodeSigner, Verb, check_request};

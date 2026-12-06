@@ -267,6 +267,17 @@ fn too_large_row_for_a_result_over_its_caps_before_any_body_byte() {
 #[test]
 fn busy_429_row_after_twenty_requests_in_ten_seconds() {
     let harness = Harness::start("row_429", no_database());
+    // This golden-row test choreographs exhaustion of the pre-Track-2B API
+    // allowance (20 per 10 s). The shipped default is now 200
+    // (`API_PER_WINDOW`); pin the small allowance here so the fixture's
+    // twenty-request sequence still reaches the signed 429 row. The new
+    // defaults and the token-bucket semantics are covered in limits.rs.
+    harness
+        .gateway
+        .set_rates(spawn_node_gateway::limits::Rates {
+            api: 20,
+            artifact: 200,
+        });
     let row = row("busy", 429);
     let time = row["server_time_ms"].as_u64().unwrap();
     harness.set_clock(time);

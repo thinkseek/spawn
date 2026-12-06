@@ -83,8 +83,7 @@ fn run() -> Result<(), ConfigError> {
             "usage: spawn-node-gateway [--public-prefix /path]\n\
              environment: SPAWN_NODE_GATEWAY_DATABASE_URL (or $CREDENTIALS_DIRECTORY/spawn-node-gateway.database-url), \
              SPAWN_NODE_GATEWAY_KEY_FILE, SPAWN_NODE_ARTIFACTS, SPAWN_NODE_RESULTS (required); \
-             SPAWN_NODE_GATEWAY_LISTEN (127.0.0.1:18096), SPAWN_NODE_GATEWAY_CELLS (c0), SPAWN_NODE_GATEWAY_PUBLIC_PREFIX, SPAWN_NODE_GATEWAY_WORKERS (6), \
-             SPAWN_NODE_GATEWAY_API_PER_WINDOW (20), SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW (200), SPAWN_RELOAD_FILE (read again on SIGHUP); \
+             SPAWN_NODE_GATEWAY_LISTEN (127.0.0.1:18096), SPAWN_NODE_GATEWAY_CELLS (c0), SPAWN_NODE_GATEWAY_PUBLIC_PREFIX, SPAWN_NODE_GATEWAY_WORKERS (64), SPAWN_NODE_GATEWAY_DB_POOL (6), SPAWN_NODE_GATEWAY_API_PER_WINDOW (200), SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW (2000), SPAWN_RELOAD_FILE (read again on SIGHUP); \
              SPAWN_NODE_GATEWAY_ADMIN_LISTEN (loopback) with SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE (the admin bridge, both or neither)"
         );
         return Ok(());
@@ -139,6 +138,7 @@ fn run() -> Result<(), ConfigError> {
                 )
                 .map_err(|error| error.to_string())
             }),
+            db_pool: config.db_pool,
         })
         .map_err(|error| {
             fail(format!(
@@ -163,9 +163,10 @@ fn run() -> Result<(), ConfigError> {
     let addr = server.addr();
     let primary = gateway.primary_key();
     eprintln!(
-        "spawn-node-gateway: listening on {addr} (cells {}, workers {}), primary key {} ({})",
+        "spawn-node-gateway: listening on {addr} (cells {}, workers {}, db_pool {}, primary key {} ({}))",
         config.cells.join(","),
         config.workers,
+        config.db_pool,
         primary.key_id(),
         primary.to_b64u()
     );

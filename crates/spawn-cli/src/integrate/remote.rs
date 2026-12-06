@@ -69,6 +69,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -817,15 +818,49 @@ type AdminReader<'a> = std::io::BufReader<Deadlined<'a>>;
 
 /// The gateway's loopback admin bridge as this host reaches it
 /// (`spawn_node_gateway::admin`): a loopback address (an IP literal: no
-/// name is resolved) and the bearer token, never printed. One plain
-/// HTTP/1.1 request per connection; the token never leaves loopback (a
-/// gateway on another host is reached through a tunnel ending here).
-#[derive(Clone, PartialEq, Eq)]
+/// name is resolved) and the bearer token, never printed. One persistent
+/// HTTP/1.1 keep-alive TCP connection is shared by every call on the
+/// bridge ([`AdminBridge::pool`]); a stale idle socket is transparently
+/// replaced by one fresh connection and the call retried once. The token
+/// never leaves loopback (a gateway on another host is reached through a
+/// tunnel ending here).
 pub(super) struct AdminBridge {
     addr: SocketAddr,
     token: String,
+    /// The one idle keep-alive socket, checked out only for the duration of
+    /// one exchange and returned when the answer is fully framed and the
+    /// server keeps the connection alive. A broken/closed socket is dropped
+    /// instead of returned.
+    pool: Arc<Mutex<Option<TcpStream>>>,
 }
 
+/// Cloning shares the pooled connection (and the address/token); the bridge
+/// is cheap to clone for call sites that hold one per judging run.
+impl Clone for AdminBridge {
+    fn clone(&self) -> Self {
+        Self {
+            addr: self.addr,
+            token: self.token.clone(),
+            pool: Arc::clone(&self.pool),
+        }
+    }
+}
+
+/// Equality is the bridge's identity: the loopback address and the token.
+/// The pooled socket is runtime state and never part of the identity.
+impl PartialEq for AdminBridge {
+    fn eq(&self, other: &Self) -> bool {
+        self.addr == other.addr && self.token == other.token
+    }
+}
+
+impl Eq for AdminBridge {}
+
+// The Debug output keeps the token hidden and omits the runtime keep-alive
+// pool (a live socket is not part of the bridge's identity; see the manual
+// PartialEq/Clone above), so clippy's all-fields Debug lint is intentionally
+// allowed here.
+#[allow(clippy::missing_fields_in_debug)]
 impl std::fmt::Debug for AdminBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdminBridge")
@@ -834,6 +869,11 @@ impl std::fmt::Debug for AdminBridge {
             .finish()
     }
 }
+
+/// Uploads at or above this size use `Expect: 100-continue` (and wait for
+/// the interim answer); smaller uploads send head and body together with no
+/// interim round trip (`len < 1 MiB`).
+const ADMIN_EXPECT_MIN_BYTES: u64 = 1_048_576;
 
 /// A request body for the bridge.
 #[derive(Clone, Copy)]
@@ -950,7 +990,11 @@ impl AdminBridge {
     pub(super) fn new(url: &str, token_file: &Path) -> Result<Self, String> {
         let addr = Self::address(url)?;
         let token = Self::read_token(token_file)?;
-        Ok(Self { addr, token })
+        Ok(Self {
+            addr,
+            token,
+            pool: Arc::new(Mutex::new(None)),
+        })
     }
 
     fn address(url: &str) -> Result<SocketAddr, String> {
@@ -1022,12 +1066,18 @@ impl AdminBridge {
         Ok(token.to_string())
     }
 
-    /// One request, its answer (`Connection: close`), everything before
-    /// `deadline`. A `PUT` says `Expect: 100-continue` and sends its body
-    /// only after `100 Continue` (or a short silence); a refusal that comes
-    /// instead is the answer, and no body is sent. A body that cannot be
-    /// sent whole half-closes the connection, and the refusal the bridge
-    /// sent meanwhile is still read.
+    /// One request over the bridge's persistent keep-alive connection,
+    /// everything before `deadline`. The first attempt uses the pooled idle
+    /// socket when one is held (otherwise a fresh connection); if that
+    /// reused socket is stale (idle EOF, reset, broken pipe or aborted)
+    /// while the head/answer is exchanged, the stale socket is dropped and
+    /// exactly one fresh connection is opened for a retry. A `PUT` at or
+    /// above [`ADMIN_EXPECT_MIN_BYTES`] says `Expect: 100-continue` and sends
+    /// its body only after `100 Continue` (or a short silence); smaller
+    /// uploads send head and body together. A refusal that comes instead of
+    /// `100` is the answer and no body is sent. A fully read answer whose
+    /// connection stays alive is returned to the pool; a `Connection: close`,
+    /// HTTP/1.0-style failure or `5xx` closes the socket.
     fn call(
         &self,
         method: &str,
@@ -1036,65 +1086,166 @@ impl AdminBridge {
         deadline: Instant,
         stopped: Stopped<'_>,
     ) -> Result<AdminAnswer, BridgeFault> {
-        use std::fmt::Write as _;
-        use std::io::Write as _;
         let what = format!("the admin bridge {method} {target}");
-        let (len, mut body): (Option<u64>, Box<dyn std::io::Read + '_>) = match upload {
-            Upload::Empty => (None, Box::new(std::io::empty())),
-            Upload::Bytes(bytes) => (Some(bytes.len() as u64), Box::new(bytes)),
-            Upload::File(path) => {
-                let local = |error: std::io::Error| {
-                    BridgeFault::Permanent(format!("{}: {error}", path.display()))
-                };
-                let file = std::fs::File::open(path).map_err(local)?;
-                let len = file.metadata().map_err(local)?.len();
-                (Some(len), Box::new(file.take(len)))
-            }
-        };
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
             return Err(BridgeFault::Transient(format!(
                 "{what}: its deadline passed"
             )));
         }
-        let stream = self
-            .connect(deadline, stopped)
-            .map_err(|error| io_fault(&what, &error))?;
-        let mut writer = Deadlined::new(&stream, deadline, stopped);
-        let mut reader = std::io::BufReader::new(Deadlined::new(&stream, deadline, stopped));
+        let mut retried = false;
+        loop {
+            let pooled = self
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let (stream, reused) = match pooled {
+                Some(stream) => (stream, true),
+                None => match self.connect(deadline, stopped) {
+                    Ok(stream) => (stream, false),
+                    Err(error) => return Err(io_fault(&what, &error)),
+                },
+            };
+            match self.exchange(&stream, method, target, upload, deadline, stopped) {
+                Ok(answer) => {
+                    if Self::socket_reusable(&answer) {
+                        *self
+                            .pool
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream);
+                    }
+                    // Otherwise `stream` drops here, closing the dirty socket.
+                    return Ok(answer);
+                }
+                Err(error) => {
+                    // The stream is not returned to the pool; it drops at the
+                    // end of this iteration.
+                    if reused && !retried && Self::is_stale_socket_error(&error) {
+                        retried = true;
+                        eprintln!(
+                            "integrate: {what}: the pooled keep-alive socket was stale \
+                             ({error}); opening one fresh connection and retrying once"
+                        );
+                        continue;
+                    }
+                    return Err(io_fault(&what, &error));
+                }
+            }
+        }
+    }
+
+    /// Runs one HTTP exchange on an already connected `stream`: writes the
+    /// head (keep-alive, optional `Expect`), performs the interim handshake
+    /// for large uploads, sends the body and reads the framed final answer.
+    /// Every I/O or framing failure is returned as its `io::Error` so
+    /// [`Self::call`] can classify a stale reused socket.
+    fn exchange(
+        &self,
+        stream: &TcpStream,
+        method: &str,
+        target: &str,
+        upload: Upload<'_>,
+        deadline: Instant,
+        stopped: Stopped<'_>,
+    ) -> std::io::Result<AdminAnswer> {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        let (len, mut body): (Option<u64>, Box<dyn std::io::Read + '_>) = match upload {
+            Upload::Empty => (None, Box::new(std::io::empty())),
+            Upload::Bytes(bytes) => (Some(bytes.len() as u64), Box::new(bytes)),
+            Upload::File(path) => {
+                let opened = (|| -> std::io::Result<(std::fs::File, u64)> {
+                    let file = std::fs::File::open(path)?;
+                    let len = file.metadata()?.len();
+                    Ok((file, len))
+                })()
+                .map_err(|error| {
+                    // A missing/unreadable upload file is a permanent caller
+                    // fault (the old `call` mapped it to BridgeFault::Permanent
+                    // with the path); InvalidData keeps `io_fault` permanent
+                    // and is never classified as a stale socket.
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{}: {error}", path.display()),
+                    )
+                })?;
+                let (file, len) = opened;
+                (Some(len), Box::new(file.take(len)))
+            }
+        };
+        let mut writer = Deadlined::new(stream, deadline, stopped);
+        let mut reader = std::io::BufReader::new(Deadlined::new(stream, deadline, stopped));
+        // Only large uploads pay the 100-continue round trip; small bodies
+        // (manifest JSON, tiny artifacts) go out with the head.
+        let expect_continue = len.is_some_and(|len| len >= ADMIN_EXPECT_MIN_BYTES);
         let mut head = format!(
             "{method} {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
-             Connection: close\r\n",
+             Connection: keep-alive\r\n",
             self.addr, self.token
         );
         if let Some(len) = len {
-            let _ = write!(head, "Content-Length: {len}\r\nExpect: 100-continue\r\n");
+            let _ = write!(head, "Content-Length: {len}\r\n");
+            if expect_continue {
+                let _ = write!(head, "Expect: 100-continue\r\n");
+            }
         }
         head.push_str("\r\n");
-        writer
-            .write_all(head.as_bytes())
-            .and_then(|()| writer.flush())
-            .map_err(|error| io_fault(&what, &error))?;
+        writer.write_all(head.as_bytes())?;
+        writer.flush()?;
         let Some(len) = len else {
-            return Self::answer(&mut reader, method == "HEAD")
-                .map_err(|error| io_fault(&what, &error));
+            return Self::answer(&mut reader, method == "HEAD");
         };
-        match Self::interim(&mut reader, deadline) {
-            Ok(Interim::Final(answer)) => {
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-                return Ok(answer);
+        if expect_continue {
+            match Self::interim(&mut reader, deadline) {
+                Ok(Interim::Final(answer)) => {
+                    // The server refused before the body; the answer is fully
+                    // framed. Do not half-close a possibly reusable socket:
+                    // the reuse decision (and the server's own close) handles
+                    // teardown.
+                    return Ok(answer);
+                }
+                Ok(Interim::Continue | Interim::Silent) => {}
+                Err(error) => return Err(error),
             }
-            Ok(Interim::Continue | Interim::Silent) => {}
-            Err(error) => return Err(io_fault(&what, &error)),
         }
         let sent = Self::send(&mut writer, &mut body, len);
         if sent.is_err() {
+            // The socket is dirty; the caller drops it on error.
             let _ = stream.shutdown(std::net::Shutdown::Write);
         }
         match (Self::answer(&mut reader, false), sent) {
             (Ok(answer), _) => Ok(answer),
-            (Err(_), Err(error)) | (Err(error), Ok(())) => Err(io_fault(&what, &error)),
+            (Err(_), Err(send_error)) => Err(send_error),
+            (Err(answer_error), Ok(())) => Err(answer_error),
         }
+    }
+
+    /// Whether a fully read answer leaves the socket clean for reuse: the
+    /// answer must be a final (< 500) HTTP response without a
+    /// `Connection: close` directive. `HTTP/1.0` answers fail the strict
+    /// status-line parser before this point and their socket is dropped.
+    fn socket_reusable(answer: &AdminAnswer) -> bool {
+        if answer.status >= 500 {
+            return false;
+        }
+        !answer.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("Connection")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
+    }
+
+    /// I/O errors that mean a pooled idle socket was closed/reset by the
+    /// peer and a fresh connection may transparently replace it.
+    fn is_stale_socket_error(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+        )
     }
 
     /// A connection to the bridge within [`ADMIN_CONNECT`] (and `deadline`),
@@ -11596,5 +11747,373 @@ mod rc8_gate_env_compat_tests {
             message.contains("spawn-deadbeef"),
             "names the controller pack: {message}"
         );
+    }
+}
+
+#[cfg(test)]
+mod keepalive_pool_tests {
+    //! Track 2B Task 3: the AdminBridge keeps one HTTP/1.1 connection alive
+    //! across HEAD + small PUT (no `Expect: 100-continue`) + GET + DELETE,
+    //! and transparently reconnects once when the pooled idle socket was
+    //! closed by the server.
+
+    use super::{AdminBridge, Stopped, Upload};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const TOKEN: &str = "keepalive-test-token-0123456789abcdef";
+    static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-cli-ka-{name}-{}-{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn token_file(dir: &std::path::Path) -> PathBuf {
+        let path = dir.join("admin.token");
+        std::fs::write(&path, TOKEN).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedRequest {
+        method: String,
+        target: String,
+        expect_continue: bool,
+        connection_header: String,
+        body_len: u64,
+    }
+
+    /// Reads one request (head + Content-Length body) from a buffered
+    /// connection and records it. Returns the request line.
+    fn read_and_record(
+        reader: &mut BufReader<TcpStream>,
+        records: &Mutex<Vec<RecordedRequest>>,
+    ) -> std::io::Result<String> {
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line)?;
+        let mut content_length = 0u64;
+        let mut expect_continue = false;
+        let mut connection_header = String::new();
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line)?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "closed between headers",
+                ));
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            let Some((name, value)) = line.trim_end_matches(['\r', '\n']).split_once(':') else {
+                continue;
+            };
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("Content-Length") {
+                content_length = value.parse().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("Expect")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("100-continue"))
+            {
+                expect_continue = true;
+            } else if name.eq_ignore_ascii_case("Connection") {
+                connection_header = value.to_string();
+            }
+        }
+        let body_len = usize::try_from(content_length).expect("test Content-Length fits usize");
+        let mut body = vec![0u8; body_len];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("").to_string();
+        records.lock().unwrap().push(RecordedRequest {
+            method,
+            target,
+            expect_continue,
+            connection_header,
+            body_len: content_length,
+        });
+        Ok(request_line.trim_end().to_string())
+    }
+
+    fn write_response(stream: &mut TcpStream, status: u16, reason: &str, body: &[u8]) {
+        let head = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
+        let _ = stream.flush();
+    }
+
+    /// A mock bridge that serves every request on a keep-alive connection
+    /// and counts accepted TCP connections.
+    struct KeepAliveMock {
+        addr: SocketAddr,
+        connections: Arc<AtomicUsize>,
+        records: Arc<Mutex<Vec<RecordedRequest>>>,
+        _server: thread::JoinHandle<()>,
+    }
+
+    impl KeepAliveMock {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let conns = Arc::clone(&connections);
+            let recs = Arc::clone(&records);
+            let server = thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(stream) = incoming else { break };
+                    conns.fetch_add(1, Ordering::SeqCst);
+                    let recs = Arc::clone(&recs);
+                    // Detached per-connection loop; the read timeout bounds
+                    // how long a idle mock connection lingers.
+                    thread::spawn(move || {
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        while let Ok(line) = read_and_record(&mut reader, &recs) {
+                            let mut stream = reader.get_ref().try_clone().unwrap();
+                            let mut parts = line.split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let target = parts.next().unwrap_or("");
+                            let body: &[u8] = match (method, target) {
+                                ("PUT", _) => b"ok".as_slice(),
+                                ("GET", t) if t.contains("meta") => b"hello-keepalive".as_slice(),
+                                _ => b"".as_slice(),
+                            };
+                            write_response(&mut stream, 200, "OK", body);
+                        }
+                    });
+                }
+            });
+            Self {
+                addr,
+                connections,
+                records,
+                _server: server,
+            }
+        }
+
+        fn call_bridge(&self, dir: &std::path::Path) -> AdminBridge {
+            AdminBridge::new(&format!("http://{}", self.addr), &token_file(dir)).unwrap()
+        }
+    }
+
+    #[test]
+    fn one_tcp_connection_serves_head_small_put_get_and_delete() {
+        let dir = scratch_dir("sequence");
+        let mock = KeepAliveMock::start();
+        let bridge = mock.call_bridge(&dir);
+        let stopped: Stopped<'_> = &|| false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+
+        let head = bridge
+            .call(
+                "HEAD",
+                "/internal/v1/artifacts/sha256/aa",
+                Upload::Empty,
+                deadline,
+                stopped,
+            )
+            .unwrap();
+        assert_eq!(head.status, 200);
+
+        // 128 bytes is well under the 1 MiB Expect threshold.
+        let put_body = vec![0xABu8; 128];
+        let put = bridge
+            .call(
+                "PUT",
+                "/internal/v1/artifacts/sha256/bb",
+                Upload::Bytes(&put_body),
+                deadline,
+                stopped,
+            )
+            .unwrap();
+        assert_eq!(put.status, 200);
+        assert_eq!(put.body, b"ok");
+
+        let get = bridge
+            .call(
+                "GET",
+                "/internal/v1/results/job-1.1/meta.json",
+                Upload::Empty,
+                deadline,
+                stopped,
+            )
+            .unwrap();
+        assert_eq!(get.status, 200);
+        assert_eq!(get.body, b"hello-keepalive");
+
+        let delete = bridge
+            .call(
+                "DELETE",
+                "/internal/v1/results/job-1.1/log",
+                Upload::Empty,
+                deadline,
+                stopped,
+            )
+            .unwrap();
+        assert_eq!(delete.status, 200);
+
+        // Every response was fully read and keep-alive: exactly one TCP
+        // connection carried all four requests.
+        assert_eq!(
+            mock.connections.load(Ordering::SeqCst),
+            1,
+            "HEAD+PUT+GET+DELETE must share one connection"
+        );
+        let records = mock.records.lock().unwrap();
+        assert_eq!(records.len(), 4);
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r.method.as_str())
+                .collect::<Vec<_>>(),
+            ["HEAD", "PUT", "GET", "DELETE"]
+        );
+        assert_eq!(records[1].body_len, 128, "the PUT body arrived intact");
+        assert!(
+            !records[1].expect_continue,
+            "a <1 MiB PUT must not send Expect: 100-continue"
+        );
+        for record in records.iter() {
+            assert!(
+                record
+                    .connection_header
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("keep-alive")),
+                "request sent Connection: keep-alive, got {:?}",
+                record.connection_header
+            );
+        }
+        drop(records);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_pooled_idle_socket_is_reconnected_once_and_the_call_retried() {
+        let dir = scratch_dir("stale");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let second_request = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let conns = Arc::clone(&connections);
+        let second = Arc::clone(&second_request);
+        let server = thread::spawn(move || {
+            // Connection 1: answer the first HEAD keep-alive, then close the
+            // idle socket out from under the client's pool. The buffered
+            // reader's clone must drop before the owned stream so the FIN is
+            // actually sent.
+            {
+                let (mut first, _) = listener.accept().unwrap();
+                conns.fetch_add(1, Ordering::SeqCst);
+                {
+                    let mut reader = BufReader::new(first.try_clone().unwrap());
+                    let _ = read_and_record(&mut reader, &Mutex::new(Vec::new()));
+                }
+                write_response(&mut first, 200, "OK", b"");
+                let _ = first.flush();
+            }
+
+            // Connection 2: the transparent retry's fresh socket.
+            let (mut second_stream, _) = listener.accept().unwrap();
+            conns.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(second_stream.try_clone().unwrap());
+            let request_line =
+                read_and_record(&mut reader, &Mutex::new(Vec::new())).unwrap_or_default();
+            second.lock().unwrap().push(request_line);
+            write_response(&mut second_stream, 200, "OK", b"recovered");
+            let _ = second_stream.flush();
+            // Keep the retry socket alive until the client has read.
+            thread::sleep(Duration::from_millis(300));
+        });
+
+        let bridge = AdminBridge::new(&format!("http://{addr}"), &token_file(&dir)).unwrap();
+        let stopped: Stopped<'_> = &|| false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+
+        let first = bridge
+            .call(
+                "HEAD",
+                "/internal/v1/results/job-1.1/meta.json",
+                Upload::Empty,
+                deadline,
+                stopped,
+            )
+            .unwrap();
+        assert_eq!(first.status, 200);
+        // Let the server's close reach the client so the pooled socket is
+        // observably stale on the next call.
+        thread::sleep(Duration::from_millis(200));
+
+        let retried = bridge
+            .call(
+                "GET",
+                "/internal/v1/results/job-1.1/log",
+                Upload::Empty,
+                deadline,
+                stopped,
+            )
+            .expect("the stale pooled socket triggers one reconnect and the retry succeeds");
+        assert_eq!(retried.status, 200);
+        assert_eq!(retried.body, b"recovered");
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            2,
+            "exactly one fresh connection was opened for the retry"
+        );
+        let lines = second_request.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with("GET /internal/v1/results/job-1.1/log HTTP/1.1"),
+            "the retried request reached the fresh connection: {}",
+            lines[0]
+        );
+        drop(lines);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloning_the_bridge_shares_the_pool_and_keeps_identity() {
+        let dir = scratch_dir("clone");
+        let mock = KeepAliveMock::start();
+        let bridge = mock.call_bridge(&dir);
+        let cloned = bridge.clone();
+        assert_eq!(bridge, cloned);
+        // The clone shares the same pool Arc: a call through one populates
+        // the socket the other reuses (one connection total).
+        let stopped: Stopped<'_> = &|| false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        bridge
+            .call("HEAD", "/a", Upload::Empty, deadline, stopped)
+            .unwrap();
+        cloned
+            .call("GET", "/b", Upload::Empty, deadline, stopped)
+            .unwrap();
+        assert_eq!(mock.connections.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
