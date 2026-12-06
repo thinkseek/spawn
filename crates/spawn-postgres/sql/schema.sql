@@ -2289,6 +2289,10 @@ create table if not exists mission_missions (
     scenario_floor  integer not null default 0,
     gate_rejections integer not null default 0,
     gate_aborts     integer not null default 0,
+    -- The latest infrastructure `aborted` verdict's retry due time (its record
+    -- time plus the abort backoff 15/60/180 s): the integrator's gate_wait
+    -- holds the task until it. Cleared by any verdict that ends the abort run.
+    gate_abort_due_ms bigint,
     -- The gate's current run of `no_room` outcomes (TMPDIR short of room,
     -- scripts/disk.sh, or a check the integrator makes before a gate:
     -- disk, memory, the test database) on one task, `gate_room_task`: when the first and
@@ -2337,6 +2341,11 @@ create table if not exists mission_missions (
     halt_event      bigint,
     halt_at_ms      bigint,
     halt_gone       jsonb,
+    -- Bounded automatic recovery of an abort-streak halt (PR self-heal): how
+    -- many `mission.resumed(by='auto-recovery')` the current episode has
+    -- taken (reset by any human/owner resume) and when the last one ran.
+    auto_resume_count integer not null default 0 check (auto_resume_count >= 0),
+    last_auto_resume_ms bigint,
     -- The owner's pause the mission is in (`spawn mission pause`, objective
     -- 099; null while it is not paused): its `mission.paused` record's event
     -- id, time and reason. While it holds, no objective is assigned to the
@@ -2443,6 +2452,18 @@ alter table mission_missions add column if not exists pause_at_ms bigint;
 alter table mission_missions add column if not exists pause_reason text;
 alter table mission_missions add column if not exists unpause_event bigint;
 alter table mission_missions add column if not exists unpause_at_ms bigint;
+-- Self-healing abort backoff + bounded auto-resume (PR 2026-12-05,
+-- production task #4): `gate_abort_due_ms` is the recorded `due_ms` of the
+-- latest infrastructure `aborted` (exit 3 / setup refusal) verdict, spacing
+-- the three abort hits (15/60/180 s by default) so they cannot weld the
+-- mission halt inside 63 s. `auto_resume_count`/`last_auto_resume_ms` bound
+-- the automatic `mission.resumed(by='auto-recovery')` recoveries (default
+-- at most 3 per human-reset episode, 10 min apart); a human/owner resume
+-- resets the budget.
+alter table mission_missions add column if not exists gate_abort_due_ms bigint;
+alter table mission_missions add column if not exists auto_resume_count integer not null default 0
+    check (auto_resume_count >= 0);
+alter table mission_missions add column if not exists last_auto_resume_ms bigint;
 -- A mission halted before its halt was folded: its latest `mission.halted`.
 update mission_missions m
    set halt_event = h.id, halt_at_ms = h.recorded_at_ms,
@@ -4198,8 +4219,12 @@ begin
         -- the scenarios as they are (only the owner changes them).
         -- The owner's resume and a person's from the page
         -- (`spawn_human_resume`, `by` human, naming its `halt`) fold alike.
+        -- An automatic recovery (`by = 'auto-recovery'`, PR self-heal) counts
+        -- against the bounded budget and stamps its time; any human/owner
+        -- resume resets the budget and the cooldown anchor.
         update mission_missions set halted = null, baseline = null, gate_rejections = 0,
-                                    gate_aborts = 0, scenario_floor = 0, scenario_names = null,
+                                    gate_aborts = 0, gate_abort_due_ms = null,
+                                    scenario_floor = 0, scenario_names = null,
                                     halt_event = null, halt_at_ms = null, halt_gone = null,
                                     gate_room_task = null,
                                     gate_room_since_ms = null,
@@ -4207,6 +4232,10 @@ begin
                                     gate_room_escalated = false, gate_host_faults = 0,
                                     gate_host_task = null, gate_host_due_ms = null,
                                     gate_base_disagrees = 0, gate_rejection_objective = null,
+                                    auto_resume_count = case when p_record ->> 'by' = 'auto-recovery'
+                                                             then auto_resume_count + 1 else 0 end,
+                                    last_auto_resume_ms = case when p_record ->> 'by' = 'auto-recovery'
+                                                               then p_at else null end,
                                     updated_at_ms = p_at
          where id = v_id;
     when 'mission.paused' then
@@ -4499,6 +4528,17 @@ begin
                                             when 'no_room' then gate_aborts
                                             when 'host_fault' then gate_aborts
                                             else 0 end,
+               -- The abort backoff due time: an aborted record carrying the
+               -- server-stamped due_ms sets it; stale/no_room/host_fault leave
+               -- the abort run and its wait as they were; every verdict that
+               -- resets gate_aborts (accepted/rejected/...) clears the wait.
+               gate_abort_due_ms = case
+                   when v_verdict = 'aborted'
+                        and jsonb_typeof(p_record -> 'due_ms') = 'number'
+                       then (p_record ->> 'due_ms')::bigint
+                   when v_verdict in ('stale', 'no_room', 'host_fault')
+                       then gate_abort_due_ms
+                   else null end,
                -- The mission's host faults in a row: a landing or a real
                -- verdict ends the run; `no_room` and `stale` leave it. The
                -- task waits until the record's `due_ms`.
@@ -4903,7 +4943,22 @@ begin
         -- native session (spawn_task_restart): the dispatcher stops the
         -- running one and resumes the session, reading the record from the
         -- log. The task stays delivered, so nothing is folded.
-        null;
+        -- A remote-dead restart (PR self-heal root cause 7: the task's latest
+        -- remote agent job is dead_letter and `spawn task restart` re-dispatches
+        -- it) carries `redispatch: true` and `revisions`; fold the task back
+        -- to `assigned` (first delivery) or `revise` (a revision round) so the
+        -- CLI's fresh agent delivery (or the automatic remote-redispatch pass)
+        -- can enqueue a new job. The reset is folded here so
+        -- spawn_control_refold replays it.
+        if coalesce((p_record ->> 'redispatch')::boolean, false) then
+            -- This record's legacy shape names the task `task` (not `id`),
+            -- unlike the other task.* records; the fold's v_id is null here.
+            update mission_tasks
+               set state = case when coalesce((p_record ->> 'revisions')::integer, 0) > 0
+                                then 'revise' else 'assigned' end,
+                   updated_at_ms = p_at
+             where id = (p_record ->> 'task')::bigint;
+        end if;
     when 'task.report_unfinished' then
         -- A report still a draft, not taken (spawn_task_report_unfinished):
         -- the task stays delivered, so nothing is folded.
@@ -5103,6 +5158,19 @@ begin
     -- It is written into the record in the transaction that appends it, so
     -- no reader ever sees the record without it.
     if p_record ->> 'type' = 'task.gated' and p_record ->> 'verdict' = 'host_fault'
+       and jsonb_typeof(p_record -> 'backoff_ms') = 'number' then
+        p_record := p_record || jsonb_build_object(
+            'due_ms', v_at + (p_record ->> 'backoff_ms')::numeric::bigint);
+        update spawn_events
+           set kind = jsonb_set(kind, '{detail,record}', p_record)
+         where id = v_id;
+    end if;
+    -- Infrastructure `aborted` (gate setup refused, exit 3 / CannotJudge's
+    -- abort row) gets the same server-stamped due time from its controlled
+    -- 15/60/180 s backoff, so the fold stores `gate_abort_due_ms` and the
+    -- integrator's gate_wait spaces the hits instead of welding the mission
+    -- halt inside a minute (production task #4: three exit 3 in 63 s).
+    if p_record ->> 'type' = 'task.gated' and p_record ->> 'verdict' = 'aborted'
        and jsonb_typeof(p_record -> 'backoff_ms') = 'number' then
         p_record := p_record || jsonb_build_object(
             'due_ms', v_at + (p_record ->> 'backoff_ms')::numeric::bigint);
@@ -7905,6 +7973,9 @@ declare
     v_task mission_tasks%rowtype;
     v_execution text;
     v_n bigint;
+    v_remote_job text;
+    v_job_state text;
+    v_job_kind text;
 begin
     perform spawn_lock_migrate_shared();
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
@@ -7920,8 +7991,48 @@ begin
     end if;
     -- A remote agent works it (AR-5C): no local session runs it to restart.
     if spawn_task_is_remote_delivery(p_task) then
-        raise exception 'task % is delivered to a remote node: its remote job cannot be restarted locally',
-            p_task using errcode = '55000';
+        select spawn_task_remote_job(p_task) into v_remote_job;
+        select j.state, j.kind into v_job_state, v_job_kind
+          from spawn_remote_jobs j where j.job_id = v_remote_job;
+        -- A dead-lettered agent job has no live remote execution: restart
+        -- resets the task for a FRESH remote dispatch (the CLI calls
+        -- agent_jobs::dispatch immediately after this record; the automatic
+        -- remote-redispatch pass covers a failed CLI dispatch). This is the
+        -- path the task_stalled alert's `spawn task restart --id N` advice
+        -- promises (production task #8, 2026-12-05).
+        if v_job_kind = 'agent' and v_job_state = 'dead_letter' then
+            if exists (select 1 from spawn_remote_return_locks l where l.task_id = p_task) then
+                raise exception 'task %: its dead remote job % has a reserved return publication; retry shortly',
+                    p_task, v_remote_job using errcode = '55000';
+            end if;
+            select count(*) + 1 into v_n
+              from spawn_events e
+             where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+               and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.restarted'
+               and e.kind -> 'detail' -> 'record' ->> 'task' = p_task::text;
+            perform spawn_control_record(
+                jsonb_build_object(
+                    'type', 'task.restarted', 'task', p_task,
+                    'session_id', v_task.session_id, 'agent_id', v_task.agent_id,
+                    'execution_id', null, 'by', p_by,
+                    'reason', nullif(btrim(coalesce(p_reason, '')), ''), 'n', v_n,
+                    'redispatch', true, 'remote', true,
+                    'old_remote_job', v_remote_job,
+                    'mission_id', v_task.mission_id,
+                    'revisions', v_task.revisions)
+                || case when p_key is not null then jsonb_build_object('key', p_key) else '{}'::jsonb end);
+            return jsonb_build_object(
+                'task', p_task, 'mission_id', v_task.mission_id,
+                'session_id', v_task.session_id, 'agent_id', v_task.agent_id,
+                'remote', true, 'redispatch', true,
+                'old_remote_job', v_remote_job,
+                'revisions', v_task.revisions,
+                'reset_state', case when v_task.revisions > 0 then 'revise' else 'assigned' end);
+        end if;
+        raise exception 'task % is delivered to a remote node (job % is %, kind %): its remote job cannot be restarted locally; for a live or failed lease use `spawn remote-agent recover --job-id %`, and only a dead-lettered agent job takes `spawn task restart` redispatch',
+            p_task, coalesce(v_remote_job, '?'), coalesce(v_job_state, 'unknown'),
+            coalesce(v_job_kind, 'unknown'), coalesce(v_remote_job, '?')
+            using errcode = '55000';
     end if;
     select s.execution_id into v_execution
       from agent_status s where s.session_id = v_task.session_id and s.live;
@@ -8861,6 +8972,52 @@ begin
     perform spawn_control_record(jsonb_build_object('type', 'mission.resumed', 'id', p_mission));
 end $$;
 
+-- Repair signals for the integrator's bounded automatic recovery of an
+-- abort-streak halt (PR self-heal 2026-12-05, production task #4): the
+-- mission may auto-resume only when a repair landed AFTER the halt at
+-- p_halt_at_ms — either a controller/main move (`source.moved` on the
+-- mission's first source, e.g. new controller commit/deploy) or a node
+-- recovery/new healthy schedulable node (`node.auto_undegraded` from the
+-- self-heal poll, `node.enrolled` of a new/key-replaced node, or a manual
+-- `node.undrained`). A plain unchanged healthy state is not a signal: the
+-- backoff and the 10-minute cooldown/budget in the integrator are the
+-- oscillation guards. Owner-only (the integrator's read).
+create or replace function spawn_mission_auto_resume_signals(
+    p_mission bigint, p_halt_at_ms bigint
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_source text;
+    v_source_moved boolean := false;
+    v_node_recovered boolean := false;
+begin
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner reads mission auto-resume signals; % may not',
+            session_user using errcode = '42501';
+    end if;
+    select sources ->> 0 into v_source from mission_missions where id = p_mission;
+    if v_source is not null and p_halt_at_ms is not null then
+        select exists (
+            select 1 from spawn_events e
+             where e.session_id = 'session_control'
+               and e.event_name = 'control.recorded'
+               and e.kind -> 'detail' -> 'record' ->> 'type' = 'source.moved'
+               and e.kind -> 'detail' -> 'record' ->> 'source' = v_source
+               and e.recorded_at_ms > p_halt_at_ms
+        ) into v_source_moved;
+    end if;
+    select exists (
+        select 1 from spawn_events e
+         where e.session_id = 'session_control'
+           and e.event_name = 'node.recorded'
+           and e.kind -> 'detail' -> 'record' ->> 'type'
+               in ('node.auto_undegraded', 'node.enrolled', 'node.undrained')
+           and e.recorded_at_ms > p_halt_at_ms
+    ) into v_node_recovered;
+    return jsonb_build_object('source', v_source,
+                              'source_moved', v_source_moved,
+                              'node_recovered', v_node_recovered);
+end $$;
+
 -- The owner holds a mission (`spawn mission pause`, objective 099; a human
 -- only: an agent's login is refused). Records `mission.paused` {id, reason}
 -- and returns its event id. While it is paused no objective is assigned to
@@ -9140,7 +9297,7 @@ begin
              where id = v_rec_id;
         end if;
         perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
-    elsif v_rec_type in ('mission.halted', 'objective.solved') then
+    elsif v_rec_type in ('mission.halted', 'objective.solved', 'mission.resumed') then
         v_lock_mission := v_rec_id;
         perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     else
@@ -9159,8 +9316,22 @@ begin
                                       'source.main_green', 'task.shadow_gated',
                                       'integrator.draining', 'integrator.drained',
                                       'integrator.drain_expired', 'task.released',
-                                      'integrator.started') then
+                                      'integrator.started', 'mission.resumed') then
         raise exception 'the integrator does not record %', p_record ->> 'type';
+    end if;
+    -- The integrator may record `mission.resumed` ONLY as the bounded
+    -- automatic recovery of an abort-streak halt (`by = 'auto-recovery'`,
+    -- PR self-heal): a human/owner resume goes through spawn_mission_resume
+    -- or spawn_human_resume, and the mission must still be halted (a human
+    -- resume racing the pass wins; the auto record is then refused).
+    if p_record ->> 'type' = 'mission.resumed' then
+        if coalesce(p_record ->> 'by', '') <> 'auto-recovery'
+           or jsonb_typeof(p_record -> 'id') is distinct from 'number'
+           or not exists (select 1 from mission_missions
+                           where id = (p_record ->> 'id')::bigint and halted is not null) then
+            raise exception 'the integrator records mission.resumed only as by=auto-recovery for a halted mission: %',
+                p_record using errcode = '22023';
+        end if;
     end if;
     -- A release of a task the load-sensitive bound parked: by a person or
     -- the integrator (owner only, as every record here), naming who and
@@ -10680,6 +10851,20 @@ create unique index if not exists spawn_remote_jobs_recovered_from_unique
     on spawn_remote_jobs ((spec ->> 'recovered_from_job_id'))
     where (spec ->> 'recovered_from_job_id') is not null;
 
+-- Self-healing degraded nodes (PR 2026-12-05, production n252): when the
+-- third strike flips `degraded` on, record the clock and the build/spec the
+-- node reported then, so `spawn_node_auto_undegrade` can clear degraded on a
+-- version/config change (condition A) or after a healthy cooldown (condition
+-- B). `auto_undegrade_count`/`last_auto_undegrade_ms` audit the controlled
+-- recoveries and feed the anti-flap record. Manual `spawn node undrain` and
+-- re-enrollment clear the episode snapshot.
+alter table spawn_node_state add column if not exists degraded_at_ms bigint;
+alter table spawn_node_state add column if not exists degraded_build_sha text;
+alter table spawn_node_state add column if not exists degraded_spec_sha256 text;
+alter table spawn_node_state add column if not exists auto_undegrade_count integer not null default 0
+    check (auto_undegrade_count >= 0);
+alter table spawn_node_state add column if not exists last_auto_undegrade_ms bigint;
+
 -- AR-5C: an `agent` job (a remote agent session). A database made before
 -- it gets the kind here; a fresh one has it above, and this does nothing.
 do $$ begin
@@ -10720,6 +10905,14 @@ end $$;
 -- terminal's usage reaches the job's execution from any of them, also
 -- after a fence or a W3 requeue took the job from it (AR-5C).
 alter table spawn_remote_jobs add column if not exists holders text[] not null default '{}';
+-- Graceful cooperative drains (`wrapper_error = 'agent_drained'`, a node's
+-- rolling upgrade/restart handing the agent session off) are maintenance,
+-- not a fault of the job or the node. Each drain requeue refunds the attempt
+-- the claim consumed; this counts the refunds per job and caps them at
+-- DRAIN_REFUND_CAP (6) inside spawn_remote_job_fault, so a normal 1-3 drain
+-- rollout never dead-letters while a pathological endless drain stays bounded.
+alter table spawn_remote_jobs add column if not exists drain_refunds integer not null default 0
+    check (drain_refunds >= 0);
 
 create table if not exists spawn_remote_checkpoints (
     job_id                 text not null references spawn_remote_jobs(job_id) on delete cascade,
@@ -10857,6 +11050,7 @@ begin
            boot_id = p_boot_id, boot_seen_ms = v_now, beat_seq = 0, seq_hi = 0, seq_window = 0,
            last_beat_ms = v_now, beat = null, warm_bases = '{}', lost_recorded = false,
            degraded = false, host_fault_strikes = 0,
+           degraded_at_ms = null, degraded_build_sha = null, degraded_spec_sha256 = null,
            spec_sha256 = p_spec_sha256, spec = p_spec, spec_at_ms = v_now
      where name = v_n.name;
     if v_n.node_id is not null then
@@ -13059,7 +13253,9 @@ begin
         update spawn_node_state set drained = true where name = p_name;
     elsif p_action = 'undrain' then
         if not v_n.drained and not v_n.degraded then return false; end if;
-        update spawn_node_state set drained = false, degraded = false, host_fault_strikes = 0
+        update spawn_node_state set drained = false, degraded = false, host_fault_strikes = 0,
+                                    degraded_at_ms = null, degraded_build_sha = null,
+                                    degraded_spec_sha256 = null
          where name = p_name;
     else
         if v_n.status = 'revoked' then return false; end if;
@@ -13089,6 +13285,108 @@ begin
                               else 'node.revoked' end,
         'fields', jsonb_build_object('node_id', v_n.node_id))));
     return true;
+end $$;
+
+-- Controlled, auditable self-recovery of degraded nodes (PR self-heal
+-- 2026-12-05, production n252): a node that took three host-fault strikes is
+-- degraded and, until now, only `spawn node undrain` cleared it — even after
+-- an upgrade with a fresh build_sha and healthy active/idle heartbeats with
+-- strikes 0. The spawn loop/integrator calls this once per pass with the
+-- cooldown from SPAWN_NODE_DEGRADED_COOLDOWN_SECS (default 900 s; tests pass
+-- 0 or a small value). A degraded node recovers when:
+--   A. its current beat's build_sha or spec_sha256 differs from the snapshot
+--      recorded at the degradation flip (new code / config / capacity); or
+--   B. the version is unchanged but the node has sent fresh, ready,
+--      non-draining beats continuously for p_cooldown_ms, with no
+--      `node.lost` record after degraded_at_ms (a loss+return breaks the run).
+-- Each recovery clears degraded and strikes, resets the episode snapshot,
+-- bumps auto_undegrade_count and emits one `node.auto_undegraded` fact on the
+-- same node.recorded stream the board and the mission auto-resume signal read.
+-- If the node then earns three more strikes it degrades again with a fresh
+-- snapshot; the cooldown, the count and the audit event are the anti-flap
+-- guard. Owner-only (the loop/integrator login).
+create or replace function spawn_node_auto_undegrade(p_cooldown_ms bigint default 900000)
+returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_rec spawn_node_state;
+    v_recovered jsonb := '[]'::jsonb;
+    v_facts jsonb := '[]'::jsonb;
+    v_reason text;
+    v_build text;
+    v_spec text;
+    v_lost_after boolean;
+    c_fresh_ms bigint := 90000;
+begin
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner auto-recovers degraded nodes; % may not', session_user
+            using errcode = '42501';
+    end if;
+    if p_cooldown_ms is null or p_cooldown_ms < 0 then
+        raise exception 'the degraded-node cooldown is a non-negative number of milliseconds'
+            using errcode = '22023';
+    end if;
+    perform spawn_lock_migrate_shared();
+    for v_rec in select * from spawn_node_state where degraded = true order by name for update loop
+        v_reason := null;
+        -- Only an enrolled, not admin-drained node with a fresh ready beat is
+        -- a candidate; pending/revoked/drained or silent nodes stay degraded.
+        continue when v_rec.status <> 'active' or v_rec.drained;
+        continue when v_rec.last_beat_ms is null or v_now - v_rec.last_beat_ms > c_fresh_ms;
+        continue when not spawn_node_ready(v_rec.beat);
+        v_build := v_rec.beat ->> 'build_sha';
+        v_spec := v_rec.beat ->> 'spec_sha256';
+        if v_rec.degraded_build_sha is not null and v_build is not null
+           and not spawn_build_sha_same(v_build, v_rec.degraded_build_sha) then
+            v_reason := 'build_changed';
+        elsif v_rec.degraded_spec_sha256 is not null and v_spec is not null
+              and v_spec is distinct from v_rec.degraded_spec_sha256 then
+            v_reason := 'spec_changed';
+        elsif v_rec.degraded_at_ms is not null
+              and v_now - v_rec.degraded_at_ms >= p_cooldown_ms then
+            -- Continuous online across the cooldown: a recorded loss after the
+            -- degradation (a lost+back episode) breaks the healthy run.
+            select exists (
+                select 1 from spawn_events e
+                 where e.session_id = 'session_control'
+                   and e.event_name = 'node.recorded'
+                   and e.kind -> 'detail' -> 'record' ->> 'type' = 'node.lost'
+                   and e.kind -> 'detail' -> 'record' ->> 'name' = v_rec.name
+                   and e.recorded_at_ms > v_rec.degraded_at_ms
+            ) into v_lost_after;
+            if not coalesce(v_lost_after, false) then
+                v_reason := 'cooldown';
+            end if;
+        end if;
+        continue when v_reason is null;
+        update spawn_node_state
+           set degraded = false,
+               host_fault_strikes = 0,
+               degraded_at_ms = null,
+               degraded_build_sha = null,
+               degraded_spec_sha256 = null,
+               auto_undegrade_count = auto_undegrade_count + 1,
+               last_auto_undegrade_ms = v_now
+         where name = v_rec.name;
+        v_facts := v_facts || jsonb_build_object(
+            'name', v_rec.name,
+            'type', 'node.auto_undegraded',
+            'fields', jsonb_build_object(
+                'node_id', v_rec.node_id,
+                'reason', v_reason,
+                'build_sha', v_build,
+                'spec_sha256', v_spec,
+                'degraded_at_ms', v_rec.degraded_at_ms,
+                'cooldown_ms', p_cooldown_ms,
+                'auto_undegrade_count', v_rec.auto_undegrade_count + 1),
+            'key', 'node:' || coalesce(v_rec.node_id, v_rec.name)
+                   || ':auto_undegraded:' || v_now);
+        v_recovered := v_recovered || jsonb_build_object(
+            'name', v_rec.name, 'node_id', v_rec.node_id, 'reason', v_reason);
+    end loop;
+    perform spawn_node_events(v_facts);
+    return jsonb_build_object('ok', true, 'recovered', v_recovered,
+                              'count', jsonb_array_length(v_recovered));
 end $$;
 
 -- Whether `p_target` is a gateway path as `spawn_core::node_proto::
@@ -13369,6 +13667,19 @@ end $$;
 -- (`tmpfs_budget_exceeded`) and queued again is spilled: its `tmpfs_mb`
 -- becomes `scratch_mb` (L1, stored), it gets one more attempt, and the
 -- node is not excluded (its data disk may run it).
+-- Graceful drain (PR self-heal 2026-12-05, production task #8): an agent
+-- job whose node cooperatively drained for a rolling upgrade/restart reports
+-- `wrapper_error = 'agent_drained'` with `strike = false` and `next = queued`.
+-- That is infrastructure maintenance, not the job's or the node's fault:
+-- the attempt the claim consumed is refunded (`attempts - 1` on requeue),
+-- the draining node is NOT appended to `excluded_nodes` (it returns active
+-- after the upgrade and must still be able to take the job, including an
+-- attended/pinned one), and the attended/pinned immediate dead-letter
+-- shortcut does not fire. At most 6 refunds per job (`drain_refunds`) bound
+-- an endless drain loop; after the cap the ordinary attempt accounting and
+-- failover apply, so a repeatedly draining job still reaches dead_letter
+-- instead of looping forever. Two consecutive drains of one job therefore
+-- never dead-letter and the job is claimed and completed.
 -- AR-5C: an agent job of a task is judged under its task's mission lock
 -- (1399957402, the lock every delivery, report and publication of the
 -- task takes), taken before the nodes and the job, and never while a
@@ -13388,6 +13699,11 @@ declare
     v_spill boolean;
     v_max_attempts integer;
     v_lock_mission bigint;
+    v_now bigint := spawn_now_ms();
+    c_drain_refund_cap constant integer := 6;
+    v_drain boolean := false;
+    v_refund boolean := false;
+    v_eff_attempts integer;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner judges a remote job; % may not', session_user
@@ -13428,6 +13744,12 @@ begin
                                       and not (v_j.cost ? 'scratch_mb')
                                  then (v_j.cost ->> 'tmpfs_mb')::numeric > 0 end, false);
     v_max_attempts := v_j.max_attempts + case when v_spill then 1 else 0 end;
+    -- Graceful cooperative drain (see the function header): refund the claim's
+    -- attempt, bounded by c_drain_refund_cap refunds per job.
+    v_drain := p_evidence = 'agent_drained' and p_next = 'queued'
+               and not coalesce(p_strike, false);
+    v_refund := v_drain and v_j.drain_refunds < c_drain_refund_cap;
+    v_eff_attempts := v_j.attempts - case when v_refund then 1 else 0 end;
     v_poison := coalesce(p_strike, false) and cardinality(v_j.fault_nodes) >= 1
                 and not (v_j.node_id = any(v_j.fault_nodes));
     if v_poison then
@@ -13439,11 +13761,20 @@ begin
     elsif coalesce(p_strike, false) and v_n.name is not null then
         update spawn_node_state
            set host_fault_strikes = host_fault_strikes + 1,
-               degraded = degraded or host_fault_strikes + 1 >= 3
+               degraded = degraded or host_fault_strikes + 1 >= 3,
+               -- Snapshot the degradation episode only on the false -> true
+               -- flip, so auto-undegrade can tell a changed build/spec from a
+               -- merely healthy-but-unchanged node (condition A vs B).
+               degraded_at_ms = case when not degraded and host_fault_strikes + 1 >= 3
+                                     then v_now else degraded_at_ms end,
+               degraded_build_sha = case when not degraded and host_fault_strikes + 1 >= 3
+                                          then beat ->> 'build_sha' else degraded_build_sha end,
+               degraded_spec_sha256 = case when not degraded and host_fault_strikes + 1 >= 3
+                                            then spec_sha256 else degraded_spec_sha256 end
          where name = v_n.name
         returning host_fault_strikes into v_strikes;
     end if;
-    if v_next = 'queued' and v_j.attempts >= v_max_attempts then
+    if v_next = 'queued' and v_eff_attempts >= v_max_attempts then
         v_next := case when v_j.kind = 'gate' then 'fallback_local'
                        when v_j.kind = 'gate_shadow' then 'keep' else 'dead_letter' end;
     end if;
@@ -13456,7 +13787,10 @@ begin
     -- `queued` with zero eligible nodes. An unpinned unattended job carries
     -- no pin (the CLI leaves target_node_id null) and fails over to another
     -- node in its cell; a spill keeps the faulting node and stays queued.
-    if v_next = 'queued' and not v_spill
+    -- A graceful drain is the node's planned maintenance, not an exclusion:
+    -- the same node returns after its upgrade and must take the job again
+    -- (including an attended/pinned one), so the shortcut does not fire.
+    if v_next = 'queued' and not v_spill and not v_drain
        and (v_j.attended_on is not null
             or (v_j.spec ->> 'target_node_id') = v_j.node_id) then
         v_next := 'dead_letter';
@@ -13473,13 +13807,31 @@ begin
                        else cost end,
            max_attempts = case when v_spill then v_max_attempts else max_attempts end,
            excluded_nodes = case when v_spill then excluded_nodes
+                                 -- A refunded graceful drain requeues with
+                                 -- the node still eligible (it returns after
+                                 -- its upgrade). But when the refund cap is
+                                 -- spent and this drain terminal-dead-letters
+                                 -- the job, the ledger's dead-letter invariant
+                                 -- (a dead job holding node_id names an
+                                 -- excluded node) appends it.
+                                 when v_drain and v_next = 'queued' then excluded_nodes
                                  else array_append(excluded_nodes, v_j.node_id) end,
-           finished_at_ms = case when v_spill then null else finished_at_ms end,
-           exit_code = case when v_spill then null else exit_code end,
-           result = case when v_spill then null else result end,
-           result_sha256 = case when v_spill then null else result_sha256 end,
-           log_sha256 = case when v_spill then null else log_sha256 end,
-           log_bytes = case when v_spill then null else log_bytes end,
+           -- A graceful drain refunds the attempt its claim consumed; the cap
+           -- stops the refund after c_drain_refund_cap drains per job.
+           attempts = case when v_refund then greatest(attempts - 1, 0) else attempts end,
+           drain_refunds = case when v_refund then drain_refunds + 1 else drain_refunds end,
+           -- A fresh requeue with the node still eligible (an L0 spill, or a
+           -- refunded graceful drain that keeps the draining node) clears the
+           -- prior run's completion fields: the Rust ledger decoder rejects a
+           -- `queued` row with empty excluded_nodes that still carries them.
+           -- A drain that terminal-dead-letters keeps them (and appends the
+           -- node to excluded_nodes above).
+           finished_at_ms = case when v_spill or (v_drain and v_next = 'queued') then null else finished_at_ms end,
+           exit_code = case when v_spill or (v_drain and v_next = 'queued') then null else exit_code end,
+           result = case when v_spill or (v_drain and v_next = 'queued') then null else result end,
+           result_sha256 = case when v_spill or (v_drain and v_next = 'queued') then null else result_sha256 end,
+           log_sha256 = case when v_spill or (v_drain and v_next = 'queued') then null else log_sha256 end,
+           log_bytes = case when v_spill or (v_drain and v_next = 'queued') then null else log_bytes end,
            state = case when v_next = 'keep' then state else v_next end,
            lease_epoch = lease_epoch + 1,
            node_id = case when v_next = 'queued' then null else node_id end,
@@ -13494,7 +13846,9 @@ begin
                                      'strike', coalesce(p_strike, false) and not v_poison,
                                      'strikes', v_strikes,
                                      'degraded', coalesce(v_strikes, 0) >= 3, 'poison', v_poison,
-                                     'next', v_next, 'spill', v_spill),
+                                     'next', v_next, 'spill', v_spill,
+                                     'drain', v_drain, 'drain_refund', v_refund,
+                                     'drain_refunds', v_j.drain_refunds + case when v_refund then 1 else 0 end),
         'key', 'remote_job:' || p_job_id || ':' || p_lease_epoch || ':host_fault')));
     return jsonb_build_object('ok', true, 'next', v_next, 'poison', v_poison,
                               'strikes', v_strikes, 'degraded', coalesce(v_strikes, 0) >= 3);
@@ -14204,7 +14558,11 @@ begin
         'spawn_node_admits(text, jsonb, spawn_remote_jobs)',
         'spawn_remote_agent_job_problem(jsonb)', 'spawn_node_target_ok(text)',
         'spawn_remote_job_latest_checkpoint(text)',
-        'spawn_remote_job_recover(text, text, text, jsonb)'] loop
+        'spawn_remote_job_recover(text, text, text, jsonb)',
+        -- N252 self-heal batch RC2: owner-only node recovery (defined in
+        -- this S1 block, so its hardening stays here too; the old-schema
+        -- refold test strips the whole S1 block).
+        'spawn_node_auto_undegrade(bigint)'] loop
         execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
         execute format('revoke execute on function %s from public', v_function);
     end loop;
@@ -15832,7 +16190,10 @@ begin
         'spawn_source_push_hold()',
         'spawn_task_reroute(bigint, text, integer, integer)',
         'spawn_grading_apply(jsonb, bigint, bigint)', 'spawn_grading_record(jsonb)',
-        'spawn_grading_refold()'] loop
+        'spawn_grading_refold()',
+        -- N252 self-heal batch RC3: owner-only mission repair-signal read in
+        -- the core mission section (outside the stripped S1 ledger block).
+        'spawn_mission_auto_resume_signals(bigint, bigint)'] loop
         execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
         execute format('revoke execute on function %s from public', v_function);
     end loop;

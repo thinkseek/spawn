@@ -405,6 +405,25 @@ fn now_ms() -> i64 {
     spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0
 }
 
+/// Healthy-cooldown (milliseconds) before a degraded node whose build/spec did
+/// NOT change auto-recovers on condition B (`spawn_node_auto_undegrade`).
+/// `SPAWN_NODE_DEGRADED_COOLDOWN_SECS` is a whole number of seconds from 0
+/// up (tests use 0/1 for a fast cycle); anything else keeps the 15-minute
+/// default. Condition A (a changed build_sha/spec_sha256) bypasses this wait.
+fn node_degraded_cooldown_ms() -> i64 {
+    const DEFAULT_SECS: u64 = 15 * 60;
+    env_value("SPAWN_NODE_DEGRADED_COOLDOWN_SECS")
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map_or_else(
+            || {
+                i64::try_from(DEFAULT_SECS)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(1000)
+            },
+            |secs| i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000),
+        )
+}
+
 /// How the loop counts failed passes. A pass that failed only because the
 /// database could not be reached paces the loop but never ends it: the
 /// engines run on untouched, and the recovery records the outage's
@@ -582,6 +601,7 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         interval: loop_interval(),
         steps_at: None,
         watermark_held: false,
+        main_poll_at: None,
         resolver: crate::resolve::Resolver::new(approve),
     };
     let mut housekeeping = housekeeping.start()?;
@@ -678,6 +698,11 @@ struct Fleet {
     /// soon as that transaction ends, so the wait is short
     /// ([`WATERMARK_HELD_WAIT`]); a notification may already have come.
     watermark_held: bool,
+    /// When the cheap external-main poll lap last ran (its own
+    /// `SPAWN_EXTERNAL_MAIN_POLL_SECS` cadence, default 15 s). It is kept
+    /// separate from the dispatch Step so the poll never wakes the heavy
+    /// ~33-query planning pass on an idle fleet (RC5).
+    main_poll_at: Option<std::time::Instant>,
 }
 
 impl Fleet {
@@ -905,6 +930,55 @@ impl Fleet {
                 .unwrap_or_else(|error| vec![format!("disk: {error}")]),
         );
         laps.lap("disk");
+        // Self-healing degraded nodes: a node that earned three host-fault
+        // strikes is auto-recovered by the ledger when its build/spec changed
+        // since degradation or its healthy cooldown elapsed
+        // (`spawn_node_auto_undegrade`, SPAWN_NODE_DEGRADED_COOLDOWN_SECS).
+        // Without this a fleet upgrade left a healthy node permanently
+        // degraded until a human ran `spawn node undrain` (production n252).
+        match open.node_auto_undegrade(node_degraded_cooldown_ms()) {
+            Ok(value) => {
+                if let Some(recovered) = value.get("recovered").and_then(|v| v.as_array()) {
+                    for node in recovered {
+                        let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                        let reason = node.get("reason").and_then(|v| v.as_str()).unwrap_or("?");
+                        lines.push(format!(
+                            "loop: node {name} auto-undegraded ({reason}); it is schedulable again"
+                        ));
+                    }
+                }
+            }
+            Err(error) => Fleet::fail(errors, "node-auto-undegrade", &error.to_string()),
+        }
+        laps.lap("node-auto-undegrade");
+        // RC10: clear `remote_agent_dead_letter` alerts whose task was
+        // cancelled/reached a terminal state or was restarted onto a fresh
+        // job. The integrator pass runs the same reconciliation; running it
+        // here too covers hosts where only the loop daemon is live.
+        let cleared_dead_alerts = crate::agent_jobs::reconcile_dead_letter_alerts(open);
+        if cleared_dead_alerts > 0 {
+            lines.push(format!(
+                "loop: cleared {cleared_dead_alerts} stale remote dead-letter alert(s)"
+            ));
+        }
+        laps.lap("dead-letter-alerts");
+        // RC5: the external-main sync is a small read-only-ish poll (a few
+        // ledger reads plus local git heads) on its own 15 s timer. Running
+        // it here instead of as the dispatch Step's clock keeps the heavy
+        // planning pass (~33 serial SQL round trips) closed on an idle fleet:
+        // the dispatch Step wakes only on the CONTROL watermark moving or a
+        // real work clock (retry/stall/follow-up/disk) coming due.
+        let poll_ms = u64::try_from(crate::dispatch::digest::external_main_poll_ms().max(0))
+            .unwrap_or(u64::MAX);
+        let poll_interval = Duration::from_millis(poll_ms);
+        if self
+            .main_poll_at
+            .is_none_or(|at| at.elapsed() >= poll_interval)
+        {
+            self.main_poll_at = Some(std::time::Instant::now());
+            crate::dispatch::digest::sync_external_main(open, "loop-main-poll", lines);
+        }
+        laps.lap("main-poll");
         // The recovery first of the rules that revive an agent: it records
         // every interruption once, with its cause and its evidence, and
         // takes the one way back that cause has. The dispatcher's
@@ -912,7 +986,15 @@ impl Fleet {
         // it has recorded (docs/fleet-architecture.md §3.1).
         let reused_work = self.recovery_step(open, watermark, now, lines, errors);
         laps.lap("recovery");
-        if self.dispatching && self.schedule.dispatch.runs(watermark, now) {
+        // The dispatcher decides from the CONTROL stream (control.recorded:
+        // task/mission/follow-up records), not the global event frontier that
+        // also moves on every node heartbeat (`node.recorded`, every ~5 s per
+        // node). Gating on the global watermark woke the full dispatch pass —
+        // ~33 serial SQL round trips, ~6.4 s at a 194 ms remote-PG RTT —
+        // every 20 s even on an idle fleet. Node heartbeats alone now leave
+        // the dispatch Step closed; a control record or a named due wakes it.
+        let dispatch_watermark = open.control_watermark().unwrap_or(watermark);
+        if self.dispatching && self.schedule.dispatch.runs(dispatch_watermark, now) {
             match dispatch::step_with_work(
                 open,
                 self.supervised,
@@ -925,7 +1007,7 @@ impl Fleet {
             ) {
                 Ok((more, due)) => {
                     lines.extend(more);
-                    self.schedule.dispatch.ran(watermark, due);
+                    self.schedule.dispatch.ran(dispatch_watermark, due);
                 }
                 Err(error) => Fleet::fail(errors, "dispatch", &error),
             }
@@ -2494,6 +2576,7 @@ mod tests {
             interval: crate::config::loop_interval(),
             steps_at: None,
             watermark_held: false,
+            main_poll_at: None,
             resolver: crate::resolve::Resolver::new(approve),
         }
     }

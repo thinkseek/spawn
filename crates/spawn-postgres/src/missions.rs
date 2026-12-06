@@ -1319,9 +1319,11 @@ pub(crate) const GATED: &str = r"
 select coalesce(jsonb_agg(row_to_json(x) order by x.id), '[]'::jsonb)
 from (
   select m.id, m.state, m.gate, m.accept, m.budget, mb.now as baseline,
-         m.halted, m.scenario_floor,
+         m.halted, m.halt_at_ms, m.scenario_floor,
          m.scenario_names, spawn_now_ms() as now_ms, m.pause_event is not null as paused,
-         m.gate_rejections, m.gate_aborts, m.gate_room_task, m.gate_room_since_ms,
+         m.gate_rejections, m.gate_aborts, m.gate_abort_due_ms,
+         m.auto_resume_count, m.last_auto_resume_ms,
+         m.gate_room_task, m.gate_room_since_ms,
          m.gate_room_last_ms,
          m.gate_room_waits, m.gate_room_escalated, m.gate_host_faults, m.gate_host_task,
          m.gate_host_due_ms, m.gate_base_disagrees, m.gate_rejection_objective,

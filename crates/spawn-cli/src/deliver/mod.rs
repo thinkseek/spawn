@@ -179,7 +179,7 @@ mod before_send;
 mod binding;
 mod cancel;
 mod context_files;
-mod context_pack;
+pub(crate) mod context_pack;
 mod engines;
 mod handoffs;
 mod invariants;
@@ -213,7 +213,9 @@ pub(crate) use cancel::{Cancelled, notice_task};
 pub(crate) use context_files::{context_store, materialize_contexts};
 #[cfg(test)]
 pub(crate) use context_pack::unpack;
-pub(crate) use context_pack::{ContextPack, pack_cap, remote_context};
+pub(crate) use context_pack::{
+    ContextPack, brief_only_archive, pack_archive_with_brief, pack_cap, remote_context,
+};
 pub(crate) use engines::{EngineReady, Engines};
 pub(crate) use mounts::{Mount, Mounts};
 pub(crate) use news::news_items;

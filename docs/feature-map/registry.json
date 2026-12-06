@@ -2451,6 +2451,7 @@
         "scripts/blackbox/scenario-db.sh",
         "scripts/blackbox/scenarios/040-queue.sh",
         "scripts/blackbox/scenarios/070-views.sh",
+        "scripts/blackbox/test-e2e-stub.sh",
         "scripts/blackbox/test-engine-read.sh",
         "scripts/blackbox/test-serve-accept.sh",
         "scripts/blackbox/test-serve-log-restart.sh",

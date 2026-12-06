@@ -2647,7 +2647,35 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
         "restart" => {
             let task = id(&flags, "id")?;
             let reason = flags.get("reason");
-            print(&store.task_restart(task, reason.as_deref()).map_err(err)?);
+            let answer = store.task_restart(task, reason.as_deref()).map_err(err)?;
+            if answer
+                .get("redispatch")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                // The task's latest remote agent job is dead-lettered: the
+                // ledger recorded the redispatch reset and folded the task
+                // back to assigned/revise. Build and queue a fresh remote job
+                // now through the same fenced path as `spawn task remote`, so
+                // the `task_stalled` advice `spawn task restart --id N` works
+                // for remote tasks instead of the SQLSTATE 55000 refusal.
+                let root = crate::config::workspace_root(&flags)
+                    .map(std::path::PathBuf::from)
+                    .ok_or_else(|| {
+                        "--root or SPAWN_WORKSPACE_ROOT is required to re-dispatch the dead \
+                         remote task"
+                            .to_string()
+                    })?;
+                let redelivered = crate::agent_jobs::redispatch_dead_restart(
+                    &store,
+                    &root,
+                    &answer,
+                    &crate::config::env_value,
+                )?;
+                print(&redelivered);
+            } else {
+                print(&answer);
+            }
         }
         "reassign" => {
             let task = id(&flags, "id")?;

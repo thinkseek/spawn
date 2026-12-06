@@ -7102,3 +7102,61 @@ fn candidate_d6_tree_impact_uses_snapshot_manifests_not_host_root() {
     assert_eq!(impacted, ["c1", "c2"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── N252 self-heal batch: RC3 abort backoff / halt classification ──────────
+
+#[test]
+fn rc3_abort_backoff_sequence_defaults_and_parses_overrides() {
+    // The production sequence spaces three infra aborts across >= 75 s so
+    // they cannot weld the mission halt inside 63 s.
+    assert_eq!(super::abort_backoff_sequence(None), vec![15, 60, 180]);
+    assert_eq!(super::abort_backoff_sequence(Some("")), vec![15, 60, 180]);
+    assert_eq!(
+        super::abort_backoff_sequence(Some(" 1, 2, 3 ")),
+        vec![1, 2, 3]
+    );
+    // A single value applies to every streak; zeros are allowed for fast tests.
+    assert_eq!(super::abort_backoff_sequence(Some("0")), vec![0]);
+    // Malformed entries fall back to the controlled default, never panic.
+    assert_eq!(
+        super::abort_backoff_sequence(Some("1, x, 3")),
+        vec![15, 60, 180]
+    );
+    assert_eq!(
+        super::abort_backoff_sequence(Some("1,,3")),
+        vec![15, 60, 180]
+    );
+}
+
+#[test]
+fn rc3_abort_backoff_ms_walks_the_sequence_and_caps_at_the_last() {
+    assert_eq!(super::abort_backoff_ms(1, None), 15_000);
+    assert_eq!(super::abort_backoff_ms(2, None), 60_000);
+    assert_eq!(super::abort_backoff_ms(3, None), 180_000);
+    // Streaks past the sequence keep the longest wait (the anti-flap cap).
+    assert_eq!(super::abort_backoff_ms(4, None), 180_000);
+    assert_eq!(super::abort_backoff_ms(99, None), 180_000);
+    // Test override: 0,0,0 makes the three-hit window instant in QA.
+    assert_eq!(super::abort_backoff_ms(1, Some("0,0,0")), 0);
+    assert_eq!(super::abort_backoff_ms(3, Some("0,0,0")), 0);
+    assert_eq!(super::abort_backoff_ms(2, Some("30")), 30_000);
+}
+
+#[test]
+fn rc3_abort_halt_streak_recognizes_only_the_three_abort_halt_reason() {
+    assert_eq!(super::abort_halt_streak("3 gate aborts in a row"), Some(3));
+    assert_eq!(super::abort_halt_streak("4 gate aborts in a row"), Some(4));
+    // Below HALT_AFTER (3) the reason is not the halt rule's wording.
+    assert_eq!(super::abort_halt_streak("2 gate aborts in a row"), None);
+    // Manual pauses, code rejections and other halts are never auto-resumed.
+    assert_eq!(super::abort_halt_streak("paused by owner"), None);
+    assert_eq!(
+        super::abort_halt_streak("three gate rejections in a row"),
+        None
+    );
+    assert_eq!(
+        super::abort_halt_streak("gate scenario floor reached"),
+        None
+    );
+    assert_eq!(super::abort_halt_streak(""), None);
+}
