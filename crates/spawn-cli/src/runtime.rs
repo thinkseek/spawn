@@ -499,8 +499,9 @@ fn bridge_config_for(herdr_backend: bool, workspace_root: &Path) -> Result<Bridg
         ClaudeConfigResolution::InheritedEnv(_) | ClaudeConfigResolution::InheritHost => {}
     }
     // A worker's pane gets no database login: the Bridge reads what the
-    // engine does from its files and screen. The supervisor's pane gets its
-    // own login: it reads the fleet and commands workers through the
+    // engine does from its files and screen. The supervisor's pane (plus any
+    // valid `session_*` IDs listed in `SPAWN_GATEWAY_SESSIONS`) gets its own
+    // restricted login: it reads the fleet and commands workers through the
     // gateway, nothing more.
     // Without an owner password there is no supervisor login to hand out:
     // fatal on a supervised host, irrelevant elsewhere.
@@ -510,13 +511,17 @@ fn bridge_config_for(herdr_backend: bool, workspace_root: &Path) -> Result<Bridg
         crate::supervise::SUPERVISOR_PRINCIPAL,
         passfile.as_deref(),
     ) {
-        Ok(url) => config.session_environment.push((
-            supervise::SUPERVISOR_SESSION.to_string(),
-            vec![
-                ("SPAWN_DATABASE_URL".to_string(), url),
-                ("SPAWN_GATEWAY".to_string(), "1".to_string()),
-            ],
-        )),
+        Ok(url) => {
+            for session in gateway_sessions(&env_value) {
+                config.session_environment.push((
+                    session,
+                    vec![
+                        ("SPAWN_DATABASE_URL".to_string(), url.clone()),
+                        ("SPAWN_GATEWAY".to_string(), "1".to_string()),
+                    ],
+                ));
+            }
+        }
         Err(error) if crate::config::supervised() => return Err(error),
         Err(_) => {}
     }
@@ -529,6 +534,26 @@ fn bridge_config_for(herdr_backend: bool, workspace_root: &Path) -> Result<Bridg
 fn fleet_cluster_identity(url: &str) -> Result<String, String> {
     spawn_postgres::cluster_identity_with_passfile(url, crate::config::pg_passfile().as_deref())
         .map_err(|error| error.to_string())
+}
+
+/// Session IDs receiving the restricted supervisor login + gateway flag:
+/// always [`supervise::SUPERVISOR_SESSION`], plus any valid `session_*` IDs
+/// named in comma-separated `SPAWN_GATEWAY_SESSIONS`.
+fn gateway_sessions(env_value: &impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut out = vec![supervise::SUPERVISOR_SESSION.to_string()];
+    if let Some(raw) = env_value("SPAWN_GATEWAY_SESSIONS") {
+        for token in raw.split(',').map(str::trim) {
+            if token
+                .strip_prefix("session_")
+                .is_some_and(|rest| !rest.is_empty())
+                && !token.chars().any(char::is_whitespace)
+                && !out.iter().any(|existing| existing == token)
+            {
+                out.push(token.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Zero-secret toolchain build cache env variables mapped to subdirectories under
@@ -1798,7 +1823,7 @@ fn judge(flags: &Flags) -> Option<Arc<dyn StateJudge>> {
 mod tests {
     use super::{
         FleetTestDatabase, auto_trust, claude_config_env, engine_view, engines, engines_for,
-        path_env, resolve_claude_projects, resolve_model_relay, supply_pa_env,
+        gateway_sessions, path_env, resolve_claude_projects, resolve_model_relay, supply_pa_env,
     };
     use std::sync::Arc;
 
@@ -1834,6 +1859,34 @@ mod tests {
                 .find(|(known, _)| known == name)
                 .map(|(_, value)| value.clone())
         }
+    }
+
+    #[test]
+    fn gateway_sessions_defaults_to_supervisor_when_unset() {
+        assert_eq!(
+            gateway_sessions(&environment(&[])),
+            vec![crate::supervise::SUPERVISOR_SESSION]
+        );
+        assert_eq!(
+            gateway_sessions(&environment(&[("SPAWN_GATEWAY_SESSIONS", " ,  , ")])),
+            vec![crate::supervise::SUPERVISOR_SESSION]
+        );
+    }
+
+    #[test]
+    fn gateway_sessions_appends_valid_unique_sessions_from_env() {
+        let env = environment(&[(
+            "SPAWN_GATEWAY_SESSIONS",
+            " , session_resident_ops , session_supervisor, agent_foo, ops, session_bad name, session_, session_resident_ops, session_other ",
+        )]);
+        assert_eq!(
+            gateway_sessions(&env),
+            vec![
+                crate::supervise::SUPERVISOR_SESSION,
+                "session_resident_ops",
+                "session_other",
+            ]
+        );
     }
 
     #[test]

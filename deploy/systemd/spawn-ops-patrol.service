@@ -1,0 +1,12 @@
+[Unit]
+Description=Spawn: periodic health snapshot and debounced wake for ops stability resident
+After=spawn-loop.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/spawn-rsi
+ExecStart=/bin/bash %h/.local/share/spawn-rsi/controllers/spawn/scripts/ops-patrol.sh
+EnvironmentFile=%h/.local/share/spawn-rsi/spawn.env
+Environment=PATH=%h/.local/share/spawn-rsi/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+RestartPreventExitStatus=78 243
+TimeoutStartSec=90s
