@@ -319,7 +319,17 @@ mod tests {
         let told = [rows[0].clone(), supervisor(tags)];
         let plan = pass(&told, &Bounds::default());
         assert!(plan.pending.is_empty(), "{:?}", plan.pending);
-        assert!(digest(&plan).is_none());
+        // The escalation digest is not re-sent (its tag is told). The #544
+        // idle-drain reminder is a separate keyed channel that may re-nudge
+        // this still-holding, hours-old job condition on its own schedule.
+        assert!(
+            !plan
+                .orders
+                .iter()
+                .any(|order| order.key.starts_with("dispatch-digest-")),
+            "the job escalation digest is sent once: {:?}",
+            plan.orders
+        );
         assert_eq!(plan.told.len(), 1);
         assert_eq!(
             plan.told[0].tag(),

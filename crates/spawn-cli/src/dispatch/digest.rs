@@ -1115,6 +1115,328 @@ pub(super) fn order_at(
     )
 }
 
+// ---------------------------------------------------------------------------
+// Default idle-drain reminder (issue #544, context conventions §12):
+// "有始有终" — finish or durably record.
+//
+// Once every fresh escalation has been told (`plan.pending` empty) but the
+// told conditions still hold (`plan.told`, every non-news item whose facts
+// still say so) or a finished ephemeral worker leaves resources behind, the
+// supervisor otherwise goes silent at its idle prompt after compaction or
+// distraction. This layer adds one deterministic reminder on a schedule the
+// records name: the oldest unresolved record dates the first wait
+// (`SPAWN_IDLE_REMINDER_SECS`, default 300 s; `0` disables), and each later
+// bucket doubles that base up to a clean cap. The bucket count is read back
+// from the `dispatch-idle-reminder-*` commands already in the supervisor's
+// queue — never an in-memory counter — so a restarted loop, a compacted
+// supervisor or a second reader computes the same reminder, key and wake.
+// ---------------------------------------------------------------------------
+
+/// Environment variable naming the base idle-drain reminder delay in
+/// seconds. `0` disables the reminder cleanly; an invalid value keeps the
+/// default, exactly like the stall bounds' parse.
+pub(crate) const IDLE_REMINDER_ENV: &str = "SPAWN_IDLE_REMINDER_SECS";
+
+/// Default base delay (seconds) before the first idle-drain reminder.
+const IDLE_REMINDER_DEFAULT_SECS: i64 = 300;
+
+/// The default base delay in milliseconds.
+const IDLE_REMINDER_DEFAULT_MS: i64 = IDLE_REMINDER_DEFAULT_SECS * 1_000;
+
+/// Largest backoff bucket whose doubling is applied: bucket `b` waits
+/// `base * 2^min(b, 6)` (at the default base, 5 min … 160 min before the
+/// delay cap below binds).
+const IDLE_REMINDER_MAX_BUCKET: u32 = 6;
+
+/// Clean ceiling for one idle-drain interval: one hour, so a chronic
+/// unresolved backlog never produces an unbounded wait or a retry storm.
+const IDLE_REMINDER_MAX_MS: i64 = 3_600_000;
+
+/// Idempotency-key prefix of every idle-drain reminder; the full key is
+/// `dispatch-idle-reminder-<supervisor observation event id>-<bucket>`.
+pub(crate) const IDLE_REMINDER_KEY_PREFIX: &str = "dispatch-idle-reminder-";
+
+/// One record-backed reason the supervisor has drain work it has not
+/// finished or durably recorded. The reminder speaks about the union; the
+/// decision itself keeps no state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DrainSignal {
+    /// An unresolved non-news escalation already delivered to the
+    /// supervisor (`Plan::told`); `since_ms` dates the record it rests on.
+    ToldItem { since_ms: Option<i64> },
+    /// A finished ephemeral worker whose opened worktrees, local branches,
+    /// temporary databases, subagents or watchers may still be un-reclaimed.
+    DanglingWorker {
+        session_id: String,
+        since_ms: Option<i64>,
+    },
+}
+
+impl DrainSignal {
+    /// The database-clock instant the signal's record was written, when it
+    /// carries one.
+    fn since_ms(&self) -> Option<i64> {
+        match self {
+            Self::ToldItem { since_ms } | Self::DanglingWorker { since_ms, .. } => *since_ms,
+        }
+    }
+}
+
+/// The closed decision of the default idle-drain reminder for one pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdleDrainReminder {
+    /// The bucket's wait has elapsed: submit the reminder under `key` with
+    /// `text`; `next_due_ms` is the absolute instant (the pass clock) the
+    /// following bucket is due after this reminder is sent.
+    Due {
+        bucket: u32,
+        key: String,
+        text: String,
+        next_due_ms: i64,
+    },
+    /// The next bucket is still backing off; wake the loop at `due_ms`, an
+    /// absolute instant on the clock the decision was made with (the same
+    /// clock `Reading::due_ms` is expressed on).
+    Wait { due_ms: i64, bucket: u32 },
+    /// No reminder this pass: the knob is `0`, the supervisor is not idle,
+    /// or the drain backlog is empty (everything terminal or deferred).
+    Suppressed {},
+}
+
+/// Parse [`IDLE_REMINDER_ENV`] into the base delay in milliseconds: a whole
+/// non-negative number of seconds; `0` disables; an absent, empty, negative
+/// or non-integer value keeps the 300 s default; an overflow saturates.
+fn parse_idle_reminder_base_ms(raw: Option<&str>) -> i64 {
+    let Some(raw) = raw else {
+        return IDLE_REMINDER_DEFAULT_MS;
+    };
+    let Ok(secs) = raw.trim().parse::<i64>() else {
+        return IDLE_REMINDER_DEFAULT_MS;
+    };
+    if secs < 0 {
+        return IDLE_REMINDER_DEFAULT_MS;
+    }
+    secs.checked_mul(1_000).unwrap_or(i64::MAX)
+}
+
+/// The configured base idle-drain delay in milliseconds, read at the
+/// config boundary like every other dispatch knob.
+pub(crate) fn idle_reminder_base_ms() -> i64 {
+    parse_idle_reminder_base_ms(crate::config::env_value(IDLE_REMINDER_ENV).as_deref())
+}
+
+/// The wait before bucket `bucket`: `base * 2^bucket`, doubling capped at
+/// [`IDLE_REMINDER_MAX_BUCKET`] and the clean [`IDLE_REMINDER_MAX_MS`]
+/// ceiling. The ceiling never shortens an explicitly configured base above
+/// it (the same `base.max(cap)` floor the digest not-ready backoff uses).
+fn idle_reminder_delay_ms(base_ms: i64, bucket: u32) -> i64 {
+    let doublings = bucket.min(IDLE_REMINDER_MAX_BUCKET);
+    let ceiling = IDLE_REMINDER_MAX_MS.max(base_ms);
+    base_ms.saturating_mul(1_i64 << doublings).min(ceiling)
+}
+
+/// One prior idle-drain reminder command read back from the supervisor's
+/// queue, as the bucket schedule sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReminderSent {
+    bucket: u32,
+    created_at_ms: i64,
+}
+
+/// The reminder commands of the current drain episode: keys of this prefix
+/// whose bucket parses, and whose creation is at or after the oldest current
+/// backlog record (`anchor_ms`). The anchor filter ends a bucket sequence
+/// when the backlog turned over (old reminders belong to the resolved
+/// episode), so a fresh backlog starts again at bucket 0 after the base.
+fn reminder_history(supervisor: &Facts, anchor_ms: i64) -> Vec<ReminderSent> {
+    supervisor
+        .dispatched
+        .iter()
+        .filter_map(|sent| {
+            let rest = sent.key.strip_prefix(IDLE_REMINDER_KEY_PREFIX)?;
+            // `<obs_id>-<bucket>`: the last hyphen separates the bucket.
+            let bucket = rest.rsplit_once('-')?.1.parse::<u32>().ok()?;
+            (sent.created_at_ms >= anchor_ms).then_some(ReminderSent {
+                bucket,
+                created_at_ms: sent.created_at_ms,
+            })
+        })
+        .collect()
+}
+
+/// The deterministic idempotency key for `bucket` at the supervisor's
+/// current judgement: the observation event id rotates the key when a new
+/// supervisor turn allows a retry (the digest key uses the same convention),
+/// while the bucket names the backoff step.
+fn reminder_key(supervisor: &Facts, bucket: u32) -> String {
+    let obs_id = supervisor.observation_event_id.unwrap_or(0);
+    format!("{IDLE_REMINDER_KEY_PREFIX}{obs_id}-{bucket}")
+}
+
+/// The reminder text typed into the supervisor's pane. It opens like a
+/// digest so nothing reads it as a person's answer, names the two kinds of
+/// drain work with the real commands, and relays the worker guidance from
+/// [`super::worker::IDLE_DRAIN_GUIDANCE`].
+fn idle_reminder_text(signals: &[DrainSignal], bucket: u32, spawn: &str) -> String {
+    let told = signals
+        .iter()
+        .filter(|signal| matches!(signal, DrainSignal::ToldItem { .. }))
+        .count();
+    let dangling = signals
+        .iter()
+        .filter(|signal| matches!(signal, DrainSignal::DanglingWorker { .. }))
+        .count();
+    let mut text = format!(
+        "{OPENING} idle-drain reminder (backoff bucket {bucket}): you are idle while Spawn's \
+         finish-or-record sweep still has open drain work. This nudge is the default \
+         ({IDLE_REMINDER_ENV}, base {IDLE_REMINDER_DEFAULT_SECS}s with bounded doubling) and \
+         stops as soon as the records reach a terminal state or a durable follow-up."
+    );
+    if told > 0 {
+        let _ = writeln!(
+            text,
+            "\n- {told} unresolved item(s) from earlier digests still hold (reports to review, \
+             tasks or stalls, drift conflicts, failed deliveries/resumes/stops): close each to a \
+             terminal state — `{spawn} task accept --id N --revision R`, `{spawn} task reject \
+             --id N --revision R --note ...`, `{spawn} task cancel --id N`, land the gate, or \
+             write a durable `{spawn} follow-up set --session <session> --key <unique> --in \
+             <ms> --note <what remains and the next step>`."
+        );
+    }
+    if dangling > 0 {
+        let _ = writeln!(
+            text,
+            "\n- {dangling} finished ephemeral worker(s) may still hold worktrees, local branches, \
+             temporary PostgreSQL clusters, subagents or PR/CI watchers: reclaim them through \
+             the sanctioned paths (`{spawn} task cancel --id N` for a task left open; \
+             `{spawn} scratch sweep --apply` reclaims finished workers' build output; remove a \
+             worktree or branch only after its commit is merged or recorded; stop temp database \
+             clusters and subagents you started), or durably record the residue as a follow-up. \
+             Never `rm -rf` a path you did not create and never delete data."
+        );
+    }
+    let _ = writeln!(
+        text,
+        "\nBefore settling at this idle prompt, every opened sub-resource is either reclaimed or \
+         durably recorded. Relay this rule to every worker in its brief or nudge:\n{}",
+        super::worker::IDLE_DRAIN_GUIDANCE
+    );
+    text
+}
+
+/// The pure idle-drain decision over records. `base_ms` is the configured
+/// base delay (`0` disables); `now_ms` is the pass clock (the same clock
+/// [`Reading::due_ms`] is expressed on; every anchor and reminder timestamp is
+/// a database-clock record time, and the schedule is bounded by the cap).
+fn idle_drain_with(
+    supervisor: &Facts,
+    signals: &[DrainSignal],
+    base_ms: i64,
+    now_ms: i64,
+    spawn: &str,
+) -> IdleDrainReminder {
+    if base_ms == 0 || !supervisor_idle(supervisor) || signals.is_empty() {
+        return IdleDrainReminder::Suppressed {};
+    }
+    // The episode is dated by its oldest record; the supervisor's latest
+    // judgement dates the idle moment when no signal carries a time. A time
+    // that cannot be dated is due now, never later (the dispatcher's rule).
+    let anchor_ms = signals
+        .iter()
+        .filter_map(DrainSignal::since_ms)
+        .min()
+        .or(supervisor.observation_at_ms)
+        .unwrap_or(now_ms);
+    let history = reminder_history(supervisor, anchor_ms);
+    let bucket = u32::try_from(history.len())
+        .unwrap_or(u32::MAX)
+        .min(IDLE_REMINDER_MAX_BUCKET);
+    // Bucket 0 waits `base` from the episode anchor; bucket b>=1 waits its
+    // doubled interval from the previous reminder command's record.
+    let due_ms = if history.is_empty() {
+        anchor_ms.saturating_add(idle_reminder_delay_ms(base_ms, 0))
+    } else {
+        let last = history.last().expect("history is non-empty in this branch");
+        last.created_at_ms
+            .saturating_add(idle_reminder_delay_ms(base_ms, bucket))
+    };
+    if now_ms < due_ms {
+        return IdleDrainReminder::Wait { due_ms, bucket };
+    }
+    let next_due_ms =
+        now_ms.saturating_add(idle_reminder_delay_ms(base_ms, bucket.saturating_add(1)));
+    IdleDrainReminder::Due {
+        bucket,
+        key: reminder_key(supervisor, bucket),
+        text: idle_reminder_text(signals, bucket, spawn),
+        next_due_ms,
+    }
+}
+
+/// The reminder order for this pass when the schedule is due, with the
+/// environment-configured base. `None` while suppressed or waiting.
+pub(super) fn idle_drain_order_at(
+    supervisor: &Facts,
+    signals: &[DrainSignal],
+    spawn: &str,
+    now_ms: i64,
+) -> Option<Order> {
+    idle_drain_order_with(supervisor, signals, idle_reminder_base_ms(), spawn, now_ms)
+}
+
+/// [`idle_drain_order_at`] with an explicit base, for deterministic tests.
+fn idle_drain_order_with(
+    supervisor: &Facts,
+    signals: &[DrainSignal],
+    base_ms: i64,
+    spawn: &str,
+    now_ms: i64,
+) -> Option<Order> {
+    match idle_drain_with(supervisor, signals, base_ms, now_ms, spawn) {
+        IdleDrainReminder::Due { key, text, .. } => Some(Order {
+            agent_id: SUPERVISOR_AGENT.to_string(),
+            session_id: SUPERVISOR_SESSION.to_string(),
+            key,
+            action: CommandAction::Input {
+                text,
+                // The reminder is its own keyed channel; it files no
+                // escalation tags (the told set already holds the items).
+                tags: Vec::new(),
+            },
+            task: None,
+        }),
+        IdleDrainReminder::Wait { .. } | IdleDrainReminder::Suppressed {} => None,
+    }
+}
+
+/// The absolute instant the loop should wake for the next reminder bucket:
+/// the waiting bucket's due time, or (when a reminder is due this pass and
+/// the step submits it) the following bucket's due time. `None` when the
+/// reminder is suppressed. This value is merged into [`crate::dispatch::Reading::due_ms`].
+pub(super) fn idle_drain_wake_at(
+    supervisor: &Facts,
+    signals: &[DrainSignal],
+    spawn: &str,
+    now_ms: i64,
+) -> Option<i64> {
+    idle_drain_wake_with(supervisor, signals, idle_reminder_base_ms(), spawn, now_ms)
+}
+
+/// [`idle_drain_wake_at`] with an explicit base, for deterministic tests.
+fn idle_drain_wake_with(
+    supervisor: &Facts,
+    signals: &[DrainSignal],
+    base_ms: i64,
+    spawn: &str,
+    now_ms: i64,
+) -> Option<i64> {
+    match idle_drain_with(supervisor, signals, base_ms, now_ms, spawn) {
+        IdleDrainReminder::Wait { due_ms, .. } => Some(due_ms),
+        IdleDrainReminder::Due { next_due_ms, .. } => Some(next_due_ms),
+        IdleDrainReminder::Suppressed {} => None,
+    }
+}
+
 /// The digest items for `records`, the recovery's final model records that
 /// no delivered digest told yet (`PostgresStore::model_finals`). Each is an
 /// item of the worker's session, id `model-<execution id>`, naming the
@@ -2358,5 +2680,280 @@ mod tests {
             !report_text.contains("first worker report"),
             "coalesced lines render only the latest note: {report_text}"
         );
+    }
+
+    // --- Issue #544: default idle-drain reminder -------------------------
+
+    /// A fixed record-clock origin for the schedule tests.
+    const DRAIN_T0: i64 = 1_000_000_000;
+    /// The explicit base every schedule test uses (the production default).
+    const DRAIN_BASE_MS: i64 = 300_000;
+
+    fn told_signal(since_ms: Option<i64>) -> DrainSignal {
+        DrainSignal::ToldItem { since_ms }
+    }
+
+    fn reminder_sent(bucket: u32, created_at_ms: i64) -> crate::dispatch::Sent {
+        crate::dispatch::Sent {
+            id: Some(i64::from(bucket) + 1),
+            key: format!("{IDLE_REMINDER_KEY_PREFIX}99-{bucket}"),
+            created_at_ms,
+            finished_at_ms: Some(created_at_ms + 5),
+            succeeded: Some(true),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn idle_reminder_waits_base_from_oldest_told_record_then_fires_bucket_zero() {
+        let sup = idle_supervisor_facts(Vec::new());
+        let signals = vec![told_signal(Some(DRAIN_T0))];
+        // One millisecond before the base elapses: Wait names the exact
+        // absolute wake the loop merges into `Reading::due_ms`.
+        let before = DRAIN_T0 + DRAIN_BASE_MS - 1;
+        assert_eq!(
+            idle_drain_with(&sup, &signals, DRAIN_BASE_MS, before, "spawn"),
+            IdleDrainReminder::Wait {
+                due_ms: DRAIN_T0 + DRAIN_BASE_MS,
+                bucket: 0
+            }
+        );
+        assert_eq!(
+            idle_drain_wake_with(&sup, &signals, DRAIN_BASE_MS, "spawn", before),
+            Some(DRAIN_T0 + DRAIN_BASE_MS),
+            "the Wait instant is the Reading::due_ms contribution"
+        );
+        // At the due instant: Due bucket 0 under the facts' observation id.
+        let now = DRAIN_T0 + DRAIN_BASE_MS;
+        let IdleDrainReminder::Due {
+            bucket,
+            key,
+            text,
+            next_due_ms,
+        } = idle_drain_with(&sup, &signals, DRAIN_BASE_MS, now, "spawn")
+        else {
+            panic!("the bucket is due at {now}");
+        };
+        assert_eq!(bucket, 0);
+        assert_eq!(key, "dispatch-idle-reminder-99-0");
+        assert_eq!(next_due_ms, now + 600_000, "bucket 1 doubles the base");
+        assert!(
+            text.starts_with(OPENING),
+            "it reads as a dispatcher input: {text}"
+        );
+        assert!(text.contains("idle-drain reminder"), "{text}");
+        assert!(text.contains("1 unresolved item(s)"), "{text}");
+        for word in [
+            "worktrees",
+            "branches",
+            "PostgreSQL",
+            "subagents",
+            "follow-up",
+        ] {
+            assert!(text.contains(word), "guidance names {word}: {text}");
+        }
+        let order = idle_drain_order_with(&sup, &signals, DRAIN_BASE_MS, "spawn", now)
+            .expect("the due reminder becomes an order");
+        assert_eq!(order.key, key);
+        assert_eq!(order.session_id, SUPERVISOR_SESSION);
+        assert_eq!(order.agent_id, SUPERVISOR_AGENT);
+        assert!(
+            matches!(order.action, CommandAction::Input { ref tags, .. } if tags.is_empty()),
+            "the reminder files no escalation tags"
+        );
+        // The Due pass's wake is the following bucket, after submission.
+        assert_eq!(
+            idle_drain_wake_with(&sup, &signals, DRAIN_BASE_MS, "spawn", now),
+            Some(next_due_ms)
+        );
+    }
+
+    #[test]
+    fn idle_reminder_backoff_doubles_per_bucket_and_caps_cleanly() {
+        let expected: [(u32, i64); 8] = [
+            (0, 300_000),
+            (1, 600_000),
+            (2, 1_200_000),
+            (3, 2_400_000),
+            (4, 3_600_000),
+            (5, 3_600_000),
+            (6, 3_600_000),
+            (7, 3_600_000),
+        ];
+        for (bucket, want) in expected {
+            assert_eq!(
+                idle_reminder_delay_ms(DRAIN_BASE_MS, bucket),
+                want,
+                "bucket {bucket}"
+            );
+        }
+        // A short explicit base doubles from itself; the doubling cap binds
+        // before the 1 h interval ceiling.
+        assert_eq!(idle_reminder_delay_ms(1_000, 0), 1_000);
+        assert_eq!(idle_reminder_delay_ms(1_000, 1), 2_000);
+        assert_eq!(idle_reminder_delay_ms(1_000, 20), 64_000);
+        // An explicit base above the ceiling is honored as the floor.
+        assert_eq!(idle_reminder_delay_ms(7_200_000, 0), 7_200_000);
+        assert_eq!(idle_reminder_delay_ms(7_200_000, 6), 7_200_000);
+    }
+
+    #[test]
+    fn idle_reminder_bucket_advances_from_read_back_commands_and_caps_key() {
+        let signals = vec![told_signal(Some(DRAIN_T0))];
+        // Bucket 0 was sent at the anchor + base (the pass that fired it).
+        let mut dispatched = vec![reminder_sent(0, DRAIN_T0 + DRAIN_BASE_MS)];
+        let sup = idle_supervisor_facts(dispatched.clone());
+        // Bucket 1 waits base*2 after bucket 0's command record.
+        let bucket1_due = DRAIN_T0 + DRAIN_BASE_MS + 600_000;
+        assert_eq!(
+            idle_drain_with(&sup, &signals, DRAIN_BASE_MS, bucket1_due - 1, "spawn"),
+            IdleDrainReminder::Wait {
+                due_ms: bucket1_due,
+                bucket: 1
+            }
+        );
+        let first = idle_drain_order_with(&sup, &signals, DRAIN_BASE_MS, "spawn", bucket1_due)
+            .expect("bucket 1 is due");
+        assert_eq!(first.key, "dispatch-idle-reminder-99-1");
+        dispatched.push(reminder_sent(1, bucket1_due));
+        let mut last_at = bucket1_due;
+        // Walk buckets 2..=6, appending each read-back command at its due.
+        for bucket in 2..=6u32 {
+            let due_at = last_at + idle_reminder_delay_ms(DRAIN_BASE_MS, bucket);
+            let sup = idle_supervisor_facts(dispatched.clone());
+            let order = idle_drain_order_with(&sup, &signals, DRAIN_BASE_MS, "spawn", due_at)
+                .unwrap_or_else(|| panic!("bucket {bucket} must fire at {due_at}"));
+            assert_eq!(
+                order.key,
+                format!("{IDLE_REMINDER_KEY_PREFIX}99-{bucket}"),
+                "bucket {bucket} key"
+            );
+            assert!(
+                idle_drain_order_with(&sup, &signals, DRAIN_BASE_MS, "spawn", due_at - 1).is_none(),
+                "bucket {bucket} waits until its due instant"
+            );
+            dispatched.push(reminder_sent(bucket, due_at));
+            last_at = due_at;
+        }
+        // Seven prior reminders (buckets 0..6): the interval stays at the
+        // clean cap and the key bucket never grows past the cap.
+        let sup = idle_supervisor_facts(dispatched);
+        let capped_due = last_at + IDLE_REMINDER_MAX_MS;
+        assert!(
+            idle_drain_order_with(&sup, &signals, DRAIN_BASE_MS, "spawn", capped_due - 1).is_none()
+        );
+        let capped = idle_drain_order_with(&sup, &signals, DRAIN_BASE_MS, "spawn", capped_due)
+            .expect("the capped bucket keeps firing");
+        assert_eq!(capped.key, "dispatch-idle-reminder-99-6");
+        assert_eq!(
+            idle_drain_wake_with(&sup, &signals, DRAIN_BASE_MS, "spawn", capped_due),
+            Some(capped_due + IDLE_REMINDER_MAX_MS)
+        );
+    }
+
+    #[test]
+    fn idle_reminder_is_suppressed_when_disabled_busy_or_clean() {
+        let signals = vec![told_signal(Some(DRAIN_T0))];
+        let idle = idle_supervisor_facts(Vec::new());
+        // SPAWN_IDLE_REMINDER_SECS=0 disables cleanly, however old the backlog.
+        let overdue = DRAIN_T0 + 10_000_000;
+        assert_eq!(
+            idle_drain_with(&idle, &signals, 0, overdue, "spawn"),
+            IdleDrainReminder::Suppressed {}
+        );
+        assert!(idle_drain_order_with(&idle, &signals, 0, "spawn", overdue).is_none());
+        assert!(idle_drain_wake_with(&idle, &signals, 0, "spawn", overdue).is_none());
+        // A command in flight means the supervisor is busy, not idle.
+        let mut busy = idle_supervisor_facts(Vec::new());
+        busy.open_command = true;
+        assert_eq!(
+            idle_drain_with(&busy, &signals, DRAIN_BASE_MS, overdue, "spawn"),
+            IdleDrainReminder::Suppressed {}
+        );
+        // A non-live supervisor cannot take input.
+        let mut down = idle_supervisor_facts(Vec::new());
+        down.live = false;
+        assert_eq!(
+            idle_drain_with(&down, &signals, DRAIN_BASE_MS, overdue, "spawn"),
+            IdleDrainReminder::Suppressed {}
+        );
+        // No drain signals: a clean fleet gets no reminder and no wake.
+        assert_eq!(
+            idle_drain_with(&idle, &[], DRAIN_BASE_MS, overdue, "spawn"),
+            IdleDrainReminder::Suppressed {}
+        );
+        assert!(idle_drain_wake_with(&idle, &[], DRAIN_BASE_MS, "spawn", overdue).is_none());
+    }
+
+    #[test]
+    fn idle_reminder_config_parse_defaults_zero_and_invalid() {
+        assert_eq!(parse_idle_reminder_base_ms(None), IDLE_REMINDER_DEFAULT_MS);
+        assert_eq!(parse_idle_reminder_base_ms(Some("0")), 0);
+        assert_eq!(parse_idle_reminder_base_ms(Some("60")), 60_000);
+        assert_eq!(parse_idle_reminder_base_ms(Some("  120  ")), 120_000);
+        assert_eq!(
+            parse_idle_reminder_base_ms(Some("soon")),
+            IDLE_REMINDER_DEFAULT_MS,
+            "a non-integer keeps the default"
+        );
+        assert_eq!(
+            parse_idle_reminder_base_ms(Some("-1")),
+            IDLE_REMINDER_DEFAULT_MS,
+            "a negative value keeps the default"
+        );
+        assert_eq!(
+            parse_idle_reminder_base_ms(Some("99999999999999999999999")),
+            IDLE_REMINDER_DEFAULT_MS,
+            "a value that does not parse as i64 keeps the default"
+        );
+        assert_eq!(
+            parse_idle_reminder_base_ms(Some(&i64::MAX.to_string())),
+            i64::MAX,
+            "seconds that parse but overflow the millisecond multiply saturate"
+        );
+    }
+
+    #[test]
+    fn idle_reminder_new_episode_restarts_bucket_after_backlog_turnover() {
+        // The current backlog's oldest record is far newer than an old
+        // episode's reminder: the old commands must not advance this sequence.
+        let signals = vec![told_signal(Some(DRAIN_T0 + 5_000_000))];
+        let sup = idle_supervisor_facts(vec![reminder_sent(3, DRAIN_T0 + 100)]);
+        let now = DRAIN_T0 + 5_000_000 + DRAIN_BASE_MS;
+        let IdleDrainReminder::Due { bucket, key, .. } =
+            idle_drain_with(&sup, &signals, DRAIN_BASE_MS, now, "spawn")
+        else {
+            panic!("a fresh episode fires bucket 0");
+        };
+        assert_eq!(bucket, 0);
+        assert_eq!(key, "dispatch-idle-reminder-99-0");
+    }
+
+    #[test]
+    fn idle_reminder_counts_dangling_workers_and_uses_the_worker_guidance() {
+        let signals = vec![
+            told_signal(Some(DRAIN_T0)),
+            DrainSignal::DanglingWorker {
+                session_id: "session_worker_gone".to_string(),
+                since_ms: Some(DRAIN_T0),
+            },
+        ];
+        let text = idle_reminder_text(&signals, 2, "spawn");
+        assert!(text.starts_with(OPENING));
+        assert!(text.contains("backoff bucket 2"));
+        assert!(text.contains("1 unresolved item(s)"));
+        assert!(text.contains("1 finished ephemeral worker(s)"));
+        assert!(text.contains("scratch sweep --apply"));
+        // The worker-side guidance constant is relayed verbatim.
+        assert!(text.contains(super::super::worker::IDLE_DRAIN_GUIDANCE));
+        for word in [
+            "worktrees",
+            "local branches",
+            "PostgreSQL",
+            "subagents",
+            "follow-up",
+        ] {
+            assert!(text.contains(word), "{word} missing: {text}");
+        }
     }
 }

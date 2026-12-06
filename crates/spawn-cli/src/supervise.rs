@@ -228,6 +228,24 @@ a row, or its source moved outside the gate) waits for the owner, who alone resu
 4. Close the mission when its goal is met: `{spawn} mission close --id N --state done --summary \
 ...` (or `--state dropped`). Work you accepted in a gated mission still lands after `done`; \
 `dropped` lets it go.
+5. Finish or durably record everything you opened before you settle at an idle prompt (the \
+\"有始有终\" rule). A task is not the only thing a run opens: workers create git worktrees and \
+local branches, temporary PostgreSQL clusters and databases, build directories, background \
+subagents, and PR/CI watchers. When work closes — accepted, landed, cancelled or the mission \
+closed — or a worker stops at its prompt, drain that residue in the same turn: reclaim what is \
+safe through Spawn's commands and sweeps (`{spawn} task accept|reject|cancel`, \
+`{spawn} scratch sweep --apply`; remove a worktree or branch only after its commit is merged or \
+recorded; stop a temp database cluster through its own cleanup; end the subagents and watchers \
+you started). Never `rm -rf` a path you did not create and never delete data; deleting data is \
+the owner's grant. What you cannot close now becomes a durable record, never a silent dangling \
+resource: a `{spawn} follow-up set --session <session> --key <unique-key> --in <ms> --note \
+<what remains, where, and the next step>` row, or a `.spawn/follow-ups/` note the collector \
+reads, naming an owner and the next step. Spawn's default idle-drain reminder re-nudges you \
+after `SPAWN_IDLE_REMINDER_SECS` (default 300 s, bounded exponential backoff; `0` disables) \
+while unresolved told items or finished ephemeral workers with residue remain, and it stops the \
+moment the records reach a terminal state or a durable follow-up. Give every worker the same \
+rule in its brief or a nudge: before its final idle prompt it must reclaim or durably record its \
+own worktrees, branches, temp database clusters and subagents.
 
 Self-healing: make main green yourself. Two kinds of red are your closed-loop job, and both run \
 without a human waiting: a `source.main_red` (a check such as `check-tests.sh` fails twice on \
@@ -994,6 +1012,29 @@ mod tests {
             text.contains("its work already on main, renumbered, obsolete"),
             "{text}"
         );
+    }
+
+    /// Issue #544 (context conventions §12 "有始有终"): the charter instructs
+    /// the supervisor to reclaim or durably record every opened sub-resource
+    /// before settling at an idle prompt, names the resource kinds and the
+    /// config knob, and passes the rule to workers.
+    #[test]
+    fn the_charter_orders_finish_or_durable_record_of_opened_resources() {
+        let text = charter("spawn", "mission.md");
+        for phrase in [
+            "Finish or durably record everything you opened before you settle at an idle prompt",
+            "git worktrees and local branches",
+            "temporary PostgreSQL clusters and databases",
+            "background subagents, and PR/CI watchers",
+            "`spawn scratch sweep --apply`",
+            "Never `rm -rf` a path you did not create",
+            "`spawn follow-up set --session <session> --key <unique-key> --in <ms> --note",
+            "`SPAWN_IDLE_REMINDER_SECS` (default 300 s, bounded exponential backoff; `0` disables)",
+            "reclaim or durably record its own worktrees, branches, temp database clusters and \
+             subagents",
+        ] {
+            assert!(text.contains(phrase), "charter missing {phrase:?}:\n{text}");
+        }
     }
 
     /// The monitor retires: the fleet's alerts are Spawn's own records now,
