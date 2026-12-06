@@ -442,6 +442,11 @@ test("FeatureMapView keys truth state by mission so a switch cannot paint stale 
   assert.doesNotMatch(view, /useState<TruthRead \| null>\(null\)/);
   // #378 peek hydration and the abort-safe read/cleanup remain wired.
   assert.match(view, /peekFeatureTruth\(missionId\)/);
-  assert.match(view, /readFeatureTruth\(controller\.signal, missionId\)/);
+  // Scenario 4/5: the view goes through the truth_supported-gated loader so
+  // a non-code mission (Mission #2 Media) never issues the 400 truth fetch;
+  // the supported branch still passes the abort controller to the reader.
+  assert.match(view, /loadMissionTruth\(\s*controller\.signal,/);
+  assert.match(view, /truth_supported !== false/);
+  assert.match(view, /kind: "unsupported"/);
   assert.match(view, /return \(\) => controller\.abort\(\);/);
 });

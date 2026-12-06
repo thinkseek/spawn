@@ -17,8 +17,13 @@
 // - /assets/*: cache first (the build names those by their content hash,
 //   so a name never changes meaning), in a cache of their own holding at
 //   most ASSETS_MAX entries, the oldest evicted first.
-const VERSION = "spawn-shell-v3";
-const ASSETS = "spawn-assets-v3";
+// Bumped to v4 for the scenario feature-map contract (truth_supported /
+// server_build_head) and the build-head update flow: the activate step drops
+// the v3 shell/asset caches so a mixed old-shell/new-backend state cannot
+// survive. The page also calls registration.update() when the backend build
+// head differs from the bundle's injected __SPAWN_BUILD_HEAD__.
+const VERSION = "spawn-shell-v4";
+const ASSETS = "spawn-assets-v4";
 const ASSETS_MAX = 60;
 /** How long a navigation waits for the network before the kept page answers. */
 const NAVIGATION_TIMEOUT_MS = 4500;

@@ -2,7 +2,15 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import App from "./App";
+import { CLIENT_BUILD_HEAD } from "./buildHead.ts";
 import "./index.css";
+
+// Expose the baked build commit for diagnostics and for the feature map's
+// server_build_head comparison (the actual mismatch notice lives in
+// FeatureMapView via buildHead.ts).
+if (typeof document !== "undefined") {
+  document.documentElement.dataset.spawnBuildHead = CLIENT_BUILD_HEAD;
+}
 
 /** The PWA shell (`/sw.js`, embedded in `spawn serve`,
  * crates/spawn-cli/src/serve/pwa.rs): registered once the page has loaded,
@@ -22,6 +30,10 @@ function registerServiceWorker(): void {
     navigator.serviceWorker
       .register("/sw.js", { scope: "/", updateViaCache: "none" })
       .then((registration) => {
+        // Check for a new shell on every load (sw.js is served no-cache); the
+        // feature map additionally forces an update when server_build_head
+        // differs from this bundle's head.
+        void registration.update().catch(() => {});
         document.addEventListener("visibilitychange", () => {
           if (document.visibilityState === "visible") {
             void registration.update().catch(() => {});

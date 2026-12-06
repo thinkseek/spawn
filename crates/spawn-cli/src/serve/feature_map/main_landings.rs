@@ -224,6 +224,14 @@ impl MainLandings {
         }
     }
 
+    /// The release commit the verified landings triple is bound to, when this
+    /// host read a `Read` release. This is the authoritative server build
+    /// head the `/api/features` payload exposes so the PWA can compare its
+    /// cached bundle against the backend it talks to.
+    pub(super) fn build_head(&self) -> Option<&str> {
+        self.read_landings().map(|landings| landings.head.as_str())
+    }
+
     /// What the answer says the map stands on: `state` and only the fields
     /// that state has.
     pub(super) fn json(&self) -> Value {

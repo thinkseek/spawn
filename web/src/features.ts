@@ -323,6 +323,11 @@ export interface FeatureMission {
   backlog_error: string | null;
   source: FeatureSource | null;
   mapping: FeatureMapping;
+  /** Whether this mission maps a readable code feature registry and therefore
+   *  has a `/api/features/truth?mission=<id>` target. `false` for non-code
+   *  objectives-only missions (e.g. Mission #2 Media). Older servers omit the
+   *  field; the normalizer defaults it to `true` (legacy fetch behaviour). */
+  truth_supported: boolean;
   blocker: FeatureBlocker | null;
   shipped_by_deploy: boolean;
   counts: {
@@ -344,8 +349,55 @@ export interface FeatureMap {
   generated_at_ms: number;
   deploy: FeatureDeploy | null;
   live_anchor: FeatureDeploy | null;
+  /** The commit the backend's feature data is bound to (release landings head
+   *  or newest successful deploy head); null when the host knows no build. */
+  server_build_head: string | null;
   missions: FeatureMission[];
   i18n: FeatureMapI18n | null;
+}
+
+/** Closed discriminated model of one mission's feature-map contract. The
+ *  discriminator is the server's `truth_supported` flag: a code-registry
+ *  mission has dependency truth to fetch; a non-code mission (objectives-only,
+ *  like the Media board) has none and the view must not call the truth route
+ *  (which answers 400 `no_features_registry`). */
+export type MissionFeatureModel =
+  | {
+      kind: "code-registry";
+      missionId: number;
+      truthSupported: true;
+      mappingKind: FeatureMapping["kind"];
+    }
+  | {
+      kind: "non-code";
+      missionId: number;
+      truthSupported: false;
+      mappingKind: "objectives";
+    };
+
+/** Project a normalized mission into the closed {@link MissionFeatureModel}.
+ *  A missing/legacy `truth_supported` (older server) is treated as supported
+ *  so the pre-existing truth fetch keeps working. */
+export function missionFeatureModel(
+  mission: Pick<FeatureMission, "id" | "truth_supported" | "mapping"> | null,
+): MissionFeatureModel | null {
+  if (!mission) return null;
+  if (mission.truth_supported === false) {
+    return { kind: "non-code", missionId: mission.id, truthSupported: false, mappingKind: "objectives" };
+  }
+  return {
+    kind: "code-registry",
+    missionId: mission.id,
+    truthSupported: true,
+    mappingKind: mission.mapping.kind,
+  };
+}
+
+/** Whether the `/api/features/truth` enrichment may be fetched for a mission. */
+export function missionTruthSupported(
+  mission: Pick<FeatureMission, "truth_supported"> | null,
+): boolean {
+  return mission?.truth_supported !== false;
 }
 
 function stateOf(value: unknown): FeatureState {
@@ -678,6 +730,9 @@ function normalizeMission(value: unknown): FeatureMission {
       path: optionalText(mapping.path),
       error: optionalText(mapping.error),
     },
+    // New servers always send the bool; older payloads omit it and default
+    // to true so the truth enrichment keeps its legacy fetch behaviour.
+    truth_supported: raw.truth_supported == null ? true : bool(raw.truth_supported),
     blocker: normalizeBlocker(raw.blocker),
     shipped_by_deploy: bool(raw.shipped_by_deploy),
     counts: {
@@ -702,6 +757,7 @@ export function normalizeFeatureMap(value: unknown): FeatureMap {
     generated_at_ms: number(raw.generated_at_ms),
     deploy: normalizeDeploy(raw.deploy),
     live_anchor: normalizeDeploy(raw.live_anchor),
+    server_build_head: optionalText(raw.server_build_head),
     missions: list(raw.missions).map(normalizeMission),
     i18n: normalizeI18n(raw.i18n),
   };

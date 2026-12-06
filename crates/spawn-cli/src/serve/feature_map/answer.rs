@@ -185,6 +185,18 @@ pub(super) fn build_with_owner_landings_and_fallback(
         .iter()
         .map(|mission| mission_row(mission, &facts, fallback))
         .collect();
+    // The commit this backend's feature data is bound to: the verified
+    // release landings head on a snapshot host, else the newest successful
+    // deploy's head on a live host. The web injects its own build head and
+    // prompts a PWA update when the two differ, so a new backend never keeps
+    // serving a stale cached shell.
+    let server_build_head = main.landings.build_head().map(str::to_owned).or_else(|| {
+        live_anchor
+            .get("head")
+            .and_then(Value::as_str)
+            .filter(|head| !head.is_empty())
+            .map(str::to_owned)
+    });
     let mut answer = json!({
         "generated_at_ms": now,
         // The newest deploy of any outcome (the display window), and the
@@ -195,6 +207,7 @@ pub(super) fn build_with_owner_landings_and_fallback(
         // The release-built landings of main the files-only capabilities
         // stand on, or why there are none.
         "main_landings": main.landings.json(),
+        "server_build_head": server_build_head,
         "missions": rows,
     });
     TranslateService::global().enrich_map_response(&mut answer);
@@ -256,6 +269,15 @@ fn mission_row(
 ) -> Value {
     let id = mission["id"].as_i64().unwrap_or_default();
     let (specs, mapping) = specs_for_with_fallback(mission, fallback);
+    // A mission supports the dependency-truth enrichment exactly when its
+    // mapping is a readable code feature registry/file (a configured
+    // `objectives.features`, the main-mirror registry, or the control-plane
+    // registry fallback). A plain objectives mapping — e.g. Mission #2's
+    // non-code Media board, which names no `--features` registry — has no
+    // `/api/features/truth?mission=<id>` target (the route answers 400
+    // `no_features_registry`); the web uses this flag to render the clean
+    // non-code state instead of fetching and showing the red error.
+    let truth_supported = mapping.get("kind").and_then(Value::as_str) == Some("file");
     let mut features: Vec<Value> = specs
         .iter()
         .map(|spec| derive(spec, mission, facts))
@@ -327,6 +349,10 @@ fn mission_row(
                    "url": Value::Null, "title": first_line(text(&mission["text"])),
                    "native": true, "linked": true},
         "mapping": mapping,
+        // Closed-union discriminator for the web's MissionFeatureModel:
+        // false for non-code (objectives-only) missions that have no truth
+        // registry to fetch. Older servers omit it; the web defaults to true.
+        "truth_supported": truth_supported,
         "blocker": blocker,
         "shipped_by_deploy": shipped_by_deploy(mission),
         "counts": counts(&features),

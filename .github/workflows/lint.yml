@@ -1,9 +1,9 @@
 name: Lint
 
-# Fast lint-only gates for every change to main: Rust fmt/clippy, shell/Python
-# hygiene plus credential audits, and web typecheck/contrast/build (test
-# suites run in CR / pr-verify). The documentation checks live in
-# docs-check.yml.
+# Fast lint-only gates for every change to main: Rust fmt/clippy plus the
+# enforced feature-map purity/dependency-truth gate, shell/Python hygiene
+# and credential audits, and web typecheck/node-test/contrast/build. The
+# documentation checks live in docs-check.yml.
 on:
   pull_request:
     branches: [main]
@@ -42,6 +42,14 @@ jobs:
 
       - name: cargo clippy --workspace --all-targets --locked -D warnings
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # The feature-map registry is the single source of truth for the
+      # capability graph: every production import edge must be declared
+      # (or honestly co-owned) and the projection must be cycle-free. This is
+      # the same command the release gates and the /api/features/truth route
+      # build their payload from; it reads the tree only (no database).
+      - name: Feature map purity and dependency-truth enforce gate
+        run: cargo run --bin spawn --locked -- features check --purity enforce --deps enforce
 
   scripts-lint:
     name: Shell, Python and credential checks
@@ -176,6 +184,12 @@ jobs:
 
       - name: TypeScript typecheck (tsc --noEmit)
         run: pnpm --dir web exec tsc --noEmit
+
+      # Node's built-in test runner executes the .ts unit/contract suites
+      # directly (Node 22 type stripping), including the Rust-generated
+      # feature-map contract fixtures under web/test/fixtures/.
+      - name: Web unit and contract tests (node --test)
+        run: pnpm --dir web test
 
       - name: Theme WCAG contrast audit
         run: node web/scripts/contrast.mjs

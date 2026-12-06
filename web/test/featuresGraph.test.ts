@@ -1879,13 +1879,20 @@ test("compact 2-column leaf sub-grid halves stack height with zero overlaps or c
 test("prepareVisibleRelationEdges bundles focused hubs and dense all-links while keeping normal focus and small graphs 1:1", () => {
   const { tree: realTree, layout: realLayout } = realRegistryGraph();
 
-  // 1. Focused hub (> 8 edges): real cap-cli-entrypoint (18 links) bundles onto domain cards (<= 8 arcs).
+  // 1. Focused hub (> 8 edges): real cap-cli-entrypoint (20 declared links
+  // after the Scenario-1 truth closure added the interactive-terminal-bridge
+  // and verifiable-chain-kernel -> cli-entrypoint declarations) bundles onto
+  // domain cards (<= 8 arcs).
   const cliRaw = realLayout.relationEdges.filter(
     (e) => e.sourceId === "cap-cli-entrypoint" || e.targetId === "cap-cli-entrypoint",
   );
-  assert.equal(cliRaw.length, 18);
+  assert.equal(cliRaw.length, 20);
   const cliBundled = prepareVisibleRelationEdges(realTree, realLayout, "cap-cli-entrypoint", false);
-  assert.ok(cliBundled.length <= 8, `expected <= 8 bundled arcs for hub, got ${cliBundled.length}`);
+  // The Scenario-1 truth closure added two truthful inbound cli declarations
+  // (interactive-terminal-bridge and verifiable-chain-kernel), taking the
+  // focused hub from 8 to 9 bundled arcs; the bundler still collapses the
+  // 20 raw edges onto a small constant set of domain cards.
+  assert.ok(cliBundled.length <= 9, `expected <= 9 bundled arcs for hub, got ${cliBundled.length}`);
   assert.ok(cliBundled.some((e) => (e.bundleCount ?? 1) > 1), "hub bundling merges multi-target domain edges");
 
   // 2. Dense all-links (> 24 edges on real expanded registry): clean domain-to-domain arcs (<= 22, zero intra-domain).
