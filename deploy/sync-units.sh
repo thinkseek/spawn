@@ -83,6 +83,15 @@ is_phase2_unit() {
   esac
 }
 
+# Issue #347: the Keep -> Jev relay rotation chain (spawn-jev-relay.path ->
+# spawn-jev-relay-reload.service -> restart spawn-jev-relay.service) is a
+# managed watcher chain. The reload oneshot is a new unit the generic
+# "update only units already installed" rule would leave absent on existing
+# Jev hosts; the chain is activated only on a host that already runs the Jev
+# relay or its path (a go-uds-only host consumes the same Keep id via
+# spawn-node-out and has no Jev relay, so it must not get this path).
+jev_chain_active=0
+
 check_phase2_units_dir() {
   local dir=$1 u conf
   for u in spawn-core.service spawn-node-edge.service spawn-node-gw.service spawn-node-out.service; do
@@ -182,6 +191,37 @@ for dest in "$unit_dir"/spawn-*.d/*.conf; do
 done
 shopt -u nullglob
 
+# Issue #347: complete the Jev Keep-rotation chain on hosts that run the
+# Jev relay. The changed spawn-jev-relay.{service,path} are already synced
+# by the loop above and join $changed for the single daemon-reload; the new
+# spawn-jev-relay-reload.service is absent on existing hosts and the generic
+# absent rule only names it, so install it here (--apply) or report it
+# (--check, which then exits 1 via the changed count). The install happens
+# BEFORE the daemon-reload block below so one reload sees the whole chain.
+if [ -f "$src/spawn-jev-relay.path" ] &&
+   { [ -e "$unit_dir/spawn-jev-relay.service" ] || [ -e "$unit_dir/spawn-jev-relay.path" ]; }; then
+  jev_chain_active=1
+  jev_reload_name=spawn-jev-relay-reload.service
+  jev_reload_src=$src/$jev_reload_name
+  jev_reload_dest=$unit_dir/$jev_reload_name
+  if [ -f "$jev_reload_src" ] && [ ! -e "$jev_reload_dest" ] && [ ! -L "$jev_reload_dest" ]; then
+    if [ "$mode" = --apply ]; then
+      mkdir -p -- "$unit_dir" || { echo "units: could not create $unit_dir" >&2; exit 2; }
+      tmp=$unit_dir/.$jev_reload_name.sync.$$
+      if ! { cp "$jev_reload_src" "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$jev_reload_dest"; }; then
+        rm -f -- "$tmp"
+        echo "units: could not install $jev_reload_dest from $jev_reload_src" >&2
+        exit 2
+      fi
+      say "installed $jev_reload_name"
+      changed+=("$jev_reload_name")
+    else
+      say "missing (keep-relay chain): $jev_reload_name (diff -u $jev_reload_dest $jev_reload_src)"
+      changed+=("$jev_reload_name")
+    fi
+  fi
+fi
+
 if [ "${#changed[@]}" -gt 0 ] && [ "$mode" = --apply ]; then
   systemctl --user daemon-reload
   say "daemon-reload"
@@ -200,6 +240,18 @@ if [ "${#changed[@]}" -gt 0 ] && [ "$mode" = --apply ]; then
     esac
   done
 fi
+
+# Issue #347: deploy enables and starts the Jev Keep watcher so a re-delivery
+# (a rotated key) reaches the restart oneshot and the running relay reloads
+# the new credential. `enable --now` is idempotent: enabling an already
+# enabled path is a no-op and starting an active path leaves it running.
+# Runs only in --apply and only on a host that runs the chain (the gate
+# above sets jev_chain_active); --check changes nothing.
+if [ "$mode" = --apply ] && [ "$jev_chain_active" = 1 ] && [ -f "$src/spawn-jev-relay.path" ]; then
+  systemctl --user enable --now spawn-jev-relay.path
+  say "enabled and started spawn-jev-relay.path (Keep re-delivery restarts spawn-jev-relay.service via spawn-jev-relay-reload.service)"
+fi
+
 verb=differ
 [ "$mode" = --check ] || verb=installed
 say "$unit_dir against $src: $same the same, ${#changed[@]} $verb"

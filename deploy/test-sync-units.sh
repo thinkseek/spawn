@@ -408,6 +408,169 @@ if command -v systemd-analyze >/dev/null 2>&1; then
     bash -c 'systemd-analyze verify "$1" >/dev/null 2>&1' _ "$hc_unit"
 fi
 
+# --- Issue #347: Keep re-delivery -> spawn-jev-relay.path -> reload oneshot
+#     -> restart spawn-jev-relay.service, so a rotated key is actually loaded
+#     by the running relay (a direct path->service start is a no-op while the
+#     relay runs). Covers sync install/enable on a host that already runs
+#     the chain, the host gate (a non-Jev host gets nothing), the unit
+#     contracts and a stateful simulation of the re-delivery/restart. ---
+jev_src=$scratch/jev-src jev_units=$scratch/jev-units jev_bin=$scratch/jev-bin
+mkdir -p "$jev_src" "$jev_units" "$jev_bin"
+cp "$repo_units/spawn-jev-relay.service" "$jev_src/"
+cp "$repo_units/spawn-jev-relay.path" "$jev_src/"
+cp "$repo_units/spawn-jev-relay-reload.service" "$jev_src/"
+# The host's pre-fix state: the old relay service and the old path whose
+# Unit= points at the service directly; the reload oneshot is not installed.
+printf '[Service]\nExecStart=/usr/bin/python3 %%h/.local/share/spawn-rsi/bin/jev-relay.py\nLoadCredential=typesafe.api-key:/run/keep/typesafe.api-key\n' \
+  >"$jev_units/spawn-jev-relay.service"
+printf '[Path]\nPathChanged=/run/keep/typesafe.api-key\nUnit=spawn-jev-relay.service\n' \
+  >"$jev_units/spawn-jev-relay.path"
+# Stateful fake systemctl: logs argv and, for the relay restart used by the
+# reload oneshot, simulates systemd re-copying the delivered credential into
+# the unit's credentials directory at the new start.
+cat >"$jev_bin/systemctl" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$JEV_SYSTEMCTL_LOG"
+case "$*" in
+  *" restart spawn-jev-relay.service"*)
+    if [ -n "${JEV_LOADED_CRED-}" ] && [ -n "${JEV_DELIVERED_CRED-}" ] &&
+       [ -f "$JEV_DELIVERED_CRED" ]; then
+      cp -- "$JEV_DELIVERED_CRED" "$JEV_LOADED_CRED"
+      chmod 600 -- "$JEV_LOADED_CRED" 2>/dev/null || true
+    fi
+    ;;
+esac
+exit 0
+EOF
+chmod 755 "$jev_bin/systemctl"
+jev_log=$scratch/jev-systemctl.log
+rm -f -- "$jev_log"
+status=0
+JEV_SYSTEMCTL_LOG="$jev_log" SYSTEMCTL_LOG="$jev_log" \
+  SPAWN_UNIT_DIR="$jev_units" PATH="$jev_bin:$bin:$PATH" \
+  bash "$script" --apply "$jev_src" >"$scratch/jev-apply.out" 2>&1 || status=$?
+check "JEV #347 sync --apply on a Jev host exits 0 (got $status)" [ "$status" = 0 ]
+check "JEV #347 installs the new spawn-jev-relay-reload.service" \
+  cmp -s "$jev_src/spawn-jev-relay-reload.service" "$jev_units/spawn-jev-relay-reload.service"
+check "JEV #347 updates the path to trigger the reload oneshot" \
+  grep -qxF 'Unit=spawn-jev-relay-reload.service' "$jev_units/spawn-jev-relay.path"
+check "JEV #347 syncs the updated relay service" \
+  cmp -s "$jev_src/spawn-jev-relay.service" "$jev_units/spawn-jev-relay.service"
+check "JEV #347 daemon-reloaded exactly once" \
+  [ "$(grep -cx -- '--user daemon-reload' "$jev_log" 2>/dev/null || true)" = 1 ]
+check "JEV #347 try-restarted the changed path unit" \
+  grep -qxF -- '--user try-restart spawn-jev-relay.path' "$jev_log"
+check "JEV #347 enabled and started the path via enable --now" \
+  grep -qxF -- '--user enable --now spawn-jev-relay.path' "$jev_log"
+check "JEV #347 the apply output says the path is enabled and started" \
+  grep -q "enabled and started spawn-jev-relay.path" "$scratch/jev-apply.out"
+check "JEV #347 the reload oneshot itself is not try-restarted by sync" \
+  bash -c '! grep -q "try-restart spawn-jev-relay-reload.service" "$1"' _ "$jev_log"
+# A second --apply is in sync and still performs the idempotent enable.
+status=0
+JEV_SYSTEMCTL_LOG="$jev_log" SYSTEMCTL_LOG="$jev_log" \
+  SPAWN_UNIT_DIR="$jev_units" PATH="$jev_bin:$bin:$PATH" \
+  bash "$script" --check "$jev_src" >"$scratch/jev-check.out" 2>&1 || status=$?
+check "JEV #347 --check after apply exits 0 (got $status)" [ "$status" = 0 ]
+
+# Host gate: a host with neither the Jev relay service nor its path must not
+# receive the chain (go-uds-only hosts use spawn-node-out for this Keep id).
+jev_other=$scratch/jev-other-units
+mkdir -p "$jev_other"
+rm -f -- "$jev_log"
+status=0
+JEV_SYSTEMCTL_LOG="$jev_log" SYSTEMCTL_LOG="$jev_log" \
+  SPAWN_UNIT_DIR="$jev_other" PATH="$jev_bin:$bin:$PATH" \
+  bash "$script" --apply "$jev_src" >"$scratch/jev-other.out" 2>&1 || status=$?
+check "JEV #347 a non-Jev host sync --apply exits 0 (got $status)" [ "$status" = 0 ]
+check "JEV #347 the reload oneshot is not installed on a non-Jev host" \
+  [ ! -e "$jev_other/spawn-jev-relay-reload.service" ]
+check "JEV #347 the Jev path is not installed on a non-Jev host" \
+  [ ! -e "$jev_other/spawn-jev-relay.path" ]
+check "JEV #347 no systemctl call is made for a non-Jev host" \
+  [ ! -e "$jev_log" ]
+
+# Real-unit contracts the deploy relies on.
+check "JEV #347 repo path triggers the reload oneshot, not the running service" \
+  grep -qxF 'Unit=spawn-jev-relay-reload.service' "$repo_units/spawn-jev-relay.path"
+check "JEV #347 repo path keeps PathChanged on the Keep file and no PathExists" \
+  bash -c 'grep -qxF "PathChanged=/run/keep/typesafe.api-key" "$1" && ! grep -q "^PathExists=" "$1"' \
+  _ "$repo_units/spawn-jev-relay.path"
+check "JEV #347 repo reload unit is a oneshot restarting the relay" \
+  bash -c 'grep -qxF "Type=oneshot" "$1" && grep -qxF "ExecStart=/usr/bin/systemctl --user restart spawn-jev-relay.service" "$1"' \
+  _ "$repo_units/spawn-jev-relay-reload.service"
+check "JEV #347 the reload oneshot has no [Install] (triggered only by the path)" \
+  bash -c '! grep -q "^\[Install\]" "$1"' _ "$repo_units/spawn-jev-relay-reload.service"
+check "JEV #347 repo relay service still loads the Keep credential" \
+  grep -qE '^[[:space:]]*LoadCredential=typesafe\.api-key:/run/keep/typesafe\.api-key[[:space:]]*$' \
+    "$repo_units/spawn-jev-relay.service"
+
+# Stateful re-delivery simulation: the delivered key rotates while the relay
+# holds the old credential copy; the reload oneshot's declared restart command
+# (run here against the fake systemctl) makes the relay re-copy the delivered
+# credential, after which the two SHA-256 digests agree again. The digest
+# comparison itself is covered in scripts/keep/test-credential-health.sh.
+jev_sim=$scratch/jev-sim
+mkdir -p "$jev_sim/keep" "$jev_sim/credentials/spawn-jev-relay.service"
+printf 'old-typesafe-key-bytes-0001\n' >"$jev_sim/keep/typesafe.api-key"
+printf 'old-typesafe-key-bytes-0001\n' >"$jev_sim/credentials/spawn-jev-relay.service/typesafe.api-key"
+chmod 600 "$jev_sim/keep/typesafe.api-key" \
+  "$jev_sim/credentials/spawn-jev-relay.service/typesafe.api-key"
+jev_old_d=$(sha256sum "$jev_sim/keep/typesafe.api-key" | awk '{ print $1 }')
+jev_old_l=$(sha256sum "$jev_sim/credentials/spawn-jev-relay.service/typesafe.api-key" | awk '{ print $1 }')
+check "JEV #347 before rotation delivered and loaded digests agree" \
+  [ "$jev_old_d" = "$jev_old_l" ]
+printf 'new-typesafe-key-bytes-0002-rotated\n' >"$jev_sim/keep/typesafe.api-key"
+chmod 600 "$jev_sim/keep/typesafe.api-key"
+jev_new_d=$(sha256sum "$jev_sim/keep/typesafe.api-key" | awk '{ print $1 }')
+jev_loaded_before=$(sha256sum "$jev_sim/credentials/spawn-jev-relay.service/typesafe.api-key" | awk '{ print $1 }')
+check "JEV #347 a Keep rotation makes delivered and loaded digests differ" \
+  [ "$jev_new_d" != "$jev_loaded_before" ]
+rm -f -- "$jev_log"
+JEV_SYSTEMCTL_LOG="$jev_log" \
+  JEV_DELIVERED_CRED="$jev_sim/keep/typesafe.api-key" \
+  JEV_LOADED_CRED="$jev_sim/credentials/spawn-jev-relay.service/typesafe.api-key" \
+  "$jev_bin/systemctl" --user restart spawn-jev-relay.service
+check "JEV #347 the reload command issues exactly the relay restart" \
+  grep -qxF -- '--user restart spawn-jev-relay.service' "$jev_log"
+jev_loaded_after=$(sha256sum "$jev_sim/credentials/spawn-jev-relay.service/typesafe.api-key" | awk '{ print $1 }')
+check "JEV #347 after the restart the loaded digest equals the delivered digest" \
+  [ "$jev_loaded_after" = "$jev_new_d" ]
+check "JEV #347 the reloaded copy holds the rotated bytes" \
+  grep -q "new-typesafe-key-bytes-0002-rotated" \
+    "$jev_sim/credentials/spawn-jev-relay.service/typesafe.api-key"
+
+# --- Issue #348: the six backup verify/drill units carry the VM backup fixes
+#     moved into the repo: MemoryMax=2G, disk-backed TMPDIR=/data/tmp and the
+#     PG17 client gate as ExecStartPre; the host-local PG bin drop-ins are
+#     listed in the host-local manifest. ---
+pg_gate=%h/.local/share/spawn-rsi/controllers/spawn/deploy/backup/pg-client-check.sh
+for bu in spawn-backup-verify.service spawn-backup-restore-drill.service \
+  spawn-backup-restore-drill-controllers.service spawn-backup-restore-drill-missions.service \
+  spawn-backup-restore-drill-sync.service spawn-backup-restore-drill-transcripts.service; do
+  check "#348 repo $bu has MemoryMax=2G" \
+    grep -qxF 'MemoryMax=2G' "$repo_units/$bu"
+  check "#348 repo $bu sets TMPDIR=/data/tmp off the /tmp tmpfs" \
+    grep -qxF 'Environment=TMPDIR=/data/tmp' "$repo_units/$bu"
+  check "#348 repo $bu runs the PG client version gate as ExecStartPre" \
+    grep -qF "ExecStartPre=$pg_gate" "$repo_units/$bu"
+  check "#348 repo $bu keeps the 78/243 no-retry guard" has_restart_guard "$repo_units/$bu"
+done
+for pg_dropin in \
+  spawn-backup-verify.service.d/50-pg17-client.conf \
+  spawn-backup-restore-drill.service.d/50-pg17-client.conf \
+  spawn-backup-restore-drill-controllers.service.d/50-pg17-client.conf \
+  spawn-backup-restore-drill-missions.service.d/50-pg17-client.conf \
+  spawn-backup-restore-drill-sync.service.d/50-pg17-client.conf \
+  spawn-backup-restore-drill-transcripts.service.d/50-pg17-client.conf; do
+  check "#348 host-local lists $pg_dropin" \
+    bash -c 'sed -e "s/#.*//" "$1" | awk "NF { print \$1 }" | grep -qxF -- "$2"' \
+    _ "$repo_units/host-local" "$pg_dropin"
+done
+check "#348 the PG gate script is a regular executable" \
+  bash -c '[ -f "$1/deploy/backup/pg-client-check.sh" ] && [ ! -L "$1/deploy/backup/pg-client-check.sh" ] && [ -x "$1/deploy/backup/pg-client-check.sh" ]' \
+  _ "$here"
+
 echo "sync-units: $passed passed, $failures failed"
 [ "$failures" = 0 ] && echo "sync-units: all cases pass"
 [ "$failures" = 0 ]

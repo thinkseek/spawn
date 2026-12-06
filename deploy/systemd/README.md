@@ -16,7 +16,7 @@ main, changes nothing live until that commit is gated and deployed.
 | `spawn-hc` | `spawn-hc serve`: the Herdr terminal host (herdr-core) owning `%t/herdr-core/default.sock` and the agents' live PTYs; the Go `spawn-node` config's `herdr_socket` and the controller's terminal client connect here. Its own user unit/cgroup is independent of `spawn-loop`/`spawn-node`, so restarting those never signals agent panes; `KillMode=process` plus the holder/adoption protocol survives a core restart | never (`Restart=always`) |
 | `spawn-integrate` | `spawn integrate`: lands gated missions' work through the controller's `scripts/rsi/gate.sh` (below), assigns objective tasks (RSI is an objective mission) | never; a halt is per mission, cleared by `spawn mission resume` |
 | `spawn-serve` | `spawn serve`: UI and API, read as `spawn_reader`, and human/UI writes as `spawn_human` across the 9 canonical POST routes (7 `spawn_human_*` writes under `/api/sessions/<id>/*`, `/api/missions/<id>/resume`, `/api/master/message`, `/api/approvals/<session_id>/act` plus `/api/features/scan` and `/api/features/associate`) and out-of-table `/api/agents*` and `/api/auth/*` endpoints ([docs/api.md](../../docs/api.md)); the UI is the build `deploy.sh` installs in `~/.local/share/spawn-rsi/web` (`SPAWN_WEB_DIR`), on `SPAWN_SERVE_ADDRESS` (default `127.0.0.1:8787`). Off loopback (e.g. `0.0.0.0:8787` for the LAN) it refuses to start without `SPAWN_SERVE_TOKEN`; open the UI once as `http://<host>:8787/?token=<token>` | never; without the token it exits and restarts every 3 s |
-| `spawn-jev-relay` (and `.path`) | `scripts/jev-relay.py` on 127.0.0.1:8790, holding the API key (Keep's `/run/keep/typesafe.api-key`, by `LoadCredential`; objective 201). Without the file (after a reboot, until Keep delivers again) it fails with 243 and stays stopped; `spawn-jev-relay.path` starts it when Keep writes the file | never; stopped while the key file is absent or empty, until Keep writes it |
+| `spawn-jev-relay` (and `.path`, `spawn-jev-relay-reload.service`) | `scripts/jev-relay.py` on 127.0.0.1:8790, holding the API key (Keep's `/run/keep/typesafe.api-key`, by `LoadCredential`; objective 201). Without the file (after a reboot, until Keep delivers again) it fails with 243 and stays stopped. `spawn-jev-relay.path` watches the delivery and triggers `spawn-jev-relay-reload.service`, a oneshot running `systemctl --user restart spawn-jev-relay.service` (issue #347): a direct path→service start is a no-op while the relay runs, so the restart chain is what loads a rotated key; it also starts the relay on first delivery. `sync-units.sh --apply` installs the chain on a host that already runs the relay/path and runs `systemctl --user enable --now spawn-jev-relay.path` | never; stopped while the key file is absent or empty, until Keep writes it |
 | `spawn-model-relay` (and `.path` staged) | `scripts/model-relay.py` on 127.0.0.1:8791 (`GET /healthz` -> `{"ok":true}`): the engines' model calls, `deepseek-*` to DeepSeek with `DEEPSEEK_API_KEY` (dual-mode ready for Keep `$CREDENTIALS_DIRECTORY/deepseek.api-key`, exit `78` fail-closed; currently still fed by `~/.config/spawn/model-relay.env`, 0600, until operator Wave K1 cutover), everything else to the gateway of `~/.claude/settings.json` with the engine's own auth ([fleet-architecture.md §3.3](../../docs/fleet-architecture.md#33-engine-models)) | never; the unit already ships `RestartPreventExitStatus=78 243` at `spawn-model-relay.service:19` (the order of the two statuses is immaterial; the `:18` comment names the Keep LoadCredential missing/invalid case), so the fail-closed exit `78` and the env-file exit `243` already prevent a restart loop today. There is no active `LoadCredential=` directive yet (only the `:8` comment naming it); the pending Wave K1 step is the cutover from the current `EnvironmentFile=%h/.config/spawn/model-relay.env` (`:9`) to `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key`, tracked in the Keep matrix below |
 | `spawn-node-gateway` | `spawn-node-gateway` on `SPAWN_NODE_GATEWAY_LISTEN` (default 127.0.0.1:18096): the signed HTTP front of the node ledger for spawn-node v1 ([node-protocol-v1.md](../../docs/node-protocol-v1.md)), logged in as the restricted `spawn_node_gateway` login from `~/.config/spawn/node-gateway.env` (0600), never `spawn.env`; installed by hand (below) | never (`Restart=always`) |
 | `spawn-core` | **Phase 2 opt-in** (`SPAWN_DEPLOY_EDGE_MODE=go-uds`): `spawn serve --ipc --ipc-sock %t/spawn/core.sock`, the local UDS IPC control core with zero direct TCP edge exposure ([spawn-ipc-v1.md](../../docs/spawn-ipc-v1.md)) | never (`Restart=always`) |
@@ -31,7 +31,7 @@ main, changes nothing live until that commit is gated and deployed.
 | `spawn-agent-presence` (`.timer`), `spawn-agent-presence-upload` (`.timer`) | `observe3` fleet presence exporter (every 15 s) and opt-in outbound HTTPS uploader (off unless enabled; [observe3-agent-presence.md](../../docs/observe3-agent-presence.md), [observe3-presence-upload.md](../../docs/observe3-presence-upload.md)) | oneshot, every 15 s |
 | `spawn-nightly@<source>` (`.timer`) | `scripts/rsi/nightly.sh <source>` from the controller: the scenarios in `rsi/scenarios/nightly/` (moved out of the gate), each judged by the gate on live `main` against itself, alone on a held host; the fact file `$SPAWN_WORKSPACE_ROOT/nightly/<source>.json` (green, red, flaky or skipped) and one `nightly_red` alert per red (below) | oneshot, daily at 02:30 + up to 10 min |
 | `spawn-nightly-stale@<source>` (`.timer`) | `scripts/rsi/nightly.sh --stale <source>`: whether the nightly covers anything (two skipped runs in a row, no fact younger than 26 h, or none though its timer fired: one `nightly_stale` alert); no run, no gate | oneshot, hourly |
-| `spawn-credential-health` (`.timer`) | `scripts/keep/credential-health.sh` from the controller, every 5 minutes, for each row of `scripts/keep/credentials.manifest` (today one: `typesafe.api-key`): Keep's `/run/keep/<id>` is present (after a 15-minute boot grace), loaded by its unit (`spawn-jev-relay`; not newer than its start), the unit is up, its newest relayed calls are not refused (401/403) or failing (3 non-200), and no legacy env file (`typesafe.env`), `EnvironmentFile=` naming it or `Environment=` setting its keys is back in any `spawn-*` unit or drop-in. One owner alert per row and fault class (kind `credential_health`, subject the id), cleared when it ends; it opens no credential. With `CH_DEPLOY_SYSTEMD_DIR` set (the unit sets none) it also compares the installed `spawn-*` units with that folder (`unit_drift`) | oneshot, every 5 min (first 5 min after boot) |
+| `spawn-credential-health` (`.timer`) | `scripts/keep/credential-health.sh` from the controller, every 5 minutes, for each row of `scripts/keep/credentials.manifest` (today one: `typesafe.api-key`): Keep's `/run/keep/<id>` is present (after a 15-minute boot grace), and its SHA-256 matches the copy the active unit loaded at its start in the user credentials directory (`/run/user/<uid>/credentials/<unit>/<id>`; issue #347 — a digest mismatch is `not_loaded`, a same-bytes rewrite with a new mtime is healthy, and the mtime rule remains only as a fallback when the loaded copy is not visible), the unit is up, its newest relayed calls are not refused (401/403) or failing (3 non-200), and no legacy env file (`typesafe.env`), `EnvironmentFile=` naming it or `Environment=` setting its keys is back in any `spawn-*` unit or drop-in. One owner alert per row and fault class (kind `credential_health`, subject the id), cleared when it ends; the check hashes credential bytes but never prints or records their contents (only short digest prefixes). With `CH_DEPLOY_SYSTEMD_DIR` set (the unit sets none) it also compares the installed `spawn-*` units with that folder (`unit_drift`) | oneshot, every 5 min (first 5 min after boot) |
 | `spawn-deploy-on-landing` (`.timer`) | `deploy/on-landing.sh` from the controller (#54): deploys what the fleet landed on the Spawn source, `deploy.sh --main` from its own checkout of main, once the store holds a gate-accepted landing of it, after a quiet spell (at the latest a max wait), never while the source is held, a deploy is pending or running, or the nightly is red (below) | oneshot, a minute after the last tick |
 | `spawn-upgrade-watchdog` (`.timer`) | `ops/upgrade-watchdog.sh` (installed alongside `ops/self-upgrade.sh` outside `current/`): independent external rollback watchdog (`deploy/upgrade-watchdog.sh`), transitions `status` to `superseded` if an external deploy replaces managed symlinks, otherwise monitors `upgrade-state.json` during an active post-upgrade window, probes units (`ActiveState=active`, `SubState=running`, `NRestarts==0`) and control-plane HTTP endpoints without invoking `bin/spawn`, atomically flips `current -> previous` at `--failure-threshold` (`3` by default), and debounces once `status` leaves `active` | oneshot, every 30 s after completion |
 | `spawn-maintenance` (`.timer`) | `scripts/maintenance.sh` from the controller: the gate's leftover scratch (`$TMPDIR/spawn-gate.XXXXXX` whose gate is gone, by the pid, start time and boot the gate recorded in it; never a running gate's, whatever its age), deploy.sh's dumps in the backups directory beyond the newest 5, and a VACUUM (ANALYZE) of the test databases' own catalogs, the fleet's and the gates' shared spawn_test (`scripts/vacuum-catalogs.sh`, P21: refused on the live database's port or name, left alone while another session is connected, drops no schema; `--url-var SPAWN_TEST_DATABASE_URL --full`, a dry run unless `--apply`, is the one-time rewrite that gives a leak's room back, run by hand at a quiet moment, never on the timer); nothing Spawn did not create ([docs/storage.md](../../docs/storage.md#disk-room)) | oneshot, hourly |
@@ -96,6 +96,52 @@ the credential-free surface and the `SUN_PATH` length, and runs
 
 Install: copy to `~/.config/systemd/user/`, then
 `systemctl --user daemon-reload && systemctl --user enable --now spawn-loop spawn-hc spawn-integrate spawn-serve spawn-jev-relay spawn-jev-relay.path spawn-model-relay`.
+
+### Keep rotation: the Jev relay reload chain (#347)
+
+Keep delivers (and rotates) `typesafe.api-key` to `/run/keep/typesafe.api-key`;
+`spawn-jev-relay.service` loads it with `LoadCredential=` at process start,
+so a running relay keeps the start-time copy until it is restarted. The chain
+that closes the rotation gap is three units:
+
+1. `spawn-jev-relay.path` watches `PathChanged=/run/keep/typesafe.api-key`
+   (PathChanged only, never PathExists, for the reasons in its comments);
+2. it triggers `spawn-jev-relay-reload.service`, a `Type=oneshot` with
+   `ExecStart=/usr/bin/systemctl --user restart spawn-jev-relay.service`;
+3. the restarted relay re-runs `LoadCredential` and reads the new key.
+
+The reload indirection is the fix: pointing the path directly at the relay
+service only *starts* it, and systemd turns a start of an already-active
+service into a no-op, so the old path did nothing for a rotation while the
+relay ran. The same restart starts the relay on the first delivery after a
+boot when it is stopped/failed with 243. The reload unit has no `[Install]`
+section: it is triggered only by the path and must not be enabled.
+`deploy/sync-units.sh --apply` installs the chain on a host that already has
+the relay service or its path (a go-uds-only host consumes the same Keep id
+via `spawn-node-out` and is deliberately left without the Jev chain) and runs
+`systemctl --user enable --now spawn-jev-relay.path`; the behavior and the
+stateful re-delivery simulation are pinned in `deploy/test-sync-units.sh`
+(the `JEV #347` cases). `scripts/keep/credential-health.sh`'s `not_loaded`
+class now compares the delivered file's SHA-256 with the copy in
+`/run/user/<uid>/credentials/spawn-jev-relay.service/typesafe.api-key`
+(`CH_CREDENTIALS_ROOT` overrides the root for tests), so a rotated-but-not-
+reloaded key alerts on digest mismatch instead of the old mtime heuristic
+(which remains only as a fallback when the loaded copy is unreadable).
+
+### Backup verify/drill runtime contract (#348)
+
+The six `spawn-backup-verify` / `spawn-backup-restore-drill*` units run
+`deploy/backup/pg-client-check.sh` as `ExecStartPre`, require a PostgreSQL
+client major `>= 17` (PG17 client compatibility; `SPAWN_BACKUP_PG_MIN_MAJOR`
+overrides), set `Environment=TMPDIR=/data/tmp` to keep scratch off the
+RAM-backed `/tmp` tmpfs, and carry `MemoryMax=2G` (from `1G`). A non-standard
+PG17 client path is a host-local drop-in setting
+`SPAWN_BACKUP_PG_BIN=<pg17-bin-dir>`; the six conventional
+`spawn-backup-*.service.d/50-pg17-client.conf` names are listed in
+`host-local`. Full details and the manual recipe are in
+[deploy/backup/README.md](../backup/README.md#unit-runtime-contract-pg17-client-gate-disk-scratch-and-memory-issue-348);
+the gate's truth table is `deploy/backup/test-pg-client-check.sh` and the
+unit contracts are pinned in `deploy/test-sync-units.sh` (the `#348` cases).
 
 ### Installed units follow the deployed commit
 

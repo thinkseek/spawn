@@ -210,8 +210,13 @@ for asset_platform in sorted(expected_platforms):
             raise SystemExit(f"gate-fetch: {asset_tool}/{asset_platform} sha256 must be 64 lowercase hex characters")
         if len(set(digest)) == 1:
             raise SystemExit(f"gate-fetch: {asset_tool}/{asset_platform} sha256 is a placeholder")
-        if type(size) is not int or size <= 0:
-            raise SystemExit(f"gate-fetch: {asset_tool}/{asset_platform} size must be a positive integer")
+        # The closed-domain manifest is shared with the Rust pin parser, whose
+        # size field is u64: reject Python arbitrary-precision integers above
+        # u64::MAX here so the two validators accept exactly the same domain
+        # (issue #534 round-3 parity item 2).
+        u64_max = (1 << 64) - 1
+        if type(size) is not int or size <= 0 or size > u64_max:
+            raise SystemExit(f"gate-fetch: {asset_tool}/{asset_platform} size must be a positive integer no larger than u64::MAX ({u64_max})")
         if digest in seen_digests:
             raise SystemExit("gate-fetch: release assets must not share a SHA-256 digest")
         seen_digests.add(digest)
@@ -264,8 +269,63 @@ file_matches() {
     [ "$match_sum" = "$expected_sha" ]
 }
 
+# verify_file_fd <path> <expected-size> <expected-sha>: the --verify-file
+# path hardened against symlink swaps and TOCTOU between the type/size/hash
+# checks (issue #534). The path is opened exactly ONCE with O_NOFOLLOW (so a
+# symlinked final component fails the open with ELOOP instead of being
+# followed), the descriptor is fstat'd to prove a regular file, and the byte
+# count and SHA-256 are computed by reading that SAME descriptor to EOF.
+# The size compared is the count actually read from the opened inode, so a
+# concurrent append/truncate cannot split the checks across two path opens.
+# File contents are never printed; only a non-zero status / a stderr reason.
+verify_file_fd() {
+    python3 -I - "$1" "$2" "$3" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+
+path, expected_size_s, expected_sha = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    expected_size = int(expected_size_s, 10)
+except ValueError:
+    raise SystemExit("gate-fetch: internal error: expected size is not an integer")
+if expected_size < 0:
+    raise SystemExit("gate-fetch: internal error: expected size is negative")
+
+flags = os.O_RDONLY | os.O_NOFOLLOW
+if hasattr(os, "O_CLOEXEC"):
+    flags |= os.O_CLOEXEC
+try:
+    fd = os.open(path, flags)
+except OSError as exc:
+    raise SystemExit(f"gate-fetch: cannot open verify file {path} with O_NOFOLLOW: {exc}")
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"gate-fetch: verify target {path} is not a regular file")
+    digest = hashlib.sha256()
+    total = 0
+    while True:
+        chunk = os.read(fd, 1024 * 1024)
+        if not chunk:
+            break
+        digest.update(chunk)
+        total += len(chunk)
+    if total != expected_size:
+        raise SystemExit(
+            f"gate-fetch: verify file {path} is {total} bytes but the pin names {expected_size}"
+        )
+    actual_sha = digest.hexdigest()
+    if actual_sha != expected_sha:
+        raise SystemExit(f"gate-fetch: verify file {path} SHA-256 does not match the pinned digest")
+finally:
+    os.close(fd)
+PY
+}
+
 if [ "$mode" = verify ]; then
-    file_matches "$verify_path" ||
+    verify_file_fd "$verify_path" "$expected_size" "$expected_sha" ||
         fail "$tool file does not match the pinned size and SHA-256: $verify_path"
     exit 0
 fi

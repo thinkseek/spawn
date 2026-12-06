@@ -4,6 +4,9 @@ After=spawn-backup-bundle.service spawn-backup-restore-drill-missions.service
 
 [Service]
 Type=oneshot
+# Issue #348: PG client major >= 17 gate before the drill (the rebuilt
+# commit's database checks use the PG client toolchain); exit 2 is no-retry.
+ExecStartPre=%h/.local/share/spawn-rsi/controllers/spawn/deploy/backup/pg-client-check.sh
 # --only controllers: from each bundle only manifest.json and repos/* are
 # unpacked, as --only missions does; the controllers and the live sources are
 # only read, never written. Exit 0 every controller passed (what U1 reads),
@@ -14,6 +17,8 @@ Environment=SPAWN_WORKSPACE_ROOT=%h/.local/share/spawn-rsi/ws
 Environment=SPAWN_LIVE=%h/.local/share/spawn-rsi
 Environment=PATH=%h/.local/share/spawn-rsi/bin:/usr/local/bin:/usr/bin:/bin
 Environment=no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
+# Issue #348: scratch stays on disk-backed /data/tmp, off the /tmp tmpfs.
+Environment=TMPDIR=/data/tmp
 # The scratch directory is made under /data/tmp (never under $HOME,
 # $SPAWN_LIVE or the workspace root); a run killed part way leaves it, named
 # spawn-restore-drill-*.
@@ -21,6 +26,8 @@ Restart=on-failure
 RestartSec=1h
 RestartPreventExitStatus=1 2 78 243
 TimeoutStartSec=1h
-MemoryMax=1G
+# Issue #348: MemoryMax 1G -> 2G (2026-11-30 VM fix) for the PG17 client
+# and the bundle unpack/git working set.
+MemoryMax=2G
 Nice=15
 IOSchedulingClass=idle

@@ -107,6 +107,17 @@
 # makes both build and update fail with empty stdout and pin/build
 # diagnostics while the live symlink and the blocker file are unchanged.
 #
+# R10 regressions (issue #534): every build writes a versioned
+# .controller-slots record of the expected slot set with each installed
+# slot's size and full SHA-256 (header + commit + labeled TSV records; the
+# 4-arg build records the empty set). verify enforces presence, strict
+# non-symlink type, size and digest against the record in both directions
+# (a recorded slot missing/tampered or the manifest falsified fails closed),
+# the reuse/complete predicate rejects a tampered generation and publishes a
+# fresh content-addressed one instead, an archive-supplied
+# .controller-slots is refused, and a markerless pre-#534 generation keeps
+# the historical verify behavior and output.
+#
 # TEST_CONTROLLER_SCRIPT=<path> runs that script instead of the checkout's.
 set -euo pipefail
 
@@ -1984,6 +1995,239 @@ check "R9#3 the .pins blocker remains the regular file with its bytes" \
   _ "$dir/.pins"
 check "R9#3 the failed reuse build leaves no staging temp" \
   [ -z "$(find "$dir" -maxdepth 1 -name ".r9pins-$R9PINS.tmp.*" -print -quit)" ]
+
+# --- R10: issue #534 build-time controller slot manifest (.controller-slots)
+#     records the expected slot set with size + SHA-256; verify enforces
+#     presence/digest in both directions and the reuse/complete predicate
+#     rejects a tampered generation; markerless pre-#534 generations keep
+#     the historical verify behavior. ---
+echo "== R10: build-time slot digest metadata, verify and reuse enforcement"
+# R9#3 leaves $dir/.pins as a regular-file blocker to prove write_pin failure
+# propagation; R10 builds real generations again, so restore the pins dir.
+rm -f -- "$dir/.pins"
+mkdir -p -- "$dir/.pins"
+r10root=$scratch/r10
+r10src=$r10root/src
+mkdir -p "$r10src/rsi/scenarios"
+git init -q "$r10src"
+r10_commit() { # r10_commit <src> <label> -> full sha
+  local src=$1 label=$2
+  mkdir -p "$src/rsi/scenarios"
+  echo "$label" >"$src/rsi/scenarios/which"
+  git -C "$src" add -A
+  git -C "$src" -c user.name=t -c user.email=t@t commit -q -m "$label"
+  git -C "$src" rev-parse HEAD
+}
+R10A=$(r10_commit "$r10src" R10-A)
+r10leg=$r10root/leg-gate
+r10x86=$r10root/x86-gate
+r10arm=$r10root/arm-gate
+printf '#!/bin/sh\nprintf "r10-legacy-marker\\n"\n' >"$r10leg"
+printf '#!/bin/sh\nprintf "r10-x86-marker\\n"\n' >"$r10x86"
+printf '#!/bin/sh\nprintf "r10-arm-marker\\n"\n' >"$r10arm"
+chmod 0755 "$r10leg" "$r10x86" "$r10arm"
+r10_leg_sha=$(sha256sum "$r10leg" | awk '{ print $1 }')
+r10_x86_sha=$(sha256sum "$r10x86" | awk '{ print $1 }')
+r10_arm_sha=$(sha256sum "$r10arm" | awk '{ print $1 }')
+r10_leg_size=$(stat -c %s "$r10leg")
+r10_x86_size=$(stat -c %s "$r10x86")
+r10_arm_size=$(stat -c %s "$r10arm")
+# The composite gate-set suffix the dual build's content-addressed name uses.
+r10_gate8=$(
+  {
+    printf 'spawn-controller-gate-set-v1\n'
+    printf 'legacy\tbin/spawn-gate\t%s\t%s\n' "$r10_leg_size" "$r10_leg_sha"
+    printf 'x86_64\tbin/spawn-gate-linux-x86_64\t%s\t%s\n' "$r10_x86_size" "$r10_x86_sha"
+    printf 'aarch64\tbin/spawn-gate-linux-aarch64\t%s\t%s\n' "$r10_arm_size" "$r10_arm_sha"
+  } | sha256sum | awk '{ print substr($1,1,8) }'
+)
+
+# R10.1: a dual-arch build publishes the manifest with the exact records.
+r10dual=$dir/r10dual-$R10A
+set +e
+r10_out=$(ctl build r10dual "$r10src/.git" "$R10A" "" "$r10leg" \
+  --gate-linux-x86_64 "$r10x86" --gate-linux-aarch64 "$r10arm" \
+  2>"$scratch/r10-build.err")
+r10_build_st=$?
+set -e
+check "R10.1 dual build rc0 and publishes the plain primary" \
+  bash -c 'st=$1; out=$2; want=$3; [ "$st" -eq 0 ] && [ "$out" = "$want" ]' \
+  _ "$r10_build_st" "$r10_out" "$r10dual"
+check "R10.1 .controller-slots is a regular file" \
+  bash -c '[ -f "$1" ] && [ ! -L "$1" ]' _ "$r10dual/.controller-slots"
+check "R10.1 manifest header is the v1 record" \
+  grep -qxF 'spawn-controller-slots-v1' "$r10dual/.controller-slots"
+check "R10.1 manifest second line names the commit" \
+  [ "$(sed -n '2p' "$r10dual/.controller-slots")" = "$R10A" ]
+check "R10.1 manifest records the legacy size and SHA-256" \
+  grep -qF $'legacy\tbin/spawn-gate\t'"$r10_leg_size"$'\t'"$r10_leg_sha" \
+    "$r10dual/.controller-slots"
+check "R10.1 manifest records the x86_64 size and SHA-256" \
+  grep -qF $'x86_64\tbin/spawn-gate-linux-x86_64\t'"$r10_x86_size"$'\t'"$r10_x86_sha" \
+    "$r10dual/.controller-slots"
+check "R10.1 manifest records the aarch64 size and SHA-256" \
+  grep -qF $'aarch64\tbin/spawn-gate-linux-aarch64\t'"$r10_arm_size"$'\t'"$r10_arm_sha" \
+    "$r10dual/.controller-slots"
+check "R10.1 manifest has exactly the header, commit and three records" \
+  [ "$(wc -l <"$r10dual/.controller-slots")" = 5 ]
+
+# R10.2: verify compares against the record and prints the same fields.
+ctl activate r10dual "$r10dual" >"$scratch/r10-activate.out" 2>&1
+set +e
+ctl verify r10dual >"$scratch/r10-verify.out" 2>"$scratch/r10-verify.err"
+r10v_st=$?
+set -e
+check "R10.2 verify rc0 on the manifest-backed dual generation" [ "$r10v_st" -eq 0 ]
+check "R10.2 verify reports the recorded legacy digest" \
+  grep -q "gate-sha256=$r10_leg_sha" "$scratch/r10-verify.out"
+check "R10.2 verify reports the recorded x86_64 digest" \
+  grep -q "gate-linux-x86_64-sha256=$r10_x86_sha" "$scratch/r10-verify.out"
+check "R10.2 verify reports the recorded aarch64 digest" \
+  grep -q "gate-linux-aarch64-sha256=$r10_arm_sha" "$scratch/r10-verify.out"
+
+# R10.3: a legacy-only build writes a one-record manifest; verify stays green
+# with the historical gate-sha256 field.
+r10leg_gen=$dir/r10leg-$R10A
+ctl build r10leg "$r10src/.git" "$R10A" "" "$r10leg" \
+  >"$scratch/r10-leg-build.out" 2>"$scratch/r10-leg-build.err"
+check "R10.3 legacy-only manifest has header+commit+one record (3 lines)" \
+  [ "$(wc -l <"$r10leg_gen/.controller-slots")" = 3 ]
+check "R10.3 legacy manifest records only bin/spawn-gate" \
+  bash -c 'm=$1; grep -q "^legacy	bin/spawn-gate	" "$m" && ! grep -q "spawn-gate-linux" "$m"' \
+  _ "$r10leg_gen/.controller-slots"
+ctl activate r10leg "$r10leg_gen" >/dev/null 2>&1
+set +e
+ctl verify r10leg >"$scratch/r10-leg-verify.out" 2>"$scratch/r10-leg-verify.err"
+r10legv_st=$?
+set -e
+check "R10.3 legacy-only manifest verify rc0" [ "$r10legv_st" -eq 0 ]
+check "R10.3 legacy verify keeps the gate-sha256 line" \
+  grep -q "gate-sha256=$r10_leg_sha" "$scratch/r10-leg-verify.out"
+
+# R10.4: the 4-arg (no gate) build records the empty slot set and verify
+# prints the historical 4-arg note.
+r10none_gen=$dir/r10none-$R10A
+ctl build r10none "$r10src/.git" "$R10A" "" \
+  >"$scratch/r10-none-build.out" 2>"$scratch/r10-none-build.err"
+check "R10.4 empty-set manifest has only header and commit (2 lines)" \
+  [ "$(wc -l <"$r10none_gen/.controller-slots")" = 2 ]
+ctl activate r10none "$r10none_gen" >/dev/null 2>&1
+set +e
+ctl verify r10none >"$scratch/r10-none-verify.out" 2>"$scratch/r10-none-verify.err"
+r10nonev_st=$?
+set -e
+check "R10.4 no-gate generation verify rc0" [ "$r10nonev_st" -eq 0 ]
+check "R10.4 verify prints the 4-arg build-form note" \
+  grep -q "(no bin/spawn-gate: 4-arg build form)" "$scratch/r10-none-verify.out"
+
+# R10.5: mutating a recorded slot's bytes makes verify fail against the
+# build-time record (size/digest), naming the record.
+chmod u+w "$r10dual/bin/spawn-gate-linux-aarch64"
+printf 'r10-tampered-arm-bytes\n' >>"$r10dual/bin/spawn-gate-linux-aarch64"
+set +e
+ctl verify r10dual >"$scratch/r10-tamper-verify.out" 2>"$scratch/r10-tamper-verify.err"
+r10tamper_st=$?
+set -e
+check "R10.5 a byte-tampered recorded slot fails verify" [ "$r10tamper_st" -ne 0 ]
+check "R10.5 failure names the build-time record mismatch" \
+  grep -q "does not match the build-time record" "$scratch/r10-tamper-verify.err"
+
+# R10.6: falsifying the manifest digest itself is caught (the installed bytes
+# no longer equal the record).
+chmod u+w "$r10leg_gen/.controller-slots"
+awk 'BEGIN{OFS="\t"} /^legacy\t/ { $4="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } { print }' \
+  "$r10leg_gen/.controller-slots" >"$scratch/r10-manifest.new"
+cat "$scratch/r10-manifest.new" >"$r10leg_gen/.controller-slots"
+set +e
+ctl verify r10leg >"$scratch/r10-manifest-tamper.out" 2>"$scratch/r10-manifest-tamper.err"
+r10mt_st=$?
+set -e
+check "R10.6 a falsified manifest digest fails verify" [ "$r10mt_st" -ne 0 ]
+check "R10.6 failure names the .controller-slots record" \
+  grep -q "SHA-256 does not match the build-time .controller-slots record" \
+    "$scratch/r10-manifest-tamper.err"
+
+# R10.7: removing a recorded slot is a presence failure naming the slot.
+r10miss_gen=$dir/r10miss-$R10A
+ctl build r10miss "$r10src/.git" "$R10A" "" "$r10leg" \
+  >/dev/null 2>"$scratch/r10-miss-build.err"
+ctl activate r10miss "$r10miss_gen" >/dev/null 2>&1
+chmod -R u+w "$r10miss_gen"
+rm -f -- "$r10miss_gen/bin/spawn-gate"
+set +e
+ctl verify r10miss >"$scratch/r10-missing-verify.out" 2>"$scratch/r10-missing-verify.err"
+r10missv_st=$?
+set -e
+check "R10.7 a missing recorded slot fails verify" [ "$r10missv_st" -ne 0 ]
+check "R10.7 failure names bin/spawn-gate as not a strict executable" \
+  grep -q "bin/spawn-gate is not a regular non-symlink executable" \
+    "$scratch/r10-missing-verify.err"
+
+# R10.8: a generation without .controller-slots (a pre-#534 legacy build)
+# keeps the historical verify behavior and output.
+r10old_gen=$dir/r10old-$R10A
+ctl build r10old "$r10src/.git" "$R10A" "" "$r10leg" \
+  >/dev/null 2>"$scratch/r10-old-build.err"
+chmod u+w "$r10old_gen"
+rm -f -- "$r10old_gen/.controller-slots"
+ctl activate r10old "$r10old_gen" >/dev/null 2>&1
+set +e
+ctl verify r10old >"$scratch/r10-old-verify.out" 2>"$scratch/r10-old-verify.err"
+r10oldv_st=$?
+set -e
+check "R10.8 markerless legacy generation still verifies rc0" [ "$r10oldv_st" -eq 0 ]
+check "R10.8 legacy verify reports the gate digest" \
+  grep -q "gate-sha256=$r10_leg_sha" "$scratch/r10-old-verify.out"
+check "R10.8 legacy verify emits no manifest error" \
+  bash -c '! grep -q "controller-slots" "$1"' _ "$scratch/r10-old-verify.err"
+
+# R10.9: reuse must enforce the record too. r10dual's active primary carries
+# the R10.5 tampered arm slot; rebuilding the SAME request must not reuse it
+# and must publish the content-addressed gate generation instead, leaving
+# the tampered primary intact (it becomes .prev on the activate below).
+set +e
+r10_reuse_out=$(ctl build r10dual "$r10src/.git" "$R10A" "" "$r10leg" \
+  --gate-linux-x86_64 "$r10x86" --gate-linux-aarch64 "$r10arm" \
+  2>"$scratch/r10-reuse-build.err")
+r10_reuse_st=$?
+set -e
+check "R10.9 rebuild against a tampered active generation rc0 (publishes fresh)" \
+  [ "$r10_reuse_st" -eq 0 ]
+check "R10.9 the tampered primary is not reused" \
+  [ "$r10_reuse_out" != "$r10dual" ]
+check "R10.9 the fresh generation is the composite gate8 name" \
+  bash -c 'base=${1##*/}; [ "$base" = "r10dual-'"$R10A"'-'"$r10_gate8"'" ]' _ "$r10_reuse_out"
+check "R10.9 the tampered primary is left intact with its mutated bytes" \
+  grep -q "r10-tampered-arm-bytes" "$r10dual/bin/spawn-gate-linux-aarch64"
+ctl activate r10dual "$r10_reuse_out" >/dev/null 2>&1
+set +e
+ctl verify r10dual >"$scratch/r10-reuse-verify.out" 2>"$scratch/r10-reuse-verify.err"
+r10_reusev_st=$?
+set -e
+check "R10.9 the freshly published generation verifies green" [ "$r10_reusev_st" -eq 0 ]
+check "R10.9 the active pointer now names the fresh gate generation" \
+  [ "$(readlink "$dir/r10dual" 2>/dev/null || true)" = "${r10_reuse_out##*/}" ]
+
+# R10.10: an archive that supplies .controller-slots is rejected before any
+# marker write, exactly like .controller/.deps.
+r10mark_src=$r10root/markersrc
+mkdir -p "$r10mark_src/rsi/scenarios"
+echo R10-marker >"$r10mark_src/rsi/scenarios/which"
+printf 'spawn-controller-slots-v1\n' >"$r10mark_src/.controller-slots"
+git init -q "$r10mark_src"
+git -C "$r10mark_src" add -A
+git -C "$r10mark_src" -c user.name=t -c user.email=t@t commit -q -m R10-marker
+R10MARK=$(git -C "$r10mark_src" rev-parse HEAD)
+set +e
+ctl build r10mark "$r10mark_src/.git" "$R10MARK" "" "$r10leg" \
+  >"$scratch/r10-marker-build.out" 2>"$scratch/r10-marker-build.err"
+r10mark_st=$?
+set -e
+check "R10.10 an archive-supplied .controller-slots is refused" [ "$r10mark_st" -ne 0 ]
+check "R10.10 refusal names .controller-slots" \
+  grep -q "already supplies .controller-slots in the archive" "$scratch/r10-marker-build.err"
+check "R10.10 the refused build prints no generation path" \
+  [ ! -s "$scratch/r10-marker-build.out" ]
 
 echo
 if [ "$failures" -eq 0 ]; then echo "test-controller: all passed"; else
