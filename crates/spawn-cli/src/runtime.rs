@@ -1391,12 +1391,16 @@ fn bootstrap_managed_claude_config(
 
 /// The engines this host runs besides Claude Code, and where each lives:
 /// `SPAWN_ENGINES`, a comma-separated list of registered engines
-/// (`claude`, `agy`), `claude` alone when unset, so that landing an engine
-/// enables nothing until the owner names it. agy's home is `SPAWN_AGY_HOME`
-/// (else `$HOME/.gemini/antigravity-cli`), its program `SPAWN_AGY_PROGRAM`
-/// (else `agy`) and its model `SPAWN_AGY_MODEL` (unset, a start of agy is
-/// refused: agy left to pick falls back to its costliest model). An
-/// unknown name stops `spawn loop`, said.
+/// (`claude`, `agy`, `codex`, `gemini`), `claude` alone when unset, so that
+/// landing an engine enables nothing until the owner names it. agy's home is
+/// `SPAWN_AGY_HOME` (else `$HOME/.gemini/antigravity-cli`), its program
+/// `SPAWN_AGY_PROGRAM` (else `agy`) and its model `SPAWN_AGY_MODEL` (unset, a
+/// start of agy is refused: agy left to pick falls back to its costliest
+/// model). Codex's home is `SPAWN_CODEX_HOME` (else `$HOME/.codex`), program
+/// `SPAWN_CODEX_PROGRAM` and model `SPAWN_CODEX_MODEL`. Gemini's home is
+/// `SPAWN_GEMINI_HOME` (else `$HOME/.gemini`), program `SPAWN_GEMINI_PROGRAM`
+/// (else `gemini`) and model `SPAWN_GEMINI_MODEL`. An unknown name stops
+/// `spawn loop`, said.
 pub(crate) fn engines(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<(String, spawn_core::driver::EngineHome)>, String> {
@@ -1427,7 +1431,26 @@ fn engines_for(
         if name == spawn_core::driver::DEFAULT || engines.iter().any(|(known, _)| known == name) {
             continue;
         }
-        let engine_home = if name == spawn_core::driver::CODEX_ID {
+        let engine_home = if name == spawn_core::driver::GEMINI_ID {
+            // Gemini CLI resolves its state as `$HOME/.gemini` (no
+            // `GEMINI_HOME` override upstream); `SPAWN_GEMINI_HOME` names the
+            // same global directory for an isolated host layout.
+            let gemini_home = lookup("SPAWN_GEMINI_HOME").unwrap_or_else(|| {
+                let user = lookup("HOME").unwrap_or_else(|| "/root".to_string());
+                format!(
+                    "{}/{}",
+                    user.trim_end_matches('/'),
+                    spawn_core::driver::GEMINI_HOME
+                )
+            });
+            spawn_core::driver::EngineHome {
+                program: lookup("SPAWN_GEMINI_PROGRAM").unwrap_or_else(|| "gemini".to_string()),
+                sessions: gemini_home,
+                model: lookup("SPAWN_GEMINI_MODEL"),
+                data_dir: None,
+                isolate_brain: false,
+            }
+        } else if name == spawn_core::driver::CODEX_ID {
             let codex_home = lookup("SPAWN_CODEX_HOME").unwrap_or_else(|| {
                 let user = lookup("HOME").unwrap_or_else(|| "/root".to_string());
                 format!(
@@ -2607,6 +2630,55 @@ mod tests {
         let refused =
             engines(lookup(&[("SPAWN_ENGINES", "claude,opencode")])).expect_err("opencode");
         assert!(refused.contains("opencode"), "{refused}");
+    }
+
+    /// Gemini (#383) resolves its home/program/model from `SPAWN_GEMINI_*`
+    /// with the upstream `$HOME/.gemini` default, and coexists with agy and
+    /// codex in one `SPAWN_ENGINES` list.
+    #[test]
+    fn engines_resolve_gemini_home_program_and_model() {
+        let defaults = engines(environment(&[
+            ("HOME", "/home/a"),
+            ("SPAWN_ENGINES", "claude,gemini"),
+        ]))
+        .expect("gemini");
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].0, "gemini");
+        assert_eq!(defaults[0].1.program, "gemini");
+        assert_eq!(defaults[0].1.sessions, "/home/a/.gemini");
+        assert_eq!(defaults[0].1.model, None);
+        assert_eq!(defaults[0].1.data_dir, None);
+        assert!(!defaults[0].1.isolate_brain);
+
+        let named = engines(environment(&[
+            ("SPAWN_ENGINES", "gemini"),
+            ("SPAWN_GEMINI_HOME", "/srv/gemini"),
+            ("SPAWN_GEMINI_PROGRAM", "/opt/gemini/bin/gemini"),
+            ("SPAWN_GEMINI_MODEL", "gemini-2.5-pro"),
+        ]))
+        .expect("named gemini");
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].0, "gemini");
+        assert_eq!(named[0].1.program, "/opt/gemini/bin/gemini");
+        assert_eq!(named[0].1.sessions, "/srv/gemini");
+        assert_eq!(named[0].1.model.as_deref(), Some("gemini-2.5-pro"));
+
+        let all = engines(environment(&[
+            ("HOME", "/home/a"),
+            ("SPAWN_ENGINES", "agy,codex,gemini"),
+            ("SPAWN_CODEX_HOME", "/srv/codex"),
+        ]))
+        .expect("all engines");
+        assert_eq!(
+            all.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["agy", "codex", "gemini"]
+        );
+        let gemini = all.iter().find(|(id, _)| id == "gemini").expect("gemini");
+        assert_eq!(gemini.1.sessions, "/home/a/.gemini");
+        let agy = all.iter().find(|(id, _)| id == "agy").expect("agy");
+        assert_eq!(agy.1.sessions, "/home/a/.gemini/antigravity-cli");
+        let codex = all.iter().find(|(id, _)| id == "codex").expect("codex");
+        assert_eq!(codex.1.sessions, "/srv/codex");
     }
 
     #[test]

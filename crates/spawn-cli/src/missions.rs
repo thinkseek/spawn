@@ -127,7 +127,7 @@ pub(crate) const USAGE: &str = "usage:
        against mission_tasks SQL projections; --verify-parity exits 0 on match, 1 on drift)
   spawn mission close --id N --state done|dropped [--summary <text>]
   spawn task assign --mission N --kind ephemeral|resident --worker <label|resident> (--brief <text|-> | --brief-file <path>)
-                    [--model default|cheap] [--engine <claude|agy>] [--model-label <label>] [--again] [--pin]
+                    [--model default|cheap] [--engine <claude|agy|codex|gemini>] [--model-label <label>] [--again] [--pin]
                     [--difficulty l1|l2|l3] [--preset <preset_id>] [--contract-file <path> [--cas-dir <dir>]]
       (--contract-file: the task's contract, JSON: goal, and optionally source, base
        {commit, snapshot}, non_goals, leases [{path: {file|dir: ...}, mode: exclusive|shared}],
@@ -759,10 +759,14 @@ fn direct_engine(flags: &Flags) -> Result<Option<String>, String> {
         return Ok(None);
     };
     let trimmed = raw.trim();
-    let known = spawn_core::driver::driver(trimmed).ok_or_else(|| {
-        format!("--engine must be a registered engine (claude, agy), not {raw:?}")
-    })?;
-    Ok(Some(known.id().to_string()))
+    let known = spawn_core::driver::drivers()
+        .iter()
+        .map(|driver| driver.id())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let known_driver = spawn_core::driver::driver(trimmed)
+        .ok_or_else(|| format!("--engine must be a registered engine ({known}), not {raw:?}"))?;
+    Ok(Some(known_driver.id().to_string()))
 }
 
 fn direct_model_label(flags: &Flags, engine: Option<&str>) -> Result<Option<String>, String> {
@@ -4337,6 +4341,26 @@ mod tests {
         withdrawn,
     };
     use crate::Flags;
+
+    #[test]
+    fn direct_engine_accepts_every_registered_driver_including_gemini_and_rejects_unknown() {
+        for engine in ["claude", "agy", "codex", "gemini"] {
+            let flags =
+                Flags::parse(&["--engine".to_string(), engine.to_string()]).expect("flags parse");
+            assert_eq!(
+                super::direct_engine(&flags).expect("registered engine"),
+                Some(engine.to_string())
+            );
+        }
+        let absent = Flags::parse(&[]).expect("flags parse");
+        assert_eq!(super::direct_engine(&absent).expect("no engine"), None);
+
+        let bad =
+            Flags::parse(&["--engine".to_string(), "geminix".to_string()]).expect("flags parse");
+        let error = super::direct_engine(&bad).expect_err("unknown engine rejected");
+        assert!(error.contains("claude, agy, codex, gemini"), "{error}");
+        assert!(error.contains(r#"not "geminix""#), "{error}");
+    }
 
     /// `spawn mission show` names the backend from the root's marker, and
     /// reading it makes nothing: no root, no probe file, no probe mount.
