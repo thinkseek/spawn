@@ -136,40 +136,72 @@ pub(crate) fn cited_by(
     cas: &CasMerkleStore,
     target: &DriftTarget,
 ) -> Result<BTreeMap<Sha256, RepoPath>, String> {
-    if let Some(cited) = delivered_cited(cas, target)? {
-        return Ok(cited);
+    match delivered_cited(cas, target)? {
+        DeliveredBundle::Complete(cited) => Ok(cited),
+        DeliveredBundle::Incomplete { .. } => {
+            // The delivered record set is not whole: the missing digests are
+            // recorded on the outcome, and every present fact was already
+            // decoded and digest-checked by the scan above, so corruption in
+            // a later named fact surfaces as an error instead of being masked
+            // by an earlier miss (issue #446). Fall back to the fold the
+            // mission makes now.
+            let folded = crate::coord_store::bundle::fold(
+                store,
+                target.mission,
+                target.task,
+                target.held.contract.invariants.clone(),
+            )?;
+            Ok(cited(&folded.facts))
+        }
     }
-    let folded = crate::coord_store::bundle::fold(
-        store,
-        target.mission,
-        target.task,
-        target.held.contract.invariants.clone(),
-    )?;
-    Ok(cited(&folded.facts))
+}
+
+/// The verified read of the bundle the worker was actually delivered.
+enum DeliveredBundle {
+    /// The bundle and every fact it names loaded, decoded and matched their
+    /// canonical digests; the citations classify against exactly the facts
+    /// the worker had.
+    Complete(BTreeMap<Sha256, RepoPath>),
+    /// The delivered bundle record itself is absent (`missing` is empty) or
+    /// one or more named fact records are absent (their digests recorded).
+    /// Every *present* fact was still verified before this outcome, so a
+    /// corrupt or digest-inconsistent later record is an error, never a
+    /// silent fallback.
+    Incomplete {
+        /// Digests of the bundle's named facts the context store did not
+        /// hold. The production fallback only needs the incomplete outcome;
+        /// the drift regression tests assert the recorded set (issue #446).
+        #[allow(dead_code)]
+        missing: BTreeSet<Sha256>,
+    },
 }
 
 /// The citations of the bundle the worker was actually delivered, when that
 /// bundle and every fact it names are still present and canonical in the
 /// context store opened from `cas`'s own root (so a scratch CAS used by
 /// tests is the very store the staged contract's bundle was kept in).
-/// `None` when the delivered bundle or any named fact is absent; a present
-/// but undecodable or digest-inconsistent record is an error, never a
-/// silent fallback.
-fn delivered_cited(
-    cas: &CasMerkleStore,
-    target: &DriftTarget,
-) -> Result<Option<BTreeMap<Sha256, RepoPath>>, String> {
+/// [`DeliveredBundle::Incomplete`] when the delivered bundle or any named
+/// fact is absent; a present but undecodable or digest-inconsistent record
+/// is an error, never a silent fallback.
+fn delivered_cited(cas: &CasMerkleStore, target: &DriftTarget) -> Result<DeliveredBundle, String> {
     let context = crate::coord_store::cas::ContextCas::open(cas.cas().root())?;
     let bundle_digest = &target.held.contract.context.bundle;
     let Some(bytes) = context.get(bundle_digest)? else {
-        return Ok(None);
+        return Ok(DeliveredBundle::Incomplete {
+            missing: BTreeSet::new(),
+        });
     };
     let bundle = ContextBundle::decode(&bytes)
         .map_err(|error| format!("decode the delivered context bundle {bundle_digest}: {error}"))?;
     let mut facts = BTreeMap::new();
+    let mut missing = BTreeSet::new();
+    // Scan every named fact before deciding on the fallback: an early miss
+    // must not short-circuit verification of the facts that follow, or
+    // corruption in a later record would be hidden by the fallback fold.
     for fact_digest in &bundle.facts {
         let Some(bytes) = context.get(fact_digest)? else {
-            return Ok(None);
+            missing.insert(*fact_digest);
+            continue;
         };
         let fact = Fact::decode(&bytes)
             .map_err(|error| format!("decode a delivered fact {fact_digest}: {error}"))?;
@@ -183,7 +215,10 @@ fn delivered_cited(
         }
         facts.insert(*fact_digest, fact);
     }
-    Ok(Some(cited(&facts)))
+    if !missing.is_empty() {
+        return Ok(DeliveredBundle::Incomplete { missing });
+    }
+    Ok(DeliveredBundle::Complete(cited(&facts)))
 }
 
 /// Whether some path of `delta` nests with one of `touched`: only then can

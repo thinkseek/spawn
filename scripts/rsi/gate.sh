@@ -139,6 +139,32 @@
 # that breaks that objective land. Closing that needs the gate under a uid
 # agents do not have.
 #
+# Task-scenario candidate harness codes (issue #475 evaluation). The task
+# scenario is the one acceptance test for the task itself: its base phase
+# must settle `1,1` (the designed assertion failure, twice) before any
+# candidate code runs, so a base run exiting 2/127 or anything else is
+# already a `host_fault` exit 6 (the base task block in `base_job` and
+# `verify_task_base` in the standalone spawn-gate runner), never a
+# candidate verdict. On the candidate the task must pass 3 of 3. Unlike an
+# objective/check regression, where an exit 2 or more is the harness's own
+# vote and routes to `cannot_judge` ("harness on the candidate", below), a
+# task candidate run that exits 2/127 on its first attempt — or a later run
+# after a pass — stays a candidate rejection: the acceptance run did not
+# produce the required three passes, and the controller-owned scenario and
+# the host harness already proved healthy on the base. The raw code is
+# preserved in the job's stage line and `$job/runs` (and in the Rust
+# runner's reason), so a 2/127 rejection is diagnosable as
+# environment-shaped; the pinned verdict reason stays "scenario fails on
+# the candidate" (or the 3-of-3 unstable phrase), because spawn-cli and
+# `scripts/rsi/test-gate.sh` exact-match it. A dedicated exit convention
+# beyond `cannot_judge` exit 6 was evaluated and deliberately not
+# introduced here: it would change the integrator's retry/halting contract
+# and the release-pinned spawn-gate parity for a class the base `1,1`
+# already bounds. The cross-repo hardening (strict `no-room` shape
+# validation, classifier CR/space-tab field parity, cache-key hex and
+# newline validation) lands in thinkseek/spawn-gate and reaches this gate
+# only through a new pinned release (ADR-011 release-only decoupling).
+#
 # Three classes of a failing regression (the owner, 2026-11-10: "a clear
 # separation between candidate failures, test defects, and infrastructure
 # failures. A broken validator should not automatically reject valid

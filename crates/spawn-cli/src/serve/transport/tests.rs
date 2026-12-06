@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +44,49 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
     while !done() {
         assert!(Instant::now() < until, "not within 5 s: {what}");
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Total budget for rebinding a port a dropped door just freed (issue #524).
+const REBIND_BUDGET: Duration = Duration::from_millis(500);
+/// First and capped doubling backoff between rebind attempts.
+const REBIND_BACKOFF_START: Duration = Duration::from_millis(1);
+const REBIND_BACKOFF_MAX: Duration = Duration::from_millis(16);
+
+/// Rebind the exact `address` a dropped door held, retrying only
+/// `EADDRINUSE`. Under high libtest fan-out a sibling test's `fork()`ed
+/// child can inherit a duplicate of the dropped listener's LISTEN open
+/// file description and keep the ephemeral port bound for a few
+/// milliseconds after this process closed its own fd: `SOCK_CLOEXEC` only
+/// closes on a successful `exec`, and a child stuck in a failed-`exec`
+/// chain (the missing-`git` ENOENT fixtures) keeps the inherited OFD.
+/// The ghost holder closes the dup within milliseconds, so a short capped
+/// doubling backoff rides it out; any other bind error or an exhausted
+/// budget panics loudly instead of hiding a real regression.
+fn rebind_same_port(address: &str) -> BoundServer {
+    let deadline = Instant::now() + REBIND_BUDGET;
+    let mut backoff = REBIND_BACKOFF_START;
+    loop {
+        match TcpListener::bind(address) {
+            Ok(listener) => {
+                return BoundServer::over(listener).unwrap_or_else(|error| {
+                    panic!("the door over the rebound listener {address}: {error}")
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "same-port rebind {address} still EADDRINUSE after {REBIND_BUDGET:?}: {error}"
+                );
+                std::thread::sleep(backoff.min(remaining));
+                // Yield so fork-inherited ghost OFD holders finish their
+                // exec/exit before the next attempt; the loop then retries.
+                std::thread::yield_now();
+                backoff = backoff.saturating_mul(2).min(REBIND_BACKOFF_MAX);
+            }
+            Err(error) => panic!("same-port rebind {address}: {error}"),
+        }
     }
 }
 
@@ -559,10 +602,48 @@ fn a_dropped_door_frees_its_port_and_closes_its_clients() {
         peers.clients.lock().expect("the table's lock").is_empty(),
         "no request finds a client of a door that is gone"
     );
-    let again = BoundServer::bind(&address.to_string()).expect("the same port again");
+    let again = rebind_same_port(&address.to_string());
     assert_eq!(again.address(), address);
     let (seen, _) = read_out(&mut idle);
     assert!(seen.is_empty(), "closed, nothing sent");
+}
+
+/// The bounded retry is exercised deterministically: a live LISTEN socket
+/// held by another thread keeps the exact port `EADDRINUSE` until the
+/// holder releases it; the helper's backoff rides the hold out and rebinds
+/// the same address (the fork-inherited OFD ghost's observable shape).
+#[test]
+fn rebind_retry_waits_out_a_held_listen_ofd() {
+    let ghost = TcpListener::bind("127.0.0.1:0").expect("the ghost listener");
+    let address = ghost.local_addr().expect("the ghost address");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        drop(ghost);
+    });
+    let again = rebind_same_port(&address.to_string());
+    assert_eq!(again.address(), address);
+    release.join().expect("the ghost releaser thread");
+    drop(again);
+}
+
+/// An `EADDRINUSE` that outlasts the capped budget is a loud panic, not an
+/// infinite retry or a swallowed rebind failure.
+#[test]
+#[should_panic(expected = "still EADDRINUSE after")]
+fn rebind_retry_panics_when_the_port_stays_held() {
+    // The ghost stays live for the whole call (and is released by unwinding
+    // when the test panics).
+    let ghost = TcpListener::bind("127.0.0.1:0").expect("the held listener");
+    let address = ghost.local_addr().expect("its address");
+    let _ = rebind_same_port(&address.to_string());
+}
+
+/// A non-`EADDRINUSE` bind error is never retried: an unroutable address
+/// panics with the bind error on the first attempt.
+#[test]
+#[should_panic(expected = "same-port rebind")]
+fn rebind_retry_does_not_retry_other_bind_errors() {
+    let _ = rebind_same_port("not-a-socket-address");
 }
 
 /// Two ends of one loopback connection: the loop's, which waits for

@@ -94,7 +94,17 @@ For an idle `controller_state`, `idle_healthy` is required and must be `true`.
 `stalled`, `stuck`, `degraded`, or `needs_human` fails the fifth gate.
 `run_state` and `state` are accepted as aliases for `controller_state`.
 Equivalent nested `idle` / `idle_state` objects and
-`supervisor.state.kind` are accepted for status adapters.
+`supervisor.state.kind` are accepted for status adapters. When the run
+record is wrapped (`{"telemetry": …}` or `{"run": …}` beside an outer
+status envelope), the outer `idle` / `idle_state` values are validated too:
+a dict's `state`/`kind` must name a known controller state and its
+`healthy`/`idle_healthy`/`ok` and `allowed` flags, when reported, must be
+booleans equal to `true`; a bare boolean (`true` = idle, `false` = active)
+or a state string is accepted with the same state vocabulary; any other
+type fails the fifth gate. An outer envelope that contradicts the wrapped
+healthy telemetry (for example `{"idle": {"state": "idle", "healthy":
+false}, "telemetry": {…healthy idle…}}`) therefore fails closed instead of
+being ignored.
 
 ### Computed metrics
 

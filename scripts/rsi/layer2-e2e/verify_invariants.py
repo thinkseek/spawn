@@ -383,6 +383,67 @@ class Validator:
         ):
             self.fail(gate, f"{label}.state.kind: unhealthy controller state")
 
+    @staticmethod
+    def _normalize_state(value: str) -> str:
+        return value.strip().lower().replace("-", "_")
+
+    def _validate_outer_idle_object(
+        self, gate: str, label: str, value: Any
+    ) -> None:
+        """Validate one outer ``idle``/``idle_state`` adapter value.
+
+        Status collectors wrap the run record and may report the controller
+        state as an object (``{"state": "idle", "healthy": true}``, with
+        ``kind``/``healthy``/``ok``/``allowed`` aliases), as a bare boolean
+        (``true`` = idle, ``false`` = active) or as a state string. Every
+        form is checked with the same fail-closed rules as the flat outer
+        keys, so a contradictory envelope such as
+        ``{"idle": {"state": "idle", "healthy": false}, "telemetry": ...}``
+        cannot pass ``zero_stuck_healthy_idle`` on healthy wrapped
+        telemetry.
+        """
+        if value is MISSING:
+            return
+        if isinstance(value, dict):
+            state = value.get("state", value.get("kind", MISSING))
+            if state is not MISSING:
+                if not isinstance(state, str) or not state.strip():
+                    self.fail(gate, f"{label}.state: must be a non-empty string")
+                else:
+                    normalized = self._normalize_state(state)
+                    if (
+                        normalized not in HEALTHY_IDLE_STATES
+                        and normalized not in HEALTHY_ACTIVE_STATES
+                    ):
+                        self.fail(gate, f"{label}.state: unhealthy controller state")
+            for field in ("idle_healthy", "healthy_idle", "idle_ok", "healthy", "ok"):
+                if field in value:
+                    health = value[field]
+                    if not isinstance(health, bool) or health is not True:
+                        self.fail(gate, f"{label}.{field}: must be true when reported")
+            for field in ("idle_allowed", "idle_is_allowed", "allowed"):
+                if field in value:
+                    allowed = value[field]
+                    if not isinstance(allowed, bool) or allowed is not True:
+                        self.fail(gate, f"{label}.{field}: must be true when reported")
+            return
+        if isinstance(value, bool):
+            # Bare shorthand: true means idle, false means active; the form
+            # carries no health or allowance evidence of its own.
+            return
+        if isinstance(value, str):
+            if not value.strip():
+                self.fail(gate, f"{label}: must be a non-empty state string")
+                return
+            normalized = self._normalize_state(value)
+            if (
+                normalized not in HEALTHY_IDLE_STATES
+                and normalized not in HEALTHY_ACTIVE_STATES
+            ):
+                self.fail(gate, f"{label}: unhealthy controller state")
+            return
+        self.fail(gate, f"{label}: must be an object, boolean, or state string")
+
     def _validate_outer_idle_fields(self, gate: str, outer: Dict[str, Any]) -> None:
         if "unhealthy_stalls" in outer:
             stalls = outer["unhealthy_stalls"]
@@ -395,7 +456,7 @@ class Validator:
                 if not isinstance(val, str) or not val.strip():
                     self.fail(gate, f"outer:{field}: must be a non-empty string")
                 else:
-                    norm = val.strip().lower().replace("-", "_")
+                    norm = self._normalize_state(val)
                     if (
                         norm not in HEALTHY_IDLE_STATES
                         and norm not in HEALTHY_ACTIVE_STATES
@@ -413,6 +474,12 @@ class Validator:
                 val = outer[field]
                 if not isinstance(val, bool) or val is not True:
                     self.fail(gate, f"outer:{field}: must be true when reported")
+
+        # Nested adapter forms beside the wrapped telemetry (issue #498):
+        # the outer envelope's own idle view must obey the same contract.
+        for field in ("idle", "idle_state"):
+            if field in outer:
+                self._validate_outer_idle_object(gate, f"outer:{field}", outer[field])
 
     def validate_stuck_idle(self) -> None:
         gate = "zero_stuck_healthy_idle"
