@@ -15,7 +15,8 @@ use crate::command::{Claimed, Outcome};
 use crate::event::{GlobalPosition, NewEvent};
 use crate::id::{AgentId, CommandId, ExecutionId, SessionId, TerminalName};
 use crate::port::{
-    CommandQueue, EventLog, Runner, TerminalHost, TranscriptArchive, WorkspaceStore,
+    CommandQueue, EventLog, Runner, SessionFoldSnapshotStore, TerminalHost, TranscriptArchive,
+    WorkspaceStore,
 };
 use crate::time::Clock;
 
@@ -114,6 +115,25 @@ pub struct Bridge {
     /// [`ask_runner`](Self::ask_runner)): the pass saw not every engine, so
     /// it records no engine check and renews none.
     pub(super) lookup_failed: std::sync::atomic::AtomicBool,
+    /// Per-session cold-start fold snapshot store (issue #379 Goal 3).
+    /// `None`: no snapshot cache, every recovery folds the whole log (the
+    /// default for tests and embedders).
+    pub(super) fold_snapshots: Option<Arc<dyn SessionFoldSnapshotStore>>,
+    /// Watermarks restored from snapshots at this recovery: session -> the
+    /// greatest event id the loaded fold already contains. Records at or
+    /// below it skip the Bridge fold during the initial catch-up.
+    pub(super) fold_watermarks: HashMap<SessionId, u64>,
+    /// Greatest event id folded into each session's view in this process,
+    /// seeded from restored watermarks and advanced as tail records fold.
+    pub(super) session_watermark: HashMap<SessionId, u64>,
+    /// Watermark each session's snapshot was last persisted at, so flushes
+    /// write only sessions whose fold moved.
+    pub(super) fold_flushed_watermark: HashMap<SessionId, u64>,
+    /// Bridge-clock milliseconds of the last periodic snapshot flush, for
+    /// the resident loop's throttle.
+    pub(super) fold_last_flush_ms: i64,
+    /// Minimum interval between periodic snapshot flushes.
+    pub(super) fold_flush_interval: Duration,
 }
 
 /// How long a Bridge that goes away waits for its kills still under way

@@ -713,7 +713,14 @@ const READER_FUNCTIONS: [&str; 14] = [
 /// (schema.sql, `spawn_device_tokens`), which the reader verifies through
 /// `spawn_verify_device_token` alone, and the publications of nodes'
 /// returns under way (`spawn_remote_return_locks`, AR-5C), the owner's.
-const READER_HIDDEN: [&str; 2] = ["spawn_device_tokens", "spawn_remote_return_locks"];
+/// `spawn_session_fold_snapshots` (#379 Goal 3) is the Bridge owner's
+/// per-session fold cache; the reader already reads the `spawn_events`
+/// ledger the fold is compacted from.
+const READER_HIDDEN: [&str; 3] = [
+    "spawn_device_tokens",
+    "spawn_remote_return_locks",
+    "spawn_session_fold_snapshots",
+];
 
 /// Every relation of the schema but [`READER_HIDDEN`], each one of them.
 fn relations_shown_to_the_reader(client: &mut Client) -> Vec<String> {

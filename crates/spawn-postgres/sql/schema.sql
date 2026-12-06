@@ -19082,3 +19082,40 @@ begin
         spawn_login_role('spawn_supervisor'));
 end
 $$;
+
+-- #379 Goal 3 (docs/design.md §13 "启动折叠"): per-session cold-start fold
+-- snapshots. One row per agent session holds the compacted Bridge fold
+-- (`payload`, the versioned digest-protected envelope written by
+-- spawn-core's bridge fold codec), the snapshot format version and the
+-- watermark `last_event_id` = the greatest `spawn_events.id` folded. A cold
+-- tick/loop loads a current row and replays only `id > last_event_id`; a
+-- missing, corrupt or version-mismatched row is ignored and the session is
+-- folded from event 0, then this row is overwritten. The table is a cache,
+-- never truth: `spawn_events` stays the only ledger.
+--
+-- The upsert's `where excluded.last_event_id >= ...` makes concurrent and
+-- idempotent writers monotonic: a stale watermark never replaces a newer
+-- fold. The table is owner-only (the tick/loop store connects as the install
+-- owner, as it does for the event log); the restricted logins need no fold
+-- cache, so PUBLIC and every spawn login are revoked.
+create table if not exists spawn_session_fold_snapshots (
+    session_id    text primary key,
+    fold_version  integer not null check (fold_version > 0),
+    last_event_id bigint not null check (last_event_id >= 0),
+    payload       bytea not null,
+    updated_at_ms bigint not null
+);
+
+revoke all on table spawn_session_fold_snapshots from public;
+do $$
+declare
+    v_login text;
+begin
+    foreach v_login in array array[
+        'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway']
+    loop
+        execute format('revoke all on table spawn_session_fold_snapshots from %I',
+                       spawn_login_role(v_login));
+    end loop;
+end
+$$;

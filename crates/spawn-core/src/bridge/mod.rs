@@ -106,6 +106,7 @@ mod construct;
 mod deny;
 mod ending;
 mod files;
+mod fold_snapshot;
 mod folding;
 mod follow;
 mod handling;

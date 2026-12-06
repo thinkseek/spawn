@@ -62,7 +62,7 @@ pub(super) struct SessionView {
     pub(super) steps: HashMap<CommandId, Steps>,
     /// The latest prompt the engine's transcript recorded: its execution and
     /// where it is in the log.
-    last_message: Option<(ExecutionId, GlobalPosition)>,
+    pub(super) last_message: Option<(ExecutionId, GlobalPosition)>,
     /// What the log says about the session's inputs ([`Inputs`]).
     pub(super) inputs: Inputs,
     /// Where each unfinished command's `command.accepted` is in the log.
