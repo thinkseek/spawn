@@ -50,7 +50,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::event::ArtifactRef;
 use spawn_core::id::{BranchName, CommitId};
@@ -2918,7 +2918,17 @@ pub(crate) fn alert_dead_letter(store: &PostgresStore, job_id: &str, task: Optio
 /// the original evidence plus the reconciliation reason. Returns the number
 /// of alerts cleared in this pass. Failures are logged per alert and never
 /// fail the caller's pass; a concurrent clear ("not open") is ignored.
+///
+/// The same per-pass entry also runs the silent-queue admission watch
+/// ([`queue_admission_watch`]): a Queued agent job with zero attempts past
+/// its queue deadline gets a deduped `remote_queue_admission_blocked` alert
+/// naming the exact ledger-computed blocker (e.g. `context-pack=1` missing
+/// on every active node). The integrator calls this function once per pass
+/// unconditionally, so no caller change is needed.
 pub(crate) fn reconcile_dead_letter_alerts(store: &PostgresStore) -> usize {
+    // Surface exact queue-admission blockers before the dead-letter fold;
+    // the watch handles its own errors and dedup.
+    queue_admission_watch(store);
     let stale = match store.stale_dead_letter_alerts() {
         Ok(rows) => rows,
         Err(error) => {
@@ -2957,6 +2967,210 @@ pub(crate) fn reconcile_dead_letter_alerts(store: &PostgresStore) -> usize {
         }
     }
     cleared
+}
+
+/// The closed reason a Queued agent job with zero attempts cannot be admitted
+/// by any active node once its `queue_deadline_ms` has passed (Stream A4
+/// Scenario 6). The ledger computes the same decomposition in
+/// `spawn_remote_queue_blockers()` over the exact `spawn_node_admits` /
+/// `spawn_node_place` predicates; this ADT is the typed, serde-shaped view the
+/// CLI renders into an alert so operators see `context-pack=1 missing on
+/// active nodes` instead of a generic `task_stalled`.
+///
+/// Empty variants use the ADT-first `Variant {}` shape so the tagged JSON is
+/// `{"kind":"ready"}` etc. and round-trips through the strict Serde domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum QueueAdmissionBlocker {
+    /// At least one runnable node admits and can place the job: it is ready
+    /// to be granted (the diagnostic only reports blocked jobs, but the full
+    /// classifier domain includes this state).
+    Ready {},
+    /// No active node exists in the job's cell.
+    NoActiveNodes {},
+    /// An active/runnable node is present but the fleet omits a required
+    /// `versions[...]` capability (`capability`, e.g. `context-pack`;
+    /// `required`, e.g. `"1"`).
+    MissingVersionCapability {
+        capability: String,
+        required: String,
+    },
+    /// No runnable node holds a required `requires` key/value (explicit hold
+    /// or os/arch derived from labels).
+    MissingHold { key: String, required: String },
+    /// Every candidate lacks the required engine/sandbox pool or live free
+    /// capacity (`resource`, e.g. `agent_claude` or `tmpfs_mb`).
+    InsufficientCapacity { resource: String },
+    /// All active candidates are drained, degraded or recorded lost, or an
+    /// attended job's pinned node is absent/unrunnable.
+    HostFaultOrDrained {},
+}
+
+impl QueueAdmissionBlocker {
+    /// Parse the `blocker` object of a `spawn_remote_queue_blockers()` row.
+    pub(crate) fn from_report_value(value: &Value) -> Result<Self, String> {
+        serde_json::from_value(value.clone())
+            .map_err(|error| format!("invalid queue admission blocker {value}: {error}"))
+    }
+
+    /// The stable per-job/per-blocker alert-key discriminator, so a blocker
+    /// state fires once and a changed blocker (e.g. the context-pack gap is
+    /// fixed but capacity is short) opens its own alert.
+    fn key_discriminator(&self) -> String {
+        match self {
+            Self::Ready {} => "ready".to_string(),
+            Self::NoActiveNodes {} => "no_active_nodes".to_string(),
+            Self::HostFaultOrDrained {} => "host_fault_or_drained".to_string(),
+            Self::MissingVersionCapability {
+                capability,
+                required,
+            } => {
+                format!("missing_version_capability:{capability}={required}")
+            }
+            Self::MissingHold { key, required } => format!("missing_hold:{key}={required}"),
+            Self::InsufficientCapacity { resource } => {
+                format!("insufficient_capacity:{resource}")
+            }
+        }
+    }
+
+    /// The operator-facing one-line reason, naming the exact missing
+    /// capability/hold/resource.
+    pub(crate) fn reason_line(&self) -> String {
+        match self {
+            Self::Ready {} => "a runnable node admits the job".to_string(),
+            Self::NoActiveNodes {} => "no active node exists in the job's cell".to_string(),
+            Self::HostFaultOrDrained {} => {
+                "every active node is drained, degraded or recorded lost".to_string()
+            }
+            Self::MissingVersionCapability {
+                capability,
+                required,
+            } => {
+                if required == "present" {
+                    format!(
+                        "no active node advertises versions[{capability:?}] (agent support probe)"
+                    )
+                } else {
+                    format!(
+                        "no active node advertises versions[\"{capability}\"]=\"{required}\" \
+                         (required by this queued job)"
+                    )
+                }
+            }
+            Self::MissingHold { key, required } => {
+                format!("no active node holds {key}={required}")
+            }
+            Self::InsufficientCapacity { resource } => {
+                format!("no eligible node has the required capacity pool/free {resource}")
+            }
+        }
+    }
+}
+
+/// One expired zero-attempt queued agent job's admission blocker, as the
+/// ledger diagnostic returns it.
+#[derive(Debug, Clone, Deserialize)]
+struct QueueBlockerReport {
+    job_id: String,
+    #[serde(default)]
+    task_id: Option<i64>,
+    #[serde(default)]
+    mission_id: Option<i64>,
+    #[serde(default)]
+    cell_id: Option<String>,
+    #[serde(default)]
+    attempts: i32,
+    #[serde(default)]
+    queue_deadline_ms: Option<i64>,
+    #[serde(default)]
+    now_ms: Option<i64>,
+    #[serde(default)]
+    active_nodes: i64,
+    #[serde(default)]
+    runnable_nodes: i64,
+    blocker: Value,
+    #[serde(default)]
+    detail: String,
+}
+
+/// Every integrator pass: for each Queued agent job with `attempts == 0` past
+/// its queue deadline, compute the exact admission blocker in the ledger and
+/// raise one deduped `remote_queue_admission_blocked` alert (keyed per job and
+/// blocker state). Failures are logged and never fail the pass; the alert
+/// record's "already fired" is the expected dedup. This is the silent-queue
+/// prevention for the T10/T14 class: the alert text names
+/// `context-pack=1 missing on active nodes` immediately.
+pub(crate) fn queue_admission_watch(store: &PostgresStore) {
+    let rows = match store.queue_admission_blockers() {
+        Ok(rows) => rows,
+        Err(error) => {
+            eprintln!("spawn: queue admission blockers: {error}");
+            return;
+        }
+    };
+    for row in &rows {
+        let report: QueueBlockerReport = match serde_json::from_value(row.clone()) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("spawn: queue admission report {row}: {error}");
+                continue;
+            }
+        };
+        let blocker = match QueueAdmissionBlocker::from_report_value(&report.blocker) {
+            Ok(blocker) => blocker,
+            Err(error) => {
+                eprintln!("spawn: {error}");
+                continue;
+            }
+        };
+        let key = format!(
+            "remote_queue_blocked:{}:{}",
+            report.job_id,
+            blocker.key_discriminator()
+        );
+        let subject = match report.task_id {
+            Some(task) => format!("task #{task}"),
+            None => format!("remote job {}", report.job_id),
+        };
+        let deadline = report
+            .queue_deadline_ms
+            .map(|ms| format!(" (queue deadline {ms})"))
+            .unwrap_or_default();
+        let text = format!(
+            "{subject}: queued remote agent job {} has made 0 attempts past its queue \
+             deadline{deadline}; it is not admitted because {}. {}",
+            report.job_id,
+            blocker.reason_line(),
+            report.detail
+        );
+        let record = json!({
+            "type": "alert.fired",
+            "key": key,
+            "kind": "remote_queue_admission_blocked",
+            "subject": subject,
+            "evidence": {
+                "job_id": report.job_id,
+                "task": report.task_id,
+                "mission": report.mission_id,
+                "cell": report.cell_id,
+                "attempts": report.attempts,
+                "queue_deadline_ms": report.queue_deadline_ms,
+                "now_ms": report.now_ms,
+                "active_nodes": report.active_nodes,
+                "runnable_nodes": report.runnable_nodes,
+                "blocker": report.blocker,
+                "blocker_reason": blocker.reason_line(),
+            },
+            "text": text,
+            "notice": false,
+        });
+        match store.alert_record(&record) {
+            Ok(_) => println!("spawn: {subject}: {text}"),
+            Err(error) if error.to_string().contains("was already fired") => {}
+            Err(error) => eprintln!("spawn: alert {key}: {error}"),
+        }
+    }
 }
 
 #[cfg(test)]

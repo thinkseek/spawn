@@ -332,13 +332,19 @@ fn shared(settings: &PrimarySettings) -> (PathBuf, PathBuf) {
 }
 
 /// What a node must hold for a gate of `controller` with the registry of
-/// `cargo`: what the primary path requires.
+/// `cargo`: what the primary path requires. The `os`/`arch` keys match the
+/// synthetic header-valid `bin/spawn-gate` slot that
+/// `fixtures::plant_synthetic_gate_slot` plants into every fixture controller
+/// (PR #559 fails closed on a gate-less pack, and the slot aggregates to
+/// linux/x86_64 exactly as a real N252 controller's legacy slot does).
 fn holds(controller: &Path, cargo: &Path) -> Value {
     json!({
         "registry": remote::registry_sha256(cargo).expect("the registry's digest"),
         "pg": remote::PG_MAJOR,
         "web_lock": remote::web_lock(controller).expect("read").expect("a web lock"),
         "toolchain": remote::toolchain_channel(controller).expect("read").expect("a toolchain"),
+        "os": "linux",
+        "arch": "x86_64",
     })
 }
 
@@ -364,6 +370,9 @@ impl Fixture {
         let dir = Scratch::new(&format!("primary-{}", case.replace('_', "-")));
         let (repo, base, candidate) = fixtures::repository(&dir.0);
         let controller = fixtures::controller(&dir.0);
+        // PR #559: the pack fails closed without a gate slot; plant the same
+        // synthetic header-valid x86_64 slot the broad remote tests use.
+        fixtures::plant_synthetic_gate_slot(&controller);
         let primary = Primary::new(settings(&dir.0, believe_reject, wait), dir.0.join("work"));
         let scenarios = controller.join("rsi/scenarios");
         Self {
@@ -1593,6 +1602,10 @@ impl World {
         let source = dir.0.join("source.git").to_string_lossy().to_string();
         git(&["clone", "-q", "--bare", &seed_path, &source]).expect("bare source");
         let controller = fixtures::controller(&dir.0);
+        // PR #559 fail-closed gate verification: the e2e controller needs the
+        // synthetic x86_64 slot so its publish packs and the simulated nodes
+        // (whose `holds()` include linux/x86_64) are eligible.
+        fixtures::plant_synthetic_gate_slot(&controller);
         let scenarios = controller.join("rsi/scenarios");
         let gate_path = dir.0.join("gate.sh");
         std::fs::write(&gate_path, gate).expect("gate");

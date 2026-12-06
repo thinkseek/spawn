@@ -11941,6 +11941,25 @@ begin
                     where r ->> 'job_id' = j.job_id
                       and r ->> 'lease_epoch' = j.lease_epoch::text);
 
+    -- Gateway-restart reconciliation (Stream A4 Scenario 6): a sweep that ran
+    -- while the control plane was unreachable can move a still-running lease
+    -- to `result_pending` (its `lease_expires_ms` passed with no beat to
+    -- renew it). The node is alive and this reconnect beat still lists the
+    -- job in `leases` at the SAME epoch; move it back to `leased` and renew
+    -- now, so the `result_pending` grace timer cannot fence a job the node is
+    -- still running (the N252 12:14 incident fenced the one live lease 35 s
+    -- after the restart even though the node had reconnected). The later
+    -- renewal CTE and the `v_keep` grant-lost guard both see it as leased.
+    update spawn_remote_jobs j
+       set state = 'leased',
+           lease_expires_ms = v_now + v_ttl_ms,
+           grace_until_ms = null
+     where j.node_id = p_node_id
+       and j.state = 'result_pending'
+       and exists (select 1 from jsonb_array_elements(v_held) r
+                    where r ->> 'job_id' = j.job_id
+                      and r ->> 'lease_epoch' = j.lease_epoch::text);
+
     if v_new_boot then
         -- The process that held them is gone: fenced at once, no TTL wait.
         v_facts := v_facts || spawn_node_fence(p_node_id, v_n.name, array['leased'], null, null,
@@ -13236,14 +13255,37 @@ language plpgsql security definer as $$
 declare
     v_lost_ms bigint := 30000;
     v_grace_ms bigint := 30000;
+    -- Stream A4 Scenario 6 (N252 2026-12-06 12:14:39 incident): a brief
+    -- spawn-node-gateway restart (~10 s during the gcp-edge upgrade) stalls
+    -- the WHOLE fleet's beats together for the restart plus the nodes'
+    -- retry/beat window (5-15 s). The ordinary per-node `lost_ms` (30 s) can
+    -- then be crossed by a correlated cohort even though every node
+    -- reconnects within seconds of the gateway returning: one pass recorded
+    -- 5 nodes lost and moved 1 live lease to result_pending, and that lease
+    -- was fenced 35 s later despite the node being back. A correlated
+    -- majority cohort stale past `lost_ms` but still inside this extra band
+    -- is deferred for the pass (no lost record, no leased->result_pending
+    -- move, no grace fence). An isolated stale node keeps the strict 30 s
+    -- timeout, and a cohort still silent past `lost_ms + restart_grace_ms`
+    -- takes the ordinary path, so a genuine mass crash is delayed by at most
+    -- this bounded extra window rather than relaxed indefinitely.
+    c_restart_grace_ms constant bigint := 60000;
+    c_restart_cohort_min constant integer := 3;
     v_now bigint := spawn_now_ms();
     v_nodes text[];
-    v_n record;
+    v_action_nodes text[];
+    v_defer text[] := '{}';
+    v_active_total bigint := 0;
+    v_cohort_count integer := 0;
+    v_cohort_detail jsonb := '[]'::jsonb;
+    v_cohort_event jsonb := '[]'::jsonb;
     v_waiting integer;
     v_fenced integer := 0;
     v_lost jsonb;
     v_facts jsonb := '[]'::jsonb;
     v_some jsonb;
+    v_restart_grace integer := 0;
+    v_n record;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner sweeps the nodes; % may not', session_user
@@ -13265,9 +13307,45 @@ begin
                         and n.last_beat_ms < v_now - v_lost_ms))
              order by n.name
                for update of n) x;
+
+    -- The correlated restart cohort: active, not yet recorded lost, stale
+    -- past the ordinary threshold but within the extra restart-grace band.
+    select count(*), coalesce(jsonb_agg(jsonb_build_object(
+               'node_id', n.node_id, 'name', n.name,
+               'last_seen_ms', n.last_beat_ms, 'silent_ms', v_now - n.last_beat_ms)
+               order by n.name), '[]'::jsonb)
+      into v_cohort_count, v_cohort_detail
+      from spawn_node_state n
+     where n.node_id = any(v_nodes)
+       and n.status = 'active'
+       and not n.lost_recorded
+       and n.last_beat_ms < v_now - v_lost_ms
+       and n.last_beat_ms >= v_now - (v_lost_ms + c_restart_grace_ms);
+    select count(*) into v_active_total
+      from spawn_node_state n where n.node_id is not null and n.status = 'active';
+    if v_cohort_count >= c_restart_cohort_min
+       and v_cohort_count * 2 >= greatest(v_active_total, 1) then
+        select coalesce(array_agg(n.node_id order by n.name), '{}') into v_defer
+          from spawn_node_state n
+         where n.node_id = any(v_nodes)
+           and n.status = 'active' and not n.lost_recorded
+           and n.last_beat_ms < v_now - v_lost_ms
+           and n.last_beat_ms >= v_now - (v_lost_ms + c_restart_grace_ms);
+        v_restart_grace := cardinality(v_defer);
+        v_cohort_event := jsonb_build_array(jsonb_build_object(
+            'name', 'control-plane', 'type', 'node.restart_grace',
+            'fields', jsonb_build_object(
+                'cohort', v_restart_grace, 'active_nodes', v_active_total,
+                'lost_ms', v_lost_ms, 'restart_grace_ms', c_restart_grace_ms,
+                'nodes', v_cohort_detail)));
+    end if;
+    -- Deferred cohort nodes take no action this pass; every other candidate
+    -- follows the ordinary level-triggered sweep.
+    v_action_nodes := array(select unnest(v_nodes) except select unnest(v_defer));
+
     update spawn_remote_jobs
        set state = 'result_pending', grace_until_ms = v_now + v_grace_ms
-     where state = 'leased' and lease_expires_ms < v_now and node_id = any(v_nodes);
+     where state = 'leased' and lease_expires_ms < v_now and node_id = any(v_action_nodes);
     get diagnostics v_waiting = row_count;
     for v_n in
         select n.name, n.node_id,
@@ -13275,7 +13353,7 @@ begin
                       where j.node_id = n.node_id and j.state = 'result_pending'
                         and j.grace_until_ms < v_now) as late
           from spawn_node_state n
-         where n.node_id = any(v_nodes)
+         where n.node_id = any(v_action_nodes)
          order by n.name
     loop
         continue when cardinality(v_n.late) = 0;
@@ -13286,7 +13364,7 @@ begin
     end loop;
     with lost as (
         update spawn_node_state n set lost_recorded = true
-         where n.node_id = any(v_nodes) and n.status = 'active' and not n.lost_recorded
+         where n.node_id = any(v_action_nodes) and n.status = 'active' and not n.lost_recorded
            and n.last_beat_ms < v_now - v_lost_ms
         returning n.name, n.node_id, n.last_beat_ms)
     select coalesce(jsonb_agg(jsonb_build_object(
@@ -13305,9 +13383,231 @@ begin
        and exists (select 1 from spawn_node_state n
                      where n.node_id = r.offer_node_id
                        and (n.status = 'revoked' or n.lost_recorded));
-    perform spawn_node_events(v_facts || v_lost);
+    perform spawn_node_events(v_facts || v_lost || v_cohort_event);
     return jsonb_build_object('waiting', v_waiting, 'fenced', v_fenced,
-                              'lost', jsonb_array_length(v_lost));
+                              'lost', jsonb_array_length(v_lost),
+                              'restart_grace', v_restart_grace);
+end $$;
+
+-- Stream A4 Scenario 6: the exact admission blocker for a Queued AGENT job
+-- with `attempts = 0` that has sat past its `queue_deadline_ms`. The grant
+-- path (`spawn_node_gw_beat` -> `spawn_node_admits` / `spawn_node_place`)
+-- silently skips a job no active node admits, which is why the live T10/T14
+-- jobs stayed Queued forever with zero attempts: they carried
+-- `inputs.context_digest` requiring `versions["context-pack"] = "1"` while
+-- every active node omitted it, and only a generic `task_stalled` alert fired.
+-- This read-only diagnostic decomposes the SAME admission predicates into one
+-- closed blocker per expired job so the integrator/alerts name the exact
+-- missing capability (and the Rust `QueueAdmissionBlocker` ADT renders it).
+create or replace function spawn_remote_queue_blockers() returns jsonb
+language plpgsql stable security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_out jsonb := '[]'::jsonb;
+    v_job spawn_remote_jobs;
+    v_cell text;
+    v_active integer;
+    v_runnable integer;
+    v_engine text;
+    v_has boolean;
+    v_blocker jsonb;
+    v_detail text;
+    v_key text;
+    v_want text;
+begin
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner reads queue admission blockers; % may not', session_user
+            using errcode = '42501';
+    end if;
+    for v_job in
+        select * from spawn_remote_jobs j
+         where j.state = 'queued'
+           and j.kind = 'agent'
+           and j.attempts = 0
+           and j.queue_deadline_ms is not null
+           and j.queue_deadline_ms < v_now
+         order by j.enqueued_at_ms, j.job_id
+    loop
+        v_cell := coalesce(v_job.cell_id, 'c0');
+        v_engine := coalesce(v_job.spec #>> '{inputs,engine}', 'claude');
+        v_blocker := null;
+        v_detail := null;
+
+        select count(*) into v_active
+          from spawn_node_state n
+         where n.node_id is not null and n.status = 'active'
+           and coalesce(n.cell_id, 'c0') = v_cell;
+        select count(*) into v_runnable
+          from spawn_node_state n
+         where n.node_id is not null and n.status = 'active'
+           and coalesce(n.cell_id, 'c0') = v_cell
+           and not n.drained and not n.degraded and not n.lost_recorded;
+
+        if v_active = 0 then
+            v_blocker := jsonb_build_object('kind', 'no_active_nodes');
+            v_detail := format('no active node in cell %s can take the job', v_cell);
+        elsif v_runnable = 0 then
+            v_blocker := jsonb_build_object('kind', 'host_fault_or_drained');
+            v_detail := format(
+                'all %s active node(s) in cell %s are drained, degraded or recorded lost',
+                v_active, v_cell);
+        elsif v_job.attended_on is not null
+              and not exists (select 1 from spawn_node_state n
+                               where n.name = v_job.attended_on and n.status = 'active'
+                                 and coalesce(n.cell_id, 'c0') = v_cell
+                                 and not n.drained and not n.degraded and not n.lost_recorded) then
+            -- Owner decision 5A: an attended job runs on its operator's named
+            -- node alone; if that node is absent/unrunnable there is no fleet
+            -- fallback to diagnose against.
+            v_blocker := jsonb_build_object('kind', 'host_fault_or_drained');
+            v_detail := format(
+                'attended job is pinned to node %s, which is absent or not runnable in cell %s',
+                v_job.attended_on, v_cell);
+        end if;
+
+        -- Version capabilities, in the same precedence order as
+        -- `spawn_node_admits`. A gate blocks only when NO runnable node
+        -- advertises it, because placement may use any eligible node.
+        if v_blocker is null then
+            select exists (select 1 from spawn_node_state n
+                            where n.node_id is not null and n.status = 'active'
+                              and coalesce(n.cell_id, 'c0') = v_cell
+                              and not n.drained and not n.degraded and not n.lost_recorded
+                              and coalesce(n.spec #>> '{versions,spawn-hc}', '') <> '')
+              into v_has;
+            if not v_has then
+                v_blocker := jsonb_build_object('kind', 'missing_version_capability',
+                                               'capability', 'spawn-hc', 'required', 'present');
+                v_detail := 'no runnable node advertises versions["spawn-hc"] (the agent probe); upgrade the nodes to a spawn-node that runs agents';
+            end if;
+        end if;
+
+        if v_blocker is null then
+            select exists (select 1 from spawn_node_state n
+                            where n.node_id is not null and n.status = 'active'
+                              and coalesce(n.cell_id, 'c0') = v_cell
+                              and not n.drained and not n.degraded and not n.lost_recorded
+                              and n.spec #>> '{versions,agent-runtime}' = '2')
+              into v_has;
+            if not v_has then
+                v_blocker := jsonb_build_object('kind', 'missing_version_capability',
+                                               'capability', 'agent-runtime', 'required', '2');
+                v_detail := 'no runnable node advertises versions["agent-runtime"]="2"; older nodes read no inputs.workspace and return no agent bundle';
+            end if;
+        end if;
+
+        if v_blocker is null and v_job.spec #>> '{inputs,context_digest}' is not null then
+            select exists (select 1 from spawn_node_state n
+                            where n.node_id is not null and n.status = 'active'
+                              and coalesce(n.cell_id, 'c0') = v_cell
+                              and not n.drained and not n.degraded and not n.lost_recorded
+                              and n.spec #>> '{versions,context-pack}' = '1')
+              into v_has;
+            if not v_has then
+                v_blocker := jsonb_build_object('kind', 'missing_version_capability',
+                                               'capability', 'context-pack', 'required', '1');
+                v_detail := 'job carries inputs.context_digest (a task context pack) but no runnable node advertises versions["context-pack"]="1"; upgrade the active nodes to a Phase 2A spawn-node that unpacks context packs, or deliver the task without one';
+            end if;
+        end if;
+
+        if v_blocker is null and v_job.attended_on is null then
+            select exists (select 1 from spawn_node_state n
+                            where n.node_id is not null and n.status = 'active'
+                              and coalesce(n.cell_id, 'c0') = v_cell
+                              and not n.drained and not n.degraded and not n.lost_recorded
+                              and coalesce(n.spec #>> '{versions,agent-jail}', '') <> ''
+                              and coalesce(n.spec -> 'labels', '[]'::jsonb) ? 'sandbox:namespace')
+              into v_has;
+            if not v_has then
+                v_blocker := jsonb_build_object('kind', 'missing_version_capability',
+                                               'capability', 'agent-jail',
+                                               'required', 'namespace-sandbox');
+                v_detail := 'unattended agent job needs a namespace-jailed node (versions["agent-jail"] and the sandbox:namespace label); the current nodes run attended-only or lack the jail probe';
+            end if;
+        end if;
+
+        if v_blocker is null then
+            select exists (select 1 from spawn_node_state n
+                            where n.node_id is not null and n.status = 'active'
+                              and coalesce(n.cell_id, 'c0') = v_cell
+                              and not n.drained and not n.degraded and not n.lost_recorded
+                              and coalesce((n.spec -> 'capacities_total'
+                                            ->> ('agent_' || v_engine))::bigint, 0) > 0)
+              into v_has;
+            if not v_has then
+                v_blocker := jsonb_build_object('kind', 'insufficient_capacity',
+                                               'resource', 'agent_' || v_engine);
+                v_detail := format('no runnable node advertises a positive agent_%s capacity pool',
+                                   v_engine);
+            end if;
+        end if;
+
+        -- Explicit requires (os/arch and any custom holds) through the same
+        -- effective-holds derivation `spawn_node_admits` uses.
+        if v_blocker is null then
+            for v_key, v_want in
+                select key, value from jsonb_each_text(coalesce(v_job.requires, '{}'::jsonb))
+            loop
+                select exists (select 1 from spawn_node_state n
+                                where n.node_id is not null and n.status = 'active'
+                                  and coalesce(n.cell_id, 'c0') = v_cell
+                                  and not n.drained and not n.degraded and not n.lost_recorded
+                                  and spawn_node_effective_holds(n.spec) ->> v_key
+                                      is not distinct from v_want)
+                  into v_has;
+                if not v_has then
+                    v_blocker := jsonb_build_object('kind', 'missing_hold',
+                                                   'key', v_key, 'required', v_want);
+                    v_detail := format('no runnable node holds %s=%s (explicit holds or derived labels)',
+                                       v_key, v_want);
+                    exit;
+                end if;
+            end loop;
+        end if;
+
+        -- Every static gate passes but no node can place the job from its
+        -- latest beat's FREE capacity (all engine slots / tmpfs / scratch
+        -- full): the silent cause is live saturation rather than a missing
+        -- capability.
+        if v_blocker is null then
+            -- `spawn_node_place` returns the `(o_cost, o_rank)` composite;
+            -- alias it in a LATERAL join so `p.o_cost` is a normal column
+            -- reference (a direct `fn(...).o_cost` indirection is a syntax
+            -- error in the SQL grammar).
+            select exists (select 1
+                             from spawn_node_state n
+                             cross join lateral spawn_node_place(
+                                 n.name, n.spec, spawn_node_avail(n.beat), n.warm_bases,
+                                 coalesce((n.beat ->> 'load1_milli')::bigint, 0), v_job
+                             ) p
+                            where n.node_id is not null and n.status = 'active'
+                              and coalesce(n.cell_id, 'c0') = v_cell
+                              and not n.drained and not n.degraded and not n.lost_recorded
+                              and p.o_cost is not null)
+              into v_has;
+            if not v_has then
+                v_blocker := jsonb_build_object('kind', 'insufficient_capacity',
+                                               'resource', 'live-free-capacity');
+                v_detail := 'every eligible node reports its agent slots or tmpfs/scratch budget full on its latest beat; wait for a slot or add capacity';
+            end if;
+        end if;
+
+        v_out := v_out || jsonb_build_array(jsonb_build_object(
+            'job_id', v_job.job_id,
+            'task_id', v_job.task_id,
+            'mission_id', v_job.mission_id,
+            'cell_id', v_cell,
+            'kind', v_job.kind,
+            'attempts', v_job.attempts,
+            'enqueued_at_ms', v_job.enqueued_at_ms,
+            'queue_deadline_ms', v_job.queue_deadline_ms,
+            'now_ms', v_now,
+            'active_nodes', v_active,
+            'runnable_nodes', v_runnable,
+            'blocker', v_blocker,
+            'detail', v_detail));
+    end loop;
+    return v_out;
 end $$;
 
 -- `spawn node enroll-token <name>`: a one-time token's digest, good at most
@@ -14718,6 +15018,11 @@ begin
         'spawn_remote_agent_job_problem(jsonb)', 'spawn_node_target_ok(text)',
         'spawn_remote_job_latest_checkpoint(text)',
         'spawn_remote_job_recover(text, text, text, jsonb)',
+        -- Stream A4 Scenario 6: the queue-admission blocker diagnostic is an
+        -- owner/integrator read (like spawn_node_sweep), never a gateway
+        -- surface function; close it to PUBLIC so the gateway login's
+        -- §4.3 function list does not widen.
+        'spawn_remote_queue_blockers()',
         -- N252 self-heal batch RC2: owner-only node recovery (defined in
         -- this S1 block, so its hardening stays here too; the old-schema
         -- refold test strips the whole S1 block).
