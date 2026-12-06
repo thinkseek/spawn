@@ -540,15 +540,22 @@ run_sharded() {
     done
     cat "$work/failures.agg"
     if [ "$test_failed" -ne 0 ]; then
+        # A failing run's leftovers are deliberately not judged: the original
+        # single-cargo path prints the FAILED extraction + excerpt and exits
+        # 1 BEFORE the leftover scan, because a panicked test may keep its
+        # scratch to say where it is. Scanning here would add
+        # `FAILED leftover-*` lines from that retained scratch and pollute the
+        # gate's test-by-test failure comparison.
         # shellcheck disable=SC2086 # the shard logs are a fixed glob
         grep -E 'FAILED|panicked|^error' -A5 $work/shard-*.log | head -n 40 || true
+        exit 1
     fi
     LEFTOVER=0
     for s in $ids; do
         check_scratch_dir "$scratch/shard-$s" "shard $s of $active"
     done
     check_schema_public
-    if [ "$test_failed" -ne 0 ] || [ "$LEFTOVER" -ne 0 ]; then
+    if [ "$LEFTOVER" -ne 0 ]; then
         exit 1
     fi
     # shellcheck disable=SC2086 # the shard logs are a fixed glob

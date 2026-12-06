@@ -379,6 +379,12 @@ if [ "${FAKE_CARGO_MODE-}" = fail ]; then
     *" -p spawn-kdf "*)
         case " $* " in
         *" --lib "*)
+            # A panicked test may retain scratch (the real failing
+            # database_tests leave spawn-db-* dirs). The failure path must
+            # report the test FAILED line and exit 1 WITHOUT scanning or
+            # printing leftover-* lines, exactly like the legacy path.
+            mkdir -p "$TMPDIR/fake-retained-scratch" 2>/dev/null || true
+            printf 'retained\n' >"$TMPDIR/fake-retained-entry" 2>/dev/null || true
             cat <<'CARGOEOF'
 ---- fake_injected_failure stdout ----
 thread 'fake_injected_failure' panicked at crates/spawn-kdf/src/lib.rs:10:5:
