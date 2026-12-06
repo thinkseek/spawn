@@ -992,14 +992,24 @@ impl Fleet {
         // it has recorded (docs/fleet-architecture.md §3.1).
         let reused_work = self.recovery_step(open, watermark, now, lines, errors);
         laps.lap("recovery");
-        // The dispatcher decides from the CONTROL stream (control.recorded:
-        // task/mission/follow-up records), not the global event frontier that
-        // also moves on every node heartbeat (`node.recorded`, every ~5 s per
-        // node). Gating on the global watermark woke the full dispatch pass —
-        // ~33 serial SQL round trips, ~6.4 s at a 194 ms remote-PG RTT —
-        // every 20 s even on an idle fleet. Node heartbeats alone now leave
-        // the dispatch Step closed; a control record or a named due wakes it.
-        let dispatch_watermark = open.control_watermark().unwrap_or(watermark);
+        // The dispatcher decides from the dispatch watermark
+        // (`PostgresStore::dispatch_watermark`): the committed frontier with
+        // only the two high-frequency read-only streams filtered out — P1
+        // `node.heartbeat` samples (`node.recorded`, every ~5 s per node)
+        // and external read-only `agent.observed` telemetry. Gating on the
+        // unfiltered global frontier woke the full dispatch pass — ~33 serial
+        // SQL round trips, ~6.4 s at a 194 ms remote-PG RTT — every 20 s on
+        // an idle fleet; gating on `control.recorded` alone (RC5) then missed
+        // the worker-turn events (`observation.recorded`, `turn.stopped`,
+        // `artifact.committed`, `command.finished`) that make a finished
+        // local worker's report flow through `deliver::collect_reports` and
+        // `ack::answers`, so dispatch never woke after `task.delivered` and
+        // `rsi/scenarios/059.sh` timed out at 150 s. Every other event —
+        // control records, worker turns, `screen.observed`, non-heartbeat
+        // node transitions — moves this frontier and wakes the Step; a named
+        // due wakes it too. On a read error fall back to the global
+        // watermark so a transient store fault never stalls dispatch.
+        let dispatch_watermark = open.dispatch_watermark().unwrap_or(watermark);
         if self.dispatching && self.schedule.dispatch.runs(dispatch_watermark, now) {
             match dispatch::step_with_work(
                 open,
@@ -2139,6 +2149,92 @@ mod tests {
         assert_eq!(schedule.earliest(), Some(4_000));
         schedule.dispatch.ran(1, None);
         assert_eq!(schedule.earliest(), None);
+    }
+
+    /// The RC5/059 P0 gate contract at the `Step` level: the dispatch Step
+    /// is fed `PostgresStore::dispatch_watermark()` (the broad committed
+    /// frontier that filters only P1 `node.heartbeat` and `agent.observed`),
+    /// never the RC5 control-only `control_watermark`. The frontier ids below
+    /// are the exact values the spawn-postgres
+    /// `rc6_dispatch_watermark_filters_only_heartbeats_and_agent_observed`
+    /// test produces for the 059 event sequence. After the task's
+    /// `control.recorded`, the worker's `observation.recorded` /
+    /// `artifact.committed` / `turn.stopped` / `command.finished` move the
+    /// frontier and must reopen the Step so `deliver::collect_reports` and
+    /// `ack::answers` run; heartbeats and read-only telemetry alone must
+    /// keep it closed (the idle-fleet saving RC5 introduced).
+    #[test]
+    fn dispatch_gate_wakes_on_worker_turn_events_after_control_record() {
+        let now = 1_000_000i64;
+        let mut dispatch = Step::new();
+
+        // id 1: the task's control.recorded (assignment). A never-run Step
+        // runs at once and acts on frontier 1.
+        assert!(dispatch.runs(1, now), "the first dispatch pass runs");
+        dispatch.ran(1, None);
+        assert!(!dispatch.runs(1, now), "settled at the control mark");
+
+        // ids 2-3: a P1 node.heartbeat and read-only agent.observed are
+        // filtered out of dispatch_watermark: the frontier stays 1 and the
+        // heavy pass stays closed.
+        assert!(
+            !dispatch.runs(1, now),
+            "a node.heartbeat alone must not wake dispatch"
+        );
+        assert!(
+            !dispatch.runs(1, now),
+            "an agent.observed alone must not wake dispatch"
+        );
+
+        // The RC5 control-only frontier would remain 1 through the whole
+        // worker turn: gating on it is precisely the 059 stall where
+        // dispatch never collected the delivered report.
+        let rc5_control_only_watermark = 1i64;
+        assert!(
+            !dispatch.runs(rc5_control_only_watermark, now),
+            "the control-only gate cannot see the worker's turn end"
+        );
+
+        // id 4: observation.recorded (Observer) after the control record: the
+        // new frontier moves and dispatch wakes.
+        assert!(
+            dispatch.runs(4, now),
+            "observation.recorded after control.recorded wakes dispatch"
+        );
+        dispatch.ran(4, None);
+
+        // id 5: artifact.committed (.spawn/report.md) and id 6:
+        // turn.stopped (the local worker finished its turn).
+        assert!(dispatch.runs(5, now), "artifact.committed wakes dispatch");
+        dispatch.ran(5, None);
+        assert!(dispatch.runs(6, now), "turn.stopped wakes dispatch");
+        dispatch.ran(6, None);
+
+        // id 7: command.finished (Bridge) and id 8: a non-heartbeat
+        // node.recorded (node.back) also move the broad frontier.
+        assert!(dispatch.runs(7, now), "command.finished wakes dispatch");
+        dispatch.ran(7, None);
+        assert!(
+            dispatch.runs(8, now),
+            "a non-heartbeat node.recorded transition wakes dispatch"
+        );
+        dispatch.ran(8, None);
+
+        // id 9: another node.heartbeat is filtered: frontier stays 8 and a
+        // settled Step does not run the ~33-query pass for it.
+        assert!(
+            !dispatch.runs(8, now),
+            "a later heartbeat alone keeps dispatch closed"
+        );
+
+        // A due clock (a delivery retry or stall bound) still wakes the
+        // Step with the frontier unmoved.
+        dispatch.ran(8, Some(now + 100));
+        assert!(!dispatch.runs(8, now), "the retry clock is not due yet");
+        assert!(
+            dispatch.runs(8, now + 100),
+            "a due clock wakes dispatch regardless of the watermark"
+        );
     }
 
     /// Process-wide signal handlers share delivery; serialize tests that raise

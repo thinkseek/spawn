@@ -11705,3 +11705,221 @@ fn rc5_control_watermark_ignores_node_heartbeats_but_moves_on_control() {
         "a control.recorded event advances the dispatch watermark"
     );
 }
+
+/// Append one raw event through `spawn_append_trusted` with an inline jsonb
+/// literal and return its event id. The synchronous test client encodes a
+/// Rust `String` parameter as text, which the `$1::jsonb` parameter typing
+/// rejects (see [`node_events`]); the fixture JSON here contains no single
+/// quotes, and any that did would be doubled for the SQL literal.
+fn append_trusted_kind(
+    client: &mut Client,
+    agent: &str,
+    session: &str,
+    source: &str,
+    kind: &Value,
+) -> i64 {
+    let json = kind.to_string().replace('\'', "''");
+    client
+        .query_one(
+            &format!(
+                "select out_id from spawn_append_trusted(\
+                 '{agent}', '{session}', null, '{source}', null, '{json}'::jsonb)"
+            ),
+            &[],
+        )
+        .expect("append trusted event")
+        .get(0)
+}
+
+/// RC6 (P0 regression behind `rsi/scenarios/059.sh` timing out at
+/// `delivered`): the dispatcher's wake frontier
+/// (`PostgresStore::dispatch_watermark`, `wake::DISPATCH_WATERMARK` and the
+/// partial index `spawn_events_dispatch_watermark`) excludes ONLY P1
+/// `node.heartbeat` samples and read-only external `agent.observed`
+/// telemetry. The RC5 control-only `control_watermark` never moved on the
+/// worker-turn events a local worker writes when its turn ends
+/// (`observation.recorded`, `artifact.committed`, `turn.stopped`,
+/// `command.finished`), so dispatch's `deliver::collect_reports` /
+/// `ack::answers` never ran and the task stayed `delivered` until the
+/// 150 s harness timeout. This pins both sides of the exact predicate.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rc6_dispatch_watermark_filters_only_heartbeats_and_agent_observed() {
+    let (store, schema) = store("rc6_dispatch_wm");
+    let mut client = admin(&schema);
+
+    // The migration builds the backing partial index with the exact name and
+    // leaves it valid (the concurrent build is part of `migrate`).
+    let index_valid: bool = client
+        .query_one(
+            "select i.indisvalid from pg_index i
+               join pg_class c on c.oid = i.indexrelid
+               join pg_namespace n on n.oid = c.relnamespace
+              where n.nspname = $1 and c.relname = 'spawn_events_dispatch_watermark'",
+            &[&schema.name()],
+        )
+        .expect("the dispatch watermark index exists")
+        .get(0);
+    assert!(
+        index_valid,
+        "spawn_events_dispatch_watermark must be built and valid by migrate"
+    );
+
+    let wm0 = store.dispatch_watermark().expect("dispatch watermark");
+    assert_eq!(wm0, 0, "a fresh schema's dispatch frontier is 0");
+
+    // The two excluded high-frequency/read-only streams do NOT advance it.
+    node_events(
+        &mut client,
+        &json!([{
+            "name": "rc6n", "type": "node.heartbeat",
+            "fields": {"seq": 1}, "key": "rc6n:heartbeat:1"
+        }]),
+    );
+    let agent_observed_id = append_trusted_kind(
+        &mut client,
+        "agent_obs",
+        "session_obs",
+        "bridge",
+        &json!({"name": "agent.observed", "detail": {"record": {"type": "external"}}}),
+    );
+    let wm_quiet = store.dispatch_watermark().expect("dispatch watermark");
+    assert_eq!(
+        wm_quiet, wm0,
+        "node.heartbeat and agent.observed (id {agent_observed_id}) must not \
+         advance dispatch_watermark"
+    );
+    // The unfiltered global frontier still includes those events for the
+    // other steps (observer, residents, supervise).
+    assert!(
+        store.watermark().expect("global watermark") > wm_quiet,
+        "the global frontier still moves on the filtered streams"
+    );
+    // The control-only watermark the RC5 gate used also stays put here: the
+    // filtered streams are not control records either.
+    assert_eq!(
+        store.control_watermark().expect("control watermark"),
+        0,
+        "no control.recorded yet"
+    );
+
+    // Every event the dispatch Step must wake on advances the frontier, in
+    // the order a delivered local worker's chain produces them after the
+    // task's control assignment. Each append is its own committed statement,
+    // so the frontier must name the newest matching id.
+    let waking: [(&str, Value); 4] = [
+        (
+            "control.recorded",
+            json!({"name": "control.recorded",
+                   "detail": {"record": {"type": "task.assigned", "task": 1}}}),
+        ),
+        (
+            "observation.recorded",
+            json!({"name": "observation.recorded",
+                   "detail": {"observation": {"summary": "c1 turn output"}}}),
+        ),
+        (
+            "artifact.committed",
+            json!({"name": "artifact.committed",
+                   "detail": {"artifact": {"path": ".spawn/report.md"}}}),
+        ),
+        (
+            "turn.stopped",
+            json!({"name": "turn.stopped",
+                   "detail": {"record": {"reason": "completed"}}}),
+        ),
+    ];
+    let mut expected = wm_quiet;
+    for (name, kind) in &waking {
+        let (agent, session, source) = if *name == "control.recorded" {
+            ("agent_control", "session_control", "control")
+        } else {
+            ("agent_c1", "session_c1", "observer")
+        };
+        let id = append_trusted_kind(&mut client, agent, session, source, kind);
+        let wm = store
+            .dispatch_watermark()
+            .unwrap_or_else(|error| panic!("dispatch watermark after {name}: {error}"));
+        assert!(
+            wm > expected,
+            "{name} (id {id}) must advance dispatch_watermark: {wm} > {expected}"
+        );
+        expected = wm;
+    }
+
+    // `command.finished` is recorded on the worker's session by the Bridge.
+    let cmd_id = append_trusted_kind(
+        &mut client,
+        "agent_c1",
+        "session_c1",
+        "bridge",
+        &json!({"name": "command.finished",
+                "detail": {"command_id": "cmd-c1-1", "state": "finished"}}),
+    );
+    let wm_cmd = store.dispatch_watermark().expect("dispatch watermark");
+    assert!(
+        wm_cmd > expected,
+        "command.finished (id {cmd_id}) must advance dispatch_watermark: {wm_cmd} > {expected}"
+    );
+    expected = wm_cmd;
+
+    // Non-heartbeat node.recorded transitions (a node coming back, and a
+    // remote-job transition) are control-stream facts dispatch must see.
+    node_events(
+        &mut client,
+        &json!([
+            {"name": "rc6n", "type": "node.back",
+             "fields": {"seq": 2}, "key": "rc6n:back:1"},
+            {"name": "rc6n", "type": "remote_job.queued",
+             "fields": {"job_id": "rc6-job-1"}, "key": "rc6n:remote:1"}
+        ]),
+    );
+    let wm_node = store.dispatch_watermark().expect("dispatch watermark");
+    assert!(
+        wm_node > expected,
+        "non-heartbeat node.recorded (node.back / remote_job.*) must advance \
+         dispatch_watermark: {wm_node} > {expected}"
+    );
+
+    // A further heartbeat after all the waking events leaves the frontier
+    // exactly where the last non-heartbeat event put it: heartbeats never
+    // move it backward or forward past a real event.
+    node_events(
+        &mut client,
+        &json!([{
+            "name": "rc6n", "type": "node.heartbeat",
+            "fields": {"seq": 3}, "key": "rc6n:heartbeat:2"
+        }]),
+    );
+    let wm_after_second_beat = store.dispatch_watermark().expect("dispatch watermark");
+    assert_eq!(
+        wm_after_second_beat, wm_node,
+        "a later node.heartbeat must not advance dispatch_watermark"
+    );
+    // The RC5 control-only watermark has seen only the one raw
+    // `control.recorded` so far: it stays far behind the dispatch frontier
+    // that also carries the worker-turn events and the non-heartbeat node
+    // transitions. That gap is the 059 stall — dispatch gated on the
+    // control-only frontier never woke to collect the delivered report.
+    let control_only = store.control_watermark().expect("control watermark");
+    assert!(
+        control_only < wm_after_second_beat,
+        "control_watermark ({control_only}) must stay behind the dispatch \
+         frontier ({wm_after_second_beat}) including the worker-turn events"
+    );
+    // A fresh control record after the heartbeat wakes the dispatch frontier
+    // again, and the legacy control watermark keeps moving on its own stream.
+    store
+        .mission_add("RC6 control after heartbeat", &json!([]), "human")
+        .expect("a mission records a control event");
+    let wm_final = store.dispatch_watermark().expect("dispatch watermark");
+    assert!(
+        wm_final > wm_after_second_beat,
+        "a control.recorded after heartbeats advances dispatch_watermark"
+    );
+    let control_final = store.control_watermark().expect("control watermark");
+    assert!(
+        control_final > control_only,
+        "control_watermark remains intact for its control-only stream"
+    );
+}
