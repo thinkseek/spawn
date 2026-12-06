@@ -179,10 +179,10 @@ if not isinstance(document, dict) or set(document) != {
     raise SystemExit("gate-fetch: pin manifest has an invalid top-level structure")
 expected_scalars = {
     "repo": "thinkseek/spawn-gate",
-    "version": "v0.1.0",
-    "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0",
-    "commit_sha": "46fd90466cc9c50ba9d4f02e169d48f1237c7f7c",
-    "tag_object_sha": "33903f6b6232a9d1fe68329497cbdc22a7cf173d",
+    "version": "v0.1.1",
+    "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.1",
+    "commit_sha": "a7ed7202c44538d7b07eef2c6751f139f8ea12c4",
+    "tag_object_sha": "7b7e3febba945a878ed7bdc2803443b50fb985f4",
     "linking": "static-musl",
 }
 for key, expected in expected_scalars.items():

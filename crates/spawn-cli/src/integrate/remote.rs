@@ -3471,11 +3471,11 @@ struct GatePin {
 /// the pack accepts is exactly the domain the fetch/verify path accepts
 /// (round-2 review P2 #6).
 const GATE_PIN_MANIFEST_REPO: &str = "thinkseek/spawn-gate";
-const GATE_PIN_MANIFEST_VERSION: &str = "v0.1.0";
+const GATE_PIN_MANIFEST_VERSION: &str = "v0.1.1";
 const GATE_PIN_MANIFEST_RELEASE_URL: &str =
-    "https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0";
-const GATE_PIN_MANIFEST_COMMIT_SHA: &str = "46fd90466cc9c50ba9d4f02e169d48f1237c7f7c";
-const GATE_PIN_MANIFEST_TAG_OBJECT_SHA: &str = "33903f6b6232a9d1fe68329497cbdc22a7cf173d";
+    "https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.1";
+const GATE_PIN_MANIFEST_COMMIT_SHA: &str = "a7ed7202c44538d7b07eef2c6751f139f8ea12c4";
+const GATE_PIN_MANIFEST_TAG_OBJECT_SHA: &str = "7b7e3febba945a878ed7bdc2803443b50fb985f4";
 const GATE_PIN_MANIFEST_LINKING: &str = "static-musl";
 const GATE_PIN_MANIFEST_TOP_KEYS: [&str; 7] = [
     "repo",
@@ -10723,11 +10723,11 @@ pub(super) mod tests {
     /// spawn-check slot is packed or verified here, but the closed parser
     /// still requires their exact shape and distinct digests).
     const CR2_X86_CHECK_SHA: &str =
-        "b426bb4e3c69f185c84a04e7da2494975ff76ab930d7cbe91a0f5c8418131ea7";
+        "c91c06ffb8461dcbd0c72134df8b33a153ebe58fb234e19b24c50d1693b7357d";
     const CR2_X86_CHECK_SIZE: u64 = 3_730_656;
     const CR2_ARM_CHECK_SHA: &str =
-        "6be7a682b7d00213d131c4880912b756c69b786f425cdff3a39c0bc4959a24f9";
-    const CR2_ARM_CHECK_SIZE: u64 = 3_289_064;
+        "c90fd63ae2b99887bdc538af3cc34ad0f1587e0c9b72443c05d003a22e24bc42";
+    const CR2_ARM_CHECK_SIZE: u64 = 3_289_088;
 
     /// Well-formed non-placeholder synthetic digests for negative matrix
     /// arms and synthetic closed manifests; distinct from every real pin.
@@ -10755,10 +10755,10 @@ pub(super) mod tests {
     ) -> serde_json::Value {
         json!({
             "repo": "thinkseek/spawn-gate",
-            "version": "v0.1.0",
-            "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0",
-            "commit_sha": "46fd90466cc9c50ba9d4f02e169d48f1237c7f7c",
-            "tag_object_sha": "33903f6b6232a9d1fe68329497cbdc22a7cf173d",
+            "version": "v0.1.1",
+            "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.1",
+            "commit_sha": "a7ed7202c44538d7b07eef2c6751f139f8ea12c4",
+            "tag_object_sha": "7b7e3febba945a878ed7bdc2803443b50fb985f4",
             "linking": "static-musl",
             "assets": {
                 "linux-x86_64": {
@@ -10814,10 +10814,10 @@ pub(super) mod tests {
     #[test]
     fn parse_gate_pin_manifest_accepts_exact_pins_and_fails_closed_on_malformed() {
         let good = cr2_pin_manifest(
-            "76d6c18bbfbc01c835815d64e5e6e37dab5ad1a0842895f1110a73f433c7e371",
-            4_346_184,
-            "2328bbb989db5cc9b8890c73c8d1a4722a3e1913537d2034582c9bea55f6cf4e",
-            3_874_392,
+            "03cc6d33a3602585f486cd4e63d1b45368600564b29b4ce921841ee67b25643f",
+            4_350_224,
+            "9c27746044c6099674170dc4c82b65397834de9bc83cb9d4494d97655ff99b21",
+            3_874_496,
         );
         let pins = parse_gate_pin_manifest(&good).expect("the shipped manifest shape parses");
         let x86 = pins
@@ -10825,14 +10825,14 @@ pub(super) mod tests {
             .expect("x86_64 pin present");
         assert_eq!(
             x86.sha256,
-            "76d6c18bbfbc01c835815d64e5e6e37dab5ad1a0842895f1110a73f433c7e371"
+            "03cc6d33a3602585f486cd4e63d1b45368600564b29b4ce921841ee67b25643f"
         );
-        assert_eq!(x86.size, 4_346_184);
+        assert_eq!(x86.size, 4_350_224);
         assert_eq!(
             pins.get(&GateTargetArch::Aarch64)
                 .expect("arm pin present")
                 .size,
-            3_874_392
+            3_874_496
         );
 
         assert!(
@@ -11147,14 +11147,14 @@ pub(super) mod tests {
             .expect("the shipped pin manifest is the closed four-asset domain");
         assert_eq!(
             shipped_pins[&GateTargetArch::X86_64].sha256,
-            "76d6c18bbfbc01c835815d64e5e6e37dab5ad1a0842895f1110a73f433c7e371"
+            "03cc6d33a3602585f486cd4e63d1b45368600564b29b4ce921841ee67b25643f"
         );
-        assert_eq!(shipped_pins[&GateTargetArch::X86_64].size, 4_346_184);
+        assert_eq!(shipped_pins[&GateTargetArch::X86_64].size, 4_350_224);
         assert_eq!(
             shipped_pins[&GateTargetArch::Aarch64].sha256,
-            "2328bbb989db5cc9b8890c73c8d1a4722a3e1913537d2034582c9bea55f6cf4e"
+            "9c27746044c6099674170dc4c82b65397834de9bc83cb9d4494d97655ff99b21"
         );
-        assert_eq!(shipped_pins[&GateTargetArch::Aarch64].size, 3_874_392);
+        assert_eq!(shipped_pins[&GateTargetArch::Aarch64].size, 3_874_496);
 
         let expect_reject = |bytes: &[u8], needle: &str| {
             let err = parse_gate_pin_manifest(bytes).unwrap_err();
@@ -11184,7 +11184,7 @@ pub(super) mod tests {
         let mut wrong_version =
             cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
         wrong_version["version"] = json!("v9.9.9");
-        cr2_expect_manifest_reject(&wrong_version, "version must equal \"v0.1.0\"");
+        cr2_expect_manifest_reject(&wrong_version, "version must equal \"v0.1.1\"");
         let mut wrong_url = cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
         wrong_url["release_url"] = json!("https://example.invalid/gate");
         cr2_expect_manifest_reject(&wrong_url, "release_url must equal");

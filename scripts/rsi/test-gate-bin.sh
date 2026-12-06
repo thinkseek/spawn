@@ -710,8 +710,8 @@ if [ -n "$release_ready" ]; then
     fi
 
     cache_dir_dest=$cache_work/cache-directory-destination
-    mkdir -p "$cache_dir_dest/v0.1.0/$release_asset"
-    chmod 0700 "$cache_dir_dest/v0.1.0"
+    mkdir -p "$cache_dir_dest/v0.1.1/$release_asset"
+    chmod 0700 "$cache_dir_dest/v0.1.1"
     cache_dir_status=0
     SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$cache_dir_dest \
         "$release_fetcher" spawn-gate >"$work/cache-dir.out" 2>"$work/cache-dir.err" || cache_dir_status=$?
@@ -723,9 +723,9 @@ if [ -n "$release_ready" ]; then
     fi
 
     cache_link_dest=$cache_work/cache-symlink-destination
-    mkdir -p "$cache_link_dest/v0.1.0"
-    chmod 0700 "$cache_link_dest/v0.1.0"
-    ln -s -- "$install_dir" "$cache_link_dest/v0.1.0/$release_asset"
+    mkdir -p "$cache_link_dest/v0.1.1"
+    chmod 0700 "$cache_link_dest/v0.1.1"
+    ln -s -- "$install_dir" "$cache_link_dest/v0.1.1/$release_asset"
     cache_symlink_status=0
     SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$cache_link_dest \
         "$release_fetcher" spawn-gate >"$work/cache-symlink.out" 2>"$work/cache-symlink.err" || cache_symlink_status=$?
@@ -740,8 +740,8 @@ if [ -n "$release_ready" ]; then
     # An existing writable directory must be rejected before any chmod or open.
     for cache_mode in 1777 0777; do
         unsafe_final=$cache_work/unsafe-final-$cache_mode
-        mkdir -p "$unsafe_final/v0.1.0"
-        chmod "$cache_mode" "$unsafe_final/v0.1.0"
+        mkdir -p "$unsafe_final/v0.1.1"
+        chmod "$cache_mode" "$unsafe_final/v0.1.1"
         unsafe_final_status=0
         SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$unsafe_final \
             "$release_fetcher" spawn-gate >"$work/final-$cache_mode.out" 2>"$work/final-$cache_mode.err" || unsafe_final_status=$?
@@ -754,10 +754,10 @@ if [ -n "$release_ready" ]; then
     done
 
     writable_asset_cache=$cache_work/writable-asset-cache
-    mkdir -p "$writable_asset_cache/v0.1.0"
-    chmod 0700 "$writable_asset_cache/v0.1.0"
-    cp -- "$release_bin" "$writable_asset_cache/v0.1.0/$release_asset"
-    chmod 0666 "$writable_asset_cache/v0.1.0/$release_asset"
+    mkdir -p "$writable_asset_cache/v0.1.1"
+    chmod 0700 "$writable_asset_cache/v0.1.1"
+    cp -- "$release_bin" "$writable_asset_cache/v0.1.1/$release_asset"
+    chmod 0666 "$writable_asset_cache/v0.1.1/$release_asset"
     writable_asset_status=0
     SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$writable_asset_cache \
         "$release_fetcher" spawn-gate >"$work/writable-asset.out" 2>"$work/writable-asset.err" || writable_asset_status=$?
@@ -769,11 +769,11 @@ if [ -n "$release_ready" ]; then
     fi
 
     hardlink_asset_cache=$cache_work/hardlink-asset-cache
-    mkdir -p "$hardlink_asset_cache/v0.1.0"
-    chmod 0700 "$hardlink_asset_cache/v0.1.0"
-    cp -- "$release_bin" "$hardlink_asset_cache/v0.1.0/$release_asset"
-    chmod 0755 "$hardlink_asset_cache/v0.1.0/$release_asset"
-    ln -- "$hardlink_asset_cache/v0.1.0/$release_asset" "$hardlink_asset_cache/v0.1.0/second-link"
+    mkdir -p "$hardlink_asset_cache/v0.1.1"
+    chmod 0700 "$hardlink_asset_cache/v0.1.1"
+    cp -- "$release_bin" "$hardlink_asset_cache/v0.1.1/$release_asset"
+    chmod 0755 "$hardlink_asset_cache/v0.1.1/$release_asset"
+    ln -- "$hardlink_asset_cache/v0.1.1/$release_asset" "$hardlink_asset_cache/v0.1.1/second-link"
     hardlink_asset_status=0
     SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$hardlink_asset_cache \
         "$release_fetcher" spawn-gate >"$work/hardlink-asset.out" 2>"$work/hardlink-asset.err" || hardlink_asset_status=$?
@@ -1413,7 +1413,7 @@ if [ -n "$release_ready" ]; then
     mkdir -p -- "$b11_platform_dest_dir"
     if [ -n "$b11_native_platform" ]; then
         b11_seed_cache=$cache_work/b11-platform-override-cache
-        b11_seed_dir=$b11_seed_cache/v0.1.0
+        b11_seed_dir=$b11_seed_cache/v0.1.1
         mkdir -p -- "$b11_seed_dir"
         chmod 0700 -- "$b11_seed_dir"
         cp -- "$release_bin" "$b11_seed_dir/spawn-gate-$b11_native_platform"
