@@ -11739,6 +11739,14 @@ declare
     -- not block another node; the sweep's lost window (30 s default) clears
     -- the slot explicitly once a node is recorded lost.
     c_offer_ttl_ms constant bigint := 180000;
+    -- Issue #467: the per-node unacknowledged-offer COOLDOWN is deliberately
+    -- longer than the 180 s reservation TTL (15 min). When an aged slot's
+    -- holder shows no fresh matching upgrade progress, that legacy node is
+    -- recorded in `offer_cooldowns` for this long so two phase-locked legacy
+    -- nodes cannot alternate claims every 180 s and starve an
+    -- upgrade-capable node. The cooldown only spaces re-offers to the same
+    -- node; it does not extend the reservation/slot TTL above.
+    c_offer_cooldown_ms constant bigint := 900000;
     v_grants jsonb := '[]'::jsonb;
     v_granted integer := 0;
     v_need_sync jsonb := '{}'::jsonb;
@@ -12020,12 +12028,13 @@ begin
 
         -- R3 P1#1: an aged current-seq slot whose holder has no FRESH
         -- matching upgrading progress expires into a release-scoped
-        -- per-node cooldown. The old holder is recorded for one more TTL
-        -- (so a legacy node beating first after expiry cannot immediately
-        -- re-claim ahead of a capable node), the triplet is freed, and
-        -- cooldown entries at or past v_now are pruned. A holder that IS
-        -- actively upgrading this seq keeps the slot; the progress branch
-        -- below extends its timestamp instead.
+        -- per-node cooldown. The old holder is recorded for the longer
+        -- c_offer_cooldown_ms (issue #467: beyond the 180 s slot TTL, so a
+        -- legacy node beating first after expiry cannot immediately re-claim
+        -- and alternate with a phase-locked peer ahead of a capable node), the
+        -- triplet is freed, and cooldown entries at or past v_now are pruned.
+        -- A holder that IS actively upgrading this seq keeps the slot; the
+        -- progress branch below extends its timestamp instead.
         if v_rel.offer_node_id is not null
            and v_rel.offer_seq = v_rel.seq
            and v_rel.offer_at_ms is not null
@@ -12047,7 +12056,7 @@ begin
                  where (val #>> '{}') ~ '^[0-9]+$'
                    and (val #>> '{}')::bigint > v_now;
                 v_cooldowns := v_cooldowns
-                    || jsonb_build_object(v_rel.offer_node_id, v_now + c_offer_ttl_ms);
+                    || jsonb_build_object(v_rel.offer_node_id, v_now + c_offer_cooldown_ms);
                 update spawn_node_release r
                    set offer_node_id = null,
                        offer_seq = null,

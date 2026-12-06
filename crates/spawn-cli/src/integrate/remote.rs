@@ -93,7 +93,9 @@ use spawn_postgres::{
 use crate::gate::{self, GateFailure, Shortfall};
 
 /// Environment override for `spawn_node_failover_policy.lost_ms` (in whole seconds, `10..=300`).
-/// Decoupled from the SSH node watcher's `SPAWN_NODE_LOST_SECS` (`30..=86_400`).
+/// The SSH node watcher and its `SPAWN_NODE_LOST_SECS` variable were removed
+/// by the purge chain (#308); this setting stands on its own and the retired
+/// variable is documented only as retired in `docs/fleet-architecture.md`.
 pub(super) const NODE_V1_LOST_SECS_ENV: &str = "SPAWN_NODE_V1_LOST_SECS";
 
 /// Environment override for `spawn_node_failover_policy.lease_ttl_ms` (in whole seconds).
@@ -5918,24 +5920,58 @@ pub(super) struct Primary {
 
 /// Bounds raw input or storage errors so diagnostic messages remain single-line
 /// and capped without echoing arbitrarily large failure details.
+///
+/// The ceiling is INCLUSIVE on the returned `String`'s byte length after the
+/// CR/LF flattening and after appending the ellipsis (issue #497): a truncated
+/// value is a UTF-8-char-boundary prefix of at most `max_bytes - 3` bytes
+/// followed by the three-byte `"..."`, so the result is always `<= max_bytes`
+/// bytes (the previous form cut at `max_bytes` and appended `...`, reaching
+/// `max_bytes + 3`). Callers that render the value with `{:?}` (Debug escaping
+/// of malformed OIDs) should pass the already-Debug-escaped text so the
+/// post-escape expansion is capped too.
 fn bounded_diagnostic(text: &str, max_bytes: usize) -> String {
+    const ELLIPSIS: &str = "...";
     let sanitized = text.replace(['\r', '\n'], " ");
     if sanitized.len() <= max_bytes {
         return sanitized;
     }
-    let mut end = max_bytes;
-    while end > 0 && !sanitized.is_char_boundary(end) {
+    if max_bytes <= ELLIPSIS.len() {
+        // No room for the ellipsis: return a char-boundary prefix at the cap.
+        return char_prefix_at(&sanitized, max_bytes);
+    }
+    let prefix_cap = max_bytes - ELLIPSIS.len();
+    let end = char_boundary_end(&sanitized, prefix_cap);
+    let mut out = String::with_capacity(end + ELLIPSIS.len());
+    out.push_str(&sanitized[..end]);
+    out.push_str(ELLIPSIS);
+    debug_assert!(out.len() <= max_bytes);
+    out
+}
+
+/// The largest byte index `<= cap` that is a UTF-8 char boundary in `text`.
+fn char_boundary_end(text: &str, cap: usize) -> usize {
+    let mut end = cap.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}...", &sanitized[..end])
+    end
+}
+
+/// A prefix of `text` of at most `max_bytes` bytes, cut on a UTF-8 boundary.
+fn char_prefix_at(text: &str, max_bytes: usize) -> String {
+    let end = char_boundary_end(text, max_bytes);
+    text[..end].to_owned()
 }
 
 /// D6 snapshot id recorded for `commit_hex`. A malformed OID or a ledger
 /// failure is an error, not a miss: neither may be mistaken for an absent
 /// commit and silently redirected to the bare mirror.
 fn d6_snapshot_id(ledger: &dyn RefLedger, commit_hex: &str) -> Result<Option<Digest>, String> {
-    let oid = GitOid::parse_hex(commit_hex)
-        .map_err(|_| format!("invalid commit {:?}", bounded_diagnostic(commit_hex, 64)))?;
+    // Bound the Debug-escaped (quoted/escaped) rendering so a malformed OID
+    // full of quotes/backslashes/control bytes cannot expand past the 64-byte
+    // diagnostic ceiling after escaping (issue #497).
+    let displayed = bounded_diagnostic(&format!("{commit_hex:?}"), 64);
+    let oid = GitOid::parse_hex(commit_hex).map_err(|_| format!("invalid commit {displayed}"))?;
     ledger
         .get_snapshot_by_oid(&oid)
         .map(|snapshot| snapshot.map(|snap| snap.id))
@@ -6158,19 +6194,36 @@ impl Primary {
             request.base
         };
 
-        // Hold and validate the bare mirror (`hold_safe_mirror` rejects
-        // symlinks, alternates, and invalid layouts) BEFORE probing objects,
-        // and keep that lock continuously until local bundles are written.
-        let hold = crate::sources::hold_safe_mirror(request.repo).map_err(|error| {
-            if std::fs::symlink_metadata(request.repo).is_err() {
-                format!("commit {first_missing} missing from D6 RefLedger")
-            } else {
-                format!(
-                    "commit {first_missing} missing from D6 RefLedger (unsafe bare mirror: {})",
-                    bounded_diagnostic(&error.to_string(), 256)
-                )
-            }
-        })?;
+        // Issue #497 lock scope: the bridged baseline cache check performs a
+        // network `HEAD` (bounded by `ADMIN_IO`, but slow HTTP can hold it
+        // for the timeout). Run that check OUTSIDE the shared mirror lock so
+        // it cannot delay concurrent mirror publication. A cache hit needs no
+        // mirror access at all; on a miss the mirror hold is acquired below
+        // (re-acquired) before the commit probes and the held bundle build.
+        let baseline_cache_hit = if mirror_baseline {
+            self.artifacts.cached("baseline", request.base, stopped)?
+        } else {
+            None
+        };
+
+        // The mirror lock is only needed for the delta path (probes + bundle)
+        // or for a baseline cache MISS (probe + held baseline bundle). A
+        // baseline cache hit with no delta skips the lock entirely.
+        let needs_hold = mirror_delta || (mirror_baseline && baseline_cache_hit.is_none());
+        let hold = if needs_hold {
+            Some(crate::sources::hold_safe_mirror(request.repo).map_err(|error| {
+                if std::fs::symlink_metadata(request.repo).is_err() {
+                    format!("commit {first_missing} missing from D6 RefLedger")
+                } else {
+                    format!(
+                        "commit {first_missing} missing from D6 RefLedger (unsafe bare mirror: {})",
+                        bounded_diagnostic(&error.to_string(), 256)
+                    )
+                }
+            })?)
+        } else {
+            None
+        };
 
         if mirror_delta
             && !(bare_repo_has_commit_held(request.repo, request.base)
@@ -6179,7 +6232,10 @@ impl Primary {
             drop(hold);
             return Err(format!("commit {missing_delta} missing from D6 RefLedger"));
         }
-        if mirror_baseline && !bare_repo_has_commit_held(request.repo, request.base) {
+        if mirror_baseline
+            && baseline_cache_hit.is_none()
+            && !bare_repo_has_commit_held(request.repo, request.base)
+        {
             drop(hold);
             return Err(format!("commit {} missing from D6 RefLedger", request.base));
         }
@@ -6200,31 +6256,28 @@ impl Primary {
         };
 
         let baseline_source = if mirror_baseline {
-            match self.artifacts.cached("baseline", request.base, stopped) {
-                Ok(Some(published)) => Some(MirrorBaseline::Cached(published)),
-                Ok(None) => Some(MirrorBaseline::File(
-                    match self.artifacts.make_bundle_held(
-                        request.repo,
-                        &[("refs/gate/base", request.base)],
-                        &["refs/gate/base"],
-                    ) {
-                        Ok(file) => file,
-                        Err(error) => {
-                            if let Some(df) = &delta_file {
-                                let _ = std::fs::remove_file(df);
-                            }
-                            drop(hold);
-                            return Err(error);
+            if let Some(published) = baseline_cache_hit {
+                // The lock-free HEAD/local cache check already proved the
+                // baseline artifact is present and the right size.
+                Some(MirrorBaseline::Cached(published))
+            } else {
+                // Cache miss: build the baseline bundle while the mirror hold
+                // is held continuously for the git reads.
+                let file = match self.artifacts.make_bundle_held(
+                    request.repo,
+                    &[("refs/gate/base", request.base)],
+                    &["refs/gate/base"],
+                ) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        if let Some(df) = &delta_file {
+                            let _ = std::fs::remove_file(df);
                         }
-                    },
-                )),
-                Err(error) => {
-                    if let Some(df) = &delta_file {
-                        let _ = std::fs::remove_file(df);
+                        drop(hold);
+                        return Err(error);
                     }
-                    drop(hold);
-                    return Err(error);
-                }
+                };
+                Some(MirrorBaseline::File(file))
             }
         } else {
             None
@@ -11655,6 +11708,62 @@ pub(super) mod tests {
             .expect("a stream at exactly the cap is accepted");
         assert_eq!(bytes.len(), 16);
         assert!(bytes.iter().all(|byte| *byte == b'z'));
+    }
+
+    /// Issue #497: `bounded_diagnostic` enforces an INCLUSIVE byte ceiling on
+    /// the final string after CR/LF flattening and the ellipsis, so a capped
+    /// diagnostic is never `max_bytes + 3` (the old `cut at cap + "..."`).
+    #[test]
+    fn bounded_diagnostic_respects_inclusive_post_ellipsis_byte_cap() {
+        // Short input is returned unchanged (CR/LF flattened to spaces).
+        assert_eq!(bounded_diagnostic("hello", 256), "hello");
+        assert_eq!(bounded_diagnostic("a\nb\r\nc", 256), "a b  c");
+
+        // ASCII overflow at cap 64: prefix is 61 bytes + "..." = exactly 64.
+        let long = "x".repeat(400);
+        let out = bounded_diagnostic(&long, 64);
+        assert!(out.len() <= 64, "len {} > 64: {out:?}", out.len());
+        assert!(out.ends_with("..."));
+        assert_eq!(out.len(), 64);
+        assert_eq!(out[..61], "x".repeat(61));
+
+        // At cap 256 the same invariant holds (the PR's main call site).
+        let out256 = bounded_diagnostic(&long, 256);
+        assert!(out256.len() <= 256);
+        assert_eq!(out256.len(), 256);
+        assert!(out256.ends_with("..."));
+
+        // Multibyte scalars crossing the cut land on a char boundary and the
+        // ellipsis still fits inside the cap (no split UTF-8, no overshoot).
+        let multibyte = "汉".repeat(200); // 3 bytes each
+        for cap in [10, 16, 64, 256] {
+            let out = bounded_diagnostic(&multibyte, cap);
+            assert!(out.len() <= cap, "cap {cap}: len {}", out.len());
+            assert!(out.is_char_boundary(out.len()));
+            assert!(out.ends_with("..."));
+            let prefix = &out[..out.len() - 3];
+            assert_eq!(prefix.len() % 3, 0, "cap {cap} prefix not char-aligned");
+        }
+
+        // A cap too small for the ellipsis still returns a bounded,
+        // char-aligned prefix rather than panicking.
+        let tiny = bounded_diagnostic(&multibyte, 2);
+        assert!(tiny.len() <= 2);
+        assert!(tiny.is_char_boundary(tiny.len()));
+    }
+
+    /// Issue #497: the malformed-OID diagnostic caps the Debug-escaped
+    /// rendering, so quotes/backslashes/control bytes cannot expand the
+    /// message past the ceiling after `{:?}` escaping.
+    #[test]
+    fn d6_snapshot_id_caps_debug_escaped_malformed_oid() {
+        let ledger = spawn_host::InMemoryRefLedger::new();
+        let nasty = format!("{}\"\\\n{}", "a".repeat(100), "b".repeat(100));
+        let error = d6_snapshot_id(&ledger, &nasty).expect_err("malformed OID");
+        assert!(error.starts_with("invalid commit "), "{error}");
+        // The displayed diagnostic is the Debug form capped at 64 bytes; the
+        // whole error (prefix + value) stays well under a generous bound.
+        assert!(error.len() < 200, "error too long: {}", error.len());
     }
 }
 

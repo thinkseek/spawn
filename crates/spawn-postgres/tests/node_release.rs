@@ -1024,8 +1024,9 @@ fn set_release_and_beat_valid_reject_json_null_fields() {
 /// 2. repeated ordinary beats (slot aged inside the TTL) do NOT advance
 ///    `offer_at_ms`;
 /// 3. after the slot ages past the 180 s TTL with no matching upgrading
-///    progress, the legacy beat enters the release-scoped cooldown and gets
-///    `release = null`, and the triplet is cleared;
+///    progress, the legacy beat enters the release-scoped cooldown (900 s,
+///    longer than the slot TTL per issue #467) and gets `release = null`, and
+///    the triplet is cleared;
 /// 4. the legacy node beating first again stays cooldown-blocked;
 /// 5. an upgrade-capable node claims the freed reservation immediately
 ///    (the legacy cooldown entry survives; the claimer has none);
@@ -1093,9 +1094,17 @@ fn r3_legacy_holder_cooldown_capable_claim_and_progress_refresh() {
         .as_i64()
         .expect("the legacy cooldown expiry is stamped as a number");
     let now_after = server_now(&mut admin);
+    // Issue #467: the per-node unacknowledged-offer cooldown is decoupled
+    // from the 180 s reservation TTL and lasts 900 s, so phase-locked legacy
+    // nodes cannot alternate claims every slot TTL ahead of a capable node.
     assert!(
-        until >= now_before + 180_000 - 10_000 && until <= now_after + 180_000 + 10_000,
-        "cooldown[{legacy}] = now + 180000, got {until} around {now_before}..{now_after}"
+        until >= now_before + 900_000 - 10_000 && until <= now_after + 900_000 + 10_000,
+        "cooldown[{legacy}] = now + 900000, got {until} around {now_before}..{now_after}"
+    );
+    assert!(
+        until - now_before > 180_000,
+        "the offer cooldown must outlive the 180 s reservation TTL: {}",
+        until - now_before
     );
 
     // 4. The legacy node beating first again remains cooldown-blocked and

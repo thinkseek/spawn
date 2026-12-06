@@ -117,11 +117,47 @@ PostgreSQL instance configured with `max_connections = 30`:
 | `SPAWN_SERVE_WRITES_POOL` | `2` | `spawn serve` (TCP & `--ipc`) | `spawn_human` UI/API mutations |
 | `SPAWN_SERVE_NODE_POOL` | `6` | `spawn serve --ipc` | `spawn_node_gateway` / CAS IPC calls |
 | `SPAWN_SERVE_EVENTS_POOL` | `2` | `spawn serve` (TCP & `--ipc`) | Bounded shared event-hub `LISTEN spawn_events` pool (isolated from `READS_POOL`; releases connections when idle) |
+| `SPAWN_SERVE_POOL_WAIT_MS` | `10000` | `spawn serve` (TCP & `--ipc`) | Max milliseconds a request waits for a free pooled connection before the bounded pool answers `503 busy`; whole number `1..=600000` (issue #553) |
 | `SPAWN_NODE_GATEWAY_WORKERS` | `6` | `spawn-node-gateway` | Synchronous worker threads (one warm DB connection per worker) |
 
 On larger database servers, any of these variables can be raised explicitly.
 Values must parse as integers `>= 1`; empty strings, `0`, negative numbers,
 or non-integer values fail closed at process startup before binding sockets.
+`SPAWN_SERVE_POOL_WAIT_MS` must be a whole millisecond count in `1..=600000`;
+an invalid value fails startup the same way.
+
+### PostgreSQL sizing for high-concurrency dashboards (issue #553)
+
+The default pool budget is tuned for a 1C/1G PostgreSQL with
+`max_connections = 30` (combined control plane `<= 22` connections). For a
+500-client control-plane dashboard, size the PostgreSQL instance to the sum of
+every pool's ceiling plus headroom for migrations, the gateway and ad-hoc
+clients:
+
+- `max_connections`: set to at least
+  `SPAWN_SERVE_READS_POOL + SPAWN_SERVE_WRITES_POOL + SPAWN_SERVE_NODE_POOL + SPAWN_SERVE_EVENTS_POOL`
+  across each `spawn serve` replica, plus `SPAWN_NODE_GATEWAY_WORKERS` per
+  gateway replica, plus ~20 headroom. A single 500-client `spawn serve` with
+  the defaults needs only ~16 serve connections; a tuned profile with
+  `SPAWN_SERVE_READS_POOL=16` needs ~26 serve connections. The N252 500-client
+  benchmark used an ephemeral PG16 with `max_connections=400` and
+  `shared_buffers=512MB` (plus `fsync=off` only because it was a scratch
+  cluster).
+- `shared_buffers`: ~25% of dedicated database RAM for a PostgreSQL-only host
+  (e.g. `512MB` on a 2 GiB scratch box; `2–4 GB` on a production 16 GiB host),
+  leaving room for the OS page cache and `work_mem` per sort/hash.
+- The dashboard hot SQL is sub-millisecond to ~3 ms (EXPLAIN ANALYZE on the
+  seeded 5,336-event / 24-node dataset); the shared board answers
+  (`answers::ANSWERS` single-flight + the 1 s share window and ETag/`gzip`)
+  and the per-target `TtlCache` absorb polling herds. Reproducible 500-client
+  mixed six-endpoint runs on current `main` (N252, ephemeral PG16,
+  500 concurrency / 15 s, gzip + keep-alive + conditional ETag) kept
+  **0 errors / 0 5xx** with p99 ≈ 0.58 s at the default `reads=6`; raising
+  `SPAWN_SERVE_READS_POOL` to `16` did not improve p99 (≈ 0.58 s), so the
+  conservative default stays and pool enlargement is only warranted when
+  pool-wait `503 busy` lines or `pg_stat_activity` queueing show the reader
+  pool is the binding constraint. Use `SPAWN_SERVE_POOL_WAIT_MS` to bound how
+  long queued requests wait before that backpressure answer.
 
 ### Limits a SIGHUP reload changes in place
 
@@ -133,11 +169,25 @@ activation, drain and reload".
 
 | Variable | Default | Component | Role / purpose |
 | --- | --- | --- | --- |
-| `SPAWN_SERVE_SSE_SLOTS` | `64` | `spawn serve` | `/api/stream` streams at once (1 to 4096) |
+| `SPAWN_SSE_MAX_SLOTS` | `64` | `spawn serve` | Canonical startup cap on concurrent `/api/stream` SSE streams per process (whole number `1..=4096`; `0`, negative, non-integer or `>4096` fail closed at start). The effective value is logged as `sse_slots=`/`sse_per_peer=` in the startup line. The 65th concurrent stream past the cap gets the fixed `503 busy: too many streams at once` contract; admitted streams lose no frames and clients reconnect. |
+| `SPAWN_SERVE_SSE_SLOTS` | `64` | `spawn serve` | SIGHUP-reload file key for the same cap (`1..=4096`); accepted at startup as a backward-compatible alias of `SPAWN_SSE_MAX_SLOTS`. When both are set, `SPAWN_SSE_MAX_SLOTS` wins. |
 | `SPAWN_SERVE_STREAMS_PER_PEER` | `16` | `spawn serve` | Streams from one address that is not loopback (1 to the slots) |
 | `SPAWN_NODE_GATEWAY_API_PER_WINDOW` | `20` | `spawn-node-gateway` | API requests per 10 s, per source address and per node |
 | `SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW` | `200` | `spawn-node-gateway` | Artifact and manifest GETs per 10 s |
 | `SPAWN_RELOAD_FILE` | unset | all three | The environment file a SIGHUP reads again; unset, a reload fails and changes nothing |
+
+The SSE slot cap is a **per-process** admission ceiling, not a cluster-wide
+quota: each `spawn serve` process admits up to `SPAWN_SSE_MAX_SLOTS` streams
+independently, so `N` replicas behind a load balancer serve up to
+`N × sse_slots` concurrent SSE subscribers in total (and each replica keeps
+the fail-closed `503` backpressure for its own overflow). For a 100–500
+SSE-client deployment either raise `SPAWN_SSE_MAX_SLOTS` on a single process
+(up to `4096`; size it against the process's file descriptors and the reader
+pool) or run multiple replicas and let clients reconnect/balance; there is no
+cross-process global slot counter. The cap is the value tuned after the
+N252 reset-streams incident (default `64`); the 100-stream D3 probe admitted
+exactly 64 and returned the designed `503` for the other 36 with zero frame
+loss on admitted streams.
 
 ## 4. Bridge throughput, session scanning, and horizontal sharding
 

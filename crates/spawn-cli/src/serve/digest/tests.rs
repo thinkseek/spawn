@@ -2,6 +2,8 @@
 //! keeps of each, the latest gate failure of a mission, and its Markdown
 //! block's bound.
 
+#![allow(clippy::disallowed_methods)] // DB-backed regression reads SPAWN_TEST_DATABASE_URL
+
 use super::{DIGEST_TEXT_MAX, Parts, compose};
 use serde_json::{Value, json};
 
@@ -176,4 +178,82 @@ fn coordination_dag_inputs_populate_digest_dag_and_markdown() {
         text.contains("- 2 node(s), 2 wave(s) (max width 1), critical path 2, 0 lease conflict(s)"),
         "{text}"
     );
+}
+
+/// Issue #469 regression: with a ONE-slot reader pool (the
+/// `SPAWN_SERVE_READS_POOL=1` shape, here an explicit size-1 pool with a short
+/// acquire timeout so a nested acquisition fails fast), [`super::digest`] must
+/// read `/api/overview` and every other part through the same thread-local
+/// slot without a nested `open_store()` contention warning.
+///
+/// Before the reorder, `digest()` held its own pooled store (the only
+/// connection) across the call to `overview()`, which opened a second store;
+/// the nested acquire timed out and the sessions part was recorded as a
+/// `digest: the sessions: … pool saturated` warning while the answer stayed
+/// HTTP 200 but partial. The test database is the gate-provided disposable
+/// `SPAWN_TEST_DATABASE_URL` (the same convention as the other DB-backed
+/// `serve::` tests); the schema is migrated into a schema of this test's own.
+#[test]
+fn digest_serves_complete_parts_under_a_single_slot_reader_pool() {
+    use std::time::Duration;
+
+    use zeroize::Zeroizing;
+
+    // The POOL=1 regression needs a migrated disposable PostgreSQL (the gate
+    // provides `SPAWN_TEST_DATABASE_URL`); without one it skips rather than
+    // failing a DB-free unit run, matching the RoleConnPool lifecycle test.
+    let Ok(url) = std::env::var("SPAWN_TEST_DATABASE_URL") else {
+        eprintln!("SPAWN_TEST_DATABASE_URL unset; skipping POOL=1 digest regression");
+        return;
+    };
+    let schema = spawn_postgres::testing::TestSchema::new("serve_digest_pool1");
+    spawn_postgres::PostgresStore::connect_in_schema_with_options(
+        &url,
+        schema.name(),
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("migrate the digest single-slot test schema");
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let owner = format!("{url}{separator}options=-csearch_path%3D{}", schema.name());
+    // Exactly one reader connection and a 500 ms acquire bound: the old
+    // nested-open shape would burn the timeout and emit the sessions warning.
+    let pool = crate::serve::ipc::RoleConnPool::new(
+        "reads-digest-pool1-test",
+        Zeroizing::new(owner),
+        1,
+        Duration::from_millis(500),
+    );
+    let result = crate::serve::run_with_reader_pool_status(
+        &pool,
+        false,
+        super::digest,
+        Result::is_err,
+        |error| Err(format!("single-slot reader pool busy fallback: {error}")),
+    );
+    let value = result.expect("digest must succeed with a size-1 reader pool");
+    let warnings = value["warnings"].as_array().expect("warnings is an array");
+    let joined = warnings
+        .iter()
+        .filter_map(|warning| warning.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        !joined.contains("the sessions")
+            && !joined.contains("pool saturated")
+            && !joined.contains("busy:"),
+        "a POOL=1 digest must not hit nested reader-pool contention: {joined}"
+    );
+    for key in [
+        "fleet",
+        "nodes",
+        "missions",
+        "approvals",
+        "for_owner",
+        "digest_text",
+    ] {
+        assert!(
+            value.get(key).is_some(),
+            "digest payload missing {key}: {value}"
+        );
+    }
 }

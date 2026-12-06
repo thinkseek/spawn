@@ -211,6 +211,97 @@ fn the_start_refuses_limits_out_of_range() {
     );
 }
 
+/// Issue #552: the canonical `SPAWN_SSE_MAX_SLOTS` name configures the cap
+/// at start (and through the same resolver on reload); the legacy
+/// `SPAWN_SERVE_SSE_SLOTS` stays an accepted alias, and the canonical name
+/// wins when both are set. The default remains 64.
+#[test]
+fn sse_max_slots_canonical_name_and_alias_precedence() {
+    assert_eq!(super::SSE_MAX_SLOTS_ENV, "SPAWN_SSE_MAX_SLOTS");
+    assert_eq!(crate::serve::stream::SSE_SLOTS, 64);
+
+    // Canonical name alone: the cap is its value; per-peer defaults to the
+    // smaller of STREAMS_PER_PEER (16) and the cap.
+    let canonical = |key: &str| (key == "SPAWN_SSE_MAX_SLOTS").then(|| "128".to_string());
+    assert_eq!(
+        StreamLimits::from_lookup(&canonical),
+        Ok(StreamLimits {
+            slots: 128,
+            per_peer: 16
+        })
+    );
+
+    // Legacy alias alone still works.
+    let alias = |key: &str| (key == "SPAWN_SERVE_SSE_SLOTS").then(|| "32".to_string());
+    assert_eq!(
+        StreamLimits::from_lookup(&alias),
+        Ok(StreamLimits {
+            slots: 32,
+            per_peer: 16
+        })
+    );
+
+    // Both set: the canonical #552 name wins.
+    let both = |key: &str| match key {
+        "SPAWN_SSE_MAX_SLOTS" => Some("200".to_string()),
+        "SPAWN_SERVE_SSE_SLOTS" => Some("8".to_string()),
+        _ => None,
+    };
+    assert_eq!(
+        StreamLimits::from_lookup(&both),
+        Ok(StreamLimits {
+            slots: 200,
+            per_peer: 16
+        })
+    );
+
+    // Unset everywhere: the built-in 64 default and the 16 per-peer share.
+    let unset = |_: &str| None;
+    assert_eq!(
+        StreamLimits::from_lookup(&unset),
+        Ok(StreamLimits {
+            slots: 64,
+            per_peer: 16
+        })
+    );
+}
+
+/// Issue #552 boundary validation: `0`, a negative sign (the unsigned parse
+/// rejects it), non-numeric text and an absurd value above the 4096 ceiling
+/// all fail closed with the key and the rule, never the supplied value.
+#[test]
+fn sse_max_slots_rejects_zero_negative_and_absurd_values() {
+    for bad in ["0", "-1", "-64", "lots", "4097", "999999999999999999999"] {
+        let lookup = |key: &str| (key == "SPAWN_SSE_MAX_SLOTS").then(|| bad.to_string());
+        let error =
+            StreamLimits::from_lookup(&lookup).expect_err(&format!("{bad:?} must be rejected"));
+        // The error is the fixed key+rule sentence: it never echoes the
+        // supplied value (an exact match also avoids the bound `4096`
+        // containing the digit `0`, which a naive substring check would trip).
+        assert_eq!(
+            error,
+            "SPAWN_SSE_MAX_SLOTS must be a whole number from 1 to 4096"
+        );
+    }
+
+    // The alias enforces the same bound with its own key in the message.
+    let alias_zero = |key: &str| (key == "SPAWN_SERVE_SSE_SLOTS").then(|| "0".to_string());
+    let error = StreamLimits::from_lookup(&alias_zero).expect_err("alias 0 rejected");
+    assert_eq!(
+        error,
+        "SPAWN_SERVE_SSE_SLOTS must be a whole number from 1 to 4096"
+    );
+
+    // The upper bound itself is accepted (inclusive).
+    let max = |key: &str| (key == "SPAWN_SSE_MAX_SLOTS").then(|| "4096".to_string());
+    assert_eq!(
+        StreamLimits::from_lookup(&max)
+            .expect("4096 accepted")
+            .slots,
+        4096
+    );
+}
+
 #[test]
 fn the_ipc_core_reload_names_no_stream_key_it_does_not_apply() {
     let dir = crate::storage::tests::scratch("serve-reload-ipc");

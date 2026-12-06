@@ -98,6 +98,26 @@ fn unavailable(text: String) -> WorkspaceError {
 /// git itself, before any helper runs.
 pub(crate) const ALLOWED_PROTOCOLS: &str = "file:https:ssh";
 
+// Test-only override for the `git` executable every controller-side call
+// spawns. A thread-local keeps the seam race-free across the parallel test
+// binary (only the test thread that installs it is affected) and avoids
+// mutating the process `PATH` (the binary crate forbids `unsafe_code`, and
+// edition 2024 makes `std::env::set_var` unsafe). Production builds never
+// read it and always run the host `git`.
+#[cfg(test)]
+thread_local! {
+    static TEST_GIT_BIN: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install (or clear with `None`) the test-only `git` executable override for
+/// the current thread. Used by probe-vs-lock ordering tests that place a
+/// logging fake git at a known path.
+#[cfg(test)]
+pub(crate) fn set_test_git_bin(bin: Option<std::path::PathBuf>) {
+    TEST_GIT_BIN.with(|cell| *cell.borrow_mut() = bin);
+}
+
 /// `git`, as every controller-side call runs it: in the C locale
 /// ([`spawn_host::git_command`]), so what it answers reads the same on a
 /// host whose locale is translated; only [`ALLOWED_PROTOCOLS`], whatever
@@ -105,7 +125,13 @@ pub(crate) const ALLOWED_PROTOCOLS: &str = "file:https:ssh";
 /// (`GIT_ALLOW_PROTOCOL` overrides `protocol.*.allow`); and no standard
 /// input.
 pub(crate) fn controller_git() -> Command {
-    let mut command = spawn_host::git_command("git");
+    #[cfg(test)]
+    let program = TEST_GIT_BIN
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(|| std::path::PathBuf::from("git"));
+    #[cfg(not(test))]
+    let program = "git";
+    let mut command = spawn_host::git_command(program);
     command
         .env("GIT_ALLOW_PROTOCOL", ALLOWED_PROTOCOLS)
         .env("GIT_PROTOCOL_FROM_USER", "0")

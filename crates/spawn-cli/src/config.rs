@@ -661,6 +661,8 @@ pub(crate) struct ServePoolEnv {
     pub(crate) writes: Option<String>,
     pub(crate) node: Option<String>,
     pub(crate) events: Option<String>,
+    /// `SPAWN_SERVE_POOL_WAIT_MS`: bounded wait for a pooled connection.
+    pub(crate) wait_ms: Option<String>,
 }
 
 impl ServePoolEnv {
@@ -670,6 +672,7 @@ impl ServePoolEnv {
             "SPAWN_SERVE_WRITES_POOL" => self.writes.as_deref(),
             "SPAWN_SERVE_NODE_POOL" => self.node.as_deref(),
             "SPAWN_SERVE_EVENTS_POOL" => self.events.as_deref(),
+            "SPAWN_SERVE_POOL_WAIT_MS" => self.wait_ms.as_deref(),
             _ => None,
         }
     }
@@ -681,6 +684,7 @@ pub(crate) fn serve_pool_env() -> ServePoolEnv {
         writes: process_var("SPAWN_SERVE_WRITES_POOL").ok(),
         node: process_var("SPAWN_SERVE_NODE_POOL").ok(),
         events: process_var("SPAWN_SERVE_EVENTS_POOL").ok(),
+        wait_ms: process_var("SPAWN_SERVE_POOL_WAIT_MS").ok(),
     }
 }
 
