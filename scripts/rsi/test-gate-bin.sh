@@ -45,6 +45,13 @@
 #     the zero-named-slot + absent-manifest scratch carve-out still pins and
 #     returns the private copy byte-identical. A logging stub fetcher records
 #     its argv so the no---platform invocation is asserted directly.
+#   - section 14 is the issue #534 comment-1 regression block: the
+#     symlink/non-regular pin-manifest guard in gate_pin_binary must run
+#     OUTSIDE the `SPAWN_GATE_BIN`-unset branch, so a rooted call with an
+#     explicit override still rejects a symlink or directory manifest in
+#     both override states (unset and set), while a regular manifest with
+#     SPAWN_GATE_BIN set keeps the override's digest-exemption (no fetcher
+#     verification).
 #
 # Self-contained: only POSIX sh, coreutils, and the sourced library. The fake
 # fetcher is a scratch executable; no network is needed except the final
@@ -2046,6 +2053,112 @@ if grep -Fq -- '--platform' "$s13_c5_log" 2>/dev/null; then
 else
     ok "S13#5 the legacy named-tree branch verifies without an explicit --platform"
 fi
+
+# 14. Issue #534 comment 1: the symlink/non-regular pin-manifest guard in
+#     gate_pin_binary must be independent of the SPAWN_GATE_BIN branch.
+#     Before the fix the guard lived inside `if [ -z "${SPAWN_GATE_BIN:-}" ]`,
+#     so a rooted call with an explicit override skipped it (and all pin
+#     verification). The matrix below probes a symlink manifest and a
+#     directory (non-regular) manifest with the override unset and set; the
+#     final arm proves the override's digest exemption survives for a
+#     regular manifest.
+# ---------------------------------------------------------------------------
+
+# s14_run_pin <gate_root> <source> <pin_dir> <out> <err> <override 0|1>:
+# run gate_pin_binary in a fresh subshell; override=1 exports
+# SPAWN_GATE_BIN=<source> (the explicit-override call shape from issue
+# #534), override=0 unsets it. Status lands in s14_run_rc.
+s14_run_rc=0
+s14_run_pin() {
+    s14_run_rc=0
+    (
+        if [ "$6" = 1 ]; then
+            SPAWN_GATE_BIN=$2
+        else
+            unset SPAWN_GATE_BIN
+        fi
+        # gate_root is the global read by the sourced gate-bin.sh callee;
+        # ShellCheck cannot see that cross-function global reference.
+        # shellcheck disable=SC2034
+        gate_root=$1
+        gate_pin_binary "$2" "$3"
+    ) >"$4" 2>"$5" || s14_run_rc=$?
+}
+
+# s14_make_bad_manifest_tree <tree> <symlink|dir>: a strict legacy source,
+# the logging stub fetcher and a malformed deploy/gate/pin-manifest.json
+# (a symlink to a regular target, or a real directory).
+s14_make_bad_manifest_tree() {
+    s14_tree_arg=$1
+    s14_kind_arg=$2
+    mkdir -p -- "$s14_tree_arg/bin" "$s14_tree_arg/deploy/gate"
+    mk_exec "$s14_tree_arg/bin/spawn-gate" "s14-$s14_kind_arg-source-bytes"
+    s13_plant_stub_fetcher "$s14_tree_arg"
+    if [ "$s14_kind_arg" = symlink ]; then
+        s14_target=$work/s14-$s14_kind_arg-manifest-target.json
+        printf '{"closed":"s14-%s-manifest"}\n' "$s14_kind_arg" >"$s14_target"
+        ln -s -- "$s14_target" "$s14_tree_arg/deploy/gate/pin-manifest.json"
+    else
+        mkdir -p -- "$s14_tree_arg/deploy/gate/pin-manifest.json"
+    fi
+}
+
+for s14_kind in symlink dir; do
+    s14_tree=$work/s14-$s14_kind-tree
+    s14_make_bad_manifest_tree "$s14_tree" "$s14_kind"
+    for s14_ov in 0 1; do
+        if [ "$s14_ov" = 1 ]; then s14_ov_label="SPAWN_GATE_BIN set"; else s14_ov_label="SPAWN_GATE_BIN unset"; fi
+        s14_tag="S14 $s14_kind pin-manifest with $s14_ov_label"
+        s14_out=$work/s14-$s14_kind-ov$s14_ov.out
+        s14_err=$work/s14-$s14_kind-ov$s14_ov.err
+        s14_pin=$work/s14-$s14_kind-ov$s14_ov-pin
+        s14_log=$work/s14-$s14_kind-ov$s14_ov-call.log
+        S13_STUB_CALL_LOG=$s14_log
+        export S13_STUB_CALL_LOG
+        s14_run_pin "$s14_tree" "$s14_tree/bin/spawn-gate" "$s14_pin" \
+            "$s14_out" "$s14_err" "$s14_ov"
+        assert_status "$s14_tag is rejected (rc=1)" 1 "$s14_run_rc"
+        s13_assert_grep "$s14_tag names the symlink/non-regular guard" \
+            'symlink or non-regular file' "$s14_err"
+        s13_assert_empty_file "$s14_tag prints no pinned path" "$s14_out"
+        s13_assert_empty_file "$s14_tag never invokes the fetcher" "$s14_log"
+    done
+done
+
+# S14 happy/exemption arm: a REGULAR manifest with SPAWN_GATE_BIN set must
+# still pin successfully (rc 0, byte-identical private copy) and must NOT
+# run the stub fetcher — the explicit override keeps its digest exemption;
+# only the malformed-manifest guard is unconditional.
+s14_ok_tree=$work/s14-ok-tree
+mkdir -p -- "$s14_ok_tree/bin" "$s14_ok_tree/deploy/gate"
+s14_ok_src=$s14_ok_tree/bin/spawn-gate
+mk_exec "$s14_ok_src" "s14-regular-manifest-override-bytes"
+printf '{"repo":"thinkseek/spawn-gate","note":"s14 closed-domain manifest"}\n' \
+    >"$s14_ok_tree/deploy/gate/pin-manifest.json"
+chmod 0644 -- "$s14_ok_tree/deploy/gate/pin-manifest.json"
+s14_ok_log=$work/s14-ok-call.log
+S13_STUB_CALL_LOG=$s14_ok_log
+export S13_STUB_CALL_LOG
+s13_plant_stub_fetcher "$s14_ok_tree"
+s14_ok_pin=$work/s14-ok-pin
+s14_ok_out=$work/s14-ok.out
+s14_ok_err=$work/s14-ok.err
+s14_run_pin "$s14_ok_tree" "$s14_ok_src" "$s14_ok_pin" \
+    "$s14_ok_out" "$s14_ok_err" 1
+assert_status "S14 regular manifest with SPAWN_GATE_BIN set keeps the override exemption (rc=0)" \
+    0 "$s14_run_rc"
+s14_ok_path=$(cat "$s14_ok_out" 2>/dev/null || true)
+if [ "$s14_ok_path" = "$s14_ok_pin/spawn-gate" ]; then
+    ok "S14 the override arm prints the private pin path"
+else
+    bad "S14 the override arm printed unexpected path '$s14_ok_path': $(cat "$s14_ok_err" 2>/dev/null || true)"
+fi
+if cmp -s -- "$s14_ok_path" "$s14_ok_src"; then
+    ok "S14 the override arm private copy is byte-identical to the source"
+else
+    bad "S14 the override arm private copy differs from the source"
+fi
+s13_assert_empty_file "S14 the override digest exemption skips the fetcher" "$s14_ok_log"
 
 if [ "$fail_count" -ne 0 ]; then
     echo "test-gate-bin: $fail_count failure(s), $ok_count ok" >&2

@@ -66,13 +66,17 @@
 # construction the build host's native asset). CR round 2 P1 #2 closes the
 # remaining legacy-skip hole: for EVERY call rooted at a gate_root the pin
 # manifest, when present as a symlink or non-regular entry, is rejected
-# unconditionally; and a legacy source inside a tree that carries ANY named
-# per-arch slot (`gate_tree_has_named_slots`) is packaged multi-arch evidence
-# too, so it requires the regular manifest and executable fetcher and is
-# verified with the host-default pin (no `--platform`). Only a tree with zero
-# named slots AND no manifest keeps the manifest-less scratch/checkout
-# carve-out. An explicit SPAWN_GATE_BIN injection remains the trusted
-# test-double boundary and is exempt.
+# unconditionally — including a gate_pin_binary call made with an explicit
+# SPAWN_GATE_BIN override (issue #534 comment 1): the override keeps its
+# SHA-256 digest-verification exemption for the pin branches below, but never
+# exempts a malformed/symlinked trust-root manifest; and a legacy source
+# inside a tree that carries ANY named per-arch slot
+# (`gate_tree_has_named_slots`) is packaged multi-arch evidence too, so it
+# requires the regular manifest and executable fetcher and is verified with
+# the host-default pin (no `--platform`). Only a tree with zero named slots
+# AND no manifest keeps the manifest-less scratch/checkout carve-out. An
+# explicit SPAWN_GATE_BIN injection remains the trusted test-double
+# boundary for byte-pin verification only.
 #
 # The caller must set `gate_root` (the directory two levels above this
 # file's location in the gate tree) before calling gate_rust_bin. This file
@@ -228,7 +232,19 @@ gate_pin_binary() {
     # private copy after cp, so an ancestor swap during resolution cannot make
     # the invocation execute different bytes. Explicit SPAWN_GATE_BIN remains
     # the gate suite's trusted test-double boundary and keeps its prior
-    # semantics; release-resolution sources have no such exemption.
+    # semantics for the release-pin digest checks below.
+    pin_manifest=${gate_root:-}/deploy/gate/pin-manifest.json
+    # CR round 2 P1 #2, guard (i), widened by issue #534 comment 1: for EVERY
+    # call rooted in a gate tree the manifest path must be a regular
+    # non-symlink entry, and this guard runs BEFORE the SPAWN_GATE_BIN branch
+    # so an explicit override cannot skip it. A symlinked manifest (even to a
+    # regular file) or a non-regular entry (FIFO, directory, socket, device)
+    # is rejected unconditionally, before any source-basename branch or the
+    # override digest exemption can take a verification skip.
+    if [ -n "${gate_root:-}" ] && { [ -L "$pin_manifest" ] || { [ -e "$pin_manifest" ] && [ ! -f "$pin_manifest" ]; }; }; then
+        echo "gate: pin manifest $pin_manifest is a symlink or non-regular file; refusing to pin unverified bytes" >&2
+        return 1
+    fi
     if [ -z "${SPAWN_GATE_BIN:-}" ]; then
         pin_basename=${pin_src##*/}
         pin_slot_platform=
@@ -236,17 +252,7 @@ gate_pin_binary() {
         spawn-gate-linux-x86_64) pin_slot_platform=linux-x86_64 ;;
         spawn-gate-linux-aarch64) pin_slot_platform=linux-aarch64 ;;
         esac
-        pin_manifest=${gate_root:-}/deploy/gate/pin-manifest.json
         pin_fetcher=${gate_root:-}/scripts/rsi/gate-fetch.sh
-        # CR round 2 P1 #2, guard (i): for every call rooted in a gate tree
-        # the manifest path must be a regular non-symlink entry. A symlinked
-        # manifest (even to a regular file) or a non-regular entry (FIFO,
-        # directory, socket, device) is rejected unconditionally, before any
-        # source-basename branch can take a verification skip.
-        if [ -n "${gate_root:-}" ] && { [ -L "$pin_manifest" ] || { [ -e "$pin_manifest" ] && [ ! -f "$pin_manifest" ]; }; }; then
-            echo "gate: pin manifest $pin_manifest is a symlink or non-regular file; refusing to pin unverified bytes" >&2
-            return 1
-        fi
         if [ -n "$pin_slot_platform" ]; then
             # A named per-arch slot is part of the protected three-slot pack.
             # Its private copy MUST be checked against that exact platform's
