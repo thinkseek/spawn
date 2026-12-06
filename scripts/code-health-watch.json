@@ -11,6 +11,7 @@
     "crates/spawn-cli/src/backup.rs": 5393,
     "crates/spawn-cli/src/backup/recoverable.rs": 5624,
     "crates/spawn-cli/src/backup/restore_drill.rs": 3231,
+    "crates/spawn-cli/src/backup/restore_drill/controllers.rs": 2029,
     "crates/spawn-cli/src/commands/loops.rs": 2910,
     "crates/spawn-cli/src/config.rs": 2535,
     "crates/spawn-cli/src/config_file.rs": 4047,
