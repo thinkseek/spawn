@@ -49,7 +49,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 use spawn_core::driver::{
-    AgyDriver, CODEX_HOME, CODEX_ID, CodexDriver, DEFAULT, EngineHome, Guard,
+    AgyDriver, CODEX_HOME, CODEX_ID, CodexDriver, DEFAULT, EngineHome, GEMINI_HOME, GEMINI_ID,
+    GeminiDriver, Guard,
 };
 
 use crate::deliver::{EngineReady, Engines};
@@ -330,6 +331,13 @@ fn login_files(engine: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<Pat
                 lookup("SPAWN_CODEX_HOME").map_or_else(|| home.join(CODEX_HOME), PathBuf::from);
             vec![codex_home.join("auth.json"), codex_home]
         }
+        GEMINI_ID => {
+            // Gemini CLI keeps its OAuth credentials in `<home>/oauth_creds.json`
+            // (`Storage::getOAuthCredsPath`); only presence is stated, never read.
+            let gemini_home =
+                lookup("SPAWN_GEMINI_HOME").map_or_else(|| home.join(GEMINI_HOME), PathBuf::from);
+            vec![gemini_home.join("oauth_creds.json"), gemini_home]
+        }
         _ => Vec::new(),
     }
 }
@@ -404,6 +412,7 @@ fn probe_engine(
     let answer = run(&["--version"], VERSION_LIMIT);
     let version = answer.as_ref().ok().and_then(|text| match id {
         CODEX_ID => CodexDriver::version(text),
+        GEMINI_ID => GeminiDriver::version(text),
         _ => AgyDriver::version(text),
     });
     let mut unavailable = answer
@@ -907,6 +916,8 @@ mod tests {
                 "/home/a/.gemini/antigravity-cli",
                 "/home/a/.codex/auth.json",
                 "/home/a/.codex",
+                "/home/a/.gemini/oauth_creds.json",
+                "/home/a/.gemini",
             ]
         );
         let inherited_login = super::login_files("claude", &|key| match key {
@@ -1367,5 +1378,62 @@ mod tests {
             ready.runs("codex", Some("--bad")),
             Runs::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn gemini_probe_respects_enabled_gate_sandbox_and_login_files() {
+        let host = fake_viewed(
+            vec![
+                ("HOME", "/home/a"),
+                ("SPAWN_ENGINES", "claude,gemini"),
+                ("SPAWN_GEMINI_HOME", "/srv/gemini"),
+                ("SPAWN_GEMINI_MODEL", "gemini-2.5-pro"),
+            ],
+            vec![
+                ("claude --version", Ok("2.1.0 (Claude Code)\n")),
+                (
+                    "bwrap --die-with-parent --unshare-pid -- gemini --version",
+                    Ok("gemini-cli 0.32.0\n"),
+                ),
+            ],
+            View::Wrap,
+        );
+        let probe = host.probe();
+        assert_eq!(
+            *host.runs.borrow(),
+            [
+                "claude --version",
+                "bwrap --die-with-parent --unshare-pid -- gemini --version",
+            ]
+        );
+        assert_eq!(*host.viewed.borrow(), ["gemini /srv/gemini"]);
+        let gemini = &probe.engines[3];
+        assert_eq!(gemini.engine, "gemini");
+        assert_eq!(gemini.title, "Gemini CLI");
+        assert!(gemini.enabled);
+        assert_eq!(gemini.installed, Some(true));
+        assert_eq!(gemini.version.as_deref(), Some("0.32.0"));
+        // No live-verified minor list for the registration slice.
+        assert_eq!(gemini.version_tested, None);
+        assert_eq!(gemini.known_models, None);
+        assert_eq!(gemini.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(gemini.unavailable, None);
+        assert_eq!(gemini.login[0].path, "/srv/gemini/oauth_creds.json");
+        assert_eq!(gemini.login[1].path, "/srv/gemini");
+        let ready = engines(&probe);
+        assert_eq!(
+            ready.runs("gemini", None),
+            Runs::On("gemini".to_string(), Some("gemini-2.5-pro".to_string()))
+        );
+        assert_eq!(
+            ready.runs("gemini", Some("gemini-2.5-flash")),
+            Runs::On("gemini".to_string(), Some("gemini-2.5-flash".to_string()))
+        );
+        assert!(matches!(
+            ready.runs("gemini", Some("--bad")),
+            Runs::Unavailable(_)
+        ));
+        // Claude is never taken down by another engine's probe.
+        assert_eq!(probe.engines[0].unavailable, None);
     }
 }

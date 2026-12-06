@@ -4,10 +4,10 @@ use serde_json::json;
 use spawn_core::driver::{
     AGY_DIALOG_RULES, AgentDriver, AgyDriver, Answer, CLAUDE_DIALOG_RULES, CODEX_DIALOG_RULES,
     CODEX_ENV_ALLOWLIST, CODEX_HARD_BLOCK_RULES, CODEX_HOME, ClaudeDriver, CodexDriver,
-    DIALOG_RULES, Dialog, DriverTraits, EngineHome, EngineLaunch, Guard, LineCursor, NativeSession,
-    NativeSessionHook, SessionBinding, TurnSource, codex_arguments, codex_line, driver, drivers,
-    excerpt_for, hard_block_for, parse_cli_version, read_codex_screen, table_answer,
-    version_matches_tested,
+    DIALOG_RULES, Dialog, DriverTraits, EngineHome, EngineLaunch, GEMINI_DIALOG_RULES, Guard,
+    LineCursor, NativeSession, NativeSessionHook, SessionBinding, TurnSource, codex_arguments,
+    codex_line, driver, drivers, excerpt_for, hard_block_for, parse_cli_version, read_codex_screen,
+    table_answer, version_matches_tested,
 };
 use spawn_core::driver_codex::{
     CODEX_ID, CODEX_SPEC, CODEX_TESTED, CODEX_TITLE, filter_codex_env, is_codex_trust_dialog,
@@ -33,10 +33,11 @@ fn ws() -> WorkspaceId {
 
 #[test]
 fn registry_registers_codex_as_third_driver_and_keeps_claude_default() {
-    assert_eq!(drivers().len(), 3);
+    assert_eq!(drivers().len(), 4);
     assert_eq!(drivers()[0].id(), "claude");
     assert_eq!(drivers()[1].id(), "agy");
     assert_eq!(drivers()[2].id(), CODEX_ID);
+    assert_eq!(drivers()[3].id(), "gemini");
 
     let registered = driver("codex").expect("codex registered");
     assert_eq!(registered.id(), "codex");
@@ -519,6 +520,7 @@ fn three_hook_contract_holds_for_all_registered_drivers() {
         .iter()
         .chain(AGY_DIALOG_RULES)
         .chain(CODEX_DIALOG_RULES)
+        .chain(GEMINI_DIALOG_RULES)
     {
         assert!(
             DIALOG_RULES.contains(row),

@@ -9,10 +9,11 @@
 //! [`NativeSessionHook::Reported`]). Drivers perform no IO and read no clock.
 //!
 //! The registry is static: [`ClaudeDriver`] (Claude Code, [`DEFAULT`]),
-//! [`AgyDriver`] (the Antigravity CLI, `agy`), and [`CodexDriver`] (OpenAI
-//! Codex CLI, `codex`). A command naming any other engine does not parse
-//! ([`crate::command`]), and a logged record naming one falls back to Claude
-//! Code ([`driver_or_default`]). A registered engine runs only where the host
+//! [`AgyDriver`] (the Antigravity CLI, `agy`), [`CodexDriver`] (OpenAI Codex
+//! CLI, `codex`), and [`GeminiDriver`] (Google Gemini CLI, `gemini`, #383).
+//! A command naming any other engine does not parse ([`crate::command`]),
+//! and a logged record naming one falls back to Claude Code
+//! ([`driver_or_default`]). A registered engine runs only where the host
 //! enables it (`SPAWN_ENGINES`, Claude Code alone by default).
 
 use crate::bridge::{
@@ -969,6 +970,13 @@ pub const DIALOG_RULES: &[DialogRule] = &[
         guard: DialogGuard::Always,
         outcome: DialogOutcome::Escalate(UNCAPTURED),
     },
+    // Gemini (#383): the registered GeminiDriver owns its own table
+    // (`GEMINI_DIALOG_RULES`); these rows keep the master table a complete
+    // cross-engine index for callers that evaluate it directly.
+    GEMINI_DIALOG_RULES[0],
+    GEMINI_DIALOG_RULES[1],
+    GEMINI_DIALOG_RULES[2],
+    GEMINI_DIALOG_RULES[3],
 ];
 
 /// Evaluate a slice of declarative [`DialogRule`] rows for `(engine, dialog, workspace)`.
@@ -1427,13 +1435,22 @@ pub use crate::driver_codex::{
     CODEX_SPEC, CODEX_TESTED, CodexDriver, codex_arguments, codex_line, read_codex_screen,
 };
 
+pub use crate::driver_gemini::{
+    GEMINI_DIALOG_RULES, GEMINI_ENV_ALLOWLIST, GEMINI_HARD_BLOCK_RULES, GEMINI_HOME, GEMINI_ID,
+    GEMINI_SPEC, GEMINI_TESTED, GEMINI_TITLE, GeminiDriver, filter_gemini_env, gemini_arguments,
+    gemini_line, is_gemini_chat_filename, is_gemini_trust_dialog, is_safe_gemini_model,
+    is_safe_gemini_session_id, read_gemini_screen,
+};
+
 static CLAUDE: ClaudeDriver = ClaudeDriver;
 
 static AGY: AgyDriver = AgyDriver;
 
 static CODEX: CodexDriver = CodexDriver;
 
-static DRIVERS: [&dyn AgentDriver; 3] = [&CLAUDE, &AGY, &CODEX];
+static GEMINI: GeminiDriver = GeminiDriver;
+
+static DRIVERS: [&dyn AgentDriver; 4] = [&CLAUDE, &AGY, &CODEX, &GEMINI];
 
 /// Every registered driver.
 pub fn drivers() -> &'static [&'static dyn AgentDriver] {
@@ -1618,14 +1635,19 @@ mod tests {
 
     /// Claude Code is the registry's first driver and the default every
     /// unknown name falls back on (`agy` is checked in
-    /// `registry_holds_agy_beside_claude`; `codex` is checked in `codex_driver`).
+    /// `registry_holds_agy_beside_claude`; `codex` and `gemini` are checked in
+    /// `codex_driver` and `gemini_driver`).
     #[test]
     fn registry_holds_claude_alone() {
         assert_eq!(DEFAULT, ENGINE);
-        assert_eq!(drivers().len(), 3);
+        assert_eq!(drivers().len(), 4);
         assert_eq!(drivers()[0].id(), ENGINE);
+        assert_eq!(drivers()[1].id(), "agy");
+        assert_eq!(drivers()[2].id(), "codex");
+        assert_eq!(drivers()[3].id(), "gemini");
         assert_eq!(driver("claude").map(AgentDriver::id), Some("claude"));
         assert_eq!(driver("codex").map(AgentDriver::id), Some("codex"));
+        assert_eq!(driver("gemini").map(AgentDriver::id), Some("gemini"));
         assert!(driver("opencode").is_none());
         assert!(driver("").is_none());
         assert!(driver("Claude").is_none());
@@ -2280,18 +2302,32 @@ mod tests {
     fn declarative_dialog_and_hard_block_tables_match_driver_defaults() {
         use super::{
             AGY_DIALOG_RULES, CLAUDE_DIALOG_RULES, CODEX_DIALOG_RULES, CODEX_HARD_BLOCK_RULES,
-            DIALOG_RULES, DialogGuard, DialogOutcome, HARD_BLOCK_RULES, eval_dialog_rules,
-            eval_hard_block_rules, hard_block, hard_block_for, table_answer,
+            DIALOG_RULES, DialogGuard, DialogOutcome, GEMINI_DIALOG_RULES, GEMINI_HARD_BLOCK_RULES,
+            HARD_BLOCK_RULES, eval_dialog_rules, eval_hard_block_rules, hard_block, hard_block_for,
+            table_answer,
         };
         let agy = agy();
         let claude = claude();
         let codex = driver("codex").expect("codex registered");
+        let gemini = driver("gemini").expect("gemini registered");
         assert_eq!(agy.dialog_rules(), AGY_DIALOG_RULES);
         assert_eq!(claude.dialog_rules(), CLAUDE_DIALOG_RULES);
         assert_eq!(codex.dialog_rules(), CODEX_DIALOG_RULES);
+        assert_eq!(gemini.dialog_rules(), GEMINI_DIALOG_RULES);
         assert_eq!(agy.hard_block_rules(), HARD_BLOCK_RULES);
         assert_eq!(claude.hard_block_rules(), HARD_BLOCK_RULES);
         assert_eq!(codex.hard_block_rules(), CODEX_HARD_BLOCK_RULES);
+        assert_eq!(gemini.hard_block_rules(), GEMINI_HARD_BLOCK_RULES);
+        assert!(
+            GEMINI_DIALOG_RULES
+                .iter()
+                .all(|row| DIALOG_RULES.contains(row))
+        );
+        assert!(
+            GEMINI_HARD_BLOCK_RULES
+                .iter()
+                .any(|rule| rule.needle == "gemini_api_key")
+        );
         assert!(AGY_DIALOG_RULES.iter().any(|row| row.engine == "agy"
             && matches!(row.guard, DialogGuard::WorkspaceTrustedFolder { .. })
             && matches!(row.outcome, DialogOutcome::Keys(_))));
