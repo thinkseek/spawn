@@ -194,7 +194,7 @@ thread_local! {
 }
 
 /// The private directory of the gate this thread's judging adopts, once:
-/// the first gate it runs waits on that one (gate.rs `judge_in`); every
+/// the first gate it runs waits on that one (gate/entry.rs `judge_in`); every
 /// later one starts its own.
 pub(crate) fn take_adopted() -> Option<PathBuf> {
     ADOPTED.with(|adopted| adopted.borrow_mut().take())

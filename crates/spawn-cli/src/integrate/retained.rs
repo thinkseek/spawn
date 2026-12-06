@@ -268,7 +268,7 @@ mod tests {
         root
     }
 
-    /// A gate directory with its files, as gate.rs leaves it.
+    /// A gate directory with its files, as gate/runner.rs leaves it.
     fn gate(parent: &Path, name: &str, stdout: &str) -> PathBuf {
         let gate = parent.join(name);
         std::fs::create_dir_all(&gate).expect("gate");
