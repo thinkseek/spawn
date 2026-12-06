@@ -2531,6 +2531,13 @@ alter table mission_missions add column if not exists halted text;
 alter table mission_missions add column if not exists scenario_floor integer not null default 0;
 alter table mission_missions add column if not exists gate_rejections integer not null default 0;
 alter table mission_missions add column if not exists gate_aborts integer not null default 0;
+-- Self-healing abort backoff (PR 2026-12-05, production task #4): the
+-- recorded `due_ms` of the latest infrastructure `aborted` (exit 3 / setup
+-- refusal) verdict, spacing the three abort hits (15/60/180 s by default) so
+-- they cannot weld the mission halt inside 63 s. Kept immediately after
+-- `gate_aborts`, as in the fresh table, so an upgraded first-shape database
+-- has the same physical column order.
+alter table mission_missions add column if not exists gate_abort_due_ms bigint;
 alter table mission_missions add column if not exists gate_room_task bigint;
 alter table mission_missions add column if not exists gate_room_since_ms bigint;
 alter table mission_missions add column if not exists gate_room_last_ms bigint;
@@ -2546,23 +2553,19 @@ alter table mission_missions add column if not exists scenario_names jsonb;
 alter table mission_missions add column if not exists halt_event bigint;
 alter table mission_missions add column if not exists halt_at_ms bigint;
 alter table mission_missions add column if not exists halt_gone jsonb;
+-- Bounded automatic recovery of an abort-streak halt (PR self-heal): how
+-- many `mission.resumed(by='auto-recovery')` the current episode has taken
+-- (default at most 3 per human-reset episode, 10 min apart), and when the
+-- last one ran. A human/owner resume resets the budget. These columns follow
+-- `halt_gone` in both fresh and migrated databases.
+alter table mission_missions add column if not exists auto_resume_count integer not null default 0
+    check (auto_resume_count >= 0);
+alter table mission_missions add column if not exists last_auto_resume_ms bigint;
 alter table mission_missions add column if not exists pause_event bigint;
 alter table mission_missions add column if not exists pause_at_ms bigint;
 alter table mission_missions add column if not exists pause_reason text;
 alter table mission_missions add column if not exists unpause_event bigint;
 alter table mission_missions add column if not exists unpause_at_ms bigint;
--- Self-healing abort backoff + bounded auto-resume (PR 2026-12-05,
--- production task #4): `gate_abort_due_ms` is the recorded `due_ms` of the
--- latest infrastructure `aborted` (exit 3 / setup refusal) verdict, spacing
--- the three abort hits (15/60/180 s by default) so they cannot weld the
--- mission halt inside 63 s. `auto_resume_count`/`last_auto_resume_ms` bound
--- the automatic `mission.resumed(by='auto-recovery')` recoveries (default
--- at most 3 per human-reset episode, 10 min apart); a human/owner resume
--- resets the budget.
-alter table mission_missions add column if not exists gate_abort_due_ms bigint;
-alter table mission_missions add column if not exists auto_resume_count integer not null default 0
-    check (auto_resume_count >= 0);
-alter table mission_missions add column if not exists last_auto_resume_ms bigint;
 -- A mission halted before its halt was folded: its latest `mission.halted`.
 update mission_missions m
    set halt_event = h.id, halt_at_ms = h.recorded_at_ms,
@@ -11063,6 +11066,19 @@ alter table spawn_remote_jobs add column if not exists holders text[] not null d
 -- rollout never dead-letters while a pathological endless drain stays bounded.
 alter table spawn_remote_jobs add column if not exists drain_refunds integer not null default 0
     check (drain_refunds >= 0);
+-- A `grant_lost` is a missed answer, not a host fault. Count consecutive
+-- losses per node on the job so three of them exclude only that placement,
+-- without spending `fault_nodes` or the node's host-fault strikes. A held
+-- lease clears its node's counter. This follows `drain_refunds` in fresh and
+-- migrated databases alike.
+alter table spawn_remote_jobs add column if not exists grant_lost_counts jsonb not null default '{}'::jsonb;
+do $$ begin
+    if not exists (select 1 from pg_constraint where conrelid = 'spawn_remote_jobs'::regclass
+                      and conname = 'spawn_remote_jobs_grant_lost_counts_check') then
+        alter table spawn_remote_jobs add constraint spawn_remote_jobs_grant_lost_counts_check
+            check (jsonb_typeof(grant_lost_counts) = 'object');
+    end if;
+end $$;
 
 create table if not exists spawn_remote_checkpoints (
     job_id                 text not null references spawn_remote_jobs(job_id) on delete cascade,
@@ -11843,6 +11859,8 @@ declare
     v_held jsonb;
     v_pending jsonb;
     v_keep text[];
+    v_lost_jobs text[] := '{}';
+    c_max_grant_lost_per_node constant integer := 3;
     v_renewed jsonb;
     v_fenced jsonb;
     v_acked jsonb;
@@ -11974,12 +11992,34 @@ begin
            and exists (select 1 from jsonb_array_elements(v_held) r
                         where r ->> 'job_id' = j.job_id
                           and r ->> 'lease_epoch' = j.lease_epoch::text);
-        update spawn_remote_jobs j set grant_seq = null
+        update spawn_remote_jobs j
+           set grant_seq = null,
+               grant_lost_counts = j.grant_lost_counts - p_node_id
          where j.node_id = p_node_id and j.state = 'leased' and j.job_id = any(v_keep)
-           and j.grant_seq is not null;
-        if exists (select 1 from spawn_remote_jobs j
-                    where j.node_id = p_node_id and j.state = 'leased'
-                      and not (j.job_id = any(v_keep))) then
+           and (j.grant_seq is not null or j.grant_lost_counts ? p_node_id);
+        select coalesce(array_agg(j.job_id), '{}') into v_lost_jobs
+          from spawn_remote_jobs j
+         where j.node_id = p_node_id and j.state = 'leased'
+           and not (j.job_id = any(v_keep));
+        if cardinality(v_lost_jobs) > 0 then
+            -- A missing grant answer is refunded, never a host fault. Keep a
+            -- per-job/per-node consecutive-loss count instead of touching
+            -- fault_nodes or host_fault_strikes; after three losses this node
+            -- alone is ineligible. The just-fenced jobs also stay out of this
+            -- beat's grant selection below, ending the immediate re-grant
+            -- livelock without penalizing another node.
+            update spawn_remote_jobs j
+               set grant_lost_counts = jsonb_set(
+                       j.grant_lost_counts, array[p_node_id],
+                       to_jsonb(coalesce((j.grant_lost_counts ->> p_node_id)::integer, 0) + 1),
+                       true),
+                   excluded_nodes = case
+                       when (coalesce((j.grant_lost_counts ->> p_node_id)::integer, 0) + 1)
+                                >= c_max_grant_lost_per_node
+                            and not (p_node_id = any(j.excluded_nodes))
+                       then array_append(j.excluded_nodes, p_node_id)
+                       else j.excluded_nodes end
+             where j.job_id = any(v_lost_jobs);
             v_facts := v_facts || spawn_node_fence(p_node_id, v_n.name, array['leased'], v_keep,
                                                    null, 'grant_lost', true);
         end if;
@@ -12028,6 +12068,7 @@ begin
         for v_job in
             select j.* from spawn_remote_jobs j
              where j.state = 'queued' and j.cell_id = v_n.cell_id
+               and not (j.job_id = any(v_lost_jobs))
                and not (p_node_id = any(j.excluded_nodes))
                -- PR #400 recovery/pin dispatch: a job carrying target_node_id
                -- is only eligible for the pinned node (name-or-id resolved to

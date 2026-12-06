@@ -58,8 +58,7 @@ use spawn_core::node_proto::grant::{
     AgentInputs, ArtifactRole, ArtifactUrl, TMPFS_MB, UNATTENDED_ENGINES, is_engine,
 };
 use spawn_core::node_proto::result::{
-    AGENT_DRAINED, AgentReturn, ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED,
-    TMPFS_BUDGET_EXCEEDED,
+    AgentReturn, ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED, WrapperErrorKind,
 };
 use spawn_core::port::StoreError;
 use spawn_postgres::{
@@ -151,13 +150,6 @@ const FLAGS: [&str; 6] = ["id", "engine", "model", "attended-on", "timeout-s", "
 
 /// The bundle that follows an agent's log in its stored result.
 const BUNDLE: &str = "bundle";
-
-/// The wrapper errors that are no fault of the node's run (AR-5C §3.5,
-/// `docs/ar-5b-remote-agent-contract.md`): the job's own L0 footprint
-/// (spilled to the same node's L1) and a cooperative drain. Each queues the
-/// job again, the node not struck. The node's own disk
-/// ([`SCRATCH_BUDGET_EXCEEDED`]) strikes it.
-const REQUEUED: [&str; 2] = [TMPFS_BUDGET_EXCEEDED, AGENT_DRAINED];
 
 /// The ref a returned head is fetched to in the source's mirror, under the
 /// job's id; kept after a push the source refused, so the work stays
@@ -1047,15 +1039,31 @@ pub(crate) fn ending(meta: &ResultMeta) -> Result<&AgentReturn, Failure> {
         Err(error) => Failure::node("corrupt_result", format!("meta.json: {error:?}")),
         Ok(RunOutcome::TimedOut) => Failure::dead("timed_out", "the agent ran past its wall clock"),
         Ok(RunOutcome::SelfFenced) => Failure::requeue("self_fenced", "the node fenced itself"),
-        Ok(RunOutcome::WrapperError(wrapper)) if REQUEUED.contains(&wrapper) => {
-            Failure::requeue(wrapper, format!("the node stopped it: {wrapper}"))
-        }
-        Ok(RunOutcome::WrapperError(SCRATCH_BUDGET_EXCEEDED)) => {
-            Failure::node(SCRATCH_BUDGET_EXCEEDED, "the node ran out of its own disk")
-        }
-        Ok(RunOutcome::WrapperError(wrapper)) => {
-            Failure::node("wrapper_error", format!("the node's wrapper: {wrapper}"))
-        }
+        Ok(RunOutcome::WrapperError(wrapper)) => match WrapperErrorKind::classify(wrapper) {
+            // The job's own L0 footprint and a cooperative drain requeue
+            // without a strike; the node's own disk is a struck node fault.
+            WrapperErrorKind::TmpfsBudgetExceeded {} | WrapperErrorKind::AgentDrained {} => {
+                Failure::requeue(wrapper, format!("the node stopped it: {wrapper}"))
+            }
+            WrapperErrorKind::ScratchBudgetExceeded {} => {
+                Failure::node(SCRATCH_BUDGET_EXCEEDED, "the node ran out of its own disk")
+            }
+            WrapperErrorKind::FetchFailed {}
+            | WrapperErrorKind::DigestMismatch {}
+            | WrapperErrorKind::InputsMissing {}
+            | WrapperErrorKind::ScenariosMismatch {}
+            | WrapperErrorKind::RequiresNotHeld {}
+            | WrapperErrorKind::FloorOverCap {}
+            | WrapperErrorKind::MountFailed {}
+            | WrapperErrorKind::ForbiddenPathReadable {}
+            | WrapperErrorKind::CapDropFailed {}
+            | WrapperErrorKind::PopulateFailed {}
+            | WrapperErrorKind::SandboxFailed {}
+            | WrapperErrorKind::UnsupportedKind {}
+            | WrapperErrorKind::Unknown { .. } => {
+                Failure::node("wrapper_error", format!("the node's wrapper: {wrapper}"))
+            }
+        },
         Ok(RunOutcome::Signalled(_) | RunOutcome::Exited { .. }) => match &meta.agent_return {
             Some(returned) => return Ok(returned),
             None => Failure::node("no_agent_return", "the result names no agent_return"),
@@ -1449,9 +1457,10 @@ fn settle_reserved(
         Err(error) => return Some(Collected::Later(error.to_string())),
     };
     let agent = facts.agent_id.as_str();
-    let landed = match branch_holds(&mirror, source, agent, &job.job_id, &held.head) {
-        Ok(false) => settle_unlanded(&mirror, source, job, agent, &held.head, state),
-        holds => holds,
+    let landed = match check_remote_branch(&mirror, source, agent, &job.job_id, None, &held.head) {
+        Ok(BranchRelation::ContainsTarget { .. }) => Ok(true),
+        Ok(_) => settle_unlanded(&mirror, source, job, agent, &held.head, state),
+        Err(error) => Err(error),
     };
     match landed {
         Ok(true) => {
@@ -1519,7 +1528,7 @@ fn settle_unlanded(
              it to push it again: a person settles it"
         ));
     }
-    match push_head(mirror, source, &job.job_id, agent, head, None) {
+    match push_head(mirror, source, &job.job_id, agent, None, head, None) {
         Pushing::Landed => Ok(true),
         Pushing::Diverged(Failure { reason: why, .. })
         | Pushing::RemoteRejected(why)
@@ -1849,16 +1858,17 @@ struct Collecting<'a> {
 /// collector's live hold leaves it for a later pass), marked uncertain
 /// before its first push, to any source (a collector that dies mid-push
 /// leaves its git running; a source elsewhere runs a receiving side no
-/// kill here reaches), pushed without force to `spawn/<agent>` within
+/// kill here reaches), pushed to `spawn/<agent>` within
 /// [`crate::push::REMOTE_RETURN_PUSH_TIMEOUT`] ([`push_head`]), then
 /// recorded with its report and the reservation released ([`record`]):
 /// what the report came to, or `None` when the task moved on first. A first
 /// push refused as no fast-forward while the branch lacks the head settles
-/// it (released, the node's fault); after an earlier push (an `uncertain`
-/// reservation taken over) the same refusal keeps it, for that push, never
-/// fenced, may still land once the ref is reset or made again on the
-/// source. Any other push that did not land is
-/// judged by the branch ([`branch_holds`], [`afterwards`]): holding the
+/// same-history divergence (released, the node's fault); an unrelated orphan
+/// is archived and lease-replaced instead. After an earlier push (an
+/// `uncertain` reservation taken over) a divergence refusal keeps it, for
+/// that push, never fenced, may still land once the ref is reset or made
+/// again on the source. Any other push that did not land is
+/// judged by the branch ([`check_remote_branch`], [`afterwards`]): holding the
 /// head, it is recorded; not holding it, the reservation is released only
 /// when this push was the first and the receiving side refused it (nothing
 /// else may land it), and kept otherwise (an earlier push may still be
@@ -1894,7 +1904,15 @@ fn publish(
             return Err(busy(task));
         }
     }
-    let (why, dead) = match push_head(mirror, source, job_id, agent, &returned.head, scratch) {
+    let (why, dead) = match push_head(
+        mirror,
+        source,
+        job_id,
+        agent,
+        Some(returned.base.as_str()),
+        &returned.head,
+        scratch,
+    ) {
         Pushing::Landed => {
             return record(
                 at,
@@ -1920,7 +1938,15 @@ fn publish(
         Pushing::RemoteRejected(why) => (why, true),
         Pushing::Failed(why) => (why, false),
     };
-    let holds = branch_holds(mirror, source, agent, job_id, &returned.head);
+    let holds = check_remote_branch(
+        mirror,
+        source,
+        agent,
+        job_id,
+        Some(returned.base.as_str()),
+        &returned.head,
+    )
+    .map(|checked| matches!(checked, BranchRelation::ContainsTarget { .. }));
     match afterwards(!had_prior_push && dead, &holds) {
         Afterwards::Record => record(
             at,
@@ -1949,7 +1975,7 @@ fn publish(
 }
 
 /// What a publication whose push did not land comes to by the source's
-/// branch (`holds`, [`branch_holds`]): recorded when the branch holds the
+/// branch (`holds`, [`check_remote_branch`]): recorded when the branch holds the
 /// head; released when it does not and nothing may land it any more
 /// (`release_if_absent`: the first push, refused by the receiving side);
 /// kept when the branch is unread, or when a push may still land (an
@@ -2206,6 +2232,70 @@ fn mirror_holds(mirror: &str, commit: &str) -> Result<bool, String> {
     }
 }
 
+/// How an existing branch tip relates to a target commit. Every caller uses
+/// this one classification so ancestry, divergence and orphan consensus cannot
+/// drift between dispatch, source reconciliation and returned-work pushes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BranchRelation {
+    /// No branch ref exists at the inspected remote/tip.
+    Missing {},
+    /// The existing tip already contains the target commit (target <= tip).
+    ContainsTarget { tip: String },
+    /// The existing tip is strictly behind target (tip < target).
+    FastForwardable { tip: String },
+    /// Both share an ancestor, yet neither is an ancestor of the other.
+    SameHistoryDiverged { tip: String },
+    /// Both exist in the mirror yet share no common ancestor.
+    UnrelatedOrphan { tip: String },
+}
+
+/// Classify `tip` against `target` in `mirror`. Missing objects fail closed as
+/// same-history divergence; only two complete, unrelated object graphs may be
+/// called an orphan. All local git read errors remain errors.
+pub(crate) fn classify_branch_tip(
+    mirror: &str,
+    tip: Option<&str>,
+    target: &str,
+) -> Result<BranchRelation, String> {
+    let Some(tip) = tip else {
+        return Ok(BranchRelation::Missing {});
+    };
+    if tip == target {
+        return Ok(BranchRelation::ContainsTarget {
+            tip: tip.to_string(),
+        });
+    }
+    // `is_ancestor` deliberately reports missing objects as git errors. The
+    // branch relation needs the older fail-closed `Absent` consensus instead,
+    // so establish object presence before asking either ancestry question.
+    if !mirror_holds(mirror, tip)? || !mirror_holds(mirror, target)? {
+        return Ok(BranchRelation::SameHistoryDiverged {
+            tip: tip.to_string(),
+        });
+    }
+    if is_ancestor(mirror, target, tip)? {
+        return Ok(BranchRelation::ContainsTarget {
+            tip: tip.to_string(),
+        });
+    }
+    if is_ancestor(mirror, tip, target)? {
+        return Ok(BranchRelation::FastForwardable {
+            tip: tip.to_string(),
+        });
+    }
+    let relation = match commit_lineage(mirror, tip, target)? {
+        CommitLineage::Shared {} | CommitLineage::Absent {} => {
+            BranchRelation::SameHistoryDiverged {
+                tip: tip.to_string(),
+            }
+        }
+        CommitLineage::Unrelated {} => BranchRelation::UnrelatedOrphan {
+            tip: tip.to_string(),
+        },
+    };
+    Ok(relation)
+}
+
 /// What pushing a returned head came to ([`push_head`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pushing {
@@ -2228,17 +2318,26 @@ enum Pushing {
 /// [`crate::push::REMOTE_RETURN_PUSH_TIMEOUT`] (past it the push is killed
 /// and reaped). A refusal as no fast-forward is no refusal when the branch
 /// holds the head already (a pass that pushed it and stopped before its
-/// judgement); otherwise the branch moved on without it, and job `job_id`
-/// is dead-lettered with its work kept in the mirror at `scratch` for a
-/// person.
+/// judgement). Same-history divergence still dead-letters job `job_id`, its
+/// work kept at `scratch`. An unrelated orphan is archived first, then
+/// replaced by a force-with-lease naming the exact old tip; an archive or
+/// lease failure never becomes an overwrite.
 fn push_head(
     mirror: &Path,
     source: &str,
     job_id: &str,
     agent: &str,
+    base: Option<&str>,
     head: &str,
     scratch: Option<&str>,
 ) -> Pushing {
+    let diverged = |why: &str| {
+        let kept = scratch.unwrap_or("its base");
+        Pushing::Diverged(Failure::dead(
+            "non_fast_forward",
+            format!("spawn/{agent} refused {head} ({why}); kept at {kept}"),
+        ))
+    };
     let pushed = crate::push::push_commit_bounded(
         mirror,
         source,
@@ -2248,18 +2347,67 @@ fn push_head(
     );
     match pushed {
         Ok(Pushed::Done) => Pushing::Landed,
-        Ok(Pushed::Rejected(why)) => match branch_holds(mirror, source, agent, job_id, head) {
-            Ok(true) => Pushing::Landed,
-            Ok(false) => {
-                let kept = scratch.unwrap_or("its base");
-                Pushing::Diverged(Failure::dead(
-                    "non_fast_forward",
-                    format!("spawn/{agent} refused {head} ({why}); kept at {kept}"),
-                ))
+        Ok(Pushed::Rejected(why)) => {
+            match check_remote_branch(mirror, source, agent, job_id, base, head) {
+                Ok(BranchRelation::ContainsTarget { .. }) => Pushing::Landed,
+                Ok(BranchRelation::UnrelatedOrphan { tip }) => {
+                    let archive_ref = format!(
+                        "refs/archive/unrelated-replaced/spawn/{agent}-{}",
+                        &tip[..12.min(tip.len())]
+                    );
+                    match crate::push::archive_commit_ref_bounded(
+                        mirror,
+                        source,
+                        &tip,
+                        &archive_ref,
+                        crate::push::REMOTE_RETURN_PUSH_TIMEOUT,
+                    ) {
+                        Ok(Pushed::Done) => {}
+                        Ok(Pushed::RemoteRejected(why)) => {
+                            return Pushing::RemoteRejected(format!(
+                                "archive unrelated tip {tip} at {archive_ref}: {why}"
+                            ));
+                        }
+                        Ok(Pushed::Rejected(why) | Pushed::Failed(why)) | Err(TimedOut(why)) => {
+                            return Pushing::Failed(format!(
+                                "archive unrelated tip {tip} at {archive_ref} before replacement: \
+                                 {why}"
+                            ));
+                        }
+                    }
+                    match crate::push::push_commit_with_lease_bounded(
+                        mirror,
+                        source,
+                        head,
+                        agent,
+                        &tip,
+                        crate::push::REMOTE_RETURN_PUSH_TIMEOUT,
+                    ) {
+                        Ok(Pushed::Done) => Pushing::Landed,
+                        Ok(Pushed::Rejected(why2)) => {
+                            match check_remote_branch(mirror, source, agent, job_id, base, head) {
+                                Ok(BranchRelation::ContainsTarget { .. }) => Pushing::Landed,
+                                Ok(_) => diverged(&why2),
+                                Err(error) => Pushing::Failed(error),
+                            }
+                        }
+                        Ok(Pushed::RemoteRejected(why2)) => Pushing::RemoteRejected(format!(
+                            "replace spawn/{agent} after archiving {tip}: {why2}"
+                        )),
+                        Ok(Pushed::Failed(why2)) | Err(TimedOut(why2)) => Pushing::Failed(format!(
+                            "replace spawn/{agent} after archiving {tip}: {why2}"
+                        )),
+                    }
+                }
+                Ok(
+                    BranchRelation::Missing {}
+                    | BranchRelation::FastForwardable { .. }
+                    | BranchRelation::SameHistoryDiverged { .. },
+                ) => diverged(&why),
+                // The branch not read: nothing known against the work.
+                Err(error) => Pushing::Failed(error),
             }
-            // The branch not read: nothing known against the work.
-            Err(error) => Pushing::Failed(error),
-        },
+        }
         Ok(Pushed::RemoteRejected(why)) => {
             Pushing::RemoteRejected(format!("push to {source}: {why}"))
         }
@@ -2269,45 +2417,46 @@ fn push_head(
     }
 }
 
-/// Whether the source's `spawn/<agent>` holds `head` (at it, or behind
-/// it), read into the mirror at a scratch ref of `job`'s ([`tip_holds`]: a
-/// head the mirror lacks after that fetch is not on it); a branch the
-/// source does not have (none of its refs is exactly that branch) holds
-/// nothing. A branch that could not be read (the source unreachable, a
-/// fetch that failed for another reason, an ancestry git could not read)
-/// is an error: the push is tried again on a later pass, never judged
-/// refused.
-fn branch_holds(
+/// Classify the source's `spawn/<agent>` against `head`, reading its tip into
+/// the mirror at a scratch ref of `job`'s. `Missing` names a branch the source
+/// does not have; `ContainsTarget` a tip at or behind the head. Otherwise the
+/// head, and `base` when supplied, must both be unrelated to the tip before it
+/// is an `UnrelatedOrphan`; shared or absent lineage is `SameHistoryDiverged`,
+/// never permission to replace. An unread source or ancestry is an error.
+fn check_remote_branch(
     mirror: &Path,
     source: &str,
     agent: &str,
     job: &str,
+    base: Option<&str>,
     head: &str,
-) -> Result<bool, String> {
+) -> Result<BranchRelation, String> {
     let timeout = crate::push::REMOTE_RETURN_PROBE_TIMEOUT;
-    branch_holds_within(mirror, source, agent, job, head, timeout)
+    check_remote_branch_within(mirror, source, agent, job, base, head, timeout)
 }
 
-/// [`branch_holds`], each read of the source (the fetch, the `ls-remote`
-/// after a fetch that failed with an answer) bounded by `timeout`
-/// ([`crate::push::git_bounded`]): a source that does not answer within it
-/// is an unread branch, never a stalled collection, and a fetch that timed
-/// out is not followed by an `ls-remote` (one bound, not two). Both read
-/// through the mirror (`--git-dir`), so its configuration counts for both.
-fn branch_holds_within(
+/// [`check_remote_branch`], each read of the source (the fetch, the
+/// `ls-remote` after a fetch that failed with an answer) bounded by `timeout`
+/// ([`crate::push::git_bounded`]): a source that does not answer within it is
+/// an unread branch, never a stalled collection, and a fetch that timed out is
+/// not followed by an `ls-remote` (one bound, not two). Both read through the
+/// mirror (`--git-dir`), so its configuration counts for both. The scratch tip
+/// is removed on every return after the mirror hold is acquired.
+fn check_remote_branch_within(
     mirror: &Path,
     source: &str,
     agent: &str,
     job: &str,
+    base: Option<&str>,
     head: &str,
     timeout: Duration,
-) -> Result<bool, String> {
+) -> Result<BranchRelation, String> {
     let deadline = Instant::now() + timeout;
     let path = mirror.to_string_lossy().to_string();
     let source = crate::sources::MissionSource::parse(source)?;
-    // Everything (the fetch, the `ls-remote`, the ancestry read, the tip's
-    // removal) runs under one hold of the mirror while it is one of its
-    // own; the wait for its lock counts in `timeout`, and each git run has
+    // Everything (the fetch, the `ls-remote`, the ancestry reads, the tip's
+    // removal) runs under one hold of the mirror while it is one of its own;
+    // the wait for its lock counts in `timeout`, and each remote git run has
     // what is left of it.
     let _hold = crate::sources::hold_safe_mirror_within(mirror, deadline)
         .map_err(|error| error.to_string())?;
@@ -2319,69 +2468,70 @@ fn branch_holds_within(
     };
     let branch = format!("refs/heads/spawn/{agent}");
     let tip = format!("{RETURNS_REF}/{job}.tip");
-    let wanted = format!("+{branch}:{tip}");
-    let fetched = crate::push::git_bounded(
-        &[
-            "--git-dir",
-            &path,
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--",
-            source.as_str(),
-            &wanted,
-        ],
-        left()?,
-    );
-    if let Err(error) = fetched {
-        let unread = || format!("read spawn/{agent} of {}: {error}", source.as_str());
-        // A source that did not answer the fetch is not asked again: one
-        // bound, not two.
-        if matches!(error, crate::push::Unanswered::TimedOut(_)) {
-            return Err(unread());
-        }
-        // Read as the fetch read it: the mirror's configuration counts.
-        let listed = crate::push::git_bounded(
+    let checked = (|| {
+        let wanted = format!("+{branch}:{tip}");
+        let fetched = crate::push::git_bounded(
             &[
                 "--git-dir",
                 &path,
-                "ls-remote",
-                "--heads",
+                "fetch",
+                "--quiet",
+                "--no-tags",
                 "--",
                 source.as_str(),
-                &branch,
+                &wanted,
             ],
-            left().map_err(|why| format!("{}; {why}", unread()))?,
-        )
-        .map_err(|listing| format!("{}; {listing}", unread()))?;
-        return if lists_ref(&listed, &branch) {
-            Err(unread())
-        } else {
-            Ok(false)
-        };
-    }
-    let holds = tip_holds(&path, head, &tip);
+            left()?,
+        );
+        if let Err(error) = fetched {
+            let unread = || format!("read spawn/{agent} of {}: {error}", source.as_str());
+            // A source that did not answer the fetch is not asked again: one
+            // bound, not two.
+            if matches!(error, crate::push::Unanswered::TimedOut(_)) {
+                return Err(unread());
+            }
+            // Read as the fetch read it: the mirror's configuration counts.
+            let listed = crate::push::git_bounded(
+                &[
+                    "--git-dir",
+                    &path,
+                    "ls-remote",
+                    "--heads",
+                    "--",
+                    source.as_str(),
+                    &branch,
+                ],
+                left().map_err(|why| format!("{}; {why}", unread()))?,
+            )
+            .map_err(|listing| format!("{}; {listing}", unread()))?;
+            return if lists_ref(&listed, &branch) {
+                Err(unread())
+            } else {
+                Ok(BranchRelation::Missing {})
+            };
+        }
+        let peeled = format!("{tip}^{{commit}}");
+        let remote_tip = git(&["--git-dir", &path, "rev-parse", "--verify", &peeled])?;
+        if Path::new(&path).join("shallow").exists() {
+            return Err(format!(
+                "{path} is shallow: whether {tip} holds {head} is unknown"
+            ));
+        }
+        Ok(match classify_branch_tip(&path, Some(&remote_tip), head)? {
+            BranchRelation::UnrelatedOrphan { tip } => match base {
+                Some(base) => match commit_lineage(&path, &tip, base)? {
+                    CommitLineage::Unrelated {} => BranchRelation::UnrelatedOrphan { tip },
+                    CommitLineage::Shared {} | CommitLineage::Absent {} => {
+                        BranchRelation::SameHistoryDiverged { tip }
+                    }
+                },
+                None => BranchRelation::UnrelatedOrphan { tip },
+            },
+            relation => relation,
+        })
+    })();
     let _ = git(&["--git-dir", &path, "update-ref", "-d", &tip]);
-    holds
-}
-
-/// Whether `tip` (the source's branch, fetched whole into `mirror`) holds
-/// `head`. A shallow mirror proves nothing either way (a missing object,
-/// or an ancestry its grafts cut short): an error, asked first. Otherwise a
-/// head the mirror lacks after that fetch is no commit the branch reaches
-/// (a full fetch brings every commit the tip reaches): `false`, not git's
-/// "not a valid object name" taken for an unread branch (a replacement
-/// collector's fresh mirror, a head never pushed).
-fn tip_holds(mirror: &str, head: &str, tip: &str) -> Result<bool, String> {
-    if Path::new(mirror).join("shallow").exists() {
-        return Err(format!(
-            "{mirror} is shallow: whether {tip} holds {head} is unknown"
-        ));
-    }
-    if mirror_holds(mirror, head)? {
-        return is_ancestor(mirror, head, tip);
-    }
-    Ok(false)
+    checked
 }
 
 /// Whether `git ls-remote`'s `listed` (`<oid>\t<ref>` lines) names

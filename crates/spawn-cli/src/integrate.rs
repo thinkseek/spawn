@@ -2306,14 +2306,12 @@ pub(crate) fn publish_agent_base(
         // head when it shares history with main and holds work main does
         // not (ahead of it, or apart after main moved on), else current
         // main. A first delivery has no sync block.
-        let base = match tip {
-            Some(tip)
-                if crate::agent_jobs::shares_common_ancestor(&path, &tip, &main)?
-                    && !crate::agent_jobs::is_ancestor(&path, &tip, &main)? =>
-            {
-                tip
-            }
-            _ => main.clone(),
+        let base = match crate::agent_jobs::classify_branch_tip(&path, tip.as_deref(), &main)? {
+            crate::agent_jobs::BranchRelation::ContainsTarget { tip }
+            | crate::agent_jobs::BranchRelation::SameHistoryDiverged { tip } => tip,
+            crate::agent_jobs::BranchRelation::Missing {}
+            | crate::agent_jobs::BranchRelation::FastForwardable { .. }
+            | crate::agent_jobs::BranchRelation::UnrelatedOrphan { .. } => main.clone(),
         };
         (base, crate::remote_main_sync::MainSync::UpToDate)
     };

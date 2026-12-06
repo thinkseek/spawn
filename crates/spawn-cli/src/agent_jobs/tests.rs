@@ -13,6 +13,7 @@ use spawn_core::coord::{
 };
 use spawn_core::node_proto::codec::{EMPTY_SHA256, sha256_hex};
 use spawn_core::node_proto::grant::{ArtifactRole, Grant};
+use spawn_core::node_proto::result::{AGENT_DRAINED, TMPFS_BUDGET_EXCEEDED};
 use spawn_postgres::testing::{TestSchema, test_connect_options};
 use spawn_postgres::{FaultOutcome, NodeEnroll, RemoteJobState};
 
@@ -3571,7 +3572,7 @@ fn an_uncertain_push_stays_reserved_though_its_result_is_lost() {
 
 /// A replacement collector's fresh mirror that lacks a head never pushed
 /// reads the source's `spawn/<agent>` whole and finds the head not on it
-/// (`branch_holds`), never an unread branch (git's exit 128 for an object
+/// (`check_remote_branch`), never an unread branch (git's exit 128 for an object
 /// it does not have); a shallow mirror proves nothing, an error.
 #[test]
 fn a_fresh_mirror_without_an_unpushed_head_finds_it_not_on_the_branch() {
@@ -3596,17 +3597,17 @@ fn a_fresh_mirror_without_an_unpushed_head_finds_it_not_on_the_branch() {
     let mirror = dir.0.join("mirror.git");
     let mirror_path = mirror.to_string_lossy().to_string();
     git(&["clone", "-q", "--bare", &source, &mirror_path]);
-    assert_eq!(
-        branch_holds(&mirror, &source, "agent_a", JOB, &head),
-        Ok(false),
-        "readable, and the head is not on it"
+    let checked = check_remote_branch(&mirror, &source, "agent_a", JOB, None, &head);
+    assert!(
+        matches!(checked, Ok(BranchRelation::SameHistoryDiverged { .. })),
+        "readable, and the head is not on it: {checked:?}"
     );
     let shallow = dir.0.join("shallow.git");
     let shallow_path = shallow.to_string_lossy().to_string();
     let url = format!("file://{source}");
     git(&["clone", "-q", "--bare", "--depth", "1", &url, &shallow_path]);
     assert!(
-        branch_holds(&shallow, &source, "agent_a", JOB, &head).is_err(),
+        check_remote_branch(&shallow, &source, "agent_a", JOB, None, &head).is_err(),
         "a shallow mirror proves nothing"
     );
 }
@@ -3779,10 +3780,10 @@ fn a_shallow_mirror_holding_the_head_proves_nothing_of_its_branch() {
     let whole = dir.0.join("whole.git");
     let whole_path = whole.to_string_lossy().to_string();
     git(&["clone", "-q", "--bare", &source, &whole_path]);
-    assert_eq!(
-        branch_holds(&whole, &source, "agent_a", JOB, &head),
-        Ok(true),
-        "a whole mirror reads it"
+    let checked = check_remote_branch(&whole, &source, "agent_a", JOB, None, &head);
+    assert!(
+        matches!(checked, Ok(BranchRelation::ContainsTarget { .. })),
+        "a whole mirror reads it: {checked:?}"
     );
     let shallow = dir.0.join("shallow.git");
     let shallow_path = shallow.to_string_lossy().to_string();
@@ -3802,7 +3803,7 @@ fn a_shallow_mirror_holding_the_head_proves_nothing_of_its_branch() {
         Ok(true),
         "the shallow mirror holds the head, by main"
     );
-    let judged = branch_holds(&shallow, &source, "agent_a", JOB, &head);
+    let judged = check_remote_branch(&shallow, &source, "agent_a", JOB, None, &head);
     assert!(
         matches!(&judged, Err(why) if why.contains("shallow")),
         "{judged:?}"
@@ -3932,7 +3933,7 @@ fn runs(log: &Path) -> usize {
 }
 
 /// A source that does not answer is an unread branch within the bound,
-/// never a stalled collection: `branch_holds_within` ends promptly with an
+/// never a stalled collection: `check_remote_branch_within` ends promptly with an
 /// error, everything its git started killed with it. A fetch that timed
 /// out is not followed by an `ls-remote` (one run, one bound); a fetch
 /// answered with a failure is, through the mirror as the fetch read, and
@@ -3958,11 +3959,12 @@ fn a_source_that_does_not_answer_is_an_unread_branch_within_the_bound() {
         let script = dir.0.join(format!("{case}-ssh"));
         silent_source(&mirror_path, &source, &script, &log, &landed, first_refused);
         let began = std::time::Instant::now();
-        let read = branch_holds_within(
+        let read = check_remote_branch_within(
             &mirror,
             &source,
             "agent_a",
             JOB,
+            None,
             &head,
             Duration::from_secs(1),
         );
@@ -4018,8 +4020,12 @@ fn a_branch_that_cannot_be_read_is_never_judged_refused() {
     let mirror = dir.0.join("mirror.git");
     let mirror_path = mirror.to_string_lossy().to_string();
     git(&["clone", "-q", "--bare", &source, &mirror_path]);
-    let holds = |source: &str| branch_holds(&mirror, source, "agent_a", JOB, &head);
-    assert_eq!(holds(source.as_str()), Ok(false), "no spawn/agent_a");
+    let holds = |source: &str| check_remote_branch(&mirror, source, "agent_a", JOB, None, &head);
+    assert_eq!(
+        holds(source.as_str()),
+        Ok(BranchRelation::Missing {}),
+        "no spawn/agent_a"
+    );
     git(&[
         "-C",
         &seed,
@@ -4028,7 +4034,11 @@ fn a_branch_that_cannot_be_read_is_never_judged_refused() {
         &source,
         "HEAD:refs/heads/spawn/agent_a",
     ]);
-    assert_eq!(holds(source.as_str()), Ok(true), "at the head");
+    assert_eq!(
+        holds(source.as_str()),
+        Ok(BranchRelation::ContainsTarget { tip: head.clone() }),
+        "at the head"
+    );
     let gone = dir.0.join("gone.git").to_string_lossy().to_string();
     assert!(
         holds(gone.as_str()).is_err(),
@@ -4416,7 +4426,7 @@ fn a_head_a_broken_mirror_cannot_read_is_a_later_pass_never_the_nodes() {
     assert!(matches!(checked, Err(Stop::Later(_))), "{checked:?}");
 }
 
-/// The collector's reads of a source's mirror (`branch_holds_within`,
+/// The collector's reads of a source's mirror (`check_remote_branch_within`,
 /// `check_head`, `ensure_base`) run only under a hold of a mirror of its
 /// own: while a publication holds its lock, each waits within its bound and
 /// then leaves the read to a later pass; a mirror substituted by a link to
@@ -4445,11 +4455,12 @@ fn the_collectors_mirror_reads_wait_within_their_bound_and_refuse_a_linked_mirro
     let lock = spawn_host::open_lock_nofollow(&lock_path).expect("the mirror's lock");
     lock.lock().expect("held, as a publication holds it");
     let began = Instant::now();
-    let read = branch_holds_within(
+    let read = check_remote_branch_within(
         &mirror,
         &source,
         "agent_a",
         JOB,
+        None,
         &head,
         Duration::from_secs(1),
     );
@@ -4484,11 +4495,12 @@ fn the_collectors_mirror_reads_wait_within_their_bound_and_refuse_a_linked_mirro
     git(&["clone", "-q", "--bare", "--no-local", &source, &elsewhere]);
     std::fs::remove_dir_all(&mirror).expect("the mirror goes");
     std::os::unix::fs::symlink(&elsewhere, &mirror).expect("a linked mirror");
-    let read = branch_holds_within(
+    let read = check_remote_branch_within(
         &mirror,
         &source,
         "agent_a",
         JOB,
+        None,
         &head,
         Duration::from_secs(30),
     );
@@ -4968,7 +4980,7 @@ fn only_a_ref_named_exactly_is_the_agents_branch() {
 }
 
 /// A head a whole (not shallow) mirror lacks after the branch is fetched
-/// is no commit the branch reaches: `branch_holds` finds it not on the
+/// is no commit the branch reaches: `check_remote_branch` finds it not on the
 /// branch, never asking git an ancestry it cannot read. That ancestry
 /// itself (`is_ancestor` of a commit git does not hold: git ends with 128,
 /// not with 1) is an error, never "not an ancestor". A branch the source
@@ -4989,8 +5001,13 @@ fn an_unreadable_ancestry_or_a_decoy_branch_is_never_judged_refused() {
     let decoy = "HEAD:refs/heads/x/refs/heads/spawn/agent_a";
     git(&["-C", &seed, "push", "-q", &source, decoy]);
     let head = git(&["-C", &seed, "rev-parse", "HEAD"]);
-    let holds = |head: &str| branch_holds(&mirror, source.as_str(), "agent_a", JOB, head);
-    assert_eq!(holds(head.as_str()), Ok(false), "only a decoy of that tail");
+    let holds =
+        |head: &str| check_remote_branch(&mirror, source.as_str(), "agent_a", JOB, None, head);
+    assert_eq!(
+        holds(head.as_str()),
+        Ok(BranchRelation::Missing {}),
+        "only a decoy of that tail"
+    );
     git(&[
         "-C",
         &seed,
@@ -4999,12 +5016,15 @@ fn an_unreadable_ancestry_or_a_decoy_branch_is_never_judged_refused() {
         &source,
         "HEAD:refs/heads/spawn/agent_a",
     ]);
-    assert_eq!(holds(head.as_str()), Ok(true));
-    let unknown = "e".repeat(40);
     assert_eq!(
-        holds(unknown.as_str()),
-        Ok(false),
-        "not in the non-shallow mirror"
+        holds(head.as_str()),
+        Ok(BranchRelation::ContainsTarget { tip: head.clone() })
+    );
+    let unknown = "e".repeat(40);
+    let checked = holds(unknown.as_str());
+    assert!(
+        matches!(checked, Ok(BranchRelation::SameHistoryDiverged { .. })),
+        "not in the non-shallow mirror: {checked:?}"
     );
     assert!(is_ancestor(&mirror_path, &head, &head).expect("read"));
     let unread =
@@ -5382,5 +5402,141 @@ fn publish_agent_base_ignores_unrelated_tip_and_returned_but_refuses_same_histor
     assert!(
         refused.contains("lacks its work returned from a node"),
         "{refused}"
+    );
+}
+
+/// An unrelated pre-clean-slate branch tip is never simply overwritten: the
+/// old commit is published to its dedicated archive ref first, and only then
+/// does a lease naming that exact tip replace the agent's branch.
+#[test]
+fn push_head_replaces_unrelated_orphan_after_archiving() {
+    let fx = LineageFixture::new();
+    let agent = "w";
+    let branch = format!("refs/heads/spawn/{agent}");
+    git(&[
+        "-C",
+        &fx.seed_s,
+        "push",
+        "-q",
+        "--force",
+        &fx.source_s,
+        &format!("{}:{branch}", fx.orphan_sha),
+    ]);
+    let mirror = crate::sources::ensure_mirror(&fx.root, Some(&fx.source_s)).expect("mirror");
+    let mirror_s = mirror.to_string_lossy().to_string();
+    let scratch = format!("{RETURNS_REF}/{JOB}");
+    git(&[
+        "-C",
+        &fx.seed_s,
+        "push",
+        "-q",
+        &mirror_s,
+        &format!("{}:{scratch}", fx.same_sha),
+    ]);
+
+    let pushed = push_head(
+        &mirror,
+        &fx.source_s,
+        JOB,
+        agent,
+        Some(&fx.main_sha),
+        &fx.same_sha,
+        Some(&scratch),
+    );
+    assert_eq!(pushed, Pushing::Landed, "{pushed:?}");
+    assert_eq!(
+        git(&["--git-dir", &fx.source_s, "rev-parse", &branch]),
+        fx.same_sha
+    );
+    let archive = format!(
+        "refs/archive/unrelated-replaced/spawn/{agent}-{}",
+        &fx.orphan_sha[..12]
+    );
+    assert_eq!(
+        git(&["--git-dir", &fx.source_s, "rev-parse", &archive]),
+        fx.orphan_sha,
+        "the replaced history remains reachable"
+    );
+    assert!(
+        crate::sources::test_git(&[
+            "--git-dir",
+            &mirror_s,
+            "rev-parse",
+            "--verify",
+            &format!("{scratch}.tip"),
+        ])
+        .is_err(),
+        "the branch probe's scratch tip is removed"
+    );
+}
+
+/// Divergence inside one history is still a person's decision: no archive and
+/// no force-with-lease replacement, just the existing dead non-fast-forward.
+#[test]
+fn push_head_still_refuses_same_history_divergence() {
+    let fx = LineageFixture::new();
+    let agent = "w";
+    let branch = format!("refs/heads/spawn/{agent}");
+    git(&[
+        "-C",
+        &fx.seed_s,
+        "push",
+        "-q",
+        "--force",
+        &fx.source_s,
+        &format!("{}:{branch}", fx.same_sha),
+    ]);
+    git(&[
+        "-C",
+        &fx.seed_s,
+        "checkout",
+        "-q",
+        "-b",
+        "returned-divergence",
+        &fx.main_sha,
+    ]);
+    std::fs::write(Path::new(&fx.seed_s).join("returned.txt"), "returned\n").expect("write");
+    commit_in(&fx.seed_s, "returned divergence");
+    let returned = git(&["-C", &fx.seed_s, "rev-parse", "HEAD"]);
+    let mirror = crate::sources::ensure_mirror(&fx.root, Some(&fx.source_s)).expect("mirror");
+    let mirror_s = mirror.to_string_lossy().to_string();
+    let scratch = format!("{RETURNS_REF}/{JOB}");
+    git(&[
+        "-C",
+        &fx.seed_s,
+        "push",
+        "-q",
+        &mirror_s,
+        &format!("{returned}:{scratch}"),
+    ]);
+
+    let pushed = push_head(
+        &mirror,
+        &fx.source_s,
+        JOB,
+        agent,
+        Some(&fx.main_sha),
+        &returned,
+        Some(&scratch),
+    );
+    assert!(
+        matches!(&pushed, Pushing::Diverged(failure) if failure.evidence == "non_fast_forward"),
+        "{pushed:?}"
+    );
+    assert_eq!(
+        git(&["--git-dir", &fx.source_s, "rev-parse", &branch]),
+        fx.same_sha,
+        "same-history divergence is not replaced"
+    );
+    assert_eq!(
+        git(&[
+            "--git-dir",
+            &fx.source_s,
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/archive/unrelated-replaced/spawn/",
+        ]),
+        "",
+        "nothing was archived because no replacement was attempted"
     );
 }

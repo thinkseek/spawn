@@ -79,7 +79,7 @@ use spawn_cas::{Digest, GitOid, TREE_SKIP_REGISTRY};
 use spawn_core::node_proto::artifact_path;
 use spawn_core::node_proto::grant::{ArtifactRole, ArtifactUrl, NODE_OWNED_ENV};
 use spawn_core::node_proto::result::{
-    ResultMeta, SCRATCH_BUDGET_EXCEEDED, Signal, TMPFS_BUDGET_EXCEEDED,
+    ResultMeta, SCRATCH_BUDGET_EXCEEDED, Signal, TMPFS_BUDGET_EXCEEDED, WrapperErrorKind,
 };
 use spawn_host::git_border::{BorderRefTarget, GitBorderAdapter};
 use spawn_host::workspace::DynRefLedger;
@@ -174,7 +174,7 @@ pub(super) const ADMIN_TOKEN_FILE_ENV: &str = "SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FI
 /// `timed_out`).
 pub(super) const GATE_TIMEOUT_S: u64 = 7200;
 
-/// What a gate takes of a node: one gate sandbox and its tmpfs, the 36 GiB
+/// What a gate takes of a node: one gate sandbox and its tmpfs, the 48 GiB
 /// gate cap plus 4 GiB headroom (F3). A cold-base gate builds the base's
 /// test target and the candidate's target concurrently during the base
 /// listing, alongside the gate's private PostgreSQL: the warm peak is
@@ -182,10 +182,10 @@ pub(super) const GATE_TIMEOUT_S: u64 = 7200;
 /// 16 GiB cap / 20 GiB charge filled the slot with rustc's
 /// "IO failure on output stream: No space left on device" (os error 28)
 /// and the linker's `signal 7 [Bus error]` on N252.
-pub(super) const GATE_TMPFS_MB: i64 = 40_960;
+pub(super) const GATE_TMPFS_MB: i64 = 53_248;
 
 /// The free-space floor a node's gate checks in its tmpfs (F4: the gate cap
-/// is 36 GiB, nothing seeded, a floor of 8).
+/// is 48 GiB, nothing seeded, a floor of 8).
 pub(super) const NODE_MIN_FREE_GB: &str = "8";
 
 /// The major version of the gate's private PostgreSQL a node must hold.
@@ -5117,24 +5117,37 @@ fn judge_without_a_run(meta: &ResultMeta) -> Option<Judged> {
         });
     }
     if let Some(error) = &meta.wrapper_error {
-        return Some(match error.as_str() {
+        return Some(match WrapperErrorKind::classify(error) {
             // The watchdog's kills keep their names: the ledger spills a
             // job out of its RAM tier to the same node's L1 (W3), unstruck
             // (its footprint, not the node's fault), and sends one whose
             // data mount ran low elsewhere.
-            TMPFS_BUDGET_EXCEEDED => Judged::fault(
+            WrapperErrorKind::TmpfsBudgetExceeded {} => Judged::fault(
                 TMPFS_BUDGET_EXCEEDED,
                 false,
                 FaultNext::Queued,
                 "the node's watchdog stopped the job: its RAM tier ran out",
             ),
-            SCRATCH_BUDGET_EXCEEDED => Judged::fault(
+            WrapperErrorKind::ScratchBudgetExceeded {} => Judged::fault(
                 SCRATCH_BUDGET_EXCEEDED,
                 true,
                 FaultNext::Queued,
                 "the node's watchdog stopped the job: its data mount ran low",
             ),
-            _ => Judged::fault(
+            WrapperErrorKind::AgentDrained {}
+            | WrapperErrorKind::FetchFailed {}
+            | WrapperErrorKind::DigestMismatch {}
+            | WrapperErrorKind::InputsMissing {}
+            | WrapperErrorKind::ScenariosMismatch {}
+            | WrapperErrorKind::RequiresNotHeld {}
+            | WrapperErrorKind::FloorOverCap {}
+            | WrapperErrorKind::MountFailed {}
+            | WrapperErrorKind::ForbiddenPathReadable {}
+            | WrapperErrorKind::CapDropFailed {}
+            | WrapperErrorKind::PopulateFailed {}
+            | WrapperErrorKind::SandboxFailed {}
+            | WrapperErrorKind::UnsupportedKind {}
+            | WrapperErrorKind::Unknown { .. } => Judged::fault(
                 "wrapper_error",
                 true,
                 FaultNext::Queued,
