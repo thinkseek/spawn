@@ -187,6 +187,12 @@ pub struct RemoteDeliveryFence<'a> {
     /// folded (`spawn_agent_handoff_gen`): a handoff a local sibling
     /// sealed since would leave that memory stale (Phase 2A).
     pub handoff_seq: Option<i64>,
+    /// Whether this delivery is an automatic re-dispatch (the unattended
+    /// revise pass, `DispatchMode::Auto`). When true,
+    /// `spawn_task_delivered_remote` re-checks under the mission lock that
+    /// the mission is still open/active and not paused/halted (#483); a
+    /// manual operator delivery leaves this false.
+    pub auto: bool,
 }
 
 /// A node's return of an agent job, as
@@ -2324,7 +2330,7 @@ impl PostgresStore {
             serde_json::to_value(job).map_err(|error| StoreError::Backend(error.to_string()))?;
         Ok(self
             .query_one(
-                "select spawn_task_delivered_remote($1, $2, $3, $4, $5, $6, $7, $8)",
+                "select spawn_task_delivered_remote($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 &[
                     &task,
                     &fence.revisions,
@@ -2334,6 +2340,7 @@ impl PostgresStore {
                     &built.returned_gen,
                     &built.contract_digest,
                     &built.handoff_seq,
+                    &built.auto,
                 ],
             )?
             .get(0))

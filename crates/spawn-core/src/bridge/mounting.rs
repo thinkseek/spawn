@@ -20,7 +20,7 @@ impl Bridge {
         claimed: &Claimed,
         branch: &BranchName,
     ) -> Result<MountProgress, StoreError> {
-        self.reap_cancelled_mounts();
+        self.reap_cancelled_mounts()?;
         if let Some(progress) = self.reuse_recorded_mount(claimed, branch)? {
             return Ok(progress);
         }
@@ -111,7 +111,7 @@ impl Bridge {
                     pending.cancel();
                 }
             }
-            self.reap_cancelled_mounts();
+            self.reap_cancelled_mounts()?;
             if self
                 .mounting
                 .values()
@@ -170,15 +170,22 @@ impl Bridge {
 
     /// Join canceled commands' finished mount workers and retry any earlier
     /// cancelled/dropped mounts whose unmount or release record failed.
-    pub(super) fn reap_cancelled_mounts(&mut self) {
+    /// A database that cannot be reached while catching up propagates
+    /// ([`crate::port::is_unreachable`], #360): the pass ends and the loop
+    /// reconnects instead of cleaning mounts against a log it could not read.
+    pub(super) fn reap_cancelled_mounts(&mut self) -> Result<(), StoreError> {
         let has_done_cancelled = self
             .mounting
             .values()
             .any(|pending| pending.cancelled && pending.handle.is_finished());
         if self.abandoned_mounts.is_empty() && !has_done_cancelled {
-            return;
+            return Ok(());
         }
-        let caught_up = self.catch_up().is_ok();
+        let caught_up = match self.catch_up() {
+            Ok(()) => true,
+            Err(error) if crate::port::is_unreachable(&error.to_string()) => return Err(error),
+            Err(_) => false,
+        };
         self.retry_abandoned_mounts(caught_up);
         let done: Vec<CommandId> = self
             .mounting
@@ -198,5 +205,6 @@ impl Bridge {
                 );
             }
         }
+        Ok(())
     }
 }

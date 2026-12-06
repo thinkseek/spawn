@@ -395,6 +395,18 @@ pub trait CommandQueue: Send + Sync {
         let _ = (claimed, retry_in);
         Ok(())
     }
+
+    /// Extend the current claim's lease by `ttl` while the Bridge is still
+    /// handling the command inside its tick (in-tick lease renewal, #381),
+    /// so a command whose handling runs past the original `lease_ttl` is
+    /// not re-claimed by another worker mid-handling. A lease that expired
+    /// and was taken by a later claim (a higher attempt) is
+    /// [`StoreError::LeaseLost`]. Queues whose leases are not tracked
+    /// (test doubles) keep the default no-op.
+    fn renew_lease(&self, claimed: &Claimed, ttl: Duration) -> Result<(), StoreError> {
+        let _ = (claimed, ttl);
+        Ok(())
+    }
 }
 
 /// Workspace store refusal or failure.

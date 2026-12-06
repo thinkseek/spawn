@@ -192,7 +192,7 @@ impl Bridge {
                 },
                 report,
             )?;
-            self.keep_archive(agent_id, session, active, true, report);
+            self.keep_archive(agent_id, session, active, true, report)?;
             return self.end(agent_id, session, active, ending, false, report);
         }
         if let Some(reason) = active.checkpoint {
@@ -207,7 +207,7 @@ impl Bridge {
         }
         // What the engine wrote is in the archive within a pass, a running
         // turn's model calls too, not only at the turn's end.
-        self.keep_archive(agent_id, session, active, true, report);
+        self.keep_archive(agent_id, session, active, true, report)?;
         if active.follow.stale.is_some() {
             return self.end(
                 agent_id,

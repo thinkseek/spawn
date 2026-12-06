@@ -332,6 +332,152 @@ pub(crate) fn guarded_return_report(
     }
 }
 
+/// Minimum marker run length the hardened detector accepts. Git's default
+/// `conflict-marker-size` is 7, but a `.gitattributes`
+/// `conflict-marker-size` (or `merge.conflictMarkerSize`) can shorten the
+/// markers below 7 (to 3 in the field, and smaller on some builds); a guard
+/// that only looks for the seven-character `<<<<<<<` then misses a real
+/// unresolved region. Three is the shortest run that cannot be an ordinary
+/// punctuation line in the files this guard scans.
+pub(crate) const MIN_CONFLICT_MARKER_RUN: usize = 3;
+
+/// Whether `line` begins with a conflict-marker run of `ch` of at least
+/// [`MIN_CONFLICT_MARKER_RUN`] identical characters. Git draws a marker as
+/// exactly `conflict-marker-size` copies of `<`/`>` (the `=` separator is a
+/// bare run); the opening/closing lines may carry the side label after a
+/// space (`<<<<<<< HEAD`, `>>>>>>> main`), so only the prefix and the byte
+/// after the run (end of line or whitespace) are constrained.
+fn conflict_marker_prefix(line: &[u8], ch: u8) -> bool {
+    let mut run = 0;
+    while run < line.len() && line[run] == ch {
+        run += 1;
+    }
+    run >= MIN_CONFLICT_MARKER_RUN && (run == line.len() || line[run].is_ascii_whitespace())
+}
+
+/// Whether `bytes` (a conflicted file's content at a returned commit) still
+/// contains an unresolved conflict-marker region of ANY configured size:
+/// an opening `<` prefix and a closing `>` prefix of at least
+/// [`MIN_CONFLICT_MARKER_RUN`]. The `=` separator is not required for the
+/// verdict so a region read mid-file still counts; the open+close pair is
+/// the conflict signal and the prefix rule avoids treating ordinary lines
+/// that merely contain `<<<`/`>>>` or a lone `===` underline (common in
+/// Markdown/RST) as a conflict. Pure and deterministic, so the
+/// `conflict-marker-size < 7` hardening has unit coverage without a git
+/// repository.
+pub(crate) fn contains_conflict_markers(bytes: &[u8]) -> bool {
+    let mut opening = false;
+    let mut closing = false;
+    for raw_line in bytes.split(|&byte| byte == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if conflict_marker_prefix(line, b'<') {
+            opening = true;
+        }
+        if conflict_marker_prefix(line, b'>') {
+            closing = true;
+        }
+        if opening && closing {
+            return true;
+        }
+    }
+    false
+}
+
+/// Residual conflict state a remote agent's returned resolution may still
+/// carry when it made a commit on the controller's conflicted base instead
+/// of returning the base unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReturnedConflictResidue {
+    /// The conflicted paths named in the base's structured trailer still
+    /// contain conflict markers at the returned head (any marker size,
+    /// including a custom `conflict-marker-size < 7`). The names are the
+    /// display forms used in reports/prompts.
+    ResidualMarkers {
+        /// Files still carrying markers.
+        files: Vec<String>,
+    },
+}
+
+/// Inspect the agent's returned head `head` against the controller
+/// conflicted merge `base` in `mirror`. Returns `Ok(None)` when `base` is
+/// not a controller conflicted merge (no [`CONFLICT_TRAILER`]) or the
+/// returned resolution is clean; otherwise the residual marker files. A git
+/// read failure propagates as an error so the collector retries the pass
+/// rather than judging an unreadable return clean (#483).
+pub(crate) fn returned_conflict_residue(
+    mirror: &str,
+    base: &str,
+    head: &str,
+) -> Result<Option<ReturnedConflictResidue>, String> {
+    let message = sources::git(&["--git-dir", mirror, "log", "-1", "--format=%B", base])
+        .map_err(|error| error.to_string())?;
+    if !message.contains(CONFLICT_TRAILER) {
+        return Ok(None);
+    }
+    let raw_paths = conflict_unmerged_path_bytes(&message);
+    let mut marked = Vec::new();
+    for raw in &raw_paths {
+        // Marker bytes are ASCII; only UTF-8 paths can be named through the
+        // `head:<path>` spec of the UTF-8 git wrapper. A non-UTF-8 path is
+        // still covered by the untouched-base trailer guard (head == base)
+        // and by the lossless trailer itself.
+        let Ok(path) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        let spec = format!("{head}:{path}");
+        match sources::git(&["--git-dir", mirror, "show", &spec]) {
+            Ok(text) => {
+                if contains_conflict_markers(text.as_bytes()) {
+                    marked.push(display_git_path(raw));
+                }
+            }
+            // The agent deleted the path as its resolution (a delete/modify
+            // conflict resolved toward the deleting side): the blob is gone
+            // at `head`, which is a valid resolution, not residue.
+            Err(error) if error.to_string().contains("does not exist") => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    if marked.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(ReturnedConflictResidue::ResidualMarkers {
+            files: marked,
+        }))
+    }
+}
+
+/// The report note recorded against the safe revision tip when an agent's
+/// distinct resolution commit still carries conflict markers. The polluted
+/// head is never published to `refs/heads/spawn/<agent>`; the note sends the
+/// task back with the still-marked files.
+pub(crate) fn residual_conflict_report(
+    agent: &str,
+    original: &str,
+    conflict_base: &str,
+    safe_head: &str,
+    files: &[String],
+) -> String {
+    let file_list = files.join(", ");
+    let note = format!(
+        "[spawn] The remote agent's resolution of the conflicted main sync base {base_short} \
+         still carries unresolved conflict markers in {file_list} (the marker scan accepts \
+         any configured marker size, including a custom conflict-marker-size below 7). The \
+         returned head was not pushed to the agent branch `refs/heads/spawn/{agent}`; that \
+         branch stays at the revision tip {tip_short} (the conflict merge's first parent). \
+         The task is sent back with these files to resolve: remove every marker region, keep \
+         both sides' intent, run the build and tests, and commit the resolution as a new \
+         commit.",
+        base_short = short_sha(conflict_base),
+        tip_short = short_sha(safe_head),
+    );
+    if original.trim().is_empty() {
+        note
+    } else {
+        format!("{note}\n\n--- the remote agent's original report ---\n{original}")
+    }
+}
+
 /// Fold the source's current `main` (already read as `main` in `mirror`)
 /// into a revising agent's tip `tip`, and publish the resulting base.
 /// Returns `(base_commit, sync)`; the caller holds the mirror's safe hold
@@ -1809,5 +1955,222 @@ mod tests {
         let still_unmerged =
             unmerged_index_paths(&run_git(work_dir, &["ls-files", "-u", "-z"]).unwrap().stdout);
         assert_eq!(still_unmerged, vec![b"same.txt".to_vec()]);
+    }
+
+    #[test]
+    fn conflict_marker_detector_accepts_any_marker_size_and_rejects_plain_lines() {
+        // The historical seven-character markers.
+        let default_size = b"<<<<<<< ours\nline one\n=======\nline two\n>>>>>>> theirs\n";
+        assert!(contains_conflict_markers(default_size));
+        // A custom conflict-marker-size below 7 (the #483 hardening): size 3.
+        let short = b"<<<\nagent side\n===\nmain side\n>>>\n";
+        assert!(contains_conflict_markers(short));
+        // CRLF and a marker region read without the separator still counts
+        // as long as both open and close runs are present.
+        let crlf = b"<<<<\r\nx\r\n>>>>\r\n";
+        assert!(contains_conflict_markers(crlf));
+        // A lone separator underline (Markdown/RST) is not a conflict.
+        assert!(!contains_conflict_markers(b"Title\n=====\n\nSome text\n"));
+        // A line that merely contains marker characters with other text or
+        // spaces is not a marker run.
+        assert!(!contains_conflict_markers(b"a <<< b and >>> c\n"));
+        // An opening run with no closing run is not a complete region.
+        assert!(!contains_conflict_markers(b"<<<<<<<\nonly one side\n"));
+        // Runs shorter than the floor (size 1/2) are not treated as markers.
+        assert!(!contains_conflict_markers(b"<\n=\n>\n"));
+    }
+
+    #[test]
+    fn residual_conflict_report_names_files_and_safe_tip() {
+        let note = residual_conflict_report(
+            "agent-z",
+            "my report",
+            "0123456789abcdef0123456789abcdef0123456789",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &["same.txt".to_string(), "dir/other.rs".to_string()],
+        );
+        assert!(note.contains("same.txt"), "{note}");
+        assert!(note.contains("dir/other.rs"), "{note}");
+        assert!(note.contains("conflict markers"), "{note}");
+        assert!(note.contains("refs/heads/spawn/agent-z"), "{note}");
+        assert!(note.contains("0123456789ab"), "{note}"); // base short
+        assert!(note.contains("aaaaaaaaaaaa"), "{note}"); // safe tip short
+        assert!(note.contains("my report"), "{note}"); // original report kept
+        // An empty original report yields only the controller note.
+        let bare = residual_conflict_report(
+            "agent-z",
+            "",
+            "0123456789abcdef0123456789abcdef0123456789",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &["same.txt".to_string()],
+        );
+        assert!(!bare.contains("original report"), "{bare}");
+    }
+
+    /// Build the same true divergence as the conflict test but pin
+    /// `conflict-marker-size=3` via `.gitattributes` in the common commit,
+    /// so the controller's conflicted merge carries three-character markers
+    /// the old seven-character substring check missed. The resolution guard
+    /// must detect the residue at the conflicted head and clear on the safe
+    /// first parent / a clean resolution.
+    #[allow(clippy::too_many_lines)] // one multi-phase real-git end-to-end scenario
+    #[test]
+    fn short_marker_size_from_gitattributes_is_caught_by_the_resolution_guard() {
+        let scratch = Scratch::new("short-marker-size");
+        let (seed, mirror, _main) = seed_and_mirror(&scratch);
+        let agent = "agent-short";
+        let path = "same.txt";
+        // Build the same true divergence as the conflict test, but put a
+        // `conflict-marker-size=3` attribute on the common commit (on the
+        // agent branch, which the ephemeral merge checks out as `tip`).
+        tgit(&seed, &["checkout", "-b", &format!("spawn/{agent}")]);
+        fs::write(
+            seed.join(".gitattributes"),
+            format!("{path} conflict-marker-size=3\n"),
+        )
+        .expect("write gitattributes");
+        tgit(&seed, &["add", "--", ".gitattributes"]);
+        // `commit_file` stages `path` and commits the whole index, so the
+        // common commit carries both `.gitattributes` and the base file.
+        let common = commit_file(&seed, path, "base line\n", "common same");
+        let tip = commit_file(&seed, path, "agent side\n", "agent changes same");
+        tgit(&seed, &["checkout", "main"]);
+        tgit(&seed, &["checkout", &common, "--", path]);
+        tgit(
+            &seed,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--no-gpg-sign",
+                "-qm",
+                "main adds same",
+            ],
+        );
+        let new_main = commit_file(&seed, path, "main side\n", "main changes same");
+        fetch_divergence(&mirror, &seed, agent);
+        let source = seed.to_string_lossy().to_string();
+        let (base, sync) =
+            prepare_revision_base(scratch.path(), &mirror, &source, agent, &tip, &new_main)
+                .expect("short-marker conflict is a recorded outcome");
+        match sync {
+            MainSync::Conflicted { files, .. } => {
+                assert_eq!(files, vec![path.to_string()], "{files:?}");
+            }
+            other => panic!("expected Conflicted, got {other:?}"),
+        }
+        // The committed conflict tree really uses the short markers.
+        let blob = tgit(&mirror, &["show", &format!("{base}:{path}")]);
+        assert!(blob.contains("<<<"), "short opening marker: {blob}");
+        assert!(blob.contains(">>>"), "short closing marker: {blob}");
+        assert!(
+            !blob.contains("<<<<<<<"),
+            "must not use the 7-char marker: {blob}"
+        );
+
+        let mirror_path = mirror.to_string_lossy().to_string();
+        // The guard sees the residue at the conflicted base head.
+        let residue = returned_conflict_residue(&mirror_path, &base, &base)
+            .expect("guard read")
+            .expect("short markers are residue");
+        match residue {
+            ReturnedConflictResidue::ResidualMarkers { files } => {
+                assert_eq!(files, vec![path.to_string()], "{files:?}");
+            }
+        }
+        // The safe first parent (the agent's clean tip) has no markers.
+        let safe = first_parent(&mirror_path, &base).expect("first parent");
+        assert_eq!(safe, tip);
+        assert!(
+            returned_conflict_residue(&mirror_path, &base, &safe)
+                .expect("guard read")
+                .is_none(),
+            "the clean revision tip is not residue"
+        );
+
+        // A distinct resolution commit that merely adds an empty commit on
+        // top of M keeps the short markers and must be caught at its head.
+        tgit(
+            &seed,
+            &[
+                "fetch",
+                "--quiet",
+                "--",
+                &source,
+                &format!("+{base}:refs/spawn-remote-base/{base}"),
+            ],
+        );
+        tgit(&seed, &["checkout", "--detach", &base]);
+        tgit(
+            &seed,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--no-gpg-sign",
+                "--allow-empty",
+                "-qm",
+                "agent empty resolution that leaves markers",
+            ],
+        );
+        let still_marked = tgit(&seed, &["rev-parse", "HEAD"]);
+        tgit(
+            &mirror,
+            &[
+                "fetch",
+                "--quiet",
+                "--",
+                &source,
+                &format!("+{still_marked}:refs/heads/test-still-marked"),
+            ],
+        );
+        let residue =
+            returned_conflict_residue(&mirror_path, &base, "refs/heads/test-still-marked")
+                .expect("guard read")
+                .expect("a distinct still-marked resolution is residue");
+        assert!(matches!(
+            residue,
+            ReturnedConflictResidue::ResidualMarkers { ref files } if files == &vec![path.to_string()]
+        ));
+
+        // A real resolution that removes the markers is clean.
+        tgit(&seed, &["checkout", "--detach", &still_marked]);
+        fs::write(seed.join(path), "resolved keeping both intents\n").expect("write resolution");
+        tgit(&seed, &["add", "--", path]);
+        tgit(
+            &seed,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--no-gpg-sign",
+                "-qm",
+                "agent resolves short markers",
+            ],
+        );
+        let resolved = tgit(&seed, &["rev-parse", "HEAD"]);
+        tgit(
+            &mirror,
+            &[
+                "fetch",
+                "--quiet",
+                "--",
+                &source,
+                &format!("+{resolved}:refs/heads/test-resolved"),
+            ],
+        );
+        assert!(
+            returned_conflict_residue(&mirror_path, &base, "refs/heads/test-resolved")
+                .expect("guard read")
+                .is_none(),
+            "a marker-free resolution is clean"
+        );
+        assert_eq!(merge_work_leftovers(&scratch), 0);
     }
 }

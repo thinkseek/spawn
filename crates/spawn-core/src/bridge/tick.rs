@@ -40,6 +40,13 @@ impl Bridge {
                 break;
             };
             let command_id = claimed.command_id;
+            // In-tick lease renewal (#381): the claim set the lease to
+            // `lease_ttl`; refresh it right before the command's handling so
+            // a long bounded git/mount/terminal border inside `handle` does
+            // not let another worker re-claim the same command mid-pass. A
+            // lost lease (the attempt moved) ends the pass fail-closed; the
+            // lease/fence machinery brings the command back.
+            self.queue.renew_lease(&claimed, self.config.lease_ttl)?;
             match self.handle(&claimed, report)? {
                 Handled::Finished(outcome) => {
                     if matches!(outcome, Outcome::Succeeded)
@@ -58,7 +65,7 @@ impl Bridge {
                     if let Some(pending) = self.mounting.get_mut(&claimed.command_id) {
                         pending.cancel();
                     }
-                    self.reap_cancelled_mounts();
+                    self.reap_cancelled_mounts()?;
                     self.queue.finish(&claimed, &outcome)?;
                 }
                 Handled::Waiting { retry } => {
@@ -128,7 +135,7 @@ impl Bridge {
         self.validate_config()?;
         self.verify_shard_coverage()?;
         self.catch_up()?;
-        self.reap_cancelled_mounts();
+        self.reap_cancelled_mounts()?;
         let mut report = TickReport::default();
         self.work_pass(&mut report)?;
         report.notes.append(&mut self.stray_notes);
@@ -149,7 +156,7 @@ impl Bridge {
     pub fn poll(&mut self) -> Result<TickReport, StoreError> {
         self.validate_config()?;
         let mut report = TickReport::default();
-        self.reap_cancelled_mounts();
+        self.reap_cancelled_mounts()?;
         self.mark_changed_files();
         // One call for the fleet's liveness, its end detection included: a
         // terminal killed from outside ends its execution as lost on the

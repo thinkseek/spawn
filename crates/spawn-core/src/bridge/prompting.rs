@@ -59,7 +59,7 @@ impl Bridge {
         if let Some(runners) = self.runners.as_mut() {
             runners.insert(active.terminal(), Runner::Running);
         }
-        self.record_terminal_server(claimed, active, report);
+        self.record_terminal_server(claimed, active, report)?;
         if prompt.is_empty() {
             return Ok(Handled::Finished(Outcome::Succeeded));
         }
@@ -71,19 +71,27 @@ impl Bridge {
     /// identity, which the recovery compares with the one that answers when
     /// the execution ends. Read after the start, which may be what started
     /// the server. A host that cannot tell its server records nothing; a
-    /// server gone already, or a record that failed, is warned once, naming
-    /// the execution: the recovery then reads the server's start against
-    /// the execution's record.
-    fn record_terminal_server(&self, claimed: &Claimed, active: &Active, report: &mut TickReport) {
+    /// server gone already, or a record that failed for a reason the store
+    /// answered, is warned once, naming the execution: the recovery then
+    /// reads the server's start against the execution's record. A database
+    /// that cannot be reached is not a warn-and-continue: the error propagates
+    /// so the pass ends and the loop reconnects and retries the record
+    /// ([`crate::port::is_unreachable`], #360).
+    pub(super) fn record_terminal_server(
+        &self,
+        claimed: &Claimed,
+        active: &Active,
+        report: &mut TickReport,
+    ) -> Result<(), StoreError> {
         let server = match self.terminals.server() {
             ServerSeen::Answers(Some(server)) => server,
-            ServerSeen::Answers(None) => return,
+            ServerSeen::Answers(None) => return Ok(()),
             ServerSeen::Gone => {
                 report.warnings.push(format!(
                     "{}: {}: record its terminal server: no terminal server answers after its start",
                     claimed.session_id, active.execution_id
                 ));
-                return;
+                return Ok(());
             }
         };
         if let Err(error) = self.append(
@@ -94,11 +102,15 @@ impl Bridge {
             Some(format!("{}:terminal_started", active.execution_id)),
             EventKind::TerminalStarted { server },
         ) {
+            if crate::port::is_unreachable(&error.to_string()) {
+                return Err(error);
+            }
             report.warnings.push(format!(
                 "{}: {}: record its terminal server (pid {}, started at {} ms): {error}",
                 claimed.session_id, active.execution_id, server.pid, server.started_at_ms
             ));
         }
+        Ok(())
     }
 
     /// Advance a started engine's prompt by at most one capture, answering

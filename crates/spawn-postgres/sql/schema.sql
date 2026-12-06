@@ -716,11 +716,78 @@ begin
     return query select v_id;
 end $$;
 
+-- #381: dead-letter commands a worker kept re-claiming without ever
+-- finishing (a handler that crashes or fails before `spawn_finish`, so the
+-- lease expires and another worker takes the same poison command). A
+-- command may be claimed at most `p_max_attempts` times; once its
+-- `lease_attempt` reaches the cap while it is claimable again, it is moved
+-- to `failed` (a human principal's row stays `finished`, as `spawn_finish`
+-- does for human history) and its terminal `command.finished` event is
+-- recorded exactly as `spawn_finish` records one, so the loop, scorecard
+-- and alerts see the dead letter. Commands the Bridge actively parks with a
+-- `cmd_<id>:waiting` step (an input waiting for its turn / a kill to
+-- drain) are legitimate repeated claims and are exempt: their attempt
+-- count is backoff, not a crash loop. `p_shard_*` restricts the sweep to
+-- one shard; null means the singleton/All claim. Returns the number
+-- dead-lettered. `p_max_attempts <= 0` disables the cap (historical
+-- unlimited behaviour, used by tests that drive many claims).
+create or replace function spawn_claim_dead_letter(p_max_attempts integer,
+                                                   p_shard_total integer default null,
+                                                   p_shard_index integer default null)
+returns integer language plpgsql as $$
+declare
+    v_cmd record;
+    v_n   integer := 0;
+    v_reason text;
+begin
+    perform spawn_lock_migrate_shared();
+    if p_max_attempts is null or p_max_attempts <= 0 then
+        return 0;
+    end if;
+    for v_cmd in
+        select c.id, c.lease_attempt, c.agent_id, c.session_id, c.principal
+          from spawn_commands c
+         where c.state not in ('finished', 'failed', 'cancelled')
+           and c.lease_attempt >= p_max_attempts
+           and (c.lease_until_ms is null or c.lease_until_ms <= spawn_now_ms())
+           and (p_shard_total is null
+                or (c.shard_total = p_shard_total and c.shard_index = p_shard_index))
+           and not exists (
+               select 1 from spawn_events w
+                where w.session_id = c.session_id and w.source = 'bridge'
+                  and w.source_event_id = 'cmd_' || c.id || ':waiting')
+         order by c.id
+         for update skip locked
+    loop
+        v_reason := format(
+            'claim max attempts (%s) exceeded: re-claimed %s time(s) without finishing; dead-lettered',
+            p_max_attempts, v_cmd.lease_attempt);
+        update spawn_commands c
+           set state = case when v_cmd.principal = 'human' then 'finished' else 'failed' end,
+               succeeded = false,
+               error = v_reason,
+               finished_at_ms = spawn_now_ms()
+         where c.id = v_cmd.id;
+        perform spawn_append(
+            v_cmd.agent_id, v_cmd.session_id, null, 'gateway',
+            'cmd_' || v_cmd.id || ':finished',
+            jsonb_build_object('name', 'command.finished',
+                               'detail', jsonb_build_object(
+                                   'command_id', v_cmd.id,
+                                   'succeeded', false,
+                                   'error', v_reason)));
+        v_n := v_n + 1;
+    end loop;
+    return v_n;
+end $$;
+
 -- The first version returned no principal; newer adds out_created_at_ms.
 drop function if exists spawn_claim(text, bigint);
+drop function if exists spawn_claim(text, bigint, integer);
 create or replace function spawn_claim(
     p_worker text,
-    p_ttl_ms bigint
+    p_ttl_ms bigint,
+    p_max_attempts integer default 0
 ) returns table (
     out_id            bigint,
     out_attempt       integer,
@@ -735,6 +802,8 @@ declare
     v_inserted     integer;
 begin
     perform spawn_lock_migrate_shared();
+    -- #381: bound poison-command re-claims before leasing the next one.
+    perform spawn_claim_dead_letter(p_max_attempts);
     select t.shard_total into v_active_total
     from spawn_shard_topology t
     where t.singleton;
@@ -1088,7 +1157,8 @@ create or replace function spawn_claim_shard(
     p_worker      text,
     p_ttl_ms      bigint,
     p_shard_index integer,
-    p_shard_total integer
+    p_shard_total integer,
+    p_max_attempts integer default 0
 ) returns table (
     out_id            bigint,
     out_attempt       integer,
@@ -1115,6 +1185,8 @@ begin
         raise exception 'invalid shard partition %/%', p_shard_index, p_shard_total
             using errcode = '22023';
     end if;
+    -- #381: bound poison-command re-claims within this shard before leasing.
+    perform spawn_claim_dead_letter(p_max_attempts, p_shard_total, p_shard_index);
 
     select t.shard_total into v_active_total
     from spawn_shard_topology t
@@ -1204,6 +1276,31 @@ begin
        and c.lease_attempt = p_attempt
     returning true into v_released;
     return coalesce(v_released, false);
+end $$;
+
+-- #381: renew the CURRENT claim's lease while the Bridge is still handling
+-- the command inside its tick (in-tick lease renewal), so a command whose
+-- handling runs past the original `lease_ttl` is not re-claimed by another
+-- worker mid-handling. Same fencing as `spawn_release`: only the row still
+-- on this attempt and still unfinished is extended; a lease that expired
+-- and was taken by another claim (a higher `lease_attempt`) changes
+-- nothing and returns false, which the caller reads as `LeaseLost`.
+create or replace function spawn_lease_renew(
+    p_command bigint,
+    p_attempt integer,
+    p_ms      bigint
+) returns boolean language plpgsql as $$
+declare
+    v_renewed boolean;
+begin
+    perform spawn_lock_migrate_shared();
+    update spawn_commands c
+       set lease_until_ms = spawn_now_ms() + greatest(p_ms, 0)
+     where c.id = p_command
+       and c.state not in ('finished', 'failed', 'cancelled')
+       and c.lease_attempt = p_attempt
+    returning true into v_renewed;
+    return coalesce(v_renewed, false);
 end $$;
 
 create or replace function spawn_finish(
@@ -1683,14 +1780,16 @@ revoke execute on function spawn_append(text, text, text, text, text, jsonb) fro
 revoke execute on function spawn_append_trusted(text, text, text, text, text, jsonb) from public;
 revoke execute on function spawn_session_fold(text) from public;
 revoke execute on function spawn_submit(text, text, text, text, jsonb) from public;
-revoke execute on function spawn_claim(text, bigint) from public;
+revoke execute on function spawn_claim(text, bigint, integer) from public;
+revoke execute on function spawn_claim_shard(text, bigint, integer, integer, integer) from public;
+revoke execute on function spawn_lease_renew(bigint, integer, bigint) from public;
+revoke execute on function spawn_claim_dead_letter(integer, integer, integer) from public;
 revoke execute on function spawn_fnv1a_shard_index(text, integer) from public;
 revoke execute on function spawn_fnv1a_shard_owns(text, integer, integer) from public;
 revoke execute on function spawn_commands_tag_shard_fn() from public;
 revoke execute on function spawn_register_bridge_shard(text, integer, integer, integer) from public;
 revoke execute on function spawn_unregister_bridge_shard(text) from public;
 revoke execute on function spawn_shard_coverage() from public;
-revoke execute on function spawn_claim_shard(text, bigint, integer, integer) from public;
 revoke execute on function spawn_release(bigint, integer, bigint) from public;
 revoke execute on function spawn_finish(bigint, integer, boolean, text) from public;
 revoke execute on function spawn_cancel(bigint, integer, text) from public;
@@ -1709,7 +1808,7 @@ begin
         current_schema()
     );
     execute format(
-        'alter function spawn_claim_shard(text, bigint, integer, integer) set search_path = %I, pg_temp',
+        'alter function spawn_claim_shard(text, bigint, integer, integer, integer) set search_path = %I, pg_temp',
         current_schema()
     );
 end
@@ -5961,12 +6060,17 @@ drop function if exists spawn_task_delivered_remote(bigint, jsonb);
 drop function if exists spawn_task_delivered_remote(bigint, integer, text, text, jsonb);
 drop function if exists spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint);
 drop function if exists spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint, text);
+-- #483: the 8-arg overload gained `p_auto` (the atomic mission pause/halt
+-- re-check for automatic re-dispatch); drop it so the 9-arg replacement is
+-- the only live overload.
+drop function if exists spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint, text, bigint);
 create or replace function spawn_task_delivered_remote(p_task bigint, p_revisions integer,
                                                        p_agent text, p_session text,
                                                        p_job jsonb,
                                                        p_expected_remote_gen bigint default null,
                                                        p_expected_contract_digest text default null,
-                                                       p_expected_handoff_seq bigint default null)
+                                                       p_expected_handoff_seq bigint default null,
+                                                       p_auto boolean default false)
 returns boolean language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
@@ -6002,7 +6106,24 @@ begin
        -- a handoff sealed locally since it was read makes the job's memory
        -- stale, so nothing is queued and a later pass packs the new one.
        or (p_expected_handoff_seq is not null
-           and spawn_agent_handoff_gen(p_agent) <> p_expected_handoff_seq) then
+           and spawn_agent_handoff_gen(p_agent) <> p_expected_handoff_seq)
+       -- #483: an AUTOMATIC re-dispatch (the unattended revise pass) must
+       -- not queue a fresh job while its mission is paused or halted, or no
+       -- longer open/active. The CLI re-checks the same predicate just
+       -- before the fenced call, but the base refresh/merge/bundle takes
+       -- time; this check runs inside this transaction under the same
+       -- per-mission advisory lock (NS_MISSION key spawn_mission_lock_key)
+       -- that spawn_mission_pause and the gate/halt paths take, so a
+       -- pause/halt committed in that window serializes before the enqueue
+       -- and the delivery returns false (nothing queued). A manual
+       -- operator delivery passes p_auto=false: the operator's command
+       -- surfaces the mission state itself.
+       or (p_auto and not exists (
+               select 1 from mission_missions m
+                where m.id = v_lock_mission
+                  and m.state in ('open', 'active')
+                  and m.pause_event is null
+                  and m.halted is null)) then
         return false;
     end if;
     -- The contract the delivery packed is still the task's latest (a
@@ -16180,7 +16301,7 @@ begin
         'spawn_resident_retire(text)', 'spawn_resident_approve(text)',
         'spawn_task_steal(bigint, text, text, text)', 'spawn_cancel_notice_untold(text)',
         'spawn_task_delivered(bigint, bigint)',
-        'spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint, text, bigint)',
+        'spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint, text, bigint, boolean)',
         'spawn_task_local_delivery_claimed(bigint)',
         'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb, bigint)',
         'spawn_agent_remote_return_gen(text)', 'spawn_agent_handoff_gen(text)',
