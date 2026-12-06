@@ -11923,3 +11923,443 @@ fn rc6_dispatch_watermark_filters_only_heartbeats_and_agent_observed() {
         "control_watermark remains intact for its control-only stream"
     );
 }
+
+// ── Stream A4 Scenario 6: gateway-restart sweep grace + queue admission ──
+
+/// Count `node.recorded` v1 events of one fact `type` (e.g.
+/// `node.restart_grace`, `node.lost`).
+fn node_record_type_count(client: &mut Client, record_type: &str) -> i64 {
+    count_sql(
+        client,
+        &format!("{record_type} record count"),
+        "select count(*) from spawn_events \
+         where event_name = 'node.recorded' \
+           and kind #>> '{detail,record,proto}' = 'node-v1' \
+           and kind #>> '{detail,record,type}' = $1",
+        &[&record_type],
+    )
+}
+
+/// Age every node whose name starts with `prefix` to `age_ms` ago and (when
+/// `job_id` is given) age that job's lease expiry to 1 ms ago, using the
+/// server's own clock so the thresholds are exact relative to the sweep.
+fn age_cohort(client: &mut Client, prefix: &str, age_ms: i64, job_id: Option<&str>) {
+    client
+        .batch_execute(&format!(
+            "update spawn_node_state set last_beat_ms = spawn_now_ms() - {age_ms} \
+             where name like '{prefix}%'"
+        ))
+        .expect("age the cohort heartbeats");
+    if let Some(job_id) = job_id {
+        client
+            .batch_execute(&format!(
+                "update spawn_remote_jobs set lease_expires_ms = spawn_now_ms() - 1 \
+                 where job_id = '{job_id}'"
+            ))
+            .expect("age the lease expiry");
+    }
+}
+
+/// A correlated majority cohort stalled inside the extra restart-grace band
+/// (30 s < silent <= 90 s) is deferred: no node lost, no lease moved to
+/// result_pending, no fence, and one `node.restart_grace` event + outcome
+/// count. After every node reconnects the sweep is quiet; a cohort still
+/// silent past the hard 90 s window takes the ordinary path (waiting then
+/// lost then fenced), so genuine timeouts are not relaxed.
+#[test]
+fn a_correlated_gateway_restart_cohort_is_graced_then_reconnects_or_times_out() {
+    let (db, schema) = store("rj_a4_restart_cohort");
+    let mut client = admin(&schema);
+    let job_id = "a4-cohort-job-0001";
+
+    // Four active gate-capable nodes in c0, each with a fresh beat.
+    let mut cohort_nodes: Vec<(String, String)> = Vec::new();
+    for (i, seed) in (1..=4).zip([11u8, 12, 13, 14]) {
+        let name = format!("a4n{i}");
+        let node = enroll(&db, &name, seed, &json!({"pg": "16"}));
+        beat_once(&db, &node, &boot(1), 1, &beat(&[], &[], 4, 262_144));
+        cohort_nodes.push((name, node));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    db.remote_job_enqueue(&job(
+        job_id,
+        &[("pg", "16")],
+        &[("gate_sandbox", 1), ("tmpfs_mb", 20_480)],
+    ))
+    .expect("enqueue the cohort gate job");
+
+    // a4n1 wins the grant at epoch 1.
+    let (_first_name, first_node) = cohort_nodes[0].clone();
+    let granted = beat_once(&db, &first_node, &boot(1), 2, &beat(&[], &[], 4, 262_144));
+    assert_eq!(
+        grants(&granted),
+        [(job_id.to_string(), 1)],
+        "a4n1 grants the job"
+    );
+    assert_eq!(state(&db, job_id).state(), RemoteJobState::Leased);
+
+    // The gateway restart leaves the whole fleet ~45 s silent (past the 30 s
+    // lost threshold, inside the 60 s extra band) and the one lease expired.
+    age_cohort(&mut client, "a4n", 45_000, Some(job_id));
+
+    let swept = db.node_sweep().expect("the restart-window sweep");
+    assert_eq!(
+        (swept.waiting, swept.fenced, swept.lost, swept.restart_grace),
+        (0, 0, 0, 4),
+        "the correlated cohort is deferred, not swept"
+    );
+    assert_eq!(
+        state(&db, job_id).state(),
+        RemoteJobState::Leased,
+        "the deferred lease stays leased so the reconnect beat renews it"
+    );
+    assert_eq!(
+        count_sql(
+            &mut client,
+            "no cohort node lost",
+            "select count(*) from spawn_node_state where name like 'a4n%' and lost_recorded",
+            &[]
+        ),
+        0,
+        "no cohort node is recorded lost during the grace band"
+    );
+    assert_eq!(
+        node_record_type_count(&mut client, "node.restart_grace"),
+        1,
+        "one cohort restart-grace event is recorded"
+    );
+    assert_eq!(node_record_type_count(&mut client, "node.lost"), 0);
+
+    // The gateway is back: all four nodes reconnect with fresh beats; a4n1
+    // still holds the running job in its `leases`.
+    let held = beat(&[(job_id.to_string(), 1)], &[], 2, 262_144);
+    let reconnect = beat_once(&db, &first_node, &boot(1), 3, &held);
+    assert!(
+        reconnect["renewed"].as_array().is_some_and(|arr| arr
+            .iter()
+            .any(|r| r["job_id"] == job_id && r["lease_epoch"] == 1)),
+        "the reconnect beat renews the still-held lease: {reconnect}"
+    );
+    for (idx, (_name, node)) in cohort_nodes.iter().enumerate().skip(1) {
+        let seq = 2 + i64::try_from(idx).expect("the small cohort index fits i64");
+        let answer = beat_once(&db, node, &boot(1), seq, &beat(&[], &[], 4, 262_144));
+        assert_eq!(answer["ok"], true, "node {idx} reconnects: {answer}");
+    }
+    let quiet = db.node_sweep().expect("post-reconnect sweep");
+    assert_eq!(
+        (quiet.waiting, quiet.fenced, quiet.lost, quiet.restart_grace),
+        (0, 0, 0, 0),
+        "fresh beats clear the cohort"
+    );
+
+    // A genuine long outage past the hard band (120 s > 30 + 60) is swept
+    // on the ordinary timeout: the expired lease waits, the cohort is lost.
+    age_cohort(&mut client, "a4n", 120_000, Some(job_id));
+    let hard = db.node_sweep().expect("hard-window sweep");
+    assert_eq!(
+        (hard.waiting, hard.fenced, hard.lost, hard.restart_grace),
+        (1, 0, 4, 0),
+        "the hard backstop moves the lease and records the cohort lost"
+    );
+    assert_eq!(state(&db, job_id).state(), RemoteJobState::ResultPending);
+
+    // Once the result_pending grace (30 s) also lapses, the live lease is
+    // fenced and the gate job returns to the queue (attempts 1 < max 2).
+    client
+        .batch_execute(&format!(
+            "update spawn_remote_jobs set grace_until_ms = 1 where job_id = '{job_id}'"
+        ))
+        .expect("age the result grace");
+    let fenced = db.node_sweep().expect("fence sweep");
+    assert_eq!((fenced.waiting, fenced.fenced, fenced.lost), (0, 1, 0));
+    assert_eq!(
+        state(&db, job_id).state(),
+        RemoteJobState::Queued,
+        "the fenced gate job is requeued for another node"
+    );
+}
+
+/// A single isolated stale node does NOT qualify for the correlated cohort
+/// grace: it is recorded lost at the ordinary 30 s threshold even when its
+/// silence is inside the extra band. Genuine per-node crash timeouts are not
+/// relaxed by the restart tolerance.
+#[test]
+fn an_isolated_stale_node_is_lost_at_the_ordinary_threshold() {
+    let (store, schema) = store("rj_a4_isolated");
+    let mut client = admin(&schema);
+    let iso_a = enroll(&store, "isoA", 21, &json!({"pg": "16"}));
+    let iso_b = enroll(&store, "isoB", 22, &json!({"pg": "16"}));
+    beat_once(&store, &iso_a, &boot(1), 1, &beat(&[], &[], 4, 262_144));
+    beat_once(&store, &iso_b, &boot(1), 1, &beat(&[], &[], 4, 262_144));
+
+    // Only isoA is 45 s silent (inside the band); isoB is fresh.
+    client
+        .batch_execute(
+            "update spawn_node_state set last_beat_ms = spawn_now_ms() - 45000 \
+                       where name = 'isoA'",
+        )
+        .expect("age isoA");
+    let swept = store.node_sweep().expect("sweep");
+    assert_eq!(
+        (swept.waiting, swept.fenced, swept.lost, swept.restart_grace),
+        (0, 0, 1, 0),
+        "an isolated stale node uses the strict 30 s lost timeout"
+    );
+    assert_eq!(
+        count_sql(
+            &mut client,
+            "isoA lost",
+            "select count(*) from spawn_node_state where name = 'isoA' and lost_recorded",
+            &[]
+        ),
+        1
+    );
+    assert_eq!(
+        count_sql(
+            &mut client,
+            "isoB not lost",
+            "select count(*) from spawn_node_state where name = 'isoB' and lost_recorded",
+            &[]
+        ),
+        0
+    );
+    assert_eq!(node_record_type_count(&mut client, "node.restart_grace"), 0);
+}
+
+/// Beat-side reconciliation: a sweep that prematurely moved a still-running
+/// lease to `result_pending` during the gateway outage is undone by the
+/// node's reconnect beat listing the job in `leases` at the same epoch: the
+/// job returns to `leased` with a fresh expiry and null grace, so the grace
+/// timer cannot fence a live job (the N252 12:14 "1 fenced 35 s later"
+/// defect).
+#[test]
+fn a_reconnecting_beat_reconciles_a_premature_result_pending_lease() {
+    let (db, schema) = store("rj_a4_reconcile");
+    let mut client = admin(&schema);
+    let job_id = "a4-recon-job-001";
+    let node = enroll(&db, "nrc", 31, &json!({"pg": "16"}));
+    db.remote_job_enqueue(&job(
+        job_id,
+        &[("pg", "16")],
+        &[("gate_sandbox", 1), ("tmpfs_mb", 20_480)],
+    ))
+    .expect("enqueue");
+    let granted = beat_once(&db, &node, &boot(1), 1, &beat(&[], &[], 4, 262_144));
+    assert_eq!(grants(&granted), [(job_id.to_string(), 1)]);
+
+    // The sweep's premature transition (lease expired while the gateway was
+    // down): result_pending with a fresh grace deadline.
+    client
+        .batch_execute(&format!(
+            "update spawn_remote_jobs set state = 'result_pending', \
+             grace_until_ms = spawn_now_ms() + 30000 where job_id = '{job_id}'"
+        ))
+        .expect("simulate the sweep transition");
+    assert_eq!(state(&db, job_id).state(), RemoteJobState::ResultPending);
+
+    // The node reconnects and reports the job as still held/running.
+    let answer = beat_once(
+        &db,
+        &node,
+        &boot(1),
+        2,
+        &beat(&[(job_id.to_string(), 1)], &[], 2, 262_144),
+    );
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert!(
+        answer["renewed"].as_array().is_some_and(|arr| arr
+            .iter()
+            .any(|r| r["job_id"] == job_id && r["lease_epoch"] == 1)),
+        "the reconciled lease is renewed: {answer}"
+    );
+    let row = state(&db, job_id);
+    assert_eq!(
+        row.state(),
+        RemoteJobState::Leased,
+        "the live job is back to leased"
+    );
+    let grace: Option<i64> = sql_scalar(
+        &mut client,
+        "grace cleared",
+        "select grace_until_ms from spawn_remote_jobs where job_id = $1",
+        &[&job_id],
+    );
+    assert_eq!(grace, None, "the premature grace timer is cleared");
+    let expiry: i64 = sql_scalar(
+        &mut client,
+        "lease renewed",
+        "select lease_expires_ms from spawn_remote_jobs where job_id = $1",
+        &[&job_id],
+    );
+    assert!(expiry > 0, "the lease expiry is renewed");
+
+    // A sweep now has nothing to fence or wait on.
+    let swept = db.node_sweep().expect("sweep after reconciliation");
+    assert_eq!((swept.waiting, swept.fenced, swept.lost), (0, 0, 0));
+}
+
+/// Fetch the single `spawn_remote_queue_blockers()` report for `job_id`.
+fn blocker_report(store: &PostgresStore, job_id: &str) -> Value {
+    let rows = store.queue_admission_blockers().expect("queue blockers");
+    rows.into_iter()
+        .find(|row| row["job_id"].as_str() == Some(job_id))
+        .unwrap_or_else(|| panic!("a blocker report for {job_id}"))
+}
+
+/// The T10/T14 scenario: an agent job carrying a context pack is past its
+/// queue deadline with zero attempts while every active node omits
+/// `versions["context-pack"]="1"`; the diagnostic names exactly that closed
+/// blocker instead of a generic stall.
+#[test]
+fn queue_blocker_names_missing_context_pack_capability() {
+    let (store, schema) = store("rj_a4_block_ctx");
+    let mut client = admin(&schema);
+    // A Phase-2A-runtime-2 node with the jail and engine pool but NO
+    // context-pack version (the live T10/T14 fleet shape).
+    let node = enroll_with(&store, "oldctx", 41, &agent_spec_without_pack("oldctx"));
+    assert_eq!(
+        idle_beat(&store, &node, 1)["ok"],
+        true,
+        "the old node beats"
+    );
+
+    let mut job = agent_job("a4-ctx-job-001", None);
+    // A valid runtime-2 context-pack pairing: the inputs digest is exactly
+    // `sha256:` + 64 lowercase hex and one context_pack artifact names the
+    // same digest with a positive size and an https URL (the enqueue
+    // validator enforces the pairing).
+    let ctx_digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    job.spec["inputs"]["context_digest"] = json!(ctx_digest);
+    job.spec["artifact_urls"] = json!([{
+        "role": "context_pack",
+        "digest": ctx_digest,
+        "size": 4096,
+        "url": "https://example.invalid/a4-context.pack",
+    }]);
+    store
+        .remote_job_enqueue(&job)
+        .expect("enqueue the context agent job");
+    client
+        .batch_execute(
+            "update spawn_remote_jobs set queue_deadline_ms = spawn_now_ms() - 1 \
+                       where job_id = 'a4-ctx-job-001'",
+        )
+        .expect("expire the queue deadline");
+
+    let report = blocker_report(&store, "a4-ctx-job-001");
+    assert_eq!(report["attempts"], 0);
+    assert_eq!(report["active_nodes"], 1);
+    assert_eq!(report["runnable_nodes"], 1);
+    assert_eq!(report["blocker"]["kind"], "missing_version_capability");
+    assert_eq!(report["blocker"]["capability"], "context-pack");
+    assert_eq!(report["blocker"]["required"], "1");
+    let detail = report["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("context-pack") && detail.contains('1'),
+        "the detail names context-pack=1: {detail}"
+    );
+}
+
+/// The other closed blocker domains each classify cleanly: no active node,
+/// all nodes drained/lost, a missing explicit hold, and a missing engine
+/// capacity pool.
+#[test]
+fn queue_blocker_covers_no_nodes_fault_drained_missing_hold_and_capacity() {
+    // No active nodes at all.
+    let (db, schema) = store("rj_a4_block_none");
+    let mut client = admin(&schema);
+    let job = agent_job("a4-none-job-001", None);
+    db.remote_job_enqueue(&job).expect("enqueue");
+    client
+        .batch_execute(
+            "update spawn_remote_jobs set queue_deadline_ms = spawn_now_ms() - 1 \
+                       where job_id = 'a4-none-job-001'",
+        )
+        .expect("expire");
+    let report = blocker_report(&db, "a4-none-job-001");
+    assert_eq!(report["blocker"]["kind"], "no_active_nodes");
+
+    // The only node is drained: HostFaultOrDrained.
+    let (db, schema) = store("rj_a4_block_drain");
+    let mut client = admin(&schema);
+    enroll_with(&db, "drn", 42, &agent_spec("drn"));
+    db.remote_job_enqueue(&agent_job("a4-drn-job-001", None))
+        .expect("enqueue");
+    client
+        .batch_execute(
+            "update spawn_node_state set drained = true where name = 'drn'; \
+                       update spawn_remote_jobs set queue_deadline_ms = spawn_now_ms() - 1 \
+                       where job_id = 'a4-drn-job-001'",
+        )
+        .expect("drain and expire");
+    let report = blocker_report(&db, "a4-drn-job-001");
+    assert_eq!(report["blocker"]["kind"], "host_fault_or_drained");
+    assert_eq!(report["active_nodes"], 1);
+    assert_eq!(report["runnable_nodes"], 0);
+
+    // A required custom hold no node carries: MissingHold.
+    let (db, schema) = store("rj_a4_block_hold");
+    let mut client = admin(&schema);
+    enroll_with(&db, "holdn", 43, &agent_spec("holdn"));
+    let mut job = agent_job("a4-hold-job-01", None);
+    job.requires = BTreeMap::from([("registry".to_string(), "R1".to_string())]);
+    db.remote_job_enqueue(&job).expect("enqueue");
+    client
+        .batch_execute(
+            "update spawn_remote_jobs set queue_deadline_ms = spawn_now_ms() - 1 \
+                       where job_id = 'a4-hold-job-01'",
+        )
+        .expect("expire");
+    let report = blocker_report(&db, "a4-hold-job-01");
+    assert_eq!(report["blocker"]["kind"], "missing_hold");
+    assert_eq!(report["blocker"]["key"], "registry");
+    assert_eq!(report["blocker"]["required"], "R1");
+
+    // A node with every version/jail gate but no agent_claude pool:
+    // InsufficientCapacity.
+    let (db, schema) = store("rj_a4_block_cap");
+    let mut client = admin(&schema);
+    let mut no_engine = agent_spec("nocapn");
+    no_engine["capacities_total"] = json!({"gate_sandbox": 12});
+    enroll_with(&db, "nocapn", 44, &no_engine);
+    db.remote_job_enqueue(&agent_job("a4-cap-job-001", None))
+        .expect("enqueue");
+    client
+        .batch_execute(
+            "update spawn_remote_jobs set queue_deadline_ms = spawn_now_ms() - 1 \
+                       where job_id = 'a4-cap-job-001'",
+        )
+        .expect("expire");
+    let report = blocker_report(&db, "a4-cap-job-001");
+    assert_eq!(report["blocker"]["kind"], "insufficient_capacity");
+    assert_eq!(report["blocker"]["resource"], "agent_claude");
+}
+
+/// The diagnostic only reports the silent case: a job still inside its queue
+/// wait, or one that already has an attempt (was granted/requeued), is not a
+/// zero-attempt admission blocker.
+#[test]
+fn queue_blockers_skip_fresh_and_attempted_jobs() {
+    let (store, schema) = store("rj_a4_block_filter");
+    let mut client = admin(&schema);
+    enroll_with(&store, "freshn", 45, &agent_spec("freshn"));
+    // Fresh deadline (default 30 s future): not reported.
+    store
+        .remote_job_enqueue(&agent_job("a4-fresh-job-01", None))
+        .expect("enqueue fresh");
+    // Past deadline but attempts = 1 (already leased once): not reported.
+    store
+        .remote_job_enqueue(&agent_job("a4-tried-job-01", None))
+        .expect("enqueue tried");
+    client
+        .batch_execute(
+            "update spawn_remote_jobs set queue_deadline_ms = spawn_now_ms() - 1, attempts = 1 \
+             where job_id = 'a4-tried-job-01'",
+        )
+        .expect("age the tried job");
+    let rows = store.queue_admission_blockers().expect("blockers");
+    assert!(
+        rows.is_empty(),
+        "only expired attempts=0 queued agent jobs are reported: {rows:?}"
+    );
+}

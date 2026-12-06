@@ -4810,7 +4810,21 @@ pub(super) fn sync_failover_policy_from_env(store: &PostgresStore) {
 /// The level-triggered sweep (`spawn_node_sweep`), once per integrator
 /// pass.
 pub(super) fn sweep(store: &PostgresStore) -> Result<SweepOutcome, String> {
-    store.node_sweep().map_err(|error| error.to_string())
+    let outcome = store.node_sweep().map_err(|error| error.to_string())?;
+    // The caller's summary line only fires when waiting/fenced/lost is
+    // non-zero; a pure restart-grace deferral has all three at zero, so name
+    // the correlated cohort here so the integrator log explains a quiet
+    // sweep during a gateway restart instead of looking like a hang.
+    if outcome.restart_grace > 0 {
+        println!(
+            "integrate: nodes swept: {n} node(s) in a correlated stale cohort held in the \
+             gateway-restart grace window (0 waiting, 0 fenced, 0 lost this pass); nodes that \
+             reconnect clear on their next beat, and a cohort still silent past the hard \
+             window is lost/fenced on the ordinary timeout",
+            n = outcome.restart_grace
+        );
+    }
+    Ok(outcome)
 }
 
 /// A tree removed whole, read-only directories included (a deployed
@@ -7722,6 +7736,31 @@ pub(super) mod tests {
         ctl
     }
 
+    /// Plant a minimal header-valid, executable synthetic legacy gate slot
+    /// (`bin/spawn-gate`, a 64-byte Linux x86_64 ELF header plus a marker
+    /// suffix) into a tree built by [`controller`].
+    ///
+    /// Since PR #559 made [`super::verify_controller_gate_inputs`] fail closed
+    /// on a controller that carries no readable `bin/spawn-gate*` slot, the
+    /// broad pack/primary fixtures that exercise packing, keying and remote
+    /// placement (but never execute the fake gate) must plant a slot exactly
+    /// as [`cr2_plant_complete_controller`] does for its CR2 set. The slot
+    /// aggregates to `gate_requires = {os: linux, arch: x86_64}`, so
+    /// simulated nodes must hold those platform keys (see
+    /// `remote_primary_tests::holds`). Tests that specifically exercise the
+    /// missing-gate failure keep the bare [`controller`] tree and assert the
+    /// pack error instead of calling this.
+    pub(in crate::integrate) fn plant_synthetic_gate_slot(ctl: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = ctl.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let mut bytes = elf_header(EM_X86_64, ELFCLASS64, ELFDATA2LSB);
+        bytes.extend_from_slice(b"-a4-synthetic-legacy-gate-slot\n");
+        let path = bin.join("spawn-gate");
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     fn tar_list(path: &Path) -> Vec<String> {
         let output = Command::new("tar")
             .args(["--numeric-owner", "-tvf"])
@@ -7746,6 +7785,10 @@ pub(super) mod tests {
     fn the_controller_pack_is_deterministic_and_holds_only_what_the_gate_needs() {
         let dir = Scratch::new("pack");
         let ctl = controller(&dir.0);
+        // #559 fail-closed packing requires a readable gate slot; this test
+        // checks the deterministic archive shape, so plant the synthetic
+        // x86_64 slot a real controller generation carries.
+        plant_synthetic_gate_slot(&ctl);
         let artifacts = Artifacts::new(dir.0.join("artifacts"));
         let scenarios = ctl.join("rsi/scenarios");
         let at = Path::new("rsi/scenarios");
@@ -7768,6 +7811,7 @@ pub(super) mod tests {
         assert_eq!(
             names(&listing),
             [
+                "bin/spawn-gate",
                 "rsi/scenarios/",
                 "rsi/scenarios/check-ok.sh",
                 "rsi/scenarios/sub/",
@@ -7951,6 +7995,7 @@ pub(super) mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = Scratch::new("web-pnpm-lock");
         let ctl = controller(&dir.0);
+        plant_synthetic_gate_slot(&ctl);
         let scenarios = ctl.join("rsi/scenarios");
         let at = Path::new("rsi/scenarios");
         let scenarios_digest = super::super::inputs::scenarios_sha256(&scenarios).unwrap();
@@ -8152,6 +8197,7 @@ pub(super) mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = Scratch::new("pack-key");
         let ctl = controller(&dir.0);
+        plant_synthetic_gate_slot(&ctl);
         let artifacts = Artifacts::new(dir.0.join("artifacts"));
         let at = Path::new("rsi/scenarios");
         let chmod = |file: &str, mode: u32| {
@@ -8262,6 +8308,7 @@ pub(super) mod tests {
 
         let dir = Scratch::new("pack-key-invalidates");
         let ctl = controller(&dir.0);
+        plant_synthetic_gate_slot(&ctl);
         let scenarios = ctl.join("rsi/scenarios");
         let at = Path::new("rsi/scenarios");
         let gate = ctl.join("scripts/rsi/gate.sh");
@@ -8370,18 +8417,20 @@ pub(super) mod tests {
         let key_of =
             || controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &scenarios_digest).unwrap();
 
-        // A controller without bin/spawn-gate packs no such member and the
-        // key carries the absent marker.
+        // A controller without any bin/spawn-gate* slot still yields the
+        // deterministic absent-marker KEY, but PR #559 (root cause 9) makes
+        // the PACK fail closed: a gate-less pack used to reach a node and its
+        // gate exited 3 within seconds. Assert the pack names the missing
+        // slot and the remediation; the positive lifecycle below plants the
+        // gate and covers the key's bytes/mode/presence coverage.
         let key_absent = key_of();
         assert_eq!(key_absent.len(), 64);
-        let (key_before, published_before) = keyed_pack(&artifacts, &ctl, at);
-        assert_eq!(key_before, key_absent);
-        let listing_before = tar_list(&artifacts.path_of(&published_before.digest));
+        let bare_pack = artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .unwrap_err();
         assert!(
-            !names(&listing_before)
-                .iter()
-                .any(|name| name == "bin/spawn-gate"),
-            "a controller without bin/spawn-gate must not pack one: {listing_before:?}"
+            bare_pack.contains("carries no gate binary") && bare_pack.contains("bin/spawn-gate"),
+            "a bare controller pack must fail closed naming the slot: {bare_pack}"
         );
 
         // Install the gate exactly as deploy/controller.sh does: a regular
@@ -10520,20 +10569,30 @@ pub(super) mod tests {
             "deploy/gate/pin-manifest.json",
         ];
 
-        // A bare controller: every slot and the manifest are absent; the v4
-        // stream still yields a deterministic 64-hex key and packs no gate
-        // member.
+        // A bare controller: every slot and the manifest are absent. The v4
+        // key stream still yields a deterministic 64-hex absent-marker key
+        // (the key function reads descriptors and tolerates absence), but the
+        // PR #559 fail-closed pack refuses to ship a gate-less controller:
+        // the error names every missing slot. The full set planted below then
+        // exercises the positive v4 coverage and the final removal restores
+        // this same `key_absent`.
         let key_absent = key_of();
         assert_eq!(key_absent.len(), 64);
-        let (key_packed, published) = keyed_pack(&artifacts, &ctl, at);
-        assert_eq!(key_packed, key_absent);
-        let pack_path = artifacts.path_of(&published.digest);
-        let listing = tar_list(&pack_path);
-        let packed_names = names(&listing);
-        for member in members {
+        let bare_error = artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .unwrap_err();
+        assert!(
+            bare_error.contains("carries no gate binary"),
+            "the bare controller pack must fail closed: {bare_error}"
+        );
+        for slot in [
+            "bin/spawn-gate",
+            "bin/spawn-gate-linux-x86_64",
+            "bin/spawn-gate-linux-aarch64",
+        ] {
             assert!(
-                !packed_names.contains(&member.to_string()),
-                "a bare controller omits {member}: {listing:?}"
+                bare_error.contains(slot),
+                "the missing-gate diagnostic names {slot}: {bare_error}"
             );
         }
 

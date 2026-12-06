@@ -1845,7 +1845,8 @@ impl TryFrom<RawFaultOutcome> for FaultOutcome {
 }
 
 /// What a sweep did: leases now waiting for a result, leases fenced after
-/// their grace, nodes recorded lost.
+/// their grace, nodes recorded lost, and a correlated fleet cohort deferred
+/// inside the gateway-restart grace band (Stream A4 Scenario 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct SweepOutcome {
     /// Leases transitioned to `result_pending` awaiting grace completion.
@@ -1854,6 +1855,12 @@ pub struct SweepOutcome {
     pub fenced: i64,
     /// Nodes marked `lost` after missing their heartbeat threshold.
     pub lost: i64,
+    /// Active nodes in a correlated stale cohort deferred this pass because
+    /// the stall matches a brief control-plane/gateway restart rather than
+    /// independent crashes (the SQL `node.restart_grace` event carries the
+    /// cohort detail).
+    #[serde(default)]
+    pub restart_grace: i64,
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, StoreError> {
@@ -2072,6 +2079,19 @@ impl PostgresStore {
     /// The level-triggered sweep (owner only), from the integrator's pass.
     pub fn node_sweep(&self) -> Result<SweepOutcome, StoreError> {
         decode(self.query_json("select spawn_node_sweep()", &[])?)
+    }
+
+    /// The closed admission blockers for Queued agent jobs with zero attempts
+    /// that have passed their `queue_deadline_ms` (Stream A4 Scenario 6).
+    /// Each row is the SQL `spawn_remote_queue_blockers()` report: the job
+    /// facts plus a `blocker` object shaped as the Rust
+    /// `QueueAdmissionBlocker` ADT (`kind` tag + variant fields) and a
+    /// human `detail`. The CLI maps the `blocker` value into the ADT and
+    /// raises a deduped alert naming the exact missing capability instead of
+    /// a generic `task_stalled`.
+    pub fn queue_admission_blockers(&self) -> Result<Vec<Value>, StoreError> {
+        let value = self.query_json("select spawn_remote_queue_blockers()", &[])?;
+        Ok(value.as_array().cloned().unwrap_or_default())
     }
 
     /// Controlled, auditable auto-recovery of degraded nodes

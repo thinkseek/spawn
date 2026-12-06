@@ -5,7 +5,7 @@
 //! of the work a node returns, through every way it can fail.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use spawn_core::coord::{
     Canonical, ContextBundle, FileLockLease, Invariant, LeaseMode, LeasePath, RepoPath,
@@ -5006,4 +5006,205 @@ fn an_unreadable_ancestry_or_a_decoy_branch_is_never_judged_refused() {
     let unread =
         is_ancestor(&mirror_path, &unknown, &head).expect_err("git cannot read that ancestry");
     assert!(unread.contains("merge-base"), "{unread}");
+}
+
+// ── Stream A4 Scenario 6: QueueAdmissionBlocker ADT + silent-queue alert ──
+
+#[test]
+fn queue_admission_blocker_tagged_serde_round_trips_every_closed_variant() {
+    let cases: Vec<(Value, QueueAdmissionBlocker)> = vec![
+        (json!({"kind": "ready"}), QueueAdmissionBlocker::Ready {}),
+        (
+            json!({"kind": "no_active_nodes"}),
+            QueueAdmissionBlocker::NoActiveNodes {},
+        ),
+        (
+            json!({"kind": "host_fault_or_drained"}),
+            QueueAdmissionBlocker::HostFaultOrDrained {},
+        ),
+        (
+            json!({"kind": "missing_version_capability",
+                   "capability": "context-pack", "required": "1"}),
+            QueueAdmissionBlocker::MissingVersionCapability {
+                capability: "context-pack".to_string(),
+                required: "1".to_string(),
+            },
+        ),
+        (
+            json!({"kind": "missing_hold", "key": "registry", "required": "R1"}),
+            QueueAdmissionBlocker::MissingHold {
+                key: "registry".to_string(),
+                required: "R1".to_string(),
+            },
+        ),
+        (
+            json!({"kind": "insufficient_capacity", "resource": "agent_claude"}),
+            QueueAdmissionBlocker::InsufficientCapacity {
+                resource: "agent_claude".to_string(),
+            },
+        ),
+    ];
+    for (value, expected) in cases {
+        let parsed = QueueAdmissionBlocker::from_report_value(&value)
+            .expect("the SQL blocker shape parses as the closed ADT");
+        assert_eq!(parsed, expected);
+        let encoded = serde_json::to_value(&parsed).expect("the ADT serializes");
+        assert_eq!(
+            encoded, value,
+            "the tagged empty-struct shape round-trips: {value}"
+        );
+    }
+}
+
+#[test]
+fn queue_admission_blocker_reason_line_names_the_exact_gap() {
+    let context = QueueAdmissionBlocker::MissingVersionCapability {
+        capability: "context-pack".to_string(),
+        required: "1".to_string(),
+    };
+    let reason = context.reason_line();
+    assert!(
+        reason.contains("context-pack") && reason.contains("\"1\""),
+        "the T10/T14 reason must name context-pack=1: {reason}"
+    );
+    assert_eq!(
+        QueueAdmissionBlocker::NoActiveNodes {}.reason_line(),
+        "no active node exists in the job's cell"
+    );
+    assert!(
+        QueueAdmissionBlocker::MissingHold {
+            key: "arch".to_string(),
+            required: "aarch64".to_string(),
+        }
+        .reason_line()
+        .contains("arch=aarch64")
+    );
+    assert!(
+        QueueAdmissionBlocker::InsufficientCapacity {
+            resource: "tmpfs_mb".to_string(),
+        }
+        .reason_line()
+        .contains("tmpfs_mb")
+    );
+    // The alert key discriminator keeps distinct blockers apart.
+    let key_ctx = context.key_discriminator();
+    let key_runtime = QueueAdmissionBlocker::MissingVersionCapability {
+        capability: "agent-runtime".to_string(),
+        required: "2".to_string(),
+    }
+    .key_discriminator();
+    assert_ne!(key_ctx, key_runtime);
+    assert!(key_ctx.contains("context-pack=1"));
+}
+
+/// Against a real ledger: a zero-attempt agent job past its deadline carrying a
+/// context pack, with the only active node omitting `context-pack=1`, makes
+/// [`queue_admission_watch`] fire exactly one deduped
+/// `remote_queue_admission_blocked` alert whose text names the missing
+/// capability. A second pass does not duplicate the alert.
+#[test]
+fn queue_admission_watch_fires_one_deduped_context_pack_alert() {
+    let schema = TestSchema::new("aj_a4_queue_block");
+    let store = PostgresStore::connect_in_schema_with_options(
+        schema.url(),
+        &schema,
+        &test_connect_options(),
+    )
+    .expect("connect to the test schema");
+
+    // The live T10/T14 fleet shape: runtime 2 + jail + engine pool, but no
+    // context-pack version.
+    let spec = json!({
+        "v": 1, "name": "a4old", "cell_id": "c0",
+        "labels": ["sandbox:namespace"],
+        "resources_total": {"cores": 192, "mem_mb": 2_062_000, "disk_mb": 3_600_000},
+        "capacities_total": {"gate_sandbox": 12, "agent_claude": 8},
+        "tmpfs_budget_mb": 1_048_576, "holds": {},
+        "versions": {"spawn-hc": "0.4.1", "agent-runtime": "2",
+                     "agent-jail": "bwrap 0.9.0"}
+    });
+    let token = [71_u8; 32];
+    let pubkey = [171_u8; 32];
+    store
+        .node_enroll_token("a4old", None, &token, 600_000)
+        .expect("a token");
+    let enrolled = store
+        .node_gw_enroll(
+            &NodeEnroll {
+                token_sha256: &token,
+                pubkey: &pubkey,
+                boot_id: BOOT,
+                spec_sha256: SPEC_SHA,
+                spec: &spec,
+            },
+            |answer| answer["ok"] == true,
+        )
+        .expect("enroll the old node");
+    assert!(enrolled.committed, "{}", enrolled.answer);
+
+    // queue_wait_ms = 1 makes queue_deadline_ms already past by the time the
+    // watch reads the ledger; the job is Queued with attempts = 0. The
+    // context_digest pairs with one context_pack artifact as the enqueue
+    // validator requires.
+    let ctx_digest = format!("sha256:{}", "0".repeat(64));
+    let job = RemoteJobSpec {
+        job_id: "a4-watch-ctx-001".to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: Some(42),
+        spec: json!({
+            "timeout_s": 14_400,
+            "inputs": {
+                "engine": "claude",
+                "terminal": "a4-watch-ctx-001",
+                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                "prompt_mode": "oneshot",
+                "context_digest": ctx_digest,
+            },
+            "artifact_urls": [{
+                "role": "context_pack",
+                "digest": ctx_digest,
+                "size": 4096,
+                "url": "https://example.invalid/a4-context.pack",
+            }],
+        }),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            ("agent_claude".to_string(), 1),
+            ("tmpfs_mb".to_string(), 32_768),
+        ]),
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: Some(1),
+        attended_on: None,
+    };
+    store
+        .remote_job_enqueue(&job)
+        .expect("enqueue the blocked context job");
+
+    queue_admission_watch(&store);
+    let alerts = store
+        .alert_rows_of(&["remote_queue_admission_blocked"])
+        .expect("the blocker alert row");
+    assert_eq!(alerts.len(), 1, "one blocker alert: {alerts:?}");
+    let blob = serde_json::to_string(&alerts).expect("alert rows json");
+    assert!(
+        blob.contains("context-pack") && blob.contains("\"1\""),
+        "the alert names context-pack=1: {blob}"
+    );
+    assert!(blob.contains("a4-watch-ctx-001"));
+
+    // A second pass hits the per-key dedup (`alert was already fired`).
+    queue_admission_watch(&store);
+    let alerts_again = store
+        .alert_rows_of(&["remote_queue_admission_blocked"])
+        .expect("the blocker alert row after a second pass");
+    assert_eq!(
+        alerts_again.len(),
+        1,
+        "the same blocker alert is not duplicated"
+    );
 }
