@@ -27,14 +27,20 @@
 #     web/ directory, no current/previous) snapshots the live binaries and web/
 #     into releases/pre-upgrade-<utc-ts>/ with generated SHA256SUMS before
 #     switching symlinks so rollback preserves every legacy binary and UI asset.
-#   - Never reads or prints spawn.env or credential files; URLs (`scheme://...`),
+#   - Never sources or prints spawn.env or credential files; URLs (`scheme://...`),
 #     `Authorization:` / `Cookie:` / `Set-Cookie:` headers, `Bearer`/`Basic` tokens,
 #     JSON/key-value/CLI-flag secrets (`password`, `passwd`, `passphrase`, `token`,
 #     `secret`, `api[_-]?key`, `access[_-]?token`, `refresh[_-]?token`,
 #     `private[_-]?key`, `client[_-]?secret`, `session`, `key`), and bare `sk-...`
 #     tokens are redacted across script stdout/stderr, `upgrade-state.json`,
 #     `upgrade-audit.jsonl`, and captured backup hook / drain / `init-db` output.
-#     Lock FD is closed before invoking hooks or restarted processes.
+#     The ONE narrow exception is the optional Feature Map contract probe: when
+#     `--serve-token-file <path>` (or `SPAWN_SERVE_TOKEN_FILE` / inline
+#     `SPAWN_SERVE_TOKEN`) is configured, only the bearer token is read from the
+#     named file in memory (grep/parse, never sourced, never echoed) and handed
+#     to curl through a stdin config (`curl -K -`), so the token never appears in
+#     argv where `ps` can see it. Lock FD is closed before invoking hooks or
+#     restarted processes.
 #   - Owner-stopped units (`ActiveState=inactive`, `SubState=dead`, `Result=success`)
 #     are never started during upgrades or rollbacks and are excluded from watchdog
 #     failure counts; restarts pass `--job-mode=ignore-requirements` so `Wants=`
@@ -55,6 +61,25 @@
 #       pass --pre-backup-cmd / --backup-unit). Drains spawn-integrate via Epoch
 #       Drain, preserves independent spawn-hc process trees, and enforces a
 #       worker settle window (--worker-settle-secs, default 5) against crash loops.
+#   - Feature Map contract gate (control-plane only, OPT-IN and therefore
+#     100% compatible with every existing caller when unset): enabled by
+#     `--verify-feature-contract` / `SPAWN_UPGRADE_VERIFY_FEATURE_CONTRACT=1`,
+#     or whenever a serve token source is present (`--serve-token-file` /
+#     `SPAWN_SERVE_TOKEN_FILE` / `SPAWN_SERVE_TOKEN`). After the units and the
+#     plain HTTP probes pass, `probe_role_health` additionally verifies against
+#     the head shipped by the release currently linked at `$rsi_dir/current`
+#     (read from `releases/<tag>/feature-landings.json` `.head`, 40 lowercase
+#     hex): `GET <serve-url>api/features` is HTTP 200 with
+#     `main_landings.head == <head>` and a valid `live_anchor` object, and
+#     `GET <serve-url>api/features/truth` is HTTP 200 with
+#     `snapshot_head == <head>` and `purity.clean == true`. Any mismatch,
+#     non-200 or invalid JSON fails the probe and triggers the SAME automatic
+#     rollback as any other health failure. Because `deploy.finished` for the
+#     new tag is recorded only AFTER this whole probe chain succeeds, a failed
+#     contract gate never leaves a forward deploy anchor; the rollback then
+#     records `deploy.finished` for the restored `prev_tag` with a
+#     `rollback <from> -> <prev>` reason, so the live anchor follows the
+#     rollback symmetrically.
 #
 # Exit codes:
 #   0  upgraded cleanly, rolled back explicitly, or --dry-run verification passed
@@ -141,6 +166,16 @@ init_upgrade_defaults() {
   serve_expect_codes=${SPAWN_UPGRADE_SERVE_EXPECT_CODES:-200}
   gateway_url=${SPAWN_UPGRADE_GATEWAY_URL:-http://127.0.0.1:18096/}
   gateway_expect_codes=${SPAWN_UPGRADE_GATEWAY_EXPECT_CODES:-200,400,401,403,404,405}
+  # Optional fail-closed Feature Map contract gate (all off/empty by default,
+  # so existing callers and tests are unchanged). A token source alone also
+  # turns the gate on: an authenticated contract verification is expected.
+  verify_feature_contract=${SPAWN_UPGRADE_VERIFY_FEATURE_CONTRACT:-0}
+  serve_token_file=${SPAWN_SERVE_TOKEN_FILE:-}
+  serve_token=${SPAWN_SERVE_TOKEN:-}
+  # Watchdog-only lightweight truth endpoint hook; a plain self-upgrade run
+  # leaves this empty. upgrade-watchdog.sh publishes its --truth-url /
+  # SPAWN_WATCHDOG_TRUTH_URL here after its own argument resolution.
+  watchdog_truth_url=""
   pre_backup_cmd=${SPAWN_UPGRADE_PRE_BACKUP_CMD:-}
   backup_unit=${SPAWN_UPGRADE_BACKUP_UNIT:-}
   skip_backup=0
@@ -1347,6 +1382,189 @@ http_probe() {
   return 0
 }
 
+# load_serve_token: print the configured serve bearer token to stdout so a
+# caller can capture it into a shell variable. The token is never logged,
+# echoed by a helper, sourced from an env file, or passed as a CLI argument.
+# Precedence: inline SPAWN_SERVE_TOKEN, then --serve-token-file /
+# SPAWN_SERVE_TOKEN_FILE. A token file may be a raw token or a spawn.env-style
+# KEY=value file; only SPAWN_SERVE_TOKEN is extracted (grep/parse, never
+# `source`, so a planted command in the env file cannot execute).
+load_serve_token() {
+  local tok="" line=""
+  if [ -n "${serve_token:-}" ]; then
+    # The accessor's stdout is always captured by feature_http_get into the
+    # curl stdin config; it is never written to a log or the terminal.
+    printf '%s' "$serve_token" # credential-print: ok captured by feature_http_get command substitution and sent via curl -K - stdin, never logged
+    return 0
+  fi
+  local f=${serve_token_file:-}
+  [ -n "$f" ] || return 0
+  # Strict regular-file check: a symlink (including a dangling one) is refused.
+  [ -f "$f" ] && [ ! -L "$f" ] || return 0
+  line=$(grep -E '^[[:space:]]*(export[[:space:]]+)?SPAWN_SERVE_TOKEN[[:space:]]*=' "$f" 2>/dev/null | tail -n 1 || true)
+  if [ -n "$line" ]; then
+    tok=${line#*=}
+    tok=${tok%$'\r'}
+    # Trim surrounding whitespace.
+    tok=${tok#"${tok%%[![:space:]]*}"}
+    tok=${tok%"${tok##*[![:space:]]}"}
+    # Strip one matching pair of surrounding quotes.
+    case "$tok" in
+      \"*\") tok=${tok#\"}; tok=${tok%\"} ;;
+      \'*\') tok=${tok#\'} ; tok=${tok%\'} ;;
+    esac
+  else
+    # No SPAWN_SERVE_TOKEN assignment: treat the whole file as a raw token.
+    tok=$(tr -d '\r\n' <"$f")
+  fi
+  printf '%s' "$tok"
+}
+
+# feature_contract_enabled: the opt-in gate is on for an explicit flag/env, or
+# whenever a token source is configured (an authenticated contract check is
+# then expected). Defaults off so every existing caller is unchanged.
+feature_contract_enabled() {
+  [ "${verify_feature_contract:-0}" = "1" ] ||
+    [ -n "${serve_token_file:-}" ] || [ -n "${serve_token:-}" ]
+}
+
+# read_feature_landings_head <tag>: print the release's feature-landings.json
+# `.head` only when the file is a non-empty regular non-symlink and the head is
+# exactly 40 lowercase hex; otherwise print nothing and return 1.
+read_feature_landings_head() {
+  local tag=$1 f head
+  validate_release_tag "$tag" || return 1
+  f="$rsi_dir/releases/$tag/feature-landings.json"
+  [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] || return 1
+  head=$(jq -r '.head // empty' "$f" 2>/dev/null) || return 1
+  [[ "$head" =~ ^[0-9a-f]{40}$ ]] || return 1
+  printf '%s' "$head"
+}
+
+# feature_http_get <url> <body_out_file>: GET <url> and write the response
+# body to <body_out_file>; print the HTTP status code. When a token is loaded
+# it is passed to curl through a stdin config (`curl -K -`) as an
+# `Authorization: Bearer` header, so the secret never appears in argv (and
+# therefore not in `ps`). Uses the injectable curl command override.
+feature_http_get() {
+  local url=$1 body_out=$2
+  local -a curl_arr=()
+  split_cmd_array "$curl_cmd" curl_arr
+  local token="" code=""
+  token=$(load_serve_token) || token=""
+  if [ -n "$token" ]; then
+    if ! code=$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
+      | run_without_lock_fd "${curl_arr[@]}" -sS \
+        --connect-timeout "$probe_timeout" --max-time "$probe_timeout" \
+        -K - -o "$body_out" -w '%{http_code}' "$url" 2>/dev/null); then
+      return 1
+    fi
+  else
+    if ! code=$(run_without_lock_fd "${curl_arr[@]}" -sS \
+        --connect-timeout "$probe_timeout" --max-time "$probe_timeout" \
+        -o "$body_out" -w '%{http_code}' "$url" 2>/dev/null); then
+      return 1
+    fi
+  fi
+  printf '%s' "$code"
+  return 0
+}
+
+# probe_truth_status <url>: the watchdog's lightweight tick check: the
+# Feature Map truth endpoint must answer HTTP 200 (token-safe via
+# feature_http_get). It never invokes bin/spawn.
+probe_truth_status() {
+  local url=$1 body_tmp code
+  [ -n "$url" ] || return 0
+  body_tmp=$(mktemp "${TMPDIR:-/tmp}/spawn-truth-probe.XXXXXX")
+  chmod 0600 "$body_tmp"
+  if ! code=$(feature_http_get "$url" "$body_tmp"); then
+    LAST_PROBE_REASON="truth probe transport failed for /api/features/truth"
+    rm -f -- "$body_tmp"
+    return 1
+  fi
+  rm -f -- "$body_tmp"
+  if [ "$code" != "200" ]; then
+    LAST_PROBE_REASON="truth probe returned HTTP $code (expected 200) for /api/features/truth"
+    return 1
+  fi
+  return 0
+}
+
+# probe_feature_contract <expected_head>: the fail-closed release contract for
+# a control-plane upgrade/rollback. Both release-bound endpoints must agree
+# with the head shipped by the active release and the truth purity report must
+# be clean. Sets LAST_PROBE_REASON on the first mismatch; the caller's retry
+# loop and automatic rollback handle the rest.
+probe_feature_contract() {
+  local expected_head=$1
+  [[ "$expected_head" =~ ^[0-9a-f]{40}$ ]] || {
+    LAST_PROBE_REASON="feature contract: expected head is not 40 lowercase hex"
+    return 1
+  }
+  local base=${serve_url%/}
+  local features_url="$base/api/features"
+  local truth_url="$base/api/features/truth"
+  local body_tmp code main_head snap_head purity_clean
+  body_tmp=$(mktemp "${TMPDIR:-/tmp}/spawn-feature-contract.XXXXXX")
+  chmod 0600 "$body_tmp"
+
+  if ! code=$(feature_http_get "$features_url" "$body_tmp"); then
+    LAST_PROBE_REASON="feature contract: GET /api/features transport failed"
+    rm -f -- "$body_tmp"
+    return 1
+  fi
+  if [ "$code" != "200" ]; then
+    LAST_PROBE_REASON="feature contract: GET /api/features returned HTTP $code (expected 200)"
+    rm -f -- "$body_tmp"
+    return 1
+  fi
+  main_head=$(jq -r '.main_landings.head // empty' "$body_tmp" 2>/dev/null) || main_head=""
+  if [ -z "$main_head" ]; then
+    LAST_PROBE_REASON="feature contract: /api/features payload has no main_landings.head or is not valid JSON"
+    rm -f -- "$body_tmp"
+    return 1
+  fi
+  if [ "$main_head" != "$expected_head" ]; then
+    LAST_PROBE_REASON="feature contract: main_landings.head=${main_head:0:12} does not match release head ${expected_head:0:12}"
+    rm -f -- "$body_tmp"
+    return 1
+  fi
+  if ! jq -e '.live_anchor | type == "object"' "$body_tmp" >/dev/null 2>&1; then
+    LAST_PROBE_REASON="feature contract: /api/features live_anchor is missing or not a JSON object"
+    rm -f -- "$body_tmp"
+    return 1
+  fi
+
+  : >"$body_tmp"
+  if ! code=$(feature_http_get "$truth_url" "$body_tmp"); then
+    LAST_PROBE_REASON="feature contract: GET /api/features/truth transport failed"
+    rm -f -- "$body_tmp"
+    return 1
+  fi
+  if [ "$code" != "200" ]; then
+    LAST_PROBE_REASON="feature contract: GET /api/features/truth returned HTTP $code (expected 200)"
+    rm -f -- "$body_tmp"
+    return 1
+  fi
+  snap_head=$(jq -r '.snapshot_head // empty' "$body_tmp" 2>/dev/null) || snap_head=""
+  purity_clean=$(jq -r '.purity.clean // empty' "$body_tmp" 2>/dev/null) || purity_clean=""
+  if [ "$snap_head" != "$expected_head" ]; then
+    LAST_PROBE_REASON="feature contract: truth snapshot_head=${snap_head:0:12} does not match release head ${expected_head:0:12}"
+    rm -f -- "$body_tmp"
+    return 1
+  fi
+  if [ "$purity_clean" != "true" ]; then
+    LAST_PROBE_REASON="feature contract: truth purity.clean is not true (got '${purity_clean:-missing}')"
+    rm -f -- "$body_tmp"
+    return 1
+  fi
+
+  rm -f -- "$body_tmp"
+  say "feature contract verified: /api/features main_landings.head and /api/features/truth snapshot_head are both ${expected_head:0:12}…; purity.clean=true"
+  return 0
+}
+
 unit_list_has() {
   local needle=$1
   shift
@@ -1389,6 +1607,24 @@ probe_role_health() {
         ok=0
       elif [ "$check_gw" -eq 1 ] && ! http_probe "node-gateway" "$gateway_url" "$gateway_expect_codes"; then
         ok=0
+      fi
+      # Watchdog-only optional truth tick (HTTP 200); empty in a self-upgrade run.
+      if [ "$ok" -eq 1 ] && [ -n "${watchdog_truth_url:-}" ] &&
+         ! probe_truth_status "$watchdog_truth_url"; then
+        ok=0
+      fi
+      # Opt-in fail-closed Feature Map contract against the active release head.
+      if [ "$ok" -eq 1 ] && feature_contract_enabled; then
+        local contract_tag contract_head
+        contract_tag=$(link_release_tag "$rsi_dir/current")
+        [ -n "$contract_tag" ] || contract_tag=$version
+        contract_head=$(read_feature_landings_head "$contract_tag")
+        if [ -z "$contract_head" ]; then
+          LAST_PROBE_REASON="feature contract: cannot read a valid 40-hex .head from $rsi_dir/releases/$contract_tag/feature-landings.json"
+          ok=0
+        elif ! probe_feature_contract "$contract_head"; then
+          ok=0
+        fi
       fi
     fi
     if [ "$ok" -eq 1 ] && [ -n "${SPAWN_UPGRADE_HEALTH_CMD:-}" ]; then
@@ -1601,6 +1837,13 @@ perform_rollback() {
     "$started_iso" "$started_ep" 0 0 "$from_tag" "$reason_raw"
   append_upgrade_audit "$actor" "rolled_back" "$target_role" "$from_tag" "$prev_tag" "$reason_raw"
   say "rolled back cleanly to $prev_tag"
+  # Symmetric deploy anchor: the restored prev_tag is now the live control
+  # plane, so record ITS feature-landings head as deploy.finished with a
+  # rollback reason. Best-effort and non-fatal, exactly like the forward path;
+  # the rollback itself has already succeeded and is audited above.
+  if [ "$target_role" = "control-plane" ]; then
+    record_control_plane_deploy_finished "$prev_tag" "rollback $from_tag -> $prev_tag" || true
+  fi
   return 0
 }
 
@@ -1657,43 +1900,60 @@ run_init_db() {
   fi
 }
 
-# After a clean control-plane upgrade, record the release's shipped commit as
-# one successful `deploy.finished` event so the feature map's file-landed
-# capabilities (the release-built feature-landings.json cards) can reach
-# `live` once the upgraded control plane is healthy. The head is read from
-# `<release_dir>/feature-landings.json` (`.head`, validated as exactly 40
-# lowercase hex). This is best-effort bookkeeping: a missing/invalid
-# landings file, an unset SPAWN_DATABASE_URL or a failed `spawn mission
-# deployed` is a clear non-fatal warning. The DSN/environment is never
-# printed (command output passes through the secret redactor).
+# After a clean control-plane transition, record the target release's shipped
+# commit as one successful `deploy.finished` event so the feature map's
+# file-landed capabilities (the release-built feature-landings.json cards) can
+# reach `live` once the upgraded/rolled-back control plane is healthy.
+#
+#   record_control_plane_deploy_finished <target_tag> <reason>
+#
+# Both the forward upgrade (`<version>` with reason `self-upgrade <tag>`) and
+# `perform_rollback` (restoring `prev_tag` with reason
+# `rollback <from_tag> -> <prev_tag>`) call this with the tag that is now live,
+# so the deploy anchor is symmetric and always names the active release's head.
+# The head is read from `<rsi_dir>/releases/<target_tag>/feature-landings.json`
+# (`.head`, validated as exactly 40 lowercase hex) and the release binary used
+# is `<rsi_dir>/releases/<target_tag>/spawn`. This is best-effort bookkeeping:
+# a missing/invalid landings file or symlink, an unset SPAWN_DATABASE_URL or a
+# failed `spawn mission deployed` is a clear non-fatal warning. The DSN and any
+# command output pass through the secret redactor and are never printed raw.
 record_control_plane_deploy_finished() {
   [ "$role" = "control-plane" ] || return 0
-  local release_dir="$rsi_dir/releases/$version"
+  local target_tag=${1:-$version}
+  local reason=${2:-"self-upgrade $target_tag"}
+  validate_release_tag "$target_tag" || {
+    warn "deploy record: invalid target tag '$target_tag'; not recording deploy.finished"
+    return 0
+  }
+  local release_dir="$rsi_dir/releases/$target_tag"
   local landings_file="$release_dir/feature-landings.json"
+  if [ ! -d "$release_dir" ] || [ -L "$release_dir" ]; then
+    warn "deploy record: release directory missing or symlink: $release_dir; not recording deploy.finished"
+    return 0
+  fi
   if [ ! -f "$landings_file" ] || [ -L "$landings_file" ] || [ ! -s "$landings_file" ]; then
-    warn "deploy record: $landings_file is missing or empty; not recording deploy.finished (file-landed capabilities stay implemented until a deploy is recorded)"
+    warn "deploy record: $landings_file is missing, empty or a symlink; not recording deploy.finished for $target_tag (file-landed capabilities stay implemented until a deploy is recorded)"
     return 0
   fi
   local head_sha
   head_sha=$(jq -r '.head // empty' "$landings_file" 2>/dev/null) || head_sha=""
   if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
-    warn "deploy record: feature-landings.json .head is not a 40-character lowercase hex commit (got '${head_sha:0:12}'); not recording deploy.finished"
+    warn "deploy record: feature-landings.json .head is not a 40-character lowercase hex commit (got '${head_sha:0:12}'); not recording deploy.finished for $target_tag"
     return 0
   fi
   if [ -z "${SPAWN_DATABASE_URL:-}" ]; then
-    warn "deploy record: SPAWN_DATABASE_URL is unset in the upgrade environment; not recording deploy.finished for $version at ${head_sha:0:12}… (the feature map keeps file-landed capabilities at implemented with an unverified gap until a deploy is recorded)"
+    warn "deploy record: SPAWN_DATABASE_URL is unset in the upgrade environment; not recording deploy.finished for $target_tag at ${head_sha:0:12}… (the feature map keeps file-landed capabilities at implemented with an unverified gap until a deploy is recorded)"
     return 0
   fi
   local spawn_bin="$release_dir/spawn"
   if [ ! -x "$spawn_bin" ] || [ -L "$spawn_bin" ]; then
-    warn "deploy record: release spawn binary is missing or not executable: $spawn_bin; not recording deploy.finished"
+    warn "deploy record: release spawn binary is missing, not executable or a symlink: $spawn_bin; not recording deploy.finished"
     return 0
   fi
-  local reason="self-upgrade $version"
   local rec_out="" rec_rc=0
   rec_out=$( "$spawn_bin" mission deployed --head "$head_sha" --ok true --by owner --reason "$reason" 2>&1 ) || rec_rc=$?
   if [ "$rec_rc" -ne 0 ]; then
-    warn "deploy record: 'spawn mission deployed' failed (rc=$rec_rc) for $version; deploy.finished was NOT recorded: $(sanitize_text "$rec_out")"
+    warn "deploy record: 'spawn mission deployed' failed (rc=$rec_rc) for $target_tag; deploy.finished was NOT recorded: $(sanitize_text "$rec_out")"
     return 0
   fi
   say "recorded deploy.finished ok=true by=owner head=${head_sha:0:12}… reason=\"$reason\""
@@ -1721,6 +1981,8 @@ parse_self_upgrade_args() {
       --serve-expect-codes) need_val "$@"; serve_expect_codes=$2; shift ;;
       --gateway-url) need_val "$@"; gateway_url=$2; shift ;;
       --gateway-expect-codes) need_val "$@"; gateway_expect_codes=$2; shift ;;
+      --verify-feature-contract) verify_feature_contract=1 ;;
+      --serve-token-file) need_val "$@"; serve_token_file=$2; shift ;;
       --pre-backup-cmd) need_val "$@"; pre_backup_cmd=$2; shift ;;
       --backup-unit) need_val "$@"; backup_unit=$2; shift ;;
       --skip-backup) skip_backup=1 ;;
@@ -1903,9 +2165,13 @@ main() {
     say "upgrade active: role=$role current=$version previous=${prev_for_state:-none} watch_until=$watch_until"
   fi
   # Control-plane only: record the release head as a successful deploy so the
-  # feature map's file-landed capabilities can honestly reach live. Never
-  # fatal: the upgrade itself already succeeded and is audited above.
-  record_control_plane_deploy_finished
+  # feature map's file-landed capabilities can honestly reach live. This runs
+  # only AFTER probe_role_health (including the optional feature contract) has
+  # passed and the active state/audit are written, so a failed gate that
+  # triggers the automatic rollback never records the new tag; the rollback
+  # records prev_tag symmetrically. Never fatal: the upgrade already succeeded
+  # and is audited above.
+  record_control_plane_deploy_finished "$version" "self-upgrade $version"
   exit 0
 }
 

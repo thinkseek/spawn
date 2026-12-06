@@ -3569,6 +3569,7 @@
         "scripts/check-docs.py",
         "scripts/check-runtime-dir.sh",
         "scripts/fleet-build-manifest.sh",
+        "scripts/fleet-rollout.sh",
         "scripts/fleet-sync-node.sh",
         "scripts/maintenance.sh",
         "scripts/release-spawn.sh",
@@ -3576,6 +3577,7 @@
         "scripts/stage.sh",
         "scripts/test-check-docs.sh",
         "scripts/test-fleet-build-manifest.sh",
+        "scripts/test-fleet-rollout.sh",
         "scripts/test-fleet-sync-node.sh",
         "scripts/test-maintenance.sh",
         "scripts/test-release-spawn.sh"

@@ -39,6 +39,13 @@ watchdog_sh=$repo/deploy/upgrade-watchdog.sh
 unit_service=$repo/deploy/systemd/spawn-upgrade-watchdog.service
 unit_timer=$repo/deploy/systemd/spawn-upgrade-watchdog.timer
 
+# Hermetic opt-in: the Feature Map contract gate and the watchdog truth tick
+# are strictly opt-in via flags/env. Strip any ambient values so the legacy
+# scenarios below (which never pass the new flags) stay deterministic and
+# 100% compatible; the new (q)/(r) scenarios set their own explicitly.
+unset SPAWN_UPGRADE_VERIFY_FEATURE_CONTRACT SPAWN_SERVE_TOKEN_FILE SPAWN_SERVE_TOKEN \
+  SPAWN_WATCHDOG_TRUTH_URL SPAWN_WATCHDOG_SERVE_TOKEN_FILE
+
 failures=0
 passed=0
 pass() {
@@ -428,13 +435,119 @@ cat >"$mock_bin/curl" <<'EOF'
 set -euo pipefail
 state_dir=${MOCK_SYSCTL_STATE:?}
 log_file=${MOCK_EVENTS_LOG:?}
+argv_log=${MOCK_CURL_ARGV_LOG:-}
 url=""
+out_file=""
+# The URL is always the last argument the real probes pass; keep that exact
+# convention for the `curl:<url>` event lines the older scenarios assert on.
 for arg in "$@"; do
   url=$arg
 done
+# Record every argv element for token-safety assertions: a bearer token must
+# travel via `curl -K -` stdin config and therefore never appear here.
+if [ -n "$argv_log" ]; then
+  printf '%s\n' "$*" >>"$argv_log"
+fi
+# Parse `-o/--output <file>` so feature probes receive their JSON body in a
+# file exactly like real curl's `-o`; the HTTP code is printed to stdout as
+# the `-w '%{http_code}'` stand-in.
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ] || [ "$prev" = "--output" ]; then
+    out_file=$arg
+    prev=""
+    continue
+  fi
+  case "$arg" in
+    -o | --output) prev=$arg ;;
+    -o*) out_file=${arg#-o} ;;
+  esac
+done
 printf 'curl:%s\n' "$url" >>"$log_file"
+
+# The head the live serve would bind to: the release the restarted serve's
+# unit currently points at (the mock systemctl records the current symlink
+# target per unit), read from that release's feature-landings.json.
+mock_active_tag() {
+  if [ -n "${MOCK_RSI_DIR:-}" ] && [ -f "$state_dir/unitver.spawn-serve.service" ]; then
+    basename "$(cat "$state_dir/unitver.spawn-serve.service")" 2>/dev/null || true
+  fi
+}
+mock_good_head() {
+  local tag h
+  tag=$(mock_active_tag)
+  if [ -n "$tag" ] && [ -f "${MOCK_RSI_DIR:-}/releases/$tag/feature-landings.json" ]; then
+    h=$(jq -r '.head // empty' "$MOCK_RSI_DIR/releases/$tag/feature-landings.json" 2>/dev/null || true)
+    if [[ "$h" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$h"; return 0; fi
+  fi
+  printf '0000000000000000000000000000000000000000'
+}
+# Feature contract scenario knobs (all optional):
+#   feature_bad_mode        ok|main_head_mismatch|truth_head_mismatch|
+#                           purity_dirty|features_503|truth_503|bad_json
+#   feature_bad_on_unitver   only apply the bad mode while spawn-serve's
+#                           recorded unit version basename equals this tag
+#                           (so the post-rollback probe on the prev tag is good).
+feature_mode() {
+  local mode=ok cur_tag bad_tag
+  [ -f "$state_dir/feature_bad_mode" ] && mode=$(cat "$state_dir/feature_bad_mode")
+  if [ -f "$state_dir/feature_bad_on_unitver" ] && [ -f "$state_dir/unitver.spawn-serve.service" ]; then
+    cur_tag=$(mock_active_tag)
+    bad_tag=$(cat "$state_dir/feature_bad_on_unitver")
+    [ "$cur_tag" = "$bad_tag" ] || mode=ok
+  fi
+  printf '%s' "$mode"
+}
+
 code=200
+body=""
 case "$url" in
+  *"/api/features/truth"*)
+    mode=$(feature_mode)
+    head=$(mock_good_head)
+    case "$mode" in
+      truth_503)
+        code=503
+        body='{"error":"mock snapshot truth unavailable","code":"snapshot_truth_unavailable"}'
+        ;;
+      truth_head_mismatch)
+        body=$(jq -cn --arg h "1111111111111111111111111111111111111111" \
+          '{schema_version:1,snapshot_head:$h,registry_sha256:"00",purity:{schema_version:1,clean:true,counts:{},findings:[]}}')
+        ;;
+      purity_dirty)
+        body=$(jq -cn --arg h "$head" \
+          '{schema_version:1,snapshot_head:$h,registry_sha256:"00",purity:{schema_version:1,clean:false,counts:{error:1},findings:[{code:"ghost"}]}}')
+        ;;
+      bad_json)
+        body='{"snapshot_head":'
+        ;;
+      *)
+        body=$(jq -cn --arg h "$head" \
+          '{schema_version:1,snapshot_head:$h,registry_sha256:"00",purity:{schema_version:1,clean:true,counts:{},findings:[]}}')
+        ;;
+    esac
+    ;;
+  *"/api/features"*)
+    mode=$(feature_mode)
+    head=$(mock_good_head)
+    case "$mode" in
+      features_503)
+        code=503
+        body='{"error":"mock feature map unavailable"}'
+        ;;
+      main_head_mismatch)
+        body=$(jq -cn --arg h "2222222222222222222222222222222222222222" --arg good "$head" \
+          '{generated_at_ms:1,live_anchor:{head:$good,ok:true},main_landings:{state:"read",path:"/mock/feature-landings.json",head:$h,cards:3},missions:[]}')
+        ;;
+      bad_json)
+        body='{"main_landings":'
+        ;;
+      *)
+        body=$(jq -cn --arg h "$head" \
+          '{generated_at_ms:1,live_anchor:{head:$h,ok:true},main_landings:{state:"read",path:"/mock/feature-landings.json",head:$h,cards:12},missions:[]}')
+        ;;
+    esac
+    ;;
   *":18096"*)
     if [ -f "$state_dir/gateway_code" ]; then
       code=$(cat "$state_dir/gateway_code")
@@ -458,6 +571,11 @@ case "$url" in
     fi
     ;;
 esac
+if [ -n "$out_file" ]; then
+  printf '%s' "$body" >"$out_file"
+elif [ -n "$body" ]; then
+  printf '%s' "$body"
+fi
 printf '%s' "$code"
 if [ "$code" = "000" ]; then
   exit 7
@@ -562,7 +680,9 @@ seed_initial_v1() {
 
 export MOCK_SYSCTL_STATE="$scratch/sysctl-state"
 export MOCK_EVENTS_LOG="$scratch/events.log"
+export MOCK_CURL_ARGV_LOG="$scratch/curl-argv.log"
 mkdir -p "$MOCK_SYSCTL_STATE"
+: >"$MOCK_CURL_ARGV_LOG"
 
 # -----------------------------------------------------------------------------
 # Scenario (a): SHA256SUMS tampering & fail-closed pre-switch checks
@@ -2692,6 +2812,289 @@ MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p16d" --role control-p
   --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p16d.out" 2>&1 || rc=$?
 check "(p16d) then its owner stops it cleanly; a full retry (got $rc) leaves it stopped and removes the record" \
   bash -c '[ "$1" -eq 0 ] && ! grep -q "systemctl:restart:spawn-node-gateway" "$2" && [ ! -e "$3/rollback-stopped-units" ]' _ "$rc" "$MOCK_EVENTS_LOG" "$rsi_p16d"
+
+# -----------------------------------------------------------------------------
+# Scenario (q): symmetric deploy.finished recording + fail-closed Feature Map
+# contract probe (self-upgrade.sh --verify-feature-contract / --serve-token-file)
+# -----------------------------------------------------------------------------
+# Distinct valid 40-hex heads per release so the tests can prove WHICH tag's
+# head was recorded and that the contract compares the active release head.
+Q_HEAD_V1=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Q_HEAD_V2=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+Q_HEAD_BAD=cccccccccccccccccccccccccccccccccccccccc
+Q_DSN_CANARY='postgres://qowner:CANARY_Q_DSN_PW_7f3a@db.q.internal:5432/spawn?sslmode=disable'
+Q_TOKEN_CANARY='CANARY_Q_SERVE_TOKEN_0123456789abcdef'
+Q_INLINE_TOKEN='CANARY_Q_INLINE_TOKEN_fedcba9876543210'
+
+# add_feature_landings <release-dir> <40-hex head>: ship a release-bound
+# feature-landings.json and rehash SHA256SUMS so verify_release accepts it.
+add_feature_landings() {
+  local rdir=$1 head=$2
+  printf '{"schema_version":1,"head":"%s","cards":[{"id":"q-card"}]}\n' "$head" >"$rdir/feature-landings.json"
+  chmod 0644 "$rdir/feature-landings.json"
+  rehash_release "$rdir"
+}
+
+# A spawn.env-style token file (the real fleet points --serve-token-file at
+# ~/.local/share/spawn-rsi/spawn.env); the probe must extract only the token
+# and never source the file.
+cat >"$scratch/q-spawn.env" <<EOF
+# managed by spawn; test fixture only
+SPAWN_SERVE_TOKEN=$Q_TOKEN_CANARY
+SPAWN_DATABASE_URL=$Q_DSN_CANARY
+SPAWN_OTHER_KEEP=visible
+EOF
+chmod 0600 "$scratch/q-spawn.env"
+printf '%s\n' 'CANARY_Q_RAW_TOKEN_9999' >"$scratch/q-raw.token"
+chmod 0600 "$scratch/q-raw.token"
+
+# (q0) Unit-level token loading: env-file extraction, raw-file fallback, and
+# inline precedence — without sourcing the credential file.
+check "(q0) load_serve_token parses spawn.env, raw file, and inline precedence" \
+  bash -c '
+    set -euo pipefail
+    # shellcheck source=deploy/self-upgrade.sh
+    . "$1/deploy/self-upgrade.sh"
+    serve_token=""
+    serve_token_file="$2/q-spawn.env"
+    [ "$(load_serve_token)" = "'"$Q_TOKEN_CANARY"'" ]
+    serve_token_file="$2/q-raw.token"
+    [ "$(load_serve_token)" = "CANARY_Q_RAW_TOKEN_9999" ]
+    serve_token="'"$Q_INLINE_TOKEN"'"
+    serve_token_file="$2/q-spawn.env"
+    [ "$(load_serve_token)" = "'"$Q_INLINE_TOKEN"'" ]
+    feature_contract_enabled
+  ' _ "$repo" "$scratch"
+
+# (q1) Positive contract PASS with the flag + token file + DSN: upgrade exits 0,
+# the v2 head is recorded as deploy.finished exactly once AFTER the contract
+# curls, no rollback, and the token never reaches argv or any artifact.
+rsi_q1="$scratch/rsi-q1"
+seed_initial_v1 "$rsi_q1" "control-plane"
+add_feature_landings "$rsi_q1/releases/v1" "$Q_HEAD_V1"
+make_release "$rsi_q1" "v2" "control-plane" "dir"
+add_feature_landings "$rsi_q1/releases/v2" "$Q_HEAD_V2"
+export MOCK_RSI_DIR="$rsi_q1"
+rm -f "$MOCK_SYSCTL_STATE"/*
+: >"$MOCK_EVENTS_LOG"
+: >"$MOCK_CURL_ARGV_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=8000 \
+SPAWN_DATABASE_URL="$Q_DSN_CANARY" \
+  bash "$upgrade_sh" --rsi-dir "$rsi_q1" --role control-plane --version v2 \
+  --verify-feature-contract --serve-token-file "$scratch/q-spawn.env" \
+  --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+  >"$scratch/q1.out" 2>"$scratch/q1.err" || rc=$?
+check "(q1) feature contract PASS upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(q1) current -> releases/v2 and state active" \
+  bash -c '[ "$(readlink "$1/current")" = "releases/v2" ] && jq -e ".status==\"active\" and .current_version==\"v2\"" "$1/upgrade-state.json" >/dev/null' _ "$rsi_q1"
+check "(q1) contract verified line printed" grep -q "feature contract verified" "$scratch/q1.out"
+check "(q1) both contract endpoints were fetched" \
+  bash -c 'grep -qx "curl:http://127.0.0.1:8787/api/features" "$1" && grep -qx "curl:http://127.0.0.1:8787/api/features/truth" "$1"' _ "$MOCK_EVENTS_LOG"
+check "(q1) v2 deploy.finished recorded with v2 head and self-upgrade reason" \
+  grep -Fqx "spawn:v2:mission deployed --head $Q_HEAD_V2 --ok true --by owner --reason self-upgrade v2" "$MOCK_EVENTS_LOG"
+check "(q1) contract truth curl precedes the v2 deploy record" \
+  bash -c 'awk "/^curl:http:\/\/127.0.0.1:8787\/api\/features\/truth$/{t=NR} /^spawn:v2:mission deployed/{d=NR} END{exit !(t && d && t < d)}" "$1"' _ "$MOCK_EVENTS_LOG"
+check "(q1) successful contract upgrade performed no rollback stop" \
+  bash -c '! grep -q "^systemctl:stop:" "$1"' _ "$MOCK_EVENTS_LOG"
+check "(q1) bearer token never appears in curl argv (stdin -K transport)" \
+  bash -c '! grep -q "'"$Q_TOKEN_CANARY"'" "$1"' _ "$MOCK_CURL_ARGV_LOG"
+check "(q1) token and DSN leak nowhere in output/state/audit/events/argv" \
+  bash -c '! grep -qE "'"$Q_TOKEN_CANARY"'|CANARY_Q_DSN_PW_7f3a" "$1" "$2" "$3/upgrade-state.json" "$3/upgrade-audit.jsonl" "$4" "$5"' \
+    _ "$scratch/q1.out" "$scratch/q1.err" "$rsi_q1" "$MOCK_EVENTS_LOG" "$MOCK_CURL_ARGV_LOG"
+
+# q_negative <name> <new-tag> <bad-mode> <assert-reason-grep>: a contract
+# failure on the NEW tag must fail the probe, auto-roll back to v1 (whose
+# contract is good via tag-scoped mock), record the V1 head with a rollback
+# reason, and NEVER record the failed new tag.
+q_negative() {
+  local name=$1 newtag=$2 badmode=$3 reason_pat=$4
+  local rsi="$scratch/rsi-$name"
+  seed_initial_v1 "$rsi" "control-plane"
+  add_feature_landings "$rsi/releases/v1" "$Q_HEAD_V1"
+  make_release "$rsi" "$newtag" "control-plane" "dir"
+  add_feature_landings "$rsi/releases/$newtag" "$Q_HEAD_BAD"
+  export MOCK_RSI_DIR="$rsi"
+  rm -f "$MOCK_SYSCTL_STATE"/*
+  : >"$MOCK_EVENTS_LOG"
+  : >"$MOCK_CURL_ARGV_LOG"
+  echo "$newtag" >"$MOCK_SYSCTL_STATE/feature_bad_on_unitver"
+  echo "$badmode" >"$MOCK_SYSCTL_STATE/feature_bad_mode"
+  local qrc=0
+  SPAWN_UPGRADE_NOW_EPOCH=8100 \
+  SPAWN_DATABASE_URL="$Q_DSN_CANARY" \
+    bash "$upgrade_sh" --rsi-dir "$rsi" --role control-plane --version "$newtag" \
+    --verify-feature-contract --serve-token-file "$scratch/q-spawn.env" \
+    --probe-retries 1 --probe-interval 0 \
+    --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+    >"$scratch/$name.out" 2>"$scratch/$name.err" || qrc=$?
+  check "($name) contract $badmode triggers automatic rollback exit 3 (got $qrc)" [ "$qrc" -eq 3 ]
+  check "($name) current restored to releases/v1" [ "$(readlink "$rsi/current")" = "releases/v1" ]
+  check "($name) state rolled_back from $newtag to v1" \
+    jq_ok '.status == "rolled_back" and .current_version == "v1" and .rolled_back_from == "'"$newtag"'"' "$rsi/upgrade-state.json"
+  check "($name) failure reason '$reason_pat' reaches state and stderr" \
+    bash -c 'jq -e --arg p "$1" ".reason | contains(\$p)" "$2/upgrade-state.json" >/dev/null && grep -q "$1" "$3"' _ "$reason_pat" "$rsi" "$scratch/$name.err"
+  check "($name) rollback records prev_tag v1 head with rollback reason" \
+    grep -Fqx "spawn:v1:mission deployed --head $Q_HEAD_V1 --ok true --by owner --reason rollback $newtag -> v1" "$MOCK_EVENTS_LOG"
+  check "($name) failed new tag $newtag NEVER recorded deploy.finished" \
+    bash -c '! grep -q "spawn:'"$newtag"':mission deployed" "$1"' _ "$MOCK_EVENTS_LOG"
+  check "($name) bad contract curl for $newtag precedes the v1 rollback record" \
+    bash -c 'awk -v t="'"$newtag"'" "/api\/features/{f=NR} /spawn:v1:mission deployed/{d=NR} END{exit !(f && d && f < d)}" "$1"' _ "$MOCK_EVENTS_LOG"
+  check "($name) token/DSN do not leak" \
+    bash -c '! grep -qE "'"$Q_TOKEN_CANARY"'|CANARY_Q_DSN_PW_7f3a" "$1" "$2" "$3/upgrade-state.json" "$3/upgrade-audit.jsonl" "$4" "$5"' \
+      _ "$scratch/$name.out" "$scratch/$name.err" "$rsi" "$MOCK_EVENTS_LOG" "$MOCK_CURL_ARGV_LOG"
+  rm -f "$MOCK_SYSCTL_STATE/feature_bad_on_unitver" "$MOCK_SYSCTL_STATE/feature_bad_mode"
+}
+q_negative q2-purity "v3-dirty" "purity_dirty" "purity.clean is not true"
+q_negative q3-head "v3-headbad" "truth_head_mismatch" "snapshot_head"
+q_negative q4-503 "v3-truth503" "truth_503" "returned HTTP 503"
+
+# (q5) The contract gate is enabled by an inline SPAWN_SERVE_TOKEN alone (no
+# flag, no token file): a good contract still passes with 0 rollback and the
+# inline token stays out of argv/artifacts.
+rsi_q5="$scratch/rsi-q5"
+seed_initial_v1 "$rsi_q5" "control-plane"
+add_feature_landings "$rsi_q5/releases/v1" "$Q_HEAD_V1"
+make_release "$rsi_q5" "v2" "control-plane" "dir"
+add_feature_landings "$rsi_q5/releases/v2" "$Q_HEAD_V2"
+export MOCK_RSI_DIR="$rsi_q5"
+rm -f "$MOCK_SYSCTL_STATE"/*
+: >"$MOCK_EVENTS_LOG"
+: >"$MOCK_CURL_ARGV_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=8200 \
+SPAWN_SERVE_TOKEN="$Q_INLINE_TOKEN" \
+  bash "$upgrade_sh" --rsi-dir "$rsi_q5" --role control-plane --version v2 \
+  --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+  >"$scratch/q5.out" 2>"$scratch/q5.err" || rc=$?
+check "(q5) inline SPAWN_SERVE_TOKEN alone enables contract PASS exit 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(q5) contract verified with token-env enablement" grep -q "feature contract verified" "$scratch/q5.out"
+check "(q5) inline token absent from curl argv and all artifacts" \
+  bash -c '! grep -q "'"$Q_INLINE_TOKEN"'" "$1" "$2" "$3/upgrade-state.json" "$3/upgrade-audit.jsonl" "$4" "$5"' \
+    _ "$scratch/q5.out" "$scratch/q5.err" "$rsi_q5" "$MOCK_EVENTS_LOG" "$MOCK_CURL_ARGV_LOG"
+
+# (q6) Explicit manual --rollback records the RESTORED prev_tag's head with a
+# `rollback <from> -> <prev>` reason (the symmetric recording requirement).
+rsi_q6="$scratch/rsi-q6"
+seed_initial_v1 "$rsi_q6" "control-plane"
+add_feature_landings "$rsi_q6/releases/v1" "$Q_HEAD_V1"
+make_release "$rsi_q6" "v2" "control-plane" "dir"
+add_feature_landings "$rsi_q6/releases/v2" "$Q_HEAD_V2"
+export MOCK_RSI_DIR="$rsi_q6"
+rm -f "$MOCK_SYSCTL_STATE"/*
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=8300 \
+SPAWN_DATABASE_URL="$Q_DSN_CANARY" \
+  bash "$upgrade_sh" --rsi-dir "$rsi_q6" --role control-plane --version v2 \
+  --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/q6-up.out" 2>&1 || rc=$?
+check "(q6) baseline v1->v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(q6) forward upgrade recorded v2 head" \
+  grep -Fq "spawn:v2:mission deployed --head $Q_HEAD_V2" "$MOCK_EVENTS_LOG"
+: >"$MOCK_EVENTS_LOG"
+: >"$MOCK_CURL_ARGV_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=8320 \
+SPAWN_DATABASE_URL="$Q_DSN_CANARY" \
+  bash "$upgrade_sh" --rsi-dir "$rsi_q6" --role control-plane --rollback \
+  --reason "q6 symmetric rollback drill" \
+  --verify-feature-contract --serve-token-file "$scratch/q-spawn.env" \
+  --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+  >"$scratch/q6-rb.out" 2>"$scratch/q6-rb.err" || rc=$?
+check "(q6) manual rollback with contract PASS exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(q6) current restored to releases/v1, status rolled_back" \
+  bash -c '[ "$(readlink "$1/current")" = "releases/v1" ] && jq -e ".status==\"rolled_back\" and .current_version==\"v1\" and .rolled_back_from==\"v2\"" "$1/upgrade-state.json" >/dev/null' _ "$rsi_q6"
+check "(q6) manual rollback records prev_tag v1 head with rollback reason" \
+  grep -Fqx "spawn:v1:mission deployed --head $Q_HEAD_V1 --ok true --by owner --reason rollback v2 -> v1" "$MOCK_EVENTS_LOG"
+check "(q6) rollback contract fetched both endpoints against v1" \
+  bash -c 'grep -qx "curl:http://127.0.0.1:8787/api/features" "$1" && grep -qx "curl:http://127.0.0.1:8787/api/features/truth" "$1"' _ "$MOCK_EVENTS_LOG"
+
+# -----------------------------------------------------------------------------
+# Scenario (r): upgrade-watchdog.sh --truth-url / --serve-token-file tick
+# verification of /api/features/truth (HTTP 200), env overrides, and a
+# truth-503 threshold rollback whose post-rollback truth probe is healthy.
+# -----------------------------------------------------------------------------
+R_TOKEN_CANARY='CANARY_R_WD_TOKEN_abc123'
+printf '%s\n' "$R_TOKEN_CANARY" >"$scratch/r-wd.token"
+chmod 0600 "$scratch/r-wd.token"
+rsi_r="$scratch/rsi-r"
+seed_initial_v1 "$rsi_r" "control-plane"
+add_feature_landings "$rsi_r/releases/v1" "$Q_HEAD_V1"
+make_release "$rsi_r" "v2" "control-plane" "dir"
+add_feature_landings "$rsi_r/releases/v2" "$Q_HEAD_V2"
+export MOCK_RSI_DIR="$rsi_r"
+rm -f "$MOCK_SYSCTL_STATE"/*
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=9000 \
+  bash "$upgrade_sh" --rsi-dir "$rsi_r" --role control-plane --version v2 \
+  --watch-window-secs 600 --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/r0.out" 2>&1 || rc=$?
+check "(r0) watchdog-truth baseline v1->v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+
+# (r1) Healthy tick with explicit flags + raw token file.
+: >"$MOCK_EVENTS_LOG"
+: >"$MOCK_CURL_ARGV_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=9100 \
+  bash "$watchdog_sh" --rsi-dir "$rsi_r" --failure-threshold 3 \
+  --truth-url "http://127.0.0.1:8787/api/features/truth" \
+  --serve-token-file "$scratch/r-wd.token" \
+  --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+  >"$scratch/r1.out" 2>"$scratch/r1.err" || rc=$?
+check "(r1) watchdog truth HTTP 200 tick exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(r1) state stays active with zero failures at v2" \
+  jq_ok '.status == "active" and .consecutive_failures == 0 and .current_version == "v2"' "$rsi_r/upgrade-state.json"
+check "(r1) truth endpoint probed over HTTP" grep -qx "curl:http://127.0.0.1:8787/api/features/truth" "$MOCK_EVENTS_LOG"
+check "(r1) watchdog token never in curl argv" \
+  bash -c '! grep -q "'"$R_TOKEN_CANARY"'" "$1"' _ "$MOCK_CURL_ARGV_LOG"
+check "(r1) watchdog token leaks nowhere in output/state/audit/events" \
+  bash -c '! grep -q "'"$R_TOKEN_CANARY"'" "$1" "$2" "$3/upgrade-state.json" "$3/upgrade-audit.jsonl" "$4"' \
+    _ "$scratch/r1.out" "$scratch/r1.err" "$rsi_r" "$MOCK_EVENTS_LOG"
+
+# (r1b) The same via SPAWN_WATCHDOG_TRUTH_URL + SPAWN_WATCHDOG_SERVE_TOKEN_FILE.
+: >"$MOCK_EVENTS_LOG"
+: >"$MOCK_CURL_ARGV_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=9150 \
+SPAWN_WATCHDOG_TRUTH_URL="http://127.0.0.1:8787/api/features/truth" \
+SPAWN_WATCHDOG_SERVE_TOKEN_FILE="$scratch/r-wd.token" \
+  bash "$watchdog_sh" --rsi-dir "$rsi_r" --failure-threshold 3 \
+  --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+  >"$scratch/r1b.out" 2>"$scratch/r1b.err" || rc=$?
+check "(r1b) watchdog truth env overrides tick exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(r1b) truth endpoint probed via env URL" grep -qx "curl:http://127.0.0.1:8787/api/features/truth" "$MOCK_EVENTS_LOG"
+check "(r1b) env-file token never in argv or output" \
+  bash -c '! grep -q "'"$R_TOKEN_CANARY"'" "$1" "$2" "$3"' _ "$MOCK_CURL_ARGV_LOG" "$scratch/r1b.out" "$scratch/r1b.err"
+
+# (r2) Truth 503 for the v2 unit at threshold 1 -> watchdog rolls back to v1;
+# the tag-scoped mock answers truth 200 once the serve is back on v1, so the
+# rollback verification succeeds and the watchdog exits 0.
+echo "v2" >"$MOCK_SYSCTL_STATE/feature_bad_on_unitver"
+echo "truth_503" >"$MOCK_SYSCTL_STATE/feature_bad_mode"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=9200 \
+  bash "$watchdog_sh" --rsi-dir "$rsi_r" --failure-threshold 1 \
+  --truth-url "http://127.0.0.1:8787/api/features/truth" \
+  --serve-token-file "$scratch/r-wd.token" \
+  --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+  >"$scratch/r2.out" 2>"$scratch/r2.err" || rc=$?
+check "(r2) truth 503 threshold rollback watchdog exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(r2) watchdog rolled current back to releases/v1" [ "$(readlink "$rsi_r/current")" = "releases/v1" ]
+check "(r2) state rolled_back v2 -> v1" \
+  jq_ok '.status == "rolled_back" and .current_version == "v1" and .rolled_back_from == "v2"' "$rsi_r/upgrade-state.json"
+check "(r2) audit records watchdog rolled_back" \
+  bash -c 'grep -q "\"actor\":\"watchdog\",\"event\":\"rolled_back\"" "$1/upgrade-audit.jsonl"' _ "$rsi_r"
+check "(r2) truth probe saw the 503 on v2 and the healthy 200 after rollback" \
+  bash -c 'grep -c "curl:http://127.0.0.1:8787/api/features/truth" "$1" | grep -q "^[2-9]$"' _ "$MOCK_EVENTS_LOG"
+rm -f "$MOCK_SYSCTL_STATE/feature_bad_on_unitver" "$MOCK_SYSCTL_STATE/feature_bad_mode"
 
 echo "test-self-upgrade: $passed passed, $failures failed"
 [ "$failures" -eq 0 ]
