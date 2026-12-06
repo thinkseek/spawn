@@ -558,6 +558,101 @@ fn budget_rejects_zero_and_negative_amounts() {
     ));
 }
 
+/// #489: the `DailyBudgetNotPositive` doc must match the actual classification
+/// at the IEEE-754 boundaries. Negative zero is sign-negative and is rejected
+/// by the earlier sign pass as `NegativeBudget`; positive zero is the
+/// `DailyBudgetNotPositive` arm. The largest finite budget and the smallest
+/// positive subnormal (`f64::from_bits(1)`) are both strictly positive and
+/// must be admitted (with zero spend/estimate for the subnormal so the
+/// budget-exceeded fold does not dominate).
+#[test]
+fn budget_extreme_boundaries_and_negative_zero_classification() {
+    let proposal = proposal(distinct_children(1, LeaseMode::Shared));
+
+    // Positive zero reaches DailyBudgetNotPositive and carries the value.
+    let mut zero_ctx = context();
+    zero_ctx.daily_budget_usd = 0.0;
+    assert!(matches!(
+        admit_split(&zero_ctx, &proposal),
+        Err(SplitRejection::DailyBudgetNotPositive { budget_usd })
+            if budget_usd.to_bits() == 0.0_f64.to_bits()
+    ));
+
+    // Negative zero is caught by the sign pass FIRST as NegativeBudget, not
+    // as DailyBudgetNotPositive (the doc used to claim `-0.0` belonged here).
+    let mut neg_zero_ctx = context();
+    neg_zero_ctx.daily_budget_usd = -0.0;
+    assert!(matches!(
+        admit_split(&neg_zero_ctx, &proposal),
+        Err(SplitRejection::NegativeBudget {
+            field: BudgetField::DailyBudget
+        })
+    ));
+
+    // f64::MAX is a finite, strictly positive budget: a normal small spend
+    // and estimate fit, so admission succeeds (the overflow-exceeded path is
+    // covered separately by budget_addition_overflow_is_an_exceeded_budget).
+    let mut max_ctx = context();
+    max_ctx.daily_budget_usd = f64::MAX;
+    let admitted = admit_ok(&max_ctx, &proposal);
+    assert_eq!(admitted.next_depth, 1);
+
+    // The smallest positive subnormal is > +0.0 and not sign-negative, so it
+    // is a valid (tiny) budget when spend and estimate are both zero.
+    let subnormal = f64::from_bits(1);
+    assert!(subnormal > 0.0 && subnormal.is_sign_positive() && subnormal.is_finite());
+    let mut tiny_ctx = context();
+    tiny_ctx.daily_budget_usd = subnormal;
+    tiny_ctx.daily_spend_usd = 0.0;
+    let zero_cost = SplitProposal {
+        estimated_cost_usd: 0.0,
+        ..proposal
+    };
+    let admitted = admit_ok(&tiny_ctx, &zero_cost);
+    assert_eq!(
+        admitted.projected_daily_spend_usd.to_bits(),
+        0.0_f64.to_bits()
+    );
+
+    // The same subnormal budget with any normal positive spend exceeds it
+    // via the exact comparison (1.0 is far larger than the smallest subnormal).
+    let mut tiny_spend_ctx = context();
+    tiny_spend_ctx.daily_budget_usd = subnormal;
+    tiny_spend_ctx.daily_spend_usd = 1.0;
+    assert!(matches!(
+        admit_split(&tiny_spend_ctx, &zero_cost),
+        Err(SplitRejection::BudgetExceeded { .. })
+    ));
+}
+
+/// #489 R2 (Grok verification): the exact extreme triple — budget and spend
+/// both `f64::MAX`, estimated cost the smallest positive subnormal
+/// (`f64::from_bits(1)`) — must still be rejected as `BudgetExceeded`.
+/// The rounded sum `f64::MAX + subnormal` rounds back to `f64::MAX`, so a
+/// plain `sum > budget` comparison would miss the overage; Knuth's TwoSum
+/// error transformation in `exact_sum_exceeds` recovers the positive
+/// rounding error and flags it. This pins the subnormal-at-MAX boundary the
+/// R1 `f64::MAX`/`from_bits(1)` cases did not combine.
+#[test]
+fn budget_max_spend_plus_smallest_subnormal_estimate_is_exceeded_exactly() {
+    let subnormal = f64::from_bits(1);
+    // The IEEE-754 rounding the contract relies on: MAX + 2^-1074 == MAX.
+    assert_eq!((f64::MAX + subnormal).to_bits(), f64::MAX.to_bits());
+    assert!(subnormal > 0.0 && subnormal.is_sign_positive() && subnormal.is_finite());
+
+    let mut ctx = context();
+    ctx.daily_budget_usd = f64::MAX;
+    ctx.daily_spend_usd = f64::MAX;
+    let proposal = SplitProposal {
+        estimated_cost_usd: subnormal,
+        ..proposal(distinct_children(1, LeaseMode::Shared))
+    };
+    assert!(matches!(
+        admit_split(&ctx, &proposal),
+        Err(SplitRejection::BudgetExceeded { .. })
+    ));
+}
+
 #[test]
 fn every_non_finite_budget_value_fails_closed() {
     let proposal = proposal(distinct_children(1, LeaseMode::Shared));

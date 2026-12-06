@@ -378,6 +378,30 @@ mod tests {
         assert!(missing.contains("--id is required"), "{missing}");
     }
 
+    /// #461 snapshot of the QA438 live-matrix recipe: the PostgreSQL port is
+    /// a shell variable (`${PORT}`), not a hard-coded placeholder, and the
+    /// `spawn init-db` migration prerequisite is named. The human copy lives
+    /// in the recipe comment above [`LiveLedger`]; this constant is the
+    /// contract the gate pins.
+    const QA438_LIVE_RECIPE: &str = "export SPAWN_DATABASE_URL=postgres://127.0.0.1:${PORT}/qa438cli\nspawn init-db\ncargo test -p spawn-cli --bin spawn qa438_live_cli -- --ignored --test-threads=1";
+
+    #[test]
+    fn qa438_recipe_uses_shell_port_variable_and_init_db() {
+        assert!(
+            !QA438_LIVE_RECIPE.contains("<port>"),
+            "the recipe must not keep a literal port placeholder"
+        );
+        assert!(
+            QA438_LIVE_RECIPE.contains("${PORT}"),
+            "the recipe must parameterize the port with a shell variable"
+        );
+        assert!(
+            QA438_LIVE_RECIPE.contains("spawn init-db"),
+            "the recipe must mention the `spawn init-db` migration prerequisite"
+        );
+        assert!(QA438_LIVE_RECIPE.contains("qa438cli"));
+    }
+
     // ---- Live PostgreSQL matrix against the migrated qa438cli install DB. ----
     //
     // These two tests are the independent QA438 acceptance matrix (commit
@@ -388,10 +412,14 @@ mod tests {
     // that scenario provides only SPAWN_TEST_DATABASE_URL (its fresh
     // `check_tests_*` database) and runs the whole workspace in parallel, so
     // the matrix cannot satisfy its provisioning contract there. Run the
-    // matrix explicitly with a migrated database:
+    // matrix explicitly with a migrated database. Provision and migrate the
+    // QA438 database first with `spawn init-db` (it reads the same
+    // SPAWN_DATABASE_URL); PORT is a shell variable for the local/ephemeral
+    // PostgreSQL port rather than a hard-coded placeholder:
     //
-    //   SPAWN_DATABASE_URL=postgres://127.0.0.1:<port>/qa438cli \
-    //     cargo test -p spawn-cli --bin spawn qa438_live_cli \
+    //   export SPAWN_DATABASE_URL=postgres://127.0.0.1:${PORT}/qa438cli
+    //   spawn init-db
+    //   cargo test -p spawn-cli --bin spawn qa438_live_cli \
     //     -- --ignored --test-threads=1
     //
     // Each live test mints a unique session/key namespace from the nanosecond

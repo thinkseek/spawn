@@ -825,7 +825,11 @@ fn glued_credential_colon_ok(
 /// scanned to EOF from every `://` and was O(N^2) on repeats such as
 /// `"https://u:p@h.test/,".repeat(5_000)`. A comma is deliberately NOT a
 /// stop: it is legal inside userinfo (`https://u:p,word@x-token:8443/path`),
-/// and the next-`://` break still keeps repeated-URL spans disjoint. Balanced
+/// and the next-`://` break still keeps repeated-URL spans disjoint. A
+/// closing backtick IS a stop: a Markdown/shell-quoted URL
+/// (`` `https://example.test`,@X-Db-Password:54321 ``) must end at the
+/// backtick so the comma-`@` glued header after it is not read as this
+/// authority's `host:port` (#555/#463.2). Balanced
 /// bracket pairs inside the span are consumed rather than treated as stops:
 /// an already-redacted userinfo password is the `[redacted]` marker, whose
 /// closing `]` must not truncate the scan before the `@` (otherwise
@@ -855,7 +859,7 @@ fn authority_host_start_at(bytes: &[u8], at: usize) -> Option<usize> {
         if byte.is_ascii_whitespace()
             || matches!(
                 byte,
-                b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b';' | b'}' | b')' | b']'
+                b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b'`' | b';' | b'}' | b')' | b']'
             )
             || bytes[url_end..].starts_with(b"://")
         {
@@ -1392,7 +1396,20 @@ fn scan_auth_param_end(bytes: &[u8], pos: usize, opening_quote: Option<u8>) -> u
             while scan + k < bytes.len() && bytes[scan + k] == b'\\' {
                 k += 1;
             }
-            if bytes.get(scan + k) != Some(&b'"') {
+            let after_run = bytes.get(scan + k).copied();
+            // A double-quoted shell line continuation is an ODD run of
+            // backslashes immediately followed by LF (`…left\<newline>…`):
+            // the final backslash escapes the newline, so the credential
+            // continues on the next physical line. Consume the run and the
+            // LF and keep scanning so the tail secret is covered by the same
+            // span (#555/#463.1). An even run pairs the backslashes and the
+            // LF is a real line end, which the top-of-loop newline check
+            // stops at before this point.
+            if after_run == Some(b'\n') && k % 2 == 1 {
+                scan += k + 1;
+                continue;
+            }
+            if after_run != Some(b'"') {
                 // The backslash run is not followed by a quote: skip it.
                 scan += k;
                 continue;
@@ -1563,6 +1580,47 @@ fn scheme_carrying_span(
     (start, end)
 }
 
+/// End of the authority-ish token starting just after a `scheme://` in the
+/// [`userinfo`] pass. The scan is bounded to ONE URL/list segment so a
+/// comma-separated list of authenticated URLs cannot collapse into one span
+/// and the per-`://` scans over a long URL list stay linear (#555/#459).
+///
+/// Boundaries:
+/// - Hard stops always: ASCII whitespace, the quote/URL terminators
+///   (`? # " ' < >`), a closing backtick (a Markdown/shell-quoted URL such
+///   as `` `https://…` ``), and the start of the next `://`.
+/// - Soft list/wrapper separators `, ; } ) ]` stop the scan only ONCE the
+///   userinfo `@` has been consumed (we are past `user:pass@` in the
+///   host/path or at a list delimiter). Before that `@` the same bytes are
+///   legal inside the userinfo (RFC 3986 sub-delims and an escaped marker),
+///   so `https://u:p,word@x-token:8443/path` and a password holding `]`
+///   still scan to the real last `@` and redact whole. This keeps the R8/R9
+///   comma-in-userinfo contract while the post-`@` comma in
+///   `https://u:p@h.test/,https://u:p@h.test/,` terminates the first URL.
+///
+/// `/` and `@` are never stops: a password may hold both
+/// (`user:p@ss/w@host`), and the last-`@` userinfo test in [`userinfo`]
+/// finds the real userinfo/host boundary.
+fn userinfo_token_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    let mut seen_userinfo_at = false;
+    while end < bytes.len() {
+        let byte = bytes[end];
+        if byte == b'@' {
+            seen_userinfo_at = true;
+        }
+        let hard_stop = byte.is_ascii_whitespace()
+            || matches!(byte, b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b'`')
+            || bytes[end..].starts_with(b"://");
+        let soft_boundary = matches!(byte, b',' | b';' | b'}' | b')' | b']');
+        if hard_stop || (soft_boundary && seen_userinfo_at) {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
 /// `scheme://user:password@host`: the password goes, the user stays. A
 /// password may hold `@` or `/`, so the userinfo runs to the last `@`
 /// before the query or fragment; a `host:port/path@x` (digits up to the
@@ -1574,11 +1632,7 @@ fn userinfo(text: &str) -> String {
     while at < bytes.len() {
         if bytes[at..].starts_with(b"://") {
             let start = at + 3;
-            let end = start
-                + bytes[start..]
-                    .iter()
-                    .take_while(|byte| !byte.is_ascii_whitespace() && !b"?#\"'<>`".contains(byte))
-                    .count();
+            let end = userinfo_token_end(bytes, start);
             let token = &bytes[start..end];
             if let Some(last_at) = token.iter().rposition(|byte| *byte == b'@')
                 && let Some(colon) = token[..last_at].iter().position(|byte| *byte == b':')
@@ -2159,6 +2213,146 @@ mod tests {
             redact("https://example.com/a:b@c"),
             "https://example.com/a:b@c"
         );
+    }
+
+    /// #555/#459: two comma-separated authenticated URLs must stay two
+    /// independently redacted URLs — the scan must not cross the comma and
+    /// the next `://` to the last `@` and collapse the list into one span.
+    #[test]
+    fn userinfo_bounds_comma_separated_authenticated_urls() {
+        let r = REDACTED;
+        let input = "https://u:p@h.test/,https://u:p@h.test/,";
+        assert_eq!(
+            redact(input),
+            format!("https://u:{r}@h.test/,https://u:{r}@h.test/,")
+        );
+
+        // A list with DISTINCT passwords must mask each one separately and
+        // never let the second password survive inside a collapsed span.
+        let distinct = "https://u:secret-one@h1.test/,https://u:secret-two@h2.test/,";
+        let out = redact(distinct);
+        assert!(out.contains("https://u:[redacted]@h1.test/,"));
+        assert!(out.contains("https://u:[redacted]@h2.test/,"));
+        assert!(!out.contains("secret-one"), "first password leaked: {out}");
+        assert!(!out.contains("secret-two"), "second password leaked: {out}");
+        assert_eq!(
+            out.matches(REDACTED).count(),
+            2,
+            "one marker per URL: {out}"
+        );
+    }
+
+    /// #555/#459: bounding at separators must not truncate the legal `@`
+    /// and `/` inside a password (`user:p@ss/w@host`): the last `@` is the
+    /// userinfo/host boundary and the whole embedded password goes.
+    #[test]
+    fn userinfo_keeps_at_and_slash_inside_password_while_bounding() {
+        let r = REDACTED;
+        assert_eq!(
+            redact("https://user:p@ss/w@host.example/x"),
+            format!("https://user:{r}@host.example/x")
+        );
+        // The established `hun@ter2pass` / `hun/ter2pass` shapes stay whole.
+        assert_eq!(
+            redact("psql postgres://spawn:hun@ter2pass@db/spawn"),
+            format!("psql postgres://spawn:{r}@db/spawn")
+        );
+        assert_eq!(
+            redact("psql postgres://spawn:hun/ter2pass@db/spawn"),
+            format!("psql postgres://spawn:{r}@db/spawn")
+        );
+    }
+
+    /// #555/#459: a long list of passwordless URLs must be handled in
+    /// linear time and come back byte-identical. The old unbounded scan
+    /// re-scanned the remaining suffix from every `://` (O(N^2)); the
+    /// bounded token scan makes each scheme's scan local.
+    #[test]
+    fn userinfo_long_passwordless_url_list_is_linear_and_unchanged() {
+        let list = "https://h.test/,".repeat(100_000);
+        let started = std::time::Instant::now();
+        let out = redact(&list);
+        assert_eq!(out, list, "passwordless URL list must be unchanged");
+        assert_eq!(out.matches("://").count(), 100_000);
+        // Generous debug-build bound; the fixed scan is a single linear pass
+        // over ~1.7 MB. A reverted O(N^2) scan would not finish here.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "long URL list took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #555/#463.1: an odd run of backslashes immediately before a LF inside
+    /// an escaped `\"...\"` auth parameter is a double-quoted shell line
+    /// continuation; the scan must consume the `\<newline>` and keep covering
+    /// the secret on the next physical line instead of stopping at the LF.
+    #[test]
+    fn scan_auth_param_end_consumes_odd_backslash_newline_continuation() {
+        // Raw bytes: curl -H "Authorization: Custom proof=\"PASSWORD='left\
+        // suffixSecret'\"" https://example.test
+        let input = "curl -H \"Authorization: Custom proof=\\\"PASSWORD='left\\\
+                     \nsuffixSecret'\\\"\" https://example.test";
+        let out = redact(input);
+        assert!(
+            !out.contains("suffixSecret"),
+            "continuation tail secret must be redacted: {out}"
+        );
+        assert!(
+            !out.contains("PASSWORD='left"),
+            "first-line secret must be redacted: {out}"
+        );
+        assert!(
+            out.contains(REDACTED),
+            "must insert the redaction marker: {out}"
+        );
+        assert!(
+            out.contains("https://example.test"),
+            "the trailing URL must survive: {out}"
+        );
+
+        // Direct helper pin: the span from the `proof` name runs past the
+        // continuation newline to the parameter's own closing escaped quote.
+        let bytes = input.as_bytes();
+        let proof = input.find("proof=").expect("proof param");
+        let end = super::scan_auth_param_end(bytes, proof, None);
+        let span = &input[proof..end];
+        assert!(
+            span.contains('\n') && span.contains("suffixSecret"),
+            "scan must cross the continuation and cover the tail: {span:?}"
+        );
+    }
+
+    /// #555/#463.2: a backtick-quoted URL followed by a comma and a glued
+    /// `@X-Db-Password:54321` must end the authority scan at the backtick;
+    /// the trailing `Name:port` is then a credential header the header pass
+    /// masks, not an authority `host:port` the URL pass owns.
+    #[test]
+    fn authority_scan_respects_backtick_url_boundary() {
+        let input = "`https://example.test`,@X-Db-Password:54321";
+        // The helper itself must report no real authority for the backtick
+        // URL (the scan stops at the closing backtick, before the comma/@).
+        let scheme = input.find("://").expect("scheme") - 3;
+        assert_eq!(
+            super::authority_host_start_at(input.as_bytes(), scheme),
+            None,
+            "backtick URL must not establish an authority host offset"
+        );
+
+        let out = redact(input);
+        assert!(
+            !out.contains("54321"),
+            "the glued password/port value must be masked: {out}"
+        );
+        assert!(
+            out.contains("X-Db-Password:"),
+            "the credential header name must stay: {out}"
+        );
+        assert!(
+            out.contains("`https://example.test`"),
+            "the backtick URL must survive intact: {out}"
+        );
+        assert!(out.contains(REDACTED), "expected a redaction marker: {out}");
     }
 
     #[test]

@@ -48,7 +48,7 @@
 # - the last deploy is not a failure of this main younger than
 #   SPAWN_DEPLOY_RETRY_SECS (default 1800): a failed main is tried again
 #   after that, or as soon as another landing moves main. Its alert stays
-#   open meanwhile (one per occurrence: alerts.rs `deploy_failed`);
+#   open meanwhile (one per occurrence: crates/spawn-cli/src/alerts/operations.rs `deploy_failed`);
 # - the debounce, only while another task of the source's gated missions
 #   is between its report and its landing (`spawn mission landing`'s
 #   judging: reported, accepted or landing; a review mission's task never

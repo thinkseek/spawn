@@ -404,3 +404,22 @@ fn scorecard_api_absent_root_returns_200_window() {
     drop(serve);
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+/// An explicitly EMPTY `SPAWN_WORKSPACE_ROOT=""` is the same fallback
+/// contract as unset: `env_value` filters the empty string to `None`, so the
+/// API answers 200 with the empty-archive window instead of a 500 (the
+/// triage's missing 空串 contract case for #457).
+#[test]
+fn scorecard_api_empty_string_root_returns_200_window() {
+    let schema = TestSchema::new("scorecard_api_empty_string");
+    let _migrated = schema.store();
+    let scratch = scratch_dir("api-empty-string");
+    // `Some(Path::new(""))` makes ServeProcess set the variable to an empty
+    // value (Command::env with an empty OsStr), distinct from leaving it
+    // unset.
+    let mut serve = ServeProcess::start(&schema_url(&schema), Some(Path::new("")), &scratch);
+    let reply = serve.scorecard().expect("scorecard request");
+    assert_degraded_window(&reply, "empty-string SPAWN_WORKSPACE_ROOT");
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&scratch);
+}

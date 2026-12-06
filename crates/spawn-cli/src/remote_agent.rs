@@ -560,17 +560,30 @@ fn job_summary_json(job: &spawn_postgres::RemoteJob) -> Value {
     })
 }
 
-fn run_status(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
-    let mut job_id: Option<String> = None;
-    let mut json_out = false;
+/// Parsed `spawn remote-agent status` flags.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct StatusArgs {
+    pub(crate) job_id: Option<String>,
+    pub(crate) json_out: bool,
+}
+
+pub(crate) fn parse_status_args(args: &[String]) -> Result<StatusArgs, String> {
+    let mut parsed = StatusArgs::default();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--job-id" => job_id = Some(take_flag_value(&mut iter, "--job-id")?),
-            "--json" => json_out = true,
+            "--job-id" => parsed.job_id = Some(take_flag_value(&mut iter, "--job-id")?),
+            "--json" => parsed.json_out = true,
             other => return Err(format!("unknown flag {other:?}\n{USAGE}")),
         }
     }
+    Ok(parsed)
+}
+
+fn run_status(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
+    let parsed = parse_status_args(args)?;
+    let job_id = parsed.job_id;
+    let json_out = parsed.json_out;
     if let Some(id) = job_id {
         let job = store.remote_job(&id).map_err(|error| error.to_string())?;
         let ckpt = store
@@ -1562,11 +1575,57 @@ fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+/// Validate a user-supplied remote job id against the same path-segment
+/// grammar the enqueue path uses ([`is_job_id`]: 1..=128 of
+/// `[A-Za-z0-9._-]`, not `.`/`..`). This is a pure shape check and runs
+/// before the store is opened (#470).
+fn validate_job_id_shape(id: &str) -> Result<(), String> {
+    if is_job_id(id) {
+        Ok(())
+    } else {
+        Err(format!("invalid remote job id {id:?}"))
+    }
+}
+
+/// Pure, store-free pre-dispatch validation for `spawn remote-agent`. It
+/// parses the subcommand flags and checks the `--job-id` shape (and the
+/// required `recover` id's presence) so a malformed invocation fails as a
+/// usage error BEFORE [`crate::open_store`] pays the store-open/connection
+/// cost or touches the database (#470). The subcommand handlers repeat their
+/// own parsing and the recover seam repeats the presence guard for direct
+/// test callers.
+fn preflight_command_args(verb: &str, rest: &[String]) -> Result<(), String> {
+    match verb {
+        "status" => {
+            let args = parse_status_args(rest)?;
+            if let Some(id) = args.job_id.as_deref() {
+                validate_job_id_shape(id)?;
+            }
+            Ok(())
+        }
+        "recover" => {
+            let args = parse_recover_args(rest)?;
+            let id = args
+                .job_id
+                .as_deref()
+                .ok_or_else(|| format!("--job-id is required\n{USAGE}"))?;
+            validate_job_id_shape(id)
+        }
+        // `enqueue` mints its own job id and parses its richer flags in
+        // `run_enqueue` after the store is open.
+        "enqueue" => Ok(()),
+        _ => Err(USAGE.to_string()),
+    }
+}
+
 /// Entrypoint for `spawn remote-agent <enqueue|status|recover>`.
 pub(crate) fn command(args: &[String]) -> Result<i32, String> {
     let Some((verb, rest)) = args.split_first() else {
         return Err(USAGE.to_string());
     };
+    // Flag/shape validation first: a bad `--job-id` or unknown verb must not
+    // open the store (or incur its side effects) before the usage error.
+    preflight_command_args(verb, rest)?;
     let store = open_store()?;
     match verb.as_str() {
         "enqueue" => run_enqueue(&store, rest),
@@ -3952,6 +4011,79 @@ mod tests {
         assert!(args.json_out);
         assert!(super::parse_recover_args(&["--bogus".into()]).is_err());
         assert!(super::parse_recover_args(&["--job-id".into()]).is_err());
+    }
+
+    /// #470: `command()` must validate `--job-id` shape (and the required
+    /// recover id / known verb) BEFORE `open_store()`. These cases return a
+    /// pure usage/format error with no database or store configuration, so
+    /// they are deterministic in the ordinary bin test gate.
+    #[test]
+    fn command_validates_job_id_before_opening_store() {
+        let command_err = |argv: &[&str]| -> String {
+            let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            super::command(&args).expect_err("pre-store validation must reject this invocation")
+        };
+
+        // Malformed job ids (spaces, path separators, dot-segments) are
+        // format errors naming the id.
+        for argv in [
+            &["recover", "--job-id", "bad id!"][..],
+            &["recover", "--job-id", "bad/id"],
+            &["recover", "--job-id", ".."],
+            &["status", "--job-id", "bad id"],
+            &["status", "--job-id", "a/b"],
+        ] {
+            let err = command_err(argv);
+            assert!(
+                err.starts_with("invalid remote job id"),
+                "{argv:?} must fail job-id shape validation before the store: {err}"
+            );
+        }
+
+        // A 129-char id exceeds the path-segment grammar.
+        let too_long = "a".repeat(129);
+        assert!(super::preflight_command_args("recover", &["--job-id".into(), too_long]).is_err());
+
+        // `recover` requires --job-id even before the store opens.
+        let missing = command_err(&["recover"]);
+        assert!(
+            missing.contains("--job-id is required") && missing.contains(super::USAGE),
+            "missing recover id must surface the usage error: {missing}"
+        );
+
+        // An unknown verb is a usage error before the store opens.
+        let unknown = command_err(&["frobnicate"]);
+        assert_eq!(unknown, super::USAGE);
+
+        // Well-formed ids pass the pure preflight (the store-backed dispatch
+        // is covered by the PG ledger tests below).
+        assert!(
+            super::preflight_command_args(
+                "recover",
+                &["--job-id".into(), JOB.into(), "--json".into()]
+            )
+            .is_ok()
+        );
+        assert!(super::preflight_command_args("status", &["--job-id".into(), "j1".into()]).is_ok());
+        assert!(super::preflight_command_args("status", &["--json".into()]).is_ok());
+        assert!(
+            super::preflight_command_args(
+                "enqueue",
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--prompt".into(),
+                    "x".into()
+                ]
+            )
+            .is_ok()
+        );
+        // The extracted status parser keeps its flag grammar.
+        let parsed = super::parse_status_args(&["--job-id".into(), "j1".into(), "--json".into()])
+            .expect("status args");
+        assert_eq!(parsed.job_id.as_deref(), Some("j1"));
+        assert!(parsed.json_out);
+        assert!(super::parse_status_args(&["--bogus".into()]).is_err());
     }
 
     /// R2-2 CLI cell scoping: fleet enqueue inherits the winner's cell with no

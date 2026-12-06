@@ -382,7 +382,7 @@
 # no_room) begins with its version, `{"v":1,`: a gate outlives the
 # integrator that started it (gate v2 step 2), so the one that reads it may
 # be newer. A new key is added, never renamed; a change of meaning is v2,
-# which a reader that knows only v1 refuses as an abort (gate.rs).
+# which a reader that knows only v1 refuses as an abort (crates/spawn-cli/src/gate/mod.rs).
 #
 # The sandbox. Everything the candidate controls runs inside bubblewrap
 # (`bwrap`, required): the build hook, the scenarios and the checks, and
@@ -447,7 +447,7 @@
 #   `lints.workspace = true`, or `lints = { workspace = true }`): one without
 #   it would be linted by nothing.
 #
-# Environment (the integrator passes these and nothing else, gate.rs):
+# Environment (the integrator passes these and nothing else, crates/spawn-cli/src/gate/env.rs):
 #   PATH, HOME, LANG, TMPDIR   as usual
 #   CARGO_HOME, RUSTUP_HOME    when the toolchain is not under $HOME
 #   SPAWN_TEST_DATABASE_URL    the throwaway database the checks may use: a
@@ -455,7 +455,7 @@
 #                              ?host=/dir) or a TCP one, read by
 #                              scripts/pg-url.sh
 #   SPAWN_GATE_JOBS            scenarios run at once; spawn integrate always
-#                              sets it (its share of the cores, gate.rs Cpu);
+#                              sets it (its share of the cores, crates/spawn-cli/src/gate/cpu.rs Cpu);
 #                              by hand: default min(8, half the cores), 1 on
 #                              the shared test server
 #   SPAWN_GATE_HOST_JOBS       the host's scenario budget, all gates together
@@ -577,7 +577,7 @@
 #   {"v":1,"no_room":true,"free_kb":<n>,"min_gb":<n>,"tmpdir":"<dir>"}
 # When that write fails (no room at all), it still exits 5. The integrator
 # records `no_room` from that exit status with that file, or, with no
-# readable file, from its own measure of TMPDIR under the floor (gate.rs). It is no verdict and does not count toward a mission's halt.
+# readable file, from its own measure of TMPDIR under the floor (crates/spawn-cli/src/gate/). It is no verdict and does not count toward a mission's halt.
 # Any other status is an infrastructure failure (no bwrap, a git error, a
 # missing bind directory, a bad SPAWN_GATE_MIN_FREE_GB, a killed gate), which
 # the integrator records as an abort that counts. A gate whose own tree is
@@ -1053,7 +1053,7 @@ verdict() {
 # integrator
 # believes the fact only from its own verdict file with exit 6 (the sandbox
 # never sees that file) and records `host_fault`: retried after a backoff,
-# counted toward no halt (gate.rs `HOST_FAULT_EXIT`).
+# counted toward no halt (crates/spawn-cli/src/gate/mod.rs `HOST_FAULT_EXIT`).
 host_fault() {
     # Base only judges no candidate and writes no verdict file: no
     # verdict, as before (exit 4).
@@ -1085,7 +1085,7 @@ host_fault() {
 # (shared_failed); <failures file> holds those, `FAILED <test>: <message>`,
 # at most 20 of them in the fact. The integrator tells a red main from a
 # host's fault by the failures' classes and the test server's log, and
-# records `source.main_red` (gate.rs `GateFailure::MainRed`).
+# records `source.main_red` (crates/spawn-cli/src/gate/failure.rs `GateFailure::MainRed`).
 main_red() {
     if [ -n "$base_only" ]; then
         echo "| $1 fails on the base twice ($2): main is red on it"
@@ -1154,7 +1154,7 @@ failed_names() {
 # or the host lacks a <prerequisite> it declares ("Preflight"), so the gate
 # states that as the fact and exits 6, no verdict: `{"cannot_judge":true,
 # "scenario","runs"[,"prerequisite"],"base","candidate"}`. Exit 6 is the
-# host-fault exit too; the fact's key says which one this is (gate.rs
+# host-fault exit too; the fact's key says which one this is (crates/spawn-cli/src/gate/failure.rs
 # `cannot_judge`, `host_fault`), and the integrator records the evidence
 # `cannot_judge` for it.
 cannot_judge() {
@@ -1412,7 +1412,7 @@ cache_exposed() {
 # Scenarios at once (see "Parallel runs" below): SPAWN_GATE_JOBS, a whole
 # number from 1. `spawn integrate` always sets it, sharing the host's cores
 # among the gates that can run at once and starting a gate only within
-# them (crates/spawn-cli/src/gate.rs, Cpu; SPAWN_GATE_WORKER_CORES keeps
+# them (crates/spawn-cli/src/gate/cpu.rs, Cpu; SPAWN_GATE_WORKER_CORES keeps
 # cores for the workers). Run by hand without it: min(8, half the cores),
 # or 1 on the shared test server (SPAWN_TEST_DATABASE_URL without a server
 # of the gate's own), whose connections every agent's tests share.
@@ -3619,7 +3619,7 @@ base_job() {
         printf '%s\n' "$first" >"$job/runs"
                 # A base that disagrees with itself (1, then 0) keeps objective 033's
         # statement and exit 4: base_printed exits with that pair below, and
-        # gate.rs records it `host_fault` with evidence `base_disagrees`.
+        # crates/spawn-cli/src/gate/failure.rs records it `host_fault` with evidence `base_disagrees`.
         # Any other harness error on the base is exit 6 with its fact
         # (`host_fault` in base_printed): a base-only host fault that counts
         # toward no halt.
@@ -3711,7 +3711,7 @@ base_printed() {
     abort)
         phase_time base
         # Objective 033: a base that disagrees with itself is stated by the
-        # gate's own pair and exit 4 (gate.rs `base_disagrees`), never by the
+        # gate's own pair and exit 4 (crates/spawn-cli/src/gate/disagree.rs `base_disagrees`), never by the
         # host fact too: one run is one record.
         if [ "$(cat "$1/runs" 2>/dev/null)" = "1, then 0" ]; then
             exit 4

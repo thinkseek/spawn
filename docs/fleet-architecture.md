@@ -3407,7 +3407,8 @@ the tree's own:
   with no room at all, that write may fail, and the gate still exits 5; it
   also prints the fact, and the integrator reads the last JSON line of
   stdout before measuring, so a slot wait keeps its own check. The
-  integrator reads `no_room` from exit 5 together with the fact (`gate.rs`).
+  integrator reads `no_room` from exit 5 together with the fact
+  (`crates/spawn-cli/src/gate/mod.rs`).
   Without a readable fact, it measures the free space itself (`df`), and it
   records `no_room` with its own measurement only when that is under the
   floor. It does this in two cases: the gate exited 5 (it measures the
@@ -3824,7 +3825,8 @@ are per-agent uids or a mount per engine.
      the memory controller, and the sandbox has no user manager at all (the
      owner's ruling, 2026-11-06). Such a scenario exits 6 and says why, with
      its own fact (`{"cannot_judge":true,"scenario","runs"}`): the same exit
-     as a host fault, the key that tells them apart (gate.rs
+     as a host fault, the key that tells them apart
+     (`crates/spawn-cli/src/gate/failure.rs`
      `GateFailure::CannotJudge`). On the base the gate records the result
      `cannot_judge`, once, in the base cache beside solved and unsolved; on
      the candidate a regression that exits 6 is skipped and a task scenario
@@ -3839,7 +3841,7 @@ are per-agent uids or a mount per engine.
      in each scenario's header.
      The gate reports host faults of its own too: exit 6 with its fact in
      the verdict file (`{"host_fault":true,"scenario","on","runs",
-     "reason"}`, gate.rs `HOST_FAULT_EXIT`), for a scenario's harness error
+     "reason"}`, `crates/spawn-cli/src/gate/mod.rs` `HOST_FAULT_EXIT`), for a scenario's harness error
      on the base that is not the disagreement above (its two runs did not
      end 1 and then 0: an exit neither 0 nor 1, or 1 and then something
      else; `on` `base`), and for a check that failed twice on the candidate
@@ -3882,7 +3884,7 @@ are per-agent uids or a mount per engine.
      lines share at least one test (the rule "an unsolved result needs two
      runs that agree", in one gate). The gate states it with its own fact,
      exit 6 (`{"host_fault":true,"scenario","on":"main","runs","failures":
-     [{"test","message"}]}`, gate.rs `GateFailure::MainRed`). A base whose
+     [{"test","message"}]}`, `crates/spawn-cli/src/gate/failure.rs` `GateFailure::MainRed`). A base whose
      second run passes, or whose two runs share no failing test, stays `on`
      `candidate and base`. The integrator believes it only when some shared
      failure is classed the work's (host.rs `classify`), none is a

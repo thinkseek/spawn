@@ -9,7 +9,7 @@
 #                       and disk_min_gb. The gate writes them as a no-room
 #                       fact to its verdict file and exits 5, even when that
 #                       write fails (then the integrator measures). The integrator
-#                       records `no_room` (crates/spawn-cli/src/gate.rs),
+#                       records `no_room` (crates/spawn-cli/src/gate/mod.rs),
 #                       which is no verdict on the candidate and no abort. It
 #                       does not count toward a mission's halt, and it is
 #                       judged again later with a backoff.

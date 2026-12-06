@@ -6,7 +6,7 @@
 # The problem (cc-astra A41; rev-e, sync/review-099-on-322.md; T322 was
 # rejected at 2026-11-13 03:31 on 099.sh, and the same tree was accepted at
 # 03:47: 13.8 gate minutes and a resident's turn lost). The alert step's
-# start (crates/spawn-cli/src/alerts.rs, Monitor::start) reads the missions
+# start (crates/spawn-cli/src/alerts/start.rs, Monitor::start) reads the missions
 # and tasks (the store's MIRROR) first, then the alerts, the history, the
 # observations, the commands and the messages, and only then where the event
 # log stands (CLOCK): its first check reads the records after that. A

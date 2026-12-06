@@ -2410,3 +2410,222 @@ fn autonomy_counts_the_owners_queue_posts_for_the_fleet_only() {
     assert_eq!(mission_1["by_kind"]["owner_decision"], json!(0));
     assert_eq!(mission_1["by_kind"]["steering"], json!(0));
 }
+
+// ---- #457: flag validation precedence (malformed flags before the
+// missing-root contract and before opening the store). ----
+
+#[test]
+fn validate_query_accepts_well_formed_flags_and_rejects_bad_values() {
+    let ok = super::Query {
+        mission: Some("4".to_string()),
+        since: Some("7d".to_string()),
+        until: Some("2026-10-02T00:00:00Z".to_string()),
+    };
+    assert!(super::validate_query(&ok).is_ok());
+
+    for (query, needle) in [
+        (
+            super::Query {
+                mission: Some("nope".to_string()),
+                ..Default::default()
+            },
+            "--mission nope: not a mission id",
+        ),
+        (
+            super::Query {
+                mission: Some("0".to_string()),
+                ..Default::default()
+            },
+            "--mission 0: not a mission id",
+        ),
+        (
+            super::Query {
+                since: Some("not-a-time".to_string()),
+                ..Default::default()
+            },
+            "--since not-a-time: not an RFC 3339",
+        ),
+        (
+            super::Query {
+                until: Some("garbage".to_string()),
+                ..Default::default()
+            },
+            "--until garbage: not an RFC 3339",
+        ),
+    ] {
+        let err =
+            super::validate_query(&query).expect_err("malformed flag must be a Request error");
+        assert!(
+            err.to_string().contains(needle),
+            "expected {needle:?} in {err}"
+        );
+        assert!(
+            matches!(err, Failure::Request(_)),
+            "flag errors are Request, not Record"
+        );
+    }
+}
+
+#[test]
+fn command_reports_malformed_flags_before_missing_workspace_root() {
+    // The precedence contract: a malformed --mission/--since/--until must
+    // surface the flag error before root resolution or open_store, so the
+    // result is the Request error even when SPAWN_WORKSPACE_ROOT is unset
+    // (the ordinary test environment). No env mutation is needed: the
+    // validation call precedes every root/store read in `command`.
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--mission", "abc", "--json"],
+            "--mission abc: not a mission id",
+        ),
+        (&["--mission", "-3"], "--mission -3: not a mission id"),
+        (
+            &["--since", "yesterday"],
+            "--since yesterday: not an RFC 3339",
+        ),
+        (
+            &["--until", "next-week"],
+            "--until next-week: not an RFC 3339",
+        ),
+    ];
+    for (argv, needle) in cases {
+        let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+        let err = super::command(&args).expect_err("malformed flags must fail before root/store");
+        assert!(
+            err.contains(needle),
+            "{argv:?}: expected flag error containing {needle:?}, got {err}"
+        );
+        assert!(
+            !err.contains("SPAWN_WORKSPACE_ROOT is not set"),
+            "{argv:?}: flag error must precede the missing-root contract: {err}"
+        );
+    }
+
+    // Syntactic flag errors keep their own precedence too.
+    let args: Vec<String> = vec!["--bogus".to_string()];
+    let err = super::command(&args).expect_err("unknown flag fails");
+    assert!(err.contains("unexpected argument --bogus"), "{err}");
+}
+
+/// #457 R2 contract (Grok verification): with at least [`MIN_N`] (3)
+/// in-window landings but a transcript archive that reaches no call of the
+/// window (`tokens_short = "window"`, zero counted tokens), the cost
+/// dimension's tokens-per-landing `value` is the real ratio `0`: the
+/// dimension is `enough` and its value is not null. A null per-landing only
+/// means `n < MIN_N` (the empty-fleet API contract pins that other case).
+#[test]
+fn seeded_three_landings_window_short_archive_yields_zero_tokens_per_landing() {
+    let history = small_card_story().history();
+    let window = window_hours(0, 48);
+    // `small_card_story`'s `three_landings` land at t0+3h/+6h/+9h inside
+    // [t0, t0+48h); its two extra landings sit at t0-18h/t0-8h in the
+    // previous window, and the story records no model tokens.
+    let mut card = card(&history, window, None).expect("a fleet card");
+    // Production `measure_archive` feeds `Reach::From(None)` when the archive
+    // is absent or holds no call reaching the window.
+    reach_tokens(
+        &mut card,
+        Reach::From(None),
+        window.since,
+        window.since - DAY_MS,
+    );
+
+    assert_eq!(card["tokens_short"], json!("window"));
+    assert!(card["tokens_from_ms"].is_null());
+
+    // `tokens_short` is a card-root field; the cost dimension lives in the
+    // fleet scope's `dimensions` map (the same path `tests/scorecard_api.rs`
+    // reads over HTTP).
+    let fleet = card["scopes"]
+        .as_array()
+        .expect("scopes array")
+        .iter()
+        .find(|scope| scope["scope"] == json!("fleet"))
+        .expect("fleet scope");
+    let cost = &fleet["dimensions"]["cost"];
+    assert_eq!(cost["n"], json!(MIN_N), "the three in-window landings");
+    assert_eq!(
+        cost["enough"],
+        json!(true),
+        "MIN_N landings make the ratio meaningful"
+    );
+    assert_eq!(cost["tokens"], json!(0), "no transcript tokens counted");
+    assert!(
+        !cost["value"].is_null(),
+        "a zero ratio is a value, not the insufficient-data null"
+    );
+    assert_eq!(
+        cost["value"].as_f64(),
+        Some(0.0),
+        "0 tokens / 3 landings = 0 tokens per landing"
+    );
+}
+
+/// #457 R2 contract (Grok verification): the card's `settling` flag is driven
+/// by the SIBLING `<workspace>/.transcripts-progress/*.json` records, not by
+/// the presence of `<workspace>/.transcripts`. When the archive directory is
+/// absent but a progress record says a copy may still lack a line before the
+/// window end (`ArchiveProgress::holds_open`), the real host archive reader
+/// returns that record, `spawn_core::transcripts::settling` is true, and
+/// `scorecard::settle` marks the card `settling: true` — the exact wiring
+/// `measure_archive` uses for the `/api/scorecard` fallback.
+#[test]
+fn absent_transcripts_with_open_sibling_progress_marks_card_settling() {
+    use spawn_core::id::{AgentId, ExecutionId, SessionId, WorkspaceId};
+    use spawn_core::port::TranscriptArchive as _;
+    use spawn_core::transcripts::{ArchiveProgress, settling};
+
+    let root = std::env::temp_dir().join(format!(
+        "spawn-scorecard-progress-contract-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos())
+    ));
+    let workspace = root.join("ws");
+    std::fs::create_dir_all(&workspace).expect("workspace root");
+
+    // The `.transcripts` archive itself is never created.
+    let archive_dir = workspace.join(spawn_host::TRANSCRIPT_DIRECTORY);
+    let archive = spawn_host::LocalTranscriptArchive::new(archive_dir.clone());
+
+    // A sibling progress record whose first missing line is at t0+30h,
+    // before the t0+48h window end, so it holds the window open.
+    let window = window_hours(0, 48);
+    let record = ArchiveProgress {
+        agent: AgentId::new("agent_local").expect("agent id"),
+        native: "0b7c1d2e-0000-4000-8000-000000000001".to_string(),
+        session: SessionId::new("session_local").expect("session id"),
+        execution: ExecutionId::new("exec_1").expect("execution id"),
+        workspace: WorkspaceId::new("w:/w").expect("workspace id"),
+        live: false,
+        known_ms: 0,
+        archived: None,
+        behind_ms: Some(at(30)),
+    };
+    archive
+        .put_progress(&record, false)
+        .expect("write sibling progress record");
+
+    // The absent `.transcripts` archive reads as no messages and a window-short reach.
+    let (messages, reach) = read_archive(&archive_dir, t0()).expect("read absent archive");
+    assert!(messages.is_empty());
+    assert_eq!(reach, Reach::From(None));
+
+    // The sibling progress is discovered under `.transcripts-progress/...`
+    // and the window is still settling; an earlier window end is not held.
+    let records = archive.progress().expect("read sibling progress");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0], record);
+    assert!(record.holds_open(window.until));
+    assert!(settling(&records, window.until));
+    assert!(!settling(&records, at(20)));
+
+    // Wire the verdict into a real card exactly as `measure_archive` does.
+    let history = small_card_story().history();
+    let mut card = card(&history, window, None).expect("a card");
+    super::settle(&mut card, settling(&records, window.until));
+    assert_eq!(card["settling"], json!(true));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

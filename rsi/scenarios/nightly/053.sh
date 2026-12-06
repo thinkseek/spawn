@@ -8,7 +8,7 @@
 # yield of the slot (three rejections of one objective), the owner's cancel,
 # an objective solved on the base (schema.sql, the `task.cancelled` fold).
 # The alert step's `mission_state` notice says "a record after which
-# gate_rejections differs" (alerts.rs), but its own copy of the count resets
+# gate_rejections differs" (crates/spawn-cli/src/alerts/missions.rs), but its own copy of the count resets
 # only on an accept and a resume. A cancel that ends the run fires no
 # notice, and the step's count stays where it was until the loop restarts:
 # the next rejection reads "3 -> 4" while the store says 1, the next accept
