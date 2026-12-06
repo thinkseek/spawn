@@ -47,8 +47,8 @@ use sha2::{Digest as _, Sha256};
 use spawn_cas::Digest;
 use spawn_node_proto::codec::{hex, parse_decimal};
 use spawn_node_proto::terminal_bridge::{
-    ADMIN_RELAY_SUBPROTOCOL, AdminRpcBody, BridgeRpcCommand, BridgeRpcError, BridgeScope,
-    MAX_BRIDGE_WS_PAYLOAD, is_safe_local_terminal, is_safe_node_name,
+    ADMIN_RELAY_SUBPROTOCOL, AdminRpcBody, BridgeAttachMode, BridgeRpcCommand, BridgeRpcError,
+    BridgeScope, MAX_BRIDGE_WS_PAYLOAD, is_safe_local_terminal, is_safe_node_name,
 };
 use spawn_node_proto::{is_job_id, json as proto_json};
 
@@ -662,6 +662,7 @@ impl Admin {
                 scope,
                 cols,
                 rows,
+                mode,
             } => self.handle_terminal_attach(
                 bridge,
                 request,
@@ -673,6 +674,7 @@ impl Admin {
                     scope,
                     cols,
                     rows,
+                    mode,
                 },
             ),
         }
@@ -748,6 +750,7 @@ impl Admin {
             scope,
             cols,
             rows,
+            mode,
         } = *attach;
         if method != "GET" {
             return HandleOutcome::Response(error(405, "method_not_allowed"));
@@ -770,7 +773,15 @@ impl Admin {
         else {
             return HandleOutcome::Response(error(503, "terminal_busy"));
         };
-        match bridge.prepare_attach(node, local, scope, cols, rows, Duration::from_secs(10)) {
+        match bridge.prepare_attach(
+            node,
+            local,
+            scope,
+            cols,
+            rows,
+            mode,
+            Duration::from_secs(10),
+        ) {
             Ok(pending) => {
                 let resize_flag = if pending.resize_notifications {
                     "1"
@@ -1237,6 +1248,7 @@ impl http::Handler for Worker {
     }
 }
 
+#[derive(Debug)]
 enum TerminalAdminRoute<'a> {
     List {
         scope: BridgeScope,
@@ -1256,6 +1268,7 @@ enum TerminalAdminRoute<'a> {
         scope: BridgeScope,
         cols: u16,
         rows: u16,
+        mode: BridgeAttachMode,
     },
 }
 
@@ -1266,6 +1279,7 @@ struct TerminalAttachParams<'a> {
     scope: BridgeScope,
     cols: u16,
     rows: u16,
+    mode: BridgeAttachMode,
 }
 
 fn parse_scope_query(query: &str) -> Result<BridgeScope, ()> {
@@ -1300,6 +1314,21 @@ fn parse_attach_dims(query: &str) -> (u16, u16) {
     (cols, rows)
 }
 
+/// Parses the optional attach `mode` query parameter
+/// (`observe` | `interactive`). Absent/empty defaults to [`BridgeAttachMode::Observe`]
+/// for full backward compatibility; an explicit unknown value is an error so
+/// the route parser fails closed instead of silently downgrading.
+fn parse_attach_mode_query(query: &str) -> Result<BridgeAttachMode, ()> {
+    for part in query.split('&').filter(|p| !p.is_empty()) {
+        if let Some((k, v)) = part.split_once('=')
+            && k == "mode"
+        {
+            return BridgeAttachMode::parse(v).ok_or(());
+        }
+    }
+    Ok(BridgeAttachMode::Observe)
+}
+
 fn parse_terminal_route(target: &str) -> Option<TerminalAdminRoute<'_>> {
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p, q),
@@ -1325,12 +1354,14 @@ fn parse_terminal_route(target: &str) -> Option<TerminalAdminRoute<'_>> {
         "attach" => {
             let scope = parse_scope_query(query).ok()?;
             let (cols, rows) = parse_attach_dims(query);
+            let mode = parse_attach_mode_query(query).ok()?;
             Some(TerminalAdminRoute::Attach {
                 node,
                 local,
                 scope,
                 cols,
                 rows,
+                mode,
             })
         }
         _ => None,
@@ -1677,5 +1708,64 @@ mod tests {
         std::fs::remove_file(&linked).unwrap();
         std::fs::remove_dir_all(&elsewhere).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn attach_mode_query_and_route_parsing() {
+        assert_eq!(parse_attach_mode_query(""), Ok(BridgeAttachMode::Observe));
+        assert_eq!(
+            parse_attach_mode_query("scope=all"),
+            Ok(BridgeAttachMode::Observe)
+        );
+        assert_eq!(
+            parse_attach_mode_query("mode=observe&cols=80"),
+            Ok(BridgeAttachMode::Observe)
+        );
+        assert_eq!(
+            parse_attach_mode_query("cols=120&rows=40&mode=interactive"),
+            Ok(BridgeAttachMode::Interactive)
+        );
+        assert!(parse_attach_mode_query("mode=rw").is_err());
+        assert!(parse_attach_mode_query("mode=INTERACTIVE").is_err());
+
+        // The full route carries the parsed mode through to the attach params.
+        let route = parse_terminal_route(
+            "/internal/v1/terminals/n199/tmux-p0/attach?scope=all&cols=132&rows=43&mode=interactive",
+        )
+        .expect("attach route parses");
+        match route {
+            TerminalAdminRoute::Attach {
+                node,
+                local,
+                scope,
+                cols,
+                rows,
+                mode,
+            } => {
+                assert_eq!(node, "n199");
+                assert_eq!(local, "tmux-p0");
+                assert_eq!(scope, BridgeScope::All);
+                assert_eq!((cols, rows), (132, 43));
+                assert_eq!(mode, BridgeAttachMode::Interactive);
+            }
+            other => panic!("expected Attach route, got {other:?}"),
+        }
+
+        // Absent mode defaults to observe (back-compat with old CLI clients).
+        let route = parse_terminal_route(
+            "/internal/v1/terminals/orb/t1/attach?scope=spawn_managed_only&cols=80&rows=24",
+        )
+        .expect("legacy attach route parses");
+        match route {
+            TerminalAdminRoute::Attach { mode, .. } => {
+                assert_eq!(mode, BridgeAttachMode::Observe);
+            }
+            other => panic!("expected Attach route, got {other:?}"),
+        }
+
+        // An unknown mode makes the route miss (fail-closed, same as bad scope).
+        assert!(
+            parse_terminal_route("/internal/v1/terminals/orb/t1/attach?mode=readwrite").is_none()
+        );
     }
 }

@@ -128,11 +128,25 @@ const WS_PER_PEER: usize = 4;
 /// Reads from the client socket per poll wake.
 const CLIENT_READ_CHUNK: usize = 16 * 1024;
 
-/// Maximum size of one inbound WebSocket frame payload.
-const MAX_INBOUND_FRAME: usize = 64 * 1024;
+/// Maximum size of one inbound WebSocket frame payload. The interactive
+/// `input` JSON envelope wraps up to [`MAX_INPUT_DATA_BYTES`] of UTF-8 data
+/// plus a small JSON envelope, so the frame/message caps leave a margin; the
+/// parsed `data` field itself is strictly bounded by the control parser.
+const MAX_INBOUND_FRAME: usize = 64 * 1024 + 512;
 
-/// Maximum reassembled inbound WebSocket message (only tiny acks are accepted).
-const MAX_INBOUND_MESSAGE: usize = 64 * 1024;
+/// Maximum reassembled inbound WebSocket message (ack frames are tiny; the
+/// largest legal message is a max-size interactive `input` envelope).
+const MAX_INBOUND_MESSAGE: usize = 64 * 1024 + 512;
+
+/// Maximum UTF-8 byte length of one interactive browser `{"type":"input",
+/// "data":"..."}` payload (matches the gateway's 64 KiB upstream WIRE_DATA cap).
+const MAX_INPUT_DATA_BYTES: usize = 64 * 1024;
+
+/// Interactive resize grid bounds enforced on browser `resize` frames.
+const MIN_RESIZE_COLS: u16 = 2;
+const MAX_RESIZE_COLS: u16 = 500;
+const MIN_RESIZE_ROWS: u16 = 2;
+const MAX_RESIZE_ROWS: u16 = 200;
 
 /// Outbound terminal bytes are framed in chunks of this size.
 const OUT_FRAME_CHUNK: usize = 16 * 1024;
@@ -511,11 +525,196 @@ pub(super) fn wait_drained(timeout: Duration) {
         .unwrap_or_else(PoisonError::into_inner);
 }
 
-/// The only attach mode in PR 2A: passive observation. Recorded in tickets so
-/// a later mode cannot be silently accepted by an old ticket.
+/// Attach interaction mode, recorded in tickets so a mode cannot be silently
+/// accepted by a ticket minted for another mode.
+///
+/// The wire vocabulary (`"observe"` | `"interactive"`) is shared with
+/// `spawn-node-proto::terminal_bridge::BridgeAttachMode` and the gateway
+/// loopback `mode` query; this closed ADT keeps every session match exhaustive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AttachMode {
+pub(in crate::serve) enum AttachMode {
+    /// Passive `terminal.attach(observe: true)`: the browser may only send
+    /// `ack` flow-control frames; `input`/`resize` close the WS with 1008.
     Observe,
+    /// Bidirectional native interaction (`terminal.attach(observe: false)`):
+    /// browser `input` (raw UTF-8 stdin) and `resize` frames are forwarded to
+    /// the local herdr core or the remote gateway relay, ttyd-style.
+    Interactive,
+}
+
+impl AttachMode {
+    /// The exact JSON/query wire string for this mode.
+    const fn wire(self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::Interactive => "interactive",
+        }
+    }
+
+    /// Parses the strict wire vocabulary.
+    fn parse_wire(value: &str) -> Option<Self> {
+        match value {
+            "observe" => Some(Self::Observe),
+            "interactive" => Some(Self::Interactive),
+            _ => None,
+        }
+    }
+
+    /// Whether this mode permits browser→terminal input/resize frames.
+    const fn is_interactive(self) -> bool {
+        matches!(self, Self::Interactive)
+    }
+}
+
+/// Strict body of `POST /api/agents/<addr>/attach-ticket`. The body is
+/// optional: an empty body (or no body at all) mints an observe ticket, which
+/// keeps every existing client and test working unchanged.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachTicketRequestBody {
+    /// Optional requested mode; missing/null/empty means observe.
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+/// Parse the optional ticket POST body into an [`AttachMode`].
+///
+/// An empty body or `{}` / `{"mode":"observe"}` yields [`AttachMode::Observe`];
+/// `{"mode":"interactive"}` yields [`AttachMode::Interactive`]. A malformed
+/// JSON body, a non-object body, or an unknown mode string is a 400.
+fn parse_ticket_mode_body(body: &[u8]) -> Result<AttachMode, &'static str> {
+    if body.is_empty() {
+        return Ok(AttachMode::Observe);
+    }
+    // Require a JSON OBJECT before the strict envelope parse: serde's derived
+    // struct visitor also accepts a sequence (tuple form), which would turn
+    // `[]` into the default mode. The wire contract is an optional object.
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| "ticket body must be a JSON object with an optional \"mode\" string")?;
+    if !value.is_object() {
+        return Err("ticket body must be a JSON object");
+    }
+    let parsed: AttachTicketRequestBody = serde_json::from_value(value)
+        .map_err(|_| "ticket body must be a JSON object with an optional \"mode\" string")?;
+    match parsed.mode.as_deref() {
+        None | Some("") => Ok(AttachMode::Observe),
+        Some(raw) => {
+            AttachMode::parse_wire(raw).ok_or("ticket mode must be \"observe\" or \"interactive\"")
+        }
+    }
+}
+
+/// Parse the initial grid hint from the attach WS query (`cols`/`rows`),
+/// defaulting to 80x24 and clamping to the same generous bounds as the
+/// gateway loopback parser. The browser computes the real full-viewport grid
+/// and sends live `resize` frames (bounded 2..=500 / 2..=200) afterwards.
+fn parse_attach_stream_dims(query: &str) -> (u16, u16) {
+    let mut cols = DEFAULT_COLS;
+    let mut rows = DEFAULT_ROWS;
+    for part in query.split('&').filter(|p| !p.is_empty()) {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let Ok(number) = value.parse::<u32>() else {
+            continue;
+        };
+        if key == "cols" {
+            cols = u16::try_from(number.clamp(1, 512)).unwrap_or(DEFAULT_COLS);
+        } else if key == "rows" {
+            rows = u16::try_from(number.clamp(1, 256)).unwrap_or(DEFAULT_ROWS);
+        }
+    }
+    (cols, rows)
+}
+
+/// One validated browser→server JSON control message on the
+/// `spawn-terminal.v1` WebSocket.
+#[derive(Debug, PartialEq, Eq)]
+enum ClientControl {
+    /// Flow-control acknowledgement of `bytes` consumed VT output.
+    Ack(u64),
+    /// Raw stdin text (validated UTF-8, non-empty, ≤ [`MAX_INPUT_DATA_BYTES`]).
+    Input(String),
+    /// Grid resize to `cols`/`rows` within the enforced bounds.
+    Resize { cols: u16, rows: u16 },
+}
+
+/// Strictly parse one browser text frame and apply the session mode policy.
+///
+/// In [`AttachMode::Observe`] only `{"type":"ack","bytes":n}` is accepted;
+/// well-formed `input`/`resize` shapes are rejected with a policy error so the
+/// session closes 1008 (the contract: observe mode never forwards them). In
+/// [`AttachMode::Interactive`] ack/input/resize are all accepted with their
+/// bounds. Any malformed/unknown shape is likewise a 1008 policy violation,
+/// preserving the historical strict-ack behavior.
+fn parse_client_control(bytes: &[u8], mode: AttachMode) -> Result<ClientControl, &'static str> {
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|_| "control frame must be valid JSON")?;
+    let object = value
+        .as_object()
+        .ok_or("control frame must be a JSON object")?;
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or("control frame missing string \"type\"")?;
+    match kind {
+        "ack" => {
+            if object.len() != 2 {
+                return Err("ack frame must contain exactly type and bytes");
+            }
+            let ack = object
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .ok_or("ack \"bytes\" must be a non-negative integer")?;
+            Ok(ClientControl::Ack(ack))
+        }
+        "input" => {
+            if !mode.is_interactive() {
+                return Err("input frames are only accepted on an interactive ticket");
+            }
+            if object.len() != 2 {
+                return Err("input frame must contain exactly type and data");
+            }
+            let data = object
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or("input \"data\" must be a JSON string")?;
+            if data.is_empty() {
+                return Err("input \"data\" must be non-empty");
+            }
+            if data.len() > MAX_INPUT_DATA_BYTES {
+                return Err("input \"data\" exceeds the 64 KiB UTF-8 limit");
+            }
+            Ok(ClientControl::Input(data.to_owned()))
+        }
+        "resize" => {
+            if !mode.is_interactive() {
+                return Err("resize frames are only accepted on an interactive ticket");
+            }
+            if object.len() != 3 {
+                return Err("resize frame must contain exactly type, cols and rows");
+            }
+            let cols = object
+                .get("cols")
+                .and_then(Value::as_u64)
+                .ok_or("resize \"cols\" must be an integer")?;
+            let rows = object
+                .get("rows")
+                .and_then(Value::as_u64)
+                .ok_or("resize \"rows\" must be an integer")?;
+            if !(u64::from(MIN_RESIZE_COLS)..=u64::from(MAX_RESIZE_COLS)).contains(&cols)
+                || !(u64::from(MIN_RESIZE_ROWS)..=u64::from(MAX_RESIZE_ROWS)).contains(&rows)
+            {
+                return Err("resize bounds are cols 2..=500 and rows 2..=200");
+            }
+            // The range check above guarantees these fit u16; try_from keeps
+            // the truncation explicit for clippy and future bounds edits.
+            let cols = u16::try_from(cols).map_err(|_| "resize cols out of u16 range")?;
+            let rows = u16::try_from(rows).map_err(|_| "resize rows out of u16 range")?;
+            Ok(ClientControl::Resize { cols, rows })
+        }
+        _ => Err("unknown control frame type"),
+    }
 }
 
 /// A minted, single-use attach capability.
@@ -981,7 +1180,10 @@ const ADMIN_BRIDGE_DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
 const ADMIN_BRIDGE_MAX_HTTP_BODY: usize = 512 * 1024;
 const REMOTE_ATTACH_MAX_INBOUND: usize = 512 * 1024;
 const REMOTE_ATTACH_MAX_FRAME_PAYLOAD: usize = 256 * 1024;
-const REMOTE_ATTACH_MAX_OUTBOUND: usize = 64 * 1024;
+/// Outbound queue to the gateway admin relay must hold one max-size
+/// interactive INPUT frame (64 KiB payload + 9-byte wire header) plus the
+/// small control frames; the historical 64 KiB cap would have dropped it.
+const REMOTE_ATTACH_MAX_OUTBOUND: usize = 128 * 1024;
 
 #[derive(Clone)]
 struct GatewayBridgeInner {
@@ -1500,7 +1702,11 @@ impl GatewayBridgeClient {
         }
     }
 
-    /// Upgrades to a live passive `observe: true` relay stream via gateway admin.
+    /// Upgrades to a live attach relay stream via gateway admin.
+    ///
+    /// `mode` is appended to the loopback query (`mode=observe|interactive`);
+    /// the gateway fail-closes `scope=spawn_managed_only` + interactive with
+    /// 403 and only forwards upstream DATA/RESIZE on an interactive relay.
     pub(in crate::serve) fn open_attach(
         &self,
         node: &str,
@@ -1508,6 +1714,7 @@ impl GatewayBridgeClient {
         scope: DiscoveryScope,
         cols: u16,
         rows: u16,
+        mode: AttachMode,
     ) -> Result<RemoteAttachStream, (u16, String)> {
         if !is_safe_node_name(node) || !is_safe_local_terminal(local) {
             return Err((400, "invalid remote terminal address".to_string()));
@@ -1519,8 +1726,9 @@ impl GatewayBridgeClient {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
         let path = format!(
-            "/internal/v1/terminals/{node}/{local}/attach?scope={}&cols={cols}&rows={rows}",
-            Self::scope_query(scope)
+            "/internal/v1/terminals/{node}/{local}/attach?scope={}&cols={cols}&rows={rows}&mode={}",
+            Self::scope_query(scope),
+            mode.wire(),
         );
         let head = format!(
             "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: Upgrade\r\nUpgrade: {ADMIN_RELAY_SUBPROTOCOL}\r\n\r\n",
@@ -1571,6 +1779,7 @@ impl GatewayBridgeClient {
             inbound: leftover,
             outbound: VecDeque::new(),
             close_queued: false,
+            interactive: mode.is_interactive(),
         })
     }
 }
@@ -1616,6 +1825,10 @@ pub(in crate::serve) struct RemoteAttachStream {
     inbound: Vec<u8>,
     outbound: VecDeque<u8>,
     close_queued: bool,
+    /// Mirrors the `mode` query the gateway accepted: only interactive relays
+    /// may queue upstream WIRE_DATA/WIRE_RESIZE (the gateway enforces the same
+    /// rule server-side).
+    interactive: bool,
 }
 
 impl RemoteAttachStream {
@@ -1630,6 +1843,24 @@ impl RemoteAttachStream {
         self.outbound.push_back(wire_type);
         self.outbound.extend(&len.to_le_bytes());
         self.outbound.extend(payload);
+    }
+
+    /// Queue raw stdin as a channel-1 `WIRE_DATA` frame; no-op on observe relays.
+    fn queue_input_frame(&mut self, data: &[u8]) {
+        if self.interactive {
+            self.queue_wire(WIRE_DATA, data);
+        }
+    }
+
+    /// Queue a `u16le cols, rows` `WIRE_RESIZE` frame; no-op on observe relays.
+    fn queue_resize_frame(&mut self, cols: u16, rows: u16) {
+        if !self.interactive {
+            return;
+        }
+        let mut payload = [0_u8; 4];
+        payload[0..2].copy_from_slice(&cols.to_le_bytes());
+        payload[2..4].copy_from_slice(&rows.to_le_bytes());
+        self.queue_wire(WIRE_RESIZE, &payload);
     }
 
     fn take_buffered_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
@@ -1706,6 +1937,11 @@ trait AttachStreamOps: AsFd {
     fn eof(&self) -> bool;
     fn queue_credit(&mut self, bytes: u32);
     fn queue_close(&mut self);
+    /// Forward raw browser stdin to the terminal (interactive sessions only;
+    /// implementations self-gate on their opened mode).
+    fn queue_input(&mut self, data: &[u8]);
+    /// Forward a browser grid resize (interactive sessions only).
+    fn queue_resize(&mut self, cols: u16, rows: u16);
     fn outbound_pending(&self) -> bool;
     fn flush_outbound(&mut self) -> Result<bool, GlobalHerdrError>;
     fn poll_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError>;
@@ -1720,6 +1956,14 @@ impl AttachStreamOps for HerdrAttachStream {
     }
     fn queue_close(&mut self) {
         self.queue_close();
+    }
+    fn queue_input(&mut self, data: &[u8]) {
+        // Disambiguate from the trait method: call the spawn-host inherent
+        // method, which itself no-ops unless the stream opened interactive.
+        HerdrAttachStream::queue_input(self, data);
+    }
+    fn queue_resize(&mut self, cols: u16, rows: u16) {
+        HerdrAttachStream::queue_resize(self, cols, rows);
     }
     fn outbound_pending(&self) -> bool {
         self.outbound_pending()
@@ -1744,6 +1988,12 @@ impl AttachStreamOps for RemoteAttachStream {
             self.close_queued = true;
             self.queue_wire(WIRE_CLOSE, &[]);
         }
+    }
+    fn queue_input(&mut self, data: &[u8]) {
+        self.queue_input_frame(data);
+    }
+    fn queue_resize(&mut self, cols: u16, rows: u16) {
+        self.queue_resize_frame(cols, rows);
     }
     fn outbound_pending(&self) -> bool {
         !self.outbound.is_empty()
@@ -1838,6 +2088,18 @@ impl AttachStreamOps for UpstreamAttach {
             Self::Remote(s) => s.queue_close(),
         }
     }
+    fn queue_input(&mut self, data: &[u8]) {
+        match self {
+            Self::Local(s) => s.queue_input(data),
+            Self::Remote(s) => s.queue_input(data),
+        }
+    }
+    fn queue_resize(&mut self, cols: u16, rows: u16) {
+        match self {
+            Self::Local(s) => s.queue_resize(cols, rows),
+            Self::Remote(s) => s.queue_resize(cols, rows),
+        }
+    }
     fn outbound_pending(&self) -> bool {
         match self {
             Self::Local(s) => s.outbound_pending(),
@@ -1858,13 +2120,64 @@ impl AttachStreamOps for UpstreamAttach {
     }
 }
 
+/// Ticket-mint gate for an interactive request: the caller has already passed
+/// `AuthPrincipal::can_mutate`; this confirms the named terminal is reachable
+/// and has a controllable input channel (not an `spawn.control=observe_only`
+/// bare carrier), on either the local herdr core or the remote gateway bridge.
+fn ensure_interactive_target(
+    shared: &Shared,
+    address: &str,
+    visibility: DiscoveryScope,
+) -> Result<(), (u16, String)> {
+    let local_client =
+        match SocketScope::resolve(shared.agent_socket.as_deref(), &shared.herdr_discovery)
+            .map_err(super::agent_queue::agent_error_tuple)
+            .and_then(|scope| {
+                HerdrGlobalClient::client_for_address(&scope, address)
+                    .map_err(super::agent_queue::agent_error_tuple)
+            }) {
+            Ok(client) => Some(client),
+            Err(err) if matches!(err.0, 404 | 503) => None,
+            Err(err) => return Err(err),
+        };
+    if let Some(client) = local_client {
+        return client
+            .check_interactive_allowed(address, visibility)
+            .map_err(super::agent_queue::agent_error_tuple);
+    }
+    if let Some(bridge) = shared.gateway_bridge.as_ref()
+        && let Some((node, local)) = GatewayBridgeClient::split_remote_address(address)
+    {
+        if bridge.is_observe_only_remote(node, local) {
+            return Err((
+                409,
+                format!("observe_only: terminal {address} has no controllable input channel"),
+            ));
+        }
+        // A metadata snapshot round trip validates node connectivity and the
+        // visibility scope before the interactive ticket is minted.
+        bridge
+            .fetch_raw_snapshot(node, local, visibility)
+            .map(|_| ())
+    } else {
+        Err((
+            404,
+            format!("terminal {address} was not found on any local herdr core or gateway bridge"),
+        ))
+    }
+}
+
 /// Resolve the owning herdr client (or fall back to the gateway's remote node
 /// bridge for `<node>/<local>` addresses when no local core holds it), apply the
-/// visibility gate, and open the passive attach stream.
+/// visibility gate, and open the attach stream in the requested mode with the
+/// browser-provided initial grid hint.
 fn open_attach(
     shared: &Shared,
     address: &str,
     visibility: DiscoveryScope,
+    mode: AttachMode,
+    cols: u16,
+    rows: u16,
 ) -> Result<UpstreamAttach, (u16, String)> {
     let local_err =
         match SocketScope::resolve(shared.agent_socket.as_deref(), &shared.herdr_discovery)
@@ -1878,11 +2191,12 @@ fn open_attach(
                 .map_err(super::agent_queue::agent_error_tuple)
             {
                 Ok(()) => {
-                    return HerdrAttachStream::open(
+                    return HerdrAttachStream::open_with_mode(
                         client.socket(),
                         address,
-                        DEFAULT_COLS,
-                        DEFAULT_ROWS,
+                        cols,
+                        rows,
+                        mode.is_interactive(),
                     )
                     .map(UpstreamAttach::Local)
                     .map_err(super::agent_queue::agent_error_tuple);
@@ -1898,7 +2212,7 @@ fn open_attach(
         && let Some((node, local)) = GatewayBridgeClient::split_remote_address(address)
     {
         return bridge
-            .open_attach(node, local, visibility, DEFAULT_COLS, DEFAULT_ROWS)
+            .open_attach(node, local, visibility, cols, rows, mode)
             .map(UpstreamAttach::Remote);
     }
     Err(local_err)
@@ -2021,6 +2335,9 @@ fn handle_ticket(
         );
     }
     let body_length = request.body_length();
+    // Mode requested by the optional JSON body; defaults to observe so every
+    // old client (empty body / no body) keeps minting the identical ticket.
+    let mut ticket_mode = AttachMode::Observe;
     if body_length.is_some_and(|length| length > TICKET_BODY_LIMIT) {
         // Declared oversize: terminal 413 immediately, unread. The raw
         // response carries a literal `Connection: close` and the relay
@@ -2085,6 +2402,19 @@ fn handle_ticket(
                 TICKET_BODY_REFUSE_DEADLINE,
             );
         }
+        ticket_mode = match parse_ticket_mode_body(&body) {
+            Ok(mode) => mode,
+            Err(message) => {
+                return respond_terminal_json(
+                    request,
+                    abort,
+                    400,
+                    "Bad Request",
+                    message,
+                    TICKET_BODY_REFUSE_DEADLINE,
+                );
+            }
+        };
         // The guard drops here, releasing the read deadline BEFORE any
         // decode/open/mint work so a slow herdr cannot sever a connection
         // whose request was fully read. The 200 below is keep-alive.
@@ -2094,7 +2424,37 @@ fn handle_ticket(
     };
     let visibility = super::agent_visibility(&principal);
     let address_text = address.as_str().to_owned();
-    if let Err((status, message)) = open_attach(shared, &address_text, visibility) {
+    if ticket_mode.is_interactive() {
+        // Mutation-grade authorization: viewers (read-only sv1 tokens and
+        // device viewers) may only observe. The backend session re-checks the
+        // ticket-bound mode; this is the early 403 at mint time.
+        if !principal.can_mutate() {
+            return respond_json_error(
+                request,
+                403,
+                "forbidden: read-only credentials cannot open an interactive terminal",
+            );
+        }
+        // The target must expose a controllable PTY channel: bare
+        // `spawn.control=observe_only` carriers (e.g. raw proc-* hosts) are
+        // refused 409, and an unreachable target surfaces its bridge error.
+        if let Err((status, message)) = ensure_interactive_target(shared, &address_text, visibility)
+        {
+            return respond_json_error(request, status, &message);
+        }
+    }
+    // The historical observability probe: open a passive stream and drop it
+    // immediately so ticket minting only succeeds when the terminal is
+    // reachable and the visibility gate passes. The real stream opens in
+    // handle_stream with the ticket's mode and the browser grid hint.
+    if let Err((status, message)) = open_attach(
+        shared,
+        &address_text,
+        visibility,
+        AttachMode::Observe,
+        DEFAULT_COLS,
+        DEFAULT_ROWS,
+    ) {
         return respond_json_error(request, status, &message);
     }
     // The device hash is derived from the presented credential so redemption
@@ -2126,7 +2486,7 @@ fn handle_ticket(
             Ticket {
                 origin,
                 address: address_text,
-                mode: AttachMode::Observe,
+                mode: ticket_mode,
                 visibility,
                 deadline,
                 device_hash,
@@ -2138,7 +2498,7 @@ fn handle_ticket(
         "ticket": token,
         "subprotocol": WS_SUBPROTOCOL,
         "protocol": "spawn-attach-ticket",
-        "mode": "observe",
+        "mode": ticket_mode.wire(),
         "expires_in_secs": TICKET_TTL.as_secs(),
     });
     let no_store =
@@ -2242,7 +2602,7 @@ fn handle_stream(
     // consumed) and every binding is checked first; redemption happens only
     // after capacity is reserved, so a race loser gets a clean 401 and a
     // capacity refusal never burns a ticket.
-    let (address_text, visibility, deadline, ticket_token) = if let Some(token) =
+    let (address_text, visibility, deadline, ticket_token, attach_mode) = if let Some(token) =
         ticket_tokens.first().copied()
     {
         if !valid_ticket_token(token) {
@@ -2290,16 +2650,10 @@ fn handle_stream(
                 )
             });
         }
-        if ticket.mode != AttachMode::Observe {
-            return guarded.handle(|request| {
-                route_early_json(
-                    request,
-                    transport_client.as_ref(),
-                    400,
-                    "unsupported attach mode",
-                )
-            });
-        }
+        // The ticket's mode is the session's mode: an interactive ticket
+        // (minted only after can_mutate + controllability checks) opens the
+        // bidirectional stream; observe tickets keep the passive path.
+        let ticket_mode = ticket.mode;
         let Some(ticket_address) = super::decode_agent_address(&ticket.address) else {
             return guarded.handle(|request| {
                 route_early_json(
@@ -2373,6 +2727,7 @@ fn handle_stream(
             ticket.visibility,
             ticket.deadline,
             Some(token.to_owned()),
+            ticket_mode,
         )
     } else {
         let principal = match super::access(request, query, shared, DeviceLookup::Authoritative) {
@@ -2395,12 +2750,31 @@ fn handle_stream(
         };
         let visibility = super::agent_visibility(&principal);
         let deadline = principal.stream_deadline(Instant::now());
-        (address.as_str().to_owned(), visibility, deadline, None)
+        // Direct bearer/cookie upgrades without a ticket keep the historical
+        // observe-only behavior; the web UI always mints a mode-bearing ticket.
+        (
+            address.as_str().to_owned(),
+            visibility,
+            deadline,
+            None,
+            AttachMode::Observe,
+        )
     };
 
-    // Open the passive herdr stream on the worker so every failure is still
+    // Initial grid hint from the WS query (the viewport computes the real
+    // full-viewport grid); defaults 80x24 when absent.
+    let (initial_cols, initial_rows) = parse_attach_stream_dims(query);
+
+    // Open the herdr/gateway stream on the worker so every failure is still
     // an ordinary JSON error before any session thread or capacity is taken.
-    let herdr = match open_attach(shared, &address_text, visibility) {
+    let herdr = match open_attach(
+        shared,
+        &address_text,
+        visibility,
+        attach_mode,
+        initial_cols,
+        initial_rows,
+    ) {
         Ok(stream) => stream,
         Err((status, message)) => {
             return guarded.handle(|request| {
@@ -2511,6 +2885,9 @@ fn handle_stream(
                     selects_main,
                     &address_text,
                     deadline,
+                    attach_mode,
+                    initial_cols,
+                    initial_rows,
                 );
             });
         });
@@ -2789,6 +3166,9 @@ fn run_attach_thread(
     selects_main: bool,
     address: &str,
     deadline: StreamDeadline,
+    mode: AttachMode,
+    initial_cols: u16,
+    initial_rows: u16,
 ) {
     // Bind the principal deadline to the relay connection so the ordered 101
     // pump honours it too; run_session re-checks with fresh clocks before
@@ -2912,7 +3292,16 @@ fn run_attach_thread(
     // socket inside run_session.
     prefix.extend_from_slice(&lease.trailing);
 
-    run_session(lease.client, &mut session.herdr, prefix, address, deadline);
+    run_session_with_mode(
+        lease.client,
+        &mut session.herdr,
+        prefix,
+        address,
+        deadline,
+        mode,
+        initial_cols,
+        initial_rows,
+    );
     // `session` (ActiveSession) drops here on every return path: herdr's
     // boundary-safe Drop (finish partial outbound frame, queue ordered
     // CLOSE) runs first, then the AttachSlot release, then the SessionGuard
@@ -3493,9 +3882,14 @@ fn close_reason_bytes(reason: &[u8]) -> Vec<u8> {
     b"terminal closed".to_vec()
 }
 
-/// Parse the only accepted browser message: exactly `{"type":"ack","bytes":n}`
-/// with a non-negative integer `n`. Range validation against pending credit is
-/// the caller's.
+/// Parse the only accepted browser message on the historical observe path:
+/// exactly `{"type":"ack","bytes":n}` with a non-negative integer `n`.
+/// Range validation against pending credit is the caller's.
+///
+/// Production session handling now goes through [`parse_client_control`]
+/// (which also covers interactive input/resize); this strict helper remains
+/// for its dedicated unit table.
+#[cfg(test)]
 fn parse_ack(bytes: &[u8]) -> Option<u64> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
     let object = value.as_object()?;
@@ -3830,6 +4224,8 @@ struct ClientEventCtx<'a, S: AttachStreamOps> {
     ack_stall_since: &'a mut Option<Instant>,
     protocol_failure: &'a mut Option<WsProtocolError>,
     herdr_dead: &'a mut bool,
+    /// Session mode governing which browser text frames are legal.
+    mode: AttachMode,
 }
 
 impl<S: AttachStreamOps> ClientEventCtx<'_, S> {
@@ -3842,8 +4238,8 @@ impl<S: AttachStreamOps> ClientEventCtx<'_, S> {
                 if *self.close_sent {
                     return false;
                 }
-                match parse_ack(&data) {
-                    Some(ack)
+                match parse_client_control(&data, self.mode) {
+                    Ok(ClientControl::Ack(ack))
                         if ack >= 1 && ack <= *self.pending_ack && u32::try_from(ack).is_ok() =>
                     {
                         *self.pending_ack -= ack;
@@ -3857,14 +4253,27 @@ impl<S: AttachStreamOps> ClientEventCtx<'_, S> {
                             Some(Instant::now())
                         };
                     }
+                    Ok(ClientControl::Input(text)) => {
+                        // The parser only accepts input in Interactive mode and
+                        // has bounded the UTF-8 payload; forward the raw bytes
+                        // to the local herdr channel or the remote gateway relay.
+                        self.herdr.queue_input(text.as_bytes());
+                    }
+                    Ok(ClientControl::Resize { cols, rows }) => {
+                        self.herdr.queue_resize(cols, rows);
+                    }
                     _ => {
+                        // Malformed/unknown frame, an out-of-range ack, or an
+                        // input/resize frame on an Observe ticket: strict 1008
+                        // policy close (the contract keeps observe sessions
+                        // read-only at the WS layer as well as the upstream).
                         self.herdr.queue_close();
                         begin_close(
                             self.out,
                             self.close_sent,
                             self.closing,
                             CLOSE_POLICY,
-                            b"only {\"type\":\"ack\",\"bytes\":n} is accepted",
+                            b"unsupported or invalid attach control frame",
                             Instant::now(),
                             CloseQueue::TruncateToCurrentFrame,
                         );
@@ -3879,7 +4288,7 @@ impl<S: AttachStreamOps> ClientEventCtx<'_, S> {
                         self.close_sent,
                         self.closing,
                         CLOSE_POLICY,
-                        b"binary frames are not accepted on an observe session",
+                        b"binary frames are not accepted on the attach session",
                         Instant::now(),
                         CloseQueue::TruncateToCurrentFrame,
                     );
@@ -3960,14 +4369,44 @@ impl<S: AttachStreamOps> ClientEventCtx<'_, S> {
     }
 }
 
-/// Run one observe session until the client or herdr side ends it.
-#[allow(clippy::too_many_lines)]
+/// Run one passive observe session until the client or herdr side ends it.
+///
+/// Retained as the historical entry point for the existing session tests;
+/// production uses [`run_session_with_mode`] with the ticket-bound mode and
+/// the browser's initial grid hint.
+#[cfg(test)]
 fn run_session<S: AttachStreamOps>(
+    client: std::net::TcpStream,
+    herdr: &mut S,
+    trailing: Vec<u8>,
+    address: &str,
+    deadline: StreamDeadline,
+) {
+    run_session_with_mode(
+        client,
+        herdr,
+        trailing,
+        address,
+        deadline,
+        AttachMode::Observe,
+        DEFAULT_COLS,
+        DEFAULT_ROWS,
+    );
+}
+
+/// Run one attach session (observe or native interactive) until the client or
+/// herdr side ends it.
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)] // socket + upstream + grid/mode describe one session
+fn run_session_with_mode<S: AttachStreamOps>(
     mut client: std::net::TcpStream,
     herdr: &mut S,
     trailing: Vec<u8>,
     address: &str,
     deadline: StreamDeadline,
+    mode: AttachMode,
+    initial_cols: u16,
+    initial_rows: u16,
 ) {
     // `trailing` is the combined pre-upgrade prefix plus the relay's leased
     // trailing bytes; `run_attach_thread` enforces their sum <=
@@ -3986,6 +4425,11 @@ fn run_session<S: AttachStreamOps>(
     // Bytes forwarded to the browser but not yet acknowledged.
     let mut pending_ack: u64 = 0;
     let mut ready_sent = false;
+    // Grid reported in the ready/size frames. Interactive sessions start from
+    // the browser-computed full-viewport hint and track upstream RESIZE
+    // frames; observe sessions are driven by the core's real grid.
+    let mut grid_cols = initial_cols;
+    let mut grid_rows = initial_rows;
     let mut closing: Option<CloseDown> = None;
     let mut close_sent = false;
     let mut client_echoed_close = false;
@@ -4334,6 +4778,7 @@ fn run_session<S: AttachStreamOps>(
                 ack_stall_since: &mut ack_stall_since,
                 protocol_failure: &mut protocol_failure,
                 herdr_dead: &mut herdr_dead,
+                mode,
             };
 
             // 1) Drain every complete event already buffered (the upgrade prefix
@@ -4552,6 +4997,8 @@ fn run_session<S: AttachStreamOps>(
                 match herdr.poll_frame() {
                     Ok(Some(frame)) => match frame {
                         HerdrAttachFrame::Resize { cols, rows } => {
+                            grid_cols = cols;
+                            grid_rows = rows;
                             let queued = if ready_sent {
                                 out.push_text_json(&json!({
                                     "type": "size",
@@ -4561,7 +5008,7 @@ fn run_session<S: AttachStreamOps>(
                             } else {
                                 let ready = json!({
                                     "type": "ready",
-                                    "mode": "observe",
+                                    "mode": mode.wire(),
                                     "address": address,
                                     "cols": cols,
                                     "rows": rows,
@@ -4576,14 +5023,16 @@ fn run_session<S: AttachStreamOps>(
                         }
                         HerdrAttachFrame::Data(bytes) => {
                             if !ready_sent {
-                                // Defensive: the core guarantees the real size
-                                // RESIZE first; if it did not, announce defaults.
+                                // Defensive: the observe core guarantees the real
+                                // size RESIZE first; an interactive core (or a
+                                // mock) may send first paint without one, so
+                                // announce the session's initial grid hint.
                                 let ready = json!({
                                     "type": "ready",
-                                    "mode": "observe",
+                                    "mode": mode.wire(),
                                     "address": address,
-                                    "cols": DEFAULT_COLS,
-                                    "rows": DEFAULT_ROWS,
+                                    "cols": grid_cols,
+                                    "rows": grid_rows,
                                 });
                                 ready_sent = true;
                                 if !out.push_text_json(&ready) {
@@ -5634,6 +6083,26 @@ mod tests {
     where
         F: FnOnce(&mut std::os::unix::net::UnixStream, &R6MockFrames) + Send + 'static,
     {
+        spawn_r6_mock_herdr_mode(false, after_reply)
+    }
+
+    /// Mode-parameterized mock herdr core. `interactive == false` reproduces
+    /// the historical observe handshake (`observe:true`, resize notifications,
+    /// boundary RESIZE 80x24); `interactive == true` asserts the native
+    /// `observe:false` request, replies with `resize_notifications:false` and
+    /// skips the boundary RESIZE (the real core sends first paint directly).
+    fn spawn_r6_mock_herdr_mode<F>(
+        interactive: bool,
+        after_reply: F,
+    ) -> (
+        std::path::PathBuf,
+        R6Scratch,
+        R6MockFrames,
+        std::thread::JoinHandle<()>,
+    )
+    where
+        F: FnOnce(&mut std::os::unix::net::UnixStream, &R6MockFrames) + Send + 'static,
+    {
         use std::os::unix::net::UnixListener;
 
         // The RAII guard exists before the listener binds, so a panic during
@@ -5682,17 +6151,24 @@ mod tests {
                 .expect("read attach payload");
             let attach: Value = serde_json::from_slice(&attach_payload).expect("attach json");
             assert_eq!(attach["method"], "terminal.attach");
-            assert_eq!(attach["params"]["observe"], true);
-            assert_eq!(attach["params"]["resize_notifications"], true);
+            assert_eq!(
+                attach["params"]["observe"], !interactive,
+                "mock handshake mode must match the opened stream"
+            );
+            assert_eq!(attach["params"]["resize_notifications"], !interactive);
 
-            // Attach reply: negotiated channel 7 with resize notifications.
-            let reply =
-                br#"{"jsonrpc":"2.0","id":1,"result":{"channel":7,"resize_notifications":true}}"#;
-            conn.write_all(&r6_mock_wire_frame(0, 0, reply))
+            // Attach reply: negotiated channel 7.
+            let reply = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"channel":7,"resize_notifications":{}}}}}"#,
+                !interactive
+            );
+            conn.write_all(&r6_mock_wire_frame(0, 0, reply.as_bytes()))
                 .expect("write attach channel reply");
-            // Initial RESIZE on channel 7: cols=80 (u16LE), rows=24 (u16LE).
-            conn.write_all(&r6_mock_wire_frame(7, 3, &[80_u8, 0, 24, 0]))
-                .expect("write initial resize");
+            if !interactive {
+                // Initial RESIZE on channel 7: cols=80 (u16LE), rows=24 (u16LE).
+                conn.write_all(&r6_mock_wire_frame(7, 3, &[80_u8, 0, 24, 0]))
+                    .expect("write initial resize");
+            }
             conn.flush().expect("flush mock handshake frames");
 
             after_reply(&mut conn, &frames_for_thread);
@@ -5772,6 +6248,7 @@ mod tests {
                 ack_stall_since: &mut ack_stall_since,
                 protocol_failure: &mut protocol_failure,
                 herdr_dead: &mut herdr_dead,
+                mode: AttachMode::Observe,
             };
             ctx.drain(&mut decoder)
         };
@@ -5849,6 +6326,665 @@ mod tests {
             );
             assert_no_terminal_data(&all_frames);
         }
+    }
+
+    // ── Native interactive terminal upgrade (ttyd-style) ──────────────────
+
+    #[test]
+    fn ticket_mode_body_and_stream_dims_parsing() {
+        assert_eq!(parse_ticket_mode_body(b"").unwrap(), AttachMode::Observe);
+        assert_eq!(parse_ticket_mode_body(b"{}").unwrap(), AttachMode::Observe);
+        assert_eq!(
+            parse_ticket_mode_body(br#"{"mode":"observe"}"#).unwrap(),
+            AttachMode::Observe
+        );
+        assert_eq!(
+            parse_ticket_mode_body(br#"{"mode":"interactive"}"#).unwrap(),
+            AttachMode::Interactive
+        );
+        assert_eq!(
+            parse_ticket_mode_body(br#"{"mode":""}"#).unwrap(),
+            AttachMode::Observe
+        );
+        assert!(parse_ticket_mode_body(b"not json").is_err());
+        assert!(parse_ticket_mode_body(b"[]").is_err());
+        assert!(parse_ticket_mode_body(br#"{"mode":"rw"}"#).is_err());
+        // deny_unknown_fields keeps the ticket body a strict mode envelope.
+        assert!(parse_ticket_mode_body(br#"{"mode":"interactive","extra":1}"#).is_err());
+        assert_eq!(AttachMode::Observe.wire(), "observe");
+        assert_eq!(AttachMode::Interactive.wire(), "interactive");
+        assert!(!AttachMode::Observe.is_interactive());
+        assert!(AttachMode::Interactive.is_interactive());
+        assert_eq!(
+            AttachMode::parse_wire("interactive"),
+            Some(AttachMode::Interactive)
+        );
+        assert_eq!(AttachMode::parse_wire("INTERACTIVE"), None);
+
+        assert_eq!(parse_attach_stream_dims(""), (DEFAULT_COLS, DEFAULT_ROWS));
+        assert_eq!(parse_attach_stream_dims("cols=120&rows=40"), (120, 40));
+        assert_eq!(parse_attach_stream_dims("rows=48&cols=160"), (160, 48));
+        // Out-of-range values clamp to the gateway bounds; garbage is ignored.
+        assert_eq!(
+            parse_attach_stream_dims("cols=99999&rows=99999"),
+            (512, 256)
+        );
+        assert_eq!(
+            parse_attach_stream_dims("cols=abc&rows=40"),
+            (DEFAULT_COLS, 40)
+        );
+    }
+
+    #[test]
+    fn client_control_parser_applies_mode_policy_and_bounds() {
+        // ACK is legal in both modes and keeps its strict shape.
+        assert_eq!(
+            parse_client_control(br#"{"type":"ack","bytes":42}"#, AttachMode::Observe).unwrap(),
+            ClientControl::Ack(42)
+        );
+        assert_eq!(
+            parse_client_control(br#"{"type":"ack","bytes":0}"#, AttachMode::Interactive).unwrap(),
+            ClientControl::Ack(0)
+        );
+        assert!(parse_client_control(br#"{"type":"ack"}"#, AttachMode::Observe).is_err());
+        assert!(
+            parse_client_control(br#"{"type":"ack","bytes":1.5}"#, AttachMode::Observe).is_err()
+        );
+        assert!(
+            parse_client_control(br#"{"type":"ack","bytes":1,"x":2}"#, AttachMode::Observe)
+                .is_err()
+        );
+
+        // INPUT / RESIZE are rejected on observe tickets (the session closes 1008).
+        assert!(
+            parse_client_control(br#"{"type":"input","data":"ls"}"#, AttachMode::Observe).is_err()
+        );
+        assert!(
+            parse_client_control(
+                br#"{"type":"resize","cols":120,"rows":40}"#,
+                AttachMode::Observe
+            )
+            .is_err()
+        );
+
+        // Interactive accepts well-formed frames.
+        assert_eq!(
+            parse_client_control(
+                br#"{"type":"input","data":"\u0003"}"#,
+                AttachMode::Interactive
+            )
+            .unwrap(),
+            ClientControl::Input("\u{3}".to_string())
+        );
+        assert_eq!(
+            parse_client_control(
+                br#"{"type":"resize","cols":500,"rows":200}"#,
+                AttachMode::Interactive
+            )
+            .unwrap(),
+            ClientControl::Resize {
+                cols: 500,
+                rows: 200
+            }
+        );
+        // Bounds and shape.
+        assert!(
+            parse_client_control(br#"{"type":"input","data":""}"#, AttachMode::Interactive)
+                .is_err()
+        );
+        assert!(
+            parse_client_control(br#"{"type":"input","data":123}"#, AttachMode::Interactive)
+                .is_err()
+        );
+        assert!(
+            parse_client_control(
+                br#"{"type":"input","data":"x","y":1}"#,
+                AttachMode::Interactive
+            )
+            .is_err()
+        );
+        for bad in [
+            br#"{"type":"resize","cols":1,"rows":40}"#.as_slice(),
+            br#"{"type":"resize","cols":501,"rows":40}"#,
+            br#"{"type":"resize","cols":120,"rows":1}"#,
+            br#"{"type":"resize","cols":120,"rows":201}"#,
+            br#"{"type":"resize","cols":0,"rows":24}"#,
+        ] {
+            assert!(
+                parse_client_control(bad, AttachMode::Interactive).is_err(),
+                "resize bound must reject {bad:?}"
+            );
+        }
+        assert!(
+            parse_client_control(br#"{"type":"frobnicate"}"#, AttachMode::Interactive).is_err()
+        );
+        // A 64 KiB data payload is accepted; one byte over is rejected.
+        let ok_data = "x".repeat(MAX_INPUT_DATA_BYTES);
+        let ok_frame = serde_json::json!({"type":"input","data": ok_data}).to_string();
+        assert!(parse_client_control(ok_frame.as_bytes(), AttachMode::Interactive).is_ok());
+        let big_data = "x".repeat(MAX_INPUT_DATA_BYTES + 1);
+        let big_frame = serde_json::json!({"type":"input","data": big_data}).to_string();
+        assert!(parse_client_control(big_frame.as_bytes(), AttachMode::Interactive).is_err());
+    }
+
+    #[test]
+    fn observe_mode_input_and_resize_frames_close_1008_without_forwarding() {
+        for (label, frame) in [
+            (
+                "input",
+                masked_frame(
+                    OP_TEXT,
+                    true,
+                    br#"{"type":"input","data":"ls -la\n"}"#,
+                    [1, 2, 3, 4],
+                ),
+            ),
+            (
+                "resize",
+                masked_frame(
+                    OP_TEXT,
+                    true,
+                    br#"{"type":"resize","cols":120,"rows":40}"#,
+                    [5, 6, 7, 8],
+                ),
+            ),
+        ] {
+            let (out, pre_drop, all_frames, _, close_sent) = r6_run_observe_input_case(frame, 2);
+            assert!(close_sent, "{label} must arm the policy close");
+            assert_eq!(out.bytes[0] & 0x0f, OP_CLOSE, "{label}");
+            assert_eq!(
+                &out.bytes[2..4],
+                &CLOSE_POLICY.to_be_bytes(),
+                "{label} must use 1008 CLOSE_POLICY"
+            );
+            assert!(
+                pre_drop
+                    .iter()
+                    .any(|(channel, kind, _)| (*channel, *kind) == (7, WIRE_CLOSE)),
+                "{label} queues herdr CLOSE before Drop"
+            );
+            assert!(
+                all_frames.iter().all(|(channel, kind, _)| !(*channel == 7
+                    && matches!(*kind, WIRE_DATA | WIRE_RESIZE))),
+                "{label} observe session must never forward DATA/RESIZE: {all_frames:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // end-to-end handshake + frame assertions
+    fn interactive_run_session_forwards_input_resize_and_reports_interactive_ready() {
+        use std::net::TcpListener;
+
+        // Interactive mock core: handshake asserts observe:false (via the mode
+        // helper), emits first paint, then records uplink frames; once it sees
+        // the browser RESIZE it ends the terminal with a WIRE_CLOSE("done").
+        let (sock_path, _dir, mock_frames, mock) =
+            spawn_r6_mock_herdr_mode(true, |conn, frames| {
+                conn.write_all(&r6_mock_wire_frame(7, WIRE_DATA, b"interactive-prompt"))
+                    .expect("mock writes first paint");
+                conn.flush().expect("mock flush paint");
+                let mut pending = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let mut signaled_close = false;
+                loop {
+                    match conn.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            pending.extend_from_slice(&buf[..read]);
+                            while pending.len() >= 9 {
+                                let frame_len =
+                                    u32::from_le_bytes(pending[5..9].try_into().expect("4"))
+                                        as usize;
+                                if pending.len() < 9 + frame_len {
+                                    break;
+                                }
+                                let channel =
+                                    u32::from_le_bytes(pending[0..4].try_into().expect("4"));
+                                let kind = pending[4];
+                                let payload = pending[9..9 + frame_len].to_vec();
+                                pending.drain(..9 + frame_len);
+                                frames.lock().unwrap_or_else(PoisonError::into_inner).push((
+                                    channel,
+                                    kind,
+                                    payload.clone(),
+                                ));
+                                if channel == 7 && kind == WIRE_CLOSE {
+                                    return;
+                                }
+                                if !signaled_close && channel == 7 && kind == WIRE_RESIZE {
+                                    signaled_close = true;
+                                    conn.write_all(&r6_mock_wire_frame(7, WIRE_CLOSE, b"done"))
+                                        .expect("mock writes terminal close");
+                                    conn.flush().expect("mock flush close");
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+        let mut herdr = HerdrAttachStream::open_with_mode(&sock_path, "t1", 100, 30, true)
+            .expect("open interactive attach against mode mock");
+        assert!(herdr.is_interactive());
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind session listener");
+        let peer_addr = listener.local_addr().expect("listener addr");
+        let browser = std::net::TcpStream::connect(peer_addr).expect("connect browser peer");
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+
+        // Browser driver: send the native input + resize immediately, then
+        // drain server frames and echo the Close once the terminal closes.
+        let driver = std::thread::spawn(move || {
+            let mut browser = browser;
+            let _ = browser.set_read_timeout(Some(Duration::from_secs(15)));
+            let mask = [0x11_u8, 0x22, 0x33, 0x44];
+            let mut piped = Vec::new();
+            piped.extend(masked_frame(
+                OP_TEXT,
+                true,
+                br#"{"type":"input","data":"ls\n"}"#,
+                mask,
+            ));
+            piped.extend(masked_frame(
+                OP_TEXT,
+                true,
+                br#"{"type":"resize","cols":120,"rows":40}"#,
+                mask,
+            ));
+            browser
+                .write_all(&piped)
+                .expect("browser sends input+resize");
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut close_replied = false;
+            loop {
+                match browser.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        seen.extend_from_slice(&chunk[..read]);
+                        if !close_replied && r6_contains(&seen, &[0x88, 0x06, 0x03, 0xE8]) {
+                            close_replied = true;
+                            let echo = masked_frame(
+                                OP_CLOSE,
+                                true,
+                                &[0x03, 0xE8],
+                                [0x11, 0x22, 0x33, 0x44],
+                            );
+                            let _ = browser.write_all(&echo);
+                        }
+                    }
+                }
+            }
+            seen
+        });
+
+        let started = Instant::now();
+        run_session_with_mode(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "t1",
+            StreamDeadline::Unbounded,
+            AttachMode::Interactive,
+            100,
+            30,
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "interactive session must close promptly via the close handshake"
+        );
+
+        let seen = driver.join().expect("browser driver joined");
+        let messages = r7_parse_ws_messages(&seen);
+        assert!(
+            !messages.is_empty(),
+            "browser must receive ready/output/close: {seen:?}"
+        );
+        match &messages[0] {
+            R7WsMessage::Text(text) => {
+                let ready: Value = serde_json::from_slice(text).expect("ready JSON");
+                assert_eq!(ready["type"], "ready");
+                assert_eq!(ready["mode"], "interactive");
+                assert_eq!(ready["address"], "t1");
+                assert_eq!(ready["cols"], 100);
+                assert_eq!(ready["rows"], 30);
+            }
+            other => panic!("first message must be interactive ready TEXT, got {other:?}"),
+        }
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, R7WsMessage::Binary(bytes) if bytes == b"interactive-prompt")),
+            "first paint binary must reach the browser: {messages:?}"
+        );
+        match messages.last() {
+            Some(R7WsMessage::Close(code, reason)) => {
+                assert_eq!(*code, 1000);
+                assert_eq!(reason, b"done");
+            }
+            other => panic!("last message must be the 1000 close, got {other:?}"),
+        }
+
+        drop(herdr);
+        mock.join().expect("interactive mock herdr thread joined");
+        let recorded = mock_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            recorded.iter().any(|(channel, kind, payload)| *channel == 7
+                && *kind == WIRE_DATA
+                && payload == b"ls\n"),
+            "raw stdin must reach the mock herdr channel: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|(channel, kind, payload)| *channel == 7
+                && *kind == WIRE_RESIZE
+                && payload == &[120_u16.to_le_bytes(), 40_u16.to_le_bytes()].concat()),
+            "u16le resize must reach the mock herdr channel: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, _)| *channel == 7 && *kind == WIRE_CLOSE),
+            "session close must reach the mock herdr: {recorded:?}"
+        );
+    }
+
+    /// Minimal line-JSON-RPC + framed-attach combined mock for the ticket
+    /// HTTP matrix. `labels` is returned by `terminal.get` (use
+    /// `{"spawn.control":"observe_only"}` for the refusal case).
+    fn spawn_ticket_herdr_mock(
+        labels: Value,
+    ) -> (
+        std::path::PathBuf,
+        R6Scratch,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::BufRead as _;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = R6Scratch::create();
+        let sock_path = dir.join("ticket-herdr.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind ticket mock socket");
+        // Nonblocking accept so the loop can observe the shutdown flag and the
+        // test can join the thread deterministically (the ticket flow opens
+        // one terminal.get connection plus, for controllable targets, one
+        // framed attach-probe connection).
+        listener
+            .set_nonblocking(true)
+            .expect("set ticket mock listener nonblocking");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_thread = Arc::clone(&shutdown);
+        let handle = std::thread::spawn(move || {
+            loop {
+                if shutdown_thread.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (mut stream, _) = match listener.accept() {
+                    Ok(accepted) => accepted,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() || first.is_empty() {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&first).unwrap_or(Value::Null);
+                if req["method"].as_str() == Some("hello") {
+                    // Framed attach probe (the ticket handler's observability
+                    // probe opens observe mode and drops immediately).
+                    let _ = stream.write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"generation\":1,\"framed\":true}}\n",
+                );
+                    let mut header = [0_u8; 9];
+                    if stream.read_exact(&mut header).is_err() {
+                        continue;
+                    }
+                    let len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+                    let mut payload = vec![0_u8; len];
+                    if stream.read_exact(&mut payload).is_err() {
+                        continue;
+                    }
+                    let reply =
+                    br#"{"jsonrpc":"2.0","id":1,"result":{"channel":7,"resize_notifications":true}}"#;
+                    let _ = stream.write_all(&r6_mock_wire_frame(0, WIRE_DATA, reply));
+                    let _ = stream.write_all(&r6_mock_wire_frame(7, WIRE_RESIZE, &[80, 0, 24, 0]));
+                    let _ = stream.flush();
+                    // Drain until the probe's Drop closes the socket.
+                    let mut buf = [0_u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                } else {
+                    // Line JSON-RPC (terminal.get controllability gate).
+                    let result = json!({ "address": "t1", "labels": labels, "state": "live" });
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": result,
+                    });
+                    let _ = stream.write_all(format!("{resp}\n").as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+        (sock_path, dir, shutdown, handle)
+    }
+
+    fn ticket_matrix_shared(
+        port: u16,
+        server: &crate::serve::transport::BoundServer,
+        token: Option<&str>,
+        agent_socket: Option<std::path::PathBuf>,
+    ) -> Shared {
+        Shared {
+            web: std::env::temp_dir(),
+            token: token.map(str::to_owned),
+            port: Some(port),
+            hosts: crate::serve::server_hosts("127.0.0.1:0", port),
+            open: Vec::new(),
+            pools: Shared::pools_from_owner(None),
+            agent_socket,
+            local_open: false,
+            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            gateway_bridge: None,
+            device_cache: Arc::new(crate::serve::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
+            peers: server.peers(),
+        }
+    }
+
+    /// Open the front-relay connection and write one ticket POST. The caller
+    /// then drives `server.recv()` + `handle_ticket` and reads the response
+    /// from the returned stream (the handler writes it only after it runs).
+    fn ticket_matrix_connect(
+        port: u16,
+        authorization: Option<&str>,
+        body: &[u8],
+    ) -> std::net::TcpStream {
+        use std::fmt::Write as _;
+        use std::net::TcpStream;
+        let mut raw = TcpStream::connect(("127.0.0.1", port)).expect("ticket client connects");
+        let mut wire = format!(
+            "POST /api/agents/t1/attach-ticket HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Origin: http://127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(value) = authorization {
+            let _ = write!(wire, "Authorization: {value}\r\n");
+        }
+        wire.push_str("\r\n");
+        raw.write_all(wire.as_bytes())
+            .expect("write ticket request head");
+        raw.write_all(body).expect("write ticket body");
+        raw.flush().expect("flush ticket request");
+        raw
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // four sequential authz matrix cases with mock servers
+    fn ticket_interactive_authorization_viewer_403_observe_only_409_and_operator_200() {
+        // Case A: a read-only sv1 viewer requesting interactive is 403 before
+        // any terminal lookup.
+        let master = "ticket-interactive-master-secret-0123456789";
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let (viewer_token, _exp) =
+            crate::serve::auth_token::mint_viewer_token(master, now_secs, 3_600)
+                .expect("mint viewer token");
+        let server = crate::serve::transport::BoundServer::bind("127.0.0.1:0")
+            .expect("bind ticket matrix relay A");
+        let port = server.address().port();
+        let shared = ticket_matrix_shared(port, &server, Some(master), None);
+        let mut raw = ticket_matrix_connect(
+            port,
+            Some(&format!("Bearer {viewer_token}")),
+            br#"{"mode":"interactive"}"#,
+        );
+        let request = server.recv().expect("relay yields ticket request A");
+        let result = handle_ticket(request, "", "t1", &shared);
+        assert!(
+            result.is_ok(),
+            "handle_ticket writes its own 403: {result:?}"
+        );
+        let response = r7_read_one_http_response(&mut raw);
+        let text = String::from_utf8_lossy(&response);
+        assert!(
+            text.lines()
+                .next()
+                .unwrap_or("")
+                .starts_with("HTTP/1.1 403"),
+            "viewer interactive must be 403: {text:?}"
+        );
+        assert!(
+            text.contains("read-only"),
+            "403 must name the read-only role: {text}"
+        );
+        drop(raw);
+        drop(shared);
+        drop(server);
+
+        // Case B: LocalOwner operator + interactive against an observe_only
+        // carrier is refused 409 by the controllability gate.
+        let (rpc_sock, _scratch, mock_shutdown, mock) =
+            spawn_ticket_herdr_mock(json!({ "spawn.control": "observe_only" }));
+        let server = crate::serve::transport::BoundServer::bind("127.0.0.1:0")
+            .expect("bind ticket matrix relay B");
+        let port = server.address().port();
+        let shared = ticket_matrix_shared(port, &server, None, Some(rpc_sock));
+        let mut raw = ticket_matrix_connect(port, None, br#"{"mode":"interactive"}"#);
+        let request = server.recv().expect("relay yields ticket request B");
+        let result = handle_ticket(request, "", "t1", &shared);
+        assert!(
+            result.is_ok(),
+            "handle_ticket writes its own 409: {result:?}"
+        );
+        let response = r7_read_one_http_response(&mut raw);
+        let text = String::from_utf8_lossy(&response);
+        assert!(
+            text.lines()
+                .next()
+                .unwrap_or("")
+                .starts_with("HTTP/1.1 409"),
+            "observe_only interactive must be 409: {text:?}"
+        );
+        assert!(
+            text.contains("observe_only"),
+            "409 must name observe_only: {text}"
+        );
+        drop(raw);
+        drop(shared);
+        drop(server);
+        mock_shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        mock.join().expect("observe_only mock joined");
+
+        // Case C: LocalOwner operator + interactive against a controllable
+        // terminal mints a 200 ticket whose envelope reports mode interactive.
+        let (rpc_sock, _scratch, mock_shutdown, mock) = spawn_ticket_herdr_mock(json!({}));
+        let server = crate::serve::transport::BoundServer::bind("127.0.0.1:0")
+            .expect("bind ticket matrix relay C");
+        let port = server.address().port();
+        let shared = ticket_matrix_shared(port, &server, None, Some(rpc_sock));
+        let mut raw = ticket_matrix_connect(port, None, br#"{"mode":"interactive"}"#);
+        let request = server.recv().expect("relay yields ticket request C");
+        let result = handle_ticket(request, "", "t1", &shared);
+        assert!(
+            result.is_ok(),
+            "handle_ticket writes the 200 ticket: {result:?}"
+        );
+        let response = r7_read_one_http_response(&mut raw);
+        let text = String::from_utf8_lossy(&response);
+        assert!(
+            text.lines()
+                .next()
+                .unwrap_or("")
+                .starts_with("HTTP/1.1 200"),
+            "operator interactive ticket must be 200: {text:?}"
+        );
+        let body: &[u8] = match text.split_once("\r\n\r\n") {
+            Some((_, body)) => body.as_bytes(),
+            None => &[],
+        };
+        let ticket_json: Value = serde_json::from_slice(body).expect("ticket JSON body");
+        assert_eq!(ticket_json["mode"], "interactive");
+        assert!(
+            ticket_json["ticket"]
+                .as_str()
+                .is_some_and(|t| t.len() == 43)
+        );
+        drop(raw);
+        drop(shared);
+        drop(server);
+        mock_shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        mock.join().expect("controllable mock joined");
+
+        // The default (empty body) still mints an observe ticket (back-compat).
+        let (rpc_sock, _scratch, mock_shutdown, mock) = spawn_ticket_herdr_mock(json!({}));
+        let server = crate::serve::transport::BoundServer::bind("127.0.0.1:0")
+            .expect("bind ticket matrix relay D");
+        let port = server.address().port();
+        let shared = ticket_matrix_shared(port, &server, None, Some(rpc_sock));
+        let mut raw = ticket_matrix_connect(port, None, &[]);
+        let request = server.recv().expect("relay yields ticket request D");
+        let result = handle_ticket(request, "", "t1", &shared);
+        assert!(result.is_ok(), "default observe ticket: {result:?}");
+        let response = r7_read_one_http_response(&mut raw);
+        let text = String::from_utf8_lossy(&response);
+        assert!(
+            text.lines()
+                .next()
+                .unwrap_or("")
+                .starts_with("HTTP/1.1 200")
+        );
+        let body: &[u8] = match text.split_once("\r\n\r\n") {
+            Some((_, body)) => body.as_bytes(),
+            None => &[],
+        };
+        let ticket_json: Value = serde_json::from_slice(body).expect("ticket JSON body");
+        assert_eq!(ticket_json["mode"], "observe");
+        drop(raw);
+        drop(shared);
+        drop(server);
+        mock_shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        mock.join().expect("default mock joined");
     }
 
     #[test]
@@ -6835,6 +7971,9 @@ mod tests {
                     false,
                     ":address",
                     StreamDeadline::Unbounded,
+                    AttachMode::Observe,
+                    DEFAULT_COLS,
+                    DEFAULT_ROWS,
                 );
             });
             session_thread
@@ -7325,6 +8464,9 @@ mod tests {
                         false,
                         address,
                         StreamDeadline::Unbounded,
+                        AttachMode::Observe,
+                        DEFAULT_COLS,
+                        DEFAULT_ROWS,
                     );
                 });
 
@@ -9401,7 +10543,7 @@ mod tests {
 
         assert_eq!(
             target,
-            "/internal/v1/terminals/orb/t1/attach?scope=spawn_managed_only&cols=80&rows=24"
+            "/internal/v1/terminals/orb/t1/attach?scope=spawn_managed_only&cols=80&rows=24&mode=observe"
         );
         let resp = format!(
             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {ADMIN_RELAY_SUBPROTOCOL}\r\nX-Herdr-Resize-Notifications: 1\r\n\r\n"
@@ -9622,7 +10764,14 @@ mod tests {
 
         let mut upstream = UpstreamAttach::Remote(
             client
-                .open_attach("orb", "t1", DiscoveryScope::SpawnManagedOnly, 80, 24)
+                .open_attach(
+                    "orb",
+                    "t1",
+                    DiscoveryScope::SpawnManagedOnly,
+                    80,
+                    24,
+                    AttachMode::Observe,
+                )
                 .unwrap(),
         );
         let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();

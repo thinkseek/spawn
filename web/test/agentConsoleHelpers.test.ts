@@ -52,11 +52,18 @@ const {
   MONO_CHAR_ADVANCE_RATIO,
   SNAPSHOT_POLL_LIVE_MS,
   SNAPSHOT_POLL_MS,
+  INTERACTIVE_FONT_SIZE_PX,
+  INTERACTIVE_FONT_MIN_PX,
+  QUICK_INPUT_KEYS,
+  attachModeBadgeLabel,
+  computeInteractiveGrid,
   estimateTextCols,
   fitScreenFontSize,
+  interactiveKeyAction,
   measureCharAdvanceRatio,
   measureContentWidthPx,
   observePassiveKey,
+  shouldUseInteractiveAttach,
   isObserveOnlyTerminal,
   terminalCarrierLabel,
 } = await import("../src/components/agents/agentConsoleHelpers.ts");
@@ -157,23 +164,70 @@ test("fitScreenFontSize honors a measured char advance ratio", () => {
 });
 
 // ---------------------------------------------------------------------------
-// P1-2 source contract: the live xterm viewport is strictly passive
+// Native interactive upgrade source contract: the viewport builds xterm in
+// two modes — observe stays strictly passive (disableStdin + return false),
+// interactive enables stdin/blink, forwards onData to the controller and
+// uses the smart copy-vs-interrupt key rule with native passthrough.
 // ---------------------------------------------------------------------------
 
-test("AgentObserveViewport mounts xterm with disableStdin and an unconditional return-false key handler", () => {
+test("AgentObserveViewport wires mode-aware stdin, key handling and onData forwarding", () => {
   const viewportUrl = new URL("../src/components/agents/AgentObserveViewport.tsx", import.meta.url);
   const source = readFileSync(viewportUrl, "utf8");
-  assert.match(source, /disableStdin:\s*true/, "the Terminal is constructed with disableStdin: true");
-  // The custom handler may best-effort mirror the copy chord to the clipboard,
-  // but its ONLY return is the unconditional `return false` that tells xterm
-  // never to map/cancel the key (so Escape/arrows/Enter keep defaults).
-  const handlerMatch = source.match(
-    /term\.attachCustomKeyEventHandler\(\(event:\s*KeyboardEvent\)\s*=>\s*\{([\s\S]*?)\n\s*return false;\s*\}\);/,
+
+  // The Terminal options are mode-driven: observe locks stdin (historical
+  // behavior); interactive opens it with a blinking cursor.
+  assert.match(source, /disableStdin:\s*!opts\.interactive/, "disableStdin follows the session mode");
+  assert.match(source, /cursorBlink:\s*opts\.interactive/, "cursorBlink is enabled only in interactive mode");
+
+  // The custom handler consults BOTH pure predicates with the live selection.
+  assert.match(
+    source,
+    /term\.attachCustomKeyEventHandler\(\(event:\s*KeyboardEvent\)\s*=>\s*\{/,
+    "a custom key event handler is attached",
   );
-  assert.ok(handlerMatch, "the attachCustomKeyEventHandler block ends with an unconditional return false");
-  const body = handlerMatch[1];
-  assert.ok(!/return\s+(true|event|undefined)/.test(body), "the handler never returns true or forwards the event");
-  assert.ok(/observePassiveKey\(event,\s*term\.hasSelection\(\)\)/.test(body), "the copy-chord predicate is consulted with the live selection");
+  assert.ok(
+    /interactiveKeyAction\(event,\s*term\.hasSelection\(\)\)/.test(source),
+    "interactive branch uses interactiveKeyAction with the live selection",
+  );
+  assert.ok(
+    /observePassiveKey\(event,\s*term\.hasSelection\(\)\)/.test(source),
+    "observe branch still consults observePassiveKey with the live selection",
+  );
+
+  // Interactive copy chord: best-effort clipboard mirror then return false so
+  // xterm never maps Ctrl+C-with-selection to \x03.
+  const copyBranch = source.match(/if \(action === "copy-selection"\) \{([\s\S]*?)\n\s*\}\n\s*\/\/ Passthrough/);
+  assert.ok(copyBranch, "copy-selection branch exists");
+  assert.ok(/navigator\.clipboard\.writeText\(selected\)/.test(copyBranch[1]), "copy branch mirrors the selection to the clipboard");
+  assert.ok(/return false;/.test(copyBranch[1]), "copy branch suppresses xterm key mapping");
+
+  // The passthrough arm returns true (native xterm mapping -> onData), and
+  // the observe arm keeps its unconditional return false.
+  assert.match(source, /\/\/ Passthrough:[\s\S]*?return true;/, "non-copy interactive keys return true for native mapping");
+  const observeTail = source.match(/if \(observePassiveKey\(event,\s*term\.hasSelection\(\)\)\) \{[\s\S]*?\}\n\s*return false;\s*\}\);/);
+  assert.ok(observeTail, "the observe handler block ends with an unconditional return false");
+
+  // Native typed data is forwarded to the controller ONLY for interactive
+  // sessions (the controller additionally self-gates on live mode).
+  assert.match(
+    source,
+    /if \(opts\.interactive\) \{[\s\S]*?term\.onData\(\(data\) => \{\s*if \(!disposed\) controller\?\.sendInput\(data\);\s*\}\);/,
+    "interactive term.onData forwards raw bytes to controller.sendInput",
+  );
+
+  // Full-viewport grid plumbing: 80ms debounce, computeInteractiveGrid and
+  // sendResize on change; click focuses the term.
+  assert.match(source, /GRID_RESIZE_DEBOUNCE_MS = 80/, "grid resize debounce is ~80ms");
+  assert.ok(/new ResizeObserver\(/.test(source), "a ResizeObserver drives grid recompute");
+  assert.ok(/controller\?\.sendResize\(grid\.cols, grid\.rows\)/.test(source), "applied grid changes are pushed as resize frames");
+  assert.ok(/host\.addEventListener\("click", focusActiveTerm\)/.test(source), "click focuses xterm");
+
+  // The controller is started with the requested interactive mode + boot grid.
+  assert.match(
+    source,
+    /controller\.start\(address, interactive\s*\?\s*\{ mode: "interactive", cols: bootGrid\?\.cols \?\? INITIAL_COLS, rows: bootGrid\?\.rows \?\? INITIAL_ROWS \}\s*:\s*undefined\)/,
+    "start requests interactive mode with the computed boot grid",
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -363,4 +417,144 @@ test("observe-only carrier detection and UI queue guard", () => {
   const idxQueueEffect = view.indexOf("if (!selectedAddress || selectedObserveOnly)");
   assert.ok(idxSummary > 0 && idxObs > idxSummary, "selectedObserveOnly must follow selectedSummary (no TDZ)");
   assert.ok(idxQueueEffect > idxObs, "queue polling effect suppresses observe-only after selectedObserveOnly");
+});
+
+// ---------------------------------------------------------------------------
+// Native ttyd-style interactive surface (native-terminal feature):
+// full-viewport grid math, smart Ctrl+C action, mode eligibility, badges and
+// the mobile quick-key chord table.
+// ---------------------------------------------------------------------------
+
+test("computeInteractiveGrid fills the host at 14px and clamps to wire bounds", () => {
+  // 1280x800 host, default 0.6 advance / 1.25 line-height, no padding:
+  // cell = 8.4 x 17.5 px -> floor(1280/8.4)=152 cols, floor(800/17.5)=45 rows.
+  const grid = computeInteractiveGrid({ widthPx: 1280, heightPx: 800 });
+  assert.equal(grid.fontSize, INTERACTIVE_FONT_SIZE_PX);
+  assert.equal(grid.cellWidthPx, 14 * MONO_CHAR_ADVANCE_RATIO);
+  assert.equal(grid.cellHeightPx, 14 * 1.25);
+  assert.equal(grid.cols, 152);
+  assert.equal(grid.rows, 45);
+  // Result is always inside the Rust parser bounds.
+  assert.ok(grid.cols >= 2 && grid.cols <= 500);
+  assert.ok(grid.rows >= 2 && grid.rows <= 200);
+
+  // Huge viewport clamps to the protocol maxima instead of emitting a grid
+  // the server parser would reject.
+  const huge = computeInteractiveGrid({ widthPx: 20_000, heightPx: 20_000 });
+  assert.equal(huge.cols, 500);
+  assert.equal(huge.rows, 200);
+
+  // Tiny host: at 14px the 0.6-advance cell is 8.4px wide, so a 16px host
+  // yields only 1 column; the font steps down to the 13px floor (7.8px cell)
+  // and the grid meets the protocol minimum of 2 columns.
+  const tiny = computeInteractiveGrid({ widthPx: 16, heightPx: 40 });
+  assert.equal(tiny.fontSize, INTERACTIVE_FONT_MIN_PX);
+  assert.ok(tiny.cols >= 2, `tiny cols ${tiny.cols}`);
+  assert.ok(tiny.rows >= 2, `tiny rows ${tiny.rows}`);
+
+  // Padding is reserved before the cell division.
+  const padded = computeInteractiveGrid({ widthPx: 1000, heightPx: 700, paddingX: 28, paddingY: 16 });
+  const raw = computeInteractiveGrid({ widthPx: 972, heightPx: 684 });
+  assert.deepEqual({ cols: padded.cols, rows: padded.rows, fontSize: padded.fontSize }, {
+    cols: raw.cols,
+    rows: raw.rows,
+    fontSize: raw.fontSize,
+  });
+
+  // Invalid measurements never produce NaN/Infinity or out-of-bounds grids;
+  // a degenerate axis clamps to the protocol minimum while the healthy axis
+  // keeps its real computed size.
+  for (const bad of [
+    { widthPx: Number.NaN, heightPx: 800 },
+    { widthPx: 1280, heightPx: Number.POSITIVE_INFINITY },
+    { widthPx: -50, heightPx: -50 },
+  ]) {
+    const g = computeInteractiveGrid(bad);
+    assert.ok(Number.isInteger(g.cols) && g.cols >= 2 && g.cols <= 500, `cols in bounds for ${JSON.stringify(bad)}: ${g.cols}`);
+    assert.ok(Number.isInteger(g.rows) && g.rows >= 2 && g.rows <= 200, `rows in bounds for ${JSON.stringify(bad)}: ${g.rows}`);
+    assert.ok(Number.isFinite(g.cellWidthPx) && Number.isFinite(g.cellHeightPx));
+  }
+  const fullyDegenerate = computeInteractiveGrid({ widthPx: 0, heightPx: 0 });
+  assert.equal(fullyDegenerate.cols, 2);
+  assert.equal(fullyDegenerate.rows, 2);
+
+  // An explicit out-of-band font size is ignored (only the 13..=14 band).
+  const forced = computeInteractiveGrid({ widthPx: 1280, heightPx: 800, fontSize: 99 });
+  assert.equal(forced.fontSize, 14);
+});
+
+test("interactiveKeyAction copies selection on Ctrl/Cmd+C and passes everything else through", () => {
+  const copyEvents = [
+    { key: "c", ctrlKey: true },
+    { key: "C", ctrlKey: true },
+    { key: "c", metaKey: true },
+    { key: "C", metaKey: true },
+    { key: "Insert", ctrlKey: true },
+    { key: "Insert", metaKey: true },
+  ];
+  for (const event of copyEvents) {
+    assert.equal(
+      interactiveKeyAction(event as never, true),
+      "copy-selection",
+      `selection copy chord must be intercepted: ${JSON.stringify(event)}`,
+    );
+  }
+  // Alt-modified copy is not hijacked (AltGr / menu chords).
+  assert.equal(interactiveKeyAction({ key: "c", ctrlKey: true, altKey: true } as never, true), "passthrough");
+
+  // Without a selection Ctrl+C must reach xterm as native \x03 (SIGINT).
+  assert.equal(interactiveKeyAction({ key: "c", ctrlKey: true } as never, false), "passthrough");
+  assert.equal(interactiveKeyAction({ key: "C", metaKey: true } as never, false), "passthrough");
+
+  // All other keys always pass through natively, selection or not: arrows,
+  // Tab, Esc, Enter, paste (Ctrl+V / Cmd+V), IME composition.
+  const passthrough = [
+    { key: "v", ctrlKey: true },
+    { key: "V", metaKey: true },
+    { key: "Insert", shiftKey: true },
+    { key: "ArrowUp" },
+    { key: "ArrowDown", ctrlKey: true },
+    { key: "Tab" },
+    { key: "Escape" },
+    { key: "Enter" },
+    { key: "a", ctrlKey: true },
+    { key: "x", ctrlKey: true },
+    { key: "Process" },
+  ];
+  for (const event of passthrough) {
+    assert.equal(
+      interactiveKeyAction(event as never, true),
+      "passthrough",
+      `non-copy key must pass through: ${JSON.stringify(event)}`,
+    );
+    assert.equal(
+      interactiveKeyAction(event as never, false),
+      "passthrough",
+      `non-copy key must pass through without selection: ${JSON.stringify(event)}`,
+    );
+  }
+});
+
+test("shouldUseInteractiveAttach requires a mutating role and a controllable carrier", () => {
+  assert.equal(shouldUseInteractiveAttach(true, false), true, "operator + herdr/tmux carrier -> interactive");
+  assert.equal(shouldUseInteractiveAttach(false, false), false, "viewer -> read-only");
+  assert.equal(shouldUseInteractiveAttach(true, true), false, "operator + observe_only bare proc -> read-only");
+  assert.equal(shouldUseInteractiveAttach(false, true), false, "viewer + observe_only -> read-only");
+});
+
+test("attachModeBadgeLabel is bilingual and QUICK_INPUT_KEYS carry the exact chord bytes", () => {
+  assert.equal(attachModeBadgeLabel(true, "zh"), "实时交互");
+  assert.equal(attachModeBadgeLabel(true, "en"), "Interactive");
+  assert.equal(attachModeBadgeLabel(false, "zh"), "只读观察");
+  assert.equal(attachModeBadgeLabel(false, "en"), "Read-only");
+
+  const byId = new Map(QUICK_INPUT_KEYS.map((key) => [key.id, key]));
+  assert.equal(byId.get("ctrl-c")?.data, "\x03", "Ctrl+C -> ETX (SIGINT)");
+  assert.equal(byId.get("esc")?.data, "\x1b", "Esc -> ESC");
+  assert.equal(byId.get("tab")?.data, "\t", "Tab -> HT");
+  assert.equal(byId.get("enter")?.data, "\r", "Enter -> CR (tty canonical)");
+  assert.equal(QUICK_INPUT_KEYS.length, 4);
+  for (const key of QUICK_INPUT_KEYS) {
+    assert.ok(key.label.length > 0 && key.id.length > 0);
+  }
 });

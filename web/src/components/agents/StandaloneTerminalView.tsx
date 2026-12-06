@@ -20,6 +20,7 @@ import {
   ATTACH_MAX_ATTEMPTS,
   diagnoseAttachFailure,
   terminalMachine,
+  type AgentAttachController,
   type AttachConnectionState,
 } from "../../agentAttach.ts";
 import {
@@ -57,6 +58,7 @@ import {
 } from "../../api";
 import { hashFor } from "../../navigation.ts";
 import type { SessionRole } from "../../token.ts";
+import type { Locale } from "../../i18n.ts";
 import { pageHidden } from "../../validated";
 import { EmptyState, FOCUS_RING, LinkHealthBadge, cx, tr, useLocale } from "../ui";
 import { Badge } from "../ui/badge";
@@ -66,7 +68,11 @@ import {
   MONO_CHAR_ADVANCE_RATIO,
   SNAPSHOT_POLL_LIVE_MS,
   SNAPSHOT_POLL_MS,
+  QUICK_INPUT_KEYS,
+  attachModeBadgeLabel,
   fitScreenFontSize,
+  isObserveOnlyTerminal,
+  shouldUseInteractiveAttach,
   spanClassName,
   terminalStatusPill,
   type ObserveWidthMode,
@@ -234,6 +240,10 @@ export function StandaloneTerminalView({
 
   const viewportContainerRef = useRef<HTMLDivElement | null>(null);
   const [containerWidthPx, setContainerWidthPx] = useState<number | null>(null);
+  // Live attach controller for the mounted viewport; the mobile quick-key bar
+  // calls sendInput directly so Ctrl+C/Esc/Tab/Enter go over the interactive
+  // WS instead of the guarded HTTP action path.
+  const attachControllerRef = useRef<AgentAttachController | null>(null);
 
   // Non-cancelling discovery poll (`GET /api/agents`): never aborts an
   // active in-flight fetch on tick overlap so slow links still settle.
@@ -433,6 +443,17 @@ export function StandaloneTerminalView({
   );
   const machine = activeAddress ? terminalMachine(activeAddress) : null;
   const statusPill = selectedSummary ? terminalStatusPill(selectedSummary, locale) : null;
+  // Native ttyd-style interaction is the default for every controllable
+  // terminal when the operator has write permission. Viewers (role or a
+  // server-side read-only refusal) and explicit observe_only carriers stay
+  // on the read-only xterm + guarded snapshot composer.
+  const observeOnlyCarrier = isObserveOnlyTerminal(selectedSummary);
+  const interactiveCapable = shouldUseInteractiveAttach(!isReadOnly, observeOnlyCarrier);
+  const interactiveLive = interactiveCapable && observeLive && attachState.kind === "live";
+  // Viewer credentials and explicit observe_only carriers get the clear
+  // read-only footer while the live layer is up. The guarded snapshot composer
+  // remains one click away via the header's Snapshot toggle.
+  const readOnlyLiveFooter = (isReadOnly || observeOnlyCarrier) && observeLive;
 
   const styledLines = useMemo(() => {
     if (!snapshot || snapshot.fidelity.fidelity !== "styled_vt") return null;
@@ -726,6 +747,28 @@ export function StandaloneTerminalView({
               {statusPill.label}
             </Badge>
           )}
+          {activeAddress && (
+            <Badge
+              tone={interactiveCapable ? (attachState.kind === "live" ? "success" : "info") : "neutral"}
+              dot={interactiveCapable && attachState.kind === "live"}
+              title={
+                interactiveCapable
+                  ? tr(
+                      locale,
+                      "原生实时交互：点击终端即可直接键入、粘贴、方向键与 Ctrl+C",
+                      "Native live interaction: click the terminal to type, paste, use arrows and Ctrl+C",
+                    )
+                  : tr(
+                      locale,
+                      "只读观察：当前凭据或终端载体不允许输入",
+                      "Read-only observation: this credential or carrier cannot send input",
+                    )
+              }
+              data-attach-mode={interactiveCapable ? "interactive" : "observe"}
+            >
+              {attachModeBadgeLabel(interactiveCapable, locale)}
+            </Badge>
+          )}
         </div>
 
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
@@ -1002,6 +1045,8 @@ export function StandaloneTerminalView({
                     key={`${activeAddress}:${attachmentId}`}
                     address={activeAddress}
                     widthMode={widthMode}
+                    interactive={interactiveCapable}
+                    controllerRef={attachControllerRef}
                     onStateChange={handleAttachStateChange}
                     onTerminalExited={() => setRefreshSeq((s) => s + 1)}
                   />
@@ -1009,7 +1054,15 @@ export function StandaloneTerminalView({
               )}
           </div>
 
-          {!isReadOnly && (
+          {readOnlyLiveFooter ? (
+            <ReadOnlyTerminalFooter locale={locale} />
+          ) : interactiveCapable && observeLive ? (
+            <InteractiveQuickKeyBar
+              locale={locale}
+              live={interactiveLive}
+              controllerRef={attachControllerRef}
+            />
+          ) : (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1138,5 +1191,94 @@ export function StandaloneTerminalView({
         </div>
       )}
     </main>
+  );
+}
+
+/** Bilingual tooltip for one mobile quick-key chord. */
+function quickKeyTitle(id: string, locale: Locale): string {
+  switch (id) {
+    case "ctrl-c":
+      return tr(
+        locale,
+        "发送 Ctrl+C：无选区时中断前台进程（SIGINT）；有选区时 Ctrl+C 复制选区",
+        "Send Ctrl+C: interrupts the foreground process (SIGINT) without a selection; with a selection it copies",
+      );
+    case "esc":
+      return tr(locale, "发送 Esc", "Send Esc");
+    case "tab":
+      return tr(locale, "发送 Tab", "Send Tab");
+    case "enter":
+      return tr(locale, "发送 Enter", "Send Enter");
+    default:
+      return id;
+  }
+}
+
+/**
+ * Minimal touch/mobile quick-key bar for the native interactive live stream.
+ * Every button writes the raw chord bytes through the controller's WS
+ * `input` frame — the same path as physical xterm keystrokes — and never
+ * routes through the guarded HTTP action composer, so it works in real time
+ * without switching to Snapshot mode.
+ */
+function InteractiveQuickKeyBar({
+  locale,
+  live,
+  controllerRef,
+}: {
+  locale: Locale;
+  live: boolean;
+  controllerRef: { current: AgentAttachController | null };
+}) {
+  return (
+    <div
+      className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-t border-white/10 bg-white/[0.03] px-3 py-1.5 sm:px-4"
+      data-quick-key-bar=""
+    >
+      <span className="mr-1 hidden shrink-0 text-micro text-muted-foreground md:inline">
+        {tr(locale, "点击终端即可直接输入", "Click the terminal to type directly")}
+      </span>
+      {QUICK_INPUT_KEYS.map((key) => (
+        <button
+          key={key.id}
+          type="button"
+          data-quick-key={key.id}
+          disabled={!live}
+          title={quickKeyTitle(key.id, locale)}
+          aria-label={quickKeyTitle(key.id, locale)}
+          onClick={() => controllerRef.current?.sendInput(key.data)}
+          className={cx(
+            "inline-flex h-7 shrink-0 items-center rounded border border-white/15 bg-black/30 px-2.5 font-mono text-micro text-foreground transition-colors hover:border-info/60 hover:text-info",
+            FOCUS_RING,
+            "disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-white/15 disabled:hover:text-foreground",
+          )}
+        >
+          {key.label}
+        </button>
+      ))}
+      <span className="ml-auto hidden shrink-0 items-center gap-1.5 font-mono text-micro text-success sm:inline-flex">
+        <span className="inline-block h-1.5 w-1.5 rounded-full bg-success" aria-hidden="true" />
+        {tr(locale, "原生交互", "Native interactive")}
+      </span>
+    </div>
+  );
+}
+
+/** Slim read-only footer for viewer credentials / non-controllable carriers. */
+function ReadOnlyTerminalFooter({ locale }: { locale: Locale }) {
+  return (
+    <div
+      className="flex shrink-0 items-center gap-2 border-t border-white/10 bg-white/[0.03] px-3 py-2 text-micro text-muted-foreground sm:px-4"
+      data-readonly-footer=""
+    >
+      <SquareTerminal size={13} className="shrink-0" aria-hidden="true" />
+      <span>
+        {tr(
+          locale,
+          "只读观察模式：当前凭据为 viewer，或该终端（如裸进程）不可控；需要直接输入请使用操作员凭据。",
+          "Read-only mode: this credential is a viewer or the terminal (e.g. a bare process) is not controllable; use an operator credential to type.",
+        )}
+      </span>
+    </div>
   );
 }

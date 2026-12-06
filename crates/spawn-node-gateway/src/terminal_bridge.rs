@@ -19,12 +19,12 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use sha1::{Digest as _, Sha1};
 use spawn_core::tui::{DiscoveredTerminal, TerminalOrigin};
 use spawn_node_proto::terminal_bridge::{
-    BridgeAttachClose, BridgeAttachCredit, BridgeAttachOpen, BridgeAttachReady, BridgeFrame,
-    BridgeRpcCommand, BridgeRpcError, BridgeRpcRequest, BridgeRpcResult, BridgeScope,
-    BridgeSnapshotRequest, INVENTORY_TTL_SECS, MAX_BRIDGE_WS_PAYLOAD, NodeTerminalSummary,
-    RemoteRawSnapshot, WIRE_CLOSE, WIRE_CREDIT, WIRE_DATA, WIRE_RESIZE, decode_binary_frame,
-    encode_bridge_frame, is_safe_local_terminal, is_safe_node_name, is_safe_stream_id,
-    parse_bridge_frame,
+    BridgeAttachClose, BridgeAttachCredit, BridgeAttachMode, BridgeAttachOpen, BridgeAttachReady,
+    BridgeFrame, BridgeRpcCommand, BridgeRpcError, BridgeRpcRequest, BridgeRpcResult, BridgeScope,
+    BridgeSnapshotRequest, INVENTORY_TTL_SECS, MAX_ATTACH_INPUT_PAYLOAD, MAX_BRIDGE_WS_PAYLOAD,
+    NodeTerminalSummary, RemoteRawSnapshot, WIRE_CLOSE, WIRE_CREDIT, WIRE_DATA, WIRE_RESIZE,
+    decode_binary_frame, encode_binary_frame, encode_bridge_frame, is_safe_local_terminal,
+    is_safe_node_name, is_safe_stream_id, parse_bridge_frame,
 };
 
 use crate::http::BridgeSocket;
@@ -274,6 +274,9 @@ pub struct PendingAttach {
     stream_id: String,
     /// Whether `herdr-core` emits `WIRE_RESIZE` frames for this passive observe stream.
     pub resize_notifications: bool,
+    /// The negotiated attach mode; interactive relays forward admin
+    /// `WIRE_DATA`/`WIRE_RESIZE` upstream, observe relays refuse them.
+    pub mode: BridgeAttachMode,
     armed: bool,
 }
 
@@ -308,6 +311,8 @@ enum SessionCmd {
         stream_id: String,
         sock: Box<dyn BridgeSocket>,
         leftover: Vec<u8>,
+        /// Whether this relay may forward admin `WIRE_DATA`/`WIRE_RESIZE`.
+        interactive: bool,
     },
     CancelStream {
         stream_id: String,
@@ -1151,8 +1156,16 @@ impl TerminalBridge {
         }
     }
 
-    /// Opens and verifies a passive `observe: true` remote attach stream BEFORE
-    /// writing HTTP `101 Switching Protocols` to the admin caller.
+    /// Opens an attach stream BEFORE writing HTTP `101 Switching Protocols`
+    /// to the admin caller.
+    ///
+    /// In [`BridgeAttachMode::Observe`] (the default) the node opens a passive
+    /// `observe: true` channel. In [`BridgeAttachMode::Interactive`] the node
+    /// opens a bidirectional channel and the relay forwards upstream stdin and
+    /// resize frames. Defense in depth: an interactive attach is only permitted
+    /// under [`BridgeScope::All`] — the narrow `spawn_managed_only` scope is
+    /// the read-only-viewer visibility and must never carry mutation traffic.
+    #[allow(clippy::too_many_arguments)] // node/local/scope/grid/mode/timeout are one attach request
     pub fn prepare_attach(
         &self,
         node_name: &str,
@@ -1160,6 +1173,7 @@ impl TerminalBridge {
         scope: BridgeScope,
         cols: u16,
         rows: u16,
+        mode: BridgeAttachMode,
         timeout: Duration,
     ) -> Result<PendingAttach, BridgeRpcError> {
         if !is_safe_node_name(node_name) || !is_safe_local_terminal(local) {
@@ -1167,6 +1181,15 @@ impl TerminalBridge {
                 status: 400,
                 kind: "invalid_params".to_string(),
                 message: "invalid attach address".to_string(),
+            });
+        }
+        if mode.is_interactive() && scope == BridgeScope::SpawnManagedOnly {
+            return Err(BridgeRpcError {
+                status: 403,
+                kind: "forbidden_interactive_scope".to_string(),
+                message:
+                    "interactive attach requires scope=all; spawn_managed_only is observe-only"
+                        .to_string(),
             });
         }
         self.precheck_scope(node_name, local, scope)?;
@@ -1184,6 +1207,7 @@ impl TerminalBridge {
             scope,
             cols,
             rows,
+            mode: Some(mode.as_str().to_string()),
         });
         let cancel_on_session = |reason: &str| {
             let _ = session.send_cmd(SessionCmd::CancelStream {
@@ -1222,6 +1246,7 @@ impl TerminalBridge {
             session,
             stream_id,
             resize_notifications: ready.resize_notifications,
+            mode,
             armed: true,
         })
     }
@@ -1236,6 +1261,7 @@ impl TerminalBridge {
     ) {
         pending.armed = false;
         let stream_id = pending.stream_id.clone();
+        let interactive = pending.mode.is_interactive();
         if socket.set_nonblocking(true).is_err() {
             let _ = socket.shutdown_both();
             let _ = pending.session.send_cmd(SessionCmd::CancelStream {
@@ -1263,6 +1289,7 @@ impl TerminalBridge {
             stream_id: stream_id.clone(),
             sock: socket,
             leftover,
+            interactive,
         }) {
             let _ = pending.session.send_cmd(SessionCmd::CancelStream {
                 stream_id,
@@ -1277,6 +1304,10 @@ struct RelayStream {
     admin_rx: Vec<u8>,
     admin_tx: VecDeque<u8>,
     close_after_flush: bool,
+    /// Interactive relays forward admin `WIRE_DATA`/`WIRE_RESIZE` to the node;
+    /// observe relays reject them (the loopback admin protocol is the only
+    /// place the mode is known for this bound socket).
+    interactive: bool,
 }
 
 impl RelayStream {
@@ -1701,6 +1732,7 @@ impl NodeLoopState {
         stream_id: String,
         sock: Box<dyn BridgeSocket>,
         leftover: Vec<u8>,
+        interactive: bool,
     ) {
         let Some(buffered) = self.pending_streams.remove(&stream_id) else {
             let _ = sock.shutdown_both();
@@ -1719,6 +1751,7 @@ impl NodeLoopState {
             admin_rx: leftover,
             admin_tx: VecDeque::new(),
             close_after_flush: false,
+            interactive,
         };
         for (wire_type, payload) in buffered {
             if !stream.queue_herdr_frame(wire_type, &payload) {
@@ -1794,7 +1827,8 @@ impl NodeLoopState {
                     stream_id,
                     sock,
                     leftover,
-                } => self.activate_stream(stream_id, sock, leftover),
+                    interactive,
+                } => self.activate_stream(stream_id, sock, leftover, interactive),
                 SessionCmd::CancelStream { stream_id, reason } => {
                     self.pending_streams.remove(&stream_id);
                     if let Some(stream) = self.streams.remove(&stream_id) {
@@ -1848,6 +1882,29 @@ impl NodeLoopState {
                 WIRE_CLOSE => {
                     let reason = String::from_utf8_lossy(&payload).into_owned();
                     return Some(reason);
+                }
+                WIRE_DATA | WIRE_RESIZE if stream.interactive => {
+                    // Native interactive uplink: the loopback admin relay speaks
+                    // the 9-byte herdr wire (channel 1); re-frame the raw
+                    // payload as the multiplexed binary bridge frame the node
+                    // decodes and writes onto its negotiated herdr channel.
+                    if wire_type == WIRE_DATA && payload.len() > MAX_ATTACH_INPUT_PAYLOAD {
+                        return Some("interactive input frame exceeds 64 KiB".to_string());
+                    }
+                    if wire_type == WIRE_RESIZE && payload.len() != 4 {
+                        return Some("invalid admin resize frame".to_string());
+                    }
+                    match encode_binary_frame(stream_id, wire_type, &payload) {
+                        Ok(encoded) => self.enqueue_ws_frame(OPCODE_BINARY, &encoded),
+                        Err(_) => return Some("invalid upstream binary bridge frame".to_string()),
+                    }
+                }
+                WIRE_DATA | WIRE_RESIZE => {
+                    // Observe-only relays are never allowed to mutate the PTY:
+                    // refuse and tear the relay down (the pump emits AttachClose).
+                    return Some(
+                        "upstream input/resize rejected on observe-only attach".to_string(),
+                    );
                 }
                 _ => return Some("unsupported upstream frame from admin relay".to_string()),
             }
@@ -2384,6 +2441,7 @@ mod tests {
                 BridgeScope::SpawnManagedOnly,
                 80,
                 24,
+                BridgeAttachMode::Observe,
                 Duration::from_secs(2),
             )
             .unwrap();
@@ -2412,6 +2470,258 @@ mod tests {
         bridge.evict_node(&"a".repeat(64));
         bridge.drain(Duration::from_secs(2));
         assert!(bridge.list_terminals(BridgeScope::All).is_empty());
+    }
+
+    #[test]
+    fn prepare_attach_rejects_interactive_under_spawn_managed_only_scope() {
+        let bridge = TerminalBridge::new();
+        // The fail-closed scope rule fires before any node session lookup.
+        match bridge.prepare_attach(
+            "orb",
+            "t1",
+            BridgeScope::SpawnManagedOnly,
+            80,
+            24,
+            BridgeAttachMode::Interactive,
+            Duration::from_secs(1),
+        ) {
+            Err(err) => {
+                assert_eq!(err.status, 403);
+                assert_eq!(err.kind, "forbidden_interactive_scope");
+            }
+            Ok(_pending) => panic!("interactive under spawn_managed_only must be refused"),
+        }
+
+        // Observe under the narrow scope passes this rule and only fails at
+        // the missing node session (503), proving the rule is mode-specific.
+        match bridge.prepare_attach(
+            "orb",
+            "t1",
+            BridgeScope::SpawnManagedOnly,
+            80,
+            24,
+            BridgeAttachMode::Observe,
+            Duration::from_secs(1),
+        ) {
+            Err(err) => assert_eq!(err.status, 503),
+            Ok(_pending) => panic!("observe attach without a node must be 503"),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // full relay handshake + frame assertions
+    fn interactive_attach_relay_forwards_admin_input_resize_as_binary_bridge_frames() {
+        let bridge = Arc::new(TerminalBridge::new());
+        let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
+        node_sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        bridge.attach_node(
+            &"a".repeat(64),
+            &"b".repeat(32),
+            "orb",
+            Box::new(gw_sock),
+            Vec::new(),
+        );
+
+        let uplink = Arc::new(Mutex::new(Vec::<(String, u8, Vec<u8>)>::new()));
+        let uplink_srv = Arc::clone(&uplink);
+        let responder = thread::spawn(move || {
+            // AttachOpen must carry the interactive mode and the All scope.
+            let (op, bytes) = read_server_ws_frame(&mut node_sock);
+            assert_eq!(op, OPCODE_TEXT);
+            let open = match parse_bridge_frame(&bytes).unwrap() {
+                BridgeFrame::AttachOpen(open) => open,
+                other => panic!("expected AttachOpen, got {other:?}"),
+            };
+            assert_eq!(open.mode.as_deref(), Some("interactive"));
+            assert_eq!(open.scope, BridgeScope::All);
+            let ready = BridgeFrame::AttachReady(BridgeAttachReady {
+                stream_id: open.stream_id.clone(),
+                resize_notifications: false,
+                error: None,
+            });
+            node_sock
+                .write_all(&mask_client_frame(
+                    OPCODE_TEXT,
+                    &encode_bridge_frame(&ready).unwrap(),
+                ))
+                .unwrap();
+            // One node→admin output frame translated to the 9-byte admin wire.
+            let out_bin = encode_binary_frame(&open.stream_id, WIRE_DATA, b"prompt").unwrap();
+            node_sock
+                .write_all(&mask_client_frame(OPCODE_BINARY, &out_bin))
+                .unwrap();
+            // The gateway forwards the admin DATA/RESIZE as binary bridge
+            // frames, then an AttachClose TEXT after the admin closes.
+            for expected in 0..3 {
+                let (frame_op, frame_bytes) = read_server_ws_frame(&mut node_sock);
+                if frame_op == OPCODE_BINARY {
+                    let decoded = decode_binary_frame(&frame_bytes).unwrap();
+                    uplink_srv.lock().unwrap().push((
+                        decoded.stream_id.to_string(),
+                        decoded.wire_type,
+                        decoded.payload.to_vec(),
+                    ));
+                } else {
+                    assert_eq!(frame_op, OPCODE_TEXT);
+                    if expected == 2 {
+                        assert!(matches!(
+                            parse_bridge_frame(&frame_bytes).unwrap(),
+                            BridgeFrame::AttachClose(_)
+                        ));
+                    }
+                }
+            }
+        });
+
+        let pending = bridge
+            .prepare_attach(
+                "orb",
+                "t1",
+                BridgeScope::All,
+                100,
+                30,
+                BridgeAttachMode::Interactive,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        let stream_id = pending.stream_id().to_string();
+        let (gw_admin, mut caller_admin) = UnixStream::pair().unwrap();
+        caller_admin
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        bridge.activate_attach(pending, Box::new(gw_admin), Vec::new());
+
+        // Node output arrives as a channel-1 9-byte WIRE_DATA frame.
+        let mut hdr = [0u8; 9];
+        caller_admin.read_exact(&mut hdr).unwrap();
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), 1);
+        assert_eq!(hdr[4], WIRE_DATA);
+        let len = u32::from_le_bytes(hdr[5..9].try_into().unwrap()) as usize;
+        let mut payload = vec![0u8; len];
+        caller_admin.read_exact(&mut payload).unwrap();
+        assert_eq!(payload, b"prompt");
+
+        // Browser/admin uplink: raw stdin and a u16le resize.
+        caller_admin
+            .write_all(&encode_herdr_wire(WIRE_DATA, b"ls\n").unwrap())
+            .unwrap();
+        caller_admin
+            .write_all(&encode_herdr_wire(WIRE_RESIZE, &[120u8, 0, 40, 0]).unwrap())
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let log = uplink.lock().unwrap();
+            if log.iter().any(|(_, kind, _)| *kind == WIRE_RESIZE) {
+                break;
+            }
+            drop(log);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let log = uplink.lock().unwrap().clone();
+        assert!(
+            log.iter().any(|(sid, kind, data)| sid == &stream_id
+                && *kind == WIRE_DATA
+                && data == b"ls\n"),
+            "interactive DATA must be re-framed to the node bridge: {log:?}"
+        );
+        assert!(
+            log.iter().any(|(sid, kind, data)| sid == &stream_id
+                && *kind == WIRE_RESIZE
+                && data.as_slice() == [120u8, 0, 40, 0]),
+            "interactive RESIZE must be re-framed to the node bridge: {log:?}"
+        );
+
+        // Orderly admin close -> gateway AttachClose to the mock node.
+        caller_admin
+            .write_all(&encode_herdr_wire(WIRE_CLOSE, &[]).unwrap())
+            .unwrap();
+        drop(caller_admin);
+        responder.join().unwrap();
+
+        bridge.evict_node(&"a".repeat(64));
+        bridge.drain(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn observe_attach_relay_refuses_upstream_data_and_closes_admin() {
+        let bridge = Arc::new(TerminalBridge::new());
+        let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
+        node_sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        bridge.attach_node(
+            &"a".repeat(64),
+            &"b".repeat(32),
+            "orb",
+            Box::new(gw_sock),
+            Vec::new(),
+        );
+
+        let responder = thread::spawn(move || {
+            let (op, bytes) = read_server_ws_frame(&mut node_sock);
+            assert_eq!(op, OPCODE_TEXT);
+            let open = match parse_bridge_frame(&bytes).unwrap() {
+                BridgeFrame::AttachOpen(open) => open,
+                other => panic!("expected AttachOpen, got {other:?}"),
+            };
+            assert_eq!(open.mode.as_deref(), Some("observe"));
+            let ready = BridgeFrame::AttachReady(BridgeAttachReady {
+                stream_id: open.stream_id.clone(),
+                resize_notifications: true,
+                error: None,
+            });
+            node_sock
+                .write_all(&mask_client_frame(
+                    OPCODE_TEXT,
+                    &encode_bridge_frame(&ready).unwrap(),
+                ))
+                .unwrap();
+            // The gateway tears the relay down and sends AttachClose after the
+            // rejected upstream DATA; no binary uplink must ever reach the node.
+            let (close_op, close_bytes) = read_server_ws_frame(&mut node_sock);
+            assert_eq!(close_op, OPCODE_TEXT);
+            assert!(matches!(
+                parse_bridge_frame(&close_bytes).unwrap(),
+                BridgeFrame::AttachClose(_)
+            ));
+        });
+
+        let pending = bridge
+            .prepare_attach(
+                "orb",
+                "t1",
+                BridgeScope::All,
+                80,
+                24,
+                BridgeAttachMode::Observe,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        let (gw_admin, mut caller_admin) = UnixStream::pair().unwrap();
+        caller_admin
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        bridge.activate_attach(pending, Box::new(gw_admin), Vec::new());
+
+        // An upstream WIRE_DATA on an observe relay is rejected: the gateway
+        // closes the admin socket, so the caller observes EOF.
+        caller_admin
+            .write_all(&encode_herdr_wire(WIRE_DATA, b"injected").unwrap())
+            .unwrap();
+        let mut byte = [0u8; 1];
+        let read = caller_admin.read(&mut byte);
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "observe admin relay must be closed after upstream DATA, got {read:?}"
+        );
+        drop(caller_admin);
+        responder.join().unwrap();
+
+        bridge.evict_node(&"a".repeat(64));
+        bridge.drain(Duration::from_secs(2));
     }
 
     #[test]
@@ -2760,6 +3070,7 @@ mod tests {
                 BridgeScope::All,
                 80,
                 24,
+                BridgeAttachMode::Observe,
                 Duration::from_secs(2),
             )
             .unwrap();
@@ -3259,6 +3570,7 @@ mod tests {
                 BridgeScope::All,
                 80,
                 24,
+                BridgeAttachMode::Observe,
                 Duration::from_millis(15),
             ) else {
                 panic!("timed-out prepare_attach must return 504");
@@ -3273,6 +3585,7 @@ mod tests {
                 BridgeScope::All,
                 80,
                 24,
+                BridgeAttachMode::Observe,
                 Duration::from_secs(2),
             )
             .expect("timed-out pending_streams must not exhaust 32-stream cap");
@@ -3352,6 +3665,7 @@ mod tests {
                 BridgeScope::All,
                 80,
                 24,
+                BridgeAttachMode::Observe,
                 Duration::from_secs(2),
             )
             .unwrap();
@@ -3818,6 +4132,7 @@ mod tests {
                 BridgeScope::All,
                 80,
                 24,
+                BridgeAttachMode::Observe,
                 Duration::from_secs(2),
             )
             .unwrap();
@@ -3829,6 +4144,7 @@ mod tests {
                 BridgeScope::All,
                 80,
                 24,
+                BridgeAttachMode::Observe,
                 Duration::from_secs(2),
             )
             .unwrap();

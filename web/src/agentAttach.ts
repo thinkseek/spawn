@@ -9,18 +9,26 @@
 // `components/agents/AgentObserveViewport.tsx`.
 //
 // Protocol truth: `crates/spawn-cli/src/serve/attach.rs`
-//   * ticket POST `/api/agents/<address>/attach-ticket` returns
-//     `{ ticket, subprotocol:"spawn-terminal.v1", protocol, mode:"observe",
-//        expires_in_secs:30 }`;
+//   * ticket POST `/api/agents/<address>/attach-ticket` accepts an optional
+//     JSON body `{"mode":"observe"|"interactive"}` (empty/missing = observe,
+//     backward compatible) and returns
+//     `{ ticket, subprotocol:"spawn-terminal.v1", protocol, mode,
+//        expires_in_secs:30 }`; interactive requires a mutating principal and
+//     a controllable target (viewer -> 403, observe_only carrier -> 409);
 //   * the WS upgrade offers `spawn-terminal.v1` plus
-//     `spawn-attach-ticket-<ticket>` and the server echoes ONLY
-//     `spawn-terminal.v1`;
-//   * the first server text frame is `{type:"ready",mode:"observe",address,
-//     cols,rows}` (a `size` frame may follow on resize);
+//     `spawn-attach-ticket-<ticket>` protocol entry and the server echoes ONLY
+//     `spawn-terminal.v1`; the WS query carries `?cols=&rows=` grid hints;
+//   * the first server text frame is `{type:"ready",mode,address,cols,rows}`
+//     (a `size` frame may follow on resize);
 //   * server binary frames are raw PTY output bytes and each adds its length
-//     to the server's `pending_ack`; the only accepted client frame is
+//     to the server's `pending_ack`; in BOTH modes the client may send
 //     `{"type":"ack","bytes":n}` with integer `1 <= n <= pending_ack`
 //     (u32); anything else -> close 1008; client binary -> close 1008;
+//   * in `interactive` mode only, the client may additionally send
+//     `{"type":"input","data":"<utf8>"}` (non-empty, <= 64 KiB UTF-8) and
+//     `{"type":"resize","cols":2..=500,"rows":2..=200}`; the server forwards
+//     them as herdr WIRE_DATA/WIRE_RESIZE. In observe mode those frames are
+//     policy-rejected with close 1008;
 //   * herdr/terminal exit -> close 1000 after queued output; drain/restart
 //     -> 1012; policy/protocol failures -> 1008/1002/1007/1009.
 
@@ -32,6 +40,34 @@ export const ATTACH_TICKET_PROTOCOL_PREFIX = "spawn-attach-ticket-";
 /** The ticket-response `protocol` discriminator emitted by the Rust ticket
  * endpoint (`crates/spawn-cli/src/serve/attach.rs` ticket JSON body). */
 export const ATTACH_TICKET_KIND_PROTOCOL = "spawn-attach-ticket";
+
+/** Attach interaction mode, mirroring the Rust `AttachMode` ADT and the
+ * gateway `mode` query contract. `observe` is the historical read-only stream;
+ * `interactive` is the ttyd-style bidirectional PTY session. */
+export type AttachMode = "observe" | "interactive";
+
+export const ATTACH_MODE_OBSERVE: AttachMode = "observe";
+export const ATTACH_MODE_INTERACTIVE: AttachMode = "interactive";
+
+/** Maximum UTF-8 byte length of one client `input.data` frame (must match the
+ * Rust `MAX_INPUT_DATA_BYTES` / gateway `MAX_ATTACH_INPUT_PAYLOAD`). */
+export const ATTACH_INPUT_MAX_UTF8_BYTES = 64 * 1024;
+/** Browser-driven resize bounds enforced by the Rust session parser. */
+export const ATTACH_RESIZE_COLS_MIN = 2;
+export const ATTACH_RESIZE_COLS_MAX = 500;
+export const ATTACH_RESIZE_ROWS_MIN = 2;
+export const ATTACH_RESIZE_ROWS_MAX = 200;
+
+const utf8Encoder = new TextEncoder();
+
+/** UTF-8 byte length of a JS string (the wire limit is on bytes, not chars). */
+export function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).byteLength;
+}
+
+export function isAttachMode(value: unknown): value is AttachMode {
+  return value === ATTACH_MODE_OBSERVE || value === ATTACH_MODE_INTERACTIVE;
+}
 
 /** Maximum automatic reconnect attempts per live budget. A `ready` frame
  * resets the budget, so a long-lived session that drops later gets a fresh
@@ -97,6 +133,8 @@ export interface AttachConnectionState {
   /** Grid dimensions from the latest ready/size frame. */
   cols?: number;
   rows?: number;
+  /** Confirmed session mode from the ticket/ready frame (drives input gating). */
+  mode?: AttachMode;
   /** Optional machine-readable detail (close reason / HTTP status / error). */
   detail?: string;
 }
@@ -122,7 +160,7 @@ export interface AttachTicketResponse {
   ticket: string;
   subprotocol?: string;
   protocol?: string;
-  mode?: string;
+  mode: AttachMode;
   expires_in_secs?: number;
 }
 
@@ -142,11 +180,26 @@ export function attachStreamPath(address: string): string {
   return `/api/agents/${encodeURIComponent(address)}/attach`;
 }
 
-/** Build the ws/wss URL from the page location so the stream is same-origin
- * in both http and https deployments. */
-export function attachWebSocketUrl(location: AttachLocation, address: string): string {
+/** Build the ws/wss URL for the attach stream. The optional initial grid hint
+ * (`cols`/`rows`) is forwarded as query parameters so an interactive session
+ * opens the PTY at the viewport's computed full-grid size before the first
+ * resize frame; observe sessions ignore the hint for PTY sizing. */
+export function attachWebSocketUrl(
+  location: AttachLocation,
+  address: string,
+  grid?: { cols?: number; rows?: number },
+): string {
   const scheme = location.protocol === "https:" || location.protocol === "wss:" ? "wss:" : "ws:";
-  return `${scheme}//${location.host}${attachStreamPath(address)}`;
+  let url = `${scheme}//${location.host}${attachStreamPath(address)}`;
+  const cols = grid?.cols;
+  const rows = grid?.rows;
+  if (
+    typeof cols === "number" && Number.isInteger(cols) && cols > 0 &&
+    typeof rows === "number" && Number.isInteger(rows) && rows > 0
+  ) {
+    url += `?cols=${cols}&rows=${rows}`;
+  }
+  return url;
 }
 
 /** The exact subprotocol offer list: the stable protocol first, then the
@@ -202,7 +255,10 @@ export function parseAttachTicketResponse(raw: unknown): AttachTicketResponse | 
   if (!ATTACH_TICKET_TOKEN_RE.test(ticket)) return null;
   if (subprotocol !== ATTACH_WS_PROTOCOL) return null;
   if (protocol !== ATTACH_TICKET_KIND_PROTOCOL) return null;
-  if (mode !== "observe") return null;
+  // Both modes are valid ticket envelopes; the controller requests a mode
+  // and the server echoes the minted one (observe is the default for old
+  // backends/clients and for read-only principals).
+  if (!isAttachMode(mode)) return null;
   // R3 P2-3: the TTL is an integer second count; fractional values such as
   // 1.5 cannot be honored by the one-shot ticket expiry contract.
   if (!isPositiveInteger(expires_in_secs)) {
@@ -213,7 +269,7 @@ export function parseAttachTicketResponse(raw: unknown): AttachTicketResponse | 
 
 export interface AttachReadyMessage {
   type: "ready";
-  mode: "observe";
+  mode: AttachMode;
   address: string;
   cols: number;
   rows: number;
@@ -229,12 +285,12 @@ export interface AttachSizeMessage {
  * ignored by the controller (the server never sends them). */
 export function parseReadyMessage(raw: unknown): AttachReadyMessage | null {
   if (!isRecord(raw) || raw.type !== "ready") return null;
-  if (raw.mode !== "observe") return null;
+  if (!isAttachMode(raw.mode)) return null;
   if (typeof raw.address !== "string" || raw.address.length === 0) return null;
   if (!isPositiveInteger(raw.cols) || !isPositiveInteger(raw.rows)) return null;
   return {
     type: "ready",
-    mode: "observe",
+    mode: raw.mode,
     address: raw.address,
     cols: raw.cols,
     rows: raw.rows,
@@ -266,6 +322,47 @@ export function buildAckFrame(bytes: number): { type: "ack"; bytes: number } {
     throw new Error(`ack bytes must be a positive integer, got ${String(bytes)}`);
   }
   return { type: ATTACH_ACK_FRAME_TYPE, bytes };
+}
+
+/** Build a native stdin frame for an interactive session. The payload is the
+ * exact UTF-8 string xterm produced (keystrokes, paste, IME composition,
+ * control chords); the wire limit is 64 KiB of UTF-8 bytes and the payload
+ * must be non-empty. Throws on invalid input so the controller never sends a
+ * frame the Rust parser would answer with 1008. */
+export function buildInputFrame(data: string): { type: "input"; data: string } {
+  if (typeof data !== "string" || data.length === 0) {
+    throw new Error("input data must be a non-empty string");
+  }
+  const bytes = utf8ByteLength(data);
+  if (bytes > ATTACH_INPUT_MAX_UTF8_BYTES) {
+    throw new Error(`input data is ${bytes} UTF-8 bytes; limit is ${ATTACH_INPUT_MAX_UTF8_BYTES}`);
+  }
+  return { type: "input", data };
+}
+
+/** Build a grid-resize frame for an interactive session. The Rust session
+ * enforces cols 2..=500 and rows 2..=200; the viewport clamps its computed
+ * grid to the same ranges before calling this. */
+export function buildResizeFrame(cols: number, rows: number): {
+  type: "resize";
+  cols: number;
+  rows: number;
+} {
+  if (
+    !Number.isInteger(cols) || cols < ATTACH_RESIZE_COLS_MIN || cols > ATTACH_RESIZE_COLS_MAX ||
+    !Number.isInteger(rows) || rows < ATTACH_RESIZE_ROWS_MIN || rows > ATTACH_RESIZE_ROWS_MAX
+  ) {
+    throw new Error(`resize bounds are cols ${ATTACH_RESIZE_COLS_MIN}..=${ATTACH_RESIZE_COLS_MAX} and rows ${ATTACH_RESIZE_ROWS_MIN}..=${ATTACH_RESIZE_ROWS_MAX}, got ${cols}x${rows}`);
+  }
+  return { type: "resize", cols, rows };
+}
+
+/** Clamp a computed viewport grid to the protocol resize bounds. */
+export function clampAttachGrid(cols: number, rows: number): { cols: number; rows: number } {
+  return {
+    cols: Math.min(ATTACH_RESIZE_COLS_MAX, Math.max(ATTACH_RESIZE_COLS_MIN, Math.round(cols))),
+    rows: Math.min(ATTACH_RESIZE_ROWS_MAX, Math.max(ATTACH_RESIZE_ROWS_MIN, Math.round(rows))),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -625,11 +722,25 @@ export const WS_READY_STATE_OPEN = 1;
 
 export type AttachTimerHandle = number;
 
+/** Options for {@link AgentAttachController.start}. The mode is the requested
+ * ticket mode; the grid is the viewport's initial full-viewport hint. */
+export interface AttachStartOptions {
+  mode?: AttachMode;
+  cols?: number;
+  rows?: number;
+}
+
 export interface AgentAttachPorts {
   /** Page location used to derive ws/wss + host. */
   location: AttachLocation;
-  /** Mint a fresh one-shot ticket. Respects the per-epoch AbortSignal. */
-  mintTicket: (address: string, signal: AbortSignal) => Promise<AttachTicketResponse>;
+  /** Mint a fresh one-shot ticket for the requested mode. Respects the
+   * per-epoch AbortSignal. The HTTP adapter POSTs `{"mode"}` for interactive
+   * and an empty body for observe (back-compat). */
+  mintTicket: (
+    address: string,
+    signal: AbortSignal,
+    mode: AttachMode,
+  ) => Promise<AttachTicketResponse>;
   /** Construct the transport socket (browser: `new WebSocket(url, protos)`). */
   createWebSocket: (url: string, protocols: readonly string[]) => AttachWebSocketLike;
   /** Schedulers (browser: window.setTimeout/clearTimeout). */
@@ -700,6 +811,13 @@ export class AgentAttachController {
   private pausedHidden = false;
   private destroyed = false;
   private state: AttachConnectionState = IDLE_ATTACH_STATE;
+  /** Mode requested for the current generation (sent on the ticket POST). */
+  private requestedMode: AttachMode = ATTACH_MODE_OBSERVE;
+  /** Mode confirmed by the minted ticket / ready frame; gates sendInput. */
+  private liveMode: AttachMode = ATTACH_MODE_OBSERVE;
+  /** Last known grid hint, reused for reconnect WS URLs. */
+  private gridCols = 80;
+  private gridRows = 24;
 
   constructor(ports: AgentAttachPorts) {
     this.ports = ports;
@@ -711,9 +829,10 @@ export class AgentAttachController {
     return this.state;
   }
 
-  /** Start (or restart) the observe session for `address` with a fresh
-   * attempt budget and a fresh ticket. */
-  start(address: string): void {
+  /** Start (or restart) the attach session for `address` with a fresh
+   * attempt budget and a fresh ticket. `options.mode` selects the ticket
+   * mode (observe by default); `options.cols/rows` seed the WS grid query. */
+  start(address: string, options: AttachStartOptions = {}): void {
     if (this.destroyed) return;
     if (!validateTerminalAddress(address)) {
       this.emit({
@@ -727,6 +846,13 @@ export class AgentAttachController {
       return;
     }
     this.address = address;
+    this.requestedMode = isAttachMode(options.mode) ? options.mode : ATTACH_MODE_OBSERVE;
+    const grid = clampAttachGrid(options.cols ?? 80, options.rows ?? 24);
+    this.gridCols = grid.cols;
+    this.gridRows = grid.rows;
+    // Optimistic until the ticket/ready confirms; the minted ticket mode is
+    // authoritative and is applied in connect() before the socket opens.
+    this.liveMode = this.requestedMode;
     const epoch = this.bumpGeneration();
     this.clearScheduledTimer();
     this.abortTicket();
@@ -736,10 +862,72 @@ export class AgentAttachController {
     void this.connect(epoch);
   }
 
-  /** Manual Retry: fresh budget, fresh ticket, same address. */
+  /** Manual Retry: fresh budget, fresh ticket, same address/mode/grid. */
   retry(): void {
     if (this.destroyed || this.address === null) return;
-    this.start(this.address);
+    this.start(this.address, {
+      mode: this.requestedMode,
+      cols: this.gridCols,
+      rows: this.gridRows,
+    });
+  }
+
+  /** The mode confirmed for the current live session (observe until the
+   * ticket/ready frame arrives). */
+  getMode(): AttachMode {
+    return this.liveMode;
+  }
+
+  /** Update the grid hint used by automatic reconnect URLs. The viewport's
+   * debounced ResizeObserver also calls {@link sendResize} for live PTY
+   * resizing; this only remembers the latest geometry for a fresh socket. */
+  setGrid(cols: number, rows: number): void {
+    const grid = clampAttachGrid(cols, rows);
+    this.gridCols = grid.cols;
+    this.gridRows = grid.rows;
+  }
+
+  /** Send native stdin (keystrokes, paste, IME, control chords) on the
+   * current socket. Returns false unless the session is interactive and the
+   * socket is open; invalid/oversized payloads are rejected before send. */
+  sendInput(data: string): boolean {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WS_READY_STATE_OPEN) return false;
+    if (this.liveMode !== ATTACH_MODE_INTERACTIVE) return false;
+    let frame: { type: "input"; data: string };
+    try {
+      frame = buildInputFrame(data);
+    } catch {
+      return false;
+    }
+    try {
+      ws.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Send a grid resize on the current interactive socket. Returns false
+   * unless interactive + open and the dimensions are within protocol bounds. */
+  sendResize(cols: number, rows: number): boolean {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WS_READY_STATE_OPEN) return false;
+    if (this.liveMode !== ATTACH_MODE_INTERACTIVE) return false;
+    let frame: { type: "resize"; cols: number; rows: number };
+    try {
+      frame = buildResizeFrame(cols, rows);
+    } catch {
+      return false;
+    }
+    try {
+      ws.send(JSON.stringify(frame));
+      this.gridCols = frame.cols;
+      this.gridRows = frame.rows;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Tear down the controller and close the socket with normal code 1000. */
@@ -895,7 +1083,7 @@ export class AgentAttachController {
 
     let ticket: AttachTicketResponse;
     try {
-      ticket = await this.ports.mintTicket(this.address, abort.signal);
+      ticket = await this.ports.mintTicket(this.address, abort.signal, this.requestedMode);
     } catch (error) {
       if (epoch !== this.generation) return;
       if (abort.signal.aborted || isAbortError(error)) return;
@@ -915,8 +1103,20 @@ export class AgentAttachController {
       );
       return;
     }
+    // The server's minted mode is authoritative (e.g. a downgrade for a
+    // read-only principal); input gating follows it.
+    this.liveMode = parsedTicket.mode;
 
-    const url = attachWebSocketUrl(this.ports.location, this.address);
+    // The initial grid hint matters only for interactive sessions: the PTY
+    // opens at the viewport's computed full-grid size before the first
+    // resize frame. Observe sessions keep the historical bare attach URL
+    // (the server ignores the hint for read-only streams). The minted ticket
+    // mode is authoritative here (a downgrade drops the query too).
+    const gridHint =
+      parsedTicket.mode === ATTACH_MODE_INTERACTIVE
+        ? { cols: this.gridCols, rows: this.gridRows }
+        : undefined;
+    const url = attachWebSocketUrl(this.ports.location, this.address, gridHint);
     const protocols = attachSubprotocols(parsedTicket.ticket);
 
     let ws: AttachWebSocketLike;
@@ -993,13 +1193,17 @@ export class AgentAttachController {
       const message = parseAttachTextMessage(data);
       if (message === null) return; // malformed/unknown text: ignore
       if (message.type === "ready") {
-        // A confirmed observe session resets the reconnect budget.
+        // A confirmed session resets the reconnect budget.
         this.attemptsStarted = 0;
         this.pausedHidden = false;
+        this.liveMode = message.mode;
+        this.gridCols = message.cols;
+        this.gridRows = message.rows;
         this.emitState("live", "ready", false, {
           attempt: 0,
           cols: message.cols,
           rows: message.rows,
+          mode: message.mode,
         });
         this.ports.onReady?.(message);
       } else {
@@ -1007,6 +1211,7 @@ export class AgentAttachController {
           attempt: 0,
           cols: message.cols,
           rows: message.rows,
+          mode: this.liveMode,
         });
         this.ports.onSize?.(message);
       }

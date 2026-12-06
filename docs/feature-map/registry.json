@@ -3888,6 +3888,7 @@
         "web/test/nodes.test.ts",
         "web/test/outbox.test.ts",
         "web/test/pwa.test.ts",
+        "web/test/standaloneTerminalView.test.ts",
         "web/test/stream.test.ts",
         "web/test/validated.test.ts",
         "web/test/xtermTheme.test.ts",

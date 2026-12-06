@@ -11,6 +11,10 @@ import {
   type TerminalLiveState,
   type TuiActionOutcome,
 } from "../../agentRuntime.ts";
+import {
+  ATTACH_RESIZE_COLS_MIN,
+  clampAttachGrid,
+} from "../../agentAttach.ts";
 import { tr, type Locale } from "../../i18n.ts";
 import { cx } from "../ui";
 import type { BadgeTone } from "../ui/badge";
@@ -280,6 +284,159 @@ export function observePassiveKey(event: ObserveKeyLike, hasSelection: boolean):
     (event.key === "c" || event.key === "C" || event.key === "Insert");
   return copyChord;
 }
+
+/** Readable monospace font band for the ttyd-style full-grid interactive
+ * surface: 14px on roomy viewports, stepping down to 13px on narrow ones. */
+export const INTERACTIVE_FONT_SIZE_PX = 14;
+export const INTERACTIVE_FONT_MIN_PX = 13;
+export const INTERACTIVE_LINE_HEIGHT = 1.25;
+
+export interface InteractiveGridInput {
+  /** Host content box width in CSS pixels. */
+  widthPx: number;
+  /** Host content box height in CSS pixels. */
+  heightPx: number;
+  /** Measured monospace cell advance as a fraction of font size. */
+  charAdvanceRatio?: number;
+  /** xterm line-height multiplier (must match the Terminal option). */
+  lineHeight?: number;
+  /** Reserved horizontal/vertical padding inside the host (px). */
+  paddingX?: number;
+  paddingY?: number;
+  /** Override the starting font size (tests). */
+  fontSize?: number;
+}
+
+export interface InteractiveGrid {
+  /** Clamped protocol columns (2..=500). */
+  cols: number;
+  /** Clamped protocol rows (2..=200). */
+  rows: number;
+  /** Font size actually used for the xterm grid. */
+  fontSize: number;
+  /** Measured cell width in px at the chosen font. */
+  cellWidthPx: number;
+  /** Measured row height in px at the chosen font/line-height. */
+  cellHeightPx: number;
+}
+
+/**
+ * Compute the real `cols × rows` grid that fills the terminal host at a
+ * readable 13–14px monospace size (ttyd-style), instead of scaling a fixed
+ * 80×24 grid into a small letterboxed block. The result is clamped to the
+ * protocol resize bounds shared with the Rust session parser.
+ */
+export function computeInteractiveGrid(input: InteractiveGridInput): InteractiveGrid {
+  const ratio =
+    typeof input.charAdvanceRatio === "number" &&
+    Number.isFinite(input.charAdvanceRatio) &&
+    input.charAdvanceRatio > 0
+      ? input.charAdvanceRatio
+      : MONO_CHAR_ADVANCE_RATIO;
+  const lineHeight =
+    typeof input.lineHeight === "number" && Number.isFinite(input.lineHeight) && input.lineHeight > 0
+      ? input.lineHeight
+      : INTERACTIVE_LINE_HEIGHT;
+  const paddingX = typeof input.paddingX === "number" && Number.isFinite(input.paddingX) ? Math.max(0, input.paddingX) : 0;
+  const paddingY = typeof input.paddingY === "number" && Number.isFinite(input.paddingY) ? Math.max(0, input.paddingY) : 0;
+  const width = typeof input.widthPx === "number" && Number.isFinite(input.widthPx) ? Math.max(0, input.widthPx) : 0;
+  const height = typeof input.heightPx === "number" && Number.isFinite(input.heightPx) ? Math.max(0, input.heightPx) : 0;
+
+  let fontSize =
+    typeof input.fontSize === "number" &&
+    Number.isFinite(input.fontSize) &&
+    input.fontSize >= INTERACTIVE_FONT_MIN_PX &&
+    input.fontSize <= INTERACTIVE_FONT_SIZE_PX
+      ? input.fontSize
+      : INTERACTIVE_FONT_SIZE_PX;
+
+  const usableWidth = Math.max(0, width - paddingX);
+  const usableHeight = Math.max(0, height - paddingY);
+  const cellWidth = (size: number) => size * ratio;
+  const cellHeight = (size: number) => size * lineHeight;
+
+  let cols = Math.floor(usableWidth / cellWidth(fontSize));
+  let rows = Math.floor(usableHeight / cellHeight(fontSize));
+  // On a very narrow host the 14px grid would collapse below the protocol
+  // minimum; step the font down one half/full step to 13px and recompute.
+  if (cols < ATTACH_RESIZE_COLS_MIN && fontSize > INTERACTIVE_FONT_MIN_PX) {
+    fontSize = INTERACTIVE_FONT_MIN_PX;
+    cols = Math.floor(usableWidth / cellWidth(fontSize));
+    rows = Math.floor(usableHeight / cellHeight(fontSize));
+  }
+  const clamped = clampAttachGrid(cols, rows);
+  return {
+    cols: clamped.cols,
+    rows: clamped.rows,
+    fontSize,
+    cellWidthPx: cellWidth(fontSize),
+    cellHeightPx: cellHeight(fontSize),
+  };
+}
+
+/**
+ * Decide the custom key-handler action for the NATIVE interactive xterm.
+ *
+ * * With a selection, Ctrl/Cmd+C (or Ctrl+Insert) is a copy chord: the
+ *   component writes the selection to the clipboard and returns `false` so
+ *   xterm never maps it to `\x03` (the running process is not interrupted).
+ * * Without a selection, Ctrl+C is a normal key: the handler returns `true`
+ *   and xterm emits the native `\x03` through `onData` → WS input → PTY
+ *   SIGINT. Every other key (arrows, Tab, Esc, Enter, paste chords, IME) is
+ *   likewise passed through natively.
+ */
+export type InteractiveKeyAction = "copy-selection" | "passthrough";
+
+export function interactiveKeyAction(
+  event: ObserveKeyLike,
+  hasSelection: boolean,
+): InteractiveKeyAction {
+  if (hasSelection && event.altKey !== true) {
+    const copyChord =
+      (event.ctrlKey === true || event.metaKey === true) &&
+      (event.key === "c" || event.key === "C" || event.key === "Insert");
+    if (copyChord) return "copy-selection";
+  }
+  return "passthrough";
+}
+
+/**
+ * Whether a terminal should open in native interactive mode for the current
+ * operator: write-capable role AND a carrier that is not explicitly
+ * observe-only (`spawn.control === "observe_only"`, e.g. bare proc-* hosts).
+ * The server repeats both checks at ticket mint and session open.
+ */
+export function shouldUseInteractiveAttach(
+  roleCanMutate: boolean,
+  observeOnly: boolean,
+): boolean {
+  return roleCanMutate && !observeOnly;
+}
+
+/** Human-readable badge label for the live interaction mode. */
+export function attachModeBadgeLabel(
+  interactive: boolean,
+  locale: Locale,
+): string {
+  return interactive
+    ? tr(locale, "实时交互", "Interactive")
+    : tr(locale, "只读观察", "Read-only");
+}
+
+/** Quick-key bar chords for touch/mobile: each maps to the raw bytes sent
+ * through the interactive WS `input` frame (never the guarded HTTP action
+ * path, so they work exactly like physical keys). Labels are language-neutral
+ * key caps; the view supplies bilingual tooltips via `tr`. */
+export const QUICK_INPUT_KEYS: readonly {
+  id: string;
+  label: string;
+  data: string;
+}[] = [
+  { id: "ctrl-c", label: "Ctrl+C", data: "\x03" },
+  { id: "esc", label: "Esc", data: "\x1b" },
+  { id: "tab", label: "Tab", data: "\t" },
+  { id: "enter", label: "Enter", data: "\r" },
+];
 
 /**
  * WAI-ARIA roving-tabindex keyboard movement for a `role="radiogroup"`:

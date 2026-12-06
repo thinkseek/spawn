@@ -58,6 +58,66 @@ pub const WIRE_CLOSE: u8 = 2;
 /// `herdr-core` wire frame type for passive PTY resize notifications (`cols: u16le, rows: u16le`).
 pub const WIRE_RESIZE: u8 = 3;
 
+/// `BridgeAttachOpen.mode` value for a passive observe-only attachment
+/// (the default when the field is absent, matching every older client).
+pub const ATTACH_MODE_OBSERVE: &str = "observe";
+
+/// `BridgeAttachOpen.mode` value for a bidirectional native interactive
+/// attachment: the gateway forwards client `WIRE_DATA` (raw stdin) and
+/// `WIRE_RESIZE` frames to the node on the same binary bridge channel.
+pub const ATTACH_MODE_INTERACTIVE: &str = "interactive";
+
+/// Maximum raw stdin bytes accepted in one interactive client→node
+/// `WIRE_DATA` frame (the browser JSON `input.data` field is bounded to the
+/// same 64 KiB UTF-8 limit).
+pub const MAX_ATTACH_INPUT_PAYLOAD: usize = 64 * 1024;
+
+/// Typed mode of one attach stream, mirroring the optional string field on
+/// [`BridgeAttachOpen`] and the loopback `/internal/v1/terminals/.../attach`
+/// `mode` query parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeAttachMode {
+    /// Passive `terminal.attach(observe: true)`: output/credit/close only;
+    /// upstream `WIRE_DATA`/`WIRE_RESIZE` are refused.
+    Observe,
+    /// Native bidirectional `terminal.attach(observe: false)`: raw stdin and
+    /// grid resizes flow both ways exactly like a `ttyd` session.
+    Interactive,
+}
+
+impl BridgeAttachMode {
+    /// The exact wire/query string for this mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observe => ATTACH_MODE_OBSERVE,
+            Self::Interactive => ATTACH_MODE_INTERACTIVE,
+        }
+    }
+
+    /// Parses the strict wire vocabulary; `None` for any other value.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            ATTACH_MODE_OBSERVE => Some(Self::Observe),
+            ATTACH_MODE_INTERACTIVE => Some(Self::Interactive),
+            _ => None,
+        }
+    }
+
+    /// Whether this mode permits upstream stdin/resize frames.
+    #[must_use]
+    pub const fn is_interactive(self) -> bool {
+        matches!(self, Self::Interactive)
+    }
+}
+
+impl Default for BridgeAttachMode {
+    /// The wire default is observe-only for backward compatibility.
+    fn default() -> Self {
+        Self::Observe
+    }
+}
+
 /// Returns `true` when `value` is a safe ASCII identifier matching
 /// `^[A-Za-z0-9][A-Za-z0-9._-]*$` with no `".."` path traversal and length at
 /// most `max_len`.
@@ -691,7 +751,15 @@ impl BridgeRpcResponse {
     }
 }
 
-/// Control-plane request to open a passive `observe: true` attach stream.
+/// Control-plane request to open an attach stream.
+///
+/// In the default [`BridgeAttachMode::Observe`] mode the node opens a passive
+/// `terminal.attach(observe: true)` channel and only node→gateway output,
+/// credit and close frames flow. In [`BridgeAttachMode::Interactive`] mode the
+/// node opens `terminal.attach(observe: false)` and additionally accepts
+/// gateway→node binary `WIRE_DATA` (raw stdin, at most
+/// [`MAX_ATTACH_INPUT_PAYLOAD`] per frame) and `WIRE_RESIZE`
+/// (`u16le cols, rows`) frames on the same stream id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeAttachOpen {
@@ -701,19 +769,37 @@ pub struct BridgeAttachOpen {
     pub local: String,
     /// Caller visibility enforced before attaching.
     pub scope: BridgeScope,
-    /// Observer hint column width (never alters remote PTY size under `observe: true`).
+    /// Observer hint column width (alters the remote PTY size only in interactive mode).
     pub cols: u16,
-    /// Observer hint row height (never alters remote PTY size under `observe: true`).
+    /// Observer hint row height (alters the remote PTY size only in interactive mode).
     pub rows: u16,
+    /// Optional attach mode (`"observe"` | `"interactive"`); absent defaults to
+    /// `"observe"` so older gateways/nodes keep working unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 impl BridgeAttachOpen {
-    /// Validates identifiers and terminal name.
+    /// Validates identifiers, terminal name, and the optional mode vocabulary.
     pub fn validate(&self) -> Result<(), Error> {
         if !is_safe_stream_id(&self.stream_id) || !is_safe_local_terminal(&self.local) {
             return Err(Error::Body("invalid attach_open identifier"));
         }
+        if let Some(mode) = self.mode.as_deref()
+            && BridgeAttachMode::parse(mode).is_none()
+        {
+            return Err(Error::Body("invalid attach_open mode"));
+        }
         Ok(())
+    }
+
+    /// Returns the typed attach mode, defaulting to observe when the field is absent.
+    #[must_use]
+    pub fn attach_mode(&self) -> BridgeAttachMode {
+        self.mode
+            .as_deref()
+            .and_then(BridgeAttachMode::parse)
+            .unwrap_or_default()
     }
 }
 
@@ -800,7 +886,8 @@ pub enum BridgeFrame {
     RpcReq(BridgeRpcRequest),
     /// Node -> Gateway: action RPC outcome or structured error.
     RpcResp(BridgeRpcResponse),
-    /// Gateway -> Node: open passive `terminal.attach(observe: true)` channel.
+    /// Gateway -> Node: open an attach channel (passive `observe: true` by
+    /// default, or bidirectional `observe: false` when `mode` is interactive).
     AttachOpen(BridgeAttachOpen),
     /// Node -> Gateway: attach open result (`resize_notifications` or refusal).
     AttachReady(BridgeAttachReady),
@@ -1083,6 +1170,58 @@ mod tests {
         assert!(encode_binary_frame("s1", WIRE_RESIZE, &[120, 0]).is_err());
         assert!(encode_binary_frame("../bad", WIRE_DATA, b"x").is_err());
         assert!(decode_binary_frame(&[2, 2, b's', b'1', 0, b'x']).is_err());
+    }
+
+    #[test]
+    fn attach_open_mode_defaults_observe_and_roundtrips_interactive() {
+        // Old clients / older gateways omit `mode`: strict JSON must still
+        // decode and the typed accessor must default to observe.
+        let legacy = parse_bridge_frame(
+            br#"{"kind":"attach_open","stream_id":"att_1","local":"tmux-p0","scope":"all","cols":120,"rows":40}"#,
+        )
+        .expect("legacy attach_open without mode decodes");
+        let open = match legacy {
+            BridgeFrame::AttachOpen(open) => open,
+            other => panic!("expected AttachOpen, got {other:?}"),
+        };
+        assert_eq!(open.mode, None);
+        assert_eq!(open.attach_mode(), BridgeAttachMode::Observe);
+        assert!(!open.attach_mode().is_interactive());
+
+        let interactive = BridgeFrame::AttachOpen(BridgeAttachOpen {
+            stream_id: "att_2".to_string(),
+            local: "tmux-p0".to_string(),
+            scope: BridgeScope::All,
+            cols: 132,
+            rows: 43,
+            mode: Some(ATTACH_MODE_INTERACTIVE.to_string()),
+        });
+        let encoded = encode_bridge_frame(&interactive).expect("interactive open encodes");
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(text.contains("\"mode\":\"interactive\""), "{text}");
+        let decoded = parse_bridge_frame(&encoded).expect("interactive open roundtrips");
+        match decoded {
+            BridgeFrame::AttachOpen(open) => {
+                assert_eq!(open.attach_mode(), BridgeAttachMode::Interactive);
+                assert!(open.attach_mode().is_interactive());
+            }
+            other => panic!("expected AttachOpen, got {other:?}"),
+        }
+
+        // An unknown mode vocabulary is rejected fail-closed.
+        let bad = br#"{"kind":"attach_open","stream_id":"att_3","local":"t1","scope":"all","cols":80,"rows":24,"mode":"rw"}"#;
+        assert!(parse_bridge_frame(bad).is_err());
+
+        assert_eq!(
+            BridgeAttachMode::parse("observe"),
+            Some(BridgeAttachMode::Observe)
+        );
+        assert_eq!(
+            BridgeAttachMode::parse("interactive"),
+            Some(BridgeAttachMode::Interactive)
+        );
+        assert_eq!(BridgeAttachMode::parse("INTERACTIVE"), None);
+        assert_eq!(BridgeAttachMode::default(), BridgeAttachMode::Observe);
     }
 
     #[test]

@@ -5889,3 +5889,96 @@ test("PR #513 CR R2: epoch cutoff blocks stale ETags/401s and cache strips secre
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// Native interactive terminal: the ticket POST carries {"mode":"interactive"}
+// only for interactive requests; observe (default and explicit) keeps the
+// historical empty body so old servers and caches stay byte-compatible.
+// ---------------------------------------------------------------------------
+
+test("postGlobalAgentAttachTicket encodes the requested attach mode in the POST body", async () => {
+  const storageMap = new Map<string, string>();
+  const localStorageShim = {
+    getItem: (key: string) => (storageMap.has(key) ? storageMap.get(key) as string : null),
+    setItem: (key: string, value: string) => void storageMap.set(key, String(value)),
+    removeItem: (key: string) => void storageMap.delete(key),
+    clear: () => storageMap.clear(),
+    key: (index: number) => Array.from(storageMap.keys())[index] ?? null,
+    get length() {
+      return storageMap.size;
+    },
+  };
+  const prevLocalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const prevFetch = globalThis.fetch;
+  Object.defineProperty(globalThis, "localStorage", {
+    value: localStorageShim,
+    configurable: true,
+    writable: true,
+  });
+  setServeToken("token-mode-test");
+
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const ticketBody = (mode: "observe" | "interactive") =>
+    new Response(
+      JSON.stringify({
+        ticket: `ticket-mode-${mode}-0001`,
+        subprotocol: "spawn-terminal.v1",
+        protocol: "spawn-attach-ticket",
+        mode,
+        expires_in_secs: 30,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(url), init: init ?? {} });
+    const bodyMode = (() => {
+      if (typeof init?.body === "string") {
+        try {
+          return (JSON.parse(init.body) as { mode?: string }).mode;
+        } catch {
+          return undefined;
+        }
+      }
+      return undefined;
+    })();
+    return ticketBody(bodyMode === "interactive" ? "interactive" : "observe");
+  }) as typeof fetch;
+
+  try {
+    // Default (no mode argument): historical empty POST, no JSON content-type.
+    const observeDefault = await postGlobalAgentAttachTicket("n199/tmux-p0");
+    assert.equal(observeDefault.mode, "observe");
+    assert.equal(calls[0].url, "/api/agents/n199%2Ftmux-p0/attach-ticket");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.body, undefined, "observe default sends no body (back-compat)");
+    const observeHeaders = calls[0].init.headers as Record<string, string>;
+    assert.equal(observeHeaders["Content-Type"], undefined);
+    assert.equal(observeHeaders.Accept, "application/json");
+    assert.match(observeHeaders.Authorization ?? "", /^Bearer token-mode-test$/);
+
+    // Explicit observe is also body-less.
+    const observeExplicit = await postGlobalAgentAttachTicket("n199/tmux-p0", undefined, "observe");
+    assert.equal(observeExplicit.mode, "observe");
+    assert.equal(calls[1].init.body, undefined);
+
+    // Interactive: JSON body + content-type, and the parsed ticket echoes it.
+    const interactive = await postGlobalAgentAttachTicket("n199/tmux-p0", undefined, "interactive");
+    assert.equal(interactive.mode, "interactive");
+    assert.equal(interactive.ticket, "ticket-mode-interactive-0001");
+    assert.equal(calls[2].init.body, JSON.stringify({ mode: "interactive" }));
+    const interactiveHeaders = calls[2].init.headers as Record<string, string>;
+    assert.equal(interactiveHeaders["Content-Type"], "application/json");
+  } finally {
+    setServeToken(null);
+    globalThis.fetch = prevFetch;
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      Object.defineProperty(globalThis, "localStorage", {
+        value: prevLocalStorage,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+});

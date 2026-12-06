@@ -14,8 +14,12 @@ import {
   AttachTicketHttpError,
   ATTACH_MAX_ATTEMPTS,
   ATTACH_WS_PROTOCOL,
+  ATTACH_INPUT_MAX_UTF8_BYTES,
   OrderedTerminalWriter,
   buildAckFrame,
+  buildInputFrame,
+  buildResizeFrame,
+  clampAttachGrid,
   classifyCloseCode,
   classifyTicketError,
   classifyTicketStatus,
@@ -33,6 +37,7 @@ import {
   reconnectDelayMs,
   sanitizeAttachDetail,
   terminalMachine,
+  utf8ByteLength,
   type AgentAttachPorts,
   type AttachBinaryContext,
   type AttachConnectionState,
@@ -293,12 +298,21 @@ test("ready/size parsers accept only strict positive-integer frames", () => {
     cols: 120,
     rows: 40,
   });
+  // Native interactive sessions carry mode:"interactive" on the ready frame.
+  assert.deepEqual(parseReadyMessage({ type: "ready", mode: "interactive", address: "n199/tmux-p0", cols: 132, rows: 43 }), {
+    type: "ready",
+    mode: "interactive",
+    address: "n199/tmux-p0",
+    cols: 132,
+    rows: 43,
+  });
   for (const bad of [
     null,
     undefined,
     "ready",
     { type: "ready" },
-    { type: "ready", mode: "interactive", address: "t1", cols: 80, rows: 24 },
+    { type: "ready", mode: "snapshot", address: "t1", cols: 80, rows: 24 },
+    { type: "ready", mode: undefined, address: "t1", cols: 80, rows: 24 },
     { type: "ready", mode: "observe", address: "", cols: 80, rows: 24 },
     { type: "ready", mode: "observe", address: "t1", cols: 0, rows: 24 },
     { type: "ready", mode: "observe", address: "t1", cols: -1, rows: 24 },
@@ -1081,8 +1095,9 @@ test("parseAttachTicketResponse fails closed on every contract drift", () => {
     { ...good, protocol: "spawn-attach" },
     { ...good, protocol: "spawn-terminal.v1" },
     { ...good, protocol: undefined },
-    { ...good, mode: "interactive" },
+    // Both modes are valid ticket envelopes; unknown mode strings fail closed.
     { ...good, mode: "snapshot" },
+    { ...good, mode: "readonly" },
     { ...good, mode: undefined },
     { ...good, expires_in_secs: 0 },
     { ...good, expires_in_secs: -30 },
@@ -1105,6 +1120,9 @@ test("parseAttachTicketResponse fails closed on every contract drift", () => {
     );
   }
   assert.ok(parseAttachTicketResponse({ ...good, extraFutureField: 1 }), "unknown fields tolerated");
+  const interactiveTicket = parseAttachTicketResponse({ ...good, mode: "interactive" });
+  assert.ok(interactiveTicket, "interactive ticket envelope parses");
+  assert.equal(interactiveTicket?.mode, "interactive");
 });
 
 test("controller rejects a minted ticket that fails the shared strict parser and backs off", async () => {
@@ -1500,4 +1518,201 @@ test("terminalMachine and diagnoseAttachFailure classify remote bridge and auth 
     "en",
   );
   assert.equal(forbidden.suggestSnapshot, false);
+});
+
+// ---------------------------------------------------------------------------
+// Native interactive mode (ttyd-style bidirectional terminal):
+// frame builders, grid URL hints, controller mode gating and the exact
+// JSON control frames handed to the WebSocket.
+// ---------------------------------------------------------------------------
+
+test("interactive frame builders enforce the shared wire bounds", () => {
+  assert.deepEqual(buildInputFrame("ls\n"), { type: "input", data: "ls\n" });
+  assert.deepEqual(buildInputFrame("中文输入"), { type: "input", data: "中文输入" });
+  assert.equal(utf8ByteLength("中文"), 6);
+  assert.equal(utf8ByteLength("a".repeat(64 * 1024)), ATTACH_INPUT_MAX_UTF8_BYTES);
+  // Exactly 64 KiB of UTF-8 is legal; one extra byte throws.
+  assert.doesNotThrow(() => buildInputFrame("a".repeat(64 * 1024)));
+  assert.throws(() => buildInputFrame(""), /non-empty/);
+  assert.throws(() => buildInputFrame("中".repeat(30_000)), /65536/); // 90_000 UTF-8 bytes
+
+  assert.deepEqual(buildResizeFrame(132, 43), { type: "resize", cols: 132, rows: 43 });
+  for (const [cols, rows] of [
+    [1, 24],
+    [501, 24],
+    [120, 1],
+    [120, 201],
+    [120.5, 24],
+    [Number.NaN, 24],
+  ]) {
+    assert.throws(() => buildResizeFrame(cols, rows), /resize bounds/, `${cols}x${rows} must be rejected`);
+  }
+  assert.deepEqual(clampAttachGrid(0, 0), { cols: 2, rows: 2 });
+  assert.deepEqual(clampAttachGrid(9999, 9999), { cols: 500, rows: 200 });
+  assert.deepEqual(clampAttachGrid(100.4, 30.6), { cols: 100, rows: 31 });
+
+  assert.equal(
+    attachWebSocketUrl({ protocol: "http:", host: "console.test" }, "n199/tmux-p0", { cols: 132, rows: 43 }),
+    "ws://console.test/api/agents/n199%2Ftmux-p0/attach?cols=132&rows=43",
+  );
+  // Missing/non-positive grid hints omit the query (observe back-compat).
+  assert.equal(
+    attachWebSocketUrl({ protocol: "https:", host: "edge.example" }, "t1", { cols: 0, rows: 24 }),
+    "wss://edge.example/api/agents/t1/attach",
+  );
+});
+
+test("interactive controller mints mode, opens the grid URL and forwards input/resize frames", async () => {
+  const mintCalls: Array<{ address: string; mode: AttachMode }> = [];
+  const h = makeHarness({
+    mintTicket: async (address: string, _signal: AbortSignal, mode: AttachMode) => {
+      mintCalls.push({ address, mode });
+      return {
+        ticket: "interactive-ticket-0001",
+        subprotocol: ATTACH_WS_PROTOCOL,
+        protocol: "spawn-attach-ticket",
+        mode: "interactive",
+        expires_in_secs: 30,
+      };
+    },
+  });
+
+  h.controller.start("n199/tmux-p0", { mode: "interactive", cols: 132, rows: 43 });
+  await flushMicrotasks();
+  assert.deepEqual(mintCalls, [{ address: "n199/tmux-p0", mode: "interactive" }]);
+
+  const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+  assert.ok(ws, "interactive session creates a socket");
+  assert.equal(
+    ws.url,
+    "ws://console.test/api/agents/n199%2Ftmux-p0/attach?cols=132&rows=43",
+    "initial full-grid hint rides the WS query",
+  );
+  assert.deepEqual([...ws.protocols], [ATTACH_WS_PROTOCOL, "spawn-attach-ticket-interactive-ticket-0001"]);
+  // Before the socket opens / ready confirms, the optimistic mode is already
+  // interactive but sendInput must still gate on readyState OPEN.
+  assert.equal(h.controller.getMode(), "interactive");
+  assert.equal(h.controller.sendInput("ls\n"), false, "send before open returns false");
+
+  ws.open();
+  ws.receiveText(JSON.stringify({ type: "ready", mode: "interactive", address: "n199/tmux-p0", cols: 132, rows: 43 }));
+  const live = lastState(h);
+  assert.equal(live.kind, "live");
+  assert.equal(live.mode, "interactive");
+  assert.equal(live.cols, 132);
+  assert.equal(live.rows, 43);
+  assert.equal(h.controller.getMode(), "interactive");
+  assert.deepEqual(h.readyMessages, [{ type: "ready", mode: "interactive", address: "n199/tmux-p0", cols: 132, rows: 43 }]);
+
+  // Physical keystrokes / quick-key bytes become exact JSON input frames.
+  assert.equal(h.controller.sendInput("ls\n"), true);
+  assert.equal(h.controller.sendInput("\x03"), true);
+  assert.equal(h.controller.sendInput("中文"), true);
+  assert.deepEqual(
+    ws.sent.map((frame) => JSON.parse(frame)),
+    [
+      { type: "input", data: "ls\n" },
+      { type: "input", data: "\x03" },
+      { type: "input", data: "中文" },
+    ],
+  );
+
+  // Resize frames use the bounded ADT shape and update the remembered grid.
+  assert.equal(h.controller.sendResize(120, 40), true);
+  assert.equal(h.controller.sendResize(500, 200), true);
+  assert.equal(h.controller.sendResize(1, 24), false, "cols below 2 rejected client-side");
+  assert.equal(h.controller.sendResize(120, 201), false, "rows above 200 rejected client-side");
+  assert.deepEqual(
+    ws.sent.slice(3).map((frame) => JSON.parse(frame)),
+    [
+      { type: "resize", cols: 120, rows: 40 },
+      { type: "resize", cols: 500, rows: 200 },
+    ],
+  );
+  // The ready state keeps the server-confirmed grid; the controller's
+  // remembered hint (used by reconnect URLs) follows the successful resizes.
+  assert.equal(h.controller.getState().cols, 132);
+
+  // Oversized / empty payloads never reach the socket.
+  const sentBefore = ws.sent.length;
+  assert.equal(h.controller.sendInput(""), false);
+  assert.equal(h.controller.sendInput("中".repeat(30_000)), false);
+  assert.equal(ws.sent.length, sentBefore);
+
+  // Retry re-mints the same requested mode and reuses the latest grid.
+  h.controller.retry();
+  await flushMicrotasks();
+  assert.equal(mintCalls.length, 2);
+  assert.deepEqual(mintCalls[1], { address: "n199/tmux-p0", mode: "interactive" });
+  const ws2 = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+  assert.notEqual(ws2, ws);
+  assert.match(ws2.url, /cols=500&rows=200/, "reconnect URL carries the latest resized grid");
+});
+
+test("observe controller never sends input/resize even when the socket is live", async () => {
+  const h = makeHarness(); // default mint + ready are mode:"observe"
+  const ws = await startAndOpen(h, "n199/tmux-p0");
+  ws.receiveText(readyFrame("n199/tmux-p0", 80, 24));
+  assert.equal(lastState(h).mode, "observe");
+  assert.equal(h.controller.getMode(), "observe");
+
+  assert.equal(h.controller.sendInput("ls\n"), false);
+  assert.equal(h.controller.sendInput("\x03"), false);
+  assert.equal(h.controller.sendResize(120, 40), false);
+  assert.equal(ws.sent.length, 0, "an observe session emits no control frames from the controller");
+
+  // A ready frame downgrading an optimistic interactive request also gates.
+  const downgrade = makeHarness({
+    mintTicket: async () => ({
+      ticket: "downgrade-ticket-1",
+      subprotocol: ATTACH_WS_PROTOCOL,
+      protocol: "spawn-attach-ticket",
+      mode: "observe",
+      expires_in_secs: 30,
+    }),
+  });
+  downgrade.controller.start("t1", { mode: "interactive", cols: 100, rows: 30 });
+  await flushMicrotasks();
+  const wsD = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+  assert.equal(downgrade.controller.getMode(), "observe", "minted ticket mode is authoritative");
+  wsD.open();
+  wsD.receiveText(readyFrame("t1", 100, 30));
+  assert.equal(downgrade.controller.sendInput("x"), false);
+  assert.equal(downgrade.controller.sendResize(100, 30), false);
+  assert.equal(wsD.sent.length, 0);
+});
+
+test("start normalizes an unknown requested mode to observe and clamps the interactive grid hint", async () => {
+  const mintCalls: AttachMode[] = [];
+  const h = makeHarness({
+    mintTicket: async (_address: string, _signal: AbortSignal, mode: AttachMode) => {
+      mintCalls.push(mode);
+      return {
+        ticket: `mode-fallback-ticket-${mintCalls.length}`,
+        subprotocol: ATTACH_WS_PROTOCOL,
+        protocol: "spawn-attach-ticket",
+        mode,
+        expires_in_secs: 30,
+      };
+    },
+  });
+
+  // Unknown mode option -> observe mint and the historical bare URL (no grid
+  // query for observe sessions).
+  h.controller.start("t1", { mode: "bogus" as AttachMode, cols: 99999, rows: 1 });
+  await flushMicrotasks();
+  assert.deepEqual(mintCalls, ["observe"]);
+  const observeWs = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+  assert.equal(observeWs.url, "ws://console.test/api/agents/t1/attach");
+
+  // An explicit interactive start with out-of-range geometry clamps the hint
+  // into the protocol bounds before building the WS URL.
+  h.controller.start("t2", { mode: "interactive", cols: 99999, rows: 1 });
+  await flushMicrotasks();
+  assert.deepEqual(mintCalls, ["observe", "interactive"]);
+  const interactiveWs = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+  assert.equal(
+    interactiveWs.url,
+    "ws://console.test/api/agents/t2/attach?cols=500&rows=2",
+  );
 });
