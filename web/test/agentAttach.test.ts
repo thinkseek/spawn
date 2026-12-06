@@ -1163,7 +1163,7 @@ test("controller rejects a minted ticket that fails the shared strict parser and
 // P1-3: scoped effective attach state
 // ---------------------------------------------------------------------------
 
-test("effectiveAttachState gates the live state on scope, mode, visibility and direct kbd", () => {
+test("effectiveAttachState gates the live state on scope and visibility", () => {
   const live: AttachConnectionState = {
     kind: "live",
     reason: "ready",
@@ -1176,9 +1176,7 @@ test("effectiveAttachState gates the live state on scope, mode, visibility and d
   const base: AttachScopeInput = {
     scopeAddress: "observe-452",
     selectedAddress: "observe-452",
-    viewMode: "live",
     observeVisible: true,
-    directKeyboard: false,
     state: live,
   };
   // Every gate open -> the controller state passes through by reference.
@@ -1191,9 +1189,7 @@ test("effectiveAttachState gates the live state on scope, mode, visibility and d
     { scopeAddress: "observe-ext-403", selectedAddress: "observe-452" },
     { scopeAddress: "observe-452", selectedAddress: "observe-ext-403" },
     { selectedAddress: null },
-    { viewMode: "snapshot" },
     { observeVisible: false },
-    { directKeyboard: true },
   ];
   for (const patch of closedPatches) {
     const out = effectiveAttachState({ ...base, ...patch });
@@ -1214,11 +1210,6 @@ test("effectiveAttachState gates the live state on scope, mode, visibility and d
     detail: "403",
   };
   assert.equal(effectiveAttachState({ ...base, state: fallback }), fallback);
-  // ...but Direct Keyboard suppresses the live strip entirely.
-  assert.equal(
-    effectiveAttachState({ ...base, state: fallback, directKeyboard: true }),
-    IDLE_ATTACH_STATE,
-  );
 });
 
 // ---------------------------------------------------------------------------
@@ -1485,7 +1476,7 @@ test("terminalMachine and diagnoseAttachFailure classify remote bridge and auth 
   );
   assert.match(remote503.headline, /503/);
   assert.match(remote503.hint, /n252/);
-  assert.equal(remote503.suggestSnapshot, true);
+  assert.doesNotMatch(remote503.hint, /切到「?快照|switch to Snapshot/i);
   assert.equal(remote503.rawDetail, "HTTP 503");
 
   assert.equal(sanitizeAttachDetail("abnormal_closure", "close 1006: /var/secret"), "close 1006");
@@ -1504,20 +1495,33 @@ test("terminalMachine and diagnoseAttachFailure classify remote bridge and auth 
     "en",
   );
   assert.match(unauthEn.headline, /401/);
-  assert.equal(unauthEn.suggestSnapshot, false);
+  assert.doesNotMatch(unauthEn.hint, /switch to Snapshot|use Snapshot mode/i);
 
-  const forbidden = diagnoseAttachFailure(
+  const protocolEn = diagnoseAttachFailure(
     {
       kind: "fallback",
-      reason: "ticket_forbidden",
-      canRetry: false,
+      reason: "protocol_error",
+      canRetry: true,
       attempt: 1,
       maxAttempts: ATTACH_MAX_ATTEMPTS,
     },
     "local",
     "en",
   );
-  assert.equal(forbidden.suggestSnapshot, false);
+  assert.doesNotMatch(protocolEn.hint, /switch to Snapshot|use Snapshot mode/i);
+
+  const notFoundZh = diagnoseAttachFailure(
+    {
+      kind: "fallback",
+      reason: "ticket_not_found",
+      canRetry: true,
+      attempt: 1,
+      maxAttempts: ATTACH_MAX_ATTEMPTS,
+    },
+    "local",
+    "zh",
+  );
+  assert.doesNotMatch(notFoundZh.hint, /切到「?快照/);
 });
 
 // ---------------------------------------------------------------------------

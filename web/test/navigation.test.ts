@@ -291,10 +291,10 @@ test("Overview is one page of answers: no details drawer, one Action Required ca
   for (const gone of ["IndexedDB", "• 消息通过", "Modes: auto", "(Master Control)"]) {
     assert.ok(!drawer.includes(gone), `MasterDrawer drops ${gone}`);
   }
-  for (const gone of ["可直达主控", "幂等去重已接收", "#${verdict.command_id}"]) {
+  for (const gone of ["可直达主控", "幂等去重已接收", "#${verdict.command_id}", "投递模式", "MASTER_MODES", 'role="radiogroup"']) {
     assert.ok(!composer.includes(gone), `MasterComposer drops ${gone}`);
   }
-  assert.match(composer, /modeText\(option, locale\)\.label/);
+  assert.match(composer, /box\.add\(newKey\(\),\s*text,\s*"auto"\)/);
   assert.match(composer, /"已送达", "Delivered"/);
   assert.match(composer, /"离线待发送", "Offline, will send"/);
   assert.equal((sidebar.match(/"发消息给主控", "Message Master"\)\}<\/span>/g) ?? []).length, 1, "only the desktop rail's labelled Master button");

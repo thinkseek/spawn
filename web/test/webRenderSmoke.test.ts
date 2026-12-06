@@ -779,7 +779,7 @@ test("GateChecks renders the bilingual reading state before the store snapshot l
   assert.ok(!en.includes("data-causal-chain"));
 });
 
-test("TerminalPanel renders responsive Fit/1:1 radiogroup, flex-wrap header, and optional liveLayer without horizontal clipping", () => {
+test("TerminalPanel renders auto-fit layout, flex-wrap header, and optional liveLayer without Fit/1:1 toggle", () => {
   setZh();
   const html = render(
     h(TerminalPanel, {
@@ -791,29 +791,16 @@ test("TerminalPanel renders responsive Fit/1:1 radiogroup, flex-wrap header, and
       liveLayer: h("div", { className: "agent-observe-layer", "data-test-live": "yes" }),
     }),
   );
-  assert.ok(html.includes('role="radiogroup"'));
-  assert.ok(html.includes('data-radio-value="fit"') && html.includes('aria-checked="true"'));
-  assert.ok(html.includes('data-radio-value="one-to-one"') && html.includes('aria-checked="false"'));
+  assert.ok(!html.includes('role="radiogroup"'));
+  assert.ok(!html.includes('data-radio-value="fit"'));
+  assert.ok(!html.includes('data-radio-value="one-to-one"'));
   assert.ok(html.includes("flex-wrap"));
   assert.ok(html.includes("w-max min-w-full whitespace-pre"));
   assert.ok(html.includes('data-test-control="live"'));
   assert.ok(html.includes('data-test-live="yes"'));
-
-  setEn();
-  const oneToOne = render(
-    h(TerminalPanel, {
-      title: "Screen",
-      text: "line",
-      placeholder: "empty",
-      widthMode: "one-to-one",
-      onWidthModeChange: noop,
-    }),
-  );
-  assert.ok(oneToOne.includes('data-radio-value="one-to-one"') && oneToOne.includes('aria-checked="true"'));
-  assert.ok(oneToOne.includes("Fit width") || oneToOne.includes("Fit"));
 });
 
-test("AgentDetail SSR renders live screen card and wires matchAgentTerminal + AgentObserveViewport cleanly", () => {
+test("AgentDetail SSR renders live screen card and wires matchAgentTerminal + AgentObserveViewport cleanly without mode/width toggles", () => {
   setZh();
   const agentFixture = {
     label: "supervisor",
@@ -859,12 +846,16 @@ test("AgentDetail SSR renders live screen card and wires matchAgentTerminal + Ag
   );
   assert.ok(html.includes("当前屏幕"));
   assert.ok(html.includes("判断时"));
-  assert.ok(html.includes('data-radio-value="fit"'));
+  assert.ok(!html.includes('data-radio-value="fit"'));
+  assert.ok(!html.includes('data-radio-value="one-to-one"'));
+  assert.ok(!html.includes("data-detail-observe-mode"));
 
   const source = readFileSync(new URL("../src/components/fleet/AgentDetail.tsx", import.meta.url), "utf8");
   assert.ok(source.includes("matchAgentTerminal"), "AgentDetail reuses matchAgentTerminal");
   assert.ok(source.includes("AgentObserveViewport"), "AgentDetail embeds live @xterm viewport");
   assert.ok(source.includes('reason: "terminal_exited"'), "AgentDetail stops observe mount on terminal_exited");
+  assert.ok(!source.includes("data-detail-observe-mode"), "AgentDetail removes Live/Snapshot toggle");
+  assert.ok(!source.includes("widthMode"), "AgentDetail removes widthMode state");
 });
 
 test("LiveBadge displays explicit connecting/reconnecting labels even when known=false and separates judged colsHint", async () => {
@@ -911,7 +902,6 @@ test("LiveBadge displays explicit connecting/reconnecting labels even when known
   state = syncStreamScope(state, scopeEmpty);
   assert.equal(state.scopeKey, scopeEmpty);
   assert.equal(state.attach.kind, "idle");
-  assert.equal(state.preferLive, true);
   assert.ok(state.attachmentId > firstId);
 
   // Late callback from old attachmentId cannot poison empty scope.

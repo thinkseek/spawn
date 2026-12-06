@@ -1172,44 +1172,27 @@ async function mountConsole(
 // The tests
 // ---------------------------------------------------------------------------
 
-const DIRECT_KEYBOARD_OFF = "直接键盘已关闭";
-const SEND_CHORDS = "发送按键";
-const CHORD_DRAFT = "自定义按键序列";
 const REFRESH = "刷新";
 const INTERRUPT = "中断";
 /** The streamlined workbench's single draft and unified send button. */
 const DRAFT_LABEL = "给代理的指令";
 const SEND_BUTTON = "发送";
-/** The unified intent selector's direct TUI text path. */
-const INTENT_DIRECT = "直发";
-/** The collapsible guarded keys / takeover drawer toggle. */
-const KEYS_DRAWER_TOGGLE = "终端按键 / 接管";
-/** The workbench's screen check: deliveries carry the screen's guard. */
-const QUEUE_EXPECTED_GUARD = "仅画面未变时送达";
 const QUEUE_DRAIN = "立即发送下一条";
-const QUEUE_PROMOTE = "插队直发";
+const QUEUE_PROMOTE = "立即发送";
 
 /** The banner, and the reason on every control it disables: why nothing
  * guarded is sent, and both ways back. */
 const STALE_AFTER_ACTION =
   /^上一个动作之后的屏幕快照尚未刷新成功，现有 Guard 属于动作之前的屏幕：带 Guard 的动作未发送。请等待下一次快照刷新，或点击「刷新」后重试。$/;
-/** Direct Keyboard's notice of the same state, with the keys it cost. */
-const staleKeys = (unsent: number) =>
-  new RegExp(
-    `^上一个动作之后的屏幕快照尚未刷新成功，现有 Guard 属于动作之前的屏幕：${unsent} 个按键未发送。请等待下一次快照刷新，或点击「刷新」后重新输入。$`,
-  );
-const STALE_KEYBOARD_HINT = /按键暂不发送，仅 Ctrl\+C（中断）可用。请等待下一次快照刷新，或点击「刷新」。/;
 
 const interrupts = (host: TerminalHost) =>
   host.actions.filter((sent) => sent.action.action === "interrupt");
 /** What the console says in its regions of one ARIA role, in document order:
- * `alert` is a failed composer action, `status` a result or a Direct Keyboard
- * notice. */
+ * `alert` is a failed composer action, `status` a dispatch/action result. */
 const said = (view: MountedConsole, role: "alert" | "status") =>
   view.container.findAll((element) => element.getAttribute("role") === role).map((element) => element.textContent);
 /** The guard the workbench's guarded controls are bound to right now, or
- * null while it withholds one (the workbench names it as a data attribute;
- * the operator sees a plain "checked against this screen" instead). */
+ * null while it withholds one. */
 const boundGuard = (view: MountedConsole): string | null => {
   const holders = view.container.findAll((element) => element.hasAttribute("data-bound-guard"));
   assert.ok(holders.length <= 1, "one workbench");
@@ -1224,19 +1207,19 @@ const chords = (host: TerminalHost, ...keys: string[]) =>
     (sent) => sent.action.action === "send_keys" && sent.action.keys.join(" ") === keys.join(" "),
   );
 
-/** Open the compact Keys / Take over drawer when its chord body is not
- * mounted. The default test screen is idle with no choices, so the drawer
- * starts collapsed; the helper is idempotent for tests that open it twice. */
-async function openKeysDrawer(view: MountedConsole): Promise<void> {
-  const toggle = view.button(KEYS_DRAWER_TOGGLE);
-  if (toggle.getAttribute("aria-expanded") !== "true") {
-    await view.click(toggle);
-  }
+/** All rendered unified Stop / Interrupt buttons. */
+function stopButtons(view: MountedConsole): MiniElement[] {
+  return view.container.findAll(
+    (element) => element.nodeName === "BUTTON" && element.hasAttribute("data-composer-stop"),
+  );
 }
 
-/** Switch the unified composer to the direct guarded TUI text path. */
-async function chooseDirectIntent(view: MountedConsole): Promise<void> {
-  await view.click(view.button(INTENT_DIRECT));
+/** The unified Stop / Interrupt button (`data-composer-stop="true"`). */
+function stopButton(view: MountedConsole): MiniElement {
+  return view.container.find(
+    "unified composer stop button",
+    (element) => element.nodeName === "BUTTON" && element.hasAttribute("data-composer-stop"),
+  );
 }
 
 /** The unified send button, stable across its `发送中…` submitting label. */
@@ -1293,22 +1276,24 @@ function draftField(view: MountedConsole): MiniElement {
 
 test("a Ctrl+C queued behind a reload reaches nobody once the console's unmount has committed", async () => {
   const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => ({
+    ...footerMenuSnapshot(address, turn, 3),
+    agent_status: "working",
+  });
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
-  // A key goes out; the reload of the screen it left is still on its way.
+  // A choice action goes out; the reload of the screen it left is still on its way.
   host.holdingSnapshots = true;
-  await view.press("a");
+  await view.click(choiceButton(view, "Option 1"));
   assert.deepEqual(
     host.actions.map((sent) => sent.action),
-    [{ action: "send_keys", keys: ["a"], expected_guard: host.guardAfter(0) }],
+    [{ action: "send_keys", keys: ["1", "enter"], expected_guard: host.guardAfter(0) }],
   );
-  assert.equal(host.heldSnapshots, 1, "the key's reload is held");
+  assert.equal(host.heldSnapshots, 1, "the choice action's reload is held");
 
-  // Ctrl+C is typed ahead: it waits for that reload.
-  const ctrlC = await view.press("c", { ctrlKey: true });
-  assert.equal(ctrlC.defaultPrevented, true, "Direct Keyboard took the Ctrl+C");
-  assert.equal(host.actions.length, 1, "and holds it back until the reload lands");
+  // Unified Stop is clicked while that reload is held: it queues on the action chain.
+  await view.click(stopButton(view));
+  assert.equal(host.actions.length, 1, "and holds Stop back until the reload lands");
 
   // The operator leaves. The reload lands after the commit that removed the
   // viewport and before the console's passive cleanups.
@@ -1329,16 +1314,15 @@ test("a Ctrl+C queued behind a reload reaches nobody once the console's unmount 
   await view.unmount();
 });
 
-test("a composer chord waiting behind a reload is not sent once the console's unmount has committed", async () => {
+test("a choice waiting behind a reload is not sent once the console's unmount has committed", async () => {
   const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => footerMenuSnapshot(address, turn, 3);
   const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
   host.holdingSnapshots = true;
-  await view.press("a");
-  await view.click(view.button("down"));
-  assert.equal(host.actions.length, 1, "the chord waits behind the key's reload");
+  await view.click(choiceButton(view, "Option 1"));
+  await view.click(choiceButton(view, "Option 2"));
+  assert.equal(host.actions.length, 1, "the second choice waits behind the first reload");
 
   await view.leave(() => {
     host.timeline.push("unmount committed");
@@ -1348,26 +1332,24 @@ test("a composer chord waiting behind a reload is not sent once the console's un
   assert.deepEqual(
     host.timeline.slice(host.timeline.indexOf("unmount committed")),
     ["unmount committed", "reload of t1 released", "snapshot of t1 read", "passive cleanup"],
-    "the chord's turn came inside the window, and it was not sent",
+    "the choice's turn came inside the window, and it was not sent",
   );
   assert.equal(host.actions.length, 1);
   await view.unmount();
 });
 
-test("a composer chord waiting behind a reload is not sent once the operator has selected another terminal", async () => {
+test("a choice waiting behind a reload is not sent once the operator has selected another terminal", async () => {
   const host = terminalHost(["t1", "t2"]);
+  host.snapshotFor = (address, turn) => (address === "t1" ? footerMenuSnapshot(address, turn, 3) : null);
   const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
   host.holdingSnapshots = true;
-  await view.press("a");
-  await view.click(view.button("down"));
-  assert.equal(host.actions.length, 1, "the chord waits behind the key's reload");
+  await view.click(choiceButton(view, "Option 1"));
+  await view.click(choiceButton(view, "Option 2"));
+  assert.equal(host.actions.length, 1, "the second choice waits behind the reload");
 
   // The operator selects t2, whose first screen is still on its way when
-  // t1's reload lands and the chord's turn comes: the newest screen the
-  // console holds is still t1's.
+  // t1's reload lands and the queued choice's turn comes.
   await view.click(view.terminal("t2"));
   assert.equal(host.heldSnapshots, 2, "t1's reload and t2's first screen");
   host.releaseSnapshots("t1");
@@ -1376,38 +1358,37 @@ test("a composer chord waiting behind a reload is not sent once the operator has
   assert.deepEqual(
     host.actions.map((sent) => sent.address),
     ["t1"],
-    "the chord clicked for t1 reaches neither terminal",
+    "the choice clicked for t1 reaches neither terminal",
   );
 
   host.releaseSnapshots();
   await settle();
-  assert.match(view.container.textContent, /guard 0x0000000000000000/, "t2's screen is on show");
+  assert.equal(boundGuard(view), host.guardAfter(0), "t2's screen is on show");
   assert.equal(host.actions.length, 1);
   await view.unmount();
 });
 
-test("a composer chord waiting behind a reload stays unsent when the operator selects another terminal and comes back", async () => {
+test("a choice waiting behind a reload stays unsent when the operator selects another terminal and comes back", async () => {
   const host = terminalHost(["t1", "t2"]);
+  host.snapshotFor = (address, turn) => (address === "t1" ? footerMenuSnapshot(address, turn, 3) : null);
   const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
   host.holdingSnapshots = true;
-  await view.press("a");
-  await view.click(view.button("down"));
-  assert.equal(host.actions.length, 1, "the chord waits behind the key's reload");
+  await view.click(choiceButton(view, "Option 1"));
+  await view.click(choiceButton(view, "Option 2"));
+  assert.equal(host.actions.length, 1, "the second choice waits behind the reload");
 
   // t1 -> t2 -> t1, each a selection of its own, while t1's reload is out.
-  // The chord was clicked in a selection that has ended.
+  // The queued choice was clicked in a selection that has ended.
   await view.click(view.terminal("t2"));
   await view.click(view.terminal("t1"));
   assert.equal(host.actions.length, 1);
 
-  // The reload lands with t1 selected again, and the chord's turn comes.
+  // The reload lands with t1 selected again, and the choice's turn comes.
   host.timeline.push("back on t1");
   host.releaseSnapshots();
   await settle();
-  assert.deepEqual(chords(host, "down"), [], "the chord from the ended selection is not sent");
+  assert.deepEqual(chords(host, "2", "enter"), [], "the choice from the ended selection is not sent");
   assert.equal(host.actions.length, 1);
   assert.ok(
     host.timeline.slice(host.timeline.indexOf("back on t1")).includes("snapshot of t1 read"),
@@ -1415,361 +1396,172 @@ test("a composer chord waiting behind a reload stays unsent when the operator se
   );
   assert.equal(boundGuard(view), host.guardAfter(1), "and is on show");
 
-  // The t1 -> t2 -> t1 round trip cleared the drawer's manual override (the
-  // R2 lifecycle resets it on a terminal switch); reopen it in this selection.
-  await openKeysDrawer(view);
-
-  // The composer is free, and a chord clicked in this selection goes out.
-  assert.equal(view.button("down").hasAttribute("disabled"), false);
-  await view.click(view.button("down"));
-  assert.deepEqual(chords(host, "down"), [
+  // Choices are free again in this selection, and clicking Option 2 now sends on G1.
+  const option2 = choiceButton(view, "Option 2");
+  assert.equal(option2.hasAttribute("disabled"), false);
+  await view.click(option2);
+  assert.deepEqual(chords(host, "2", "enter"), [
     {
       address: "t1",
-      action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(1) },
+      action: { action: "send_keys", keys: ["2", "enter"], expected_guard: host.guardAfter(1) },
       status: 200,
     },
   ]);
   await view.unmount();
 });
 
-test("a guarded composer chord waiting behind a reload that fails is not sent on the guard from before the action", async () => {
+test("a guarded choice waiting behind a reload that fails is not sent on the guard from before the action", async () => {
   const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => ({
+    ...footerMenuSnapshot(address, turn, 3),
+    agent_status: "working",
+  });
   const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
-  // A key moves the guard; the composer's chord waits behind its reload.
+  // Link 0 moves the guard; Option 2 queues behind its held reload.
   host.holdingSnapshots = true;
-  await view.press("a");
+  await view.click(choiceButton(view, "Option 1"));
   assert.equal(host.guard("t1"), host.guardAfter(1));
-  await view.click(view.button("down"));
-  assert.equal(host.actions.length, 1, "the chord waits behind the key's reload");
-  assert.equal(view.button("down").hasAttribute("disabled"), true, "and the composer with it");
+  await view.click(choiceButton(view, "Option 2"));
+  assert.equal(host.actions.length, 1, "Option 2 waits behind Option 1's reload");
+  assert.equal(choiceButton(view, "Option 2").hasAttribute("disabled"), true, "and the composer with it");
 
-  // The reload fails: the console still holds the guard from before the key.
+  // The reload fails: the console still holds the guard from before Option 1.
   host.unreadable.add("t1");
   host.releaseSnapshots();
   await settle();
   assert.ok(host.timeline.includes("snapshot of t1 -> 503"), "the reload was answered 503");
-  assert.deepEqual(chords(host, "down"), [], "the chord is not sent on the old guard");
+  assert.deepEqual(chords(host, "2", "enter"), [], "Option 2 is not sent on the old guard");
   assert.equal(host.conflicts(), 0, "so there is no 409");
   assert.equal(host.actions.length, 1);
-  assert.equal(view.button(INTERRUPT).hasAttribute("disabled"), false, "the composer is free again");
-  assert.equal(said(view, "alert").length, 1, "and says why nothing was sent");
+  assert.equal(stopButton(view).hasAttribute("disabled"), false, "Stop remains available without a screen check");
+  assert.equal(said(view, "alert").length, 1, "and says why nothing guarded was sent");
   assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
 
-  // While the screen stays unreadable the guard is on show as what it is: the
-  // old guard is gone from the composer, and every guarded control is
-  // disabled with the reason. A key typed into the screen is refused, and
-  // says so in its own notice.
+  // While the screen stays unreadable the old guard is withheld and guarded choices are disabled.
   assert.equal(boundGuard(view), null);
-  assert.ok(disabledAsStale(view.button("down")), "the chord cannot be clicked again");
-  assert.equal(view.field(CHORD_DRAFT).hasAttribute("disabled"), true);
-  await view.press("b");
-  assert.equal(host.actions.length, 1, "nothing guarded leaves on the old guard");
-  assert.deepEqual(said(view, "status").filter((text) => staleKeys(1).test(text)).length, 1, "the key's notice");
-  assert.match(view.container.textContent, STALE_KEYBOARD_HINT);
+  assert.ok(disabledAsStale(choiceButton(view, "Option 2")), "Option 2 cannot be clicked again");
 
-  // What reads no screen is not held back: Ctrl+C interrupts, and is taken.
-  await view.press("c", { ctrlKey: true });
+  // What reads no screen is not held back: single-click Stop interrupts, and is taken.
+  await view.click(stopButton(view));
   assert.deepEqual(interrupts(host), [
     { address: "t1", action: { action: "interrupt", timeout_ms: 5_000 }, status: 200 },
   ]);
   assert.equal(host.guard("t1"), host.guardAfter(2));
 
-  // Its reload failed too, so the guard is as stale as before and the alert
-  // stays. The screen is readable again and a refresh lands: the alert and
-  // the key's notice go with the stale guard, nobody has to dismiss them, and
-  // a guarded chord goes out on the guard both actions left.
+  // Its reload failed too, so the guard is still withheld and the alert stays.
+  // Once readable and refreshed, the alert clears and Option 2 binds guardAfter(2).
   assert.equal(host.timeline.filter((entry) => entry === "snapshot of t1 -> 503").length, 2);
   assert.equal(said(view, "alert").length, 1);
   assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
   host.unreadable.delete("t1");
   await view.click(view.button(REFRESH));
   assert.deepEqual(said(view, "alert"), [], "the refresh cleared the alert");
-  assert.deepEqual(said(view, "status").filter((text) => /尚未刷新成功/.test(text)), [], "and the key's notice");
-  assert.doesNotMatch(view.container.textContent, STALE_KEYBOARD_HINT);
   assert.equal(boundGuard(view), host.guardAfter(2));
-  assert.equal(view.button("down").hasAttribute("title"), false);
-  await view.click(view.button("down"));
-  assert.deepEqual(chords(host, "down"), [
+  await view.click(choiceButton(view, "Option 2"));
+  assert.deepEqual(chords(host, "2", "enter"), [
     {
       address: "t1",
-      action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(2) },
+      action: { action: "send_keys", keys: ["2", "enter"], expected_guard: host.guardAfter(2) },
       status: 200,
     },
   ]);
   assert.equal(host.conflicts(), 0);
-  assert.deepEqual(said(view, "alert"), []);
   await view.unmount();
 });
 
-test("Direct Keyboard keys dropped behind their own failed reload say why, cost no request, and come back with a refresh", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
-
-  // A key is out; two more are typed ahead behind its reload.
-  host.holdingSnapshots = true;
-  await view.press("a");
-  await view.press("b");
-  await view.press("Enter");
-  assert.equal(host.actions.length, 1, "b and Enter wait behind a's reload");
-
-  // That reload is answered 503. The two keys were typed for a screen nobody
-  // has seen: they are dropped, not sent on the guard from before `a`.
-  host.unreadable.add("t1");
-  host.releaseSnapshots();
-  await settle();
-  assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
-  assert.equal(host.actions.length, 1, "no request for the dropped keys");
-  assert.equal(host.conflicts(), 0);
-  assert.deepEqual(
-    said(view, "status").filter((text) => staleKeys(2).test(text)).length,
-    1,
-    "the notice says how many keys, why, and how to get going again",
-  );
-  assert.match(view.container.textContent, STALE_KEYBOARD_HINT);
-  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
-
-  // The next poll fails as well: nothing changes, and a key typed now costs
-  // no request either.
-  await view.click(view.button(REFRESH));
-  await view.press("c");
-  assert.equal(host.actions.length, 1);
-  assert.deepEqual(said(view, "status").filter((text) => staleKeys(1).test(text)).length, 1);
-
-  // A refresh that lands clears the notice and the hint, and keys go out on
-  // the guard `a` left.
-  host.unreadable.delete("t1");
-  await view.click(view.button(REFRESH));
-  assert.deepEqual(said(view, "status").filter((text) => /尚未刷新成功/.test(text)), []);
-  assert.doesNotMatch(view.container.textContent, STALE_KEYBOARD_HINT);
-  assert.deepEqual(said(view, "alert"), []);
-  await view.press("d");
-  assert.deepEqual(host.actions[1], {
-    address: "t1",
-    action: { action: "send_keys", keys: ["d"], expected_guard: host.guardAfter(1) },
-    status: 200,
-  });
-  assert.equal(host.conflicts(), 0);
-  await view.unmount();
-});
-
-test("the last Direct Keyboard key of a burst loses nothing when its reload fails: no notice, the stale guard still shows", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
-
-  host.unreadable.add("t1");
-  await view.press("a");
-  assert.equal(host.actions.length, 1);
-  assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
-  assert.deepEqual(said(view, "status").filter((text) => /未发送/.test(text)), [], "no key was lost");
-  assert.match(view.container.textContent, STALE_KEYBOARD_HINT);
-  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
-  await view.unmount();
-});
-
-test("a guarded Persistent Queue dispatch is never sent on the guard from before an answered action", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
-  await view.type(view.field(DRAFT_LABEL), "run the tests");
-  const draft = view.field(DRAFT_LABEL);
-  /** Ctrl+Enter in the draft: the dispatch, whatever its button says. */
-  const submitFromDraft = async () => {
-    fire(draft, "keydown", { key: "Enter", ctrlKey: true });
-    await settle();
-  };
-
-  // A key moves the guard and its reload is answered 503.
-  host.unreadable.add("t1");
-  await view.press("a");
-  assert.equal(host.guard("t1"), host.guardAfter(1));
-  assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
-
-  // "Expected Guard" cannot be chosen now, and says why.
-  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
-  assert.ok(disabledAsStale(view.button(QUEUE_EXPECTED_GUARD)));
-  assert.equal(view.button(SEND_BUTTON).hasAttribute("disabled"), false, "an unguarded dispatch is still on offer");
-
-  // Chosen before the action instead: once the screen reads again, a refresh
-  // brings the guard back and the option with it.
-  host.unreadable.delete("t1");
-  await view.click(view.button(REFRESH));
-  assert.deepEqual(said(view, "alert"), []);
-  await view.click(view.button(QUEUE_EXPECTED_GUARD));
-  assert.equal(view.button(QUEUE_EXPECTED_GUARD).getAttribute("aria-checked"), "true");
-
-  // A second key, and the same failed reload, with "Expected Guard" chosen:
-  // the dispatch is disabled with the reason, and Ctrl+Enter, which does not
-  // go through the button, sends nothing either.
-  host.unreadable.add("t1");
-  await view.press("b");
-  assert.equal(host.guard("t1"), host.guardAfter(2));
-  assert.ok(disabledAsStale(view.button(SEND_BUTTON)));
-  await submitFromDraft();
-  assert.deepEqual(host.deliveries, [], "no dispatch left on the guard from before the key");
-  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
-  assert.equal(draft.value, "run the tests", "the draft is kept for the retry");
-
-  // After a refresh that lands, the dispatch goes out on the current guard.
-  host.unreadable.delete("t1");
-  await view.click(view.button(REFRESH));
-  assert.deepEqual(said(view, "alert"), []);
-  assert.equal(view.button(SEND_BUTTON).hasAttribute("disabled"), false);
-  assert.equal(view.button(SEND_BUTTON).hasAttribute("title"), false);
-  await view.click(view.button(SEND_BUTTON));
-  assert.equal(host.deliveries.length, 1);
-  assert.deepEqual(
-    { ...host.deliveries[0], body: { ...host.deliveries[0].body, key: undefined, mode: undefined } },
-    {
-      address: "t1",
-      request: "dispatch",
-      body: { text: "run the tests", expected_guard: host.guardAfter(2), key: undefined, mode: undefined },
-      status: 200,
-    },
-  );
-  assert.equal(host.guard("t1"), host.guardAfter(3), "delivered at once");
-
-  // The reload behind a key is still on its way: the render shows the guard
-  // from before the key and the button is enabled. The dispatch binds its
-  // guard when it leaves, finds it withheld, and is not sent.
-  await view.type(draft, "and again");
-  host.holdingSnapshots = true;
-  await view.press("c");
-  assert.equal(host.heldSnapshots, 1);
-  assert.equal(view.button(SEND_BUTTON).hasAttribute("disabled"), false);
-  await view.click(view.button(SEND_BUTTON));
-  assert.equal(host.deliveries.length, 1, "no dispatch on the guard from before the key");
-  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
-  // The reload lands: the alert goes, and the same click now delivers.
-  host.releaseSnapshots();
-  await settle();
-  assert.deepEqual(said(view, "alert"), []);
-  await view.click(view.button(SEND_BUTTON));
-  assert.equal(host.deliveries.length, 2);
-  assert.equal(host.deliveries[1].body.expected_guard, host.guardAfter(4));
-  assert.equal(host.deliveries[1].status, 200);
-  assert.equal(host.conflicts(), 0, "no request ever carried a guard the terminal had left");
-  await view.unmount();
-});
-
-test("a guarded queue drain or promote is never sent on the guard from before an answered action, nor unguarded in its place", async () => {
+test("auto dispatch, drain and promote omit the removed expected_guard switch and never attach guard fields", async () => {
   const host = terminalHost(["t1"]);
   host.enqueue("t1", "first queued prompt");
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
-  await view.click(view.button(QUEUE_EXPECTED_GUARD));
-  assert.equal(view.button(QUEUE_DRAIN).hasAttribute("disabled"), false);
-  assert.equal(view.button(QUEUE_PROMOTE).hasAttribute("disabled"), false);
 
-  // The reload behind a key is still out: both buttons are enabled, on a
-  // render that holds the guard from before the key. Neither request leaves.
-  host.holdingSnapshots = true;
-  await view.press("a");
-  await view.click(view.button(QUEUE_DRAIN));
-  assert.deepEqual(host.deliveries, [], "no drain on the old guard, and none without a guard");
-  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
-  host.releaseSnapshots();
-  await settle();
-  assert.deepEqual(said(view, "alert"), [], "the reload landed");
+  assert.equal(
+    view.container.findAll((el) => el.textContent.includes("仅画面未变时送达")).length,
+    0,
+    "Guard switch is removed from composer",
+  );
 
-  host.holdingSnapshots = true;
-  await view.press("b");
-  await view.click(view.button(QUEUE_PROMOTE));
-  assert.deepEqual(host.deliveries, [], "no promote on the old guard, and none without a guard");
-  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
-
-  // That reload is answered 503: both stay disabled, each with the reason.
+  // Even when a previous reload fails, plain auto dispatch, drain and promote remain enabled without a screen guard.
   host.unreadable.add("t1");
-  host.releaseSnapshots();
-  await settle();
-  assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
-  assert.ok(disabledAsStale(view.button(QUEUE_DRAIN)));
-  assert.ok(disabledAsStale(view.button(QUEUE_PROMOTE)));
-  assert.deepEqual(host.deliveries, []);
-
-  // A refresh that lands brings both back. The drain goes out on the guard
-  // the two keys left, and delivers.
-  host.unreadable.delete("t1");
-  await view.click(view.button(REFRESH));
-  assert.deepEqual(said(view, "alert"), []);
   await view.click(view.button(QUEUE_DRAIN));
-  assert.deepEqual(host.deliveries, [
-    { address: "t1", request: "drain", body: { expected_guard: host.guardAfter(2) }, status: 200 },
-  ]);
-  assert.equal(host.guard("t1"), host.guardAfter(3));
+  assert.deepEqual(host.deliveries[0], {
+    address: "t1",
+    request: "drain",
+    body: {},
+    status: 200,
+  });
 
-  // So does a promote, on the guard the drain left.
   host.enqueue("t1", "second queued prompt");
+  await view.click(view.button(REFRESH));
+  host.unreadable.delete("t1");
   await view.click(view.button(REFRESH));
   await view.click(view.button(QUEUE_PROMOTE));
   assert.deepEqual(host.deliveries[1], {
     address: "t1",
     request: "promote",
-    body: { expected_guard: host.guardAfter(3) },
+    body: {},
     status: 200,
   });
+
+  await view.type(view.field(DRAFT_LABEL), "run the tests");
+  await view.click(sendButton(view));
+  assert.equal(host.deliveries.length, 3);
+  assert.equal(host.deliveries[2].status, 200);
+  assert.equal(host.deliveries[2].body.mode, "auto");
+  assert.equal(Object.prototype.hasOwnProperty.call(host.deliveries[2].body, "expected_guard"), false);
   assert.equal(host.conflicts(), 0);
   await view.unmount();
 });
 
-test("a queue request that delivers at once outdates the guard like an action: no guarded chord on it once its reload fails", async () => {
+test("a queue request that delivers at once outdates the guard like an action: no guarded choice on it once its reload fails", async () => {
   const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => footerMenuSnapshot(address, turn, 3);
   const view = await mountConsole(host, "t1");
   await view.type(view.field(DRAFT_LABEL), "run the tests");
 
-  // An unguarded dispatch is delivered at once and moves the screen; the
-  // reload behind it is answered 503.
+  // An auto dispatch delivers at once and moves the screen; the reload behind it is answered 503.
   host.unreadable.add("t1");
-  await view.click(view.button(SEND_BUTTON));
+  await view.click(sendButton(view));
   assert.equal(host.deliveries.length, 1);
   assert.equal(host.deliveries[0].status, 200);
   assert.equal(host.guard("t1"), host.guardAfter(1));
   assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
 
-  // The composer's guarded chord would carry the guard from before the
-  // delivery: it is disabled, with the reason.
-  await openKeysDrawer(view);
+  // Guarded choices would carry the guard from before the delivery: disabled with the reason.
   assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
-  assert.ok(disabledAsStale(view.button("down")));
+  assert.ok(disabledAsStale(choiceButton(view, "Option 2")));
   assert.deepEqual(host.actions, []);
 
   host.unreadable.delete("t1");
   await view.click(view.button(REFRESH));
   assert.deepEqual(said(view, "alert"), []);
-  await view.click(view.button("down"));
+  await view.click(choiceButton(view, "Option 2"));
   assert.deepEqual(host.actions, [
     {
       address: "t1",
-      action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(1) },
+      action: { action: "send_keys", keys: ["2", "enter"], expected_guard: host.guardAfter(1) },
       status: 200,
     },
   ]);
 
-  // A second delivery, its reload still on its way: the render holds the
-  // guard from before it and the chord can be clicked. It is not sent, and
-  // the console says why instead of doing nothing.
+  // A second delivery, its reload still on its way: Option 2 is refused client-side until reload lands.
   await view.type(view.field(DRAFT_LABEL), "and again");
   host.holdingSnapshots = true;
-  await view.click(view.button(SEND_BUTTON));
+  await view.click(sendButton(view));
   assert.equal(host.deliveries.length, 2);
   assert.equal(host.guard("t1"), host.guardAfter(3));
-  await openKeysDrawer(view);
   assert.deepEqual(said(view, "alert"), []);
-  await view.click(view.button("down"));
-  assert.equal(host.actions.length, 1, "no chord on the guard from before the delivery");
+  await view.click(choiceButton(view, "Option 2"));
+  assert.equal(host.actions.length, 1, "no choice on the guard from before the delivery");
   assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
-  // The reload lands: the alert goes and the chord is sent on the new guard.
+
   host.releaseSnapshots();
   await settle();
   assert.deepEqual(said(view, "alert"), []);
-  await view.click(view.button("down"));
+  await view.click(choiceButton(view, "Option 2"));
   assert.deepEqual(host.actions[1], {
     address: "t1",
-    action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(3) },
+    action: { action: "send_keys", keys: ["2", "enter"], expected_guard: host.guardAfter(3) },
     status: 200,
   });
   assert.equal(host.conflicts(), 0);
@@ -1778,9 +1570,8 @@ test("a queue request that delivers at once outdates the guard like an action: n
 
 test("a poll that fails with no action answered since the screen was read withholds nothing", async () => {
   const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => footerMenuSnapshot(address, turn, 3);
   const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
   // The screen cannot be read for a while. Nobody acted on it from here, so
   // the guard held is still the newest one this console can know.
@@ -1788,16 +1579,15 @@ test("a poll that fails with no action answered since the screen was read withho
   await view.click(view.button(REFRESH));
   assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
   assert.deepEqual(said(view, "alert"), [], "no stale-guard alert");
-  assert.doesNotMatch(view.container.textContent, STALE_KEYBOARD_HINT);
   assert.equal(boundGuard(view), host.guardAfter(0));
-  assert.equal(view.button("down").hasAttribute("disabled"), false);
+  assert.equal(choiceButton(view, "Option 2").hasAttribute("disabled"), false);
 
-  // A guarded chord goes out on it, and the server takes it.
-  await view.click(view.button("down"));
+  // A guarded choice goes out on it, and the server takes it.
+  await view.click(choiceButton(view, "Option 2"));
   assert.deepEqual(host.actions, [
     {
       address: "t1",
-      action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(0) },
+      action: { action: "send_keys", keys: ["2", "enter"], expected_guard: host.guardAfter(0) },
       status: 200,
     },
   ]);
@@ -1830,15 +1620,14 @@ test("a queue dispatch sent right after coming back to a terminal waits for its 
 
 test("a screen answered late, after its terminal was left and selected again, lands nowhere: nothing guarded leaves on its guard", async () => {
   const host = terminalHost(["t1", "t2"]);
+  host.snapshotFor = (address, turn) => (address === "t1" ? footerMenuSnapshot(address, turn, 3) : null);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(QUEUE_EXPECTED_GUARD));
   await view.type(view.field(DRAFT_LABEL), "first prompt");
 
-  // A guarded dispatch is delivered at once: guard 0 -> 1. The reload behind
-  // it reads the screen the delivery left, and its answer is late.
+  // A dispatch is delivered at once: guard 0 -> 1. The reload behind it reads guard 1, and is late.
   host.holdingSnapshots = true;
   host.answeringOnArrival = true;
-  await view.click(view.button(SEND_BUTTON));
+  await view.click(sendButton(view));
   assert.equal(host.deliveries.length, 1);
   assert.equal(host.deliveries[0].status, 200);
   assert.equal(host.guard("t1"), host.guardAfter(1));
@@ -1853,40 +1642,38 @@ test("a screen answered late, after its terminal was left and selected again, la
   assert.equal(host.heldSnapshots, 2, "the late reload, and this selection's first screen");
   await view.type(view.field(DRAFT_LABEL), "second prompt");
 
-  // The late answer arrives first, with t1 selected: same address, another
-  // selection. Its screen is not shown and its guard binds nothing.
+  // The late answer arrives first, with t1 selected: same address, another selection.
   host.releaseSnapshot("t1", "oldest");
   await settle();
   assert.equal(host.heldSnapshots, 1, "this selection's screen is still out");
-  assert.doesNotMatch(view.container.textContent, /guard 0x/, "no screen is on show");
-  assert.ok(!view.container.textContent.includes(host.guardAfter(1)), "the late guard is nowhere on the page");
-  assert.notEqual(boundGuard(view), host.guardAfter(1), "nor bound to the workbench");
-  // Ctrl+Enter in the draft is the dispatch, whatever its button says.
+  assert.equal(boundGuard(view), null, "the late guard binds nothing");
+  assert.equal(
+    view.container.findAll((el) => el.hasAttribute("data-choice-index")).length,
+    0,
+    "late choices do not render",
+  );
+  // Ctrl+Enter while no screen is ready does not dispatch on stale screen.
   fire(view.field(DRAFT_LABEL), "keydown", { key: "Enter", ctrlKey: true });
   await settle();
   assert.equal(host.deliveries.length, 1, "no dispatch leaves on the late guard");
-  await openKeysDrawer(view);
-  assert.equal(view.button("down").hasAttribute("disabled"), true, "nor can a guarded chord be clicked");
   assert.deepEqual(host.actions, []);
   assert.equal(host.conflicts(), 0);
 
-  // The screen of this selection lands: guard 2 is on show, a guarded chord
-  // goes out on it, and the dispatch on the guard the chord left.
+  // The screen of this selection lands: guard 2 is bound, Option 2 uses guard 2, and dispatch follows.
   host.releaseSnapshots();
   await settle();
-  assert.match(view.container.textContent, new RegExp(`guard ${host.guardAfter(2)}`));
-  await view.click(view.button("down"));
+  assert.equal(boundGuard(view), host.guardAfter(2));
+  await view.click(choiceButton(view, "Option 2"));
   assert.deepEqual(host.actions, [
     {
       address: "t1",
-      action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(2) },
+      action: { action: "send_keys", keys: ["2", "enter"], expected_guard: host.guardAfter(2) },
       status: 200,
     },
   ]);
-  await view.click(view.button(SEND_BUTTON));
+  await view.click(sendButton(view));
   assert.equal(host.deliveries.length, 2);
   assert.equal(host.deliveries[1].body.text, "second prompt");
-  assert.equal(host.deliveries[1].body.expected_guard, host.guardAfter(3));
   assert.equal(host.deliveries[1].status, 200);
   assert.equal(host.conflicts(), 0, "no request ever carried a guard the terminal had left");
   await view.unmount();
@@ -1894,6 +1681,7 @@ test("a screen answered late, after its terminal was left and selected again, la
 
 test("a failed reload answered late, after its terminal was left and selected again, says nothing in the new selection", async () => {
   const host = terminalHost(["t1", "t2"]);
+  host.snapshotFor = (address, turn) => (address === "t1" ? footerMenuSnapshot(address, turn, 3) : null);
   const view = await mountConsole(host, "t1");
   await view.type(view.field(DRAFT_LABEL), "first prompt");
 
@@ -1902,7 +1690,7 @@ test("a failed reload answered late, after its terminal was left and selected ag
   host.holdingSnapshots = true;
   host.answeringOnArrival = true;
   host.unreadable.add("t1");
-  await view.click(view.button(SEND_BUTTON));
+  await view.click(sendButton(view));
   assert.equal(host.deliveries.length, 1);
   assert.equal(host.timeline.filter((entry) => entry === "snapshot of t1 -> 503").length, 1);
   host.unreadable.delete("t1");
@@ -1913,8 +1701,7 @@ test("a failed reload answered late, after its terminal was left and selected ag
   assert.equal(host.heldSnapshots, 2, "the late 503, and this selection's first screen");
   assert.match(view.container.textContent, /加载中…/);
 
-  // The late 503 arrives first. The new selection is still loading, as it
-  // was: no failure of a reload it never asked for, and no alert.
+  // The late 503 arrives first. The new selection is still loading.
   host.releaseSnapshot("t1", "oldest");
   await settle();
   assert.equal(host.timeline.filter((entry) => entry === "reload of t1 released").length, 1, "the 503 was answered");
@@ -1922,18 +1709,17 @@ test("a failed reload answered late, after its terminal was left and selected ag
   assert.doesNotMatch(view.container.textContent, /terminal host unavailable/, "the late failure is not on show");
   assert.deepEqual(said(view, "alert"), []);
 
-  // Its own screen lands and is shown, and a guarded chord goes out on it.
+  // Its own screen lands and is shown, and a guarded choice goes out on it.
   host.releaseSnapshots();
   await settle();
-  assert.match(view.container.textContent, new RegExp(`guard ${host.guardAfter(1)}`));
+  assert.equal(boundGuard(view), host.guardAfter(1));
   assert.doesNotMatch(view.container.textContent, /加载中…|terminal host unavailable/);
   assert.deepEqual(said(view, "alert"), []);
-  await openKeysDrawer(view);
-  await view.click(view.button("down"));
+  await view.click(choiceButton(view, "Option 2"));
   assert.deepEqual(host.actions, [
     {
       address: "t1",
-      action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(1) },
+      action: { action: "send_keys", keys: ["2", "enter"], expected_guard: host.guardAfter(1) },
       status: 200,
     },
   ]);
@@ -1942,8 +1728,8 @@ test("a failed reload answered late, after its terminal was left and selected ag
 
 test("a poll answered after a later reload has landed does not put its older screen and guard back", async () => {
   const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => footerMenuSnapshot(address, turn, 3);
   const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
 
   // A poll reads the screen at guard 0, and its answer is late.
   host.holdingSnapshots = true;
@@ -1951,27 +1737,25 @@ test("a poll answered after a later reload has landed does not put its older scr
   await view.click(view.button(REFRESH));
   assert.equal(host.heldSnapshots, 1, "the poll, holding guard 0");
 
-  // A chord moves the guard to 1. Its reload starts after the poll and reads
-  // guard 1; it is answered first, and that is the screen on show.
-  await view.click(view.button("down"));
+  // Option 1 moves the guard to 1. Its reload starts after the poll and reads guard 1 first.
+  await view.click(choiceButton(view, "Option 1"));
   assert.equal(host.guard("t1"), host.guardAfter(1));
-  assert.equal(host.heldSnapshots, 2, "the poll, and the chord's reload");
+  assert.equal(host.heldSnapshots, 2, "the poll, and the choice's reload");
   host.releaseSnapshot("t1", "newest");
   await settle();
-  assert.match(view.container.textContent, new RegExp(`guard ${host.guardAfter(1)}`));
+  assert.equal(boundGuard(view), host.guardAfter(1));
 
   // The poll's answer arrives now, in the same selection: an older screen.
   // It replaces nothing, and withholds nothing.
   host.releaseSnapshot("t1", "oldest");
   await settle();
   assert.equal(host.heldSnapshots, 0);
-  assert.match(view.container.textContent, new RegExp(`guard ${host.guardAfter(1)}`), "guard 1 is still on show");
-  assert.equal(boundGuard(view), host.guardAfter(1));
+  assert.equal(boundGuard(view), host.guardAfter(1), "guard 1 is still bound");
   assert.deepEqual(said(view, "alert"), []);
 
-  // The next chord goes out on guard 1, and the terminal takes it.
+  // The next choice goes out on guard 1, and the terminal takes it.
   host.releaseSnapshots();
-  await view.click(view.button("down"));
+  await view.click(choiceButton(view, "Option 2"));
   assert.deepEqual(
     host.actions.map((sent) => [guardOfAction(sent.action), sent.status]),
     [
@@ -1985,29 +1769,24 @@ test("a poll answered after a later reload has landed does not put its older scr
 
 test("an action or a queue dispatch answered after its terminal was left and selected again reports nothing in the new selection", async () => {
   const host = terminalHost(["t1", "t2"]);
+  host.snapshotFor = (address, turn) => (address === "t1" ? footerMenuSnapshot(address, turn, 3) : null);
   const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
 
-  // A chord is taken (guard 0 -> 1) and its answer is late: t1 -> t2 -> t1
-  // meanwhile. The new selection reads the screen the chord left.
+  // Option 2 is taken (guard 0 -> 1) and its answer is late: t1 -> t2 -> t1
+  // meanwhile. The new selection reads the screen the choice left.
   host.holdingActions = true;
-  await view.click(view.button("down"));
+  await view.click(choiceButton(view, "Option 2"));
   assert.equal(host.actions.length, 1);
   await view.click(view.terminal("t2"));
   await view.click(view.terminal("t1"));
-  assert.match(view.container.textContent, new RegExp(`guard ${host.guardAfter(1)}`));
+  assert.equal(boundGuard(view), host.guardAfter(1));
 
-  // The answer arrives with t1 selected again. It is the result of a click
-  // made in a selection that has ended: it is not reported here, the composer
-  // is free, and the next chord goes out on the guard the first one left.
+  // The answer arrives with t1 selected again: it is not reported here.
   host.releaseActions();
   await settle();
-  assert.deepEqual(said(view, "status"), [], "no result of the earlier selection's chord");
+  assert.deepEqual(said(view, "status"), [], "no result of the earlier selection's choice");
   assert.deepEqual(said(view, "alert"), []);
-  // The terminal round trip collapsed the drawer (override clears on switch);
-  // reopen it so this selection's own chord can be clicked.
-  await openKeysDrawer(view);
-  await view.click(view.button("down"));
+  await view.click(choiceButton(view, "Option 2"));
   assert.deepEqual(
     host.actions.map((sent) => [guardOfAction(sent.action), sent.status]),
     [
@@ -2015,12 +1794,12 @@ test("an action or a queue dispatch answered after its terminal was left and sel
       [host.guardAfter(1), 200],
     ],
   );
-  assert.deepEqual(said(view, "status"), ["已发送按键 · 第 2 轮 · 空闲"], "this selection's own chord is reported");
+  assert.deepEqual(said(view, "status"), ["已发送按键 · 第 2 轮 · 空闲"], "this selection's own choice is reported");
 
   // The same for a queue dispatch that is delivered at once (guard 2 -> 3).
   await view.type(view.field(DRAFT_LABEL), "first prompt");
   host.holdingActions = true;
-  await view.click(view.button(SEND_BUTTON));
+  await view.click(sendButton(view));
   assert.equal(host.deliveries.length, 1);
   await view.click(view.terminal("t2"));
   await view.click(view.terminal("t1"));
@@ -2030,13 +1809,10 @@ test("an action or a queue dispatch answered after its terminal was left and sel
   assert.deepEqual(said(view, "status"), [], "no result of the earlier selection's dispatch");
   assert.deepEqual(said(view, "alert"), []);
 
-  // The delivery it tells of is later than the screen this selection read:
-  // that screen is reloaded, and a guarded chord goes out on guard 3.
-  await openKeysDrawer(view);
-  await view.click(view.button("down"));
+  await view.click(choiceButton(view, "Option 2"));
   assert.deepEqual(host.actions[2], {
     address: "t1",
-    action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(3) },
+    action: { action: "send_keys", keys: ["2", "enter"], expected_guard: host.guardAfter(3) },
     status: 200,
   });
   assert.equal(host.conflicts(), 0);
@@ -2080,32 +1856,27 @@ test("a queue list answered late, after its terminal was left and selected again
 
 test("the composer takes one action at a time while its answer is held: two clicks are one send (R2)", async () => {
   const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => ({
+    ...footerMenuSnapshot(address, turn, 2),
+    agent_status: "working",
+  });
   const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
-  await chooseDirectIntent(view);
-  await view.type(view.field(DRAFT_LABEL), "run the tests");
 
-  // Hold the action ANSWER (not a reload): the send has reached the host and
-  // the composer is in its submitting window. The R2 click-time pin binds to
-  // the unchanged G0 screen and the POST is the one send.
+  // Hold the action ANSWER (not a reload): the choice reaches the host and the composer is busy.
   host.holdingActions = true;
-  await view.click(sendButton(view));
-  assert.equal(host.actions.length, 1, "the send reached the host once");
-  assert.equal(host.actions[0].action.action, "send_text");
+  await view.click(choiceButton(view, "Option 1"));
+  assert.equal(host.actions.length, 1, "the action reached the host once");
+  assert.equal(host.actions[0].action.action, "send_keys");
   assert.equal(host.actions[0].status, 200);
-  assert.equal(
-    (host.actions[0].action as TuiAction & { policy: { kind: string } }).policy.kind,
-    "only_if",
-  );
 
-  // A second click on the send and a chord while the first answer is held:
-  // both controls are disabled; the raw clicks must not queue another action.
-  const sending = sendButton(view);
-  const downPill = view.button("down");
-  assert.equal(sending.hasAttribute("disabled"), true, "the send is disabled meanwhile");
-  assert.equal(downPill.hasAttribute("disabled"), true, "down is disabled meanwhile");
-  fire(sending, "click", { button: 0 });
-  fire(downPill, "click", { button: 0 });
+  // Another choice and unified Stop are both disabled while in flight; raw clicks add nothing.
+  const option2 = choiceButton(view, "Option 2");
+  const stopBtn = stopButton(view);
+  assert.equal(option2.hasAttribute("disabled"), true, "choices are disabled while in flight");
+  assert.equal(stopBtn.hasAttribute("disabled"), true, "Stop is disabled while in flight");
+  assert.equal(stopBtn.textContent.trim(), "中断中…");
+  fire(option2, "click", { button: 0 });
+  fire(stopBtn, "click", { button: 0 });
   await settle();
   assert.equal(host.actions.length, 1, "the raw clicks added no second action");
 
@@ -2114,220 +1885,13 @@ test("the composer takes one action at a time while its answer is held: two clic
   await settle();
   assert.deepEqual(
     host.actions.map((sent) => [sent.action.action, sent.status]),
-    [["send_text", 200]],
-    "the draft was submitted once, and nothing else was sent",
+    [["send_keys", 200]],
+    "the choice was submitted once, and nothing else was sent",
   );
-  assert.equal(
-    sendButton(view).textContent.trim(),
-    "发送",
-    "the submitting label cleared once the answer landed",
-  );
-  assert.equal(
-    view.button("down").hasAttribute("disabled"),
-    false,
-    "the guarded chord pill is live again (the empty draft only disables the text send)",
-  );
-  assert.equal(view.field(DRAFT_LABEL).value, "", "the sent draft was released");
+  assert.equal(stopButton(view).hasAttribute("disabled"), false, "Stop is free again");
+  assert.equal(stopButton(view).textContent.trim(), INTERRUPT);
+  assert.equal(choiceButton(view, "Option 2").hasAttribute("disabled"), false);
   assert.equal(host.conflicts(), 0);
-  await view.unmount();
-});
-
-test("keys typed ahead go with the terminal screen when it leaves the document under a mounted console", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
-
-  // A key is out and unanswered; Ctrl+C is typed ahead behind it.
-  host.holdingActions = true;
-  await view.press("a");
-  await view.press("c", { ctrlKey: true });
-  assert.equal(host.actions.length, 1);
-
-  // A poll finds the terminal gone: the screen gives way to the notice. The
-  // console, its selection and Direct Keyboard all stay as they were.
-  const viewport = view.viewport();
-  host.gone.add("t1");
-  await view.click(view.button(REFRESH));
-  assert.equal(viewport.isConnected, false, "the terminal screen left the document");
-  assert.match(view.container.textContent, /终端 t1 已不存在或已释放/);
-
-  // The terminal is back by the time the key is answered and its reload lands.
-  host.gone.delete("t1");
-  host.releaseActions();
-  await settle();
-  assert.equal(view.viewport().isConnected, true, "the screen is shown again");
-  assert.deepEqual(interrupts(host), [], "what was typed into the screen that left is not sent");
-  assert.equal(host.actions.length, 1);
-
-  // Direct Keyboard still works on the screen that came back.
-  await view.press("b");
-  assert.deepEqual(host.actions[1], {
-    address: "t1",
-    action: { action: "send_keys", keys: ["b"], expected_guard: host.guardAfter(1) },
-    status: 200,
-  });
-  await view.unmount();
-});
-
-test("keys typed ahead survive the console re-rendering and leave as one batch on the reloaded guard", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
-
-  host.holdingSnapshots = true;
-  await view.press("a");
-  await view.press("b");
-  // The console renders again while the keys wait (a draft is typed, the
-  // list is filtered): the terminal screen stays in the document throughout.
-  await view.type(view.field(DRAFT_LABEL), "a draft");
-  await view.press("Enter");
-  await view.type(view.field("筛选发现的全局终端"), "t1");
-  assert.equal(host.actions.length, 1, "b and Enter wait behind a's reload");
-
-  host.releaseSnapshots();
-  await settle();
-  assert.deepEqual(
-    host.actions.map((sent) => sent.action),
-    [
-      { action: "send_keys", keys: ["a"], expected_guard: host.guardAfter(0) },
-      { action: "send_keys", keys: ["b", "enter"], expected_guard: host.guardAfter(1) },
-    ],
-  );
-  assert.equal(host.conflicts(), 0);
-  await view.unmount();
-});
-
-test("a guarded composer chord clicked during a Direct Keyboard key's reload carries the reloaded guard", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
-
-  // ArrowUp moves the terminal's guard; its reload is held, so the composer
-  // still shows the guard from before.
-  host.holdingSnapshots = true;
-  await view.press("ArrowUp");
-  assert.equal(host.guard("t1"), host.guardAfter(1));
-  assert.equal(host.heldSnapshots, 1);
-  assert.equal(boundGuard(view), host.guardAfter(0));
-
-  // The composer's Down chord is clicked meanwhile and waits its turn.
-  await view.click(view.button("down"));
-  assert.equal(host.actions.length, 1, "the chord waits behind the reload");
-
-  host.releaseSnapshots();
-  await settle();
-
-  assert.deepEqual(
-    host.actions.map((sent) => sent.action),
-    [
-      { action: "send_keys", keys: ["up"], expected_guard: host.guardAfter(0) },
-      { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(1) },
-    ],
-    "the chord is bound to the guard the reload brought",
-  );
-  assert.equal(host.conflicts(), 0, "no 409");
-  assert.equal(host.guard("t1"), host.guardAfter(2), "both keys landed");
-  await view.unmount();
-});
-
-test("a sent text clears its own draft at once and never a draft typed during the reload", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1");
-  await chooseDirectIntent(view);
-  const draft = view.field(DRAFT_LABEL);
-
-  await view.type(draft, "first prompt");
-  host.holdingSnapshots = true;
-  await view.click(view.button(SEND_BUTTON));
-  assert.equal(host.actions.length, 1);
-  assert.equal(host.actions[0].action.action, "send_text");
-  assert.equal(host.actions[0].status, 200);
-  assert.equal(host.heldSnapshots, 1, "the reload behind the send is held");
-  assert.equal(draft.value, "", "the sent draft is cleared when the terminal took it, before the reload");
-
-  await view.type(draft, "new unsent draft");
-  host.releaseSnapshots();
-  await settle();
-  assert.equal(draft.value, "new unsent draft", "the reload leaves the new draft alone");
-  assert.equal(host.actions.length, 1, "and the new draft was not sent");
-  await view.unmount();
-});
-
-test("R2: a direct text queued behind a held reload that moves the guard is pinned to the click screen and refused; the edited draft stays", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1");
-  await chooseDirectIntent(view);
-  const draft = view.field(DRAFT_LABEL);
-
-  await view.type(draft, "first prompt");
-  // The earlier Direct Keyboard key's action moves the turn/guard; its reload
-  // is held, so the screen on show (and the click-time pin) is still G0.
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
-  host.holdingSnapshots = true;
-  await view.press("a");
-  await view.click(view.button(SEND_BUTTON));
-  assert.equal(host.actions.length, 1, "the text waits behind the key's reload");
-  await view.type(draft, "first prompt, and more");
-
-  // The held reload lands the post-`a` screen with guard G1. The queued text
-  // link binds then: the click-time pin G0 no longer matches -> clean refusal,
-  // NO send_text POST, and the draft edited after the click is preserved.
-  host.releaseSnapshots();
-  await settle();
-  await settle();
-  assert.equal(host.actions.length, 1, "the pinned text is refused, never sent against G1");
-  assert.equal(host.actions[0].action.action, "send_keys");
-  assert.equal(host.actions[0].status, 200);
-  assert.equal(host.conflicts(), 0);
-  assert.match(
-    said(view, "alert").join("\n"),
-    /点击发送时的屏幕版本已变化，文本未发送/,
-    "the operator sees the changed-screen failure banner",
-  );
-  assert.equal(draft.value, "first prompt, and more", "what was typed after the click is kept");
-
-  // Re-sending the preserved draft on the now-current G1 screen works: the new
-  // click captures G1 and the pin matches.
-  await view.click(sendButton(view));
-  await settle();
-  await settle();
-  assert.equal(host.actions.length, 2);
-  assert.equal(host.actions[1].action.action, "send_text");
-  assert.equal(host.actions[1].status, 200);
-  assert.equal(
-    (host.actions[1].action as TuiAction & { policy: { expected_guard?: string } }).policy
-      .expected_guard,
-    host.guardAfter(1),
-  );
-  assert.equal(draft.value, "", "the re-sent draft is released");
-  await view.unmount();
-});
-
-test("sent custom chords clear their own input at once and never chords typed during the reload", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
-  const chords = view.field(CHORD_DRAFT);
-
-  await view.type(chords, "down enter");
-  host.holdingSnapshots = true;
-  await view.click(view.button(SEND_CHORDS));
-  assert.deepEqual(host.actions, [
-    {
-      address: "t1",
-      action: { action: "send_keys", keys: ["down", "enter"], expected_guard: host.guardAfter(0) },
-      status: 200,
-    },
-  ]);
-  assert.equal(chords.value, "", "the sent chords are cleared when the terminal took them");
-
-  await view.type(chords, "up");
-  host.releaseSnapshots();
-  await settle();
-  assert.equal(chords.value, "up", "the reload leaves the new chords alone");
-  assert.equal(host.actions.length, 1);
   await view.unmount();
 });
 
@@ -2557,74 +2121,6 @@ test("a key the server refuses is the server's 409 to say: no other key is sent 
   await view.unmount();
 });
 
-test("a text sent, its terminal left and selected again, and the same text typed again: the late answer leaves the new draft alone", async () => {
-  const host = terminalHost(["t1", "t2"]);
-  const view = await mountConsole(host, "t1");
-  await chooseDirectIntent(view);
-
-  await view.type(view.field(DRAFT_LABEL), "same prompt");
-  host.holdingActions = true;
-  await view.click(view.button(SEND_BUTTON));
-  assert.equal(host.actions.length, 1);
-  assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "not cleared before the terminal's answer");
-
-  // t1 -> t2 -> t1, and the operator types the same words again: a new draft.
-  await view.click(view.terminal("t2"));
-  await view.click(view.terminal("t1"));
-  await view.type(view.field(DRAFT_LABEL), "same prompt");
-
-  host.releaseActions();
-  await settle();
-  assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "the earlier send's answer does not clear it");
-  assert.deepEqual(said(view, "status"), []);
-  assert.equal(host.actions.length, 1, "and nothing more was sent");
-
-  // Sent from this selection, it is cleared by its own answer.
-  await view.click(view.button(SEND_BUTTON));
-  assert.equal(host.actions.length, 2);
-  assert.equal(host.actions[1].status, 200);
-  assert.equal(view.field(DRAFT_LABEL).value, "");
-  assert.equal(host.conflicts(), 0);
-  await view.unmount();
-});
-
-test("a draft left as it was is not cleared by an answer that lands in a later selection", async () => {
-  const host = terminalHost(["t1", "t2"]);
-  const view = await mountConsole(host, "t1");
-  await chooseDirectIntent(view);
-  await openKeysDrawer(view);
-
-  // Text and chords, each sent and answered late, after t1 -> t2 -> t1.
-  await view.type(view.field(DRAFT_LABEL), "same prompt");
-  host.holdingActions = true;
-  await view.click(view.button(SEND_BUTTON));
-  await view.click(view.terminal("t2"));
-  await view.click(view.terminal("t1"));
-  host.releaseActions();
-  await settle();
-  assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "what an action consumed is released in its own selection only");
-  assert.deepEqual(said(view, "status"), []);
-
-  // The t1 -> t2 -> t1 round trip collapsed the drawer; reopen it to type the
-  // chord draft in this selection.
-  await openKeysDrawer(view);
-  await view.type(view.field(CHORD_DRAFT), "down enter");
-  host.holdingActions = true;
-  await view.click(view.button(SEND_CHORDS));
-  assert.equal(host.actions.length, 2);
-  await view.click(view.terminal("t2"));
-  await view.click(view.terminal("t1"));
-  host.releaseActions();
-  await settle();
-  // The round trip collapsed the drawer again; the lifted chord draft survived
-  // because its release is epoch-guarded (the click's selection ended).
-  await openKeysDrawer(view);
-  assert.equal(view.field(CHORD_DRAFT).value, "down enter");
-  assert.deepEqual(said(view, "status"), []);
-  assert.equal(host.conflicts(), 0);
-  await view.unmount();
-});
-
 test("the same words typed again while their send is in flight are a new draft: the answer clears nothing", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
@@ -2632,36 +2128,13 @@ test("the same words typed again while their send is in flight are a new draft: 
   // A queue dispatch.
   await view.type(view.field(DRAFT_LABEL), "same prompt");
   host.holdingActions = true;
-  await view.click(view.button(SEND_BUTTON));
+  await view.click(sendButton(view));
   assert.equal(host.deliveries.length, 1);
   await view.type(view.field(DRAFT_LABEL), "same prompt");
   host.releaseActions();
   await settle();
   assert.deepEqual(said(view, "status"), ["#1 已送达关闭"], "the dispatch is answered and reported");
   assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "and the draft typed since stays");
-
-  // A sent text: the unified composer carries one draft for every path.
-  await chooseDirectIntent(view);
-  await openKeysDrawer(view);
-  host.holdingActions = true;
-  await view.click(view.button(SEND_BUTTON));
-  assert.equal(host.actions.length, 1);
-  await view.type(view.field(DRAFT_LABEL), "same prompt");
-  host.releaseActions();
-  await settle();
-  assert.equal(host.actions[0].status, 200);
-  assert.equal(view.field(DRAFT_LABEL).value, "same prompt");
-
-  // Custom chords.
-  await view.type(view.field(CHORD_DRAFT), "down");
-  host.holdingActions = true;
-  await view.click(view.button(SEND_CHORDS));
-  assert.equal(host.actions.length, 2);
-  await view.type(view.field(CHORD_DRAFT), "down");
-  host.releaseActions();
-  await settle();
-  assert.equal(host.actions[1].status, 200);
-  assert.equal(view.field(CHORD_DRAFT).value, "down");
   assert.equal(host.conflicts(), 0);
   await view.unmount();
 });
@@ -2938,110 +2411,138 @@ test("R2 pure: fitScreenFontSize rounds the half step DOWN before clamping", () 
   assert.equal(consoleHelpers.fitScreenFontSize(100, 80, 0), 9.5, "a zero ratio falls back to 0.6; the tiny ideal then clamps to the readable floor");
 });
 
-test("R2 pure: nextRadioValue walks, wraps and skips disabled values", () => {
-  const modes = ["fit", "one-to-one"] as const;
-  assert.equal(consoleHelpers.nextRadioValue(modes, "fit", "ArrowRight"), "one-to-one");
-  assert.equal(consoleHelpers.nextRadioValue(modes, "fit", "ArrowDown"), "one-to-one");
-  assert.equal(consoleHelpers.nextRadioValue(modes, "one-to-one", "ArrowRight"), "fit", "wrap forward");
-  assert.equal(consoleHelpers.nextRadioValue(modes, "one-to-one", "ArrowLeft"), "fit");
-  assert.equal(consoleHelpers.nextRadioValue(modes, "fit", "ArrowUp"), "one-to-one", "wrap backward");
-  assert.equal(consoleHelpers.nextRadioValue(modes, "fit", "Enter"), null);
-  assert.equal(consoleHelpers.nextRadioValue(modes, "fit", "Tab"), null);
-  assert.equal(consoleHelpers.nextRadioValue(modes, "not-a-value", "ArrowRight"), null);
-
-  const intents = ["auto", "queue", "steer", "direct"] as const;
-  assert.equal(
-    consoleHelpers.nextRadioValue(intents, "auto", "ArrowDown", (value) => value === "queue"),
-    "steer",
-    "skip the disabled next value",
-  );
-  assert.equal(
-    consoleHelpers.nextRadioValue(intents, "auto", "ArrowLeft", (value) => value === "direct"),
-    "steer",
-    "backward wrap skips the disabled last value",
-  );
-  assert.equal(
-    consoleHelpers.nextRadioValue(intents, "auto", "ArrowRight", () => true),
-    null,
-    "every value disabled -> null",
-  );
-  assert.equal(consoleHelpers.nextRadioValue([], "auto", "ArrowRight"), null);
-});
-
-test("R2 rendered: the width-mode radiogroup has roving tabindex and arrow cycling with focus", async () => {
+test("UX simplification: mode/width toggles, intent radiogroup, guard switch, Direct-Kbd and KeysDrawer are absent", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  const group = radioGroup(view, "屏幕宽度模式");
-  const fit = radioByValue(group, "fit");
-  const oneToOne = radioByValue(group, "one-to-one");
-  assert.equal(tabIndexOf(fit), 0, "the active mode is the one tab stop");
-  assert.equal(tabIndexOf(oneToOne), -1);
-  assert.equal(fit.getAttribute("aria-checked"), "true");
-  assert.equal(oneToOne.getAttribute("aria-checked"), "false");
+  const text = view.container.textContent;
 
-  fit.focus();
-  const right = fire(fit, "keydown", { key: "ArrowRight" });
-  assert.equal(right.defaultPrevented, true, "the radiogroup owns ArrowRight");
-  await settle();
-  assert.equal(oneToOne.getAttribute("aria-checked"), "true");
-  assert.equal(fit.getAttribute("aria-checked"), "false");
-  assert.equal(tabIndexOf(oneToOne), 0);
-  assert.equal(tabIndexOf(fit), -1);
-  assert.equal(document.activeElement, oneToOne, "focus moves to the newly selected radio");
-
-  const left = fire(oneToOne, "keydown", { key: "ArrowLeft" });
-  assert.equal(left.defaultPrevented, true);
-  await settle();
-  assert.equal(fit.getAttribute("aria-checked"), "true");
-  assert.equal(oneToOne.getAttribute("aria-checked"), "false");
-  assert.equal(document.activeElement, fit);
-
-  const enter = fire(fit, "keydown", { key: "Enter" });
-  assert.equal(enter.defaultPrevented, false, "Enter is not a radio arrow key");
+  for (const removed of [
+    "屏幕宽度模式",
+    "发送方式",
+    "终端按键 / 接管",
+    "仅画面未变时送达",
+    "直接键盘已关闭",
+    "直接键盘开启",
+    "原生交互",
+    "切到快照",
+  ]) {
+    assert.ok(!text.includes(removed), `rendered HTML omits removed label: ${removed}`);
+  }
+  assert.equal(view.container.findAll((el) => el.getAttribute("data-observe-mode") !== null).length, 0);
+  assert.equal(view.container.findAll((el) => el.hasAttribute("data-direct-kbd-toggle")).length, 0);
+  assert.equal(view.container.findAll((el) => el.getAttribute("data-radio-value") === "one-to-one").length, 0);
+  assert.doesNotMatch(text, /guard 0x/, "raw guard hash is omitted from screen chrome");
   await view.unmount();
 });
 
-test("R2 rendered: the intent radiogroup cycles auto->queue->steer->direct and wraps with roving focus", async () => {
+test("UX simplification: auto-routes queue on exited terminal and auto on idle/working terminal with state-aware placeholders", async () => {
+  let state: "idle" | "working" | "exited" = "idle";
+  const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => {
+    const base = snapshotOf(address, turn);
+    if (state === "exited") {
+      return {
+        ...base,
+        live_state: { state: "exited", cause: { kind: "code", code: 0 } },
+      };
+    }
+    return { ...base, agent_status: state };
+  };
+  const view = await mountConsole(host, "t1");
+
+  // Idle -> placeholder reflects immediate send, dispatches with mode: "auto".
+  assert.match(draftField(view).getAttribute("placeholder") ?? "", /Enter 立即发送/);
+  await view.type(draftField(view), "idle prompt");
+  await view.click(sendButton(view));
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.deliveries[0].body.mode, "auto");
+  assert.equal(Object.prototype.hasOwnProperty.call(host.deliveries[0].body, "expected_guard"), false);
+
+  // Working -> placeholder explains auto queue/deliver & interrupt, dispatches with mode: "auto".
+  state = "working";
+  await view.click(view.button(REFRESH));
+  assert.match(draftField(view).getAttribute("placeholder") ?? "", /代理运行中：输入消息将自动排队或适时送达/);
+  await view.type(draftField(view), "working prompt");
+  await view.click(sendButton(view));
+  assert.equal(host.deliveries.length, 2);
+  assert.equal(host.deliveries[1].body.mode, "auto");
+
+  // Exited -> placeholder explains queue until resumed, dispatches with mode: "queue" & no expected_guard.
+  state = "exited";
+  await view.click(view.button(REFRESH));
+  assert.match(draftField(view).getAttribute("placeholder") ?? "", /终端已退出：发送的消息将先排队/);
+  await view.type(draftField(view), "exited prompt");
+  await view.click(sendButton(view));
+  assert.equal(host.deliveries.length, 3);
+  assert.equal(host.deliveries[2].body.mode, "queue");
+  assert.equal(Object.prototype.hasOwnProperty.call(host.deliveries[2].body, "expected_guard"), false);
+  await view.unmount();
+});
+
+test("UX simplification: unified Send/Stop button switches cleanly between Send and single-click Interrupt", async () => {
+  let agentStatus: "idle" | "working" = "idle";
+  const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => ({
+    ...snapshotOf(address, turn),
+    agent_status: agentStatus,
+  });
+  const view = await mountConsole(host, "t1");
+
+  // Idle: only disabled Send button, zero Stop buttons.
+  assert.equal(stopButtons(view).length, 0, "idle shows no Stop button");
+  assert.equal(sendButton(view).hasAttribute("disabled"), true);
+
+  // Working + empty draft: primary action becomes single-click Interrupt ("中断").
+  agentStatus = "working";
+  await view.click(view.button(REFRESH));
+  assert.equal(
+    view.container.findAll((el) => el.hasAttribute("data-composer-send")).length,
+    0,
+    "working + empty draft replaces Send with Stop",
+  );
+  const primaryStop = stopButton(view);
+  assert.equal(primaryStop.textContent.trim(), INTERRUPT);
+  assert.equal(primaryStop.hasAttribute("disabled"), false);
+
+  // Typing text in working state shows Send + compact square Stop icon button side-by-side.
+  await view.type(draftField(view), "follow up");
+  assert.equal(sendButton(view).textContent.trim(), SEND_BUTTON);
+  assert.equal(sendButton(view).hasAttribute("disabled"), false);
+  const compactStop = stopButton(view);
+  assert.equal(compactStop.getAttribute("aria-label"), "中断当前执行");
+
+  // Single click on Stop fires interrupt immediately without two-click confirmation ("再点一次").
+  await view.click(compactStop);
+  assert.ok(!view.container.textContent.includes("再点一次确认中断"), "no two-click confirm prompt");
+  assert.deepEqual(interrupts(host), [
+    { address: "t1", action: { action: "interrupt", timeout_ms: 5_000 }, status: 200 },
+  ]);
+
+  // Clear draft back to working + empty -> primary Stop fires single-click interrupt again.
+  await view.type(draftField(view), "");
+  await view.click(stopButton(view));
+  assert.equal(interrupts(host).length, 2, "primary Stop interrupts on first click");
+  await view.unmount();
+});
+
+test("UX simplification: ByteCount hides below 75% threshold and appears at >= 75% or over limit", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  const group = radioGroup(view, "发送方式");
-  const auto = radioByValue(group, "auto");
-  const queue = radioByValue(group, "queue");
-  const steer = radioByValue(group, "steer");
-  const direct = radioByValue(group, "direct");
-  assert.equal(tabIndexOf(auto), 0);
-  assert.equal(tabIndexOf(queue), -1);
-  assert.equal(auto.getAttribute("aria-checked"), "true");
+  const byteBadges = () => view.container.findAll((el) => el.hasAttribute("data-byte-count"));
 
-  const down1 = fire(auto, "keydown", { key: "ArrowDown" });
-  assert.equal(down1.defaultPrevented, true);
-  await settle();
-  assert.equal(queue.getAttribute("aria-checked"), "true");
-  assert.equal(document.activeElement, queue);
-  assert.equal(tabIndexOf(queue), 0);
+  await view.type(draftField(view), "short draft");
+  assert.equal(byteBadges().length, 0, "short draft hides ByteCount");
 
-  fire(queue, "keydown", { key: "ArrowDown" });
-  await settle();
-  assert.equal(steer.getAttribute("aria-checked"), "true");
-  assert.equal(document.activeElement, steer);
+  const thresholdDraft = "a".repeat(6_144);
+  await view.type(draftField(view), thresholdDraft);
+  assert.equal(byteBadges().length, 1, "75% of 8192B reveals ByteCount");
+  assert.match(byteBadges()[0].textContent, /^6144\/8192 B$/);
+  assert.equal(sendButton(view).hasAttribute("disabled"), false);
 
-  fire(steer, "keydown", { key: "ArrowDown" });
-  await settle();
-  assert.equal(direct.getAttribute("aria-checked"), "true");
-  assert.equal(document.activeElement, direct);
-
-  fire(direct, "keydown", { key: "ArrowDown" });
-  await settle();
-  assert.equal(auto.getAttribute("aria-checked"), "true", "ArrowDown wraps to auto");
-  assert.equal(document.activeElement, auto);
-
-  fire(auto, "keydown", { key: "ArrowUp" });
-  await settle();
-  assert.equal(direct.getAttribute("aria-checked"), "true", "ArrowUp wraps backward to direct");
-  assert.equal(document.activeElement, direct);
-
-  const enter = fire(direct, "keydown", { key: "Enter" });
-  assert.equal(enter.defaultPrevented, false, "Enter is not a radio arrow key");
+  await view.type(draftField(view), "a".repeat(8_193));
+  assert.equal(byteBadges().length, 1);
+  assert.match(byteBadges()[0].textContent, /^8193\/8192 B$/);
+  assert.equal(sendButton(view).hasAttribute("disabled"), true, "over limit disables Send");
   await view.unmount();
 });
 
@@ -3099,26 +2600,25 @@ test("R3 rendered: a clean line-ordered 1..=3 arrow menu walks Gamma two Down st
 test("R2 rendered: a choice queued behind a held reload that moves the menu guard is pinned and refused with no POST", async () => {
   const host = terminalHost(["t1"]);
   // Turn 0 (the screen on show at click time) is the footer menu G0; once the
-  // earlier `down` action moved the turn to 1, the released reload is the
+  // earlier Option 1 action moved the turn to 1, the released reload is the
   // cleared idle screen G1 (null -> the default snapshotOf factory).
   host.snapshotFor = (address, turn) => (turn === 0 ? footerMenuSnapshot(address, 0, 3) : null);
   const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
 
-  // Link 0: a manual Down pill; its action lands (turn -> 1) but its reload is held.
+  // Link 0: Option 1 POSTs on G0 (turn -> 1) while its post-action reload is held.
   host.holdingSnapshots = true;
-  await view.click(view.button("down"));
+  await view.click(choiceButton(view, "Option 1"));
   assert.equal(host.actions.length, 1);
   assert.equal(host.actions[0].action.action, "send_keys");
-  assert.equal(host.heldSnapshots, 1, "the Down action's reload is held");
+  assert.equal(host.heldSnapshots, 1, "Option 1's reload is held");
 
-  // The choice is clicked against the still-shown M0 footer; its link queues
-  // behind link 0's held reload.
+  // Option 2 is clicked against the still-shown M0 footer; its link queues
+  // behind Link 0's held reload.
   await view.click(choiceButton(view, "Option 2"));
   assert.equal(host.actions.length, 1, "the choice link waits its turn: no POST yet");
   assert.equal(chords(host, "2", "enter").length, 0);
 
-  // Release the reload: link 0 lands the idle G1 screen; link 1 then binds and
+  // Release the reload: Link 0 lands the idle G1 screen; Link 1 then binds and
   // the click-time G0 pin mismatches -> clean changed-screen refusal, zero POST.
   host.releaseSnapshots();
   await settle();
@@ -3126,7 +2626,7 @@ test("R2 rendered: a choice queued behind a held reload that moves the menu guar
   assert.equal(host.actions.length, 1, "the pinned choice is refused, never sent against G1");
   assert.deepEqual(
     host.actions.map((sent) => sent.action),
-    [{ action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(0) }],
+    [{ action: "send_keys", keys: ["1", "enter"], expected_guard: host.guardAfter(0) }],
   );
   assert.equal(chords(host, "2", "enter").length, 0);
   assert.equal(host.conflicts(), 0);
@@ -3135,72 +2635,6 @@ test("R2 rendered: a choice queued behind a held reload that moves the menu guar
     /点击时的选项画面已变化/,
     "the operator sees the choice-specific changed-screen banner",
   );
-  await view.unmount();
-});
-
-test("R2 rendered: the direct intent sends send_text with the click screen guard under the restored policy table", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1");
-  await chooseDirectIntent(view);
-  await view.type(draftField(view), "please run the suite");
-  await view.click(sendButton(view));
-
-  assert.equal(host.actions.length, 1);
-  assert.deepEqual(host.actions[0].action, {
-    action: "send_text",
-    text: "please run the suite",
-    policy: { kind: "only_if", expected_guard: host.guardAfter(0) },
-  });
-  assert.equal(host.actions[0].status, 200);
-  assert.equal(host.conflicts(), 0);
-  assert.equal(draftField(view).value, "", "the sent draft is released");
-  await view.unmount();
-});
-
-test("R2 rendered: the screen-check switch guards an auto dispatch, then locks off for the plain queue intent", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1");
-  const switchButton = view.button(QUEUE_EXPECTED_GUARD);
-  assert.equal(switchButton.getAttribute("aria-checked"), "false");
-  assert.equal(switchButton.hasAttribute("disabled"), false, "auto intent + a live guard: switch is available");
-
-  await view.click(switchButton);
-  assert.equal(view.button(QUEUE_EXPECTED_GUARD).getAttribute("aria-checked"), "true");
-  await view.type(draftField(view), "auto guarded please");
-  fire(draftField(view), "keydown", { key: "Enter" });
-  await settle();
-  await settle();
-
-  assert.equal(host.deliveries.length, 1);
-  assert.equal(host.deliveries[0].status, 200);
-  assert.equal(host.deliveries[0].body.mode, "auto");
-  assert.equal(host.deliveries[0].body.expected_guard, host.guardAfter(0), "auto carries the screen guard");
-  assert.equal(draftField(view).value, "");
-  assert.equal(host.conflicts(), 0);
-
-  // Switch to the plain durable queue intent: the stored preference stays on,
-  // but the effective switch is forced off and disabled with the queue reason.
-  const intentGroup = radioGroup(view, "发送方式");
-  await view.click(radioByValue(intentGroup, "queue"));
-  const lockedSwitch = view.button(QUEUE_EXPECTED_GUARD);
-  assert.equal(lockedSwitch.hasAttribute("disabled"), true, "queue mode locks the screen check");
-  assert.equal(lockedSwitch.getAttribute("aria-checked"), "false", "the effective checked state is off");
-  assert.match(lockedSwitch.getAttribute("title") ?? "", /排队模式走持久队列投递/);
-
-  await view.type(draftField(view), "durable only");
-  await view.click(sendButton(view));
-  await settle();
-  await settle();
-  assert.equal(host.deliveries.length, 2);
-  assert.equal(host.deliveries[1].status, 200);
-  assert.equal(host.deliveries[1].body.mode, "queue");
-  assert.equal(
-    host.deliveries[1].body.expected_guard,
-    undefined,
-    "the Rust-forbidden expected_guard is absent on plain queue dispatch",
-  );
-  assert.equal(draftField(view).value, "");
-  assert.equal(host.conflicts(), 0);
   await view.unmount();
 });
 
@@ -3255,70 +2689,6 @@ test("R2 rendered: the draft textarea never sends on IME commit, a key repeat or
   await view.unmount();
 });
 
-test("R2 rendered: the Keys drawer follows the prompt, a manual close survives refreshes, and the override clears on prompt/terminal change", async () => {
-  const host = terminalHost(["t1"]);
-  let menuMode: "menu" | "idle" = "menu";
-  host.snapshotFor = (address, turn) => (menuMode === "menu" ? footerMenuSnapshot(address, turn, 3) : null);
-  const view = await mountConsole(host, "t1");
-  const chordFields = () =>
-    view.container.findAll((element) => element.getAttribute("aria-label") === CHORD_DRAFT);
-  const toggle = () => view.button(KEYS_DRAWER_TOGGLE);
-
-  // The blocked menu with choices auto-opens the drawer with no toggle click.
-  assert.equal(toggle().getAttribute("aria-expanded"), "true");
-  assert.equal(chordFields().length, 1);
-
-  // A manual close is an override that survives a refresh while the prompt stays.
-  await view.click(toggle());
-  assert.equal(toggle().getAttribute("aria-expanded"), "false");
-  assert.equal(chordFields().length, 0);
-  await view.click(view.button(REFRESH));
-  await settle();
-  assert.equal(toggle().getAttribute("aria-expanded"), "false", "the manual close survives a same-prompt refresh");
-  assert.equal(chordFields().length, 0);
-
-  // The prompt clears: the override is reset and the drawer stays collapsed.
-  menuMode = "idle";
-  await view.click(view.button(REFRESH));
-  await settle();
-  assert.equal(toggle().getAttribute("aria-expanded"), "false");
-  assert.equal(chordFields().length, 0);
-
-  // The prompt returns: with the override cleared the drawer auto-opens again.
-  menuMode = "menu";
-  await view.click(view.button(REFRESH));
-  await settle();
-  assert.equal(toggle().getAttribute("aria-expanded"), "true", "the returning prompt auto-opens the drawer");
-  assert.equal(chordFields().length, 1);
-  await view.unmount();
-});
-
-test("R2 rendered: a manual Keys-drawer close resets on terminal switch and the new terminal's prompt drives it", async () => {
-  const host = terminalHost(["t1", "t2"]);
-  host.snapshotFor = (address, turn) =>
-    address === "t1" ? footerMenuSnapshot(address, turn, 3) : null;
-  const view = await mountConsole(host, "t1");
-  const chordFields = () =>
-    view.container.findAll((element) => element.getAttribute("aria-label") === CHORD_DRAFT);
-  const toggle = () => view.button(KEYS_DRAWER_TOGGLE);
-
-  assert.equal(toggle().getAttribute("aria-expanded"), "true", "t1's menu auto-opens the drawer");
-  await view.click(toggle());
-  assert.equal(toggle().getAttribute("aria-expanded"), "false", "operator manually closes it");
-
-  // Switch to the idle t2: the address change clears the override; t2 has no prompt.
-  await view.click(view.terminal("t2"));
-  await settle();
-  assert.equal(toggle().getAttribute("aria-expanded"), "false");
-  assert.equal(chordFields().length, 0);
-
-  // Back to t1's menu: the terminal switch reset the override, so it auto-opens.
-  await view.click(view.terminal("t1"));
-  await settle();
-  assert.equal(toggle().getAttribute("aria-expanded"), "true", "returning to the prompted terminal auto-opens");
-  assert.equal(chordFields().length, 1);
-  await view.unmount();
-});
 
 // ---------------------------------------------------------------------------
 // R3 surgical fixes (Codex High CR R2): footer authority over Case B, the
@@ -3336,7 +2706,7 @@ test("R3 rendered: a stray transcript `3.` above a live [1-2] footer is disabled
   assert.equal(stray.getAttribute("data-choice-index"), "3");
   const strayTitle = stray.getAttribute("title") ?? "";
   assert.match(strayTitle, /无法从当前选中项推算方向键序列/);
-  assert.match(strayTitle, /终端按键 \/ 接管/, "the tooltip points at the Keys / Takeover drawer");
+  assert.match(strayTitle, /直接在终端内操作/, "the tooltip guides direct terminal interaction");
 
   const option2 = choiceButton(view, "Option 2");
   assert.equal(option2.hasAttribute("disabled"), false, "Option 2 is inside the live [1-2] footer");
@@ -3371,35 +2741,28 @@ test("R3 rendered: a mixed unnumbered glyph row makes the whole arrow menu fail 
   const glyph = choiceButton(view, "glyph-only row");
   assert.equal(glyph.hasAttribute("disabled"), true, "the unnumbered glyph row itself is disabled");
   assert.equal(glyph.getAttribute("data-choice-index"), "");
-  assert.match(glyph.getAttribute("title") ?? "", /终端按键 \/ 接管/);
+  assert.match(glyph.getAttribute("title") ?? "", /直接在终端内操作/);
   assert.equal(host.actions.length, 0, "no choice chord is sent for a non-canonical menu");
   assert.equal(host.deliveries.length, 0);
   await view.unmount();
 });
 
-test("R3 rendered: on an exited terminal the disabled active auto parks the tab stop on queue, which clicks through to a durable dispatch", async () => {
+test("R3 rendered: on an exited terminal auto-routing picks durable queue mode without expected_guard and omits Stop", async () => {
   const host = terminalHost(["t1"]);
   host.snapshotFor = (address, turn) => ({
     ...snapshotOf(address, turn),
     live_state: { state: "exited", cause: { kind: "code", code: 0 } },
   });
   const view = await mountConsole(host, "t1");
-  const group = radioGroup(view, "发送方式");
-  const auto = radioByValue(group, "auto");
-  const queue = radioByValue(group, "queue");
 
-  assert.equal(auto.getAttribute("aria-checked"), "true", "the default intent is still auto");
-  assert.equal(auto.hasAttribute("disabled"), true, "auto needs the live PTY and is disabled after exit");
-  assert.equal(tabIndexOf(auto), -1, "the disabled active radio no longer owns the roving tab stop");
-  assert.equal(queue.hasAttribute("disabled"), false, "queue stays enabled on an exited terminal");
-  assert.equal(tabIndexOf(queue), 0, "Tab reaches the enabled queue radio (R3 P1-2)");
-
-  queue.focus();
-  assert.equal(document.activeElement, queue, "the parked tab stop is focusable");
-  await view.click(queue);
-  assert.equal(queue.getAttribute("aria-checked"), "true");
-  assert.equal(auto.getAttribute("aria-checked"), "false");
-  assert.equal(tabIndexOf(queue), 0, "queue remains the tab stop once selected");
+  assert.equal(
+    view.container.findAll(
+      (el) => el.getAttribute("role") === "radiogroup" && el.getAttribute("aria-label") === "发送方式",
+    ).length,
+    0,
+    "manual intent radiogroup is absent",
+  );
+  assert.equal(stopButtons(view).length, 0, "exited terminal never shows Stop");
 
   await view.type(draftField(view), "durable after exit");
   await view.click(sendButton(view));
@@ -3410,8 +2773,8 @@ test("R3 rendered: on an exited terminal the disabled active auto parks the tab 
   assert.equal(host.deliveries[0].status, 200);
   assert.equal(host.deliveries[0].body.mode, "queue");
   assert.equal(
-    host.deliveries[0].body.expected_guard,
-    undefined,
+    Object.prototype.hasOwnProperty.call(host.deliveries[0].body, "expected_guard"),
+    false,
     "a plain queue dispatch carries no screen guard even though the exited snapshot has one",
   );
   assert.equal(draftField(view).value, "", "the queue draft is released after dispatch");
@@ -3431,39 +2794,36 @@ function qa454Sleep(ms: number): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
-test("QA454-R3-seed-render-A: a choice pinned across a held guard-moving reload is refused with ZERO choice POST; the reopened drawer's next pill binds the fresh guard", async () => {
+test("QA454-R3-seed-render-A: a choice pinned across a held guard-moving reload is refused with ZERO choice POST; subsequent work binds the fresh guard", async () => {
   const host = terminalHost(["t1"]);
-  // G0 is a live [1-2] footer menu at click time; every later turn falls back
-  // to the cleared idle screen (G1, then G2).
+  // G0 is a live [1-2] footer menu at click time; turn >= 1 clears to idle (G1).
   host.snapshotFor = (address, turn) =>
     turn === 0 ? footerMenuSnapshot(address, 0, 2) : null;
   const view = await mountConsole(host, "t1");
-  await openKeysDrawer(view);
 
-  // Link 0: a drawer Down pill POSTs on G0 (turn -> 1) but its post-action
-  // snapshot reload is held, so the shown screen stays the G0 menu.
+  // Link 0: Option 1 POSTs on G0 (turn -> 1) while its post-action reload is held.
   host.holdingSnapshots = true;
-  await view.click(view.button("down"));
+  await view.click(choiceButton(view, "Option 1"));
   assert.equal(host.actions.length, 1);
   assert.equal(host.actions[0].action.action, "send_keys");
   assert.equal(host.actions[0].action.expected_guard, host.guardAfter(0));
   assert.equal(host.heldSnapshots, 1);
 
-  // The Option 2 choice is clicked against the still-shown G0 footer; its
-  // serialized link queues behind link 0's held reload.
+  // Option 2 is clicked against the still-shown G0 footer; its serialized link
+  // queues behind Link 0's held reload.
   const option2 = choiceButton(view, "Option 2");
   assert.equal(option2.hasAttribute("disabled"), false, "the G0 footer choice is clickable");
   await view.click(option2);
   assert.equal(host.actions.length, 1, "the pinned choice waits its chain turn");
   assert.equal(chords(host, "2", "enter").length, 0, "the [2, Enter] chord has not POSTed");
 
-  // Release: link 0 lands the G1 idle screen; the queued choice re-binds to
-  // G1 while its click pin is G0 -> client-side refusal, zero extra POST.
+  // Release: Link 0 lands the G1 idle screen; Option 2 re-binds to G1 while its
+  // click pin is G0 -> client-side refusal, zero extra POST.
   host.releaseSnapshots();
   await settle();
   await settle();
   await settle();
-  assert.equal(host.actions.length, 1, "only link 0 ever reached the host");
+  assert.equal(host.actions.length, 1, "only Link 0 ever reached the host");
   assert.equal(chords(host, "2", "enter").length, 0, "the pinned choice never sends its chord");
   assert.equal(host.conflicts(), 0, "the mismatch is refused client-side, not a 409");
   assert.match(
@@ -3471,212 +2831,18 @@ test("QA454-R3-seed-render-A: a choice pinned across a held guard-moving reload 
     /点击时的选项画面已变化/,
     "the choice-specific changed-screen banner is shown",
   );
+  assert.equal(boundGuard(view), host.guardAfter(1), "the fresh G1 guard is bound cleanly");
 
-  // The prompt cleared (G1 idle) so the drawer auto-collapsed. Reopen it and
-  // send a fresh shortcut pill: it must bind the NEW guard G1 and POST 200.
-  await openKeysDrawer(view);
-  const freshDown = view.button("down");
-  assert.equal(freshDown.hasAttribute("disabled"), false, "the fresh-guard pill is enabled on G1");
-  await view.click(freshDown);
-  await settle();
-  await settle();
-  assert.equal(host.actions.length, 2, "the reopened drawer's pill is a new action");
-  assert.deepEqual(host.actions[1].action, {
-    action: "send_keys",
-    keys: ["down"],
-    expected_guard: host.guardAfter(1),
-  });
-  assert.equal(host.actions[1].status, 200);
-  assert.equal(host.conflicts(), 0);
-  await view.unmount();
-});
-
-test("QA454-R3-seed-render-B: a styled direct send pinned across a held guard-moving reload is refused with zero send_text and keeps the draft; resend binds G1", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1"); // live styled idle G0
-  await openKeysDrawer(view);
-  await chooseDirectIntent(view);
-  const draft = draftField(view);
-  await view.type(draft, "qa direct pinned text");
-
-  // Link 0: an Enter shortcut pill on the G0 screen POSTs (turn -> 1) and its
-  // reload is held so the screen on show remains G0.
-  host.holdingSnapshots = true;
-  await view.click(view.button("enter"));
-  assert.equal(host.actions.length, 1);
-  assert.equal(host.actions[0].action.action, "send_keys");
-  assert.equal(host.actions[0].action.expected_guard, host.guardAfter(0));
-  assert.equal(host.heldSnapshots, 1);
-
-  // The direct Send is clicked against G0 and queues behind the held reload.
+  await view.type(draftField(view), "follow up on fresh screen");
   await view.click(sendButton(view));
-  assert.equal(host.actions.length, 1, "the direct text waits its chain turn");
-  assert.equal(
-    host.actions.some((sent) => sent.action.action === "send_text"),
-    false,
-    "no send_text POST while the pin is unresolved",
-  );
-
-  // The held reload lands G1; the click-time G0 pin mismatches -> clean
-  // changed-screen refusal with no POST and the draft retained verbatim.
-  host.releaseSnapshots();
-  await settle();
-  await settle();
-  await settle();
-  assert.equal(host.actions.length, 1, "the pinned text adds no POST");
-  assert.equal(host.actions[0].action.action, "send_keys");
-  assert.equal(host.conflicts(), 0);
-  assert.match(
-    said(view, "alert").join("\n"),
-    /点击发送时的屏幕版本已变化，文本未发送/,
-    "the direct-send changed-screen banner is shown",
-  );
-  assert.equal(draft.value, "qa direct pinned text", "the refused draft is preserved, not released");
-
-  // Re-send the preserved draft on the landed G1 screen: the new click pins
-  // G1 and the guarded send leaves.
-  await view.click(sendButton(view));
-  await settle();
-  await settle();
-  assert.equal(host.actions.length, 2);
-  assert.equal(host.actions[1].action.action, "send_text");
-  assert.equal(host.actions[1].status, 200);
-  const policy = (host.actions[1].action as TuiAction & { policy: { kind: string; expected_guard?: string } }).policy;
-  assert.equal(policy.kind, "only_if");
-  assert.equal(policy.expected_guard, host.guardAfter(1));
-  assert.equal(draftField(view).value, "", "the accepted draft is released");
-  assert.equal(host.conflicts(), 0);
-  await view.unmount();
-});
-
-test("QA454-R3-seed-render-C1: on an exited terminal the tab stop parks on queue; the screen-check switch is disabled/checked-false and the queue body has no expected_guard key", async () => {
-  const host = terminalHost(["t1"]);
-  host.snapshotFor = (address, turn) => ({
-    ...snapshotOf(address, turn),
-    live_state: { state: "exited", cause: { kind: "code", code: 0 } },
-  });
-  const view = await mountConsole(host, "t1");
-  const group = radioGroup(view, "发送方式");
-  const auto = radioByValue(group, "auto");
-  const queue = radioByValue(group, "queue");
-  const steer = radioByValue(group, "steer");
-  const direct = radioByValue(group, "direct");
-
-  assert.equal(auto.getAttribute("aria-checked"), "true", "the default intent is still auto");
-  for (const radio of [auto, steer, direct]) {
-    assert.equal(radio.hasAttribute("disabled"), true, "auto/steer/direct need the live PTY after exit");
-    assert.equal(tabIndexOf(radio), -1, "disabled radios own no roving tab stop");
-  }
-  assert.equal(queue.hasAttribute("disabled"), false, "queue stays enabled after exit");
-  assert.equal(tabIndexOf(queue), 0, "Tab reaches the parked queue radio");
-  queue.focus();
-  assert.equal(document.activeElement, queue, "the parked stop is focusable");
-
-  // The guard switch is unavailable on an exited screen (no live guard) and
-  // reports the effective off state even though the raw preference is false.
-  const switchBefore = view.button(QUEUE_EXPECTED_GUARD);
-  assert.equal(switchBefore.getAttribute("role"), "switch");
-  assert.equal(switchBefore.getAttribute("aria-checked"), "false");
-  assert.equal(switchBefore.hasAttribute("disabled"), true);
-
-  await view.click(queue);
-  assert.equal(queue.getAttribute("aria-checked"), "true");
-  assert.equal(auto.getAttribute("aria-checked"), "false");
-  assert.equal(tabIndexOf(queue), 0, "queue keeps the tab stop once selected");
-  const switchAfter = view.button(QUEUE_EXPECTED_GUARD);
-  assert.equal(switchAfter.hasAttribute("disabled"), true, "queue intent locks the screen check");
-  assert.equal(switchAfter.getAttribute("aria-checked"), "false");
-  assert.match(switchAfter.getAttribute("title") ?? "", /排队模式走持久队列投递/);
-
-  await view.type(draftField(view), "qa exited queue only");
-  await view.click(sendButton(view));
-  await settle();
-  await settle();
-  assert.equal(host.deliveries.length, 1);
-  const delivery = host.deliveries[0];
-  assert.equal(delivery.status, 200);
-  assert.equal(delivery.body.mode, "queue");
-  assert.equal(
-    Object.prototype.hasOwnProperty.call(delivery.body, "expected_guard"),
-    false,
-    "the plain queue wire body omits expected_guard entirely (Rust forbids it in mode=queue)",
-  );
-  assert.equal(draftField(view).value, "");
-  assert.equal(host.conflicts(), 0);
-  assert.equal(host.actions.length, 0, "no guarded TUI action is attempted on the exited terminal");
-  await view.unmount();
-});
-
-test("QA454-R3-seed-render-C2: the screen-check preference survives a queue detour and restores a CURRENT guard on auto and steer", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1"); // live styled idle G0
-  const group = radioGroup(view, "发送方式");
-  const guardSwitch = () => view.button(QUEUE_EXPECTED_GUARD);
-
-  // Turn the stored preference on while on the default auto intent.
-  assert.equal(guardSwitch().getAttribute("aria-checked"), "false");
-  await view.click(guardSwitch());
-  assert.equal(guardSwitch().getAttribute("aria-checked"), "true");
-  assert.equal(guardSwitch().hasAttribute("disabled"), false);
-
-  // Detour through plain queue: the effective switch locks off and the
-  // delivery carries no guard. The queue delivery rotates the host turn G0->G1.
-  await view.click(radioByValue(group, "queue"));
-  assert.equal(guardSwitch().hasAttribute("disabled"), true);
-  assert.equal(guardSwitch().getAttribute("aria-checked"), "false");
-  await view.type(draftField(view), "qa queue detour");
-  await view.click(sendButton(view));
-  await settle();
-  await settle();
   assert.equal(host.deliveries.length, 1);
   assert.equal(host.deliveries[0].status, 200);
-  assert.equal(host.deliveries[0].body.mode, "queue");
-  assert.equal(
-    Object.prototype.hasOwnProperty.call(host.deliveries[0].body, "expected_guard"),
-    false,
-  );
-  await settle();
-  await settle(); // the post-dispatch force-refresh lands the G1 screen
-
-  // Back to auto: the stored preference is restored (enabled + checked) and
-  // the next guarded dispatch binds the CURRENT guard G1, not the stale G0.
-  await view.click(radioByValue(group, "auto"));
-  assert.equal(guardSwitch().hasAttribute("disabled"), false);
-  assert.equal(guardSwitch().getAttribute("aria-checked"), "true");
-  const guardAuto = boundGuard(view);
-  assert.ok(guardAuto, "the workbench names its live bound guard after the refresh");
-  assert.equal(guardAuto, host.guardAfter(1), "the bound guard rotated with the queue delivery");
-  await view.type(draftField(view), "qa auto restored");
-  await view.click(sendButton(view));
-  await settle();
-  await settle();
-  assert.equal(host.deliveries.length, 2);
-  assert.equal(host.deliveries[1].status, 200);
-  assert.equal(host.deliveries[1].body.mode, "auto");
-  assert.equal(host.deliveries[1].body.expected_guard, guardAuto);
   assert.equal(host.conflicts(), 0);
-  await settle();
-  await settle(); // the auto delivery rotates G1->G2 and its refresh lands
-
-  // Steer restores the same preference and binds the newest guard G2.
-  await view.click(radioByValue(group, "steer"));
-  assert.equal(guardSwitch().hasAttribute("disabled"), false);
-  assert.equal(guardSwitch().getAttribute("aria-checked"), "true");
-  const guardSteer = boundGuard(view);
-  assert.ok(guardSteer);
-  assert.equal(guardSteer, host.guardAfter(2));
-  await view.type(draftField(view), "qa steer restored");
-  await view.click(sendButton(view));
-  await settle();
-  await settle();
-  assert.equal(host.deliveries.length, 3);
-  assert.equal(host.deliveries[2].status, 200);
-  assert.equal(host.deliveries[2].body.mode, "steer");
-  assert.equal(host.deliveries[2].body.expected_guard, guardSteer);
-  assert.equal(host.conflicts(), 0);
-  assert.equal(draftField(view).value, "");
   await view.unmount();
 });
+
+
+
 
 test("QA454-R3-seed-render-D: the IME commit window is a strict 50ms boundary; Process/229/repeat/disabled Enter are swallowed; Shift+Enter is free; the preserved draft sends after the window", async () => {
   const host = terminalHost(["t1"]);
@@ -3736,109 +2902,49 @@ test("QA454-R3-seed-render-D: the IME commit window is a strict 50ms boundary; P
   await view.unmount();
 });
 
-test("QA454-R3-seed-render-E: a manual drawer close survives REAL 2s snapshot polls; poll-driven prompt transitions auto-open and auto-collapse it", async () => {
+test("QA454-R3-seed-render-E: REAL 2s snapshot polls automatically show and clear choice buttons on prompt transitions", async () => {
   const host = terminalHost(["t1"]);
   let menuMode: "menu" | "idle" = "menu";
   host.snapshotFor = (address, turn) =>
     menuMode === "menu" ? footerMenuSnapshot(address, turn, 2) : null;
   const view = await mountConsole(host, "t1");
-  // Track 2B defaults the console to the @xterm Live observe layer, which
-  // stretches the snapshot underlay poll to SNAPSHOT_POLL_LIVE_MS (5s). This
-  // timing contract exercises the classic SNAPSHOT_POLL_MS (2s) cadence, so
-  // switch to Snapshot mode before the first real-time wait. The MiniDom
-  // harness has no ResizeObserver, so the xterm viewport never boots here;
-  // the snapshot <pre> remains the rendered screen.
-  const snapshotModeToggle = view.container.find(
-    "observe Snapshot mode toggle",
-    (element) =>
-      element.nodeName === "BUTTON" &&
-      element.getAttribute("data-observe-mode") === "snapshot",
-  );
-  await view.click(snapshotModeToggle);
-  const chordFields = () =>
-    view.container.findAll((element) => element.getAttribute("aria-label") === CHORD_DRAFT);
-  const toggle = () => view.button(KEYS_DRAWER_TOGGLE);
+  const choiceEls = () => view.container.findAll((el) => el.hasAttribute("data-choice-index"));
   const snapshotReads = () =>
     host.timeline.filter((entry) => entry === "snapshot of t1 read").length;
 
-  // The blocked menu auto-opens the drawer on the first screen.
-  assert.equal(toggle().getAttribute("aria-expanded"), "true");
-  assert.equal(chordFields().length, 1);
+  assert.equal(choiceEls().length, 2, "the blocked menu renders choices on initial load");
   const readsAtStart = snapshotReads();
-  assert.ok(readsAtStart >= 1, "the initial snapshot was read");
 
-  // Operator manually closes the drawer.
-  await view.click(toggle());
-  assert.equal(toggle().getAttribute("aria-expanded"), "false");
-  assert.equal(chordFields().length, 0);
-
-  // Let a genuine SNAPSHOT_POLL_MS (2000ms) interval fire — no Refresh click.
-  // The same menu is re-read; the manual override must survive the poll.
+  // Poll lands cleared idle screen: choices disappear automatically.
+  menuMode = "idle";
   await qa454Sleep(2400);
   await settle();
   assert.ok(snapshotReads() > readsAtStart, "a 2s interval poll re-read the snapshot");
-  assert.equal(toggle().getAttribute("aria-expanded"), "false", "the manual close survives the 2s poll");
-  assert.equal(chordFields().length, 0);
+  assert.equal(choiceEls().length, 0, "choices clear when prompt clears");
 
-  // The next poll lands the cleared idle screen: the prompt transition clears
-  // the override and the drawer remains collapsed.
-  menuMode = "idle";
-  const readsBeforeIdlePoll = snapshotReads();
-  await qa454Sleep(2400);
-  await settle();
-  assert.ok(snapshotReads() > readsBeforeIdlePoll, "the idle screen arrived via a poll");
-  assert.equal(toggle().getAttribute("aria-expanded"), "false");
-  assert.equal(chordFields().length, 0);
-
-  // The menu returns via a poll: with no manual override the drawer AUTO-OPENS
-  // without any toggle click.
+  // Menu returns via poll: choices reappear automatically without any toggle.
   menuMode = "menu";
-  const readsBeforeMenuPoll = snapshotReads();
+  const readsBeforeMenu = snapshotReads();
   await qa454Sleep(2400);
   await settle();
-  assert.ok(snapshotReads() > readsBeforeMenuPoll, "the returning menu arrived via a poll");
-  assert.equal(toggle().getAttribute("aria-expanded"), "true", "the poll-driven prompt auto-opens the drawer");
-  assert.equal(chordFields().length, 1);
-
-  // The prompt clears again via a poll: the auto-opened drawer collapses.
-  menuMode = "idle";
-  const readsBeforeClearPoll = snapshotReads();
-  await qa454Sleep(2400);
-  await settle();
-  assert.ok(snapshotReads() > readsBeforeClearPoll, "the cleared screen arrived via a poll");
-  assert.equal(toggle().getAttribute("aria-expanded"), "false", "the auto-opened drawer collapses when the prompt clears");
-  assert.equal(chordFields().length, 0);
-
-  assert.equal(host.actions.length, 0, "polls and drawer toggles send no actions");
+  assert.ok(snapshotReads() > readsBeforeMenu, "the returning menu arrived via a poll");
+  assert.equal(choiceEls().length, 2, "choices appear when prompt returns");
+  assert.equal(host.actions.length, 0);
   assert.equal(host.deliveries.length, 0);
   await view.unmount();
 });
 
-test("QA454-R3-seed-render-F: Fit/1:1 is a presentation-only roving radio with zero wire mutations; the font math is the half-floor clamp contract", async () => {
+test("QA454-R3-seed-render-F: auto-fit width has no Fit/1:1 radiogroup, preserves half-floor font contract and emits zero wire mutations", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  const widthGroup = radioGroup(view, "屏幕宽度模式");
-  const fit = radioByValue(widthGroup, "fit");
-  const oneToOne = radioByValue(widthGroup, "one-to-one");
 
-  assert.equal(fit.getAttribute("aria-checked"), "true", "Fit is the default width mode");
-  assert.equal(oneToOne.getAttribute("aria-checked"), "false");
-  assert.equal(tabIndexOf(fit), 0, "the active Fit radio owns the roving tab stop");
-  assert.equal(tabIndexOf(oneToOne), -1);
-
-  await view.click(oneToOne);
-  assert.equal(oneToOne.getAttribute("aria-checked"), "true");
-  assert.equal(fit.getAttribute("aria-checked"), "false");
-  assert.equal(tabIndexOf(oneToOne), 0, "the tab stop moves to 1:1");
-  assert.equal(tabIndexOf(fit), -1);
-
-  await view.click(fit);
-  assert.equal(fit.getAttribute("aria-checked"), "true");
-  assert.equal(oneToOne.getAttribute("aria-checked"), "false");
-  assert.equal(tabIndexOf(fit), 0);
-
-  // Width toggling never touches the wire: no action, no queue delivery and
-  // therefore no PTY resize / SIGWINCH.
+  assert.equal(
+    view.container.findAll(
+      (el) => el.getAttribute("role") === "radiogroup" && el.getAttribute("aria-label") === "屏幕宽度模式",
+    ).length,
+    0,
+    "Fit/1:1 radiogroup is removed",
+  );
   assert.equal(host.actions.length, 0);
   assert.equal(host.deliveries.length, 0);
 
@@ -3851,14 +2957,12 @@ test("QA454-R3-seed-render-F: Fit/1:1 is a presentation-only roving radio with z
   assert.equal(fitFont(Number.NaN, 80), 12, "an invalid measurement falls back to 12px");
   assert.equal(fitFont(800, 0), 12, "an invalid column count falls back to 12px");
 
-  // Source contract: the radios only call local setState; the font is inline
-  // style on the whitespace-pre screen; the panel has no PTY-resize path.
+  // Source contract: Fit is hardwired directly without setWidthMode or PTY resize.
   const panelSource = readFileSync(
     new URL("../src/components/agents/AgentScreenPanel.tsx", import.meta.url),
     "utf8",
   );
-  assert.match(panelSource, /onClick=\{\(\) => setWidthMode\("one-to-one"\)\}/);
-  assert.match(panelSource, /onClick=\{\(\) => setWidthMode\("fit"\)\}/);
+  assert.ok(!panelSource.includes("setWidthMode"), "AgentScreenPanel omits width-mode toggle state");
   assert.match(
     panelSource,
     /className="whitespace-pre font-\[inherit\]"\s+style=\{\{ fontSize: fitFontSize \}\}/,
@@ -3866,11 +2970,11 @@ test("QA454-R3-seed-render-F: Fit/1:1 is a presentation-only roving radio with z
   );
   assert.ok(
     !/SIGWINCH|sigwinch|resizePty|ptyResize|resizeTerminal|resize_terminal|postTerminalResize/.test(panelSource),
-    "the screen panel emits no PTY resize / SIGWINCH on width changes",
+    "the screen panel emits no PTY resize / SIGWINCH",
   );
   assert.ok(
     !/agentActionUrl|postAgentAction|postGlobalAgentAction/.test(panelSource),
-    "width toggles never post an agent action",
+    "the screen panel never posts an agent action",
   );
   await view.unmount();
 });
@@ -3943,47 +3047,23 @@ test("toolbar polish: conditional Retry, snapshot-only age, unified split pill, 
   );
   assert.ok(standaloneAnchor && newTabAnchor, "both anchors live inside the split pill");
 
-  // Default Live mode in Node 22+ (typeof WebSocket === "function"):
-  // stays in connecting in MiniDom (no ResizeObserver), suppresses snapshot age,
-  // and omits Retry while connecting/live.
+  // Always-live auto-attach in Node 22+ (typeof WebSocket === "function"):
+  // stays in connecting in MiniDom (no ResizeObserver), omits removed mode
+  // toggles, suppresses snapshot age, and omits Retry while connecting/live.
+  assert.equal(
+    detailView.container.findAll((el) => el.getAttribute("data-observe-mode") !== null).length,
+    0,
+    "Live/Snapshot mode toggle is removed",
+  );
   assert.equal(
     detailView.container.findAll((el) => el.hasAttribute("data-snapshot-age")).length,
     0,
-    "live/connecting mode never renders snapshot age next to live pill",
+    "connecting/live mode suppresses snapshot age",
   );
   assert.equal(
     detailView.container.findAll((el) => el.hasAttribute("data-attach-retry")).length,
     0,
     "connecting live state omits conditional Retry",
-  );
-
-  // Switch to Snapshot mode: age shows, Retry disappears.
-  const snapshotToggle = detailView.container.find(
-    "observe Snapshot mode toggle",
-    (el) => el.nodeName === "BUTTON" && el.getAttribute("data-observe-mode") === "snapshot",
-  );
-  await detailView.click(snapshotToggle);
-  assert.equal(
-    detailView.container.findAll((el) => el.hasAttribute("data-snapshot-age")).length,
-    1,
-    "snapshot mode renders snapshot age",
-  );
-  assert.equal(
-    detailView.container.findAll((el) => el.hasAttribute("data-attach-retry")).length,
-    0,
-    "snapshot mode does not render Retry",
-  );
-
-  // Switch back to Live: snapshot age disappears again.
-  const liveToggle = detailView.container.find(
-    "observe Live mode toggle",
-    (el) => el.nodeName === "BUTTON" && el.getAttribute("data-observe-mode") === "live",
-  );
-  await detailView.click(liveToggle);
-  assert.equal(
-    detailView.container.findAll((el) => el.hasAttribute("data-snapshot-age")).length,
-    0,
-    "live mode suppresses snapshot age after toggling back",
   );
 
   const panelSource = readFileSync(
@@ -3992,13 +3072,13 @@ test("toolbar polish: conditional Retry, snapshot-only age, unified split pill, 
   );
   assert.match(
     panelSource,
-    /attachGateOpen && \(effectiveAttach\.kind === "fallback" \|\| effectiveAttach\.kind === "reconnecting"\) && \(/,
-    "Retry renders strictly on fallback or reconnecting",
+    /attachGateOpen && effectiveAttach\.kind === "fallback" && effectiveAttach\.canRetry && \(/,
+    "Retry renders strictly on retryable fallback",
   );
   assert.match(
     panelSource,
-    /!observeLive && scopedSnapshotState\.kind === "ready" && \(/,
-    "snapshot age renders strictly in snapshot mode",
+    /\(!attachGateOpen \|\| effectiveAttach\.kind === "fallback"\) &&\s*scopedSnapshotState\.kind === "ready" && \(/,
+    "snapshot age renders strictly when exited or in fallback",
   );
   await detailView.unmount();
 });

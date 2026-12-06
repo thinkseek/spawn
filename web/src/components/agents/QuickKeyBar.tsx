@@ -49,10 +49,6 @@ export function QuickKeyBar({
           {key.label}
         </button>
       ))}
-      <span className="ml-auto hidden shrink-0 items-center gap-1.5 font-mono text-micro text-success sm:inline-flex">
-        <span className="inline-block h-1.5 w-1.5 rounded-full bg-success" aria-hidden="true" />
-        {tr(locale, "原生交互", "Native interactive")}
-      </span>
     </div>
   );
 }

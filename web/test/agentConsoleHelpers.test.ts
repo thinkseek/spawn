@@ -232,25 +232,23 @@ test("AgentObserveViewport wires mode-aware stdin, key handling and onData forwa
 });
 
 // ---------------------------------------------------------------------------
-// P1-1/P1-2 source contract: the Direct-Kbd snapshot hint carries the exact
-// bilingual pair prescribed by the R2 brief as a single tr(locale, …) call;
-// the zh E2E journey asserts the rendered zh arm, this scan locks both arms.
+// Native interactive attach & simplified screen chrome wiring
 // ---------------------------------------------------------------------------
 
-test("AgentScreenPanel tags the Direct-Kbd hint and ships the exact zh/en copy pair", () => {
+test("AgentScreenPanel removes Direct-Kbd/mode/width toggles and enables native interactive attach", () => {
   const panelUrl = new URL("../src/components/agents/AgentScreenPanel.tsx", import.meta.url);
   const source = readFileSync(panelUrl, "utf8");
-  assert.match(
-    source,
-    /data-direct-kbd-snapshot-hint=""[\s\S]{0,400}?tr\(\s*locale\s*,\s*"直接键盘使用校验快照"\s*,\s*"Direct kbd uses guarded snapshot"\s*,\s*\)/,
-    "the data-direct-kbd-snapshot-hint span renders the exact tr(locale, zh, en) pair",
-  );
-  // The hint is only offered to operators (the toggle itself is gated too).
-  assert.match(
-    source,
-    /\{!isReadOnly && directKeyboard && \(\s*<span\s+data-direct-kbd-snapshot-hint=""/,
-    "the hint renders only while Direct Keyboard is armed for a non-read-only role",
-  );
+  for (const removed of [
+    "data-direct-kbd-toggle",
+    "data-direct-kbd-snapshot-hint",
+    "data-observe-mode",
+    "data-attach-fallback-snapshot",
+    'data-radio-value="one-to-one"',
+  ]) {
+    assert.ok(!source.includes(removed), `AgentScreenPanel removes ${removed}`);
+  }
+  assert.match(source, /<AgentObserveViewport[\s\S]*?interactive=\{interactiveAttach\}[\s\S]*?controllerRef=\{attachControllerRef\}/);
+  assert.match(source, /<QuickKeyBar[\s\S]*?controllerRef=\{attachControllerRef\}/);
 });
 
 // ---------------------------------------------------------------------------
@@ -310,20 +308,21 @@ test("R3 P1/P2-1: the panel mounts the viewport only for connecting/live/reconne
     /\{attachGateOpen &&\s*\(effectiveAttach\.kind === "connecting" \|\|\s*effectiveAttach\.kind === "live" \|\|\s*effectiveAttach\.kind === "reconnecting"\) && \(/,
     "observe layer mounts only for connecting/live/reconnecting",
   );
-  // The gate predicate is derived once and every toolbar/notice/layer block
-  // is gated on it; raw attachState must not drive rendered chrome.
+  // The gate predicate auto-connects live whenever not exited and visible.
   assert.match(
     panel,
-    /const attachGateOpen = observeLive && observeVisible && !directKeyboard;/,
+    /const attachGateOpen = !capabilities\.terminalExited && observeVisible;/,
     "attachGateOpen is the single effective gate predicate",
+  );
+  // Retry renders strictly on fallback && canRetry.
+  assert.match(
+    panel,
+    /attachGateOpen && effectiveAttach\.kind === "fallback" && effectiveAttach\.canRetry && \(/,
+    "toolbar Retry renders only on fallback && canRetry",
   );
   assert.ok(
     !/data-attach-state=\{attachState\.kind\}/.test(panel),
     "badge never reads raw attachState.kind",
-  );
-  assert.ok(
-    !/disabled=\{attachState\.kind/.test(panel),
-    "Retry disabled never reads raw attachState",
   );
   // Gate edges clear state and bump the scoped generation (render-phase
   // adjusted-state pattern with a seeded ref).
@@ -339,7 +338,7 @@ test("R3 P1/P2-1: the panel mounts the viewport only for connecting/live/reconne
   );
 });
 
-test("R3 P2-1/P2-2: console resets observeLive on panel absence and uses the 768px md breakpoint", () => {
+test("R3 P2-1/P2-2: console resets attachLive on panel absence and uses the 768px md breakpoint", () => {
   const viewUrl = new URL("../src/components/agents/AgentsConsoleView.tsx", import.meta.url);
   const view = readFileSync(viewUrl, "utf8");
   assert.match(
@@ -348,7 +347,7 @@ test("R3 P2-1/P2-2: console resets observeLive on panel absence and uses the 768
     "desktop/tablet viewport query is Tailwind md (min-width: 768px)",
   );
   assert.ok(!/min-width:\s*1024px/.test(view), "the stale 1024px gate is gone");
-  // Transition-only true->false reset of observeLive when the panel is not
+  // Transition-only true->false reset of attachLive when the panel is not
   // rendered (null selection or a terminal snapshot gate).
   assert.match(
     view,
@@ -357,8 +356,8 @@ test("R3 P2-1/P2-2: console resets observeLive on panel absence and uses the 768
   );
   assert.match(
     view,
-    /const prevPanelRenderedRef = useRef\(agentScreenPanelRendered\);\s*useEffect\(\(\) => \{\s*if \(prevPanelRenderedRef\.current && !agentScreenPanelRendered\) \{\s*setObserveLive\(false\);\s*\}\s*prevPanelRenderedRef\.current = agentScreenPanelRendered;\s*\}, \[agentScreenPanelRendered\]\);/,
-    "observeLive resets only on a true->false panel-presence transition",
+    /const prevPanelRenderedRef = useRef\(agentScreenPanelRendered\);\s*useEffect\(\(\) => \{\s*if \(prevPanelRenderedRef\.current && !agentScreenPanelRendered\) \{\s*setAttachLive\(false\);\s*\}\s*prevPanelRenderedRef\.current = agentScreenPanelRendered;\s*\}, \[agentScreenPanelRendered\]\);/,
+    "attachLive resets only on a true->false panel-presence transition",
   );
 });
 

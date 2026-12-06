@@ -1,18 +1,14 @@
-import { Clock, ExternalLink, Keyboard, RefreshCw, SquareTerminal } from "lucide-react";
+import { Clock, ExternalLink, RefreshCw, SquareTerminal } from "lucide-react";
 import {
   useCallback,
   useEffect,
-  useId,
   useRef,
   useState,
-  type FocusEvent as ReactFocusEvent,
-  type KeyboardEvent,
 } from "react";
 
 import {
   choiceClickChords,
   type ActionCapabilities,
-  type DirectKeyboardSupport,
   type DiscoveredTerminal,
   type SnapshotLoadState,
   type StyledSpan,
@@ -25,6 +21,7 @@ import {
   effectiveAttachState,
   sanitizeAttachDetail,
   terminalMachine,
+  type AgentAttachController,
   type AttachConnectionState,
   type AttachReason,
 } from "../../agentAttach.ts";
@@ -34,23 +31,19 @@ import type { Locale } from "../../i18n.ts";
 import { Card, FOCUS_RING, cx, tr } from "../ui";
 import { Badge } from "../ui/badge";
 import {
-  DARK_SEGMENTED_ACTIVE,
-  DARK_SEGMENTED_INACTIVE,
-  DARK_SEGMENTED_ITEM,
-  DARK_SEGMENTED_SHELL,
   DARK_TOOLBAR_BUTTON,
   DARK_TOOLBAR_HEIGHT,
   fitScreenFontSize,
+  isObserveOnlyTerminal,
   measureCharAdvanceRatio,
   measureContentWidthPx,
   MONO_CHAR_ADVANCE_RATIO,
-  nextRadioValue,
+  shouldUseInteractiveAttach,
   spanClassName,
-  WIDTH_MODES,
   type AgentStatusPill,
-  type ObserveWidthMode,
 } from "./agentConsoleHelpers";
 import { AgentObserveViewport } from "./AgentObserveViewport";
+import { QuickKeyBar } from "./QuickKeyBar";
 
 /** Short toolbar badge label for the attach state ADT (Track 2B). */
 function attachBadgeLabel(state: AttachConnectionState, locale: Locale): string {
@@ -60,9 +53,7 @@ function attachBadgeLabel(state: AttachConnectionState, locale: Locale): string 
     case "connecting":
       return tr(locale, "连接中", "Connecting");
     case "live":
-      return state.cols && state.rows
-        ? tr(locale, `实时 ${state.cols}×${state.rows}`, `Live ${state.cols}×${state.rows}`)
-        : tr(locale, "实时", "Live");
+      return tr(locale, "实时", "Live");
     case "reconnecting":
       return tr(
         locale,
@@ -126,39 +117,20 @@ export interface AgentScreenPanelProps {
   /** The terminal's one status pill, or null before its first screen. */
   status: AgentStatusPill | null;
   isReadOnly: boolean;
-  directKeyboard: boolean;
-  /** What the screen on show can take from Direct Keyboard. */
-  directKeyboardSupport: DirectKeyboardSupport;
-  /** What Direct Keyboard has to say right now, or null. Independent of the
-   * composer's action result, which never replaces it. */
-  directKeyNotice: string | null;
-  viewportFocused: boolean;
-  onToggleDirectKeyboard: () => void;
-  /** Told the terminal screen element when it enters the document, and null
-   * in the commit that takes it out. Must keep its identity across renders. */
-  viewportRef: (node: HTMLDivElement | null) => void;
-  onViewportFocusChange: (focused: boolean) => void;
-  onViewportKeyDown: (ev: KeyboardEvent<HTMLDivElement>) => void;
-  /** Capabilities of the selected terminal; choice clicks inherit the same
-   * guarded-key gating as the composer's chord pills. */
+  /** Capabilities of the selected terminal; choice clicks inherit guarded gating. */
   capabilities: ActionCapabilities;
-  /** A guarded action (choice/chord/text) is already in flight. */
+  /** A guarded action (choice/interrupt) is already in flight. */
   actionSubmitting: boolean;
   /** Activate one rendered TUI choice through its guarded chord sequence. */
   onChoiceClick: (choice: TuiChoice) => void;
-  /** Track 2B: true = the @xterm live observe layer is mounted (default);
-   *  false = the classic snapshot `<pre>` is the sole screen. */
-  observeLive: boolean;
-  /** Switch between the Live xterm viewport and the Snapshot-only screen. */
-  onObserveModeChange: (live: boolean) => void;
   /** R2 P1-8 responsive visibility gate from the console: true on a wide
    *  desktop viewport or when the mobile detail pane is open with a
    *  selection. False unmounts the observe layer entirely (mobile list with
    *  no detail -> zero WebSocket). */
   observeVisible: boolean;
-  /** R2 P1-3/P1-7: reports the EFFECTIVE live gate (scope matches selection,
-   *  Live mode, visible, Direct Keyboard off) so the parent can choose the
-   *  5000 ms live poll vs the 2000 ms snapshot cadence. */
+  /** R2 P1-3/P1-7: reports the EFFECTIVE live gate (scope matches selection
+   *  and visible) so the parent can choose the 5000 ms live poll vs the
+   *  2000 ms snapshot cadence. */
   onAttachLiveChange?: (live: boolean) => void;
   /** The WS reported a 1000 terminal-exited close: refresh the snapshot. */
   onAttachTerminalExited?: () => void;
@@ -173,19 +145,9 @@ export function AgentScreenPanel({
   parsedStyledLines,
   status,
   isReadOnly,
-  directKeyboard,
-  directKeyboardSupport,
-  directKeyNotice,
-  viewportFocused,
-  onToggleDirectKeyboard,
-  viewportRef,
-  onViewportFocusChange,
-  onViewportKeyDown,
   capabilities,
   actionSubmitting,
   onChoiceClick,
-  observeLive,
-  onObserveModeChange,
   observeVisible,
   onAttachLiveChange,
   onAttachTerminalExited,
@@ -193,24 +155,15 @@ export function AgentScreenPanel({
 }: AgentScreenPanelProps) {
   const machine = terminalMachine(selectedAddress);
   const standaloneHref = hashFor({ view: "terminal", detail: selectedAddress });
-  const directKeyboardHintId = useId();
-  const directToggleRef = useRef<HTMLButtonElement>(null);
   const viewportNodeRef = useRef<HTMLDivElement | null>(null);
-  const attachViewport = useCallback(
-    (node: HTMLDivElement | null) => {
-      viewportNodeRef.current = node;
-      viewportRef(node);
-    },
-    [viewportRef],
-  );
+  const attachControllerRef = useRef<AgentAttachController | null>(null);
 
   // Track 2B R2 P1-3: attach state is SCOPED to {address, generation}. The
   // keyed viewport (`${attachScope.address}:${attachScope.generation}`) owns
   // the controller; the panel owns the ADT for the toolbar badge and the
   // compact notice strip. A selection change resets the scope during render
-  // (React's adjusted-state-on-prop-change pattern) and bumps generation so
-  // the old controller is unmounted/closed before the new address attaches;
-  // manual Retry bumps generation with a fresh ticket for the same address.
+  // and bumps generation so the old controller unmounts/closes before the
+  // new address attaches; manual Retry bumps generation with a fresh ticket.
   const [attachScope, setAttachScope] = useState<{ address: string; generation: number }>({
     address: selectedAddress,
     generation: 0,
@@ -234,16 +187,9 @@ export function AgentScreenPanel({
       maxAttempts: ATTACH_MAX_ATTEMPTS,
     });
   }
-  // R3 P2-1: the toolbar badge / Retry / notice / layer all read the
-  // EFFECTIVE state, and the effective live gate is exactly this prop-level
-  // predicate (scope match is folded into effectiveAttachState below).
-  const attachGateOpen = observeLive && observeVisible && !directKeyboard;
-  // Clear/bump the scoped attach on EVERY gate edge (Live<->Snapshot, the
-  // responsive visibility gate, Direct Keyboard arm/disarm). Closing the
-  // gate unmounts the keyed viewport; reopening starts a fresh scope at
-  // `connecting` so the toolbar can never flash the previous session's
-  // stale Live/Retry UI. The ref is seeded with the first render's gate so
-  // the initial deep-link mount does not burn a generation.
+
+  // Always auto-connect live when the terminal is live/reachable and visible.
+  const attachGateOpen = !capabilities.terminalExited && observeVisible;
   const prevAttachGateOpenRef = useRef(attachGateOpen);
   if (prevAttachGateOpenRef.current !== attachGateOpen) {
     prevAttachGateOpenRef.current = attachGateOpen;
@@ -267,63 +213,25 @@ export function AgentScreenPanel({
     setAttachScope((scope) => ({ ...scope, generation: scope.generation + 1 }));
   }, []);
 
-  // The EFFECTIVE state is idle whenever the scoped viewport is not the
-  // visible live surface: address mismatch (scope reset in flight), Snapshot
-  // mode, the responsive visibility gate (mobile list / closed detail), or
-  // Direct Keyboard owning the guarded snapshot. The strip and the parent's
-  // poll cadence both read this derivation.
   const effectiveAttach = effectiveAttachState({
     scopeAddress: attachScope.address,
     selectedAddress,
-    viewMode: observeLive ? "live" : "snapshot",
     observeVisible,
-    directKeyboard,
     state: attachState,
   });
-  const effectiveLive = effectiveAttach.kind === "live";
+  const effectiveLive = attachGateOpen && effectiveAttach.kind === "live";
   useEffect(() => {
     onAttachLiveChange?.(effectiveLive);
   }, [effectiveLive, onAttachLiveChange]);
 
-  // Keep focus state true while focus moves inside the screen group (e.g.
-  // into xterm's helper textarea); only a related target outside the group
-  // ends the Direct Keyboard focus window. The parentNode walk is the
-  // MiniDom-compatible containment check (no reliance on Element.contains).
-  const handleViewportBlur = (event: ReactFocusEvent<HTMLDivElement>) => {
-    const next = event.relatedTarget as Node | null | undefined;
-    if (next) {
-      let node: Node | null = next;
-      while (node) {
-        if (node === viewportNodeRef.current) return;
-        node = node.parentNode;
-      }
-    }
-    onViewportFocusChange(false);
-  };
+  const observeOnlyCarrier = isObserveOnlyTerminal(selectedSummary);
+  const interactiveAttach =
+    !capabilities.terminalExited && shouldUseInteractiveAttach(!isReadOnly, observeOnlyCarrier);
 
-  // Presentation-only width mode. "fit" scales the monospace font in half-pixel
-  // steps inside a readable 9.5–12px band so the snapshot's column count stays
-  // on one line (200-column box borders never tear); "1:1" keeps the native
-  // 12px and the viewport scrolls horizontally. This never resizes the PTY:
-  // herdr-core keeps its own column count and the multi-observer contract.
-  const [widthMode, setWidthMode] = useState<ObserveWidthMode>("fit");
   const [viewportContentWidthPx, setViewportContentWidthPx] = useState<number | null>(
     null,
   );
   const charAdvanceRatioRef = useRef<number>(MONO_CHAR_ADVANCE_RATIO);
-  // Roving-tabindex radio buttons: Arrow keys move the selection and focus.
-  const widthRadioRefs = useRef<Record<ObserveWidthMode, HTMLButtonElement | null>>({
-    fit: null,
-    "one-to-one": null,
-  });
-
-  const handleWidthRadioKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const next = nextRadioValue(WIDTH_MODES, widthMode, event.key);
-    if (next === null) return;
-    event.preventDefault();
-    setWidthMode(next);
-    widthRadioRefs.current[next]?.focus();
-  };
 
   useEffect(() => {
     const node = viewportNodeRef.current;
@@ -346,21 +254,13 @@ export function AgentScreenPanel({
   }, []);
 
   const fitFontSize =
-    widthMode === "fit" && viewportContentWidthPx !== null && activeSnapshot
+    viewportContentWidthPx !== null && activeSnapshot
       ? fitScreenFontSize(
           viewportContentWidthPx,
           activeSnapshot.cols,
           charAdvanceRatioRef.current,
         )
       : 12;
-
-  // Escape turns Direct Keyboard off from inside the viewport, which then stops
-  // being a tab stop; hand focus to the toggle so it stays on a real control.
-  useEffect(() => {
-    if (!directKeyboard && document.activeElement === viewportNodeRef.current) {
-      directToggleRef.current?.focus();
-    }
-  }, [directKeyboard]);
 
   return (
     <>
@@ -399,14 +299,7 @@ export function AgentScreenPanel({
             )}
           </div>
           {activeSnapshot ? (
-            <div
-              className="tnum flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-micro text-muted-foreground"
-              title={`${tr(
-                locale,
-                "屏幕版本：带校验的按键只在画面仍是这一版时生效",
-                "Screen version: checked keys only land while the screen is still this one",
-              )} · guard ${activeSnapshot.guard}`}
-            >
+            <div className="tnum flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-micro text-muted-foreground">
               {activeSnapshot.agent && (
                 <>
                   <span>{activeSnapshot.agent}</span>
@@ -422,10 +315,6 @@ export function AgentScreenPanel({
                   <span>T{selectedSummary.turn}</span>
                 </>
               )}
-              <span className="hidden min-w-0 truncate text-faint-foreground select-all xl:inline">
-                <span aria-hidden="true" className="mr-1.5">·</span>
-                guard {activeSnapshot.guard}
-              </span>
             </div>
           ) : (
             <span className="text-caption text-muted-foreground">{tr(locale, "加载中…", "Loading…")}</span>
@@ -489,170 +378,24 @@ export function AgentScreenPanel({
                 {tr(locale, "纯文本画面", "Plain-text screen")}
               </span>
             )}
-            {!isReadOnly && (
-              <button
-                ref={directToggleRef}
-                type="button"
-                data-direct-kbd-toggle=""
-                onClick={onToggleDirectKeyboard}
-                aria-pressed={directKeyboard}
-                className={cx(
-                  DARK_TOOLBAR_BUTTON,
-                  directKeyboard
-                    ? viewportFocused
-                      ? "border-success/60 bg-ok-tint font-medium text-success"
-                      : "border-info/60 bg-info-tint font-medium text-info"
-                    : "border-white/[0.12] bg-white/[0.03] text-muted-foreground hover:border-white/20 hover:bg-white/[0.07] hover:text-foreground",
-                  FOCUS_RING,
-                )}
-                title={tr(
-                  locale,
-                  "开启此开关并聚焦下方终端屏幕，可把按键（字母、数字、Enter/Tab/方向键、Ctrl 组合键）逐键透传给 Herdr 终端，绝不提交文本；带 Shift 的符号与非 ASCII 字符请用文本输入框。按 Esc 或 Shift+Tab 离开",
-                  "Turn this on and focus the terminal screen below to forward keys (letters, digits, Enter/Tab/arrows, Ctrl chords) to the Herdr terminal one key at a time; it never submits text. Use the text composer for shifted symbols and non-ASCII characters. Escape or Shift+Tab leaves",
-                )}
-              >
-                <Keyboard size={12} aria-hidden="true" />
-                {directKeyboard
-                  ? viewportFocused
-                    ? tr(locale, "直接键盘已聚焦", "Direct kbd focused")
-                    : tr(locale, "直接键盘就绪", "Direct kbd ready")
-                  : tr(locale, "直接键盘已关闭", "Direct kbd off")}
-              </button>
-            )}
-            {!isReadOnly && directKeyboard && (
-              <span
-                data-direct-kbd-snapshot-hint=""
-                className={cx(
-                  "inline-flex items-center rounded-md border border-info/40 bg-info-tint px-2 font-mono text-[11px] leading-none whitespace-nowrap text-info",
-                  DARK_TOOLBAR_HEIGHT,
-                )}
-              >
-                {tr(
-                  locale,
-                  "直接键盘使用校验快照",
-                  "Direct kbd uses guarded snapshot",
-                )}
-              </span>
-            )}
           </div>
           <div
             data-screen-toolbar-actions=""
             className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 sm:gap-2"
           >
-            {/* Track 2B: Live @xterm observe stream vs the classic snapshot.
-                Default is Live when a WebSocket exists (AgentsConsoleView).
-                A plain segmented pair (aria-pressed) keeps the screen group
-                as the only role="group" in this panel for the rendered harness. */}
-            <div className={DARK_SEGMENTED_SHELL}>
-              <button
-                type="button"
-                data-observe-mode="live"
-                aria-pressed={observeLive}
-                onClick={() => onObserveModeChange(true)}
-                title={tr(
-                  locale,
-                  "实时：通过只读 WebSocket 观看终端画面，浏览器只回传 ack；按键仍走下方直接键盘/指令框",
-                  "Live: watch the terminal over a read-only WebSocket; the browser only sends acks. Keys still go through Direct Keyboard / the composer below",
-                )}
-                className={cx(
-                  DARK_SEGMENTED_ITEM,
-                  observeLive ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
-                  FOCUS_RING,
-                )}
-              >
-                {tr(locale, "实时", "Live")}
-              </button>
-              <button
-                type="button"
-                data-observe-mode="snapshot"
-                aria-pressed={!observeLive}
-                onClick={() => onObserveModeChange(false)}
-                title={tr(
-                  locale,
-                  "快照：只显示轮询得到的终端画面文本（2 秒刷新），不建立实时连接",
-                  "Snapshot: show polled terminal screen text only (2s refresh) with no live connection",
-                )}
-                className={cx(
-                  DARK_SEGMENTED_ITEM,
-                  !observeLive ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
-                  FOCUS_RING,
-                )}
-              >
-                {tr(locale, "快照", "Snapshot")}
-              </button>
-            </div>
-            <div
-              role="radiogroup"
-              aria-label={tr(locale, "屏幕宽度模式", "Screen width mode")}
-              onKeyDown={handleWidthRadioKeyDown}
-              className={DARK_SEGMENTED_SHELL}
-            >
-              <button
-                ref={(node) => {
-                  widthRadioRefs.current.fit = node;
-                }}
-                type="button"
-                role="radio"
-                data-radio-value="fit"
-                aria-checked={widthMode === "fit"}
-                tabIndex={widthMode === "fit" ? 0 : -1}
-                onClick={() => setWidthMode("fit")}
-                title={tr(
-                  locale,
-                  "适应宽度：在 9.5–12px 间自动选择字号，让最宽的一行完整显示；仍放不下时可横向滚动",
-                  "Fit width: choose a font size between 9.5–12px so the widest line stays intact; scroll horizontally if it still does not fit",
-                )}
-                className={cx(
-                  DARK_SEGMENTED_ITEM,
-                  widthMode === "fit" ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
-                  FOCUS_RING,
-                )}
-              >
-                {tr(locale, "适应", "Fit")}
-              </button>
-              <button
-                ref={(node) => {
-                  widthRadioRefs.current["one-to-one"] = node;
-                }}
-                type="button"
-                role="radio"
-                data-radio-value="one-to-one"
-                aria-checked={widthMode === "one-to-one"}
-                tabIndex={widthMode === "one-to-one" ? 0 : -1}
-                onClick={() => setWidthMode("one-to-one")}
-                title={tr(
-                  locale,
-                  "1:1：固定 12px 原始字号，按终端列数横向滚动查看",
-                  "1:1: fixed 12px native size; scroll horizontally across the terminal columns",
-                )}
-                className={cx(
-                  DARK_SEGMENTED_ITEM,
-                  widthMode === "one-to-one" ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
-                  FOCUS_RING,
-                )}
-              >
-                1:1
-              </button>
-            </div>
-            {attachGateOpen && (effectiveAttach.kind === "fallback" || effectiveAttach.kind === "reconnecting") && (
+            {attachGateOpen && effectiveAttach.kind === "fallback" && effectiveAttach.canRetry && (
               <button
                 type="button"
                 data-attach-retry
                 onClick={handleAttachRetry}
-                disabled={effectiveAttach.kind !== "fallback" || !effectiveAttach.canRetry}
                 title={tr(locale, "重新连接实时屏幕（使用新票据）", "Reconnect the live screen with a fresh ticket")}
                 className={cx(
                   DARK_TOOLBAR_BUTTON,
                   "border-white/[0.14] bg-white/[0.05] text-foreground hover:bg-white/[0.1]",
-                  "disabled:cursor-not-allowed disabled:opacity-50",
                   FOCUS_RING,
                 )}
               >
-                <RefreshCw
-                  size={12}
-                  aria-hidden="true"
-                  className={effectiveAttach.kind === "reconnecting" ? "animate-spin" : undefined}
-                />
+                <RefreshCw size={12} aria-hidden="true" />
                 {tr(locale, "重连", "Retry")}
               </button>
             )}
@@ -690,7 +433,8 @@ export function AgentScreenPanel({
                 <ExternalLink size={12} aria-hidden="true" />
               </a>
             </div>
-            {!observeLive && scopedSnapshotState.kind === "ready" && (
+            {(!attachGateOpen || effectiveAttach.kind === "fallback") &&
+              scopedSnapshotState.kind === "ready" && (
               <span
                 data-snapshot-age=""
                 className={cx(
@@ -703,57 +447,6 @@ export function AgentScreenPanel({
               </span>
             )}
           </div>
-          {!isReadOnly && directKeyboard && (
-            <span
-              id={directKeyboardHintId}
-              className="basis-full font-mono text-micro text-muted-foreground"
-            >
-              {tr(
-                locale,
-                "直接键盘已开启。按 Esc 或 Shift+Tab 离开。",
-                "Direct Keyboard active. Press Escape or Shift+Tab to leave.",
-              )}
-              {directKeyboardSupport === "interrupt_only" && (
-                <span className="text-warning">
-                  {" "}
-                  {tr(
-                    locale,
-                    "纯文本画面看不到当前选中项：按键（含 Enter）一律不发送，仅 Ctrl+C（中断）可用。",
-                    "A plain-text screen cannot show the selection: no key is sent, Enter included; only Ctrl+C (interrupt) works.",
-                  )}
-                </span>
-              )}
-              {directKeyboardSupport === "stale_guard" && (
-                <span className="text-warning">
-                  {" "}
-                  {tr(
-                    locale,
-                    "上一个动作之后的屏幕快照尚未刷新成功：按键暂不发送，仅 Ctrl+C（中断）可用。请等待下一次快照刷新，或点击「刷新」。",
-                    "The screen snapshot after the last action has not been refreshed: no key is sent for now, only Ctrl+C (interrupt) works. Wait for the next snapshot refresh or click Refresh.",
-                  )}
-                </span>
-              )}
-              {directKeyboardSupport === "none" && (
-                <span className="text-warning">
-                  {" "}
-                  {tr(
-                    locale,
-                    "此终端当前不能接收按键。",
-                    "This terminal cannot take keys right now.",
-                  )}
-                </span>
-              )}
-            </span>
-          )}
-          {directKeyNotice !== null && (
-            <span
-              role="status"
-              aria-live="polite"
-              className="basis-full font-mono text-micro text-warning"
-            >
-              {directKeyNotice}
-            </span>
-          )}
         </header>
 
         {/* R2 P1-7: compact inline attach notice strip. The opaque fallback
@@ -812,16 +505,6 @@ export function AgentScreenPanel({
                   </span>
                 )}
               </span>
-              {diagnostic?.suggestSnapshot && (
-                <button
-                  type="button"
-                  data-attach-fallback-snapshot=""
-                  onClick={() => onObserveModeChange(false)}
-                  className={cx("agent-observe-notice-retry", FOCUS_RING)}
-                >
-                  {tr(locale, "切到快照", "Use snapshot")}
-                </button>
-              )}
               <a
                 href={standaloneHref}
                 data-attach-fallback-standalone=""
@@ -830,7 +513,7 @@ export function AgentScreenPanel({
                 <ExternalLink size={11} aria-hidden="true" />
                 {tr(locale, "独立界面打开", "Pop out")}
               </a>
-              {effectiveAttach.canRetry && (
+              {effectiveAttach.kind === "fallback" && effectiveAttach.canRetry && (
                 <button
                   type="button"
                   data-attach-fallback-retry
@@ -838,7 +521,7 @@ export function AgentScreenPanel({
                   className={cx("agent-observe-notice-retry", FOCUS_RING)}
                 >
                   <RefreshCw size={12} />
-                  {tr(locale, "重试", "Retry")}
+                  {tr(locale, "重连", "Retry")}
                 </button>
               )}
             </div>
@@ -846,28 +529,15 @@ export function AgentScreenPanel({
         })()}
 
         <div className="relative min-h-[200px] flex-1 md:min-h-[240px]">
-          {/* Snapshot underlay — and the active Direct Keyboard surface
-              (R2 P1-1/P1-2): while Direct Keyboard is on the xterm layer is
-              unmounted and this guarded snapshot group is the sole screen and
-              the tab/key target. It is always mounted so the snapshot remains
-              visible, uncovered and scrollable whenever the effective live
-              state is not `live`. */}
+          {/* Snapshot underlay: always mounted so the snapshot remains
+              visible, readable, and scrollable underneath while connecting,
+              reconnecting, or when live attach is unavailable/exited. */}
           <div
-            ref={attachViewport}
+            ref={viewportNodeRef}
             data-screen-snapshot=""
             role="group"
             aria-label={tr(locale, "终端屏幕", "Terminal screen")}
-            aria-describedby={
-              directKeyboard && !isReadOnly ? directKeyboardHintId : undefined
-            }
-            tabIndex={directKeyboard && !isReadOnly ? 0 : -1}
-            onFocus={() => onViewportFocusChange(true)}
-            onBlur={handleViewportBlur}
-            onKeyDown={onViewportKeyDown}
-            className={cx(
-              "absolute inset-0 overflow-auto scroll-smooth px-3.5 py-3 font-mono text-[12px] leading-5 text-terminal-foreground outline-none",
-              directKeyboard && viewportFocused && "ring-1 ring-inset ring-ring",
-            )}
+            className="absolute inset-0 overflow-auto scroll-smooth px-3.5 py-3 font-mono text-[12px] leading-5 text-terminal-foreground outline-none"
           >
             {activeSnapshot === null ? (
               <div className="grid h-36 place-items-center text-caption text-faint-foreground">
@@ -940,13 +610,25 @@ export function AgentScreenPanel({
               <AgentObserveViewport
                 key={`${attachScope.address}:${attachScope.generation}`}
                 address={attachScope.address}
-                widthMode={widthMode}
+                interactive={interactiveAttach}
+                controllerRef={attachControllerRef}
                 onStateChange={setAttachState}
                 onTerminalExited={onAttachTerminalExited}
               />
             </div>
           )}
         </div>
+
+        {attachGateOpen &&
+          interactiveAttach &&
+          effectiveAttach.kind !== "fallback" &&
+          (effectiveAttach.kind !== "live" || effectiveAttach.mode !== "observe") && (
+            <QuickKeyBar
+              locale={locale}
+              live={effectiveAttach.kind === "live" && effectiveAttach.mode === "interactive"}
+              controllerRef={attachControllerRef}
+            />
+          )}
 
         {activeSnapshot && activeSnapshot.choices.length > 0 && (
           <div className="shrink-0 border-t border-white/[0.08] bg-white/[0.03] px-3.5 py-2">
@@ -971,8 +653,8 @@ export function AgentScreenPanel({
                       : chords === null
                         ? tr(
                             locale,
-                            "无法从当前选中项推算方向键序列，请在下方「终端按键 / 接管」抽屉中手动发送",
-                            "Cannot derive arrow chords from the current selection; use the Keys drawer below",
+                            "无法从当前选中项推算方向键序列，请直接在终端内操作",
+                            "Cannot derive arrow chords from the current selection; interact directly in the terminal",
                           )
                         : null;
                 return (
