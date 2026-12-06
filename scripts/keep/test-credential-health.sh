@@ -162,6 +162,10 @@ expect_only auth_failure "running relay's 403: auth alert"
 reset; : >"$scratch/home/typesafe.env"; run >/dev/null; expect_only legacy_env "legacy file back"
 reset; printf 'EnvironmentFile=%%h/.config/spawn/typesafe.env\n' >"$scratch/units/x.service"; run >/dev/null
 expect_only legacy_env "a unit names typesafe.env"
+reset; printf '# typesafe.env\n  ; typesafe.env\n' >"$scratch/units/x.service"; run >/dev/null
+[ ! -s "$scratch/alerts" ] && pass "unit comments (#/;) naming typesafe.env: no legacy_env" || fail "comment-only legacy_env"
+reset; printf '# comment\nExecStart=echo typesafe.env\n' >"$scratch/units/x.service"; run >/dev/null
+expect_only legacy_env "non-comment line naming typesafe.env still fires legacy_env"
 reset; printf '[Service]\nEnvironmentFile=/x\nLoadCredential=typesafe.api-key:/run/keep/typesafe.api-key\n' >"$scratch/unit"; run >/dev/null
 expect_only legacy_env "relay unit has an EnvironmentFile"
 reset; printf '[Service]\nExecStart=relay\n' >"$scratch/unit"; run >/dev/null
