@@ -163,21 +163,28 @@ test("the page links the manifest and the manifest names the icon served beside 
   }
 });
 
-test("activate deletes legacy v2 caches and retains v3 caches", async () => {
+test("activate deletes legacy v2/v3 caches and retains current v4 caches", async () => {
   const { handle, activate, caches } = worker();
-  // Seed legacy caches alongside new navigation + asset caches.
+  // Seed legacy and previous-release caches alongside the new navigation +
+  // asset caches the current worker writes under its v4 names.
   caches.set("spawn-shell-v2", new Map([["/", answer("https://spawn.example/old")]]));
   caches.set("spawn-assets-v2", new Map([["https://spawn.example/assets/old.js", answer("old")]]));
-  caches.set("spawn-shell-v3-oldtag", new Map([["/", answer("https://spawn.example/prev")]]));
+  caches.set("spawn-shell-v3", new Map([["/", answer("https://spawn.example/prev")]]));
+  caches.set("spawn-assets-v3", new Map([["https://spawn.example/assets/prev.js", answer("prev")]]));
+  caches.set("spawn-shell-v3-oldtag", new Map([["/", answer("https://spawn.example/prev-tag")]]));
   await handle("/", { mode: "navigate" });
   await handle("/assets/a-new.js");
   assert.ok(caches.has("spawn-shell-v2"));
   assert.ok(caches.has("spawn-assets-v2"));
+  assert.ok(caches.has("spawn-shell-v3"));
+  assert.ok(caches.has("spawn-assets-v3"));
 
   await activate();
   assert.equal(caches.has("spawn-shell-v2"), false);
   assert.equal(caches.has("spawn-assets-v2"), false);
+  assert.equal(caches.has("spawn-shell-v3"), false);
+  assert.equal(caches.has("spawn-assets-v3"), false);
   assert.equal(caches.has("spawn-shell-v3-oldtag"), false);
-  assert.equal(caches.has("spawn-shell-v3"), true);
-  assert.equal(caches.has("spawn-assets-v3"), true);
+  assert.equal(caches.has("spawn-shell-v4"), true);
+  assert.equal(caches.has("spawn-assets-v4"), true);
 });

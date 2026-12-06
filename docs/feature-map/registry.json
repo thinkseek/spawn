@@ -1349,7 +1349,6 @@
         "crates/spawn-cli/src/disk/tests/watch.rs",
         "crates/spawn-cli/src/disk/thresholds.rs",
         "crates/spawn-cli/src/dispatch.rs",
-        "crates/spawn-cli/src/main_merge.rs",
         "crates/spawn-cli/src/managed_sources.rs",
         "crates/spawn-cli/src/push.rs",
         "crates/spawn-cli/src/recover/prompts.rs",
@@ -1919,6 +1918,7 @@
       "parent": "domain-missions-fleet",
       "summary": "Mission/task/resident CLI & PG views, charter & digest dispatch, delivery retry/reissue, stall detection, work-stealing, supervisor, and `spawn verify` (fleet nodes: cap-node-registry).",
       "files": [
+        "crates/spawn-cli/src/agent_jobs.rs",
         "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
         "crates/spawn-cli/src/coord_cli/contracted.rs",
         "crates/spawn-cli/src/coord_cli/dag_cmd.rs",
@@ -2051,6 +2051,7 @@
         "crates/spawn-cli/src/gate/tests/verdicts.rs",
         "crates/spawn-cli/src/gate/unit.rs",
         "crates/spawn-cli/src/integrate.rs",
+        "crates/spawn-cli/src/main_merge.rs",
         "crates/spawn-cli/src/missions.rs",
         "crates/spawn-cli/src/objectives.rs",
         "crates/spawn-cli/src/objectives/project.rs",
@@ -2346,6 +2347,7 @@
       "files": [
         ".github/workflows/docs-check.yml",
         ".github/workflows/lint.yml",
+        "crates/spawn-cli/src/feature_landings.rs",
         "crates/spawn-cli/src/gate/bounded.rs",
         "crates/spawn-cli/src/gate/control.rs",
         "crates/spawn-cli/src/gate/cpu.rs",
@@ -2398,6 +2400,7 @@
         "crates/spawn-cli/src/integrate/verdicts.rs",
         "crates/spawn-cli/src/integrate/warm.rs",
         "crates/spawn-cli/src/integrate/watchdog.rs",
+        "crates/spawn-cli/src/remote_redispatch.rs",
         "crates/spawn-postgres/tests/probe.rs",
         "deploy/gate-env.sh",
         "deploy/gate/pin-manifest.json",
@@ -2833,6 +2836,10 @@
         {
           "kind": "depends_on",
           "target": "cap-git-workspaces"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-storage-lifecycle"
         }
       ],
       "provenance": {
@@ -3149,6 +3156,10 @@
         {
           "kind": "depends_on",
           "target": "cap-storage-lifecycle"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-rsi-integration-gate"
         }
       ],
       "provenance": {
@@ -3599,8 +3610,11 @@
       "parent": "domain-dashboard-web",
       "summary": "Read-only observer API, weak ETag/304 validation, shared board caching, host health memory/storage endpoints, bearer/local-open/CIDR guards, human action endpoints, and the spawn-ipc-v1 server (`serve/ipc`).",
       "files": [
+        "crates/spawn-cli/src/coord_view/mod.rs",
         "crates/spawn-cli/src/dispatch.rs",
         "crates/spawn-cli/src/memory.rs",
+        "crates/spawn-cli/src/nodes/power.rs",
+        "crates/spawn-cli/src/nodes/rollout.rs",
         "crates/spawn-cli/src/serve.rs",
         "crates/spawn-cli/src/serve/agent_queue.rs",
         "crates/spawn-cli/src/serve/agent_status.rs",
@@ -3897,11 +3911,15 @@
         "web/src/components/agents/agentConsoleHelpers.ts",
         "web/src/components/agents/xtermLoader.ts",
         "web/src/components/agents/xtermTheme.ts",
+        "web/src/components/fleet/AgentDetail.tsx",
         "web/src/components/fleet/FleetView.tsx",
         "web/src/components/fleet/MasterComposer.tsx",
         "web/src/components/hardware/HardwareView.tsx",
         "web/src/components/hardware/TelemetryChart.tsx",
+        "web/src/components/missions/MissionActions.tsx",
         "web/src/hardware.ts",
+        "web/src/homeApi.ts",
+        "web/src/homeModel.ts",
         "web/src/main.tsx",
         "web/src/master.ts",
         "web/src/nodes.ts",
@@ -3909,7 +3927,6 @@
         "web/src/pwa/icon.svg",
         "web/src/pwa/manifest.webmanifest",
         "web/src/pwa/sw.js",
-        "web/src/stream.ts",
         "web/src/validated.ts",
         "web/test/agentAttach.test.ts",
         "web/test/agentConsoleHelpers.test.ts",
@@ -4061,6 +4078,7 @@
         "crates/spawn-cli/src/serve/feature_map/specs.rs",
         "crates/spawn-cli/src/serve/feature_map/stages.rs",
         "crates/spawn-cli/src/serve/feature_map/tests/chain_proof_e2e.rs",
+        "crates/spawn-cli/src/serve/feature_map/tests/contract.rs",
         "crates/spawn-cli/src/serve/feature_map/tests/control_plane.rs",
         "crates/spawn-cli/src/serve/feature_map/tests/deploys.rs",
         "crates/spawn-cli/src/serve/feature_map/tests/first_parent.rs",
@@ -4104,7 +4122,9 @@
         "web/src/features-graph/viewport.ts",
         "web/test/features.test.ts",
         "web/test/architectureModel.test.ts",
-        "web/test/featuresGraph.test.ts"
+        "web/test/featureContract.test.ts",
+        "web/test/featuresGraph.test.ts",
+        "web/test/fixtures/feature-contract.json"
       ],
       "relations": [
         {
@@ -4191,6 +4211,8 @@
         "web/src/App.tsx",
         "web/src/api.ts",
         "web/src/beautifulPrimitives.ts",
+        "web/src/build-head.d.ts",
+        "web/src/buildHead.ts",
         "web/src/commands.ts",
         "web/src/components/BeautifulPrimitives.tsx",
         "web/src/components/DeviceAuthModal.tsx",
@@ -4229,6 +4251,7 @@
         "web/src/routePrefetch.ts",
         "web/src/scorecard.ts",
         "web/src/snapshotCache.ts",
+        "web/src/stream.ts",
         "web/src/styles/aui.css",
         "web/src/styles/base.css",
         "web/src/styles/spawn.css",
@@ -4364,10 +4387,13 @@
         "rsi/scenarios/nightly/230.sh",
         "rsi/scenarios/nightly/232.sh",
         "rsi/scenarios/nightly/233.sh",
+        "web/src/appStore.ts",
+        "web/src/components/home/ActionRequired.tsx",
         "web/src/components/scorecard/CoreLines.tsx",
         "web/src/components/home/Home.tsx",
         "web/src/components/home/HomeView.tsx",
         "web/src/coreLines.ts",
+        "web/src/hardware.ts",
         "web/src/home.ts",
         "web/src/keptAnswer.ts",
         "web/src/resources.ts",
@@ -4476,6 +4502,7 @@
         "web/src/missions.ts",
         "web/src/nodes.ts",
         "web/src/ordering.ts",
+        "web/src/rsi.ts",
         "web/test/agentPage.test.ts",
         "web/test/agentStatus.test.ts",
         "web/test/attention.test.ts",
@@ -4698,6 +4725,8 @@
         "rsi/backlog/211.json",
         "rsi/scenarios/nightly/066.sh",
         "rsi/scenarios/nightly/211.sh",
+        "web/src/causalTrace.ts",
+        "web/src/components/causal/CausalChain.tsx",
         "web/src/components/missions/Markdown.tsx",
         "web/src/components/missions/MissionActions.tsx",
         "web/src/components/missions/MissionTimeline.tsx",
@@ -4818,6 +4847,7 @@
         "web/src/components/SessionsView.tsx",
         "web/src/components/Terminal.tsx",
         "web/src/components/Timeline.tsx",
+        "web/src/components/agents/agentConsoleHelpers.ts",
         "web/src/components/timeaxis/Overview.tsx",
         "web/src/components/timeaxis/TimeAxis.tsx",
         "web/src/components/timeaxis/useTimeWindow.ts",
@@ -4918,6 +4948,10 @@
           "kind": "verifies",
           "target": "cap-node-registry",
           "label": "J-UI-04 hardware telemetry and instant switching"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-web-home-core-lines"
         }
       ],
       "provenance": {
@@ -5509,6 +5543,10 @@
         {
           "kind": "depends_on",
           "target": "cap-serve-http-api"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-cli-entrypoint"
         }
       ],
       "provenance": {
@@ -5606,6 +5644,14 @@
         {
           "kind": "depends_on",
           "target": "cap-mission-dispatch"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-cli-entrypoint"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-node-registry"
         }
       ],
       "provenance": {

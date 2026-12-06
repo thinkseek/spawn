@@ -32,6 +32,26 @@ function contrast(): Plugin {
 // can serve them alongside the UI bundle without duplicating source files.
 const PWA_ASSETS = ["sw.js", "manifest.webmanifest", "icon.svg"] as const;
 
+// The commit this bundle is built from, baked into the client so the feature
+// map can compare it with the backend's `server_build_head` and prompt a PWA
+// update when a new backend meets a stale cached shell. `SPAWN_BUILD_HEAD`
+// wins (release builds pass the pinned commit); otherwise ask git; a source
+// tarball without .git yields "" (the mismatch gate then stays inert).
+function resolveBuildHead(): string {
+  const fromEnv = process.env.SPAWN_BUILD_HEAD?.trim();
+  if (fromEnv) return fromEnv;
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+const SPAWN_BUILD_HEAD = resolveBuildHead();
+
 function pwaAssets(): Plugin {
   return {
     name: "spawn-pwa-assets",
@@ -46,6 +66,11 @@ function pwaAssets(): Plugin {
 }
 
 export default defineConfig({
+  // Replaced at bundle time with the build commit (see resolveBuildHead);
+  // web/src/buildHead.ts reads it through the global declaration.
+  define: {
+    __SPAWN_BUILD_HEAD__: JSON.stringify(SPAWN_BUILD_HEAD),
+  },
   plugins: [contrast(), pwaAssets(), react(), tailwindcss()],
   build: {
     rolldownOptions: {

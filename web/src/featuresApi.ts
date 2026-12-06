@@ -7,7 +7,7 @@ import {
   truthUrl,
   type FeatureTruthResponse,
 } from "./featureCoverage.ts";
-import { normalizeFeatureMap, type FeatureMap } from "./features.ts";
+import { normalizeFeatureMap, type FeatureMap, type FeatureMission } from "./features.ts";
 
 /** GET /api/features: every open objective mission's capability map. */
 export async function fetchFeatureMap(signal: AbortSignal): Promise<FeatureMap> {
@@ -40,10 +40,15 @@ export async function fetchOptionalFeatureTruth(
 }
 
 /** The map's read of `/api/features/truth`: the report, or why there is
- * none. An unavailable report is said on the page, never dropped. */
+ * none. An unavailable report is said on the page, never dropped.
+ * `unsupported` means the active mission is a non-code objectives mission
+ * (`truth_supported === false`, e.g. Mission #2 Media): there is no
+ * registry the truth route can read, so no request is made and the view
+ * renders the clean non-code state instead of a 400 `no_features_registry`. */
 export type TruthRead =
   | { kind: "loaded"; truth: FeatureTruthResponse }
-  | { kind: "unavailable"; reason: string };
+  | { kind: "unavailable"; reason: string }
+  | { kind: "unsupported"; reason: string };
 
 /** A {@link TruthRead} slot keyed by the mission it was read for. The
  * Feature map keeps one slot and derives the visible read for the active
@@ -102,4 +107,24 @@ export async function readFeatureTruth(
     if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
     return { kind: "unavailable", reason: cause instanceof Error ? cause.message : String(cause) };
   }
+}
+
+/** Load the truth enrichment for the active mission, honouring the closed
+ *  `truth_supported` contract. A non-code mission (`truth_supported === false`)
+ *  resolves to `unsupported` WITHOUT issuing any `/api/features/truth` request,
+ *  so Mission #2's missing registry never produces the red
+ *  `400 no_features_registry` note. Legacy payloads omit the flag and are
+ *  treated as supported (the normalizer defaults it to true). */
+export async function loadMissionTruth(
+  signal: AbortSignal,
+  mission: Pick<FeatureMission, "id" | "truth_supported"> | null,
+  read: typeof readFeatureTruth = readFeatureTruth,
+): Promise<TruthRead> {
+  if (mission && mission.truth_supported === false) {
+    return {
+      kind: "unsupported",
+      reason: "mission has no code feature registry (truth_supported=false)",
+    };
+  }
+  return read(signal, mission?.id ?? null);
 }

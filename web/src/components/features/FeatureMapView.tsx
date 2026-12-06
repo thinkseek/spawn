@@ -1,4 +1,4 @@
-import { ArrowUpRight, FileSearch, GitBranch, Layers, LayoutGrid, Network, OctagonAlert, UserRoundX } from "lucide-react";
+import { ArrowUpRight, FileSearch, GitBranch, Layers, LayoutGrid, Network, OctagonAlert, RefreshCw, UserRoundX, X } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
@@ -30,11 +30,16 @@ import {
   keyedTruthForMission,
   peekFeatureMap,
   peekFeatureTruth,
-  readFeatureTruth,
+  loadMissionTruth,
   visibleTruthRead,
   type KeyedTruthRead,
   type TruthRead,
 } from "../../featuresApi";
+import {
+  CLIENT_BUILD_HEAD,
+  buildUpdateDecision,
+  requestServiceWorkerUpdate,
+} from "../../buildHead";
 import type {
   FeatureMindMapTree,
   FileIndex,
@@ -101,6 +106,11 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   // mission id is known, so a switch to an uncached mission clears the
   // previous mission's banner/report while the new read is in flight.
   const [truthKeyed, setTruthKeyed] = useState<KeyedTruthRead>(EMPTY_KEYED_TRUTH);
+  // A backend build head newer than the bundle this page runs: show a clear
+  // update notice and ask the service worker to refresh its shell.
+  const [buildUpdate, setBuildUpdate] = useState<{ serverHead: string; clientHead: string } | null>(
+    null,
+  );
   const [mindMapFullscreen, setMindMapFullscreen] = useState(false);
   // The list's layer: all, or one of iterating / stable / pending. The four
   // evidence columns stay; this only narrows which capabilities they show.
@@ -121,13 +131,44 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   // Non-blocking read-only enrichment from `/api/features/truth`: the map
   // renders without it, and the header says when it is missing or vacuous.
   const missionId = mission?.id ?? null;
+  // Closed contract flag: false only for non-code objectives missions
+  // (Mission #2 Media). Legacy payloads omit the field and normalize to true.
+  const truthSupported = mission?.truth_supported !== false;
   // Only the slot keyed to the active mission is visible; a slot left over
   // from the previous mission compares unequal and reads as null, clearing
   // the stale banner and every truth panel on the switch render itself.
   const truthRead = visibleTruthRead(truthKeyed, missionId);
   const truthData = truthRead?.kind === "loaded" ? truthRead.truth : null;
+
+  // Version awareness: when the backend build head differs from the head
+  // baked into this bundle (both non-empty), refresh the service worker and
+  // show a clear reload notice instead of mixing a new API with stale cached
+  // PWA JavaScript.
+  const serverBuildHead = data?.server_build_head ?? null;
+  useEffect(() => {
+    const decision = buildUpdateDecision(serverBuildHead, CLIENT_BUILD_HEAD);
+    if (decision.kind !== "update-available") {
+      setBuildUpdate(null);
+      return;
+    }
+    setBuildUpdate({ serverHead: decision.serverHead, clientHead: decision.clientHead });
+    requestServiceWorkerUpdate();
+  }, [serverBuildHead]);
+
   useEffect(() => {
     const controller = new AbortController();
+    // Non-code missions have no code feature registry: key the slot to an
+    // explicit unsupported read and issue NO truth request, so Mission #2's
+    // missing registry never paints the red 400 no_features_registry note.
+    if (!truthSupported) {
+      setTruthKeyed(
+        keyedTruthForMission(missionId, {
+          kind: "unsupported",
+          reason: "mission has no code feature registry",
+        }),
+      );
+      return () => controller.abort();
+    }
     // The last read for this mission shows while it is read again. #378's
     // peek cache seeds the keyed slot with a loaded TruthRead; with no cache
     // the slot is re-keyed to this mission carrying no read yet, so the
@@ -140,8 +181,15 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
       ),
     );
     // An abort (mission changed, view left) is no failure: swallow it so it
-    // never surfaces as an unhandled rejection.
-    readFeatureTruth(controller.signal, missionId).then(
+    // never surfaces as an unhandled rejection. The supported branch above
+    // guarantees truth_supported is true; pass the captured mission contract
+    // (null before the first map read -> the page-wide truth URL) without
+    // adding `mission` to the deps, so the effect does not re-run on every
+    // 15s map poll (new mission object identity).
+    loadMissionTruth(
+      controller.signal,
+      mission ? { id: mission.id, truth_supported: mission.truth_supported } : null,
+    ).then(
       (next) => {
         if (!controller.signal.aborted) {
           setTruthKeyed(keyedTruthForMission(missionId, next));
@@ -150,7 +198,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
       () => {},
     );
     return () => controller.abort();
-  }, [missionId]);
+  }, [missionId, truthSupported]);
 
   const tree = useMemo(
     () => (mission ? buildFeatureMindMapTree(mission, { groupingMode }) : null),
@@ -232,6 +280,47 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
+      {buildUpdate && (
+        <div
+          role="status"
+          data-testid="build-update-notice"
+          data-server-head={buildUpdate.serverHead}
+          data-client-head={buildUpdate.clientHead}
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-warning/30 bg-warning/10 px-4 py-2 text-caption text-foreground"
+        >
+          <RefreshCw size={14} className="shrink-0 text-warning" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            {tr(
+              locale,
+              `后端已更新到 ${buildUpdate.serverHead.slice(0, 8)}，当前缓存界面为 ${buildUpdate.clientHead.slice(0, 8)}：刷新以加载新版界面。`,
+              `The backend is running build ${buildUpdate.serverHead.slice(0, 8)} while this cached shell is ${buildUpdate.clientHead.slice(0, 8)}: reload to load the new UI.`,
+            )}
+          </span>
+          <button
+            type="button"
+            data-testid="build-update-reload"
+            onClick={() => window.location.reload()}
+            className={cx(
+              "rounded-control bg-primary px-2.5 py-1 text-caption font-medium text-primary-foreground hover:opacity-90",
+              FOCUS_RING,
+            )}
+          >
+            {tr(locale, "立即刷新", "Reload now")}
+          </button>
+          <button
+            type="button"
+            data-testid="build-update-dismiss"
+            onClick={() => setBuildUpdate(null)}
+            aria-label={tr(locale, "关闭更新提示", "Dismiss update notice")}
+            className={cx(
+              "rounded-control px-2 py-1 text-caption text-muted-foreground hover:bg-muted",
+              FOCUS_RING,
+            )}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+      )}
       <PageHeader
         repeatsNav
         title={
@@ -961,11 +1050,29 @@ function OwnerLine({
 }
 
 /** The header's word on the dependency checks behind the map: shown only
- * when there is no report to stand on (the read failed) or the report
- * checked nothing (zero code units analysed). */
+ *  when there is no report to stand on (the read failed), the report
+ *  checked nothing (zero code units analysed), or the active mission is a
+ *  non-code objectives mission with no registry to check. */
 function TruthNote({ read }: { read: TruthRead | null }) {
   const { locale } = useLocale();
   if (read === null) return null;
+  if (read.kind === "unsupported") {
+    const text = tr(
+      locale,
+      "非代码任务：未配置代码特性注册表，依赖校验不适用",
+      "Non-code mission: no code feature registry configured; dependency checks do not apply",
+    );
+    return (
+      <span
+        data-testid="feature-truth-note"
+        data-truth="unsupported"
+        title={text}
+        className="max-w-[22rem] truncate rounded-chip bg-muted px-2 py-0.5 text-micro text-muted-foreground"
+      >
+        {text}
+      </span>
+    );
+  }
   const text =
     read.kind === "unavailable"
       ? tr(locale, `依赖校验不可用：${read.reason}`, `Dependency checks unavailable: ${read.reason}`)
