@@ -3,7 +3,7 @@
 //! `POST /node/v1/jobs/<job_id>/checkpoint`).
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use spawn_cas::{
@@ -314,10 +314,21 @@ impl StagingBudget {
     }
 
     /// Moves a successfully written reservation's pending slice into the
-    /// committed-digest map. The global and per-job byte totals are unchanged:
-    /// the bytes stay charged until the checkpoint that pins this digest's
-    /// closure calls [`StagingBudget::retire_digests`]. Generation-guarded like
-    /// [`StagingBudget::release`].
+    /// committed-digest map. The newly committed bytes stay charged until the
+    /// checkpoint that pins this digest's closure calls
+    /// [`StagingBudget::retire_digests`].
+    ///
+    /// Replacement refund semantics (PR#399 R7 P1-3, issue #468): committing
+    /// under a digest that already has a committed charge — a repair PUT of a
+    /// corrupted on-disk object that reserves a fresh slice for the same bytes
+    /// and commits it under the SAME digest key — supersedes the previous
+    /// `committed_staged` entry. The superseded byte charge is refunded from
+    /// `entry.bytes` inside the job entry and from `state.total` after the
+    /// entry borrow ends, so the job is charged exactly once for the live
+    /// object and a later retirement cannot leak the stale `prev` in the global
+    /// total. A first commit (no prior charge) leaves both totals unchanged:
+    /// the pending slice was already counted at reserve time and is merely
+    /// relabelled committed. Generation-guarded like [`StagingBudget::release`].
     pub fn commit_reservation(&self, reservation: &StagingReservation, digest: Digest) {
         let mut state = self.lock();
         // PR#399 R7 P1-3: a repair PUT of a corrupted on-disk object reserves a
@@ -910,8 +921,12 @@ pub(crate) const JOB_GRANT_TTL_MS: u64 = 600_000;
 /// Maximum number of tracked `(job, lease_epoch)` grants; past it the
 /// least-recently-touched grant is evicted.
 pub(crate) const MAX_TRACKED_JOBS: usize = 1_024;
-/// Maximum number of cached root closures; the cache is cleared wholesale
-/// at the cap (Arc-shared sets held by in-flight views stay alive).
+/// Maximum number of cached root closures. At the cap the single
+/// least-recently-used root is evicted incrementally (issue #468) instead of
+/// clearing the whole cache; Arc-shared sets held by in-flight views stay alive
+/// until those views drop. A structural write/checkpoint still clears the
+/// cache wholesale because structural envelopes change how roots are
+/// interpreted (see [`JobGrants::invalidate_closure`]).
 pub(crate) const MAX_CACHED_ROOTS: usize = 2_048;
 /// A closure larger than this many digests is expanded for the current view
 /// but never cached.
@@ -983,6 +998,90 @@ impl JobGrantView {
     }
 }
 
+/// The bounded root-closure cache with incremental LRU eviction (issue #468).
+///
+/// `entries` maps a root digest to its Arc-shared expanded closure; `order`
+/// lists roots most-recently-used LAST (its front is the LRU victim). A cache
+/// hit touches the root to the MRU end; an insertion at [`MAX_CACHED_ROOTS`]
+/// evicts exactly the front entry (one root) rather than clearing every cached
+/// expansion, so a high-concurrency fleet no longer pays a full re-expansion
+/// storm at the cap. Targeted invalidation (`retain_containing`) and the
+/// structural `clear` keep the correctness rules of [`JobGrants`].
+#[derive(Debug, Default)]
+struct ClosureCache {
+    entries: HashMap<Digest, Arc<HashSet<Digest>>>,
+    order: VecDeque<Digest>,
+}
+
+impl ClosureCache {
+    /// Return the cached closure for `root` and mark it most-recently-used.
+    fn get(&mut self, root: &Digest) -> Option<Arc<HashSet<Digest>>> {
+        let arc = self.entries.get(root).cloned()?;
+        self.touch(root);
+        Some(arc)
+    }
+
+    /// Insert `root`'s expanded closure, evicting the LRU entry one at a time
+    /// until there is room at the cap. An existing root is replaced and
+    /// refreshed to the MRU end.
+    fn insert(&mut self, root: Digest, arc: Arc<HashSet<Digest>>) {
+        if self.entries.contains_key(&root) {
+            self.entries.insert(root.clone(), arc);
+            self.touch(&root);
+            return;
+        }
+        while self.entries.len() >= MAX_CACHED_ROOTS {
+            let Some(lru) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&lru);
+        }
+        self.entries.insert(root.clone(), arc);
+        self.order.push_back(root);
+    }
+
+    /// Move `root` to the MRU end of the recency order (no-op when absent).
+    fn touch(&mut self, root: &Digest) {
+        if let Some(position) = self.order.iter().position(|existing| existing == root) {
+            self.order.remove(position);
+        }
+        self.order.push_back(root.clone());
+    }
+
+    /// Targeted invalidation for a non-structural write: drop entries keyed by
+    /// `digest` itself or whose expanded set contains `digest` (the new object
+    /// may complete another root's graph), then drop any recency entries whose
+    /// map entry was removed.
+    fn retain_containing(&mut self, digest: &Digest) {
+        self.entries
+            .retain(|root, set| root != digest && !set.contains(digest));
+        self.order.retain(|root| self.entries.contains_key(root));
+    }
+
+    /// Drop every cached closure and its recency order (structural write or a
+    /// committed checkpoint whose fresh lineage must re-expand from disk).
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    /// Number of cached roots (test/observability assertions).
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, root: &Digest) -> bool {
+        self.entries.contains_key(root)
+    }
+}
+
 /// Process-local job-scoped CAS authorization state for the gateway.
 ///
 /// The ledger is the authority for *roots* (`spawn_node_gw_cas_auth` returns
@@ -996,8 +1095,8 @@ pub(crate) struct JobGrants {
     /// `(job_id, lease_epoch)` -> grant.
     jobs: Mutex<HashMap<(String, u64), JobGrant>>,
     /// Root digest -> fully expanded reachable digest set (Arc-shared with
-    /// the views built from it).
-    closures: Mutex<HashMap<Digest, Arc<HashSet<Digest>>>>,
+    /// the views built from it), bounded by incremental LRU eviction.
+    closures: Mutex<ClosureCache>,
 }
 
 impl JobGrants {
@@ -1009,7 +1108,7 @@ impl JobGrants {
         self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_closures(&self) -> std::sync::MutexGuard<'_, HashMap<Digest, Arc<HashSet<Digest>>>> {
+    fn lock_closures(&self) -> std::sync::MutexGuard<'_, ClosureCache> {
         self.closures.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1318,7 +1417,7 @@ impl JobGrants {
             closures.clear();
             return;
         }
-        closures.retain(|root, set| root != digest && !set.contains(digest));
+        closures.retain_containing(digest);
     }
 
     /// Drops the exact `(job_id, lease_epoch)` grant, but only when the grant
@@ -1346,12 +1445,13 @@ impl JobGrants {
     /// Returns the Arc-shared cached closure expansion of `root`, expanding
     /// and caching on miss. `None` means the closure could not be fully
     /// proven; callers deny the unprovable subtree. Oversized closures are
-    /// returned but not cached; the root cache clears at its entry cap.
+    /// returned but not cached; the root cache enforces its entry cap with
+    /// incremental LRU eviction (issue #468).
     fn closure_arc(&self, cas: &Store, root: &Digest) -> Option<Arc<HashSet<Digest>>> {
         {
-            let closures = self.lock_closures();
+            let mut closures = self.lock_closures();
             if let Some(cached) = closures.get(root) {
-                return Some(Arc::clone(cached));
+                return Some(cached);
             }
         }
         let expanded = expand_root_closure(cas, root).ok()?;
@@ -1360,9 +1460,6 @@ impl JobGrants {
             return Some(arc);
         }
         let mut closures = self.lock_closures();
-        if closures.len() >= MAX_CACHED_ROOTS {
-            closures.clear();
-        }
         closures.insert(root.clone(), Arc::clone(&arc));
         Some(arc)
     }
@@ -3194,6 +3291,82 @@ mod staging_budget_tests {
         assert!(grants.lock_closures().is_empty());
         drop(cas);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #468: the root-closure cache enforces [`MAX_CACHED_ROOTS`] with
+    /// incremental LRU eviction — at the cap each new root evicts exactly the
+    /// least-recently-used entry, never a wholesale `clear()`. A cache hit
+    /// refreshes recency so a hot root survives overflow; targeted
+    /// invalidation and structural clear keep their semantics.
+    #[test]
+    fn closure_cache_evicts_lru_incrementally_instead_of_clearing() {
+        let mut cache = ClosureCache::default();
+        let root = |i: usize| sha256_of(format!("closure-lru-root-{i}").as_bytes());
+        let singleton = |d: &Digest| Arc::new(HashSet::from([d.clone()]));
+
+        // Fill exactly to the cap.
+        for i in 0..MAX_CACHED_ROOTS {
+            cache.insert(root(i), singleton(&root(i)));
+        }
+        assert_eq!(cache.len(), MAX_CACHED_ROOTS);
+
+        // Touch the oldest root (index 0): it becomes MRU and must survive.
+        assert!(cache.get(&root(0)).is_some());
+        // A hit returns the same Arc-shared set.
+        let hit = cache.get(&root(0)).expect("cached root");
+        assert!(hit.contains(&root(0)));
+
+        // Two new roots: each insertion evicts one LRU victim (index 1 then 2,
+        // since index 0 was just touched). The cache stays bounded at the cap
+        // rather than being emptied and refilled.
+        cache.insert(root(MAX_CACHED_ROOTS), singleton(&root(MAX_CACHED_ROOTS)));
+        cache.insert(
+            root(MAX_CACHED_ROOTS + 1),
+            singleton(&root(MAX_CACHED_ROOTS + 1)),
+        );
+        assert_eq!(cache.len(), MAX_CACHED_ROOTS);
+        assert!(
+            !cache.contains_key(&root(1)),
+            "the first LRU victim is root 1"
+        );
+        assert!(
+            !cache.contains_key(&root(2)),
+            "the next LRU victim is root 2"
+        );
+        assert!(
+            cache.contains_key(&root(0)),
+            "the touched root is protected"
+        );
+        assert!(cache.contains_key(&root(100)), "a middle root survives");
+        assert!(cache.contains_key(&root(MAX_CACHED_ROOTS)));
+        assert!(cache.contains_key(&root(MAX_CACHED_ROOTS + 1)));
+
+        // Replacing an existing root refreshes it and keeps the count bounded.
+        cache.insert(root(100), singleton(&root(100)));
+        assert_eq!(cache.len(), MAX_CACHED_ROOTS);
+        assert!(cache.contains_key(&root(100)));
+
+        // Targeted non-structural invalidation removes exactly the entries
+        // keyed by the named digest or containing it.
+        let contained = sha256_of(b"closure-lru-contained-blob");
+        let mut big = HashSet::new();
+        big.insert(contained.clone());
+        big.insert(root(7));
+        cache.insert(root(777), Arc::new(big));
+        cache.retain_containing(&contained);
+        assert!(
+            !cache.contains_key(&root(777)),
+            "the containing root is evicted"
+        );
+        assert!(
+            cache.contains_key(&root(0)),
+            "unrelated roots survive targeted invalidation"
+        );
+
+        // Structural clear empties both the map and the recency order.
+        cache.clear();
+        assert!(cache.is_empty());
+        assert!(!cache.contains_key(&root(0)));
     }
 
     /// PR#399 R6 P1-6: a lineage ancestor that has neither a snapshot/commit

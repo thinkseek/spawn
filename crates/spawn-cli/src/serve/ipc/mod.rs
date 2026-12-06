@@ -62,6 +62,8 @@ pub(crate) const ENV_READS_POOL: &str = "SPAWN_SERVE_READS_POOL";
 pub(crate) const ENV_WRITES_POOL: &str = "SPAWN_SERVE_WRITES_POOL";
 pub(crate) const ENV_NODE_POOL: &str = "SPAWN_SERVE_NODE_POOL";
 pub(crate) const ENV_EVENTS_POOL: &str = "SPAWN_SERVE_EVENTS_POOL";
+/// Issue #553: bounded wait for a free pooled connection, in milliseconds.
+pub(crate) const ENV_POOL_WAIT_MS: &str = "SPAWN_SERVE_POOL_WAIT_MS";
 pub(crate) const POOL_BUSY_PREFIX: &str = "busy: ";
 
 pub(crate) const READS_POOL_SIZE: usize = 6;
@@ -69,6 +71,10 @@ pub(crate) const WRITES_POOL_SIZE: usize = 2;
 pub(crate) const NODE_POOL_SIZE: usize = 6;
 pub(crate) const EVENTS_POOL_SIZE: usize = 2;
 pub(crate) const DEFAULT_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest accepted acquire wait: 10 minutes. Beyond that an operator almost
+/// certainly mis-set the value; fail closed at startup rather than park
+/// requests for many minutes.
+pub(crate) const MAX_POOL_WAIT_MS: u64 = 600_000;
 
 const IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -100,14 +106,16 @@ impl Default for PoolConfig {
 
 impl PoolConfig {
     /// Parse `SPAWN_SERVE_{READS,WRITES,NODE,EVENTS}_POOL` fail-closed:
-    /// any set value must parse cleanly as an integer `>= 1`.
+    /// any set value must parse cleanly as an integer `>= 1`. The acquire
+    /// wait is `SPAWN_SERVE_POOL_WAIT_MS` (whole milliseconds in
+    /// `1..=MAX_POOL_WAIT_MS`), defaulting to [`DEFAULT_POOL_WAIT_TIMEOUT`].
     pub(crate) fn from_env(env: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         Ok(Self {
             reads: parse_pool_size(&env, ENV_READS_POOL, READS_POOL_SIZE)?,
             writes: parse_pool_size(&env, ENV_WRITES_POOL, WRITES_POOL_SIZE)?,
             node: parse_pool_size(&env, ENV_NODE_POOL, NODE_POOL_SIZE)?,
             events: parse_pool_size(&env, ENV_EVENTS_POOL, EVENTS_POOL_SIZE)?,
-            wait_timeout: DEFAULT_POOL_WAIT_TIMEOUT,
+            wait_timeout: parse_pool_wait_ms(&env)?,
         })
     }
 
@@ -129,6 +137,24 @@ fn parse_pool_size(
         .ok()
         .filter(|value| *value >= 1)
         .ok_or_else(|| format!("{name}={raw:?} must be an integer >= 1"))
+}
+
+/// Parse `SPAWN_SERVE_POOL_WAIT_MS`: unset/empty keeps the 10 s default; a
+/// set value must be a whole number of milliseconds in `1..=MAX_POOL_WAIT_MS`
+/// (so `0`, negatives, non-integers and absurd values fail closed at start).
+fn parse_pool_wait_ms(env: &impl Fn(&str) -> Option<String>) -> Result<Duration, String> {
+    let Some(raw) = env(ENV_POOL_WAIT_MS) else {
+        return Ok(DEFAULT_POOL_WAIT_TIMEOUT);
+    };
+    let ms = raw
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|value| (1..=MAX_POOL_WAIT_MS).contains(value))
+        .ok_or_else(|| {
+            format!("{ENV_POOL_WAIT_MS}={raw:?} must be a whole number of milliseconds from 1 to {MAX_POOL_WAIT_MS}")
+        })?;
+    Ok(Duration::from_millis(ms))
 }
 
 /// Scoped role URLs derived once at startup; owner `SPAWN_DATABASE_URL` is

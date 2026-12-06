@@ -7,7 +7,12 @@
 //!   `SPAWN_SERVE_SSE_SLOTS` (default [`SSE_SLOTS`], at most
 //!   [`MAX_SSE_SLOTS`]) and `SPAWN_SERVE_STREAMS_PER_PEER` (default
 //!   [`STREAMS_PER_PEER`], at most the slots). A stream reads them as it
-//!   takes a slot; one that holds a slot keeps it.
+//!   takes a slot; one that holds a slot keeps it. The startup cap is also
+//!   accepted under the issue-#552 canonical name [`SSE_MAX_SLOTS_ENV`]
+//!   (`SPAWN_SSE_MAX_SLOTS`), read through the config boundary; it takes
+//!   precedence over the reload-file alias `SPAWN_SERVE_SSE_SLOTS`, and the
+//!   same single resolver serves the start and every reload so a SIGHUP can
+//!   never revert a cap the process started with.
 //! - What it may not change ([`IMMUTABLE`]): the database URLs, the
 //!   address and socket, the token and who reads without it, the pools'
 //!   sizes, the web and feature-map files, the health-check socket and the
@@ -61,6 +66,16 @@ const IMMUTABLE: [&str; 18] = [
 /// The most stream slots the start or a reload sets.
 const MAX_SSE_SLOTS: usize = 4096;
 
+/// Issue #552 canonical startup cap for concurrent `/api/stream` streams.
+/// Read only through the config boundary (`crate::config::env_value`); the
+/// value is the per-process admission ceiling, and the 65th concurrent stream
+/// past it gets the fixed `503 busy` contract.
+pub(super) const SSE_MAX_SLOTS_ENV: &str = "SPAWN_SSE_MAX_SLOTS";
+/// The SIGHUP-reload file key and the backward-compatible alias for
+/// [`SSE_MAX_SLOTS_ENV`]. Kept as the journaled reload key and the name the
+/// unit's `EnvironmentFile` has historically used.
+const SSE_SLOTS_ENV: &str = "SPAWN_SERVE_SSE_SLOTS";
+
 /// A setting's value by name; `None` for one unset or empty.
 type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 
@@ -75,7 +90,7 @@ impl StreamLimits {
     /// The limits `lookup` sets, each its default when unset. An error
     /// names the key and its rule, never the value.
     pub(super) fn from_lookup(lookup: Lookup<'_>) -> Result<Self, String> {
-        let slots = whole(lookup, "SPAWN_SERVE_SSE_SLOTS", SSE_SLOTS, MAX_SSE_SLOTS)?;
+        let slots = slots_from_lookup(lookup)?;
         let per_peer = whole(
             lookup,
             "SPAWN_SERVE_STREAMS_PER_PEER",
@@ -100,16 +115,35 @@ impl StreamLimits {
     }
 }
 
-/// `key`'s whole number from 1 to `max`; `default` when unset.
-fn whole(lookup: Lookup<'_>, key: &str, default: usize, max: usize) -> Result<usize, String> {
-    let Some(text) = lookup(key) else {
-        return Ok(default);
-    };
+/// Resolve the global stream-slot cap: the issue-#552 canonical name
+/// [`SSE_MAX_SLOTS_ENV`] wins when set; otherwise the reload alias
+/// [`SSE_SLOTS_ENV`]; otherwise the built-in [`SSE_SLOTS`] default. Every set
+/// value is validated by [`bounded_whole`], so `0`, negative numbers (the
+/// unsigned parse rejects the sign), whitespace-only or absurd values fail the
+/// start/reload closed with the key and its rule.
+fn slots_from_lookup(lookup: Lookup<'_>) -> Result<usize, String> {
+    if let Some(text) = lookup(SSE_MAX_SLOTS_ENV) {
+        return bounded_whole(&text, SSE_MAX_SLOTS_ENV, MAX_SSE_SLOTS);
+    }
+    whole(lookup, SSE_SLOTS_ENV, SSE_SLOTS, MAX_SSE_SLOTS)
+}
+
+/// `text` as a whole number in `1..=max`; an error names `key` and the rule,
+/// never the supplied value.
+fn bounded_whole(text: &str, key: &str, max: usize) -> Result<usize, String> {
     text.trim()
         .parse::<usize>()
         .ok()
         .filter(|value| (1..=max).contains(value))
         .ok_or_else(|| format!("{key} must be a whole number from 1 to {max}"))
+}
+
+/// `key`'s whole number from 1 to `max`; `default` when unset.
+fn whole(lookup: Lookup<'_>, key: &str, default: usize, max: usize) -> Result<usize, String> {
+    let Some(text) = lookup(key) else {
+        return Ok(default);
+    };
+    bounded_whole(&text, key, max)
 }
 
 /// The settings a reload may not change, as they were at start: a SHA-256

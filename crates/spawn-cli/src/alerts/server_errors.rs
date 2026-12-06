@@ -365,6 +365,10 @@ pub(super) struct SpoolRead {
     pub(super) lines: Vec<String>,
     /// Whether more bytes remain beyond the read limit.
     pub(super) truncated: bool,
+    /// Non-fatal diagnostics for best-effort sidecar reads (e.g. an
+    /// unreadable `<spool>.1` rotation backup). The active spool ingestion
+    /// always proceeds; the caller surfaces these once per pass as loop lines.
+    pub(super) warnings: Vec<String>,
 }
 
 /// Keep at most `max` Unicode characters of `text`.
@@ -405,6 +409,9 @@ pub(super) fn read_spool_appended(
 
     let mut chunks: Vec<Vec<u8>> = Vec::new();
     let mut truncated = false;
+    // Non-fatal sidecar-read diagnostics surfaced to the loop log (e.g. an
+    // unreadable `<spool>.1` rotation backup); the active spool read proceeds.
+    let mut warnings: Vec<String> = Vec::new();
 
     if !watch.seated {
         // R3 P1#2: a fresh cursor (monitor cold start / first read) seats on
@@ -423,28 +430,57 @@ pub(super) fn read_spool_appended(
         // race then drains the old generation from `.1` and seats on the
         // new active); if they stay aliased (persistent hardlink/same
         // file), skip the backup and fold the active generation only.
+        //
+        // Issue #465: an unreadable `<spool>.1` (e.g. manually mismatched
+        // permissions -> EACCES, or an unreadable fd) is a NON-fatal warning:
+        // the active spool ingestion must never be blocked by the rotation
+        // backup. Identity is compared from fstat BEFORE reading the backup
+        // bytes so an aliased generation is never read twice.
         let backup = server_error::backup_path(path);
         let mut cold_backup: Option<Vec<u8>> = None;
         for attempt in 0..3u32 {
             let backup_file = match File::open(&backup) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(error) => return Err(error.to_string()),
+                Err(error) => {
+                    warnings.push(format!(
+                        "alerts: rotation backup {} is unreadable ({error}); draining the active \
+                         spool only",
+                        backup.display()
+                    ));
+                    break;
+                }
             };
-            let backup_meta = backup_file.metadata().map_err(|error| error.to_string())?;
+            let backup_meta = match backup_file.metadata() {
+                Ok(meta) => meta,
+                Err(error) => {
+                    warnings.push(format!(
+                        "alerts: rotation backup {} fstat failed ({error}); draining the active \
+                         spool only",
+                        backup.display()
+                    ));
+                    break;
+                }
+            };
             let backup_dev = backup_meta.dev();
             let backup_ino = backup_meta.ino();
             let backup_len = backup_meta.len();
-            let mut cold = Vec::new();
-            backup_file
-                .take(SPOOL_READ_LIMIT)
-                .read_to_end(&mut cold)
-                .map_err(|error| error.to_string())?;
-            if (cold.len() as u64) < backup_len {
-                truncated = true;
-            }
             if (backup_dev, backup_ino) != (active_dev, active_ino) {
-                // Distinct generations: `.1` is the previous generation.
+                // Distinct generations: `.1` is the previous generation. Read
+                // its bounded prefix; a read failure degrades to a warning
+                // rather than blocking the active generation.
+                let mut cold = Vec::new();
+                if let Err(error) = backup_file.take(SPOOL_READ_LIMIT).read_to_end(&mut cold) {
+                    warnings.push(format!(
+                        "alerts: rotation backup {} read failed ({error}); draining the active \
+                         spool only",
+                        backup.display()
+                    ));
+                    break;
+                }
+                if (cold.len() as u64) < backup_len {
+                    truncated = true;
+                }
                 cold_backup = Some(cold);
                 break;
             }
@@ -519,7 +555,18 @@ pub(super) fn read_spool_appended(
     }
 
     if !rotated && active_len == watch.offset && chunks.is_empty() {
-        return Ok(None);
+        return if warnings.is_empty() {
+            Ok(None)
+        } else {
+            // A best-effort sidecar warning (e.g. an unreadable `.1`) must
+            // still reach the loop log even when the active spool has no new
+            // bytes this pass.
+            Ok(Some(SpoolRead {
+                lines: Vec::new(),
+                truncated,
+                warnings,
+            }))
+        };
     }
 
     // Read the active generation from the cursor (or from zero after a
@@ -569,7 +616,11 @@ pub(super) fn read_spool_appended(
         // next newline rather than growing memory without bound.
         watch.carry.clear();
     }
-    Ok(Some(SpoolRead { lines, truncated }))
+    Ok(Some(SpoolRead {
+        lines,
+        truncated,
+        warnings,
+    }))
 }
 
 impl Monitor {
@@ -595,6 +646,9 @@ impl Monitor {
                     let reconcile = self.server_error_watch.first_read;
                     self.server_error_watch.first_read = false;
                     self.fold_server_lines(&read.lines, reconcile);
+                    // Best-effort sidecar warnings (e.g. an unreadable `.1`)
+                    // are logged but never block active-spool ingestion.
+                    lines.extend(read.warnings);
                     if read.truncated {
                         lines.push(format!(
                             "alerts: {} grew more than the step reads at once; the rest is read next time",
@@ -738,8 +792,10 @@ impl Monitor {
     /// Pick a retained episode to merge a bound-pressure record into: the
     /// routed shape's current mapping (its latest episode, including a
     /// quiet-split predecessor), then this service's overflow bucket, then
-    /// the newest episode of the same service. Returns `None` only when no
-    /// episode is retained for the service.
+    /// the newest episode of the same service, and finally — the issue #465
+    /// cross-service fallback — the newest retained episode of ANY service
+    /// when a brand-new service arrives at global saturation. Returns `None`
+    /// only when no episode is retained at all.
     fn coalesce_retained_episode(&self, routed: &(String, String)) -> Option<String> {
         if let Some(key) = self.server_shape_current.get(routed)
             && self.server_episodes.contains_key(key)
@@ -752,9 +808,19 @@ impl Monitor {
         {
             return Some(key.clone());
         }
-        self.server_episodes
+        if let Some(key) = self
+            .server_episodes
             .iter()
             .filter(|(_, episode)| episode.service.slug() == routed.0.as_str())
+            .max_by_key(|(_, episode)| episode.last_at_ms)
+            .map(|(key, _)| key.clone())
+        {
+            return Some(key);
+        }
+        // Cross-service fallback: keep the global hard cap strict even when
+        // the saturated shape belongs to a service with no retained episode.
+        self.server_episodes
+            .iter()
             .max_by_key(|(_, episode)| episode.last_at_ms)
             .map(|(key, _)| key.clone())
     }
@@ -975,6 +1041,13 @@ impl Monitor {
                 .and_modify(|existing| *existing = (*existing).max(watermark))
                 .or_insert(watermark);
             if row["state"].as_str().unwrap_or("open") == "open" {
+                // The seed mirrors the store's authoritative open rows one-for-one
+                // (the startup reconciliation must track every open PG alert so it
+                // can derive Clear/Update). The hard caps are enforced at insertion
+                // for newly folded records (`fold_server_record` ->
+                // `coalesce_retained_episode`, including its cross-service
+                // fallback) and by `prune_server_state` once rows turn terminal;
+                // live open seed episodes are never evicted as if stale.
                 self.server_shape_current.insert(shape, key.to_owned());
                 self.server_episodes.insert(key.to_owned(), episode);
             }
@@ -1495,6 +1568,142 @@ mod r4_edge_tests {
                     && evidence["count"] == 2
                     && evidence["last_at_ms"] == 2_000),
             "{events:?}"
+        );
+    }
+
+    /// Issue #465 replay class 1: a non-`NotFound` open failure on the cold
+    /// `<spool>.1` rotation backup (here `EACCES` from a `000` mode, which a
+    /// non-root test user hits exactly as a manually mismatched permission)
+    /// must be a NON-FATAL warning. The active spool's records are still
+    /// ingested and fire their episode; the pass returns `Ok` with a
+    /// `rotation backup … unreadable` line instead of propagating the error
+    /// and blocking active ingestion.
+    #[test]
+    fn r5_unreadable_cold_backup_warns_but_active_spool_still_ingests() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = R4Spool::new("backup-eacces");
+        write_records(
+            tmp.path(),
+            &[record(Service::SpawnServe, "cold-backup-ok", 1_000)],
+        );
+        let backup = tmp.backup();
+        fs::write(&backup, b"{\"kind\":\"server_error\"}\n").unwrap();
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root / CAP_DAC_OVERRIDE bypasses the mode bit: skip the EACCES
+        // witness rather than assert a condition the privilege makes false.
+        if fs::File::open(&backup).is_ok() {
+            let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o644));
+            return;
+        }
+
+        let mut monitor = monitor_for(tmp.path());
+        let mut out = Vec::new();
+        let mut lines = Vec::new();
+        monitor.read_server_errors(1_000, &mut out, &mut lines);
+
+        let expected_key = episode_key(Service::SpawnServe, "cold-backup-ok", 1_000);
+        assert!(
+            fire_keys(&out).contains(&expected_key),
+            "the active spool record must still fire despite the unreadable .1: {out:?}"
+        );
+        let warning = lines
+            .iter()
+            .find(|line| line.contains("rotation backup") && line.contains("unreadable"))
+            .unwrap_or_else(|| panic!("expected a non-fatal .1 warning in loop lines: {lines:?}"));
+        assert!(
+            warning.contains("Permission denied"),
+            "the warning should carry the underlying open error: {warning}"
+        );
+        // Restore so the temp-dir drop can remove the sidecar cleanly.
+        let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o644));
+    }
+
+    /// Issue #465 replay class 2 (extreme cap saturation at STARTUP):
+    /// PostgreSQL already holds more than [`MAX_RETAINED_EPISODES`] open
+    /// `server_error` rows — 256 shapes x 17 quiet waves = 4 352 rows. The
+    /// startup seed mirrors the store's authoritative open rows one-for-one
+    /// (so every open PG alert stays trackable for Clear/Update); the hard cap
+    /// is enforced when a NEW record folds at saturation: it coalesces into a
+    /// retained target and never creates a 4 353rd episode, emitting exactly
+    /// one bounded Update. This is the R6 extreme-saturation replay witness.
+    #[test]
+    fn r5_seed_over_4096_open_rows_mirrors_and_fold_coalesces() {
+        let tmp = R4Spool::new("seed-over-cap");
+        let mut rows = Vec::with_capacity(MAX_SHAPES_PER_SERVICE * 17);
+        for shape_index in 0..MAX_SHAPES_PER_SERVICE {
+            let fingerprint = hex_fp(shape_index);
+            for wave in 0..17_i64 {
+                let first_at = 1_000 + wave * 2_000_000;
+                let key = episode_key(Service::SpawnServe, &fingerprint, first_at);
+                rows.push(seed_row(&key, "serve", &fingerprint, "open", 1, first_at));
+            }
+        }
+        let seeded = rows.len();
+        assert!(seeded > MAX_RETAINED_EPISODES);
+        let mut monitor = monitor_for(tmp.path());
+        monitor.seed_rows(&Value::Array(rows));
+
+        // The seed mirrors every authoritative open row; each shape's repeated
+        // quiet waves share one current shape mapping (the newest wave key).
+        assert_eq!(monitor.server_episodes.len(), seeded);
+        assert_eq!(monitor.server_shape_current.len(), MAX_SHAPES_PER_SERVICE);
+
+        // A fresh post-restart record at saturation routes to a retained
+        // coalesce target and never inserts another episode.
+        let next_at = 1_000 + 17 * 2_000_000; // 34_001_000
+        write_records(
+            tmp.path(),
+            &[record(Service::SpawnServe, "post-seed-new-fp", next_at)],
+        );
+        let events = read(&mut monitor, next_at);
+
+        assert_eq!(monitor.server_episodes.len(), seeded, "no 4353rd episode");
+        assert!(monitor.server_shape_current.len() <= MAX_RETAINED_SHAPE_CURRENT);
+        let updates: Vec<&Event> = events
+            .iter()
+            .filter(|event| matches!(event, Event::Update { .. }))
+            .collect();
+        assert_eq!(
+            updates.len(),
+            1,
+            "the saturated replay coalesces to one Update: {events:?}"
+        );
+    }
+
+    /// Issue #465 `coalesce_retained_episode` cross-service fallback: when a
+    /// bound-pressure record belongs to a service with NO retained episode
+    /// (a brand-new service at global saturation), the target selection falls
+    /// back to the newest retained episode of ANY service instead of inserting
+    /// past the global hard cap.
+    #[test]
+    fn r5_coalesce_cross_service_fallback_picks_any_retained_episode() {
+        let tmp = R4Spool::new("cross-svc-coalesce");
+        let mut rows = Vec::new();
+        for index in 0..2usize {
+            let fingerprint = format!("{index:016x}");
+            let key = episode_key(Service::SpawnNodeGateway, &fingerprint, 1_000);
+            rows.push(seed_row(
+                &key,
+                "node-gateway",
+                &fingerprint,
+                "open",
+                1,
+                1_000,
+            ));
+        }
+        let mut monitor = monitor_for(tmp.path());
+        monitor.seed_rows(&Value::Array(rows));
+        assert_eq!(monitor.server_episodes.len(), 2);
+
+        let target = monitor
+            .coalesce_retained_episode(&("serve".to_owned(), "brand-new-serve-fp".to_owned()))
+            .expect("a retained cross-service target exists");
+        let episode = &monitor.server_episodes[&target];
+        assert_eq!(
+            episode.service,
+            Service::SpawnNodeGateway,
+            "the fallback picks a retained episode of another service: {target}"
         );
     }
 }

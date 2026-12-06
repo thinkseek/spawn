@@ -361,13 +361,18 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         .map_err(|error| format!("listen {address}: {error}"))?;
     let guard = guard_words(token.is_some(), &open);
     // The bound address, not the requested one: with port 0 the kernel picks.
+    // The effective SSE admission cap is logged once at start (issue #552):
+    // `SPAWN_SSE_MAX_SLOTS` / `SPAWN_SERVE_SSE_SLOTS` or the 64 default.
     println!(
-        "serve: http://{} web {} auth {guard} pools reads={} writes={} events={}",
+        "serve: http://{} web {} auth {guard} pools reads={} writes={} events={} sse_slots={} \
+         sse_per_peer={}",
         server.address(),
         web.display(),
         pool_config.reads,
         pool_config.writes,
         pool_config.events,
+        limits.slots,
+        limits.per_peer,
     );
     if matches!(listen, transport::Listen::Inherited { .. }) {
         println!(

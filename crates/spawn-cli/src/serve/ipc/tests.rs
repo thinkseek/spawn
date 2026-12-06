@@ -951,6 +951,35 @@ fn pool_config_from_env_defaults_overrides_and_fail_closed() {
             assert!(err.contains(var), "{var}={bad:?}: {err}");
         }
     }
+
+    // Issue #553: the acquire wait is configurable in whole milliseconds and
+    // defaults to the 10 s bound; invalid values fail closed at startup.
+    assert_eq!(defaults.wait_timeout, std::time::Duration::from_secs(10));
+    let wait =
+        super::PoolConfig::from_env(|k| (k == super::ENV_POOL_WAIT_MS).then(|| "2500".to_string()))
+            .expect("valid wait");
+    assert_eq!(wait.wait_timeout, std::time::Duration::from_millis(2500));
+    for bad in [
+        "",
+        "   ",
+        "0",
+        "-1",
+        "abc",
+        "1.5",
+        "600001",
+        "99999999999999999999",
+    ] {
+        let err = super::PoolConfig::from_env(|k| {
+            (k == super::ENV_POOL_WAIT_MS).then(|| bad.to_string())
+        })
+        .expect_err("invalid pool wait must fail closed");
+        assert!(err.contains(super::ENV_POOL_WAIT_MS), "{bad:?}: {err}");
+    }
+    let max_wait = super::PoolConfig::from_env(|k| {
+        (k == super::ENV_POOL_WAIT_MS).then(|| "600000".to_string())
+    })
+    .expect("the upper bound is accepted");
+    assert_eq!(max_wait.wait_timeout, std::time::Duration::from_mins(10));
 }
 
 #[test]

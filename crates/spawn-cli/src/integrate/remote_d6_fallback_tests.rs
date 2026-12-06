@@ -403,6 +403,31 @@ fn g_invalid_commit_hex_fails_closed() {
     assert!(error.contains("invalid commit \"not-a-commit\""), "{error}");
 }
 
+/// Create a logging fake `git` executable under `dir` that appends every
+/// invocation's arguments to `log` and exits successfully. It is installed on
+/// the current test thread via the `controller_git` test seam (no process
+/// `PATH` mutation, no `unsafe`), so the probe-vs-lock ordering test can
+/// actively detect a `git cat-file` probe that runs before
+/// `hold_safe_mirror` rejects an unsafe mirror.
+#[cfg(unix)]
+fn install_logging_fake_git(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let logger_dir = dir.join("git-probe-logger");
+    std::fs::create_dir_all(&logger_dir).expect("git logger dir");
+    let log = logger_dir.join("git-calls.log");
+    let wrapper = logger_dir.join("git");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{log}\"\nexit 0\n",
+        log = log.display()
+    );
+    std::fs::write(&wrapper, script).expect("write fake git");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake git");
+    crate::sources::set_test_git_bin(Some(wrapper.clone()));
+    (wrapper, log)
+}
+
 #[test]
 fn h_unsafe_mirror_symlink_and_alternates_refused_before_probe() {
     let dir = Scratch::new("d6-fallback-h");
@@ -412,10 +437,29 @@ fn h_unsafe_mirror_symlink_and_alternates_refused_before_probe() {
     import_into_d6(&fixture.repo, cas.as_ref(), ledger.as_ref());
     let candidate = fixture.add_candidate();
 
-    // 1. Symlink at mirror path pointing to a valid bare mirror must fail closed
-    //    before any git cat-file probe.
+    // Build BOTH unsafe mirrors and finish all their setup git calls BEFORE
+    // installing the call logger, so the logger only observes the `publish`
+    // calls under test.
+    // 1. Symlink at mirror path pointing to a valid bare mirror.
     let symlink_repo = dir.0.join("symlink-mirror.git");
     std::os::unix::fs::symlink(&fixture.repo, &symlink_repo).unwrap();
+
+    // 2. Real bare repository with objects/info/alternates borrowing objects.
+    let alternates_repo = dir.0.join("alternates-mirror.git");
+    std::fs::create_dir_all(&alternates_repo).unwrap();
+    git(&alternates_repo, &["init", "-q", "--bare"]);
+    std::fs::write(
+        alternates_repo.join("objects/info/alternates"),
+        format!("{}/objects\n", fixture.repo.display()),
+    )
+    .unwrap();
+
+    // Active ordering detector: any controller git invocation on this thread
+    // during the two publishes is recorded by the logging fake. Correct
+    // hold-first validation spawns NO git probe for either unsafe mirror.
+    #[cfg(unix)]
+    let (_fake_git, git_log) = install_logging_fake_git(&dir.0);
+
     let symlink_err = publish(
         &dir.0,
         &symlink_repo,
@@ -431,16 +475,6 @@ fn h_unsafe_mirror_symlink_and_alternates_refused_before_probe() {
     );
     assert!(symlink_err.contains("unsafe bare mirror"), "{symlink_err}");
 
-    // 2. Real bare repository with objects/info/alternates borrowing objects
-    //    from fixture.repo must fail closed under hold_safe_mirror.
-    let alternates_repo = dir.0.join("alternates-mirror.git");
-    std::fs::create_dir_all(&alternates_repo).unwrap();
-    git(&alternates_repo, &["init", "-q", "--bare"]);
-    std::fs::write(
-        alternates_repo.join("objects/info/alternates"),
-        format!("{}/objects\n", fixture.repo.display()),
-    )
-    .unwrap();
     let alternates_err = publish(
         &dir.0,
         &alternates_repo,
@@ -458,6 +492,17 @@ fn h_unsafe_mirror_symlink_and_alternates_refused_before_probe() {
         alternates_err.contains("unsafe bare mirror"),
         "{alternates_err}"
     );
+
+    #[cfg(unix)]
+    {
+        crate::sources::set_test_git_bin(None);
+        let logged = std::fs::read_to_string(&git_log).unwrap_or_default();
+        assert!(
+            logged.trim().is_empty(),
+            "no git probe (e.g. `git cat-file`) may run before hold_safe_mirror \
+             rejects the unsafe mirror; observed fake-git calls:\n{logged}"
+        );
+    }
 }
 
 #[derive(Default)]

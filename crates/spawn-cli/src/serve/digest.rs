@@ -349,8 +349,16 @@ fn digest_text(
 
 /// `GET /api/context/digest`: the parts read, then [`compose`]d.
 pub(super) fn digest() -> Result<Value, String> {
-    let store = super::open_store()?;
     let mut parts = Parts::default();
+    // Issue #469: read `/api/overview` FIRST, before this digest holds its own
+    // reader-store lease. `overview()` opens a store of its own; holding a
+    // pooled store across that nested `open_store()` would, under
+    // `SPAWN_SERVE_READS_POOL=1`, make the nested acquire wait on the only
+    // connection (held by this function) and time out fail-soft, recording a
+    // `digest: the sessions: … pool saturated` warning and returning a
+    // partial 200. Each board read now acquires and parks/reuses the single
+    // thread-local slot in turn, so a one-slot pool serves the whole digest
+    // with no nested acquisition.
     match super::overview() {
         Ok(overview) => {
             parts.sessions = overview["sessions"].as_array().cloned().unwrap_or_default();
@@ -359,6 +367,7 @@ pub(super) fn digest() -> Result<Value, String> {
             .warnings
             .push(format!("digest: the sessions: {error}")),
     }
+    let store = super::open_store()?;
     match store.fleet_health() {
         Ok(health) => {
             parts.live = health["live"]

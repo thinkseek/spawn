@@ -47,6 +47,21 @@ fn nofollow_flags() -> i32 {
     (rustix::fs::OFlags::NOFOLLOW).bits().cast_signed()
 }
 
+/// Flags for opening a small owner-authored manifest (`SHA256SUMS`,
+/// `RELEASE.json`): `O_NOFOLLOW` plus `O_NONBLOCK` (issue #467). A hostile
+/// FIFO at the manifest path makes a plain `O_RDONLY` open block until a
+/// writer appears — and this read runs while `.release-gc.lock` is held, so
+/// the whole release/GC serialization could stall. `O_NONBLOCK` makes the
+/// FIFO open succeed at once (read-only non-blocking FIFO open returns), and
+/// the subsequent `fstat` regular-file check rejects it immediately. Regular
+/// files are unaffected by `O_NONBLOCK`.
+#[cfg(unix)]
+fn manifest_open_flags() -> i32 {
+    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+        .bits()
+        .cast_signed()
+}
+
 /// The spawn-node Linux release binaries and their canonical platform keys
 /// (thinkseek/spawn-node `scripts/build-release.sh` asset names).
 const NODE_BINARIES: &[(&str, &str)] = &[
@@ -335,16 +350,18 @@ fn open_regular_no_follow(path: &Path) -> Result<fs::File, String> {
 }
 
 /// Read a small owner-authored manifest (`SHA256SUMS`, `RELEASE.json`)
-/// through an `O_NOFOLLOW` fd and require a regular file. A missing path
-/// yields `Ok(None)` so callers keep their existing fallback semantics; a
-/// symlink or a non-regular final component is a hard error. Deep directory
-/// components are covered by the release-dir containment walk; the explicit
-/// openat2 directory-fd refactor is out of scope for R3.
+/// through an `O_NOFOLLOW|O_NONBLOCK` fd and require a regular file. A
+/// missing path yields `Ok(None)` so callers keep their existing fallback
+/// semantics; a symlink or a non-regular final component (including a hostile
+/// FIFO that would otherwise block the open while `.release-gc.lock` is held)
+/// is a hard error returned immediately. Deep directory components are covered
+/// by the release-dir containment walk; the explicit openat2 directory-fd
+/// refactor is out of scope for R3.
 fn read_manifest_no_follow(path: &Path) -> Result<Option<String>, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut file = match fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nofollow_flags())
+        .custom_flags(manifest_open_flags())
         .open(path)
     {
         Ok(file) => file,
@@ -1738,6 +1755,39 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
         assert!(
             err.contains("O_NOFOLLOW") || err.contains("not a regular"),
             "the refusal must name the no-follow/regular-file guard: {err}"
+        );
+    }
+
+    /// Issue #467: a hostile FIFO at the manifest path must not block the open
+    /// (which runs while `.release-gc.lock` is held). With `O_NONBLOCK` the
+    /// open returns at once and the `fstat` regular-file check rejects the
+    /// FIFO immediately. A plain blocking `O_RDONLY` open would hang this call
+    /// until a writer appears; the channel timeout turns that regression into a
+    /// test failure instead of a stall.
+    #[cfg(unix)]
+    #[test]
+    fn manifest_reader_refuses_a_fifo_without_blocking() {
+        let dir = TempDir::new("manifest-fifo");
+        let fifo = dir.path().join("SHA256SUMS");
+        let mk = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        assert!(mk.success(), "mkfifo {fifo:?}");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let outcome = read_manifest_no_follow(&path);
+            let _ = tx.send(outcome);
+        });
+        let outcome = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the FIFO manifest open must return immediately (O_NONBLOCK), not block");
+        let err = outcome.expect_err("a FIFO manifest is not a regular file");
+        assert!(
+            err.contains("not a regular"),
+            "the FIFO must be rejected by the regular-file fstat guard: {err}"
         );
     }
 
