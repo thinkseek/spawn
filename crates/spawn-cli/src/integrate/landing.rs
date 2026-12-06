@@ -320,12 +320,21 @@ pub(super) fn merged_tree(
                 || "was killed by a signal".to_string(),
                 |code| format!("exited {code}"),
             );
+            let detail = stderr.trim();
+            if detail
+                .to_ascii_lowercase()
+                .contains("refusing to merge unrelated histories")
+            {
+                return Err(format!(
+                    "git merge-tree {how}: refusing to merge unrelated histories (the branch \
+                     shares no common ancestor with main): {detail}"
+                ));
+            }
             Err(format!(
                 "git merge-tree {how}, so the landing could not be merged (this is not a \
-                 conflict; Spawn needs git {}.{} or later): {}",
+                 conflict; Spawn needs git {}.{} or later): {detail}",
                 crate::config::MIN_GIT.0,
                 crate::config::MIN_GIT.1,
-                stderr.trim()
             ))
         }
     }

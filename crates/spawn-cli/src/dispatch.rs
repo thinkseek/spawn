@@ -727,6 +727,7 @@ pub(crate) fn decide(rows: &[Facts], supervised: bool, now_ms: i64, spawn: &str)
 /// the host's news (disk records): delivery orders first, then the worker
 /// ladder (a worker whose stop is under way gets only its pursuit,
 /// [`stops`]), then at most one digest.
+#[cfg(test)]
 pub(crate) fn decide_with(
     rows: &[Facts],
     work: &Work,
@@ -734,6 +735,28 @@ pub(crate) fn decide_with(
     supervised: bool,
     now_ms: i64,
     spawn: &str,
+) -> Plan {
+    decide_with_deferred(
+        rows,
+        work,
+        host,
+        supervised,
+        now_ms,
+        spawn,
+        &BTreeSet::new(),
+    )
+}
+
+/// [`decide_with`] with the set of sessions holding an open future follow-up
+/// (`due_at > db_now`), suppressing their idle-drain reminders until due.
+pub(crate) fn decide_with_deferred(
+    rows: &[Facts],
+    work: &Work,
+    host: &[Escalation],
+    supervised: bool,
+    now_ms: i64,
+    spawn: &str,
+    deferred_sessions: &BTreeSet<String>,
 ) -> Plan {
     let supervisor = rows
         .iter()
@@ -785,7 +808,7 @@ pub(crate) fn decide_with(
         // `read_plan` takes the supervisor's turn and replaces it exactly as
         // it replaces a digest.
         if plan.pending.is_empty() {
-            let signals = idle_drain_signals(&plan, rows, work);
+            let signals = idle_drain_signals(&plan, rows, work, deferred_sessions);
             plan.orders.extend(digest::idle_drain_order_at(
                 supervisor, &signals, spawn, now_ms,
             ));
@@ -794,15 +817,38 @@ pub(crate) fn decide_with(
     plan
 }
 
+/// Sessions holding an open future follow-up (`due_at > db_now`): their
+/// idle-drain reminders pause until the follow-up matures.
+fn deferred_follow_up_sessions(
+    open: &[follow_up::OpenFollowUp],
+    db_now: Timestamp,
+) -> BTreeSet<String> {
+    open.iter()
+        .filter(|row| row.due_at() > db_now)
+        .map(|row| row.session_id().as_str().to_string())
+        .collect()
+}
+
 /// The record-backed drain reasons the idle-drain reminder speaks about:
 /// the plan's unresolved told items, plus finished ephemeral workers whose
 /// tasks are all terminal but whose sessions and opened resources may linger
 /// (the worker ladder skips a session the mission layer still manages, so
-/// those residue cases produce no escalation of their own).
-fn idle_drain_signals(plan: &Plan, rows: &[Facts], work: &Work) -> Vec<digest::DrainSignal> {
+/// those residue cases produce no escalation of their own). Sessions holding
+/// an open future follow-up are deferred until that follow-up becomes due;
+/// deferring [`SUPERVISOR_SESSION`] suppresses all idle-drain signals.
+fn idle_drain_signals(
+    plan: &Plan,
+    rows: &[Facts],
+    work: &Work,
+    deferred_sessions: &BTreeSet<String>,
+) -> Vec<digest::DrainSignal> {
+    if deferred_sessions.contains(SUPERVISOR_SESSION) {
+        return Vec::new();
+    }
     let mut signals: Vec<digest::DrainSignal> = plan
         .told
         .iter()
+        .filter(|item| !deferred_sessions.contains(item.session_id.as_str()))
         .map(|item| digest::DrainSignal::ToldItem {
             since_ms: item.since_ms,
         })
@@ -813,7 +859,10 @@ fn idle_drain_signals(plan: &Plan, rows: &[Facts], work: &Work) -> Vec<digest::D
         .map(|item| item.session_id.as_str())
         .collect();
     for facts in rows {
-        if told_sessions.contains(facts.session_id.as_str()) || !dangling_ephemeral(facts, work) {
+        if deferred_sessions.contains(facts.session_id.as_str())
+            || told_sessions.contains(facts.session_id.as_str())
+            || !dangling_ephemeral(facts, work)
+        {
             continue;
         }
         signals.push(digest::DrainSignal::DanglingWorker {
@@ -824,35 +873,27 @@ fn idle_drain_signals(plan: &Plan, rows: &[Facts], work: &Work) -> Vec<digest::D
     signals
 }
 
-/// Merge the idle-drain reminder's next wake into `soon`, the same
-/// earliest-due accumulator the other record timers feed (`Reading::due_ms`).
-/// Does nothing when the pass is unsupervised, no supervisor row exists, or
-/// the reminder is suppressed (disabled, supervisor busy, or the drain
-/// backlog is empty). A reminder Due this pass contributes the following
-/// bucket's wake, so the loop advances the bounded backoff with no
-/// in-memory counter.
-fn merge_idle_drain_wake(
+/// Next idle-drain reminder wake instant to merge into `Reading::due_ms`.
+/// `None` when the pass is unsupervised, no supervisor row exists, or the
+/// reminder is suppressed (disabled, supervisor busy, drain backlog empty,
+/// or deferred by an open future follow-up).
+fn idle_drain_wake_ms(
     plan: &Plan,
     rows: &[Facts],
     work: &Work,
+    deferred_sessions: &BTreeSet<String>,
     supervised: bool,
     spawn: &str,
     now_ms: i64,
-    mut soon: impl FnMut(i64),
-) {
+) -> Option<i64> {
     if !supervised {
-        return;
+        return None;
     }
-    let Some(supervisor) = rows
+    let supervisor = rows
         .iter()
-        .find(|facts| facts.session_id == SUPERVISOR_SESSION)
-    else {
-        return;
-    };
-    let signals = idle_drain_signals(plan, rows, work);
-    if let Some(at) = digest::idle_drain_wake_at(supervisor, &signals, spawn, now_ms) {
-        soon(at);
-    }
+        .find(|facts| facts.session_id == SUPERVISOR_SESSION)?;
+    let signals = idle_drain_signals(plan, rows, work, deferred_sessions);
+    digest::idle_drain_wake_at(supervisor, &signals, spawn, now_ms)
 }
 
 /// Whether an ephemeral worker is finished with its mission tasks but may
@@ -1187,42 +1228,18 @@ pub(crate) fn read_plan(
         }
     };
     host.extend(drift::escalations(&drifts));
-    // Wake-on-record follow-ups (#418): the ledger rows own the records and
-    // their due instants own the times. One read yields both the due items
-    // for this pass's digest and the next future due for the loop's wake
-    // timer, so an idle loop issues no extra poll statements. A read failure
-    // costs this pass its follow-up items only, exactly like the stall and
-    // drift reads; `read_plan` stays read-only for `GET /api/attention`.
-    //
-    // Sample the host clock immediately before the ledger read so the
-    // host<->database offset brackets the `spawn_now_ms()` sampled inside
-    // `open_follow_ups`; sampling after row decode and the due-item loop
-    // would fold that transit into the mapped wake offset (R2 P2-4).
-    let follow_up_host_now = now_ms();
-    match store.open_follow_ups() {
-        Ok((db_now, open)) => {
-            for row in follow_up::due(&open, db_now) {
-                host.push(Escalation {
-                    session_id: row.session_id().as_str().to_string(),
-                    id: row.id().escalation_id(),
-                    why: Why::FollowUp,
-                    line: row.note().as_str().to_string(),
-                    since_ms: Some(row.due_at().0),
-                });
-            }
-            if let Some(at) = follow_up::next_due(&open, db_now) {
-                // The ledger clock is the database's; map its instant onto
-                // this host's clock with the same offset the stall timers use.
-                let on_follow_up_host = |at: Timestamp| {
-                    follow_up_host_now.saturating_add(at.0.saturating_sub(db_now.0))
-                };
-                soon(on_follow_up_host(at));
-            }
-        }
-        Err(spawn_core::port::StoreError::Rejected(_)) => {}
-        Err(error) => lines.push(format!("dispatch: follow-ups: {error}")),
-    }
-    let mut plan = decide_with(&rows, &work, &host, supervised, now, spawn);
+    // Wake-on-record follow-ups (#418): one read yields due items, future wake,
+    // and sessions with open future follow-ups whose idle-drain pauses until due.
+    let deferred_sessions = read_follow_ups(store, &mut host, &mut lines, &mut soon);
+    let mut plan = decide_with_deferred(
+        &rows,
+        &work,
+        &host,
+        supervised,
+        now,
+        spawn,
+        &deferred_sessions,
+    );
     // An order no task can meet is said in the log once per tag, the
     // first pass that has it untold.
     if let Ok(mut logged) = ORDER_LOGGED.lock() {
@@ -1234,7 +1251,17 @@ pub(crate) fn read_plan(
         );
     }
     // Issue #544: merge the idle-drain reminder's record-named wake into `due`.
-    merge_idle_drain_wake(&plan, &rows, &work, supervised, spawn, now, soon);
+    if let Some(at) = idle_drain_wake_ms(
+        &plan,
+        &rows,
+        &work,
+        &deferred_sessions,
+        supervised,
+        spawn,
+        now,
+    ) {
+        soon(at);
+    }
     if let Some(deployed) = deployed.filter(|_| supervised) {
         charter::give(&mut plan, &rows, deployed);
         // A compacted supervisor is re-grounded at its next idle prompt,
@@ -1251,6 +1278,45 @@ pub(crate) fn read_plan(
         due_ms: due,
         drifts,
     })
+}
+
+/// Read open follow-ups once, appending due items to `host`, merging the next
+/// future wake into `soon`, and returning sessions deferred until due.
+fn read_follow_ups(
+    store: &PostgresStore,
+    host: &mut Vec<Escalation>,
+    lines: &mut Vec<String>,
+    soon: &mut impl FnMut(i64),
+) -> BTreeSet<String> {
+    // Sample the host clock immediately before the ledger read so the
+    // host<->database offset brackets the `spawn_now_ms()` sampled inside
+    // `open_follow_ups`.
+    let follow_up_host_now = now_ms();
+    match store.open_follow_ups() {
+        Ok((db_now, open)) => {
+            for row in follow_up::due(&open, db_now) {
+                host.push(Escalation {
+                    session_id: row.session_id().as_str().to_string(),
+                    id: row.id().escalation_id(),
+                    why: Why::FollowUp,
+                    line: row.note().as_str().to_string(),
+                    since_ms: Some(row.due_at().0),
+                });
+            }
+            if let Some(at) = follow_up::next_due(&open, db_now) {
+                let on_follow_up_host = |at: Timestamp| {
+                    follow_up_host_now.saturating_add(at.0.saturating_sub(db_now.0))
+                };
+                soon(on_follow_up_host(at));
+            }
+            deferred_follow_up_sessions(&open, db_now)
+        }
+        Err(spawn_core::port::StoreError::Rejected(_)) => BTreeSet::new(),
+        Err(error) => {
+            lines.push(format!("dispatch: follow-ups: {error}"));
+            BTreeSet::new()
+        }
+    }
 }
 
 /// Work stealing (objective 239), before the pass plans its deliveries:
@@ -2124,11 +2190,18 @@ pub(crate) fn merge_main_before(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)]
-    use super::{Escalation, Facts, FailedResume, Order, Sent, Why, decide, decide_with};
+    use super::{
+        Escalation, Facts, FailedResume, Order, SUPERVISOR_SESSION, Sent, Why, decide, decide_with,
+        decide_with_deferred, deferred_follow_up_sessions, idle_drain_wake_ms,
+    };
     use crate::deliver::Work;
     use spawn_core::command::CommandAction;
     use spawn_core::event::{ModelProfile, SessionSeq};
+    use spawn_core::follow_up;
+    use spawn_core::id::SessionId;
     use spawn_core::observation::{Ambiguity, Confidence, Observation, SemanticState};
+    use spawn_core::time::Timestamp;
+    use std::collections::BTreeSet;
 
     const NOW: i64 = 10_000_000;
 
@@ -2817,6 +2890,208 @@ mod tests {
                 "worker guidance names {word}: {guidance}"
             );
         }
+    }
+
+    #[test]
+    fn supervisor_future_follow_up_suppresses_idle_drain_until_due() {
+        let backlog = [Escalation {
+            session_id: "host".to_string(),
+            id: "disk-drain-sup".to_string(),
+            why: Why::Disk,
+            line: "workspace disk still low".to_string(),
+            since_ms: Some(NOW - 600_000),
+        }];
+        let mut supervisor = idle_supervisor();
+        supervisor.told.insert("host disk-drain-sup".to_string());
+        let rows = [supervisor];
+        let deferred = BTreeSet::from([SUPERVISOR_SESSION.to_string()]);
+
+        let suppressed = decide_with_deferred(
+            &rows,
+            &Work::default(),
+            &backlog,
+            true,
+            NOW,
+            "spawn",
+            &deferred,
+        );
+        assert!(suppressed.orders.is_empty(), "{:?}", suppressed.orders);
+        assert_eq!(
+            idle_drain_wake_ms(
+                &suppressed,
+                &rows,
+                &Work::default(),
+                &deferred,
+                true,
+                "spawn",
+                NOW
+            ),
+            None
+        );
+
+        let due = decide_with_deferred(
+            &rows,
+            &Work::default(),
+            &backlog,
+            true,
+            NOW,
+            "spawn",
+            &BTreeSet::new(),
+        );
+        assert_eq!(due.orders.len(), 1, "{:?}", due.orders);
+        assert!(
+            idle_drain_wake_ms(
+                &due,
+                &rows,
+                &Work::default(),
+                &BTreeSet::new(),
+                true,
+                "spawn",
+                NOW
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn worker_future_follow_up_suppresses_only_that_workers_idle_drain_signals() {
+        let mut supervisor = idle_supervisor();
+        supervisor
+            .told
+            .insert("session_worker_b stall-1-activity-1".to_string());
+        let mut done_a = worker(judged(SemanticState::Completed, 0.9));
+        done_a.observation_at_ms = Some(NOW - 600_000);
+        let task_a = serde_json::json!({
+            "id": 71, "mission_id": 1, "kind": "ephemeral",
+            "agent_id": "agent_worker_a", "session_id": "session_worker_a",
+            "brief": "one-off fix", "state": "accepted", "revisions": 1,
+            "mission_text": "m",
+        });
+        let work = Work {
+            tasks: serde_json::from_value(serde_json::json!([task_a])).expect("task row"),
+            ..Work::default()
+        };
+        let worker_b_told = [Escalation {
+            session_id: "session_worker_b".to_string(),
+            id: "stall-1-activity-1".to_string(),
+            why: Why::Stalled,
+            line: "worker b stalled".to_string(),
+            since_ms: Some(NOW - 600_000),
+        }];
+        let rows = [done_a, supervisor];
+
+        // Deferring both workers suppresses both DanglingWorker(a) and ToldItem(b).
+        let both_deferred = BTreeSet::from([
+            "session_worker_a".to_string(),
+            "session_worker_b".to_string(),
+        ]);
+        let suppressed = decide_with_deferred(
+            &rows,
+            &work,
+            &worker_b_told,
+            true,
+            NOW,
+            "spawn",
+            &both_deferred,
+        );
+        assert!(
+            !suppressed
+                .orders
+                .iter()
+                .any(|order| order.session_id == SUPERVISOR_SESSION),
+            "{:?}",
+            suppressed.orders
+        );
+        assert_eq!(
+            idle_drain_wake_ms(
+                &suppressed,
+                &rows,
+                &work,
+                &both_deferred,
+                true,
+                "spawn",
+                NOW
+            ),
+            None
+        );
+
+        // Deferring only worker_a suppresses DanglingWorker(a) while worker_b's
+        // ToldItem still triggers the reminder.
+        let only_a_deferred = BTreeSet::from(["session_worker_a".to_string()]);
+        let only_b_fires = decide_with_deferred(
+            &rows,
+            &work,
+            &worker_b_told,
+            true,
+            NOW,
+            "spawn",
+            &only_a_deferred,
+        );
+        let reminder = only_b_fires
+            .orders
+            .iter()
+            .find(|order| order.session_id == SUPERVISOR_SESSION)
+            .expect("worker_b told item still reminds");
+        let CommandAction::Input { text, .. } = &reminder.action else {
+            panic!("typed reminder");
+        };
+        assert!(!text.contains("finished ephemeral worker"), "{text}");
+        assert!(
+            idle_drain_wake_ms(
+                &only_b_fires,
+                &rows,
+                &work,
+                &only_a_deferred,
+                true,
+                "spawn",
+                NOW
+            )
+            .is_some()
+        );
+
+        // Once worker_a's follow-up matures (no longer in deferred), its
+        // DanglingWorker signal returns.
+        let resumed = decide_with_deferred(&rows, &work, &[], true, NOW, "spawn", &BTreeSet::new());
+        let resumed_reminder = resumed
+            .orders
+            .iter()
+            .find(|order| order.session_id == SUPERVISOR_SESSION)
+            .expect("dangling worker_a resumes");
+        let CommandAction::Input { text, .. } = &resumed_reminder.action else {
+            panic!("typed reminder");
+        };
+        assert!(text.contains("1 finished ephemeral worker(s)"), "{text}");
+    }
+
+    #[test]
+    fn deferred_follow_up_sessions_tracks_only_strictly_future_rows() {
+        let open = vec![
+            follow_up::OpenFollowUp::new(
+                follow_up::FollowUpId::new(1).expect("id"),
+                SessionId::new("session_due_now").expect("sid"),
+                "k1".to_string(),
+                Timestamp(1_000),
+                follow_up::FollowUpNote::new("due now").expect("note"),
+            ),
+            follow_up::OpenFollowUp::new(
+                follow_up::FollowUpId::new(2).expect("id"),
+                SessionId::new("session_past").expect("sid"),
+                "k2".to_string(),
+                Timestamp(900),
+                follow_up::FollowUpNote::new("past").expect("note"),
+            ),
+            follow_up::OpenFollowUp::new(
+                follow_up::FollowUpId::new(3).expect("id"),
+                SessionId::new("session_future").expect("sid"),
+                "k3".to_string(),
+                Timestamp(1_001),
+                follow_up::FollowUpNote::new("future").expect("note"),
+            ),
+        ];
+        assert_eq!(
+            deferred_follow_up_sessions(&open, Timestamp(1_000)),
+            BTreeSet::from(["session_future".to_string()])
+        );
     }
 
     /// The live sequence of 2026-11-06: 100 human notes to one worker could

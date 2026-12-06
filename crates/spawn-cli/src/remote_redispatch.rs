@@ -307,17 +307,60 @@ where
         match dispatch_one(row) {
             Ok(()) => state.record_success(key),
             Err(error) => {
-                let failures = state.record_failure(key, now);
-                lines.push(format!(
-                    "remote-redispatch: task {} is placed on a node and its first delivery \
-                     failed (consecutive failure {failures}); next try after {}s: {error}",
-                    row.task_id,
-                    backoff_delay(failures).as_secs()
-                ));
+                let subject = format!(
+                    "task {} is placed on a node and its first delivery",
+                    row.task_id
+                );
+                if let Some(line) = record_dispatch_error(state, key, now, &subject, &error) {
+                    lines.push(line);
+                }
             }
         }
     }
     lines
+}
+
+/// Closed classification of a remote dispatch error: transient failures
+/// follow `30s -> 60s -> 120s` backoff; permanent git/history errors halt
+/// automatic retries for the key after logging once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureClass {
+    Transient {},
+    Permanent {},
+}
+
+fn classify_failure(error: &str) -> FailureClass {
+    if error.to_ascii_lowercase().contains("unrelated histories") {
+        FailureClass::Permanent {}
+    } else {
+        FailureClass::Transient {}
+    }
+}
+
+fn record_dispatch_error(
+    state: &mut RedispatchState,
+    key: RedispatchKey,
+    now: Instant,
+    subject: &str,
+    error: &str,
+) -> Option<String> {
+    match classify_failure(error) {
+        FailureClass::Permanent {} => state.record_permanent_failure(key).then(|| {
+            format!(
+                "remote-redispatch: {subject} failed permanently; halting automatic retries until \
+                 a person intervenes: {error}"
+            )
+        }),
+        FailureClass::Transient {} => {
+            let failures = state.record_failure(key, now);
+            let delay = backoff_delay(failures);
+            Some(format!(
+                "remote-redispatch: {subject} failed (consecutive failure {failures}); next try \
+                 after {}s: {error}",
+                delay.as_secs()
+            ))
+        }
+    }
 }
 
 /// The state key: a task and the revision round it is waiting in
@@ -331,6 +374,8 @@ pub(crate) struct RedispatchState {
     retries: HashMap<RedispatchKey, Retry>,
     /// Keys already reported as past the cap, so the log line fires once.
     exhausted_logged: HashSet<RedispatchKey>,
+    /// Keys halted after a permanent failure, never retried automatically.
+    halted: HashSet<RedispatchKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -341,8 +386,11 @@ struct Retry {
 
 impl RedispatchState {
     /// Whether `key` may be attempted at `now`: never attempted yet, or its
-    /// backoff has elapsed.
+    /// backoff has elapsed; permanently halted keys are never due.
     fn is_due(&self, key: RedispatchKey, now: Instant) -> bool {
+        if self.halted.contains(&key) {
+            return false;
+        }
         match self.retries.get(&key) {
             None => true,
             Some(retry) => retry.next_retry <= now,
@@ -362,9 +410,17 @@ impl RedispatchState {
         failures
     }
 
-    /// A dispatch was accepted: the key's backoff is cleared.
+    /// Mark `key` as permanently failed; `true` only on the first mark, so the
+    /// caller logs the halt once per key.
+    fn record_permanent_failure(&mut self, key: RedispatchKey) -> bool {
+        self.retries.remove(&key);
+        self.halted.insert(key)
+    }
+
+    /// A dispatch was accepted: the key's backoff and halt state are cleared.
     fn record_success(&mut self, key: RedispatchKey) {
         self.retries.remove(&key);
+        self.halted.remove(&key);
     }
 
     /// Mark `key` as cap-exhausted; `true` only on the first mark, so the
@@ -453,15 +509,10 @@ where
         match dispatch_one(row) {
             Ok(()) => state.record_success(key),
             Err(error) => {
-                let failures = state.record_failure(key, now);
-                let delay = backoff_delay(failures);
-                lines.push(format!(
-                    "remote-redispatch: task {} revision {} dispatch failed (consecutive \
-                     failure {failures}); next try after {}s: {error}",
-                    row.task_id,
-                    row.revisions,
-                    delay.as_secs()
-                ));
+                let subject = format!("task {} revision {} dispatch", row.task_id, row.revisions);
+                if let Some(line) = record_dispatch_error(state, key, now, &subject, &error) {
+                    lines.push(line);
+                }
             }
         }
     }
@@ -786,6 +837,141 @@ mod tests {
         assert!(lines.is_empty());
         assert!(!called.get());
         assert!(state.is_due((10, 1), Instant::now()));
+    }
+
+    #[test]
+    fn classify_failure_splits_permanent_history_errors_from_transient() {
+        assert_eq!(
+            classify_failure("fatal: refusing to merge unrelated histories"),
+            FailureClass::Permanent {}
+        );
+        assert_eq!(
+            classify_failure("Unrelated histories detected"),
+            FailureClass::Permanent {}
+        );
+        assert_eq!(
+            classify_failure("push failed: connection reset"),
+            FailureClass::Transient {}
+        );
+        assert_eq!(
+            classify_failure("mirror lock timeout"),
+            FailureClass::Transient {}
+        );
+    }
+
+    #[test]
+    fn permanent_error_halts_redispatch_revisions_after_one_log_while_transient_backs_off() {
+        let rows = vec![row(19, 1), row(20, 1)];
+        let mut state = RedispatchState::default();
+        let t0 = Instant::now();
+        let mut calls_19 = 0u32;
+        let mut calls_20 = 0u32;
+
+        let lines = redispatch_revisions(&rows, true, 6, t0, &mut state, |r| match r.task_id {
+            19 => {
+                calls_19 += 1;
+                Err("git merge-tree exited 128: refusing to merge unrelated histories".to_string())
+            }
+            20 => {
+                calls_20 += 1;
+                Err("push failed".to_string())
+            }
+            other => panic!("unexpected task {other}"),
+        });
+        assert_eq!((calls_19, calls_20), (1, 1));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("task 19 revision 1 dispatch failed permanently"),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("next try after 30s"), "{lines:?}");
+        assert!(!state.is_due((19, 1), t0 + Duration::from_hours(1)));
+
+        // Even well past 120s, task 19 revision 1 stays halted and unlogged while
+        // task 20 follows transient backoff.
+        let later = t0 + Duration::from_mins(5);
+        let lines2 = redispatch_revisions(&rows, true, 6, later, &mut state, |r| match r.task_id {
+            19 => {
+                calls_19 += 1;
+                Err("still unrelated histories".to_string())
+            }
+            20 => {
+                calls_20 += 1;
+                Err("push failed".to_string())
+            }
+            other => panic!("unexpected task {other}"),
+        });
+        assert_eq!((calls_19, calls_20), (1, 2));
+        assert_eq!(lines2.len(), 1, "{lines2:?}");
+        assert!(
+            lines2[0].contains("task 20") && lines2[0].contains("after 60s"),
+            "{lines2:?}"
+        );
+
+        // A new revision number for task 19 gets a fresh key and dispatches.
+        let next_rev = [row(19, 2)];
+        let mut calls_rev2 = 0u32;
+        let lines3 = redispatch_revisions(&next_rev, true, 6, later, &mut state, |r| {
+            assert_eq!(r.revisions, 2);
+            calls_rev2 += 1;
+            Ok(())
+        });
+        assert_eq!(calls_rev2, 1);
+        assert!(lines3.is_empty());
+    }
+
+    #[test]
+    fn permanent_error_halts_dispatch_placements_after_one_log_while_transient_backs_off() {
+        let rows = vec![placement(31), placement(32)];
+        let mut state = RedispatchState::default();
+        let t0 = Instant::now();
+        let mut calls_31 = 0u32;
+        let mut calls_32 = 0u32;
+
+        let lines = dispatch_placements(&rows, true, t0, &mut state, |r| match r.task_id {
+            31 => {
+                calls_31 += 1;
+                Err("fatal: refusing to merge unrelated histories".to_string())
+            }
+            32 => {
+                calls_32 += 1;
+                Err("temporary mirror timeout".to_string())
+            }
+            other => panic!("unexpected task {other}"),
+        });
+        assert_eq!((calls_31, calls_32), (1, 1));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0]
+                .contains("task 31 is placed on a node and its first delivery failed permanently"),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("next try after 30s"), "{lines:?}");
+        assert!(!state.is_due((31, FIRST_DELIVERY), t0 + Duration::from_hours(1)));
+
+        let lines2 = dispatch_placements(
+            &rows,
+            true,
+            t0 + Duration::from_mins(5),
+            &mut state,
+            |r| match r.task_id {
+                31 => {
+                    calls_31 += 1;
+                    Err("unrelated histories".to_string())
+                }
+                32 => {
+                    calls_32 += 1;
+                    Err("temporary mirror timeout".to_string())
+                }
+                other => panic!("unexpected task {other}"),
+            },
+        );
+        assert_eq!((calls_31, calls_32), (1, 2));
+        assert_eq!(lines2.len(), 1, "{lines2:?}");
+        assert!(
+            lines2[0].contains("task 32") && lines2[0].contains("after 60s"),
+            "{lines2:?}"
+        );
     }
 
     #[test]

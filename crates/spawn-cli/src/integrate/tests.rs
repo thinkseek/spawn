@@ -165,6 +165,20 @@ fn a_merge_git_cannot_run_is_an_error_not_a_conflict() {
 }
 
 #[test]
+fn unrelated_histories_from_merge_tree_is_reported_explicitly() {
+    let err = merged_tree(
+        Some(128),
+        "",
+        "fatal: refusing to merge unrelated histories\n",
+    )
+    .expect_err("unrelated histories must fail");
+    assert!(err.contains("exited 128"), "{err}");
+    assert!(err.contains("unrelated histories"), "{err}");
+    assert!(!err.contains("2.43"), "{err}");
+    assert!(!err.contains("Spawn needs git"), "{err}");
+}
+
+#[test]
 fn a_task_scenario_is_read_from_the_mission_s_scenarios_as_they_are_now() {
     let now = std::path::Path::new("/live/controllers/spawn-abc/rsi/scenarios");
     assert_eq!(

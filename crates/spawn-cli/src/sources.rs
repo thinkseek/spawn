@@ -1732,7 +1732,11 @@ impl MissionWorkspaces {
                         || MirrorHold::safe(&repo)
                             .is_some_and(|_hold| mirror_is_ancestor(&repo, commit, here))
                 });
-            if !holds {
+            let unrelated_history = !holds
+                && MirrorHold::safe(&repo).is_some_and(|_hold| {
+                    mirror_is_unrelated_history(&repo, commit, "refs/heads/main")
+                });
+            if !holds && !unrelated_history {
                 return Err(unavailable(format!(
                     "{agent}'s branch here lacks its work returned from a node ({commit}): not \
                      published to {source}, or lost there"
@@ -1785,6 +1789,7 @@ impl MissionWorkspaces {
         if let Some(commit) = returned
             && published != commit
             && !mirror_is_ancestor(repo, commit, &published)
+            && !mirror_is_unrelated_history(repo, commit, "refs/heads/main")
         {
             return Err(unavailable(format!(
                 "{source}'s spawn/{agent} at {published} lacks {agent}'s work returned from a \
@@ -2721,6 +2726,16 @@ fn mirror_is_ancestor(repo: &Path, ancestor: &str, of: &str) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// Whether `a` and `b` are both held in `repo` yet share no common ancestor
+/// (orphan / pre-clean-slate history). Commits absent from `repo` return
+/// `false` so returns recorded on another repository are still refused.
+fn mirror_is_unrelated_history(repo: &Path, a: &str, b: &str) -> bool {
+    matches!(
+        crate::agent_jobs::commit_lineage(&repo.to_string_lossy(), a, b),
+        Ok(crate::agent_jobs::CommitLineage::Unrelated {})
+    )
 }
 
 /// Whether `source` is the kind that receives branches, there now or not:
@@ -7291,6 +7306,42 @@ mod tests {
             c2,
             "C3 descends from the collected work"
         );
+        // A pre-clean-slate orphan commit recorded as `returned` (held in the
+        // mirror, sharing no common ancestor with main) is ignored by both
+        // `take_published` and `reconcile_published` instead of blocking.
+        git(&["-C", &node, "fetch", "-q", "origin", &spawn_ref]);
+        git(&["-C", &node, "checkout", "-q", "-B", "work", "FETCH_HEAD"]);
+        std::fs::write(Path::new(&node).join("remote2.txt"), "C4\n").expect("write");
+        commit_all(&node, "C4");
+        let c4 = git(&["-C", &node, "rev-parse", "HEAD"]);
+        git(&[
+            "-C",
+            &node,
+            "push",
+            "-q",
+            "origin",
+            &format!("HEAD:{spawn_ref}"),
+        ]);
+        git(&["-C", &node, "checkout", "-q", "--orphan", "pre-clean-slate"]);
+        git(&["-C", &node, "rm", "-rf", "--quiet", "."]);
+        std::fs::write(Path::new(&node).join("old.txt"), "orphan\n").expect("write");
+        commit_all(&node, "orphan");
+        let orphan = git(&["-C", &node, "rev-parse", "HEAD"]);
+        git(&[
+            "-C",
+            &node,
+            "push",
+            "-q",
+            repo.to_str().expect("mirror utf-8"),
+            &format!("HEAD:refs/spawn/orphan-{agent}"),
+        ]);
+        assert!(
+            workspaces
+                .reconcile_published(agent, Some(&ws), &|| Ok(()), Some(&orphan))
+                .expect("orphan returned commit must be ignored"),
+            "moved to C4 despite unrelated pre-clean-slate returned commit"
+        );
+        assert_eq!(head(), c4);
         workspaces.unmount_when(&ws, &|| Ok(())).expect("unmount");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -8458,6 +8509,70 @@ mod tests {
         std::os::unix::fs::symlink(&moved, linked.join("objects")).expect("link them back");
         assert!(super::main_blob(&linked, "map.json").is_err());
         assert!(super::main_blobs(&linked, "backlog/core", ".json").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mirror_is_unrelated_history_distinguishes_orphan_same_and_absent_commits() {
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-sources-lineage-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        let bare = dir.join("bare.git");
+        std::fs::create_dir_all(&work).expect("work");
+        let g = |args: &[&str]| super::test_git(args).expect("git");
+        let w = work.to_string_lossy().to_string();
+        let b = bare.to_string_lossy().to_string();
+        let commit_file = |file: &str, body: &str, msg: &str| {
+            std::fs::write(work.join(file), body).expect("write");
+            g(&["-C", &w, "add", "-A"]);
+            g(&[
+                "-C",
+                &w,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--no-gpg-sign",
+                "-qm",
+                msg,
+            ]);
+            g(&["-C", &w, "rev-parse", "HEAD"])
+        };
+        g(&["init", "-q", "--initial-branch=main", &w]);
+        let main_sha = commit_file("f.txt", "main\n", "main");
+        let same_sha = commit_file("f2.txt", "same\n", "same");
+        g(&["-C", &w, "checkout", "-q", "--orphan", "pre-clean-slate"]);
+        g(&["-C", &w, "rm", "-rf", "--quiet", "."]);
+        let orphan_sha = commit_file("orphan.txt", "orphan\n", "orphan");
+        g(&["init", "-q", "--bare", &b]);
+        for (sha, r) in [
+            (&main_sha, "refs/heads/main"),
+            (&same_sha, "refs/heads/spawn/same"),
+            (&orphan_sha, "refs/heads/spawn/orphan"),
+        ] {
+            g(&["-C", &w, "push", "-q", &b, &format!("{sha}:{r}")]);
+        }
+
+        assert!(super::mirror_is_unrelated_history(
+            &bare,
+            &orphan_sha,
+            "refs/heads/main"
+        ));
+        assert!(!super::mirror_is_unrelated_history(
+            &bare,
+            &same_sha,
+            "refs/heads/main"
+        ));
+        assert!(!super::mirror_is_unrelated_history(
+            &bare,
+            "0123456789abcdef0123456789abcdef01234567",
+            "refs/heads/main"
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
