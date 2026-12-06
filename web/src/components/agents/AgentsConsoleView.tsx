@@ -2097,7 +2097,12 @@ export function AgentsConsoleView({
           type="button"
           onClick={() => setIncludeAll((v) => !v)}
           aria-pressed={includeAll}
-          className={cx(chip(includeAll), "pointer-coarse:h-10", FOCUS_RING)}
+          className={cx(
+            chip(includeAll),
+            "pointer-coarse:h-10",
+            !showListOnMobile && "max-md:hidden",
+            FOCUS_RING,
+          )}
           title={tr(
             locale,
             "列表中也显示已退出的智能体和终端",
@@ -2122,7 +2127,10 @@ export function AgentsConsoleView({
 
       <div
         data-testid="agents-summary-strip"
-        className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface/60 px-3 py-2 text-micro sm:px-4"
+        className={cx(
+          "shrink-0 flex-wrap items-center justify-between gap-2 border-b border-surface-border bg-surface/60 px-3 py-2 text-micro sm:px-4",
+          showListOnMobile ? "flex" : "hidden md:flex",
+        )}
       >
         <div className="tnum flex flex-wrap items-center gap-1.5">
           {roster.agents !== null && (
@@ -2158,7 +2166,7 @@ export function AgentsConsoleView({
         </div>
 
         {availableMachines.length > 0 && (
-          <div className="ml-auto flex flex-wrap items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
             <button
               type="button"
               onClick={() => setMachineFilter("all")}
@@ -2211,7 +2219,7 @@ export function AgentsConsoleView({
           )}
         >
           {selectedAddress !== null && (
-            <div className="mb-2 flex items-center justify-between gap-2 md:hidden">
+            <div className="mb-2 flex items-center gap-2 md:hidden">
               {/* Native button with the legacy ui.tsx Button's exact classes:
                   that primitive only forwards children/onClick/title/className
                   and would drop the data-mobile-back E2E hook (J-UI-09d). */}
@@ -2221,15 +2229,12 @@ export function AgentsConsoleView({
                 onClick={() => setMobileDetailOpen(false)}
                 className={cx(
                   "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 text-caption font-medium text-muted-foreground shadow-hairline transition-[color,box-shadow,background-color] hover:bg-surface-hover hover:text-foreground hover:shadow-raised focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                  "pointer-coarse:h-11",
+                  "pointer-coarse:h-9",
                 )}
               >
                 <ArrowLeft size={14} />
                 {tr(locale, "终端列表", "Terminals")}
               </button>
-              <span className="truncate font-mono text-caption text-muted-foreground">
-                {selectedAddress}
-              </span>
             </div>
           )}
 

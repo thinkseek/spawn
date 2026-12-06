@@ -75,9 +75,9 @@ export interface AgentComposerPanelProps {
 }
 
 const PRIMARY_BUTTON =
-  "inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-control bg-primary px-4 text-caption font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11";
+  "inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-control bg-primary px-4 text-caption font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11 sm:min-w-[5.25rem]";
 const TEXTAREA =
-  "min-h-11 w-full resize-y rounded-control border border-surface-border bg-surface px-3 py-2 text-label text-foreground placeholder:text-faint-foreground disabled:opacity-55";
+  "min-h-10 w-full resize-y rounded-control border border-surface-border bg-surface px-3 py-2 text-label leading-5 text-foreground placeholder:text-faint-foreground disabled:opacity-55 sm:min-w-0 sm:flex-1";
 
 /** One streamlined workbench for the selected terminal: a single message
  * draft with one intent selector (queue / steer / queue-now / direct), the
@@ -460,7 +460,7 @@ function GuardSwitch({
               )
       }
       className={cx(
-        "inline-flex h-7 items-center gap-1.5 rounded-full px-2 text-micro text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
+        "inline-flex h-7 items-center gap-1.5 rounded-full pl-0.5 pr-2 text-micro text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
         FOCUS_RING,
       )}
     >
@@ -526,7 +526,7 @@ function KeysDrawer(props: AgentComposerPanelProps) {
     ? null
     : capabilities.guarded.reason;
   return (
-    <div className="rounded-control border border-surface-border">
+    <div className="rounded-control border border-surface-border bg-inset/35">
       <div className="flex min-w-0 flex-wrap items-center gap-2 px-2.5 py-1.5">
         <button
           type="button"
@@ -737,15 +737,15 @@ function ComposerBody(props: AgentComposerPanelProps) {
   };
 
   return (
-    <div className="space-y-2 px-3.5 py-3">
-      <div className="flex flex-wrap items-center gap-2">
+    <div className="space-y-2.5 px-3.5 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <IntentSelector
           locale={locale}
           capabilities={capabilities}
           intent={intent}
           onIntentChange={onIntentChange}
         />
-        <div className="ml-auto flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5">
           {interruptConfirming && (
             <span className="hidden text-micro text-destructive sm:inline">
               {tr(locale, "再点一次确认中断", "Click again to interrupt")}
@@ -794,7 +794,7 @@ function ComposerBody(props: AgentComposerPanelProps) {
         </button>
       </div>
 
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
         <GuardSwitch
           locale={locale}
           capabilities={capabilities}
@@ -802,9 +802,7 @@ function ComposerBody(props: AgentComposerPanelProps) {
           screenCheck={effectiveScreenCheck}
           onScreenCheckChange={onScreenCheckChange}
         />
-        <span className="ml-auto">
-          <ByteCount text={textDraft} />
-        </span>
+        <ByteCount text={textDraft} />
       </div>
 
       <KeysDrawer {...props} />

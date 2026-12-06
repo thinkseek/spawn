@@ -3874,3 +3874,131 @@ test("QA454-R3-seed-render-F: Fit/1:1 is a presentation-only roving radio with z
   );
   await view.unmount();
 });
+
+test("toolbar polish: conditional Retry, snapshot-only age, unified split pill, responsive summary strip & active agent count", async () => {
+  const active = fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 30_000 });
+  const exited = Array.from({ length: 8 }, (_, idx) =>
+    fleetAgent(`session_worker_${idx + 1}`, {
+      kind: "ended",
+      at_ms: Date.now() - (idx + 1) * 60_000,
+      end: { how: "stopped" },
+    }),
+  );
+  const fleetRead = { agents: [active, ...exited], error: null, checkedAt: Date.now() };
+
+  // 1. Mobile list view (no terminal selected): summary strip is visible and
+  //    counts only the 1 active agent matching the sidebar while includeAll=false.
+  const listHost = terminalHost(["t1"]);
+  const listView = await mountConsole(listHost, null, { fleet: fleetRead });
+  const listStrip = listView.container.find(
+    "summary strip on list view",
+    (el) => el.getAttribute("data-testid") === "agents-summary-strip",
+  );
+  assert.doesNotMatch(listStrip.getAttribute("class") ?? "", /\bhidden\b/, "list view shows summary strip");
+  assert.ok(listStrip.textContent.includes("智能体 1"), `strip counts 1 active agent: ${listStrip.textContent}`);
+  assert.ok(listView.container.textContent.includes("智能体 (1)"), "sidebar also shows 1 active agent");
+  assert.ok(listView.container.textContent.includes("另有 8 个已退出的智能体"), "sidebar notes 8 exited agents");
+
+  // Toggling Include exited updates both strip and sidebar to 9.
+  await listView.click(listView.button("含已退出"));
+  assert.ok(listStrip.textContent.includes("智能体 9"), `strip updates to 9 with includeAll: ${listStrip.textContent}`);
+  assert.ok(listView.container.textContent.includes("智能体 (9)"), "sidebar updates to (9) with includeAll");
+  await listView.unmount();
+
+  // 2. Detail view (terminal selected): summary strip & Include exited hide on
+  //    < md mobile detail, back bar omits duplicate address, snapshot mode shows
+  //    age & unified split pill without Retry, and fallback live mode reveals Retry.
+  const detailHost = terminalHost(["t1"]);
+  const detailView = await mountConsole(detailHost, "t1", { fleet: fleetRead });
+  const detailStrip = detailView.container.find(
+    "summary strip on detail view",
+    (el) => el.getAttribute("data-testid") === "agents-summary-strip",
+  );
+  assert.match(detailStrip.getAttribute("class") ?? "", /\bhidden md:flex\b/, "summary strip hides on < md detail view");
+  const includeExitedBtn = detailView.button("含已退出");
+  assert.match(includeExitedBtn.getAttribute("class") ?? "", /\bmax-md:hidden\b/, "Include exited hides on < md detail view");
+
+  const mobileBack = detailView.container.find(
+    "mobile back button",
+    (el) => el.hasAttribute("data-mobile-back"),
+  );
+  assert.equal(
+    mobileBack.parentNode?.textContent.trim(),
+    "终端列表",
+    "mobile back bar does not repeat selectedAddress above the identity card",
+  );
+
+  // Unified split pill contains both standalone and new-tab anchors.
+  const splitPill = detailView.container.find(
+    "unified standalone split pill",
+    (el) => el.hasAttribute("data-standalone-split"),
+  );
+  const standaloneAnchor = splitPill.find(
+    "standalone anchor inside split pill",
+    (el) => el.nodeName === "A" && el.hasAttribute("data-open-standalone-terminal"),
+  );
+  const newTabAnchor = splitPill.find(
+    "new-tab anchor inside split pill",
+    (el) => el.nodeName === "A" && el.hasAttribute("data-open-terminal-tab"),
+  );
+  assert.ok(standaloneAnchor && newTabAnchor, "both anchors live inside the split pill");
+
+  // Default Live mode in Node 22+ (typeof WebSocket === "function"):
+  // stays in connecting in MiniDom (no ResizeObserver), suppresses snapshot age,
+  // and omits Retry while connecting/live.
+  assert.equal(
+    detailView.container.findAll((el) => el.hasAttribute("data-snapshot-age")).length,
+    0,
+    "live/connecting mode never renders snapshot age next to live pill",
+  );
+  assert.equal(
+    detailView.container.findAll((el) => el.hasAttribute("data-attach-retry")).length,
+    0,
+    "connecting live state omits conditional Retry",
+  );
+
+  // Switch to Snapshot mode: age shows, Retry disappears.
+  const snapshotToggle = detailView.container.find(
+    "observe Snapshot mode toggle",
+    (el) => el.nodeName === "BUTTON" && el.getAttribute("data-observe-mode") === "snapshot",
+  );
+  await detailView.click(snapshotToggle);
+  assert.equal(
+    detailView.container.findAll((el) => el.hasAttribute("data-snapshot-age")).length,
+    1,
+    "snapshot mode renders snapshot age",
+  );
+  assert.equal(
+    detailView.container.findAll((el) => el.hasAttribute("data-attach-retry")).length,
+    0,
+    "snapshot mode does not render Retry",
+  );
+
+  // Switch back to Live: snapshot age disappears again.
+  const liveToggle = detailView.container.find(
+    "observe Live mode toggle",
+    (el) => el.nodeName === "BUTTON" && el.getAttribute("data-observe-mode") === "live",
+  );
+  await detailView.click(liveToggle);
+  assert.equal(
+    detailView.container.findAll((el) => el.hasAttribute("data-snapshot-age")).length,
+    0,
+    "live mode suppresses snapshot age after toggling back",
+  );
+
+  const panelSource = readFileSync(
+    new URL("../src/components/agents/AgentScreenPanel.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    panelSource,
+    /attachGateOpen && \(effectiveAttach\.kind === "fallback" \|\| effectiveAttach\.kind === "reconnecting"\) && \(/,
+    "Retry renders strictly on fallback or reconnecting",
+  );
+  assert.match(
+    panelSource,
+    /!observeLive && scopedSnapshotState\.kind === "ready" && \(/,
+    "snapshot age renders strictly in snapshot mode",
+  );
+  await detailView.unmount();
+});

@@ -6,6 +6,11 @@ import { armHint, clickArms, keyHint, panelKey } from "../keys";
 import type { KeyName } from "../keys";
 import type { Locale } from "../i18n";
 import {
+  DARK_SEGMENTED_ACTIVE,
+  DARK_SEGMENTED_INACTIVE,
+  DARK_SEGMENTED_ITEM,
+  DARK_SEGMENTED_SHELL,
+  DARK_TOOLBAR_HEIGHT,
   FIT_FONT_MAX_PX,
   MONO_CHAR_ADVANCE_RATIO,
   WIDTH_MODES,
@@ -46,7 +51,7 @@ export function WidthModeToggle({
       role="radiogroup"
       aria-label={tr(locale, "屏幕宽度模式", "Screen width mode")}
       onKeyDown={handleKeyDown}
-      className="inline-flex items-center rounded border border-white/15 p-px font-mono text-micro"
+      className={DARK_SEGMENTED_SHELL}
     >
       <button
         ref={(node) => {
@@ -64,10 +69,9 @@ export function WidthModeToggle({
           "Fit width: choose a font size between 9.5–12px so the widest line stays intact; scroll horizontally if it still does not fit",
         )}
         className={cx(
-          "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
-          value === "fit"
-            ? "bg-info-tint font-semibold text-info"
-            : "text-muted-foreground hover:text-foreground",
+          DARK_SEGMENTED_ITEM,
+          "px-1.5 sm:px-2",
+          value === "fit" ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
           FOCUS_RING,
         )}
       >
@@ -89,10 +93,9 @@ export function WidthModeToggle({
           "1:1: fixed 12px native size; scroll horizontally across the terminal columns",
         )}
         className={cx(
-          "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
-          value === "one-to-one"
-            ? "bg-info-tint font-semibold text-info"
-            : "text-muted-foreground hover:text-foreground",
+          DARK_SEGMENTED_ITEM,
+          "px-1.5 sm:px-2",
+          value === "one-to-one" ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
           FOCUS_RING,
         )}
       >
@@ -150,17 +153,18 @@ export function LiveBadge({
   live: boolean;
   known?: boolean;
   pulse?: boolean;
-  label?: string;
+  label?: ReactNode;
 }) {
   const { locale } = useLocale();
   const shouldPulse = pulse ?? live;
   return (
     <span
       className={cx(
-        "inline-flex h-5 items-center gap-1.5 rounded-md px-1.5 text-caption font-medium ring-1 ring-inset",
+        "inline-flex shrink-0 items-center gap-1.5 rounded-md px-2 font-mono text-[11px] leading-none font-medium whitespace-nowrap ring-1 ring-inset",
+        DARK_TOOLBAR_HEIGHT,
         live
           ? "bg-ok-tint text-success ring-success/25"
-          : "bg-white/[0.04] text-muted-foreground ring-white/10",
+          : "bg-white/[0.04] text-muted-foreground ring-white/[0.12]",
       )}
     >
       <span
@@ -336,26 +340,38 @@ export function TerminalPanel({
         className,
       )}
     >
-      <header className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-white/[0.06] bg-white/[0.02] px-3 py-1.5 sm:px-4">
-        <SquareTerminal size={14} className="shrink-0 text-faint-foreground" />
-        <h2 className="text-label font-medium text-foreground">{title}</h2>
-        {tabs}
-        {tag && (
-          <span
-            className="hidden max-w-44 truncate rounded bg-white/[0.05] px-1.5 py-px font-mono text-micro text-muted-foreground sm:inline"
-            title={tag}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-2 border-b border-white/[0.08] bg-white/[0.02] px-3 py-2 text-[11px] sm:px-3.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+          <h2
+            className={cx(
+              "inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-foreground",
+              DARK_TOOLBAR_HEIGHT,
+            )}
           >
-            {tag}
-          </span>
-        )}
-        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">
+            <SquareTerminal size={14} aria-hidden="true" className="shrink-0 text-faint-foreground" />
+            {title}
+          </h2>
+          {tabs}
+          {tag && (
+            <span
+              className={cx(
+                "hidden max-w-44 items-center truncate rounded-md border border-white/[0.08] bg-white/[0.04] px-2 font-mono text-[11px] leading-none text-muted-foreground sm:inline-flex",
+                DARK_TOOLBAR_HEIGHT,
+              )}
+              title={tag}
+            >
+              {tag}
+            </span>
+          )}
+          {status}
+        </div>
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 sm:gap-2">
           {controls}
           <WidthModeToggle
             value={effectiveWidthMode}
             onChange={handleWidthModeChange}
             locale={locale}
           />
-          {status}
         </div>
       </header>
 
