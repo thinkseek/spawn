@@ -681,12 +681,15 @@ rm -f "$scratch/alerts"
 # EnvironmentFile=model-relay.env to LoadCredential=deepseek.api-key (with
 # RestartPreventExitStatus=243 78) and adds the deepseek.api-key manifest
 # row and the secret-values KEEP pair: that unit moves pending_migration ->
-# keep_managed, so the tree is now 30 = 3 keep_managed + 6 no_secrets +
+# keep_managed, so the tree was 30 = 3 keep_managed + 6 no_secrets +
 # 21 pending_migration, and core_daemon_units (loop, integrate,
 # maintenance, serve, model-relay, jev-relay) is 2/6 keep_managed with
 # restart_guard_ready=6. Its Restart=always loop guard is the unit-level
 # StartLimit burst, not the 78/243 credential fail-closed pair that only
-# units consuming Keep/env credentials emit.
+# units consuming Keep/env credentials emit. The stability patrol unit
+# (spawn-ops-patrol.service) is a oneshot using EnvironmentFile=spawn.env
+# with RestartPreventExitStatus=78 243 and adds 1 pending_migration (21 -> 22),
+# bringing the tree to 31 = 3 keep_managed + 6 no_secrets + 22 pending_migration.
 real_audit_json=$(CH_DEPLOY_SYSTEMD_DIR="" CH_UNIT_DIR="" CH_FAKE_ALERTS="$scratch/alerts" \
   SPAWN_DATABASE_URL="" bash "$check" --audit-keep-migration --json)
 st=$?
@@ -697,7 +700,7 @@ st=$?
   (.counts.total == .counts.keep_managed + .counts.no_secrets + .counts.pending_migration) and
   (.counts.keep_managed == 3) and
   (.counts.no_secrets == 6) and
-  (.counts.pending_migration == 21) and
+  (.counts.pending_migration == 22) and
   (.units | map(select(.unit == "spawn-hc.service" and .status == "no_secrets" and .unit_type == "simple" and (.load_credentials | length == 0) and (.env_files | length == 0) and (.suggested_keep_ids | length == 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-jev-relay-reload.service" and .status == "no_secrets" and .unit_type == "oneshot" and (.load_credentials | length == 0) and (.env_files | length == 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-jev-relay.service" and .status == "keep_managed" and (.load_credentials | index("typesafe.api-key")) != null)) | length == 1) and

@@ -1,0 +1,11 @@
+[Unit]
+Description=Spawn: 5-minute stability perception patrol (scripts/ops-patrol.sh)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=15s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
