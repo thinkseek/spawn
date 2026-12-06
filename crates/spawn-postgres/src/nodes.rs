@@ -210,6 +210,31 @@ const REMOTE_EXECUTION_INDEX: &str = r"
     where execution_id is not null
       and (source = 'usage' or event_name = 'agent.observed')";
 
+/// The dispatch Step's wake frontier index, built as [`NODE_INDEX`] and
+/// [`REMOTE_EXECUTION_INDEX`] are (concurrently, after the schema's
+/// transaction). Its predicate is exactly the one in
+/// [`crate::wake::DISPATCH_WATERMARK`]: the newest `(commit_xid, id)` of a
+/// committed event that may require dispatch to act, excluding only the two
+/// high-frequency read-only streams that must not wake the heavy planning
+/// pass — P1 `node.heartbeat` samples (`node.recorded` with
+/// `detail.record.type = 'node.heartbeat'`, a node beats every ~5 s) and
+/// external read-only `agent.observed` telemetry. Every other event
+/// (`control.recorded`, `observation.recorded`, `artifact.committed`,
+/// `turn.stopped`/`turn.failed`, `command.*`, `screen.observed`, and
+/// non-heartbeat `node.recorded` transitions such as `node.back` /
+/// `remote_job.*`) stays in the index and moves the frontier. The leading
+/// `commit_xid` key lets the watermark's lateral backward scan
+/// (`commit_xid < wm.safe_xid order by commit_xid desc, id desc limit 1`)
+/// read the frontier from the index tail in O(1) instead of scanning the
+/// whole log.
+const DISPATCH_WATERMARK_INDEX: &str = r"
+    (commit_xid, id)
+    where event_name <> 'agent.observed'
+      and not (
+          event_name = 'node.recorded'
+          and kind -> 'detail' -> 'record' ->> 'type' = 'node.heartbeat'
+      )";
+
 /// Historical P1 `node.heartbeat` samples in `[since_ms, until_ms)`, oldest first.
 const NODE_HEARTBEAT_HISTORY: &str = r"
 select coalesce(jsonb_agg(row_json order by at_ms), '[]'::jsonb)
@@ -297,6 +322,19 @@ impl PostgresStore {
             client,
             "spawn_events_remote_execution",
             REMOTE_EXECUTION_INDEX,
+        )
+    }
+
+    /// Build the dispatch watermark index ([`DISPATCH_WATERMARK_INDEX`]) as
+    /// [`Self::node_index`] builds its own: the partial `(commit_xid, id)`
+    /// index backing [`crate::wake::DISPATCH_WATERMARK`].
+    pub(crate) fn dispatch_watermark_index(
+        client: &mut postgres::Client,
+    ) -> Result<(), StoreError> {
+        Self::concurrent_index(
+            client,
+            "spawn_events_dispatch_watermark",
+            DISPATCH_WATERMARK_INDEX,
         )
     }
 

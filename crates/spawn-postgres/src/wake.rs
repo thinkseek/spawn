@@ -91,6 +91,58 @@ pub(crate) const WATERMARK: &str = concat!(
         ) top on true"
 );
 
+/// The dispatch Step's authoritative wake frontier: the newest committed
+/// event below `wm.safe_xid` (`commit_watermark_cte!()`) that is NOT one
+/// of the two high-frequency read-only streams the idle dispatch pass must
+/// ignore — P1 `node.heartbeat` samples (`node.recorded` with
+/// `kind -> detail -> record ->> type = 'node.heartbeat'`, a node beats
+/// every ~5 s) and external read-only `agent.observed` telemetry.
+///
+/// This is the gate `spawn loop`'s dispatch Step decides from
+/// (`PostgresStore::dispatch_watermark`). It is deliberately broader than
+/// `remote_jobs::PostgresStore::control_watermark` (control records only):
+/// when a local worker finishes a turn, Bridge/Observer record
+/// `artifact.committed`, `turn.stopped`, `observation.recorded` and
+/// `command.finished` — none of which is `control.recorded` — and dispatch
+/// owns `deliver::collect_reports` (`.spawn/report.md` -> `task.reported`)
+/// and `ack::answers`. Gating on the control-only frontier left dispatch
+/// asleep after `task.delivered`, stalling `rsi/scenarios/059.sh` at the
+/// 150 s reported wait (P0, PR #559 RC5). The unfiltered [`WATERMARK`]
+/// frontier in turn woke the ~33-query planning pass on every heartbeat.
+/// Everything else — `control.recorded`, `observation.recorded`,
+/// `artifact.committed`, `turn.stopped`/`turn.failed`, `command.*`,
+/// `screen.observed`, and non-heartbeat `node.recorded` transitions
+/// (`node.back`, `remote_job.*`) — moves this frontier and wakes dispatch.
+///
+/// The predicate matches the partial index
+/// `spawn_events_dispatch_watermark` (`nodes.rs::DISPATCH_WATERMARK_INDEX`)
+/// exactly, so the lateral backward scan reads the frontier from the index
+/// tail. Like [`WATERMARK`], it selects `wm.wm_raced` (and the snapshot
+/// hold flag) for [`PostgresStore::query_one_watermark`]'s race retry.
+pub(crate) const DISPATCH_WATERMARK: &str = concat!(
+    "with ",
+    commit_watermark_cte!(),
+    "
+      select coalesce(top.commit_xid, '0'::xid8)::text as xid,
+             coalesce(top.id, 0) as id,
+             wm.wm_raced,
+             (wm.safe_xid < pg_snapshot_xmax(snap.s)) as wm_held
+        from wm
+        cross join snap
+        left join lateral (
+            select commit_xid, id
+              from spawn_events
+             where commit_xid < wm.safe_xid
+               and event_name <> 'agent.observed'
+               and not (
+                   event_name = 'node.recorded'
+                   and kind -> 'detail' -> 'record' ->> 'type' = 'node.heartbeat'
+               )
+             order by commit_xid desc, id desc
+             limit 1
+        ) top on true"
+);
+
 /// When the earliest leased command in the queue may be claimed: the next
 /// time the Bridge has work it cannot do now. `null` when nothing is
 /// unfinished; `0` when an unfinished command holds no lease at all (a
@@ -147,6 +199,24 @@ impl PostgresStore {
     /// `self.committed_watermark()?.as_i64()`.
     pub fn watermark(&self) -> Result<i64, StoreError> {
         self.committed_watermark().map(CommittedWatermark::as_i64)
+    }
+
+    /// The dispatch Step's wake frontier (`DISPATCH_WATERMARK`): the scalar
+    /// `spawn_events.id` of the newest committed event that is neither a P1
+    /// `node.heartbeat` sample nor read-only `agent.observed` telemetry.
+    ///
+    /// `spawn loop` gates the heavy dispatch pass on this instead of the
+    /// control-only [`crate::remote_jobs::PostgresStore::control_watermark`]
+    /// (which misses the worker-turn events that complete a local task's
+    /// report chain) or the unfiltered [`Self::watermark`] (which moves on
+    /// every heartbeat). The commit-watermark CTE and
+    /// [`PostgresStore::query_one_watermark`] give the same in-flight
+    /// transaction safety and race retry as [`Self::watermark`]; the
+    /// matching partial index `spawn_events_dispatch_watermark` backs the
+    /// frontier scan.
+    pub fn dispatch_watermark(&self) -> Result<i64, StoreError> {
+        let row = self.query_one_watermark(DISPATCH_WATERMARK, &[])?;
+        Ok(row.get("id"))
     }
 
     /// The time the earliest unfinished command may be claimed
