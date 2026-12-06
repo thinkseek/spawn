@@ -7,9 +7,9 @@ After=network-online.target
 # /run/keep/deepseek.api-key (mode 0600) and systemd loads it into this unit's
 # $CREDENTIALS_DIRECTORY as deepseek.api-key; scripts/model-relay.py reads it
 # there (stripping at most one trailing newline) and keeps the key in this
-# process only. The plaintext ~/.config/spawn/model-relay.env is retired on
-# cutover hosts; rollback restores that 0600 file and the EnvironmentFile= line
-# this LoadCredential= replaces (see deploy/systemd/README.md, Wave K1).
+# process only. The legacy plaintext env file is retired on cutover hosts;
+# rollback restores that 0600 file and the EnvironmentFile= line this
+# LoadCredential= replaces (see deploy/systemd/README.md, Wave K1).
 LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key
 # Both upstreams are reached directly from this host: no local proxy.
 Environment=MODEL_RELAY_ADDRESS=127.0.0.1:8791

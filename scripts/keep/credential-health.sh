@@ -902,7 +902,7 @@ check_row() {
     base=${legacy##*/}
     for fpath in "$unit_dir"/*.service "$unit_dir"/*.path "$unit_dir"/*.d/*.conf; do
       [ -f "$fpath" ] || continue
-      if grep -qsF -- "$base" "$fpath" || unit_has_legacy_env_file "$(cat "$fpath" 2>/dev/null)" "$legacy" "$legacy_raw"; then
+      if awk -v b="$base" '!/^[[:space:]]*[#;]/ && index($0, b) { found=1; exit } END { exit !found }' "$fpath" 2>/dev/null || unit_has_legacy_env_file "$(cat "$fpath" 2>/dev/null)" "$legacy" "$legacy_raw"; then
         named="${named}${fpath} "
       fi
     done
