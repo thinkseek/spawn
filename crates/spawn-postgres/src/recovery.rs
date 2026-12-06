@@ -284,16 +284,9 @@ select exists (
 /// retries}`. Told is a record, as for the integrator's expired holds: a
 /// digest that reached the supervisor carrying the tag
 /// `<session> model-<execution_id>`, however long ago.
-pub(crate) const MODEL_FINALS: &str = r"
-with told as (
-  select distinct tag
-    from spawn_commands d
-   cross join lateral jsonb_array_elements_text(
-           case when jsonb_typeof(d.action -> 'tags') = 'array'
-                then d.action -> 'tags' else '[]'::jsonb end) tag
-   where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch' and d.succeeded
-)
-select coalesce(jsonb_agg(jsonb_build_object(
+macro_rules! model_finals_body {
+    () => {
+        r"select coalesce(jsonb_agg(jsonb_build_object(
          'event_id', e.id, 'at_ms', e.recorded_at_ms,
          'session_id', x.r ->> 'session_id', 'agent_id', x.r ->> 'agent_id',
          'execution_id', x.r ->> 'execution_id', 'cause', x.r ->> 'cause',
@@ -307,7 +300,16 @@ select coalesce(jsonb_agg(jsonb_build_object(
    and x.r ->> 'path' = 'final'
    and x.r ->> 'cause' in ('model_error', 'model_unavailable')
    and not exists (select 1 from told
-                    where tag = (x.r ->> 'session_id') || ' model-' || (x.r ->> 'execution_id'))";
+                    where tag = (x.r ->> 'session_id') || ' model-' || (x.r ->> 'execution_id'))"
+    };
+}
+
+pub(crate) use model_finals_body;
+
+pub(crate) const MODEL_FINALS: &str = concat!(
+    crate::missions::supervisor_told_cte!(),
+    model_finals_body!()
+);
 
 impl PostgresStore {
     /// The final model records not told to the supervisor yet

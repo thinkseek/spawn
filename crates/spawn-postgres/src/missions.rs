@@ -108,7 +108,9 @@ const RESTART_REASON_BYTES: usize = 2000;
 /// its latest contract (`contract`, a [`crate::HeldContract`]); a task
 /// delivered to a node its agent job (`remote_job`), and a task reassigned
 /// from one that job (`reassign_from_job`).
-pub(crate) const DELIVERY_TASKS: &str = r"
+macro_rules! delivery_tasks_body {
+    () => {
+        r"
 select coalesce(jsonb_agg(row_to_json(t) order by t.id), '[]'::jsonb)
 from (
   select k.id, k.mission_id, k.kind, k.agent_id, k.session_id, k.brief, k.state,
@@ -193,17 +195,27 @@ from (
           and (k.updated_at_ms > spawn_now_ms() - 86400000
                or exists (select 1 from agent_status s
                            where s.session_id = k.session_id and s.live)))
-) t";
+) t"
+    };
+}
+
+pub(crate) const DELIVERY_TASKS: &str = delivery_tasks_body!();
 
 /// The latest `source.moved` record (a deploy, `spawn mission moved`), as
 /// its event's id and time on the database's clock, or null: after it, the
 /// dispatcher tries every spent delivery once more.
-pub(crate) const LATEST_SOURCE_MOVED: &str = r"
+macro_rules! latest_source_moved_body {
+    () => {
+        r"
 select coalesce((select jsonb_build_object('id', e.id, 'at_ms', e.recorded_at_ms)
                    from spawn_events e
                   where e.session_id = 'session_control' and e.event_name = 'control.recorded'
                     and e.kind -> 'detail' -> 'record' ->> 'type' = 'source.moved'
-                  order by e.session_seq desc limit 1), 'null'::jsonb)";
+                  order by e.session_seq desc limit 1), 'null'::jsonb)"
+    };
+}
+
+pub(crate) const LATEST_SOURCE_MOVED: &str = latest_source_moved_body!();
 
 /// Where the latest `source.moved` record of source `$1` moved its main
 /// (`to`): the owner's latest landing on it, which its deploy follows; null
@@ -365,7 +377,9 @@ select jsonb_build_object(
 /// on the `final` path (a Stop's end: nothing else revives it), and whether
 /// the dispatcher already sent the unpause's resume
 /// (`unpause-<mission>-<unpause_event>-<session>`, however long ago).
-pub(crate) const MISSION_PAUSES: &str = r"
+macro_rules! mission_pauses_body {
+    () => {
+        r"
 with paused as materialized (
   select m.id, m.pause_event, m.unpause_event, m.unpause_at_ms, m.objectives ->> 'resident' as resident
     from mission_missions m
@@ -406,7 +420,11 @@ select coalesce(jsonb_agg(jsonb_build_object(
                 order by x.started_at_ms desc, x.execution_id desc limit 1) last on true
             where w.id = p.id), '[]'::jsonb))
        order by p.id), '[]'::jsonb)
-  from paused p";
+  from paused p"
+    };
+}
+
+pub(crate) const MISSION_PAUSES: &str = mission_pauses_body!();
 
 /// Residents (not retired) whose latest delivered task is cancelled: the
 /// dispatcher stops such a worker, sets the task's work aside and tells it
@@ -427,7 +445,9 @@ select coalesce(jsonb_agg(jsonb_build_object(
 /// - `closed_by` and `reason`: the task's last control record (`task.aborted`
 ///   carries the integrator's reason); `yielded` when that record yielded
 ///   its objective's slot, and `yield_reason`, an abort's reason for it.
-pub(crate) const CANCELLED_DELIVERIES: &str = r"
+macro_rules! cancelled_deliveries_body {
+    () => {
+        r"
 with latest as materialized (
   -- At most one per resident: its latest delivery, when that is cancelled.
   -- The log is read below for these alone.
@@ -502,7 +522,11 @@ from (
      -- trust reads as no job, and this would then set aside work a node
      -- may still be doing.
      and not spawn_task_is_remote_delivery(k.id)
-) t";
+) t"
+    };
+}
+
+pub(crate) const CANCELLED_DELIVERIES: &str = cancelled_deliveries_body!();
 
 /// What the dispatcher measures stalls from (`dispatch/stall.rs`,
 /// docs/fleet-architecture.md §3), all from the log and on the database's
@@ -658,7 +682,10 @@ select jsonb_build_object(
 /// carried it reached the supervisor (its tag,
 /// [`DISPATCH_FACTS`](crate::fleet::DISPATCH_FACTS)'s `told`), however long
 /// that takes; the dispatcher filters what was told by the same tags.
-pub(crate) const MISSION_NEWS: &str = r"
+/// Every digest tag already delivered to the supervisor by `spawn-dispatch`.
+macro_rules! supervisor_told_cte {
+    () => {
+        r"
 with told as (
   select distinct tag
     from spawn_commands d
@@ -667,7 +694,15 @@ with told as (
                 then d.action -> 'tags' else '[]'::jsonb end) tag
    where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch' and d.succeeded
 )
-select jsonb_build_object(
+"
+    };
+}
+
+pub(crate) use supervisor_told_cte;
+
+macro_rules! mission_news_body {
+    () => {
+        r"select jsonb_build_object(
   'missions', coalesce((select jsonb_agg(jsonb_build_object(
                  'id', m.id, 'text', left(m.text, 400), 'origin', m.origin) order by m.id)
                from mission_missions m where m.state = 'open'), '[]'::jsonb),
@@ -707,7 +742,11 @@ select jsonb_build_object(
                 and c.state = 'finished'
                 and not exists (select 1 from told
                                  where tag = c.session_id || ' human-' || c.id)), '[]'::jsonb)
-)";
+)"
+    };
+}
+
+pub(crate) const MISSION_NEWS: &str = concat!(supervisor_told_cte!(), mission_news_body!());
 
 /// Every active owner's hold on a mission source, by source:
 /// `[{source, hold, main, by, reason, held_at_ms, expires_ms, waiting}]`,
@@ -954,16 +993,9 @@ select jsonb_build_object('now_ms', spawn_now_ms(), 'holds', ",
 /// [`GATE_HOST_FAULT_ESCALATIONS`]: a digest that reached the supervisor
 /// carrying the tag `missions source-hold-expired-<event_id>`, however long
 /// ago.
-pub(crate) const HOLD_EXPIRIES: &str = r"
-with told as (
-  select distinct tag
-    from spawn_commands d
-   cross join lateral jsonb_array_elements_text(
-           case when jsonb_typeof(d.action -> 'tags') = 'array'
-                then d.action -> 'tags' else '[]'::jsonb end) tag
-   where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch' and d.succeeded
-)
-select coalesce(jsonb_agg(jsonb_build_object(
+macro_rules! hold_expiries_body {
+    () => {
+        r"select coalesce(jsonb_agg(jsonb_build_object(
          'event_id', e.id, 'at_ms', e.recorded_at_ms, 'source', x.r ->> 'source',
          'hold', x.r -> 'hold', 'expires_ms', x.r -> 'expires_ms',
          'reason', held.r ->> 'reason', 'held_at_ms', held.at_ms, 'bound_s', held.r -> 'bound_s',
@@ -985,7 +1017,11 @@ select coalesce(jsonb_agg(jsonb_build_object(
  where e.session_id = 'session_control' and e.event_name = 'control.recorded'
    and e.kind -> 'detail' -> 'record' ->> 'type' in ('source.released', 'source.hold_expired')
    and x.r ->> 'type' = 'source.hold_expired'
-   and not exists (select 1 from told where tag = 'missions source-hold-expired-' || e.id)";
+   and not exists (select 1 from told where tag = 'missions source-hold-expired-' || e.id)"
+    };
+}
+
+pub(crate) const HOLD_EXPIRIES: &str = concat!(supervisor_told_cte!(), hold_expiries_body!());
 
 // Checked decisions, one SQL function each.
 
@@ -1060,7 +1096,9 @@ select coalesce(jsonb_agg(jsonb_build_object(
 /// the record-id index with the record taken out once (`offset 0`), and the
 /// supervisor's digests checked for the few yields found: not every control
 /// record (16 ms and growing with the log; rev-b on 226fa4a).
-pub(crate) const OBJECTIVE_YIELDS: &str = r"
+macro_rules! objective_yields_body {
+    () => {
+        r"
 select coalesce(jsonb_agg(jsonb_build_object(
          'event_id', x.id, 'at_ms', x.at_ms, 'id', k.id,
          'mission', k.mission_id, 'objective', x.r -> 'objective',
@@ -1081,7 +1119,11 @@ select coalesce(jsonb_agg(jsonb_build_object(
      select 1 from spawn_commands d
       where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch'
         and d.succeeded and jsonb_typeof(d.action -> 'tags') = 'array'
-        and d.action -> 'tags' ? ('missions objective-yielded-' || x.id))";
+        and d.action -> 'tags' ? ('missions objective-yielded-' || x.id))"
+    };
+}
+
+pub(crate) const OBJECTIVE_YIELDS: &str = objective_yields_body!();
 
 /// The objectives that closed solved on the base and the supervisor was not
 /// told of yet, oldest first: an `objective.solved` record of the
@@ -1091,7 +1133,9 @@ select coalesce(jsonb_agg(jsonb_build_object(
 /// supervisor carried the tag `missions objective-solved-<event_id>` of.
 /// Each names its event, time, mission and the record's own fields
 /// (`objective`, `task`, `scenario`, `base`); the gate's `log` is left out.
-pub(crate) const OBJECTIVE_SOLVED_NEWS: &str = r"
+macro_rules! objective_solved_news_body {
+    () => {
+        r"
 select coalesce(jsonb_agg(
          ((e.kind -> 'detail' -> 'record') - 'log'::text)
            || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms,
@@ -1104,7 +1148,11 @@ select coalesce(jsonb_agg(
      select 1 from spawn_commands d
       where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch'
         and d.succeeded and jsonb_typeof(d.action -> 'tags') = 'array'
-        and d.action -> 'tags' ? ('missions objective-solved-' || e.id))";
+        and d.action -> 'tags' ? ('missions objective-solved-' || e.id))"
+    };
+}
+
+pub(crate) const OBJECTIVE_SOLVED_NEWS: &str = objective_solved_news_body!();
 
 /// Gate verdicts on one objective's tasks, newest first, from the control
 /// stream: `[{task, verdict, reason, metric, at_ms}]`, `incompatible` (sent
@@ -1433,16 +1481,9 @@ from (
 /// supervisor carrying the tag `host gate-room-<event_id>` (as
 /// [`MISSION_NEWS`]'s `told`, however long ago). So a supervisor that was
 /// away for days is still told once.
-pub(crate) const GATE_ROOM_ESCALATIONS: &str = r"
-with told as (
-  select distinct tag
-    from spawn_commands d
-   cross join lateral jsonb_array_elements_text(
-           case when jsonb_typeof(d.action -> 'tags') = 'array'
-                then d.action -> 'tags' else '[]'::jsonb end) tag
-   where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch' and d.succeeded
-)
-select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms,
+macro_rules! gate_room_escalations_body {
+    () => {
+        r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms,
                                                   'mission', k.mission_id)
                           order by e.session_seq), '[]'::jsonb)
   from spawn_events e
@@ -1456,7 +1497,12 @@ select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.r
         or exists (select 1 from mission_missions m
                     where m.id = k.mission_id and m.gate_room_escalated
                       and m.gate_room_task = (r ->> 'id')::bigint
-                      and m.gate_room_since_ms <= e.recorded_at_ms))";
+                      and m.gate_room_since_ms <= e.recorded_at_ms))"
+    };
+}
+
+pub(crate) const GATE_ROOM_ESCALATIONS: &str =
+    concat!(supervisor_told_cte!(), gate_room_escalations_body!());
 
 /// The `host_fault` gate records that carry `escalate` (the mission's second
 /// host fault in a row) and that the supervisor was not told of yet, oldest
@@ -1464,16 +1510,9 @@ select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.r
 /// gate's `log`. Told is a record, as for [`GATE_ROOM_ESCALATIONS`]: a digest
 /// that reached the supervisor carrying the tag
 /// `host gate-host-fault-<event_id>`, however long ago.
-pub(crate) const GATE_HOST_FAULT_ESCALATIONS: &str = r"
-with told as (
-  select distinct tag
-    from spawn_commands d
-   cross join lateral jsonb_array_elements_text(
-           case when jsonb_typeof(d.action -> 'tags') = 'array'
-                then d.action -> 'tags' else '[]'::jsonb end) tag
-   where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch' and d.succeeded
-)
-select coalesce(jsonb_agg((r - 'log') || jsonb_build_object('event_id', e.id,
+macro_rules! gate_host_fault_escalations_body {
+    () => {
+        r"select coalesce(jsonb_agg((r - 'log') || jsonb_build_object('event_id', e.id,
                                                            'at_ms', e.recorded_at_ms,
                                                            'mission', k.mission_id)
                           order by e.session_seq), '[]'::jsonb)
@@ -1484,7 +1523,12 @@ select coalesce(jsonb_agg((r - 'log') || jsonb_build_object('event_id', e.id,
    and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
    and e.kind -> 'detail' -> 'record' ->> 'verdict' = 'host_fault'
    and e.kind -> 'detail' -> 'record' ->> 'escalate' = 'true'
-   and not exists (select 1 from told where tag = 'host gate-host-fault-' || e.id)";
+   and not exists (select 1 from told where tag = 'host gate-host-fault-' || e.id)"
+    };
+}
+
+pub(crate) const GATE_HOST_FAULT_ESCALATIONS: &str =
+    concat!(supervisor_told_cte!(), gate_host_fault_escalations_body!());
 
 /// The `source.main_red` records that start a red (`alert`: the first of
 /// the source's red, the store's) and the `source.main_green` records that
@@ -1493,16 +1537,9 @@ select coalesce(jsonb_agg((r - 'log') || jsonb_build_object('event_id', e.id,
 /// [`GATE_HOST_FAULT_ESCALATIONS`]: a digest that reached the supervisor
 /// carrying the tag `host main-red-<event_id>` or `host main-green-<event_id>`,
 /// however long ago.
-pub(crate) const MAIN_RED_NEWS: &str = r"
-with told as (
-  select distinct tag
-    from spawn_commands d
-   cross join lateral jsonb_array_elements_text(
-           case when jsonb_typeof(d.action -> 'tags') = 'array'
-                then d.action -> 'tags' else '[]'::jsonb end) tag
-   where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch' and d.succeeded
-)
-select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)
+macro_rules! main_red_news_body {
+    () => {
+        r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)
                           order by e.session_seq), '[]'::jsonb)
   from spawn_events e
  cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
@@ -1511,7 +1548,11 @@ select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.r
    and ((r ->> 'type' = 'source.main_red' and r ->> 'alert' = 'true'
          and not exists (select 1 from told where tag = 'host main-red-' || e.id))
         or (r ->> 'type' = 'source.main_green'
-            and not exists (select 1 from told where tag = 'host main-green-' || e.id)))";
+            and not exists (select 1 from told where tag = 'host main-green-' || e.id)))"
+    };
+}
+
+pub(crate) const MAIN_RED_NEWS: &str = concat!(supervisor_told_cte!(), main_red_news_body!());
 
 /// The `source_away` alerts' records (P12) the supervisor was not told of
 /// yet, oldest first, each with its `event_id` and `at_ms`: an
@@ -1520,16 +1561,9 @@ select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.r
 /// record, as for [`MAIN_RED_NEWS`]: a digest that reached the supervisor
 /// carrying the tag `host source-away-<event_id>` or
 /// `host source-back-<event_id>`, however long ago.
-pub(crate) const SOURCE_AWAY_NEWS: &str = r"
-with told as (
-  select distinct tag
-    from spawn_commands d
-   cross join lateral jsonb_array_elements_text(
-           case when jsonb_typeof(d.action -> 'tags') = 'array'
-                then d.action -> 'tags' else '[]'::jsonb end) tag
-   where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch' and d.succeeded
-)
-select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)
+macro_rules! source_away_news_body {
+    () => {
+        r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)
                           order by e.session_seq), '[]'::jsonb)
   from spawn_events e
  cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
@@ -1539,7 +1573,11 @@ select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.r
    and ((r ->> 'type' = 'alert.fired'
          and not exists (select 1 from told where tag = 'host source-away-' || e.id))
         or (r ->> 'type' = 'alert.cleared'
-            and not exists (select 1 from told where tag = 'host source-back-' || e.id)))";
+            and not exists (select 1 from told where tag = 'host source-back-' || e.id)))"
+    };
+}
+
+pub(crate) const SOURCE_AWAY_NEWS: &str = concat!(supervisor_told_cte!(), source_away_news_body!());
 
 /// The `host_fault` gate records whose base disagreed with itself and that
 /// carry `alert` (the mission's third such base in a row, objective 033),
@@ -1548,16 +1586,9 @@ select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.r
 /// record, as for [`GATE_HOST_FAULT_ESCALATIONS`]: a digest that reached the
 /// supervisor carrying the tag `host gate-base-disagrees-<event_id>`,
 /// however long ago.
-pub(crate) const GATE_BASE_DISAGREES_ALERTS: &str = r"
-with told as (
-  select distinct tag
-    from spawn_commands d
-   cross join lateral jsonb_array_elements_text(
-           case when jsonb_typeof(d.action -> 'tags') = 'array'
-                then d.action -> 'tags' else '[]'::jsonb end) tag
-   where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch' and d.succeeded
-)
-select coalesce(jsonb_agg((r - 'log') || jsonb_build_object('event_id', e.id,
+macro_rules! gate_base_disagrees_alerts_body {
+    () => {
+        r"select coalesce(jsonb_agg((r - 'log') || jsonb_build_object('event_id', e.id,
                                                            'at_ms', e.recorded_at_ms,
                                                            'mission', k.mission_id)
                           order by e.session_seq), '[]'::jsonb)
@@ -1569,7 +1600,12 @@ select coalesce(jsonb_agg((r - 'log') || jsonb_build_object('event_id', e.id,
    and e.kind -> 'detail' -> 'record' ->> 'verdict' = 'host_fault'
    and e.kind -> 'detail' -> 'record' ->> 'evidence' = 'base_disagrees'
    and e.kind -> 'detail' -> 'record' ->> 'alert' = 'true'
-   and not exists (select 1 from told where tag = 'host gate-base-disagrees-' || e.id)";
+   and not exists (select 1 from told where tag = 'host gate-base-disagrees-' || e.id)"
+    };
+}
+
+pub(crate) const GATE_BASE_DISAGREES_ALERTS: &str =
+    concat!(supervisor_told_cte!(), gate_base_disagrees_alerts_body!());
 
 /// The `task.over_budget` records that are a second overrun in a chain (a
 /// task that continues an overrun task of its objective, with no configure
@@ -1578,16 +1614,9 @@ select coalesce(jsonb_agg((r - 'log') || jsonb_build_object('event_id', e.id,
 /// however long ago. Each carries its `event_id`, `at_ms`, its `mission`,
 /// and the record's fields (`id`, `continues`, `objective`, `branch`,
 /// `commit`, `diff`, `tool_calls`, `budget`, `reason`).
-pub(crate) const OVER_BUDGET_ESCALATIONS: &str = r"
-with told as (
-  select distinct tag
-    from spawn_commands d
-   cross join lateral jsonb_array_elements_text(
-           case when jsonb_typeof(d.action -> 'tags') = 'array'
-                then d.action -> 'tags' else '[]'::jsonb end) tag
-   where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch' and d.succeeded
-)
-select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms,
+macro_rules! over_budget_escalations_body {
+    () => {
+        r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms,
                                                   'mission', k.mission_id)
                           order by e.session_seq), '[]'::jsonb)
   from spawn_events e
@@ -1596,27 +1625,29 @@ select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.r
  where e.session_id = 'session_control' and e.event_name = 'control.recorded'
    and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.over_budget'
    and e.kind -> 'detail' -> 'record' ->> 'chain' = 'true'
-   and not exists (select 1 from told where tag = 'host over-budget-' || e.id)";
+   and not exists (select 1 from told where tag = 'host over-budget-' || e.id)"
+    };
+}
+
+pub(crate) const OVER_BUDGET_ESCALATIONS: &str =
+    concat!(supervisor_told_cte!(), over_budget_escalations_body!());
 
 /// The integrator's expired drains (`integrator.drain_expired`) no
 /// delivered supervisor digest names yet (its tag `host
 /// integrator-drain-expired-<event id>`), each with its event id and time.
-pub(crate) const DRAIN_EXPIRIES: &str = r"
-with told as (
-  select distinct tag
-    from spawn_commands d
-   cross join lateral jsonb_array_elements_text(
-           case when jsonb_typeof(d.action -> 'tags') = 'array'
-                then d.action -> 'tags' else '[]'::jsonb end) tag
-   where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch' and d.succeeded
-)
-select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)
+macro_rules! drain_expiries_body {
+    () => {
+        r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)
                           order by e.session_seq), '[]'::jsonb)
   from spawn_events e
  cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
  where e.session_id = 'session_control' and e.event_name = 'control.recorded'
    and e.kind -> 'detail' -> 'record' ->> 'type' = 'integrator.drain_expired'
-   and not exists (select 1 from told where tag = 'host integrator-drain-expired-' || e.id)";
+   and not exists (select 1 from told where tag = 'host integrator-drain-expired-' || e.id)"
+    };
+}
+
+pub(crate) const DRAIN_EXPIRIES: &str = concat!(supervisor_told_cte!(), drain_expiries_body!());
 
 /// The last `task.gated` record of every task, keyed by task id:
 /// `{"<id>": {verdict, reason, metric, candidate, at_ms}}`, with the
@@ -1640,12 +1671,18 @@ select coalesce(jsonb_object_agg(z.task, z.gate), '{}'::jsonb)
 
 /// Open objective missions with their backlog directory, `[{mission,
 /// backlog}]`: what the dispatcher checks the backlog's named order of.
-pub(crate) const OBJECTIVE_BACKLOGS: &str = r"
+macro_rules! objective_backlogs_body {
+    () => {
+        r"
 select coalesce(jsonb_agg(jsonb_build_object('mission', m.id,
                                              'backlog', m.objectives ->> 'backlog')
                           order by m.id), '[]'::jsonb)
   from mission_missions m
- where m.objectives ->> 'backlog' is not null and m.state in ('open', 'active')";
+ where m.objectives ->> 'backlog' is not null and m.state in ('open', 'active')"
+    };
+}
+
+pub(crate) const OBJECTIVE_BACKLOGS: &str = objective_backlogs_body!();
 
 /// Open objective missions (`objectives` = `{backlog, resident}`), for the
 /// RSI page: settings, the resident, and every task newest first with its
@@ -1931,11 +1968,88 @@ pub(crate) const RESIDENTS_TO_KEEP: &str = "select r.agent_id, r.session_id, r.c
 
 /// Retired residents, as (agent, session).
 /// Every resident, by name, with its state and pool (objective 239).
-pub(crate) const RESIDENT_ROSTER: &str = r"
+macro_rules! resident_roster_body {
+    () => {
+        r"
 select coalesce(jsonb_agg(jsonb_build_object('name', name, 'agent_id', agent_id,
                                              'session_id', session_id, 'state', state,
                                              'pool', pool) order by name), '[]'::jsonb)
-  from mission_residents";
+  from mission_residents"
+    };
+}
+
+pub(crate) const RESIDENT_ROSTER: &str = resident_roster_body!();
+
+/// All twelve dispatcher record feeds read in one snapshot and one round trip,
+/// sharing the supervisor `told` CTE across every digest-filtered branch.
+pub(crate) const DISPATCH_RECORDS: &str = concat!(
+    supervisor_told_cte!(),
+    "select jsonb_build_object(\n",
+    "  'gate_room_escalations', (",
+    gate_room_escalations_body!(),
+    "),\n",
+    "  'gate_host_fault_escalations', (",
+    gate_host_fault_escalations_body!(),
+    "),\n",
+    "  'gate_base_disagrees_alerts', (",
+    gate_base_disagrees_alerts_body!(),
+    "),\n",
+    "  'main_red_news', (",
+    main_red_news_body!(),
+    "),\n",
+    "  'source_away_news', (",
+    source_away_news_body!(),
+    "),\n",
+    "  'over_budget_escalations', (",
+    over_budget_escalations_body!(),
+    "),\n",
+    "  'objective_yields', (",
+    objective_yields_body!(),
+    "),\n",
+    "  'objective_solved_news', (",
+    objective_solved_news_body!(),
+    "),\n",
+    "  'objective_backlogs', (",
+    objective_backlogs_body!(),
+    "),\n",
+    "  'hold_expiries', (",
+    hold_expiries_body!(),
+    "),\n",
+    "  'drain_expiries', (",
+    drain_expiries_body!(),
+    "),\n",
+    "  'model_finals', (",
+    crate::recovery::model_finals_body!(),
+    ")\n",
+    ")",
+);
+
+/// Everything the delivery planner reads from the mission layer in one
+/// snapshot and one round trip (`residents`, `tasks`, `cancelled`, `news`,
+/// `moved`, `pauses`).
+pub(crate) const WORK_BUNDLE: &str = concat!(
+    "select jsonb_build_object(\n",
+    "  'residents', (",
+    resident_roster_body!(),
+    "),\n",
+    "  'tasks', (",
+    delivery_tasks_body!(),
+    "),\n",
+    "  'cancelled', (",
+    cancelled_deliveries_body!(),
+    "),\n",
+    "  'news', (",
+    supervisor_told_cte!(),
+    mission_news_body!(),
+    "),\n",
+    "  'moved', (",
+    latest_source_moved_body!(),
+    "),\n",
+    "  'pauses', (",
+    mission_pauses_body!(),
+    ")\n",
+    ")",
+);
 
 /// What Home needs of the missions beyond the page of the board it reads
 /// (`MISSION_BOARD` answers at most its limit, newest first, so a long
@@ -3159,6 +3273,20 @@ impl PostgresStore {
         self.query_json(STALL_FACTS, &[])
     }
 
+    /// All twelve dispatcher record feeds read in one snapshot and one round
+    /// trip (`DISPATCH_RECORDS`), sharing a single `told` CTE across the
+    /// supervisor-digest queries.
+    pub fn dispatch_records(&self) -> Result<Value, StoreError> {
+        self.query_json(DISPATCH_RECORDS, &[])
+    }
+
+    /// Everything the delivery planner reads from the mission layer
+    /// (`residents`, `tasks`, `cancelled`, `news`, `moved`, `pauses`) in one
+    /// snapshot and one round trip (`WORK_BUNDLE`).
+    pub fn work_bundle(&self) -> Result<Value, StoreError> {
+        self.query_json(WORK_BUNDLE, &[])
+    }
+
     /// Missions, reports, approvals and human messages for the digest.
     pub fn mission_news(&self) -> Result<Value, StoreError> {
         self.query_json(MISSION_NEWS, &[])
@@ -4195,5 +4323,607 @@ mod tests {
         for value in &schema {
             assert!(value.parse::<TaskState>().is_ok(), "{value} parses");
         }
+    }
+
+    fn schema_client(schema: &crate::testing::TestSchema) -> postgres::Client {
+        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).expect("connect");
+        client
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("set search_path");
+        client
+    }
+
+    fn insert_control(
+        client: &mut postgres::Client,
+        seq: &mut i64,
+        at_ms: i64,
+        record: &serde_json::Value,
+    ) -> i64 {
+        *seq += 1;
+        let kind = serde_json::json!({
+            "name": "control.recorded",
+            "detail": { "record": record }
+        });
+        client
+            .query_one(
+                "insert into spawn_events \
+                 (agent_id, session_id, source, kind, session_seq, recorded_at_ms) \
+                 values ('agent_control', 'session_control', 'host', $1, $2, $3) \
+                 returning id",
+                &[&kind, seq, &at_ms],
+            )
+            .expect("insert control event")
+            .get(0)
+    }
+
+    fn insert_supervisor_command(
+        client: &mut postgres::Client,
+        key: &str,
+        succeeded: bool,
+        tags: &serde_json::Value,
+    ) {
+        let action = serde_json::json!({ "type": "input", "tags": tags });
+        client
+            .execute(
+                "insert into spawn_commands \
+                 (principal, idempotency_key, agent_id, session_id, action, state, succeeded, created_at_ms) \
+                 values ('spawn-dispatch', $1, 'agent_supervisor', 'session_supervisor', $2, 'finished', $3, 1000)",
+                &[&key, &action, &succeeded],
+            )
+            .expect("insert supervisor command");
+    }
+
+    fn insert_mission(
+        client: &mut postgres::Client,
+        text: &str,
+        state: &str,
+        objectives: Option<&serde_json::Value>,
+    ) -> i64 {
+        client
+            .query_one(
+                "insert into mission_missions (text, origin, state, objectives, created_at_ms, updated_at_ms) \
+                 values ($1, 'human', $2, $3, 1000, 1000) returning id",
+                &[&text, &state, &objectives],
+            )
+            .expect("insert mission")
+            .get(0)
+    }
+
+    fn insert_task(
+        client: &mut postgres::Client,
+        mission_id: i64,
+        kind: &str,
+        agent: &str,
+        session: &str,
+        state: &str,
+        objective: Option<i32>,
+    ) -> i64 {
+        client
+            .query_one(
+                "insert into mission_tasks \
+                 (mission_id, kind, agent_id, session_id, brief, state, objective, created_by, created_at_ms, updated_at_ms) \
+                 values ($1, $2, $3, $4, 'brief', $5, $6, 'human', 1000, 1000) returning id",
+                &[&mission_id, &kind, &agent, &session, &state, &objective],
+            )
+            .expect("insert task")
+            .get(0)
+    }
+
+    fn seed_dispatch_host_events(
+        client: &mut postgres::Client,
+        seq: &mut i64,
+        task_id: i64,
+        mission_id: i64,
+        tags: &mut Vec<String>,
+    ) -> (i64, i64) {
+        use serde_json::json;
+        let room_ev = json!({"type":"task.gated","id":task_id.to_string(),"verdict":"no_room","escalate":true});
+        let room_keep = insert_control(client, seq, 1000, &room_ev);
+        let room_told_gone = insert_control(client, seq, 1001, &room_ev);
+        let room_told_holds = insert_control(client, seq, 2000, &room_ev);
+        client
+            .execute(
+                "update mission_missions set gate_room_escalated = true, \
+                 gate_room_task = $1, gate_room_since_ms = 2000 where id = $2",
+                &[&task_id, &mission_id],
+            )
+            .expect("set gate_room hold");
+        tags.push(format!("host gate-room-{room_told_gone}"));
+        tags.push(format!("host gate-room-{room_told_holds}"));
+
+        let tid = task_id.to_string();
+        for (at_ms, record, prefix) in [
+            (
+                1002,
+                json!({"type":"task.gated","id":tid,"verdict":"host_fault","escalate":true,"log":"drop-me"}),
+                None,
+            ),
+            (
+                1003,
+                json!({"type":"task.gated","id":tid,"verdict":"host_fault","escalate":true,"log":"drop-me"}),
+                Some("host gate-host-fault-"),
+            ),
+            (
+                1004,
+                json!({"type":"task.gated","id":tid,"verdict":"host_fault","evidence":"base_disagrees","alert":true,"log":"drop-me"}),
+                None,
+            ),
+            (
+                1005,
+                json!({"type":"task.gated","id":tid,"verdict":"host_fault","evidence":"base_disagrees","alert":true}),
+                Some("host gate-base-disagrees-"),
+            ),
+            (
+                1006,
+                json!({"type":"source.main_red","source":"/repo","alert":true}),
+                None,
+            ),
+            (
+                1007,
+                json!({"type":"source.main_red","source":"/repo","alert":true}),
+                Some("host main-red-"),
+            ),
+            (
+                1008,
+                json!({"type":"source.main_green","source":"/repo"}),
+                Some("host main-green-"),
+            ),
+            (
+                1009,
+                json!({"type":"alert.fired","kind":"source_away","source":"/repo"}),
+                None,
+            ),
+            (
+                1010,
+                json!({"type":"alert.cleared","kind":"source_away","source":"/repo"}),
+                Some("host source-back-"),
+            ),
+            (
+                1011,
+                json!({"type":"task.over_budget","id":tid,"chain":true}),
+                None,
+            ),
+            (
+                1012,
+                json!({"type":"task.over_budget","id":tid,"chain":true}),
+                Some("host over-budget-"),
+            ),
+        ] {
+            let ev_id = insert_control(client, seq, at_ms, &record);
+            if let Some(tag_prefix) = prefix {
+                tags.push(format!("{tag_prefix}{ev_id}"));
+            }
+        }
+        // Failed commands and non-array `tags` must neither suppress nor error.
+        insert_supervisor_command(
+            client,
+            "told-failed",
+            false,
+            &json!([format!("host gate-room-{room_keep}")]),
+        );
+        insert_supervisor_command(client, "told-scalar", true, &json!("not-an-array"));
+        (room_told_gone, room_told_holds)
+    }
+
+    fn seed_dispatch_mission_events(
+        client: &mut postgres::Client,
+        seq: &mut i64,
+        task_id: i64,
+        mission_id: i64,
+        yield_keep: i64,
+        yield_told: i64,
+        tags: &mut Vec<String>,
+    ) {
+        use serde_json::json;
+        let _yield_keep_ev = insert_control(
+            client,
+            seq,
+            1013,
+            &json!({"type":"task.cancelled","id":yield_keep.to_string(),"yielded":true,"objective":101,"failures":3,"limit":3,"reason":"budget"}),
+        );
+        let yield_told_ev = insert_control(
+            client,
+            seq,
+            1014,
+            &json!({"type":"task.cancelled","id":yield_told.to_string(),"yielded":true,"objective":102,"failures":3,"limit":3,"reason":"budget"}),
+        );
+        let _solved_keep_ev = insert_control(
+            client,
+            seq,
+            1015,
+            &json!({"type":"objective.solved","id":mission_id,"objective":7,"task":task_id,"scenario":"s.sh","base":"abc","log":"noisy"}),
+        );
+        let solved_told_ev = insert_control(
+            client,
+            seq,
+            1016,
+            &json!({"type":"objective.solved","id":mission_id,"objective":8,"task":task_id,"scenario":"s2.sh","base":"def"}),
+        );
+        let held_id = insert_control(
+            client,
+            seq,
+            1017,
+            &json!({"type":"source.held","source":"/repo","reason":"manual","bound_s":600,"main":"deadbeef"}),
+        );
+        let _hold_keep_ev = insert_control(
+            client,
+            seq,
+            1018,
+            &json!({"type":"source.hold_expired","source":"/repo","hold":held_id,"expires_ms":5000,"waiting":[task_id.to_string()]}),
+        );
+        let hold_told_ev = insert_control(
+            client,
+            seq,
+            1019,
+            &json!({"type":"source.hold_expired","source":"/repo","hold":held_id,"expires_ms":6000,"waiting":[task_id.to_string()]}),
+        );
+        let _drain_keep_ev = insert_control(
+            client,
+            seq,
+            1020,
+            &json!({"type":"integrator.drain_expired","reason":"timeout"}),
+        );
+        let drain_told_ev = insert_control(
+            client,
+            seq,
+            1021,
+            &json!({"type":"integrator.drain_expired","reason":"timeout2"}),
+        );
+        let _model_keep_ev = insert_control(
+            client,
+            seq,
+            1022,
+            &json!({"type":"execution.interrupted","session_id":"session_worker_mf1","agent_id":"agent_worker_mf1","execution_id":"exec_mf1","path":"final","cause":"model_error","evidence":{"status":400,"error":"bad","text":"err","retries":1}}),
+        );
+        let _model_told_ev = insert_control(
+            client,
+            seq,
+            1023,
+            &json!({"type":"execution.interrupted","session_id":"session_worker_mf2","agent_id":"agent_worker_mf2","execution_id":"exec_mf2","path":"final","cause":"model_unavailable","evidence":{"status":503,"error":"down","text":"retry","retries":3}}),
+        );
+        tags.extend([
+            format!("missions objective-yielded-{yield_told_ev}"),
+            format!("missions objective-solved-{solved_told_ev}"),
+            format!("missions source-hold-expired-{hold_told_ev}"),
+            format!("host integrator-drain-expired-{drain_told_ev}"),
+            "session_worker_mf2 model-exec_mf2".to_string(),
+        ]);
+    }
+
+    fn seed_dispatch_records_fixture(client: &mut postgres::Client) -> (i64, i64) {
+        use serde_json::json;
+        let obj_open = Some(json!({ "backlog": "backlog/core" }));
+        let obj_done = Some(json!({ "backlog": "backlog/closed" }));
+        let m_open = insert_mission(client, "open obj", "open", obj_open.as_ref());
+        let _m_done = insert_mission(client, "done obj", "done", obj_done.as_ref());
+        let t_room = insert_task(
+            client,
+            m_open,
+            "ephemeral",
+            "agent_worker_1",
+            "session_worker_1",
+            "reported",
+            None,
+        );
+        let t_yield_keep = insert_task(
+            client,
+            m_open,
+            "ephemeral",
+            "agent_worker_2",
+            "session_worker_2",
+            "cancelled",
+            Some(101),
+        );
+        let t_yield_told = insert_task(
+            client,
+            m_open,
+            "ephemeral",
+            "agent_worker_3",
+            "session_worker_3",
+            "cancelled",
+            Some(102),
+        );
+        let mut seq = 0i64;
+        let mut tags = Vec::new();
+        let room_ids = seed_dispatch_host_events(client, &mut seq, t_room, m_open, &mut tags);
+        seed_dispatch_mission_events(
+            client,
+            &mut seq,
+            t_room,
+            m_open,
+            t_yield_keep,
+            t_yield_told,
+            &mut tags,
+        );
+        insert_supervisor_command(client, "told-ok", true, &json!(tags));
+        room_ids
+    }
+
+    #[test]
+    fn dispatch_records_matches_all_twelve_individual_queries_and_told_suppression() {
+        let schema = crate::testing::TestSchema::new("dispatch_records_eq");
+        let store = schema.store();
+
+        // Empty database parity across all 12 fields.
+        let empty = store.dispatch_records().expect("empty dispatch_records");
+        assert_eq!(empty.as_object().expect("object").len(), 12);
+        let empty_pairs = [
+            ("gate_room_escalations", store.gate_room_escalations()),
+            (
+                "gate_host_fault_escalations",
+                store.gate_host_fault_escalations(),
+            ),
+            (
+                "gate_base_disagrees_alerts",
+                store.gate_base_disagrees_alerts(),
+            ),
+            ("main_red_news", store.main_red_news()),
+            ("source_away_news", store.source_away_news()),
+            ("over_budget_escalations", store.over_budget_escalations()),
+            ("objective_yields", store.objective_yields()),
+            ("objective_solved_news", store.objective_solved_news()),
+            ("objective_backlogs", store.objective_backlogs()),
+            ("hold_expiries", store.hold_expiries()),
+            ("drain_expiries", store.drain_expiries()),
+            ("model_finals", store.model_finals()),
+        ];
+        for (key, individual) in empty_pairs {
+            assert_eq!(empty[key], individual.expect(key), "empty {key}");
+        }
+
+        let mut client = schema_client(&schema);
+        let (room_told_gone, room_told_holds) = seed_dispatch_records_fixture(&mut client);
+
+        let bundled = store
+            .dispatch_records()
+            .expect("populated dispatch_records");
+        let pairs = [
+            ("gate_room_escalations", store.gate_room_escalations()),
+            (
+                "gate_host_fault_escalations",
+                store.gate_host_fault_escalations(),
+            ),
+            (
+                "gate_base_disagrees_alerts",
+                store.gate_base_disagrees_alerts(),
+            ),
+            ("main_red_news", store.main_red_news()),
+            ("source_away_news", store.source_away_news()),
+            ("over_budget_escalations", store.over_budget_escalations()),
+            ("objective_yields", store.objective_yields()),
+            ("objective_solved_news", store.objective_solved_news()),
+            ("objective_backlogs", store.objective_backlogs()),
+            ("hold_expiries", store.hold_expiries()),
+            ("drain_expiries", store.drain_expiries()),
+            ("model_finals", store.model_finals()),
+        ];
+        for (key, individual) in pairs {
+            let expected = individual.expect(key);
+            assert!(
+                !expected.as_array().expect("array").is_empty(),
+                "fixture should populate {key}"
+            );
+            assert_eq!(bundled[key], expected, "parity for {key}");
+        }
+
+        // Verify told suppression & still-held exception on `gate_room_escalations`.
+        let room_ids: Vec<i64> = bundled["gate_room_escalations"]
+            .as_array()
+            .expect("room array")
+            .iter()
+            .filter_map(|row| row["event_id"].as_i64())
+            .collect();
+        assert!(!room_ids.contains(&room_told_gone));
+        assert!(room_ids.contains(&room_told_holds));
+        assert_eq!(bundled["model_finals"].as_array().expect("mf").len(), 1);
+    }
+
+    fn seed_work_residents(client: &mut postgres::Client) {
+        for (name, agent, session, state, pool) in [
+            (
+                "res_active",
+                "agent_resident_active",
+                "session_resident_active",
+                "approved",
+                Some("core"),
+            ),
+            (
+                "res_told",
+                "agent_resident_told",
+                "session_resident_told",
+                "approved",
+                Some("core"),
+            ),
+            (
+                "res_old",
+                "agent_resident_old",
+                "session_resident_old",
+                "retired",
+                None,
+            ),
+        ] {
+            client
+                .execute(
+                    "insert into mission_residents \
+                     (name, agent_id, session_id, charter, state, pool, proposed_by, created_at_ms, updated_at_ms) \
+                     values ($1, $2, $3, 'charter', $4, $5, 'human', 1000, 1000)",
+                    &[&name, &agent, &session, &state, &pool],
+                )
+                .expect("insert resident");
+        }
+    }
+
+    fn seed_work_bundle_fixture(client: &mut postgres::Client) {
+        use serde_json::json;
+        seed_work_residents(client);
+        let m_open = insert_mission(client, "open work", "open", None);
+        let obj_paused = json!({ "resident": "res_active" });
+        let m_paused = insert_mission(client, "paused work", "active", Some(&obj_paused));
+        client
+            .execute(
+                "update mission_missions set pause_event = 901 where id = $1",
+                &[&m_paused],
+            )
+            .expect("pause mission");
+
+        let _t_assigned = insert_task(
+            client,
+            m_open,
+            "ephemeral",
+            "agent_worker_w1",
+            "session_worker_w1",
+            "assigned",
+            None,
+        );
+        let t_delivered = insert_task(
+            client,
+            m_paused,
+            "ephemeral",
+            "agent_worker_w2",
+            "session_worker_w2",
+            "delivered",
+            None,
+        );
+        client
+            .execute(
+                "update mission_tasks set delivered_at_ms = 1000 where id = $1",
+                &[&t_delivered],
+            )
+            .expect("set delivered_at_ms");
+        let t_reported = insert_task(
+            client,
+            m_open,
+            "ephemeral",
+            "agent_worker_w3",
+            "session_worker_w3",
+            "reported",
+            None,
+        );
+        client
+            .execute(
+                "update mission_tasks set report = 'finished' where id = $1",
+                &[&t_reported],
+            )
+            .expect("set report");
+        let t_cancelled = insert_task(
+            client,
+            m_open,
+            "resident",
+            "agent_resident_active",
+            "session_resident_active",
+            "cancelled",
+            None,
+        );
+        client
+            .execute(
+                "update mission_tasks set delivered_at_ms = 2000 where id = $1",
+                &[&t_cancelled],
+            )
+            .expect("set cancelled delivered_at_ms");
+
+        let mut seq = 0i64;
+        insert_control(
+            client,
+            &mut seq,
+            2000,
+            &json!({"type":"task.delivered","id":t_cancelled.to_string(),"command_id":1}),
+        );
+        insert_control(
+            client,
+            &mut seq,
+            2001,
+            &json!({"type":"task.cancelled","id":t_cancelled.to_string(),"reason":"done"}),
+        );
+        insert_control(
+            client,
+            &mut seq,
+            2002,
+            &json!({"type":"source.moved","source":"/repo","to":"0123456789abcdef0123456789abcdef01234567"}),
+        );
+        insert_supervisor_command(
+            client,
+            "work-told",
+            true,
+            &json!(["session_resident_told approved-res_told"]),
+        );
+        client
+            .execute(
+                "insert into spawn_commands \
+                 (principal, idempotency_key, agent_id, session_id, action, state, succeeded, created_at_ms) \
+                 values ('human', 'human-cmd-1', 'agent_worker_w1', 'session_worker_w1', '{\"type\":\"input\",\"text\":\"hi\"}'::jsonb, 'finished', true, 1000)",
+                &[],
+            )
+            .expect("insert human command");
+    }
+
+    #[test]
+    fn work_bundle_matches_all_six_individual_queries_and_rejects_supervisor_login() {
+        let schema = crate::testing::TestSchema::new("work_bundle_eq");
+        let store = schema.store();
+
+        let empty = store.work_bundle().expect("empty work_bundle");
+        assert_eq!(empty.as_object().expect("object").len(), 6);
+        for (key, individual) in [
+            ("residents", store.resident_roster()),
+            ("tasks", store.delivery_rows()),
+            ("cancelled", store.cancelled_deliveries()),
+            ("news", store.mission_news()),
+            ("moved", store.latest_source_moved()),
+            ("pauses", store.mission_pauses()),
+        ] {
+            assert_eq!(empty[key], individual.expect(key), "empty {key}");
+        }
+
+        let mut client = schema_client(&schema);
+        seed_work_bundle_fixture(&mut client);
+
+        let bundled = store.work_bundle().expect("populated work_bundle");
+        for (key, individual) in [
+            ("residents", store.resident_roster()),
+            ("tasks", store.delivery_rows()),
+            ("cancelled", store.cancelled_deliveries()),
+            ("news", store.mission_news()),
+            ("moved", store.latest_source_moved()),
+            ("pauses", store.mission_pauses()),
+        ] {
+            let expected = individual.expect(key);
+            assert_eq!(bundled[key], expected, "parity for {key}");
+        }
+        assert_eq!(bundled["residents"].as_array().expect("residents").len(), 3);
+        assert!(!bundled["tasks"].as_array().expect("tasks").is_empty());
+        assert_eq!(bundled["cancelled"].as_array().expect("cancelled").len(), 1);
+        assert_eq!(
+            bundled["news"]["approved"]
+                .as_array()
+                .expect("approved")
+                .len(),
+            1
+        );
+        assert!(!bundled["moved"].is_null());
+        assert_eq!(bundled["pauses"].as_array().expect("pauses").len(), 1);
+
+        // Restricted `spawn_supervisor` login must be refused with Rejected(_),
+        // matching `Work::load_if_permitted`'s degraded fallback path.
+        let base_url = schema.url();
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let schema_url = format!("{base_url}{sep}options=-csearch_path%3D{}", schema.name());
+        let sup_url = crate::role_url_with_passfile(
+            &schema_url,
+            "spawn_supervisor",
+            crate::testing::TestSchema::passfile().as_deref(),
+        )
+        .expect("supervisor role url");
+        let supervisor = crate::PostgresStore::connect_with_options(
+            &sup_url,
+            &crate::testing::test_connect_options(),
+        )
+        .expect("connect as supervisor");
+        let err = supervisor
+            .work_bundle()
+            .expect_err("supervisor lacks privilege on work_bundle tables");
+        assert!(
+            matches!(err, crate::StoreError::Rejected(_)),
+            "expected StoreError::Rejected, got {err:?}"
+        );
     }
 }
