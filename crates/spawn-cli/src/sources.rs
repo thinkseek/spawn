@@ -1734,7 +1734,14 @@ impl MissionWorkspaces {
                 });
             let unrelated_history = !holds
                 && MirrorHold::safe(&repo).is_some_and(|_hold| {
-                    mirror_is_unrelated_history(&repo, commit, "refs/heads/main")
+                    matches!(
+                        crate::agent_jobs::commit_lineage(
+                            &repo.to_string_lossy(),
+                            commit,
+                            "refs/heads/main"
+                        ),
+                        Ok(crate::agent_jobs::CommitLineage::Unrelated {})
+                    )
                 });
             if !holds && !unrelated_history {
                 return Err(unavailable(format!(
@@ -1789,7 +1796,14 @@ impl MissionWorkspaces {
         if let Some(commit) = returned
             && published != commit
             && !mirror_is_ancestor(repo, commit, &published)
-            && !mirror_is_unrelated_history(repo, commit, "refs/heads/main")
+            && !matches!(
+                crate::agent_jobs::commit_lineage(
+                    &repo.to_string_lossy(),
+                    commit,
+                    "refs/heads/main"
+                ),
+                Ok(crate::agent_jobs::CommitLineage::Unrelated {})
+            )
         {
             return Err(unavailable(format!(
                 "{source}'s spawn/{agent} at {published} lacks {agent}'s work returned from a \
@@ -2726,16 +2740,6 @@ fn mirror_is_ancestor(repo: &Path, ancestor: &str, of: &str) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
-}
-
-/// Whether `a` and `b` are both held in `repo` yet share no common ancestor
-/// (orphan / pre-clean-slate history). Commits absent from `repo` return
-/// `false` so returns recorded on another repository are still refused.
-fn mirror_is_unrelated_history(repo: &Path, a: &str, b: &str) -> bool {
-    matches!(
-        crate::agent_jobs::commit_lineage(&repo.to_string_lossy(), a, b),
-        Ok(crate::agent_jobs::CommitLineage::Unrelated {})
-    )
 }
 
 /// Whether `source` is the kind that receives branches, there now or not:
@@ -4229,7 +4233,7 @@ mod tests {
         assert!(!names_git("let git = crate::sources::test_git;"));
         let own = include_str!("sources.rs");
         let code = own.split("#[cfg(test)]\nmod ").next().unwrap_or(own);
-        assert_eq!(code.matches("spawn_host::git_command(\"git\")").count(), 1);
+        assert_eq!(code.matches("spawn_host::git_command(program)").count(), 1);
         let command = super::controller_git();
         let envs: Vec<_> = command.get_envs().collect();
         assert!(envs.contains(&(OsStr::new("LC_ALL"), Some(OsStr::new("C")))));
@@ -8513,7 +8517,9 @@ mod tests {
     }
 
     #[test]
-    fn mirror_is_unrelated_history_distinguishes_orphan_same_and_absent_commits() {
+    fn commit_lineage_and_branch_relation_distinguish_orphan_same_and_absent_commits() {
+        use crate::agent_jobs::{BranchRelation, CommitLineage};
+
         let dir = std::env::temp_dir().join(format!(
             "spawn-sources-lineage-{}-{:?}",
             std::process::id(),
@@ -8558,21 +8564,47 @@ mod tests {
             g(&["-C", &w, "push", "-q", &b, &format!("{sha}:{r}")]);
         }
 
-        assert!(super::mirror_is_unrelated_history(
-            &bare,
-            &orphan_sha,
-            "refs/heads/main"
-        ));
-        assert!(!super::mirror_is_unrelated_history(
-            &bare,
-            &same_sha,
-            "refs/heads/main"
-        ));
-        assert!(!super::mirror_is_unrelated_history(
-            &bare,
-            "0123456789abcdef0123456789abcdef01234567",
-            "refs/heads/main"
-        ));
+        assert_eq!(
+            crate::agent_jobs::commit_lineage(&b, &orphan_sha, "refs/heads/main"),
+            Ok(CommitLineage::Unrelated {})
+        );
+        assert_eq!(
+            crate::agent_jobs::commit_lineage(&b, &same_sha, "refs/heads/main"),
+            Ok(CommitLineage::Shared {})
+        );
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            crate::agent_jobs::commit_lineage(&b, absent, "refs/heads/main"),
+            Ok(CommitLineage::Absent {})
+        );
+        assert_eq!(
+            crate::agent_jobs::classify_branch_tip(&b, Some(&orphan_sha), &main_sha),
+            Ok(BranchRelation::UnrelatedOrphan {
+                tip: orphan_sha.clone()
+            })
+        );
+        assert_eq!(
+            crate::agent_jobs::classify_branch_tip(&b, Some(&same_sha), &main_sha),
+            Ok(BranchRelation::ContainsTarget {
+                tip: same_sha.clone()
+            })
+        );
+        assert_eq!(
+            crate::agent_jobs::classify_branch_tip(&b, Some(&main_sha), &same_sha),
+            Ok(BranchRelation::FastForwardable {
+                tip: main_sha.clone()
+            })
+        );
+        assert_eq!(
+            crate::agent_jobs::classify_branch_tip(&b, Some(absent), &main_sha),
+            Ok(BranchRelation::SameHistoryDiverged {
+                tip: absent.to_string()
+            })
+        );
+        assert_eq!(
+            crate::agent_jobs::classify_branch_tip(&b, None, &main_sha),
+            Ok(BranchRelation::Missing {})
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

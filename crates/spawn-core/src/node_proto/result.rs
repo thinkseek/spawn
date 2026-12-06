@@ -53,6 +53,72 @@ pub const TMPFS_BUDGET_EXCEEDED: &str = "tmpfs_budget_exceeded";
 /// node's disk, so the job goes to another node.
 pub const SCRATCH_BUDGET_EXCEEDED: &str = "scratch_budget_exceeded";
 
+/// The closed interpretation of a result's `wrapper_error` wire code. The
+/// unknown variant retains a newer node's code so callers can fail closed
+/// without discarding its diagnostic text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrapperErrorKind<'a> {
+    /// The job exceeded its own RAM-tier budget.
+    TmpfsBudgetExceeded {},
+    /// The job exceeded its data-mount budget on the node's disk.
+    ScratchBudgetExceeded {},
+    /// A cooperative drain handed the agent session off.
+    AgentDrained {},
+    /// The wrapper could not fetch an input.
+    FetchFailed {},
+    /// An input digest did not match.
+    DigestMismatch {},
+    /// A required input was missing.
+    InputsMissing {},
+    /// The scenarios did not match the grant.
+    ScenariosMismatch {},
+    /// The node did not hold a required capability.
+    RequiresNotHeld {},
+    /// The requested free-space floor exceeded the job's cap.
+    FloorOverCap {},
+    /// A sandbox mount failed.
+    MountFailed {},
+    /// A forbidden path was readable inside the sandbox.
+    ForbiddenPathReadable {},
+    /// Dropping sandbox capabilities failed.
+    CapDropFailed {},
+    /// Populating the job's sandbox failed.
+    PopulateFailed {},
+    /// Generic sandbox setup failed.
+    SandboxFailed {},
+    /// The node does not support the job kind.
+    UnsupportedKind {},
+    /// A code this controller does not know, retained verbatim.
+    Unknown {
+        /// The unrecognized wire code.
+        code: &'a str,
+    },
+}
+
+impl<'a> WrapperErrorKind<'a> {
+    /// Classify one wire code, preserving an unrecognized code verbatim.
+    pub fn classify(code: &'a str) -> Self {
+        match code {
+            TMPFS_BUDGET_EXCEEDED => WrapperErrorKind::TmpfsBudgetExceeded {},
+            SCRATCH_BUDGET_EXCEEDED => WrapperErrorKind::ScratchBudgetExceeded {},
+            AGENT_DRAINED => WrapperErrorKind::AgentDrained {},
+            "fetch_failed" => WrapperErrorKind::FetchFailed {},
+            "digest_mismatch" => WrapperErrorKind::DigestMismatch {},
+            "inputs_missing" => WrapperErrorKind::InputsMissing {},
+            "scenarios_mismatch" => WrapperErrorKind::ScenariosMismatch {},
+            "requires_not_held" => WrapperErrorKind::RequiresNotHeld {},
+            "floor_over_cap" => WrapperErrorKind::FloorOverCap {},
+            "mount_failed" => WrapperErrorKind::MountFailed {},
+            "forbidden_path_readable" => WrapperErrorKind::ForbiddenPathReadable {},
+            "cap_drop_failed" => WrapperErrorKind::CapDropFailed {},
+            "populate_failed" => WrapperErrorKind::PopulateFailed {},
+            "sandbox_failed" => WrapperErrorKind::SandboxFailed {},
+            "unsupported_kind" => WrapperErrorKind::UnsupportedKind {},
+            unknown => WrapperErrorKind::Unknown { code: unknown },
+        }
+    }
+}
+
 /// Where a drained agent session can resume (Go `result.AgentHandoff` at
 /// `spawn-node@94e5bc16`): only an agent job's metadata line carries it, so
 /// [`ResultMeta`] does not; [`AgentHandoff::of_line`] reads it. Each field
@@ -570,6 +636,45 @@ mod tests {
                 None => format!("exited {code}"),
             },
         }
+    }
+
+    #[test]
+    fn wrapper_error_kind_classifies_every_known_variant_and_preserves_unknown_codes() {
+        let cases = [
+            (
+                TMPFS_BUDGET_EXCEEDED,
+                WrapperErrorKind::TmpfsBudgetExceeded {},
+            ),
+            (
+                SCRATCH_BUDGET_EXCEEDED,
+                WrapperErrorKind::ScratchBudgetExceeded {},
+            ),
+            (AGENT_DRAINED, WrapperErrorKind::AgentDrained {}),
+            ("fetch_failed", WrapperErrorKind::FetchFailed {}),
+            ("digest_mismatch", WrapperErrorKind::DigestMismatch {}),
+            ("inputs_missing", WrapperErrorKind::InputsMissing {}),
+            ("scenarios_mismatch", WrapperErrorKind::ScenariosMismatch {}),
+            ("requires_not_held", WrapperErrorKind::RequiresNotHeld {}),
+            ("floor_over_cap", WrapperErrorKind::FloorOverCap {}),
+            ("mount_failed", WrapperErrorKind::MountFailed {}),
+            (
+                "forbidden_path_readable",
+                WrapperErrorKind::ForbiddenPathReadable {},
+            ),
+            ("cap_drop_failed", WrapperErrorKind::CapDropFailed {}),
+            ("populate_failed", WrapperErrorKind::PopulateFailed {}),
+            ("sandbox_failed", WrapperErrorKind::SandboxFailed {}),
+            ("unsupported_kind", WrapperErrorKind::UnsupportedKind {}),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(WrapperErrorKind::classify(code), expected, "{code}");
+        }
+        assert_eq!(
+            WrapperErrorKind::classify("future_wrapper_error"),
+            WrapperErrorKind::Unknown {
+                code: "future_wrapper_error"
+            }
+        );
     }
 
     #[test]

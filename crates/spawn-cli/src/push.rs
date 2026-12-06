@@ -179,7 +179,79 @@ pub(crate) fn push_commit_bounded(
     timeout: Duration,
 ) -> Result<Pushed, TimedOut> {
     let refspec = format!("{commit}:{}", pushed_ref(branch));
-    push_refspec_within(mirror, source, &refspec, Some(timeout))
+    push_refspec_within(mirror, source, &refspec, Some(timeout), &[])
+}
+
+/// Whether `commit` is exactly one lowercase SHA-1 commit id, never a ref or
+/// a refspec fragment handed to `git push`.
+fn full_commit_id(commit: &str) -> bool {
+    commit.len() == 40
+        && commit
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Archive a replaced unrelated tip at `archive_ref`, without force, within
+/// `timeout`. Only the dedicated unrelated-history archive namespace is
+/// accepted; both the commit id and the complete ref are validated before a
+/// refspec is built, so this can never be redirected at another source ref.
+pub(crate) fn archive_commit_ref_bounded(
+    mirror: &Path,
+    source: &str,
+    commit: &str,
+    archive_ref: &str,
+    timeout: Duration,
+) -> Result<Pushed, TimedOut> {
+    const PREFIX: &str = "refs/archive/unrelated-replaced/spawn/";
+    if !archive_ref.starts_with(PREFIX) {
+        return Ok(Pushed::Rejected(format!(
+            "refusing to archive outside {PREFIX}: {archive_ref}"
+        )));
+    }
+    if !full_commit_id(commit) {
+        return Ok(Pushed::Rejected(format!(
+            "refusing to archive an invalid commit id: {commit}"
+        )));
+    }
+    let clean = crate::sources::controller_git()
+        .args(["check-ref-format", archive_ref])
+        .output();
+    match clean {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            return Ok(Pushed::Rejected(format!(
+                "refusing to archive at an invalid ref {archive_ref}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Err(error) => return Ok(Pushed::Failed(format!("run git check-ref-format: {error}"))),
+    }
+    let refspec = format!("{commit}:{archive_ref}");
+    push_refspec_within(mirror, source, &refspec, Some(timeout), &[])
+}
+
+/// Replace `spawn/<branch>` with `commit` only if its remote tip is still
+/// `expected_old_tip`, within `timeout`. The old tip must be an exact full
+/// lowercase commit id; the lease makes a concurrent replacement a refusal,
+/// never an overwrite. The caller archives an unrelated old tip before this.
+pub(crate) fn push_commit_with_lease_bounded(
+    mirror: &Path,
+    source: &str,
+    commit: &str,
+    branch: &str,
+    expected_old_tip: &str,
+    timeout: Duration,
+) -> Result<Pushed, TimedOut> {
+    if !full_commit_id(expected_old_tip) {
+        return Ok(Pushed::Rejected(format!(
+            "refusing a force-with-lease whose expected tip is not 40 lowercase hex: \
+             {expected_old_tip}"
+        )));
+    }
+    let remote = pushed_ref(branch);
+    let lease = format!("--force-with-lease={remote}:{expected_old_tip}");
+    let refspec = format!("{commit}:{remote}");
+    push_refspec_within(mirror, source, &refspec, Some(timeout), &[lease.as_str()])
 }
 
 /// Force-push a dedicated `refs/spawn/*` reference from `mirror` to `source`.
@@ -204,12 +276,12 @@ pub(crate) fn push_commit_held(
     branch: &str,
 ) -> Pushed {
     let refspec = format!("{commit}:{}", pushed_ref(branch));
-    push_refspec_held(hold, mirror, source, &refspec, None)
+    push_refspec_held(hold, mirror, source, &refspec, None, &[])
         .unwrap_or_else(|TimedOut(why)| Pushed::Failed(why))
 }
 
 fn push_refspec(mirror: &Path, source: &str, refspec: &str) -> Pushed {
-    push_refspec_within(mirror, source, refspec, None)
+    push_refspec_within(mirror, source, refspec, None, &[])
         .unwrap_or_else(|TimedOut(why)| Pushed::Failed(why))
 }
 
@@ -228,6 +300,7 @@ fn push_refspec_within(
     source: &str,
     refspec: &str,
     timeout: Option<Duration>,
+    extra_args: &[&str],
 ) -> Result<Pushed, TimedOut> {
     // Not a source git may be given: no push can ever succeed, so it is not
     // retried.
@@ -249,7 +322,7 @@ fn push_refspec_within(
             "the wait for the mirror's lock took the push's whole bound: not pushed".to_string(),
         ));
     }
-    push_refspec_held(&hold, mirror, source, refspec, left)
+    push_refspec_held(&hold, mirror, source, refspec, left, extra_args)
 }
 
 /// [`push_refspec_within`] from a mirror its caller holds (`_hold`).
@@ -259,6 +332,7 @@ fn push_refspec_held(
     source: &str,
     refspec: &str,
     timeout: Option<Duration>,
+    extra_args: &[&str],
 ) -> Result<Pushed, TimedOut> {
     if let Err(error) = crate::sources::MissionSource::parse(source) {
         return Ok(Pushed::Rejected(error));
@@ -267,7 +341,9 @@ fn push_refspec_held(
     command
         .arg("--git-dir")
         .arg(mirror)
-        .args(["push", "--porcelain", "--", source, refspec]);
+        .args(["push", "--porcelain"])
+        .args(extra_args)
+        .args(["--", source, refspec]);
     let output = match timeout {
         Some(timeout) => output_within(command, timeout, PIPE_DRAIN),
         None => command

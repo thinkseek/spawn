@@ -550,22 +550,24 @@ fn the_ledger_behaves_as_the_design_measured_it() {
         "only one fits the tmpfs"
     );
 
-    // The next beat does not hold it: the grant was lost, given back, and
-    // granted again with another (two at most).
+    // The next beat does not hold it: the grant was lost and given back, but
+    // is deliberately not granted to this node again in the same beat. The
+    // two other queued jobs take the answer's two grants instead.
     let mut body = beat(&[], &[], 4, 262_144);
     body["spec_sha256"] = json!(other);
     let lost = beat_once(&store, &node, &b1, 3, &body);
-    assert_eq!(grants(&lost), [(jobs[0].clone(), 3), (jobs[1].clone(), 1)]);
+    assert_eq!(grants(&lost), [(jobs[1].clone(), 1), (jobs[2].clone(), 1)]);
     assert_eq!(lost["grants"][0]["needs_baseline"], true);
     assert_eq!(
-        state(&store, &jobs[0]).attempts,
-        1,
-        "the lost grant is refunded"
+        state(&store, &jobs[0]).state(),
+        RemoteJobState::Queued,
+        "the lost job waits for a later beat"
     );
 
+    // A later beat confirms both new leases and may take the lost job back.
     let held = [
-        (jobs[0].clone(), 3),
         (jobs[1].clone(), 1),
+        (jobs[2].clone(), 1),
         ("gate-ghost0000000-aaaaaaaa".to_string(), 9),
     ];
     let mut body = beat(&held, &[], 2, 200_000);
@@ -576,7 +578,12 @@ fn the_ledger_behaves_as_the_design_measured_it() {
         renewed["fenced"],
         json!([{"job_id": "gate-ghost0000000-aaaaaaaa", "lease_epoch": 9, "reason": "not_held"}])
     );
-    assert_eq!(grants(&renewed), [(jobs[2].clone(), 1)]);
+    assert_eq!(grants(&renewed), [(jobs[0].clone(), 3)]);
+    assert_eq!(
+        state(&store, &jobs[0]).attempts,
+        1,
+        "the lost grant is refunded"
+    );
 
     let at = |epoch: i64, metadata: &Value| {
         store
@@ -684,6 +691,135 @@ fn the_ledger_behaves_as_the_design_measured_it() {
     );
     // No v1 record is a P1 node's.
     assert_eq!(store.nodes().expect("the P1 nodes"), json!([]));
+}
+
+/// A grant answer lost on its way to node A is refunded and fenced, but this
+/// beat cannot immediately lease the same job to A again. Node B can take the
+/// requeued job at once.
+#[test]
+fn grant_lost_does_not_regrant_in_the_same_beat() {
+    let (store, schema) = store("rj_grant_lost_same_beat");
+    let mut client = admin(&schema);
+    let node_a = enroll(&store, "grant-lost-a", 40, &json!({}));
+    let node_b = enroll(&store, "grant-lost-b", 41, &json!({}));
+    let job_id = "gate-grant-lost-0001";
+    store
+        .remote_job_enqueue(&job(job_id, &[], &[("gate_sandbox", 1)]))
+        .expect("enqueue");
+    assert_eq!(
+        grants(&gate_min_beat(&store, &node_a, 1)),
+        [(job_id.to_string(), 1)]
+    );
+
+    let lost = gate_min_beat(&store, &node_a, 2);
+    assert_eq!(grants(&lost), [], "no same-beat re-grant to A: {lost}");
+    let requeued = state(&store, job_id);
+    assert_eq!(requeued.state(), RemoteJobState::Queued);
+    assert_eq!(requeued.attempts, 0, "the lost attempt is refunded");
+    let counts: Value = sql_scalar(
+        &mut client,
+        "the first lost-grant count",
+        "select grant_lost_counts from spawn_remote_jobs where job_id = $1",
+        &[&job_id],
+    );
+    assert_eq!(counts.get(node_a.as_str()).and_then(Value::as_i64), Some(1));
+
+    assert_eq!(
+        grants(&gate_min_beat(&store, &node_b, 1)),
+        [(job_id.to_string(), 3)],
+        "B leases the requeued job immediately"
+    );
+}
+
+/// Three consecutive lost grant answers exclude only that node from that job:
+/// they are not host faults and do not degrade the node. A later held lease
+/// clears its node's counter, while the already-established exclusion stays.
+#[test]
+fn repeated_grant_lost_excludes_node_without_strike() {
+    let (store, schema) = store("rj_grant_lost_excludes");
+    let mut client = admin(&schema);
+    let node = enroll(&store, "grant-lost-repeat", 42, &json!({}));
+    let first = "gate-grant-repeat-0001";
+    store
+        .remote_job_enqueue(&job(first, &[], &[("gate_sandbox", 1)]))
+        .expect("enqueue the repeatedly lost job");
+
+    for seq in 1..=6_i64 {
+        let answer = gate_min_beat(&store, &node, seq);
+        if seq % 2 == 1 {
+            assert_eq!(
+                grants(&answer),
+                [(first.to_string(), seq)],
+                "the later beat may grant again: {answer}"
+            );
+        } else {
+            assert_eq!(grants(&answer), [], "no same-beat re-grant: {answer}");
+        }
+    }
+    let excluded = state(&store, first);
+    assert_eq!(excluded.excluded_nodes, vec![node.clone()]);
+    assert!(excluded.fault_nodes.is_empty(), "not a job fault");
+    let node_row = v1_row(&store, "grant-lost-repeat", "the node", "the row");
+    assert_eq!(node_row.host_fault_strikes, 0);
+    assert!(!node_row.degraded);
+    let counts: Value = sql_scalar(
+        &mut client,
+        "the three lost grants",
+        "select grant_lost_counts from spawn_remote_jobs where job_id = $1",
+        &[&first],
+    );
+    assert_eq!(counts.get(node.as_str()).and_then(Value::as_i64), Some(3));
+    assert_eq!(
+        grants(&gate_min_beat(&store, &node, 7)),
+        [],
+        "the excluded node is never granted this job again"
+    );
+
+    // Build a nonterminal lost-grant count on another job, then distinguish
+    // the grant itself from the later beat that confirms the lease is held.
+    let second = "gate-grant-reset-0001";
+    store
+        .remote_job_enqueue(&job(second, &[], &[("gate_sandbox", 1)]))
+        .expect("enqueue the counter-reset job");
+    assert_eq!(
+        grants(&gate_min_beat(&store, &node, 8)),
+        [(second.to_string(), 1)]
+    );
+    assert_eq!(grants(&gate_min_beat(&store, &node, 9)), []);
+    assert_eq!(
+        grants(&gate_min_beat(&store, &node, 10)),
+        [(second.to_string(), 3)]
+    );
+    let counts: Value = sql_scalar(
+        &mut client,
+        "a grant alone does not reset the count",
+        "select grant_lost_counts from spawn_remote_jobs where job_id = $1",
+        &[&second],
+    );
+    assert_eq!(counts.get(node.as_str()).and_then(Value::as_i64), Some(1));
+    let held = beat(&[(second.to_string(), 3)], &[], 1, 0);
+    let confirmed = beat_once(&store, &node, &boot(1), 11, &held);
+    assert_eq!(grants(&confirmed), []);
+    let counts: Value = sql_scalar(
+        &mut client,
+        "the held lease resets its node's count",
+        "select grant_lost_counts from spawn_remote_jobs where job_id = $1",
+        &[&second],
+    );
+    assert!(counts.get(node.as_str()).is_none(), "{counts}");
+    let first_counts: Value = sql_scalar(
+        &mut client,
+        "the other job's terminal count stays",
+        "select grant_lost_counts from spawn_remote_jobs where job_id = $1",
+        &[&first],
+    );
+    assert_eq!(
+        first_counts.get(node.as_str()).and_then(Value::as_i64),
+        Some(3)
+    );
+    assert_eq!(state(&store, first).excluded_nodes, vec![node.clone()]);
+    let node_row = v1_row(&store, "grant-lost-repeat", "the node", "the row");
+    assert_eq!((node_row.host_fault_strikes, node_row.degraded), (0, false));
 }
 
 /// Verify-then-commit: an answer the gateway does not believe (a bad
