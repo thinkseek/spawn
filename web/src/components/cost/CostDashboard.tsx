@@ -45,6 +45,7 @@ function Tiles({ view }: { view: Dashboard }) {
 function Trend({ bars, note, unpriced }: { bars: TrendBar[]; note: string; unpriced: number }) {
   const { locale } = useLocale();
   const ticks = new Set([0, Math.floor((bars.length - 1) / 2), bars.length - 1]);
+  const allZero = bars.every((bar) => bar.height === 0);
   return (
     <Card as="section" className="min-w-0">
       <CardHeader titleAs="h2" title={tr(locale, "支出趋势", "Spend over the window")} description={note} />
@@ -53,16 +54,18 @@ function Trend({ bars, note, unpriced }: { bars: TrendBar[]; note: string; unpri
           <p className="text-caption text-faint-foreground">{tr(locale, "暂无趋势数据。", "No trend in this answer.")}</p>
         ) : (
           <>
-            <div data-cost-trend className="flex h-24 items-end gap-0.5" role="img" aria-label={`${tr(locale, "支出", "Spend")}, ${note}`}>
+            <div data-cost-trend className={cx("flex h-24 items-end gap-0.5", allZero && "border-b border-surface-border")} role="img" aria-label={`${tr(locale, "支出", "Spend")}, ${note}`}>
               {bars.map((bar, index) => (
                 <div key={index} title={bar.title} className="flex h-full min-w-0 flex-1 flex-col justify-end">
                   {bar.unpriced && (
                     <div data-cost-unpriced-step className="mb-px h-1 rounded-sm bg-warning" />
                   )}
-                  <div
-                    className={cx("rounded-t-sm", bar.height > 0 ? "bg-info" : "bg-surface-border")}
-                    style={{ height: bar.height > 0 ? `${bar.height}%` : "1px" }}
-                  />
+                  {!allZero && (
+                    <div
+                      className={cx("rounded-t-sm", bar.height > 0 ? "bg-info" : "bg-surface-border")}
+                      style={{ height: bar.height > 0 ? `${bar.height}%` : "1px" }}
+                    />
+                  )}
                 </div>
               ))}
             </div>

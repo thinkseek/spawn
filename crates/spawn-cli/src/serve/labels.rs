@@ -49,6 +49,9 @@ pub(super) const TITLE_MAX: usize = 120;
 /// Most words of a mission text's head that name the mission.
 const HEAD_WORDS: usize = 4;
 
+/// Most characters of a non-ASCII mission text's head that name the mission.
+const HEAD_CJK_CHARS: usize = 20;
+
 /// What joins the parts of a label.
 const JOIN: &str = " · ";
 
@@ -621,13 +624,17 @@ pub(super) fn mission_name(id: i64, text: &str, sources: &[String]) -> String {
         .find(|line| !line.trim().is_empty())
         .unwrap_or("");
     let first = unmarked(first);
-    // A short head before a colon names the mission (`RSI: ...`).
-    let head = first.split_once(':').and_then(|(head, _)| {
+    // A short head before a colon names the mission (`RSI: ...` or `个人自媒体项目：...`).
+    let head = first.split_once([':', '：']).and_then(|(head, _)| {
         let head = without_parentheses(head);
         let head = head.trim();
         let subject = strip_prefix_ci(head, "Owner work on ").unwrap_or(head);
-        (!head.is_empty() && subject.split_whitespace().count() <= HEAD_WORDS)
-            .then(|| head.to_string())
+        let short = if subject.is_ascii() {
+            subject.split_whitespace().count() <= HEAD_WORDS
+        } else {
+            subject.chars().count() <= HEAD_CJK_CHARS
+        };
+        (!head.is_empty() && short).then(|| head.to_string())
     });
     let project = sources.first().and_then(|source| project(source));
     let Some(head) = head else {
@@ -803,8 +810,8 @@ fn without_parentheses(text: &str) -> String {
     let mut depth = 0usize;
     for c in text.chars() {
         match c {
-            '(' => depth += 1,
-            ')' if depth > 0 => depth -= 1,
+            '(' | '（' => depth += 1,
+            ')' | '）' if depth > 0 => depth -= 1,
             _ if depth == 0 => out.push(c),
             _ => {}
         }
@@ -1095,6 +1102,21 @@ mod tests {
             assert_eq!(mission_name(id, text, &sources(source)), name, "{text}");
         }
         assert_eq!(mission_name(2, "Add a view.", &[]), "mission 2");
+    }
+
+    #[test]
+    fn chinese_mission_head_with_full_width_colon_and_parentheses() {
+        let src = &["/var/spawn/spawn.git".to_string()];
+        let media = "[workspace:media] 个人自媒体项目（AIGC 方向）：聚焦小红书";
+        assert_eq!(mission_name(1, media, &[]), "个人自媒体项目");
+        assert_eq!(
+            mission_name(2, "Live E2E 能力图谱：真实 55 节点", &[]),
+            "Live E2E 能力图谱"
+        );
+        let long = "这是一段超过二十个字符的非常长的中文使命说明句子：后面是更多细节";
+        assert_eq!(mission_name(12, long, &[]), "mission 12");
+        assert_eq!(mission_name(12, long, src), "Spawn mission 12");
+        assert_eq!(without_parentheses("alpha（全角 (x)）beta"), "alphabeta");
     }
 
     #[test]

@@ -466,3 +466,25 @@ export function usedOfTotalText(usedBytes: number | null, totalBytes: number | n
   if (usedBytes === null) return formatMemBytes(totalBytes);
   return `${formatMemBytes(usedBytes)} / ${formatMemBytes(totalBytes)}`;
 }
+
+export interface PctAxisScale {
+  max: number;
+  ticks: readonly number[];
+  over100: boolean;
+}
+
+/** Y-axis scale: `[0, 100]` until a visible CPU/mem sample exceeds 100%, then `ceil(max/50)*50`. */
+export function pctAxisScale(
+  series: readonly HardwareSeriesPoint[],
+  visible: { cpu: boolean; mem: boolean } = { cpu: true, mem: true },
+): PctAxisScale {
+  let maxPct = 0;
+  for (const pt of series) {
+    if (visible.cpu && pt.cpu_pct !== null && Number.isFinite(pt.cpu_pct) && pt.cpu_pct > maxPct) maxPct = pt.cpu_pct;
+    if (visible.mem && pt.mem_used_pct !== null && Number.isFinite(pt.mem_used_pct) && pt.mem_used_pct > maxPct) maxPct = pt.mem_used_pct;
+  }
+  if (maxPct <= 100) return { max: 100, ticks: [0, 25, 50, 75, 100], over100: false };
+  const max = Math.ceil(maxPct / 50) * 50;
+  const intervals = max % 150 === 0 && max <= 300 ? 3 : max % 4 === 0 ? 4 : max % 3 === 0 ? 3 : 5;
+  return { max, ticks: Array.from({ length: intervals + 1 }, (_, i) => (i * max) / intervals), over100: true };
+}

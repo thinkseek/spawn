@@ -9,6 +9,7 @@ import {
   formatPct,
   isolatedIndices,
   nearestBucket,
+  pctAxisScale,
   telemetryCoverage,
   usedOfTotalText,
   type HardwareSeriesPoint,
@@ -30,13 +31,12 @@ export interface TelemetryChartProps {
 type SeriesKey = "cpu" | "mem" | "tokens";
 
 const MARGIN = { top: 20, right: 46, bottom: 24, left: 40 } as const;
-const PCT_TICKS = [0, 25, 50, 75, 100] as const;
 const TIP_WIDTH = 264;
 
 const pickCpu = (pt: HardwareSeriesPoint) => pt.cpu_pct;
 const pickMem = (pt: HardwareSeriesPoint) => pt.mem_used_pct;
 
-const clampPct = (v: number) => Math.max(0, Math.min(100, v));
+const clampPct = (v: number) => Math.max(0, v);
 
 /** The bucket width as people say it: "1 min", "30 min", "2 h". */
 function stepText(stepMs: number, locale: Locale): string {
@@ -199,7 +199,8 @@ export function TelemetryChart({ series, window, stepMs, locale, tokensScope, se
     const first = series[0]?.at_ms ?? 0;
     const last = series[series.length - 1]?.at_ms ?? first;
     const x = scaleLinear().domain([first, last + step]).range([0, innerW]);
-    const yPct = scaleLinear().domain([0, 100]).range([innerH, 0]);
+    const pctAxis = pctAxisScale(series, { cpu: visible.cpu, mem: visible.mem });
+    const yPct = scaleLinear().domain([0, pctAxis.max]).range([innerH, 0]);
     // Headroom keeps the tallest bar under half the plot so the bars stay a
     // background layer under the lines.
     const yTok = scaleLinear()
@@ -241,8 +242,8 @@ export function TelemetryChart({ series, window, stepMs, locale, tokensScope, se
       xTicks.push({ pt, i, at, anchor });
       leftEdge = left;
     }
-    return { x, yPct, yTok, center, barW, cpuPath, memPath, xTicks };
-  }, [series, step, innerW, innerH, coverage.hasTokens, coverage.maxTokens, window]);
+    return { x, yPct, yTok, pctAxis, center, barW, cpuPath, memPath, xTicks };
+  }, [series, step, innerW, innerH, coverage.hasTokens, coverage.maxTokens, window, visible.cpu, visible.mem]);
 
   const dots = useMemo(() => {
     const cpu = new Set(isolatedIndices(series, pickCpu));
@@ -380,21 +381,20 @@ export function TelemetryChart({ series, window, stepMs, locale, tokensScope, se
                 </text>
               )}
 
-              {/* Grid + left axis (0–100 %). */}
-              {PCT_TICKS.map((tick) => (
+              {/* Grid + left axis (0–100 % by default, expanding above 100%). */}
+              {geometry.pctAxis.ticks.map((tick) => (
                 <g key={tick} transform={`translate(0,${geometry.yPct(tick)})`}>
-                  <line
-                    x1={0}
-                    x2={innerW}
-                    className={tick === 0 ? "stroke-border-strong" : "stroke-border"}
-                    strokeWidth={1}
-                    shapeRendering="crispEdges"
-                  />
+                  {(!geometry.pctAxis.over100 || tick !== 100) && (
+                    <line x1={0} x2={innerW} className={tick === 0 ? "stroke-border-strong" : "stroke-border"} strokeWidth={1} shapeRendering="crispEdges" />
+                  )}
                   <text x={-8} dy="0.32em" textAnchor="end" className="tnum fill-faint-foreground text-micro">
                     {tick}%
                   </text>
                 </g>
               ))}
+              {geometry.pctAxis.over100 && (
+                <line x1={0} x2={innerW} y1={geometry.yPct(100)} y2={geometry.yPct(100)} className="stroke-border-strong" strokeWidth={1} strokeDasharray="3 3" shapeRendering="crispEdges" />
+              )}
 
               {/* Right axis (tokens, compact). */}
               {visible.tokens &&

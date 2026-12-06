@@ -20,6 +20,7 @@ import {
   reads,
   reportUnauthorizedStatus,
   subscribeAuthEpoch,
+  subscribeAuthSync,
 } from "./api.ts";
 import { markFresh } from "./validated.ts";
 import { topicsOf, type LiveSignal, type LiveTopic } from "./stream.ts";
@@ -155,6 +156,12 @@ export function ensureAppStoreBridge(): void {
   //    before React releases Home and a cookie-200 repopulating the wipe).
   subscribeAuthEpoch((_epoch, reason) => {
     appStore.resetData({ revalidate: reason !== "signed_out" });
+  });
+  subscribeAuthSync((event) => {
+    if (event.kind === "unauthorized") {
+      reads.clear();
+      appStore.resetData({ revalidate: false });
+    }
   });
 }
 
