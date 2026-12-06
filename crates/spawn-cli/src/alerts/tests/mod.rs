@@ -845,6 +845,36 @@ fn a_halt_is_a_notice_and_an_alert_and_a_resume_clears_it() {
     assert_eq!(evidence["event_id"], 3);
 }
 
+#[test]
+fn source_moved_clear_clears_open_mission_halted_alert() {
+    let mut m = monitor();
+    feed(
+        &mut m,
+        1,
+        0,
+        json!({"type": "mission.added", "id": 1, "text": "m"}),
+    );
+    let h = feed(
+        &mut m,
+        2,
+        0,
+        json!({"type": "mission.halted", "id": 1, "reason": "main"}),
+    );
+    commit(&mut m, &h);
+    assert!(m.is_open("mission_halted:1:2") && m.missions[&1].halted.is_some());
+    let empty = feed(&mut m, 3, 0, json!({"type": "source.moved", "clear": []}));
+    assert!(decided(&m, empty).is_empty() && m.is_open("mission_halted:1:2"));
+    let moved = feed(&mut m, 4, 0, json!({"type": "source.moved", "clear": [1]}));
+    let cleared = decided(&m, moved);
+    assert_eq!(cleared.len(), 1, "{cleared:?}");
+    let Event::Clear { key, evidence } = &cleared[0] else {
+        panic!("clear")
+    };
+    assert_eq!(key, "mission_halted:1:2");
+    assert_eq!(*evidence, json!({"event_id": 4, "record": "source.moved"}));
+    assert!(m.missions[&1].halted.is_none());
+}
+
 /// What a restart reads again: an open halt of record 20, then the
 /// records of the history in order. A resume older than the halt, a
 /// good drill older than the failed one, an `up` older than its `down`

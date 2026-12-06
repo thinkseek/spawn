@@ -198,18 +198,53 @@ impl BufferState {
         for row in &mut self.lines {
             resize_row(row, new_cols);
         }
+        // Pull scrolled rows back on grow so prior shrink content reappears.
+        while self.max_scrollback_bytes > 0 && self.lines.len() < new_rows {
+            let Some(mut row) = self.scrollback.pop_back() else {
+                break;
+            };
+            self.scrollback_bytes = self.scrollback_bytes.saturating_sub(row.cells.len() * 8);
+            resize_row(&mut row, new_cols);
+            self.lines.insert(0, row);
+            self.cursor.row = self.cursor.row.saturating_add(1);
+            if let Some(s) = self.saved_cursor.as_mut() {
+                s.row = s.row.saturating_add(1);
+            }
+        }
         while self.lines.len() < new_rows {
             self.lines.push(Row::blank(new_cols, Style::default()));
         }
+        // Drop trailing blank rows below the cursor before pushing top lines to scrollback.
+        while self.lines.len() > new_rows
+            && self.lines.len() - 1 > self.cursor.row
+            && self
+                .lines
+                .last()
+                .is_some_and(|r| r.plain_trimmed().is_empty())
+        {
+            self.lines.pop();
+        }
         while self.lines.len() > new_rows {
+            if self.max_scrollback_bytes == 0 {
+                self.lines.pop();
+                continue;
+            }
             let excess = self.lines.remove(0);
             self.push_scrollback(excess);
+            self.cursor.row = self.cursor.row.saturating_sub(1);
+            if let Some(s) = self.saved_cursor.as_mut() {
+                s.row = s.row.saturating_sub(1);
+            }
         }
         self.cols = new_cols;
         self.rows = new_rows;
         self.reset_margins();
         self.cursor.col = self.cursor.col.min(new_cols.saturating_sub(1));
         self.cursor.row = self.cursor.row.min(new_rows.saturating_sub(1));
+        if let Some(s) = self.saved_cursor.as_mut() {
+            s.col = s.col.min(new_cols.saturating_sub(1));
+            s.row = s.row.min(new_rows.saturating_sub(1));
+        }
         self.cursor.wrap_next = false;
     }
 

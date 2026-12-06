@@ -221,6 +221,7 @@ impl Monitor {
             "source.moved" => {
                 self.owner_request_ended(event_id, record, out);
                 self.owner_landing(event_id, record, out);
+                self.source_moved_clears(event_id, record, out);
             }
             "source.push_requested" => self.owner_request(event_id, at_ms, record),
             "source.push_refused" => self.owner_request_ended(event_id, record, out),

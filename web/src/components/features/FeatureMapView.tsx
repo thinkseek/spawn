@@ -1077,14 +1077,14 @@ function TruthNote({ read }: { read: TruthRead | null }) {
     read.kind === "unavailable"
       ? tr(locale, `依赖校验不可用：${read.reason}`, `Dependency checks unavailable: ${read.reason}`)
       : truthVerdict(read.truth).kind === "unchecked"
-        ? tr(locale, "依赖未校验：本部署分析了 0 个代码单元", "Dependencies not checked: 0 code units analysed here")
+        ? tr(locale, "依赖未校验：本部署分析了 0 个代码单元", "Dependencies not checked: 0 code units")
         : null;
   if (text === null) return null;
   return (
     <span
       data-testid="feature-truth-note"
       title={text}
-      className="max-w-[18rem] truncate rounded-chip bg-muted px-2 py-0.5 text-micro text-muted-foreground"
+      className="max-w-full truncate rounded-chip bg-muted px-2 py-0.5 text-micro text-muted-foreground sm:max-w-[24rem]"
     >
       {text}
     </span>

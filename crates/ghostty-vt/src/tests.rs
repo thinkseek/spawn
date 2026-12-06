@@ -414,3 +414,25 @@ fn osc_7501_base64_title_and_msg_decode_with_invalid_fallback() {
     assert_eq!(reports[1].title, "a");
     assert_eq!(reports[1].message, "not!b64");
 }
+
+#[test]
+fn resize_grow_then_shrink_preserves_visible_content_on_zero_history_paint() {
+    let paint = |s: &mut Terminal| {
+        let mut v = Terminal::new(80, 24, 0);
+        v.write(&s.paint(0));
+        v.plain_text()
+    };
+    let mut s = Terminal::new(80, 24, 1 << 20);
+    s.write(b"alpha\r\nbeta\r\n> ");
+    s.resize(159, 42);
+    s.resize(80, 24);
+    let t = paint(&mut s);
+    assert!(t.contains("alpha") && t.contains('>'), "{t:?}");
+    for i in 0..30 {
+        s.write(format!("row-{i}\r\n").as_bytes());
+    }
+    s.resize(159, 42);
+    s.resize(80, 24);
+    let t2 = paint(&mut s);
+    assert!(t2.contains("row-29") && !t2.contains("row-0\n"), "{t2:?}");
+}

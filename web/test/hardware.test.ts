@@ -11,6 +11,7 @@ import {
   isolatedIndices,
   nearestBucket,
   normalizeHardware,
+  pctAxisScale,
   physicalDisks,
   telemetryCoverage,
   usedOfTotalText,
@@ -363,4 +364,17 @@ test("normalizeHardware rejects malformed elements and Validated evicts them on 
   assert.equal(reads.etagOf("/api/hardware?window=24h"), 'W/"clean"');
   assert.deepEqual(res.nodes, []);
   assert.deepEqual(res.series, []);
+});
+
+test("pctAxisScale keeps 0..100 by default and expands in 50% steps above 100%", () => {
+  const mkPt = (cpu_pct: number | null, mem_used_pct: number | null): HardwareSeriesPoint => ({
+    at_ms: 0, samples: 1, cpu_pct, load1: null, mem_used_pct, mem_used_bytes: null, mem_total_bytes: null, tokens: 0,
+  });
+  assert.deepEqual(pctAxisScale([]), { max: 100, ticks: [0, 25, 50, 75, 100], over100: false });
+  assert.deepEqual(pctAxisScale([mkPt(99.5, 42)]), { max: 100, ticks: [0, 25, 50, 75, 100], over100: false });
+  assert.deepEqual(pctAxisScale([mkPt(148, 3.1)]), { max: 150, ticks: [0, 50, 100, 150], over100: true });
+  assert.deepEqual(pctAxisScale([mkPt(185, 10)]), { max: 200, ticks: [0, 50, 100, 150, 200], over100: true });
+  assert.deepEqual(pctAxisScale([mkPt(148, 3.1)], { cpu: false, mem: true }), {
+    max: 100, ticks: [0, 25, 50, 75, 100], over100: false,
+  });
 });

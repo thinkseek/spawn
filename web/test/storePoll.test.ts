@@ -1186,6 +1186,29 @@ test("R2 P1-3: a 401 body settling after abort rejects AbortError and never emit
   } finally {
     globalThis.fetch = originalFetch;
     unsubscribe();
+    appStore.resume();
+  }
+});
+
+test("401 unauthorized sync suspends appStore and halts overview poll ticks until resumed", async () => {
+  const api = await import("../src/api.ts");
+  const loader = scriptedLoader<{ ok: boolean }>();
+  const Probe = createProbe({ key: uniqueKey("unauth"), load: loader.load, intervalMs: 1_000, options: { live: ["overview"] } }, { renders: 0, last: null });
+  const mounted = await mountProbe(Probe);
+  try {
+    assert.equal(loader.calls.length, 1);
+    loader.resolveNext({ ok: true });
+    await miniSettle();
+    api.reportUnauthorizedStatus(401);
+    assert.equal(appStore.isSuspended, true);
+    appStore.invalidateTopics("overview");
+    await miniSettle();
+    assert.equal(loader.calls.length, 1, "suspended store ignores overview invalidations");
+    appStore.resume();
+    assert.deepEqual([appStore.isSuspended, loader.calls.length], [false, 2]);
+  } finally {
+    appStore.resume();
+    await unmountProbe(mounted);
   }
 });
 

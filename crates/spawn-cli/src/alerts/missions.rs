@@ -213,6 +213,33 @@ impl Monitor {
         }
     }
 
+    /// A `source.moved` with `"clear": [ids...]` clears each named mission's
+    /// `main_moved` halt and any open `mission_halted` alert for it.
+    pub(super) fn source_moved_clears(
+        &mut self,
+        event_id: i64,
+        record: &Value,
+        out: &mut Vec<Event>,
+    ) {
+        for raw in record["clear"].as_array().into_iter().flatten() {
+            let Some(id) = raw
+                .as_i64()
+                .or_else(|| raw.as_str().and_then(|s| s.parse().ok()))
+            else {
+                continue;
+            };
+            if let Some(m) = self.missions.get_mut(&id) {
+                m.halted = None;
+            }
+            for key in self.open_keys("mission_halted", &format!("mission #{id}")) {
+                out.push(Event::Clear {
+                    key,
+                    evidence: json!({"event_id": event_id, "record": "source.moved"}),
+                });
+            }
+        }
+    }
+
     /// The owner's pause or its resume (objective 099). A pause clears the
     /// mission's open `mission_idle` alert, naming its record, and none
     /// fires while it lasts; the resume (`mission.unpaused`) starts a
