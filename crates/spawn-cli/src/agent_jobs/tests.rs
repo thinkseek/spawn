@@ -4289,7 +4289,11 @@ fn a_near_cap_brief_with_a_huge_sync_block_still_fits_the_bound() {
 
     // Extreme edge: a brief whose empty skeleton is exactly the cap leaves
     // zero room for the block; both calls must still be Ok at the cap.
-    let edge_brief = "b".repeat(5_819);
+    let empty_skeleton_len = task_prompt(7, &facts("", "x"), None)
+        .expect("empty brief fits")
+        .len()
+        - 1;
+    let edge_brief = "b".repeat(MAX_PROMPT_BYTES - empty_skeleton_len);
     let edge_none = task_prompt(7, &facts(&edge_brief, "see the review"), None)
         .expect("the edge bare prompt fits exactly");
     assert!(edge_none.len() <= MAX_PROMPT_BYTES, "{}", edge_none.len());
@@ -5206,5 +5210,177 @@ fn queue_admission_watch_fires_one_deduped_context_pack_alert() {
         alerts_again.len(),
         1,
         "the same blocker alert is not duplicated"
+    );
+}
+
+struct LineageFixture {
+    _dir: Scratch,
+    seed_s: String,
+    source_s: String,
+    root: PathBuf,
+    artifacts_s: String,
+    results_s: String,
+    main_sha: String,
+    same_sha: String,
+    orphan_sha: String,
+}
+
+impl LineageFixture {
+    fn new() -> Self {
+        let dir = Scratch::new("unrelated_lineage");
+        let seed = dir.0.join("seed");
+        let source = dir.0.join("source.git");
+        let root = dir.0.join("host");
+        let artifacts = dir.0.join("artifacts");
+        let results = dir.0.join("results");
+        for p in [&seed, &artifacts, &results] {
+            std::fs::create_dir_all(p).expect("dir");
+        }
+        std::fs::write(results.join(crate::integrate::REMOTE_SPOOL_LOCK), b"").expect("lock");
+        let seed_s = seed.to_string_lossy().to_string();
+        let source_s = source.to_string_lossy().to_string();
+        git(&["init", "-q", "--initial-branch=main", &seed_s]);
+        std::fs::write(seed.join("README.md"), "clean main\n").expect("write");
+        commit_in(&seed_s, "clean main");
+        let main_sha = git(&["-C", &seed_s, "rev-parse", "HEAD"]);
+        git(&["-C", &seed_s, "checkout", "-q", "-b", "same-hist"]);
+        std::fs::write(seed.join("same.txt"), "same\n").expect("write");
+        commit_in(&seed_s, "same history");
+        let same_sha = git(&["-C", &seed_s, "rev-parse", "HEAD"]);
+        git(&[
+            "-C",
+            &seed_s,
+            "checkout",
+            "-q",
+            "--orphan",
+            "pre-clean-slate",
+        ]);
+        git(&["-C", &seed_s, "rm", "-rf", "--quiet", "."]);
+        std::fs::write(seed.join("old.txt"), "old history\n").expect("write");
+        commit_in(&seed_s, "orphan");
+        let orphan_sha = git(&["-C", &seed_s, "rev-parse", "HEAD"]);
+        git(&["init", "-q", "--bare", &source_s]);
+        git(&[
+            "-C",
+            &seed_s,
+            "push",
+            "-q",
+            &source_s,
+            &format!("{main_sha}:refs/heads/main"),
+        ]);
+        Self {
+            _dir: dir,
+            seed_s,
+            source_s,
+            root,
+            artifacts_s: artifacts.to_string_lossy().to_string(),
+            results_s: results.to_string_lossy().to_string(),
+            main_sha,
+            same_sha,
+            orphan_sha,
+        }
+    }
+
+    fn lookup(&self) -> impl Fn(&str) -> Option<String> + 'static {
+        let artifacts = self.artifacts_s.clone();
+        let results = self.results_s.clone();
+        move |name: &str| match name {
+            "SPAWN_NODE_ARTIFACTS" => Some(artifacts.clone()),
+            "SPAWN_NODE_RESULTS" => Some(results.clone()),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn publish_agent_base_ignores_unrelated_tip_and_returned_but_refuses_same_history_loss() {
+    let fx = LineageFixture::new();
+    let lookup = fx.lookup();
+    let agent = "w";
+    let branch_ref = format!("refs/heads/spawn/{agent}");
+    let push_branch = |sha: &str| {
+        git(&[
+            "-C",
+            &fx.seed_s,
+            "push",
+            "-q",
+            "--force",
+            &fx.source_s,
+            &format!("{sha}:{branch_ref}"),
+        ]);
+    };
+
+    push_branch(&fx.same_sha);
+    let same_base =
+        crate::integrate::publish_agent_base(&fx.root, &fx.source_s, agent, false, None, &lookup)
+            .expect("same-history unmerged tip");
+    assert_eq!(same_base.base, fx.same_sha);
+
+    push_branch(&fx.orphan_sha);
+    let mirror = crate::sources::ensure_mirror(&fx.root, Some(&fx.source_s)).expect("mirror");
+    let mirror_s = mirror.to_string_lossy().to_string();
+
+    let clean = crate::integrate::publish_agent_base(
+        &fx.root,
+        &fx.source_s,
+        agent,
+        false,
+        Some(&fx.orphan_sha),
+        &lookup,
+    )
+    .expect("orphan tip and orphan returned must not deadlock main");
+    assert_eq!(clean.base, fx.main_sha);
+
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(
+        commit_lineage(&mirror_s, &fx.same_sha, &fx.main_sha),
+        Ok(CommitLineage::Shared {})
+    );
+    assert_eq!(
+        commit_lineage(&mirror_s, &fx.orphan_sha, &fx.main_sha),
+        Ok(CommitLineage::Unrelated {})
+    );
+    assert_eq!(
+        commit_lineage(&mirror_s, absent, &fx.main_sha),
+        Ok(CommitLineage::Absent {})
+    );
+    assert_eq!(
+        shares_common_ancestor(&mirror_s, &fx.same_sha, &fx.main_sha),
+        Ok(true)
+    );
+    assert_eq!(
+        shares_common_ancestor(&mirror_s, &fx.orphan_sha, &fx.main_sha),
+        Ok(false)
+    );
+    assert_eq!(
+        shares_common_ancestor(&mirror_s, absent, &fx.main_sha),
+        Ok(false)
+    );
+
+    let absent_ok = crate::integrate::publish_agent_base(
+        &fx.root,
+        &fx.source_s,
+        agent,
+        false,
+        Some(absent),
+        &lookup,
+    )
+    .expect("absent returned commit should not block clean main");
+    assert_eq!(absent_ok.base, fx.main_sha);
+
+    git(&["--git-dir", &fx.source_s, "update-ref", "-d", &branch_ref]);
+    let Err(refused) = crate::integrate::publish_agent_base(
+        &fx.root,
+        &fx.source_s,
+        agent,
+        false,
+        Some(&fx.same_sha),
+        &lookup,
+    ) else {
+        panic!("same-history missing return must still refuse");
+    };
+    assert!(
+        refused.contains("lacks its work returned from a node"),
+        "{refused}"
     );
 }

@@ -2247,15 +2247,16 @@ pub(crate) fn agent_job_id(base: &str) -> String {
 /// `root`, fetched into the source's mirror: for a task sent back
 /// (`revise`) the head of its `spawn/<agent>`, which it must have; for a
 /// new task the source's main, unless `spawn/<agent>` (a reused resident's
-/// branch) holds work main does not (ahead of it, or apart from it after
-/// main moved on): then that head, so the returned work fast-forwards the
-/// branch. Its baseline bundle is published where the gateway reads it
-/// (`SPAWN_NODE_ARTIFACTS`, or the admin bridge, from `lookup`). A node
-/// that holds the base warm is not sent the bundle (the gateway's
-/// `build_grant`). The base must hold `returned`, the commit of the agent's
-/// work returned from a node and recorded here, if any: a `spawn/<agent>`
-/// removed (main taken instead) or made again without it is refused before
-/// anything is published, since the job would start behind that work.
+/// branch) shares history with main and holds work main does not (ahead of
+/// it, or apart from it after main moved on): then that head, so the
+/// returned work fast-forwards the branch. Its baseline bundle is published
+/// where the gateway reads it (`SPAWN_NODE_ARTIFACTS`, or the admin bridge,
+/// from `lookup`). A node that holds the base warm is not sent the bundle
+/// (the gateway's `build_grant`). Whenever `returned` shares a common
+/// ancestor with `main`, the base must hold it: a `spawn/<agent>` removed
+/// (main taken instead) or made again without it is refused before anything
+/// is published, since the job would start behind that work; an orphan or
+/// pre-clean-slate `returned` commit with no common ancestor is ignored.
 pub(crate) fn publish_agent_base(
     root: &Path,
     source: &str,
@@ -2302,18 +2303,24 @@ pub(crate) fn publish_agent_base(
         crate::remote_main_sync::prepare_revision_base(root, &mirror, source, agent, &tip, &main)?
     } else {
         // A new task keeps the historical selection: the agent's branch
-        // head when it holds work main does not (ahead of it, or apart
-        // after main moved on), else current main. A first delivery has no
-        // sync block.
+        // head when it shares history with main and holds work main does
+        // not (ahead of it, or apart after main moved on), else current
+        // main. A first delivery has no sync block.
         let base = match tip {
-            Some(tip) if !crate::agent_jobs::is_ancestor(&path, &tip, &main)? => tip,
-            _ => main,
+            Some(tip)
+                if crate::agent_jobs::shares_common_ancestor(&path, &tip, &main)?
+                    && !crate::agent_jobs::is_ancestor(&path, &tip, &main)? =>
+            {
+                tip
+            }
+            _ => main.clone(),
         };
         (base, crate::remote_main_sync::MainSync::UpToDate)
     };
     gate::validate_revision("base", &base)?;
     if let Some(commit) = returned
         && base != commit
+        && crate::agent_jobs::shares_common_ancestor(&path, commit, &main)?
         && !crate::agent_jobs::is_ancestor(&path, commit, &base).unwrap_or(false)
     {
         return Err(format!(

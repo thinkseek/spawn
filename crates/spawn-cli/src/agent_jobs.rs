@@ -91,7 +91,8 @@ pub(crate) const UNATTENDED_TMPFS_MB: i64 = 32_768;
 /// What every remote agent's prompt ends with: how its work comes back.
 pub(crate) const PROMPT_FOOTER: &str = "When the work is done, commit it in this workspace (every \
      change you want kept, on the current branch) and write your report to `.spawn/report.md`: \
-     what you changed, how you checked it, and what is left open.";
+     what you changed, how you checked it, and what is left open. Delete any temporary or scratch \
+     files you created before committing.";
 
 /// What a contracted remote agent's prompt ends with (Phase 2A): where its
 /// context pack is unpacked, and how its handoff comes back.
@@ -103,7 +104,8 @@ pub(crate) const HANDOFF_FOOTER: &str = "Your task's contract is `.spawn/context
      once: JSON {\"contract\": \"<that sha256>\", \"outcome\": {\"type\": \"done\"} (or \
      blocked/failed), \"summary\", \"facts\" (claims with evidence: a file, a test or a check), \
      \"artifacts\" (paths), \"open\"}, and commit it too (`git add -f .spawn/handoff.json`): Spawn \
-     seals it from that commit before any gate. Never commit `.spawn/context/`.";
+     seals it from that commit before any gate. Delete any temporary or scratch files you created \
+     before committing. Never commit `.spawn/context/`.";
 
 /// What a remote agent's prompt adds when its context carries its
 /// resident's memory and no contract.
@@ -2133,6 +2135,49 @@ pub(crate) fn is_ancestor(mirror: &str, ancestor: &str, of: &str) -> Result<bool
             String::from_utf8_lossy(&output.stderr).trim()
         )),
     }
+}
+
+/// How two commits relate in a bare mirror's object graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitLineage {
+    /// Both commits exist in the mirror and share a common ancestor
+    /// (`git merge-base` exited 0).
+    Shared {},
+    /// Both commits exist in the mirror and share no common ancestor
+    /// (`git merge-base` exited 1: orphan / pre-clean-slate history).
+    Unrelated {},
+    /// At least one commit is absent from the mirror (`git rev-parse --verify`
+    /// exited 1).
+    Absent {},
+}
+
+/// Classify how `a` and `b` relate in `mirror`: missing object -> `Absent {}`,
+/// `git merge-base` exit 0 -> `Shared {}`, exit 1 -> `Unrelated {}`, any other
+/// status -> `Err(...)`.
+pub(crate) fn commit_lineage(mirror: &str, a: &str, b: &str) -> Result<CommitLineage, String> {
+    if !mirror_holds(mirror, a)? || !mirror_holds(mirror, b)? {
+        return Ok(CommitLineage::Absent {});
+    }
+    let output = crate::sources::controller_git()
+        .args(["--git-dir", mirror, "merge-base", a, b])
+        .output()
+        .map_err(|error| format!("run git merge-base: {error}"))?;
+    match output.status.code() {
+        Some(0) => Ok(CommitLineage::Shared {}),
+        Some(1) => Ok(CommitLineage::Unrelated {}),
+        code => Err(format!(
+            "git merge-base {a} {b} in {mirror} ended {code:?}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
+/// Whether `a` and `b` are both held in `mirror` and share a common ancestor.
+pub(crate) fn shares_common_ancestor(mirror: &str, a: &str, b: &str) -> Result<bool, String> {
+    Ok(matches!(
+        commit_lineage(mirror, a, b)?,
+        CommitLineage::Shared {}
+    ))
 }
 
 /// Whether `mirror` holds `commit` as a commit, as `git rev-parse --verify
