@@ -1235,3 +1235,151 @@ fn the_map_reads_the_release_landings_beside_the_coverage_snapshot() {
     assert_ne!(without["main_landings"]["state"], "read", "{without}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Gap 2(c) of the live-truth fix, through the real store and `read_map`:
+/// a capability that names no objective and is bound to a release card's
+/// deliverables is `implemented` by the release main commit; once a
+/// `deploy.finished` with `ok: true` is recorded AFTER that landing (the
+/// self-upgrade hook records exactly this), the capability reports `live`
+/// while keeping the honest `unverified` gap — no objective verification is
+/// faked in the fresh database.
+#[test]
+#[allow(clippy::too_many_lines)] // full PG read_map e2e: triple, mission, deploy record, live + unverified-gap assertions
+fn a_file_landed_capability_goes_live_after_deploy_with_an_unverified_gap() {
+    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
+        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip");
+    let schema = spawn_postgres::testing::TestSchema::new("feature_map_file_live_gap");
+    let store = spawn_postgres::PostgresStore::connect_in_schema_with_options(
+        &url,
+        &schema,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("a schema of its own, migrated");
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let owner = format!("{url}{separator}options=-csearch_path%3D{schema}");
+    let mut client =
+        postgres::Client::connect(&owner, postgres::NoTls).expect("the owner connects");
+
+    let dir = temp_release_dir("pg-file-live-gap");
+    let backlog = dir.join("backlog");
+    let release = dir.join("release");
+    std::fs::create_dir_all(&backlog).expect("a backlog");
+    // The consistent triple binds cap-files to one old main commit
+    // (PR304_AT_MS, 2026-11-29) and cap-quiet to no commits.
+    let triple = write_consistent_triple(&release);
+    assert_eq!(triple.head, LANDINGS_HEAD);
+
+    // A plain mapping whose files-only cap shares the card's exact
+    // canonical deliverable set, so file_landing_of joins the release card.
+    let mapping = dir.join("features.json");
+    std::fs::write(
+        &mapping,
+        json!({"features": [
+            {"id": "cap-files", "title": "Files only", "kind": "capability",
+             "files": ["crates/x/src/lib.rs"]}
+        ]})
+        .to_string(),
+    )
+    .expect("a mapping");
+
+    // Mission 4 tracks Spawn's own canonical bare repository: the same
+    // source `read_map` derives for MainFacts and the UNDEPLOYED_MISSIONS
+    // suffix predicate (`/missions/spawn.git`).
+    let spawn_repo = crate::config::canonical_spawn_mission_repo()
+        .expect("HOME or a SPAWN_* path names Spawn's own mission repository");
+    client
+        .query_one(
+            "select spawn_control_record($1)",
+            &[
+                &json!({"type": "mission.added", "id": 4, "text": "Spawn RSI",
+                      "origin": "human", "sources": [spawn_repo.display().to_string()]}),
+            ],
+        )
+        .expect("a mission");
+    client
+        .query_one(
+            "select spawn_mission_configure($1, $2, $3, $4, $5)",
+            &[
+                &4_i64,
+                &"/g",
+                &"gate",
+                &None::<Value>,
+                &json!({"backlog": backlog.display().to_string(), "resident": "rsi",
+                        "features": mapping.display().to_string()}),
+            ],
+        )
+        .expect("configured");
+
+    // Before any deploy: the file landing makes the cap implemented but not
+    // live (no anchor).
+    let before = crate::serve::with_test_feature_coverage_source(triple.source.clone(), || {
+        read_map(&store, Some(4), 50).expect("the map before deploy")
+    });
+    assert_eq!(before["main_landings"]["state"], "read", "{before}");
+    let before_cap = before["missions"][0]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|feature| feature["id"] == "cap-files")
+        .cloned()
+        .expect("cap-files in the map");
+    assert_eq!(before_cap["state"], "implemented", "{before_cap}");
+    assert_eq!(before_cap["live"], false);
+
+    // The self-upgrade hook's record: one successful deploy.finished for the
+    // release head, recorded now — strictly after the old card landing.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let event = store
+        .deploy_record(&json!({"type": "deploy.finished", "ok": true,
+                               "head": PR304_SHA, "by": "owner",
+                               "reason": "self-upgrade v-test"}))
+        .expect("the deploy.finished record");
+    assert!(event > 0);
+
+    let map = crate::serve::with_test_feature_coverage_source(triple.source, || {
+        read_map(&store, Some(4), 50).expect("the map after deploy")
+    });
+    assert_eq!(map["main_landings"]["state"], "read", "{map}");
+    let mission_row = &map["missions"][0];
+    assert_eq!(mission_row["shipped_by_deploy"], true, "{mission_row}");
+    let cap = mission_row["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|feature| feature["id"] == "cap-files")
+        .cloned()
+        .unwrap_or_else(|| panic!("cap-files in {map}"));
+    assert_eq!(cap["state"], "live", "{cap}");
+    assert_eq!(cap["live"], true);
+    assert_eq!(cap["implemented"], true);
+    // No objective verification exists in the fresh schema: the cap is live
+    // but never faked as verified.
+    assert_eq!(cap["verified"], false);
+    assert_eq!(cap["complete"], false);
+    let gap_kinds: Vec<&str> = cap["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|gap| gap["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(gap_kinds, vec!["unverified"], "{cap}");
+    let unverified = cap["gaps"][0].clone();
+    assert_eq!(unverified["objectives"], json!([]));
+    assert!(
+        unverified["detail"]
+            .as_str()
+            .unwrap()
+            .contains("9e2d4d28121a"),
+        "the gap names the main commit: {unverified}"
+    );
+    assert!(
+        cap["evidence"]["landings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|landing| landing["kind"] == "main_commit" && landing["commit"] == PR304_SHA),
+        "the main commit landing is evidence: {cap}"
+    );
+    assert_eq!(map["live_anchor"]["ok"], true);
+    std::fs::remove_dir_all(&dir).ok();
+}

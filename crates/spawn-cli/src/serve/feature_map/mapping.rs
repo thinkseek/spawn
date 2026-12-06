@@ -53,15 +53,39 @@ const REGISTRY_FEATURE_FIELDS: &[&str] = &[
 ];
 
 /// How a registry's numeric `provenance.objectives` entries bind for
-/// `mission_id`: strictly while the mission's own objectives declare any
-/// capability (Phase 3), since a rebound historical prefix would claim
-/// another mission's objectives as this one's beside the declarations;
-/// else as [`resolve_objective_binding`] reads the registry.
+/// `mission_id`.
+///
+/// Live-truth scoping rule (the clean-slate `34/51 Planned` regression): a
+/// mission-qualified token `"<m>/<n>"` names Mission `m`'s objective and
+/// populates `Spec.objectives` ONLY when `mission_id == m`. The
+/// [`ObjectiveMissionBinding::Rebound`] rewrite used to rebind a registry's
+/// single historical prefix onto the active mission id for portability; after
+/// a clean-slate database reset the same id is a fresh mission holding
+/// different objective records, so archived `4/<n>` tokens bound onto
+/// Mission #1's objectives and dragged already-shipped capabilities back to
+/// `planned`. The archived tokens remain `external-objective` provenance
+/// links (traceability preserved); those capabilities then land through
+/// `feature-landings.json` and the new mission's own declarations.
+///
+/// `mission_id <= 0` (`spawn mission add` validation before the mission has
+/// an id) keeps [`ObjectiveMissionBinding::Any`]: every prefix is accepted as
+/// native, exactly as the configure-time validator needs. While the mission's
+/// own objectives declare capabilities ([`Declared`], Phase 3), binding is
+/// strictly exact too.
 fn binding_of(features: &[Value], mission_id: i64, declared: &Declared) -> ObjectiveMissionBinding {
-    if declared.is_empty() || mission_id <= 0 {
-        resolve_objective_binding(features, mission_id)
-    } else {
-        ObjectiveMissionBinding::Exact { mission_id }
+    if mission_id <= 0 {
+        return ObjectiveMissionBinding::Any;
+    }
+    if !declared.is_empty() {
+        return ObjectiveMissionBinding::Exact { mission_id };
+    }
+    match resolve_objective_binding(features, mission_id) {
+        // A single historical prefix would be rewritten onto the active
+        // mission; live truth scopes qualified tokens strictly instead.
+        ObjectiveMissionBinding::Rebound { target_mission, .. } => ObjectiveMissionBinding::Exact {
+            mission_id: target_mission,
+        },
+        binding => binding,
     }
 }
 

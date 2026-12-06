@@ -5,7 +5,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::{
-    Declared, derive, facts_of, mission, parse_mapping, parse_mapping_declared, read_mapping,
+    Declared, Native, derive, facts_of, mission, parse_mapping, parse_mapping_declared,
+    read_mapping,
 };
 
 /// A `schema_version: 1` registry: nodes carry `provenance`, a parent and
@@ -267,43 +268,100 @@ fn the_repository_registry_maps_every_backlog_objective() {
     );
 }
 
-/// A portable registry (either bare `"001"` entries or a single historical
-/// mission prefix `"4/001"` across a fresh DB whose mission is `#1`) maps all
-/// backlog objectives natively to the active mission; a multi-mission registry
-/// keeps strict mission-prefix isolation.
+/// Live-truth scoping (the clean-slate `34/51 Planned` regression): a
+/// mission-qualified `"<m>/<n>"` token binds ONLY on mission `m`. The
+/// repository registry's archived `4/<n>` tokens therefore stay
+/// `external-objective` provenance links when the registry is read for a
+/// fresh Mission #1 with no objective declarations (the post-reset control
+/// plane), instead of being rebound onto Mission #1's fresh objectives.
+/// Bare `"<n>"` entries still bind to the active mission, and a
+/// multi-mission registry keeps strict prefix isolation.
 #[test]
-fn portable_registry_rebinds_single_mission_and_accepts_bare_objectives() {
+#[allow(clippy::too_many_lines)] // one scoping contract over the real registry plus synthetic prefix/bare/multi cases
+fn mission_qualified_objectives_are_strictly_scoped_and_bare_ones_bind() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let specs = read_mapping(&root.join("docs/feature-map/registry.json"), 1)
-        .expect("docs/feature-map/registry.json rebinds cleanly to mission 1");
-    let backlog: std::collections::BTreeSet<u32> = std::fs::read_dir(root.join("rsi/backlog"))
-        .expect("rsi/backlog")
-        .filter_map(|entry| {
-            let name = entry.ok()?.file_name().into_string().ok()?;
-            name.strip_suffix(".json")?.parse().ok()
-        })
-        .collect();
-    let mapped_for_m1: std::collections::BTreeSet<u32> = specs
+    let registry_path = root.join("docs/feature-map/registry.json");
+
+    // Mission #4 owns the archived `4/<n>` objectives: cap-cli-entrypoint
+    // names exactly `4/001` and binds it natively on mission 4.
+    let m4 = read_mapping(&registry_path, 4).expect("docs/feature-map/registry.json reads");
+    let cli4 = m4
         .iter()
-        .filter(|spec| spec.kind != "domain")
-        .flat_map(|spec| spec.objectives.iter().copied())
+        .find(|spec| spec.id == "cap-cli-entrypoint")
+        .expect("cap-cli-entrypoint");
+    assert_eq!(cli4.objectives, vec![1]);
+    assert!(
+        cli4.sources
+            .iter()
+            .any(|source| source.reference == "objective:4/001"),
+        "{:?}",
+        cli4.sources
+    );
+
+    // A fresh Mission #1 with Declared::none (clean-slate DB): the
+    // single-prefix portable rebind must NOT rewrite the archived Mission #4
+    // prefix onto Mission #1. The token stays an external provenance link,
+    // the capability names no Mission #1 objective, and no registry source
+    // becomes a native Mission #1 objective.
+    let m1 = read_mapping(&registry_path, 1).expect("registry reads for mission 1");
+    let cli1 = m1
+        .iter()
+        .find(|spec| spec.id == "cap-cli-entrypoint")
+        .expect("cap-cli-entrypoint");
+    assert!(cli1.objectives.is_empty(), "{:?}", cli1.objectives);
+    assert!(
+        cli1.sources
+            .iter()
+            .any(|source| source.reference == "external-objective:4/001"),
+        "the archived token stays provenance metadata: {:?}",
+        cli1.sources
+    );
+    assert!(
+        !cli1
+            .sources
+            .iter()
+            .any(|source| source.reference == "objective:1/001"),
+        "no rebind onto mission 1: {:?}",
+        cli1.sources
+    );
+    let native_m1: Vec<&str> = m1
+        .iter()
+        .flat_map(|spec| &spec.sources)
+        .filter(|source| matches!(source.native, Some(Native::Objective { mission: 1, .. })))
+        .map(|source| source.reference.as_str())
         .collect();
+    assert!(
+        native_m1.is_empty(),
+        "no registry objective binds fresh mission 1: {native_m1:?}"
+    );
+    // Traceability is preserved across the whole archived prefix.
+    assert!(
+        m1.iter()
+            .flat_map(|spec| &spec.sources)
+            .any(|source| source.reference == "external-objective:4/243"),
+        "a high-numbered archived token remains an external link"
+    );
+
+    // A synthetic single-prefix registry is strict too: `4/001`/`4/002` bind
+    // only when read for mission 4.
+    let single = json!({
+        "schema_version": 1,
+        "features": [
+            {"id": "cap-a", "title": "A", "provenance": {"objectives": ["4/001", "4/002"]}}
+        ]
+    });
+    let single_m1 = parse_mapping(&single, 1).expect("single-prefix registry on mission 1");
+    assert!(single_m1[0].objectives.is_empty());
     assert_eq!(
-        mapped_for_m1, backlog,
-        "mission #1 covers every backlog objective via single-mission registry rebinding"
-    );
-    assert!(
-        specs
+        single_m1[0]
+            .sources
             .iter()
-            .flat_map(|spec| &spec.sources)
-            .any(|source| source.kind == "objective" && source.reference == "objective:1/001")
+            .map(|source| source.reference.as_str())
+            .collect::<Vec<_>>(),
+        vec!["external-objective:4/001", "external-objective:4/002"]
     );
-    assert!(
-        specs
-            .iter()
-            .flat_map(|spec| &spec.sources)
-            .any(|source| source.reference == "external-objective:t559u")
-    );
+    let single_m4 = parse_mapping(&single, 4).expect("single-prefix registry on mission 4");
+    assert_eq!(single_m4[0].objectives, vec![1, 2]);
 
     let bare_registry = json!({
         "schema_version": 1,
@@ -340,7 +398,7 @@ fn portable_registry_rebinds_single_mission_and_accepts_bare_objectives() {
     assert_eq!(bare_m0[0].sources[0].reference, "objective:001");
     assert_eq!(bare_m0[0].sources[2].reference, "objective:4/001");
 
-    // Multi-mission registry (`4/001` and `5/003`) does NOT rebind when read for mission 1.
+    // Multi-mission registry (`4/001` and `5/003`) keeps strict isolation.
     let multi = json!({
         "schema_version": 1,
         "features": [
@@ -352,6 +410,52 @@ fn portable_registry_rebinds_single_mission_and_accepts_bare_objectives() {
     let multi_m4 = parse_mapping(&multi, 4).expect("multi-mission read on 4");
     assert_eq!(multi_m4[0].objectives, vec![1]);
     assert_eq!(multi_m4[0].sources[1].reference, "external-objective:5/003");
+}
+
+/// Mission #1's OWN fresh objectives still drive the strict
+/// planned -> implemented -> verified -> live chain: a Mission #1 objective
+/// that declares a capability binds it through [`Declared`], and the cap is
+/// `planned` until a landing record exists. The archived `4/*` registry
+/// tokens stay foreign links and never hold the new mission's caps at
+/// planned by proxy.
+#[test]
+fn mission_ones_own_declared_objectives_still_hold_their_capabilities_planned() {
+    let registry = json!({
+        "schema_version": 1,
+        "features": [
+            {"id": "cap-m1-work", "title": "Mission 1 work", "kind": "capability",
+             "summary": "fresh mission work",
+             "provenance": {"objectives": ["4/001"]}}
+        ]
+    });
+    let objectives = json!([
+        {"id": 1, "title": "Fresh Mission #1 objective", "status": "open",
+         "landings": [], "solved_on_base": null, "feature": "cap-m1-work"}
+    ]);
+    let declared = Declared::of(&objectives);
+    let specs = parse_mapping_declared(&registry, 1, &declared).expect("a declared registry reads");
+    assert_eq!(specs[0].objectives, vec![1]);
+    let native: Vec<&str> = specs[0]
+        .sources
+        .iter()
+        .filter(|source| source.kind == "objective")
+        .map(|source| source.reference.as_str())
+        .collect();
+    assert_eq!(native, ["objective:1/001"], "{:?}", specs[0].sources);
+    assert!(
+        specs[0]
+            .sources
+            .iter()
+            .any(|source| source.reference == "external-objective:4/001"),
+        "the archived token remains a link beside the new declaration"
+    );
+    let mut owner = mission();
+    owner["id"] = json!(1);
+    owner["objectives"] = objectives;
+    let row = derive(&specs[0], &owner, &facts_of(&[], &[], &[], &[]));
+    assert_eq!(row["state"], "planned", "{row}");
+    assert_eq!(row["planned"], true);
+    assert_eq!(row["implemented"], false);
 }
 
 /// Phase 3: a backlog objective names the capability it advances
@@ -420,11 +524,18 @@ fn a_declared_objective_stops_a_historical_prefix_from_being_rebound() {
             {"id": "cap-store", "title": "Store", "kind": "capability"}
         ]
     });
-    // With nothing declared, the one historical prefix is rebound onto 12.
-    let rebound =
+    // With nothing declared, the mission-qualified `4/1` token is still
+    // strictly scoped to Mission 4: read for Mission 12 it stays an external
+    // link and names no objective of Mission 12 (the live-truth scoping
+    // rule collapses the old single-prefix Rebound rewrite to Exact).
+    let strict =
         parse_mapping_declared(&registry, 12, &Declared::none()).expect("a registry reads");
-    assert_eq!(rebound[0].objectives, vec![1]);
-    assert_eq!(rebound[0].sources[0].reference, "objective:12/001");
+    assert!(
+        strict[0].objectives.is_empty(),
+        "{:?}",
+        strict[0].objectives
+    );
+    assert_eq!(strict[0].sources[0].reference, "external-objective:4/1");
     // Mission 12's objective 1 names another capability: the historical
     // reference is a link, and claims nothing of this mission.
     let declared = Declared::of(&json!([

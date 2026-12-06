@@ -114,6 +114,10 @@ pub(crate) use answer::feature_map;
 pub(super) use spawn_repo::is_spawn_repo_mission_with;
 pub(super) use specs::resolve;
 pub(crate) use specs::validate_file;
+/// The exact `/api/features/truth` payload builder, reused by the
+/// `spawn features truth` release-packaging CLI so the staged
+/// `feature-truth.json` matches the route schema.
+pub(crate) use truth::build_truth_payload;
 pub(in crate::serve) use truth::feature_truth_answer;
 #[cfg(test)]
 pub(in crate::serve) use truth_target::with_test_default_project;

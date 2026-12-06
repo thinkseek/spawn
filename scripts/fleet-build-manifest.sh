@@ -5,27 +5,35 @@
 #           --bin-dir <dir> --out-dir <dir> [--web-dir <dir>] \
 #           [--artifacts-url <http(s) url>] [--mode node|full] \
 #           [--feature-root <dir>] [--feature-registry <file>] \
-#           [--feature-coverage <file> --feature-landings <file>] [--spawn-bin <path>]
+#           [--feature-coverage <file> --feature-landings <file> [--feature-truth <file>]] \
+#           [--spawn-bin <path>]
 #   - Control-plane self-upgrade release (deploy/self-upgrade.sh --role control-plane):
 #       scripts/fleet-build-manifest.sh --mode control-plane --bin-dir <dir> \
 #           --web-dir <dir> --out-dir <dir> \
 #           (--feature-root <dir> | --feature-coverage <file> --feature-registry <file> \
-#            --feature-landings <file>) [--feature-registry <file>] [--spawn-bin <path>] \
-#           [--scanned-at-ms <unix-ms>]
+#            --feature-landings <file> [--feature-truth <file>]) [--feature-registry <file>] \
+#           [--spawn-bin <path>] [--scanned-at-ms <unix-ms>]
 #
 # Steps, each one stops the build on failure:
 #   1. check the arguments: SHAs (when node|full) 40 lowercase hex, every input present;
 #   2. stage the artifacts in --out-dir:
 #      - node: spawn-node;
 #      - full: spawn-node, spawn, spawn-hc, deterministic web.tar.gz (plus optional
-#        feature-coverage.json + registry.json + feature-landings.json when
-#        --feature-root or --feature-coverage given);
+#        feature-coverage.json + registry.json + feature-landings.json + feature-truth.json
+#        when --feature-root or --feature-coverage given);
 #      - control-plane: spawn, spawn-node-gateway, optional spawn-hc, web.tar.gz,
-#        feature-coverage.json (0644), registry.json (0644), feature-landings.json (0644);
+#        feature-coverage.json (0644), registry.json (0644), feature-landings.json (0644),
+#        feature-truth.json (0644);
 #      feature-landings.json lists each card's first-parent commits of main
 #      (`spawn features landings`): --feature-root must then be a full clone, not
 #      a shallow one; a prebuilt --feature-coverage comes with its prebuilt
 #      --feature-landings, written the same way from the same commit;
+#      feature-truth.json is the exact GET /api/features/truth payload
+#      (`spawn features truth`) plus snapshot_head and registry_sha256; a
+#      --feature-root build writes it itself from the same HEAD and registry; a
+#      prebuilt --feature-truth is bound to the same head/digest chain; the
+#      control-plane serve fails closed with 503 snapshot_truth_unavailable when
+#      the sibling truth artifact is missing or its binding does not hold;
 #   3. hash every staged artifact (SHA-256) and write <out-dir>/release.manifest
 #      (node|full) or <out-dir>/SHA256SUMS (control-plane), atomic temp+rename;
 #   4. hash the staged files again and compare them with the published checksums.
@@ -68,6 +76,7 @@ feature_root=""
 feature_registry=""
 feature_coverage=""
 feature_landings=""
+feature_truth=""
 spawn_bin=""
 scanned_at_ms=""
 
@@ -84,6 +93,7 @@ while [ "$#" -gt 0 ]; do
     --feature-registry) need_arg "$@"; feature_registry=$2; shift ;;
     --feature-coverage) need_arg "$@"; feature_coverage=$2; shift ;;
     --feature-landings) need_arg "$@"; feature_landings=$2; shift ;;
+    --feature-truth) need_arg "$@"; feature_truth=$2; shift ;;
     --spawn-bin) need_arg "$@"; spawn_bin=$2; shift ;;
     --scanned-at-ms) need_arg "$@"; scanned_at_ms=$2; shift ;;
     --mode) need_arg "$@"; mode=$2; shift ;;
@@ -141,6 +151,14 @@ if [ -n "$feature_landings" ] && [ -z "$feature_coverage" ]; then
   warn "--feature-landings goes with --feature-coverage (a --feature-root build writes its own)"
   exit 2
 fi
+# A prebuilt feature-truth.json ships with the prebuilt coverage/landings of
+# the same commit; a --feature-root build generates its own truth via
+# `spawn features truth`, so a supplied --feature-truth only belongs to the
+# prebuilt --feature-coverage path.
+if [ -n "$feature_truth" ] && [ -z "$feature_coverage" ]; then
+  warn "--feature-truth goes with --feature-coverage (a --feature-root build writes its own feature-truth.json)"
+  exit 2
+fi
 
 if [ -n "$scanned_at_ms" ]; then
   [[ "$scanned_at_ms" =~ ^[0-9]+$ ]] || { warn "--scanned-at-ms must be a non-negative integer"; exit 2; }
@@ -175,6 +193,9 @@ if [ "$mode" = control-plane ] || [ -n "$feature_root" ] || [ -n "$feature_cover
   if [ -n "$feature_coverage" ]; then
     [ -f "$feature_coverage" ] && [ -s "$feature_coverage" ] || die "feature coverage snapshot missing or empty: $feature_coverage"
     [ -f "$feature_landings" ] && [ -s "$feature_landings" ] || die "feature landings missing or empty: $feature_landings"
+    if [ -n "$feature_truth" ]; then
+      [ -f "$feature_truth" ] && [ -s "$feature_truth" ] || die "feature truth missing or empty: $feature_truth"
+    fi
   else
     snap_bin=${spawn_bin:-$bin_dir/spawn}
     [ -x "$snap_bin" ] || die "spawn binary for coverage snapshot not executable: $snap_bin (pass --spawn-bin or --feature-coverage)"
@@ -441,17 +462,46 @@ validate_feature_landings_json() {
   ' "$landings_file" >/dev/null 2>&1
 }
 
-# Cross-artifact binding for the release triple: the staged registry bytes,
-# the coverage snapshot and the landings file must all carry the same
-# registry SHA-256 and the same release head; the four card id sets
-# (registry features, coverage features, landings cards, landings
+# The format `spawn features truth` writes (crates/spawn-cli
+# src/serve/feature_map/truth.rs::build_truth_payload plus the two release
+# binding fields): the exact GET /api/features/truth payload — schema_version,
+# project/today, counts, findings, purity, graph and production_tree — with
+# the same snapshot_head commit id and registry_sha256 digest the coverage and
+# landings artifacts carry. The runtime loader re-parses and re-binds these
+# fields through pinned O_NOFOLLOW opens; this gate keeps a malformed truth
+# artifact out of SHA256SUMS.
+validate_feature_truth_json() {
+  local truth_file=$1
+  jq -e '
+    def is_commit: type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$");
+    def is_sha256: type == "string" and test("^[0-9a-f]{64}$");
+    type == "object"
+    and (.schema_version | type == "number")
+    and (.project | type == "string" and length > 0)
+    and (.today | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"))
+    and (.counts | type == "object" and (.by_code | type == "object"))
+    and (.findings | type == "array")
+    and (.purity | type == "object" and (.clean | type == "boolean") and (.counts | type == "object"))
+    and (.graph | type == "object"
+          and (.units | type == "number") and (.files | type == "number") and (.edges | type == "number"))
+    and (.production_tree | type == "object" and (.excluded_test_edges | type == "number"))
+    and (.snapshot_head | is_commit)
+    and (.registry_sha256 | is_sha256)
+  ' "$truth_file" >/dev/null 2>&1
+}
+
+# Cross-artifact binding for the release triple (and the optional truth
+# artifact): the staged registry bytes, the coverage snapshot, the landings
+# file and — when a feature-truth.json is staged — the truth payload must all
+# carry the same registry SHA-256 and the same release head; the four card id
+# sets (registry features, coverage features, landings cards, landings
 # deliverables) must be identical; and each card's deliverable list must
 # equal the canonical normalized set of its registry files (non-doc files
 # win; docs only when the card lists no code; every path is already strict
 # canonical — leading "./" is rejected, never stripped; sorted and
 # deduplicated).
 validate_feature_artifacts_consistent() {
-  local reg_file=$1 cov_file=$2 landings_file=$3
+  local reg_file=$1 cov_file=$2 landings_file=$3 truth_file=${4:-}
   local reg_sha cov_sha land_sha cov_head land_head
   reg_sha=$(sha256_of "$reg_file")
   cov_sha=$(jq -r '.registry_sha256' "$cov_file")
@@ -469,6 +519,19 @@ validate_feature_artifacts_consistent() {
   if [ "$cov_head" != "$land_head" ]; then
     warn "feature binding: coverage snapshot_head $cov_head does not match landings head $land_head"
     return 1
+  fi
+  if [ -n "$truth_file" ]; then
+    local truth_sha truth_head
+    truth_sha=$(jq -r '.registry_sha256' "$truth_file")
+    truth_head=$(jq -r '.snapshot_head' "$truth_file")
+    if [ "$truth_sha" != "$reg_sha" ] || [ "$truth_sha" != "$cov_sha" ] || [ "$truth_sha" != "$land_sha" ]; then
+      warn "feature binding: feature-truth.json registry_sha256 $truth_sha does not match registry/coverage/landings digest $reg_sha"
+      return 1
+    fi
+    if [ "$truth_head" != "$cov_head" ] || [ "$truth_head" != "$land_head" ]; then
+      warn "feature binding: feature-truth.json snapshot_head $truth_head does not match coverage snapshot_head/landings head $cov_head"
+      return 1
+    fi
   fi
   local reg_ids cov_ids card_ids deliv_ids
   reg_ids=$(jq -r '.features[].id' "$reg_file" | LC_ALL=C sort -u)
@@ -537,8 +600,10 @@ validate_feature_artifacts_consistent() {
 }
 
 if [ "$want_features" = 1 ]; then
+  truth_tmp="$out_dir/feature-truth.json.tmp"
+  truth_present=0
   rm -f -- "$out_dir/registry.json.tmp" "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-coverage.json.raw" \
-    "$out_dir/feature-landings.json.tmp"
+    "$out_dir/feature-landings.json.tmp" "$truth_tmp"
   cp -- "$feature_registry" "$out_dir/registry.json.tmp" || die "could not copy $feature_registry"
   chmod 0644 "$out_dir/registry.json.tmp"
   [ -s "$out_dir/registry.json.tmp" ] || {
@@ -556,6 +621,10 @@ if [ "$want_features" = 1 ]; then
   if [ -n "$feature_coverage" ]; then
     cp -- "$feature_coverage" "$out_dir/feature-coverage.json.tmp" || die "could not copy $feature_coverage"
     cp -- "$feature_landings" "$out_dir/feature-landings.json.tmp" || die "could not copy $feature_landings"
+    if [ -n "$feature_truth" ]; then
+      cp -- "$feature_truth" "$truth_tmp" || die "could not copy $feature_truth"
+      truth_present=1
+    fi
   else
     abs_feature_root=$(cd -- "$feature_root" && pwd -P)
     reg_dir=$(cd -- "$(dirname -- "$feature_registry")" && pwd -P)
@@ -583,29 +652,41 @@ if [ "$want_features" = 1 ]; then
       "$abs_snap_bin" features landings --root . --registry "$scan_reg" --out "$out_dir/feature-landings.json.tmp"
     ) &
     landings_pid=$!
+    (
+      cd -- "$abs_feature_root"
+      "$abs_snap_bin" features truth --root . --registry "$scan_reg" --out "$truth_tmp"
+    ) &
+    truth_pid=$!
     scan_rc=0
     landings_rc=0
+    truth_rc=0
     wait "$scan_pid" || scan_rc=$?
     wait "$landings_pid" || landings_rc=$?
+    wait "$truth_pid" || truth_rc=$?
     if [ "$scan_rc" -ne 0 ]; then
-      rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-landings.json.tmp"
+      rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-landings.json.tmp" "$truth_tmp"
       die "failed to generate feature-coverage.json via $snap_bin features scan --snapshot"
     fi
     if [ "$landings_rc" -ne 0 ]; then
-      rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-landings.json.tmp"
+      rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-landings.json.tmp" "$truth_tmp"
       die "failed to generate feature-landings.json via $snap_bin features landings (the feature root must be a full git clone)"
     fi
+    if [ "$truth_rc" -ne 0 ]; then
+      rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-landings.json.tmp" "$truth_tmp"
+      die "failed to generate feature-truth.json via $snap_bin features truth (the feature root must be a git checkout with a 40-hex HEAD)"
+    fi
+    truth_present=1
     if [ -n "$scanned_at_ms" ]; then
       jq -c --argjson ts "$scanned_at_ms" \
         '.root = "." | .registry_path = "docs/feature-map/registry.json" | .report.scanned_at_ms = $ts' \
         "$out_dir/feature-coverage.json.raw" > "$out_dir/feature-coverage.json.tmp" || {
-        rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+        rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp" "$truth_tmp"
         die "failed to normalize generated feature-coverage.json portable metadata"
       }
     else
       jq -c '.root = "." | .registry_path = "docs/feature-map/registry.json"' \
         "$out_dir/feature-coverage.json.raw" > "$out_dir/feature-coverage.json.tmp" || {
-        rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+        rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp" "$truth_tmp"
         die "failed to normalize generated feature-coverage.json portable metadata"
       }
     fi
@@ -613,31 +694,47 @@ if [ "$want_features" = 1 ]; then
   fi
   chmod 0644 "$out_dir/feature-coverage.json.tmp"
   [ -s "$out_dir/feature-coverage.json.tmp" ] || {
-    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp" "$truth_tmp"
     die "staged feature-coverage.json is empty"
   }
   validate_feature_coverage_json "$out_dir/feature-coverage.json.tmp" || {
-    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp" "$truth_tmp"
     die "staged feature-coverage.json failed schema/portable-path validation (requires root=\".\", registry_path=\"docs/feature-map/registry.json\", registry_writable=false, complete report & features, snapshot_head and registry_sha256 binding)"
   }
 
   chmod 0644 "$out_dir/feature-landings.json.tmp"
   [ -s "$out_dir/feature-landings.json.tmp" ] || {
-    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp" "$truth_tmp"
     die "staged feature-landings.json is empty"
   }
   validate_feature_landings_json "$out_dir/feature-landings.json.tmp" || {
-    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp" "$truth_tmp"
     die "staged feature-landings.json failed schema validation (schema_version 1, head + registry_sha256 commits/digests, deliverables 1:1 with cards as sorted clean relative paths, cards of {sha, at_ms, pr})"
   }
-  # Bind the three artifacts to one commit and one registry digest before
-  # any of them becomes a published final file or enters SHA256SUMS.
+
+  truth_binding_arg=""
+  if [ "$truth_present" -eq 1 ]; then
+    chmod 0644 "$truth_tmp"
+    [ -s "$truth_tmp" ] || {
+      rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp" "$truth_tmp"
+      die "staged feature-truth.json is empty"
+    }
+    validate_feature_truth_json "$truth_tmp" || {
+      rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp" "$truth_tmp"
+      die "staged feature-truth.json failed schema validation (the /api/features/truth payload plus 40/64-hex snapshot_head and 64-hex registry_sha256)"
+    }
+    truth_binding_arg="$truth_tmp"
+  fi
+
+  # Bind the artifacts to one commit and one registry digest before any of
+  # them becomes a published final file or enters SHA256SUMS.
   validate_feature_artifacts_consistent \
     "$out_dir/registry.json" \
     "$out_dir/feature-coverage.json.tmp" \
-    "$out_dir/feature-landings.json.tmp" || {
-    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
-    die "feature artifacts cross-artifact consistency failed: registry.json, feature-coverage.json and feature-landings.json must share snapshot_head/head and registry_sha256, and the registry/coverage/cards/deliverables card sets and canonical deliverable lists must match"
+    "$out_dir/feature-landings.json.tmp" \
+    "$truth_binding_arg" || {
+    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp" "$truth_tmp"
+    die "feature artifacts cross-artifact consistency failed: registry.json, feature-coverage.json, feature-landings.json and feature-truth.json must share snapshot_head/head and registry_sha256, and the registry/coverage/cards/deliverables card sets and canonical deliverable lists must match"
   }
 
   mv -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-coverage.json"
@@ -647,6 +744,12 @@ if [ "$want_features" = 1 ]; then
   mv -f -- "$out_dir/feature-landings.json.tmp" "$out_dir/feature-landings.json"
   artifacts+=(feature-landings.json)
   say "staged feature-landings.json"
+
+  if [ "$truth_present" -eq 1 ]; then
+    mv -f -- "$truth_tmp" "$out_dir/feature-truth.json"
+    artifacts+=(feature-truth.json)
+    say "staged feature-truth.json"
+  fi
 fi
 
 declare -A sums=()

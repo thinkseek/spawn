@@ -250,8 +250,9 @@ impl MainLandings {
 /// Open one named entry inside the pinned release directory as a file, never
 /// following a symlink at the final component (`O_NOFOLLOW`). The returned
 /// [`std::fs::File`] owns the [`OwnedFd`]; the caller fstat-checks the
-/// descriptor before reading.
-fn open_release_file(
+/// descriptor before reading. Shared by the release landings triple load and
+/// the sibling `feature-truth.json` binding load in [`super::truth`].
+pub(super) fn open_release_file(
     dir_fd: &OwnedFd,
     name: impl rustix::path::Arg,
 ) -> Result<std::fs::File, Errno> {

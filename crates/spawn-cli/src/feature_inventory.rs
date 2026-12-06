@@ -830,9 +830,10 @@ usage: spawn features scan|check [--root <dir>] [--registry <file>] [--json]
        additional subcommands:
          generate [--root <dir>] [--registry <file>] [--apply] [--force] [--json]
          sync [--root <dir>] [--registry <file>] [--apply] [--policy <file>] [--json]
-         landings [--root <dir>] [--registry <file>] [--out <file>]   (each card's first-parent commits of HEAD, for a release)";
+         landings [--root <dir>] [--registry <file>] [--out <file>]   (each card's first-parent commits of HEAD, for a release)
+         truth [--root <dir>] [--registry <file>] [--out <file>] [--json]  (the /api/features/truth payload plus snapshot_head and registry_sha256, for feature-truth.json)";
 
-/// Entrypoint for `spawn features <scan|associate|check|graph|plan-waves|generate|sync|landings>`.
+/// Entrypoint for `spawn features <scan|check|associate|graph|plan-waves|generate|sync|landings|truth>`.
 pub fn command(args: &[String]) -> Result<i32, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(USAGE.to_string());
@@ -846,8 +847,9 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         "generate" => cmd_generate(rest),
         "sync" => cmd_sync(rest),
         "landings" => cmd_landings(rest),
+        "truth" => cmd_truth(rest),
         other => Err(format!(
-            "unknown features subcommand {other:?}; expected scan, check, associate, graph, plan-waves, generate, sync, or landings"
+            "unknown features subcommand {other:?}; expected scan, check, associate, graph, plan-waves, generate, sync, landings, or truth"
         )),
     }
 }
@@ -881,6 +883,76 @@ fn cmd_landings(args: &[String]) -> Result<i32, String> {
     text.push('\n');
     match out {
         Some(out) => write_text_atomic(&out, &text, Some(0o644), "feature landings")?,
+        None => print!("{text}"),
+    }
+    Ok(0)
+}
+
+/// `spawn features truth`: build the exact `GET /api/features/truth`
+/// payload for a release checkout and write it as `feature-truth.json`
+/// (mode 0644, atomically) or print it to standard output.
+///
+/// The payload is the same builder the serve route uses
+/// ([`crate::serve::feature_map::build_truth_payload`]), so the staged
+/// artifact preserves the route schema exactly. Two release-binding fields
+/// are added at the top level: `snapshot_head` (the 40-lowercase-hex HEAD
+/// commit of `--root`, required) and `registry_sha256` (SHA-256 of the
+/// exact `--registry` bytes). The control-plane serve loads the sibling
+/// `feature-truth.json` only when both bindings match `feature-coverage.json`
+/// and the pinned `registry.json`; any mismatch is a fail-closed 503.
+fn cmd_truth(args: &[String]) -> Result<i32, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut registry: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        let slot = match flag.as_str() {
+            "--root" => &mut root,
+            "--registry" => &mut registry,
+            "--out" => &mut out,
+            // `--json` is accepted for symmetry with the other features
+            // subcommands; stdout is always the JSON payload.
+            "--json" => continue,
+            other => return Err(format!("unexpected argument {other:?}")),
+        };
+        let value = rest
+            .next()
+            .ok_or_else(|| format!("{flag} requires a path"))?;
+        *slot = Some(PathBuf::from(value));
+    }
+    let root = root.unwrap_or_else(default_root);
+    let registry = registry.unwrap_or_else(|| default_registry_path(&root));
+    let head = snapshot_head_for_root(&root)?.ok_or_else(|| {
+        format!(
+            "spawn features truth requires {} to be a git checkout with a HEAD commit",
+            root.display()
+        )
+    })?;
+    if head.len() != 40
+        || !head
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(format!(
+            "spawn features truth requires a 40-character lowercase hex HEAD commit, got {head:?}"
+        ));
+    }
+    let today = utc_today();
+    let mut payload =
+        crate::serve::feature_map::build_truth_payload(&root, &registry, Some(&head), &today)?;
+    let object = payload
+        .as_object_mut()
+        .ok_or_else(|| "feature truth payload is not a JSON object".to_string())?;
+    object.insert("snapshot_head".to_string(), json!(head));
+    object.insert(
+        "registry_sha256".to_string(),
+        json!(crate::feature_landings::sha256_file_hex(&registry)?),
+    );
+    let mut text = serde_json::to_string_pretty(&payload)
+        .map_err(|error| format!("serialize feature truth: {error}"))?;
+    text.push('\n');
+    match out {
+        Some(out) => write_text_atomic(&out, &text, Some(0o644), "feature truth")?,
         None => print!("{text}"),
     }
     Ok(0)
@@ -1130,8 +1202,22 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
             }
             if let Some(purity_report) = &purity {
                 obj.insert("purity_mode".to_string(), json!(opts.purity.as_str()));
-                obj.insert("purity".to_string(), json!(purity_report));
+                // Mirror the `/api/features/truth` purity object: the
+                // serialized report plus the derived `clean` verdict the
+                // release gates assert on.
+                let mut purity_json = serde_json::to_value(purity_report)
+                    .map_err(|error| format!("serialize purity report: {error}"))?;
+                if let Some(purity_object) = purity_json.as_object_mut() {
+                    purity_object.insert("clean".to_string(), json!(purity_report.is_clean()));
+                }
+                obj.insert("purity".to_string(), purity_json);
             }
+            // The same production dependency tree the `/api/features/truth`
+            // payload carries, so release gates can assert the production
+            // projection (and its excluded test edges) from `features check`.
+            let production_tree =
+                spawn_core::feature_deps::production_dependency_tree(&graph, &registry);
+            obj.insert("production_tree".to_string(), json!(production_tree));
         }
         let text = serde_json::to_string_pretty(&payload)
             .map_err(|error| format!("serialize check report: {error}"))?;
