@@ -3760,7 +3760,7 @@ impl Integrator {
     /// until its deploy (which switches the controller): the task waits for
     /// the deploy, without limit. Task landings need no deploy and hold
     /// nothing: only the owner's latest landing is compared. The alert
-    /// `controller_behind` (alerts.rs) says when the wait is no window.
+    /// `controller_behind` (alerts/integrator.rs) says when the wait is no window.
     fn controller_behind(
         &self,
         store: &PostgresStore,
@@ -6993,7 +6993,7 @@ impl Judge {
         let flakes: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         // The scenarios the gate found main red on (its verdict's
         // `main_red_scenarios`: solved on an ancestor of this base, unsolved
-        // on it), carried the same way: alerts.rs opens `scenario_red` from
+        // on it), carried the same way: alerts/missions.rs opens `scenario_red` from
         // them and clears it when a later gate of the mission no longer
         // names one.
         let red_scenarios: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());

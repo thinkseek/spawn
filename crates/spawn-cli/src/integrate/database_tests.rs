@@ -5355,7 +5355,7 @@ fn a_sandbox_that_never_started_has_its_own_evidence() {
 }
 
 /// A gate whose runner ended without its status (gate v2 step 2, D6:
-/// gate.rs `wait_unit`) is recorded with evidence `abandoned`, through
+/// gate/unit.rs `wait_unit`) is recorded with evidence `abandoned`, through
 /// the store; it is a host fault the candidate may cause (an OOM), so it
 /// counts toward the cap, never a verdict.
 #[test]
@@ -5395,7 +5395,7 @@ fn an_abandoned_gate_is_a_host_fault_that_counts_toward_the_cap() {
     );
 }
 
-/// The gate's own host faults (exit 6 with its fact, gate.rs
+/// The gate's own host faults (exit 6 with its fact, gate/mod.rs
 /// `HOST_FAULT_EXIT`): a scenario's harness error on the base (012.sh
 /// exited 1, then 0: Supply PA's gate aborted twice on that, 2026-11-08)
 /// and a check failing on the candidate and on the base (task 127's

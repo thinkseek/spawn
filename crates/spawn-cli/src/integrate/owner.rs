@@ -1461,7 +1461,7 @@ impl super::Judge {
         // The owner's own candidate (gate.sh's "Three classes of a failing
         // regression"): a validator that fails on the base too does not end
         // the gate; the rest is judged and the verdict names it, carried on
-        // the `source.moved` and raised as an alert (alerts.rs
+        // the `source.moved` and raised as an alert (alerts/defects.rs
         // `validator_defect`).
         gate_env.retain(|(name, _)| name != "SPAWN_GATE_OWNER_CANDIDATE");
         gate_env.push(("SPAWN_GATE_OWNER_CANDIDATE".to_string(), "1".to_string()));

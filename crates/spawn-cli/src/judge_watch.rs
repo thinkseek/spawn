@@ -1,6 +1,6 @@
 //! The model judge's calls, watched: one `host.judge` control record per
 //! crossing between answering and failing, so the loop's alert step
-//! (`judge_down`, crate alerts.rs) rests on a recorded fact.
+//! (`judge_down`, crate alerts/operations.rs) rests on a recorded fact.
 //!
 //! A judge that is down leaves few traces in the log: the Observer records
 //! a failure as a `JUDGE_UNAVAILABLE` judgement once and retries without

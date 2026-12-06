@@ -4956,7 +4956,7 @@ begin
         -- table.
         null;
     when 'alert.fired' then
-        -- An alert's one occurrence (spawn loop, crate alerts.rs): one row
+        -- An alert's one occurrence (spawn loop, crate alerts/record.rs): one row
         -- per key, and a second `fired` for it is refused (also by
         -- `spawn_alert_record`, the writer). A notice never clears.
         if exists (select 1 from spawn_alerts where key = p_record ->> 'key') then
@@ -13813,7 +13813,7 @@ begin
     return coalesce(v_done, false);
 end $$;
 
--- The integrator's reading of a completed job (spawn-cli gate.rs `decide`)
+-- The integrator's reading of a completed job (spawn-cli gate/decision.rs `decide`)
 -- when it is the node's fault: a strike, three make it degraded (no grants
 -- until `spawn node undrain`). `p_next`: 'queued' (another node, this one
 -- excluded), 'fallback_local', 'dead_letter' or 'keep' (the row stays
