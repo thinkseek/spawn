@@ -54,6 +54,12 @@ impl Bridge {
             liveness_recoveries: HashMap::new(),
             engine_check_recorded: None,
             lookup_failed: std::sync::atomic::AtomicBool::new(false),
+            fold_snapshots: None,
+            fold_watermarks: HashMap::new(),
+            session_watermark: HashMap::new(),
+            fold_flushed_watermark: HashMap::new(),
+            fold_last_flush_ms: 0,
+            fold_flush_interval: super::fold_snapshot::DEFAULT_FLUSH_INTERVAL,
         }
     }
 

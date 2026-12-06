@@ -29,6 +29,7 @@ mod credentials;
 mod db_down;
 mod engine_checks;
 mod fakes;
+mod fold_snapshot;
 mod gated;
 mod hosts;
 mod mount_cancel;

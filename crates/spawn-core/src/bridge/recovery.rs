@@ -51,10 +51,22 @@ impl Bridge {
         self.cursor = GlobalPosition(0);
         self.sessions.clear();
         self.preexisting.clear();
+        // Goal 3 of #379: restore per-session fold snapshots when a store is
+        // wired and the rows are current; invalid rows are ignored and those
+        // sessions fold from event 0 below. The global log read still starts
+        // at 0 because the Observer folds the same batches through `beside`.
+        self.restore_fold_snapshots()?;
         self.catch_up_beside(beside)?;
         self.recover_archives();
         self.rederive_unrecorded();
         self.release_orphan_mounts()?;
+        // Refresh every dirty snapshot at the recovery watermark: this both
+        // persists the incremental fold and heals rows that were absent,
+        // corrupt or version-mismatched. A save failure only costs the next
+        // start's shortcut (the snapshot is a cache, never truth).
+        if let Err(error) = self.flush_fold_snapshots(false) {
+            eprintln!("spawn: fold snapshot flush after recovery failed: {error}");
+        }
         Ok(())
     }
 

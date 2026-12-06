@@ -258,6 +258,7 @@ mod event_log;
 mod experience;
 mod features;
 mod fleet;
+mod fold_snapshots;
 mod follow_ups;
 mod gateway;
 pub mod gc;

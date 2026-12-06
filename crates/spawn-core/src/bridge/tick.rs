@@ -22,6 +22,12 @@ impl Bridge {
         let (mut report, _) = self.work()?;
         self.act(&mut report)?;
         self.catch_up()?;
+        // A one-shot `spawn tick` exits after this: persist the sessions its
+        // pass advanced so the next cold start resumes from this watermark.
+        // Best effort: a snapshot write failure only costs the next shortcut.
+        if let Err(error) = self.flush_fold_snapshots(false) {
+            eprintln!("spawn: fold snapshot flush after tick failed: {error}");
+        }
         Ok(report)
     }
 
@@ -140,6 +146,13 @@ impl Bridge {
         self.work_pass(&mut report)?;
         report.notes.append(&mut self.stray_notes);
         let left = report.commands >= self.config.max_commands_per_tick;
+        // The resident loop drives `work` on log-watermark moves: persist
+        // dirty session folds on the throttle so a long-lived loop also
+        // checkpoints, not only its startups. Best effort, like the cache
+        // it is.
+        if let Err(error) = self.flush_fold_snapshots(true) {
+            eprintln!("spawn: periodic fold snapshot flush failed: {error}");
+        }
         Ok((report, left))
     }
 
@@ -298,7 +311,15 @@ impl Bridge {
             }
             for record in &batch {
                 self.fold_archive_event(&record.event);
+                // A restored per-session snapshot already folded this
+                // session's records through its watermark; fold only the
+                // tail. The archive bookkeeping above and the `beside`
+                // reader below still see every record.
+                if self.fold_snapshot_covers(record) {
+                    continue;
+                }
                 self.fold(record);
+                self.note_session_watermark(record);
             }
             beside(&batch);
             if let Some(last) = batch.last() {

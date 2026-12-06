@@ -182,16 +182,19 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, S
     if let Err(error) = store.host_record(&marked) {
         eprintln!("spawn: host.messages_marked: {error}");
     }
-    let bridge = Bridge::new(
-        Arc::clone(&log),
-        queue,
-        workspaces,
-        Arc::clone(&terminals),
-        config,
-    )
-    .with_transcript_archive(Arc::new(transcripts))
-    .with_archive_mask(Arc::new(archive_mask))
-    .with_start_workspace_hook(context_start_hook(&store, root_path)?);
+    let bridge = with_fold_snapshots(
+        Bridge::new(
+            Arc::clone(&log),
+            queue,
+            workspaces,
+            Arc::clone(&terminals),
+            config,
+        )
+        .with_transcript_archive(Arc::new(transcripts))
+        .with_archive_mask(Arc::new(archive_mask))
+        .with_start_workspace_hook(context_start_hook(&store, root_path)?),
+        &store,
+    );
 
     let context = context::HostContext::new(Arc::clone(&store), terminals);
     let mut observer = Observer::new(log).with_context(Arc::new(context));
@@ -202,6 +205,39 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, S
         observer = observer.with_judge(Arc::new(watched));
     }
     Runtime::recovered(bridge, observer, store)
+}
+
+/// Goal 3 of #379: attach the PostgreSQL per-session fold snapshot store
+/// to `bridge` when the cache is enabled (default). `SPAWN_FOLD_SNAPSHOTS=0`
+/// leaves the Bridge folding every session from event 0 as before.
+fn with_fold_snapshots(bridge: Bridge, store: &Arc<spawn_postgres::PostgresStore>) -> Bridge {
+    if !fold_snapshots_enabled() {
+        return bridge;
+    }
+    // Coerce the concrete store to the snapshot-store port at a let
+    // binding; the Bridge only needs the trait.
+    let fold_store: Arc<dyn spawn_core::port::SessionFoldSnapshotStore> = store.clone();
+    bridge
+        .with_fold_snapshot_store(fold_store)
+        .with_fold_snapshot_flush_interval(fold_snapshot_flush_interval())
+}
+
+/// Goal 3 of #379: the per-session fold snapshot cache is enabled by
+/// default. `SPAWN_FOLD_SNAPSHOTS=0` turns both hydration and persistence
+/// off, so a cold start folds every session from event 0 as before.
+fn fold_snapshots_enabled() -> bool {
+    env_value("SPAWN_FOLD_SNAPSHOTS").as_deref() != Some("0")
+}
+
+/// The resident loop's periodic fold-snapshot flush interval
+/// (`SPAWN_FOLD_SNAPSHOT_FLUSH_MS`, default 10 000 ms, clamped to 1 s..1 h).
+/// Recovery and one-shot `tick` flush dirty sessions immediately regardless.
+fn fold_snapshot_flush_interval() -> std::time::Duration {
+    let ms = env_value("SPAWN_FOLD_SNAPSHOT_FLUSH_MS")
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(10_000)
+        .clamp(1_000, 3_600_000);
+    std::time::Duration::from_millis(ms)
 }
 
 /// The Bridge's workspace hook: a contracted task's context is written

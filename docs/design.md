@@ -365,7 +365,7 @@ Herdr（唯一终端后端，PR #150 已彻底移除 `tmux` 并显式拒绝 `SPA
 
 | 项 | 限制 | 改法 |
 | --- | --- | --- |
-| 启动折叠 | `spawn tick` 每次、`spawn loop` 每次启动都从位置 0 折叠全部事件；耗时随事件数线性增长 | 按会话快照 |
+| 启动折叠（已销项 #379 Goal 3，2026-12-06） | ~~`spawn tick` 每次、`spawn loop` 每次启动都从位置 0 折叠全部事件；耗时随事件数线性增长~~ | 已实现按会话折叠快照：`spawn_session_fold_snapshots` 表为每个会话存紧凑的 `SessionView` 折叠（版本化 + sha256 摘要信封 `spawn-session-fold-snapshot v`）、`last_event_id` 水位与 `fold_version`（`FOLD_SNAPSHOT_VERSION`）。冷启动 `Bridge::recover_beside` 先载入版本兼容且摘要完好的快照，恢复视图后只折叠该会话 `id > last_event_id` 的尾事件（全局日志仍从 0 读一遍，Observer 经 `beside` 同批折叠）；快照缺失、损坏、版本不符或会话不符时丢弃快照、从事件 0 全量折叠，并在恢复末覆写愈合。恢复末与一次性 `tick` 末立即刷写水位前进的会话，常驻 `loop` 的 `work` 按 `SPAWN_FOLD_SNAPSHOT_FLUSH_MS`（默认 10000 ms，钳 1 s–1 h）节流周期刷；`SPAWN_FOLD_SNAPSHOTS=0` 关闭整条缓存路径。PG upsert 用 `on conflict ... where excluded.last_event_id >= spawn_session_fold_snapshots.last_event_id` 做比较并交换，并发/幂等写不丢行、不回退水位；表为 owner-only，reader 矩阵把它列入 `READER_HIDDEN`（reader 仍可读 `spawn_events` 原账）。等价性由 spawn-core 桥测试（快照+尾 == 全量指纹）与 spawn-postgres 真实 PG16 测试（a/b/c 三契约）钉死 |
 | 租约续期（已销项 #381，2026-12-06） | ~~Bridge 不续租；单条命令超过 `lease_ttl`（2 分钟）会被别的 worker 重取~~ | 已在 tick 处理每条认领命令前经 `CommandQueue::renew_lease` / `spawn_lease_renew` 按同一 attempt 续租一个 `lease_ttl`；attempt 已被后来的认领移动时返回 `LeaseLost`，pass fail-closed |
 | 重试上限（已销项 #381，2026-12-06） | ~~`spawn_claim` 无最大 attempt，坏命令会被反复领取~~ | `spawn_claim` / `spawn_claim_shard` 新增 `p_max_attempts`，认领前由 `spawn_claim_dead_letter` 把超过上限且可再认领的非等待命令置 `failed` 并记 `command.finished`；带 `cmd_<id>:waiting` 的合法退避重领豁免；Rust 生产路径传 `CLAIM_MAX_ATTEMPTS=32`，PG16 契约测试覆盖 |
 | schema 版本 | `migrate` 每次整体执行 `schema.sql`，无版本表 | 编号迁移文件与版本表 |

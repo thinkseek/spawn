@@ -133,6 +133,43 @@ pub trait EventLog: Send + Sync {
     }
 }
 
+/// One persisted per-session cold-start fold snapshot (issue #379 Goal 3,
+/// docs/design.md §13 "启动折叠").
+///
+/// `payload` is the versioned, digest-protected envelope the Bridge's fold
+/// codec writes ([`crate::bridge`]); the store treats it as opaque bytes and
+/// keeps the queryable `session_id` / `fold_version` / `last_event_id`
+/// columns. The snapshot is a cache, never truth: a missing, damaged or
+/// version-incompatible row makes the Bridge fold the session's whole ledger
+/// from event 0 and overwrite the row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldSnapshotRow {
+    /// The session the fold is of (`spawn_events.session_id`).
+    pub session_id: String,
+    /// The snapshot format version (`FOLD_SNAPSHOT_VERSION`).
+    pub fold_version: u32,
+    /// The greatest event id folded into the snapshot: the watermark the
+    /// next cold start replays `id > last_event_id` after.
+    pub last_event_id: u64,
+    /// The codec envelope bytes (one header line, its digest, the compact
+    /// fold state).
+    pub payload: Vec<u8>,
+}
+
+/// Persistence for per-session fold snapshots. The PostgreSQL adapter keeps
+/// the watermark monotonic with a compare-and-set upsert, so concurrent or
+/// repeated writers can never regress `last_event_id` or lose a newer fold.
+pub trait SessionFoldSnapshotStore: Send + Sync {
+    /// Every stored snapshot row, one per session, for a cold start.
+    fn load_fold_snapshots(&self) -> Result<Vec<FoldSnapshotRow>, StoreError>;
+
+    /// Upsert one snapshot for `row.session_id`. A row whose
+    /// `last_event_id` is not greater than the stored watermark must not
+    /// replace the stored snapshot (idempotent and concurrent upserts are
+    /// safe).
+    fn upsert_fold_snapshot(&self, row: &FoldSnapshotRow) -> Result<(), StoreError>;
+}
+
 const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
 
