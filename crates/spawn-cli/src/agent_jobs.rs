@@ -239,6 +239,26 @@ impl Remote {
             timeout_s,
         })
     }
+
+    /// Reconstruct the delivery shape of a dead-lettered agent job for
+    /// `spawn task restart`'s fresh re-dispatch (PR self-heal root cause 7):
+    /// the engine/model/timeout/attendance are read from the old job's spec so
+    /// the replacement runs the same way. The task id is the restarted task.
+    pub(crate) fn for_redispatch(
+        task: i64,
+        engine: String,
+        model: Option<String>,
+        attended_on: Option<String>,
+        timeout_s: u64,
+    ) -> Self {
+        Self {
+            task,
+            engine,
+            model,
+            attended_on,
+            timeout_s,
+        }
+    }
 }
 
 /// `--model`'s `text` as the model an engine starts with: a profile's name
@@ -279,10 +299,15 @@ pub(crate) fn prompt(brief: &str) -> Result<String, String> {
     prompt_with(brief, Footer::Report)
 }
 
+/// The raw inline prompt text: the trimmed brief followed by the footer.
+fn prompt_text(brief: &str, footer: Footer) -> String {
+    format!("{}\n\n{}", brief.trim_end(), footer.text())
+}
+
 /// The session's prompt for `brief`: the brief and `footer`'s text,
 /// refused past [`MAX_PROMPT_BYTES`] (a prompt is inline only).
 pub(crate) fn prompt_with(brief: &str, footer: Footer) -> Result<String, String> {
-    let prompt = format!("{}\n\n{}", brief.trim_end(), footer.text());
+    let prompt = prompt_text(brief, footer);
     if prompt.len() > MAX_PROMPT_BYTES {
         return Err(format!(
             "the task's brief makes a prompt of {} bytes: a remote agent's prompt is inline, at \
@@ -291,6 +316,27 @@ pub(crate) fn prompt_with(brief: &str, footer: Footer) -> Result<String, String>
         ));
     }
     Ok(prompt)
+}
+
+/// The short inline prompt used when an over-long task prompt is externalized
+/// as `.spawn/context/brief.md` in the job's single context pack (PR
+/// self-heal root cause 6: Spawn's own rsi/backlog Objective 4 brief composed
+/// to 6396 bytes, over the 6144-byte inline budget, and the grant JSON is
+/// hard-capped at 8 KiB by the node protocol). The pointer is well under the
+/// cap for any footer/context shape; the pack is unpacked by spawn-node
+/// v0.1.11+ under the workspace's `.spawn/context/`.
+pub(crate) fn external_brief_prompt() -> String {
+    "Your complete task brief and instructions are in `.spawn/context/brief.md`, \
+     shipped with this job's context pack. Read that file first and carry out \
+     exactly what it says; it includes how to commit your work and write your \
+     report."
+        .to_string()
+}
+
+/// Whether a [`prompt_with`]/[`task_prompt_with`] error is the inline-byte cap
+/// (the only overflow the dispatch path externalizes).
+fn is_prompt_cap_error(error: &str) -> bool {
+    error.contains("shorten the brief")
 }
 
 /// One agent job to queue: its id, the task and mission, the repository and
@@ -508,6 +554,42 @@ fn task_prompt_with(
     prompt_with(&compose(&bounded_note(note, room), &sync_block), footer)
 }
 
+/// Compose the task prompt WITHOUT the inline byte cap and without cutting the
+/// review note: used only to ship an over-cap prompt as `brief.md` in the
+/// context pack (the pack artifact allows up to 64 MiB). The sync block keeps
+/// its historical ceiling; the full review note is preserved. The returned
+/// text is exactly the instructions the agent would have received inline.
+fn task_prompt_full(
+    task: i64,
+    facts: &TaskFacts,
+    sync: Option<&crate::remote_main_sync::MainSync>,
+    footer: Footer,
+) -> String {
+    if facts.state != "revise" {
+        return prompt_text(&facts.brief, footer);
+    }
+    let note = facts
+        .review_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+        .unwrap_or("see the review");
+    let sync_block = crate::remote_main_sync::prompt_block_budgeted(
+        sync,
+        crate::remote_main_sync::SYNC_BLOCK_MAX_BYTES,
+    );
+    let mut text = format!(
+        "{}\n\nTask #{task} was sent back by the supervisor: {note}\nFix it: your earlier \
+         work is on your branch, where this session starts.",
+        facts.brief.trim_end()
+    );
+    if !sync_block.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&sync_block);
+    }
+    prompt_text(&text, footer)
+}
+
 /// `note` within `room` bytes: whole when it fits; otherwise about the
 /// first three fifths of what [`NOTE_CUT`] leaves and the last two fifths,
 /// each cut on a character's boundary, around [`NOTE_CUT`]; nothing when
@@ -621,6 +703,56 @@ pub(crate) fn dispatch_revision(
     )
 }
 
+/// After `spawn_task_restart` recorded the remote-dead redispatch reset
+/// (`task.restarted` with `redispatch: true`, the task folded back to
+/// assigned/revise), build and queue a FRESH remote agent job through the same
+/// fenced [`dispatch`] entrypoint `spawn task remote` uses, reconstructing the
+/// prior run's engine/model/timeout/attendance from the dead job's spec. The
+/// new job gets a fresh random id and a new `task.delivered` link; the old dead
+/// letter stays as history and its alert is cleared by the task leaving
+/// `delivered`. `lookup` resolves the deployment's gateway directories (the
+/// CLI passes the process environment; tests pass a sandbox lookup). Returns
+/// the dispatch JSON.
+pub(crate) fn redispatch_dead_restart(
+    store: &PostgresStore,
+    root: &Path,
+    restarted: &Value,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Value, String> {
+    let task = restarted
+        .get("task")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "restart descriptor missing task".to_string())?;
+    let old_job_id = restarted
+        .get("old_remote_job")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "restart descriptor missing old_remote_job".to_string())?;
+    let old = store
+        .remote_job(old_job_id)
+        .map_err(|error| format!("read dead remote job {old_job_id}: {error}"))?
+        .ok_or_else(|| format!("dead remote job {old_job_id} is no longer in the ledger"))?;
+    let inputs = old.spec.get("inputs");
+    let engine = inputs
+        .and_then(|value| value.get("engine"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(DEFAULT_ENGINE)
+        .to_string();
+    let model = inputs
+        .and_then(|value| value.get("model"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let timeout_s = old
+        .spec
+        .get("timeout_s")
+        .and_then(Value::as_u64)
+        .filter(|seconds| *seconds >= 1)
+        .unwrap_or(DEFAULT_TIMEOUT.as_secs());
+    let remote = Remote::for_redispatch(task, engine, model, old.attended_on.clone(), timeout_s);
+    dispatch(store, root, &remote, lookup, DispatchMode::Manual)
+}
+
 /// Task `task` as a delivery reads it: its facts, whether it was sent
 /// back, and its contract (as the facts read it). Refused unless it is
 /// assigned or sent back, and, for `revision`, still that revision.
@@ -655,6 +787,7 @@ fn read_task(
 
 /// [`dispatch`], fenced on `revision` when an automatic re-dispatch read
 /// one ([`dispatch_revision`]).
+#[allow(clippy::too_many_lines)]
 fn deliver_remote(
     store: &PostgresStore,
     root: &Path,
@@ -685,11 +818,20 @@ fn deliver_remote(
     let context =
         crate::deliver::remote_context(store, root, &facts.agent_id, task, held.as_ref())?;
     let footer = Footer::of(context.pack.as_ref());
-    // Validate the prompt without the main-sync block first: a brief (or
-    // review) that cannot fit the inline cap is refused before any mirror
-    // merge or baseline publication runs. The final prompt, with the
-    // published base's sync block, is built after the base exists.
-    task_prompt_with(task, &facts, None, footer)?;
+    // The inline prompt is bounded by [`MAX_PROMPT_BYTES`] because the grant
+    // JSON is hard-capped at 8 KiB by the node protocol. A brief that
+    // overflows — e.g. Spawn's own rsi/backlog Objective 4 composing to
+    // 6396 bytes — is NOT a delivery failure: the full prompt is externalized
+    // as `.spawn/context/brief.md` in the job's single context pack and the
+    // inline prompt becomes a short pointer. The pack is unpacked by
+    // spawn-node v0.1.11+ under the workspace's `.spawn/context/`, and the
+    // small grant stays compatible with older nodes enforcing the 8 KiB cap.
+    // The pre-base composition can only fail on the inline cap.
+    let externalize_brief = task_prompt_with(task, &facts, None, footer)
+        .err()
+        .is_some_and(|error| is_prompt_cap_error(&error));
+    let memory_seq = context.memory_seq;
+    let context_pack = context.pack;
     let base = crate::integrate::publish_agent_base(
         root,
         source,
@@ -698,18 +840,62 @@ fn deliver_remote(
         returned.as_ref().map(|(_, commit)| commit.as_str()),
         lookup,
     )?;
-    let prompt = task_prompt_with(task, &facts, Some(&base.main_sync), footer)?;
+    let (prompt, brief_file): (String, Option<String>) = if externalize_brief {
+        (
+            external_brief_prompt(),
+            Some(task_prompt_full(
+                task,
+                &facts,
+                Some(&base.main_sync),
+                footer,
+            )),
+        )
+    } else {
+        (
+            task_prompt_with(task, &facts, Some(&base.main_sync), footer)?,
+            None,
+        )
+    };
     let mut artifacts = vec![base.baseline.clone()];
-    if let Some(packed_context) = context.pack {
-        let pack = publish_context(
-            root,
-            source,
-            &base.base,
-            held.as_ref(),
-            packed_context,
-            lookup,
-        )?;
-        artifacts.push(pack);
+    // Exactly one ContextPack artifact may ride the grant (the grant
+    // validator allows one and its digest must name inputs.context_digest,
+    // which job_spec derives from the first ContextPack artifact): merge the
+    // brief into an existing contract/memory pack (with its feature slice as
+    // usual), or publish a brief-only pack for a task without context.
+    match (context_pack, brief_file) {
+        (Some(packed), brief) => {
+            let slice = held.as_ref().and_then(|held| {
+                let mirror = crate::sources::mirror_path(root, Some(source)).ok()?;
+                crate::deliver::feature_slice_at(
+                    &mirror,
+                    &base.base,
+                    &held.contract.leases,
+                    probe_deadline(),
+                )
+            });
+            let cap = crate::deliver::pack_cap();
+            let (packed, took_slice) = packed.with_feature_slice_if_fits(slice, cap);
+            if !took_slice {
+                eprintln!(
+                    "integrate: the feature-map slice of the base's registry is left out of the \
+                     context pack: with it the pack would be over the {cap} bytes a node is sent"
+                );
+            }
+            let archive = match brief {
+                Some(brief) => crate::deliver::pack_archive_with_brief(&packed, &brief)?,
+                None => packed.archive()?,
+            };
+            artifacts.push(crate::integrate::publish_context_pack(
+                root, &archive, lookup,
+            )?);
+        }
+        (None, Some(brief)) => {
+            let archive = crate::deliver::brief_only_archive(&brief)?;
+            artifacts.push(crate::integrate::publish_context_pack(
+                root, &archive, lookup,
+            )?);
+        }
+        (None, None) => {}
     }
     let job_id = crate::integrate::agent_job_id(&base.base);
     let spec = job_spec(&Job {
@@ -749,7 +935,7 @@ fn deliver_remote(
     let built = spawn_postgres::RemoteDeliveryFence {
         returned_gen: Some(expected_gen),
         contract_digest: Some(packed.as_str()),
-        handoff_seq: Some(context.memory_seq),
+        handoff_seq: Some(memory_seq),
     };
     let delivered = store
         .task_delivered_remote_as_built(task, &facts.fence(), &spec, &built)
@@ -780,38 +966,6 @@ fn undelivered(task: i64) -> String {
          another task of that session is delivered, or work of its agent returned from a node \
          is being published or was recorded after its base was read"
     )
-}
-
-/// Publish `context` as a job's `context_pack` artifact, with the
-/// feature-map slice of `held`'s leases in the registry of `base` (the
-/// published base), read from `source`'s mirror under `root` (none when it
-/// cannot be read: the slice is a hint).
-fn publish_context(
-    root: &Path,
-    source: &str,
-    base: &str,
-    held: Option<&HeldContract>,
-    context: ContextPack,
-    lookup: &impl Fn(&str) -> Option<String>,
-) -> Result<ArtifactUrl, String> {
-    let slice = held.and_then(|held| {
-        let mirror = crate::sources::mirror_path(root, Some(source)).ok()?;
-        crate::deliver::feature_slice_at(&mirror, base, &held.contract.leases, probe_deadline())
-    });
-    // The slice is a hint, and the baseline this pack was built against
-    // is published by now: a pack that would cross the cap with it goes
-    // without it rather than leave a published baseline nothing was
-    // delivered for.
-    let cap = crate::deliver::pack_cap();
-    let (context, took) = context.with_feature_slice_if_fits(slice, cap);
-    if !took {
-        eprintln!(
-            "integrate: the feature-map slice of the base's registry is left out of the \
-             context pack: with it the pack would be over the {cap} bytes a node is sent"
-        );
-    }
-    let archive = context.archive()?;
-    crate::integrate::publish_context_pack(root, &archive, lookup)
 }
 
 /// Refuse to deliver task `task` to a node unless its agent's workspace is
@@ -2690,6 +2844,57 @@ pub(crate) fn alert_dead_letter(store: &PostgresStore, job_id: &str, task: Optio
         Err(error) if error.to_string().contains("was already fired") => {}
         Err(error) => eprintln!("spawn: alert {key}: {error}"),
     }
+}
+
+/// Clear every open `remote_agent_dead_letter` alert whose task has reached a
+/// terminal state or been re-dispatched onto a fresh remote job (RC10). The
+/// dead-letter alert is keyed per dead job and stays meaningful only while
+/// that job is still the task's canonical delivery waiting on a person; once
+/// `spawn task cancel` ends the task (or RC7's restart re-delivers it), the
+/// yellow alert must not linger open for the fleet. Each clear is an
+/// `alert.cleared` control record through the same event-sourced fold, with
+/// the original evidence plus the reconciliation reason. Returns the number
+/// of alerts cleared in this pass. Failures are logged per alert and never
+/// fail the caller's pass; a concurrent clear ("not open") is ignored.
+pub(crate) fn reconcile_dead_letter_alerts(store: &PostgresStore) -> usize {
+    let stale = match store.stale_dead_letter_alerts() {
+        Ok(rows) => rows,
+        Err(error) => {
+            eprintln!("spawn: dead-letter alert reconciliation: {error}");
+            return 0;
+        }
+    };
+    let mut cleared = 0;
+    for alert in stale {
+        let mut evidence = alert.evidence.clone();
+        if let Some(object) = evidence.as_object_mut() {
+            object.insert(
+                "reconcile_reason".to_string(),
+                json!("task terminal or canonical remote job superseded"),
+            );
+        }
+        let record = json!({
+            "type": "alert.cleared",
+            "key": alert.key,
+            "kind": alert.kind,
+            "subject": alert.subject,
+            "evidence": evidence,
+        });
+        match store.alert_record(&record) {
+            Ok(_) => {
+                cleared += 1;
+                println!(
+                    "spawn: cleared stale dead-letter alert {} ({})",
+                    alert.key, alert.subject
+                );
+            }
+            Err(error)
+                if error.to_string().contains("is not open")
+                    || error.to_string().contains("was not fired") => {}
+            Err(error) => eprintln!("spawn: alert {} clear failed: {error}", alert.key),
+        }
+    }
+    cleared
 }
 
 #[cfg(test)]

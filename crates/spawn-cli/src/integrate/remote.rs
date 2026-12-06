@@ -243,6 +243,45 @@ pub(super) fn grant_env(gate_env: &[(String, String)]) -> BTreeMap<String, Strin
     env
 }
 
+/// Gate environment variables that only spawn-node builds carrying the
+/// matching Go `AllowedGrantEnv` entry accept. An older node (v0.1.11 and
+/// earlier) fails the WHOLE grant with `grant: env names <VAR>, which is not
+/// in GATE_ENV`; the job is then refused and re-offered every heartbeat
+/// forever (production gate `gate-9426b29fe6fa-vgu76sdo` on n252, 2026-12-05).
+/// The node-side allowlist lands with the sibling spawn-node PR; until the
+/// fleet rolls that build, the spawn side keeps these hints out of grants by
+/// default. The variables are optional performance hints (gate.sh only uses
+/// `SPAWN_GATE_IMPACTED_CRATES` to narrow the candidate-tree test selection;
+/// absent it runs the full, correct gate), so stripping them is safe.
+const NEW_NODE_ONLY_GATE_ENV: [&str; 1] = ["SPAWN_GATE_IMPACTED_CRATES"];
+
+/// Rollout switch for [`NEW_NODE_ONLY_GATE_ENV`]: set
+/// `SPAWN_REMOTE_GATE_NEW_ENV=1` after the node fleet runs the allowlist
+/// build to forward the hints again. Anything else (including unset) keeps
+/// the backward-compatible stripping.
+pub(super) const NEW_NODE_GATE_ENV_SWITCH: &str = "SPAWN_REMOTE_GATE_NEW_ENV";
+
+/// [`grant_env`] plus the backward-compatibility filter for env vars old
+/// nodes reject. `forward_new_node_env` is the parsed rollout switch.
+pub(super) fn grant_env_compat(
+    gate_env: &[(String, String)],
+    forward_new_node_env: bool,
+) -> BTreeMap<String, String> {
+    let mut env = grant_env(gate_env);
+    if !forward_new_node_env {
+        for name in NEW_NODE_ONLY_GATE_ENV {
+            env.remove(name);
+        }
+    }
+    env
+}
+
+/// Whether the rollout switch [`NEW_NODE_GATE_ENV_SWITCH`] is enabled
+/// (`1`, trimmed).
+pub(super) fn new_node_gate_env_enabled(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    lookup(NEW_NODE_GATE_ENV_SWITCH).is_some_and(|value| value.trim() == "1")
+}
+
 /// An artifact written into the artifact directory: its digest and size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Published {
@@ -3808,11 +3847,39 @@ fn verify_controller_gate_inputs(controller: &Path) -> Result<VerifiedController
     }
 
     let gate_requires = aggregate_gate_requires(&observations)?;
+    if slots.is_empty() {
+        // Root cause 9 (production 2026-12-05): a controller generation
+        // without any packaged gate binary packed a ControllerPack with no
+        // `bin/spawn-gate*`; every remote gate then failed inside ~2 s with a
+        // vague `exit 3` on the node (the gate resolver found no runner).
+        // Fail at pack time with the exact missing paths and remediation so
+        // the integrator log and the abort reason name the real defect.
+        return Err(controller_gate_bin_missing_diagnostic(controller));
+    }
     Ok(VerifiedControllerGates {
         slots,
         manifest,
         gate_requires,
     })
+}
+
+/// The fail-closed diagnostic for a controller generation that carries no
+/// readable packaged gate slot (`bin/spawn-gate`, `bin/spawn-gate-linux-x86_64`
+/// or `bin/spawn-gate-linux-aarch64`).
+fn controller_gate_bin_missing_diagnostic(controller: &Path) -> String {
+    format!(
+        "controller pack for {} carries no gate binary: none of \
+         bin/spawn-gate, bin/spawn-gate-linux-x86_64 or \
+         bin/spawn-gate-linux-aarch64 is present as a readable executable slot. \
+         A remote node unpacks this pack and its gate exits 3 within seconds \
+         because it has no spawn-gate runner (the vague remote `exit 3` root \
+         cause). Build the controller generation with `deploy/controller.sh \
+         build` (it stages the per-arch slots via scripts/rsi/gate-fetch.sh) \
+         or point the integrator at a controller checkout whose bin/ holds the \
+         slots. SPAWN_GATE_BIN only pins the controller-host local gate and \
+         is deliberately never forwarded to a node grant.",
+        controller.display()
+    )
 }
 
 /// Read a gate input through a hard size cap and return its exact bytes.
@@ -6092,6 +6159,22 @@ impl Primary {
             pack.gate_requires.clone(),
             stopped,
         )?;
+        let forward_new_env = new_node_gate_env_enabled(crate::config::env_value);
+        let grant_env = grant_env_compat(request.gate_env, forward_new_env);
+        if !forward_new_env
+            && request
+                .gate_env
+                .iter()
+                .any(|(name, _)| NEW_NODE_ONLY_GATE_ENV.contains(&name.as_str()))
+        {
+            eprintln!(
+                "integrate: remote gate {} withholds new-node-only gate env \
+                 ({}) for compatibility with spawn-node v0.1.11 and earlier; set \
+                 {NEW_NODE_GATE_ENV_SWITCH}=1 after the node allowlist rollout to forward it",
+                request.prefix,
+                NEW_NODE_ONLY_GATE_ENV.join(", ")
+            );
+        }
         let repo = repo_slug(request.repo);
         Ok(GateJob {
             kind: RemoteJobKind::Gate,
@@ -6101,7 +6184,7 @@ impl Primary {
             priority: request.priority,
             repo,
             inputs,
-            env: grant_env(request.gate_env),
+            env: grant_env,
             artifacts: delta
                 .map(|delta| delta.url(ArtifactRole::DeltaBundle))
                 .into_iter()
@@ -11421,5 +11504,97 @@ pub(super) mod tests {
             .expect("a stream at exactly the cap is accepted");
         assert_eq!(bytes.len(), 16);
         assert!(bytes.iter().all(|byte| *byte == b'z'));
+    }
+}
+
+// ── RC8: backward-compatible gate env for old spawn-node builds ───────────
+
+#[cfg(test)]
+mod rc8_gate_env_compat_tests {
+    use super::{NEW_NODE_GATE_ENV_SWITCH, grant_env_compat, new_node_gate_env_enabled};
+
+    fn gate_env() -> Vec<(String, String)> {
+        vec![
+            (
+                "SPAWN_GATE_IMPACTED_CRATES".to_string(),
+                "spawn-cli,spawn-postgres".to_string(),
+            ),
+            ("LANG".to_string(), "C.UTF-8".to_string()),
+        ]
+    }
+
+    #[test]
+    fn the_new_node_only_env_is_stripped_by_default_for_old_nodes() {
+        // spawn-node v0.1.11's fail-closed GATE_ENV allowlist rejects the
+        // whole grant when SPAWN_GATE_IMPACTED_CRATES is present (production
+        // n252 gate refused every 5 s). The default keeps grants compatible.
+        let env = grant_env_compat(&gate_env(), false);
+        assert!(
+            !env.contains_key("SPAWN_GATE_IMPACTED_CRATES"),
+            "the perf hint is stripped until the node allowlist rolls out: {env:?}"
+        );
+        // Ordinary gate env and the forced defaults survive.
+        assert_eq!(env.get("LANG").map(String::as_str), Some("C.UTF-8"));
+        assert!(env.contains_key("SPAWN_GATE_MIN_FREE_GB"));
+    }
+
+    #[test]
+    fn the_rollout_switch_forwards_the_new_env() {
+        let env = grant_env_compat(&gate_env(), true);
+        assert_eq!(
+            env.get("SPAWN_GATE_IMPACTED_CRATES").map(String::as_str),
+            Some("spawn-cli,spawn-postgres")
+        );
+    }
+
+    #[test]
+    fn the_rollout_switch_parses_only_a_trimmed_one() {
+        let enabled = |value: Option<&str>| {
+            new_node_gate_env_enabled(move |name| {
+                (name == NEW_NODE_GATE_ENV_SWITCH)
+                    .then(|| value.map(str::to_string))
+                    .flatten()
+            })
+        };
+        assert!(enabled(Some("1")));
+        assert!(enabled(Some(" 1 ")));
+        assert!(!enabled(Some("0")));
+        assert!(!enabled(Some("yes")));
+        assert!(!enabled(Some("")));
+        assert!(!enabled(None));
+    }
+
+    /// RC9: a controller pack missing every `bin/spawn-gate*` slot used to
+    /// surface only as a vague remote gate `exit 3` within 2 s on every
+    /// node. The pre-pack verification now names the missing slots, the
+    /// symptom and the exact remediation in one diagnosable error.
+    #[test]
+    fn rc9_missing_gate_bin_diagnostic_names_slots_symptom_and_fix() {
+        let message = super::controller_gate_bin_missing_diagnostic(std::path::Path::new(
+            "/data01/spawn-rsi/controllers/spawn-deadbeef",
+        ));
+        for slot in [
+            "bin/spawn-gate",
+            "bin/spawn-gate-linux-x86_64",
+            "bin/spawn-gate-linux-aarch64",
+        ] {
+            assert!(message.contains(slot), "names the slot {slot}: {message}");
+        }
+        assert!(
+            message.contains("exit 3"),
+            "names the observed symptom: {message}"
+        );
+        assert!(
+            message.contains("deploy/controller.sh build") && message.contains("gate-fetch.sh"),
+            "names the remediation: {message}"
+        );
+        assert!(
+            message.contains("SPAWN_GATE_BIN"),
+            "explains why the host pin does not help remote nodes: {message}"
+        );
+        assert!(
+            message.contains("spawn-deadbeef"),
+            "names the controller pack: {message}"
+        );
     }
 }

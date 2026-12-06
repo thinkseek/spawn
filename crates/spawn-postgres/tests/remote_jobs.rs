@@ -10837,3 +10837,871 @@ fn mission_remote_dispatch_open_tracks_live_mission_state() {
     assert!(!open(mission), "a terminal mission is not dispatch-open");
     assert!(!open(9_999_999), "a missing mission is not dispatch-open");
 }
+
+// ── N252 Seed Dev self-heal batch (RC1/RC2/RC3/RC7/RC10, 2026-12-05) ─────
+// The 6-hour fleet outage's permanent ledger regressions. Each scenario
+// drives the real gateway/fold functions against a fresh per-test schema.
+
+/// Fire the same `alert.fired` record `agent_jobs::alert_dead_letter` writes.
+fn fire_dead_letter_alert(store: &PostgresStore, job_id: &str, task: i64) {
+    store
+        .alert_record(&json!({
+            "type": "alert.fired",
+            "key": format!("remote_agent_dead:{job_id}"),
+            "kind": "remote_agent_dead_letter",
+            "subject": format!("task #{task}"),
+            "evidence": {"job_id": job_id, "task": task, "reason": "dead-lettered"},
+            "text": "its remote agent job is dead-lettered",
+            "notice": false,
+        }))
+        .expect("the dead-letter alert");
+}
+
+/// Insert raw `node.recorded` facts through the ledger's event helper with an
+/// inline jsonb literal: the synchronous test client encodes a Rust `String`
+/// parameter as text, which the `$1::jsonb` parameter typing rejects. The
+/// fixtures' JSON contains no single quotes.
+fn node_events(client: &mut Client, facts: &Value) {
+    let json = facts.to_string().replace('\'', "''");
+    client
+        .execute(&format!("select spawn_node_events('{json}'::jsonb)"), &[])
+        .expect("node events inserted");
+}
+
+/// One grant -> stored failed result -> drain fault judging cycle on `id`,
+/// returning the grant epoch the fault must be judged at.
+fn drain_cycle(
+    store: &PostgresStore,
+    client: &mut Client,
+    node: &str,
+    id: &str,
+    seq: &mut i64,
+    drain_no: i32,
+) -> FaultOutcome {
+    *seq += 1;
+    let answer = idle_beat(store, node, *seq);
+    let granted = grants(&answer);
+    let [(granted_id, epoch)] = granted.as_slice() else {
+        panic!("drain {drain_no}: exactly one grant: {answer}");
+    };
+    assert_eq!(
+        granted_id.as_str(),
+        id,
+        "drain {drain_no} re-grants the same job"
+    );
+    complete(store, node, id, *epoch);
+    let outcome = store
+        .remote_job_fault(id, *epoch, "agent_drained", false, FaultNext::Queued)
+        .expect("the drain fault is judged");
+    let job_row = client
+        .query_one(
+            "select state, attempts, drain_refunds, excluded_nodes \
+               from spawn_remote_jobs where job_id = $1",
+            &[&id],
+        )
+        .expect("the job row");
+    let row: (String, i32, i32, Vec<String>) = (
+        job_row.get(0),
+        job_row.get(1),
+        job_row.get(2),
+        job_row.get(3),
+    );
+    assert_eq!(row.0, "queued", "drain {drain_no}: requeued");
+    assert_eq!(row.2, drain_no, "drain {drain_no}: one refund accounted");
+    assert!(
+        row.3.is_empty(),
+        "drain {drain_no}: a graceful drain never excludes the node: {:?}",
+        row.3
+    );
+    assert_eq!(
+        row.1, 0,
+        "drain {drain_no}: the claim's attempt is refunded, got attempts={}",
+        row.1
+    );
+    outcome
+}
+
+/// RC1 (production task #8 / 7 yellow alerts): two consecutive graceful
+/// drains (`wrapper_error:"agent_drained"`, no strike) used to increment the
+/// claim attempts 1->2 against `max_attempts=2` and permanent-dead-letter
+/// the job, so a routine node upgrade killed the task forever. The refund
+/// keeps the job queued with the attempt given back and the draining node
+/// eligible; a later successful run completes the job on the same chain.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rc1_two_graceful_drains_never_dead_letter_and_the_job_completes() {
+    let (store, schema) = store("rc1_drain_two");
+    let mut client = admin(&schema);
+    let node = enroll_with(&store, "rc1d", 61, &agent_spec("rc1d"));
+    let mission = store
+        .mission_add("RC1 drains", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fix the drain", "default")
+        .expect("a task");
+    let id = "agent-rc1-drain-two-0001";
+    let mut job = agent_job(id, None);
+    deliver_agent_job(&store, task, mission, &mut job);
+
+    let mut seq = 0;
+    for drain_no in 1..=2 {
+        let outcome = drain_cycle(&store, &mut client, &node, id, &mut seq, drain_no);
+        assert!(
+            matches!(
+                outcome,
+                FaultOutcome::Applied {
+                    next: FaultNext::Queued,
+                    ..
+                }
+            ),
+            "drain {drain_no}: {outcome:?}"
+        );
+    }
+
+    // The third run is healthy: grant, a successful result, valid judging.
+    seq += 1;
+    let answer = idle_beat(&store, &node, seq);
+    let granted = grants(&answer);
+    let [(granted_id, epoch)] = granted.as_slice() else {
+        panic!("one grant for the healthy run: {answer}");
+    };
+    assert_eq!(granted_id.as_str(), id);
+    let ok_body = json!({"v": 1, "exit_code": 0, "seconds": 2,
+                         "result_sha256": "a".repeat(64),
+                         "log_sha256": "e".repeat(64), "log_bytes": "2"});
+    let done = store
+        .node_gw_result(&node, id, *epoch, &ok_body, |done| *done)
+        .expect("the successful result");
+    assert!(done.answer, "the result is accepted");
+    assert!(
+        store.remote_job_valid(id, *epoch).expect("valid judging"),
+        "the healthy run is judged valid"
+    );
+    assert_eq!(state(&store, id).state(), RemoteJobState::Completed);
+    let canonical: String = sql_scalar(
+        &mut client,
+        "the task's canonical job",
+        "select spawn_task_remote_job($1)",
+        &[&task],
+    );
+    assert_eq!(canonical, id, "the task still chains to this job");
+    assert!(
+        store
+            .remote_agent_jobs_dead_waiting()
+            .expect("dead waiting")
+            .is_empty(),
+        "the job is not dead-waiting"
+    );
+}
+
+/// RC1 safety cap: the refund is bounded to 6 per job. An endless drain loop
+/// spends the six refunds and then accounts normally: the 8th drain (six
+/// refunded claim cycles plus the normal two-attempt budget) dead-letters, so
+/// a pathological node cannot requeue a job forever, while no drain ever
+/// excludes the node.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rc1_drain_refund_cap_bounds_endless_drains() {
+    let (store, schema) = store("rc1_drain_cap");
+    let mut client = admin(&schema);
+    let node = enroll_with(&store, "rc1c", 62, &agent_spec("rc1c"));
+    let mission = store
+        .mission_add("RC1 cap", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "endless drain", "default")
+        .expect("a task");
+    let id = "agent-rc1-drain-cap-0001";
+    let mut job = agent_job(id, None);
+    deliver_agent_job(&store, task, mission, &mut job);
+
+    let mut seq = 0;
+    let mut dead_at: Option<(i32, i32)> = None;
+    for drain_no in 1..=9 {
+        seq += 1;
+        let answer = idle_beat(&store, &node, seq);
+        let granted = grants(&answer);
+        let [(granted_id, epoch)] = granted.as_slice() else {
+            panic!("drain {drain_no}: one grant: {answer}");
+        };
+        assert_eq!(granted_id.as_str(), id);
+        complete(&store, &node, id, *epoch);
+        let outcome = store
+            .remote_job_fault(id, *epoch, "agent_drained", false, FaultNext::Queued)
+            .expect("fault");
+        let next = match outcome {
+            FaultOutcome::Applied { next, .. } => next,
+            FaultOutcome::NotApplied => panic!("drain {drain_no}: the fault was not applied"),
+        };
+        let refunds: i32 = sql_scalar(
+            &mut client,
+            "drain refunds",
+            "select drain_refunds from spawn_remote_jobs where job_id = $1",
+            &[&id],
+        );
+        if next == FaultNext::DeadLetter {
+            dead_at = Some((drain_no, refunds));
+            break;
+        }
+        assert_eq!(next, FaultNext::Queued, "drain {drain_no} stays queued");
+        assert!(refunds <= 6, "the refund cap is 6, got {refunds}");
+    }
+    let (drain_no, refunds) = dead_at.expect("an endless drain is eventually bounded");
+    assert_eq!(drain_no, 8, "6 refunds + the normal 2-attempt budget");
+    assert_eq!(refunds, 6, "the cap is exactly six refunds");
+    let final_row = state(&store, id);
+    assert_eq!(final_row.state(), RemoteJobState::DeadLetter);
+    // The six refunded drains kept the node eligible; the terminal cap
+    // dead-letter accounts the node as excluded (the ledger's dead-letter
+    // invariant for a row still holding node_id).
+    assert_eq!(
+        final_row.excluded_nodes,
+        vec![node],
+        "the terminal drain excludes the node"
+    );
+}
+
+/// RC2 (production n252 after the v0.1.11 upgrade): a `degraded=true` node
+/// with healthy fresh beats used to stay degraded until a human ran
+/// `spawn node undrain`. `spawn_node_auto_undegrade` now recovers it
+/// auditable: condition A when the build/spec changed since the degradation
+/// episode snapshot, condition B after the cooldown of continuous fresh
+/// ready beats with no lost episode; recent/unchanged, drained and stale
+/// candidates stay degraded.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rc2_auto_undegrade_change_cooldown_and_guards() {
+    let (store, schema) = store("rc2_auto");
+    let mut client = admin(&schema);
+    let old_build = "b".repeat(64);
+    let new_build = "c".repeat(64);
+    let old_spec = "a".repeat(64);
+
+    // Guard candidates: admin-drained, and a silent/stale beat.
+    let n_drain = enroll_with(&store, "rc2drain", 71, &agent_spec("rc2drain"));
+    idle_beat(&store, &n_drain, 1);
+    let n_stale = enroll_with(&store, "rc2stale", 72, &agent_spec("rc2stale"));
+    idle_beat(&store, &n_stale, 1);
+    // Condition B candidate: fresh ready beat, unchanged spec, recent flip.
+    let n_cool = enroll_with(&store, "rc2cool", 73, &agent_spec("rc2cool"));
+    idle_beat(&store, &n_cool, 1);
+    // Condition A (build changed) candidate: its next beat names a new build.
+    let n_build = enroll_with(&store, "rc2build", 74, &agent_spec("rc2build"));
+    let mut build_beat = agent_beat("idle", &[], 8, 1_000_000, 0, &[]);
+    build_beat["build_sha"] = json!(new_build);
+    beat_once(&store, &n_build, &boot(1), 1, &build_beat);
+    // Condition A (spec changed) candidate.
+    let n_spec = enroll_with(&store, "rc2spec", 75, &agent_spec("rc2spec"));
+    idle_beat(&store, &n_spec, 1);
+
+    for name in ["rc2drain", "rc2stale", "rc2cool", "rc2build", "rc2spec"] {
+        client
+            .execute(
+                "update spawn_node_state set degraded = true, host_fault_strikes = 3,
+                        degraded_at_ms = spawn_now_ms() - 2000,
+                        degraded_build_sha = $2, degraded_spec_sha256 = $3
+                  where name = $1",
+                &[&name, &old_build, &SPEC_SHA],
+            )
+            .expect("degrade the fixture node");
+    }
+    client
+        .execute(
+            "update spawn_node_state set drained = true where name = 'rc2drain'",
+            &[],
+        )
+        .expect("drain the guard node");
+    client
+        .execute(
+            "update spawn_node_state set last_beat_ms = spawn_now_ms() - 200000 \
+             where name = 'rc2stale'",
+            &[],
+        )
+        .expect("age the stale beat");
+    // The spec-change episode snapshots a DIFFERENT old spec.
+    client
+        .execute(
+            "update spawn_node_state set degraded_spec_sha256 = $1, degraded_build_sha = null \
+             where name = 'rc2spec'",
+            &[&old_spec],
+        )
+        .expect("spec episode snapshot");
+
+    // First pass at the 15-minute cooldown: only the two change signals fire.
+    let answer = store
+        .node_auto_undegrade(900_000)
+        .expect("auto-undegrade pass");
+    assert_eq!(answer["count"], 2, "{answer}");
+    let recovered: BTreeMap<String, String> = answer["recovered"]
+        .as_array()
+        .expect("recovered array")
+        .iter()
+        .map(|node| {
+            (
+                node["name"].as_str().expect("name").to_string(),
+                node["reason"].as_str().expect("reason").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        recovered.get("rc2build").map(String::as_str),
+        Some("build_changed")
+    );
+    assert_eq!(
+        recovered.get("rc2spec").map(String::as_str),
+        Some("spec_changed")
+    );
+    assert!(
+        !recovered.contains_key("rc2cool"),
+        "unchanged + recent stays degraded"
+    );
+    assert!(
+        !recovered.contains_key("rc2drain"),
+        "a drained node is not auto-recovered"
+    );
+    assert!(
+        !recovered.contains_key("rc2stale"),
+        "a stale beat is not fresh"
+    );
+
+    for name in ["rc2drain", "rc2stale", "rc2cool"] {
+        assert!(
+            v1_row(&store, name, "node", "row").degraded,
+            "{name} stays degraded"
+        );
+    }
+    let build_row = v1_row(&store, "rc2build", "node", "row");
+    assert!(!build_row.degraded);
+    assert_eq!(build_row.host_fault_strikes, 0);
+    let undegrade_events: i64 = count_sql(
+        &mut client,
+        "auto-undegraded events",
+        "select count(*) from spawn_events where event_name = 'node.recorded' \
+         and kind #>> '{detail,record,type}' = 'node.auto_undegraded'",
+        &[],
+    );
+    assert_eq!(undegrade_events, 2, "each recovery is an auditable event");
+
+    // Condition B: age the cooldown node's episode past 15 min with no loss.
+    client
+        .execute(
+            "update spawn_node_state set degraded_at_ms = spawn_now_ms() - 2_000_000 \
+             where name = 'rc2cool'",
+            &[],
+        )
+        .expect("age the cooldown episode");
+    let answer = store.node_auto_undegrade(900_000).expect("cooldown pass");
+    assert_eq!(answer["count"], 1, "{answer}");
+    assert_eq!(answer["recovered"][0]["name"], "rc2cool");
+    assert_eq!(answer["recovered"][0]["reason"], "cooldown");
+    let cool = v1_row(&store, "rc2cool", "node", "row");
+    assert!(!cool.degraded);
+    assert_eq!(cool.host_fault_strikes, 0);
+    let auto_count: i32 = sql_scalar(
+        &mut client,
+        "auto undegrade count",
+        "select auto_undegrade_count from spawn_node_state where name = 'rc2cool'",
+        &[],
+    );
+    assert_eq!(auto_count, 1);
+
+    // A recorded loss after the degradation breaks the healthy run: re-degrade
+    // rc2cool with an old episode and insert a node.lost after it.
+    client
+        .execute(
+            "update spawn_node_state set degraded = true, host_fault_strikes = 3, \
+                    degraded_at_ms = spawn_now_ms() - 3_000_000, \
+                    degraded_build_sha = $2, degraded_spec_sha256 = $3 \
+             where name = $1",
+            &[&"rc2cool", &old_build, &SPEC_SHA],
+        )
+        .expect("re-degrade");
+    node_events(
+        &mut client,
+        &json!([{
+            "name": "rc2cool", "type": "node.lost", "fields": {},
+            "key": "rc2cool:lost:1"
+        }]),
+    );
+    let answer = store.node_auto_undegrade(900_000).expect("loss-break pass");
+    assert_eq!(
+        answer["count"], 0,
+        "a loss after degradation breaks condition B: {answer}"
+    );
+    assert!(v1_row(&store, "rc2cool", "node", "row").degraded);
+}
+
+/// RC3 (production task #4): the 15/60/180 s abort backoff is stamped on the
+/// record and folded into `gate_abort_due_ms` so three infra aborts cannot
+/// land in 63 s; the auto-resume signals read post-halt repairs; and the
+/// integrator's `mission.resumed` is accepted ONLY as the bounded
+/// `by='auto-recovery'` form on a still-halted mission.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rc3_abort_backoff_due_signals_and_auto_resume_guard() {
+    let (store, schema) = store("rc3_resume");
+    let mut client = admin(&schema);
+
+    // ── Backoff stamping + fold on a live mission/task ──
+    let back_mission = store
+        .mission_add("RC3 backoff", &json!([]), "human")
+        .expect("mission");
+    store
+        .mission_configure(back_mission, Some("/scenarios"), "gate", None, None)
+        .expect("configure the mission's gate");
+    let back_task = store
+        .task_assign(
+            back_mission,
+            "ephemeral",
+            "worker",
+            "gate aborts",
+            "default",
+        )
+        .expect("task");
+    // A task.gated verdict only moves a task still waiting for its gate: the
+    // canonical assign -> delivered -> reported prelude (aborted verdicts
+    // leave the task `reported`, so the sequence of three passes the guard).
+    store.task_delivered(back_task, 1).expect("delivered");
+    assert!(store.task_reported(back_task, "done").expect("reported"));
+    for (n, backoff_ms) in [15_000_i64, 60_000, 180_000].into_iter().enumerate() {
+        store
+            .integrator_record(&json!({
+                "type": "task.gated", "id": back_task, "revision": 0, "verdict": "aborted",
+                "backoff_ms": backoff_ms, "evidence": "exit_3", "abort_index": n + 1,
+            }))
+            .expect("an aborted gate record");
+    }
+    let fold_row = client
+        .query_one(
+            "select gate_aborts, gate_abort_due_ms from mission_missions where id = $1",
+            &[&back_mission],
+        )
+        .expect("mission fold row");
+    let aborts: i32 = fold_row.get(0);
+    let due: Option<i64> = fold_row.get(1);
+    assert_eq!(aborts, 3, "three consecutive aborts counted");
+    let due = due.expect("the third abort stamped a due time");
+    let now: i64 = sql_scalar(&mut client, "now", "select spawn_now_ms()", &[]);
+    assert!(
+        (175_000..=181_000).contains(&(due - now)),
+        "the last backoff is 180 s out (plus elapsed): due-now={}",
+        due - now
+    );
+    let event_due: Option<i64> = sql_scalar(
+        &mut client,
+        "stamped event due",
+        "select (kind #>> '{detail,record,due_ms}')::bigint from spawn_events \
+          where kind #>> '{detail,record,type}' = 'task.gated' \
+            and kind #>> '{detail,record,verdict}' = 'aborted' \
+          order by id desc limit 1",
+        &[],
+    );
+    assert_eq!(
+        event_due,
+        Some(due),
+        "the stamped due is in the event log for refold"
+    );
+    // A real verdict resets the abort run and its wait.
+    store
+        .integrator_record(&json!({
+            "type": "task.gated", "id": back_task, "revision": 0, "verdict": "accepted"
+        }))
+        .expect("an accepted verdict");
+    let aborts: i32 = sql_scalar(
+        &mut client,
+        "aborts after verdict",
+        "select gate_aborts from mission_missions where id = $1",
+        &[&back_mission],
+    );
+    let due: Option<i64> = sql_scalar(
+        &mut client,
+        "due after verdict",
+        "select gate_abort_due_ms from mission_missions where id = $1",
+        &[&back_mission],
+    );
+    assert_eq!(aborts, 0);
+    assert!(due.is_none(), "a non-abort verdict clears the backoff wait");
+
+    // ── Auto-resume signals on a halted mission with a source ──
+    let source = "/data01/rc3-selfheal-source.git";
+    let mission = store
+        .mission_add("RC3 resume", &json!([source]), "human")
+        .expect("mission");
+    let _task = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "worker",
+            "halted by aborts",
+            "default",
+        )
+        .expect("task");
+    // One second in the past so every repair event is strictly after the anchor.
+    let halt_at: i64 = sql_scalar(
+        &mut client,
+        "halt anchor",
+        "select spawn_now_ms() - 1000",
+        &[],
+    );
+    client
+        .execute(
+            "update mission_missions set halted = 'three gate aborts in a row' where id = $1",
+            &[&mission],
+        )
+        .expect("halt the mission");
+    let signals = store
+        .mission_auto_resume_signals(mission, halt_at)
+        .expect("signals");
+    assert_eq!(signals["source"], source);
+    assert_eq!(signals["source_moved"], false);
+    assert_eq!(signals["node_recovered"], false);
+
+    // A new controller/main commit lands after the halt through the real
+    // owner-landing request -> outcome chain; the signals query reads the
+    // resulting post-halt source.moved event.
+    let from = "d".repeat(40);
+    let to = "e".repeat(40);
+    let request_id: i64 = sql_scalar(
+        &mut client,
+        "owner push request",
+        "select spawn_source_push_request($1, $2, $3, false, false, null)",
+        &[&source, &from, &format!("refs/spawn-owner/{from}")],
+    );
+    store
+        .integrator_record(&json!({
+            "type": "source.moved", "source": source, "from": from, "to": to,
+            "request": request_id.to_string(),
+        }))
+        .expect("source.moved");
+    // A degraded node self-heals after the halt (the RC2 event).
+    node_events(
+        &mut client,
+        &json!([{
+            "name": "rc3node", "type": "node.auto_undegraded",
+            "fields": {"reason": "cooldown"}, "key": "rc3node:auto:1"
+        }]),
+    );
+    let signals = store
+        .mission_auto_resume_signals(mission, halt_at)
+        .expect("signals after repairs");
+    assert_eq!(
+        signals["source_moved"], true,
+        "the new main is a repair signal"
+    );
+    assert_eq!(
+        signals["node_recovered"], true,
+        "the healed node is a repair signal"
+    );
+
+    // The guard: a human-form resume through the integrator channel is refused.
+    let human = store
+        .integrator_record(&json!({"type": "mission.resumed", "id": mission, "by": "human"}))
+        .expect_err("the integrator may not record a human resume");
+    assert!(
+        human.to_string().contains("mission.resumed only as")
+            && human.to_string().contains("22023"),
+        "{human:?}"
+    );
+    // Auto-resume on a mission that is not halted is refused (a racing human
+    // resume wins; the budget must not be spent on a live mission).
+    let live = store
+        .integrator_record(&json!({
+            "type": "mission.resumed", "id": back_mission, "by": "auto-recovery",
+        }))
+        .expect_err("auto-resume requires a halted mission");
+    assert!(live.to_string().contains("22023"), "{live:?}");
+
+    // The bounded auto-resume is accepted and folded with budget accounting.
+    let event_id = store
+        .integrator_record(&json!({
+            "type": "mission.resumed", "id": mission, "by": "auto-recovery",
+            "reason": "abort-streak-infrastructure-recovered",
+        }))
+        .expect("the auto-resume record");
+    assert!(event_id > 0);
+    let resumed_row = client
+        .query_one(
+            "select halted, auto_resume_count, last_auto_resume_ms \
+               from mission_missions where id = $1",
+            &[&mission],
+        )
+        .expect("resumed row");
+    let halted: Option<String> = resumed_row.get(0);
+    let auto_count: i32 = resumed_row.get(1);
+    let last_resume: Option<i64> = resumed_row.get(2);
+    assert!(halted.is_none(), "the halt is cleared");
+    assert_eq!(auto_count, 1);
+    assert!(last_resume.is_some(), "the resume time is stamped");
+
+    // The reset survives a full log refold.
+    client
+        .execute("select spawn_control_refold()", &[])
+        .expect("refold");
+    let refolded = client
+        .query_one(
+            "select halted, auto_resume_count from mission_missions where id = $1",
+            &[&mission],
+        )
+        .expect("refolded row");
+    let halted: Option<String> = refolded.get(0);
+    let auto_count: i32 = refolded.get(1);
+    assert!(halted.is_none());
+    assert_eq!(auto_count, 1, "the auto-resume budget replays from the log");
+}
+
+/// RC7 (production task #8): `spawn task restart --id 8` used to be rejected
+/// with 55000 for a task whose remote job was dead-lettered, while the
+/// task_stalled alert told the owner to run exactly that command. The restart
+/// now records the redispatch reset, folds the task back to assigned, and a
+/// fresh delivery links a new canonical job; the dead job stays as history.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rc7_dead_letter_restart_redispatch_descriptor_and_fresh_delivery() {
+    let (store, schema) = store("rc7_restart");
+    let mut client = admin(&schema);
+    let node = enroll_with(&store, "rc7n", 81, &agent_spec("rc7n"));
+    let mission = store
+        .mission_add("RC7 restart", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "rc7 brief", "default")
+        .expect("a task");
+    let old = "agent-rc7-dead-0001";
+    let mut first = agent_job(old, None);
+    deliver_agent_job(&store, task, mission, &mut first);
+
+    let answer = idle_beat(&store, &node, 1);
+    let granted = grants(&answer);
+    let [(granted_id, epoch)] = granted.as_slice() else {
+        panic!("one grant: {answer}");
+    };
+    assert_eq!(granted_id.as_str(), old);
+    complete(&store, &node, old, *epoch);
+    let fault = store
+        .remote_job_fault(old, *epoch, "wrapper_error", true, FaultNext::DeadLetter)
+        .expect("the dead-letter fault");
+    assert!(
+        matches!(
+            fault,
+            FaultOutcome::Applied {
+                next: FaultNext::DeadLetter,
+                ..
+            }
+        ),
+        "{fault:?}"
+    );
+    assert_eq!(state(&store, old).state(), RemoteJobState::DeadLetter);
+    fire_dead_letter_alert(&store, old, task);
+
+    let restarted = store
+        .task_restart(task, Some("task stalled: dead remote job"))
+        .expect("the dead remote task restarts");
+    assert_eq!(restarted["redispatch"], true, "{restarted}");
+    assert_eq!(restarted["remote"], true);
+    assert_eq!(restarted["old_remote_job"], old);
+    assert_eq!(restarted["reset_state"], "assigned");
+    let task_state: String = sql_scalar(
+        &mut client,
+        "task state after restart",
+        "select state from mission_tasks where id = $1",
+        &[&task],
+    );
+    assert_eq!(task_state, "assigned");
+    let restart_events: i64 = count_sql(
+        &mut client,
+        "task.restarted records",
+        "select count(*) from spawn_events where kind #>> '{detail,record,type}' = 'task.restarted' \
+         and kind #>> '{detail,record,redispatch}' = 'true'",
+        &[],
+    );
+    assert_eq!(restart_events, 1);
+
+    // The fold reset replays through a refold.
+    client
+        .execute("select spawn_control_refold()", &[])
+        .expect("refold");
+    let task_state: String = sql_scalar(
+        &mut client,
+        "task state after refold",
+        "select state from mission_tasks where id = $1",
+        &[&task],
+    );
+    assert_eq!(task_state, "assigned");
+
+    // The CLI's redispatch (agent_jobs::redispatch_dead_restart) then queues
+    // a fresh job through the same fenced delivery; at the SQL contract level
+    // a second delivery links the new canonical job.
+    let new = "agent-rc7-redo-0002";
+    let mut second = agent_job(new, None);
+    deliver_agent_job(&store, task, mission, &mut second);
+    let canonical: String = sql_scalar(
+        &mut client,
+        "canonical job after redelivery",
+        "select spawn_task_remote_job($1)",
+        &[&task],
+    );
+    assert_eq!(canonical, new);
+    assert_eq!(state(&store, old).state(), RemoteJobState::DeadLetter);
+}
+
+/// RC10 (production alert `remote_agent_dead:agent-e645ff5b7107-7x0h7ia2`):
+/// cancelling task #8 left its dead-letter alert open forever. The
+/// reconciliation query selects open alerts whose task is terminal/cancelled
+/// or whose canonical remote job was superseded by a restart redelivery;
+/// the `alert.cleared` fold then closes them. Alerts whose task still waits
+/// on exactly the dead job stay open.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rc10_stale_dead_letter_alerts_are_selected_and_cleared() {
+    // Scenario A and B use separate schemas: a queued job from A must not be
+    // granted to B's node beat (the ledger grants every eligible queued job).
+    let (store, schema) = store("rc10_alert_cancel");
+    let mut client = admin(&schema);
+    let mission = store
+        .mission_add("RC10 alerts", &json!([]), "human")
+        .expect("a mission");
+
+    // Scenario A: the task is cancelled -> its alert is stale and clears.
+    let task_a = store
+        .task_assign(mission, "ephemeral", "wa", "brief a", "default")
+        .expect("task a");
+    let job_a = "agent-rc10-a-0001";
+    let mut ja = agent_job(job_a, None);
+    deliver_agent_job(&store, task_a, mission, &mut ja);
+    fire_dead_letter_alert(&store, job_a, task_a);
+    assert!(
+        store.stale_dead_letter_alerts().expect("query").is_empty(),
+        "the alert is live while the task still names the job"
+    );
+    store.task_cancel(task_a).expect("cancel task a");
+    let stale = store.stale_dead_letter_alerts().expect("stale query");
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert_eq!(stale[0].key, format!("remote_agent_dead:{job_a}"));
+    assert_eq!(stale[0].kind, "remote_agent_dead_letter");
+    assert_eq!(stale[0].subject, format!("task #{task_a}"));
+    store
+        .alert_record(&json!({
+            "type": "alert.cleared", "key": stale[0].key,
+            "kind": stale[0].kind, "subject": stale[0].subject,
+            "evidence": {"reason": "task terminal or canonical remote job superseded"},
+        }))
+        .expect("the reconciliation clear");
+    assert!(store.stale_dead_letter_alerts().expect("query").is_empty());
+    let alert_state: String = sql_scalar(
+        &mut client,
+        "alert state",
+        "select state from spawn_alerts where key = $1",
+        &[&format!("remote_agent_dead:{job_a}")],
+    );
+    assert_eq!(alert_state, "cleared");
+
+    // Scenario B: RC7 restart + fresh delivery supersedes the canonical job;
+    // the old alert is selected even though the task is assigned again.
+    let (store_b, schema_b) = common::store("rc10_alert_redeliver");
+    let mut client_b = admin(&schema_b);
+    let mission_b = store_b
+        .mission_add("RC10 redeliver", &json!([]), "human")
+        .expect("a mission b");
+    let node_b = enroll_with(&store_b, "rc10b", 83, &agent_spec("rc10b"));
+    let task_b = store_b
+        .task_assign(mission_b, "ephemeral", "wb", "brief b", "default")
+        .expect("task b");
+    let old_b = "agent-rc10-b-old-0001";
+    let mut jb = agent_job(old_b, None);
+    deliver_agent_job(&store_b, task_b, mission_b, &mut jb);
+    let answer = idle_beat(&store_b, &node_b, 1);
+    let granted = grants(&answer);
+    let [(gid, epoch)] = granted.as_slice() else {
+        panic!("one grant: {answer}");
+    };
+    assert_eq!(gid.as_str(), old_b);
+    complete(&store_b, &node_b, old_b, *epoch);
+    let fault = store_b
+        .remote_job_fault(old_b, *epoch, "wrapper_error", false, FaultNext::DeadLetter)
+        .expect("dead letter");
+    assert!(matches!(
+        fault,
+        FaultOutcome::Applied {
+            next: FaultNext::DeadLetter,
+            ..
+        }
+    ));
+    fire_dead_letter_alert(&store_b, old_b, task_b);
+    assert!(
+        store_b
+            .stale_dead_letter_alerts()
+            .expect("query")
+            .is_empty()
+    );
+
+    let restarted = store_b
+        .task_restart(task_b, Some("restart after dead letter"))
+        .expect("restart b");
+    assert_eq!(restarted["redispatch"], true);
+    let task_state: String = sql_scalar(
+        &mut client_b,
+        "task state after restart",
+        "select state from mission_tasks where id = $1",
+        &[&task_b],
+    );
+    assert_eq!(task_state, "assigned");
+    let new_b = "agent-rc10-b-new-0002";
+    let mut jb2 = agent_job(new_b, None);
+    deliver_agent_job(&store_b, task_b, mission_b, &mut jb2);
+
+    let stale = store_b.stale_dead_letter_alerts().expect("stale query");
+    assert_eq!(stale.len(), 1, "only the superseded job's alert: {stale:?}");
+    assert_eq!(stale[0].key, format!("remote_agent_dead:{old_b}"));
+    store_b
+        .alert_record(&json!({
+            "type": "alert.cleared", "key": stale[0].key,
+            "kind": stale[0].kind, "subject": stale[0].subject,
+            "evidence": {"reason": "redelivered"},
+        }))
+        .expect("clear b");
+    assert!(
+        store_b
+            .stale_dead_letter_alerts()
+            .expect("query")
+            .is_empty()
+    );
+}
+
+/// RC5 (the 6.4 s `loop: slow pass … dispatch` every 20 s against a 194 ms
+/// remote PG): the dispatcher's wake watermark is the CONTROL stream only.
+/// The global frontier also advances on every high-frequency `node.recorded`
+/// heartbeat, which used to wake the full ~33-query planning pass on an idle
+/// fleet. A node event must not move `control_watermark`; a control record
+/// (a mission add) must.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rc5_control_watermark_ignores_node_heartbeats_but_moves_on_control() {
+    let (store, schema) = store("rc5_watermark");
+    let mut client = admin(&schema);
+    let wm_before = store.control_watermark().expect("control watermark");
+    node_events(
+        &mut client,
+        &json!([{
+            "name": "rc5n", "type": "node.heartbeat",
+            "fields": {"seq": 1}, "key": "rc5n:heartbeat:1"
+        }]),
+    );
+    let wm_after_beat = store.control_watermark().expect("control watermark");
+    assert_eq!(
+        wm_after_beat, wm_before,
+        "node.recorded heartbeats do not advance the dispatch watermark"
+    );
+    let global = store.watermark_status().expect("global watermark");
+    assert!(
+        global.watermark > wm_after_beat,
+        "the global frontier still includes the node event for the other steps"
+    );
+    store
+        .mission_add("RC5 control", &json!([]), "human")
+        .expect("a mission records a control event");
+    let wm_after_control = store.control_watermark().expect("control watermark");
+    assert!(
+        wm_after_control > wm_after_beat,
+        "a control.recorded event advances the dispatch watermark"
+    );
+}

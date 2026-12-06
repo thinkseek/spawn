@@ -416,6 +416,25 @@ pub struct RemoteAgentRevision {
     pub timeout_s: Option<u64>,
 }
 
+/// An open `remote_agent_dead_letter` alert whose task has moved past the
+/// dead job it names ([`PostgresStore::stale_dead_letter_alerts`], RC10):
+/// the task was cancelled/accepted/landed, vanished, or was restarted and
+/// re-dispatched onto a fresh canonical job. The integrator clears each with
+/// an `alert.cleared` record so a cancelled task no longer leaves a yellow
+/// alert open for the fleet's lifetime (production task #8 / alert
+/// `remote_agent_dead:agent-e645ff5b7107-7x0h7ia2`, 2026-12-05).
+#[derive(Clone, Debug)]
+pub struct DeadLetterAlert {
+    /// The alert key (`remote_agent_dead:<job_id>`).
+    pub key: String,
+    /// The alert kind (`remote_agent_dead_letter`).
+    pub kind: String,
+    /// The alert subject (`task #N` or `remote job <id>`).
+    pub subject: String,
+    /// The fired evidence (`{job_id, task, reason}`).
+    pub evidence: Value,
+}
+
 /// An assigned task its mission places on a node
 /// (`objectives.placement` `remote`, Phase 3) that no node holds yet
 /// ([`PostgresStore::remote_placement_assigned_waiting`]), oldest first:
@@ -2049,6 +2068,54 @@ impl PostgresStore {
         decode(self.query_json("select spawn_node_sweep()", &[])?)
     }
 
+    /// Controlled, auditable auto-recovery of degraded nodes
+    /// (`spawn_node_auto_undegrade`, owner only), driven once per loop /
+    /// integrator pass with the healthy-cooldown in milliseconds
+    /// (`SPAWN_NODE_DEGRADED_COOLDOWN_SECS`, default 900 s). Clears
+    /// `degraded` + strikes for a node whose build/spec changed since the
+    /// degradation flip (condition A) or whose fresh ready beats persisted
+    /// through the cooldown with no loss (condition B), and records a
+    /// `node.auto_undegraded` event per recovery. Returns the raw jsonb
+    /// `{ok, recovered: [{name, node_id, reason}], count}` for the caller's
+    /// log lines.
+    pub fn node_auto_undegrade(&self, cooldown_ms: i64) -> Result<Value, StoreError> {
+        self.query_json("select spawn_node_auto_undegrade($1)", &[&cooldown_ms])
+    }
+
+    /// The control-stream watermark the dispatcher decides from: the max
+    /// `spawn_events.id` of `control.recorded` events only. The global
+    /// [`PostgresStore::watermark_status`] frontier also advances on the
+    /// high-frequency `node.recorded` heartbeats (a node beats every ~5 s,
+    /// and against a remote PG each statement is a ~194 ms RTT), which made
+    /// the idle dispatch pass run its ~33 serial reads every loop interval
+    /// for nothing (production `loop: slow pass … dispatch 6403 ms`). The
+    /// dispatch Step gates on this frontier instead; node heartbeats alone no
+    /// longer wake the heavy planning pass.
+    pub fn control_watermark(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .query_one(
+                "select coalesce(max(id), 0) from spawn_events \
+                 where event_name = 'control.recorded'",
+                &[],
+            )?
+            .get(0))
+    }
+
+    /// Repair signals for the integrator's bounded auto-resume of an
+    /// abort-streak-halted mission (`spawn_mission_auto_resume_signals`):
+    /// `{source, source_moved, node_recovered}` counting only events after
+    /// `halt_at_ms`.
+    pub fn mission_auto_resume_signals(
+        &self,
+        mission_id: i64,
+        halt_at_ms: i64,
+    ) -> Result<Value, StoreError> {
+        self.query_json(
+            "select spawn_mission_auto_resume_signals($1, $2)",
+            &[&mission_id, &halt_at_ms],
+        )
+    }
+
     /// Read the active node failover policy row (`id = 1`), falling back to
     /// compressed defaults (`30s / 30s / 30s`) if the singleton row is absent.
     pub fn node_failover_policy(&self) -> Result<NodeFailoverPolicy, StoreError> {
@@ -2308,6 +2375,43 @@ impl PostgresStore {
             )?
             .iter()
             .map(|row| (row.get(0), row.get(1)))
+            .collect())
+    }
+
+    /// Open dead-letter alerts that no longer describe a live wait: their
+    /// evidence names a task that is gone, in a terminal state
+    /// (`cancelled`/`accepted`/`landed`), or whose canonical remote job
+    /// (`spawn_task_remote_job`) is no longer the dead job in the alert key
+    /// — the RC7 restart re-dispatched it onto a fresh job. Alerts without a
+    /// numeric task in evidence (job-only) are left for a person, as are
+    /// alerts whose task is still `delivered` on exactly that dead job.
+    pub fn stale_dead_letter_alerts(&self) -> Result<Vec<DeadLetterAlert>, StoreError> {
+        Ok(self
+            .query(
+                "select a.key, a.kind, a.subject, a.evidence
+                   from spawn_alerts a
+                  where a.kind = 'remote_agent_dead_letter'
+                    and a.state = 'open'
+                    and jsonb_typeof(a.evidence -> 'task') = 'number'
+                    and (
+                      not exists (select 1 from mission_tasks t
+                                   where t.id = (a.evidence ->> 'task')::bigint)
+                      or exists (select 1 from mission_tasks t
+                                  where t.id = (a.evidence ->> 'task')::bigint
+                                    and t.state in ('cancelled', 'accepted', 'landed'))
+                      or spawn_task_remote_job((a.evidence ->> 'task')::bigint)
+                         is distinct from substring(a.key from '^remote_agent_dead:(.+)$')
+                    )
+                  order by a.key",
+                &[],
+            )?
+            .iter()
+            .map(|row| DeadLetterAlert {
+                key: row.get(0),
+                kind: row.get(1),
+                subject: row.get(2),
+                evidence: row.get::<_, Value>(3),
+            })
             .collect())
     }
 
@@ -3156,8 +3260,7 @@ mod tests {
             FaultOutcome::Applied {
                 next: FaultNext::FallbackLocal,
                 poison: false,
-                strike: FaultStrike::new(3),
-            }
+                strike: FaultStrike::new(3),            }
         );
         assert_eq!(
             serde_json::from_value::<FaultOutcome>(json!({
@@ -3167,8 +3270,7 @@ mod tests {
             FaultOutcome::Applied {
                 next: FaultNext::FallbackLocal,
                 poison: true,
-                strike: None,
-            }
+                strike: None,            }
         );
         assert_eq!(
             serde_json::from_value::<FaultOutcome>(json!({

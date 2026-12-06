@@ -1393,7 +1393,15 @@ pub(crate) fn step_with_work(
     if cancel_stale_continue_nudges(store, &work, &rows, now_ms(), &mut lines) {
         (rows, work) = load(store, waits)?;
     }
-    let watched_sources = digest::sync_external_main(store, "dispatch", &mut lines);
+    // The external-main poll's own 15 s cadence must NOT pin this step's
+    // wake: on an idle fleet with watched sources that due used to fire the
+    // whole ~33-query planning pass every poll (production `loop: slow pass
+    // … dispatch 6403 ms` every 20 s against a 194 ms-RTT PG). The loop runs
+    // the same sync as a cheap cadenced lap of its own (commands/loops.rs),
+    // and a real main move that matters is also recorded as a control event
+    // which advances the control watermark and wakes this pass. The sync's
+    // returned watched-source count only fed that removed due pin.
+    digest::sync_external_main(store, "dispatch", &mut lines);
     // Each contracted task's new checkpoint extends its leases, or drifts
     // the task that holds them exclusively ([`crate::drift::checkpoints`]).
     // An extension's contract files are written again now, not a pass
@@ -1474,12 +1482,10 @@ pub(crate) fn step_with_work(
         })),
         _ => due_ms,
     };
-    let due_ms = if watched_sources > 0 {
-        let poll_at = at.saturating_add(digest::external_main_poll_ms());
-        Some(due_ms.map_or(poll_at, |due| due.min(poll_at)))
-    } else {
-        due_ms
-    };
+    // NB: the external-main poll cadence is deliberately NOT merged into
+    // `due_ms` (see the sync_external_main call above): it is a cheap loop
+    // lap with its own timer, and letting it wake this planner made the idle
+    // dispatch pass run its full serial read set every poll.
     Ok((lines, due_ms))
 }
 

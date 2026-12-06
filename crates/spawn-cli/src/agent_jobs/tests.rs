@@ -14,7 +14,7 @@ use spawn_core::coord::{
 use spawn_core::node_proto::codec::{EMPTY_SHA256, sha256_hex};
 use spawn_core::node_proto::grant::{ArtifactRole, Grant};
 use spawn_postgres::testing::{TestSchema, test_connect_options};
-use spawn_postgres::{NodeEnroll, RemoteJobState};
+use spawn_postgres::{FaultOutcome, NodeEnroll, RemoteJobState};
 
 use super::*;
 
@@ -1031,15 +1031,8 @@ fn a_remote_delivery_queues_one_job_with_the_task_delivered() {
 }
 
 #[test]
-fn a_delivery_refuses_a_long_brief_and_an_unknown_task_and_publishes_nothing() {
-    let world = World::new("deliver_refused", &"b".repeat(MAX_PROMPT_BYTES));
-    let refused = world.dispatch().expect_err("past 6 KiB");
-    assert!(refused.contains("at most 6144 bytes"), "{refused}");
-    let facts = world.facts();
-    assert_eq!((facts.state.as_str(), facts.remote_job), ("assigned", None));
-    assert!(world.queued_agents().is_empty());
-    let published = std::fs::read_dir(world.artifacts()).map_or(0, Iterator::count);
-    assert_eq!(published, 0, "nothing is published for a task refused");
+fn an_unknown_task_is_refused_and_publishes_nothing() {
+    let world = World::new("deliver_refused", "Fix the parser.");
     let unknown = Remote {
         task: world.task + 1000,
         ..world.remote()
@@ -1053,6 +1046,266 @@ fn a_delivery_refuses_a_long_brief_and_an_unknown_task_and_publishes_nothing() {
     );
     let refused = refused.expect_err("no such task");
     assert!(refused.contains("no task"), "{refused}");
+    assert!(world.queued_agents().is_empty());
+    let published = std::fs::read_dir(world.artifacts()).map_or(0, Iterator::count);
+    assert_eq!(published, 0, "nothing is published for a refused task");
+}
+
+/// RC6 (production task #10, Spawn's own rsi/backlog Objective 4): a brief
+/// whose composed prompt is 6396 bytes — over the 6144-byte inline budget —
+/// used to fail every remote-redispatch with "shorten the brief" forever and
+/// leave the task `task_undelivered`. The full prompt is now externalized as
+/// `.spawn/context/brief.md` in the job's single context pack; the grant
+/// carries only a short pointer and stays inside the node protocol's 8 KiB
+/// Grant cap, so old spawn-node v0.1.11 nodes (which enforce the cap and
+/// already unpack context packs) accept it unchanged.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rc6_a_6396_byte_backlog_prompt_is_externalized_and_the_grant_stays_small() {
+    // Reproduce the production composition exactly: brief + "\n\n" + footer.
+    let brief_len = 6396usize - 2 - PROMPT_FOOTER.len();
+    let brief = "o".repeat(brief_len);
+    let expected_full = format!("{brief}\n\n{PROMPT_FOOTER}");
+    assert_eq!(expected_full.len(), 6396, "the production overflow shape");
+    let cap_error = prompt_with(&brief, Footer::Report).expect_err("the inline cap still binds");
+    assert!(cap_error.contains("shorten the brief"), "{cap_error}");
+
+    let world = World::new("rc6_6396", &brief);
+    let said = world
+        .dispatch()
+        .expect("the over-cap backlog task delivers via the externalized brief");
+    let job = said["remote_job"].as_str().expect("a job").to_string();
+    let row = world.job(&job);
+
+    // The inline grant prompt is the short pointer, never the 6396-byte brief.
+    let prompt = row.spec["inputs"]["initial_prompt"]
+        .as_str()
+        .expect("initial prompt");
+    assert_eq!(prompt, external_brief_prompt());
+    assert!(
+        prompt.len() < 300,
+        "the pointer is short: {} bytes",
+        prompt.len()
+    );
+
+    // The grant a node validates is within the 8 KiB protocol cap.
+    let grant = queued_grant(&row);
+    grant
+        .validate()
+        .expect("the grant passes the node validator");
+    let grant_bytes = serde_json::to_vec(&grant).expect("grant json");
+    assert!(
+        grant_bytes.len() <= 8 * 1024,
+        "the serialized grant is {} bytes, over the 8 KiB Limit::Grant",
+        grant_bytes.len()
+    );
+
+    // Exactly one ContextPack artifact, its digest naming the published archive.
+    let artifacts = row.spec["artifact_urls"].as_array().expect("artifacts");
+    let roles: Vec<&str> = artifacts
+        .iter()
+        .map(|artifact| artifact["role"].as_str().expect("role"))
+        .collect();
+    assert_eq!(roles, ["baseline_bundle", "context_pack"]);
+    let digest = artifacts[1]["digest"].as_str().expect("pack digest");
+    let hex = digest.strip_prefix("sha256:").expect("sha256 prefix");
+    let archive = std::fs::read(world.artifacts().join("sha256").join(&hex[..2]).join(hex))
+        .expect("pack file");
+    assert_eq!(sha256_hex(&archive), hex);
+    let artifact_size =
+        usize::try_from(artifacts[1]["size"].as_u64().unwrap()).expect("artifact size fits usize");
+    assert_eq!(artifact_size, archive.len());
+
+    // The pack unpacks to brief.md carrying the FULL composed prompt verbatim,
+    // and its rebuilt manifest names the brief's digest.
+    let members = crate::deliver::unpack(&archive).expect("a plain ustar pack");
+    let brief_file = members
+        .get(crate::deliver::context_pack::BRIEF_FILE)
+        .expect("brief.md is a pack member");
+    assert_eq!(
+        brief_file,
+        expected_full.as_bytes(),
+        "the full brief ships intact"
+    );
+    let manifest: Value = serde_json::from_slice(members.get("manifest.json").expect("manifest"))
+        .expect("manifest json");
+    let manifest_digest = manifest["digests"][crate::deliver::context_pack::BRIEF_FILE]
+        .as_str()
+        .expect("brief digest in manifest");
+    let manifest_hex = manifest_digest
+        .strip_prefix("sha256:")
+        .unwrap_or(manifest_digest);
+    assert_eq!(manifest_hex, sha256_hex(brief_file));
+}
+
+/// RC6 merge arm: a CONTRACTED task with an over-long brief keeps its
+/// contract/bundle/records pack and gains `brief.md` in the same single
+/// context-pack artifact (the grant still carries exactly one ContextPack).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rc6_long_brief_merges_into_the_contract_context_pack() {
+    // Long enough to overflow the inline budget even with the long handoff
+    // footer (6000 + separator + HANDOFF_FOOTER > 6144).
+    let brief = "q".repeat(6_000);
+    let world = World::new("rc6_contract", &brief);
+    let contract = world.contract(&[dir_lease("src")], true);
+    let said = world.dispatch().expect("contracted long-brief delivery");
+    let digest = said["context_digest"].as_str().expect("digest");
+    let job = said["remote_job"].as_str().expect("job");
+    let row = world.job(job);
+    let artifacts = row.spec["artifact_urls"].as_array().expect("artifacts");
+    let roles: Vec<&str> = artifacts
+        .iter()
+        .map(|artifact| artifact["role"].as_str().expect("role"))
+        .collect();
+    assert_eq!(roles, ["baseline_bundle", "context_pack"]);
+    let hex = digest.strip_prefix("sha256:").expect("hex");
+    let archive =
+        std::fs::read(world.artifacts().join("sha256").join(&hex[..2]).join(hex)).expect("pack");
+    let members = crate::deliver::unpack(&archive).expect("ustar");
+    assert_eq!(
+        members["contract.json"],
+        contract.contract.encode().expect("canonical contract")
+    );
+    let brief_file = members
+        .get(crate::deliver::context_pack::BRIEF_FILE)
+        .expect("brief.md merged");
+    let expected = format!("{brief}\n\n{HANDOFF_FOOTER}");
+    assert_eq!(brief_file, expected.as_bytes());
+    queued_grant(&row)
+        .validate()
+        .expect("the merged-pack grant validates");
+}
+
+/// RC7 + RC10 chain against a real ledger and PG: a dead-lettered remote task
+/// is restarted through the same descriptor the CLI uses,
+/// `redispatch_dead_restart` queues a fresh job preserving the run shape, and
+/// the old job's open dead-letter alert is then reconciled/cleared because
+/// the task's canonical job moved to the new delivery.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rc7_dead_restart_redelivers_and_rc10_reconciles_the_alert() {
+    let world = World::new("rc7chain", "Fix the parser.");
+    let said = world.dispatch().expect("first delivery");
+    let job1 = said["remote_job"].as_str().expect("job").to_string();
+
+    // Drive job1 through grant + result + a dead-letter fault (the state the
+    // collector reaches for an unrecoverable failure).
+    let (leased, epoch, _cost) = world.lease();
+    assert_eq!(leased, job1);
+    let result_body = json!({"v": 1, "exit_code": 6, "seconds": 3,
+                             "result_sha256": "d".repeat(64),
+                             "log_sha256": "e".repeat(64), "log_bytes": "18"});
+    let done = world
+        .store
+        .node_gw_result(&world.node, &job1, epoch, &result_body, |done| *done)
+        .expect("result stored");
+    assert!(done.answer, "result accepted");
+    let fault = world
+        .store
+        .remote_job_fault(&job1, epoch, "wrapper_error", true, FaultNext::DeadLetter)
+        .expect("dead-letter fault");
+    assert!(
+        matches!(
+            fault,
+            FaultOutcome::Applied {
+                next: FaultNext::DeadLetter,
+                ..
+            }
+        ),
+        "{fault:?}"
+    );
+    assert_eq!(world.job(&job1).state(), RemoteJobState::DeadLetter);
+    alert_dead_letter(&world.store, &job1, Some(world.task), "three strikes");
+
+    // While the task still names the dead job, the alert is live and kept.
+    assert!(
+        world
+            .store
+            .stale_dead_letter_alerts()
+            .expect("query")
+            .is_empty()
+    );
+
+    // RC7: the SQL restart resets the task and returns the redispatch descriptor.
+    let restarted = world
+        .store
+        .task_restart(world.task, Some("stalled"))
+        .expect("dead remote task restart");
+    assert_eq!(restarted["redispatch"], true, "{restarted}");
+    assert_eq!(restarted["old_remote_job"], job1);
+    assert_eq!(restarted["reset_state"], "assigned");
+
+    // The CLI arm calls the fenced dispatch with the descriptor.
+    let redelivered =
+        redispatch_dead_restart(&world.store, &world.root(), &restarted, &world.lookup())
+            .expect("the fresh redispatch queues a new job");
+    let job2 = redelivered["remote_job"]
+        .as_str()
+        .expect("new job")
+        .to_string();
+    assert_ne!(job2, job1);
+    assert_eq!(world.facts().remote_job.as_deref(), Some(job2.as_str()));
+    // The replacement preserves the prior run's engine/timeout shape.
+    let row2 = world.job(&job2);
+    assert_eq!(row2.spec["inputs"]["engine"], "claude");
+    assert_eq!(row2.spec["timeout_s"], 14_400);
+    queued_grant(&row2)
+        .validate()
+        .expect("the replacement grant is valid");
+
+    // RC10: the superseded alert is selected and the reconciliation clears it
+    // exactly once; a second pass has nothing to do.
+    let stale = world.store.stale_dead_letter_alerts().expect("stale query");
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert_eq!(stale[0].key, format!("remote_agent_dead:{job1}"));
+    assert_eq!(reconcile_dead_letter_alerts(&world.store), 1);
+    assert!(
+        world
+            .store
+            .stale_dead_letter_alerts()
+            .expect("query")
+            .is_empty()
+    );
+    assert_eq!(reconcile_dead_letter_alerts(&world.store), 0);
+    // The old alert record is folded cleared (the fired alert remains in the log).
+    assert_eq!(
+        world.dead_alerts(&job1).len(),
+        1,
+        "the fired event stays in the log"
+    );
+}
+
+/// RC10 cancellation arm at the Rust reconciliation layer: cancelling the task
+/// makes its open dead-letter alert stale and the pass clears it.
+#[test]
+fn rc10_cancelled_task_alert_is_reconciled() {
+    let world = World::new("rc10cancel", "Fix the parser.");
+    let said = world.dispatch().expect("delivery");
+    let job = said["remote_job"].as_str().expect("job").to_string();
+    alert_dead_letter(&world.store, &job, Some(world.task), "dead");
+    assert!(
+        world
+            .store
+            .stale_dead_letter_alerts()
+            .expect("query")
+            .is_empty()
+    );
+    world
+        .store
+        .task_cancel(world.task)
+        .expect("cancel the task");
+    let stale = world.store.stale_dead_letter_alerts().expect("stale query");
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].key, format!("remote_agent_dead:{job}"));
+    assert_eq!(reconcile_dead_letter_alerts(&world.store), 1);
+    assert!(
+        world
+            .store
+            .stale_dead_letter_alerts()
+            .expect("query")
+            .is_empty()
+    );
 }
 
 /// R2 P1-3 CLI half: the automatic re-dispatch path repeats the
@@ -1426,11 +1679,19 @@ fn assert_fault(n: usize, (how, evidence, strike, want): (&str, &str, bool, Faul
         usize::from(dead_lettered),
         "{how}"
     );
-    // Only the job's own L0 spills, to the same node's L1.
+    // Only the job's own L0 spills, to the same node's L1. A graceful drain
+    // (RC1 self-heal) likewise keeps the draining node eligible: it returns
+    // after its upgrade and must take the job again, so it is not excluded.
     let spilled = evidence == TMPFS_BUDGET_EXCEEDED;
+    let drained = evidence == AGENT_DRAINED;
     if !dead_lettered {
         let excluded = job_row.excluded_nodes.contains(&world.node);
-        assert_eq!(excluded, !spilled, "{how}: {:?}", job_row.excluded_nodes);
+        assert_eq!(
+            excluded,
+            !spilled && !drained,
+            "{how}: {:?}",
+            job_row.excluded_nodes
+        );
         assert_eq!(job_row.cost.get("scratch_mb").is_some(), spilled, "{how}");
         assert_eq!(job_row.cost.get("tmpfs_mb").is_some(), !spilled, "{how}");
     }
@@ -2967,11 +3228,50 @@ fn a_stale_or_misdirected_local_delivery_is_never_sent() {
 }
 
 /// An attended job runs on its operator's node alone: a run that ends the
-/// node's way and would queue the job again (a drain, a self-fence) leaves
-/// it nowhere to go, so it is dead-lettered at once, with its alert.
+/// node's way with a real host fault and would queue the job again leaves it
+/// nowhere to go (the attended node is excluded), so it is dead-lettered at
+/// once, with its alert. A *graceful drain* is different (see
+/// `an_attended_graceful_drain_is_refunded_and_requeued`): the node is
+/// planned maintenance and returns.
 #[test]
 fn an_attended_job_that_would_be_queued_again_is_dead_lettered() {
     let world = World::new("attended_fault", "Fix the parser.");
+    let attended = Remote {
+        attended_on: Some("n252".to_string()),
+        ..world.remote()
+    };
+    dispatch(
+        &world.store,
+        &world.root(),
+        &attended,
+        &world.lookup(),
+        DispatchMode::Manual,
+    )
+    .expect("delivered");
+    let (job, epoch, _) = world.lease();
+    let (mut meta, log) = meta(&job, epoch, None);
+    // A non-drain node failure: the collector records a wrapper fault that the
+    // ledger judges with the attended/pinned dead-letter shortcut.
+    change("host_crash", &mut meta, &mut Vec::new());
+    world.finish(&meta, &log, &[]);
+    let collected = world.collect();
+    let [(_, Collected::Faulted { failure, next })] = collected.as_slice() else {
+        panic!("{collected:?}");
+    };
+    assert_eq!(failure.evidence, "wrapper_error");
+    assert_eq!((failure.strike, *next), (true, Some(FaultNext::DeadLetter)));
+    assert_eq!(world.job(&job).state(), RemoteJobState::DeadLetter);
+    assert_eq!(world.dead_alerts(&job).len(), 1);
+    assert_eq!(world.facts().state, "delivered");
+}
+
+/// RC1 for an attended job: a graceful `agent_drained` end refunds the claim
+/// attempt and requeues the job WITHOUT excluding the operator's node, so
+/// when the drained node returns it takes the job again instead of the task
+/// being permanently dead-lettered (production task #8 class of outage).
+#[test]
+fn an_attended_graceful_drain_is_refunded_and_requeued() {
+    let world = World::new("attended_drain", "Fix the parser.");
     let attended = Remote {
         attended_on: Some("n252".to_string()),
         ..world.remote()
@@ -2993,13 +3293,23 @@ fn an_attended_job_that_would_be_queued_again_is_dead_lettered() {
         panic!("{collected:?}");
     };
     assert_eq!(failure.evidence, AGENT_DRAINED);
-    assert_eq!(
-        (failure.strike, *next),
-        (false, Some(FaultNext::DeadLetter))
+    assert_eq!((failure.strike, *next), (false, Some(FaultNext::Queued)));
+    let row = world.job(&job);
+    assert_eq!(row.state(), RemoteJobState::Queued);
+    assert!(
+        !row.excluded_nodes.contains(&world.node),
+        "a graceful drain never excludes the attended node: {:?}",
+        row.excluded_nodes
     );
-    assert_eq!(world.job(&job).state(), RemoteJobState::DeadLetter);
-    assert_eq!(world.dead_alerts(&job).len(), 1);
-    assert_eq!(world.facts().state, "delivered");
+    // The refund gave the claim's attempt back; the job is grantable again.
+    assert_eq!(row.attempts, 0, "the drain refunded the claim attempt");
+    let (released, next_epoch, _) = world.lease();
+    assert_eq!(released, job, "the same node takes the requeued job again");
+    assert_eq!(
+        next_epoch,
+        epoch + 2,
+        "the fault bumped the lease epoch once"
+    );
 }
 
 /// A completed job whose stored result is gone (the gateway stores it

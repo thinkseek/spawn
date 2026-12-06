@@ -1043,6 +1043,10 @@ pub(crate) struct Mission {
     pub(crate) budget: Option<Value>,
     pub(crate) baseline: Option<String>,
     pub(crate) halted: Option<String>,
+    /// The `mission.halted` record's database time (null for hand-built
+    /// missions or a halt folded before the column existed): the anchor for
+    /// the auto-resume repair signals (only events after it count).
+    pub(crate) halt_at_ms: Option<i64>,
     /// The owner has paused it (objective 099): no objective is assigned
     /// to it (`spawn_objective_assign` would refuse) until it is resumed.
     pub(crate) paused: bool,
@@ -1064,6 +1068,14 @@ pub(crate) struct Mission {
     /// ([`crate::objectives::yields`]) and does not halt the mission.
     pub(crate) gate_rejection_objective: Option<u32>,
     pub(crate) gate_aborts: u32,
+    /// The latest infrastructure `aborted` verdict's retry due time (DB
+    /// clock, the record's time plus the 15/60/180 s abort backoff):
+    /// [`gate_wait`] holds the task until it.
+    pub(crate) gate_abort_due_ms: Option<i64>,
+    /// Bounded automatic abort-halt recoveries already taken in this episode
+    /// (reset by a human/owner resume), and the DB time of the last one.
+    pub(crate) auto_resume_count: u32,
+    pub(crate) last_auto_resume_ms: Option<i64>,
     /// The mission's current run of `no_room` gate outcomes, folded by the
     /// store: the task it is about (a run is one task's; it ends when that
     /// task leaves the gate), when it began, when the latest was recorded,
@@ -1123,6 +1135,8 @@ struct RawMission {
     #[serde(default)]
     halted: Option<String>,
     #[serde(default)]
+    halt_at_ms: Option<i64>,
+    #[serde(default)]
     paused: bool,
     #[serde(default)]
     scenario_floor: u32,
@@ -1134,6 +1148,12 @@ struct RawMission {
     gate_rejection_objective: Option<u32>,
     #[serde(default)]
     gate_aborts: u32,
+    #[serde(default)]
+    gate_abort_due_ms: Option<i64>,
+    #[serde(default)]
+    auto_resume_count: u32,
+    #[serde(default)]
+    last_auto_resume_ms: Option<i64>,
     #[serde(default)]
     gate_room_task: Option<i64>,
     #[serde(default)]
@@ -1178,6 +1198,7 @@ impl From<RawMission> for Mission {
             budget: raw.budget,
             baseline: raw.baseline,
             halted: raw.halted,
+            halt_at_ms: raw.halt_at_ms,
             paused: raw.paused,
             scenario_floor: raw.scenario_floor,
             scenario_names: raw.scenario_names,
@@ -1185,6 +1206,9 @@ impl From<RawMission> for Mission {
             gate_rejections: raw.gate_rejections,
             gate_rejection_objective: raw.gate_rejection_objective,
             gate_aborts: raw.gate_aborts,
+            gate_abort_due_ms: raw.gate_abort_due_ms,
+            auto_resume_count: raw.auto_resume_count,
+            last_auto_resume_ms: raw.last_auto_resume_ms,
             gate_room_task: raw.gate_room_task,
             gate_room_since_ms: raw.gate_room_since_ms,
             gate_room_last_ms: raw.gate_room_last_ms,
@@ -1719,6 +1743,55 @@ pub(crate) fn host_wait(mission: &Mission, task: i64, now_ms: i64) -> Option<Dur
     if run_task != task {
         return None;
     }
+    let left = due_ms.saturating_sub(now_ms);
+    (left > 0).then(|| Duration::from_millis(left.unsigned_abs()))
+}
+
+/// Default controlled backoff sequence after successive infrastructure
+/// `aborted` gate verdicts (exit 3 / setup refusal, and the abort row of a
+/// CannotJudge): 15 s -> 60 s -> 180 s. The first three hits then span at
+/// least 75 s of waiting instead of landing inside 63 s and immediately
+/// welding the whole mission `halted` (production task #4, 01:03:23 ->
+/// 01:03:54 -> 01:04:26).
+const ABORT_BACKOFF_DEFAULT_SECS: [u64; 3] = [15, 60, 180];
+
+/// Parse `SPAWN_GATE_ABORT_BACKOFF_SECS`: a comma-separated sequence of whole
+/// seconds (0 allowed, so fast tests can use `0,0,0` or `1,2,3`); a single
+/// value applies to every streak. Any malformed entry or empty list falls
+/// back to [`ABORT_BACKOFF_DEFAULT_SECS`].
+pub(crate) fn abort_backoff_sequence(text: Option<&str>) -> Vec<u64> {
+    let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
+        return ABORT_BACKOFF_DEFAULT_SECS.to_vec();
+    };
+    match text
+        .split(',')
+        .map(|part| part.trim().parse::<u64>().ok())
+        .collect::<Option<Vec<u64>>>()
+    {
+        Some(seq) if !seq.is_empty() => seq,
+        _ => ABORT_BACKOFF_DEFAULT_SECS.to_vec(),
+    }
+}
+
+/// The backoff in milliseconds for the `streak`-th abort in a row (1-based);
+/// streaks past the sequence use its last (longest) value as the cap.
+pub(crate) fn abort_backoff_ms(streak: u32, text: Option<&str>) -> i64 {
+    let seq = abort_backoff_sequence(text);
+    let secs = seq
+        .get(streak.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or_else(|| *seq.last().unwrap_or(&ABORT_BACKOFF_DEFAULT_SECS[2]));
+    i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000)
+}
+
+/// How long a task's gate still waits after the latest infrastructure abort
+/// at `now_ms` (the database's clock, [`Mission::now_ms`]): the folded
+/// `gate_abort_due_ms` (the record's own time plus its backoff). None when
+/// the wait has elapsed or no abort run is active. The abort streak is
+/// mission-wide (one gate per mission at a time), so unlike [`host_wait`]
+/// there is no task match to check.
+pub(crate) fn abort_wait(mission: &Mission, now_ms: i64) -> Option<Duration> {
+    let due_ms = mission.gate_abort_due_ms?;
     let left = due_ms.saturating_sub(now_ms);
     (left > 0).then(|| Duration::from_millis(left.unsigned_abs()))
 }
@@ -4363,6 +4436,24 @@ impl Integrator {
         }
         self.poll_warm(store, steps.is_ok());
         Self::sweep_nodes(store);
+        // Self-heal degraded nodes on the integrator's cadence as well as the
+        // spawn loop's: a build/spec change or a healthy cooldown clears
+        // `degraded` in the ledger and records `node.auto_undegraded`, which
+        // is also one of the repair signals an abort-halted mission waits for.
+        match store.node_auto_undegrade(integrate_node_degraded_cooldown_ms()) {
+            Ok(value) => {
+                if let Some(recovered) = value.get("recovered").and_then(Value::as_array) {
+                    for node in recovered {
+                        let name = node.get("name").and_then(Value::as_str).unwrap_or("?");
+                        let reason = node.get("reason").and_then(Value::as_str).unwrap_or("?");
+                        println!(
+                            "integrate: node {name} auto-undegraded ({reason}); it is schedulable again"
+                        );
+                    }
+                }
+            }
+            Err(error) => eprintln!("integrate: node auto-undegrade: {error}"),
+        }
         // The remote agents' returns (AR-5C §3.5), every pass while a
         // remote spool is configured (shared directories or the bridge).
         crate::agent_jobs::collect_from_env(store, &self.judge.root);
@@ -4379,6 +4470,10 @@ impl Integrator {
                 &mut redispatch_state,
             );
         }
+        // RC10: a dead-letter alert whose task was cancelled/accepted/landed
+        // or restarted onto a fresh job is auto-cleared here, every pass and
+        // independent of any remote spool being configured.
+        crate::agent_jobs::reconcile_dead_letter_alerts(store);
         steps
     }
 
@@ -5108,6 +5203,14 @@ impl Integrator {
         ready: &mut Vec<Ready>,
     ) -> Result<bool, String> {
         if mission.halted.is_some() {
+            // A halt caused solely by the infrastructure abort streak can
+            // recover itself once a repair signal (new main/controller move
+            // or a node self-heal/new healthy node) lands, within the
+            // cooldown and bounded budget; manual pauses and other halt
+            // reasons are never touched.
+            if maybe_auto_resume_abort_halt(store, mission)? {
+                return Ok(true);
+            }
             return Ok(false);
         }
         let scenarios = pinned(Path::new(&mission.gate));
@@ -7021,6 +7124,19 @@ impl Judge {
                                           "revision": task.revisions, "base": main,
                                           "scenarios": count,
                                           "scenario_names": mission.scenarios_now});
+            // Infrastructure aborts (exit 3 / setup refusal, including the
+            // host-fault cap converted to an abort) get the controlled
+            // 15/60/180 s backoff the ledger stamps as `due_ms` and folds
+            // into `gate_abort_due_ms`; the next passes' gate_wait spaces the
+            // hits so three cannot weld the mission halt inside a minute.
+            // The mission snapshot predates this record's fold, so the new
+            // streak is the folded count plus this verdict.
+            if verdict == "aborted" {
+                let streak = mission.gate_aborts.saturating_add(1);
+                let backoff_text = crate::config::env_value("SPAWN_GATE_ABORT_BACKOFF_SECS");
+                record_value["backoff_ms"] =
+                    json!(abort_backoff_ms(streak, backoff_text.as_deref()));
+            }
             // The project whose snapshots the gate judged: `spawn_ref_land_main`
             // lands only that project's main, so an accepted verdict for one
             // mission's task can never advance another mission's main.
@@ -8695,8 +8811,19 @@ fn abort_unrecorded(
 ) -> Result<Option<&'static str>, String> {
     let missions =
         parse_gated_missions(store.gated_missions().map_err(|error| error.to_string())?)?;
-    let aborted = json!({"type": "task.gated", "id": task.id, "verdict": "aborted",
+    // The mission snapshot this pass read carries the abort streak before this
+    // record; the new verdict makes it `prior + 1` for the backoff sequence.
+    let prior_aborts = missions
+        .iter()
+        .find(|mission| mission.tasks.iter().any(|now| now.id == task.id))
+        .map_or(0, |mission| mission.gate_aborts);
+    let backoff_text = crate::config::env_value("SPAWN_GATE_ABORT_BACKOFF_SECS");
+    let mut aborted = json!({"type": "task.gated", "id": task.id, "verdict": "aborted",
                          "revision": task.revisions, "base": main, "reason": reason});
+    aborted["backoff_ms"] = json!(abort_backoff_ms(
+        prior_aborts.saturating_add(1),
+        backoff_text.as_deref()
+    ));
     record_unverdict_outcome(
         store,
         task,
@@ -8741,19 +8868,35 @@ fn gate_wait(mission: &Mission, task: &Task) -> Option<(Wait, String)> {
             ),
         ));
     }
-    host_wait(mission, task.id, now).map(|wait| {
-        (
-            Wait::HostFault,
-            format!(
-                "integrate: mission {}: the gate's last run on task {} was a host fault ({} in \
+    host_wait(mission, task.id, now)
+        .map(|wait| {
+            (
+                Wait::HostFault,
+                format!(
+                    "integrate: mission {}: the gate's last run on task {} was a host fault ({} in \
                  a row); it is judged again in {}s",
-                mission.id,
-                task.id,
-                mission.gate_host_faults,
-                wait.as_millis().div_ceil(1000)
-            ),
-        )
-    })
+                    mission.id,
+                    task.id,
+                    mission.gate_host_faults,
+                    wait.as_millis().div_ceil(1000)
+                ),
+            )
+        })
+        .or_else(|| {
+            abort_wait(mission, now).map(|wait| {
+                (
+                    Wait::Abort,
+                    format!(
+                        "integrate: mission {}: the gate's last run on task {} aborted as \
+                     infrastructure ({} abort(s) in a row); it is judged again in {}s",
+                        mission.id,
+                        task.id,
+                        mission.gate_aborts,
+                        wait.as_millis().div_ceil(1000)
+                    ),
+                )
+            })
+        })
 }
 
 /// The nightly's red on a source (gate v2 step 5b, sync/design-nightly-
@@ -8886,6 +9029,9 @@ enum Wait {
     Room,
     /// The gate's last run on it was a host fault: until the due time.
     HostFault,
+    /// The gate's last run was an infrastructure abort (exit 3 / setup
+    /// refusal): the controlled 15/60/180 s backoff until `gate_abort_due_ms`.
+    Abort,
     /// Main of its source is red.
     Red,
     /// Every gate slot is taken.
@@ -10013,6 +10159,142 @@ fn halt_naming(
         _ => println!("integrate: mission {} HALTED: {reason}", mission.id),
     }
     Ok(())
+}
+
+/// Recognize the halt reason [`halt_reason`] writes for the consecutive
+/// infrastructure-abort rule: exactly `"<n> gate aborts in a row"` with
+/// `n >= HALT_AFTER`. Other halts (scenario floor, unlandable source, ...)
+/// and a human pause are never auto-resumed.
+pub(crate) fn abort_halt_streak(reason: &str) -> Option<u32> {
+    let rest = reason.strip_suffix(" gate aborts in a row")?;
+    rest.parse::<u32>().ok().filter(|n| *n >= HALT_AFTER)
+}
+
+/// Maximum automatic `mission.resumed(by='auto-recovery')` recoveries per
+/// human-reset episode (`SPAWN_MISSION_AUTO_RESUME_MAX`, default 3; a value
+/// below 1 keeps the default). After the budget is spent the halt stays for a
+/// human and is still alerted.
+fn auto_resume_max() -> u32 {
+    crate::config::env_value("SPAWN_MISSION_AUTO_RESUME_MAX")
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(3)
+}
+
+/// Minimum gap between two automatic resumes (`SPAWN_MISSION_AUTO_RESUME_COOLDOWN_SECS`,
+/// default 600 s = 10 min; 0 allowed for tests).
+fn auto_resume_cooldown_ms() -> i64 {
+    const DEFAULT_SECS: u64 = 600;
+    crate::config::env_value("SPAWN_MISSION_AUTO_RESUME_COOLDOWN_SECS")
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map_or_else(
+            || {
+                i64::try_from(DEFAULT_SECS)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(1000)
+            },
+            |secs| i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000),
+        )
+}
+
+/// The node degraded cooldown for the integrator's own poll (same env and
+/// default as the spawn loop's): `SPAWN_NODE_DEGRADED_COOLDOWN_SECS` seconds,
+/// default 900 (15 min).
+fn integrate_node_degraded_cooldown_ms() -> i64 {
+    const DEFAULT_SECS: u64 = 15 * 60;
+    crate::config::env_value("SPAWN_NODE_DEGRADED_COOLDOWN_SECS")
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map_or_else(
+            || {
+                i64::try_from(DEFAULT_SECS)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(1000)
+            },
+            |secs| i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000),
+        )
+}
+
+/// Bounded automatic recovery of a mission halted ONLY by the consecutive
+/// infrastructure-abort rule (PR self-heal, production task #4: three exit 3
+/// in 63 s welded the mission for 6 h). It never lifts a human `pause` and
+/// never touches a code rejection/floor halt. It records `mission.resumed`
+/// with `by: "auto-recovery"` through the integrator channel (the SQL fold
+/// clears the halt and counters and counts the budget) only when:
+///
+/// - the per-episode auto-resume budget and the inter-resume cooldown allow;
+/// - a repair signal landed AFTER the halt (`source.moved` on the mission's
+///   source — a new controller/main commit/deploy — or a node
+///   auto-undegrade/enroll/undrain event).
+///
+/// Returns `Ok(true)` when the resume record was written (the caller treats
+/// the source as moved and re-reads next pass). A racing human resume makes
+/// the SQL guard refuse the record; that error is returned to the pass log.
+fn maybe_auto_resume_abort_halt(store: &PostgresStore, mission: &Mission) -> Result<bool, String> {
+    if mission
+        .halted
+        .as_deref()
+        .and_then(abort_halt_streak)
+        .is_none()
+    {
+        return Ok(false);
+    }
+    // A human pause is independent of the halt and must never be undone by
+    // automatic recovery; the mission stays halted+paused for the owner.
+    if mission.paused {
+        return Ok(false);
+    }
+    let max = auto_resume_max();
+    if mission.auto_resume_count >= max {
+        eprintln!(
+            "integrate: mission {}: abort-halt auto-resume budget ({max}) exhausted; \
+             the halt stays for a human (`spawn mission resume --id {})",
+            mission.id, mission.id
+        );
+        return Ok(false);
+    }
+    let now = mission.now_ms.unwrap_or_else(now_ms);
+    if let Some(last) = mission.last_auto_resume_ms
+        && now.saturating_sub(last) < auto_resume_cooldown_ms()
+    {
+        return Ok(false);
+    }
+    let Some(halt_at) = mission.halt_at_ms else {
+        // A hand-built/old snapshot without the halt time cannot order the
+        // repair signals; wait for a GATED read that carries it.
+        return Ok(false);
+    };
+    let signals = store
+        .mission_auto_resume_signals(mission.id, halt_at)
+        .map_err(|error| format!("mission {}: auto-resume signals: {error}", mission.id))?;
+    let source_moved = signals
+        .get("source_moved")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let node_recovered = signals
+        .get("node_recovered")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !source_moved && !node_recovered {
+        return Ok(false);
+    }
+    let resume_record = json!({
+        "type": "mission.resumed",
+        "id": mission.id,
+        "by": "auto-recovery",
+        "reason": "abort-streak-infrastructure-recovered",
+        "signals": {"source_moved": source_moved, "node_recovered": node_recovered},
+        "auto_resume": true,
+    });
+    record(store, &resume_record)?;
+    println!(
+        "integrate: mission {} AUTO-RESUMED after an abort-streak halt \
+         (repair signals: source_moved={source_moved}, node_recovered={node_recovered}; \
+         auto-resume {}/{} this episode); the stuck gates and tasks continue",
+        mission.id,
+        mission.auto_resume_count + 1,
+        max
+    );
+    Ok(true)
 }
 
 /// Submit the Stop of an aborted task's worker. Its outcome is the

@@ -116,6 +116,17 @@ cleanup() {
   [ -n "$loop_pid" ] && kill -CONT "$loop_pid" 2>/dev/null || true
   [ -n "$loop_pid" ] && kill "$loop_pid" 2>/dev/null || true
   [ -n "$jev_pid" ] && kill "$jev_pid" 2>/dev/null || true
+  # The generated engine stub ($work/claude) is spawned by the loop's terminal
+  # runner and by the capabilities `claude --version` probe in its own process
+  # group; killing the loop PID alone can orphan a stub. A stub that ignored
+  # --version and spun its read loop on EOF once burned a full core for hours
+  # (production orphan `…/tmp.XXXXXX/claude --version`). Reap every stub of
+  # this run precisely by its path, TERM then KILL.
+  if [ -n "${work:-}" ] && [ -x "$work/claude" ]; then
+    pkill -TERM -f "$work/claude" 2>/dev/null || true
+    sleep 0.2
+    pkill -KILL -f "$work/claude" 2>/dev/null || true
+  fi
   herdr_cleanup
   if [ "${KEEP:-0}" != 1 ] && command -v psql >/dev/null; then
     # A drop that fails is said, not hidden: the schema stays in the test
@@ -204,6 +215,17 @@ ln -s ws-real "$work/ws"
 # a line a timed-out read cut is kept, not dropped.
 ( . "$root/scripts/blackbox/assertions.sh" && bb_engine ) >"$work/claude" <<'ENGINE'
 #!/usr/bin/env bash
+# Capability probes (`spawn loop`'s `claude --version`, run with stdin on
+# /dev/null and a 10 s process-group guard) must get an immediate answer and
+# exit: without this the stub fell through to the input loop, ignored the
+# argument and, on EOF, spun the outer read loop at 100% CPU for hours
+# (production orphan `bash …/tmp.XXXXXX/claude --version`).
+case "${1:-}" in
+  --version|-v|--version=*|-V)
+    printf '2.1.0 (e2e-stub)\n'
+    exit 0
+    ;;
+esac
 log=$E2E_WORK/argv.log
 printf '%s %s\n' "$SPAWN_SESSION_ID" "$*" >>"$log"
 native=
@@ -296,9 +318,20 @@ while :; do
       fi
       pending=1 ;;
     esac
-  elif [ "$pending" = 1 ]; then
-    printf 'idle\n'
-    stop; pending=0
+  else
+    bb_rc=$?
+    # A real EOF (read status 1: stdin closed or /dev/null) ends the engine
+    # cleanly. `read -t 1` timeouts report status > 128 and are the engine's
+    # one-second quiet, which still closes a pending turn below. Without this
+    # break an EOF made the outer `while :` re-call bb_read_line with no sleep
+    # and spin at 100% CPU forever.
+    if [ "$bb_rc" -le 128 ]; then
+      break
+    fi
+    if [ "$pending" = 1 ]; then
+      printf 'idle\n'
+      stop; pending=0
+    fi
   fi
 done
 ENGINE

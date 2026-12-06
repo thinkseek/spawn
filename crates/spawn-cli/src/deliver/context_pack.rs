@@ -65,6 +65,11 @@ pub(crate) const MEMORY: &str = "memory.json";
 pub(crate) const FEATURE_SLICE: &str = "feature-slice.json";
 /// The directory of the records the others name.
 pub(crate) const RECORDS: &str = "records";
+/// The member an over-long task brief is externalized as (PR self-heal root
+/// cause 6): the node unpacks the context pack under the workspace's
+/// `.spawn/context/`, so the short inline prompt points the agent at this
+/// file instead of carrying a brief that would exceed the grant's 8 KiB cap.
+pub(crate) const BRIEF_FILE: &str = "brief.md";
 
 /// The longest name a plain ustar header holds.
 const USTAR_NAME: usize = 100;
@@ -524,6 +529,55 @@ impl ContextPack {
     pub(crate) fn within_pack_cap(&self) -> Result<usize, String> {
         self.within(pack_cap())
     }
+}
+
+/// Archive owned entries with the same deterministic plain-ustar writer the
+/// [`ContextPack`] serializers use, bounded by the node context-pack cap.
+fn archive_owned_entries(
+    entries: &BTreeMap<String, Vec<u8>>,
+    cap: usize,
+) -> Result<Vec<u8>, String> {
+    let borrowed: BTreeMap<String, Cow<'_, [u8]>> = entries
+        .iter()
+        .map(|(name, bytes)| (name.clone(), Cow::Borrowed(bytes.as_slice())))
+        .collect();
+    written(&borrowed, cap)
+}
+
+/// A context pack carrying only [`BRIEF_FILE`] with the full task prompt/brief
+/// that did not fit the inline grant prompt (the grant JSON is hard-capped at
+/// 8 KiB by the node protocol). spawn-node v0.1.11+ unpacks the archive under
+/// the workspace's `.spawn/context/`; because the grant itself stays small,
+/// this is also compatible with older nodes that enforce the 8 KiB grant cap.
+pub(crate) fn brief_only_archive(brief: &str) -> Result<Vec<u8>, String> {
+    let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    entries.insert(BRIEF_FILE.to_string(), brief.as_bytes().to_vec());
+    add_manifest(&mut entries);
+    archive_owned_entries(&entries, pack_cap())
+}
+
+/// (Re)build the deterministic `manifest.json` naming every current member
+/// by its sha256, inserting it into `entries`. The manifest's own digest is
+/// not self-named, matching [`ContextPack::laid_out`].
+fn add_manifest(entries: &mut BTreeMap<String, Vec<u8>>) {
+    let digests: BTreeMap<&str, String> = entries
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), Sha256::of(bytes.as_slice()).to_string()))
+        .collect();
+    let manifest = serde_json::json!({"version": PACK_VERSION, "digests": digests});
+    entries.insert(MANIFEST.to_string(), manifest.to_string().into_bytes());
+}
+
+/// Re-archive an existing contract/memory [`ContextPack`] with an extra
+/// [`BRIEF_FILE`] member and a manifest that names every member (including the
+/// brief), so a contracted task with an over-long brief keeps its contract,
+/// records and memory and still ships exactly one context-pack artifact.
+pub(crate) fn pack_archive_with_brief(pack: &ContextPack, brief: &str) -> Result<Vec<u8>, String> {
+    let mut entries = pack.entries();
+    entries.remove(MANIFEST);
+    entries.insert(BRIEF_FILE.to_string(), brief.as_bytes().to_vec());
+    add_manifest(&mut entries);
+    archive_owned_entries(&entries, pack_cap())
 }
 
 /// The record `digest` from `cas`, which task `task`'s `by` (its contract,
