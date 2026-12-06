@@ -177,7 +177,11 @@ the primary never reaches into it (no ssh, no inbound port).
 - `spawn node drain|undrain <name>` holds a v1 node off new leases (an
   undrain also clears `degraded` and its strikes); on a P1 node row the
   store still holds from before, they and `spawn node remove <name>`
-  record `node.drained`, `node.undrained`, `node.removed`.
+  record `node.drained`, `node.undrained`, `node.removed`. `spawn_node_auto_undegrade`
+  also recovers degraded v1 nodes automatically (recording `node.auto_undegraded`)
+  when a heartbeat arrives with an updated `build_sha`/`spec_sha256` or after
+  `SPAWN_NODE_DEGRADED_COOLDOWN_SECS` (default `900` s) of healthy ready beats
+  with no `node.lost` (`#559`).
 - `spawn node list [--json]` and `GET /api/nodes` (the reader login; no
   ssh destination, endpoint, note or public key, no clock) give the P1
   rows (`state`: `lost` before `drained` before `live`, their latest
@@ -1441,6 +1445,17 @@ serially while a peer sits idle. What moves and what never does:
 - *Seen.* `spawn task stages --id N` shows the stage `stolen` {from, to, by}
   between `assigned` and `delivered`; `GET /api/missions` shows the task
   under its new worker.
+
+**Wake-on-Record follow-ups (`#416`–`#419`).** A session or owner can schedule
+durable one-shot reminders (`spawn_core::follow_up`) without keeping prompts
+in context memory: `spawn follow-up set --session <sid> --key <key> (--in <ms> | --at <epoch_ms>) --note <text>`
+(plus `list` and `cancel`), or a DB-blind resident writing a validated JSON
+request under `<workspace>/.spawn/follow-ups/*.json` (collected by
+`follow_up_files.rs` on each dispatch pass). Lead times are bounded to
+`MIN_DELAY_MS` (`60_000`) through `MAX_DELAY_MS` (`90` days) with at most
+`MAX_OPEN_PER_SESSION = 32` open rows per session; transitions append
+`follow_up.set`, `follow_up.cancelled`, and `follow_up.told` control records,
+and the dispatcher surfaces each due note once (`Why::FollowUp`).
 
 **Storage.** Missions, tasks and the resident roster are the `mission_*`
 tables, folded from the control stream (§10.1): a mission has its text,
@@ -3225,8 +3240,8 @@ controller. Missions, tasks, residents and landings are events in
   restricted logins write no events at all: `spawn_append` refuses them.
 - **The tables are a projection.** `spawn_control_apply(record)` is the only
   writer of `mission_*`, and it runs in the same transaction as the append.
-  Every control record variant (71 `#[serde(rename = ...)]` variants on the
-  `ControlRecord` ADT at `crates/spawn-core/src/control/record.rs:43`; the
+  Every control record variant (74 `#[serde(rename = ...)]` variants on the
+  `ControlRecord` ADT at `crates/spawn-core/src/control/record.rs:44`; the
   `ControlRecordKind` enum is at `control/kind.rs:11`) and grading record
   variant is modeled as a statically typed ADT (`ControlRecord`,
   `ControlRecordKind`, `GradingRecord` in `control/grading.rs`,
@@ -3239,6 +3254,11 @@ controller. Missions, tasks, residents and landings are events in
   `TaskEpisode` timelines and checks projection parity against live SQL tables.
 - **It is not an agent.** It is left out of the session projection, and the
   Bridge and the Observer skip it.
+- **Verifiable chains and DAG wave plans (`#535`).** Above single-task
+  contracts and handoffs (`spawn_core::coord`), `spawn_core::coord::{chain, dag}`
+  provides a stateless verifier for causal acceptance chains (`ChainBundle`)
+  and DAG wave plans (`spawn context export-chain`, `verify-chain`,
+  `plan-waves`, `verify-dag`, and `preflight`).
 
 ### 10.2 One gate
 
@@ -4169,7 +4189,13 @@ are per-agent uids or a mount per engine.
   as the `spawn_human` login through `spawn_human_resume`: the same
   `mission.resumed`, with `by` `human` and the `halt` it resumes, refused
   with the reason unless the mission is halted on exactly that halt, once
-  per idempotency key). `/api/missions` names the halt a mission is in
+  per idempotency key) — with one bounded exception (`#559`): repeated
+  infrastructure gate aborts (`exit 3`) back off (`SPAWN_GATE_ABORT_BACKOFF_SECS`,
+  default `15,60,180`) before halting, and an abort-streak halt may
+  auto-recover via `mission.resumed` (`by` `auto-recovery`) on fresh
+  `source.moved` or node-recovery signals up to `SPAWN_MISSION_AUTO_RESUME_MAX`
+  (`3`) times per human-reset episode with `SPAWN_MISSION_AUTO_RESUME_COOLDOWN_SECS`
+  (`600` s) cooldown. `/api/missions` names the halt a mission is in
   (`halt`: its `mission.halted` event, reason, time, and `gone`); a halt on
   the scenario floor names the scenario files gone since the gating that
   set the floor (that `task.gated` carries `scenario_names`, the halt
@@ -4561,10 +4587,22 @@ are per-agent uids or a mount per engine.
     `.git`: it cannot read another branch, so the work has to be in its
     tree.)
   - The task's scenario is `rsi/scenarios/<id>.sh`.
-  - A one-shot objective is solved once a task for it lands. A recurring one
-    (`recurring`, `metric`, `target`) stays open until the metric of its
-    latest landing meets the target; the metric comes from the gate's
-    verdict, never from scenario output.
+  - A one-shot objective (`ObjectiveKind::OneShot`) is solved once a task for
+    it lands. A recurring one (`ObjectiveKind::Recurring { metric, target, dir }`,
+    read from `"kind": "one_shot" | "recurring"` or `"recurring": true | false`)
+    stays open until the metric of its latest landing meets the target; the
+    metric comes from the gate's verdict, never from scenario output.
+  - **Mirror-backed backlogs, remote placement, and `spawn project up` (`#494`).**
+    A mission configured with a source-relative backlog directory (e.g.
+    `docs/feature-map/backlog/<domain>/`) reads both its backlog and its
+    FeatureMap registry from the source's `main` mirror rather than host disk,
+    and carries a checked `placement` (`Placement::Local { session }` or
+    `Placement::Remote`, where a remote resident needs no local terminal and is
+    dispatched to `spawn-node` v1 workers from first delivery). `spawn project
+    up --source <dir> [--gate <dir>] [--placement local|remote] [--root <dir>]`
+    idempotently provisions one approved resident and one gated objective
+    mission per FeatureMap domain (with a planner objective `0` until `main`
+    holds backlog files for that domain).
 - **The RSI page** reads the objective missions: `/api/objectives` lists each open
   objective mission with its backlog's objectives (status, landed metric
   values), its tasks with their `task.gated` verdicts, the halt reason and

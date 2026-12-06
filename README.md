@@ -1,16 +1,28 @@
-# Spawn
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/spawn-banner-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/spawn-banner-light.png">
+    <img alt="Spawn" src="./docs/assets/spawn-banner-dark.png" width="760">
+  </picture>
+</p>
 
-English · [简体中文](./README.zh-CN.md)
+<div align="center">
 
-Spawn runs coding agents in isolated workspaces and records everything they do in one PostgreSQL event log. The engine registry ships three registered drivers: `claude` (Claude Code, the default), `agy` (the Antigravity CLI) and `codex` (the OpenAI Codex CLI — `crates/spawn-core/src/driver_codex.rs`; `command.rs` accepts `agy`/`codex`, and `driver.rs` registers all three). The shipped default enabled engines are `claude` and `agy`, i.e. `SPAWN_ENGINES=claude,agy`; `codex` is a registered alternative that is selectable via `SPAWN_ENGINES` (for example `SPAWN_ENGINES=claude,agy,codex`). The log is the only state: every process rebuilds its view from it, so a crash loses nothing.
+Autonomous coding agents in isolated workspaces, backed by one crash-safe PostgreSQL event log.
+
+English · [简体中文](./README.zh-CN.md) · [Architecture](./docs/architecture.md) · [API](./docs/api.md) · [Config](./docs/config.md) · [Quick start](#quick-start)
+
+</div>
+
+Spawn runs coding agents inside isolated D6 workspaces and records every transcript, terminal screen, decision, and landing in one PostgreSQL event log. Because the log is the sole source of truth, any control-plane process can crash and rebuild its view without losing state. Three engine drivers ship built in — `claude` (default, enabled alone when `SPAWN_ENGINES` is unset), `agy` (Antigravity CLI), and `codex` (OpenAI Codex CLI) — selectable via `SPAWN_ENGINES`.
 
 ## The Spawn ecosystem
 
 | Repository | Role |
 | --- | --- |
-| [`thinkseek/spawn`](https://github.com/thinkseek/spawn) (this repo) | Rust core: the `spawn` CLI, event log, Bridge/Observer, missions, landing gate, dashboard and HTTP API |
-| [`thinkseek/spawn-node`](https://github.com/thinkseek/spawn-node) | Go `spawn-node`: worker-node daemon plus the database-free edge, node-gateway and outbound fronts that talk to `spawn serve --ipc` over a local socket |
-| [`thinkseek/spawn-android`](https://github.com/thinkseek/spawn-android) | Android client for the dashboard API: briefing, feature map, nodes, read-only agent views |
+| [`thinkseek/spawn`](https://github.com/thinkseek/spawn) (this repo) | Rust core: the `spawn` CLI, event log, Bridge/Observer, missions, landing gate, dashboard, and HTTP API |
+| [`thinkseek/spawn-node`](https://github.com/thinkseek/spawn-node) | Go `spawn-node`: worker-node daemon plus the database-free edge, node-gateway, and outbound fronts talking to `spawn serve --ipc` over a local socket |
+| [`thinkseek/spawn-android`](https://github.com/thinkseek/spawn-android) | Android client for the dashboard API: briefing, feature map, nodes, and read-only agent views |
 | [`thinkseek/spawn-gate`](https://github.com/thinkseek/spawn-gate) [`v0.1.0`](https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0) | Standalone gate and static-analysis tools: `spawn-gate` and `spawn-check`, built as static musl binaries for Linux x86_64 and aarch64 from commit `46fd90466cc9c50ba9d4f02e169d48f1237c7f7c` |
 | [`thinkseek/spawn-dsl`](https://github.com/thinkseek/spawn-dsl) [`v0.1.1`](https://github.com/thinkseek/spawn-dsl/releases/tag/v0.1.1) | Standalone DSL release with static musl binaries for Linux x86_64 and aarch64 |
 
@@ -18,28 +30,30 @@ The standalone repositories have no path/git Cargo dependency or submodule edge 
 
 ## How it works
 
-- A caller queues a command (`start`, `input`, `resume`, `stop`) in PostgreSQL.
-- The **Bridge** (`spawn tick` / `spawn loop`) claims it, prepares the agent's workspace and starts the engine in a Herdr terminal (embedded `herdr-core` via the sibling `spawn-hc` binary).
-- Transcripts, terminal screens and exit status become typed events. The engine's terminal holds no database login.
-- The **Observer** judges each session (ready, working, blocked, failed) and writes the judgement back as an event.
-- Above that, **missions** split work into tasks for workers; `spawn integrate` lands accepted work through one gate.
-- A **shared context plane** (`spawn_core::coord`) gives workers what they need without long prompts: a task's contract, the supervisor's and owner's decisions and each worker's sealed handoff are content-addressed records in the log, copied into D6's `context` namespace. When main or a sibling task moves under an open task, Spawn judges the drift then, not at the task's gate.
+![Spawn architecture overview](./docs/assets/spawn-architecture.png)
+
+- **Command queue:** A caller queues a typed command (`start`, `input`, `resume`, `stop`) in PostgreSQL.
+- **Bridge & terminal isolation:** The Bridge (`spawn tick` / `spawn loop`) claims work, materializes the D6 workspace, and launches engines in an embedded Herdr terminal (`spawn-hc` / `herdr-core`) that holds zero database credentials.
+- **Typed event log & Observer:** Transcripts, terminal screens, and exits become typed events; the **Observer** classifies each session (`ready`, `working`, `blocked`, `failed`) and writes its judgement back to the log.
+- **Missions & single landing gate:** Missions decompose objectives for workers, and `spawn integrate` judges every accepted candidate through one gate before pushing.
+- **Shared context plane:** `spawn_core::coord` stores task contracts, owner/supervisor decisions, and sealed worker handoffs as content-addressed records inside D6's `context` namespace and remote Git-backed context packs.
+- **Verifiable chains, DAG plans & drift checks:** `spawn_core::coord::{chain, dag}` (`spawn context export-chain|verify-chain|plan-waves|verify-dag`) validates causal acceptance chains and wave plans, mirror-backed backlogs and FeatureMaps read straight from a mission source's `main` mirror, and `main` or sibling drift is caught immediately rather than at the gate.
 
 ## Core capabilities
 
 | Area | What Spawn provides |
 | --- | --- |
-| Engines | `claude` (default) and `agy`, enabled with `SPAWN_ENGINES=claude,agy` (the shipped default quickstart); `codex` is a third registered engine (`crates/spawn-core/src/driver_codex.rs`) and can be selected by naming it in `SPAWN_ENGINES`; a start action or `spawn task assign --engine` picks one |
-| Sandbox | Engines without their own deny rules (agy) run only inside a `bwrap` filesystem view (`SPAWN_ENGINE_VIEW=required`, the default); `SPAWN_CLAUDE_SANDBOX=1` puts Claude Code in it too |
+| Engines | `claude` (`DEFAULT`, enabled alone when `SPAWN_ENGINES` is unset); `agy` and `codex` (`crates/spawn-core/src/driver_codex.rs`) are registered in `crates/spawn-core/src/driver.rs` (`command.rs` accepts all three) and enabled via `SPAWN_ENGINES` |
+| Sandbox | `agy` runs only inside a `bwrap` filesystem view (`SPAWN_ENGINE_VIEW=required`); `SPAWN_CLAUDE_SANDBOX=1` isolates Claude Code the same way |
 | Workspaces | Pure-Rust `d6` (`D6Workspace`: CAS Merkle trees, PG `RefLedger`, optional bounded `tmpfs` L1; see [Storage](#storage-backends)) |
-| Missions & landing | Supervisor plans and assigns tasks; `spawn integrate` judges each candidate with `scripts/rsi/gate.sh` and lands it with a compare-and-swap push |
-| Context plane | `spawn task assign --contract-file` / `spawn task contract` give a task a contract (goal, base, leases, invariants, acceptance); the worker gets it as `.spawn/context/` files and a short stub prompt, and hands off through `.spawn/handoff.json`, which Spawn seals and records. `spawn decide` records a decision; `spawn context show <digest>` prints any record. When the supervisor's Claude session compacts (`session.compacted`), the dispatcher types the coordinator view in again |
-| Task grading | Three tiers (`l1`/`l2`/`l3`): tasks route to the cheapest preset graded for their difficulty and step up on repeated rework ([docs/agent-grading.md](./docs/agent-grading.md)) |
-| Feature map | `spawn features` keeps `docs/feature-map/registry.json` in sync with the code; `check --deps enforce` checks declared feature dependencies against a Rust/TypeScript/Python/Go code graph |
-| Nodes | `spawn node enroll-token` lets a Go `spawn-node` v1 worker join (outbound only, no ssh); `spawn node` also lists, drains and revokes nodes. `SPAWN_GATE_REMOTE=node` sends gates to a node and, when no node gives a believable verdict, judges on this host; `node-required` refuses that fallback. Remote agent jobs are a contract only so far ([docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md)) |
-| Dashboard & API | `spawn serve`: web UI (Chinese and English, served as a PWA) plus HTTP API ([docs/api.md](./docs/api.md)); `--ipc` serves the same API over a `0600` Unix socket for `spawn-node front` |
-| Web UI | Fleet, Missions (objectives and gate results), Agents (live terminals), Features; Cost, Hardware (node CPU, memory and token telemetry, `/api/hardware`); Scorecard and Grading under Diagnostics; Sessions |
-| Access | Off loopback a bearer token (`SPAWN_SERVE_TOKEN`); `spawn serve viewer-token` mints a short-lived read-only token; `spawn serve device-token` or the page mints a persistent, revocable per-device cookie (`/api/auth/*`) |
+| Missions & landing | `spawn project up` provisions resident + gated objective missions per FeatureMap domain (`local\|remote` placement); `spawn follow-up` schedules Wake-on-Record reminders; `spawn integrate` runs `scripts/rsi/gate.sh`, stall watchdogs, `main_red` repair tracking, and gate-abort backoff with bounded auto-resume before compare-and-swap push |
+| Context plane | Contracts (`spawn task assign --contract-file` / `spawn task contract`) arrive under `.spawn/context/`, externalized `> 6144` B remote briefs ride in the ContextPack (`brief.md`) keeping grants `<= 8 KiB`, and `.spawn/handoff.json` seals results with Phase 2A Git-backed packs and portable resident memory; `spawn decide` and `spawn context` inspect and verify chains/DAGs, and `session.compacted` re-injects coordinator views |
+| Task grading | Three difficulty tiers (`l1`/`l2`/`l3`) route tasks to the cheapest graded preset and escalate on repeated rework ([docs/agent-grading.md](./docs/agent-grading.md)) |
+| Feature map | `spawn features` syncs `docs/feature-map/registry.json` and checks Rust/TypeScript/Python/Go dependencies (`check --deps enforce`); `implemented` derives from `main` history, mirror-backed missions read `main`, and `/api/features` adds `iteration` tags (`iterating`/`stable`/`pending`) |
+| Nodes | Outbound-only Go `spawn-node` v1 workers join via `spawn node enroll-token`, support drain/revoke/one-at-a-time auto-upgrade (`spawn node release`), and run remote gates (`SPAWN_GATE_REMOTE=node` or fail-closed `node-required`) plus live remote agents (`spawn task remote`, `spawn remote-agent`, D6 CAS sync, drain-refund & auto-undegrade recovery, terminal bridge; [docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md)) |
+| Dashboard & API | `spawn serve` serves the bilingual PWA and HTTP API ([docs/api.md](./docs/api.md)); `--ipc` exposes the same API over a `0600` Unix socket for `spawn-node front` |
+| Web UI | Cockpit Overview (`/api/home`, link telemetry, instant cache, honest supervisor attention, semantic names), Missions, Agents (live `@xterm` attach with native ttyd-style input/IME/resize + quick-key bar for operators on controllable local & remote terminals, fail-closed observe mode for viewers, mobile Fit/1:1 scaling), `#/terminal/<addr>`, Features (Mind Map, Dependencies, States, Coverage), Cost, Hardware (`/api/hardware`), Diagnostics, and Sessions |
+| Access | Off-loopback requires `SPAWN_SERVE_TOKEN`; `spawn serve viewer-token` mints short-lived read-only tokens; `spawn serve device-token` or the console binds revocable persistent device cookies (`/api/auth/*`) |
 
 ## Requirements
 
@@ -49,7 +63,7 @@ The standalone repositories have no path/git Cargo dependency or submodule edge 
 | PostgreSQL | 16+ | Event log, command queue, views |
 | git | 2.43+ (checked at start) | Merges of main, landings, mission sources |
 | Claude Code | current | Default engine |
-| `agy`, `bwrap` | optional | Second engine and its sandbox |
+| `agy`, `codex`, `bwrap` | optional | Alternative engines and sandbox view |
 
 ## Install
 
@@ -72,7 +86,13 @@ spawn status                                                   # sessions, open 
 spawn say agent_demo "please also add a test"                  # type into the live session
 ```
 
-In production run the long-lived processes instead of `tick`: `spawn loop` (Bridge, Observer, dispatcher; `SPAWN_SUPERVISOR=1` adds the supervisor), `spawn integrate` (gate and landing) and `spawn serve`. Matching user units live in [`deploy/systemd/`](./deploy/systemd/). With their opt-in `.socket` units, `spawn-serve`, `spawn-core` (`serve --ipc`) and `spawn-node-gateway` keep their port across restarts, drain on SIGTERM, and reload some limits in place on `systemctl --user reload` ([deploy/systemd/README.md](./deploy/systemd/README.md), "Socket activation, drain and reload").
+In production, run the persistent services instead of one-shot `tick`:
+
+- **`spawn-hc.service`** ([`deploy/systemd/spawn-hc.service`](./deploy/systemd/spawn-hc.service)): independent `herdr-core` terminal host so restarting `spawn-loop` never interrupts live agent PTYs.
+- **`spawn loop`**: runs Bridge, Observer, dispatcher, and (with `SPAWN_SUPERVISOR=1`) the supervisor.
+- **`spawn integrate`**: gates candidates and lands accepted work.
+- **`spawn serve`**: serves the Web UI and HTTP/IPC API.
+- **Systemd user units:** matching units live in [`deploy/systemd/`](./deploy/systemd/); opt-in `.socket` units preserve listening sockets across restarts, drain on SIGTERM, and reload limits in place via `systemctl --user reload` ([deploy/systemd/README.md](./deploy/systemd/README.md), "Socket activation, drain and reload").
 
 ## Configuration
 
@@ -83,7 +103,7 @@ Configuration is environment first. A `spawn.toml` can supply the same settings:
 | `SPAWN_DATABASE_URL` | required | PostgreSQL connection string |
 | `SPAWN_GIT_REPO` | required | Bare repository for agents no mission owns |
 | `SPAWN_WORKSPACE_ROOT` | required | Root for workspaces (`--root` overrides) |
-| `SPAWN_ENGINES` | `claude` | Default enabled engines: `claude`, `agy`; registered drivers also include `codex` (`crates/spawn-core/src/driver_codex.rs`) |
+| `SPAWN_ENGINES` | `claude` | Enabled engines (comma-separated); registered drivers are `claude` (default), `agy`, and `codex` (`crates/spawn-core/src/driver_codex.rs`) |
 | `SPAWN_AGY_MODEL` | unset | Model for agy; a start of agy is refused without it |
 | `SPAWN_ENGINE_VIEW` | `required` | Sandbox policy: `required`, `container` or `off` |
 | `SPAWN_WORKSPACE_BACKEND` | `d6` | `d6` (or unset/empty) only; retired values (`git`, `auto`, `cow`, `overlay`, `d6-shadow`) fail closed |
@@ -114,11 +134,11 @@ A workspace root records `<root>/.spawn-workspace-backend` (`d6`) on first start
 | Run the fleet | `tick`, `loop`, `integrate`, `serve [--ipc]` (and `serve viewer-token`, `serve device-token`); `run` is what the Bridge starts in a terminal |
 | Talk to agents | `submit`, `say`, `ack`, `agent` (Herdr terminals: `ls`, `snapshot`, `events`, `send`, `keys`, `interrupt`, `wait`, `queue`) |
 | Inspect | `status`, `fleet`, `tail`, `alerts`, `alert`, `scorecard` |
-| Missions & context | `mission`, `task` (incl. `task commits`, `task diff`, `task land`, `task contract`), `resident`, `objective`, `verify`, `decide`, `context show` |
-| Grading & code map | `grade`, `features`, `prov` |
-| Nodes & storage | `node`, `storage` (incl. `storage disks`), `gc` (`--host`, `--all`), `backup`, `store`, `source`, `scratch`, `commit-map`, `mask`, `mask-hook` |
+| Missions & context | `mission`, `task` (incl. `commits`, `diff`, `land`, `contract`, `remote`), `resident`, `project` (`project up`), `objective`, `verify`, `follow-up`, `decide`, `context` (`show`, `export-chain`, `verify-chain`, `plan-waves`, `verify-dag`, `preflight`) |
+| Grading & code map | `grade`, `features` (incl. `graph`, `plan-waves`), `prov` |
+| Nodes & storage | `node` (incl. `enroll-token`, `release`, `drain`, `revoke`), `remote-agent` (`enqueue`, `status`, `recover`), `storage` (incl. `disks`, `reconcile`, `gc`, `verify-bundle`), `gc` (`--host`, `--all`), `backup`, `store`, `source`, `scratch`, `commit-map`, `mask`, `mask-hook` |
 
-Node releases: `scripts/fleet-build-manifest.sh` stages a `spawn-node` (or full Spawn) build and writes its checksummed `release.manifest`; `scripts/fleet-sync-node.sh --manifest <file|url>` pulls it onto a node, verifies checksums, swaps binaries, restarts units and rolls back on a failed health check. `spawn node list` shows each node's reported version and build SHA (`--json`: `node_version`, `build_sha`).
+Node releases: `spawn node release <tag>` / `spawn node release off` stages and controls one-at-a-time fleet auto-upgrade offers over the heartbeat protocol (`#464`); `scripts/fleet-build-manifest.sh` stages a `spawn-node` (or full Spawn) build and writes its checksummed `release.manifest`; `scripts/fleet-sync-node.sh --manifest <file|url>` pulls it onto a node, verifies checksums, swaps binaries, restarts units and rolls back on a failed health check. `spawn node list` shows each node's reported version and build SHA (`--json`: `node_version`, `build_sha`).
 
 ## Development
 
@@ -127,9 +147,10 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace            # PostgreSQL tests need SPAWN_TEST_DATABASE_URL
 spawn features check --deps enforce
+python3 -I scripts/check-docs.py  # Docs links, anchors, EN/ZH parity, checksums, registry
 ```
 
-The landing gate runs every check on one tree: `scripts/rsi/gate.sh $PWD/.git HEAD HEAD $PWD/rsi/scenarios` (build, clippy, tests, `scripts/e2e.sh`, black-box scenarios, web build).
+The landing gate runs every check on one tree: `scripts/rsi/gate.sh $PWD/.git HEAD HEAD $PWD/rsi/scenarios` (build, clippy, tests, `scripts/e2e.sh`, black-box scenarios, web build); [`scripts/rsi/layer2-e2e/`](./scripts/rsi/layer2-e2e/README.md) runs the Layer-2 end-to-end acceptance harness.
 
 ## Documentation
 
@@ -143,7 +164,7 @@ The landing gate runs every check on one tree: `scripts/rsi/gate.sh $PWD/.git HE
 | [docs/agent-grading.md](./docs/agent-grading.md) | Task grading and routing |
 | [docs/feature-map.md](./docs/feature-map.md), [docs/provenance.md](./docs/provenance.md) | Feature registry and dependency checks; file provenance (`spawn prov`) |
 | [docs/node-protocol-v1.md](./docs/node-protocol-v1.md), [docs/spawn-ipc-v1.md](./docs/spawn-ipc-v1.md) | `spawn-node` wire protocol and local IPC contract |
-| [docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md) | Remote agent jobs and `RemoteRequired` gates: the stage-1 contract |
+| [docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md) | Remote `JobKind::Agent` contract (`AR-5B` stage 1 contract + `AR-5C` / Phase 2A / Phase 3A live delivery status) |
 | [deploy/systemd/README.md](./deploy/systemd/README.md) | User units, socket activation, drain and reload, deploys |
 | [docs/rsi.md](./docs/rsi.md), [docs/upgrading.md](./docs/upgrading.md), [docs/glossary.md](./docs/glossary.md) | Self-improvement loop (Chinese), upgrades, shared vocabulary |
 
@@ -153,7 +174,7 @@ The table above indexes the core contracts. This map adds the specialized public
 
 | Document | Content |
 | --- | --- |
-| [docs/ui-blueprint.md](./docs/ui-blueprint.md) | Web console blueprint: information architecture, the four layers every UI change is checked against, and the eight headless-Chromium browser journeys (`J-UI-01`–`J-UI-08`) |
+| [docs/ui-blueprint.md](./docs/ui-blueprint.md) | Web console blueprint: information architecture, the four layers every UI change is checked against, and the nine headless-Chromium browser journeys (`J-UI-01`–`J-UI-09`) |
 | [docs/view-architecture.md](./docs/view-architecture.md) | View-layer read-model design (written in Chinese): the L0–L4 layers, granularity, primary keys, sort keys and freshness of the SQL read views |
 | [docs/storage-benchmark.md](./docs/storage-benchmark.md) | Storage benchmark: end-to-end checkpoint/CAS host-adapter exercises plus the large real-agent fleet golden benchmark |
 | [docs/recoverable-storage-keys.md](./docs/recoverable-storage-keys.md) | `fm-cas/v1` specification for recoverable content-addressed storage and deterministic keys, exposed through `spawn backup cas` |
@@ -162,6 +183,9 @@ The table above indexes the core contracts. This map adds the specialized public
 | [docs/observe3-presence-upload.md](./docs/observe3-presence-upload.md) | observe3 presence upload: outbound-only HTTPS delivery of the presence document, off by default with strict configuration and token gates |
 | [docs/spawn-e2e-v2.md](./docs/spawn-e2e-v2.md) | `spawn-e2e-v2` end-to-end encrypted browser/node channel and the PKCS#8 Ed25519 key-format matrix (Phase 0 frozen contract) |
 | [docs/feature-map-mindmap.md](./docs/feature-map-mindmap.md) | Feature Map mind map: the interactive capability graph, its pure graph/layout engine and the React canvas seams |
+| [docs/feature-map/coverage-spec.md](./docs/feature-map/coverage-spec.md) | Feature registry coverage specification: wild-file accounting, sibling-registry parity and release-triple binding |
+| [deploy/backup/README.md](./deploy/backup/README.md) | Off-host PostgreSQL backups, encrypted bundles, Cloudflare R2 object lock and restore drills |
+| [scripts/rsi/layer2-e2e/README.md](./scripts/rsi/layer2-e2e/README.md) | Layer-2 end-to-end acceptance harness, telemetry contract and five-gate verdict semantics |
 
 ## License
 
