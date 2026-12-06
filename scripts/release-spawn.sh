@@ -1065,7 +1065,8 @@ bin_dir_for() {
 }
 
 # Prefer native host target first so its fresh `spawn` binary generates the
-# feature snapshots (`feature-coverage.json` + `feature-landings.json`).
+# feature snapshots (`feature-coverage.json`, `feature-landings.json` and
+# `feature-truth.json`) from the same release commit and registry bytes.
 ordered_targets=()
 if [ -n "${seen_targets[$host_target]+x}" ]; then
   ordered_targets+=("$host_target")
@@ -1132,6 +1133,7 @@ for t in "${ordered_targets[@]:1}"; do
     --web-dir "$web_cache_slot/dist" \
     --feature-coverage "$primary_stage/feature-coverage.json" \
     --feature-landings "$primary_stage/feature-landings.json" \
+    --feature-truth "$primary_stage/feature-truth.json" \
     --feature-registry "$primary_stage/registry.json" \
     --out-dir "$sec_stage"
 
@@ -1176,6 +1178,7 @@ if [ "$publish" -eq 1 ]; then
     "$publish_dir/SHA256SUMS"
     "$publish_dir/feature-coverage.json"
     "$publish_dir/feature-landings.json"
+    "$publish_dir/feature-truth.json"
     "$publish_dir/registry.json"
     "$publish_dir/spawn"
     "$publish_dir/spawn-hc"

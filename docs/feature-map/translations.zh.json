@@ -306,6 +306,42 @@
       "title_zh": "控制台视觉蓝图与真实浏览器验收旅程",
       "summary_zh": "约定四层界面信息密度标准，并在桌面与手机真机尺寸下以无头浏览器端到端验证八条关键操作路径。",
       "source": "seed"
+    },
+    "0e733e5cafea8b8c": {
+      "id": "cap-interactive-terminal-bridge",
+      "title_zh": "原生交互式终端与跨机代理直控",
+      "summary_zh": "为所有可控终端（Spawn 自管与外部 tmux/herdr 载体）提供 ttyd 式原生交互附着，网关与协议桥在跨机链路上对等转发 observe 帧及有界的交互输入与窗口缩放（PR #549、#558）。",
+      "source": "seed"
+    },
+    "76cf0e4cd7de4c2f": {
+      "id": "cap-fleet-self-healing",
+      "title_zh": "集群 10 根因自愈与退避恢复",
+      "summary_zh": "永久闭合导致 6 小时机群中断的十个根因：排空节点的远程任务尝试退款、可审计的节点自动解除降级、中止停滞任务恢复、死信与退避处理，以及失控的假 e2e 桩清理，每项均有突变级回归测试（PR #559）。",
+      "source": "seed"
+    },
+    "ffbee48547b1beab": {
+      "id": "cap-verifiable-chain-kernel",
+      "title_zh": "可验证链式与 DAG 编排内核",
+      "summary_zh": "统一的可验证链与 DAG 编排内核：签名链导出、内容寻址键与 bundle 的 DAG 存储、CLI dag/verify-chain 命令、快速预检，以及 integrate 与 missions 的运行时接线，由 A01–A13 链矩阵门禁（PR #535）。",
+      "source": "seed"
+    },
+    "ad55f072836ca11e": {
+      "id": "cap-dual-arch-release-pipeline",
+      "title_zh": "双架构极速发版流水线",
+      "summary_zh": "并行发版代码生成与解耦的构建 SHA、带 GLIBC 上限交叉构建的 x86_64/aarch64 双架构流水线、清单脚本对 registry/coverage/landings/truth 绑定链与 SHA256SUMS 的暂存、控制面自升级的 deploy.finished 记录，以及离线发版夹具套件（PR #545，并扩展 feature-truth.json）。",
+      "source": "seed"
+    },
+    "5559170290368e00": {
+      "id": "cap-workspace-toolchain",
+      "title_zh": "工作区构建清单与工具链版本锁定",
+      "summary_zh": "定义工作区包依赖、锁文件与固定编译器与格式化工具版本，确保构建结果可复现；并承载运行文档一致性门禁的 CI 工作流。",
+      "source": "seed"
+    },
+    "261cdb3f7ad53b1b": {
+      "id": "cap-project-documentation",
+      "title_zh": "项目总览与跨模块架构文档",
+      "summary_zh": "维护仓库中英文总览及控制流、存储、安全、升级与视图层等核心架构规范文档；本卡只收文档文件，文档检查 CI 工作流归 cap-workspace-toolchain，check-docs 脚本与其夹具套件归 cap-deploy-and-systemd。",
+      "source": "seed"
     }
   }
 }

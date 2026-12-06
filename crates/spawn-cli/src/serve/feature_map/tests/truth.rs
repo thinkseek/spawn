@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -299,6 +299,207 @@ fn a_mission_truth_target_is_resolved_read_only() {
     });
 }
 
+/// A deterministic 40-hex release head for snapshot-truth fixtures.
+const SNAP_TRUTH_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// Materialize a pinned release directory containing the sibling
+/// `registry.json` (exact fixture bytes), a bound `feature-coverage.json`
+/// and the exact `feature-truth.json` payload the `spawn features truth`
+/// CLI writes (the route payload plus `snapshot_head`/`registry_sha256`).
+/// Returns the coverage snapshot path the handler resolves.
+fn write_truth_release(release: &Path, repo_root: &Path, registry: &Path) -> PathBuf {
+    std::fs::create_dir_all(release).unwrap();
+    let registry_bytes = std::fs::read(registry).unwrap();
+    let release_registry = release.join("registry.json");
+    std::fs::write(&release_registry, &registry_bytes).unwrap();
+    let registry_sha = crate::feature_landings::sha256_hex(&registry_bytes);
+    let mut coverage = crate::feature_inventory::api_coverage_snapshot_payload(repo_root, registry)
+        .expect("the coverage payload builds");
+    coverage.snapshot_head = Some(SNAP_TRUTH_HEAD.to_string());
+    coverage.registry_sha256 = Some(registry_sha.clone());
+    let coverage_path = release.join("feature-coverage.json");
+    std::fs::write(
+        &coverage_path,
+        serde_json::to_string_pretty(&coverage).expect("coverage json"),
+    )
+    .unwrap();
+    let mut truth = crate::serve::feature_map::build_truth_payload(
+        repo_root,
+        registry,
+        Some(SNAP_TRUTH_HEAD),
+        "2026-12-06",
+    )
+    .expect("the truth payload builds");
+    let object = truth.as_object_mut().expect("truth is an object");
+    object.insert("snapshot_head".to_string(), json!(SNAP_TRUTH_HEAD));
+    object.insert("registry_sha256".to_string(), json!(registry_sha));
+    std::fs::write(
+        release.join("feature-truth.json"),
+        serde_json::to_vec_pretty(&truth).expect("truth json"),
+    )
+    .unwrap();
+    coverage_path
+}
+
+/// A precomputed snapshot host serves the verified sibling
+/// `feature-truth.json` as the exact truth payload (with its ETag), bound to
+/// the coverage snapshot and the pinned registry bytes.
+#[test]
+fn a_precomputed_snapshot_serves_the_verified_sibling_truth() {
+    let repo = TempRepo::new("snapshot-truth-ok");
+    write_fixture_repo(&repo.0, true, false);
+    let reg_path = repo.0.join("docs/feature-map/registry.json");
+    let release = repo.0.join("release");
+    let coverage = write_truth_release(&release, &repo.0, &reg_path);
+    crate::serve::with_test_feature_coverage_source(
+        FeatureCoverageSource::PrecomputedSnapshot {
+            snapshot_path: coverage,
+        },
+        || {
+            let answer = super::super::feature_truth_answer("");
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            let body: Value = serde_json::from_str(&answer.body).expect("json");
+            assert_eq!(body["project"], "TruthSample");
+            assert_eq!(body["snapshot_head"], SNAP_TRUTH_HEAD);
+            let registry_sha = crate::feature_landings::sha256_hex(
+                &std::fs::read(release.join("registry.json")).unwrap(),
+            );
+            assert_eq!(body["registry_sha256"], registry_sha);
+            assert!(
+                answer
+                    .etag
+                    .as_deref()
+                    .is_some_and(|etag| etag.starts_with("W/\""))
+            );
+        },
+    );
+}
+
+/// Missing `feature-truth.json` on a snapshot host is a structured 503
+/// `snapshot_truth_unavailable` — never a crawl of the default/RSI root.
+#[test]
+fn a_precomputed_snapshot_without_truth_fails_closed_503() {
+    let repo = TempRepo::new("snapshot-truth-missing");
+    write_fixture_repo(&repo.0, true, false);
+    let reg_path = repo.0.join("docs/feature-map/registry.json");
+    let release = repo.0.join("release");
+    std::fs::create_dir_all(&release).unwrap();
+    let registry_bytes = std::fs::read(&reg_path).unwrap();
+    std::fs::write(release.join("registry.json"), &registry_bytes).unwrap();
+    let registry_sha = crate::feature_landings::sha256_hex(&registry_bytes);
+    let mut coverage =
+        crate::feature_inventory::api_coverage_snapshot_payload(&repo.0, &reg_path).unwrap();
+    coverage.snapshot_head = Some(SNAP_TRUTH_HEAD.to_string());
+    coverage.registry_sha256 = Some(registry_sha);
+    let coverage_path = release.join("feature-coverage.json");
+    std::fs::write(&coverage_path, serde_json::to_string(&coverage).unwrap()).unwrap();
+    crate::serve::with_test_feature_coverage_source(
+        FeatureCoverageSource::PrecomputedSnapshot {
+            snapshot_path: coverage_path,
+        },
+        || {
+            let answer = super::super::feature_truth_answer("");
+            assert_eq!(answer.status, 503, "{}", answer.body);
+            let body: Value = serde_json::from_str(&answer.body).expect("json");
+            assert_eq!(body["code"], "snapshot_truth_unavailable");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("feature-truth.json"),
+                "{}",
+                body["error"]
+            );
+            assert_eq!(answer.etag, None);
+        },
+    );
+}
+
+/// Any binding mismatch — truth head, registry bytes, or a symlinked truth
+/// entry refused by O_NOFOLLOW — fails closed with the same 503 code.
+#[test]
+fn a_tampered_or_symlinked_snapshot_truth_fails_closed_503() {
+    // (1) The truth file names a different head than the coverage snapshot.
+    let repo = TempRepo::new("snapshot-truth-head-tamper");
+    write_fixture_repo(&repo.0, true, false);
+    let reg_path = repo.0.join("docs/feature-map/registry.json");
+    let release = repo.0.join("release");
+    let coverage = write_truth_release(&release, &repo.0, &reg_path);
+    let mut truth: Value =
+        serde_json::from_slice(&std::fs::read(release.join("feature-truth.json")).unwrap())
+            .unwrap();
+    truth["snapshot_head"] = json!("b".repeat(40));
+    std::fs::write(
+        release.join("feature-truth.json"),
+        serde_json::to_vec(&truth).unwrap(),
+    )
+    .unwrap();
+    crate::serve::with_test_feature_coverage_source(
+        FeatureCoverageSource::PrecomputedSnapshot {
+            snapshot_path: coverage.clone(),
+        },
+        || {
+            let answer = super::super::feature_truth_answer("");
+            assert_eq!(answer.status, 503);
+            assert_eq!(
+                serde_json::from_str::<Value>(&answer.body).unwrap()["code"],
+                "snapshot_truth_unavailable"
+            );
+        },
+    );
+
+    // (2) The sibling registry bytes no longer hash to the bound digest.
+    let repo2 = TempRepo::new("snapshot-truth-reg-tamper");
+    write_fixture_repo(&repo2.0, true, false);
+    let reg2 = repo2.0.join("docs/feature-map/registry.json");
+    let release2 = repo2.0.join("release");
+    let coverage2 = write_truth_release(&release2, &repo2.0, &reg2);
+    let mut reg_bytes = std::fs::read(release2.join("registry.json")).unwrap();
+    reg_bytes.push(b' ');
+    std::fs::write(release2.join("registry.json"), reg_bytes).unwrap();
+    crate::serve::with_test_feature_coverage_source(
+        FeatureCoverageSource::PrecomputedSnapshot {
+            snapshot_path: coverage2,
+        },
+        || {
+            let answer = super::super::feature_truth_answer("");
+            assert_eq!(answer.status, 503);
+            let body: Value = serde_json::from_str(&answer.body).unwrap();
+            assert_eq!(body["code"], "snapshot_truth_unavailable");
+            assert!(body["error"].as_str().unwrap().contains("registry.json"));
+        },
+    );
+
+    // (3) feature-truth.json is a symlink: O_NOFOLLOW through the pinned
+    // directory refuses it instead of following the redirect.
+    let repo3 = TempRepo::new("snapshot-truth-symlink");
+    write_fixture_repo(&repo3.0, true, false);
+    let reg3 = repo3.0.join("docs/feature-map/registry.json");
+    let release3 = repo3.0.join("release");
+    let coverage3 = write_truth_release(&release3, &repo3.0, &reg3);
+    std::fs::rename(
+        release3.join("feature-truth.json"),
+        release3.join("feature-truth.real.json"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        release3.join("feature-truth.real.json"),
+        release3.join("feature-truth.json"),
+    )
+    .unwrap();
+    crate::serve::with_test_feature_coverage_source(
+        FeatureCoverageSource::PrecomputedSnapshot {
+            snapshot_path: coverage3,
+        },
+        || {
+            let answer = super::super::feature_truth_answer("");
+            assert_eq!(answer.status, 503, "{}", answer.body);
+            let body: Value = serde_json::from_str(&answer.body).unwrap();
+            assert_eq!(body["code"], "snapshot_truth_unavailable");
+        },
+    );
+}
+
 /// R7 of the 11-30 capability map audit, through the real store and the
 /// route's own answer: `GET /api/features/truth?mission=4` on a deployment
 /// that serves a precomputed coverage snapshot (gcp-edge) answered the
@@ -367,8 +568,14 @@ fn a_mission_scoped_truth_read_never_answers_the_write_refusal() {
             )
             .expect("configured");
     }
+    // The snapshot deployment ships the full release quartet in `current/`
+    // (registry, coverage, landings-adjacent truth): the truth route serves
+    // the verified sibling feature-truth.json instead of crawling the
+    // default project root.
+    let current_dir = repo.0.join("current");
+    let snapshot_coverage = write_truth_release(&current_dir, &repo.0, &reg_path);
     let snapshot = FeatureCoverageSource::PrecomputedSnapshot {
-        snapshot_path: repo.0.join("current/feature-coverage.json"),
+        snapshot_path: snapshot_coverage,
     };
     crate::serve::with_reader_url(&owner, || {
         crate::serve::with_test_feature_coverage_source(snapshot, || {
@@ -378,6 +585,7 @@ fn a_mission_scoped_truth_read_never_answers_the_write_refusal() {
                 let body: Value = serde_json::from_str(&scoped.body).expect("json");
                 assert_eq!(body["registry_path"], reg_path.display().to_string());
                 assert_eq!(body["project"], "TruthSample");
+                assert_eq!(body["snapshot_head"], SNAP_TRUTH_HEAD);
                 let unscoped = super::super::feature_truth_answer("");
                 assert_eq!(unscoped.status, 200, "{}", unscoped.body);
                 assert_eq!(scoped.body, unscoped.body);

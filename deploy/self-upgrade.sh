@@ -1657,6 +1657,49 @@ run_init_db() {
   fi
 }
 
+# After a clean control-plane upgrade, record the release's shipped commit as
+# one successful `deploy.finished` event so the feature map's file-landed
+# capabilities (the release-built feature-landings.json cards) can reach
+# `live` once the upgraded control plane is healthy. The head is read from
+# `<release_dir>/feature-landings.json` (`.head`, validated as exactly 40
+# lowercase hex). This is best-effort bookkeeping: a missing/invalid
+# landings file, an unset SPAWN_DATABASE_URL or a failed `spawn mission
+# deployed` is a clear non-fatal warning. The DSN/environment is never
+# printed (command output passes through the secret redactor).
+record_control_plane_deploy_finished() {
+  [ "$role" = "control-plane" ] || return 0
+  local release_dir="$rsi_dir/releases/$version"
+  local landings_file="$release_dir/feature-landings.json"
+  if [ ! -f "$landings_file" ] || [ -L "$landings_file" ] || [ ! -s "$landings_file" ]; then
+    warn "deploy record: $landings_file is missing or empty; not recording deploy.finished (file-landed capabilities stay implemented until a deploy is recorded)"
+    return 0
+  fi
+  local head_sha
+  head_sha=$(jq -r '.head // empty' "$landings_file" 2>/dev/null) || head_sha=""
+  if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+    warn "deploy record: feature-landings.json .head is not a 40-character lowercase hex commit (got '${head_sha:0:12}'); not recording deploy.finished"
+    return 0
+  fi
+  if [ -z "${SPAWN_DATABASE_URL:-}" ]; then
+    warn "deploy record: SPAWN_DATABASE_URL is unset in the upgrade environment; not recording deploy.finished for $version at ${head_sha:0:12}… (the feature map keeps file-landed capabilities at implemented with an unverified gap until a deploy is recorded)"
+    return 0
+  fi
+  local spawn_bin="$release_dir/spawn"
+  if [ ! -x "$spawn_bin" ] || [ -L "$spawn_bin" ]; then
+    warn "deploy record: release spawn binary is missing or not executable: $spawn_bin; not recording deploy.finished"
+    return 0
+  fi
+  local reason="self-upgrade $version"
+  local rec_out="" rec_rc=0
+  rec_out=$( "$spawn_bin" mission deployed --head "$head_sha" --ok true --by owner --reason "$reason" 2>&1 ) || rec_rc=$?
+  if [ "$rec_rc" -ne 0 ]; then
+    warn "deploy record: 'spawn mission deployed' failed (rc=$rec_rc) for $version; deploy.finished was NOT recorded: $(sanitize_text "$rec_out")"
+    return 0
+  fi
+  say "recorded deploy.finished ok=true by=owner head=${head_sha:0:12}… reason=\"$reason\""
+  return 0
+}
+
 parse_self_upgrade_args() {
   local need_val
   need_val() {
@@ -1859,6 +1902,10 @@ main() {
   else
     say "upgrade active: role=$role current=$version previous=${prev_for_state:-none} watch_until=$watch_until"
   fi
+  # Control-plane only: record the release head as a successful deploy so the
+  # feature map's file-landed capabilities can honestly reach live. Never
+  # fatal: the upgrade itself already succeeded and is audited above.
+  record_control_plane_deploy_finished
   exit 0
 }
 

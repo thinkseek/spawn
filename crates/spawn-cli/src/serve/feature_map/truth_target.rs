@@ -99,6 +99,27 @@ pub(super) fn resolve_truth_target(query: &str) -> Result<(PathBuf, PathBuf), (u
     default_truth_target()
 }
 
+/// The coverage source a truth request reads:
+///
+/// * `?mission=<id>` and the unscoped route resolve through the same
+///   read-only coverage-source resolution as `GET /api/features/coverage`
+///   ([`crate::serve::feature_coverage_source_for_query`]): a live
+///   repository is computed in place; a `PrecomputedSnapshot` is served
+///   from its verified sibling `feature-truth.json` (the truth handler's
+///   fail-closed snapshot arm), never by crawling the RSI directory;
+/// * `?project=<name>` names a mission project whose paths are live
+///   checkouts (the named-project resolution below).
+pub(super) fn resolve_truth_source(query: &str) -> Result<FeatureCoverageSource, (u16, Value)> {
+    if query_param_presence(query, "mission").is_some() {
+        return crate::serve::feature_coverage_source_for_query(query);
+    }
+    if query_param_presence(query, "project").is_some() {
+        let (root, registry) = resolve_truth_target(query)?;
+        return Ok(FeatureCoverageSource::LiveRepo { root, registry });
+    }
+    crate::serve::feature_coverage_source_for_query("")
+}
+
 /// A mission's truth target, from the coverage source its project has
 /// (`feature_coverage_source_for_query`'s read-only resolution): a live
 /// repository is read in place; a precomputed snapshot ships no source

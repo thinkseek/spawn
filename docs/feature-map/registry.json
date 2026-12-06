@@ -194,6 +194,10 @@
         {
           "kind": "contains",
           "target": "cap-cli-entrypoint"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-interactive-terminal-bridge"
         }
       ],
       "provenance": {
@@ -362,6 +366,14 @@
         {
           "kind": "contains",
           "target": "cap-node-registry"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-fleet-self-healing"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-verifiable-chain-kernel"
         }
       ],
       "provenance": {
@@ -414,6 +426,10 @@
         {
           "kind": "contains",
           "target": "cap-deploy-and-systemd"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-dual-arch-release-pipeline"
         }
       ],
       "provenance": {
@@ -560,8 +576,9 @@
       "title": "Cargo Workspace Manifests & Toolchain Pinning",
       "kind": "subsystem",
       "parent": "domain-workspace-foundation",
-      "summary": "Workspace Cargo.toml, lockfile, pinned Rust toolchain, rustfmt configuration, and repository gitignore.",
+      "summary": "Workspace Cargo.toml, lockfile, pinned Rust toolchain, rustfmt configuration, repository gitignore, and the CI workflow that runs the documentation consistency gate.",
       "files": [
+        ".github/workflows/docs-check.yml",
         ".gitignore",
         "Cargo.lock",
         "Cargo.toml",
@@ -586,9 +603,8 @@
       "title": "Project Overview & Cross-Cutting Architecture Docs",
       "kind": "capability",
       "parent": "domain-workspace-foundation",
-      "summary": "Repository-wide bilingual READMEs and cross-cutting system architecture and design specifications.",
+      "summary": "Repository-wide bilingual READMEs and cross-cutting system architecture and design specifications. This card owns documentation files only; the docs-check CI workflow belongs to cap-workspace-toolchain and scripts/check-docs.py with its fixture suite belong to cap-deploy-and-systemd.",
       "files": [
-        ".github/workflows/docs-check.yml",
         "README.md",
         "README.zh-CN.md",
         "docs/api.md",
@@ -598,9 +614,7 @@
         "docs/assets/spawn-banner-light.png",
         "docs/config.md",
         "docs/design.md",
-        "docs/glossary.md",
-        "scripts/check-docs.py",
-        "scripts/test-check-docs.sh"
+        "docs/glossary.md"
       ],
       "relations": [
         {
@@ -3520,6 +3534,7 @@
         "rsi/scenarios/check-sync-units.sh",
         "rsi/scenarios/nightly/149.sh",
         "rsi/scenarios/nightly/238.sh",
+        "scripts/check-docs.py",
         "scripts/check-runtime-dir.sh",
         "scripts/fleet-build-manifest.sh",
         "scripts/fleet-sync-node.sh",
@@ -3527,6 +3542,7 @@
         "scripts/release-spawn.sh",
         "scripts/sandbox.sh",
         "scripts/stage.sh",
+        "scripts/test-check-docs.sh",
         "scripts/test-fleet-build-manifest.sh",
         "scripts/test-fleet-sync-node.sh",
         "scripts/test-maintenance.sh",
@@ -5450,6 +5466,190 @@
         ],
         "discussions": [
           "owner-t567u-t568u-distributed-research"
+        ]
+      }
+    },
+    {
+      "id": "cap-interactive-terminal-bridge",
+      "title": "Native Interactive Terminal & Cross-Machine Bridge Control",
+      "kind": "capability",
+      "parent": "domain-core-runtime",
+      "summary": "Native ttyd-style interactive attach for every controllable terminal (Spawn-managed and external tmux/herdr carriers), with the gateway/protocol bridge parity that relays observe frames and bounded interactive input/resize across machines (PR #549, #558).",
+      "files": [
+        "crates/spawn-cli/src/serve/attach.rs",
+        "crates/spawn-host/src/herdr_global.rs",
+        "crates/spawn-node-gateway/src/terminal_bridge.rs",
+        "crates/spawn-node-proto/src/terminal_bridge.rs",
+        "web/src/agentAttach.ts",
+        "web/src/agentRuntimeApi.ts",
+        "web/src/components/agents/StandaloneTerminalView.tsx",
+        "web/src/components/agents/agentConsoleHelpers.ts",
+        "web/test/agentAttach.test.ts",
+        "web/test/standaloneTerminalView.test.ts"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-bridge-events"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-serve-http-api"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [
+          "c868eae44",
+          "1b2b28a35"
+        ],
+        "tests": [
+          "web/test/agentAttach.test.ts",
+          "web/test/standaloneTerminalView.test.ts"
+        ],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": [
+          "https://github.com/thinkseek/spawn/pull/549",
+          "https://github.com/thinkseek/spawn/pull/558"
+        ]
+      }
+    },
+    {
+      "id": "cap-fleet-self-healing",
+      "title": "Fleet Self-Healing & Backoff Recovery",
+      "kind": "capability",
+      "parent": "domain-missions-fleet",
+      "summary": "The ten permanent root-cause fixes behind the 6h fleet outage: drain-refunded remote job attempts, auditable node auto-undegrade, abort-halted mission recovery, dead-letter and backoff handling, and the runaway fake e2e stub closure, each with mutation-grade regression tests (PR #559).",
+      "files": [
+        "crates/spawn-cli/src/agent_jobs.rs",
+        "crates/spawn-cli/src/agent_jobs/tests.rs",
+        "crates/spawn-cli/src/commands/loops.rs",
+        "crates/spawn-cli/src/integrate.rs",
+        "crates/spawn-cli/src/integrate/remote.rs",
+        "crates/spawn-postgres/src/remote_jobs.rs",
+        "crates/spawn-postgres/sql/schema.sql",
+        "scripts/blackbox/test-e2e-stub.sh",
+        "scripts/e2e.sh"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-mission-dispatch"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-postgres-event-log"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-node-registry"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [
+          "b9e9a7eb9"
+        ],
+        "tests": [
+          "crates/spawn-postgres/tests/remote_jobs.rs",
+          "crates/spawn-cli/src/agent_jobs/tests.rs",
+          "scripts/blackbox/test-e2e-stub.sh"
+        ],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": [
+          "https://github.com/thinkseek/spawn/pull/559"
+        ]
+      }
+    },
+    {
+      "id": "cap-verifiable-chain-kernel",
+      "title": "Verifiable Chain & DAG Orchestration Kernel",
+      "kind": "capability",
+      "parent": "domain-missions-fleet",
+      "summary": "The unified verifiable chain and DAG orchestration kernel: signed chain export, the DAG store with content-addressed keys and bundles, the CLI dag/verify-chain commands, fast preflight, and runtime wiring through integrate and missions, gated by the A01-A13 chain matrix (PR #535).",
+      "files": [
+        "crates/spawn-cli/src/coord_cli/verify_chain.rs",
+        "crates/spawn-cli/src/coord_cli/export_chain.rs",
+        "crates/spawn-cli/src/coord_cli/dag_cmd.rs",
+        "crates/spawn-cli/src/coord_cli/preflight.rs",
+        "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
+        "crates/spawn-cli/src/coord_store/dag.rs",
+        "crates/spawn-cli/src/coord_store/keys.rs",
+        "crates/spawn-cli/src/coord_store/bundle.rs",
+        "crates/spawn-cli/src/coord_store/cas.rs"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-postgres-event-log"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-mission-dispatch"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [
+          "e308686e4"
+        ],
+        "tests": [
+          "crates/spawn-cli/src/coord_cli/bundle_tests.rs"
+        ],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": [
+          "https://github.com/thinkseek/spawn/pull/535"
+        ]
+      }
+    },
+    {
+      "id": "cap-dual-arch-release-pipeline",
+      "title": "Dual-Architecture Fast Release Pipeline",
+      "kind": "capability",
+      "parent": "domain-observability-ops",
+      "summary": "Parallel release codegen with decoupled build SHA, the dual x86_64/aarch64 release pipeline with GLIBC-bounded cross builds, fleet manifest staging of the registry/coverage/landings/truth binding chain and SHA256SUMS, the control-plane self-upgrade deploy record, and the offline release fixture suite (PR #545; extended for feature-truth.json).",
+      "files": [
+        "scripts/release-spawn.sh",
+        "scripts/fleet-build-manifest.sh",
+        "scripts/test-release-spawn.sh",
+        "scripts/test-fleet-build-manifest.sh",
+        "deploy/self-upgrade.sh"
+      ],
+      "relations": [
+        {
+          "kind": "relates_to",
+          "target": "cap-deploy-and-systemd"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-workspace-toolchain"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [
+          "af95c769b"
+        ],
+        "tests": [
+          "scripts/test-release-spawn.sh",
+          "scripts/test-fleet-build-manifest.sh",
+          "deploy/test-self-upgrade.sh"
+        ],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": [
+          "https://github.com/thinkseek/spawn/pull/545"
         ]
       }
     }

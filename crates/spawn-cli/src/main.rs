@@ -187,6 +187,7 @@ const MORE_USAGE: &str = concat!(
      spawn features associate --path <file> --feature <id> [--feature <id>]... [--root <dir>] [--registry <file>] [--json]\n       \
      spawn features graph [--root <dir>] [--registry <file>] [--level file|unit|feature] [--from <id|path>] [--to <id|path>] [--feature <id>] [--json]\n       \
      spawn features plan-waves [--root <dir>] [--registry <file>] [--json]\n       \
+     spawn features truth [--root <dir>] [--registry <file>] [--out <path>] [--json]\n       \
      spawn grade register|list|exam|onboard|lock-grade|unlock-grade|enable|disable|calibrate|upkeep|init-topdown|status ...   (the grading catalog: spawn grade --help for each verb's flags)\n       \
      spawn prov index|who|show|blast|revert|split|compose|snapshot|refs|rollback|durability ...   (file provenance: spawn prov --help for each verb's flags)\n       \
      spawn source init|list|show|sync|export ...   (internal source and metadata store: spawn source --help for each verb's flags)\n       \

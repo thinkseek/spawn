@@ -256,6 +256,39 @@ if [ "${1-}" = "features" ] && [ "${2-}" = "landings" ]; then
   printf 'landings in %s:%s\n' "$PWD" "$args" >> "${FAKE_LOG:-/dev/null}"
   exit 0
 fi
+# `features truth` as the real one answers: FAKE_TRUTH=fail exits non-zero
+# like a checkout without a HEAD; =bad writes a payload that fails the
+# truth schema/binding gate. The happy payload carries the exact
+# /api/features/truth shape plus the same head/registry digest the scan and
+# landings fakes bind to.
+if [ "${1-}" = "features" ] && [ "${2-}" = "truth" ]; then
+  shift 2
+  out_file=""
+  seen_registry=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --root) shift 2 ;;
+      --registry) seen_registry=$2; shift 2 ;;
+      --out) out_file=$2; shift 2 ;;
+      --json) shift ;;
+      *) shift ;;
+    esac
+  done
+  [ -n "$out_file" ] || exit 1
+  case "${FAKE_TRUTH-}" in
+    fail) echo "features truth: not a git checkout with a 40-hex HEAD" >&2; exit 1 ;;
+    bad)
+      printf '{"schema_version":1,"project":"Fake","today":"2026-12-06","counts":{"by_code":{}},"findings":[],"purity":{"clean":true,"counts":{}},"graph":{"units":0,"files":0,"edges":0},"production_tree":{"excluded_test_edges":0},"snapshot_head":"not-a-commit","registry_sha256":"%s"}\n' \
+        "$(sha256sum -- "$seen_registry" | cut -d' ' -f1)" > "$out_file"
+      exit 0
+      ;;
+  esac
+  reg_sha=$(sha256sum -- "$seen_registry" | cut -d' ' -f1)
+  printf '{"schema_version":1,"project":"Spawn","root":".","registry_path":"docs/feature-map/registry.json","git_head":"%s","today":"2026-12-06","projection":{"internal":0,"external":0,"hierarchy":0,"structural":0},"counts":{"error":0,"warn":0,"info":0,"waived":0,"enforced_violations":0,"by_code":{}},"enforced_violations":[],"findings":[],"purity":{"schema_version":1,"clean":true,"counts":{"error":0,"warn":0,"by_code":{}},"findings":[]},"graph":{"units":2,"files":2,"edges":3,"diagnostics":0},"production_tree":{"edges":3,"excluded_test_edges":20001},"snapshot_head":"%s","registry_sha256":"%s"}\n' \
+    "$fake_head" "$fake_head" "$reg_sha" > "$out_file"
+  printf 'truth in %s --registry %s\n' "$PWD" "$seen_registry" >> "${FAKE_LOG:-/dev/null}"
+  exit 0
+fi
 [ "${1-}" = --version ] && { echo "v3-spawn"; exit 0; }
 exit 0
 EOF
@@ -275,7 +308,25 @@ run_build --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-r
 check "control-plane: build exits 0" '[ "$rc" = 0 ]'
 check "control-plane: SHA256SUMS written and no release.manifest" '[ -f "$out_cp/SHA256SUMS" ] && [ ! -e "$out_cp/release.manifest" ] && [ ! -e "$out_cp/SHA256SUMS.tmp" ]'
 check "control-plane: exactly expected artifacts staged" \
-  '[ "$(ls -A "$out_cp" | LC_ALL=C sort | tr "\n" " ")" = "SHA256SUMS feature-coverage.json feature-landings.json registry.json spawn spawn-hc spawn-node-gateway web.tar.gz " ]'
+  '[ "$(ls -A "$out_cp" | LC_ALL=C sort | tr "\n" " ")" = "SHA256SUMS feature-coverage.json feature-landings.json feature-truth.json registry.json spawn spawn-hc spawn-node-gateway web.tar.gz " ]'
+check "control-plane: feature-truth.json is written by spawn features truth over the feature root" \
+  'grep -qxF "truth in $(cd "$cp_repo" && pwd -P) --registry docs/feature-map/registry.json" "$FAKE_LOG"'
+check "control-plane: feature-truth.json is non-empty, non-executable 0644 and listed in SHA256SUMS" \
+  '[ -s "$out_cp/feature-truth.json" ] && [ ! -x "$out_cp/feature-truth.json" ] && [ "$(manifest_sum "$out_cp/SHA256SUMS" feature-truth.json)" = "$(sum "$out_cp/feature-truth.json")" ]'
+check "control-plane: feature-truth.json carries the exact truth schema plus the head/registry binding" \
+  'jq -e --arg regsha "$(sum "$cp_repo/docs/feature-map/registry.json")" \
+     ".schema_version == 1 and .project == \"Spawn\" and (.counts.by_code | type == \"object\")
+      and (.purity.clean == true) and (.graph.edges == 3)
+      and (.production_tree.excluded_test_edges == 20001)
+      and .snapshot_head == \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"
+      and .registry_sha256 == \$regsha" \
+     "$out_cp/feature-truth.json" >/dev/null'
+check "control-plane: truth binds the same head and digest as coverage and landings" \
+  'jq -e --arg regsha "$(sum "$cp_repo/docs/feature-map/registry.json")" \
+     "(.snapshot_head == \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\") and (.registry_sha256 == \$regsha)" \
+     "$out_cp/feature-truth.json" >/dev/null \
+   && [ "$(jq -r ".snapshot_head" "$out_cp/feature-coverage.json")" = "$(jq -r ".snapshot_head" "$out_cp/feature-truth.json")" ] \
+   && [ "$(jq -r ".head" "$out_cp/feature-landings.json")" = "$(jq -r ".snapshot_head" "$out_cp/feature-truth.json")" ]'
 check "control-plane: feature-landings.json is written by spawn features landings over the feature root" \
   'grep -qxF "landings in $(cd "$cp_repo" && pwd -P): --root . --registry docs/feature-map/registry.json" "$FAKE_LOG"'
 check "control-plane: feature-landings.json is non-empty, non-executable 0644 and listed in SHA256SUMS" \
@@ -305,6 +356,19 @@ check "refuse: a failed landings run names the full clone it needs" 'grep -q "mu
 FAKE_LANDINGS=bad refused "control-plane landings of the wrong shape" 1 \
   --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-root "$cp_repo"
 check "refuse: the wrong shape is named" 'grep -q "feature-landings.json failed schema validation" <<<"$out"'
+
+# feature-truth.json is generated from the same root/HEAD/registry: a failing
+# truth command or a malformed payload stops the build before SHA256SUMS.
+FAKE_TRUTH=fail refused "control-plane truth generation failure" 1 \
+  --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-root "$cp_repo"
+check "refuse: a failed truth run names the git-HEAD requirement" 'grep -q "failed to generate feature-truth.json via" <<<"$out"'
+FAKE_TRUTH=bad refused "control-plane truth of the wrong shape" 1 \
+  --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-root "$cp_repo"
+check "refuse: the wrong truth shape is named" 'grep -q "feature-truth.json failed schema validation" <<<"$out"'
+# --feature-truth only belongs to the prebuilt --feature-coverage path.
+refused "control-plane --feature-truth without --feature-coverage" 2 \
+  --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
+  --feature-truth "$root/pre-truth-does-not-exist.json"
 
 # Live scan with external --feature-registry normalizes portable paths and leaks zero host paths.
 cp "$cp_repo/docs/feature-map/registry.json" "$root/ext-registry.json"
@@ -409,6 +473,44 @@ jq -c '.deliverables["cap-a"] = ["/etc/passwd"]' "$root/pre-landings.json" > "$r
 bind_neg "absolute deliverable path refused by schema" "$root/pre-cov.json" "$root/bind-land-abs.json" "feature-landings.json failed schema validation"
 jq -c '.deliverables["cap-a"] = ["../escape.rs"]' "$root/pre-landings.json" > "$root/bind-land-dotdot.json"
 bind_neg "parent-segment deliverable path refused by schema" "$root/pre-cov.json" "$root/bind-land-dotdot.json" "feature-landings.json failed schema validation"
+
+# 9b. feature-truth.json rides the same binding chain: a matching prebuilt
+# truth artifact is staged 0644 and checksummed; a head/digest mismatch or a
+# malformed/empty payload fails closed before SHA256SUMS is published.
+cat > "$root/pre-truth.json" <<EOF
+{"schema_version":1,"project":"Spawn","today":"2026-12-06","projection":{"internal":0,"external":0,"hierarchy":0,"structural":0},"counts":{"error":0,"warn":0,"info":0,"waived":0,"enforced_violations":0,"by_code":{}},"enforced_violations":[],"findings":[],"purity":{"schema_version":1,"clean":true,"counts":{"error":0,"warn":0,"by_code":{}},"findings":[]},"graph":{"units":2,"files":2,"edges":3,"diagnostics":0},"production_tree":{"edges":3,"excluded_test_edges":20001},"snapshot_head":"$pre_head","registry_sha256":"$pre_reg_sha"}
+EOF
+out_truth_pre="$root/out-control-plane-prebuilt-truth"
+run_build --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
+  --feature-coverage "$root/pre-cov.json" --feature-landings "$root/pre-landings.json" \
+  --feature-truth "$root/pre-truth.json" \
+  --feature-registry "$cp_repo/docs/feature-map/registry.json" --out-dir "$out_truth_pre"
+check "control-plane prebuilt truth: matching feature-truth.json builds (rc=0)" '[ "$rc" = 0 ]'
+check "control-plane prebuilt truth: staged bytes are the prebuilt truth, 0644 and in SHA256SUMS" \
+  'cmp -s "$out_truth_pre/feature-truth.json" "$root/pre-truth.json" && [ ! -x "$out_truth_pre/feature-truth.json" ] && grep -q "  feature-truth.json$" "$out_truth_pre/SHA256SUMS" && (cd "$out_truth_pre" && sha256sum -c SHA256SUMS >/dev/null 2>&1)'
+check "control-plane prebuilt truth: the truth head/digest match the coverage and landings bindings" \
+  '[ "$(jq -r .snapshot_head "$out_truth_pre/feature-truth.json")" = "$pre_head" ] && [ "$(jq -r .registry_sha256 "$out_truth_pre/feature-truth.json")" = "$pre_reg_sha" ] && [ "$(jq -r .snapshot_head "$out_truth_pre/feature-coverage.json")" = "$pre_head" ] && [ "$(jq -r .head "$out_truth_pre/feature-landings.json")" = "$pre_head" ]'
+
+truth_neg() { # <label> <truth.json> <needle>
+  local label=$1 truth=$2 needle=$3
+  local dir="$root/truth-neg-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '_')-$pass-$fail"
+  run_build --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
+    --feature-coverage "$root/pre-cov.json" --feature-landings "$root/pre-landings.json" \
+    --feature-truth "$truth" \
+    --feature-registry "$cp_repo/docs/feature-map/registry.json" --out-dir "$dir"
+  check "truth binding negative: $label (rc=1, nothing published, reason named)" \
+    '[ "$rc" = 1 ] && [ ! -e "'"$dir"'/SHA256SUMS" ] && [ ! -e "'"$dir"'/feature-truth.json" ] && grep -qF "'"$needle"'" <<<"$out"'
+}
+jq -c '.snapshot_head = ("f" * 40)' "$root/pre-truth.json" > "$root/truth-head.json"
+truth_neg "truth head differs" "$root/truth-head.json" "feature-truth.json snapshot_head"
+jq -c '.registry_sha256 = ("1" * 64)' "$root/pre-truth.json" > "$root/truth-sha.json"
+truth_neg "truth registry sha mismatch" "$root/truth-sha.json" "feature-truth.json registry_sha256"
+jq -c '.snapshot_head = "bad"' "$root/pre-truth.json" > "$root/truth-badhead.json"
+truth_neg "truth malformed head refused by schema" "$root/truth-badhead.json" "feature-truth.json failed schema validation"
+jq -c 'del(.production_tree.excluded_test_edges)' "$root/pre-truth.json" > "$root/truth-no-tree.json"
+truth_neg "truth missing production_tree edge count refused by schema" "$root/truth-no-tree.json" "feature-truth.json failed schema validation"
+: > "$root/empty-truth.json"
+truth_neg "empty prebuilt truth" "$root/empty-truth.json" "feature truth missing or empty"
 
 # 10. R4 strict canonical path parity (Fix A/B): the Rust reader
 # (feature_landings.rs::is_canonical_relative_path, the runtime binding in
