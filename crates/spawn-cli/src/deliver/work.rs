@@ -48,14 +48,14 @@ impl LoadFailure {
     }
 }
 
-fn load_table<T: serde::de::DeserializeOwned>(
-    read: Result<serde_json::Value, spawn_core::port::StoreError>,
+fn decode_field<T: serde::de::DeserializeOwned>(
+    bundle: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
     what: &str,
 ) -> Result<T, LoadFailure> {
-    let value = read.map_err(|error| match error {
-        spawn_core::port::StoreError::Rejected(_) => LoadFailure::Rejected(error.to_string()),
-        other => LoadFailure::Fatal(other.to_string()),
-    })?;
+    let value = bundle
+        .remove(key)
+        .ok_or_else(|| LoadFailure::Fatal(format!("{what}: missing `{key}` in work bundle")))?;
     serde_json::from_value(value).map_err(|error| LoadFailure::Fatal(format!("{what}: {error}")))
 }
 
@@ -115,25 +115,34 @@ impl Work {
     }
 
     fn load_with_access(store: &PostgresStore) -> Result<Self, LoadFailure> {
+        let raw = store.work_bundle().map_err(|error| match error {
+            spawn_core::port::StoreError::Rejected(_) => LoadFailure::Rejected(error.to_string()),
+            other => LoadFailure::Fatal(other.to_string()),
+        })?;
+        let serde_json::Value::Object(mut bundle) = raw else {
+            return Err(LoadFailure::Fatal(
+                "work bundle: expected JSON object".into(),
+            ));
+        };
         // The roster, read once: the retired residents and the pools.
-        let residents: Vec<Resident> = load_table(store.resident_roster(), "resident roster")?;
+        let residents: Vec<Resident> = decode_field(&mut bundle, "residents", "resident roster")?;
         let retired = residents
             .iter()
             .filter(|resident| resident.state == "retired")
             .map(|resident| (resident.agent_id.clone(), resident.session_id.clone()))
             .collect();
-        let tasks: Vec<TaskRow> = load_table(store.delivery_rows(), "delivery rows")?;
+        let tasks: Vec<TaskRow> = decode_field(&mut bundle, "tasks", "delivery rows")?;
         let cancelled: Vec<Cancelled> =
-            load_table(store.cancelled_deliveries(), "cancelled deliveries")?;
+            decode_field(&mut bundle, "cancelled", "cancelled deliveries")?;
         check_rows(&tasks, &cancelled).map_err(LoadFailure::Fatal)?;
         Ok(Self {
             tasks,
-            news: load_table(store.mission_news(), "mission news")?,
+            news: decode_field(&mut bundle, "news", "mission news")?,
             retired,
             residents,
             cancelled,
-            moved: load_table(store.latest_source_moved(), "latest source.moved")?,
-            pauses: load_table(store.mission_pauses(), "mission pauses")?,
+            moved: decode_field(&mut bundle, "moved", "latest source.moved")?,
+            pauses: decode_field(&mut bundle, "pauses", "mission pauses")?,
             waits: Waits::default(),
             engines: Engines::default(),
         })

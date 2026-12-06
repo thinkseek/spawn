@@ -95,16 +95,37 @@ const LIST_ROWS_SQL: &str = "select id, session_id, key, due_ms, note, set_by, s
                        where $1::text is null or session_id = $1 \
                        order by id";
 
-/// The open rows for [`PostgresStore::open_follow_ups`], in the dispatcher's
-/// canonical `(due_ms, id)` order (the partial index supports exactly it).
-/// The `key` column rides along verbatim (decoded as an opaque `String` on
+/// Single-RTT read of `spawn_now_ms()` and all open rows for
+/// [`PostgresStore::open_follow_ups`], in the dispatcher's canonical
+/// `(due_ms, id)` order (the partial index supports exactly it). The `key`
+/// column rides along verbatim (decoded as an opaque `String` on
 /// [`OpenFollowUp`], never re-validated at read) so the CLI and collector
 /// exact-replay validation can match the full idempotency identity without a
 /// second read (issue #440; R2 P1-2).
-const OPEN_ROWS_SQL: &str = "select id, session_id, key, due_ms, note \
-                             from spawn_follow_ups \
-                            where status = 'open' \
-                            order by due_ms, id";
+const OPEN_FOLLOW_UPS_SQL: &str = "select spawn_now_ms() as now_ms, \
+                                          coalesce( \
+                                              (select jsonb_agg( \
+                                                          jsonb_build_object( \
+                                                              'id', id, \
+                                                              'session_id', session_id, \
+                                                              'key', key, \
+                                                              'due_ms', due_ms, \
+                                                              'note', note \
+                                                          ) order by due_ms, id) \
+                                                 from spawn_follow_ups \
+                                                where status = 'open'), \
+                                              '[]'::jsonb \
+                                          ) as rows";
+
+/// Wire projection of one open row inside [`OPEN_FOLLOW_UPS_SQL`].
+#[derive(serde::Deserialize)]
+struct OpenFollowUpPayload {
+    id: i64,
+    session_id: String,
+    key: String,
+    due_ms: i64,
+    note: String,
+}
 
 /// Decode the `status` text plus the two nullable marker columns into the
 /// closed [`Resolution`] sum. A missing marker for a terminal status, a
@@ -250,34 +271,33 @@ impl PostgresStore {
     }
 
     /// Read the database clock and every still-open follow-up, ordered by
-    /// `(due_at, id)` — the order the dispatcher's due sweep consumes. The
-    /// clock is read on the same session lock before the rows, so callers
-    /// classify `due_at <= now` against the database's own time without an
-    /// extra round trip.
+    /// `(due_at, id)` — the order the dispatcher's due sweep consumes — in a
+    /// single SQL round trip (`OPEN_FOLLOW_UPS_SQL`), so callers classify
+    /// `due_at <= now` against the database's own time without an extra query.
     pub fn open_follow_ups(&self) -> Result<(Timestamp, Vec<OpenFollowUp>), StoreError> {
-        let mut client = self.lock();
-        let now: i64 = client
-            .query_one(NOW_SQL, &[])
-            .map_err(|error| crate::backend(&error))?
-            .get(0);
-        let rows = client
-            .query(OPEN_ROWS_SQL, &[])
-            .map_err(|error| crate::backend(&error))?;
-        let mut open = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let id = FollowUpId::new(row.get::<_, i64>("id")).map_err(corrupt)?;
-            let session_id = session_id(row, "session_id")?;
+        let row = self.query_one(OPEN_FOLLOW_UPS_SQL, &[])?;
+        let now: i64 = row.try_get("now_ms").map_err(corrupt)?;
+        let raw_rows: serde_json::Value = row.try_get("rows").map_err(corrupt)?;
+        let payloads: Vec<OpenFollowUpPayload> =
+            serde_json::from_value(raw_rows).map_err(corrupt)?;
+        let mut open = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            let id = FollowUpId::new(payload.id).map_err(corrupt)?;
+            let session_id = SessionId::new(payload.session_id).map_err(corrupt)?;
             // Read face: preserve the key column verbatim as an opaque String
             // instead of wrapping FollowUpKey. The SQL `[[:cntrl:]]` CHECK is
             // locale dependent and admits C1 controls such as U+0080 in a
             // C-locale database; strict Rust validation here would let one
             // such row abort this whole scan for every session (R2 P1-2).
             // Write inputs are still validated by Request::validate.
-            let key: String = row.get("key");
-            let due_at = Timestamp(row.get::<_, i64>("due_ms"));
-            let note_raw: String = row.get("note");
-            let note = decode_stored_note(&note_raw).map_err(|error| corrupt(error.0))?;
-            open.push(OpenFollowUp::new(id, session_id, key, due_at, note));
+            let note = decode_stored_note(&payload.note).map_err(|error| corrupt(error.0))?;
+            open.push(OpenFollowUp::new(
+                id,
+                session_id,
+                payload.key,
+                Timestamp(payload.due_ms),
+                note,
+            ));
         }
         Ok((Timestamp(now), open))
     }
@@ -504,5 +524,108 @@ mod tests {
             .expect("count malformed fixture rows")
             .get(0);
         assert_eq!(malformed_rows, 3);
+    }
+
+    fn supervisor_store(schema: &crate::testing::TestSchema) -> super::PostgresStore {
+        let base_url = schema.url();
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let schema_url = format!("{base_url}{sep}options=-csearch_path%3D{}", schema.name());
+        let sup_url = crate::role_url_with_passfile(
+            &schema_url,
+            "spawn_supervisor",
+            crate::testing::TestSchema::passfile().as_deref(),
+        )
+        .expect("supervisor role url");
+        super::PostgresStore::connect_with_options(
+            &sup_url,
+            &crate::testing::test_connect_options(),
+        )
+        .expect("connect as supervisor")
+    }
+
+    #[test]
+    fn open_follow_ups_single_rtt_empty_populated_order_and_supervisor_access() {
+        use super::{CommandId, SessionId, Timestamp};
+        use spawn_core::follow_up::{Request, When};
+
+        let schema = crate::testing::TestSchema::new("open_follow_ups_rtt");
+        let store = schema.store();
+
+        let (empty_now, empty_rows) = store.open_follow_ups().expect("empty open_follow_ups");
+        assert!(empty_now.0 > 0, "expected positive db clock: {empty_now:?}");
+        assert!(empty_rows.is_empty());
+
+        let session_alpha = SessionId::new("session_fu_rtt_a").expect("session");
+        let session_beta = SessionId::new("session_fu_rtt_b").expect("session");
+        let now = empty_now.0;
+        let set = |session: &SessionId, key: &str, due_at: i64, note: &str| {
+            let req = Request {
+                when: When::At(Timestamp(due_at)),
+                note: note.to_owned(),
+                key: key.to_owned(),
+            }
+            .validate(Timestamp(now), 0)
+            .expect("validate request");
+            store.follow_up_set(session, &req).expect("set follow-up")
+        };
+
+        // Insert out of `(due_ms, id)` order, including a tied `due_ms`, plus
+        // one cancelled and one told row that must be excluded.
+        let id_late = set(&session_alpha, "late", now + 300_000, "late note");
+        let id_tie_first = set(&session_beta, "tie-1", now + 120_000, "tie one");
+        let id_cancel = set(&session_alpha, "cancelled", now + 90_000, "cancel me");
+        let id_told = set(&session_beta, "told", now + 100_000, "tell me");
+        let id_tie_second = set(&session_alpha, "tie-2", now + 120_000, "tie two");
+        store.follow_up_cancel(id_cancel).expect("cancel");
+        store
+            .follow_up_told(id_told, CommandId(77))
+            .expect("mark told");
+
+        let (pop_now, open) = store.open_follow_ups().expect("populated open_follow_ups");
+        assert!(pop_now.0 >= empty_now.0);
+        let summary: Vec<(i64, &str, &str, i64, &str)> = open
+            .iter()
+            .map(|r| {
+                (
+                    r.id().as_i64(),
+                    r.session_id().as_str(),
+                    r.key(),
+                    r.due_at().0,
+                    r.note().as_str(),
+                )
+            })
+            .collect();
+        let expected = vec![
+            (
+                id_tie_first.as_i64(),
+                "session_fu_rtt_b",
+                "tie-1",
+                now + 120_000,
+                "tie one",
+            ),
+            (
+                id_tie_second.as_i64(),
+                "session_fu_rtt_a",
+                "tie-2",
+                now + 120_000,
+                "tie two",
+            ),
+            (
+                id_late.as_i64(),
+                "session_fu_rtt_a",
+                "late",
+                now + 300_000,
+                "late note",
+            ),
+        ];
+        assert_eq!(summary, expected);
+
+        // Restricted `spawn_supervisor` login must read the exact same open rows.
+        let supervisor = supervisor_store(&schema);
+        let (sup_now, sup_open) = supervisor
+            .open_follow_ups()
+            .expect("supervisor open_follow_ups");
+        assert!(sup_now.0 >= pop_now.0);
+        assert_eq!(sup_open, open);
     }
 }

@@ -5816,4 +5816,147 @@ refuse "no-DB isolation: the gate did not treat the canonical path as the author
     'test database:'
 echo "ok   no-DB socket exemption isolation passed (canonical path masked, scenario unreachable)"
 
+# 42. Relocated SPAWN_GATE_PG_BIN outside /usr/* must receive
+#     --setenv LD_LIBRARY_PATH AFTER --clearenv inside bwrap for both initdb
+#     and postgres, as well as LD_LIBRARY_PATH during the host --version probe.
+reloc_dir=$work/relocated-pg-ldpath
+reloc_prefix=$reloc_dir/bundle
+reloc_fakebin=$reloc_dir/fakebin
+reloc_cache=$reloc_dir/cache
+mkdir -p \
+    "$reloc_prefix/bin" \
+    "$reloc_prefix/lib" \
+    "$reloc_prefix/root/usr/lib/x86_64-linux-gnu" \
+    "$reloc_fakebin" \
+    "$reloc_cache"
+cat >"$reloc_prefix/bin/postgres" <<RELOC_PG_EOF
+#!/bin/sh
+if [ "\${1-}" = "--version" ]; then
+    printf '%s\n' "\${LD_LIBRARY_PATH-}" >"$reloc_dir/version-ldpath.txt"
+    echo "postgres (PostgreSQL) 16.9"
+    exit 0
+fi
+exit 0
+RELOC_PG_EOF
+cat >"$reloc_prefix/bin/initdb" <<'RELOC_INITDB_EOF'
+#!/bin/sh
+exit 0
+RELOC_INITDB_EOF
+chmod +x "$reloc_prefix/bin/postgres" "$reloc_prefix/bin/initdb"
+
+cat >"$reloc_fakebin/bwrap" <<'RELOC_BWRAP_EOF'
+#!/bin/sh
+set -eu
+exec python3 -c '
+import json, os, socket, sys, time
+
+log_path = os.environ["RELOC_BWRAP_LOG"]
+argv = sys.argv[1:]
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(argv) + "\n")
+
+sock_dir = None
+i = 0
+while i < len(argv):
+    if argv[i] == "--bind" and i + 2 < len(argv) and argv[i + 2] == "/run/postgresql":
+        sock_dir = argv[i + 1]
+        i += 3
+        continue
+    i += 1
+
+if "--single" in argv:
+    sys.stdin.read()
+    sys.exit(0)
+
+if sock_dir is not None and "postgres" in argv:
+    os.chdir(sock_dir)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(".s.PGSQL.5432")
+    srv.listen(1)
+    print("database system is ready to accept connections", flush=True)
+    while True:
+        time.sleep(1)
+' "$@"
+RELOC_BWRAP_EOF
+chmod +x "$reloc_fakebin/bwrap"
+
+reloc_gate_pg=$(dirname "$gate")/gate-pg.sh
+(
+    export PATH="$reloc_fakebin:$PATH"
+    export XDG_CACHE_HOME="$reloc_cache"
+    export SPAWN_GATE_PG_BIN="$reloc_prefix/bin"
+    export RELOC_BWRAP_LOG="$reloc_dir/bwrap-calls.jsonl"
+    unset SPAWN_GATE_PG_IMAGE
+    # shellcheck source=scripts/rsi/gate-pg.sh
+    . "$reloc_gate_pg"
+    gate_pg_start "$reloc_dir/run" 1
+    gate_pg_stop
+)
+mkdir -p "$reloc_dir/usr-files" "$reloc_dir/usr-data"
+printf 'PATH=/usr/bin:/bin\nLANG=C.UTF-8\n' >"$reloc_dir/usr-files/env"
+: >"$reloc_dir/usr-files/passwd"
+: >"$reloc_dir/usr-files/group"
+(
+    export PATH="$reloc_fakebin:$PATH"
+    export RELOC_BWRAP_LOG="$reloc_dir/bwrap-usr.jsonl"
+    unset SPAWN_GATE_PG_IMAGE SPAWN_GATE_PG_BIN
+    # shellcheck source=scripts/rsi/gate-pg.sh
+    . "$reloc_gate_pg"
+    gate_pg_prefix=/usr/lib/postgresql/16
+    gate_pg_bwrap - "$reloc_dir/usr-files" "$reloc_dir/usr-data" - - initdb
+)
+
+reloc_expected_ld="$reloc_prefix/lib:$reloc_prefix/root/usr/lib/x86_64-linux-gnu:$reloc_prefix/root/usr/lib"
+expect "relocated SPAWN_GATE_PG_BIN passes LD_LIBRARY_PATH to postgres --version" \
+    "$(cat "$reloc_dir/version-ldpath.txt")" "$reloc_expected_ld"
+reloc_verify=$(python3 - "$reloc_dir/bwrap-calls.jsonl" "$reloc_dir/bwrap-usr.jsonl" "$reloc_prefix" "$reloc_expected_ld" <<'RELOC_ASSERT_EOF'
+import json, sys
+
+calls_path, usr_path, prefix, expected_ld = sys.argv[1:5]
+with open(calls_path, encoding="utf-8") as fh:
+    calls = [json.loads(line) for line in fh if line.strip()]
+if len(calls) < 3:
+    raise SystemExit(f"expected >=3 bwrap calls, got {len(calls)}")
+
+def check_call(argv, cmd_name):
+    if "--clearenv" not in argv:
+        raise SystemExit(f"{cmd_name}: missing --clearenv: {argv}")
+    clear_idx = argv.index("--clearenv")
+    cmd_idx = argv.index(cmd_name)
+    found_bind = any(
+        argv[i:i + 3] == ["--ro-bind", prefix, prefix] and i < clear_idx
+        for i in range(len(argv) - 2)
+    )
+    if not found_bind:
+        raise SystemExit(f"{cmd_name}: missing --ro-bind {prefix} before --clearenv: {argv}")
+    found_ld = any(
+        argv[i:i + 3] == ["--setenv", "LD_LIBRARY_PATH", expected_ld]
+        and clear_idx < i < cmd_idx
+        for i in range(len(argv) - 2)
+    )
+    if not found_ld:
+        raise SystemExit(
+            f"{cmd_name}: missing --setenv LD_LIBRARY_PATH={expected_ld} after --clearenv: {argv}"
+        )
+
+initdb_calls = [c for c in calls if "initdb" in c]
+pg_calls = [c for c in calls if "postgres" in c]
+if not initdb_calls or len(pg_calls) < 2:
+    raise SystemExit(f"unexpected call breakdown: initdb={len(initdb_calls)} postgres={len(pg_calls)}")
+check_call(initdb_calls[0], "initdb")
+for call in pg_calls:
+    check_call(call, "postgres")
+
+with open(usr_path, encoding="utf-8") as fh:
+    usr_calls = [json.loads(line) for line in fh if line.strip()]
+if len(usr_calls) != 1 or "LD_LIBRARY_PATH" in usr_calls[0]:
+    raise SystemExit(f"/usr/* prefix unexpectedly passed LD_LIBRARY_PATH: {usr_calls}")
+
+print("RELOCATED_PG_LD_OK")
+RELOC_ASSERT_EOF
+)
+expect "relocated SPAWN_GATE_PG_BIN passes --setenv LD_LIBRARY_PATH after --clearenv to initdb and postgres" \
+    "$reloc_verify" "RELOCATED_PG_LD_OK"
+echo "ok   relocated SPAWN_GATE_PG_BIN LD_LIBRARY_PATH bwrap regression passed"
+
 echo "gate: all cases pass"

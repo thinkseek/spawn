@@ -64,6 +64,22 @@ gate_pg=${gate_pg_image:-$gate_pg_bin}
 gate_pg_pid=""
 gate_pg_id=""
 gate_pg_kind=""
+gate_pg_prefix=""
+
+# gate_pg_ld_library_path <prefix>: colon-separated existing library
+# directories under a relocated SPAWN_GATE_PG_BIN prefix (empty when none).
+gate_pg_ld_library_path() {
+    pg_ld_out=""
+    for pg_ld_rel in lib lib64 usr/lib \
+        root/usr/lib/x86_64-linux-gnu root/usr/lib/aarch64-linux-gnu root/usr/lib \
+        root/lib/x86_64-linux-gnu root/lib/aarch64-linux-gnu root/lib; do
+        pg_ld_dir=$1/$pg_ld_rel
+        if [ -d "$pg_ld_dir" ]; then
+            pg_ld_out=${pg_ld_out:+$pg_ld_out:}$pg_ld_dir
+        fi
+    done
+    printf '%s' "$pg_ld_out"
+}
 
 # gate_pg_bwrap <root|-> <files dir> <data dir> <socket dir|-> <password
 # file|-> <command...>: a command of the image whose root is <root> (`-`: the
@@ -74,6 +90,18 @@ gate_pg_kind=""
 gate_pg_bwrap() {
     pg_root=$1 pg_files=$2 pg_data=$3 pg_sockets=$4 pg_pwfile=$5
     shift 5
+    # Prepend --setenv LD_LIBRARY_PATH right before the command so the next
+    # `set --` keeps it strictly AFTER `--clearenv`.
+    pg_ld_path=""
+    if [ "$pg_root" = - ]; then
+        case "$gate_pg_prefix/" in
+        /usr/*) ;;
+        *) pg_ld_path=$(gate_pg_ld_library_path "$gate_pg_prefix") ;;
+        esac
+    fi
+    if [ -n "$pg_ld_path" ]; then
+        set -- --setenv LD_LIBRARY_PATH "$pg_ld_path" "$@"
+    fi
     set -- --ro-bind "$pg_files/passwd" /etc/passwd --ro-bind "$pg_files/group" /etc/group \
         --dev /dev --proc /proc --bind "$pg_data" /var/lib/postgresql/data \
         --unshare-all --die-with-parent --new-session \
@@ -136,9 +164,19 @@ gate_pg_identify() {
         fi
         gate_pg_prefix=$(dirname "$gate_pg_bin")
         gate_pg_lang=${LANG:-C.UTF-8}
+        gate_pg_ld_path=""
+        case "$gate_pg_prefix/" in
+        /usr/*) ;;
+        *) gate_pg_ld_path=$(gate_pg_ld_library_path "$gate_pg_prefix") ;;
+        esac
         gate_pg_kind=programs
         gate_pg_id=$({
-            "$gate_pg_bin/postgres" --version &&
+            if [ -n "$gate_pg_ld_path" ]; then
+                LD_LIBRARY_PATH="${gate_pg_ld_path}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                    "$gate_pg_bin/postgres" --version
+            else
+                "$gate_pg_bin/postgres" --version
+            fi &&
                 sha256sum "$gate_pg_bin/postgres" "$gate_pg_bin/initdb" | cut -d' ' -f1 &&
                 echo "LANG=$gate_pg_lang"
         } | sha256sum | cut -d' ' -f1) || gate_pg_id=""

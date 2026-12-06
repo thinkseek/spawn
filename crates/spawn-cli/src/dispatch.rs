@@ -997,18 +997,17 @@ fn load_stalls(store: &PostgresStore) -> Result<stall::Stalls, String> {
         .map_err(|error| format!("stall facts: {error}"))
 }
 
-/// The records one read of the escalation lists returns, as their item
-/// builders take them; a read that fails fails the pass, as [`read_plan`]
-/// always did.
-fn records(
-    read: Result<serde_json::Value, spawn_core::port::StoreError>,
-    what: &str,
-) -> Result<Vec<serde_json::Value>, String> {
-    Ok(read
-        .map_err(|error| format!("{what}: {error}"))?
-        .as_array()
-        .cloned()
-        .unwrap_or_default())
+/// Extract one array field from the batched `dispatch_records` payload,
+/// failing the pass if a field is absent or not an array.
+fn record_list<'a>(
+    bundle: &'a serde_json::Value,
+    key: &str,
+) -> Result<&'a [serde_json::Value], String> {
+    bundle
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| format!("dispatch records: missing array `{key}`"))
 }
 
 fn now_ms() -> i64 {
@@ -1095,55 +1094,55 @@ static ORDER_LOGGED: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(
 /// final model records, and main's external moves (the main-movement alert
 /// rows only, [`digest::MAIN_NOTICE_KINDS`]).
 fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
+    let bundle = store
+        .dispatch_records()
+        .map_err(|error| format!("dispatch records: {error}"))?;
     let mut host = Vec::new();
-    host.extend(crate::disk::gate_room_escalations(&records(
-        store.gate_room_escalations(),
-        "gate room records",
+    host.extend(crate::disk::gate_room_escalations(record_list(
+        &bundle,
+        "gate_room_escalations",
     )?));
-    host.extend(digest::host_fault_escalations(&records(
-        store.gate_host_fault_escalations(),
-        "gate host fault records",
+    host.extend(digest::host_fault_escalations(record_list(
+        &bundle,
+        "gate_host_fault_escalations",
     )?));
-    host.extend(digest::base_disagrees_alerts(&records(
-        store.gate_base_disagrees_alerts(),
-        "gate base disagreement records",
+    host.extend(digest::base_disagrees_alerts(record_list(
+        &bundle,
+        "gate_base_disagrees_alerts",
     )?));
-    host.extend(digest::main_red_news(&records(
-        store.main_red_news(),
-        "red main records",
+    host.extend(digest::main_red_news(record_list(
+        &bundle,
+        "main_red_news",
     )?));
-    host.extend(digest::source_away_news(&records(
-        store.source_away_news(),
-        "source away records",
+    host.extend(digest::source_away_news(record_list(
+        &bundle,
+        "source_away_news",
     )?));
-    host.extend(digest::over_budget_escalations(&records(
-        store.over_budget_escalations(),
-        "over budget records",
+    host.extend(digest::over_budget_escalations(record_list(
+        &bundle,
+        "over_budget_escalations",
     )?));
-    host.extend(digest::objective_yields(&records(
-        store.objective_yields(),
-        "objective yield records",
+    host.extend(digest::objective_yields(record_list(
+        &bundle,
+        "objective_yields",
     )?));
-    host.extend(digest::objective_solved(&records(
-        store.objective_solved_news(),
-        "objective solved records",
+    host.extend(digest::objective_solved(record_list(
+        &bundle,
+        "objective_solved_news",
     )?));
-    host.extend(digest::objective_order(&records(
-        store.objective_backlogs(),
-        "objective backlogs",
+    host.extend(digest::objective_order(record_list(
+        &bundle,
+        "objective_backlogs",
     )?));
-    host.extend(digest::hold_expiries(&records(
-        store.hold_expiries(),
-        "source hold records",
+    host.extend(digest::hold_expiries(record_list(
+        &bundle,
+        "hold_expiries",
     )?));
-    host.extend(digest::drain_expiries(&records(
-        store.drain_expiries(),
-        "integrator drain records",
+    host.extend(digest::drain_expiries(record_list(
+        &bundle,
+        "drain_expiries",
     )?));
-    host.extend(digest::model_finals(&records(
-        store.model_finals(),
-        "final model records",
-    )?));
+    host.extend(digest::model_finals(record_list(&bundle, "model_finals")?));
     match store.alert_rows_of(&digest::MAIN_NOTICE_KINDS) {
         Ok(rows) => host.extend(digest::main_advanced_news(&rows)),
         Err(spawn_core::port::StoreError::Rejected(_)) => {}
