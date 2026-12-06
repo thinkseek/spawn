@@ -5080,61 +5080,46 @@ test("describeDirectKeyNotice words every notice in zh and en", () => {
   assert.ok(describeDirectKeyNotice(notices[4], "en").includes("Failed to fetch"));
 });
 
-test("Direct Keyboard is opt-in and its viewport is never a keyboard trap", () => {
+test("Simplified UI removes legacy Direct Keyboard / Keys drawer / manual dispatch toggles while enabling native attach", () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
   const view = read("../src/components/agents/AgentsConsoleView.tsx");
   const panel = read("../src/components/agents/AgentScreenPanel.tsx");
+  const composer = read("../src/components/agents/AgentComposerPanel.tsx");
 
-  // Off until the operator turns it on: nothing is captured on page load.
-  assert.match(view, /\[directKeyboard, setDirectKeyboard\] = useState\(false\)/);
-
-  // The handler asks the pure mapper first and returns before preventDefault
-  // for every key the mapper leaves alone (Shift+Tab among them), so the
-  // browser still moves focus; Escape turns Direct Keyboard off.
-  const handler = view.slice(
-    view.indexOf("const handleViewportKeyDown ="),
-    view.indexOf("const handleSendText ="),
-  );
-  const asked = handler.indexOf("directKeyFromEvent(");
-  const leftAlone = handler.indexOf("if (!decision) return;");
-  const prevented = handler.indexOf("ev.preventDefault()");
-  assert.ok(asked >= 0 && leftAlone > asked && prevented > leftAlone, "mapper, then bail, then capture");
-  assert.equal(handler.split("preventDefault").length - 1, 1, "one capture point, after the bail");
-  assert.ok(handler.includes("Boolean(window.getSelection()?.toString())"), "selection decides Ctrl+C");
-  assert.match(handler, /decision\.kind === "exit"\) \{\s*switchDirectKeyboard\(false\);/);
-  assert.ok(!handler.includes("actionSubmitting"), "a request in flight does not drop the key");
-  assert.ok(handler.includes("enqueueDirectKey("), "keys are queued");
-
-  // Agent switch, toggle-off and unmount all clear what is queued; toggle-off
-  // also clears it at once, without waiting for the effect.
+  // Legacy Direct-Kbd UI plumbing is removed from panel & console view.
+  for (const gone of [
+    "directKeyboard",
+    "handleViewportKeyDown",
+    "data-direct-kbd-toggle",
+    "data-direct-kbd-snapshot-hint",
+    "data-observe-mode",
+    "widthMode",
+  ]) {
+    assert.ok(!panel.includes(gone), `AgentScreenPanel removes ${gone}`);
+    assert.ok(!view.includes(gone), `AgentsConsoleView removes ${gone}`);
+  }
+  // Composer removes manual intent selector, guard switch, keys drawer, and two-click confirm.
+  for (const gone of ["IntentSelector", "GuardSwitch", "KeysDrawer", "InterruptButton", "再点一次确认中断"]) {
+    assert.ok(!composer.includes(gone), `AgentComposerPanel removes ${gone}`);
+  }
+  // Native attach is always wired in AgentScreenPanel when non-readonly and not exited.
   assert.match(
-    view,
-    /directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);\s*\},\s*\[selectedAddress, directKeyboard\],/,
+    panel,
+    /const interactiveAttach =\s*!capabilities\.terminalExited && shouldUseInteractiveAttach\(!isReadOnly, observeOnlyCarrier\);/,
   );
-  const toggle = view.slice(
-    view.indexOf("const switchDirectKeyboard ="),
-    view.indexOf("const drainDirectKeys ="),
-  );
-  assert.match(
-    toggle,
-    /if \(!on\) \{\s*directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);/,
-  );
-
-  // The viewport names its way out, to sighted and screen-reader users alike.
-  assert.ok(panel.includes("Direct Keyboard active. Press Escape or Shift+Tab to leave."));
-  assert.ok(panel.includes("id={directKeyboardHintId}"));
-  assert.match(panel, /aria-describedby=\{\s*directKeyboard && !isReadOnly \? directKeyboardHintId : undefined\s*\}/);
-  assert.ok(panel.includes("directToggleRef.current?.focus()"), "Escape hands focus to the toggle");
+  assert.match(panel, /<AgentObserveViewport[\s\S]*?interactive=\{interactiveAttach\}/);
+  // Single-click immediate interrupt and auto-routed dispatch stay wired.
+  assert.match(view, /const queueMode: AgentQueueMode = freshCaps\.terminalExited \? "queue" : "auto";/);
+  assert.match(composer, /data-composer-stop="true"/);
 });
 
-test("Direct Keyboard never builds send_text, shares the composer's chain, and keeps its notices to itself", () => {
+test("AgentsConsoleView shares one serialized action chain and enforces epoch guards across queue and screen actions", () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
   const runtime = read("../src/agentRuntime.ts");
   const view = read("../src/components/agents/AgentsConsoleView.tsx");
   const panel = read("../src/components/agents/AgentScreenPanel.tsx");
 
-  // No path from a keystroke to SendText: neither the pure mapper and drain
-  // nor the view's Direct Keyboard code can build one.
+  // Pure direct-key runtime helpers never build send_text.
   const directKeyRuntime = runtime.slice(
     runtime.indexOf("// Direct Keyboard: keydown"),
     runtime.indexOf("// Styled-VT ANSI SGR Tokenizer"),
@@ -5143,16 +5128,8 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
   for (const forbidden of ["buildSendTextAction", 'action: "send_text"', 'kind: "send_text"', '"\\n"']) {
     assert.ok(!directKeyRuntime.includes(forbidden), `runtime: ${forbidden}`);
   }
-  const directKeyView = view.slice(
-    view.indexOf("// Direct Keyboard type-ahead."),
-    view.indexOf("const handleSendText ="),
-  );
-  assert.ok(directKeyView.includes("const handleViewportKeyDown ="));
-  for (const forbidden of ["buildSendTextAction", "send_text", "setActionState"]) {
-    assert.ok(!directKeyView.includes(forbidden), `view: ${forbidden}`);
-  }
 
-  // One chain for the view; composer actions and key batches are links of it,
+  // One chain for the view; choice clicks and single-click interrupts are links of it,
   // each with its reload inside the link.
   assert.equal(view.split("createActionChain").length - 1, 2, "imported once, created once");
   assert.match(view, /const \[serialized\] = useState\(createActionChain\);/);
@@ -5161,45 +5138,16 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
     /\(\) => \(\{ serialized, post: postAction, refresh: refreshAfterAction \}\)/,
   );
   assert.match(view, /dispatchSerializedAction\(\s*actionPorts,\s*targetAddress,\s*\(\) => \{/);
-  assert.match(view, /drainDirectKeyQueue\(\{\s*\.\.\.actionPorts,/);
   assert.ok(!view.includes("actionTailRef"), "no second, private chain");
 
-  // A batch is wanted only while the view is committed, Direct Keyboard is
-  // on, the terminal screen is in the document and its terminal is still the
-  // selected one.
-  assert.match(
-    view,
-    /captureTarget: \(\) =>\s*mountedRef\.current &&\s*directKeyboardRef\.current &&\s*viewportRef\.current\?\.isConnected\s*\? selectedRef\.current\s*: null,/,
-  );
-  // Each of those is taken back in the commit that ends it, never in a passive
-  // cleanup after it: the mounted flag and the queue in layout cleanups, the
-  // screen element by its ref (test/agentsConsoleRendered.test.ts runs it).
   assert.match(
     view,
     /useLayoutEffect\(\(\) => \{\s*mountedRef\.current = true;\s*return \(\) => \{\s*mountedRef\.current = false;\s*\};\s*\}, \[\]\);/,
   );
   assert.match(
-    view,
-    /useLayoutEffect\(\s*\(\) => \(\) => \{\s*directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);\s*\},\s*\[selectedAddress, directKeyboard\],\s*\);/,
-  );
-  assert.match(
-    view,
-    /const attachViewport = useCallback\(\(node: HTMLDivElement \| null\) => \{\s*viewportRef\.current = node;\s*if \(node === null\) \{\s*directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);/,
-  );
-  assert.match(view, /viewportRef=\{attachViewport\}/);
-  // R2 P1-1/P1-2: the callback ref now owns the guarded SNAPSHOT group,
-  // which is the active screen in Direct Keyboard mode (the xterm layer is
-  // unmounted then). The group carries the R2 observability hook and gets
-  // tabIndex 0 exactly in direct-kbd mode.
-  assert.match(
     panel,
-    /ref=\{attachViewport\}\s+data-screen-snapshot=""\s+role="group"/,
+    /data-screen-snapshot=""\s+role="group"/,
   );
-  assert.match(panel, /tabIndex=\{directKeyboard && !isReadOnly \? 0 : -1\}/);
-  assert.match(panel, /data-direct-kbd-snapshot-hint=""[\s\S]*?直接键盘使用校验快照[\s\S]*?Direct kbd uses guarded snapshot/);
-  // The R2 hint is the exact bilingual contract the E2E J-UI-09 asserts.
-  assert.ok(panel.includes("直接键盘使用校验快照"));
-  assert.ok(panel.includes("Direct kbd uses guarded snapshot"));
   // A selection ends in the commit that changes it: a layout cleanup counts it.
   assert.match(
     view,
@@ -5214,19 +5162,14 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
   const post = view.slice(view.indexOf("const postAction ="), view.indexOf("const refreshAfterAction ="));
   assert.match(post, /\} catch \(cause\) \{[\s\S]*throw cause;\s*\}/);
   // An answered action marks the held snapshot as older than itself, in
-  // whichever selection its answer arrives. The answer is shown only in the
-  // selection the action was sent in: the epoch read before the request, not
-  // the address, which is the same again after t1 -> t2 -> t1.
+  // whichever selection its answer arrives.
   assert.match(post, /const epoch = selectionEpochRef\.current;[\s\S]*await postGlobalAgentAction\(targetAddress, action\);/);
   assert.match(post, /markAnswered\(targetAddress\);\s*if \(selectionEpochRef\.current !== epoch\) \{\s*settleUnshown\(\{ kind: "idle" \}\);\s*return res\.ok;/);
   assert.match(
     view,
     /const markAnswered = useCallback\(\(address: string\) => \{\s*answeredSeqRef\.current\.set\(address, snapshotFetchSeqRef\.current\);/,
   );
-  // So does every queue request that can deliver at once, and each binds its
-  // guard the way an action does: when it leaves, not at the last render.
-  // A dispatch the server took has spent its idempotency key, and that too is
-  // true in whichever selection the answer arrives: it is said first.
+  // So does every queue request that can deliver at once, and each binds when it leaves.
   for (const [handler, request, first] of [
     ["handleQueueDispatch", "postGlobalAgentQueueDispatch(targetAddress, built.request)", "if (res.ok) retireQueueKey(leaving);"],
     ["handleQueueDrain", "postGlobalAgentQueueDrain(targetAddress, req)", ""],
@@ -5254,10 +5197,7 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
     /const touched = queueAnswerTouchedTerminal\(res\);\s*if \(touched\) markAnswered\(targetAddress\);\s*if \(selectionEpochRef\.current === epoch\) return true;/,
   );
 
-  // No answer for a selected terminal is shown by its address alone. A screen,
-  // a queue or an event list lands in the selection that fetched it; every
-  // other request reads the epoch right before it is sent, and asks for it
-  // right after its answer.
+  // No answer for a selected terminal is shown by its address alone.
   for (const loader of ["refreshSnapshotOnce", "refreshEventsOnce", "refreshQueueOnce"]) {
     const body = view.slice(view.indexOf(`const ${loader} = useCallback(`));
     assert.match(
@@ -5270,21 +5210,9 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
   assert.ok(handlersEnd > 0, "the handlers end where the render values begin");
   const handlers = view.slice(view.indexOf("const handleQueueDispatch ="), handlersEnd);
   const answered = [...handlers.matchAll(/const epoch = selectionEpochRef\.current;\s*const res = await [^;]+;\s*(?:if \(res\.ok\) retireQueueKey\(leaving\);\s*)?if \((?:selectionEpochRef\.current !== epoch|!deliveryAnswerIsShown\(targetAddress, epoch, res\))\) return;/g)];
-  // Wave 3 retired the raw item inspector and the manual ledger sync; the
-  // seven queue requests left are each checked here.
   assert.equal(answered.length, 7, "dispatch, drain, edit, cancel, reorder, promote, requeue");
   assert.equal(handlers.split("await ").length - 1, 7, "and those are all the requests the handlers make");
   assert.ok(!/selectedRef\.current !== targetAddress\) return;/.test(view), "none asks for the address alone");
-
-  // Notices have their own state, shown as a polite live region.
-  assert.match(view, /\[directKeyNotice, setDirectKeyNotice\] = useState</);
-  assert.ok(directKeyView.includes('notice: { kind: "queue_full" }'));
-  assert.ok(directKeyView.includes('notice: { kind: "unsupported_key", key: decision.key }'));
-  assert.ok(directKeyView.includes('notice: { kind: "stopped", stop, dropped }'));
-  assert.match(panel, /directKeyNotice !== null && \(\s*<span\s*role="status"\s*aria-live="polite"/);
-  assert.ok(panel.includes('directKeyboardSupport === "interrupt_only"'));
-  assert.ok(panel.includes('directKeyboardSupport === "stale_guard"'));
-  assert.ok(panel.includes("only Ctrl+C (interrupt) works"));
 });
 
 // ===========================================================================

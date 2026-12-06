@@ -4,106 +4,16 @@ import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 
 import { armHint, clickArms, keyHint, panelKey } from "../keys";
 import type { KeyName } from "../keys";
-import type { Locale } from "../i18n";
 import {
-  DARK_SEGMENTED_ACTIVE,
-  DARK_SEGMENTED_INACTIVE,
-  DARK_SEGMENTED_ITEM,
-  DARK_SEGMENTED_SHELL,
   DARK_TOOLBAR_HEIGHT,
   FIT_FONT_MAX_PX,
   MONO_CHAR_ADVANCE_RATIO,
-  WIDTH_MODES,
   estimateTextCols,
   fitScreenFontSize,
   measureCharAdvanceRatio,
   measureContentWidthPx,
-  nextRadioValue,
-  type ObserveWidthMode,
 } from "./agents/agentConsoleHelpers";
-import { FOCUS_RING, cx, tr, useLocale } from "./ui";
-
-/** Shared presentation-width segmented toggle (`适应 / 1:1`). */
-export function WidthModeToggle({
-  value,
-  onChange,
-  locale,
-}: {
-  value: ObserveWidthMode;
-  onChange: (next: ObserveWidthMode) => void;
-  locale: Locale;
-}) {
-  const buttonRefs = useRef<Record<ObserveWidthMode, HTMLButtonElement | null>>({
-    fit: null,
-    "one-to-one": null,
-  });
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const next = nextRadioValue(WIDTH_MODES, value, event.key);
-    if (next === null) return;
-    event.preventDefault();
-    onChange(next);
-    buttonRefs.current[next]?.focus();
-  };
-
-  return (
-    <div
-      role="radiogroup"
-      aria-label={tr(locale, "屏幕宽度模式", "Screen width mode")}
-      onKeyDown={handleKeyDown}
-      className={DARK_SEGMENTED_SHELL}
-    >
-      <button
-        ref={(node) => {
-          buttonRefs.current.fit = node;
-        }}
-        type="button"
-        role="radio"
-        data-radio-value="fit"
-        aria-checked={value === "fit"}
-        tabIndex={value === "fit" ? 0 : -1}
-        onClick={() => onChange("fit")}
-        title={tr(
-          locale,
-          "适应宽度：在 9.5–12px 间自动选择字号，让最宽的一行完整显示；仍放不下时可横向滚动",
-          "Fit width: choose a font size between 9.5–12px so the widest line stays intact; scroll horizontally if it still does not fit",
-        )}
-        className={cx(
-          DARK_SEGMENTED_ITEM,
-          "px-1.5 sm:px-2",
-          value === "fit" ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
-          FOCUS_RING,
-        )}
-      >
-        {tr(locale, "适应", "Fit")}
-      </button>
-      <button
-        ref={(node) => {
-          buttonRefs.current["one-to-one"] = node;
-        }}
-        type="button"
-        role="radio"
-        data-radio-value="one-to-one"
-        aria-checked={value === "one-to-one"}
-        tabIndex={value === "one-to-one" ? 0 : -1}
-        onClick={() => onChange("one-to-one")}
-        title={tr(
-          locale,
-          "1:1：固定 12px 原始字号，按终端列数横向滚动查看",
-          "1:1: fixed 12px native size; scroll horizontally across the terminal columns",
-        )}
-        className={cx(
-          DARK_SEGMENTED_ITEM,
-          "px-1.5 sm:px-2",
-          value === "one-to-one" ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
-          FOCUS_RING,
-        )}
-      >
-        1:1
-      </button>
-    </div>
-  );
-}
+import { cx, tr, useLocale } from "./ui";
 
 /** Light emphasis for agent screen-reader transcripts. */
 function lineClass(line: string): string {
@@ -189,7 +99,7 @@ interface TerminalPanelProps {
   panel?: { id: string; labelledBy: string };
   /** Short identifier shown beside the title, e.g. the Herdr terminal name. */
   tag?: string | null;
-  /** Optional controls placed beside the width-mode toggle in the header. */
+  /** Optional controls placed in the right side of the header. */
   controls?: ReactNode;
   /** Right side of the header: freshness, live badge. */
   status?: ReactNode;
@@ -197,9 +107,6 @@ interface TerminalPanelProps {
   /** Shown instead of the body while `text` is empty. */
   placeholder: string;
   className?: string;
-  /** Presentation width mode ("fit" scales 9.5–12px to viewport; "one-to-one" pins 12px). */
-  widthMode?: ObserveWidthMode;
-  onWidthModeChange?: (mode: ObserveWidthMode) => void;
   /** Optional terminal column count hint when known from discovery/snapshot metadata. */
   colsHint?: number | null;
   /** Optional overlay (such as `.agent-observe-layer`) rendered inside the terminal body. */
@@ -244,8 +151,6 @@ export function TerminalPanel({
   text,
   placeholder,
   className,
-  widthMode,
-  onWidthModeChange,
   colsHint = null,
   liveLayer,
   footer,
@@ -257,9 +162,6 @@ export function TerminalPanel({
   const [following, setFollowing] = useState(true);
   const [focused, setFocused] = useState(false);
   const [armed, setArmed] = useState(false);
-  const [internalWidthMode, setInternalWidthMode] = useState<ObserveWidthMode>("fit");
-  const effectiveWidthMode = widthMode ?? internalWidthMode;
-  const handleWidthModeChange = onWidthModeChange ?? setInternalWidthMode;
   const [contentWidthPx, setContentWidthPx] = useState<number | null>(null);
   const charAdvanceRatioRef = useRef<number>(MONO_CHAR_ADVANCE_RATIO);
 
@@ -289,7 +191,7 @@ export function TerminalPanel({
       ? colsHint
       : estimateTextCols(text);
   const fontSizePx =
-    effectiveWidthMode === "fit" && contentWidthPx !== null
+    contentWidthPx !== null
       ? fitScreenFontSize(contentWidthPx, displayCols, charAdvanceRatioRef.current)
       : FIT_FONT_MAX_PX;
 
@@ -365,14 +267,11 @@ export function TerminalPanel({
           )}
           {status}
         </div>
-        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 sm:gap-2">
-          {controls}
-          <WidthModeToggle
-            value={effectiveWidthMode}
-            onChange={handleWidthModeChange}
-            locale={locale}
-          />
-        </div>
+        {controls && (
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 sm:gap-2">
+            {controls}
+          </div>
+        )}
       </header>
 
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">

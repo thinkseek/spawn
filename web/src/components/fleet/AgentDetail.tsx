@@ -33,7 +33,6 @@ import {
   DARK_TOOLBAR_HEIGHT,
   isObserveOnlyTerminal,
   shouldUseInteractiveAttach,
-  type ObserveWidthMode,
 } from "../agents/agentConsoleHelpers";
 import { AgentObserveViewport } from "../agents/AgentObserveViewport";
 import { QuickKeyBar } from "../agents/QuickKeyBar";
@@ -965,7 +964,6 @@ type ScreenView = "live" | "judged";
 
 export interface StreamScopeState {
   scopeKey: string;
-  preferLive: boolean;
   attach: AttachConnectionState;
   attachmentId: number;
 }
@@ -973,7 +971,6 @@ export interface StreamScopeState {
 export function makeInitialStreamScope(scopeKey: string, attachmentId = 1): StreamScopeState {
   return {
     scopeKey,
-    preferLive: true,
     attach: IDLE_ATTACH_STATE,
     attachmentId,
   };
@@ -989,7 +986,6 @@ export function retryStreamScope(curr: StreamScopeState, scopeKey: string): Stre
   const base = syncStreamScope(curr, scopeKey);
   return {
     scopeKey,
-    preferLive: true,
     attach: {
       kind: "connecting",
       reason: "connecting",
@@ -1104,7 +1100,6 @@ function AgentScreen({
     matchedTerminal !== null &&
     shouldUseInteractiveAttach(operatorCanMutate, observeOnlyTerminal);
 
-  const [widthMode, setWidthMode] = useState<ObserveWidthMode>("fit");
   const scopeKey = `${sessionId}\0${liveAddress ?? ""}`;
   const [streamView, setStreamView] = useState<StreamScopeState>(() =>
     makeInitialStreamScope(scopeKey),
@@ -1117,7 +1112,6 @@ function AgentScreen({
     setStreamView((curr) => syncStreamScope(curr, scopeKey));
   }
   const effectiveStreamView = syncStreamScope(streamView, scopeKey);
-  const preferLiveStream = effectiveStreamView.preferLive;
   const attachState = effectiveStreamView.attach;
   const activeAttachmentId = effectiveStreamView.attachmentId;
 
@@ -1135,7 +1129,7 @@ function AgentScreen({
 
   const data = pane.data;
   const live = view === "live";
-  const streamRequested = live && liveAddress !== null && preferLiveStream;
+  const streamRequested = live && liveAddress !== null;
   const streamMountPhase =
     attachState.kind === "idle" ||
     attachState.kind === "connecting" ||
@@ -1206,8 +1200,6 @@ function AgentScreen({
       className={compact ? "h-32" : "h-[30rem]"}
       title={<span className="sr-only">{tr(locale, "屏幕", "Screen")}</span>}
       tag={liveAddress ?? data?.terminal ?? null}
-      widthMode={widthMode}
-      onWidthModeChange={setWidthMode}
       colsHint={live ? (matchedTerminal?.cols ?? null) : null}
       tabs={
         <div
@@ -1253,65 +1245,7 @@ function AgentScreen({
               <SquareTerminal size={12} aria-hidden="true" />
               {tr(locale, "交互全屏", "Interactive Terminal")}
             </a>
-            <div className={DARK_SEGMENTED_SHELL}>
-              <button
-                type="button"
-                data-detail-observe-mode="live"
-                aria-pressed={preferLiveStream}
-                onClick={() => {
-                  if (attachState.kind === "fallback") {
-                    handleRetryStream();
-                  } else {
-                    setStreamView((curr) => {
-                      const base = syncStreamScope(curr, scopeKey);
-                      return base.preferLive
-                        ? base
-                        : {
-                            scopeKey,
-                            preferLive: true,
-                            attach: IDLE_ATTACH_STATE,
-                            attachmentId: base.attachmentId + 1,
-                          };
-                    });
-                  }
-                }}
-                className={cx(
-                  DARK_SEGMENTED_ITEM,
-                  "px-1.5 sm:px-2",
-                  preferLiveStream ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
-                  FOCUS_RING,
-                )}
-              >
-                {tr(locale, "实时", "Live")}
-              </button>
-              <button
-                type="button"
-                data-detail-observe-mode="snapshot"
-                aria-pressed={!preferLiveStream}
-                onClick={() => {
-                  setStreamView((curr) => {
-                    const base = syncStreamScope(curr, scopeKey);
-                    return !base.preferLive
-                      ? base
-                      : {
-                          scopeKey,
-                          preferLive: false,
-                          attach: IDLE_ATTACH_STATE,
-                          attachmentId: base.attachmentId + 1,
-                        };
-                  });
-                }}
-                className={cx(
-                  DARK_SEGMENTED_ITEM,
-                  "px-1.5 sm:px-2",
-                  !preferLiveStream ? DARK_SEGMENTED_ACTIVE : DARK_SEGMENTED_INACTIVE,
-                  FOCUS_RING,
-                )}
-              >
-                {tr(locale, "快照", "Snapshot")}
-              </button>
-            </div>
-            {preferLiveStream && attachState.kind === "fallback" && attachState.canRetry && (
+            {attachState.kind === "fallback" && attachState.canRetry && (
               <button
                 type="button"
                 data-detail-attach-retry=""
@@ -1341,7 +1275,6 @@ function AgentScreen({
             <AgentObserveViewport
               key={`${liveAddress}:${activeAttachmentId}`}
               address={liveAddress}
-              widthMode={widthMode}
               interactive={interactiveAttach}
               controllerRef={terminalControllerRef}
               onStateChange={(next) =>

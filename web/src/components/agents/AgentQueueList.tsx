@@ -30,8 +30,6 @@ export interface AgentQueueListProps {
   locale: Locale;
   isReadOnly: boolean;
   capabilities: ActionCapabilities;
-  /** Deliveries from the queue (send next, promote) carry the screen check. */
-  screenCheck: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   includeClosed: boolean;
@@ -64,7 +62,6 @@ export function AgentQueueList({
   locale,
   isReadOnly,
   capabilities,
-  screenCheck,
   open,
   onOpenChange,
   includeClosed,
@@ -87,11 +84,6 @@ export function AgentQueueList({
   onPromote,
   onCancelItem,
 }: AgentQueueListProps) {
-  // The screen check is on and there is no guard to send (a plain-text
-  // screen, a guard from before an answered action): what would deliver
-  // under it is disabled and says why, never sent unchecked in its place.
-  const withheldGuardMessage =
-    screenCheck && !capabilities.guarded.allowed ? capabilities.guarded.message : null;
   const waiting = queueData?.queued_count ?? 0;
   const failed =
     scopedQueueState.kind === "forbidden_external" ||
@@ -138,14 +130,9 @@ export function AgentQueueList({
           {!isReadOnly && waiting > 0 && (
             <button
               type="button"
-              disabled={
-                queueSubmitting || capabilities.terminalExited || withheldGuardMessage !== null
-              }
+              disabled={queueSubmitting || capabilities.terminalExited}
               onClick={onDrain}
-              title={
-                withheldGuardMessage ??
-                tr(locale, "把排在最前的一条立即送达", "Deliver the first waiting item now")
-              }
+              title={tr(locale, "把排在最前的一条立即送达", "Deliver the first waiting item now")}
               className={cx(SMALL_BUTTON, "bg-inset font-medium shadow-hairline", FOCUS_RING)}
             >
               <Play size={11} />
@@ -188,7 +175,6 @@ export function AgentQueueList({
                       locale={locale}
                       isReadOnly={isReadOnly}
                       capabilities={capabilities}
-                      withheldGuardMessage={withheldGuardMessage}
                       queueSubmitting={queueSubmitting}
                       queueNowMs={queueNowMs}
                       editing={!isReadOnly && editingItemId === item.id && item.status === "queued"}
@@ -221,7 +207,6 @@ function QueueRow({
   locale,
   isReadOnly,
   capabilities,
-  withheldGuardMessage,
   queueSubmitting,
   queueNowMs,
   editing,
@@ -242,7 +227,6 @@ function QueueRow({
   locale: Locale;
   isReadOnly: boolean;
   capabilities: ActionCapabilities;
-  withheldGuardMessage: string | null;
   queueSubmitting: boolean;
   queueNowMs: number;
   editing: boolean;
@@ -395,13 +379,13 @@ function QueueRow({
               </button>
               <button
                 type="button"
-                disabled={queueSubmitting || capabilities.terminalExited || withheldGuardMessage !== null}
+                disabled={queueSubmitting || capabilities.terminalExited}
                 onClick={() => onPromote(item.id)}
-                title={withheldGuardMessage ?? tr(locale, "插到最前并立即送达", "Move to the front and deliver now")}
+                title={tr(locale, "插到最前并立即送达", "Move to the front and deliver now")}
                 className={cx(SMALL_BUTTON, "font-medium", FOCUS_RING)}
               >
                 <Play size={11} />
-                {tr(locale, "插队直发", "Send now")}
+                {tr(locale, "立即发送", "Send now")}
               </button>
               <button
                 type="button"

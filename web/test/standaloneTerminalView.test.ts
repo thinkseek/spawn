@@ -135,12 +135,18 @@ function renderStandalone(role: { kind: "operator" } | { kind: "viewer"; expires
 // Rendered contract: operator + controllable tmux carrier -> native bar.
 // ---------------------------------------------------------------------------
 
-test("operator standalone render upgrades the controllable terminal to the native quick-key bar", () => {
+test("operator standalone render upgrades the controllable terminal to the native quick-key bar without header clutter", () => {
   const html = renderStandalone({ kind: "operator" });
 
-  // Mode badge reports interactive to CDP/E2E hooks and the user.
-  assert.match(html, /data-attach-mode="interactive"/, "header badge must mark the session interactive");
-  assert.ok(html.includes("实时交互"), "interactive badge label (zh) rendered");
+  // Redundant "实时交互" badge is hidden in default interactive mode; live status dot shows instead.
+  assert.ok(!html.includes('data-attach-mode="interactive"'), "default interactive mode omits redundant mode badge");
+  assert.ok(!html.includes("实时交互"), "redundant 实时交互 badge text omitted");
+  assert.match(html, /class="agent-observe-dot"[^>]*data-attach-dot=/, "compact live dot rendered in header");
+
+  // Removed mode/width toggles & retry clutter are absent in connecting/live states.
+  for (const removed of [">实时流<", ">重连<", "快照模式", "屏幕宽度模式", "切到快照", "原生交互", "Native interactive"]) {
+    assert.ok(!html.includes(removed), `rendered HTML omits ${removed}`);
+  }
 
   // The compact quick-key bar replaces the big locked composer.
   assert.match(html, /data-quick-key-bar=""/, "quick-key bar container rendered");
@@ -151,19 +157,14 @@ test("operator standalone render upgrades the controllable terminal to the nativ
       `quick-key button ${id} rendered`,
     );
   }
-  // The language-neutral key caps are visible button labels; the bar's
-  // live-state hint is localized to zh.
   for (const label of ["Ctrl+C", "Esc", "Tab", "↑", "↓", "Enter"]) {
     assert.ok(html.includes(`>${label}<`), `quick-key cap ${label} rendered as button text`);
   }
-  assert.ok(html.includes("原生交互"), "the bar's native-interactive hint renders in zh");
 
-  // The Owner-reported lock prompt and its disabled gray input are gone from
-  // the live operator tree (the fallback composer only mounts after the user
-  // explicitly switches to Snapshot mode).
+  // The Owner-reported lock prompt and its disabled gray input are gone.
   assert.ok(
     !html.includes("实时查看模式下已锁定盲输"),
-    "the locked blind-input copy must not render for a controllable operator terminal",
+    "the locked blind-input copy must not render",
   );
   assert.ok(!/placeholder="[^"]*已锁定盲输/.test(html), "no disabled locked-input placeholder");
   assert.ok(!html.includes("data-readonly-footer"), "operator must not get the read-only footer");
@@ -190,12 +191,11 @@ test("viewer standalone render keeps the explicit read-only footer and observe b
   );
 });
 
-test("shared QuickKeyBar wires buttons to the controller input path; Standalone uses it and keeps the lock copy only in the snapshot fallback", () => {
+test("shared QuickKeyBar wires buttons to the controller input path; Standalone removes lock copy and unifies Send/Stop fallback", () => {
   const source = readFileSync(
     new URL("../src/components/agents/StandaloneTerminalView.tsx", import.meta.url),
     "utf8",
   );
-  // The bar implementation is shared with the Fleet/Home AgentDetail panel.
   const barSource = readFileSync(
     new URL("../src/components/agents/QuickKeyBar.tsx", import.meta.url),
     "utf8",
@@ -206,9 +206,9 @@ test("shared QuickKeyBar wires buttons to the controller input path; Standalone 
     /onClick=\{\(\) => controllerRef\.current\?\.sendInput\(key\.data\)\}/.test(barSource),
     "QuickKeyBar onClick calls controllerRef.sendInput(key.data)",
   );
+  assert.ok(!barSource.includes("原生交互"), "QuickKeyBar removes verbose desktop status text");
   // The bar is disabled unless the attach state is live (the `live` prop).
   assert.ok(/disabled=\{!live\}/.test(barSource), "quick-key buttons disable until live");
-  // All six prescribed chords come from the shared key table.
   for (const id of ["ctrl-c", "esc", "tab", "up", "down", "enter"]) {
     assert.ok(
       new RegExp(`id: "${id}"`).test(
@@ -234,13 +234,24 @@ test("shared QuickKeyBar wires buttons to the controller input path; Standalone 
     /<AgentObserveViewport[\s\S]*?interactive=\{interactiveCapable\}[\s\S]*?controllerRef=\{attachControllerRef\}/.test(source),
     "viewport gets interactive flag and the shared controller ref",
   );
-  // The legacy lock copy survives ONLY inside the manual snapshot composer
-  // placeholder (reachable via the header Snapshot toggle), not as the live
-  // default for controllable terminals.
-  const lockOccurrences = source.split("实时查看模式下已锁定盲输").length - 1;
-  assert.equal(lockOccurrences, 1, "lock copy exists exactly once (snapshot fallback placeholder)");
-  assert.ok(
-    /placeholder=\{\s*effectiveLive\s*\?\s*tr\(locale,\s*"实时查看模式下已锁定盲输；切到「快照模式」发送"/.test(source),
-    "lock copy is the effectiveLive placeholder of the fallback composer",
+  // Legacy snapshot/width/lock controls are completely gone from StandaloneTerminalView.
+  for (const removed of [
+    "实时查看模式下已锁定盲输",
+    "切到快照模式",
+    "切到快照输入",
+    "快照模式",
+    "setObserveLive",
+    "setWidthMode",
+    "widthMode=",
+  ]) {
+    assert.ok(!source.includes(removed), `StandaloneTerminalView omits ${removed}`);
+  }
+  // Retry is gated strictly on fallback && canRetry.
+  assert.match(
+    source,
+    /liveStreamAllowed && attachState\.kind === "fallback" && attachState\.canRetry/,
+    "Retry button renders strictly on fallback && canRetry",
   );
+  // Fallback form unifies Send/Stop state via data-composer-stop.
+  assert.match(source, /data-composer-stop="true"/, "fallback bar unifies Stop button state");
 });

@@ -545,12 +545,8 @@ export interface AttachScopeInput {
   scopeAddress: string;
   /** Address selected in the console (drives route + snapshot poll). */
   selectedAddress: string | null;
-  /** Panel mode: live xterm layer vs guarded snapshot underlay. */
-  viewMode: "live" | "snapshot";
   /** Responsive visibility gate: desktop wide viewport, or mobile detail open. */
   observeVisible: boolean;
-  /** Direct-keyboard guarded snapshot owns the screen. */
-  directKeyboard: boolean;
   /** Latest controller state for the scoped viewport. */
   state: AttachConnectionState;
 }
@@ -559,9 +555,8 @@ export interface AttachScopeInput {
  * Derive the EFFECTIVE attach state the panel renders and reports upward.
  * The controller state belongs to a scoped viewport keyed by
  * `${scopeAddress}:${generation}`. While the scope does not match the
- * selection, the user is in Snapshot mode, the pane is hidden (mobile list
- * with no detail), or Direct Keyboard owns the screen, the live layer is not
- * mounted and the effective state is the idle sentinel. This single
+ * selection or the pane is hidden (mobile list with no detail), the live layer
+ * is not mounted and the effective state is the idle sentinel. This single
  * derivation drives both the compact notice strip and the parent's poll
  * cadence/live callback, so the 5000 ms live poll runs only while a live
  * viewport is actually on screen.
@@ -569,9 +564,7 @@ export interface AttachScopeInput {
 export function effectiveAttachState(input: AttachScopeInput): AttachConnectionState {
   const open =
     input.scopeAddress === input.selectedAddress &&
-    input.viewMode === "live" &&
-    input.observeVisible &&
-    !input.directKeyboard;
+    input.observeVisible;
   return open ? input.state : IDLE_ATTACH_STATE;
 }
 
@@ -1335,7 +1328,6 @@ export function terminalMachine(address: string): string | null {
 export interface AttachDiagnostic {
   readonly headline: string;
   readonly hint: string;
-  readonly suggestSnapshot: boolean;
   readonly rawDetail: string | null;
 }
 
@@ -1405,63 +1397,56 @@ export function diagnoseAttachFailure(
   const bridgeHint = machine
     ? tr(
         locale,
-        `目标终端位于远程节点 ${machine}：需要控制面与节点端同时开启终端桥接通道；请确认两者在线且已更新版本，或先切到「快照」查看屏幕。`,
-        `Target terminal is on remote node ${machine}: both the control plane and node terminal bridge must be connected and upgraded. Verify connectivity or switch to Snapshot.`,
+        `目标终端位于远程节点 ${machine}：需要控制面与节点端同时开启终端桥接通道；请确认两者在线且已更新版本，或尝试重试 / 在新标签页打开。`,
+        `Target terminal is on remote node ${machine}: both the control plane and node terminal bridge must be connected and upgraded. Verify connectivity, retry, or open in a new tab.`,
       )
     : tr(
         locale,
-        "本地控制面/终端代理尚未建立实时流，可先切到「快照」查看当前输出并稍后重试。",
-        "The local terminal daemon did not accept the live stream yet; switch to Snapshot or retry shortly.",
+        "本地控制面/终端代理尚未建立实时流，可点击重试或刷新页面后再试。",
+        "The local terminal daemon has not accepted the live stream yet; retry or refresh the page.",
       );
 
   switch (state.reason) {
     case "terminal_exited":
       return {
         headline: tr(locale, "终端进程已退出，已保留最后画面", "Terminal process exited; snapshot preserved"),
-        hint: tr(locale, "终端会话已结束，无法建立实时交互流，可在下方查看保留快照或事件记录。", "The session has ended so live streaming is closed. Review the preserved snapshot or events below."),
-        suggestSnapshot: true,
+        hint: tr(locale, "终端会话已结束，可在下方查看保留画面与事件记录。", "The session has ended. Review the preserved screen or events below."),
         rawDetail,
       };
     case "ticket_not_found":
       return {
         headline: tr(locale, "终端不存在或已释放（404）", "Terminal not found or released (404)"),
-        hint: tr(locale, "可能尚未创建实时入口或刚刚退出；刷新终端列表后再试，或切到「快照」排查。", "The terminal endpoint may not exist or already exited. Refresh the terminal list or check Snapshot."),
-        suggestSnapshot: true,
+        hint: tr(locale, "可能尚未创建实时入口或刚刚退出；请刷新终端列表后再试。", "The terminal endpoint may not exist or already exited. Refresh the terminal list and retry."),
         rawDetail,
       };
     case "ticket_unauthorized":
       return {
         headline: tr(locale, "登录凭据已失效（401）", "Session unauthorized (401)"),
         hint: tr(locale, "请重新验证访问令牌或刷新页面后再试。", "Re-verify your access token or refresh the page before retrying."),
-        suggestSnapshot: false,
         rawDetail,
       };
     case "ticket_forbidden":
       return {
         headline: tr(locale, "当前凭据无权接入此终端（403）", "Forbidden to attach to this terminal (403)"),
         hint: tr(locale, "只读或外部受限凭据不能建立终端实时流，请使用有权限的设备令牌。", "Read-only or restricted tokens cannot attach to this terminal. Use an operator device token."),
-        suggestSnapshot: false,
         rawDetail,
       };
     case "ticket_bad_request":
       return {
         headline: tr(locale, "终端地址无效（400）", "Invalid terminal address (400)"),
         hint: tr(locale, "请检查 URL 中的终端地址格式，并从侧栏重新选择终端。", "Verify the terminal address in the route and reselect from the sidebar."),
-        suggestSnapshot: false,
         rawDetail,
       };
     case "ticket_rate_limited":
       return {
         headline: tr(locale, "实时连接过于频繁（429）", "Too many attach requests (429)"),
         hint: tr(locale, "服务端正在限流，稍候几秒后会自动或手动重连。", "The server rate-limited attach tickets. Wait a moment and retry."),
-        suggestSnapshot: true,
         rawDetail,
       };
     case "ticket_unavailable":
       return {
         headline: tr(locale, "终端实时桥接暂不可用（503）", "Live terminal bridge unavailable (503)"),
         hint: bridgeHint,
-        suggestSnapshot: true,
         rawDetail,
       };
     case "ticket_server_error":
@@ -1470,14 +1455,12 @@ export function diagnoseAttachFailure(
       return {
         headline: tr(locale, "实时网关通信异常（502 / 5xx）", "Live attach gateway error (502 / 5xx)"),
         hint: bridgeHint,
-        suggestSnapshot: true,
         rawDetail,
       };
     case "retries_exhausted":
       return {
         headline: tr(locale, `连续 ${state.maxAttempts} 次自动重连失败`, `Auto-reconnect failed after ${state.maxAttempts} attempts`),
         hint: bridgeHint,
-        suggestSnapshot: true,
         rawDetail,
       };
     case "network_error":
@@ -1486,23 +1469,20 @@ export function diagnoseAttachFailure(
       return {
         headline: tr(locale, "实时 WebSocket 链路中断（1006 / 网络异常）", "Live WebSocket connection dropped (1006 / network)"),
         hint: bridgeHint,
-        suggestSnapshot: true,
         rawDetail,
       };
     case "drain":
     case "service_restart":
       return {
         headline: tr(locale, "控制面或节点正在重启（1012）", "Control plane or node restarting (1012)"),
-        hint: tr(locale, "服务重启期间已保留快照 underlay，系统恢复后将自动重连。", "Service restart in progress; snapshot stays visible while auto-reconnect runs."),
-        suggestSnapshot: true,
+        hint: tr(locale, "服务重启期间已保留最新画面，系统恢复后将自动重连。", "Service restart in progress; the latest screen stays visible while auto-reconnect runs."),
         rawDetail,
       };
     case "policy_closed":
     case "protocol_error":
       return {
         headline: tr(locale, "实时协议或策略校验未通过（1008 / 1002）", "Protocol or policy rejection (1008 / 1002)"),
-        hint: tr(locale, "控制面与节点端或浏览器协议版本可能不一致，请刷新页面或切换「快照」模式。", "Control plane, node bridge, or browser protocol version may mismatch. Reload or use Snapshot mode."),
-        suggestSnapshot: true,
+        hint: tr(locale, "控制面与节点端或浏览器协议版本可能不一致，请刷新页面或重试。", "Control plane, node bridge, or browser protocol version may mismatch. Reload the page or retry."),
         rawDetail,
       };
     case "idle":
@@ -1512,7 +1492,6 @@ export function diagnoseAttachFailure(
       return {
         headline: tr(locale, "实时屏幕暂未连接", "Live screen not connected"),
         hint: bridgeHint,
-        suggestSnapshot: true,
         rawDetail,
       };
   }

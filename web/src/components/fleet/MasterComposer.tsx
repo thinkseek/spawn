@@ -4,7 +4,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { live, postMaster, subscribeAuthEpoch } from "../../api";
 import { newKey, textProblem } from "../../input";
 import type { MasterMode } from "../../master";
-import { MASTER_MODES, expired, isMode, masterBody, masterVerdict, modeText } from "../../master";
+import { expired, isMode, masterBody, masterVerdict, modeText } from "../../master";
 import type { OutboxEntry, SendOutcome } from "../../outbox";
 import { Outbox, openOutboxStore } from "../../outbox";
 import { KeyCap, PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
@@ -61,7 +61,6 @@ const RETRY_MS = 15_000;
 export function MasterComposer({ autoFocus = false }: MasterComposerProps = {}) {
   const { locale } = useLocale();
   const [text, setText] = useState("");
-  const [mode, setMode] = useState<MasterMode>("auto");
   const [writable, setWritable] = useState<Writable>({ state: "checking" });
   const [waiting, setWaiting] = useState<OutboxEntry[]>([]);
   const [shown, setShown] = useState<Shown[]>([]);
@@ -199,7 +198,7 @@ export function MasterComposer({ autoFocus = false }: MasterComposerProps = {}) 
     try {
       const box = await outbox();
       // Kept first: if this fails, the text stays in the box, unsent.
-      await box.add(newKey(), text, mode);
+      await box.add(newKey(), text, "auto");
       setText("");
       setTrouble(box.degraded);
       await showBox(box);
@@ -289,31 +288,8 @@ export function MasterComposer({ autoFocus = false }: MasterComposerProps = {}) 
           className="block min-h-12 w-full resize-y bg-transparent px-3 pt-2.5 pb-1.5 text-label leading-5 text-foreground placeholder:text-faint-foreground focus:outline-none disabled:cursor-not-allowed"
         />
 
-        <div className="flex flex-wrap items-center gap-2 border-t border-surface-border px-2.5 py-1.5">
-          <div role="radiogroup" aria-label={tr(locale, "投递模式", "Mode")} className="flex flex-wrap items-center gap-1">
-            {MASTER_MODES.map((option) => (
-              <button
-                key={option}
-                type="button"
-                role="radio"
-                aria-checked={mode === option}
-                title={modeText(option, locale).hint}
-                onClick={() => setMode(option)}
-                className={cx(
-                  "rounded-chip px-2 py-0.5 text-caption font-medium transition-[color,background-color,box-shadow] focus-visible:outline-2 focus-visible:outline-ring",
-                  mode === option
-                    ? option === "restart"
-                      ? "bg-surface text-destructive shadow-btn"
-                      : "bg-surface text-foreground shadow-btn"
-                    : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                )}
-              >
-                {modeText(option, locale).label}
-              </button>
-            ))}
-          </div>
-
-          <div className="ml-auto flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-surface-border px-2.5 py-1.5">
+          <div className="flex items-center gap-2">
             <span className="hidden sm:inline-flex">
               <KeyCap>Ctrl↵</KeyCap>
             </span>
@@ -334,7 +310,6 @@ export function MasterComposer({ autoFocus = false }: MasterComposerProps = {}) 
           </div>
         </div>
       </div>
-      <p className="mt-1.5 text-caption text-muted-foreground">{modeText(mode, locale).hint}</p>
       {writable.state === "no" && <p className="mt-1.5 text-caption text-muted-foreground">{writable.reason}</p>}
       {problem && <p className="mt-1.5 text-caption text-destructive">{problem}</p>}
       {trouble && (

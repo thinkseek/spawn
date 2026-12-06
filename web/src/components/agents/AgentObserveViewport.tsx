@@ -23,7 +23,7 @@
 //     13–14px font and applies `term.resize` + `controller.sendResize`, so the
 //     terminal fills the viewport instead of shrinking to a fixed 80×24 block.
 //
-// R2 guarantees (observe path) are preserved: widthMode only mutates font
+// R2 guarantees (observe path) are preserved: auto-fit only mutates font
 // size/data hooks; every WebSocket session owns a ViewSession (Terminal +
 // FIFO writer + ack tracker + conn context); reconnect recreates the Terminal
 // at the new dims; stale write callbacks are no-ops by session identity.
@@ -55,7 +55,6 @@ import {
   measureCharAdvanceRatio,
   observePassiveKey,
   type InteractiveGrid,
-  type ObserveWidthMode,
 } from "./agentConsoleHelpers";
 import { loadXterm } from "./xtermLoader";
 import { resolveXtermTheme } from "./xtermTheme";
@@ -64,11 +63,6 @@ export interface AgentObserveViewportProps {
   /** Route grammar address (single path segment), already validated by the
    *  controller; the panel only mounts this for a selected scope. */
   address: string;
-  /** Font presentation mode for the OBSERVE surface. Fit scales inside
-   *  9.5–12px to the host width; one-to-one pins 12px and scrolls. Neither
-   *  resizes the PTY in observe mode. Interactive mode ignores this and
-   *  drives the grid from the host geometry at 13–14px. */
-  widthMode: ObserveWidthMode;
   /** State ADT transitions from the controller (forwarded to the panel). */
   onStateChange: (state: AttachConnectionState) => void;
   /** Server closed the stream with 1000 because the PTY exited: the panel
@@ -185,7 +179,6 @@ const INTERACTIVE_FONT_FALLBACK = 14;
 
 export function AgentObserveViewport({
   address,
-  widthMode,
   onStateChange,
   onTerminalExited,
   interactive: interactiveProp,
@@ -199,13 +192,6 @@ export function AgentObserveViewport({
   const colsRef = useRef<number>(INITIAL_COLS);
   const rowsRef = useRef<number>(INITIAL_ROWS);
   const charRatioRef = useRef<number>(MONO_CHAR_ADVANCE_RATIO);
-  // Width mode is read inside the boot effect's closures without restarting
-  // the WebSocket when the radio changes.
-  const widthModeRef = useRef<ObserveWidthMode>(widthMode);
-  widthModeRef.current = widthMode;
-  // Assigned by the boot effect; the width-mode effect invokes it so a radio
-  // change re-applies the font/grid to the ACTIVE session only.
-  const applyFontRef = useRef<() => void>(() => {});
   // Keep the boot effect's dependency list stable ([address, interactive]);
   // callbacks are read through refs so panel re-renders never restart a session.
   const onStateChangeRef = useRef(onStateChange);
@@ -276,31 +262,26 @@ export function AgentObserveViewport({
       }
     };
 
-    // Apply the OBSERVE width-mode font to the active xterm session and
-    // publish the resolved size for E2E/QA geometry assertions. 1:1 pins
-    // 12px; fit uses the host's real client width and the measured cell
-    // ratio with the half-step clamp inside [9.5, 12].
+    // Apply the OBSERVE fit font to the active xterm session and publish the
+    // resolved size for geometry assertions. Fit uses the host's real client
+    // width and the measured cell ratio with the half-step clamp inside
+    // [9.5, 12]; horizontal overflow stays automatic on the host.
     const applyObserveFont = (): void => {
       const session = activeSession;
       if (!session) return;
-      const mode = widthModeRef.current;
-      const next =
-        mode === "one-to-one"
-          ? FIT_FONT_MAX_PX
-          : fitScreenFontSize(
-              typeof host.clientWidth === "number" ? host.clientWidth : 0,
-              colsRef.current,
-              charRatioRef.current,
-            );
+      const next = fitScreenFontSize(
+        typeof host.clientWidth === "number" ? host.clientWidth : 0,
+        colsRef.current,
+        charRatioRef.current,
+      );
       if (session.term.options.fontSize !== next) {
         session.term.options.fontSize = next;
       }
       host.dataset.xtermFontSize = String(next);
     };
 
-    // Recompute and apply the INTERACTIVE full-viewport grid. Called on boot,
-    // on ResizeObserver debounce, and when the width-mode effect fires (the
-    // Fit/1:1 radio is presentation-only in interactive mode).
+    // Recompute and apply the INTERACTIVE full-viewport grid. Called on boot
+    // and on ResizeObserver debounce.
     const applyInteractiveGrid = (): void => {
       const session = activeSession;
       if (!session) return;
@@ -337,7 +318,6 @@ export function AgentObserveViewport({
       if (sessionInteractive) applyInteractiveGrid();
       else applyObserveFont();
     };
-    applyFontRef.current = applyCurrentFont;
 
     // Test/E2E observability hook: the recent buffer text as plain string,
     // plus the current grid. Real users never see these attributes.
@@ -383,7 +363,6 @@ export function AgentObserveViewport({
       // MiniDom rendered harness: no xterm graph; the snapshot pre is tested.
       return () => {
         disposed = true;
-        applyFontRef.current = () => {};
       };
     }
 
@@ -439,7 +418,8 @@ export function AgentObserveViewport({
             theme,
           });
           term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
-            if (opts.interactive) {
+            const isInteractiveNow = readyCount > 0 ? sessionInteractive : opts.interactive;
+            if (isInteractiveNow) {
               const action = interactiveKeyAction(event, term.hasSelection());
               if (action === "copy-selection") {
                 const selected = term.getSelection();
@@ -669,7 +649,6 @@ export function AgentObserveViewport({
       disposed = true;
       clearBufferHookTimer();
       clearGridDebounce();
-      applyFontRef.current = () => {};
       host.removeEventListener("click", focusActiveTerm);
       resizeObserver?.disconnect();
       // Stop first: its canceled emission is suppressed by `disposed`.
@@ -684,12 +663,6 @@ export function AgentObserveViewport({
       }
     };
   }, [address, interactive]);
-
-  // Re-apply font/grid when the width-mode radio changes. The boot effect owns
-  // the session; this effect only invokes its latest font/grid closure.
-  useEffect(() => {
-    applyFontRef.current();
-  }, [widthMode]);
 
   return <div ref={hostRef} className="agent-observe-host" data-xterm-host="" />;
 }

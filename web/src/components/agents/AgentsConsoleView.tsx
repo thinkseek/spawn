@@ -12,34 +12,23 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
 } from "react";
 
 import {
   buildQueueDispatchRequest,
   buildQueueGuardFields,
   choiceClickChords,
-  defaultSendPolicyMode,
   buildSendKeysAction,
-  buildSendTextAction,
   capabilitiesOfLatestSnapshot,
   computeReorderTargetBeforeId,
   createActionChain,
   DEFAULT_AGENT_EVENTS_LIMIT,
   DEFAULT_QUEUE_LIST_LIMIT,
-  describeDirectKeyNotice,
-  directKeyboardSupport,
-  directKeyFromEvent,
-  directKeyToAction,
   dispatchSerializedAction,
-  drainDirectKeyQueue,
-  EMPTY_DIRECT_KEY_QUEUE,
-  enqueueDirectKey,
   evaluateActionCapabilities,
   eventsDataFromState,
   freshQueueKey,
   isStaleSnapshotFetch,
-  parseKeyChordList,
   parseStyledLine,
   pinnedGuardRefusal,
   queueAnswerTouchedTerminal,
@@ -51,7 +40,6 @@ import {
   reduceDiscovery,
   reduceQueueMutation,
   reduceSnapshot,
-  resetDirectKeyQueue,
   snapshotFromState,
   snapshotPredatesAction,
   visibleAgentsForRole,
@@ -68,7 +56,6 @@ import {
   type AgentQueueLoadState,
   type AgentQueueMode,
   type AgentQueuePromoteRequest,
-  type DirectKeyNotice,
   type DiscoveredTerminal,
   type HeldQueueKey,
   type LatestSnapshot,
@@ -117,7 +104,6 @@ import {
 import { Badge } from "../ui/badge";
 import { AgentComposerPanel } from "./AgentComposerPanel";
 import {
-  DIRECT_KEY_NOTICE_MS,
   DISCOVERY_POLL_MS,
   EVENTS_POLL_MS,
   QUEUE_POLL_MS,
@@ -127,10 +113,7 @@ import {
   matchesSearch,
   preferredDefaultTerminal,
   primaryAgentStatus,
-  queueModeForComposerIntent,
-  shouldUseInteractiveAttach,
   terminalCarrierLabel,
-  type ComposerIntent,
   type OriginFilter,
 } from "./agentConsoleHelpers";
 import { AgentDiscoverySidebar } from "./AgentDiscoverySidebar";
@@ -257,13 +240,6 @@ export function AgentsConsoleView({
   const [machineFilter, setMachineFilter] = useState<string>("all");
   const [query, setQuery] = useState("");
   const [refreshSeq, setRefreshSeq] = useState(0);
-  // Track 2B: the Live @xterm observe viewport is the default screen source
-  // whenever the platform offers WebSocket. The operator can switch to the
-  // classic Snapshot poll; the choice lifts here so the snapshot poll cadence
-  // (5s while live underlay, 2s in Snapshot mode) follows the mode.
-  const [observeLive, setObserveLive] = useState<boolean>(
-    () => typeof WebSocket !== "undefined",
-  );
   const [mobileDetailOpen, setMobileDetailOpen] = useState(
     () => selectedAddress !== null,
   );
@@ -273,8 +249,8 @@ export function AgentsConsoleView({
   // pane is open for a selected terminal (bare #/agents list mounts no
   // viewport and opens no attach socket).
   const isDesktopViewport = useDesktopViewport();
-  // R2 P1-3/P1-7: the panel reports the EFFECTIVE live gate (scope matches,
-  // Live mode, visible, Direct Keyboard off); it drives the 5s vs 2s poll.
+  // R2 P1-3/P1-7: the panel reports the EFFECTIVE live gate (scope matches
+  // and visible); it drives the 5s vs 2s snapshot poll.
   const [attachLive, setAttachLive] = useState(false);
   const observeVisible =
     isDesktopViewport || (mobileDetailOpen && selectedAddress !== null);
@@ -325,34 +301,17 @@ export function AgentsConsoleView({
     kind: "idle",
   });
 
-  // Opt-in: the viewport never takes keys until the operator turns this on.
-  const [directKeyboard, setDirectKeyboard] = useState(false);
-  const [viewportFocused, setViewportFocused] = useState(false);
-  // What Direct Keyboard has to say (unsupported key, full queue, a key that
-  // did not land). Its own state: `actionState` belongs to the action in
-  // flight, whose result would otherwise overwrite the notice.
-  const [directKeyNotice, setDirectKeyNotice] = useState<{
-    address: string;
-    notice: DirectKeyNotice;
-  } | null>(null);
   // The terminal whose guard is on show as stale: an answered action moved
   // its screen and the snapshot held is from before it. Set when a reload
   // fails in that state, or when a guarded request is refused for it; cleared
   // by the first snapshot fetched after the action. While it is set the
-  // rendered capabilities withhold the guard: every guarded control is
-  // disabled with the reason, and one banner says how to recover. No reload
-  // that is merely on its way sets it, so the controls do not flicker behind
-  // every action.
+  // rendered capabilities withhold the guard: choice clicks are disabled with
+  // the reason, and one banner says how to recover. No reload that is merely
+  // on its way sets it, so the controls do not flicker behind every action.
   const [staleGuardAddress, setStaleGuardAddress] = useState<string | null>(
     null,
   );
 
-  // The streamlined composer's single intent: auto/queue/steer map 1:1 onto
-  // the persistent queue dispatch modes; direct takes the guarded TUI text
-  // path. The old Queue/Direct tab split and the queue-mode radio are gone.
-  const [composerIntent, setComposerIntent] = useState<ComposerIntent>("auto");
-  // Deliveries from the queue carry the screen's guard while this is on.
-  const [screenCheck, setScreenCheck] = useState(false);
   // The idempotency key the next dispatch leaves with. The view makes every
   // key itself; the operator never types one.
   const [heldQueueKey, setHeldQueueKey] = useState<HeldQueueKey>(freshQueueKey);
@@ -361,8 +320,6 @@ export function AgentsConsoleView({
   // judged against what has been sent by then, not against a render.
   const queueKeyUsesRef = useRef(new Map<string, QueueKeyUse>());
   const textDraft = useDraft();
-  const chordDraft = useDraft();
-  const [interruptConfirming, setInterruptConfirming] = useState(false);
 
   // Queue list interactive state. `queueOpen` is the operator's choice for
   // the selection on show; null follows the queue (open while items wait).
@@ -384,8 +341,6 @@ export function AgentsConsoleView({
   });
   const selectedRef = useRef<string | null>(selectedAddress);
   selectedRef.current = selectedAddress;
-  const directKeyboardRef = useRef(directKeyboard);
-  directKeyboardRef.current = directKeyboard;
   // True while this view is committed. A layout effect, not a passive one: its
   // cleanup runs in the commit that removes the view, so no action that was
   // waiting on the chain can find the view "still mounted" in the gap before
@@ -477,7 +432,6 @@ export function AgentsConsoleView({
         : { kind: "idle" },
     );
     setStaleGuardAddress((curr) => (curr === selectedAddress ? curr : null));
-    setInterruptConfirming(false);
     setRequeueConfirmItemId(null);
     setEditingItemId(null);
     setEditDraft("");
@@ -518,12 +472,6 @@ export function AgentsConsoleView({
       }),
     );
   }, [selectedAddress, queueIncludeClosed]);
-
-  useEffect(() => {
-    if (!interruptConfirming) return;
-    const timer = window.setTimeout(() => setInterruptConfirming(false), 4_000);
-    return () => window.clearTimeout(timer);
-  }, [interruptConfirming]);
 
   useEffect(() => {
     if (requeueConfirmItemId === null) return;
@@ -688,14 +636,6 @@ export function AgentsConsoleView({
           // Fetched after the newest answered action: the guard is current,
           // and what said it was not goes with it.
           setStaleGuardAddress((curr) => (curr === address ? null : curr));
-          setDirectKeyNotice((curr) =>
-            curr !== null &&
-            curr.address === address &&
-            curr.notice.kind === "stopped" &&
-            curr.notice.stop.kind === "stale_guard"
-              ? null
-              : curr,
-          );
         }
         setSnapshotState((curr) =>
           reduceSnapshot(curr, {
@@ -856,11 +796,10 @@ export function AgentsConsoleView({
     };
     void tick();
     // While the EFFECTIVE live xterm surface is on screen (scope matches the
-    // selection, Live mode, responsive gate open, Direct Keyboard off) the WS
-    // carries output, so the snapshot underlay only needs the slow 5s
-    // backstop. Connecting/fallback/Snapshot mode/Direct Keyboard/mobile list
-    // keep the classic 2s cadence.
-    const pollLive = observeLive && attachLive && observeVisible;
+    // selection and the responsive gate is open) the WS carries output, so
+    // the snapshot underlay only needs the slow 5s backstop.
+    // Connecting/fallback/mobile list keep the classic 2s cadence.
+    const pollLive = attachLive && observeVisible;
     const pollMs = pollLive ? SNAPSHOT_POLL_LIVE_MS : SNAPSHOT_POLL_MS;
     const timer = window.setInterval(() => void tick(), pollMs);
     document.addEventListener("visibilitychange", onVisibility);
@@ -874,7 +813,6 @@ export function AgentsConsoleView({
     selectedAddress,
     refreshSeq,
     refreshSnapshotOnce,
-    observeLive,
     attachLive,
     observeVisible,
   ]);
@@ -954,7 +892,7 @@ export function AgentsConsoleView({
   const prevPanelRenderedRef = useRef(agentScreenPanelRendered);
   useEffect(() => {
     if (prevPanelRenderedRef.current && !agentScreenPanelRendered) {
-      setObserveLive(false);
+      setAttachLive(false);
     }
     prevPanelRenderedRef.current = agentScreenPanelRendered;
   }, [agentScreenPanelRendered]);
@@ -1026,10 +964,6 @@ export function AgentsConsoleView({
   const selectedObserveOnly = isObserveOnlyTerminal(selectedSummary);
   const selectedCarrierLabel = terminalCarrierLabel(selectedSummary, locale);
   const composerReadOnly = isReadOnly || selectedObserveOnly;
-  // Native ttyd-style interaction is the default for operator-controlled
-  // carriers; the mounted AgentObserveViewport auto-resolves the same policy
-  // (it receives no explicit prop through AgentScreenPanel).
-  const nativeInteractive = shouldUseInteractiveAttach(!isReadOnly, selectedObserveOnly);
 
   // Persistent queue polling (suppressed completely on observe-only carriers)
   useEffect(() => {
@@ -1288,217 +1222,6 @@ export function AgentsConsoleView({
     [actionPorts, capabilitiesNow, showStaleGuard],
   );
 
-  // Direct Keyboard type-ahead. Keys pressed while a request is in flight wait
-  // here instead of being dropped; one drain loop sends them oldest first.
-  const directKeysRef = useRef(EMPTY_DIRECT_KEY_QUEUE);
-  const directKeysDrainingRef = useRef(false);
-
-  // The agent changed, Direct Keyboard went off, or the view is going away:
-  // what was typed ahead is void in that very commit (a layout cleanup).
-  useLayoutEffect(
-    () => () => {
-      directKeysRef.current = resetDirectKeyQueue(directKeysRef.current);
-    },
-    [selectedAddress, directKeyboard],
-  );
-
-  // The terminal screen Direct Keyboard captures in. React calls this with
-  // null in the commit that takes the screen out of the document, whatever
-  // the reason; the keys typed into it go with it, then and there.
-  const viewportRef = useRef<HTMLDivElement | null>(null);
-  const attachViewport = useCallback((node: HTMLDivElement | null) => {
-    viewportRef.current = node;
-    if (node === null) {
-      directKeysRef.current = resetDirectKeyQueue(directKeysRef.current);
-    }
-  }, []);
-
-  /** Turn Direct Keyboard on or off. Off empties the queue here and now, not
-   * only in the effect above, so a batch waiting its turn on the chain finds
-   * nothing to send the moment the operator leaves. */
-  const switchDirectKeyboard = (on: boolean) => {
-    directKeyboardRef.current = on;
-    if (!on) {
-      directKeysRef.current = resetDirectKeyQueue(directKeysRef.current);
-      setDirectKeyNotice(null);
-    }
-    setDirectKeyboard(on);
-  };
-
-  // A notice fades by itself; no action result ever clears or replaces it.
-  useEffect(() => {
-    if (!directKeyNotice) return;
-    const timer = window.setTimeout(
-      () =>
-        setDirectKeyNotice((curr) => (curr === directKeyNotice ? null : curr)),
-      DIRECT_KEY_NOTICE_MS,
-    );
-    return () => window.clearTimeout(timer);
-  }, [directKeyNotice]);
-
-  const visibleDirectKeyNotice =
-    directKeyboard &&
-    directKeyNotice !== null &&
-    directKeyNotice.address === selectedAddress
-      ? describeDirectKeyNotice(directKeyNotice.notice, locale)
-      : null;
-
-  const drainDirectKeys = useCallback(async () => {
-    if (directKeysDrainingRef.current) return;
-    directKeysDrainingRef.current = true;
-    try {
-      await drainDirectKeyQueue({
-        ...actionPorts,
-        queue: directKeysRef,
-        captureTarget: () =>
-          mountedRef.current &&
-          directKeyboardRef.current &&
-          viewportRef.current?.isConnected
-            ? selectedRef.current
-            : null,
-        capabilities: capabilitiesNow,
-        stopped: (address, stop, dropped) => {
-          if (stop.kind === "stale_guard") {
-            showStaleGuard(address);
-            // A reload that failed behind the last key of a burst lost nothing.
-            if (dropped === 0) return;
-          }
-          setDirectKeyNotice({
-            address,
-            notice: { kind: "stopped", stop, dropped },
-          });
-        },
-      });
-    } finally {
-      directKeysDrainingRef.current = false;
-    }
-  }, [actionPorts, capabilitiesNow, showStaleGuard]);
-
-  const handleViewportKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
-    if (!directKeyboard || !selectedAddress || composerReadOnly) return;
-    // While the native interactive xterm stream is live for a controllable
-    // terminal, physical keys already flow through xterm onData → WS input
-    // → PTY; the legacy Direct Keyboard guarded-action path must not deliver
-    // the same keystrokes a second time. It remains available when the live
-    // attach is not up (connecting/fallback/snapshot workflows).
-    if (nativeInteractive && attachLive) return;
-    const decision = directKeyFromEvent(
-      {
-        key: ev.key,
-        ctrlKey: ev.ctrlKey,
-        altKey: ev.altKey,
-        metaKey: ev.metaKey,
-        shiftKey: ev.shiftKey,
-        isComposing: ev.nativeEvent.isComposing,
-      },
-      Boolean(window.getSelection()?.toString()),
-    );
-    if (!decision) return;
-    ev.preventDefault();
-    if (decision.kind === "exit") {
-      switchDirectKeyboard(false);
-      return;
-    }
-    if (decision.kind === "unsupported") {
-      setDirectKeyNotice({
-        address: selectedAddress,
-        notice: { kind: "unsupported_key", key: decision.key },
-      });
-      return;
-    }
-    // Refused on the screen the operator is looking at: say so at once instead
-    // of queueing the key behind whatever is in flight.
-    const sendable = directKeyToAction(
-      decision.kind === "interrupt"
-        ? decision
-        : { kind: "send_keys", keys: [decision.key] },
-      capabilities,
-    );
-    if (!sendable.ok) {
-      setDirectKeyNotice({
-        address: selectedAddress,
-        notice: sendable.staleGuard
-          ? { kind: "stopped", stop: { kind: "stale_guard" }, dropped: 1 }
-          : {
-              kind: "stopped",
-              stop: { kind: "refused", message: sendable.message },
-              dropped: 0,
-            },
-      });
-      return;
-    }
-    const queued = enqueueDirectKey(
-      directKeysRef.current,
-      selectedAddress,
-      decision,
-    );
-    directKeysRef.current = queued.queue;
-    if (!queued.accepted) {
-      setDirectKeyNotice({
-        address: selectedAddress,
-        notice: { kind: "queue_full" },
-      });
-      return;
-    }
-    void drainDirectKeys();
-  };
-
-  const handleSendText = async () => {
-    if (!selectedAddress || actionSubmitting || composerReadOnly) return;
-    const targetAddress = selectedAddress;
-    const text = textDraft.text;
-    const draftVersion = textDraft.version();
-    // Pin the screen the operator is looking at, its guard and the policy its
-    // fidelity implies AT CLICK TIME — before the serialized chain's turn.
-    // The builder re-checks the pin against the newest capabilities: if an
-    // earlier action's reload or a poll moved the screen (or the guard went
-    // stale), the send is refused with no POST and is never downgraded to an
-    // ungated send against an unseen screen.
-    const clickedSnapshot =
-      activeSnapshot !== null && activeSnapshot.address === targetAddress
-        ? activeSnapshot
-        : null;
-    const clickedGuard = clickedSnapshot?.guard ?? null;
-    const clickedMode = screenCheck
-      ? "only_if_guard"
-      : defaultSendPolicyMode(clickedSnapshot);
-    const screenChangedMessage = tr(
-      locale,
-      "点击发送时的屏幕版本已变化，文本未发送；请按当前画面确认后重新发送。",
-      "The screen version at send time has changed; the text was not sent. Check the current screen and send again.",
-    );
-    await dispatchAction(
-      targetAddress,
-      (fresh) => {
-        if (clickedMode === "only_if_guard") {
-          const pinRefusal = pinnedGuardRefusal(
-            fresh,
-            clickedGuard,
-            screenChangedMessage,
-          );
-          if (pinRefusal !== null) return pinRefusal;
-        }
-        return buildSendTextAction({
-          text,
-          mode: clickedMode,
-          capabilities: fresh,
-        });
-      },
-      // Only the draft that was sent: one typed since stays, the same words
-      // included.
-      () => textDraft.release(draftVersion),
-    );
-  };
-
-  const sendGuardedChords = (keys: string[], taken?: () => void) => {
-    if (!selectedAddress || actionSubmitting || composerReadOnly) return;
-    void dispatchAction(
-      selectedAddress,
-      (fresh) => buildSendKeysAction({ keys, useGuard: true, capabilities: fresh }),
-      taken,
-    );
-  };
-
   /** One-click TUI choice from the screen panel. The chord sequence is
    * resolved by the pure helper against the exact snapshot the choice was
    * rendered from (footer digit+Enter or a contiguous-menu arrow walk); the
@@ -1521,16 +1244,16 @@ export function AgentsConsoleView({
         address: targetAddress,
         message: tr(
           locale,
-          "无法从当前选中项推算方向键序列，请展开「终端按键 / 接管」抽屉手动发送。",
-          "Cannot derive arrow chords from the current selection; open the Keys / Take over drawer and send them manually.",
+          "无法从当前选中项推算方向键序列，请直接在终端内操作。",
+          "Cannot derive arrow chords from the current selection; interact directly in the terminal.",
         ),
       });
       return;
     }
     const screenChangedMessage = tr(
       locale,
-      "点击时的选项画面已变化，该选择未发送；请按当前画面重新点击，或在「终端按键 / 接管」抽屉手动发送。",
-      "The choice screen at click time has changed; the choice was not sent. Click it again on the current screen, or send the keys manually in the Keys / Take over drawer.",
+      "点击时的选项画面已变化，该选择未发送；请按当前画面重新点击或直接在终端内操作。",
+      "The choice screen at click time has changed; the choice was not sent. Click it again on the updated screen or interact directly in the terminal.",
     );
     void dispatchAction(targetAddress, (fresh) => {
       const pinRefusal = pinnedGuardRefusal(
@@ -1543,21 +1266,6 @@ export function AgentsConsoleView({
     });
   };
 
-  const handleSendCustomChords = () => {
-    if (!selectedAddress || actionSubmitting || composerReadOnly) return;
-    const draftVersion = chordDraft.version();
-    const parsed = parseKeyChordList(chordDraft.text);
-    if (!parsed.ok) {
-      setActionState({
-        kind: "failed",
-        address: selectedAddress,
-        message: parsed.message,
-      });
-      return;
-    }
-    sendGuardedChords(parsed.keys, () => chordDraft.release(draftVersion));
-  };
-
   const handleInterrupt = async () => {
     if (
       !selectedAddress ||
@@ -1567,11 +1275,6 @@ export function AgentsConsoleView({
     ) {
       return;
     }
-    if (!interruptConfirming) {
-      setInterruptConfirming(true);
-      return;
-    }
-    setInterruptConfirming(false);
     await dispatchAction(selectedAddress, () => ({
       ok: true,
       action: { action: "interrupt", timeout_ms: 5_000 },
@@ -1733,13 +1436,9 @@ export function AgentsConsoleView({
   const handleQueueDispatch = async () => {
     if (!selectedAddress || queueSubmitting || composerReadOnly) return;
     const targetAddress = selectedAddress;
-    // The unified Send only reaches the queue handler for a queue-backed
-    // intent; `direct` routes to handleSendText. The ternary keeps the mapping
-    // total at the type boundary.
-    const queueMode: AgentQueueMode =
-      composerIntent === "direct"
-        ? "auto"
-        : queueModeForComposerIntent(composerIntent);
+    const freshCaps = capabilitiesNow(targetAddress);
+    // Auto-route by execution state: durable queue when exited, otherwise auto.
+    const queueMode: AgentQueueMode = freshCaps.terminalExited ? "queue" : "auto";
     const identity: QueueRequestIdentity = {
       address: targetAddress,
       mode: queueMode,
@@ -1759,16 +1458,8 @@ export function AgentsConsoleView({
       mode: identity.mode,
       text: identity.text,
       key: leaving.key,
-      // Rust's queue dispatch forbids `expected_guard` on the plain "queue"
-      // mode (agent_queue.rs): the durable queue must stay usable on exited
-      // terminals and stale guards. The switch is therefore effective only
-      // for the queue-backed auto/steer modes (and the direct path never
-      // reaches this handler).
-      guardOption:
-        queueMode !== "queue" && screenCheck ? "expected_guard" : "none",
-      // Bound when the request leaves, like every guarded action: never the
-      // guard a render from before an answered action still holds.
-      capabilities: capabilitiesNow(targetAddress),
+      guardOption: "none",
+      capabilities: freshCaps,
     });
     if (!built.ok) {
       refuseQueueRequest(targetAddress, "dispatch", built);
@@ -1813,10 +1504,7 @@ export function AgentsConsoleView({
       return;
     }
     const targetAddress = selectedAddress;
-    const guard = buildQueueGuardFields(
-      screenCheck ? "expected_guard" : "none",
-      capabilitiesNow(targetAddress),
-    );
+    const guard = buildQueueGuardFields("none", capabilitiesNow(targetAddress));
     if (!guard.ok) {
       refuseQueueRequest(targetAddress, "drain", guard);
       return;
@@ -1956,10 +1644,7 @@ export function AgentsConsoleView({
       return;
     }
     const targetAddress = selectedAddress;
-    const guard = buildQueueGuardFields(
-      screenCheck ? "expected_guard" : "none",
-      capabilitiesNow(targetAddress),
-    );
+    const guard = buildQueueGuardFields("none", capabilitiesNow(targetAddress));
     if (!guard.ok) {
       refuseQueueRequest(targetAddress, "promote", guard);
       return;
@@ -2311,21 +1996,9 @@ export function AgentsConsoleView({
                 parsedStyledLines={parsedStyledLines}
                 status={statusPill}
                 isReadOnly={composerReadOnly}
-                directKeyboard={directKeyboard}
-                directKeyboardSupport={directKeyboardSupport(capabilities)}
-                directKeyNotice={visibleDirectKeyNotice}
-                viewportFocused={viewportFocused}
-                onToggleDirectKeyboard={() =>
-                  switchDirectKeyboard(!directKeyboard)
-                }
-                viewportRef={attachViewport}
-                onViewportFocusChange={setViewportFocused}
-                onViewportKeyDown={handleViewportKeyDown}
                 capabilities={capabilities}
                 actionSubmitting={actionSubmitting}
                 onChoiceClick={handleChoiceClick}
-                observeLive={observeLive}
-                onObserveModeChange={setObserveLive}
                 observeVisible={observeVisible}
                 onAttachLiveChange={setAttachLive}
                 onAttachTerminalExited={handleAttachTerminalExited}
@@ -2334,8 +2007,8 @@ export function AgentsConsoleView({
 
               <AgentComposerPanel
                 locale={locale}
-                selectedAddress={selectedAddress}
                 isReadOnly={composerReadOnly}
+                selectedSummary={selectedSummary}
                 activeSnapshot={activeSnapshot}
                 capabilities={capabilities}
                 visibleActionState={visibleActionState}
@@ -2344,31 +2017,19 @@ export function AgentsConsoleView({
                 onDismissQueueMutationState={() =>
                   setQueueMutationState({ kind: "idle" })
                 }
-                intent={composerIntent}
-                onIntentChange={setComposerIntent}
-                screenCheck={screenCheck}
-                onScreenCheckChange={setScreenCheck}
                 queueKey={heldQueueKey.key}
                 onRegenerateQueueKey={() => setHeldQueueKey(freshQueueKey())}
                 textDraft={textDraft.text}
                 onTextDraftChange={textDraft.set}
-                chordInput={chordDraft.text}
-                onChordInputChange={chordDraft.set}
-                interruptConfirming={interruptConfirming}
-                onCancelInterruptConfirm={() => setInterruptConfirming(false)}
                 actionSubmitting={actionSubmitting}
                 queueSubmitting={queueSubmitting}
                 onQueueDispatch={() => void handleQueueDispatch()}
-                onSendText={() => void handleSendText()}
-                onSendQuickChords={(keys) => sendGuardedChords(keys)}
-                onSendCustomChords={handleSendCustomChords}
                 onInterrupt={() => void handleInterrupt()}
                 queue={
                   <AgentQueueList
                     locale={locale}
                     isReadOnly={composerReadOnly}
                     capabilities={capabilities}
-                    screenCheck={screenCheck}
                     open={queueOpen ?? (queueData?.items.length ?? 0) > 0}
                     onOpenChange={setQueueOpen}
                     includeClosed={queueIncludeClosed}

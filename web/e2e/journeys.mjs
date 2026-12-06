@@ -705,45 +705,7 @@ async function runJUi09ObserveHappy(page, mobile) {
   );
   await assertNoOverflow(page, "J-UI-09 terminal-exit fallback + Retry");
 
-  // 4. Switch to Snapshot: the observe layer unmounts (the viewport cleanup
-  //    closes the socket with 1000) and the polled snapshot underlay is the
-  //    visible surface carrying the fixture marker. The 3c 1000 exit already
-  //    completed the close handshake on session 2 (the browser echoes the
-  //    server's 1000), so the client-close wait is baseline-count based.
-  const close1000BeforeSnapshot = server.attach.sessions.filter(
-    (session) => session.clientCloseCode === 1000,
-  ).length;
-  await page.click('[data-observe-mode="snapshot"]');
-  await page.waitForText(OBSERVE_UNDERLAY_MARKER, { timeout: 8_000 });
-  await page.waitFor(
-    () => document.querySelector(".agent-observe-layer") === null,
-    { timeout: 8_000, what: "the observe layer unmounted in Snapshot mode" },
-  );
-  await waitForAttach(
-    () =>
-      server.attach.sessions.filter((session) => session.clientCloseCode === 1000).length >=
-      close1000BeforeSnapshot + 1,
-    "a client-initiated 1000 close when switching to Snapshot",
-    10_000,
-  );
-  await assertNoOverflow(page, "J-UI-09 snapshot mode");
-
-  // 5. Back to Live: a fresh viewport mounts, mints ticket #4 (tickets #1
-  //    boot, #2 1012 reconnect, #3 terminal-exit Retry) and opens session 4
-  //    and paints the marker again. The DOM renderer must show the opaque
-  //    dark terminal surface with the normalized green/cyan ANSI runs.
-  await page.click('[data-observe-mode="live"]');
-  await page.waitFor(
-    () => document.querySelector("[data-xterm-host][data-xterm-live='1']") !== null,
-    { timeout: 20_000, what: "the remounted xterm reached its ready frame" },
-  );
-  await waitForAttach(() => server.attach.tickets.length >= 4, "the post-Snapshot-toggle Live ticket (#4)", 15_000);
-  await page.waitFor(
-    (needle) =>
-      (document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "").includes(needle),
-    { timeout: 15_000, what: "marker repainted in the remounted xterm buffer" },
-    "CJK-中文-MARKER-452",
-  );
+  // 4-5. Wait for live surface paint after step 3c recovery.
   await page.frames(8);
   await sleep(450);
   const darkSample = await page.evaluate(sampleObserveDomTheme);
@@ -785,180 +747,38 @@ async function runJUi09ObserveHappy(page, mobile) {
   assert.equal(restoredSample.green.css, darkSample.green.css, "the green palette survives the round trip");
   assert.equal(restoredSample.cyan.css, darkSample.cyan.css, "the cyan palette survives the round trip");
 
-  // 7. The bilingual segmented toggle and the status badge reflect Live.
-  const modes = await page.evaluate(() =>
-    [...document.querySelectorAll("[data-observe-mode]")].map((button) => ({
-      mode: button.getAttribute("data-observe-mode"),
-      pressed: button.getAttribute("aria-pressed"),
-      text: button.textContent?.trim() ?? "",
-    })),
-  );
-  assert.deepEqual(modes.map((mode) => mode.mode), ["live", "snapshot"], "the segmented pair is Live then Snapshot");
-  const liveMode = modes.find((mode) => mode.mode === "live");
-  const snapshotMode = modes.find((mode) => mode.mode === "snapshot");
-  assert.equal(liveMode.pressed, "true", "Live is aria-pressed after returning to Live");
-  assert.equal(snapshotMode.pressed, "false", "Snapshot is not pressed");
-  assert.ok(liveMode.text.includes("实时"), `the Live label is bilingual zh 实时: ${liveMode.text}`);
-  assert.ok(snapshotMode.text.includes("快照"), `the Snapshot label is bilingual zh 快照: ${snapshotMode.text}`);
-  const badgeText = await page.evaluate(
-    () => document.querySelector(".agent-observe-badge")?.textContent?.trim() ?? "",
-  );
-  assert.ok(badgeText.includes("实时"), `the status badge reads 实时: ${badgeText}`);
+  // 7. Mode toggles and "切到快照" fallback button are removed; badge shows Live.
+  const removedModeControls = await page.evaluate(() => ({
+    modeButtons: document.querySelectorAll("[data-observe-mode]").length,
+    snapshotFallback: document.querySelector("[data-attach-fallback-snapshot]") !== null,
+    badgeText: document.querySelector(".agent-observe-badge")?.textContent?.trim() ?? "",
+  }));
+  assert.equal(removedModeControls.modeButtons, 0, "Live/Snapshot segmented toggle is removed");
+  assert.equal(removedModeControls.snapshotFallback, false, "切到快照 button is removed");
+  assert.ok(removedModeControls.badgeText.includes("实时"), `the status badge reads 实时: ${removedModeControls.badgeText}`);
 
-  // 8. R2 P1-4/F2/F3/F4: width modes are presentation-only. Default "fit"
-  //    resolves a half-step font inside [9.5,12] from the real host width
-  //    and the fixed 160-col grid; "1:1" pins 12px and lets the HOST scroll
-  //    horizontally. Neither mode changes data-xterm-cols/rows (the PTY
-  //    grid stays 160x32), and the toolbar actions wrapper wraps inside the
-  //    screen card with every direct child contained.
+  // 8. R2 P1-4/F2/F3/F4: auto-fit width is hardwired (no Fit/1:1 toggle),
+  //    resolves a half-step font inside [9.5,12] from the real host width and
+  //    keeps the PTY grid unchanged.
   const fitGeo0 = await page.evaluate(sampleWidthGeometry);
   assertWidthGeometry(fitGeo0, "J-UI-09 default fit", { mode: "fit", mobile });
+  const removedWidthControls = await page.evaluate(() => ({
+    oneToOne: document.querySelector('[data-radio-value="one-to-one"]'),
+    fit: document.querySelector('[data-radio-value="fit"]'),
+  }));
+  assert.equal(removedWidthControls.oneToOne, null, "1:1 radio is removed");
+  assert.equal(removedWidthControls.fit, null, "Fit radio is removed");
+  await assertNoOverflow(page, "J-UI-09 fit width");
 
-  await page.click('[data-radio-value="one-to-one"]');
-  await page.waitFor(
-    () => document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-font-size") === "12",
-    { timeout: 8_000, what: "1:1 mode pins data-xterm-font-size to 12" },
-  );
-  await page.frames(2);
-  const oneToOneGeo = await page.evaluate(sampleWidthGeometry);
-  assertWidthGeometry(oneToOneGeo, "J-UI-09 one-to-one", { mode: "one-to-one", mobile });
-  assert.equal(
-    await page.evaluate(
-      () => document.querySelector('[data-radio-value="one-to-one"]')?.getAttribute("aria-checked"),
-    ),
-    "true",
-    "the 1:1 radio is checked",
-  );
-  // The fixed 12px/160-col grid (~1150px of cells) is wider than the host
-  // at both the 1440 and 390 viewports: the HOST itself is the horizontal
-  // scroll port (the page must never scroll sideways — asserted below).
-  assert.ok(
-    oneToOneGeo.scrollWidth > oneToOneGeo.clientWidth + 1,
-    `1:1 fixed 160x32 @12px overflows the host horizontally (scrollWidth=${oneToOneGeo.scrollWidth}, clientWidth=${oneToOneGeo.clientWidth}, font=${oneToOneGeo.font}, screen=${oneToOneGeo.screenWidth})`,
-  );
-  const scroll = await page.evaluate(() => {
-    const host = document.querySelector("[data-xterm-host]");
-    host.scrollLeft = 240;
-    return { read: host.scrollLeft, max: host.scrollWidth - host.clientWidth };
-  });
-  assert.ok(
-    scroll.read > 0,
-    `the 1:1 host advances its horizontal scrollLeft (read=${scroll.read}, max=${scroll.max})`,
-  );
-  await page.evaluate(() => {
-    document.querySelector("[data-xterm-host]").scrollLeft = 0;
-  });
+  // 9. Direct Keyboard toggle and snapshot hint are removed (native live input is always-on).
+  const removedDirectKbd = await page.evaluate(() => ({
+    toggle: document.querySelector("[data-direct-kbd-toggle]"),
+    hint: document.querySelector("[data-direct-kbd-snapshot-hint]"),
+  }));
+  assert.equal(removedDirectKbd.toggle, null, "Direct-Kbd toggle is removed");
+  assert.equal(removedDirectKbd.hint, null, "Direct-Kbd snapshot hint is removed");
 
-  await page.click('[data-radio-value="fit"]');
-  await page.waitFor(
-    () => {
-      const value = document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-font-size");
-      return value !== null && /^\d+(\.5)?$/.test(value) && Number(value) >= 9.5 && Number(value) <= 12;
-    },
-    { timeout: 8_000, what: "fit mode re-resolves a half-step font in [9.5,12]" },
-  );
-  await page.frames(2);
-  const fitGeo1 = await page.evaluate(sampleWidthGeometry);
-  assertWidthGeometry(fitGeo1, "J-UI-09 back to fit", { mode: "fit", mobile });
-  assert.equal(
-    await page.evaluate(
-      () => document.querySelector('[data-radio-value="fit"]')?.getAttribute("aria-checked"),
-    ),
-    "true",
-    "the Fit radio is checked again",
-  );
-  await assertNoOverflow(page, "J-UI-09 width modes");
-
-  // 9. R2 P1-1/P1-2: Direct Keyboard hands the active screen to the guarded
-  //    snapshot group — the xterm layer unmounts (its controller stops the
-  //    socket with 1000), the exact bilingual hint is tagged, and the
-  //    snapshot group becomes the tab/click target (role=group, tabIndex 0,
-  //    aria-describedby). No new ticket/upgrade is minted while the guarded
-  //    snapshot owns the screen.
-  const ticketsBeforeKbd = server.attach.tickets.length;
-  const upgradesBeforeKbd = server.attach.upgrades.length;
-  const close1000BeforeKbd = server.attach.sessions.filter((session) => session.clientCloseCode === 1000).length;
-  await page.click("[data-direct-kbd-toggle]");
-  await page.waitForElement("[data-direct-kbd-snapshot-hint]", { timeout: 8_000 });
-  const hintText = await page.evaluate(
-    () => document.querySelector("[data-direct-kbd-snapshot-hint]")?.textContent?.trim() ?? "",
-  );
-  // This journey boots with locale=zh, so tr() renders the zh arm of the
-  // exact bilingual pair the R2 brief prescribes:
-  // tr(locale, "直接键盘使用校验快照", "Direct kbd uses guarded snapshot").
-  // The English arm is locked by the AgentScreenPanel source-scan unit test.
-  assert.equal(
-    hintText,
-    "直接键盘使用校验快照",
-    `the Direct-Kbd snapshot hint renders the exact zh copy under locale=zh: ${hintText}`,
-  );
-  await page.waitFor(
-    () => document.querySelector(".agent-observe-layer") === null && document.querySelector("[data-xterm-host]") === null,
-    { timeout: 8_000, what: "the xterm layer/host unmounts for Direct Keyboard" },
-  );
-  const snapshotA11y = await page.evaluate(() => {
-    const snap = document.querySelector("[data-screen-snapshot]");
-    return {
-      tabIndex: snap?.getAttribute("tabindex"),
-      role: snap?.getAttribute("role"),
-      describedby: snap?.getAttribute("aria-describedby"),
-    };
-  });
-  assert.equal(snapshotA11y.tabIndex, "0", "the guarded snapshot is a tab stop in Direct Keyboard mode");
-  assert.equal(snapshotA11y.role, "group", "the guarded snapshot keeps role=group");
-  assert.ok(Boolean(snapshotA11y.describedby), "the snapshot group is described by the Direct Keyboard hint");
-  await page.click("[data-screen-snapshot]");
-  await page.waitFor(
-    () => document.activeElement === document.querySelector("[data-screen-snapshot]"),
-    { timeout: 5_000, what: "clicking the guarded snapshot moves focus to it" },
-  );
-  await page.frames(2);
-  await sleep(400);
-  assert.equal(
-    server.attach.tickets.length,
-    ticketsBeforeKbd,
-    "Direct Keyboard mints no new ticket while the guarded snapshot owns the screen",
-  );
-  assert.equal(
-    server.attach.upgrades.length,
-    upgradesBeforeKbd,
-    "Direct Keyboard opens no new upgrade while the guarded snapshot owns the screen",
-  );
-  await waitForAttach(
-    () => server.attach.sessions.filter((session) => session.clientCloseCode === 1000).length >= close1000BeforeKbd + 1,
-    "the Direct Keyboard unmount closes the live socket with 1000",
-    10_000,
-  );
-
-  // Escape leaves Direct Keyboard: the hint and pressed state clear and the
-  // Live layer remounts with a fresh ticket for the same scoped address.
-  await page.press("Escape");
-  await page.waitFor(
-    () => document.querySelector("[data-direct-kbd-snapshot-hint]") === null,
-    { timeout: 8_000, what: "the Direct Keyboard hint disappears after Escape" },
-  );
-  await page.waitFor(
-    () => document.querySelector("[data-direct-kbd-toggle]")?.getAttribute("aria-pressed") === "false",
-    { timeout: 5_000, what: "the Direct Keyboard toggle is unpressed after Escape" },
-  );
-  await page.waitFor(
-    () => document.querySelector("[data-xterm-host][data-xterm-live='1']") !== null,
-    { timeout: 20_000, what: "the Live xterm layer remounts after Direct Keyboard" },
-  );
-  await waitForAttach(
-    () => server.attach.tickets.length >= ticketsBeforeKbd + 1,
-    "the post-Direct-Kbd Live ticket",
-    15_000,
-  );
-  assert.equal(server.attach.tickets.at(-1).address, OBSERVE_ADDRESS, "the remounted Live ticket is for the same address");
-  await page.waitFor(
-    (needle) =>
-      (document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "").includes(needle),
-    { timeout: 15_000, what: "marker repainted after the Direct-Kbd remount" },
-    "CJK-中文-MARKER-452",
-  );
-
-  await assertNoOverflow(page, "J-UI-09 direct-kbd handoff");
+  await assertNoOverflow(page, "J-UI-09 simplified chrome");
 
   // Leave the shared browser profile's theme choice at the default so later
   // journeys (notably the mobile J-UI-09 in the same process) start clean.
@@ -998,10 +818,10 @@ async function runJUi09ObserveForbidden(page) {
     `the forbidden notice names the 403 status: ${text.replace(/\s+/g, " ").slice(0, 300)}`,
   );
   const retryState = await page.evaluate(() => ({
-    toolbar: document.querySelector("[data-attach-retry]")?.disabled ?? null,
+    toolbar: document.querySelector("[data-attach-retry]") ?? null,
     stripRetry: document.querySelector("[data-attach-fallback-retry]") ?? null,
   }));
-  assert.equal(retryState.toolbar, true, "the toolbar Retry is disabled for a non-retryable 403");
+  assert.equal(retryState.toolbar, null, "the toolbar Retry is omitted for a non-retryable 403");
   assert.equal(
     retryState.stripRetry,
     null,

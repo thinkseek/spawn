@@ -1,11 +1,10 @@
 import {
   ArrowLeft,
-  CornerDownLeft,
   ExternalLink,
   RefreshCw,
   Send,
+  Square,
   SquareTerminal,
-  Zap,
 } from "lucide-react";
 import {
   useCallback,
@@ -24,7 +23,6 @@ import {
   type AttachConnectionState,
 } from "../../agentAttach.ts";
 import {
-  buildSendKeysAction,
   buildSendTextAction,
   capabilitiesOfLatestSnapshot,
   defaultSendPolicyMode,
@@ -74,7 +72,6 @@ import {
   shouldUseInteractiveAttach,
   spanClassName,
   terminalStatusPill,
-  type ObserveWidthMode,
 } from "./agentConsoleHelpers";
 import { AgentObserveViewport } from "./AgentObserveViewport";
 import { QuickKeyBar } from "./QuickKeyBar";
@@ -149,10 +146,6 @@ export function StandaloneTerminalView({
   const [discoveryError, setDiscoveryError] = useState<string | null>(null);
   const [refreshSeq, setRefreshSeq] = useState(0);
 
-  const [observeLive, setObserveLive] = useState<boolean>(
-    () => typeof WebSocket !== "undefined",
-  );
-  const [widthMode, setWidthMode] = useState<ObserveWidthMode>("fit");
   const [attachmentId, setAttachmentId] = useState(0);
   const [attachState, setAttachState] = useState<AttachConnectionState>(INITIAL_CONNECTING_STATE);
 
@@ -187,8 +180,6 @@ export function StandaloneTerminalView({
   activeRef.current = activeAddress;
   const roleRef = useRef<SessionRole>(role);
   roleRef.current = role;
-  const observeLiveRef = useRef<boolean>(observeLive);
-  observeLiveRef.current = observeLive;
   const liveAttachKindRef = useRef<AttachConnectionState["kind"]>(attachState.kind);
   const selectionEpochRef = useRef(0);
   const latestSnapshotRef = useRef<LatestSnapshot | null>(null);
@@ -289,7 +280,23 @@ export function StandaloneTerminalView({
     };
   }, [role, refreshSeq, locale]);
 
-  const effectiveLive = observeLive && attachState.kind === "live";
+  const snapshot = useMemo(
+    () => snapshotFromState(snapshotState, activeAddress),
+    [snapshotState, activeAddress],
+  );
+  const capabilities = useMemo<ActionCapabilities>(() => {
+    const evaluated = evaluateActionCapabilities(
+      role,
+      serverReadOnlyRefused,
+      snapshotState,
+      activeAddress,
+    );
+    return staleGuardAddress !== null && staleGuardAddress === activeAddress
+      ? withStaleGuard(evaluated)
+      : evaluated;
+  }, [role, serverReadOnlyRefused, snapshotState, activeAddress, staleGuardAddress]);
+
+  const effectiveLive = !capabilities.terminalExited && attachState.kind === "live";
 
   const applySnapshotResult = useCallback(
     (
@@ -409,22 +416,6 @@ export function StandaloneTerminalView({
     return () => window.removeEventListener("resize", measure);
   }, []);
 
-  const snapshot = useMemo(
-    () => snapshotFromState(snapshotState, activeAddress),
-    [snapshotState, activeAddress],
-  );
-  const capabilities = useMemo<ActionCapabilities>(() => {
-    const evaluated = evaluateActionCapabilities(
-      role,
-      serverReadOnlyRefused,
-      snapshotState,
-      activeAddress,
-    );
-    return staleGuardAddress !== null && staleGuardAddress === activeAddress
-      ? withStaleGuard(evaluated)
-      : evaluated;
-  }, [role, serverReadOnlyRefused, snapshotState, activeAddress, staleGuardAddress]);
-
   const capabilitiesNow = useCallback(
     (targetAddress: string): ActionCapabilities =>
       capabilitiesOfLatestSnapshot(
@@ -449,11 +440,10 @@ export function StandaloneTerminalView({
   // on the read-only xterm + guarded snapshot composer.
   const observeOnlyCarrier = isObserveOnlyTerminal(selectedSummary);
   const interactiveCapable = shouldUseInteractiveAttach(!isReadOnly, observeOnlyCarrier);
-  const interactiveLive = interactiveCapable && observeLive && attachState.kind === "live";
-  // Viewer credentials and explicit observe_only carriers get the clear
-  // read-only footer while the live layer is up. The guarded snapshot composer
-  // remains one click away via the header's Snapshot toggle.
-  const readOnlyLiveFooter = (isReadOnly || observeOnlyCarrier) && observeLive;
+  const liveStreamAllowed = activeAddress !== null && !capabilities.terminalExited;
+  const interactiveLive =
+    interactiveCapable && liveStreamAllowed && attachState.kind === "live" && attachState.mode !== "observe";
+  const readOnlyLiveFooter = isReadOnly || observeOnlyCarrier;
 
   const styledLines = useMemo(() => {
     if (!snapshot || snapshot.fidelity.fidelity !== "styled_vt") return null;
@@ -461,7 +451,7 @@ export function StandaloneTerminalView({
   }, [snapshot]);
 
   const fitFontSize =
-    widthMode === "fit" && containerWidthPx !== null && snapshot
+    containerWidthPx !== null && snapshot
       ? fitScreenFontSize(containerWidthPx, snapshot.cols, MONO_CHAR_ADVANCE_RATIO)
       : 12;
 
@@ -470,17 +460,8 @@ export function StandaloneTerminalView({
     setAttachState(next);
   }, []);
 
-  const switchToSnapshotMode = useCallback(() => {
-    observeLiveRef.current = false;
-    liveAttachKindRef.current = "connecting";
-    setObserveLive(false);
-    setAttachState(INITIAL_CONNECTING_STATE);
-  }, []);
-
   const handleRetryAttach = useCallback(() => {
-    observeLiveRef.current = true;
     liveAttachKindRef.current = "connecting";
-    setObserveLive(true);
     setAttachState(INITIAL_CONNECTING_STATE);
     setAttachmentId((id) => id + 1);
   }, []);
@@ -494,10 +475,14 @@ export function StandaloneTerminalView({
   const visibleFeedback =
     actionFeedback && actionFeedback.address === activeAddress ? actionFeedback : null;
 
+  const isWorking =
+    !capabilities.terminalExited &&
+    (snapshot?.agent_status ?? selectedSummary?.agent_status) === "working";
+  const emptyCommand = commandText.trim().length === 0;
+
   const sendAction = async (
     request:
       | { action: "send_text"; text: string }
-      | { action: "send_keys"; keys: string[] }
       | { action: "interrupt" },
   ) => {
     if (!activeAddress || isReadOnly || actionBusy) return;
@@ -510,29 +495,11 @@ export function StandaloneTerminalView({
     const displayedGuard = displayedSnapshot?.guard ?? null;
     const screenChangedMessage = tr(
       locale,
-      "当前画面版本已变化或与后台快照不一致，操作未发送；请切到快照确认后重试。",
+      "当前画面版本已变化或与后台快照不一致，操作未发送；请刷新后重试。",
       "Displayed screen changed or no longer matches the polled guard; action was not sent.",
     );
     let builtAction: TuiAction | null = null;
     let submittedText: string | null = null;
-
-    const liveCovering =
-      effectiveLive || (observeLiveRef.current && liveAttachKindRef.current === "live");
-    if (
-      (request.action === "send_text" || request.action === "send_keys") &&
-      liveCovering
-    ) {
-      setActionFeedback({
-        address: targetAddress,
-        ok: false,
-        text: tr(
-          locale,
-          "实时终端流会遮挡快照底层；为防止盲操，请先切到「快照模式」再发送。",
-          "Live stream hides the guarded snapshot; switch to Snapshot mode before sending.",
-        ),
-      });
-      return;
-    }
 
     if (request.action === "send_text") {
       submittedText = request.text;
@@ -564,28 +531,6 @@ export function StandaloneTerminalView({
       const built = buildSendTextAction({
         text: request.text,
         mode,
-        capabilities: freshCaps,
-      });
-      if (!built.ok) {
-        setActionFeedback({ address: targetAddress, ok: false, text: built.message });
-        if (built.staleGuard) setStaleGuardAddress(targetAddress);
-        return;
-      }
-      builtAction = built.action;
-    } else if (request.action === "send_keys") {
-      const pinRefusal = pinnedGuardRefusal(
-        freshCaps,
-        displayedGuard,
-        screenChangedMessage,
-      );
-      if (pinRefusal !== null) {
-        setActionFeedback({ address: targetAddress, ok: false, text: pinRefusal.message });
-        if (pinRefusal.staleGuard) setStaleGuardAddress(targetAddress);
-        return;
-      }
-      const built = buildSendKeysAction({
-        keys: request.keys,
-        useGuard: true,
         capabilities: freshCaps,
       });
       if (!built.ok) {
@@ -681,7 +626,7 @@ export function StandaloneTerminalView({
   };
 
   const diagnostic =
-    activeAddress && observeLive && attachState.kind !== "live"
+    liveStreamAllowed && attachState.kind === "fallback"
       ? diagnoseAttachFailure(attachState, activeAddress, locale)
       : null;
 
@@ -737,6 +682,22 @@ export function StandaloneTerminalView({
               );
             })}
           </select>
+          {activeAddress && !capabilities.terminalExited && (
+            <span
+              className="agent-observe-dot"
+              data-attach-dot={attachState.kind}
+              title={
+                attachState.kind === "live"
+                  ? tr(locale, "实时流已连接", "Live stream connected")
+                  : attachState.kind === "reconnecting"
+                    ? tr(locale, "正在重连实时流", "Reconnecting live stream")
+                    : attachState.kind === "connecting"
+                      ? tr(locale, "正在连接实时流", "Connecting live stream")
+                      : tr(locale, "实时流已断开", "Live stream unavailable")
+              }
+              aria-hidden="true"
+            />
+          )}
           {activeAddress && (
             <Badge tone={machine ? "info" : "neutral"}>
               {machine ?? tr(locale, "本地", "Local")}
@@ -747,124 +708,52 @@ export function StandaloneTerminalView({
               {statusPill.label}
             </Badge>
           )}
-          {activeAddress && (
+          {activeAddress && !interactiveCapable && (
             <Badge
-              tone={interactiveCapable ? (attachState.kind === "live" ? "success" : "info") : "neutral"}
-              dot={interactiveCapable && attachState.kind === "live"}
-              title={
-                interactiveCapable
-                  ? tr(
-                      locale,
-                      "原生实时交互：点击终端即可直接键入、粘贴、方向键与 Ctrl+C",
-                      "Native live interaction: click the terminal to type, paste, use arrows and Ctrl+C",
-                    )
-                  : tr(
-                      locale,
-                      "只读观察：当前凭据或终端载体不允许输入",
-                      "Read-only observation: this credential or carrier cannot send input",
-                    )
-              }
-              data-attach-mode={interactiveCapable ? "interactive" : "observe"}
+              tone="neutral"
+              title={tr(
+                locale,
+                "只读观察：当前凭据或终端载体不允许输入",
+                "Read-only observation: this credential or carrier cannot send input",
+              )}
+              data-attach-mode="observe"
             >
-              {attachModeBadgeLabel(interactiveCapable, locale)}
+              {attachModeBadgeLabel(false, locale)}
             </Badge>
           )}
         </div>
 
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
           <LinkHealthBadge compact />
-          <div className="inline-flex items-center rounded-control border border-surface-border bg-inset p-0.5 font-mono text-micro">
+          {liveStreamAllowed && attachState.kind === "fallback" && attachState.canRetry && (
             <button
               type="button"
-              onClick={() => {
-                if (!observeLive || attachState.kind === "fallback") {
-                  handleRetryAttach();
-                } else {
-                  observeLiveRef.current = true;
-                  setObserveLive(true);
-                }
-              }}
-              aria-pressed={observeLive}
+              data-attach-retry
+              onClick={handleRetryAttach}
               className={cx(
-                "rounded px-2 py-0.5 transition-colors",
-                observeLive ? "bg-surface font-semibold text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
+                "inline-flex h-7 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground",
                 FOCUS_RING,
               )}
+              title={tr(locale, "重新连接实时终端流", "Reconnect live terminal stream")}
             >
-              {tr(locale, "实时流", "Live")}
+              <RefreshCw size={12} />
+              <span>{tr(locale, "重连", "Reconnect")}</span>
             </button>
-            <button
-              type="button"
-              onClick={switchToSnapshotMode}
-              aria-pressed={!observeLive}
-              className={cx(
-                "rounded px-2 py-0.5 transition-colors",
-                !observeLive ? "bg-surface font-semibold text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
-                FOCUS_RING,
-              )}
-            >
-              {tr(locale, "快照模式", "Snapshot")}
-            </button>
-          </div>
-
-          <div className="inline-flex items-center rounded-control border border-surface-border bg-inset p-0.5 font-mono text-micro">
-            <button
-              type="button"
-              onClick={() => setWidthMode("fit")}
-              aria-pressed={widthMode === "fit"}
-              className={cx(
-                "rounded px-1.5 py-0.5 transition-colors",
-                widthMode === "fit" ? "bg-surface font-semibold text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
-                FOCUS_RING,
-              )}
-            >
-              {tr(locale, "适应", "Fit")}
-            </button>
-            <button
-              type="button"
-              onClick={() => setWidthMode("one-to-one")}
-              aria-pressed={widthMode === "one-to-one"}
-              className={cx(
-                "rounded px-1.5 py-0.5 transition-colors",
-                widthMode === "one-to-one" ? "bg-surface font-semibold text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
-                FOCUS_RING,
-              )}
-            >
-              1:1
-            </button>
-          </div>
-
+          )}
           {activeAddress && (
-            <>
-              <button
-                type="button"
-                onClick={handleRetryAttach}
-                className={cx(
-                  "inline-flex h-7 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                  FOCUS_RING,
-                )}
-                title={tr(locale, "重新连接实时终端流", "Reconnect live terminal stream")}
-              >
-                <RefreshCw
-                  size={12}
-                  className={attachState.kind === "reconnecting" ? "animate-spin" : undefined}
-                />
-                <span>{tr(locale, "重连", "Reconnect")}</span>
-              </button>
-              <a
-                href={hashFor({ view: "terminal", detail: activeAddress })}
-                target="_blank"
-                rel="noopener noreferrer"
-                className={cx(
-                  "inline-flex h-7 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                  FOCUS_RING,
-                )}
-                title={tr(locale, "在新浏览器标签页中打开", "Open in new browser tab")}
-              >
-                <ExternalLink size={12} />
-                <span className="hidden sm:inline">{tr(locale, "新标签", "New tab")}</span>
-              </a>
-            </>
+            <a
+              href={hashFor({ view: "terminal", detail: activeAddress })}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={cx(
+                "inline-flex h-7 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                FOCUS_RING,
+              )}
+              title={tr(locale, "在新浏览器标签页中打开", "Open in new browser tab")}
+            >
+              <ExternalLink size={12} />
+              <span className="hidden sm:inline">{tr(locale, "新标签", "New tab")}</span>
+            </a>
           )}
         </div>
       </header>
@@ -936,7 +825,7 @@ export function StandaloneTerminalView({
         >
           {diagnostic && (
             <div
-              role={attachState.kind === "fallback" ? "alert" : "status"}
+              role="alert"
               className="flex shrink-0 flex-wrap items-center gap-2 border-b border-white/10 bg-white/[0.04] px-4 py-2 text-caption"
             >
               <div className="min-w-0 flex-1 space-y-0.5">
@@ -950,31 +839,22 @@ export function StandaloneTerminalView({
                 </div>
                 <p className="text-micro text-muted-foreground">{diagnostic.hint}</p>
               </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                {diagnostic.suggestSnapshot && (
+              {attachState.kind === "fallback" && attachState.canRetry && (
+                <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={switchToSnapshotMode}
+                    data-attach-fallback-retry
+                    onClick={handleRetryAttach}
                     className={cx(
-                      "rounded border border-white/15 px-2.5 py-1 text-micro text-foreground hover:bg-white/10",
+                      "inline-flex items-center gap-1 rounded border border-info/40 bg-info-tint px-2.5 py-1 text-micro font-medium text-info hover:opacity-90",
                       FOCUS_RING,
                     )}
                   >
-                    {tr(locale, "切到快照模式", "Switch to Snapshot")}
+                    <RefreshCw size={11} />
+                    {tr(locale, "重连", "Retry")}
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={handleRetryAttach}
-                  className={cx(
-                    "inline-flex items-center gap-1 rounded border border-info/40 bg-info-tint px-2.5 py-1 text-micro font-medium text-info hover:opacity-90",
-                    FOCUS_RING,
-                  )}
-                >
-                  <RefreshCw size={11} />
-                  {tr(locale, "重试连接", "Retry live")}
-                </button>
-              </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1031,7 +911,7 @@ export function StandaloneTerminalView({
               )}
             </div>
 
-            {observeLive &&
+            {liveStreamAllowed &&
               (attachState.kind === "connecting" ||
                 attachState.kind === "live" ||
                 attachState.kind === "reconnecting") && (
@@ -1044,7 +924,6 @@ export function StandaloneTerminalView({
                   <AgentObserveViewport
                     key={`${activeAddress}:${attachmentId}`}
                     address={activeAddress}
-                    widthMode={widthMode}
                     interactive={interactiveCapable}
                     controllerRef={attachControllerRef}
                     onStateChange={handleAttachStateChange}
@@ -1056,7 +935,7 @@ export function StandaloneTerminalView({
 
           {readOnlyLiveFooter ? (
             <ReadOnlyTerminalFooter locale={locale} />
-          ) : interactiveCapable && observeLive ? (
+          ) : liveStreamAllowed && attachState.kind !== "fallback" ? (
             <QuickKeyBar
               locale={locale}
               live={interactiveLive}
@@ -1067,7 +946,8 @@ export function StandaloneTerminalView({
               onSubmit={(e) => {
                 e.preventDefault();
                 if (
-                  commandText.trim() &&
+                  !emptyCommand &&
+                  !actionBusy &&
                   capabilities.canMutate &&
                   !capabilities.terminalExited
                 ) {
@@ -1080,15 +960,10 @@ export function StandaloneTerminalView({
                 type="text"
                 value={commandText}
                 onChange={(e) => setCommandTextForActive(e.target.value)}
-                disabled={
-                  effectiveLive ||
-                  actionBusy ||
-                  !capabilities.canMutate ||
-                  capabilities.terminalExited
-                }
+                disabled={actionBusy || !capabilities.canMutate || capabilities.terminalExited}
                 placeholder={
-                  effectiveLive
-                    ? tr(locale, "实时查看模式下已锁定盲输；切到「快照模式」发送", "Live view is observe-only; switch to Snapshot to send")
+                  capabilities.terminalExited
+                    ? tr(locale, "终端已退出，当前画面已保留", "Terminal exited; preserved screen shown")
                     : tr(locale, "向当前终端发送指令或回复…", "Send command or reply to this terminal…")
                 }
                 aria-label={tr(locale, "发送终端指令", "Send terminal command")}
@@ -1097,85 +972,57 @@ export function StandaloneTerminalView({
                   FOCUS_RING,
                 )}
               />
-              {effectiveLive && (
+              {isWorking && emptyCommand && capabilities.canMutate ? (
                 <button
                   type="button"
-                  onClick={switchToSnapshotMode}
+                  data-composer-stop="true"
+                  disabled={actionBusy}
+                  onClick={() => void sendAction({ action: "interrupt" })}
                   className={cx(
-                    "inline-flex h-8 items-center rounded border border-info/40 bg-info-tint px-2.5 text-micro font-medium text-info hover:opacity-90",
+                    "inline-flex h-8 items-center gap-1.5 rounded border border-destructive/40 bg-fail-tint px-3 text-caption font-medium text-destructive hover:bg-destructive/15 disabled:opacity-50",
                     FOCUS_RING,
                   )}
+                  title={tr(locale, "向终端发送 Ctrl+C 中断当前执行", "Send Ctrl+C to interrupt current execution")}
                 >
-                  {tr(locale, "切到快照输入", "Switch to Snapshot")}
+                  <Square size={12} className="fill-current" />
+                  <span>{actionBusy ? tr(locale, "中断中…", "Stopping…") : tr(locale, "中断", "Stop")}</span>
                 </button>
+              ) : (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="submit"
+                    disabled={
+                      actionBusy ||
+                      emptyCommand ||
+                      !capabilities.canMutate ||
+                      capabilities.terminalExited
+                    }
+                    className={cx(
+                      "inline-flex h-8 items-center gap-1 rounded border border-info/40 bg-info-tint px-3 text-caption font-medium text-info disabled:opacity-50",
+                      FOCUS_RING,
+                    )}
+                  >
+                    <Send size={12} />
+                    <span>{actionBusy ? tr(locale, "发送中…", "Sending…") : tr(locale, "发送", "Send")}</span>
+                  </button>
+                  {isWorking && !emptyCommand && capabilities.canMutate && (
+                    <button
+                      type="button"
+                      data-composer-stop="true"
+                      disabled={actionBusy}
+                      onClick={() => void sendAction({ action: "interrupt" })}
+                      aria-label={tr(locale, "中断当前执行", "Stop current execution")}
+                      title={tr(locale, "向终端发送 Ctrl+C 中断当前执行", "Send Ctrl+C to interrupt current execution")}
+                      className={cx(
+                        "inline-flex h-8 w-8 items-center justify-center rounded border border-destructive/40 bg-fail-tint text-destructive hover:bg-destructive/15 disabled:opacity-50",
+                        FOCUS_RING,
+                      )}
+                    >
+                      <Square size={12} className="fill-current" />
+                    </button>
+                  )}
+                </div>
               )}
-              <button
-                type="submit"
-                disabled={
-                  effectiveLive ||
-                  actionBusy ||
-                  !commandText.trim() ||
-                  !capabilities.canMutate ||
-                  capabilities.terminalExited
-                }
-                className={cx(
-                  "inline-flex h-8 items-center gap-1 rounded border border-info/40 bg-info-tint px-3 text-caption font-medium text-info disabled:opacity-50",
-                  FOCUS_RING,
-                )}
-              >
-                <Send size={12} />
-                <span>{tr(locale, "发送", "Send")}</span>
-              </button>
-              <button
-                type="button"
-                disabled={effectiveLive || actionBusy || !capabilities.guarded.allowed}
-                title={
-                  effectiveLive
-                    ? tr(locale, "请先切到「快照模式」以基于可见画面校验发送按键", "Switch to Snapshot mode so Enter binds to the visible screen")
-                    : !capabilities.guarded.allowed
-                      ? capabilities.guarded.message
-                      : undefined
-                }
-                onClick={() => void sendAction({ action: "send_keys", keys: ["Enter"] })}
-                className={cx(
-                  "inline-flex h-8 items-center gap-1 rounded border border-white/15 px-2 font-mono text-micro text-muted-foreground hover:text-foreground disabled:opacity-50",
-                  FOCUS_RING,
-                )}
-              >
-                <CornerDownLeft size={11} />
-                Enter
-              </button>
-              <button
-                type="button"
-                disabled={effectiveLive || actionBusy || !capabilities.guarded.allowed}
-                title={
-                  effectiveLive
-                    ? tr(locale, "请先切到「快照模式」以基于可见画面校验发送按键", "Switch to Snapshot mode so Esc binds to the visible screen")
-                    : !capabilities.guarded.allowed
-                      ? capabilities.guarded.message
-                      : undefined
-                }
-                onClick={() => void sendAction({ action: "send_keys", keys: ["Escape"] })}
-                className={cx(
-                  "inline-flex h-8 items-center rounded border border-white/15 px-2 font-mono text-micro text-muted-foreground hover:text-foreground disabled:opacity-50",
-                  FOCUS_RING,
-                )}
-              >
-                Esc
-              </button>
-              <button
-                type="button"
-                disabled={actionBusy || !capabilities.canMutate || capabilities.terminalExited}
-                onClick={() => void sendAction({ action: "interrupt" })}
-                className={cx(
-                  "inline-flex h-8 items-center gap-1 rounded border border-destructive/40 bg-fail-tint px-2 font-mono text-micro text-destructive disabled:opacity-50",
-                  FOCUS_RING,
-                )}
-                title={tr(locale, "发送 Ctrl+C 中断信号", "Send Ctrl+C interrupt")}
-              >
-                <Zap size={11} />
-                Ctrl+C
-              </button>
               {visibleFeedback && (
                 <span
                   className={cx(

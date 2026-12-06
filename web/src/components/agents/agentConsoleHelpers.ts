@@ -29,80 +29,8 @@ export const SNAPSHOT_POLL_LIVE_MS = 5_000;
  * viewport (Issue #452 PR 2B). */
 export const MONO_FONT_STACK =
   'ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace';
-/** How long a Direct Keyboard notice stays before it fades by itself. */
-export const DIRECT_KEY_NOTICE_MS = 8_000;
 export const EVENTS_POLL_MS = 2_000;
 export const QUEUE_POLL_MS = 2_500;
-
-export const QUICK_CHORDS = [
-  "up",
-  "down",
-  "left",
-  "right",
-  "enter",
-  "esc",
-  "tab",
-  "shift+tab",
-  "y",
-  "n",
-  "1",
-  "2",
-  "3",
-  "4",
-] as const;
-
-/**
- * The single intent selector of the streamlined composer. Three intents map
- * 1:1 onto the persistent queue dispatch modes; `direct` takes the guarded
- * TUI text/keys action path instead. The old queue `interrupt` mode is not a
- * composer intent any more — the dedicated two-click Interrupt button owns
- * Ctrl+C, and historical queue items still render their mode badge via
- * {@link queueModeLabel}.
- */
-export type ComposerIntent = "auto" | "queue" | "steer" | "direct";
-
-export const COMPOSER_INTENTS: readonly ComposerIntent[] = [
-  "auto",
-  "queue",
-  "steer",
-  "direct",
-];
-
-/** Map a queue-backed composer intent to its wire queue mode. */
-export function queueModeForComposerIntent(
-  intent: Exclude<ComposerIntent, "direct">,
-): AgentQueueMode {
-  return intent;
-}
-
-/** Plain words + a one-line explanation for each composer intent. */
-export function composerIntentLabel(
-  intent: ComposerIntent,
-  locale: Locale,
-): { label: string; hint: string } {
-  switch (intent) {
-    case "auto":
-      return {
-        label: tr(locale, "自动", "Auto"),
-        hint: tr(locale, "空闲时立即送达，忙碌时排队", "Deliver now when idle, otherwise queue"),
-      };
-    case "queue":
-      return {
-        label: tr(locale, "排队", "Queue"),
-        hint: tr(locale, "不打扰当前回合，追加到队尾", "Append to the queue without disturbing the turn"),
-      };
-    case "steer":
-      return {
-        label: tr(locale, "插话", "Steer"),
-        hint: tr(locale, "忙碌时打断当前回合并立即送达", "Interrupt a busy turn and deliver now"),
-      };
-    case "direct":
-      return {
-        label: tr(locale, "直发", "Direct"),
-        hint: tr(locale, "直接写入终端，按画面 Guard 防误送", "Write straight to the terminal, guarded by the screen"),
-      };
-  }
-}
 
 /** Fit-to-width terminal font band: never below a readable 9.5px, never
  * above the native 12px terminal size. Below the floor the viewport keeps
@@ -144,15 +72,6 @@ export function fitScreenFontSize(
   const stepped = Math.floor(ideal * 2) / 2;
   return Math.min(FIT_FONT_MAX_PX, Math.max(FIT_FONT_MIN_PX, stepped));
 }
-
-/** Presentation width mode for the observe xterm surface (R2 P1-4/F2/F3).
- * `fit` scales the terminal font in half-pixel steps inside the 9.5–12px
- * band to the host width; `one-to-one` pins the native 12px cell and lets
- * the host scroll horizontally. Neither mode ever resizes the PTY/WS grid. */
-export type ObserveWidthMode = "fit" | "one-to-one";
-
-/** The two presentation-width modes, in radiogroup arrow order. */
-export const WIDTH_MODES: readonly ObserveWidthMode[] = ["fit", "one-to-one"];
 
 /** Refine the monospace cell advance ratio with a 12px canvas measurement;
  * falls back to `MONO_CHAR_ADVANCE_RATIO` when canvas is unavailable. */
@@ -466,35 +385,6 @@ export function quickKeyTitle(id: string, locale: Locale): string {
     default:
       return id;
   }
-}
-
-/**
- * WAI-ARIA roving-tabindex keyboard movement for a `role="radiogroup"`:
- * ArrowRight/ArrowDown move one value forward, ArrowLeft/ArrowUp one back,
- * wrapping at the ends and skipping disabled values. Returns the next value
- * to select, or `null` when the key is not a radio arrow or every value is
- * disabled. The caller calls `preventDefault`, changes the selection and
- * moves focus to the matching radio button.
- */
-export function nextRadioValue<T extends string>(
-  values: readonly T[],
-  current: T,
-  key: string,
-  isDisabled: (value: T) => boolean = () => false,
-): T | null {
-  const forward = key === "ArrowRight" || key === "ArrowDown";
-  const backward = key === "ArrowLeft" || key === "ArrowUp";
-  if (!forward && !backward) return null;
-  const count = values.length;
-  const start = values.indexOf(current);
-  if (start < 0 || count === 0) return null;
-  for (let step = 1; step <= count; step += 1) {
-    const raw = start + (forward ? step : -step);
-    const index = ((raw % count) + count) % count;
-    const value = values[index];
-    if (!isDisabled(value)) return value;
-  }
-  return null;
 }
 
 export type OriginFilter = "all" | "spawn_managed" | "external";
