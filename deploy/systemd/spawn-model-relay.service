@@ -3,10 +3,14 @@ Description=Spawn: local relay from the engines to their model APIs (DeepSeek, t
 After=network-online.target
 
 [Service]
-# DEEPSEEK_API_KEY (0600, under ~/.config/spawn, which engines may not read:
-# CREDENTIAL_DENY). The key stays in this process. Until Keep delivers it
-# (/run/keep, LoadCredential, as spawn-jev-relay), this file is the source.
-EnvironmentFile=%h/.config/spawn/model-relay.env
+# Wave K1 cutover (thinkseek/spawn#98): the DeepSeek key is Keep-delivered to
+# /run/keep/deepseek.api-key (mode 0600) and systemd loads it into this unit's
+# $CREDENTIALS_DIRECTORY as deepseek.api-key; scripts/model-relay.py reads it
+# there (stripping at most one trailing newline) and keeps the key in this
+# process only. The plaintext ~/.config/spawn/model-relay.env is retired on
+# cutover hosts; rollback restores that 0600 file and the EnvironmentFile= line
+# this LoadCredential= replaces (see deploy/systemd/README.md, Wave K1).
+LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key
 # Both upstreams are reached directly from this host: no local proxy.
 Environment=MODEL_RELAY_ADDRESS=127.0.0.1:8791
 # The gateway every non-DeepSeek model goes to: by default the
@@ -15,8 +19,12 @@ Environment=MODEL_RELAY_ADDRESS=127.0.0.1:8791
 ExecStart=/usr/bin/python3 -I %h/.local/share/spawn-rsi/bin/model-relay.py
 Restart=always
 RestartSec=3
-# 78/243 = Keep LoadCredential file missing or invalid (Wave K4): do not retry-loop.
-RestartPreventExitStatus=78 243
+# 243 = systemd could not load the LoadCredential source (Keep has not
+# delivered /run/keep/deepseek.api-key yet, e.g. right after a reboot);
+# 78 = the relay's own EX_CONFIG when the credential is missing,
+# unreadable, non-UTF-8 or empty. Neither must retry-loop:
+# spawn-model-relay.path starts this unit when Keep writes the delivery.
+RestartPreventExitStatus=243 78
 
 [Install]
 WantedBy=default.target

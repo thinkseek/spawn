@@ -1484,8 +1484,13 @@ relay routes each call by the `model` in its body: `deepseek-*` goes to
 DeepSeek's Anthropic-compatible endpoint with `x-api-key:
 $DEEPSEEK_API_KEY` in place of the engine's credentials; anything else goes
 unchanged to the gateway of Claude Code's own settings, with the engine's own
-auth header. The DeepSeek key lives only in the relay's process (from
-`~/.config/spawn/model-relay.env`); the gateway token only in `~/.claude/settings.json`.
+auth header. The DeepSeek key lives only in the relay's process: on Wave K1
+cutover hosts (issue `#98`) Keep delivers it to `/run/keep/deepseek.api-key`
+and `spawn-model-relay.service` loads it with
+`LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` into the unit's
+`$CREDENTIALS_DIRECTORY`, which `scripts/model-relay.py` reads (the
+`DEEPSEEK_API_KEY` file/env fallback remains for hosts without Keep); the
+gateway token only in `~/.claude/settings.json`.
 Spawn's environment, the engine's environment, the event log and the panes
 hold neither.
 

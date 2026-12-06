@@ -108,7 +108,11 @@ JSON_LEAVES = [".claude/.credentials.json"]
 # file: no value, as when it holds only comments or KEY=), is a refusal: a scan with part of the
 # list must not say clean.
 KEEP_DIR = "/run/keep"
-KEEP = {"typesafe.api-key": ".config/spawn/typesafe.env"}
+# Wave K1 cutover (issue 98, 2026-12-06): spawn-model-relay's
+# ~/.config/spawn/model-relay.env (DEEPSEEK_API_KEY) is replaced by Keep's
+# deepseek.api-key, exactly as typesafe.api-key replaced typesafe.env.
+KEEP = {"typesafe.api-key": ".config/spawn/typesafe.env",
+        "deepseek.api-key": ".config/spawn/model-relay.env"}
 # Absolute sources (the reviewers' test database, then Keep's files).
 WHOLE_ABSOLUTE = ["/data/tmp/ccd-pg/url", "/data/tmp/ccd-pg/pw"] + [KEEP_DIR + "/" + k for k in KEEP]
 # Sources that may be absent: the earlier host's file, and the reviewers' test database, which is

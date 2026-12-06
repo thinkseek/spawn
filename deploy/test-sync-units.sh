@@ -308,8 +308,11 @@ for u in spawn-loop.service spawn-integrate.service spawn-maintenance.service sp
   check "repo Wave K4 $u preserves live spawn.env EnvironmentFile" \
     grep -qE '^[[:space:]]*EnvironmentFile=%h/\.local/share/spawn-rsi/spawn\.env[[:space:]]*$' "$repo_units/$u"
 done
-check "repo Wave K4 spawn-model-relay.service preserves live model-relay.env EnvironmentFile" \
-  grep -qE '^[[:space:]]*EnvironmentFile=%h/\.config/spawn/model-relay\.env[[:space:]]*$' "$repo_units/spawn-model-relay.service"
+check "repo Wave K1 spawn-model-relay.service declares LoadCredential=deepseek.api-key and omits EnvironmentFile" \
+  bash -c 'grep -qE "^[[:space:]]*LoadCredential=deepseek\.api-key:/run/keep/deepseek\.api-key[[:space:]]*$" "$1" && ! grep -qE "^[[:space:]]*EnvironmentFile[[:space:]]*=" "$1"' \
+  _ "$repo_units/spawn-model-relay.service"
+check "repo Wave K1 spawn-model-relay.service declares RestartPreventExitStatus=243 78" \
+  grep -qE '^[[:space:]]*RestartPreventExitStatus=243[[:space:]]+78[[:space:]]*$' "$repo_units/spawn-model-relay.service"
 check "repo Wave K4 spawn-jev-relay.service preserves LoadCredential and omits EnvironmentFile" \
   bash -c 'grep -qE "^[[:space:]]*LoadCredential=typesafe\.api-key:/run/keep/typesafe\.api-key[[:space:]]*$" "$1" && ! grep -qE "^[[:space:]]*EnvironmentFile[[:space:]]*=" "$1"' \
   _ "$repo_units/spawn-jev-relay.service"

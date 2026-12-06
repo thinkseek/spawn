@@ -51,6 +51,17 @@ printf '%s' "$FAKE_HEALTH"
 EOF
 chmod +x "$bin"/*
 
+# The early fault-class cases drive the checker through run() with a single-row
+# typesafe manifest in the scratch tree. The committed
+# scripts/keep/credentials.manifest now carries two live rows (typesafe plus the
+# Wave K1 deepseek.api-key row); the multi-row check path is covered by
+# reset2/run2 and by the committed-manifest Wave K1 case below. run2/run_uds
+# override CH_MANIFEST for their own scratch manifests.
+cat >"$scratch/typesafe-only.manifest" <<'EOF'
+# scratch single-row manifest for the typesafe fault-class cases
+typesafe.api-key | spawn-jev-relay.service | http://127.0.0.1:8790/healthz | jev-relay | ~/.config/spawn/typesafe.env | TYPESAFE_API_KEY | -
+EOF
+
 good_unit() {
   printf '[Service]\nLoadCredential=typesafe.api-key:/run/keep/typesafe.api-key\nExecStart=/usr/bin/python3 relay\n' >"$scratch/unit"
 }
@@ -73,6 +84,7 @@ run() {
   PATH="$bin:$PATH" HOME="$scratch/home" FAKE_UNIT="$scratch/unit" FAKE_JOURNAL="$scratch/journal" \
     CH_KEEP_DIR="$scratch/keep" CH_LEGACY_FILE="$scratch/home/typesafe.env" CH_UNIT_DIR="$scratch/units" \
     CH_CREDENTIALS_ROOT="${CH_CREDENTIALS_ROOT:-$scratch/credentials}" \
+    CH_MANIFEST="${CH_MANIFEST:-$scratch/typesafe-only.manifest}" \
     CH_FAKE_ALERTS="$scratch/alerts" bash "$check"
 }
 fired() { grep -c "\"type\":\"alert.fired\".*credential_health:typesafe.api-key:$1:" "$scratch/alerts" 2>/dev/null; }
@@ -250,8 +262,15 @@ bad_row "a health URL that is a curl option (-K/...): refused" 'demo.other|spawn
 bad_row "a legacy file ending in /: refused" 'demo.other|-|-|-|~/.config/spawn/|-|-'
 bad_row "an inline # comment in a row: refused" 'demo.other|-|-|-|-|-|~/.config/spawn/x.env # note'
 rows=$(grep -v '^[[:space:]]*\(#\|$\)' "$here/credentials.manifest")
-[ "$(wc -l <<<"$rows")" = 1 ] && [[ $rows == "typesafe.api-key "*"| spawn-jev-relay.service "*"| ~/.config/spawn/typesafe.env "* ]] &&
-  pass "the manifest holds the one live row, typesafe.api-key by spawn-jev-relay" || fail "the manifest's live row"
+[ "$(wc -l <<<"$rows")" = 2 ] &&
+  grep -q '^typesafe\.api-key[[:space:]]*| spawn-jev-relay\.service | http://127\.0\.0\.1:8790/healthz' <<<"$rows" &&
+  grep -q '| ~/\.config/spawn/typesafe\.env | TYPESAFE_API_KEY | -$' <<<"$rows" &&
+  grep -q '^deepseek\.api-key[[:space:]]*| spawn-model-relay\.service | http://127\.0\.0\.1:8791/healthz | model-relay | ~/\.config/spawn/model-relay\.env | DEEPSEEK_API_KEY | -$' <<<"$rows" &&
+  pass "the committed manifest holds the two live Keep rows: typesafe by spawn-jev-relay and Wave K1 deepseek by spawn-model-relay" || fail "the manifest's live rows"
+real_manifest_val=$(CH_FAKE_ALERTS="$scratch/alerts" bash "$check" --validate-manifest "$here/credentials.manifest" 2>&1)
+[ "$?" -eq 0 ] && grep -q 'manifest ok: 2 row(s) valid' <<<"$real_manifest_val" &&
+  pass "--validate-manifest accepts the committed 2-row credentials.manifest (Wave K1 active)" ||
+  fail "committed credentials.manifest validation ($real_manifest_val)"
 
 # --- Issue #98 hardening: unix:// UDS health probe, EnvironmentFile= rollback, Go units PG isolation ---
 uds_dir=$(mktemp -d /tmp/ch-uds.XXXXXX) || exit 2
@@ -465,9 +484,10 @@ model_relay_svc=$repo_root/deploy/systemd/spawn-model-relay.service
 [ -f "$model_relay_path" ] &&
   grep -qxF 'PathChanged=/run/keep/deepseek.api-key' "$model_relay_path" &&
   grep -qxF 'Unit=spawn-model-relay.service' "$model_relay_path" &&
-  grep -qxF 'EnvironmentFile=%h/.config/spawn/model-relay.env' "$model_relay_svc" &&
-  ! grep -q '^LoadCredential=' "$model_relay_svc" &&
-  pass "Wave K1 spawn-model-relay.path staged and spawn-model-relay.service preserves live model-relay.env safety" ||
+  grep -qxF 'LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key' "$model_relay_svc" &&
+  ! grep -q '^EnvironmentFile=' "$model_relay_svc" &&
+  grep -qxF 'RestartPreventExitStatus=243 78' "$model_relay_svc" &&
+  pass "Wave K1 cutover: spawn-model-relay.path contract preserved and the service loads deepseek.api-key via Keep with the 243 78 guard and no EnvironmentFile" ||
   fail "Wave K1 spawn-model-relay unit/path static audit"
 
 node_edge_path=$repo_root/deploy/systemd/spawn-node-edge.path
@@ -553,15 +573,51 @@ val_out=$(CH_FAKE_ALERTS="$scratch/alerts" bash "$check" --validate-manifest "$s
 [ "$?" -eq 0 ] && grep -q 'manifest ok: 2 row(s) valid' <<<"$val_out" && [ ! -e "$scratch/alerts" ] &&
   pass "--validate-manifest accepts valid multi-row unix://%t + http:// manifest with zero alerts" || fail "--validate-manifest valid ($val_out)"
 
-# Wave K1 staged manifest (legacy jev-relay + model-relay) dry-run validation.
+# Wave K1 two-row manifest shape (jev-relay + model-relay) dry-run validation;
+# the same two rows are now the committed scripts/keep/credentials.manifest.
 cat >"$scratch/wave-k1.manifest" <<'EOF'
-# Wave K1 staged manifest: active typesafe.api-key + staged deepseek.api-key
+# Wave K1 manifest shape: typesafe.api-key + deepseek.api-key
 typesafe.api-key | spawn-jev-relay.service | http://127.0.0.1:8790/healthz | jev-relay | ~/.config/spawn/typesafe.env | TYPESAFE_API_KEY | -
 deepseek.api-key | spawn-model-relay.service | http://127.0.0.1:8791/healthz | model-relay | ~/.config/spawn/model-relay.env | DEEPSEEK_API_KEY | -
 EOF
 k1_out=$(CH_FAKE_ALERTS="$scratch/alerts" bash "$check" --validate-manifest "$scratch/wave-k1.manifest" 2>&1)
 [ "$?" -eq 0 ] && grep -q 'manifest ok: 2 row(s) valid' <<<"$k1_out" && [ ! -e "$scratch/alerts" ] &&
   pass "--validate-manifest accepts Wave K1 multi-row manifest (spawn-jev-relay + spawn-model-relay) with zero alerts" || fail "--validate-manifest Wave K1 ($k1_out)"
+
+# Wave K1 ACTIVE periodic check over the committed 2-row manifest: both Keep
+# rows healthy with the real committed unit texts as `systemctl cat` output,
+# matching delivered/loaded digests, 200 health answers and matching journal
+# tags. Made-up values only; nothing live is read.
+k1_live=$scratch/k1-live
+mkdir -p "$k1_live/keep" "$k1_live/home" "$k1_live/units" \
+  "$k1_live/credentials/spawn-jev-relay.service" \
+  "$k1_live/credentials/spawn-model-relay.service" "$k1_live/fakeunits"
+printf 'made-up-k1-typesafe-value-0001\n' >"$k1_live/keep/typesafe.api-key"
+printf 'made-up-k1-deepseek-value-0002\n' >"$k1_live/keep/deepseek.api-key"
+chmod 600 "$k1_live/keep/typesafe.api-key" "$k1_live/keep/deepseek.api-key"
+touch -d '-10 min' "$k1_live/keep/typesafe.api-key" "$k1_live/keep/deepseek.api-key"
+cp -- "$k1_live/keep/typesafe.api-key" "$k1_live/credentials/spawn-jev-relay.service/typesafe.api-key"
+cp -- "$k1_live/keep/deepseek.api-key" "$k1_live/credentials/spawn-model-relay.service/deepseek.api-key"
+chmod 600 "$k1_live/credentials/spawn-jev-relay.service/typesafe.api-key" \
+  "$k1_live/credentials/spawn-model-relay.service/deepseek.api-key"
+cp "$repo_root/deploy/systemd/spawn-jev-relay.service" \
+   "$repo_root/deploy/systemd/spawn-model-relay.service" "$k1_live/fakeunits/"
+printf 'jev-relay: 200 12ms 5000B\nmodel-relay: 200 18ms 4096B\n' >"$k1_live/journal"
+rm -f "$scratch/alerts"
+k1_live_out=$(PATH="$bin:$PATH" HOME="$k1_live/home" FAKE_ACTIVE=active FAKE_HEALTH=200 \
+  FAKE_UNITS="$k1_live/fakeunits" FAKE_UNIT="$scratch/unit" FAKE_JOURNAL="$k1_live/journal" \
+  CH_KEEP_DIR="$k1_live/keep" CH_UNIT_DIR="$k1_live/units" \
+  CH_MANIFEST="$repo_root/scripts/keep/credentials.manifest" \
+  CH_CREDENTIALS_ROOT="$k1_live/credentials" CH_FAKE_ALERTS="$scratch/alerts" CH_UPTIME_S=100000 \
+  bash "$check" 2>&1)
+k1_live_st=$?
+[ "$k1_live_st" -eq 0 ] && [ ! -e "$scratch/alerts" ] &&
+  [ "$(grep -c '^credential-health: ok: ' <<<"$k1_live_out")" = 2 ] &&
+  grep -qF 'credential-health: ok: deepseek.api-key delivered, loaded by spawn-model-relay.service, healthz 200, no legacy env' <<<"$k1_live_out" &&
+  grep -qF 'credential-health: ok: typesafe.api-key delivered, loaded by spawn-jev-relay.service, healthz 200, no legacy env' <<<"$k1_live_out" &&
+  ! grep -q 'made-up-k1-' <<<"$k1_live_out" &&
+  pass "Wave K1 active periodic check over the committed 2-row manifest: both rows healthy with real unit wiring, zero alerts and no value leak" ||
+  fail "Wave K1 active periodic check (rc=$k1_live_st): $k1_live_out"
 
 # Wave K2 staged 3-row manifest (jev-relay + model-relay + node-edge) dry-run validation.
 cat >"$scratch/wave-k2.manifest" <<'EOF'
@@ -615,10 +671,18 @@ rm -f "$scratch/alerts"
 # no_secrets + 22 pending_migration. Issue #347 (2026-12-06) adds
 # spawn-jev-relay-reload.service, the oneshot the Jev Keep path triggers to
 # restart the relay on re-delivery; it carries no credential directive of
-# its own and is classified no_secrets (5 -> 6), so the tree is now 30 =
-# 2 keep_managed + 6 no_secrets + 22 pending_migration. Its Restart=always
-# loop guard is the unit-level StartLimit burst, not the 78/243 credential
-# fail-closed pair that only units consuming Keep/env credentials emit.
+# its own and is classified no_secrets (5 -> 6), so the tree was 30 =
+# 2 keep_managed + 6 no_secrets + 22 pending_migration. Wave K1 cutover
+# (issue #98, 2026-12-06) switches spawn-model-relay.service from
+# EnvironmentFile=model-relay.env to LoadCredential=deepseek.api-key (with
+# RestartPreventExitStatus=243 78) and adds the deepseek.api-key manifest
+# row and the secret-values KEEP pair: that unit moves pending_migration ->
+# keep_managed, so the tree is now 30 = 3 keep_managed + 6 no_secrets +
+# 21 pending_migration, and core_daemon_units (loop, integrate,
+# maintenance, serve, model-relay, jev-relay) is 2/6 keep_managed with
+# restart_guard_ready=6. Its Restart=always loop guard is the unit-level
+# StartLimit burst, not the 78/243 credential fail-closed pair that only
+# units consuming Keep/env credentials emit.
 real_audit_json=$(CH_DEPLOY_SYSTEMD_DIR="" CH_UNIT_DIR="" CH_FAKE_ALERTS="$scratch/alerts" \
   SPAWN_DATABASE_URL="" bash "$check" --audit-keep-migration --json)
 st=$?
@@ -627,9 +691,9 @@ st=$?
   .go_units_pg_isolation.ok == true and
   (.go_units_pg_isolation.violations | length == 0) and
   (.counts.total == .counts.keep_managed + .counts.no_secrets + .counts.pending_migration) and
-  (.counts.keep_managed >= 2) and
+  (.counts.keep_managed == 3) and
   (.counts.no_secrets == 6) and
-  (.counts.pending_migration == 22) and
+  (.counts.pending_migration == 21) and
   (.units | map(select(.unit == "spawn-hc.service" and .status == "no_secrets" and .unit_type == "simple" and (.load_credentials | length == 0) and (.env_files | length == 0) and (.suggested_keep_ids | length == 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-jev-relay-reload.service" and .status == "no_secrets" and .unit_type == "oneshot" and (.load_credentials | length == 0) and (.env_files | length == 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-jev-relay.service" and .status == "keep_managed" and (.load_credentials | index("typesafe.api-key")) != null)) | length == 1) and
@@ -637,15 +701,16 @@ st=$?
   (.units | map(select(.unit == "spawn-agent-presence.service" and .status == "no_secrets")) | length == 1) and
   (.units | map(select(.unit == "spawn-node-gw.service" and .status == "no_secrets" and (.suggested_keep_ids | length == 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-node-edge.service" and .status == "pending_migration" and (.suggested_keep_ids | index("spawn-serve.token")) != null)) | length == 1) and
-  (.units | map(select(.unit == "spawn-model-relay.service" and .status == "pending_migration" and (.suggested_keep_ids | index("deepseek.api-key")) != null)) | length == 1) and
+  (.units | map(select(.unit == "spawn-model-relay.service" and .status == "keep_managed" and (.load_credentials | index("deepseek.api-key")) != null and (.env_files | length == 0))) | length == 1) and
+  (.units | map(select(.unit == "spawn-model-relay.service" and .status == "pending_migration")) | length == 0) and
   (.units | map(select(.unit == "spawn-loop.service" and .status == "pending_migration" and (.env_files | length > 0))) | length == 1) and
   (.backup_units.total == 8 and .backup_units.restart_guard_ready == 8 and .backup_units.keep_managed == 0 and .backup_units.pending_migration == 8) and
-  (.core_daemon_units.total == 6 and .core_daemon_units.keep_managed == 1 and .core_daemon_units.pending_migration == 5 and .core_daemon_units.restart_guard_ready == 6) and
+  (.core_daemon_units.total == 6 and .core_daemon_units.keep_managed == 2 and .core_daemon_units.pending_migration == 4 and .core_daemon_units.restart_guard_ready == 6) and
   (.units | map(select(.unit == "spawn-loop.service" and .status == "pending_migration" and .restart_guard_ready == true and (.env_files | length > 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-integrate.service" and .status == "pending_migration" and .restart_guard_ready == true and (.env_files | length > 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-maintenance.service" and .unit_type == "oneshot" and .status == "pending_migration" and .restart_guard_ready == true and (.env_files | length > 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-serve.service" and .status == "pending_migration" and .restart_guard_ready == true and (.env_files | length > 0))) | length == 1) and
-  (.units | map(select(.unit == "spawn-model-relay.service" and .status == "pending_migration" and .restart_guard_ready == true and (.env_files | length > 0))) | length == 1) and
+  (.units | map(select(.unit == "spawn-model-relay.service" and .status == "keep_managed" and .restart_guard_ready == true and (.load_credentials | index("deepseek.api-key")) != null)) | length == 1) and
   (.units | map(select(.unit == "spawn-jev-relay.service" and .status == "keep_managed" and .restart_guard_ready == true)) | length == 1) and
   (.units | map(select(.unit == "spawn-backup-verify.service" and .unit_type == "oneshot" and .restart_guard_ready == true and (.suggested_keep_ids | index("spawn.backup-drill-database-url")) != null)) | length == 1) and
   (.staged_path_units.total == 4 and .staged_path_units.ok == true and (.staged_path_units.path_exists_violations | length == 0) and (.staged_path_units.units | map(select(.unit == "spawn-node-gateway.path" and .safe == true)) | length == 1)) and
@@ -656,12 +721,12 @@ st=$?
 real_audit_human=$(CH_DEPLOY_SYSTEMD_DIR="" CH_UNIT_DIR="" SPAWN_DATABASE_URL="" bash "$check" --audit-keep-migration)
 grep -q 'keep_managed.*spawn-jev-relay\.service' <<<"$real_audit_human" &&
   grep -q 'keep_managed.*spawn-node-out\.service' <<<"$real_audit_human" &&
+  grep -q 'keep_managed.*spawn-model-relay\.service' <<<"$real_audit_human" &&
   grep -q 'no_secrets.*spawn-node-gw\.service' <<<"$real_audit_human" &&
   grep -q 'pending_migration.*spawn-node-edge\.service' <<<"$real_audit_human" &&
-  grep -q 'pending_migration.*spawn-model-relay\.service' <<<"$real_audit_human" &&
   grep -q 'go_units_pg_isolation=ok' <<<"$real_audit_human" &&
   grep -q 'summary_k3: backup_units=0/8(restart_guard_ready=8) staged_path_units=4(ok) system_units=2(ok)' <<<"$real_audit_human" &&
-  grep -q 'summary_k4: core_daemon_units=1/6(restart_guard_ready=6)' <<<"$real_audit_human" &&
+  grep -q 'summary_k4: core_daemon_units=2/6(restart_guard_ready=6)' <<<"$real_audit_human" &&
   pass "--audit-keep-migration human output summarizes repo units and PG isolation" || fail "--audit-keep-migration human"
 
 # Synthetic sandbox audit directory with canary secret inside referenced .env files.

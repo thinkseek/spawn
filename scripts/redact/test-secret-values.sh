@@ -93,8 +93,39 @@ placed = [e for e in where["entries"] if e["path"] == os.path.join(root, KEEP.ls
 case("locate() places the Keep value and gives the plaintext's accepted path",
      len(placed) == 1 and placed[0]["span"] == [0, len(KEEP_VALUE)]
      and os.path.join(home, PLAIN) in where["accepted_paths"] and KEEP_VALUE not in repr(where))
-case("the lists keep the live shape: WHOLE_ABSOLUTE ends with Keep's file, MOVED_TO_KEEP maps typesafe.env to it",
-     sv.WHOLE_ABSOLUTE[-1] == KEEP and sv.MOVED_TO_KEEP == {PLAIN: KEEP} and callable(sv.credential_name))
+case("the lists keep the live shape: WHOLE_ABSOLUTE ends with every Keep file in KEEP order",
+     sv.WHOLE_ABSOLUTE[-len([sv.KEEP_DIR + "/" + k for k in sv.KEEP]):]
+     == [sv.KEEP_DIR + "/" + k for k in sv.KEEP])
+case("MOVED_TO_KEEP maps every KEEP legacy file to its Keep file and credential_name stays live",
+     sv.MOVED_TO_KEEP == {rel: sv.KEEP_DIR + "/" + k for k, rel in sv.KEEP.items() if rel}
+     and callable(sv.credential_name))
+
+# Wave K1 (issue 98): the second KEEP pair deepseek.api-key <-
+# .config/spawn/model-relay.env (DEEPSEEK_API_KEY) follows the same Keep-first
+# contract as the typesafe pair; everything is made up in the scratch tree.
+DS_PLAIN, DS_KEEP = ".config/spawn/model-relay.env", "/run/keep/deepseek.api-key"
+DS_KEEP_VALUE, DS_PLAIN_VALUE = "synthetic-deepseek-keep-0005", "synthetic-deepseek-plain-0006"
+setup(keep=KEEP_VALUE)
+with open(os.path.join(root, DS_KEEP.lstrip("/")), "w") as f:
+    f.write(DS_KEEP_VALUE)
+vals, missing, unreadable, accepted = sv.read(home, root)
+case("deepseek pair Keep-only (model-relay.env deleted): its value read, the plaintext accepted, no refusal for the pair",
+     DS_KEEP_VALUE in vals and DS_PLAIN in accepted and DS_PLAIN not in missing
+     and DS_KEEP not in missing and DS_KEEP not in accepted)
+setup(keep=KEEP_VALUE, plain=PLAIN_VALUE)
+with open(os.path.join(home, DS_PLAIN), "w") as f:
+    f.write("DEEPSEEK_API_KEY=" + DS_PLAIN_VALUE + "\n")
+with open(os.path.join(root, DS_KEEP.lstrip("/")), "w") as f:
+    f.write(DS_KEEP_VALUE)
+vals, missing, unreadable, accepted = sv.read(home, root)
+case("both KEEP pairs with both plaintext files: all four synthetic values read, none of the four sources missing or accepted",
+     {KEEP_VALUE, PLAIN_VALUE, DS_KEEP_VALUE, DS_PLAIN_VALUE} <= vals
+     and not {PLAIN, KEEP, DS_PLAIN, DS_KEEP} & set(missing + accepted))
+where_ds = sv.locate(home, root)
+ds_placed = [e for e in where_ds["entries"] if e["path"] == os.path.join(root, DS_KEEP.lstrip("/"))]
+case("locate() places the deepseek Keep value at its own file span and never prints the value",
+     len(ds_placed) == 1 and ds_placed[0]["span"] == [0, len(DS_KEEP_VALUE)]
+     and DS_KEEP_VALUE not in repr(where_ds))
 
 # SPAWN_WORKSPACE_BACKEND names a workspace engine from a fixed set of documented words (docs/storage.md).
 # Commit subjects and docs quote it, and every quote made the file that held it a "hit": it is a setting,
