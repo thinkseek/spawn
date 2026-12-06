@@ -129,6 +129,18 @@ fn gated_verdict(store: &PostgresStore, task: i64, verdict: &str) -> i64 {
 fn source_reds_read_the_ledger_bounded_names_and_stable_episode() {
     let (store, _schema) = store("alert_reds_source");
     let (mission, task) = add_red_mission(&store, SOURCE);
+    // Issue #541: the red-main fold admits ledger rows only while the source
+    // has a mission with `gate is not null` (the GATED projection's
+    // conjunct); this red-flow fixture therefore carries a gate.
+    store
+        .mission_configure(
+            mission,
+            Some(&format!("{SOURCE}/scenarios")),
+            "gate",
+            None,
+            None,
+        )
+        .expect("configure the red-flow mission's gate");
 
     let first_event = record_main_red(
         &store,
@@ -373,12 +385,24 @@ fn host_fault_streaks_are_partitioned_per_mission() {
 /// from the ledger and the alert stream. This test uses only the store API
 /// plus the red table itself, so it also copies verbatim onto the pre-fix
 /// commit for the red-proof run.
+#[allow(clippy::too_many_lines)] // two episodes plus bounded-name assertions
 #[test]
 fn two_scenarios_on_one_source_keep_both_rows_and_ordered_names() {
     let (store, schema) = store("alert_reds_cardinality");
     let mut admin = common::admin(&schema);
     let source = "/data01/spawn-alert-reds-card";
     let (mission, task_a) = add_red_mission(&store, source);
+    // Issue #541: the shared source's red ledger is gated by this mission's
+    // configured gate (`m.gate is not null`), matching the GATED projection.
+    store
+        .mission_configure(
+            mission,
+            Some(&format!("{source}/scenarios")),
+            "gate",
+            None,
+            None,
+        )
+        .expect("configure the cardinality mission's gate");
     let task_b = store
         .task_assign(
             mission,
@@ -491,6 +515,16 @@ fn a_green_for_one_scenario_deletes_only_that_row_and_reaps_probes_last() {
     let mut admin = common::admin(&schema);
     let source = "/data01/spawn-alert-reds-green-card";
     let (mission, task_a) = add_red_mission(&store, source);
+    // Issue #541: this red/green lifecycle runs on a gated mission.
+    store
+        .mission_configure(
+            mission,
+            Some(&format!("{source}/scenarios")),
+            "gate",
+            None,
+            None,
+        )
+        .expect("configure the green-card mission's gate");
     let task_b = store
         .task_assign(
             mission,
@@ -976,6 +1010,17 @@ fn closing_the_last_live_mission_on_a_source_reaps_reds_probes_and_survives_refo
     let mut admin = common::admin(&schema);
     let source = "/data01/spawn-alert-reds-close-last";
     let (mission, task) = add_red_mission(&store, source);
+    // Issue #541: the ledger this test reaps is the gated red flow's, so the
+    // sole mission carries a gate while it is live.
+    store
+        .mission_configure(
+            mission,
+            Some(&format!("{source}/scenarios")),
+            "gate",
+            None,
+            None,
+        )
+        .expect("configure the close-last mission's gate");
 
     record_main_red(
         &store,
@@ -1075,6 +1120,10 @@ fn closing_the_last_live_mission_on_a_source_reaps_reds_probes_and_survives_refo
 /// Issue #523 exit path A (b): two live missions share one source. Closing
 /// the FIRST one must preserve the source's red episode and probe ledger for
 /// the remaining `open`/`active` mission; closing the LAST one reaps both.
+/// Issue #541 aligns the canonical predicate with the Rust GATED projection:
+/// the surviving mission carries a gate (`m.gate is not null`); an ungated
+/// active mission alone no longer keeps the ledger. Here m1 is ungated (the
+/// red is observed from its task) and m2 — the survivor — is gated.
 #[test]
 fn closing_one_of_two_live_missions_sharing_a_source_preserves_the_red() {
     let (store, schema) = store("alert_reds_close_shared");
@@ -1086,6 +1135,10 @@ fn closing_one_of_two_live_missions_sharing_a_source_preserves_the_red() {
     let m2 = store
         .mission_add("shared source mission two", &json!([source]), "human")
         .expect("add m2");
+    // m2 is the mission that keeps the source gating after m1 closes.
+    store
+        .mission_configure(m2, Some(&format!("{source}/scenarios")), "gate", None, None)
+        .expect("configure the surviving m2 gate");
     let t1 = store
         .task_assign(m1, "ephemeral", "worker-shared-a", "probe brief", "default")
         .expect("assign t1");
@@ -1463,5 +1516,363 @@ fn a_closed_mission_with_a_continuing_reported_task_keeps_red_until_task_lands()
         store.alert_source_reds().expect("red read after refold")["reds"],
         json!([]),
         "the refolded alert read is empty"
+    );
+}
+
+/// Count rows of a fold ledger table through the owner admin connection.
+fn g541_count(admin: &mut postgres::Client, table: &str) -> i64 {
+    admin
+        .query_one(&format!("select count(*) from {table}"), &[])
+        .expect("count ledger rows")
+        .get(0)
+}
+
+/// The canonical issue-#541 predicate as the owner connection sees it (the
+/// function is revoked from PUBLIC but the schema owner may execute it).
+fn g541_has_gating(admin: &mut postgres::Client, source: &str) -> bool {
+    admin
+        .query_one("select spawn_source_has_gating_mission($1)", &[&source])
+        .expect("spawn_source_has_gating_mission")
+        .get(0)
+}
+
+/// Issue #541 (a): an ungated (`gate IS NULL`) `active` mission and a gated
+/// (`gate IS NOT NULL`) `active` mission share `sources ->> 0`. The
+/// corrected predicate matches the Rust `GATED` projection 1:1, so only the
+/// gated mission counts. Closing the gated mission flips the predicate to
+/// `false` and the `mission.closed` fold reaps the orphaned red/probe ledger
+/// rows, while the ungated mission stays `active` and gate-less with its own
+/// task untouched. A `spawn_control_refold` replay reproduces the exact
+/// state (part (c) for the close path).
+#[allow(clippy::too_many_lines)] // beat-by-beat shared-source close + refold
+#[test]
+fn closing_the_gated_shared_mission_reaps_ledger_while_ungated_active_mission_remains() {
+    let (store, schema) = store("alert_reds_541_close_gated");
+    let mut admin = common::admin(&schema);
+    let source = "/data01/spawn-alert-reds-541-close-gated";
+
+    // U: the ungated active mission that must NOT keep the red ledger alive.
+    let ungated = store
+        .mission_add("541 ungated shared mission", &json!([source]), "human")
+        .expect("add the ungated mission");
+    let task_ungated = store
+        .task_assign(
+            ungated,
+            "ephemeral",
+            "worker-ungated-541",
+            "ungated mission brief",
+            "default",
+        )
+        .expect("assign the ungated task (moves U to active)");
+
+    // G: the gated active mission that owns the red-main flow.
+    let gated = store
+        .mission_add("541 gated shared mission", &json!([source]), "human")
+        .expect("add the gated mission");
+    store
+        .mission_configure(
+            gated,
+            Some(&format!("{source}/scenarios")),
+            "gate",
+            None,
+            None,
+        )
+        .expect("configure the gated mission's gate");
+    let task_gated = store
+        .task_assign(
+            gated,
+            "ephemeral",
+            "worker-gated-541",
+            "gated mission brief",
+            "default",
+        )
+        .expect("assign the gated task (moves G to active)");
+
+    assert!(
+        g541_has_gating(&mut admin, source),
+        "with the gated active mission live the canonical predicate is true"
+    );
+
+    // The orphan candidates: one red episode and its source-level probe
+    // ledger, folded while G gates the source.
+    record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-541-close.sh",
+        &failure_array(2),
+        task_gated,
+        gated,
+    );
+    store
+        .integrator_record(&json!({
+            "type": "source.main_probe", "source": source, "main": MAIN_A,
+            "scenario": "check-541-close.sh", "task": task_gated, "mission": gated,
+            "probe_ms": 3_600_000, "candidate": "e5".repeat(20),
+        }))
+        .expect("a source probe ledger row");
+    assert_eq!(g541_count(&mut admin, "mission_source_reds"), 1);
+    assert_eq!(g541_count(&mut admin, "mission_source_red_probes"), 1);
+
+    // Close ONLY the gated mission. Its `assigned` task is not a task the
+    // done closure rule continues, so after the close no branch of the
+    // predicate matches G; U is active but has no gate.
+    store
+        .mission_close(gated, "done", "the gated shared mission closes")
+        .expect("close the gated mission");
+
+    assert!(
+        !g541_has_gating(&mut admin, source),
+        "closing the gated mission flips the predicate false even though U stays active and ungated"
+    );
+    assert_eq!(
+        g541_count(&mut admin, "mission_source_reds"),
+        0,
+        "the orphaned red episode is reaped by the mission.closed fold"
+    );
+    assert_eq!(
+        g541_count(&mut admin, "mission_source_red_probes"),
+        0,
+        "the orphaned probe ledger is reaped with the episode"
+    );
+    assert_eq!(
+        store.alert_source_reds().expect("red read after close")["reds"],
+        json!([]),
+        "the source-wide alert read is empty"
+    );
+
+    // The ungated mission and its task are untouched by G's close.
+    let u_row = admin
+        .query_one(
+            "select state, gate from mission_missions where id = $1",
+            &[&ungated],
+        )
+        .expect("ungated mission row");
+    assert_eq!(u_row.get::<_, String>(0), "active", "U stays active");
+    assert!(
+        u_row.get::<_, Option<String>>(1).is_none(),
+        "U still has gate NULL"
+    );
+    let u_task_state: String = admin
+        .query_one(
+            "select state from mission_tasks where id = $1",
+            &[&task_ungated],
+        )
+        .expect("ungated task state")
+        .get(0);
+    assert_eq!(
+        u_task_state, "assigned",
+        "U's task is not cancelled by G's close"
+    );
+    let g_state: String = admin
+        .query_one(
+            "select state from mission_missions where id = $1",
+            &[&gated],
+        )
+        .expect("gated mission state")
+        .get(0);
+    assert_eq!(g_state, "done", "G closed as done");
+
+    // (c) Refold replays add/assign/configure/red/probe/close/cancel and
+    // must reproduce the exact empty-ledger, predicate-false state.
+    admin
+        .execute("select spawn_control_refold()", &[])
+        .expect("refold the control log");
+    assert!(
+        !g541_has_gating(&mut admin, source),
+        "refold reproduces the false predicate"
+    );
+    assert_eq!(g541_count(&mut admin, "mission_source_reds"), 0);
+    assert_eq!(g541_count(&mut admin, "mission_source_red_probes"), 0);
+    let u_row2 = admin
+        .query_one(
+            "select state, gate from mission_missions where id = $1",
+            &[&ungated],
+        )
+        .expect("ungated mission row after refold");
+    assert_eq!(u_row2.get::<_, String>(0), "active");
+    assert!(u_row2.get::<_, Option<String>>(1).is_none());
+    assert_eq!(
+        store.alert_source_reds().expect("red read after refold")["reds"],
+        json!([]),
+        "the refolded alert read stays empty"
+    );
+}
+
+/// Issue #541 (b): removing the gate from the SOLE gated mission through
+/// `mission.configured` (the non-null -> null transition the fold now hooks)
+/// while a shared ungated `active` mission stays live reaps the orphaned
+/// red/probe ledger rows. The gate-cleared mission remains `active` (configure
+/// never closes a mission), the ungated survivor is untouched, and a refold
+/// reproduces the same state (part (c) for the gate-removal path).
+#[allow(clippy::too_many_lines)] // configure gate removal + reap + refold
+#[test]
+fn clearing_the_gate_via_mission_configured_reaps_ledger_while_ungated_mission_stays_active() {
+    let (store, schema) = store("alert_reds_541_clear_gate");
+    let mut admin = common::admin(&schema);
+    let source = "/data01/spawn-alert-reds-541-clear-gate";
+
+    // U: the shared ungated active mission that remains after G loses its gate.
+    let ungated = store
+        .mission_add("541 ungated survivor", &json!([source]), "human")
+        .expect("add the ungated mission");
+    let task_ungated = store
+        .task_assign(
+            ungated,
+            "ephemeral",
+            "worker-ungated-clear-541",
+            "ungated survivor brief",
+            "default",
+        )
+        .expect("assign the ungated task");
+
+    // G: the sole gated mission on the source.
+    let gated = store
+        .mission_add("541 sole gated mission", &json!([source]), "human")
+        .expect("add the gated mission");
+    store
+        .mission_configure(
+            gated,
+            Some(&format!("{source}/scenarios")),
+            "gate",
+            None,
+            None,
+        )
+        .expect("set the gate");
+    let task_gated = store
+        .task_assign(
+            gated,
+            "ephemeral",
+            "worker-gated-clear-541",
+            "gated mission brief",
+            "default",
+        )
+        .expect("assign the gated task");
+
+    assert!(
+        g541_has_gating(&mut admin, source),
+        "the sole gated mission makes the source gating"
+    );
+    record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-541-clear.sh",
+        &failure_array(3),
+        task_gated,
+        gated,
+    );
+    store
+        .integrator_record(&json!({
+            "type": "source.main_probe", "source": source, "main": MAIN_A,
+            "scenario": "check-541-clear.sh", "task": task_gated, "mission": gated,
+            "probe_ms": 3_600_000, "candidate": "f6".repeat(20),
+        }))
+        .expect("a source probe ledger row");
+    assert_eq!(g541_count(&mut admin, "mission_source_reds"), 1);
+    assert_eq!(g541_count(&mut admin, "mission_source_red_probes"), 1);
+
+    // Clear G's gate through the checked configure entry (the same record
+    // `spawn_mission_reconfigure` writes for a partial gate change). The
+    // fold sees the previous gate non-null and the new one null.
+    store
+        .mission_configure(gated, None, "review", None, None)
+        .expect("clear the gated mission's gate");
+
+    assert!(
+        !g541_has_gating(&mut admin, source),
+        "gate removal aligns the predicate with GATED: neither mission has a gate now"
+    );
+    assert_eq!(
+        g541_count(&mut admin, "mission_source_reds"),
+        0,
+        "the configured-fold transition reaps the orphaned red episode"
+    );
+    assert_eq!(
+        g541_count(&mut admin, "mission_source_red_probes"),
+        0,
+        "the configured-fold transition reaps the orphaned probe ledger"
+    );
+    assert_eq!(
+        store
+            .alert_source_reds()
+            .expect("red read after gate clear")["reds"],
+        json!([]),
+        "the alert read is empty after the gate removal reap"
+    );
+
+    // Gate removal does not close G: it stays active with gate NULL. U is
+    // still active and gate-less, and its task is untouched.
+    let g_row = admin
+        .query_one(
+            "select state, gate, accept from mission_missions where id = $1",
+            &[&gated],
+        )
+        .expect("gate-cleared mission row");
+    assert_eq!(
+        g_row.get::<_, String>(0),
+        "active",
+        "G stays active after gate removal"
+    );
+    assert!(
+        g_row.get::<_, Option<String>>(1).is_none(),
+        "G's gate is NULL"
+    );
+    assert_eq!(
+        g_row.get::<_, String>(2),
+        "review",
+        "the configure record carries the new accept"
+    );
+    let u_row = admin
+        .query_one(
+            "select state, gate from mission_missions where id = $1",
+            &[&ungated],
+        )
+        .expect("ungated survivor row");
+    assert_eq!(u_row.get::<_, String>(0), "active", "U stays active");
+    assert!(
+        u_row.get::<_, Option<String>>(1).is_none(),
+        "U remains ungated"
+    );
+    let u_task_state: String = admin
+        .query_one(
+            "select state from mission_tasks where id = $1",
+            &[&task_ungated],
+        )
+        .expect("ungated task state")
+        .get(0);
+    assert_eq!(u_task_state, "assigned", "U's task is untouched");
+
+    // (c) Refold replays the gate-set and gate-clear configured records in
+    // order and reproduces the reaped ledger and the predicate-false state.
+    admin
+        .execute("select spawn_control_refold()", &[])
+        .expect("refold the control log");
+    assert!(
+        !g541_has_gating(&mut admin, source),
+        "refold reproduces the false predicate after gate removal"
+    );
+    assert_eq!(g541_count(&mut admin, "mission_source_reds"), 0);
+    assert_eq!(g541_count(&mut admin, "mission_source_red_probes"), 0);
+    let g_row2 = admin
+        .query_one(
+            "select state, gate from mission_missions where id = $1",
+            &[&gated],
+        )
+        .expect("gate-cleared row after refold");
+    assert_eq!(g_row2.get::<_, String>(0), "active");
+    assert!(g_row2.get::<_, Option<String>>(1).is_none());
+    let u_row2 = admin
+        .query_one(
+            "select state, gate from mission_missions where id = $1",
+            &[&ungated],
+        )
+        .expect("ungated survivor row after refold");
+    assert_eq!(u_row2.get::<_, String>(0), "active");
+    assert!(u_row2.get::<_, Option<String>>(1).is_none());
+    assert_eq!(
+        store.alert_source_reds().expect("red read after refold")["reds"],
+        json!([]),
+        "the refolded alert read stays empty"
     );
 }

@@ -3979,12 +3979,16 @@ $$;
 
 -- The ONE canonical definition of whether a source still has a mission that
 -- can gate its red-main condition. It matches the GATED projection in
--- spawn-postgres `missions.rs` exactly: a mission is gating while it is
--- `open`/`active`, or while it is `done` but still has a task the closure
--- rule lets continue (a non-cancelled/non-landed task for which
--- `spawn_task_may_continue` holds, e.g. a `delivered`/`reported` task whose
--- resident is not retired). Every red-ledger lifecycle site — the upgrade
--- reconcile, `mission.closed`, terminal task/resident transitions and the
+-- spawn-postgres `missions.rs` exactly (issue #541): the mission must carry a
+-- gate (`m.gate is not null`, the GATED `where m.gate is not null and ...`
+-- conjunct) AND be `open`/`active`, or be `done` but still have a task the
+-- closure rule lets continue (a non-cancelled/non-landed task for which
+-- `spawn_task_may_continue` holds with `p_gated => true`, e.g. a
+-- `delivered`/`reported` task whose resident is not retired). An ungated
+-- `open`/`active` mission — however live — never gates the red ledger, just
+-- as it never appears in GATED. Every red-ledger lifecycle site — the
+-- upgrade reconcile, `mission.closed`, the gate-removal
+-- `mission.configured` branch, terminal task/resident transitions and the
 -- `source.main_red`/`source.main_probe` inserts — uses this predicate so the
 -- fold, the read projection and the integrator's retirement scan agree.
 create or replace function spawn_source_has_gating_mission(p_source text)
@@ -3993,6 +3997,7 @@ returns boolean language sql stable as $$
         select 1
           from mission_missions m
          where m.sources ->> 0 = p_source
+           and m.gate is not null
            and (
              m.state in ('open', 'active')
              or exists (
@@ -4008,10 +4013,12 @@ returns boolean language sql stable as $$
 $$;
 
 -- Reap one source's red episode and probe ledger once the canonical
--- gating predicate is false. Called from the `mission.closed` and terminal
--- task branches after their state updates, so the ledger is removed the
--- instant the last continuing task ends; `spawn_control_refold` replays the
--- same branches and reproduces the empty ledger.
+-- gating predicate is false. Called from the `mission.closed` branch, the
+-- `mission.configured` branch on a non-null -> null gate transition (issue
+-- #541) and the terminal task branches after their state updates, so the
+-- ledger is removed the instant the last gating mission or continuing task
+-- ends; `spawn_control_refold` replays the same branches and reproduces the
+-- empty ledger.
 create or replace function spawn_reap_source_reds_if_ungated(p_source text)
 returns void language plpgsql as $$
 begin
@@ -4125,6 +4132,7 @@ declare
     v_mission bigint;
     v_accept text;
     v_source text;
+    v_old_gate text;
 begin
     perform spawn_lock_migrate_shared();
     case v_type
@@ -4186,6 +4194,10 @@ begin
         update mission_missions set state = 'active', updated_at_ms = p_at
          where id = (p_record ->> 'mission_id')::bigint and state = 'open';
     when 'mission.configured' then
+        -- Read the previous gate before the fold update so the non-null ->
+        -- null transition (issue #541) can run the same orphan-ledger reap
+        -- the `mission.closed` branch runs.
+        select m.gate into v_old_gate from mission_missions m where m.id = v_id;
         update mission_missions set gate = p_record ->> 'gate', accept = p_record ->> 'accept',
                                     budget = p_record -> 'budget',
                                     objectives = p_record -> 'objectives', updated_at_ms = p_at
@@ -4198,6 +4210,20 @@ begin
         if p_record ->> 'gate' is null then
             delete from coord_leases l using mission_tasks k
              where l.task = k.id and k.mission_id = v_id and k.state = 'accepted';
+            -- Issue #541: the GATED projection counts a mission only while
+            -- `m.gate is not null`, so clearing the gate drops this mission
+            -- from the canonical predicate even though its state stays
+            -- `open`/`active`. On the actual gate-removal transition, reap
+            -- this mission's source red/probe ledgers through the existing
+            -- helper; it re-checks `spawn_source_has_gating_mission`, so a
+            -- DIFFERENT mission on the same source that still carries a gate
+            -- keeps the rows (and an ungated shared mission does not). The
+            -- branch is part of the fold, so `spawn_control_refold` replays
+            -- the transition and reproduces the same ledger.
+            if v_old_gate is not null then
+                v_source := (select m.sources ->> 0 from mission_missions m where m.id = v_id);
+                perform spawn_reap_source_reds_if_ungated(v_source);
+            end if;
         else
             insert into coord_leases (source, kind, path, mode, task, revision)
             select r.source, r.kind, r.path, r.mode, r.task, r.revision
@@ -4330,15 +4356,18 @@ begin
         --
         -- The insert is skipped only when the source has mission rows but
         -- none of them still gate it under the canonical
-        -- `spawn_source_has_gating_mission` invariant: no `open`/`active`
-        -- mission and no `done` mission with a task the closure rule keeps
-        -- continuing (delivered/reported, or accepted/landing). Such a
-        -- ledger would have no later close to reap it and refold replays the
-        -- same guard. A source with no mission rows (standalone fixtures
-        -- that record a red directly) keeps the historical insert path; a
-        -- `done` mission with a continuing reported task still gates, so the
-        -- episode is inserted and the red condition keeps its normal
-        -- backoff instead of spinning on a suppressed ledger.
+        -- `spawn_source_has_gating_mission` invariant (issue #541): no
+        -- mission with `gate is not null` that is `open`/`active`, and no
+        -- gated `done` mission with a task the closure rule keeps
+        -- continuing (delivered/reported, or accepted/landing). An ungated
+        -- `open`/`active` mission does not gate, matching the GATED
+        -- projection. Such a ledger would have no later close to reap it and
+        -- refold replays the same guard. A source with no mission rows
+        -- (standalone fixtures that record a red directly) keeps the
+        -- historical insert path; a `done` gated mission with a continuing
+        -- reported task still gates, so the episode is inserted and the red
+        -- condition keeps its normal backoff instead of spinning on a
+        -- suppressed ledger.
         if not (
             exists (select 1 from mission_missions m
                      where m.sources ->> 0 = p_record ->> 'source')
