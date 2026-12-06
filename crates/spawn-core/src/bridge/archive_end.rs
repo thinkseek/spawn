@@ -7,6 +7,7 @@ use super::report::TickReport;
 use super::state::Bridge;
 use crate::event::{EventKind, NewEvent};
 use crate::id::AgentId;
+use crate::port::StoreError;
 use crate::transcripts::ArchiveProgress;
 
 impl Bridge {
@@ -42,10 +43,12 @@ impl Bridge {
     /// again: each copy made is recorded (its record says it ended, nothing
     /// behind) and the execution leaves the list; one that fails is warned
     /// when its failure changes and stays for the next pass. A native
-    /// session a live execution runs again is that execution's to copy.
-    pub(super) fn archive_ended(&self, report: &mut TickReport) {
+    /// session a live execution runs again is that execution's to copy. A
+    /// database that cannot be reached propagates so the pass ends and the
+    /// loop reconnects (#360).
+    pub(super) fn archive_ended(&self, report: &mut TickReport) -> Result<(), StoreError> {
         let Some(archive) = self.transcripts.as_deref() else {
-            return;
+            return Ok(());
         };
         let ended: Vec<((AgentId, String), EndedArchive)> = self
             .ended_archives
@@ -89,7 +92,7 @@ impl Bridge {
                     &progress.native,
                     &pass,
                     report,
-                );
+                )?;
                 let error = pass.error();
                 if let Some(error) = &error
                     && entry.error.as_ref() != Some(error)
@@ -117,6 +120,9 @@ impl Bridge {
                 };
                 match &put {
                     Ok(()) => entry.written = Some(progress.clone()),
+                    Err(put) if crate::port::is_unreachable(&put.to_string()) => {
+                        return Err(StoreError::Unreachable(put.to_string()));
+                    }
                     Err(put) => report.warnings.push(format!(
                         "{}: record the transcript archive's progress: {put}",
                         progress.session
@@ -134,6 +140,7 @@ impl Bridge {
                 list.insert(key, entry);
             }
         }
+        Ok(())
     }
 
     /// After a restart, where the archive stood is read back from its

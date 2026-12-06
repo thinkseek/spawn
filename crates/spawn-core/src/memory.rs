@@ -805,6 +805,30 @@ impl CommandQueue for MemoryStore {
         Ok(())
     }
 
+    fn renew_lease(&self, claimed: &Claimed, ttl: Duration) -> Result<(), StoreError> {
+        let mut state = self.lock();
+        let now = self.clock.now();
+        let Some(lease) = state
+            .commands
+            .iter_mut()
+            .find(|row| row.id == claimed.command_id && !row.finished)
+            .and_then(|row| row.lease.as_mut())
+        else {
+            return Err(StoreError::LeaseLost {
+                command: claimed.command_id,
+                attempt: claimed.attempt,
+            });
+        };
+        if lease.attempt != claimed.attempt {
+            return Err(StoreError::LeaseLost {
+                command: claimed.command_id,
+                attempt: claimed.attempt,
+            });
+        }
+        lease.expires = now.plus(ttl);
+        Ok(())
+    }
+
     fn finish(&self, claimed: &Claimed, outcome: &Outcome) -> Result<(), StoreError> {
         let mut state = self.lock();
         let (succeeded, error) = match outcome {

@@ -366,17 +366,17 @@ Herdr（唯一终端后端，PR #150 已彻底移除 `tmux` 并显式拒绝 `SPA
 | 项 | 限制 | 改法 |
 | --- | --- | --- |
 | 启动折叠 | `spawn tick` 每次、`spawn loop` 每次启动都从位置 0 折叠全部事件；耗时随事件数线性增长 | 按会话快照 |
-| 租约续期 | Bridge 不续租；单条命令超过 `lease_ttl`（2 分钟）会被别的 worker 重取 | tick 内续租，或缩短单命令时长 |
-| 重试上限 | `spawn_claim` 无最大 attempt，坏命令会被反复领取 | 加 `max_attempts`，超限直接 `finish(failed)` |
+| 租约续期（已销项 #381，2026-12-06） | ~~Bridge 不续租；单条命令超过 `lease_ttl`（2 分钟）会被别的 worker 重取~~ | 已在 tick 处理每条认领命令前经 `CommandQueue::renew_lease` / `spawn_lease_renew` 按同一 attempt 续租一个 `lease_ttl`；attempt 已被后来的认领移动时返回 `LeaseLost`，pass fail-closed |
+| 重试上限（已销项 #381，2026-12-06） | ~~`spawn_claim` 无最大 attempt，坏命令会被反复领取~~ | `spawn_claim` / `spawn_claim_shard` 新增 `p_max_attempts`，认领前由 `spawn_claim_dead_letter` 把超过上限且可再认领的非等待命令置 `failed` 并记 `command.finished`；带 `cmd_<id>:waiting` 的合法退避重领豁免；Rust 生产路径传 `CLAIM_MAX_ATTEMPTS=32`，PG16 契约测试覆盖 |
 | schema 版本 | `migrate` 每次整体执行 `schema.sql`，无版本表 | 编号迁移文件与版本表 |
-| 子进程超时 | `git` 子进程调用没有统一超时（Herdr RPC 已按 `CALL_LIMIT` / `CAPTURE_LIMIT` / `SEND_LIMIT` 限时） | `wait_timeout` 或独立线程计时 |
-| 屏尾报错 | `Error` 状态靠关键字匹配，误判可能 | 只用会话记录的 `turn.failed` |
+| 子进程超时（已销项 #381/#483，2026-12-06） | ~~`git` 子进程调用没有统一超时（Herdr RPC 已按 `CALL_LIMIT` / `CAPTURE_LIMIT` / `SEND_LIMIT` 限时）~~ | 所有控制器 git 边界统一走共享的有界进程组运行器：中央 `sources::git` 经 `push::git_bounded` 加 `GIT_BORDER_TIMEOUT`（60 s）硬超时，超时杀整个进程组并回收、管道未 EOF fail-closed；push/fetch/clone/远程合并各自已有更短/1 min 界与进程组 kill（`remote_main_sync::run_command_within`），均带故障注入测试 |
+| 屏尾报错（已迁移 #381，2026-12-06） | ~~`Error` 状态靠关键字匹配，误判可能~~ | 权威失败事实只用会话记录的 `turn.failed`：Claude transcript 的 `isApiErrorMessage` 行解析为 `EventKind::TurnFailed`（带 status/error_kind），Observer 快照据此给 `TurnFact::Failed`，恢复分类读结构化 `Turn`；屏尾 `API Error`/`hook error` 关键字（`screen::error_line`）只保留为 `ScreenObserved{Error}` 次级见证，供无 transcript 事实的中继中断兜底，不再单独宣告回合失败；契约测试见 `bridge/tests/turn_failed_facts.rs` |
 | 视图读取 | 状态与新鲜度读投影表，其余视图读时折叠；迁移每次按会话聚合全量日志 | 日志很大时加迁移版本号，只跑一次，见 [view-architecture.md](./view-architecture.md) |
 | 订阅（已缓解） | `LISTEN/NOTIFY`（`pg_notify('spawn_events', <id>)`）已接入 `spawn loop` 与 `GET /api/stream`，长连接中断时自动轮询兜底 | 见 §14 与 [architecture.md](./architecture.md) §6 |
 | 写入串行 | `spawn_append` 用一把全局 advisory lock | 按会话分锁 |
 | 判定入参 | `JudgeInput` 的 serde 输出与真实服务入参是否语义等价未验证 | 用真实服务做契约测试 |
 | 大文件 | 超过 `SPAWN_MAX_FILE_MB`（默认 100）的文件不进 checkpoint，卸载即丢 | 需要时再加外部存储（见 [storage.md](./storage.md)） |
-| mount 泄漏 | mount 与 `execution.started` 之间崩溃会遗留一个 mount | 启动时清扫未记录的 mount |
+| mount 泄漏（已清扫 #381，2026-12-06） | ~~mount 与 `execution.started` 之间崩溃会遗留一个 mount~~ | 启动 `Bridge::recover` 的 `release_orphan_mounts` 按日志折叠出的 `CommandStep::Mounted`（无 open execution、命令未完成、无活动工作区）清扫：先 `open_execution` 复核，再 unmount 并记 `MountReleased`；unmount 失败保留到下次重启。故障注入/回归见 `bridge/tests/orphan_sweep.rs` 与 `mount_release.rs` |
 
 ## 14. 跨循环的因果不变式
 

@@ -914,8 +914,10 @@ fn deliver_remote(
     // the same open/active + pause/halt predicates at pass-read time, but
     // the base refresh/merge/bundle publication above takes real time; a
     // pause or halt recorded in that window must skip the delivery and the
-    // enqueue. The atomic transactional lock-check half is tracked in
-    // issue #483.
+    // enqueue. The atomic, lock-held half is the `p_auto` check inside
+    // `spawn_task_delivered_remote` (#483): it runs under the mission
+    // advisory lock the pause/halt paths take, so the two checks together
+    // close the preparation window.
     if mode == DispatchMode::Auto
         && !store
             .mission_remote_dispatch_open(facts.mission_id)
@@ -936,6 +938,7 @@ fn deliver_remote(
         returned_gen: Some(expected_gen),
         contract_digest: Some(packed.as_str()),
         handoff_seq: Some(memory_seq),
+        auto: mode == DispatchMode::Auto,
     };
     let delivered = store
         .task_delivered_remote_as_built(task, &facts.fence(), &spec, &built)
@@ -1726,6 +1729,11 @@ fn deliver_work(
         // reservation and the recorded commit both name the safe tip.
         effective.head = safe_head;
     }
+    // Phase 3A resolution guard (#483): a distinct resolution that still
+    // carries conflict markers (any marker size, incl. a custom
+    // `conflict-marker-size < 7`) is rewritten to the safe first parent and
+    // the polluted head is never published; see the helper.
+    guard_residual_resolution(&path, facts, job, returned, &mut effective)?;
     let at = Collecting {
         store,
         root,
@@ -1741,6 +1749,60 @@ fn deliver_work(
         head: effective.head,
         reported,
     }))
+}
+
+/// #483 Phase 3A resolution guard for a DISTINCT return (`head != base`; the
+/// untouched-conflict-base case is handled inline in [`deliver_work`]). If
+/// the returned head still carries conflict markers — including short
+/// markers from a custom `.gitattributes` `conflict-marker-size < 7` —
+/// rewrite `effective` to the conflict merge's safe first parent (the
+/// revision tip the agent branch already holds) and attach the residual
+/// note, so the polluted head is never pushed to `refs/heads/spawn/<agent>`.
+/// A git read failure is a later pass (`Stop::Later`), not a clean verdict.
+fn guard_residual_resolution(
+    path: &str,
+    facts: &TaskFacts,
+    job: &RemoteAgentCompleted,
+    returned: &AgentReturn,
+    effective: &mut AgentReturn,
+) -> Result<(), Stop> {
+    if returned.head == returned.base {
+        return Ok(());
+    }
+    let Some(crate::remote_main_sync::ReturnedConflictResidue::ResidualMarkers { files }) =
+        crate::remote_main_sync::returned_conflict_residue(path, &returned.base, &returned.head)
+            .map_err(|error| {
+                Stop::Later(format!(
+                    "check the returned resolution's conflict markers: {error}"
+                ))
+            })?
+    else {
+        return Ok(());
+    };
+    let safe_head =
+        crate::remote_main_sync::first_parent(path, &returned.base).map_err(|error| {
+            Stop::Later(format!("read the conflicted base's first parent: {error}"))
+        })?;
+    eprintln!(
+        "integrate: task {} job {} returned a resolution on {} that still carries conflict \
+         markers in {}; recording against first parent {} and leaving refs/heads/spawn/{} at \
+         the tip",
+        facts.id,
+        job.job_id,
+        crate::remote_main_sync::short_sha(&returned.base),
+        files.join(", "),
+        crate::remote_main_sync::short_sha(&safe_head),
+        facts.agent_id
+    );
+    effective.report = crate::remote_main_sync::residual_conflict_report(
+        &facts.agent_id,
+        &returned.report,
+        &returned.base,
+        &safe_head,
+        &files,
+    );
+    effective.head = safe_head;
+    Ok(())
 }
 
 /// When a collector's hold of a mirror's lock, and the git run under it,

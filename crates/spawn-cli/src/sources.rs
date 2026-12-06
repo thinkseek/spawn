@@ -295,20 +295,25 @@ pub(crate) fn described(text: &str) -> String {
     format!("{what} of {} bytes (not shown)", text.len())
 }
 
-/// Run git and return its trimmed stdout, or the failure as an error.
+/// Unified hard bound for every controller git border that goes through
+/// [`git`] (local mirror reads such as `rev-parse`/`log`/`diff`/`show`, and
+/// the occasional `ls-remote`). Past it the child's whole process group —
+/// git and every helper it started (a transport helper, `upload-pack`, a
+/// hook) — is killed and reaped by the shared bounded runner
+/// ([`crate::push::git_bounded`], #381), so a hung git or a detached helper
+/// can never freeze the controller tick. Network dispatch borders use the
+/// shorter [`crate::push::REMOTE_RETURN_PROBE_TIMEOUT`] / push timeouts;
+/// this generous bound covers large-mirror local reads.
+pub(crate) const GIT_BORDER_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// Run git and return its trimmed stdout, or the failure as an error. Every
+/// call is hard-timeout bounded with process-group kill (#381), through the
+/// same runner the push/fetch/clone borders use; the scrubbed
+/// [`controller_git`] environment (C locale, allowed protocols, no stdin) is
+/// built inside that runner.
 pub(crate) fn git(arguments: &[&str]) -> Result<String, WorkspaceError> {
-    let output = controller_git()
-        .args(arguments)
-        .output()
-        .map_err(|error| unavailable(format!("run git: {error}")))?;
-    if !output.status.success() {
-        return Err(unavailable(format!(
-            "git {}: {}",
-            arguments.first().copied().unwrap_or_default(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    crate::push::git_bounded(arguments, GIT_BORDER_TIMEOUT)
+        .map_err(|error| unavailable(error.to_string()))
 }
 
 /// The source's branch (`refs/heads/main`, the one rule every path uses)

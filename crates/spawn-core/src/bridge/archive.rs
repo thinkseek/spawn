@@ -10,11 +10,13 @@ use super::report::TickReport;
 use super::state::Bridge;
 use crate::event::{EventKind, Source};
 use crate::id::{AgentId, ExecutionId, SessionId, WorkspaceId};
-use crate::port::TranscriptArchive;
+use crate::port::{StoreError, TranscriptArchive};
 use crate::transcripts;
 use crate::transcripts::ArchiveProgress;
 
 impl Bridge {
+    /// Keeping a running transcript's archive across passes.
+    ///
     /// Copy what the engine appended to its transcript into the archive,
     /// if there is one, and record where the archive stands
     /// ([`ArchiveProgress`]). A copy is made when the transcript was read
@@ -22,7 +24,10 @@ impl Bridge {
     /// ending (`live` false); otherwise nothing was added and the
     /// transcript is only known unchanged until this pass. A failure is
     /// warned when it changes, and the copy is made again next pass; the
-    /// record then says from when the archive lacks lines.
+    /// record then says from when the archive lacks lines. A database the
+    /// store cannot reach propagates ([`crate::port::is_unreachable`], #360):
+    /// the pass ends and the loop reconnects rather than recording archive
+    /// state against a dead log.
     pub(super) fn keep_archive(
         &self,
         agent_id: &AgentId,
@@ -30,13 +35,13 @@ impl Bridge {
         active: &mut Active,
         live: bool,
         report: &mut TickReport,
-    ) {
+    ) -> Result<(), StoreError> {
         let native = self
             .sessions
             .get(session)
             .and_then(|view| view.native.clone());
         let (Some(archive), Some(native)) = (self.transcripts.as_deref(), native) else {
-            return;
+            return Ok(());
         };
         let path = self.transcript_of(
             active.driver,
@@ -65,7 +70,7 @@ impl Bridge {
                 &native,
                 &pass,
                 report,
-            );
+            )?;
             let error = pass.error();
             state.due = error.is_some();
             if let Some(error) = &error
@@ -100,10 +105,13 @@ impl Bridge {
                 && progress.known_ms.saturating_sub(written.known_ms) < PROGRESS_REFRESH_MS
         });
         if fresh && live {
-            return;
+            return Ok(());
         }
         match archive.put_progress(&progress, !live) {
             Ok(()) => state.written = Some(progress.clone()),
+            Err(error) if crate::port::is_unreachable(&error.to_string()) => {
+                return Err(StoreError::Unreachable(error.to_string()));
+            }
             Err(error) => report.warnings.push(format!(
                 "{session}: record the transcript archive's progress: {error}"
             )),
@@ -121,6 +129,7 @@ impl Bridge {
                     },
                 );
         }
+        Ok(())
     }
 
     /// One copy of the transcript at `path` into the archive: on success the
@@ -245,7 +254,7 @@ impl Bridge {
         native: &str,
         pass: &Pass,
         report: &mut TickReport,
-    ) {
+    ) -> Result<(), StoreError> {
         let mut events = self
             .archive_events
             .lock()
@@ -274,7 +283,7 @@ impl Bridge {
                         copied: *copied,
                     },
                     // Only a copy wants the state resumed.
-                    (None, _) => return,
+                    (None, _) => return Ok(()),
                 };
                 entry.pending = Some(PendingArchiveEvent {
                     key: format!("archive:{native}:{}:{n}", self.clock.now().0),
@@ -296,10 +305,19 @@ impl Bridge {
                     entry.failed = pending.failed;
                     entry.pending = None;
                 }
-                Err(error) => report.warnings.push(format!(
-                    "{session}: record the transcript archive's state: {error}"
-                )),
+                Err(error) => {
+                    // A lost database ends the pass: the pending archive event
+                    // stays under its key and is retried after reconnect, so it
+                    // is neither warned away nor folded as recorded (#360).
+                    if crate::port::is_unreachable(&error.to_string()) {
+                        return Err(error);
+                    }
+                    report.warnings.push(format!(
+                        "{session}: record the transcript archive's state: {error}"
+                    ));
+                }
             }
         }
+        Ok(())
     }
 }

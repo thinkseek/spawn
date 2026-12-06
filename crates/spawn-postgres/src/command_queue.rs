@@ -14,17 +14,28 @@ use crate::row::{agent_id, bigint, command_id, corrupt, session_id};
 /// `$1` principal, `$2` idempotency key, `$3` agent, `$4` session, `$5` action.
 pub(crate) const SUBMIT: &str = "select out_id from spawn_submit($1, $2, $3, $4, $5)";
 
-/// Lease the next command, if any. `$1` worker, `$2` lease in milliseconds.
+/// Lease the next command, if any. `$1` worker, `$2` lease in milliseconds,
+/// `$3` the max claim attempts before the claim dead-letters a poison
+/// command (#381; `0` disables the cap).
 pub(crate) const CLAIM: &str =
     "select out_id, out_attempt, out_agent, out_session, out_action, out_principal,
             out_created_at_ms
-                   from spawn_claim($1, $2)";
+                   from spawn_claim($1, $2, $3)";
 
-/// Lease the next command owned by shard `$3 / $4`, if any.
+/// Lease the next command owned by shard `$3 / $4`, if any; `$5` is the
+/// max claim-attempt cap (#381).
 pub(crate) const CLAIM_SHARD: &str =
     "select out_id, out_attempt, out_agent, out_session, out_action, out_principal,
             out_created_at_ms
-                   from spawn_claim_shard($1, $2, $3, $4)";
+                   from spawn_claim_shard($1, $2, $3, $4, $5)";
+
+/// Renew the current claim's lease: `$1` command, `$2` attempt, `$3` ms.
+pub(crate) const LEASE_RENEW: &str = "select spawn_lease_renew($1, $2, $3)";
+
+/// How many times a non-waiting command may be claimed before the claim
+/// sweep dead-letters it (#381). Legitimate `:waiting` re-claims are exempt
+/// in SQL; this bounds crash-looping / repeatedly-failing handlers.
+pub(crate) const CLAIM_MAX_ATTEMPTS: i32 = 32;
 
 fn claimed_from_row(row: &postgres::Row) -> Result<Claimed, StoreError> {
     Ok(Claimed {
@@ -336,18 +347,39 @@ impl CommandQueue for PostgresStore {
         shard: BridgeShard,
     ) -> Result<Option<Claimed>, StoreError> {
         let ttl = bigint(ttl.as_millis());
+        let cap = CLAIM_MAX_ATTEMPTS;
         let rows = match shard {
-            BridgeShard::All => self.query(CLAIM, &[&worker, &ttl])?,
+            BridgeShard::All => self.query(CLAIM, &[&worker, &ttl, &cap])?,
             BridgeShard::Partition(partition) => {
                 let shard_index = i32::from(partition.index());
                 let shard_total = i32::from(partition.total());
-                self.query(CLAIM_SHARD, &[&worker, &ttl, &shard_index, &shard_total])?
+                self.query(
+                    CLAIM_SHARD,
+                    &[&worker, &ttl, &shard_index, &shard_total, &cap],
+                )?
             }
         };
         let Some(row) = rows.first() else {
             return Ok(None);
         };
         claimed_from_row(row).map(Some)
+    }
+
+    fn renew_lease(&self, claimed: &Claimed, ttl: Duration) -> Result<(), StoreError> {
+        let attempt = i32::try_from(claimed.attempt).unwrap_or(i32::MAX);
+        let command = bigint(claimed.command_id.0);
+        let ms = bigint(ttl.as_millis());
+        let renewed: bool = self
+            .query_one(LEASE_RENEW, &[&command, &attempt, &ms])?
+            .get(0);
+        if renewed {
+            Ok(())
+        } else {
+            Err(StoreError::LeaseLost {
+                command: claimed.command_id,
+                attempt: claimed.attempt,
+            })
+        }
     }
 
     fn release(&self, claimed: &Claimed, retry_in: Duration) -> Result<(), StoreError> {

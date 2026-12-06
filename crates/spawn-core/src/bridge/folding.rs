@@ -327,7 +327,7 @@ impl Bridge {
                 self.fail_waiting(&session, cause)?;
             }
         }
-        self.archive_ended(report);
+        self.archive_ended(report)?;
         Ok(())
     }
 }

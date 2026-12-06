@@ -128,7 +128,7 @@ impl Bridge {
         }
         // The transcript is whole now, and a container's copy goes next.
         // A copy that fails is made on a later pass ([`Self::archive_ended`]).
-        self.keep_archive(agent_id, session, active, false, report);
+        self.keep_archive(agent_id, session, active, false, report)?;
         self.append(
             agent_id,
             session,
