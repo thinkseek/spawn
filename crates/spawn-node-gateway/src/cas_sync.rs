@@ -526,13 +526,26 @@ fn decode_cas_put_payload(
 /// [`Gateway::handle_cas_object_get`]: a whole stored object first, then
 /// the raw `spawn-chunks-v1` chunk-index bytes fallback for chunked files.
 ///
+/// `on_damage` selects the verification-damage policy: the single-object
+/// GET keeps the historical [`OnDamage::Remove`] (a corrupt slot is unlinked
+/// so the next use is a miss and refetches it); the SCB1 `batch-get` path
+/// passes [`OnDamage::Keep`], because a read-only batch query must never
+/// unlink a corrupt object from disk (matching `cas_present_verified`).
+/// With `Keep`, a hash mismatch is mapped to `Ok(None)` so the batch emits
+/// status `0` — indistinguishable from a missing digest and without
+/// deleting the damaged evidence.
+///
 /// Returns `Ok(Some(bytes))` when either read succeeds, `Ok(None)` when both
 /// report not-found (the caller maps that to a 404 for the single GET or to
 /// a `not_found` batch record), and `Err(Answer)` for a storage failure
 /// (`503 busy`). Batch handlers map a per-entry `Err`/`None` to status `0`
 /// so an unauthorized, missing or corrupt digest is indistinguishable.
-fn read_cas_get_bytes(cas: &Store, digest: &Digest) -> Result<Option<Vec<u8>>, Answer> {
-    let read = match cas.read(digest) {
+fn read_cas_get_bytes(
+    cas: &Store,
+    digest: &Digest,
+    on_damage: OnDamage,
+) -> Result<Option<Vec<u8>>, Answer> {
+    let read = match cas.read_with(digest, on_damage) {
         Ok(bytes) => Ok(bytes),
         Err(err) if err.is_not_found() => cas.read_chunk_index_bytes(digest),
         Err(err) => Err(err),
@@ -540,6 +553,11 @@ fn read_cas_get_bytes(cas: &Store, digest: &Digest) -> Result<Option<Vec<u8>>, A
     match read {
         Ok(bytes) => Ok(Some(bytes)),
         Err(err) if err.is_not_found() => Ok(None),
+        // A Keep-read of a corrupt object leaves the file on disk; answer as
+        // absent (batch status 0 / no presence oracle). The Remove path has
+        // already unlinked the damage and keeps the historical Unavailable
+        // mapping below.
+        Err(err) if on_damage == OnDamage::Keep && err.is_mismatch() => Ok(None),
         Err(_) => Err(Refusal::Unavailable.into()),
     }
 }
@@ -1648,7 +1666,8 @@ impl Gateway {
         // Strict GET query parity with the frozen Go client: no `kind` is
         // carried, so serve a verified whole object when present and fall
         // back to the raw `spawn-chunks-v1` index bytes for chunked files.
-        let Some(bytes) = read_cas_get_bytes(cas, digest)? else {
+        // The single GET keeps the historical damage policy (Remove).
+        let Some(bytes) = read_cas_get_bytes(cas, digest, OnDamage::Remove)? else {
             return Err(Answer::NotFound);
         };
         Ok(Response::bytes(200, bytes).header("Content-Type", "application/octet-stream"))
@@ -1883,7 +1902,9 @@ impl Gateway {
                 records.push(CasBatchGetRecord::not_found(raw));
                 continue;
             }
-            match read_cas_get_bytes(cas, &digest) {
+            // batch-get is read-only: corrupt slots are reported status 0
+            // but NEVER unlinked (OnDamage::Keep), unlike the single GET.
+            match read_cas_get_bytes(cas, &digest, OnDamage::Keep) {
                 Ok(Some(bytes)) => {
                     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                     if payload_total.saturating_add(len) > CAS_BATCH_MAX_PAYLOAD_BYTES as u64 {

@@ -5421,3 +5421,73 @@ fn scb1_batch_routes_are_fenced_with_lease_fenced() {
     let reply = scb1_send(&h, &node, Method::Put, &target, s, &fenced_frame);
     reply.assert_refused(Refusal::LeaseFenced, s);
 }
+
+#[test]
+fn scb1_batch_get_corrupt_object_is_status_zero_and_keeps_the_file_on_disk() {
+    // Cross-repo audit fix: batch-get is a read-only query and must never
+    // unlink a corrupt CAS slot. The single-object GET keeps the historical
+    // `OnDamage::Remove` policy; the batch path passes `OnDamage::Keep` and
+    // maps the hash mismatch to status `0` (no presence oracle), leaving the
+    // damaged file on disk for a repair PUT / evidence.
+    let job_id = "agent-scb1-corrupt";
+    let (_schema, _owner, h, node, _spec_sha, epoch, mut seq) =
+        boot_golden("scb1_corrupt", "node-scb1-cor", job_id);
+
+    let payload = b"this-object-will-be-corrupted-on-disk".to_vec();
+    let digest = sha256_of(&payload);
+    let frame = scb1_batch_put_frame(&[(digest.clone(), CasObjectKind::Blob, payload.clone())]);
+    let target = scb1_batch_put_target(job_id, epoch);
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Put, &target, s, &frame);
+    assert_eq!(reply.status, 200, "put: {}", reply.json());
+    let resp: Scb1PutResponse = serde_json::from_slice(&reply.body).expect("put json");
+    assert_eq!(resp.stored, 1);
+
+    // Physically corrupt the installed object through a second CAS handle on
+    // the same root: same length, wrong hash (a real `CasError::Mismatch`).
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("gateway CAS handle");
+    let object_path = gw_cas.object_path(&digest);
+    assert!(
+        object_path.is_file(),
+        "batch-put must install the object at {object_path:?}"
+    );
+    let original = std::fs::read(&object_path).expect("object bytes");
+    assert_eq!(original, payload);
+    // CAS slots are installed read-only (mode 0444); the owner can chmod them
+    // before overwriting to simulate physical corruption.
+    let mut perms = std::fs::metadata(&object_path)
+        .expect("object metadata")
+        .permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&object_path, perms).expect("chmod the CAS slot for corruption");
+    let corrupted = vec![0xEE_u8; original.len()];
+    std::fs::write(&object_path, &corrupted).expect("corrupt the object in place");
+
+    // Authorized batch-get: the uploaded digest is still in this job's grant
+    // view, so the read path (not the grant denial) handles the corruption.
+    let get_body = scb1_batch_get_json(job_id, epoch, std::slice::from_ref(&digest));
+    let s = scb1_next_seq(&mut seq);
+    let reply = scb1_send(&h, &node, Method::Post, SCB1_BATCH_GET_PATH, s, &get_body);
+    assert_eq!(reply.status, 200, "batch get status");
+    let records = decode_batch_get_response(&reply.body).expect("decode corrupt response");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].digest, digest.as_bytes());
+    assert_eq!(
+        records[0].status, CAS_BATCH_STATUS_NOT_FOUND,
+        "a corrupt authorized object is reported status 0 (not_found)"
+    );
+    assert!(records[0].payload.is_empty());
+
+    // The read-only batch path must have KEPT the corrupt slot and its bytes
+    // exactly as written. The old `cas.read` + `OnDamage::Remove` path
+    // unlinked the file inside the verified read before the status-0 mapping.
+    assert!(
+        object_path.is_file(),
+        "batch-get must not delete a corrupt object: {object_path:?}"
+    );
+    let on_disk = std::fs::read(&object_path).expect("corrupt file remains readable");
+    assert_eq!(
+        on_disk, corrupted,
+        "the corrupt bytes must be left untouched"
+    );
+}

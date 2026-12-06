@@ -53,11 +53,14 @@ fn batch_get_rejects_malformed_json_and_invalid_digests_with_400() {
     let h = Harness::start("cas_batch_get_bad", common::no_database());
     let cases: &[&[u8]] = &[
         b"not json at all",
-        br#"{"job_id":"batch-job-1","lease_epoch":1,"digests":[]}"#,
-        br#"{"job_id":"batch-job-1","lease_epoch":0,"digests":["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}"#,
+        // `v` is required (Go CASBatchGetRequest parity): omitted v is 400
+        // even when every other field is valid.
+        br#"{"job_id":"batch-job-1","lease_epoch":1,"digests":["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}"#,
+        br#"{"v":1,"job_id":"batch-job-1","lease_epoch":1,"digests":[]}"#,
+        br#"{"v":1,"job_id":"batch-job-1","lease_epoch":0,"digests":["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}"#,
         br#"{"v":2,"job_id":"batch-job-1","lease_epoch":1,"digests":["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}"#,
-        br#"{"job_id":"batch-job-1","lease_epoch":1,"digests":["sha256:ZZ"]}"#,
-        br#"{"job_id":"bad job","lease_epoch":1,"digests":["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}"#,
+        br#"{"v":1,"job_id":"batch-job-1","lease_epoch":1,"digests":["sha256:ZZ"]}"#,
+        br#"{"v":1,"job_id":"bad job","lease_epoch":1,"digests":["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}"#,
     ];
     for (i, body) in cases.iter().enumerate() {
         assert_signed_refusal(

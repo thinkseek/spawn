@@ -108,11 +108,16 @@ fn len_be_u32(value: usize) -> [u8; 4] {
 }
 
 /// The signed strict-JSON request body of `POST /node/v1/cas/batch-get`.
+///
+/// `v` is REQUIRED and must equal [`VERSION`] (`1`). This is byte-for-byte
+/// parity with the spawn-node Track 2A Go request
+/// (`proto/cas_batch.go` `CASBatchGetRequest.V uint64`, no `omitempty`,
+/// `Validate()` rejecting every value other than the contract version): an
+/// omitted `"v"` is a strict-JSON rejection, never a default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CasBatchGetRequest {
-    /// Optional protocol version (must equal [`VERSION`] when present).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub v: Option<u64>,
+    /// Protocol version; required and must equal [`VERSION`] (`1`).
+    pub v: u64,
     /// Job identifier holding the lease.
     pub job_id: String,
     /// Monotonic lease epoch (`>= 1`).
@@ -138,12 +143,10 @@ impl CasBatchGetRequest {
         Ok(parsed)
     }
 
-    /// Validates the version, job id, lease epoch and the digest list
-    /// (count and canonical `sha256:` grammar).
+    /// Validates the required version, job id, lease epoch and the digest
+    /// list (count and canonical `sha256:` grammar).
     pub fn validate(&self) -> Result<(), Error> {
-        if let Some(v) = self.v
-            && v != VERSION
-        {
+        if self.v != VERSION {
             return Err(Error::Body("cas_batch_get version mismatch"));
         }
         if !is_job_id(&self.job_id) {
@@ -573,30 +576,44 @@ mod tests {
     #[test]
     fn batch_get_request_strict_validation() {
         let good = CasBatchGetRequest {
-            v: Some(VERSION),
+            v: VERSION,
             job_id: "gate-0123456789ab-k3x9q2ma".into(),
             lease_epoch: 1,
             digests: vec![format!("sha256:{}", "ab".repeat(32))],
         };
         let bytes = json::to_vec(&good);
         assert_eq!(CasBatchGetRequest::parse(&bytes).unwrap(), good);
-        // `v` optional.
-        let minimal = serde_json::json!({
+        // `v` is REQUIRED by the cross-repo Go contract: an omitted version
+        // is a strict-JSON rejection (missing field), not an accepted default.
+        let missing_v = serde_json::json!({
             "job_id": "job-1",
             "lease_epoch": 1,
             "digests": [format!("sha256:{}", "cd".repeat(32))],
         });
-        let parsed = CasBatchGetRequest::parse(&json::to_vec(&minimal)).unwrap();
-        assert_eq!(parsed.v, None);
+        assert!(
+            CasBatchGetRequest::parse(&json::to_vec(&missing_v)).is_err(),
+            "omitted v must be rejected"
+        );
+        // An explicit v:1 parses and preserves the digests.
+        let with_v = CasBatchGetRequest {
+            v: VERSION,
+            job_id: "job-1".into(),
+            lease_epoch: 1,
+            digests: vec![format!("sha256:{}", "cd".repeat(32))],
+        };
+        let parsed = CasBatchGetRequest::parse(&json::to_vec(&with_v)).unwrap();
+        assert_eq!(parsed.v, VERSION);
         assert_eq!(parsed.raw_digests()[0], [0xcd; 32]);
 
         for bad in [
             serde_json::json!({"v": 2, "job_id": "j", "lease_epoch": 1, "digests": [format!("sha256:{}", "a".repeat(32))]}),
-            serde_json::json!({"job_id": "bad job", "lease_epoch": 1, "digests": [format!("sha256:{}", "a".repeat(32))]}),
-            serde_json::json!({"job_id": "j", "lease_epoch": 0, "digests": [format!("sha256:{}", "a".repeat(32))]}),
-            serde_json::json!({"job_id": "j", "lease_epoch": 1, "digests": []}),
-            serde_json::json!({"job_id": "j", "lease_epoch": 1, "digests": [format!("sha256:{}", "A".repeat(64))]}),
-            serde_json::json!({"job_id": "j", "lease_epoch": 1, "digests": ["sha256:short"]}),
+            serde_json::json!({"v": 1, "job_id": "bad job", "lease_epoch": 1, "digests": [format!("sha256:{}", "a".repeat(32))]}),
+            serde_json::json!({"v": 1, "job_id": "j", "lease_epoch": 0, "digests": [format!("sha256:{}", "a".repeat(32))]}),
+            serde_json::json!({"v": 1, "job_id": "j", "lease_epoch": 1, "digests": []}),
+            serde_json::json!({"v": 1, "job_id": "j", "lease_epoch": 1, "digests": [format!("sha256:{}", "A".repeat(64))]}),
+            serde_json::json!({"v": 1, "job_id": "j", "lease_epoch": 1, "digests": ["sha256:short"]}),
+            // Required field absent alongside otherwise-valid fields.
+            serde_json::json!({"job_id": "j", "lease_epoch": 1, "digests": [format!("sha256:{}", "a".repeat(32))]}),
         ] {
             assert!(
                 CasBatchGetRequest::parse(&json::to_vec(&bad)).is_err(),
@@ -605,7 +622,7 @@ mod tests {
         }
         // 257 digests rejected.
         let too_many = CasBatchGetRequest {
-            v: None,
+            v: VERSION,
             job_id: "j".into(),
             lease_epoch: 1,
             digests: (0..=CAS_BATCH_MAX_OBJECTS)
