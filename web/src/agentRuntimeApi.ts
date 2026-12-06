@@ -6,6 +6,7 @@ import {
   AttachTicketHttpError,
   attachTicketPath,
   parseAttachTicketResponse,
+  type AttachMode,
   type AttachTicketResponse,
 } from "./agentAttach.ts";
 import {
@@ -572,11 +573,16 @@ export function postGlobalAgentQueueDrain(
 }
 
 /**
- * Mint a one-shot observe WebSocket ticket for Issue #452 PR 2B (Track 2B).
+ * Mint a one-shot attach WebSocket ticket for Issue #452 PR 2B (Track 2B)
+ * and the native interactive upgrade. `mode` defaults to `"observe"` and is
+ * omitted from the request body in that case so old backends and the existing
+ * request shape stay byte-for-byte compatible; `"interactive"` sends the
+ * strict JSON body `{"mode":"interactive"}`.
  */
 export async function postGlobalAgentAttachTicket(
   address: string,
   signal?: AbortSignal,
+  mode: AttachMode = "observe",
 ): Promise<AttachTicketResponse> {
   if (!validateTerminalAddress(address)) {
     throw new AttachTicketHttpError(400, `invalid terminal address: ${address}`);
@@ -587,11 +593,17 @@ export async function postGlobalAgentAttachTicket(
     throw new DOMException("The operation was aborted.", "AbortError");
   }
   const url = attachTicketPath(address);
-  const res = await browserFetch(url, {
+  const headers = apiHeaders();
+  const init: RequestInit = {
     method: "POST",
-    headers: apiHeaders(),
+    headers,
     signal,
-  });
+  };
+  if (mode === "interactive") {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify({ mode });
+  }
+  const res = await browserFetch(url, init);
   if (!isCurrent()) {
     throw new DOMException("The operation was aborted.", "AbortError");
   }

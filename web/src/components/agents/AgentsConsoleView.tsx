@@ -127,6 +127,7 @@ import {
   matchesSearch,
   primaryAgentStatus,
   queueModeForComposerIntent,
+  shouldUseInteractiveAttach,
   terminalCarrierLabel,
   type ComposerIntent,
   type OriginFilter,
@@ -1019,6 +1020,10 @@ export function AgentsConsoleView({
   const selectedObserveOnly = isObserveOnlyTerminal(selectedSummary);
   const selectedCarrierLabel = terminalCarrierLabel(selectedSummary, locale);
   const composerReadOnly = isReadOnly || selectedObserveOnly;
+  // Native ttyd-style interaction is the default for operator-controlled
+  // carriers; the mounted AgentObserveViewport auto-resolves the same policy
+  // (it receives no explicit prop through AgentScreenPanel).
+  const nativeInteractive = shouldUseInteractiveAttach(!isReadOnly, selectedObserveOnly);
 
   // Persistent queue polling (suppressed completely on observe-only carriers)
   useEffect(() => {
@@ -1365,6 +1370,12 @@ export function AgentsConsoleView({
 
   const handleViewportKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
     if (!directKeyboard || !selectedAddress || composerReadOnly) return;
+    // While the native interactive xterm stream is live for a controllable
+    // terminal, physical keys already flow through xterm onData → WS input
+    // → PTY; the legacy Direct Keyboard guarded-action path must not deliver
+    // the same keystrokes a second time. It remains available when the live
+    // attach is not up (connecting/fallback/snapshot workflows).
+    if (nativeInteractive && attachLive) return;
     const decision = directKeyFromEvent(
       {
         key: ev.key,

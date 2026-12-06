@@ -1,31 +1,32 @@
-// AgentObserveViewport — the @xterm/xterm observe surface for Issue #452
-// PR 2B (Track 2B, Umbrella #263), R2 hardening per the Author R2 brief.
+// AgentObserveViewport — the @xterm/xterm terminal surface for the agent
+// terminal work (Issue #452 PR 2B, Track 2B) and the native interactive
+// upgrade (ttyd-style direct input).
 //
 // This component is the ONLY place the xterm engine is instantiated. The
 // engine + its CSS are loaded dynamically through xtermLoader (so the entry
 // chunk never contains xterm and Vite emits the vendor-xterm split chunk),
 // and the pure attach state machine (web/src/agentAttach.ts) drives the
-// WebSocket. The browser sends exactly one frame type:
-//   {"type":"ack","bytes":<n>}
-// flushed from the OrderedTerminalWriter's write-completion callback through
-// AckCreditTracker, bound to the exact socket that received the bytes.
+// WebSocket.
 //
-// R2 guarantees:
-//   * widthMode ("fit" | "one-to-one") only mutates Terminal.options.fontSize
-//     and a data-xterm-font-size hook — never the PTY/WS grid;
-//   * every WebSocket session owns a ViewSession (Terminal + FIFO writer +
-//     ack tracker + monotonic connId context). A later `ready` (reconnect)
-//     disposes the old Terminal, clears the host and builds a fresh one at the
-//     new dims (xterm 6 reset() preserves its WriteBuffer, so recreation is
-//     the deterministic isolation boundary);
-//   * data writes and size resizes pass through OrderedTerminalWriter in
-//     wire order; stale write callbacks are no-ops by session identity and
-//     the socket-bound ack context;
-//   * the key handler is uniformly passive (returns false): disableStdin
-//     drops any mapped input and xterm never cancels keys, so Escape /
-//     arrows / Enter / navigation keep their defaults; the copy chord with a
-//     selection additionally triggers a best-effort clipboard write while
-//     the native copy event remains the authoritative path.
+// Two modes:
+//   * observe (default, and for viewer/observe_only carriers): xterm runs
+//     with `disableStdin: true` and the uniformly passive key handler
+//     (returns false); the browser sends only `{"type":"ack","bytes":n}`
+//     flow-control frames flushed from the OrderedTerminalWriter's
+//     write-completion callback through AckCreditTracker.
+//   * interactive (operator + controllable terminal): xterm runs with
+//     `disableStdin: false, cursorBlink: true`; `term.onData` forwards every
+//     native keystroke/paste/IME/control chord to `controller.sendInput`;
+//     the custom key handler implements the smart Ctrl/Cmd+C copy-vs-interrupt
+//     rule and passes all other keys through; a ResizeObserver debounce
+//     recomputes the real cols×rows grid from the host size at a readable
+//     13–14px font and applies `term.resize` + `controller.sendResize`, so the
+//     terminal fills the viewport instead of shrinking to a fixed 80×24 block.
+//
+// R2 guarantees (observe path) are preserved: widthMode only mutates font
+// size/data hooks; every WebSocket session owns a ViewSession (Terminal +
+// FIFO writer + ack tracker + conn context); reconnect recreates the Terminal
+// at the new dims; stale write callbacks are no-ops by session identity.
 
 import { useEffect, useRef } from "react";
 import type { Terminal as XtermTerminal } from "@xterm/xterm";
@@ -40,14 +41,20 @@ import {
   type AttachSizeMessage,
   type AttachWebSocketLike,
 } from "../../agentAttach.ts";
-import { postGlobalAgentAttachTicket } from "../../agentRuntimeApi.ts";
+import { peekGlobalAgents, postGlobalAgentAttachTicket } from "../../agentRuntimeApi.ts";
+import { getServeToken } from "../../api.ts";
+import { classifyTokenRole } from "../../token.ts";
 import {
   FIT_FONT_MAX_PX,
   MONO_CHAR_ADVANCE_RATIO,
   MONO_FONT_STACK,
+  computeInteractiveGrid,
   fitScreenFontSize,
+  interactiveKeyAction,
+  isObserveOnlyTerminal,
   measureCharAdvanceRatio,
   observePassiveKey,
+  type InteractiveGrid,
   type ObserveWidthMode,
 } from "./agentConsoleHelpers";
 import { loadXterm } from "./xtermLoader";
@@ -57,14 +64,24 @@ export interface AgentObserveViewportProps {
   /** Route grammar address (single path segment), already validated by the
    *  controller; the panel only mounts this for a selected scope. */
   address: string;
-  /** Font presentation mode. Fit scales inside 9.5–12px to the host width;
-   *  one-to-one pins 12px and scrolls. Neither resizes the PTY. */
+  /** Font presentation mode for the OBSERVE surface. Fit scales inside
+   *  9.5–12px to the host width; one-to-one pins 12px and scrolls. Neither
+   *  resizes the PTY in observe mode. Interactive mode ignores this and
+   *  drives the grid from the host geometry at 13–14px. */
   widthMode: ObserveWidthMode;
   /** State ADT transitions from the controller (forwarded to the panel). */
   onStateChange: (state: AttachConnectionState) => void;
   /** Server closed the stream with 1000 because the PTY exited: the panel
    *  refreshes the snapshot underlay immediately. */
   onTerminalExited?: () => void;
+  /** Native interactive mode. When omitted the component auto-resolves from
+   *  the current credential role and the cached terminal labels (operator +
+   *  non-observe_only => interactive). Parents that know the role pass an
+   *  explicit value (the standalone route receives the SessionRole). */
+  interactive?: boolean;
+  /** Optional ref receiving the live controller so parent quick-key bars
+   *  (Ctrl+C/Esc/Tab/Enter on mobile) can call sendInput directly. */
+  controllerRef?: { current: AgentAttachController | null };
 }
 
 /** One live xterm session bound to one controller socket generation. */
@@ -86,6 +103,22 @@ function observeCapable(): boolean {
     typeof ResizeObserver !== "undefined" &&
     typeof requestAnimationFrame === "function"
   );
+}
+
+/** Resolve the auto interactive default for callers that do not pass an
+ * explicit prop (the #/agents panel and fleet detail). The server repeats
+ * the role/label checks at ticket mint and answers 403/409 with a fallback
+ * state if this client-side guess is wrong. */
+function resolveAutoInteractive(address: string): boolean {
+  try {
+    const role = classifyTokenRole(getServeToken());
+    if (role.kind === "viewer") return false;
+    const cached = peekGlobalAgents();
+    const terminal = cached?.agents.find((agent) => agent.address === address) ?? null;
+    return !isObserveOnlyTerminal(terminal);
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -144,16 +177,25 @@ const INITIAL_ROWS = 24;
 const BUFFER_HOOK_LINES = 60;
 const BUFFER_HOOK_MAX_CHARS = 4000;
 const BUFFER_HOOK_THROTTLE_MS = 150;
+/** Debounce for the interactive full-viewport grid recompute. */
+const GRID_RESIZE_DEBOUNCE_MS = 80;
+/** Fallback font size for a reconnecting interactive session before the next
+ * ResizeObserver pass measures the host (kept inside the 13–14px band). */
+const INTERACTIVE_FONT_FALLBACK = 14;
 
 export function AgentObserveViewport({
   address,
   widthMode,
   onStateChange,
   onTerminalExited,
+  interactive: interactiveProp,
+  controllerRef,
 }: AgentObserveViewportProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
-  // Latest server grid (ready/size); the font-fit only ever mutates
-  // Terminal.options.fontSize — never the PTY/grid dimensions.
+  const internalControllerRef = useRef<AgentAttachController | null>(null);
+  const controllerSink = controllerRef ?? internalControllerRef;
+  // Latest server grid (ready/size); the observe font-fit only ever mutates
+  // Terminal.options.fontSize — never the PTY/WS grid in observe mode.
   const colsRef = useRef<number>(INITIAL_COLS);
   const rowsRef = useRef<number>(INITIAL_ROWS);
   const charRatioRef = useRef<number>(MONO_CHAR_ADVANCE_RATIO);
@@ -162,14 +204,16 @@ export function AgentObserveViewport({
   const widthModeRef = useRef<ObserveWidthMode>(widthMode);
   widthModeRef.current = widthMode;
   // Assigned by the boot effect; the width-mode effect invokes it so a radio
-  // change re-applies the font to the ACTIVE session only.
+  // change re-applies the font/grid to the ACTIVE session only.
   const applyFontRef = useRef<() => void>(() => {});
-  // Keep the boot effect's dependency list stable ([address]); callbacks are
-  // read through refs so panel re-renders never restart the session.
+  // Keep the boot effect's dependency list stable ([address, interactive]);
+  // callbacks are read through refs so panel re-renders never restart a session.
   const onStateChangeRef = useRef(onStateChange);
   const onTerminalExitedRef = useRef(onTerminalExited);
   onStateChangeRef.current = onStateChange;
   onTerminalExitedRef.current = onTerminalExited;
+
+  const interactive = interactiveProp ?? resolveAutoInteractive(address);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -178,15 +222,24 @@ export function AgentObserveViewport({
     let disposed = false;
     let controller: AgentAttachController | null = null;
     let resizeObserver: ResizeObserver | null = null;
-    let activeSession: ViewSession | null = null;
     let bufferHookTimer: number | null = null;
+    let gridDebounceTimer: number | null = null;
+    let activeSession: ViewSession | null = null;
     let sessionSeq = 0;
     let readyCount = 0;
+    // The interactive grid currently applied to the active xterm + controller.
+    let appliedGrid: InteractiveGrid | null = null;
 
     const clearBufferHookTimer = (): void => {
       if (bufferHookTimer !== null) {
         window.clearTimeout(bufferHookTimer);
         bufferHookTimer = null;
+      }
+    };
+    const clearGridDebounce = (): void => {
+      if (gridDebounceTimer !== null) {
+        window.clearTimeout(gridDebounceTimer);
+        gridDebounceTimer = null;
       }
     };
 
@@ -197,8 +250,6 @@ export function AgentObserveViewport({
     // the ADT to the panel. The CSS [data-xterm-live="0"] rule then hides
     // the frozen xterm host and removes its hit-testing, so the polled
     // snapshot <pre> stays visible/uncovered/interactive through recovery.
-    // The ready edge also sets "1" explicitly below as the edge belt-and-
-    // braces (the controller emits `live` immediately before onReady).
     const emitState = (state: AttachConnectionState): void => {
       if (disposed) return;
       host.dataset.xtermLive = state.kind === "live" ? "1" : "0";
@@ -222,11 +273,11 @@ export function AgentObserveViewport({
       }
     };
 
-    // Apply the width-mode font to the active xterm session and publish the
-    // resolved size for E2E/QA geometry assertions. 1:1 pins 12px; fit uses
-    // the host's real client width and the measured cell ratio with the
-    // half-step clamp inside [9.5, 12].
-    const applyCurrentFont = (): void => {
+    // Apply the OBSERVE width-mode font to the active xterm session and
+    // publish the resolved size for E2E/QA geometry assertions. 1:1 pins
+    // 12px; fit uses the host's real client width and the measured cell
+    // ratio with the half-step clamp inside [9.5, 12].
+    const applyObserveFont = (): void => {
       const session = activeSession;
       if (!session) return;
       const mode = widthModeRef.current;
@@ -242,6 +293,46 @@ export function AgentObserveViewport({
         session.term.options.fontSize = next;
       }
       host.dataset.xtermFontSize = String(next);
+    };
+
+    // Recompute and apply the INTERACTIVE full-viewport grid. Called on boot,
+    // on ResizeObserver debounce, and when the width-mode effect fires (the
+    // Fit/1:1 radio is presentation-only in interactive mode).
+    const applyInteractiveGrid = (): void => {
+      const session = activeSession;
+      if (!session) return;
+      const grid = computeInteractiveGrid({
+        widthPx: host.clientWidth,
+        heightPx: host.clientHeight,
+        charAdvanceRatio: charRatioRef.current,
+      });
+      const unchanged =
+        appliedGrid !== null &&
+        appliedGrid.cols === grid.cols &&
+        appliedGrid.rows === grid.rows &&
+        appliedGrid.fontSize === grid.fontSize;
+      appliedGrid = grid;
+      colsRef.current = grid.cols;
+      rowsRef.current = grid.rows;
+      host.dataset.xtermCols = String(grid.cols);
+      host.dataset.xtermRows = String(grid.rows);
+      host.dataset.xtermFontSize = String(grid.fontSize);
+      if (session.term.options.fontSize !== grid.fontSize) {
+        session.term.options.fontSize = grid.fontSize;
+      }
+      if (session.term.cols !== grid.cols || session.term.rows !== grid.rows) {
+        session.term.resize(grid.cols, grid.rows);
+      }
+      // Only push a resize to the PTY when the grid actually changed; the
+      // controller also guards its own live/interactive state.
+      if (!unchanged) {
+        controller?.sendResize(grid.cols, grid.rows);
+      }
+    };
+
+    const applyCurrentFont = (): void => {
+      if (interactive) applyInteractiveGrid();
+      else applyObserveFont();
     };
     applyFontRef.current = applyCurrentFont;
 
@@ -262,7 +353,7 @@ export function AgentObserveViewport({
         host.dataset.xtermBuffer = lines.join("\n").slice(0, BUFFER_HOOK_MAX_CHARS);
       } catch {
         // The buffer hook is diagnostic only; a parse/read failure must not
-        // interrupt the observe stream.
+        // interrupt the stream.
       }
     };
 
@@ -293,6 +384,17 @@ export function AgentObserveViewport({
       };
     }
 
+    // Clicking the terminal focuses xterm's hidden textarea so the next key
+    // stroke lands in the PTY (interactive) or at least the selection layer.
+    const focusActiveTerm = (): void => {
+      try {
+        activeSession?.term.focus();
+      } catch {
+        // Terminal disposed mid-click; ignore.
+      }
+    };
+    host.addEventListener("click", focusActiveTerm);
+
     void (async () => {
       try {
         const { Terminal: TerminalCtor } = await loadXterm();
@@ -301,45 +403,99 @@ export function AgentObserveViewport({
         charRatioRef.current = measureCharAdvanceRatio();
         const theme = resolveXtermTheme(host);
 
-        // Build one isolated xterm session. The custom key handler is
-        // uniformly passive (return false): xterm skips its key mapping and
-        // its cancel/preventDefault path, so no key is trapped and the
-        // native copy event still reaches xterm's selection-copy listener.
-        const createSession = (cols: number, rows: number): ViewSession => {
+        // Boot grid: interactive fills the host at 13–14px; observe boots at
+        // the mandated 80x24 / 12px and lets the first ready reset+resize.
+        const bootGrid: InteractiveGrid | null = interactive
+          ? computeInteractiveGrid({
+              widthPx: host.clientWidth,
+              heightPx: host.clientHeight,
+              charAdvanceRatio: charRatioRef.current,
+            })
+          : null;
+
+        // Build one isolated xterm session. The key handler is mode-aware:
+        // observe stays uniformly passive (return false); interactive uses
+        // the smart copy-vs-interrupt rule and passes all other keys through
+        // to xterm's native onData mapping.
+        const createSession = (
+          cols: number,
+          rows: number,
+          opts: { interactive: boolean; fontSize: number },
+        ): ViewSession => {
           const id = (sessionSeq += 1);
           const term = new TerminalCtor({
             cols,
             rows,
-            disableStdin: true,
-            cursorBlink: false,
+            disableStdin: !opts.interactive,
+            cursorBlink: opts.interactive,
             convertEol: false,
             scrollback: 5000,
             fontFamily: MONO_FONT_STACK,
-            fontSize: FIT_FONT_MAX_PX,
+            fontSize: opts.fontSize,
             lineHeight: 1.25,
             theme,
           });
           term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
+            if (opts.interactive) {
+              const action = interactiveKeyAction(event, term.hasSelection());
+              if (action === "copy-selection") {
+                const selected = term.getSelection();
+                if (selected && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                  // Best-effort mirror; the native copy event remains the
+                  // authoritative path and xterm's selection copy listener
+                  // exports the selection.
+                  navigator.clipboard.writeText(selected).catch(() => undefined);
+                }
+                // Suppress xterm's key mapping so Ctrl+C with a selection
+                // never sends \x03 to the foreground process.
+                return false;
+              }
+              // Passthrough: xterm maps Ctrl+C (no selection) to \x03 and
+              // fires onData; arrows/Tab/Esc/Enter/paste/IME all flow natively.
+              return true;
+            }
             if (observePassiveKey(event, term.hasSelection())) {
               const selected = term.getSelection();
               if (selected && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                // Best-effort mirror; the native copy event is authoritative.
                 navigator.clipboard.writeText(selected).catch(() => undefined);
               }
             }
             return false;
           });
+          if (opts.interactive) {
+            // Native typed input → controller WS input frame. The controller
+            // self-gates on the confirmed interactive mode and open socket.
+            term.onData((data) => {
+              if (!disposed) controller?.sendInput(data);
+            });
+          }
           term.open(host);
           return { id, term, writer: new OrderedTerminalWriter(), tracker: new AckCreditTracker() };
         };
 
-        // Boot session at the mandated 80x24; the first ready resets and
-        // resizes it through the FIFO (R1 behavior).
-        activeSession = createSession(INITIAL_COLS, INITIAL_ROWS);
-        host.dataset.xtermCols = String(INITIAL_COLS);
-        host.dataset.xtermRows = String(INITIAL_ROWS);
-        host.dataset.xtermFontSize = String(FIT_FONT_MAX_PX);
-        applyCurrentFont();
+        if (bootGrid) {
+          appliedGrid = bootGrid;
+          colsRef.current = bootGrid.cols;
+          rowsRef.current = bootGrid.rows;
+          activeSession = createSession(bootGrid.cols, bootGrid.rows, {
+            interactive: true,
+            fontSize: bootGrid.fontSize,
+          });
+          host.dataset.xtermCols = String(bootGrid.cols);
+          host.dataset.xtermRows = String(bootGrid.rows);
+          host.dataset.xtermFontSize = String(bootGrid.fontSize);
+          host.dataset.interactive = "true";
+        } else {
+          activeSession = createSession(INITIAL_COLS, INITIAL_ROWS, {
+            interactive: false,
+            fontSize: FIT_FONT_MAX_PX,
+          });
+          host.dataset.xtermCols = String(INITIAL_COLS);
+          host.dataset.xtermRows = String(INITIAL_ROWS);
+          host.dataset.xtermFontSize = String(FIT_FONT_MAX_PX);
+          host.dataset.interactive = "false";
+          applyObserveFont();
+        }
         publishBufferHook();
 
         controller = new AgentAttachController({
@@ -347,7 +503,7 @@ export function AgentObserveViewport({
             protocol: window.location.protocol,
             host: window.location.host,
           },
-          mintTicket: (addr, signal) => postGlobalAgentAttachTicket(addr, signal),
+          mintTicket: (addr, signal, mode) => postGlobalAgentAttachTicket(addr, signal, mode),
           createWebSocket: createBrowserAttachSocket,
           setTimer: (fn, delayMs) => window.setTimeout(fn, delayMs),
           clearTimer: (handle) => window.clearTimeout(handle),
@@ -381,8 +537,28 @@ export function AgentObserveViewport({
               const old = activeSession;
               if (old) teardownSession(old);
               host.replaceChildren();
-              const fresh = createSession(message.cols, message.rows);
+              const fresh = interactive
+                ? createSession(appliedGrid?.cols ?? message.cols, appliedGrid?.rows ?? message.rows, {
+                    interactive: true,
+                    fontSize: appliedGrid?.fontSize ?? INTERACTIVE_FONT_FALLBACK,
+                  })
+                : createSession(message.cols, message.rows, {
+                    interactive: false,
+                    fontSize: FIT_FONT_MAX_PX,
+                  });
               activeSession = fresh;
+              if (interactive) {
+                appliedGrid = computeInteractiveGrid({
+                  widthPx: host.clientWidth,
+                  heightPx: host.clientHeight,
+                  charAdvanceRatio: charRatioRef.current,
+                });
+                host.dataset.xtermCols = String(appliedGrid.cols);
+                host.dataset.xtermRows = String(appliedGrid.rows);
+                host.dataset.xtermFontSize = String(appliedGrid.fontSize);
+                fresh.term.options.fontSize = appliedGrid.fontSize;
+                fresh.term.resize(appliedGrid.cols, appliedGrid.rows);
+              }
             }
             host.dataset.xtermLive = "1";
             applyCurrentFont();
@@ -433,10 +609,25 @@ export function AgentObserveViewport({
           },
         });
 
-        controller.start(address);
+        controllerSink.current = controller;
+        controller.start(address, interactive
+          ? { mode: "interactive", cols: bootGrid?.cols ?? INITIAL_COLS, rows: bootGrid?.rows ?? INITIAL_ROWS }
+          : undefined);
 
         resizeObserver = new ResizeObserver(() => {
-          applyCurrentFont();
+          if (disposed) return;
+          if (!interactive) {
+            applyCurrentFont();
+            return;
+          }
+          // Debounce the full-grid recompute (~80ms) so drag-resizes do not
+          // spam term.resize/WS resize frames; the last observation wins.
+          clearGridDebounce();
+          gridDebounceTimer = window.setTimeout(() => {
+            gridDebounceTimer = null;
+            if (disposed) return;
+            applyInteractiveGrid();
+          }, GRID_RESIZE_DEBOUNCE_MS);
         });
         resizeObserver.observe(host);
       } catch (error) {
@@ -455,20 +646,25 @@ export function AgentObserveViewport({
     return () => {
       disposed = true;
       clearBufferHookTimer();
+      clearGridDebounce();
       applyFontRef.current = () => {};
+      host.removeEventListener("click", focusActiveTerm);
       resizeObserver?.disconnect();
       // Stop first: its canceled emission is suppressed by `disposed`.
       controller?.stop();
+      if (controllerSink.current === controller) {
+        controllerSink.current = null;
+      }
       controller = null;
       if (activeSession) {
         teardownSession(activeSession);
         activeSession = null;
       }
     };
-  }, [address]);
+  }, [address, interactive]);
 
-  // Re-apply font when the width-mode radio changes. The boot effect owns
-  // the session; this effect only invokes its latest font closure.
+  // Re-apply font/grid when the width-mode radio changes. The boot effect owns
+  // the session; this effect only invokes its latest font/grid closure.
   useEffect(() => {
     applyFontRef.current();
   }, [widthMode]);

@@ -477,6 +477,46 @@ impl HerdrGlobalClient {
         Ok(())
     }
 
+    /// Authorization + controllability gate for a native interactive attach
+    /// (ttyd-style direct input).
+    ///
+    /// Runs the same existence/visibility check as
+    /// [`Self::check_observe_allowed`] and additionally refuses carriers whose
+    /// labels mark `spawn.control = "observe_only"` (bare host `proc-*`
+    /// processes with no controllable PTY input channel). The ticket endpoint
+    /// maps this refusal to HTTP 409; the caller's role mutation check
+    /// (`principal.can_mutate()`) is enforced separately in `spawn-cli`.
+    pub fn check_interactive_allowed(
+        &self,
+        address: &str,
+        visibility: DiscoveryScope,
+    ) -> Result<(), GlobalHerdrError> {
+        TerminalAddress::parse(address)
+            .map_err(|msg| GlobalHerdrError::new(GlobalErrorKind::InvalidParams, msg))?;
+        let info = self.call_rpc("terminal.get", &json!({ "terminal": address }), CALL_LIMIT)?;
+        let labels = parse_labels(&info["labels"]);
+        if visibility == DiscoveryScope::SpawnManagedOnly
+            && !matches!(
+                TerminalOrigin::from_labels(&labels),
+                TerminalOrigin::SpawnManaged { .. }
+            )
+        {
+            return Err(GlobalHerdrError::new(
+                GlobalErrorKind::ForbiddenExternal,
+                format!(
+                    "forbidden: read-only viewer cannot interact with external terminal {address}"
+                ),
+            ));
+        }
+        if labels.get("spawn.control").map(String::as_str) == Some("observe_only") {
+            return Err(GlobalHerdrError::new(
+                GlobalErrorKind::StateConflict,
+                format!("observe_only: terminal {address} has no controllable input channel"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Discovers every terminal visible on this `herdr-core` (and federated peers)
     /// without applying any `spawn_owner` label filter.
     pub fn discover_all(
@@ -1266,20 +1306,38 @@ pub enum HerdrAttachFrame {
     Close(Vec<u8>),
 }
 
-/// A streaming, non-blocking passive `terminal.attach(observe: true)` handle
-/// for the web observe path (issue #452 PR 2A).
+/// A streaming, non-blocking `terminal.attach` handle for the web terminal
+/// path (issue #452 PR 2A; native interactive upgrade).
+///
+/// In observe mode (`interactive == false`, the historical default) the
+/// handshake requests `terminal.attach(observe: true)` and the handle only
+/// receives output/resize/close frames; [`HerdrAttachStream::queue_input`]
+/// and [`HerdrAttachStream::queue_resize`] are no-ops. In interactive mode
+/// the handshake requests `observe: false` (the core applies the claimed
+/// `cols`/`rows` to the PTY and makes this viewer the size leader) and the
+/// caller may queue raw stdin (`WIRE_DATA`) and grid resizes (`WIRE_RESIZE`,
+/// `u16le cols, rows`) on the negotiated channel — the exact `ttyd`-style
+/// bidirectional contract of herdr-core at the pinned revision.
 ///
 /// The handshake — framed `hello` JSON-RPC line, the `terminal.attach` request
 /// as a channel-0 data frame, and its channel reply — runs synchronously with
 /// deadlines exactly like [`HerdrGlobalClient::capture_styled_vt`]. The socket
 /// is then switched to non-blocking mode: [`HerdrAttachStream::poll_frame`]
-/// reassembles wire frames across `WouldBlock` reads, while outbound CREDIT
-/// and CLOSE frames are queued and flushed by the caller's poll loop.
+/// reassembles wire frames across `WouldBlock` reads, while outbound CREDIT,
+/// CLOSE, INPUT and RESIZE frames are queued and flushed by the caller's poll
+/// loop.
 #[derive(Debug)]
+// Four independent protocol-state flags (mode capability, negotiated resize
+// notifications, EOF and close-once); the public open_with_mode keeps the
+// explicit `interactive: bool` contract.
+#[allow(clippy::struct_excessive_bools)]
 pub struct HerdrAttachStream {
     stream: UnixStream,
     channel: u32,
     resize_notifications: bool,
+    /// `true` for a bidirectional `observe: false` attachment that may send
+    /// stdin/resize frames; `false` for the passive observe path.
+    interactive: bool,
     /// Accumulated unparsed wire bytes (header + payload reassembly).
     inbound: Vec<u8>,
     /// Clean EOF observed after a zero-length read.
@@ -1293,7 +1351,7 @@ pub struct HerdrAttachStream {
 }
 
 impl HerdrAttachStream {
-    /// Open the framed hello + passive attach handshake against `socket`.
+    /// Open the framed hello + passive `observe: true` attach handshake against `socket`.
     ///
     /// `cols`/`rows` are the observer's claimed size. With `observe: true` the
     /// core does not resize the PTY; when `resize_notifications` is accepted
@@ -1305,7 +1363,24 @@ impl HerdrAttachStream {
         cols: u16,
         rows: u16,
     ) -> Result<Self, GlobalHerdrError> {
-        Self::open_with_limit(socket, address, cols, rows, CALL_LIMIT)
+        Self::open_with_mode(socket, address, cols, rows, false)
+    }
+
+    /// Open the attach handshake with an explicit mode.
+    ///
+    /// `interactive == false` delegates to the historical passive observe
+    /// stream ([`Self::open`]); `interactive == true` requests
+    /// `terminal.attach(observe: false)` so the core binds the PTY to the
+    /// claimed `cols`/`rows` and accepts [`Self::queue_input`] /
+    /// [`Self::queue_resize`] frames on the negotiated channel.
+    pub fn open_with_mode(
+        socket: &Path,
+        address: &str,
+        cols: u16,
+        rows: u16,
+        interactive: bool,
+    ) -> Result<Self, GlobalHerdrError> {
+        Self::open_with_limit_mode(socket, address, cols, rows, CALL_LIMIT, interactive)
     }
 
     /// Like [`Self::open`] but with an explicit total budget for the bounded
@@ -1320,6 +1395,17 @@ impl HerdrAttachStream {
         cols: u16,
         rows: u16,
         limit: Duration,
+    ) -> Result<Self, GlobalHerdrError> {
+        Self::open_with_limit_mode(socket, address, cols, rows, limit, false)
+    }
+
+    fn open_with_limit_mode(
+        socket: &Path,
+        address: &str,
+        cols: u16,
+        rows: u16,
+        limit: Duration,
+        interactive: bool,
     ) -> Result<Self, GlobalHerdrError> {
         let deadline = Instant::now() + limit;
         let ctx = "herdr-core terminal.attach stream";
@@ -1373,11 +1459,13 @@ impl HerdrAttachStream {
             "method": "terminal.attach",
             "params": {
                 "terminal": address,
-                "observe": true,
+                "observe": !interactive,
                 "history": 0,
                 "cols": cols,
                 "rows": rows,
-                "resize_notifications": true,
+                // Interactive viewers own the grid and drive resizes themselves;
+                // the core only pushes passive RESIZE notifications to observers.
+                "resize_notifications": !interactive,
             }
         }))
         .map_err(|err| {
@@ -1402,12 +1490,19 @@ impl HerdrAttachStream {
             stream,
             channel,
             resize_notifications,
+            interactive,
             inbound: Vec::new(),
             eof: false,
             outbound: Vec::new(),
             out_sent: 0,
             close_queued: false,
         })
+    }
+
+    /// Whether this stream was opened in bidirectional interactive mode.
+    #[must_use]
+    pub fn is_interactive(&self) -> bool {
+        self.interactive
     }
 
     /// Negotiated attach channel id.
@@ -1449,6 +1544,38 @@ impl HerdrAttachStream {
         }
         self.close_queued = true;
         self.queue_frame(WIRE_CLOSE, &[]);
+    }
+
+    /// Queue raw browser stdin bytes as a `WIRE_DATA` frame on the negotiated
+    /// channel.
+    ///
+    /// This is the native interactive uplink (typed keys, paste, IME, control
+    /// chords). It is a strict no-op unless the stream was opened with
+    /// `interactive == true` via [`Self::open_with_mode`]: a passive observe
+    /// attachment must never inject bytes into the PTY. The caller (the
+    /// `spawn-cli` attach session) enforces the 64 KiB per-frame UTF-8 bound.
+    pub fn queue_input(&mut self, data: &[u8]) {
+        if !self.interactive || data.is_empty() {
+            return;
+        }
+        self.queue_frame(WIRE_DATA, data);
+    }
+
+    /// Queue a PTY grid resize as a `WIRE_RESIZE` frame carrying
+    /// `cols: u16le, rows: u16le` on the negotiated channel.
+    ///
+    /// Like [`Self::queue_input`], this is a no-op on passive observe
+    /// streams. In interactive mode herdr-core's `viewer_resize` makes this
+    /// viewer the size leader and resizes the live PTY (and broadcasts the new
+    /// size to any resize-notification observers).
+    pub fn queue_resize(&mut self, cols: u16, rows: u16) {
+        if !self.interactive {
+            return;
+        }
+        let mut payload = [0_u8; 4];
+        payload[0..2].copy_from_slice(&cols.to_le_bytes());
+        payload[2..4].copy_from_slice(&rows.to_le_bytes());
+        self.queue_frame(WIRE_RESIZE, &payload);
     }
 
     /// Whether encoded outbound frames are still waiting to be written.
@@ -3890,12 +4017,17 @@ time.sleep(30)
     }
 
     fn attach_stream_pair(channel: u32) -> (HerdrAttachStream, UnixStream) {
+        attach_stream_pair_mode(channel, false)
+    }
+
+    fn attach_stream_pair_mode(channel: u32, interactive: bool) -> (HerdrAttachStream, UnixStream) {
         let (client_sock, peer) = UnixStream::pair().expect("unix pair");
         client_sock.set_nonblocking(true).expect("nonblocking");
         let stream = HerdrAttachStream {
             stream: client_sock,
             channel,
-            resize_notifications: true,
+            resize_notifications: !interactive,
+            interactive,
             inbound: Vec::new(),
             eof: false,
             outbound: Vec::new(),
@@ -3979,6 +4111,153 @@ time.sleep(30)
         assert_eq!(ch, 12);
         assert_eq!(kind, WIRE_CLOSE);
         assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn herdr_attach_stream_input_and_resize_only_flow_in_interactive_mode() {
+        // Observe-mode handle: input/resize are strict no-ops (nothing is
+        // encoded into the outbound queue); the first and only wire frame is
+        // the explicit CLOSE below.
+        let (mut observe, mut obs_peer) = attach_stream_pair(21);
+        assert!(!observe.is_interactive());
+        observe.queue_input(b"\x03ls\n");
+        observe.queue_resize(132, 43);
+        assert!(
+            !observe.outbound_pending(),
+            "observe queues no uplink frames"
+        );
+        assert!(observe.flush_outbound().expect("flush empty queue"));
+        observe.queue_close();
+        observe.flush_outbound().expect("flush observe close");
+        let (ch, kind, payload) =
+            read_attach_test_frame(&mut obs_peer).expect("observe close frame");
+        assert_eq!((ch, kind), (21, WIRE_CLOSE));
+        assert!(payload.is_empty());
+
+        // Interactive handle: raw stdin and u16le resize frames are encoded on
+        // the negotiated channel exactly as herdr-core expects.
+        let (mut interactive, mut int_peer) = attach_stream_pair_mode(22, true);
+        assert!(interactive.is_interactive());
+        interactive.queue_input(b"\x03");
+        interactive.queue_input(b"echo hi");
+        interactive.queue_resize(120, 40);
+        assert!(interactive.outbound_pending());
+        assert!(
+            interactive
+                .flush_outbound()
+                .expect("flush interactive uplink")
+        );
+        assert!(!interactive.outbound_pending());
+
+        let (ch, kind, payload) = read_attach_test_frame(&mut int_peer).expect("ctrl-c data frame");
+        assert_eq!(ch, 22);
+        assert_eq!(kind, WIRE_DATA);
+        assert_eq!(payload, b"\x03");
+        let (ch, kind, payload) = read_attach_test_frame(&mut int_peer).expect("typed data frame");
+        assert_eq!((ch, kind), (22, WIRE_DATA));
+        assert_eq!(payload, b"echo hi");
+        let (ch, kind, payload) = read_attach_test_frame(&mut int_peer).expect("resize frame");
+        assert_eq!(ch, 22);
+        assert_eq!(kind, WIRE_RESIZE);
+        assert_eq!(
+            payload,
+            [120_u16.to_le_bytes(), 40_u16.to_le_bytes()].concat()
+        );
+    }
+
+    #[test]
+    fn herdr_attach_stream_open_interactive_handshake_requests_observe_false() {
+        let dir = temp_dir("shg-attach-interactive");
+        let sock = dir.0.join("attach-interactive.sock");
+        let listener = UnixListener::bind(&sock).expect("bind mock interactive socket");
+        let observed_uplink = Arc::new(Mutex::new(Vec::<(u8, Vec<u8>)>::new()));
+        let uplink = Arc::clone(&observed_uplink);
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+
+            let mut hello_line = Vec::new();
+            let mut byte = [0_u8; 1];
+            loop {
+                conn.read_exact(&mut byte).expect("hello byte");
+                if byte[0] == b'\n' {
+                    break;
+                }
+                hello_line.push(byte[0]);
+            }
+            let hello: Value = serde_json::from_slice(&hello_line).expect("hello json");
+            assert_eq!(hello["method"], "hello");
+            conn.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"generation\":1,\"framed\":true}}\n",
+            )
+            .expect("hello reply");
+
+            let (ch, kind, payload) = read_attach_test_frame(&mut conn).expect("attach frame");
+            assert_eq!((ch, kind), (0, WIRE_DATA));
+            let req: Value = serde_json::from_slice(&payload).expect("attach json");
+            assert_eq!(req["params"]["terminal"], "tmux-p0");
+            assert_eq!(
+                req["params"]["observe"], false,
+                "interactive opens observe:false"
+            );
+            assert_eq!(req["params"]["resize_notifications"], false);
+            assert_eq!(req["params"]["cols"], 132);
+            assert_eq!(req["params"]["rows"], 43);
+
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "channel": 7, "resize_notifications": false }
+            })
+            .to_string();
+            conn.write_all(&attach_wire_frame(0, WIRE_DATA, reply.as_bytes()))
+                .expect("attach reply");
+            // Interactive core sends first paint directly (no boundary RESIZE).
+            conn.write_all(&attach_wire_frame(7, WIRE_DATA, b"ready-prompt"))
+                .expect("first paint");
+            conn.flush().expect("flush");
+
+            while let Some((ch, kind, payload)) = read_attach_test_frame(&mut conn) {
+                if ch == 7 && matches!(kind, WIRE_DATA | WIRE_RESIZE) {
+                    uplink.lock().expect("uplink lock").push((kind, payload));
+                }
+                if ch == 7 && kind == WIRE_CLOSE {
+                    break;
+                }
+            }
+        });
+
+        let mut att = HerdrAttachStream::open_with_mode(&sock, "tmux-p0", 132, 43, true)
+            .expect("open interactive attach");
+        assert_eq!(att.channel(), 7);
+        assert!(att.is_interactive());
+        assert!(!att.resize_notifications());
+        assert_eq!(
+            att.poll_frame().expect("first paint"),
+            Some(HerdrAttachFrame::Data(b"ready-prompt".to_vec()))
+        );
+
+        att.queue_input(b"\x03");
+        att.queue_resize(120, 40);
+        att.flush_outbound().expect("flush uplink");
+        att.queue_close();
+        att.flush_outbound().expect("flush close");
+        drop(att);
+        srv.join().expect("mock core thread");
+
+        let uplink = observed_uplink.lock().expect("uplink lock").clone();
+        assert!(
+            uplink
+                .iter()
+                .any(|(kind, payload)| *kind == WIRE_DATA && payload == b"\x03"),
+            "mock core must receive raw Ctrl-C stdin: {uplink:?}"
+        );
+        assert!(
+            uplink.iter().any(|(kind, payload)| {
+                *kind == WIRE_RESIZE
+                    && payload == &[120_u16.to_le_bytes(), 40_u16.to_le_bytes()].concat()
+            }),
+            "mock core must receive the u16le resize: {uplink:?}"
+        );
     }
 
     #[test]
