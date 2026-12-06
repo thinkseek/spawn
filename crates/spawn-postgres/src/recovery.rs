@@ -74,9 +74,10 @@ select exists (
 
 /// One session's facts, as `recovery_facts` returns them. `$1` session.
 ///
-/// - `execution`: the session's latest execution — its id, start, end, the
-///   end's `cause`, `exit_code`, `signal` and `evidence`, its workspace, the
-///   terminal server its terminal started on (`terminal_server`, from its
+/// - `execution`: the session's latest execution — its id, `engine`,
+///   non-Claude launch `model_label`, start, end, the end's `cause`,
+///   `exit_code`, `signal` and `evidence`, its workspace, the terminal server
+///   its terminal started on (`terminal_server`, from its
 ///   `execution.terminal_started`; null when none was recorded) — or null
 ///   for a session that never ran.
 /// - `native_session_id`: the native session its latest
@@ -199,6 +200,8 @@ select jsonb_build_object(
   'agent_id', (select agent_id from x),
   'execution', (select jsonb_build_object(
                   'id', x.execution_id,
+                  'engine', x.engine,
+                  'model_label', case when x.engine <> 'claude' then x.launch ->> 'model' end,
                   'started_at_ms', x.started_at_ms,
                   'ended_at_ms', x.ended_at_ms,
                   'cause', x.cause,

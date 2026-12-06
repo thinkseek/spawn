@@ -1151,6 +1151,8 @@ fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
     Ok(host)
 }
 
+type PrefetchedFollowUps = (i64, Timestamp, Vec<follow_up::OpenFollowUp>);
+
 /// One function for both, so the queue a person reads is the dispatcher's
 /// own.
 pub(crate) fn read_plan(
@@ -1162,41 +1164,33 @@ pub(crate) fn read_plan(
     spawn: &str,
     deployed: Option<&Charter>,
 ) -> Result<Reading, String> {
+    read_plan_with_follow_ups(
+        store, loaded, disk, bounds, supervised, spawn, deployed, None,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn read_plan_with_follow_ups(
+    store: &PostgresStore,
+    loaded: (Vec<Facts>, Work),
+    disk: impl FnOnce(i64) -> Vec<Escalation>,
+    bounds: &Bounds,
+    supervised: bool,
+    spawn: &str,
+    deployed: Option<&Charter>,
+    prefetched_follow_ups: Option<PrefetchedFollowUps>,
+) -> Result<Reading, String> {
     let (rows, work) = loaded;
     let mut lines = Vec::new();
     let now = now_ms();
     let mut host = disk(now);
     host.extend(record_items(store)?);
-    // Every timer the records read here name: the times at which this step
-    // would decide something new even though nothing is appended meanwhile.
-    // A time already reached is no wait (the step acts on it now), so only
-    // later ones count.
-    let mut due: Option<i64> = None;
+    let mut due = collect_plan_timers(&work, &rows, supervised, now);
     let mut soon = |at: i64| {
         if at > now {
             due = Some(due.map_or(at, |known: i64| known.min(at)));
         }
     };
-    if let Some(at) = deliver::next_due(&work, &rows, now) {
-        soon(at);
-    }
-    for facts in rows.iter().filter(|facts| is_worker(facts)) {
-        if let Some(at) = stops::next_due(facts) {
-            soon(at);
-        }
-        // A worker held back from its one nudge by the hourly limit or recovery cooldown.
-        if let Some(left) = worker::due_in(facts, now) {
-            soon(now.saturating_add(left));
-        }
-    }
-    if supervised
-        && let Some(supervisor) = rows
-            .iter()
-            .find(|facts| facts.session_id == SUPERVISOR_SESSION)
-        && let Some(left) = digest::due_in(supervisor, now)
-    {
-        soon(now.saturating_add(left));
-    }
     // A stall read that failed costs this pass its stall items, never its
     // deliveries: the next pass measures the same stalls again.
     match load_stalls(store) {
@@ -1229,7 +1223,13 @@ pub(crate) fn read_plan(
     host.extend(drift::escalations(&drifts));
     // Wake-on-record follow-ups (#418): one read yields due items, future wake,
     // and sessions with open future follow-ups whose idle-drain pauses until due.
-    let deferred_sessions = read_follow_ups(store, &mut host, &mut lines, &mut soon);
+    let deferred_sessions = read_follow_ups(
+        store,
+        &mut host,
+        &mut lines,
+        &mut soon,
+        prefetched_follow_ups,
+    );
     let mut plan = decide_with_deferred(
         &rows,
         &work,
@@ -1279,20 +1279,60 @@ pub(crate) fn read_plan(
     })
 }
 
-/// Read open follow-ups once, appending due items to `host`, merging the next
-/// future wake into `soon`, and returning sessions deferred until due.
+/// Earliest future wake time named by deliveries, stops, worker limits and
+/// the supervisor digest cooldown.
+fn collect_plan_timers(work: &Work, rows: &[Facts], supervised: bool, now: i64) -> Option<i64> {
+    let mut due: Option<i64> = None;
+    let mut soon = |at: i64| {
+        if at > now {
+            due = Some(due.map_or(at, |known: i64| known.min(at)));
+        }
+    };
+    if let Some(at) = deliver::next_due(work, rows, now) {
+        soon(at);
+    }
+    for facts in rows.iter().filter(|facts| is_worker(facts)) {
+        if let Some(at) = stops::next_due(facts) {
+            soon(at);
+        }
+        if let Some(left) = worker::due_in(facts, now) {
+            soon(now.saturating_add(left));
+        }
+    }
+    if supervised
+        && let Some(supervisor) = rows
+            .iter()
+            .find(|facts| facts.session_id == SUPERVISOR_SESSION)
+        && let Some(left) = digest::due_in(supervisor, now)
+    {
+        soon(now.saturating_add(left));
+    }
+    due
+}
+
+/// Read open follow-ups once (or reuse `prefetched`), appending due items to
+/// `host`, merging the next future wake into `soon`, and returning sessions
+/// deferred until due.
 fn read_follow_ups(
     store: &PostgresStore,
     host: &mut Vec<Escalation>,
     lines: &mut Vec<String>,
     soon: &mut impl FnMut(i64),
+    prefetched: Option<PrefetchedFollowUps>,
 ) -> BTreeSet<String> {
-    // Sample the host clock immediately before the ledger read so the
-    // host<->database offset brackets the `spawn_now_ms()` sampled inside
-    // `open_follow_ups`.
-    let follow_up_host_now = now_ms();
-    match store.open_follow_ups() {
-        Ok((db_now, open)) => {
+    let fetched = if let Some(cached) = prefetched {
+        Ok(cached)
+    } else {
+        // Sample the host clock immediately before the ledger read so the
+        // host<->database offset brackets the `spawn_now_ms()` sampled inside
+        // `open_follow_ups`.
+        let host_now = now_ms();
+        store
+            .open_follow_ups()
+            .map(|(db_now, open)| (host_now, db_now, open))
+    };
+    match fetched {
+        Ok((follow_up_host_now, db_now, open)) => {
             for row in follow_up::due(&open, db_now) {
                 host.push(Escalation {
                     session_id: row.session_id().as_str().to_string(),
@@ -1434,70 +1474,80 @@ fn apply_delivered_and_reissues(
 /// a failed digest command (`succeeded = false`) never enters the told set
 /// and is retried. Every failure here is a logged warning: reconciliation
 /// never returns an error and never aborts the pass.
-fn reconcile_told_follow_ups(store: &PostgresStore, rows: &[Facts], lines: &mut Vec<String>) {
-    let Some(supervisor) = rows
+///
+/// Returns the `(host_now, db_now, open)` snapshot when `open_follow_ups()`
+/// was read and no row was marked `told`, so `read_plan` can reuse it without
+/// a second `open_follow_ups()` round trip.
+fn reconcile_told_follow_ups(
+    store: &PostgresStore,
+    rows: &[Facts],
+    lines: &mut Vec<String>,
+) -> Option<PrefetchedFollowUps> {
+    let supervisor = rows
         .iter()
-        .find(|facts| facts.session_id == SUPERVISOR_SESSION)
-    else {
-        return;
-    };
+        .find(|facts| facts.session_id == SUPERVISOR_SESSION)?;
     let told_tags = digest::told(Some(supervisor));
     if told_tags.is_empty() {
-        return;
+        return None;
     }
     // The told set also carries objective-order, stale-nudge and other tags.
     // Only a `follow-up-<digits>` tag can reconcile a ledger row, so skip the
     // open-ledger read entirely when none matches that shape: an idle
     // supervisor with unrelated tells costs no follow-up query (issue #440).
     if !told_tags.iter().any(|tag| is_follow_up_told_tag(tag)) {
-        return;
+        return None;
     }
-    let open = match store.open_follow_ups() {
-        Ok((_db_now, open)) => open,
-        Err(spawn_core::port::StoreError::Rejected(_)) => return,
+    let host_now = now_ms();
+    let (db_now, open) = match store.open_follow_ups() {
+        Ok(fetched) => fetched,
+        Err(spawn_core::port::StoreError::Rejected(_)) => return None,
         Err(error) => {
             lines.push(format!("dispatch: follow-ups: {error}"));
-            return;
+            return None;
         }
     };
-    let mut matched: Vec<(String, &spawn_core::follow_up::OpenFollowUp)> = Vec::new();
+    let mut matched: Vec<(String, follow_up::FollowUpId)> = Vec::new();
     for row in &open {
         let tag = format!("{} {}", row.session_id().as_str(), row.id().escalation_id());
         if told_tags.contains(&tag) {
-            matched.push((tag, row));
+            matched.push((tag, row.id()));
         }
     }
     if matched.is_empty() {
-        return;
+        return Some((host_now, db_now, open));
     }
     let tags: Vec<String> = matched.iter().map(|(tag, _)| tag.clone()).collect();
     let commands = match store.delivered_dispatch_commands(SUPERVISOR_SESSION, &tags) {
         Ok(commands) => commands,
         Err(error) => {
             lines.push(format!("dispatch: follow-up delivered commands: {error}"));
-            return;
+            return Some((host_now, db_now, open));
         }
     };
-    for (tag, row) in matched {
+    let mut reconciled_any = false;
+    for (tag, id) in matched {
         let Some(command_id) = commands.get(&tag).copied() else {
             // The told set and this map read the same succeeded-command
             // aggregate; a missing min id is a read inconsistency, and the
             // next pass reconciles again.
             continue;
         };
-        let id = row.id();
         match store.follow_up_told(id, command_id) {
-            Ok(()) => lines.push(format!(
-                "dispatch: follow-up #{} marked told (command {})",
-                id.as_i64(),
-                command_id.0
-            )),
+            Ok(()) => {
+                reconciled_any = true;
+                lines.push(format!(
+                    "dispatch: follow-up #{} marked told (command {})",
+                    id.as_i64(),
+                    command_id.0
+                ));
+            }
             Err(error) => lines.push(format!(
                 "dispatch: follow-up #{} told mark: {error}",
                 id.as_i64()
             )),
         }
     }
+    (!reconciled_any).then_some((host_now, db_now, open))
 }
 
 /// Whether a supervisor told-tag names a follow-up row: the exact
@@ -1528,11 +1578,13 @@ pub(crate) fn step(
     bounds: &Bounds,
     waits: deliver::Waits,
 ) -> Result<(Vec<String>, Option<i64>), String> {
-    step_with_work(store, supervised, spawn, root, disk, bounds, waits, None)
+    step_with_options(
+        store, supervised, spawn, root, disk, bounds, waits, None, true,
+    )
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn step_with_work(
+pub(crate) fn step_with_options(
     store: &std::sync::Arc<PostgresStore>,
     supervised: bool,
     spawn: &str,
@@ -1541,6 +1593,7 @@ pub(crate) fn step_with_work(
     bounds: &Bounds,
     waits: deliver::Waits,
     prefetched_work: Option<Work>,
+    run_main_sync: bool,
 ) -> Result<(Vec<String>, Option<i64>), String> {
     let (mut rows, mut work) = load_with_work(store, waits, prefetched_work)?;
     // Where each worker's workspace is mounted: under the root, or in L1.
@@ -1574,17 +1627,16 @@ pub(crate) fn step_with_work(
     // wake: on an idle fleet with watched sources that due used to fire the
     // whole ~33-query planning pass every poll (production `loop: slow pass
     // … dispatch 6403 ms` every 20 s against a 194 ms-RTT PG). The loop runs
-    // the same sync as a cheap cadenced lap of its own (commands/loops.rs),
-    // and a real main move that matters is also recorded as a control event
-    // which advances the control watermark and wakes this pass. The sync's
-    // returned watched-source count only fed that removed due pin.
-    digest::sync_external_main(store, "dispatch", &mut lines);
+    // the same sync as a cheap cadenced lap of its own (commands/loops.rs)
+    // and passes `run_main_sync = false` here so it never runs twice per pass.
+    if run_main_sync {
+        digest::sync_external_main(store, "dispatch", &mut lines);
+    }
     // Each contracted task's new checkpoint extends its leases, or drifts
     // the task that holds them exclusively ([`crate::drift::checkpoints`]).
-    // An extension's contract files are written again now, not a pass
-    // later, so a handoff sealed after it names the revision its worker
-    // works under (the stale-contract refusal stays the backstop).
-    if root.is_some() {
+    // Skip `drift_targets` when `work.tasks` (a strict superset of
+    // `spawn_coord_task_open`) holds no contracted task.
+    if root.is_some() && work.tasks.iter().any(|task| task.contract.is_some()) {
         let judged = crate::drift::checkpoints(store);
         lines.extend(judged.lines);
         if judged.extended {
@@ -1601,7 +1653,7 @@ pub(crate) fn step_with_work(
     // Reconcile follow-ups whose digest already succeeded before read_plan
     // reads the open ledger: closed rows are gone before the due items and
     // the next wake are computed, and the open cap is freed.
-    reconcile_told_follow_ups(store, &rows, &mut lines);
+    let mut prefetched_follow_ups = reconcile_told_follow_ups(store, &rows, &mut lines);
     // Resident-written requests from `<workspace>/.spawn/follow-ups/`
     // (#419): collected after the reconciliation and before read_plan so a
     // row inserted this pass is read by the same pass's due sweep. The
@@ -1609,7 +1661,11 @@ pub(crate) fn step_with_work(
     // D6 L1 root) and derives the session from the facts owning each
     // workspace; it settles or retries each file itself.
     if let Some(mounts) = &mounts {
-        lines.extend(crate::follow_up_files::collect(store, &rows, mounts));
+        let collected = crate::follow_up_files::collect(store, &rows, mounts);
+        if !collected.is_empty() {
+            prefetched_follow_ups = None;
+        }
+        lines.extend(collected);
     }
     let Reading {
         rows,
@@ -1618,7 +1674,7 @@ pub(crate) fn step_with_work(
         lines: read,
         due_ms,
         drifts,
-    } = read_plan(
+    } = read_plan_with_follow_ups(
         store,
         (rows, work),
         |now| disk.escalations(now),
@@ -1626,6 +1682,7 @@ pub(crate) fn step_with_work(
         supervised,
         spawn,
         Some(&Charter::deployed(spawn)),
+        prefetched_follow_ups,
     )?;
     lines.extend(read);
     if disk.below_floor() {
@@ -4755,7 +4812,10 @@ mod tests {
         // Pass 1 & 2: baseline init is silent for main; drain any initial
         // Why::Mission digest, then verify unchanged main produces no spam.
         let (lines1, due1) = pass();
-        assert!(due1.is_some(), "local mission source schedules polling");
+        assert!(
+            due1.is_none(),
+            "external-main polling is cadenced by the loop, not dispatch due_ms"
+        );
         assert!(
             !lines1.iter().any(|l| l.contains("external main advance")),
             "{lines1:?}"

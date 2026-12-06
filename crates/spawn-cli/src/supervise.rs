@@ -99,7 +99,7 @@ pub(crate) enum Revive {
 /// outage to repair.
 pub(crate) fn decide(facts: &LivenessFacts, now_ms: i64) -> Revive {
     let stopped = matches!(facts.last_kind.as_deref(), Some("stop" | "discard"));
-    if facts.open_command || facts.live || stopped {
+    if facts.recovered || facts.open_command || facts.live || stopped {
         return Revive::Nothing;
     }
     if facts.failures > 0 {
@@ -133,7 +133,8 @@ fn pause_ms(failures: u32) -> i64 {
 /// has never failed. A due time in the past is due now, never later; a
 /// revival the loop cannot date is due now.
 pub(crate) fn next_due(facts: &LivenessFacts, now_ms: i64) -> Option<i64> {
-    if matches!(facts.last_kind.as_deref(), Some("stop" | "discard"))
+    if facts.recovered
+        || matches!(facts.last_kind.as_deref(), Some("stop" | "discard"))
         || facts.open_command
         || facts.live
         || facts.failures == 0
@@ -746,6 +747,29 @@ one. The coordinator view could not be read ({error}): start with `spawn mission
     }
 }
 
+/// Resolve `(engine, model_label)` for a handoff or revival `Start`:
+/// trims both inputs, falls back to [`ENGINE`] (`"claude"`) when engine is
+/// absent or blank, and retains `model_label` only when the resolved engine
+/// is not [`ENGINE`] (matching `spawn_core::bridge::view::launched_label`).
+pub(crate) fn revival_engine(
+    engine: Option<&str>,
+    model_label: Option<&str>,
+) -> (String, Option<String>) {
+    let engine = engine
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(ENGINE);
+    let model_label = if engine == ENGINE {
+        None
+    } else {
+        model_label
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    (engine.to_string(), model_label)
+}
+
 /// One liveness step for one session: decide, and submit the revival.
 /// `resume` words the resume prompt from the facts; `start` builds the
 /// prompt of a new native session, given whether it is a handoff, with the
@@ -756,19 +780,19 @@ fn revive(
     store: &PostgresStore,
     agent: &str,
     session: &str,
-    resume: impl FnOnce(&LivenessFacts) -> String,
+    resume: impl FnOnce(&LivenessFacts) -> Result<String, String>,
     start: impl FnOnce(bool) -> (String, Option<String>),
 ) -> Result<(Option<String>, Option<i64>), String> {
     let error = |error: &dyn std::fmt::Display| error.to_string();
     let session_id = SessionId::new(session).map_err(|e| error(&e))?;
     // The recovery owns every end it recorded (crate::recover): this rule
     // starts a session that never ran, and leaves the rest to it.
-    if store.recovered(&session_id).map_err(|e| error(&e))? {
-        return Ok((None, None));
-    }
     let facts = store
         .liveness_facts(&session_id, REVIVER)
         .map_err(|e| error(&e))?;
+    if facts.recovered {
+        return Ok((None, None));
+    }
     let now = spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0;
     let decision = decide(&facts, now);
     let execution = facts.execution_id.as_deref().unwrap_or("none");
@@ -778,22 +802,24 @@ fn revive(
             // No profile named: a revived session keeps the one it last
             // started with, so a resident keeps its models.
             CommandAction::Resume {
-                prompt: Some(resume(&facts)),
+                prompt: Some(resume(&facts)?),
                 model: None,
             },
             format!("{session}-resume-{execution}-{}", facts.failures),
         ),
         Revive::Start { handoff } => {
             let (prompt, charter) = start(handoff);
+            let (engine, model_label) =
+                revival_engine(facts.engine.as_deref(), facts.model_label.as_deref());
             (
                 CommandAction::Start {
-                    engine: ENGINE.to_string(),
+                    engine,
                     prompt,
                     parent_session_id: None,
                     from: None,
                     model: None,
                     charter,
-                    model_label: None,
+                    model_label,
                 },
                 format!(
                     "{session}-start-{execution}-{}-{}",
@@ -837,13 +863,13 @@ pub(crate) fn keep_alive(store: &PostgresStore) -> Result<(Option<String>, Optio
         SUPERVISOR_AGENT,
         SUPERVISOR_SESSION,
         |facts| {
-            format!(
+            Ok(format!(
                 "Spawn restarted your engine (the previous execution {} ended: {}). Run `{spawn} \
 fleet` and continue supervising per your charter.{}",
                 facts.execution_id.as_deref().unwrap_or("none"),
                 facts.cause.as_deref().unwrap_or("unknown"),
                 cluster_capacity(store)
-            )
+            ))
         },
         |with_handoff| {
             let Charter { text, hash } = Charter::deployed(&spawn);
@@ -919,24 +945,25 @@ pub(crate) fn keep_residents(store: &PostgresStore) -> Result<(Vec<String>, Opti
             (prompt, None)
         };
         // A contracted task hands off through its contract's file, which
-        // the revival's header names; a brief-only one reports.
-        let contracted = store
-            .contracted_tasks_held(&session)
-            .map_err(|error| error.to_string())?
-            .len()
-            == 1;
+        // the revival's header names; a brief-only one reports. Read lazily
+        // only when `Revive::Resume` runs so live residents pay zero queries.
         let resume = |facts: &LivenessFacts| {
+            let contracted = store
+                .contracted_tasks_held(&session)
+                .map_err(|error| error.to_string())?
+                .len()
+                == 1;
             let finish = if contracted {
                 "hand off as your contract says, never through the report file".to_string()
             } else {
                 format!("write `{REPORT}` once, with everything done (draft anywhere else)")
             };
-            format!(
+            Ok(format!(
                 "Spawn restarted your engine (execution {} ended: {}). Continue your current \
 task; when it is finished, {finish}.",
                 facts.execution_id.as_deref().unwrap_or("none"),
                 facts.cause.as_deref().unwrap_or("unknown")
-            )
+            ))
         };
         let (line, next) = revive(store, &agent, &session, resume, start)?;
         lines.extend(line);
@@ -962,7 +989,7 @@ fn local_residents(kept: Vec<ResidentToKeep>) -> Vec<(String, String, String)> {
 mod tests {
     use super::{
         CAPACITY_MAX_BYTES, Charter, Revive, SUPERVISOR_SESSION, capacity_text, charter,
-        cluster_capacity, decide, next_due, resume_with_capacity,
+        cluster_capacity, decide, next_due, resume_with_capacity, revival_engine,
     };
     use serde_json::json;
     use spawn_postgres::{LivenessFacts, NodeStatus, NodeV1};
@@ -1224,7 +1251,47 @@ work.",
             native_bound: true,
             failures: 0,
             last_failure_ms: None,
+            engine: None,
+            model_label: None,
+            recovered: false,
         }
+    }
+
+    #[test]
+    fn revival_engine_preserves_non_claude_model_label_and_defaults_to_claude() {
+        assert_eq!(revival_engine(None, None), ("claude".to_string(), None));
+        assert_eq!(
+            revival_engine(Some("  "), Some("ignored")),
+            ("claude".to_string(), None)
+        );
+        assert_eq!(
+            revival_engine(Some("claude"), Some("claude-sonnet")),
+            ("claude".to_string(), None)
+        );
+        assert_eq!(
+            revival_engine(Some(" agy "), Some(" gemini-pro-orchestrator-neon ")),
+            (
+                "agy".to_string(),
+                Some("gemini-pro-orchestrator-neon".to_string())
+            )
+        );
+        assert_eq!(
+            revival_engine(Some("agy"), Some("   ")),
+            ("agy".to_string(), None)
+        );
+        assert_eq!(revival_engine(Some("agy"), None), ("agy".to_string(), None));
+    }
+
+    #[test]
+    fn a_recovered_execution_short_circuits_liveness_decide_and_next_due() {
+        let recovered = LivenessFacts {
+            recovered: true,
+            failures: 2,
+            last_failure_ms: Some(100_000),
+            ..facts()
+        };
+        assert_eq!(decide(&recovered, 500_000), Revive::Nothing);
+        assert_eq!(next_due(&recovered, 500_000), None);
     }
 
     #[test]

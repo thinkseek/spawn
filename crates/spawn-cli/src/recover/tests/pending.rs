@@ -13,6 +13,8 @@ use serde_json::Value;
 fn execution(ended: Option<i64>) -> Execution {
     Execution {
         id: "exec_7".to_string(),
+        engine: None,
+        model_label: None,
         started_at_ms: 1_000,
         workspace: None,
         terminal_server: None,

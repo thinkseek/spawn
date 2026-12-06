@@ -74,6 +74,17 @@ use crate::config::{
 use crate::runtime::{runtime, tick_runtime};
 use crate::{alerts, cost, disk, dispatch, supervise};
 
+/// Minimum pause between `node_auto_undegrade` reconciliation calls in `spawn loop`.
+const NODE_AUTO_UNDEGRADE_EVERY: Duration = Duration::from_secs(30);
+
+fn node_auto_undegrade_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= NODE_AUTO_UNDEGRADE_EVERY)
+}
+
+fn dead_letter_alerts_due(last_mark: Option<i64>, dispatch_watermark: i64) -> bool {
+    last_mark != Some(dispatch_watermark)
+}
+
 /// Most intervals a failing loop waits before its next pass.
 const MAX_BACKOFF_INTERVALS: u32 = 30;
 
@@ -602,6 +613,9 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         steps_at: None,
         watermark_held: false,
         main_poll_at: None,
+        main_poll_cache: crate::dispatch::digest::MainPollCache::default(),
+        node_undegrade_at: None,
+        dead_letter_mark: None,
         resolver: crate::resolve::Resolver::new(approve),
     };
     let mut housekeeping = housekeeping.start()?;
@@ -703,9 +717,49 @@ struct Fleet {
     /// separate from the dispatch Step so the poll never wakes the heavy
     /// ~33-query planning pass on an idle fleet (RC5).
     main_poll_at: Option<std::time::Instant>,
+    /// Zero-SQL cache of watched local mission heads keyed by
+    /// `dispatch_watermark` and verified on disk before hitting PostgreSQL.
+    main_poll_cache: crate::dispatch::digest::MainPollCache,
+    /// When `node_auto_undegrade` last ran (cadenced at 30 s).
+    node_undegrade_at: Option<std::time::Instant>,
+    /// Last `dispatch_watermark` reconciled by `reconcile_dead_letter_alerts`.
+    dead_letter_mark: Option<i64>,
 }
 
 impl Fleet {
+    /// Reconnect lost runtime sessions, open the store if needed, and fetch
+    /// both committed loop watermarks in one PostgreSQL round trip.
+    fn prepare_pass(&mut self, errors: &mut Vec<String>) -> Option<spawn_postgres::LoopWatermarks> {
+        if self.sessions == Sessions::Lost {
+            match self.runtime.reconnect() {
+                Ok(()) => self.sessions = Sessions::Open,
+                Err(error) => Fleet::fail(errors, "runtime", &error),
+            }
+        }
+        if self.store.is_none() {
+            match open_store().map(std::sync::Arc::new) {
+                Ok(open) => self.store = Some(open),
+                Err(error) => Fleet::fail(errors, "store", &error),
+            }
+            self.listener = None;
+        }
+        // Both watermarks and whether an open transaction holds them back
+        // (the wait after this pass is short then: [`WATERMARK_HELD_WAIT`])
+        // are fetched in one PostgreSQL round trip (`loop_watermarks`).
+        self.watermark_held = false;
+        let open = self.store.as_ref()?;
+        match open.loop_watermarks() {
+            Ok(watermarks) => {
+                self.watermark_held = watermarks.held;
+                Some(watermarks)
+            }
+            Err(error) => {
+                Fleet::fail(errors, "watermark", &error.to_string());
+                None
+            }
+        }
+    }
+
     /// One pass: open the runtime's sessions again if the last pass lost
     /// them ([`Sessions::Lost`]) and the store if it was closed, read
     /// the watermark once, run the steps it names, and read the Bridge's
@@ -720,47 +774,17 @@ impl Fleet {
         // What the Bridge measured (each end's kill and its wait), logged.
         let mut notes: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
-        if self.sessions == Sessions::Lost {
-            match self.runtime.reconnect() {
-                Ok(()) => self.sessions = Sessions::Open,
-                Err(error) => Fleet::fail(&mut errors, "runtime", &error),
-            }
-        }
-        if self.store.is_none() {
-            match open_store().map(std::sync::Arc::new) {
-                Ok(open) => self.store = Some(open),
-                Err(error) => {
-                    Fleet::fail(&mut errors, "store", &error);
-                }
-            }
-            self.listener = None;
-        }
-        // The watermark, and whether an open transaction holds it back
-        // (the wait after this pass is short then: [`WATERMARK_HELD_WAIT`]).
-        self.watermark_held = false;
-        let watermark = match &self.store {
-            Some(open) => match open.watermark_status() {
-                Ok(status) => {
-                    self.watermark_held = status.held;
-                    Some(status.watermark)
-                }
-                Err(error) => {
-                    Fleet::fail(&mut errors, "watermark", &error.to_string());
-                    None
-                }
-            },
-            None => None,
-        };
+        let watermarks = self.prepare_pass(&mut errors);
         laps.lap("open+watermark");
         // A time the records named runs its step now, never behind the pass
         // interval; a change of the log may wait for that interval, so a
         // burst of appends inside one interval is one pass's work.
         let due =
             self.schedule.due(now) || self.steps_at.is_none_or(|at| at.elapsed() >= self.interval);
-        if let (Some(open), Some(watermark)) = (self.store.clone(), watermark) {
+        if let (Some(open), Some(watermarks)) = (self.store.clone(), watermarks) {
             self.bridge_work(
                 &open,
-                watermark,
+                watermarks.dispatch_watermark,
                 now,
                 (&mut warnings, &mut notes),
                 &mut errors,
@@ -768,7 +792,13 @@ impl Fleet {
             laps.lap("bridge.work");
             if due {
                 self.steps_at = Some(std::time::Instant::now());
-                self.steps(&open, watermark, now, (&mut lines, &mut errors), &mut laps);
+                self.steps(
+                    &open,
+                    watermarks.dispatch_watermark,
+                    now,
+                    (&mut lines, &mut errors),
+                    &mut laps,
+                );
             }
         }
         // The screens and transcripts the Bridge reads are not announced by
@@ -896,24 +926,25 @@ impl Fleet {
 
     /// The steps whose input is the store besides the Bridge's own reads:
     /// the Observer's judgements, the disk watch, the recovery, the
-    /// dispatcher and the liveness rule. Each runs when the watermark moved
-    /// or its own time came, and records both. The housekeeping is not
-    /// here: it runs beside the passes ([`Housekeeping`]).
+    /// dispatcher and the liveness rule. Each runs when `dispatch_watermark`
+    /// moved or its own time came, so 5 s `node.heartbeat` traffic never wakes
+    /// them on an idle fleet. The housekeeping is not here: it runs beside
+    /// the passes ([`Housekeeping`]).
     fn steps(
         &mut self,
         open: &std::sync::Arc<PostgresStore>,
-        watermark: i64,
+        dispatch_watermark: i64,
         now: i64,
         (lines, errors): (&mut Vec<String>, &mut Vec<String>),
         laps: &mut Laps,
     ) {
-        if self.schedule.observer.runs(watermark, now) && self.sessions == Sessions::Open {
+        if self.schedule.observer.runs(dispatch_watermark, now) && self.sessions == Sessions::Open {
             let observer = &mut self.runtime.observer;
             match observer.tick() {
                 Ok(_) => self
                     .schedule
                     .observer
-                    .ran(watermark, observer.next_due_ms()),
+                    .ran(dispatch_watermark, observer.next_due_ms()),
                 Err(error) => {
                     self.sessions = self.sessions.after(&error);
                     Fleet::fail(errors, "observer", &error.to_string());
@@ -930,88 +961,16 @@ impl Fleet {
                 .unwrap_or_else(|error| vec![format!("disk: {error}")]),
         );
         laps.lap("disk");
-        // Self-healing degraded nodes: a node that earned three host-fault
-        // strikes is auto-recovered by the ledger when its build/spec changed
-        // since degradation or its healthy cooldown elapsed
-        // (`spawn_node_auto_undegrade`, SPAWN_NODE_DEGRADED_COOLDOWN_SECS).
-        // Without this a fleet upgrade left a healthy node permanently
-        // degraded until a human ran `spawn node undrain` (production n252).
-        match open.node_auto_undegrade(node_degraded_cooldown_ms()) {
-            Ok(value) => {
-                if let Some(recovered) = value.get("recovered").and_then(|v| v.as_array()) {
-                    for node in recovered {
-                        let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                        let reason = node.get("reason").and_then(|v| v.as_str()).unwrap_or("?");
-                        lines.push(format!(
-                            "loop: node {name} auto-undegraded ({reason}); it is schedulable again"
-                        ));
-                    }
-                }
-            }
-            // A transient/schema error here must NOT fail the pass via
-            // `Fleet::fail`: that tears down the Bridge ownership
-            // (`self.store = None`) and wipes `spawn_bridge_shards.checked_ms`,
-            // which makes every live agent report `unreachable`. Like the disk
-            // watch above, a failed undegrade is a non-fatal warning; the next
-            // pass retries on its own clock.
-            Err(error) => lines.push(format!("loop: node-auto-undegrade: {error}")),
-        }
-        laps.lap("node-auto-undegrade");
-        // RC10: clear `remote_agent_dead_letter` alerts whose task was
-        // cancelled/reached a terminal state or was restarted onto a fresh
-        // job. The integrator pass runs the same reconciliation; running it
-        // here too covers hosts where only the loop daemon is live.
-        let cleared_dead_alerts = crate::agent_jobs::reconcile_dead_letter_alerts(open);
-        if cleared_dead_alerts > 0 {
-            lines.push(format!(
-                "loop: cleared {cleared_dead_alerts} stale remote dead-letter alert(s)"
-            ));
-        }
-        laps.lap("dead-letter-alerts");
-        // RC5: the external-main sync is a small read-only-ish poll (a few
-        // ledger reads plus local git heads) on its own 15 s timer. Running
-        // it here instead of as the dispatch Step's clock keeps the heavy
-        // planning pass (~33 serial SQL round trips) closed on an idle fleet:
-        // the dispatch Step wakes only on the CONTROL watermark moving or a
-        // real work clock (retry/stall/follow-up/disk) coming due.
-        let poll_ms = u64::try_from(crate::dispatch::digest::external_main_poll_ms().max(0))
-            .unwrap_or(u64::MAX);
-        let poll_interval = Duration::from_millis(poll_ms);
-        if self
-            .main_poll_at
-            .is_none_or(|at| at.elapsed() >= poll_interval)
-        {
-            self.main_poll_at = Some(std::time::Instant::now());
-            crate::dispatch::digest::sync_external_main(open, "loop-main-poll", lines);
-        }
-        laps.lap("main-poll");
+        self.run_periodic_maintenance(open, dispatch_watermark, lines, laps);
         // The recovery first of the rules that revive an agent: it records
         // every interruption once, with its cause and its evidence, and
         // takes the one way back that cause has. The dispatcher's
         // one-resume rule and the liveness rule's revival give way to what
         // it has recorded (docs/fleet-architecture.md §3.1).
-        let reused_work = self.recovery_step(open, watermark, now, lines, errors);
+        let reused_work = self.recovery_step(open, dispatch_watermark, now, lines, errors);
         laps.lap("recovery");
-        // The dispatcher decides from the dispatch watermark
-        // (`PostgresStore::dispatch_watermark`): the committed frontier with
-        // only the two high-frequency read-only streams filtered out — P1
-        // `node.heartbeat` samples (`node.recorded`, every ~5 s per node)
-        // and external read-only `agent.observed` telemetry. Gating on the
-        // unfiltered global frontier woke the full dispatch pass — ~33 serial
-        // SQL round trips, ~6.4 s at a 194 ms remote-PG RTT — every 20 s on
-        // an idle fleet; gating on `control.recorded` alone (RC5) then missed
-        // the worker-turn events (`observation.recorded`, `turn.stopped`,
-        // `artifact.committed`, `command.finished`) that make a finished
-        // local worker's report flow through `deliver::collect_reports` and
-        // `ack::answers`, so dispatch never woke after `task.delivered` and
-        // `rsi/scenarios/059.sh` timed out at 150 s. Every other event —
-        // control records, worker turns, `screen.observed`, non-heartbeat
-        // node transitions — moves this frontier and wakes the Step; a named
-        // due wakes it too. On a read error fall back to the global
-        // watermark so a transient store fault never stalls dispatch.
-        let dispatch_watermark = open.dispatch_watermark().unwrap_or(watermark);
         if self.dispatching && self.schedule.dispatch.runs(dispatch_watermark, now) {
-            match dispatch::step_with_work(
+            match dispatch::step_with_options(
                 open,
                 self.supervised,
                 &self.spawn,
@@ -1020,6 +979,7 @@ impl Fleet {
                 &self.bounds,
                 self.waits,
                 reused_work,
+                false,
             ) {
                 Ok((more, due)) => {
                     lines.extend(more);
@@ -1031,26 +991,102 @@ impl Fleet {
         }
         // Under the disk floor no resident is revived (a new execution); the
         // supervisor still is, to act on the warning.
-        if !self.disk.below_floor() && self.schedule.residents.runs(watermark, now) {
+        if !self.disk.below_floor() && self.schedule.residents.runs(dispatch_watermark, now) {
             match supervise::keep_residents(open) {
                 Ok((more, due)) => {
                     lines.extend(more);
-                    self.schedule.residents.ran(watermark, due);
+                    self.schedule.residents.ran(dispatch_watermark, due);
                 }
                 Err(error) => Fleet::fail(errors, "residents", &error),
             }
             laps.lap("residents");
         }
-        if self.supervised && self.schedule.alive.runs(watermark, now) {
+        if self.supervised && self.schedule.alive.runs(dispatch_watermark, now) {
             match supervise::keep_alive(open) {
                 Ok((line, due)) => {
                     lines.extend(line);
-                    self.schedule.alive.ran(watermark, due);
+                    self.schedule.alive.ran(dispatch_watermark, due);
                 }
                 Err(error) => Fleet::fail(errors, "supervise", &error),
             }
             laps.lap("supervise");
         }
+    }
+
+    /// Cadenced maintenance shared by each step pass: node auto-undegrade
+    /// (30 s), dead-letter reconciliation (`dispatch_watermark`-gated), and
+    /// cached external-main polling (`MainPollCache`).
+    fn run_periodic_maintenance(
+        &mut self,
+        open: &std::sync::Arc<PostgresStore>,
+        dispatch_watermark: i64,
+        lines: &mut Vec<String>,
+        laps: &mut Laps,
+    ) {
+        // Self-healing degraded nodes: a node that earned three host-fault
+        // strikes is auto-recovered by the ledger when its build/spec changed
+        // since degradation or its healthy cooldown elapsed
+        // (`spawn_node_auto_undegrade`, SPAWN_NODE_DEGRADED_COOLDOWN_SECS).
+        // Cadenced at 30 s so idle 1-5 s passes avoid unnecessary SQL RTTs.
+        let now_inst = std::time::Instant::now();
+        if node_auto_undegrade_due(self.node_undegrade_at, now_inst) {
+            self.node_undegrade_at = Some(now_inst);
+            match open.node_auto_undegrade(node_degraded_cooldown_ms()) {
+                Ok(value) => {
+                    if let Some(recovered) = value.get("recovered").and_then(|v| v.as_array()) {
+                        for node in recovered {
+                            let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                            let reason = node.get("reason").and_then(|v| v.as_str()).unwrap_or("?");
+                            lines.push(format!(
+                                "loop: node {name} auto-undegraded ({reason}); it is schedulable again"
+                            ));
+                        }
+                    }
+                }
+                // A transient/schema error here must NOT fail the pass via
+                // `Fleet::fail`: that tears down the Bridge ownership
+                // (`self.store = None`) and wipes `spawn_bridge_shards.checked_ms`,
+                // which makes every live agent report `unreachable`. Like the disk
+                // watch above, a failed undegrade is a non-fatal warning; the next
+                // pass retries on its own clock.
+                Err(error) => lines.push(format!("loop: node-auto-undegrade: {error}")),
+            }
+            laps.lap("node-auto-undegrade");
+        }
+        // RC10: clear `remote_agent_dead_letter` alerts whose task was
+        // cancelled/reached a terminal state or was restarted onto a fresh
+        // job, gated on `dispatch_watermark` so heartbeats do not wake it.
+        if dead_letter_alerts_due(self.dead_letter_mark, dispatch_watermark) {
+            self.dead_letter_mark = Some(dispatch_watermark);
+            let cleared_dead_alerts = crate::agent_jobs::reconcile_dead_letter_alerts(open);
+            if cleared_dead_alerts > 0 {
+                lines.push(format!(
+                    "loop: cleared {cleared_dead_alerts} stale remote dead-letter alert(s)"
+                ));
+            }
+            laps.lap("dead-letter-alerts");
+        }
+        // RC5: the external-main sync is a small read-only-ish poll (a few
+        // ledger reads plus local git heads) on its own 15 s timer, backed by
+        // `MainPollCache` so unchanged `dispatch_watermark` + unchanged heads
+        // cost zero SQL queries.
+        let poll_ms = u64::try_from(crate::dispatch::digest::external_main_poll_ms().max(0))
+            .unwrap_or(u64::MAX);
+        let poll_interval = Duration::from_millis(poll_ms);
+        if self
+            .main_poll_at
+            .is_none_or(|at| at.elapsed() >= poll_interval)
+        {
+            self.main_poll_at = Some(std::time::Instant::now());
+            crate::dispatch::digest::sync_external_main_cached(
+                open,
+                "loop-main-poll",
+                dispatch_watermark,
+                &mut self.main_poll_cache,
+                lines,
+            );
+        }
+        laps.lap("main-poll");
     }
 
     /// The recovery's step: record every interruption once, with its cause
@@ -2237,6 +2273,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn heartbeat_only_watermark_advances_do_not_wake_loop_steps_and_undegrade_is_cadenced() {
+        let now = 1_000_000i64;
+        let mut schedule = settled(10);
+        let mut dead_letter_mark = Some(10);
+
+        // Simulated heartbeat: global watermark advances (11, 12) while
+        // dispatch_watermark stays at 10.
+        let dispatch_watermark = 10;
+        assert!(!schedule.observer.runs(dispatch_watermark, now));
+        assert!(!schedule.recovery.runs(dispatch_watermark, now));
+        assert!(!schedule.residents.runs(dispatch_watermark, now));
+        assert!(!schedule.alive.runs(dispatch_watermark, now));
+        assert!(!super::dead_letter_alerts_due(
+            dead_letter_mark,
+            dispatch_watermark
+        ));
+
+        // A control/worker event moves dispatch_watermark to 13: every step wakes.
+        let moved = 13;
+        assert!(schedule.observer.runs(moved, now));
+        assert!(schedule.recovery.runs(moved, now));
+        assert!(schedule.residents.runs(moved, now));
+        assert!(schedule.alive.runs(moved, now));
+        assert!(super::dead_letter_alerts_due(dead_letter_mark, moved));
+        dead_letter_mark = Some(moved);
+        assert!(!super::dead_letter_alerts_due(dead_letter_mark, moved));
+        schedule.observer.ran(moved, None);
+        assert!(!schedule.observer.runs(moved, now));
+
+        // node-auto-undegrade runs at first opportunity, then respects 30 s cadence.
+        let t0 = std::time::Instant::now();
+        assert!(super::node_auto_undegrade_due(None, t0));
+        assert!(!super::node_auto_undegrade_due(Some(t0), t0));
+        assert!(!super::node_auto_undegrade_due(
+            Some(t0),
+            t0 + std::time::Duration::from_secs(29)
+        ));
+        assert!(super::node_auto_undegrade_due(
+            Some(t0),
+            t0 + super::NODE_AUTO_UNDEGRADE_EVERY
+        ));
+    }
+
     /// Process-wide signal handlers share delivery; serialize tests that raise
     /// real process signals so parallel test threads do not race `stop` flags.
     static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2679,6 +2759,9 @@ mod tests {
             steps_at: None,
             watermark_held: false,
             main_poll_at: None,
+            main_poll_cache: crate::dispatch::digest::MainPollCache::default(),
+            node_undegrade_at: None,
+            dead_letter_mark: None,
             resolver: crate::resolve::Resolver::new(approve),
         }
     }

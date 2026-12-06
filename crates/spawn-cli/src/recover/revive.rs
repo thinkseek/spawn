@@ -212,6 +212,8 @@ impl One<'_> {
     fn auth_retry(&mut self, last: &Interrupted) -> Result<(), String> {
         let env = RevivalEnv {
             execution_id: &self.execution.id,
+            engine: self.execution.engine.as_deref(),
+            model_label: self.execution.model_label.as_deref(),
             commands: &self.row.commands,
             config: self.config,
             now_ms: self.now_ms,
@@ -341,6 +343,8 @@ impl One<'_> {
     fn handoff(&mut self, last: &Interrupted) -> Result<(), String> {
         let env = RevivalEnv {
             execution_id: &self.execution.id,
+            engine: self.execution.engine.as_deref(),
+            model_label: self.execution.model_label.as_deref(),
             commands: &self.row.commands,
             config: self.config,
             now_ms: self.now_ms,

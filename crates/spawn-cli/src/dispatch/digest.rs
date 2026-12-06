@@ -1714,9 +1714,48 @@ struct GatedSourceState {
     in_flight_candidates: Vec<String>,
 }
 
-fn gated_source_states(store: &PostgresStore) -> BTreeMap<String, GatedSourceState> {
+/// Cached snapshot of watched local mission repositories and their last
+/// verified `refs/heads/main` SHAs at a given `dispatch_watermark`.
+#[derive(Debug, Default)]
+pub(crate) struct MainPollCache {
+    watermark: Option<i64>,
+    heads: Option<Vec<(String, String)>>,
+}
+
+impl MainPollCache {
+    /// Whether this cache matches `dispatch_watermark` and every watched
+    /// local repository's `refs/heads/main` still resolves to the cached SHA.
+    fn matches(
+        &self,
+        dispatch_watermark: i64,
+        read_head: impl Fn(&str) -> Result<Option<String>, String>,
+    ) -> bool {
+        self.watermark == Some(dispatch_watermark)
+            && self.heads.as_ref().is_some_and(|heads| {
+                heads.iter().all(|(source, sha)| {
+                    read_head(source).ok().flatten().as_deref() == Some(sha.as_str())
+                })
+            })
+    }
+
+    fn cached_len(&self) -> usize {
+        self.heads.as_ref().map_or(0, Vec::len)
+    }
+
+    fn update(&mut self, dispatch_watermark: i64, heads: Vec<(String, String)>) {
+        self.watermark = Some(dispatch_watermark);
+        self.heads = Some(heads);
+    }
+
+    fn invalidate(&mut self) {
+        self.watermark = None;
+        self.heads = None;
+    }
+}
+
+fn gated_source_states(store: &PostgresStore) -> (BTreeMap<String, GatedSourceState>, bool) {
     let Ok(raw) = store.gated_missions() else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), false);
     };
     let mut non_halted: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
     let mut halted: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
@@ -1758,15 +1797,17 @@ fn gated_source_states(store: &PostgresStore) -> BTreeMap<String, GatedSourceSta
             }
         }
     }
-    by_source
+    (by_source, true)
 }
+
+type MainLandingLookup = (Option<(i64, String)>, bool);
 
 fn main_landing_info(
     store: &PostgresStore,
     source: &str,
     sha: &str,
-) -> Option<(Option<(i64, String)>, bool)> {
-    let value = store.main_landing(source, sha, None).ok()?;
+) -> Result<MainLandingLookup, ()> {
+    let value = store.main_landing(source, sha, None).map_err(|_| ())?;
     let landing = value["landing"].as_object().and_then(|obj| {
         let event = obj.get("event")?.as_i64()?;
         let record = obj.get("record")?.as_str()?.to_string();
@@ -1775,7 +1816,7 @@ fn main_landing_info(
     let pending_owner_match = value["owner_requests"]
         .as_array()
         .is_some_and(|reqs| reqs.iter().any(|req| req["commit"].as_str() == Some(sha)));
-    Some((landing, pending_owner_match))
+    Ok((landing, pending_owner_match))
 }
 
 fn owner_request_move_after(
@@ -1783,13 +1824,13 @@ fn owner_request_move_after(
     after_event: i64,
     source: &str,
     target_sha: &str,
-) -> Option<(i64, String)> {
+) -> Result<Option<(i64, String)>, ()> {
     let mut cursor = after_event;
     loop {
-        let Ok(page) = store.alert_control(cursor, 500) else {
-            return None;
+        let page = store.alert_control(cursor, 500).map_err(|_| ())?;
+        let Some(records) = page["records"].as_array() else {
+            return Ok(None);
         };
-        let records = page["records"].as_array()?;
         for entry in records {
             let Some(event_id) = entry["event_id"].as_i64() else {
                 continue;
@@ -1801,12 +1842,12 @@ fn owner_request_move_after(
                 && record["to"].as_str() == Some(target_sha)
                 && record.get("request").is_some_and(|req| !req.is_null())
             {
-                return Some((event_id, "source.moved".to_string()));
+                return Ok(Some((event_id, "source.moved".to_string())));
             }
         }
         let next = page["next"].as_i64().unwrap_or(cursor);
         if records.is_empty() || next <= cursor {
-            return None;
+            return Ok(None);
         }
         cursor = next;
     }
@@ -1817,23 +1858,26 @@ fn effective_anchor(
     source: &str,
     gated_states: &BTreeMap<String, GatedSourceState>,
     notice_anchor: Option<&(i64, String)>,
-) -> (i64, Option<String>) {
+) -> ((i64, Option<String>), bool) {
     let mut best = notice_anchor.map_or((0_i64, None), |(eid, sha)| (*eid, Some(sha.clone())));
     let Some(state) = gated_states.get(source) else {
-        return best;
+        return (best, true);
     };
+    let mut ok = true;
     for baseline in &state.baselines {
-        if let Some((Some((landing_event, _)), _)) = main_landing_info(store, source, baseline)
-            && landing_event > best.0
-        {
-            best = (landing_event, Some(baseline.clone()));
-            continue;
+        match main_landing_info(store, source, baseline) {
+            Ok((Some((landing_event, _)), _)) if landing_event > best.0 => {
+                best = (landing_event, Some(baseline.clone()));
+                continue;
+            }
+            Ok(_) => {}
+            Err(()) => ok = false,
         }
         if best.1.is_none() {
             best = (0, Some(baseline.clone()));
         }
     }
-    best
+    (best, ok)
 }
 
 fn record_notice_idempotent(store: &PostgresStore, record: &Value) -> Result<Option<i64>, String> {
@@ -1848,43 +1892,80 @@ fn record_notice_idempotent(store: &PostgresStore, record: &Value) -> Result<Opt
 /// repositories outside `spawn integrate`'s own landing path and record
 /// deduplicated durable notices for the supervisor digest. Returns the count of
 /// watched local sources.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn sync_external_main(
     store: &PostgresStore,
     caller: &str,
     lines: &mut Vec<String>,
 ) -> usize {
+    sync_external_main_inner(store, caller, lines).0
+}
+
+/// Cached counterpart to [`sync_external_main`] for `spawn loop`: when
+/// `dispatch_watermark` has not moved and every cached local `refs/heads/main`
+/// SHA matches on disk, returns immediately with zero database queries.
+pub(crate) fn sync_external_main_cached(
+    store: &PostgresStore,
+    caller: &str,
+    dispatch_watermark: i64,
+    cache: &mut MainPollCache,
+    lines: &mut Vec<String>,
+) -> usize {
+    if cache.matches(dispatch_watermark, read_local_main) {
+        return cache.cached_len();
+    }
+    let (count, next_heads) = sync_external_main_inner(store, caller, lines);
+    match next_heads {
+        Some(heads) => cache.update(dispatch_watermark, heads),
+        None => cache.invalidate(),
+    }
+    count
+}
+
+#[allow(clippy::too_many_lines)]
+fn sync_external_main_inner(
+    store: &PostgresStore,
+    caller: &str,
+    lines: &mut Vec<String>,
+) -> (usize, Option<Vec<(String, String)>>) {
     let watched = match watched_local_sources(store) {
         Ok(watched) => watched,
         Err(error) => {
             lines.push(format!("{caller}: external main sync: {error}"));
-            return 0;
+            return (0, None);
         }
     };
     if watched.is_empty() {
-        return 0;
+        return (0, Some(Vec::new()));
     }
     let rows = match store.alert_rows_of(&MAIN_NOTICE_KINDS) {
         Ok(rows) => rows,
         Err(error) => {
             lines.push(format!("{caller}: external main sync: alert_rows: {error}"));
-            return watched.len();
+            return (watched.len(), None);
         }
     };
     let anchors = latest_sync_anchors(&rows);
-    let gated_states = gated_source_states(store);
+    let (gated_states, gated_ok) = gated_source_states(store);
+    let mut cacheable = gated_ok;
+    let mut heads = Vec::with_capacity(watched.len());
 
     for (source, missions) in &watched {
         let current_head = match read_local_main(source) {
             Ok(Some(sha)) => sha,
-            Ok(None) => continue,
+            Ok(None) => {
+                cacheable = false;
+                continue;
+            }
             Err(error) => {
+                cacheable = false;
                 lines.push(format!("{caller}: external main sync {source}: {error}"));
                 continue;
             }
         };
-        let (anchor_event, anchor_sha) =
+        heads.push((source.clone(), current_head.clone()));
+        let ((anchor_event, anchor_sha), anchor_ok) =
             effective_anchor(store, source, &gated_states, anchors.get(source));
+        cacheable &= anchor_ok;
         let source_hash = crate::sources::fnv(source);
         let Some(old_sha) = anchor_sha else {
             let init_record = json!({
@@ -1905,8 +1986,13 @@ pub(crate) fn sync_external_main(
                     "missions": missions,
                 },
             });
-            if let Err(error) = record_notice_idempotent(store, &init_record) {
-                lines.push(format!("{caller}: external main sync {source}: {error}"));
+            match record_notice_idempotent(store, &init_record) {
+                Ok(Some(_)) => cacheable = false,
+                Ok(None) => {}
+                Err(error) => {
+                    cacheable = false;
+                    lines.push(format!("{caller}: external main sync {source}: {error}"));
+                }
             }
             continue;
         };
@@ -1922,15 +2008,52 @@ pub(crate) fn sync_external_main(
         if candidate_in_flight {
             continue;
         }
-        if let Some((landing, pending_owner_match)) =
-            main_landing_info(store, source, &current_head)
-        {
-            if pending_owner_match {
-                continue;
+        match main_landing_info(store, source, &current_head) {
+            Ok((landing, pending_owner_match)) => {
+                if pending_owner_match {
+                    continue;
+                }
+                if let Some((landing_event, record_type)) = landing
+                    && landing_event > anchor_event
+                {
+                    let synced_record = json!({
+                        "type": "alert.fired",
+                        "key": format!(
+                            "source_main_synced:{source_hash:016x}:landed:{landing_event}"
+                        ),
+                        "kind": SOURCE_MAIN_SYNCED_KIND,
+                        "subject": source,
+                        "notice": true,
+                        "text": format!(
+                            "recorded integrate landing on {source} ({}..{}, {record_type})",
+                            short_sha(&old_sha),
+                            short_sha(&current_head)
+                        ),
+                        "evidence": {
+                            "source": source,
+                            "ref": "refs/heads/main",
+                            "from": old_sha,
+                            "head": current_head,
+                            "reason": record_type,
+                            "landing_event_id": landing_event,
+                            "missions": missions,
+                        },
+                    });
+                    match record_notice_idempotent(store, &synced_record) {
+                        Ok(Some(_)) => cacheable = false,
+                        Ok(None) => {}
+                        Err(error) => {
+                            cacheable = false;
+                            lines.push(format!("{caller}: external main sync {source}: {error}"));
+                        }
+                    }
+                    continue;
+                }
             }
-            if let Some((landing_event, record_type)) = landing
-                && landing_event > anchor_event
-            {
+            Err(()) => cacheable = false,
+        }
+        match owner_request_move_after(store, anchor_event, source, &current_head) {
+            Ok(Some((landing_event, record_type))) => {
                 let synced_record = json!({
                     "type": "alert.fired",
                     "key": format!("source_main_synced:{source_hash:016x}:landed:{landing_event}"),
@@ -1938,7 +2061,7 @@ pub(crate) fn sync_external_main(
                     "subject": source,
                     "notice": true,
                     "text": format!(
-                        "recorded integrate landing on {source} ({}..{}, {record_type})",
+                        "recorded integrate owner push on {source} ({}..{}, {record_type})",
                         short_sha(&old_sha),
                         short_sha(&current_head)
                     ),
@@ -1952,40 +2075,18 @@ pub(crate) fn sync_external_main(
                         "missions": missions,
                     },
                 });
-                if let Err(error) = record_notice_idempotent(store, &synced_record) {
-                    lines.push(format!("{caller}: external main sync {source}: {error}"));
+                match record_notice_idempotent(store, &synced_record) {
+                    Ok(Some(_)) => cacheable = false,
+                    Ok(None) => {}
+                    Err(error) => {
+                        cacheable = false;
+                        lines.push(format!("{caller}: external main sync {source}: {error}"));
+                    }
                 }
                 continue;
             }
-        }
-        if let Some((landing_event, record_type)) =
-            owner_request_move_after(store, anchor_event, source, &current_head)
-        {
-            let synced_record = json!({
-                "type": "alert.fired",
-                "key": format!("source_main_synced:{source_hash:016x}:landed:{landing_event}"),
-                "kind": SOURCE_MAIN_SYNCED_KIND,
-                "subject": source,
-                "notice": true,
-                "text": format!(
-                    "recorded integrate owner push on {source} ({}..{}, {record_type})",
-                    short_sha(&old_sha),
-                    short_sha(&current_head)
-                ),
-                "evidence": {
-                    "source": source,
-                    "ref": "refs/heads/main",
-                    "from": old_sha,
-                    "head": current_head,
-                    "reason": record_type,
-                    "landing_event_id": landing_event,
-                    "missions": missions,
-                },
-            });
-            if let Err(error) = record_notice_idempotent(store, &synced_record) {
-                lines.push(format!("{caller}: external main sync {source}: {error}"));
-            }
-            continue;
+            Ok(None) => {}
+            Err(()) => cacheable = false,
         }
 
         let diff = summarize_main_move(source, &old_sha, &current_head);
@@ -2018,21 +2119,27 @@ pub(crate) fn sync_external_main(
             },
         });
         match record_notice_idempotent(store, &adv_record) {
-            Ok(Some(event_id)) => lines.push(format!(
-                "{caller}: external main advance on {source} ({}..{}, {}): recorded event \
-                 #{event_id}",
-                short_sha(&old_sha),
-                short_sha(&current_head),
-                diff.update_kind
-            )),
+            Ok(Some(event_id)) => {
+                cacheable = false;
+                lines.push(format!(
+                    "{caller}: external main advance on {source} ({}..{}, {}): recorded event \
+                     #{event_id}",
+                    short_sha(&old_sha),
+                    short_sha(&current_head),
+                    diff.update_kind
+                ));
+            }
             Ok(None) => {}
-            Err(error) => lines.push(format!(
-                "{caller}: external main advance on {source}: {error}"
-            )),
+            Err(error) => {
+                cacheable = false;
+                lines.push(format!(
+                    "{caller}: external main advance on {source}: {error}"
+                ));
+            }
         }
     }
 
-    watched.len()
+    (watched.len(), cacheable.then_some(heads))
 }
 
 /// Digest news items for external `refs/heads/main` movements stored in
@@ -2955,5 +3062,73 @@ mod tests {
         ] {
             assert!(text.contains(word), "{word} missing: {text}");
         }
+    }
+
+    #[test]
+    fn main_poll_cache_hits_on_unchanged_watermark_and_head_and_invalidates_on_move() {
+        let root = std::env::temp_dir().join(format!(
+            "spawn-main-poll-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.subsec_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        let bare = root.join("source.git");
+        std::fs::create_dir_all(&work).expect("work dir");
+        let work_str = work.to_string_lossy().to_string();
+        let bare_str = bare.to_string_lossy().to_string();
+        crate::sources::test_git(&["init", "-q", "--initial-branch=main", &work_str])
+            .expect("init");
+        let commit_file = |name: &str, msg: &str| {
+            std::fs::write(work.join(name), format!("{msg}\n")).expect("write");
+            crate::sources::test_git(&["-C", &work_str, "add", "."]).expect("add");
+            crate::sources::test_git(&[
+                "-C",
+                &work_str,
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@localhost",
+                "commit",
+                "-q",
+                "-m",
+                msg,
+            ])
+            .expect("commit");
+            crate::sources::test_git(&["-C", &work_str, "rev-parse", "HEAD"]).expect("rev-parse")
+        };
+        let c0 = commit_file("f0.txt", "c0");
+        crate::sources::test_git(&["clone", "-q", "--bare", &work_str, &bare_str]).expect("bare");
+
+        let mut cache = super::MainPollCache::default();
+        assert!(!cache.matches(10, super::read_local_main));
+
+        // Empty cache entry matches same watermark with 0 watched sources.
+        cache.update(10, Vec::new());
+        assert!(cache.matches(10, super::read_local_main));
+        assert_eq!(cache.cached_len(), 0);
+        assert!(!cache.matches(11, super::read_local_main));
+
+        // Populate with the local bare repository at c0.
+        cache.update(10, vec![(bare_str.clone(), c0)]);
+        assert_eq!(cache.cached_len(), 1);
+        assert!(cache.matches(10, super::read_local_main));
+        assert!(!cache.matches(11, super::read_local_main));
+
+        // Advancing refs/heads/main invalidates the hit even at watermark 10.
+        let c1 = commit_file("f1.txt", "c1");
+        crate::sources::test_git(&["-C", &work_str, "push", "-q", &bare_str, "main:main"])
+            .expect("push c1");
+        assert!(!cache.matches(10, super::read_local_main));
+
+        cache.update(10, vec![(bare_str, c1)]);
+        assert!(cache.matches(10, super::read_local_main));
+        cache.invalidate();
+        assert!(!cache.matches(10, super::read_local_main));
+        assert_eq!(cache.cached_len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

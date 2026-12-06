@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  SEVERE_RTT_MS,
+  SLOW_ENTER_MS,
+  SLOW_EXIT_MS,
   SLOW_RTT_MS,
   deriveLinkTone,
   getLinkHealth,
@@ -43,11 +46,44 @@ test("linkHealth tracks SSE state, RTT latency, EWMA, and slow threshold", () =>
 
   recordReadStart();
   recordReadSuccess(SLOW_RTT_MS + 300, 2_000);
+  const singleTransient = getLinkHealth();
+  assert.equal(singleTransient.slowReads, 1);
+  assert.equal(singleTransient.consecutiveSlowReads, 1);
+  assert.equal(singleTransient.slowLatched, false);
+  assert.equal(deriveLinkTone(singleTransient), "live");
+
+  recordReadStart();
+  recordReadSuccess(SLOW_RTT_MS + 300, 3_000);
   const slow = getLinkHealth();
-  assert.equal(slow.slowReads, 1);
+  assert.equal(slow.slowReads, 2);
+  assert.equal(slow.consecutiveSlowReads, 2);
+  assert.equal(slow.slowLatched, true);
   assert.equal(deriveLinkTone(slow), "slow");
   assert.match(linkStatusLabel(slow, "zh"), /延迟较高 1800ms/);
   assert.match(linkStatusLabel(slow, "en"), /Slow 1800ms/);
+
+  // Hysteresis deadband: 1300ms resets consecutiveSlowReads but stays latched
+  // until both latest RTT and EWMA fall below SLOW_EXIT_MS (1200ms).
+  recordReadStart();
+  recordReadSuccess(SLOW_EXIT_MS + 100, 4_000);
+  const deadband = getLinkHealth();
+  assert.equal(deadband.consecutiveSlowReads, 0);
+  assert.equal(deadband.slowLatched, true);
+  assert.equal(deriveLinkTone(deadband), "slow");
+
+  recordReadStart();
+  recordReadSuccess(SLOW_EXIT_MS - 300, 5_000);
+  const recovered = getLinkHealth();
+  assert.equal(recovered.slowLatched, false);
+  assert.equal(deriveLinkTone(recovered), "live");
+
+  // Severe single spike >= SEVERE_RTT_MS enters slow immediately.
+  recordReadStart();
+  recordReadSuccess(SEVERE_RTT_MS, 6_000);
+  const severe = getLinkHealth();
+  assert.equal(severe.slowLatched, true);
+  assert.equal(deriveLinkTone(severe), "slow");
+  assert.ok(SLOW_ENTER_MS > SLOW_RTT_MS);
 });
 
 test("recordReadCancel balances inFlight without polluting failure count", () => {
