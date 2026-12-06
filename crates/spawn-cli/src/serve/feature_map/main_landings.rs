@@ -248,7 +248,10 @@ impl MainLandings {
 }
 
 /// Open one named entry inside the pinned release directory as a file, never
-/// following a symlink at the final component (`O_NOFOLLOW`). The returned
+/// following a symlink at the final component (`O_NOFOLLOW`). `O_NONBLOCK`
+/// makes an open of a FIFO/special entry return immediately instead of
+/// blocking until a writer appears; the caller's fstat regular-file check
+/// then rejects the non-regular descriptor fail-closed (#462). The returned
 /// [`std::fs::File`] owns the [`OwnedFd`]; the caller fstat-checks the
 /// descriptor before reading. Shared by the release landings triple load and
 /// the sibling `feature-truth.json` binding load in [`super::truth`].
@@ -259,7 +262,7 @@ pub(super) fn open_release_file(
     let fd = rustix::fs::openat(
         dir_fd,
         name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
     Ok(std::fs::File::from(fd))

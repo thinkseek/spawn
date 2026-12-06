@@ -234,7 +234,15 @@ pub enum SplitRejection {
         /// Which amount was invalid.
         field: BudgetField,
     },
-    /// Invariant 7: the daily budget was zero (including `-0.0`).
+    /// Invariant 7: the daily budget is not a positive finite amount. The
+    /// sign/finite pass above already rejects NaN/infinity as
+    /// [`SplitRejection::NonFiniteBudget`] and every negative value,
+    /// including negative zero `-0.0` (`f64::is_sign_negative`), as
+    /// [`SplitRejection::NegativeBudget`]; this arm therefore fires for
+    /// positive zero `+0.0` (and any non-negative value `<= 0.0` that
+    /// survives that pass). A smallest positive subnormal
+    /// (`f64::from_bits(1)`) is strictly greater than `0.0` and is a valid
+    /// (if tiny) budget.
     DailyBudgetNotPositive {
         /// The supplied daily budget.
         budget_usd: f64,

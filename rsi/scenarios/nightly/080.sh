@@ -180,7 +180,7 @@ since_ms=${ended#* }
 case "$end_id$since_ms" in '' | *[!0-9]*) harness "no task.cancelled record was seeded: [$ended]" ;; esac
 [ "$(scalar "select state from mission_tasks where id = 1")" = cancelled ] || harness "task 1 did not fold to cancelled"
 
-# The alert as the alert step fires it (crates/spawn-cli/src/alerts.rs,
+# The alert as the alert step fires it (crates/spawn-cli/src/alerts/missions.rs,
 # mission_idle) 15 min after the task ended, its words then.
 fired_h=$(awk -v s="$since_ms" -v now="$(scalar "select (floor(extract(epoch from clock_timestamp()) * 1000))::bigint")" \
     'BEGIN { printf "%.6f", (s + 900000 - now) / 3600000 }')

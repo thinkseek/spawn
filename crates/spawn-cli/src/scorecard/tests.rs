@@ -2410,3 +2410,99 @@ fn autonomy_counts_the_owners_queue_posts_for_the_fleet_only() {
     assert_eq!(mission_1["by_kind"]["owner_decision"], json!(0));
     assert_eq!(mission_1["by_kind"]["steering"], json!(0));
 }
+
+// ---- #457: flag validation precedence (malformed flags before the
+// missing-root contract and before opening the store). ----
+
+#[test]
+fn validate_query_accepts_well_formed_flags_and_rejects_bad_values() {
+    let ok = super::Query {
+        mission: Some("4".to_string()),
+        since: Some("7d".to_string()),
+        until: Some("2026-10-02T00:00:00Z".to_string()),
+    };
+    assert!(super::validate_query(&ok).is_ok());
+
+    for (query, needle) in [
+        (
+            super::Query {
+                mission: Some("nope".to_string()),
+                ..Default::default()
+            },
+            "--mission nope: not a mission id",
+        ),
+        (
+            super::Query {
+                mission: Some("0".to_string()),
+                ..Default::default()
+            },
+            "--mission 0: not a mission id",
+        ),
+        (
+            super::Query {
+                since: Some("not-a-time".to_string()),
+                ..Default::default()
+            },
+            "--since not-a-time: not an RFC 3339",
+        ),
+        (
+            super::Query {
+                until: Some("garbage".to_string()),
+                ..Default::default()
+            },
+            "--until garbage: not an RFC 3339",
+        ),
+    ] {
+        let err =
+            super::validate_query(&query).expect_err("malformed flag must be a Request error");
+        assert!(
+            err.to_string().contains(needle),
+            "expected {needle:?} in {err}"
+        );
+        assert!(
+            matches!(err, Failure::Request(_)),
+            "flag errors are Request, not Record"
+        );
+    }
+}
+
+#[test]
+fn command_reports_malformed_flags_before_missing_workspace_root() {
+    // The precedence contract: a malformed --mission/--since/--until must
+    // surface the flag error before root resolution or open_store, so the
+    // result is the Request error even when SPAWN_WORKSPACE_ROOT is unset
+    // (the ordinary test environment). No env mutation is needed: the
+    // validation call precedes every root/store read in `command`.
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--mission", "abc", "--json"],
+            "--mission abc: not a mission id",
+        ),
+        (&["--mission", "-3"], "--mission -3: not a mission id"),
+        (
+            &["--since", "yesterday"],
+            "--since yesterday: not an RFC 3339",
+        ),
+        (
+            &["--until", "next-week"],
+            "--until next-week: not an RFC 3339",
+        ),
+    ];
+    for (argv, needle) in cases {
+        let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+        let err = super::command(&args).expect_err("malformed flags must fail before root/store");
+        assert!(
+            err.contains(needle),
+            "{argv:?}: expected flag error containing {needle:?}, got {err}"
+        );
+        assert!(
+            !err.contains("SPAWN_WORKSPACE_ROOT is not set"),
+            "{argv:?}: flag error must precede the missing-root contract: {err}"
+        );
+    }
+
+    // Syntactic flag errors keep their own precedence too.
+    let args: Vec<String> = vec!["--bogus".to_string()];
+    let err = super::command(&args).expect_err("unknown flag fails");
+    assert!(err.contains("unexpected argument --bogus"), "{err}");
+}

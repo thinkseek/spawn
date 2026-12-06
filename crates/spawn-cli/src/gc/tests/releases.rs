@@ -4,7 +4,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::symlink;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use super::{GC_TRASH_PREFIX, TempDir, create_release, set_old_mtime, sweep_releases, write_file};
 
@@ -184,4 +184,86 @@ fn release_gc_releases_upgrade_lock_immediately_and_cleans_stale_trash() {
     lock_check
         .try_lock()
         .expect("self-upgrade.lock must be unlocked immediately after release phase");
+}
+
+/// #342: staging an OLD-mtime release into `.gc-trash-*` must reset the
+/// trash directory's mtime to the staging instant, so the 1h stale-trash
+/// grace protects the freshly staged tree instead of sweeping it immediately
+/// because the rename preserved the release's days-old mtime.
+#[test]
+fn staged_old_release_gets_fresh_mtime_and_full_stale_grace() {
+    use super::super::trash::{detach_verified_dir, sweep_stale_trash_roots};
+
+    let tmp = TempDir::new("trash_mtime_grace");
+    let releases = tmp.0.join("releases");
+    create_release(&tmp.0, "old-release", false, Some(40 * 86_400));
+    let child = releases.join("old-release");
+
+    // The fixture release directory really is far past the 1h grace.
+    let old_meta = fs::symlink_metadata(&child).expect("stat old release");
+    let old_age = SystemTime::now()
+        .duration_since(old_meta.modified().expect("mtime"))
+        .expect("old mtime in the past");
+    assert!(
+        old_age > Duration::from_hours(1),
+        "fixture release must be older than the stale grace, got {old_age:?}"
+    );
+
+    let parent_canon = fs::canonicalize(&releases).expect("canonical releases dir");
+    let mut dry_paths = Vec::new();
+    let mut staged = Vec::new();
+    detach_verified_dir(
+        &parent_canon,
+        &child,
+        &old_meta,
+        "old-release",
+        true,
+        &mut dry_paths,
+        &mut staged,
+    )
+    .expect("stage the old release into .gc-trash");
+    assert!(dry_paths.is_empty(), "apply mode must not record dry paths");
+    assert_eq!(staged.len(), 1);
+    let trash_path = staged[0].trash_path.clone();
+    let trash_name = trash_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .expect("trash dir name");
+    assert!(
+        trash_name.starts_with(GC_TRASH_PREFIX) && trash_name.ends_with("-old-release"),
+        "unexpected trash name {trash_name}"
+    );
+    assert!(!child.exists(), "the release was renamed away");
+    assert!(trash_path.exists(), "the staged trash directory exists");
+
+    // The staging reset the directory mtime to now (not the preserved old one).
+    let trash_meta = fs::symlink_metadata(&trash_path).expect("stat staged trash");
+    let trash_age = SystemTime::now()
+        .duration_since(trash_meta.modified().expect("trash mtime"))
+        .unwrap_or(Duration::MAX);
+    assert!(
+        trash_age < Duration::from_mins(1),
+        "staged trash mtime must be reset to staging time, age {trash_age:?}"
+    );
+
+    // A stale sweep at the same instant must leave the freshly staged trash
+    // in place: it now owns a full 1h grace. Without the mtime reset the
+    // sweep would read the 40-day-old mtime and remove it.
+    let canonical_rsi = fs::canonicalize(&tmp.0).expect("canonical rsi root");
+    let mut freed_bytes = 0u64;
+    let mut warnings = Vec::new();
+    sweep_stale_trash_roots(
+        &canonical_rsi,
+        &tmp.0,
+        SystemTime::now(),
+        true,
+        &mut freed_bytes,
+        &mut warnings,
+    )
+    .expect("sweep stale trash");
+    assert!(warnings.is_empty(), "stale sweep warned: {warnings:?}");
+    assert!(
+        trash_path.exists(),
+        "freshly staged old-mtime release must keep its full 1h grace"
+    );
 }

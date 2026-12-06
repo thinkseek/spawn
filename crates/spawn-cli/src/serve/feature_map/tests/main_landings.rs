@@ -1383,3 +1383,91 @@ fn a_file_landed_capability_goes_live_after_deploy_with_an_unverified_gap() {
     assert_eq!(map["live_anchor"]["ok"], true);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// #462: `open_release_file` must pass `O_NONBLOCK` so opening a release
+/// triple entry that is a FIFO/special file returns immediately instead of
+/// blocking for a writer; the caller's fstat regular-file gate then rejects
+/// it fail-closed. A normal regular file still opens and reads through the
+/// same pinned descriptor.
+#[cfg(target_os = "linux")]
+#[test]
+fn open_release_file_is_nonblocking_on_a_fifo_and_reads_regular_files() {
+    use std::io::Read;
+    use std::os::unix::fs::FileTypeExt;
+    use std::time::{Duration, Instant};
+
+    use rustix::fs::{FileType, Mode, OFlags};
+
+    let dir = std::env::temp_dir().join(format!(
+        "iss462-release-fifo-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create release dir");
+
+    let dir_fd = rustix::fs::open(
+        &dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("open pinned release directory fd");
+
+    // The regular-file happy path through the same helper.
+    let regular_name = "registry.json";
+    std::fs::write(dir.join(regular_name), b"{\"schema_version\":1}")
+        .expect("write regular triple");
+    let mut regular = super::super::main_landings::open_release_file(&dir_fd, regular_name)
+        .expect("regular release file opens with O_NOFOLLOW|O_NONBLOCK");
+    let mut bytes = Vec::new();
+    regular
+        .read_to_end(&mut bytes)
+        .expect("read regular triple");
+    assert_eq!(bytes, b"{\"schema_version\":1}");
+    drop(regular);
+    std::fs::remove_file(dir.join(regular_name)).expect("remove regular fixture");
+
+    // Replace the triple name with a FIFO that has NO writer. Without
+    // O_NONBLOCK the RDONLY open would block forever in openat(2).
+    rustix::fs::mknodat(
+        &dir_fd,
+        regular_name,
+        FileType::Fifo,
+        Mode::from_raw_mode(0o600),
+        0,
+    )
+    .expect("create FIFO triple entry");
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<std::fs::File, rustix::io::Errno>>();
+    let worker = std::thread::spawn(move || {
+        let opened = super::super::main_landings::open_release_file(&dir_fd, regular_name);
+        let _ = tx.send(opened);
+    });
+
+    let started = Instant::now();
+    let opened = rx
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|error| {
+            panic!(
+                "open_release_file blocked on a FIFO with no writer after {:?} ({error})",
+                started.elapsed()
+            )
+        })
+        .expect("O_NONBLOCK open of a writerless FIFO returns at once");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "FIFO open must not block: {:?}",
+        started.elapsed()
+    );
+    let meta = opened.metadata().expect("fstat the opened descriptor");
+    assert!(
+        meta.file_type().is_fifo(),
+        "the descriptor is the FIFO; the caller's regular-only fstat gate rejects it"
+    );
+    drop(opened);
+    worker.join().expect("FIFO open worker finished");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

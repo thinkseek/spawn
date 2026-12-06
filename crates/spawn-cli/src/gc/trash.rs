@@ -1,6 +1,9 @@
 //! Staging doomed release trees: each is renamed to a sibling
 //! `.gc-trash-<pid>-<seq>-<tag>` under the upgrade lock and removed after
-//! it; a `.gc-trash-*` an interrupted run left goes once it is an hour old.
+//! it; the rename resets the staged directory's mtime to the staging instant
+//! so the one-hour stale grace protects a freshly staged tree even when the
+//! release itself was old. A `.gc-trash-*` an interrupted run left goes once
+//! it is an hour old.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,6 +52,30 @@ pub(super) fn detach_verified_dir(
         format!(
             "rename {} -> {}: {err}",
             child.display(),
+            trash_path.display()
+        )
+    })?;
+    // The rename preserves the moved release directory's old mtime. The
+    // stale-trash sweep judges a `.gc-trash-*` entry by THAT mtime against
+    // the 1h grace, so a freshly staged release whose tree is days old
+    // would look stale immediately and lose its full interruption grace
+    // (#342). Reset the staged directory's mtime to now so the grace runs
+    // from the staging instant. The current run removes its own staged
+    // entries directly below; this protects leftovers from an interrupted
+    // run and any staging path that defers removal.
+    let now = SystemTime::now();
+    let trash_handle = fs::OpenOptions::new()
+        .read(true)
+        .open(&trash_path)
+        .map_err(|err| {
+            format!(
+                "open staged trash {} for mtime reset: {err}",
+                trash_path.display()
+            )
+        })?;
+    trash_handle.set_modified(now).map_err(|err| {
+        format!(
+            "reset mtime of staged trash {}: {err}",
             trash_path.display()
         )
     })?;

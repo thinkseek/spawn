@@ -11,7 +11,7 @@
 # and 5 were closed (done). The scenario was repaired at 12:39 and retired
 # at 13:23, and passed in every gate between; the alerts could never clear:
 # an owner landing's validator_defect clears only once a gate names its
-# scenario `quarantined` (crates/spawn-cli/src/alerts.rs, owner_landing),
+# scenario `quarantined` (crates/spawn-cli/src/alerts/defects.rs, owner_landing),
 # because the gate's verdict did not say which regressions it ran and
 # passed. It does now: the verdict lists them in `passed` (run on the
 # candidate and passed) and `reused` (not run: solved on the base, from the

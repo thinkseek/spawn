@@ -2454,7 +2454,7 @@ exit 1
 EOF
 server reset >/dev/null
 # Objective 033's disagreement keeps its own statement: exit 4 and the pair,
-# never a host-fault fact (one run is one record; gate.rs tells them apart).
+# never a host-fault fact (one run is one record; crates/spawn-cli/src/gate/failure.rs tells them apart).
 expect "an unsolved result needs two runs that agree" \
     "$(judge "$good" "$task_scenarios/012.sh" "$task_scenarios")" 'exit=4 '
 refuse "and no host-fault fact is written" "$(cat "$integrator/verdict" 2>/dev/null || true)" 'host_fault'

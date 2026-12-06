@@ -8,7 +8,7 @@
 # be collected"). The record has it: every upload is a `backup.dumped` (the
 # database, hourly) or a `backup.bundled` (transcripts and sources, daily),
 # with its time and its keys. The alert step reads them for `backup_stale`
-# (crates/spawn-cli/src/alerts.rs: a dump older than 2 h, a bundle older
+# (crates/spawn-cli/src/alerts/operations.rs: a dump older than 2 h, a bundle older
 # than 26 h), but no answer carries them, so the page cannot show how old
 # they are until something is already late.
 #

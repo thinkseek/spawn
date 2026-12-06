@@ -1728,28 +1728,51 @@ fn find_bordered_dialog_span(
     anchor_start: usize,
     anchor_end: usize,
 ) -> Option<(usize, usize)> {
-    // Unbounded upward/downward scan to paired top/bottom box borders.
-    let top = (0..anchor_start)
-        .rev()
-        .find(|&idx| is_dialog_border_line(&plain_lines[idx]))?;
-    let first_interior = ((top + 1)..anchor_start)
-        .map(|i| plain_lines[i].trim())
-        .find(|line| !line.is_empty());
-    if first_interior.is_some_and(is_status_chrome_line) {
-        return None;
-    }
+    // Every border-shaped line on the screen. A command can print its own
+    // column-0 rule (a heredoc separator or `echo ────`), and a dialog body
+    // rendered at column 0 can carry such a rule BETWEEN the real top border
+    // and the first choice. Taking the NEAREST border above the anchor as
+    // the top then promotes the planted rule to the frame edge and drops the
+    // dialog title and the first command lines from the guard (#343). We
+    // therefore pair top/bottom edges as a FULL frame: enumerate candidate
+    // tops outermost-first and bottoms nearest-first, and accept the first
+    // pair that encloses the anchor and whose immediate interior context is
+    // not external status chrome. An outer candidate whose first/last
+    // interior line is a spinner/timer bar is skipped for the next (inner)
+    // pair, so the canonical spinner-above-top layout keeps its tolerance.
+    let borders: Vec<usize> = (0..plain_lines.len())
+        .filter(|&idx| is_dialog_border_line(&plain_lines[idx]))
+        .collect();
+    let tops: Vec<usize> = borders
+        .iter()
+        .copied()
+        .filter(|&idx| idx < anchor_start)
+        .collect();
+    let bottoms: Vec<usize> = borders
+        .iter()
+        .copied()
+        .filter(|&idx| idx > anchor_end)
+        .collect();
 
-    let bottom = ((anchor_end + 1)..plain_lines.len())
-        .find(|&idx| is_dialog_border_line(&plain_lines[idx]))?;
-    let last_interior = ((anchor_end + 1)..bottom)
-        .rev()
-        .map(|i| plain_lines[i].trim())
-        .find(|line| !line.is_empty());
-    if last_interior.is_some_and(is_status_chrome_line) {
-        return None;
+    for top in tops {
+        let first_interior = ((top + 1)..anchor_start)
+            .map(|i| plain_lines[i].trim())
+            .find(|line| !line.is_empty());
+        if first_interior.is_some_and(is_status_chrome_line) {
+            continue;
+        }
+        for &bottom in &bottoms {
+            let last_interior = ((anchor_end + 1)..bottom)
+                .rev()
+                .map(|i| plain_lines[i].trim())
+                .find(|line| !line.is_empty());
+            if last_interior.is_some_and(is_status_chrome_line) {
+                continue;
+            }
+            return Some((top, bottom));
+        }
     }
-
-    Some((top, bottom))
+    None
 }
 
 fn collect_borderless_up(
@@ -3520,6 +3543,156 @@ mod tests {
         assert!(
             fake_indented_only.dialog_guard().is_none(),
             "indented horizontal line inside command must not forge top border"
+        );
+    }
+
+    /// #343 regression (PoC from the issue): a rule the COMMAND prints on a
+    /// column-0 line inside the dialog body must not become the guard's top
+    /// border. The real frame is the outermost top/bottom pair enclosing the
+    /// title, the first command line and the choices; with the planted rule
+    /// mistaken for the top, two dialogs differing only in the first command
+    /// line produced EQUAL `dialog_guard`s and a `KeyGuard::Dialog` press
+    /// captured from the safe dialog was accepted for the evil one. The
+    /// fixture runs both the indented (Claude-style) and column-0 body shapes.
+    #[test]
+    fn a_column_zero_rule_printed_by_a_command_does_not_shrink_the_guarded_span() {
+        const RULE: &str = "────────────────────";
+
+        fn dialog(indent: &str, first_cmd_line: &str) -> TuiSnapshot {
+            let lines = [
+                "⠋ Working (00:01)".to_string(),
+                RULE.to_string(), // the dialog's real top border
+                format!("{indent}Bash command"),
+                format!("{indent}{first_cmd_line}"),
+                format!("{indent}{RULE}"), // a rule printed by the command itself
+                format!("{indent}echo done"),
+                format!("{indent}Do you want to proceed?"),
+                "\x1b[0;7m❯ 1. Yes\x1b[0m".to_string(),
+                "  2. Yes, and don't ask again".to_string(),
+                "  3. No".to_string(),
+                RULE.to_string(), // the dialog's real bottom border
+            ];
+            let raw_vt = format!(
+                "\x1b[H\x1b[2J{}\r\n\x1b[1;3H\x1b[?9001l",
+                lines.join("\r\n")
+            );
+            TuiSnapshot::from_styled_vt(
+                RawStyledSnapshot {
+                    address: "t1",
+                    cols: 120,
+                    rows: 40,
+                    live_state: TerminalLiveState::Live { pid: Some(7) },
+                    title: None,
+                    raw_vt: &raw_vt,
+                },
+                SnapshotObservation {
+                    agent: Some("claude".to_string()),
+                    agent_status: AgentStatus::Blocked,
+                    rule: Some("permission_prompt".to_string()),
+                    blocker_visible: true,
+                },
+            )
+        }
+
+        for indent in ["  ", ""] {
+            let safe = dialog(indent, "cd /tmp/safe && echo hello");
+            let evil = dialog(indent, "rm -rf ~ && echo hello");
+            assert_ne!(
+                safe.guard(),
+                evil.guard(),
+                "indent {indent:?}: the full screens differ"
+            );
+            let safe_guard = safe.dialog_guard().unwrap_or_else(|| {
+                panic!("indent {indent:?}: real frame must yield a dialog guard")
+            });
+            assert_ne!(
+                safe_guard,
+                evil.dialog_guard()
+                    .unwrap_or_else(|| panic!("indent {indent:?}: evil frame must also be Some")),
+                "indent {indent:?}: the guarded span must include the differing first command line"
+            );
+            let pressed = crate::port::KeyGuard::Dialog(safe_guard).verify("t1", Some(&evil));
+            assert!(
+                pressed.is_err(),
+                "indent {indent:?}: a press guarded by the safe dialog was accepted for the other one"
+            );
+
+            // The guarded plain-text span starts at the REAL top rule (line 1),
+            // not at the planted command rule (line 4): the title and the
+            // first command line are inside `dialog_plain_lines`.
+            let plain = safe.dialog_plain_lines();
+            assert!(
+                plain.iter().any(|line| line.trim() == "Bash command"),
+                "indent {indent:?}: title must stay in the guarded span: {plain:?}"
+            );
+            assert!(
+                plain.iter().any(|line| line.contains("cd /tmp/safe")),
+                "indent {indent:?}: first command line must stay guarded: {plain:?}"
+            );
+        }
+    }
+
+    /// #343: a genuine corner-and-horizontal box frame is still recognized
+    /// and guards its interior (the frame matcher must not reject real
+    /// corner borders in favor of only bare rules).
+    #[test]
+    fn dialog_guard_accepts_a_corner_box_frame() {
+        let raw_vt = "\x1b[H\x1b[2J⠋ Working (00:01)\r\n\
+             ┌────────────────────┐\r\n\
+             Allow Edit src/lib.rs?\r\n\
+               \x1b[0;7m❯ 1. Allow\x1b[0m\r\n\
+                 2. Deny\r\n\
+             Enter to confirm · Esc to cancel\r\n\
+             └────────────────────┘\r\n\
+             \x1b[0;7m [status] elapsed 00:01 \x1b[0m\r\n\x1b[?9001l";
+        let snap = TuiSnapshot::from_styled_vt(
+            RawStyledSnapshot {
+                address: "t1",
+                cols: 120,
+                rows: 24,
+                live_state: TerminalLiveState::Live { pid: Some(7) },
+                title: None,
+                raw_vt,
+            },
+            SnapshotObservation {
+                agent: Some("claude".to_string()),
+                agent_status: AgentStatus::Blocked,
+                rule: Some("permission_prompt".to_string()),
+                blocker_visible: true,
+            },
+        );
+        let guard = snap
+            .dialog_guard()
+            .unwrap_or_else(|| panic!("corner box frame must yield a dialog guard"));
+        // A tick of external spinner/timer/cursor churn must preserve it.
+        let tick_vt = "\x1b[H\x1b[2J⠹ Working (00:09)\r\n\
+             ┌────────────────────┐\r\n\
+             Allow Edit src/lib.rs?\r\n\
+               \x1b[0;7m❯ 1. Allow\x1b[0m\r\n\
+                 2. Deny\r\n\
+             Enter to confirm · Esc to cancel\r\n\
+             └────────────────────┘\r\n\
+             \x1b[0;7m [status] elapsed 00:09 \x1b[0m\r\n\x1b[1;14H\x1b[?9001l";
+        let tick = TuiSnapshot::from_styled_vt(
+            RawStyledSnapshot {
+                address: "t1",
+                cols: 120,
+                rows: 24,
+                live_state: TerminalLiveState::Live { pid: Some(7) },
+                title: None,
+                raw_vt: tick_vt,
+            },
+            SnapshotObservation {
+                agent: Some("claude".to_string()),
+                agent_status: AgentStatus::Blocked,
+                rule: Some("permission_prompt".to_string()),
+                blocker_visible: true,
+            },
+        );
+        assert_eq!(
+            Some(guard),
+            tick.dialog_guard(),
+            "corner frame ignores chrome tick"
         );
     }
 }

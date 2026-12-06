@@ -176,12 +176,6 @@ pub(crate) const MEMBERS: &str = joined!(
           'role', j.record ->> 'role', 'zone', j.record ->> 'zone')) as node"
 );
 
-/// The open `node_lost` alerts, `{key: subject}`: read once per connection
-/// by the heartbeat worker, which keeps them after.
-const NODE_ALERTS: &str = r"
-select coalesce(jsonb_object_agg(a.key, a.subject), '{}'::jsonb)
-  from spawn_alerts a where a.kind = 'node_lost' and a.state = 'open'";
-
 /// The node index (schema.sql, "The nodes"), built concurrently after the
 /// schema's transaction: appends go on while it is built. Its spec, after
 /// `on <schema>.spawn_events` ([`PostgresStore::concurrent_index`]).
@@ -286,11 +280,6 @@ impl PostgresStore {
     /// once, since the heartbeat worker reads it again and again.
     pub fn node_members(&self) -> Result<Value, StoreError> {
         self.query_json(MEMBERS, &[])
-    }
-
-    /// The open `node_lost` alerts (`NODE_ALERTS`), `{key: subject}`.
-    pub fn node_alerts(&self) -> Result<Value, StoreError> {
-        self.query_json(NODE_ALERTS, &[])
     }
 
     /// Recorded P1 `node.heartbeat` events in `[since_ms, until_ms)`, oldest first,

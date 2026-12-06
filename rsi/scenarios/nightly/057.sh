@@ -12,8 +12,8 @@
 # The supervisor was "stuck (0.57): WAITING" in Needs you for 3 h while no
 # mission had work (lead-mac's screenshot sync/home-2026-11-11-2155.png).
 # At most 3 of the 19 were about an agent that needed anyone. The alert
-# step fires on the judge's `stuck` score alone (crates/spawn-cli/src/
-# alerts.rs, `observe`), and the page can only drop one whose session ended
+# step fires on the judge's `stuck` score alone (crates/spawn-cli/src/alerts/stuck.rs,
+# `observe`), and the page can only drop one whose session ended
 # or whose score is stale (web/src/home.ts, alertMoot / alertStale).
 #
 # Required (read through `GET /api/alerts` and web/src/home.ts's needsYou

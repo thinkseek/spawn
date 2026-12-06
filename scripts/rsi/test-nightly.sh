@@ -147,7 +147,7 @@ commit() { # commit <subject>: a new main, its sha printed
   git -C "$seed" push -q "$repo" HEAD:main
   git -C "$seed" rev-parse HEAD
 }
-# The integrator's gate environment (gate.rs write_gate_env's format).
+# The integrator's gate environment (crates/spawn-cli/src/gate/env.rs write_gate_env's format).
 printf 'SPAWN_INTEGRATE_PID=1\0SPAWN_GATE_HOST_JOBS=3\0PATH=%s\0HOME=%s\0' \
   "$scratch/bin:$PATH" "$scratch/home" >"$scratch/gate-env"
 # systemctl and pgrep, as the host shows its gates: a busy host while

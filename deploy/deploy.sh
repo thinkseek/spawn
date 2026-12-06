@@ -2285,7 +2285,7 @@ say "restarted; live at $head"
 # against it (the integrator's, the owner's) take their base results from
 # the cache instead of 30-60 minutes of base runs. The same key those gates
 # compute: the controller's gate and scenarios, and the integrator's own
-# gate environment (the variables gate.rs passes the gate), from the file
+# gate environment (the variables crates/spawn-cli/src/gate/env.rs passes the gate), from the file
 # the running integrator writes at its start ($SPAWN_GATE_ENV_FILE in its
 # unit, ~/.config/spawn/gate-env, 0600, /proc/<pid>/environ's format with
 # its pid first; the integrator is not dumpable, so its environ is not

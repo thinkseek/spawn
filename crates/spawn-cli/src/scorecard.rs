@@ -130,6 +130,26 @@ fn mission_of(text: &str) -> Result<i64, Failure> {
         .ok_or_else(|| Failure::Request(format!("--mission {text}: not a mission id")))
 }
 
+/// Pure validation of the query's flag values that needs neither the store
+/// clock nor the workspace root: a malformed `--mission` / `--since` /
+/// `--until` is a [`Failure::Request`] and must be reported before the strict
+/// CLI's missing-root [`Failure::Record`] and before opening the store
+/// (#457, the same validation-order cluster as `remote-agent --job-id`).
+/// The window ordering/length checks that depend on the database clock stay
+/// in [`measure_archive`].
+pub(crate) fn validate_query(query: &Query) -> Result<(), Failure> {
+    if let Some(text) = query.mission.as_deref() {
+        mission_of(text)?;
+    }
+    if let Some(text) = query.since.as_deref() {
+        when("since", text)?;
+    }
+    if let Some(text) = query.until.as_deref() {
+        when("until", text)?;
+    }
+    Ok(())
+}
+
 /// The scorecard a query asks for, read from `store` and the transcript
 /// archive of the workspace root `root` (`<root>/.transcripts`).
 ///
@@ -384,6 +404,11 @@ pub(crate) fn command(arguments: &[String]) -> Result<i32, String> {
             .ok_or_else(|| format!("{word} needs a value; {USAGE}"))?;
         *slot = Some(value.clone());
     }
+    // #457: validate the flag VALUES (mission id, RFC3339/span times) before
+    // resolving `--root`/`SPAWN_WORKSPACE_ROOT` or opening the store, so a
+    // malformed flag wins over the missing-root record error and the store
+    // is not opened for a request that is already invalid.
+    validate_query(&query).map_err(|failure| failure.to_string())?;
     let root = root.or_else(|| crate::env_value("SPAWN_WORKSPACE_ROOT"));
     let store = crate::open_store()?;
     let card = measure(&store, root.as_deref().map(Path::new), &query)
