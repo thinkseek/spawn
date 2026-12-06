@@ -11762,8 +11762,8 @@ mod keepalive_pool_tests {
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -11819,10 +11819,7 @@ mod keepalive_pool_tests {
             if line == "\r\n" || line == "\n" {
                 break;
             }
-            let Some((name, value)) = line
-                .trim_end_matches(['\r', '\n'])
-                .split_once(':')
-            else {
+            let Some((name, value)) = line.trim_end_matches(['\r', '\n']).split_once(':') else {
                 continue;
             };
             let name = name.trim();
@@ -11902,9 +11899,7 @@ mod keepalive_pool_tests {
                             let target = parts.next().unwrap_or("");
                             let body: &[u8] = match (method, target) {
                                 ("PUT", _) => b"ok".as_slice(),
-                                ("GET", t) if t.contains("meta") => {
-                                    b"hello-keepalive".as_slice()
-                                }
+                                ("GET", t) if t.contains("meta") => b"hello-keepalive".as_slice(),
                                 _ => b"".as_slice(),
                             };
                             write_response(&mut stream, 200, "OK", body);
@@ -11934,7 +11929,13 @@ mod keepalive_pool_tests {
         let deadline = Instant::now() + Duration::from_secs(15);
 
         let head = bridge
-            .call("HEAD", "/internal/v1/artifacts/sha256/aa", Upload::Empty, deadline, stopped)
+            .call(
+                "HEAD",
+                "/internal/v1/artifacts/sha256/aa",
+                Upload::Empty,
+                deadline,
+                stopped,
+            )
             .unwrap();
         assert_eq!(head.status, 200);
 
@@ -11984,8 +11985,13 @@ mod keepalive_pool_tests {
         );
         let records = mock.records.lock().unwrap();
         assert_eq!(records.len(), 4);
-        assert_eq!(records.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(),
-            ["HEAD", "PUT", "GET", "DELETE"]);
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r.method.as_str())
+                .collect::<Vec<_>>(),
+            ["HEAD", "PUT", "GET", "DELETE"]
+        );
         assert_eq!(records[1].body_len, 128, "the PUT body arrived intact");
         assert!(
             !records[1].expect_continue,
@@ -11993,7 +11999,8 @@ mod keepalive_pool_tests {
         );
         for record in records.iter() {
             assert!(
-                record.connection_header
+                record
+                    .connection_header
                     .split(',')
                     .any(|token| token.trim().eq_ignore_ascii_case("keep-alive")),
                 "request sent Connection: keep-alive, got {:?}",
@@ -12048,7 +12055,13 @@ mod keepalive_pool_tests {
         let deadline = Instant::now() + Duration::from_secs(15);
 
         let first = bridge
-            .call("HEAD", "/internal/v1/results/job-1.1/meta.json", Upload::Empty, deadline, stopped)
+            .call(
+                "HEAD",
+                "/internal/v1/results/job-1.1/meta.json",
+                Upload::Empty,
+                deadline,
+                stopped,
+            )
             .unwrap();
         assert_eq!(first.status, 200);
         // Let the server's close reach the client so the pooled socket is
@@ -12056,7 +12069,13 @@ mod keepalive_pool_tests {
         thread::sleep(Duration::from_millis(200));
 
         let retried = bridge
-            .call("GET", "/internal/v1/results/job-1.1/log", Upload::Empty, deadline, stopped)
+            .call(
+                "GET",
+                "/internal/v1/results/job-1.1/log",
+                Upload::Empty,
+                deadline,
+                stopped,
+            )
             .expect("the stale pooled socket triggers one reconnect and the retry succeeds");
         assert_eq!(retried.status, 200);
         assert_eq!(retried.body, b"recovered");

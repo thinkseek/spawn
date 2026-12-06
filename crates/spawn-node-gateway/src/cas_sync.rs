@@ -12,7 +12,7 @@ use spawn_cas::{
     sha256_of,
 };
 use spawn_node_proto::cas_batch::{
-    CasBatchGetRecord, CasBatchGetRequest, CasBatchPutResponse, CAS_BATCH_MAX_PAYLOAD_BYTES,
+    CAS_BATCH_MAX_PAYLOAD_BYTES, CasBatchGetRecord, CasBatchGetRequest, CasBatchPutResponse,
     decode_batch_put, encode_batch_get_response,
 };
 use spawn_node_proto::cas_sync::{
@@ -1591,12 +1591,7 @@ impl Gateway {
         Ok(known_oids)
     }
 
-    pub(crate) fn handle_cas_have(
-        &self,
-        checked: &Checked<'_>,
-        now: u64,
-        rid: &Rid,
-    ) -> Flow {
+    pub(crate) fn handle_cas_have(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let req = CasHaveRequest::parse(checked.signed_body)
             .map_err(|error| Answer::Refuse(error.refusal()))?;
         let _known_oids =
@@ -1865,12 +1860,7 @@ impl Gateway {
     /// cap turns the first found object that would not fit and every later
     /// digest into `2 = truncated_retry` with empty payload so the client
     /// resumes from that position.
-    pub(crate) fn handle_cas_batch_get(
-        &self,
-        checked: &Checked<'_>,
-        now: u64,
-        _rid: &Rid,
-    ) -> Flow {
+    pub(crate) fn handle_cas_batch_get(&self, checked: &Checked<'_>, now: u64, _rid: &Rid) -> Flow {
         // The binary answer is unsigned (matching the single-object GET), so
         // `_rid` only keeps the handler shape uniform with the signed verbs.
         let req = CasBatchGetRequest::parse(checked.signed_body)
@@ -1879,9 +1869,7 @@ impl Gateway {
             self.authorize_cas_lease(checked, &req.job_id, req.lease_epoch, false, now)?;
         let cas = self.cas_store()?;
         // ONE Arc-shared view for the whole batch (roots/uploaded/closures).
-        let view = self
-            .cas_grants
-            .view(cas, &req.job_id, req.lease_epoch, now);
+        let view = self.cas_grants.view(cas, &req.job_id, req.lease_epoch, now);
         let mut records = Vec::with_capacity(req.digests.len());
         let mut payload_total = 0u64;
         let mut truncated = false;
@@ -1996,8 +1984,7 @@ impl Gateway {
         // not exist, and no closure walk can be used as an oracle or DoS.
         // R5 P1-3: the answer also carries the ledger's authoritative
         // snapshot->git_oid rows for the canonical projection below.
-        let known_oids =
-            self.authorize_cas_lease(checked, job_id, req.lease_epoch, true, now)?;
+        let known_oids = self.authorize_cas_lease(checked, job_id, req.lease_epoch, true, now)?;
         let cas = self.cas_store()?;
         // F2b: hold the unified refs-journal outer lock across the closure
         // walk, blob verification, store sync, the PostgreSQL checkpoint

@@ -11,12 +11,12 @@ mod common;
 
 use spawn_cas::sha256_of;
 use spawn_node_proto::cas_batch::{
-    CasBatchPutEntry, CAS_BATCH_MAX_BODY, CAS_BATCH_GET_MAX_BODY, encode_batch_put,
+    CAS_BATCH_GET_MAX_BODY, CAS_BATCH_MAX_BODY, CasBatchPutEntry, encode_batch_put,
 };
 use spawn_node_proto::cas_sync::CasObjectKind;
 use spawn_node_proto::{Limit, Method, Refusal};
 
-use common::{Harness, Req, Reply, now_ms, signer};
+use common::{Harness, Reply, Req, now_ms, signer};
 
 const BATCH_GET_TARGET: &str = "/node/v1/cas/batch-get";
 const BATCH_PUT_TARGET: &str = "/node/v1/cas/batch-put?job_id=batch-job-1&lease_epoch=1";
@@ -231,12 +231,7 @@ fn batch_routes_do_not_collide_with_cas_objects_prefix() {
     // grammar (a 64-hex digest is required); `cas/batch-get` itself is the
     // exact batch route and reaches JSON validation (400 on this empty body
     // is a signed bad_request, not a routing 404).
-    let reply = h.send(
-        "POST",
-        "/node/v1/cas/batch-get",
-        &[],
-        Some(b""),
-    );
+    let reply = h.send("POST", "/node/v1/cas/batch-get", &[], Some(b""));
     // No envelope headers at all: the gateway answers a signed 400 with the
     // default Rid (seq 0) — the malformed-envelope path.
     assert_eq!(reply.status, 400);

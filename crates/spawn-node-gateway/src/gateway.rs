@@ -545,15 +545,9 @@ impl Gateway {
             .map_err(|error| Answer::Refuse(error.refusal()))?;
 
         match &verb {
-            Verb::Enroll => self
-                .enroll(&checked, now, rid)
-                .map(HandleOutcome::Response),
-            Verb::Heartbeat => self
-                .beat(&checked, now, rid)
-                .map(HandleOutcome::Response),
-            Verb::Spec => self
-                .spec(&checked, now, rid)
-                .map(HandleOutcome::Response),
+            Verb::Enroll => self.enroll(&checked, now, rid).map(HandleOutcome::Response),
+            Verb::Heartbeat => self.beat(&checked, now, rid).map(HandleOutcome::Response),
+            Verb::Spec => self.spec(&checked, now, rid).map(HandleOutcome::Response),
             Verb::AgentEvents => self
                 .agent_events(&checked, now, rid)
                 .map(HandleOutcome::Response),
@@ -778,12 +772,7 @@ impl Gateway {
 
     /// `POST /node/v1/enroll`: proof of possession (the new key signs its
     /// own request, seq 0), then the token consumed and the key pinned.
-    fn enroll(
-        &self,
-        checked: &Checked<'_>,
-        now: u64,
-        rid: &Rid,
-    ) -> Flow {
+    fn enroll(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let body = checked.signed_body;
         let enroll: EnrollRequest = json::parse(body).map_err(|_| BAD)?;
         enroll.validate().map_err(|_| BAD)?;
@@ -812,9 +801,8 @@ impl Gateway {
         };
         {
             let _auth = self.lock_enroll_auth();
-            let enrolled = self.ledger(|ledger| {
-                ledger.node_gw_enroll(&call, |answer| answer["ok"] == true)
-            })?;
+            let enrolled =
+                self.ledger(|ledger| ledger.node_gw_enroll(&call, |answer| answer["ok"] == true))?;
             if !enrolled.committed {
                 return Err(
                     match enrolled.answer["error"].as_str().unwrap_or_default() {
@@ -837,12 +825,7 @@ impl Gateway {
     }
 
     /// `POST /node/v1/heartbeat`.
-    fn beat(
-        &self,
-        checked: &Checked<'_>,
-        now: u64,
-        rid: &Rid,
-    ) -> Flow {
+    fn beat(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let beat = Beat::parse(checked.signed_body).map_err(|_| BAD)?;
         if !self.serves(&beat.cell_id) {
             return Err(BAD);
@@ -952,12 +935,7 @@ impl Gateway {
     }
 
     /// `POST /node/v1/spec`.
-    fn spec(
-        &self,
-        checked: &Checked<'_>,
-        now: u64,
-        rid: &Rid,
-    ) -> Flow {
+    fn spec(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let body = checked.signed_body;
         let spec = NodeSpec::parse(body).map_err(|_| BAD)?;
         if !self.serves(&spec.cell_id) {
@@ -1005,12 +983,7 @@ impl Gateway {
 
     /// `POST /node/v1/agent-events`: verify-then-commit ingest of locally fused
     /// `agent.observed` events under `<node_name>/<terminal>`.
-    fn agent_events(
-        &self,
-        checked: &Checked<'_>,
-        now: u64,
-        rid: &Rid,
-    ) -> Flow {
+    fn agent_events(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let push = NodeAgentEventsPush::parse(checked.signed_body)
             .map_err(|error| Answer::Refuse(error.refusal()))?;
         if !self.serves(&push.cell_id) {
@@ -1182,9 +1155,8 @@ impl Gateway {
             request.body(),
         )
         .map_err(|error| refused_result(job_id, error))?;
-        let done = self.ledger(|ledger| {
-            ledger.node_gw_result(node_id, job_id, epoch, &value, |done| *done)
-        })?;
+        let done = self
+            .ledger(|ledger| ledger.node_gw_result(node_id, job_id, epoch, &value, |done| *done))?;
         if !done.answer {
             if stored == Stored::Written {
                 results::remove(&dir);

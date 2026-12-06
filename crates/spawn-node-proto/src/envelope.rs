@@ -699,8 +699,7 @@ mod tests {
         ));
 
         // batch-put is PUT with the strict GET-style query (no kind).
-        let put_target =
-            "/node/v1/cas/batch-put?job_id=agent-1&lease_epoch=2";
+        let put_target = "/node/v1/cas/batch-put?job_id=agent-1&lease_epoch=2";
         assert_eq!(
             Verb::route(Method::Put, put_target).unwrap(),
             Verb::CasBatchPut {
@@ -711,34 +710,39 @@ mod tests {
                 }
             }
         );
-        assert_eq!(
-            Verb::route(Method::Post, put_target),
-            Err(Error::Method)
-        );
+        assert_eq!(Verb::route(Method::Post, put_target), Err(Error::Method));
         assert_eq!(Verb::route(Method::Get, put_target), Err(Error::Method));
         // A `kind` parameter is rejected: kinds live in the binary entries.
-        assert!(Verb::route(
-            Method::Put,
-            "/node/v1/cas/batch-put?job_id=agent-1&lease_epoch=2&kind=blob"
-        )
-        .is_err());
+        assert!(
+            Verb::route(
+                Method::Put,
+                "/node/v1/cas/batch-put?job_id=agent-1&lease_epoch=2&kind=blob"
+            )
+            .is_err()
+        );
         // Exactly one `&`, two keys, no duplicates/unknown.
-        assert!(Verb::route(
-            Method::Put,
-            "/node/v1/cas/batch-put?job_id=agent-1&lease_epoch=2&x=1"
-        )
-        .is_err());
-        assert!(Verb::route(
-            Method::Put,
-            "/node/v1/cas/batch-put?job_id=agent-1&job_id=agent-2&lease_epoch=2"
-        )
-        .is_err());
+        assert!(
+            Verb::route(
+                Method::Put,
+                "/node/v1/cas/batch-put?job_id=agent-1&lease_epoch=2&x=1"
+            )
+            .is_err()
+        );
+        assert!(
+            Verb::route(
+                Method::Put,
+                "/node/v1/cas/batch-put?job_id=agent-1&job_id=agent-2&lease_epoch=2"
+            )
+            .is_err()
+        );
         // Key order is not pinned (Go url.ParseQuery is a map).
-        assert!(Verb::route(
-            Method::Put,
-            "/node/v1/cas/batch-put?lease_epoch=2&job_id=agent-1"
-        )
-        .is_ok());
+        assert!(
+            Verb::route(
+                Method::Put,
+                "/node/v1/cas/batch-put?lease_epoch=2&job_id=agent-1"
+            )
+            .is_ok()
+        );
 
         let signer =
             NodeSigner::new(SigningKey::from_seed(&[11; 32]).unwrap(), &"d".repeat(32)).unwrap();
@@ -796,7 +800,12 @@ mod tests {
         let checked_put = check_request(
             "PUT",
             put_target,
-            |k| hdrs_put.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str()),
+            |k| {
+                hdrs_put
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.as_str())
+            },
             &raw_batch,
         )
         .expect("binary batch-put skips json check");

@@ -209,15 +209,12 @@ pub struct CasBatchPutRequest {
 /// Malformed framing is [`Error::Target`] or [`Error::Body`]; the gateway
 /// maps both to a signed `400 bad_request`.
 pub fn decode_batch_put(body: &[u8]) -> Result<CasBatchPutRequest, Error> {
-    if body.len() < CAS_BATCH_MAGIC.len() + 4 || &body[..CAS_BATCH_MAGIC.len()] != CAS_BATCH_MAGIC.as_slice()
+    if body.len() < CAS_BATCH_MAGIC.len() + 4
+        || &body[..CAS_BATCH_MAGIC.len()] != CAS_BATCH_MAGIC.as_slice()
     {
         return Err(Error::Target);
     }
-    let count = u32::from_be_bytes(
-        body[8..12]
-            .try_into()
-            .map_err(|_| Error::Target)?,
-    ) as usize;
+    let count = u32::from_be_bytes(body[8..12].try_into().map_err(|_| Error::Target)?) as usize;
     if !(1..=CAS_BATCH_MAX_OBJECTS).contains(&count) {
         return Err(Error::Body("cas_batch_put count must be 1..=256"));
     }
@@ -332,7 +329,12 @@ impl CasBatchGetRecord {
 /// Encodes the `batch-get` response: magic + `u32 BE count` + one record
 /// per request digest in strict request order.
 pub fn encode_batch_get_response(records: &[CasBatchGetRecord]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + records.iter().map(CasBatchGetRecord::encoded_len).sum::<usize>());
+    let mut out = Vec::with_capacity(
+        12 + records
+            .iter()
+            .map(CasBatchGetRecord::encoded_len)
+            .sum::<usize>(),
+    );
     out.extend_from_slice(CAS_BATCH_MAGIC);
     out.extend_from_slice(&len_be_u32(records.len()));
     for record in records {
@@ -450,7 +452,10 @@ mod tests {
             [1, 2, 3, 4, 5, 6]
         );
         for tag in 1..=6u8 {
-            assert_eq!(cas_batch_kind_from_tag(tag).map(cas_batch_kind_tag), Some(tag));
+            assert_eq!(
+                cas_batch_kind_from_tag(tag).map(cas_batch_kind_tag),
+                Some(tag)
+            );
         }
         assert_eq!(cas_batch_kind_from_tag(0), None);
         assert_eq!(cas_batch_kind_from_tag(7), None);
@@ -553,7 +558,13 @@ mod tests {
 
         // Exactly 16 MiB across four 4 MiB entries is accepted by framing.
         let exact: Vec<_> = (0..4u8)
-            .map(|i| entry(0x90 + i, CasObjectKind::Blob, vec![0u8; CAS_MAX_OBJECT_BYTES]))
+            .map(|i| {
+                entry(
+                    0x90 + i,
+                    CasObjectKind::Blob,
+                    vec![0u8; CAS_MAX_OBJECT_BYTES],
+                )
+            })
             .collect();
         let body = encode_batch_put(&exact);
         assert!(decode_batch_put(&body).is_ok());
@@ -621,7 +632,11 @@ mod tests {
         let decoded = decode_batch_get_response(&body).expect("decode");
         assert_eq!(decoded, records);
         // Every record's encoded length accounts for its payload.
-        let total = 12 + records.iter().map(CasBatchGetRecord::encoded_len).sum::<usize>();
+        let total = 12
+            + records
+                .iter()
+                .map(CasBatchGetRecord::encoded_len)
+                .sum::<usize>();
         assert_eq!(total, body.len());
     }
 

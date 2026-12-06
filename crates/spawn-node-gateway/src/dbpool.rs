@@ -68,10 +68,7 @@ impl PgPool {
     /// waits for a return. A connector failure frees the tentative slot and
     /// wakes a waiter; the error string is the connector's own diagnostic.
     pub(crate) fn acquire(&self) -> Result<PooledStore<'_>, String> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(store) = inner.idle.pop_front() {
                 return Ok(PooledStore {
@@ -92,10 +89,7 @@ impl PgPool {
                         });
                     }
                     Err(error) => {
-                        let mut inner = self
-                            .inner
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
+                        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                         inner.live = inner.live.saturating_sub(1);
                         self.available.notify_all();
                         return Err(error);

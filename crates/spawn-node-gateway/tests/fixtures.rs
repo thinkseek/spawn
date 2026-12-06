@@ -272,10 +272,12 @@ fn busy_429_row_after_twenty_requests_in_ten_seconds() {
     // (`API_PER_WINDOW`); pin the small allowance here so the fixture's
     // twenty-request sequence still reaches the signed 429 row. The new
     // defaults and the token-bucket semantics are covered in limits.rs.
-    harness.gateway.set_rates(spawn_node_gateway::limits::Rates {
-        api: 20,
-        artifact: 200,
-    });
+    harness
+        .gateway
+        .set_rates(spawn_node_gateway::limits::Rates {
+            api: 20,
+            artifact: 200,
+        });
     let row = row("busy", 429);
     let time = row["server_time_ms"].as_u64().unwrap();
     harness.set_clock(time);

@@ -28,14 +28,14 @@ use spawn_node_proto::agent::{
     AGENT_JAIL, AGENT_RUNTIME, AGENT_RUNTIME_VERSION, Attendance, HERDR_VERSION, SANDBOX_LABEL,
     SANDBOX_POOL,
 };
+use spawn_node_proto::cas_batch::{
+    CAS_BATCH_STATUS_FOUND, CAS_BATCH_STATUS_NOT_FOUND, CAS_BATCH_STATUS_TRUNCATED_RETRY,
+    CasBatchPutEntry, CasBatchPutResponse as Scb1PutResponse, decode_batch_get_response,
+    encode_batch_put,
+};
 use spawn_node_proto::cas_sync::{
     CasHaveResponse, CasObjectKind, CasObjectPutResponse, CheckpointResponse, cas_object_path,
     checkpoint_path,
-};
-use spawn_node_proto::cas_batch::{
-    CasBatchPutEntry, CasBatchPutResponse as Scb1PutResponse, CAS_BATCH_STATUS_FOUND,
-    CAS_BATCH_STATUS_NOT_FOUND, CAS_BATCH_STATUS_TRUNCATED_RETRY, decode_batch_get_response,
-    encode_batch_put,
 };
 use spawn_node_proto::enroll::EnrollToken;
 use spawn_node_proto::heartbeat::Ack;
@@ -5216,9 +5216,7 @@ fn scb1_batch_get_truncates_at_16mib_payload_cap_with_status_2() {
         boot_golden("scb1_trunc", "node-scb1-tr", job_id);
 
     // Four 4 MiB blobs: exactly the 16 MiB payload cap, legal in one batch.
-    let big: Vec<Vec<u8>> = (0..4u8)
-        .map(|i| vec![0x40 + i; 4 * 1024 * 1024])
-        .collect();
+    let big: Vec<Vec<u8>> = (0..4u8).map(|i| vec![0x40 + i; 4 * 1024 * 1024]).collect();
     let big_digests: Vec<Digest> = big.iter().map(|p| sha256_of(p)).collect();
     let entries: Vec<_> = big_digests
         .iter()
@@ -5260,8 +5258,7 @@ fn scb1_batch_get_truncates_at_16mib_payload_cap_with_status_2() {
     }
     assert_eq!(records[4].digest, tiny_d.as_bytes());
     assert_eq!(
-        records[4].status,
-        CAS_BATCH_STATUS_TRUNCATED_RETRY,
+        records[4].status, CAS_BATCH_STATUS_TRUNCATED_RETRY,
         "the object that would cross the cap and all later digests are status 2"
     );
     assert!(records[4].payload.is_empty());
@@ -5387,7 +5384,10 @@ fn scb1_batch_put_staging_budget_refuses_413_without_mutation() {
     assert_eq!(h.gateway.staging_charged_bytes(job_id), 0);
     assert_eq!(h.gateway.cas_uploaded_len(job_id, epoch), 0);
     let gw_cas = Store::open(h.cas_dir.clone()).expect("gateway CAS handle");
-    assert!(!gw_cas.has(&digest), "a budget-rejected batch must leave no object");
+    assert!(
+        !gw_cas.has(&digest),
+        "a budget-rejected batch must leave no object"
+    );
 }
 
 #[test]
@@ -5416,8 +5416,7 @@ fn scb1_batch_routes_are_fenced_with_lease_fenced() {
     // batch-put with the fenced epoch query and a fully valid frame.
     let fenced_payload = b"after-fence".to_vec();
     let fenced_d = sha256_of(&fenced_payload);
-    let fenced_frame =
-        scb1_batch_put_frame(&[(fenced_d, CasObjectKind::Blob, fenced_payload)]);
+    let fenced_frame = scb1_batch_put_frame(&[(fenced_d, CasObjectKind::Blob, fenced_payload)]);
     let s = scb1_next_seq(&mut seq);
     let reply = scb1_send(&h, &node, Method::Put, &target, s, &fenced_frame);
     reply.assert_refused(Refusal::LeaseFenced, s);
