@@ -15,12 +15,12 @@ export type TopDownTierId = "t3" | "t2" | "t1" | "ungraded";
 
 export interface GradingPreset {
   preset_id: string;
-  engine_label: string;
+  engine_label: string | null;
   model_label: string;
   model_profile: string;
   execution_profile: string | null;
   profile: string;
-  driver: string;
+  driver: string | null;
   label_only: boolean;
   cost_rank: number;
   state: PresetState;
@@ -32,6 +32,14 @@ export interface GradingPreset {
   tier_role: TierRole | null;
   reprobe_due: boolean;
   window_start_ms: number | null;
+}
+
+/** `"engine/model"` when an engine or driver label is known, else `"model"`. */
+export function presetEngineModelLabel(
+  preset: Pick<GradingPreset, "engine_label" | "driver" | "model_label">,
+): string {
+  const engine = preset.engine_label ?? preset.driver;
+  return engine ? `${engine}/${preset.model_label}` : preset.model_label;
 }
 
 export interface GradingCatalog {
@@ -131,7 +139,10 @@ function normalizePreset(value: unknown): GradingPreset | null {
   const derivedRoutingGrade = routable ? (locked_grade ?? calibrated_grade) : null;
   const routing_grade =
     "routing_grade" in value ? normalizeSkillGrade(value.routing_grade) : derivedRoutingGrade;
-  const engine_label = optionalText(value.engine_label) ?? "claude";
+  const rawDriver = optionalText(value.driver);
+  const rawEngine = optionalText(value.engine_label);
+  const engine_label = rawEngine ?? rawDriver;
+  const driver = rawDriver ?? rawEngine;
   const model_label = optionalText(value.model_label) ?? preset_id;
   const model_profile = optionalText(value.model_profile) ?? "default";
   const execution_profile = optionalText(value.execution_profile);
@@ -145,7 +156,7 @@ function normalizePreset(value: unknown): GradingPreset | null {
     model_profile,
     execution_profile,
     profile,
-    driver: optionalText(value.driver) ?? engine_label,
+    driver,
     label_only: value.label_only === true,
     cost_rank,
     state,

@@ -5,6 +5,7 @@ import { test } from "node:test";
 import {
   groupByTopDownTier,
   normalizeGrading,
+  presetEngineModelLabel,
   taskGradingSummary,
   tierRoleForGrade,
 } from "../src/grading.ts";
@@ -349,4 +350,60 @@ test("GradingView declutters Episode Replay diagnostics into collapsible disclos
     episodeRowSlice.includes("ml-auto flex min-w-0 flex-wrap"),
     "EpisodeRow right-hand metrics wrap cleanly on narrow screens",
   );
+});
+
+test("Issue #383: grading presets preserve multi-engine labels without a hardcoded claude fallback", () => {
+  const engines = ["claude", "agy", "codex", "gemini", "opencode"] as const;
+  const catalog = normalizeGrading({
+    presets: [
+      ...engines.map((engine, idx) => ({
+        preset_id: `preset-${engine}`,
+        engine_label: engine,
+        model_label: `model-${engine}`,
+        driver: engine,
+        cost_rank: idx + 1,
+        state: "active",
+        locked_grade: "l2",
+      })),
+      {
+        preset_id: "driver-only-gemini",
+        driver: "gemini",
+        model_label: "gemini-2.5-pro",
+        state: "active",
+        locked_grade: "l3",
+      },
+      {
+        preset_id: "unlabeled-preset",
+        model_label: "custom-model",
+        state: "demoted",
+        calibrated_grade: "l1",
+      },
+    ],
+  });
+
+  for (const engine of engines) {
+    const preset = catalog.presets.find((p) => p.preset_id === `preset-${engine}`);
+    assert.ok(preset, `preset for ${engine} normalized`);
+    assert.equal(preset?.engine_label, engine);
+    assert.equal(preset?.driver, engine);
+    assert.equal(presetEngineModelLabel(preset!), `${engine}/model-${engine}`);
+  }
+
+  const driverOnly = catalog.presets.find((p) => p.preset_id === "driver-only-gemini");
+  assert.equal(driverOnly?.engine_label, "gemini", "engine_label falls back to driver, never claude");
+  assert.equal(driverOnly?.driver, "gemini");
+  assert.equal(presetEngineModelLabel(driverOnly!), "gemini/gemini-2.5-pro");
+
+  const unlabeled = catalog.presets.find((p) => p.preset_id === "unlabeled-preset");
+  assert.equal(unlabeled?.engine_label, null, "omitted engine_label stays null");
+  assert.equal(unlabeled?.driver, null, "omitted driver stays null");
+  assert.equal(presetEngineModelLabel(unlabeled!), "custom-model", "omitted engine renders model_label only");
+
+  const sources = [
+    readFileSync(new URL("../src/grading.ts", import.meta.url), "utf8"),
+    readFileSync(new URL("../src/components/grading/GradingView.tsx", import.meta.url), "utf8"),
+  ];
+  for (const source of sources) {
+    assert.doesNotMatch(source, /claude/i, "grading layer contains no hardcoded claude reference");
+  }
 });

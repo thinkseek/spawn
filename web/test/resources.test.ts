@@ -103,15 +103,17 @@ test("a size is MB to one decimal under 1024 MB, GB from there", () => {
   assert.equal(storageSize(null), "—");
 });
 
-test("the storage rows say what uses the disk, its growth and Claude Code's fall", () => {
+test("the storage rows say what uses the disk, its growth and agent transcript shrinkage", () => {
   const { rows, lasts } = storageView(STORAGE);
   assert.deepEqual(rows, [
     { name: "Transcript archive", size: "12.0 MB", note: "grows about 71.7 MB a day", measured_from: null },
-    { name: "Claude Code transcripts", size: "1.0 MB", note: "3 files, down from 40", measured_from: null },
+    { name: "Agent transcripts", size: "1.0 MB", note: "3 files, down from 40", measured_from: null },
     { name: "Workspaces", size: "2.0 MB", note: "", measured_from: null },
     { name: "Database", size: "2.7 GB", note: "largest: spawn_events 2.5 GB", measured_from: null },
   ]);
-  assert.equal(lasts, "about 5,714 days at the growth of the archive, Claude Code's transcripts and the database");
+  assert.equal(lasts, "about 5,714 days at the growth of the archive, agent transcripts and the database");
+  assert.doesNotMatch(JSON.stringify(rows), /claude/i, "storage rows never hardcode an engine brand");
+  assert.doesNotMatch(lasts ?? "", /claude/i, "storage projection never hardcodes an engine brand");
 });
 
 test("how long the disk lasts is said at the growth of what persists; the archive keeps its own", () => {
@@ -122,7 +124,7 @@ test("how long the disk lasts is said at the growth of what persists; the archiv
     persistent_growth_bytes_per_day: 10 * MB,
     days_left: 1234,
   });
-  assert.equal(view.lasts, "about 1,234 days at the growth of the archive, Claude Code's transcripts and the database");
+  assert.equal(view.lasts, "about 1,234 days at the growth of the archive, agent transcripts and the database");
   assert.equal(view.rows[0].note, "grows about 2.0 MB a day", "the archive's row: its own growth");
   const normalized = normalizeStorage({ ...STORAGE, growth_parts: { archive: 5, projects: null, database: 7 } });
   // An older server's three parts: the session backups' is null (objective 097).
@@ -262,7 +264,7 @@ test("fresh test databases (no schema) are no rows; a tiny log is not said", () 
   }).rows;
   assert.deepEqual(
     fresh.map((row) => row.name),
-    ["Transcript archive", "Claude Code transcripts", "Workspaces", "Database"],
+    ["Transcript archive", "Agent transcripts", "Workspaces", "Database"],
   );
   assert.equal(fresh[3].note, "largest: spawn_events 2.5 GB", "log 0.0 MB would say nothing");
   // One schema in either shows both, the empty one with "0 schemas".
@@ -326,7 +328,7 @@ test("storageView counts the session backups or says they are not counted", () =
   });
   assert.equal(
     counted.lasts,
-    "about 1,234 days at the growth of the archive, Claude Code's transcripts, the database and the session backups",
+    "about 1,234 days at the growth of the archive, agent transcripts, the database and the session backups",
   );
   assert.equal(counted.lasts_note, null);
   const excluded = storageView({
@@ -337,7 +339,7 @@ test("storageView counts the session backups or says they are not counted", () =
   });
   assert.equal(
     excluded.lasts,
-    "about 1,234 days at the growth of the archive, Claude Code's transcripts and the database",
+    "about 1,234 days at the growth of the archive, agent transcripts and the database",
   );
   assert.equal(excluded.lasts_note, "session backups are not counted");
   // Left out with no days left yet: the note still says so.
@@ -345,7 +347,7 @@ test("storageView counts the session backups or says they are not counted", () =
     "session backups are not counted");
   // An older server lists nothing: 085's words, no note.
   const older = storageView({ ...STORAGE, days_left: 1234 });
-  assert.equal(older.lasts, "about 1,234 days at the growth of the archive, Claude Code's transcripts and the database");
+  assert.equal(older.lasts, "about 1,234 days at the growth of the archive, agent transcripts and the database");
   assert.equal(older.lasts_note, null);
 });
 
@@ -360,7 +362,7 @@ test("each grower's row carries its own measured_from while its growth is pendin
   const at = Date.UTC(2026, 10, 12, 23, 31, 20);
   const parts = { archive: at, projects: at + 60_000, database: at + 120_000, session_backups: at + 180_000 };
   const lines = (value: unknown) =>
-    ["Transcript archive", "Claude Code transcripts", "Database"].map(
+    ["Transcript archive", "Agent transcripts", "Database"].map(
       (name) => storageView(value).rows.find((row) => row.name === name)?.measured_from,
     );
   const nulls = { archive: null, projects: null, database: null, session_backups: null };

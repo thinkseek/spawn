@@ -308,9 +308,9 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
     carrierZh: "签名节点网关（账本唯一入口） · 执行节点 · 隔离沙箱 · 独立终端守护",
     carrierEn: "Signed node gateway · Node daemon · Sandbox jail · Terminal daemon",
     responsibilityZh:
-      "由签名节点网关作为唯一受限入口向账本上报心跳与派发签名租约；各执行节点在文件系统与网络隔离沙箱及独立终端中运行智能体（如 Seed、Claude Code）与黑盒门禁，流式回传会话归档与用量。",
+      "由签名节点网关作为唯一受限入口向账本上报心跳与派发签名租约；各执行节点在文件系统与网络隔离沙箱及独立终端中运行多引擎智能体与黑盒门禁，流式回传会话归档与用量。",
     responsibilityEn:
-      "Routes heartbeats and signed leases solely through the node gateway, executing jailed agents (e.g., Seed, Claude Code) and black-box gates with durable transcript and usage streaming.",
+      "Routes heartbeats and signed leases solely through the node gateway, executing multi-engine jailed agents and black-box gates with durable transcript and usage streaming.",
     boundaryZh: "远端执行节点零主库凭据、严禁直连数据库（仅经签名节点网关通信）；单节点或单沙箱故障严格隔离且可安全回退。",
     boundaryEn: "Remote nodes hold zero control-plane DB credentials and never connect to PostgreSQL directly; faults stay isolated.",
     featureIds: [

@@ -1985,13 +1985,13 @@ function extractChannelX(path: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-test("Round 2 acceptance: all-links caps real 51-feature bundles <= 22 and fans overlapping same-column gutter lanes", () => {
+test("Round 2 acceptance: all-links caps real registry bundles <= 22 and fans overlapping same-column gutter lanes", () => {
   const {
     features: realFeatures,
     tree: realTree,
     layout: realLayout,
   } = realRegistryGraph();
-  assert.equal(realFeatures.length, 51, "expected real 51-feature registry");
+  assert.ok(realFeatures.length >= 51, `expected real registry (>= 51 features), got ${realFeatures.length}`);
 
   // 1. All-links mode produces <= 22 domain bundles, at most one bundle per directed branch pair.
   const allBundled = prepareVisibleRelationEdges(realTree, realLayout, null, true);
@@ -2130,4 +2130,21 @@ test("Round 2 acceptance: FeatureMindMap renders HTML RelationPill above cards, 
     /<svg[\s\S]*?<defs>[\s\S]*?<\/defs>[\s\S]*?<g>[\s\S]*?layout\.hierarchyEdges\.map[\s\S]*?<\/g>[\s\S]*?<g>[\s\S]*?relationEdges\.map[\s\S]*?<RelationArc[\s\S]*?<\/g>[\s\S]*?<\/svg>/,
   );
   assert.match(relationArcSrc, /return \(\s*<g\b/);
+});
+
+test("Issue #551: FeatureMapView anchors view-mode buttons via PageHeader leading prop so late TruthNote cannot shift desktop tabs", () => {
+  const uiSrc = readFileSync(new URL("../src/components/ui.tsx", import.meta.url), "utf8");
+  const mapSrc = readFileSync(new URL("../src/components/features/FeatureMapView.tsx", import.meta.url), "utf8");
+
+  assert.match(uiSrc, /leading\?: ReactNode;/, "PageHeader accepts optional leading slot");
+  assert.match(
+    uiSrc,
+    /\{leading\}\s*<div className=\{cx\("flex min-w-0 flex-wrap items-center gap-2", leading \? "md:ml-auto" : "ml-auto"\)\}>/,
+    "PageHeader renders leading before trailing status group",
+  );
+  assert.match(
+    mapSrc,
+    /<PageHeader[\s\S]*?leading=\{[\s\S]*?aria-label=\{tr\(locale, "能力地图视图模式", "Feature map view mode"\)\}/,
+    "FeatureMapView passes view-mode controls through PageHeader leading prop",
+  );
 });

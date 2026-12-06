@@ -26,7 +26,7 @@ export function latestExecution(detail: SessionDetail | null): Execution | null 
 
 /** The latest execution in one line, for the session's header
  * (design-ui-information.md §2.6: the Execution card collapsed into it):
- * "claude · running 12m" or "claude · exited 0 · 3m · stopped". The id and
+ * "<engine> · running 12m" or "<engine> · exited 0 · 3m · stopped". The id and
  * the start are on hover here, and fields in the details panel. */
 export function ExecutionSummary({
   detail,

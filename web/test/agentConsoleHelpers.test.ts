@@ -576,3 +576,40 @@ test("attachModeBadgeLabel is bilingual and QUICK_INPUT_KEYS carry the exact cho
   // Unknown ids fall back to the id itself rather than crashing the bar.
   assert.equal(quickKeyTitle("nope", "en"), "nope");
 });
+
+test("Issue #551: AgentObserveViewport honors server-confirmed ready.mode and AgentScreenPanel preserves mobile screen height", () => {
+  const viewportSource = readFileSync(
+    new URL("../src/components/agents/AgentObserveViewport.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    viewportSource,
+    /const confirmedInteractive = message\.mode === "interactive";\s*sessionInteractive = confirmedInteractive;/,
+    "onReady updates sessionInteractive from server-confirmed message.mode",
+  );
+  assert.match(
+    viewportSource,
+    /if \(!confirmedInteractive\) \{\s*appliedGrid = null;\s*clearGridDebounce\(\);\s*\}/,
+    "observe downgrade clears any pending interactive resize debounce",
+  );
+  assert.match(
+    viewportSource,
+    /if \(interactive && !confirmedInteractive\)/,
+    "initial ready tears down optimistic interactive boot session when downgraded to observe",
+  );
+  assert.match(
+    viewportSource,
+    /if \(disposed \|\| !sessionInteractive\) return;\s*applyInteractiveGrid\(\);/,
+    "ResizeObserver debounce checks confirmed sessionInteractive before resizing",
+  );
+
+  const panelSource = readFileSync(
+    new URL("../src/components/agents/AgentScreenPanel.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    panelSource,
+    /<div className="relative min-h-\[200px\] flex-1 md:min-h-\[240px\]">/,
+    "screen body keeps a non-zero min-height so mobile fallback notices never crush the snapshot underlay",
+  );
+});

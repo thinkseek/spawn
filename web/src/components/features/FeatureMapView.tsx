@@ -239,59 +239,61 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
             {tr(locale, "能力地图", "Feature map")}
           </h1>
         }
+        leading={
+          /* View mode toggle: Active Spine (default) vs Architecture vs Mind Map vs State Columns */
+          <div
+            className="flex flex-wrap items-center gap-1"
+            role="group"
+            aria-label={tr(locale, "能力地图视图模式", "Feature map view mode")}
+          >
+            <button
+              type="button"
+              onClick={() => showMap("spine")}
+              aria-pressed={!coverage && viewMode === "spine"}
+              className={cx(chip(!coverage && viewMode === "spine"), FOCUS_RING)}
+            >
+              <GitBranch size={13} />
+              {tr(locale, "依赖", "Dependencies")}
+            </button>
+            <button
+              type="button"
+              onClick={() => showMap("architecture")}
+              aria-pressed={!coverage && viewMode === "architecture"}
+              className={cx(chip(!coverage && viewMode === "architecture"), FOCUS_RING)}
+            >
+              <Layers size={13} />
+              {tr(locale, "架构", "Architecture")}
+            </button>
+            <button
+              type="button"
+              onClick={() => showMap("mindmap")}
+              aria-pressed={!coverage && viewMode === "mindmap"}
+              className={cx(chip(!coverage && viewMode === "mindmap"), FOCUS_RING)}
+            >
+              <Network size={13} />
+              {tr(locale, "导图", "Mind map")}
+            </button>
+            <button
+              type="button"
+              onClick={() => showMap("columns")}
+              aria-pressed={!coverage && viewMode === "columns"}
+              className={cx(chip(!coverage && viewMode === "columns"), FOCUS_RING)}
+            >
+              <LayoutGrid size={13} />
+              {tr(locale, "状态", "States")}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenCoverage}
+              aria-pressed={coverage}
+              className={cx(chip(coverage), FOCUS_RING)}
+            >
+              <FileSearch size={13} />
+              {tr(locale, "覆盖", "Coverage")}
+            </button>
+          </div>
+        }
       >
-        {/* View mode toggle: Active Spine (default) vs Architecture vs Mind Map vs State Columns */}
-        <div
-          className="flex flex-wrap items-center gap-1"
-          role="group"
-          aria-label={tr(locale, "能力地图视图模式", "Feature map view mode")}
-        >
-          <button
-            type="button"
-            onClick={() => showMap("spine")}
-            aria-pressed={!coverage && viewMode === "spine"}
-            className={cx(chip(!coverage && viewMode === "spine"), FOCUS_RING)}
-          >
-            <GitBranch size={13} />
-            {tr(locale, "依赖", "Dependencies")}
-          </button>
-          <button
-            type="button"
-            onClick={() => showMap("architecture")}
-            aria-pressed={!coverage && viewMode === "architecture"}
-            className={cx(chip(!coverage && viewMode === "architecture"), FOCUS_RING)}
-          >
-            <Layers size={13} />
-            {tr(locale, "架构", "Architecture")}
-          </button>
-          <button
-            type="button"
-            onClick={() => showMap("mindmap")}
-            aria-pressed={!coverage && viewMode === "mindmap"}
-            className={cx(chip(!coverage && viewMode === "mindmap"), FOCUS_RING)}
-          >
-            <Network size={13} />
-            {tr(locale, "导图", "Mind map")}
-          </button>
-          <button
-            type="button"
-            onClick={() => showMap("columns")}
-            aria-pressed={!coverage && viewMode === "columns"}
-            className={cx(chip(!coverage && viewMode === "columns"), FOCUS_RING)}
-          >
-            <LayoutGrid size={13} />
-            {tr(locale, "状态", "States")}
-          </button>
-          <button
-            type="button"
-            onClick={onOpenCoverage}
-            aria-pressed={coverage}
-            className={cx(chip(coverage), FOCUS_RING)}
-          >
-            <FileSearch size={13} />
-            {tr(locale, "覆盖", "Coverage")}
-          </button>
-        </div>
 
         {!coverage && data && data.missions.length > 1 && (
           <select
