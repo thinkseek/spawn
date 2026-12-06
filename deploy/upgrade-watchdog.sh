@@ -35,6 +35,13 @@ Usage: deploy/upgrade-watchdog.sh [options]
   --serve-expect-codes <csv>   Allowed HTTP codes for serve probe
   --gateway-url <url|off>      Control-plane gateway HTTP URL
   --gateway-expect-codes <csv> Allowed HTTP codes for gateway probe
+  --truth-url <url>            Also require GET <url> (normally
+                               <serve-url>api/features/truth) HTTP 200 each tick
+                               ($SPAWN_WATCHDOG_TRUTH_URL); control-plane only
+  --serve-token-file <path>    Bearer token / spawn.env file for the truth
+                               probe ($SPAWN_WATCHDOG_SERVE_TOKEN_FILE or
+                               $SPAWN_SERVE_TOKEN_FILE); token stays in memory
+                               and travels via `curl -K -` stdin, never argv
   --probe-timeout <secs>       Per-probe curl timeout (default: 5)
   --probe-retries <N>          Retries during post-rollback verification (default: 3)
   --probe-interval <secs>      Sleep between post-rollback retries (default: 1)
@@ -98,6 +105,10 @@ main_watchdog() {
   local failure_threshold=${SPAWN_WATCHDOG_FAILURE_THRESHOLD:-3}
   local always_watch=${SPAWN_WATCHDOG_ALWAYS:-0}
   local role_override=""
+  # Optional Feature Map truth tick. `serve_token_file`/`serve_token` come
+  # from init_upgrade_defaults (SPAWN_SERVE_TOKEN_FILE / SPAWN_SERVE_TOKEN);
+  # the watchdog-specific token env is resolved after argument parsing.
+  local truth_url=${SPAWN_WATCHDOG_TRUTH_URL:-}
 
   local need_val
   need_val() {
@@ -114,6 +125,8 @@ main_watchdog() {
       --serve-expect-codes) need_val "$@"; serve_expect_codes=$2; shift ;;
       --gateway-url) need_val "$@"; gateway_url=$2; shift ;;
       --gateway-expect-codes) need_val "$@"; gateway_expect_codes=$2; shift ;;
+      --truth-url) need_val "$@"; truth_url=$2; shift ;;
+      --serve-token-file) need_val "$@"; serve_token_file=$2; shift ;;
       --probe-timeout) need_val "$@"; probe_timeout=$2; shift ;;
       --probe-retries) need_val "$@"; probe_retries=$2; shift ;;
       --probe-interval) need_val "$@"; probe_interval=$2; shift ;;
@@ -129,6 +142,15 @@ main_watchdog() {
   require_nonneg_int "--probe-timeout" "$probe_timeout" 1
   require_nonneg_int "--probe-retries" "$probe_retries" 1
   require_nonneg_int "--probe-interval" "$probe_interval" 0
+
+  # The watchdog-specific token file falls back to the shared serve token
+  # configuration. The token is read only in memory by the shared probe
+  # helpers and travels via `curl -K -` stdin; it is never printed or put in
+  # argv. Publish the optional truth URL to the sourced probe layer.
+  if [ -z "$serve_token_file" ] && [ -n "${SPAWN_WATCHDOG_SERVE_TOKEN_FILE:-}" ]; then
+    serve_token_file=${SPAWN_WATCHDOG_SERVE_TOKEN_FILE}
+  fi
+  watchdog_truth_url=$truth_url
 
   command -v jq >/dev/null 2>&1 || die_refuse "required tool not found in PATH: jq"
 
@@ -173,6 +195,10 @@ main_watchdog() {
       exit 0
       ;;
   esac
+  # Publish the resolved role to the sourced self-upgrade layer so a
+  # control-plane watchdog rollback records deploy.finished for the restored
+  # tag exactly like a self-upgrade rollback does.
+  role=$watch_role
 
   local -a units=()
   if [ "$units_set" -eq 1 ]; then
