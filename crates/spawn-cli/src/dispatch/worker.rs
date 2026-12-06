@@ -31,6 +31,29 @@ pub(super) const RECOVERY_COOLDOWN_MS: i64 = 120_000;
 
 const HOUR_MS: i64 = 3_600_000;
 
+/// The finish-or-record guidance every worker must follow before it settles
+/// at an idle prompt (issue #544, context conventions §12 "有始有终"): a
+/// worker that opened sub-resources closes them or durably records the
+/// residue instead of going silent. The supervisor's default idle-drain
+/// reminder ([`super::digest::IdleDrainReminder`]) relays this same wording,
+/// and the supervisor charter carries the matching rule for the fleet.
+///
+/// The four resource kinds named here are the ones a coding worker opens
+/// most often and that otherwise linger invisibly: git worktrees and local
+/// branches, temporary PostgreSQL clusters/databases, background subagents,
+/// and PR/CI watchers. Reclamation goes through the sanctioned commands and
+/// sweeps; a path the worker did not create is never removed with `rm -rf`,
+/// and data is never deleted without the owner's grant.
+pub(crate) const IDLE_DRAIN_GUIDANCE: &str = "Before settling at your idle prompt, finish or \
+     durably record every sub-resource you opened: reclaim the git worktrees and local branches \
+     you created once their commits are merged or recorded, stop the temporary PostgreSQL \
+     clusters and databases you started through their own cleanup, and end or hand off the \
+     subagents and PR/CI watchers you launched. Reclaim through Spawn's commands and sweeps; never \
+     `rm -rf` a path you did not create and never delete data. If anything stays open, write a \
+     durable follow-up (`spawn follow-up set --session <your session> --key <unique key> --in \
+     <ms> --note <what remains, where, and the next step>`, or a `.spawn/follow-ups/` note) so \
+     the residue has an owner and a next step; do not leave it silently dangling.";
+
 /// What the ladder decides for one worker.
 pub(super) enum Decision {
     Nothing,

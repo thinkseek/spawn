@@ -109,6 +109,7 @@ use spawn_core::command::{CommandAction, Submission};
 use spawn_core::event::ModelProfile;
 use spawn_core::follow_up;
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
+use spawn_core::mission::TaskState;
 use spawn_core::observation::{Ambiguity, Observation, SemanticState};
 use spawn_core::time::Timestamp;
 use spawn_postgres::PostgresStore;
@@ -776,8 +777,117 @@ pub(crate) fn decide_with(
     if let Some(supervisor) = supervisor.filter(|_| supervised) {
         plan.orders
             .extend(digest::order_at(supervisor, &plan.pending, spawn, now_ms));
+        // Issue #544 ("有始有终"): with every fresh escalation told (pending
+        // empty) but unresolved non-news items still in `told`, or finished
+        // ephemeral workers leaving resources, the default idle-drain
+        // reminder re-nudges on a record-backed bounded schedule. It is a
+        // separate keyed input; a charter or context input planned later in
+        // `read_plan` takes the supervisor's turn and replaces it exactly as
+        // it replaces a digest.
+        if plan.pending.is_empty() {
+            let signals = idle_drain_signals(&plan, rows, work);
+            plan.orders.extend(digest::idle_drain_order_at(
+                supervisor, &signals, spawn, now_ms,
+            ));
+        }
     }
     plan
+}
+
+/// The record-backed drain reasons the idle-drain reminder speaks about:
+/// the plan's unresolved told items, plus finished ephemeral workers whose
+/// tasks are all terminal but whose sessions and opened resources may linger
+/// (the worker ladder skips a session the mission layer still manages, so
+/// those residue cases produce no escalation of their own).
+fn idle_drain_signals(plan: &Plan, rows: &[Facts], work: &Work) -> Vec<digest::DrainSignal> {
+    let mut signals: Vec<digest::DrainSignal> = plan
+        .told
+        .iter()
+        .map(|item| digest::DrainSignal::ToldItem {
+            since_ms: item.since_ms,
+        })
+        .collect();
+    let told_sessions: BTreeSet<&str> = plan
+        .told
+        .iter()
+        .map(|item| item.session_id.as_str())
+        .collect();
+    for facts in rows {
+        if told_sessions.contains(facts.session_id.as_str()) || !dangling_ephemeral(facts, work) {
+            continue;
+        }
+        signals.push(digest::DrainSignal::DanglingWorker {
+            session_id: facts.session_id.clone(),
+            since_ms: facts.observation_at_ms,
+        });
+    }
+    signals
+}
+
+/// Merge the idle-drain reminder's next wake into `soon`, the same
+/// earliest-due accumulator the other record timers feed (`Reading::due_ms`).
+/// Does nothing when the pass is unsupervised, no supervisor row exists, or
+/// the reminder is suppressed (disabled, supervisor busy, or the drain
+/// backlog is empty). A reminder Due this pass contributes the following
+/// bucket's wake, so the loop advances the bounded backoff with no
+/// in-memory counter.
+fn merge_idle_drain_wake(
+    plan: &Plan,
+    rows: &[Facts],
+    work: &Work,
+    supervised: bool,
+    spawn: &str,
+    now_ms: i64,
+    mut soon: impl FnMut(i64),
+) {
+    if !supervised {
+        return;
+    }
+    let Some(supervisor) = rows
+        .iter()
+        .find(|facts| facts.session_id == SUPERVISOR_SESSION)
+    else {
+        return;
+    };
+    let signals = idle_drain_signals(plan, rows, work);
+    if let Some(at) = digest::idle_drain_wake_at(supervisor, &signals, spawn, now_ms) {
+        soon(at);
+    }
+}
+
+/// Whether an ephemeral worker is finished with its mission tasks but may
+/// still hold un-reclaimed sub-resources: it is an `agent_worker_*` session
+/// (residents own their lifecycle through the roster), has no command in
+/// flight and no stop under way, every task the delivery read for its
+/// session is terminal (`accepted`/`landed`/`cancelled`) with none open, and
+/// its own turn has ended at a completed/idle prompt or its execution is
+/// gone. A session with no delivery row (aged out of the 24 h read) is left
+/// to the ladder's `done-<episode>` told item, which is already a
+/// [`digest::DrainSignal::ToldItem`].
+fn dangling_ephemeral(facts: &Facts, work: &Work) -> bool {
+    if !facts.agent_id.starts_with("agent_worker_") || facts.open_command || facts.stopping() {
+        return false;
+    }
+    let tasks: Vec<&crate::deliver::TaskRow> = work
+        .tasks
+        .iter()
+        .filter(|task| task.session_id == facts.session_id)
+        .collect();
+    if tasks.is_empty()
+        || tasks.iter().any(|task| {
+            !matches!(
+                task.state,
+                TaskState::Accepted | TaskState::Landed | TaskState::Cancelled
+            )
+        })
+    {
+        return false;
+    }
+    facts.current_observation().is_some_and(|observation| {
+        observation.state == SemanticState::Completed
+            || (observation.ambiguity == Some(Ambiguity::TurnStoppedIdle)
+                && matches!(observation.state, SemanticState::Waiting))
+    }) || !facts.live
 }
 
 /// The rows of `dispatch_facts`, each checked ([`Facts::check`]): a row
@@ -1123,6 +1233,8 @@ pub(crate) fn read_plan(
                 .map(|item| format!("dispatch: {}", item.line)),
         );
     }
+    // Issue #544: merge the idle-drain reminder's record-named wake into `due`.
+    merge_idle_drain_wake(&plan, &rows, &work, supervised, spawn, now, soon);
     if let Some(deployed) = deployed.filter(|_| supervised) {
         charter::give(&mut plan, &rows, deployed);
         // A compacted supervisor is re-grounded at its next idle prompt,
@@ -2012,7 +2124,7 @@ pub(crate) fn merge_main_before(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)]
-    use super::{Escalation, Facts, FailedResume, Sent, Why, decide, decide_with};
+    use super::{Escalation, Facts, FailedResume, Order, Sent, Why, decide, decide_with};
     use crate::deliver::Work;
     use spawn_core::command::CommandAction;
     use spawn_core::event::{ModelProfile, SessionSeq};
@@ -2448,12 +2560,25 @@ mod tests {
         let mut supervisor = idle_supervisor();
         delivered(&mut supervisor, &plan.orders[0]);
         let plan = decide_with(&[supervisor], &Work::default(), &host, true, NOW, "spawn");
-        assert!(
-            plan.orders.is_empty() && plan.pending.is_empty(),
-            "told once"
-        );
+        assert!(plan.pending.is_empty(), "told once: no fresh digest");
         let told: Vec<String> = plan.told.iter().map(Escalation::tag).collect();
         assert_eq!(told, ["host disk-8"], "the recovery is not unresolved");
+        // Issue #544: the still-low disk condition is an old unresolved told
+        // item, so the default idle-drain reminder is due on bucket 0 (the
+        // record is 8 h old, past the 300 s base).
+        let [reminder] = plan.orders.as_slice() else {
+            panic!("one idle-drain reminder: {:?}", plan.orders);
+        };
+        assert_eq!(reminder.key, "dispatch-idle-reminder-50-0");
+        let CommandAction::Input { text, tags } = &reminder.action else {
+            panic!("the reminder is typed input");
+        };
+        assert!(tags.is_empty());
+        assert!(text.contains("idle-drain reminder"), "{text}");
+        assert!(
+            text.contains("host") || text.contains("unresolved item"),
+            "{text}"
+        );
     }
 
     /// News of every kind is resolved by being told: a told approval, human
@@ -2480,6 +2605,218 @@ mod tests {
         assert!(plan.pending.is_empty());
         let told: Vec<String> = plan.told.iter().map(Escalation::tag).collect();
         assert_eq!(told, ["host gate-room-12"], "only the condition holds");
+    }
+
+    /// Issue #544: an unresolved non-news item the supervisor was already
+    /// told, sitting past `SPAWN_IDLE_REMINDER_SECS` (the test process has
+    /// the variable unset, so the 300 s default applies), produces the
+    /// deterministic bucket-0 idle-drain reminder through the whole
+    /// `decide_with` policy; a fresh item inside the base wait produces none.
+    #[test]
+    fn an_old_told_condition_at_an_idle_supervisor_gets_the_idle_drain_reminder() {
+        let backlog = |since_ms: Option<i64>| {
+            [Escalation {
+                session_id: "host".to_string(),
+                id: "disk-drain-5".to_string(),
+                why: Why::Disk,
+                line: "workspace disk still low".to_string(),
+                since_ms,
+            }]
+        };
+        let mut supervisor = idle_supervisor();
+        supervisor.told.insert("host disk-drain-5".to_string());
+
+        // The record is 10 min old: past the 300 s base -> bucket 0 Due.
+        let old = decide_with(
+            std::slice::from_ref(&supervisor),
+            &Work::default(),
+            &backlog(Some(NOW - 600_000)),
+            true,
+            NOW,
+            "spawn",
+        );
+        assert!(old.pending.is_empty(), "the item is already told");
+        assert_eq!(old.told.len(), 1, "the condition still holds");
+        let [reminder] = old.orders.as_slice() else {
+            panic!("exactly the idle-drain reminder: {:?}", old.orders);
+        };
+        assert_eq!(reminder.key, "dispatch-idle-reminder-50-0");
+        assert_eq!(reminder.session_id, "session_supervisor");
+        let CommandAction::Input { text, tags } = &reminder.action else {
+            panic!("the reminder is typed input");
+        };
+        assert!(tags.is_empty());
+        assert!(text.starts_with("Spawn dispatcher:"), "{text}");
+        assert!(text.contains("idle-drain reminder"), "{text}");
+        assert!(
+            text.contains("worktrees") && text.contains("PostgreSQL"),
+            "{text}"
+        );
+
+        // A record only 1 s old is inside the base wait: no reminder yet.
+        let fresh = decide_with(
+            std::slice::from_ref(&supervisor),
+            &Work::default(),
+            &backlog(Some(NOW - 1_000)),
+            true,
+            NOW,
+            "spawn",
+        );
+        assert!(
+            fresh.orders.is_empty(),
+            "the base delay has not elapsed: {:?}",
+            fresh.orders
+        );
+    }
+
+    /// The reminder is gated on the supervisor actually being idle and on the
+    /// dispatcher being supervised: a command in flight (busy) or an
+    /// unsupervised reader plans no reminder.
+    #[test]
+    fn the_idle_drain_reminder_waits_for_an_idle_supervised_supervisor() {
+        let backlog = [Escalation {
+            session_id: "host".to_string(),
+            id: "disk-drain-6".to_string(),
+            why: Why::Disk,
+            line: "still low".to_string(),
+            since_ms: Some(NOW - 600_000),
+        }];
+        let mut busy = idle_supervisor();
+        busy.told.insert("host disk-drain-6".to_string());
+        busy.open_command = true;
+        let plan = decide_with(
+            std::slice::from_ref(&busy),
+            &Work::default(),
+            &backlog,
+            true,
+            NOW,
+            "spawn",
+        );
+        assert!(plan.orders.is_empty(), "a busy supervisor gets no reminder");
+
+        let mut idle = idle_supervisor();
+        idle.told.insert("host disk-drain-6".to_string());
+        let unsupervised = decide_with(
+            std::slice::from_ref(&idle),
+            &Work::default(),
+            &backlog,
+            false,
+            NOW,
+            "spawn",
+        );
+        assert!(
+            unsupervised.orders.is_empty(),
+            "an unsupervised pass sends nothing to the supervisor"
+        );
+    }
+
+    /// Closed-loop resolution: once the underlying record stops producing
+    /// the condition (the disk cleared / item terminal), the next plan has
+    /// an empty `told` and no reminder, even though the supervisor's told
+    /// set still names the old tag in its command history.
+    #[test]
+    fn the_idle_drain_reminder_clears_when_the_backlog_reaches_terminal_state() {
+        let mut supervisor = idle_supervisor();
+        supervisor.told.insert("host disk-drain-7".to_string());
+        let unresolved = [Escalation {
+            session_id: "host".to_string(),
+            id: "disk-drain-7".to_string(),
+            why: Why::Disk,
+            line: "still low".to_string(),
+            since_ms: Some(NOW - 600_000),
+        }];
+        let before = decide_with(
+            std::slice::from_ref(&supervisor),
+            &Work::default(),
+            &unresolved,
+            true,
+            NOW,
+            "spawn",
+        );
+        assert_eq!(before.orders.len(), 1, "the old condition reminds");
+
+        // The record reached its terminal/cleared state: no host item now.
+        let after = decide_with(
+            std::slice::from_ref(&supervisor),
+            &Work::default(),
+            &[],
+            true,
+            NOW,
+            "spawn",
+        );
+        assert!(after.pending.is_empty() && after.told.is_empty());
+        assert!(
+            after.orders.is_empty(),
+            "resolved backlog silences the reminder"
+        );
+    }
+
+    /// A finished ephemeral worker whose tasks are all terminal but whose
+    /// session lingers at a completed prompt is a dangling drain signal even
+    /// though the mission-layer managed skip gives it no escalation: the
+    /// reminder names the one worker and carries the reclaim guidance.
+    #[test]
+    fn a_finished_ephemeral_worker_with_terminal_tasks_is_a_dangling_drain_signal() {
+        let mut done = worker(judged(SemanticState::Completed, 0.9));
+        done.observation_at_ms = Some(NOW - 600_000);
+        let task = serde_json::json!({
+            "id": 71, "mission_id": 1, "kind": "ephemeral",
+            "agent_id": "agent_worker_a", "session_id": "session_worker_a",
+            "brief": "one-off fix", "state": "accepted", "revisions": 1,
+            "mission_text": "m",
+        });
+        let work = Work {
+            tasks: serde_json::from_value(serde_json::json!([task])).expect("task row"),
+            ..Work::default()
+        };
+        let rows = [done, idle_supervisor()];
+        let plan = decide_with(&rows, &work, &[], true, NOW, "spawn");
+        // The existing one-shot delivery rule stops the live finished worker.
+        assert!(
+            plan.orders.iter().any(|order| {
+                order.session_id == "session_worker_a" && order.key == "retire-task-71"
+            }),
+            "the finished ephemeral worker is retired once: {:?}",
+            plan.orders
+        );
+        // Exactly one supervisor order: the idle-drain reminder for residue.
+        let supervisor_orders: Vec<&Order> = plan
+            .orders
+            .iter()
+            .filter(|order| order.session_id == "session_supervisor")
+            .collect();
+        let [reminder] = supervisor_orders.as_slice() else {
+            panic!("one supervisor reminder: {supervisor_orders:?}");
+        };
+        assert_eq!(reminder.key, "dispatch-idle-reminder-50-0");
+        let CommandAction::Input { text, .. } = &reminder.action else {
+            panic!("typed reminder");
+        };
+        assert!(text.contains("1 finished ephemeral worker(s)"), "{text}");
+        assert!(
+            text.contains("worktrees") && text.contains("PostgreSQL"),
+            "{text}"
+        );
+    }
+
+    /// The worker-side guidance the reminder relays names every resource
+    /// kind the issue requires and the durable follow-up duty.
+    #[test]
+    fn the_worker_idle_drain_guidance_names_every_opened_resource_kind() {
+        let guidance = super::worker::IDLE_DRAIN_GUIDANCE;
+        for word in [
+            "worktrees",
+            "branches",
+            "PostgreSQL",
+            "subagents",
+            "follow-up",
+            "rm -rf",
+        ] {
+            assert!(
+                guidance.contains(word),
+                "worker guidance names {word}: {guidance}"
+            );
+        }
     }
 
     /// The live sequence of 2026-11-06: 100 human notes to one worker could
@@ -3456,8 +3793,35 @@ mod tests {
             "escalated once, about the resume that failed"
         );
         let plan = decide(&[lost, supervisor], true, NOW + 3_600_000, "spawn");
-        assert!(plan.orders.is_empty(), "{:?}", plan.orders);
         assert!(plan.pending.is_empty(), "{:?}", plan.pending);
+        // The one-resume rule never acts again and the escalation digest is
+        // not re-sent; the old unresolved ResumeFailed item does earn the
+        // #544 idle-drain reminder on its bounded schedule.
+        assert!(
+            !plan
+                .orders
+                .iter()
+                .any(|order| matches!(order.action, CommandAction::Resume { .. })),
+            "no further resume: {:?}",
+            plan.orders
+        );
+        assert!(
+            !plan
+                .orders
+                .iter()
+                .any(|order| order.key.starts_with("dispatch-digest-")),
+            "the resume-failed digest is sent once: {:?}",
+            plan.orders
+        );
+        assert_eq!(
+            plan.orders
+                .iter()
+                .filter(|order| order.key.starts_with("dispatch-idle-reminder-"))
+                .count(),
+            1,
+            "the hour-old unresolved item gets one bucket-0 drain reminder: {:?}",
+            plan.orders
+        );
         let item = &plan.told[0];
         assert_eq!(item.why, Why::ResumeFailed);
         assert!(
