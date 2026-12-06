@@ -4553,12 +4553,15 @@ fn a_stop_while_the_bridge_is_retried_ends_the_read_at_once() {
 /// but do not finish its head within the `100 Continue` wait end the
 /// upload (no body byte sent); a `100 Continue` framing a body of its own
 /// (a `Transfer-Encoding`, a repeated or non-zero `Content-Length`) is
-/// malformed, and no body byte follows it either.
+/// malformed, and no body byte follows it either. The payload is exactly
+/// the 1 MiB Track 2B `Expect: 100-continue` threshold so this exercises
+/// the interim handshake; smaller uploads deliberately send head and body
+/// together (covered by `remote::keepalive_pool_tests`).
 #[test]
 fn an_interim_answer_is_bounded_and_frames_no_body() {
     let dir = Scratch::new("admin-interim");
     let staged = dir.0.join("staged");
-    std::fs::write(&staged, vec![7_u8; 256 * 1024]).unwrap();
+    std::fs::write(&staged, vec![7_u8; 1024 * 1024]).unwrap();
     let digest = spawn_cas::Digest::parse(&format!(
         "sha256:{}",
         core_sha256(&std::fs::read(&staged).unwrap())
@@ -4566,7 +4569,7 @@ fn an_interim_answer_is_bounded_and_frames_no_body() {
     .unwrap();
     let published = remote::Published {
         digest,
-        size: 256 * 1024,
+        size: 1024 * 1024,
     };
     let miss = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
