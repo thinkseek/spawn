@@ -8,6 +8,7 @@ import {
   GitBranch,
   Link2,
   OctagonAlert,
+  ShieldAlert,
   ShieldCheck,
   UserRoundX,
   X,
@@ -25,13 +26,15 @@ import type {
   FeatureTask,
 } from "../../features";
 import {
-  STATE_INFO,
-  STATES,
+  FEATURE_TRUTH_KINDS,
+  TRUTH_INFO,
   blockerText,
   deployNote,
   featureKindLabel,
   featureSummary,
   featureTitle,
+  featureTruthBlurb,
+  featureTruthLabel,
   missionText,
   gapText,
   isExternal,
@@ -41,7 +44,6 @@ import {
   ownerText,
   relationLabel,
   sourceLabel,
-  stateLabel,
   verificationNote,
 } from "../../features";
 import type {
@@ -114,42 +116,13 @@ export function FeatureInspector({
           <div className="flex flex-wrap items-center gap-1.5">
             {node.feature ? (
               <>
-                <span
-                  className={cx(
-                    "inline-flex items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium ring-1 ring-inset",
-                    STATE_INFO[node.feature.state].badge,
-                  )}
-                >
-                  <span className={cx("size-1.5 rounded-full", STATE_INFO[node.feature.state].dot)} />
-                  {stateLabel(node.feature.state, locale)}
-                </span>
+                <SingleTruthBadge feature={node.feature} locale={locale} />
                 {node.feature.kind !== "capability" && (
                   <span
                     title={node.feature.kind}
                     className="rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground"
                   >
                     {featureKindLabel(node.feature.kind, locale)}
-                  </span>
-                )}
-                {node.feature.live && !node.feature.verified && (
-                  <span className="rounded-chip bg-wait-tint px-1.5 py-px text-micro text-warning">
-                    {tr(locale, "已上线但未验证", "Live, not verified")}
-                  </span>
-                )}
-                {node.feature.chain_proof && (
-                  <span
-                    className={cx(
-                      "inline-flex items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium",
-                      node.feature.chain_proof.kind === "verified"
-                        ? "bg-ok-tint text-success"
-                        : "bg-wait-tint text-warning",
-                    )}
-                    title={node.feature.chain_proof.proof_hash ?? node.feature.chain_proof.reason ?? undefined}
-                  >
-                    <ShieldCheck size={10} />
-                    {node.feature.chain_proof.kind === "verified"
-                      ? tr(locale, "链式已验", "Chain verified")
-                      : tr(locale, "待链式验证", "Chain pending")}
                   </span>
                 )}
                 {truthSummary && truthSummary.status !== "clean" && (
@@ -213,7 +186,7 @@ export function FeatureInspector({
             onOpenSession={onOpenSession}
           />
         ) : (
-          <GroupDetailBody node={node} tree={tree} locale={locale} onSelectNode={onSelectNode} />
+          <GroupDetailBody mission={mission} node={node} tree={tree} locale={locale} onSelectNode={onSelectNode} />
         )}
       </div>
     </aside>
@@ -288,20 +261,39 @@ function FeatureDetailBody({
         )}
       >
         <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-caption">
-          <DeliveryRow on={feature.implemented} state="implemented" label={tr(locale, "落地", "Landed")}>
+          <DeliveryRow
+            on={feature.implemented}
+            dotClass={feature.implemented ? "bg-info" : "bg-surface-border"}
+            label={tr(locale, "落地", "Landed")}
+          >
             {landingText(feature, locale)}
           </DeliveryRow>
-          <DeliveryRow on={feature.verified} state="verified" label={tr(locale, "验证", "Verified")}>
+          <DeliveryRow
+            on={feature.verified}
+            dotClass={feature.verified ? "bg-ok-mark" : "bg-surface-border"}
+            label={tr(locale, "验证", "Verified")}
+          >
             {verificationNote(feature, locale)}
             {verifiedAt ? <span className="text-faint-foreground"> · {relativeTime(verifiedAt, locale)}</span> : null}
           </DeliveryRow>
           <DeliveryRow
             on={feature.live}
-            state="live"
+            dotClass={
+              feature.single_truth.kind === "unverified_live_drift"
+                ? TRUTH_INFO.unverified_live_drift.dot
+                : feature.live
+                  ? TRUTH_INFO.live.dot
+                  : "bg-surface-border"
+            }
             label={tr(locale, "上线", "Live")}
             title={deployTitle(feature.evidence.deploy)}
           >
             {deployNote(feature, locale)}
+            {feature.single_truth.kind === "unverified_live_drift" && (
+              <span className="ml-1.5 text-destructive">
+                ({tr(locale, "未验漂移", "unverified drift")})
+              </span>
+            )}
           </DeliveryRow>
           {newest && (
             <>
@@ -312,83 +304,7 @@ function FeatureDetailBody({
         </dl>
       </InspectorSection>
 
-      {feature.chain_proof && (
-        <InspectorSection
-          title={tr(locale, "链式验证证明", "Chain Verification Proof")}
-          icon={<ShieldCheck size={12} />}
-        >
-          <div className="flex flex-col gap-1.5 rounded-control border border-surface-border bg-page-canvas px-2.5 py-2 text-caption">
-            <div className="flex flex-wrap items-center gap-2">
-              <span
-                className={cx(
-                  "rounded-chip px-1.5 py-px text-micro font-medium",
-                  feature.chain_proof.kind === "verified"
-                    ? "bg-ok-tint text-success"
-                    : "bg-wait-tint text-warning",
-                )}
-              >
-                {feature.chain_proof.kind === "verified"
-                  ? tr(locale, "已闭环", "Verified")
-                  : tr(locale, "待闭环", "Pending")}
-              </span>
-              {feature.chain_proof.proof_hash && (
-                <span
-                  className="truncate font-mono text-micro text-foreground"
-                  title={feature.chain_proof.proof_hash}
-                >
-                  {feature.chain_proof.proof_hash.slice(0, 19)}…
-                </span>
-              )}
-            </div>
-            {feature.chain_proof.reason && (
-              <p className="text-micro text-muted-foreground">{feature.chain_proof.reason}</p>
-            )}
-            {feature.chain_proof.base_commit && (
-              <p className="font-mono text-micro text-faint-foreground">
-                Base {feature.chain_proof.base_commit.slice(0, 12)} · {feature.chain_proof.changed_files.length}{" "}
-                {tr(locale, "个生产变更文件", "prod file(s)")}
-              </p>
-            )}
-            {(feature.chain_proof.verified_children.length > 0 || feature.chain_proof.missing_children.length > 0) && (
-              <div className="flex flex-wrap items-center gap-1">
-                <span className="text-micro text-faint-foreground">{tr(locale, "子模块：", "Children:")}</span>
-                {feature.chain_proof.verified_children.map((cid) => (
-                  <button
-                    key={`ok:${cid}`}
-                    type="button"
-                    onClick={() => onSelectNode(cid)}
-                    className={cx(
-                      "rounded-chip bg-ok-tint px-1.5 py-px text-micro text-success hover:underline",
-                      FOCUS_RING,
-                    )}
-                  >
-                    {cid}
-                  </button>
-                ))}
-                {feature.chain_proof.missing_children.map((cid) => (
-                  <button
-                    key={`miss:${cid}`}
-                    type="button"
-                    onClick={() => onSelectNode(cid)}
-                    className={cx(
-                      "rounded-chip bg-wait-tint px-1.5 py-px text-micro text-warning hover:underline",
-                      FOCUS_RING,
-                    )}
-                  >
-                    {cid}
-                  </button>
-                ))}
-              </div>
-            )}
-            {feature.chain_proof.production_dependencies.length > 0 && (
-              <p className="text-micro text-faint-foreground">
-                {tr(locale, "生产依赖：", "Production deps: ")}
-                <span className="font-mono">{feature.chain_proof.production_dependencies.join(", ")}</span>
-              </p>
-            )}
-          </div>
-        </InspectorSection>
-      )}
+      <SingleTruthPanel feature={feature} mission={mission} locale={locale} onSelectNode={onSelectNode} />
 
       {feature.gaps.length > 0 && (
         <InspectorSection title={tr(locale, `待补缺口（${feature.gaps.length}）`, `Gaps (${feature.gaps.length})`)}>
@@ -480,7 +396,7 @@ function FeatureDetailBody({
                       )}
                     >
                       {child.feature && (
-                        <span className={cx("size-1.5 rounded-full", STATE_INFO[child.feature.state].dot)} />
+                        <span className={cx("size-1.5 rounded-full", TRUTH_INFO[child.feature.single_truth.kind].dot)} />
                       )}
                       <span className="truncate">{nameOf(child, childId)}</span>
                     </button>
@@ -564,7 +480,7 @@ function FeatureDetailBody({
                             FOCUS_RING,
                           )}
                         >
-                          <span className={cx("size-1.5 shrink-0 rounded-full", STATE_INFO[coOwner.state].dot)} />
+                          <span className={cx("size-1.5 shrink-0 rounded-full", TRUTH_INFO[coOwner.single_truth.kind].dot)} />
                           <span className="truncate">{nameOf(tree.nodes[coOwner.id], coOwner.title)}</span>
                         </button>
                       ))}
@@ -640,16 +556,183 @@ function FeatureDetailBody({
   );
 }
 
-/** A delivery fact: its state's dot lit when the evidence holds. */
+/** Canonical single-truth badge (the one primary state on every node). */
+function SingleTruthBadge({
+  feature,
+  locale,
+}: {
+  feature: Feature;
+  locale: FeatureLocale;
+}) {
+  const truth = feature.single_truth;
+  const info = TRUTH_INFO[truth.kind];
+  return (
+    <span
+      data-single-truth-badge={truth.kind}
+      title={featureTruthBlurb(truth.kind, locale)}
+      className={cx(
+        "inline-flex items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium ring-1 ring-inset",
+        info.badge,
+      )}
+    >
+      {truth.kind === "unverified_live_drift" ? (
+        <ShieldAlert size={10} aria-hidden="true" />
+      ) : truth.kind === "verified" || truth.kind === "live" ? (
+        <ShieldCheck size={10} aria-hidden="true" />
+      ) : (
+        <span className={cx("size-1.5 rounded-full", info.dot)} />
+      )}
+      {featureTruthLabel(truth.kind, locale)}
+    </span>
+  );
+}
+
+/** Canonical cryptographic Single-Truth verification panel. */
+function SingleTruthPanel({
+  feature,
+  mission,
+  locale,
+  onSelectNode,
+}: {
+  feature: Feature;
+  mission: FeatureMission;
+  locale: FeatureLocale;
+  onSelectNode: (nodeId: string) => void;
+}) {
+  const truth = feature.single_truth;
+  const rootProof = mission.graph.single_truth_root_proof_hash;
+  return (
+    <InspectorSection
+      title={tr(locale, "单一真值验证", "Single-Truth Verification")}
+      icon={truth.kind === "unverified_live_drift" ? <ShieldAlert size={12} className="text-destructive" /> : <ShieldCheck size={12} />}
+    >
+      <div
+        data-single-truth-panel={truth.kind}
+        className={cx(
+          "flex flex-col gap-2 rounded-control border px-2.5 py-2 text-caption",
+          truth.kind === "unverified_live_drift"
+            ? "border-destructive/35 bg-fail-tint"
+            : "border-surface-border bg-page-canvas",
+        )}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <SingleTruthBadge feature={feature} locale={locale} />
+          {truth.kind === "live" && (
+            <span className="tnum font-mono text-micro text-success">
+              deploy #{truth.deploy_event}
+            </span>
+          )}
+          {truth.kind === "unverified_live_drift" && truth.deploy_event > 0 && (
+            <span className="tnum font-mono text-micro text-destructive">
+              deploy #{truth.deploy_event}
+            </span>
+          )}
+        </div>
+
+        {(truth.kind === "verified" || truth.kind === "live") && (
+          <dl className="grid grid-cols-[auto_1fr] gap-x-2.5 gap-y-1 font-mono text-micro">
+            <dt className="text-faint-foreground">{tr(locale, "提交", "Commit")}</dt>
+            <dd className="min-w-0 truncate text-foreground" title={truth.commit}>
+              {truth.commit}
+            </dd>
+            <dt className="text-faint-foreground">{tr(locale, "证明哈希", "Proof hash")}</dt>
+            <dd className="min-w-0 truncate text-foreground" title={truth.proof_hash}>
+              {truth.proof_hash}
+            </dd>
+            {rootProof && (
+              <>
+                <dt className="text-faint-foreground">{tr(locale, "任务根证明", "Mission root")}</dt>
+                <dd className="min-w-0 truncate text-success" title={rootProof}>
+                  {rootProof}
+                </dd>
+              </>
+            )}
+          </dl>
+        )}
+
+        {truth.kind === "verified" && (
+          <p className="text-micro text-muted-foreground">
+            {tr(
+              locale,
+              "链式证明已通过验证，等待与生产部署锚点对齐。",
+              "Cryptographic chain proof verified; awaiting matching live deploy anchor.",
+            )}
+          </p>
+        )}
+
+        {truth.kind === "unverified_live_drift" && (
+          <div data-drift-warning="true" className="flex flex-col gap-1 text-micro text-destructive">
+            <p className="font-medium">
+              {tr(
+                locale,
+                "警告：生产运行态声称已上线，但无有效密码学证明（严禁视为可信已上线）。",
+                "Warning: live deployment lacks a cryptographic chain proof (not cryptographically Live).",
+              )}
+            </p>
+            <p className="text-foreground">{truth.reason}</p>
+          </div>
+        )}
+
+        {truth.kind === "unproven" && (
+          <div className="flex flex-col gap-1.5 text-micro">
+            <p className="text-muted-foreground">{truth.reason}</p>
+            {truth.missing_children && truth.missing_children.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="text-faint-foreground">{tr(locale, "未验子项：", "Missing children:")}</span>
+                {truth.missing_children.map((cid) => (
+                  <button
+                    key={`miss:${cid}`}
+                    type="button"
+                    onClick={() => onSelectNode(cid)}
+                    className={cx(
+                      "rounded-chip bg-wait-tint px-1.5 py-px font-mono text-micro text-warning hover:underline",
+                      FOCUS_RING,
+                    )}
+                  >
+                    {cid}
+                  </button>
+                ))}
+              </div>
+            )}
+            {truth.unverified_dependencies && truth.unverified_dependencies.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="text-faint-foreground">{tr(locale, "未验依赖：", "Unverified deps:")}</span>
+                {truth.unverified_dependencies.map((dep) => (
+                  <button
+                    key={`dep:${dep}`}
+                    type="button"
+                    onClick={() => onSelectNode(dep)}
+                    className={cx(
+                      "rounded-chip bg-wait-tint px-1.5 py-px font-mono text-micro text-warning hover:underline",
+                      FOCUS_RING,
+                    )}
+                  >
+                    {dep}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {truth.kind === "undefined" && (
+          <p className="text-micro text-muted-foreground">{featureTruthBlurb("undefined", locale)}</p>
+        )}
+      </div>
+    </InspectorSection>
+  );
+}
+
+/** A delivery fact: its dot lit when the evidence holds. */
 function DeliveryRow({
   on,
-  state,
+  dotClass,
   label,
   title,
   children,
 }: {
   on: boolean;
-  state: "implemented" | "verified" | "live";
+  dotClass: string;
   label: string;
   title?: string;
   children: ReactNode;
@@ -657,7 +740,7 @@ function DeliveryRow({
   return (
     <>
       <dt className="inline-flex items-center gap-1.5 text-faint-foreground">
-        <span className={cx("size-1.5 rounded-full", on ? STATE_INFO[state].dot : "bg-surface-border")} />
+        <span className={cx("size-1.5 rounded-full", dotClass)} />
         {label}
       </dt>
       <dd className={cx("min-w-0", on ? "text-foreground" : "text-muted-foreground")} title={title}>
@@ -706,8 +789,8 @@ function RelationRow({
       </span>
       {target && (
         <span
-          title={stateLabel(target.state, locale)}
-          className={cx("size-2 shrink-0 rounded-full", STATE_INFO[target.state].dot)}
+          title={featureTruthLabel(target.single_truth.kind, locale)}
+          className={cx("size-2 shrink-0 rounded-full", TRUTH_INFO[target.single_truth.kind].dot)}
         />
       )}
       {note && <span className="hidden max-w-[110px] truncate text-micro text-faint-foreground sm:inline">{note}</span>}
@@ -716,33 +799,55 @@ function RelationRow({
 }
 
 function GroupDetailBody({
+  mission,
   node,
   tree,
   locale,
   onSelectNode,
 }: {
+  mission: FeatureMission;
   node: MindMapTreeNode;
   tree: FeatureMindMapTree;
   locale: FeatureLocale;
   onSelectNode: (nodeId: string) => void;
 }) {
+  const counts = node.nodeKind === "mission" ? mission.graph.single_truth_counts : node.truthCounts;
+  const rootProof = node.nodeKind === "mission" ? mission.graph.single_truth_root_proof_hash : null;
   return (
     <div className="flex flex-col gap-4">
-      <InspectorSection title={tr(locale, "状态分布", "By state")}>
+      <InspectorSection title={tr(locale, "单一真值分布", "By single truth")}>
         <div className="grid grid-cols-2 gap-1.5">
-          {STATES.map((state) => (
+          {FEATURE_TRUTH_KINDS.map((kind) => (
             <div
-              key={state}
-              className="flex items-center justify-between rounded-control border border-surface-border bg-page-canvas px-2.5 py-1.5 text-caption"
+              key={kind}
+              className={cx(
+                "flex items-center justify-between rounded-control border px-2.5 py-1.5 text-caption",
+                kind === "unverified_live_drift" && counts[kind] > 0
+                  ? "border-destructive/35 bg-fail-tint"
+                  : "border-surface-border bg-page-canvas",
+              )}
             >
-              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                <span className={cx("size-2 rounded-full", STATE_INFO[state].dot)} />
-                {stateLabel(state, locale)}
+              <span
+                className={cx(
+                  "inline-flex items-center gap-1.5",
+                  kind === "unverified_live_drift" && counts[kind] > 0
+                    ? "font-medium text-destructive"
+                    : "text-muted-foreground",
+                )}
+              >
+                <span className={cx("size-2 rounded-full", TRUTH_INFO[kind].dot)} />
+                {featureTruthLabel(kind, locale)}
               </span>
-              <span className="tnum font-medium text-foreground">{node.stateCounts[state]}</span>
+              <span className="tnum font-medium text-foreground">{counts[kind]}</span>
             </div>
           ))}
         </div>
+        {rootProof && (
+          <p className="mt-1 truncate rounded-control border border-surface-border bg-page-canvas px-2.5 py-1.5 font-mono text-micro text-success" title={rootProof}>
+            {tr(locale, "任务根证明：", "Root proof: ")}
+            {rootProof}
+          </p>
+        )}
       </InspectorSection>
 
       <InspectorSection
@@ -765,14 +870,14 @@ function GroupDetailBody({
                 <span className="flex min-w-0 items-center gap-1.5">
                   {child.feature && (
                     <span
-                      className={cx("size-2 shrink-0 rounded-full", STATE_INFO[child.feature.state].dot)}
+                      className={cx("size-2 shrink-0 rounded-full", TRUTH_INFO[child.feature.single_truth.kind].dot)}
                     />
                   )}
                   <span className="truncate text-foreground">{nodeTitle(child, locale)}</span>
                 </span>
                 <span className="tnum shrink-0 text-micro text-muted-foreground">
                   {child.feature
-                    ? stateLabel(child.feature.state, locale)
+                    ? featureTruthLabel(child.feature.single_truth.kind, locale)
                     : `${child.totalFeatures}`}
                 </span>
               </button>

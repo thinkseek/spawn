@@ -961,3 +961,155 @@ test("LiveBadge displays explicit connecting/reconnecting labels even when known
   );
   assert.match(detailSrc, /colsHint=\{live \? \(matchedTerminal\?\.cols \?\? null\) : null\}/);
 });
+
+test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 FeatureTruth variants and flag unverified_live_drift honestly", async () => {
+  const { normalizeFeatureMap } = await import("../src/features.ts");
+  const { buildFeatureMindMapTree, buildFileIndex, buildRelationIndex, buildActiveSpineModel } =
+    await import("../src/featuresGraph.ts");
+  const { buildArchitectureModel } = await import("../src/architectureModel.ts");
+  const { FeatureInspector } = await import("../src/components/features/FeatureInspector.tsx");
+  const { ActiveSpineView } = await import("../src/components/features/ActiveSpineView.tsx");
+  const { ArchitectureView } = await import("../src/components/features/ArchitectureView.tsx");
+
+  const commitA = "a1b2c3d4".repeat(5);
+  const proofA = "sha256:" + "9".repeat(64);
+  const rootProof = "sha256:" + "f".repeat(64);
+  const map = normalizeFeatureMap({
+    generated_at_ms: T0,
+    missions: [
+      {
+        id: 9,
+        text: "Single Truth Smoke",
+        graph: {
+          single_truth_counts: {
+            undefined: 1,
+            unproven: 1,
+            verified: 1,
+            live: 1,
+            unverified_live_drift: 1,
+          },
+          single_truth_root_proof_hash: rootProof,
+        },
+        features: [
+          { id: "cap-undef", title: "Undefined Cap", kind: "capability", single_truth: { kind: "undefined" } },
+          {
+            id: "cap-unproven",
+            title: "Unproven Cap",
+            kind: "capability",
+            single_truth: {
+              kind: "unproven",
+              reason: "waiting on dependency cap-undef",
+              missing_children: ["child-a"],
+              unverified_dependencies: ["cap-undef"],
+            },
+          },
+          {
+            id: "cap-verified",
+            title: "Verified Cap",
+            kind: "capability",
+            single_truth: { kind: "verified", commit: commitA, proof_hash: proofA },
+          },
+          {
+            id: "cap-live",
+            title: "Live Cap",
+            kind: "capability",
+            live: true,
+            verified: true,
+            single_truth: { kind: "live", commit: commitA, proof_hash: proofA, deploy_event: 77 },
+          },
+          {
+            id: "cap-drift",
+            title: "Drifted Cap",
+            kind: "capability",
+            live: true,
+            single_truth: {
+              kind: "unverified_live_drift",
+              deploy_event: 76,
+              reason: "legacy live=true without signed chain proof",
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const mission = map.missions[0];
+  const tree = buildFeatureMindMapTree(mission);
+  const fileIndex = buildFileIndex(mission.features);
+  const relationIndex = buildRelationIndex(mission.features);
+
+  setEn();
+  for (const id of ["cap-undef", "cap-unproven", "cap-verified", "cap-live", "cap-drift"]) {
+    const html = render(
+      h(FeatureInspector, {
+        mission,
+        node: tree.nodes[id],
+        tree,
+        fileIndex,
+        relationIndex,
+        onSelectNode: noop,
+        onOpenSession: noop,
+        onClose: noop,
+      }),
+    );
+    assert.ok(html.includes(`data-single-truth-panel="${tree.nodes[id].feature!.single_truth.kind}"`));
+  }
+
+  const liveHtml = render(
+    h(FeatureInspector, {
+      mission,
+      node: tree.nodes["cap-live"],
+      tree,
+      fileIndex,
+      relationIndex,
+      onSelectNode: noop,
+      onOpenSession: noop,
+      onClose: noop,
+    }),
+  );
+  assert.ok(liveHtml.includes(commitA));
+  assert.ok(liveHtml.includes(proofA));
+  assert.ok(liveHtml.includes("deploy #77"));
+  assert.ok(liveHtml.includes(rootProof));
+
+  const driftHtml = render(
+    h(FeatureInspector, {
+      mission,
+      node: tree.nodes["cap-drift"],
+      tree,
+      fileIndex,
+      relationIndex,
+      onSelectNode: noop,
+      onOpenSession: noop,
+      onClose: noop,
+    }),
+  );
+  assert.ok(driftHtml.includes('data-single-truth-badge="unverified_live_drift"'));
+  assert.ok(driftHtml.includes('data-drift-warning="true"'));
+  assert.ok(driftHtml.includes("Unverified drift"));
+  assert.ok(driftHtml.includes("not cryptographically Live"));
+
+  const spineHtml = render(
+    h(ActiveSpineView, {
+      mission,
+      model: buildActiveSpineModel(mission, relationIndex, null),
+      selectedNodeId: null,
+      onSelectFeature: noop,
+      onResetFocus: noop,
+      onOpenSession: noop,
+    }),
+  );
+  assert.ok(spineHtml.includes('data-single-truth="unverified_live_drift"'));
+  assert.ok(spineHtml.includes('data-single-truth="verified"'));
+
+  setZh();
+  const archHtml = render(
+    h(ArchitectureView, {
+      model: buildArchitectureModel(mission, relationIndex),
+      selectedNodeId: null,
+      onSelectFeature: noop,
+      onJumpToMindMap: noop,
+    }),
+  );
+  assert.ok(archHtml.includes('data-drift-warning="true"'));
+  assert.ok(archHtml.includes("1 漂移"));
+});

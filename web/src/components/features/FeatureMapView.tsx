@@ -1,4 +1,17 @@
-import { ArrowUpRight, FileSearch, GitBranch, Layers, LayoutGrid, Network, OctagonAlert, RefreshCw, UserRoundX, X } from "lucide-react";
+import {
+  ArrowUpRight,
+  FileSearch,
+  GitBranch,
+  Layers,
+  LayoutGrid,
+  Network,
+  OctagonAlert,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  UserRoundX,
+  X,
+} from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
@@ -7,21 +20,21 @@ import { useStorePoll } from "../../storePoll";
 import { buildArchitectureModel } from "../../architectureModel";
 import { relativeTime } from "../../format";
 import { freshAt } from "../../validated";
-import type { Feature, FeatureIteration, FeatureMission } from "../../features";
+import type { Feature, FeatureMission, FeatureTruthKind, SingleTruthCounts } from "../../features";
 import {
-  ITERATIONS,
+  FEATURE_TRUTH_KINDS,
+  TRUTH_INFO,
   backlogExplanation,
   blockerText,
   featureSummary,
   featureTitle,
+  featureTruthBlurb,
+  featureTruthLabel,
   gapText,
-  groupByState,
-  iterationLabel,
+  groupByTruth,
   missionText,
   objectiveName,
   ownerText,
-  stateBlurb,
-  stateLabel,
 } from "../../features";
 import { truthVerdict, type FeatureTruthResponse } from "../../featureCoverage";
 import {
@@ -112,9 +125,8 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
     null,
   );
   const [mindMapFullscreen, setMindMapFullscreen] = useState(false);
-  // The list's layer: all, or one of iterating / stable / pending. The four
-  // evidence columns stay; this only narrows which capabilities they show.
-  const [layer, setLayer] = useState<FeatureIteration | null>(null);
+  // The columns view filter: all, or one of the 5 closed FeatureTruth states.
+  const [truthFilter, setTruthFilter] = useState<FeatureTruthKind | null>(null);
   const onOpenCoverage = useCallback(() => onCoverageChange(true), [onCoverageChange]);
   const showMap = useCallback(
     (mode: ViewMode) => {
@@ -391,6 +403,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
             onChange={(event) => {
               setChosen(Number(event.target.value));
               setSelectedNodeId(null);
+              setTruthFilter(null);
             }}
             className={cx(
               "h-7 max-w-[14rem] min-w-0 truncate rounded-control bg-surface px-2 text-caption text-foreground shadow-hairline",
@@ -562,45 +575,65 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex max-w-[1600px] flex-col gap-3 px-4 py-4 sm:px-5">
             <MissionHeaderStack mission={mission} graphIssues={graphIssues} onOpenCoverage={onOpenCoverage} />
-            <LayerFilter features={mission.features} layer={layer} onLayer={setLayer} />
+            <TruthFilter
+              features={mission.features}
+              counts={mission.graph.single_truth_counts}
+              selected={truthFilter}
+              onSelect={setTruthFilter}
+            />
             <div className="flex min-w-0 flex-col gap-3 lg:flex-row lg:items-start">
-              <div className="grid min-w-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
-                {groupByState(layer ? mission.features.filter((feature) => feature.iteration === layer) : mission.features).map((column) => (
-                  <section
-                    key={column.state}
-                    aria-label={stateLabel(column.state, locale)}
-                    className="flex min-w-0 flex-col gap-2"
-                  >
-                    <header
-                      title={stateBlurb(column.state, locale)}
-                      className="flex items-center gap-2 rounded-card bg-surface px-3 py-2 shadow-card"
+              <div
+                className={cx(
+                  "grid min-w-0 flex-1 grid-cols-1 gap-3",
+                  truthFilter === null && "md:grid-cols-2 xl:grid-cols-5",
+                )}
+              >
+                {groupByTruth(mission.features)
+                  .filter((column) => truthFilter === null || column.kind === truthFilter)
+                  .map((column) => (
+                    <section
+                      key={column.kind}
+                      aria-label={featureTruthLabel(column.kind, locale)}
+                      data-truth-column={column.kind}
+                      className="flex min-w-0 flex-col gap-2"
                     >
-                      <span className={cx("size-2 rounded-full", column.info.dot)} />
-                      <h2 className="text-label font-semibold text-foreground">
-                        {stateLabel(column.state, locale)}
-                      </h2>
-                      <span className="tnum ml-auto text-caption text-muted-foreground">
-                        {column.features.length}
-                      </span>
-                    </header>
-                    {column.features.length === 0 ? (
-                      <p className="rounded-card border border-dashed border-surface-border px-3 py-3 text-caption text-faint-foreground">
-                        {tr(locale, "暂无", "None")}
-                      </p>
-                    ) : (
-                      column.features.map((feature) => (
-                        <FeatureCard
-                          key={feature.id}
-                          feature={feature}
-                          mission={mission}
-                          selected={selectedNodeId === feature.id}
-                          onOpen={() => handleJumpToNode(feature.id)}
-                          onOpenSession={onOpenSession}
-                        />
-                      ))
-                    )}
-                  </section>
-                ))}
+                      <header
+                        title={featureTruthBlurb(column.kind, locale)}
+                        className={cx(
+                          "flex items-center gap-2 rounded-card bg-surface px-3 py-2 shadow-card",
+                          column.kind === "unverified_live_drift" && column.features.length > 0 && "ring-1 ring-destructive/30",
+                        )}
+                      >
+                        {column.kind === "unverified_live_drift" ? (
+                          <ShieldAlert size={13} className="shrink-0 text-destructive" aria-hidden="true" />
+                        ) : (
+                          <span className={cx("size-2 rounded-full", column.info.dot)} />
+                        )}
+                        <h2 className="text-label font-semibold text-foreground">
+                          {featureTruthLabel(column.kind, locale)}
+                        </h2>
+                        <span className="tnum ml-auto text-caption text-muted-foreground">
+                          {column.features.length}
+                        </span>
+                      </header>
+                      {column.features.length === 0 ? (
+                        <p className="rounded-card border border-dashed border-surface-border px-3 py-3 text-caption text-faint-foreground">
+                          {tr(locale, "暂无", "None")}
+                        </p>
+                      ) : (
+                        column.features.map((feature) => (
+                          <FeatureCard
+                            key={feature.id}
+                            feature={feature}
+                            mission={mission}
+                            selected={selectedNodeId === feature.id}
+                            onOpen={() => handleJumpToNode(feature.id)}
+                            onOpenSession={onOpenSession}
+                          />
+                        ))
+                      )}
+                    </section>
+                  ))}
               </div>
               {selectedNode && (
                 <div className="lg:sticky lg:top-0">
@@ -626,42 +659,49 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   );
 }
 
-/** The list's one filter: all, or one layer. Each button carries its count,
- * so the split reads in a glance and an empty layer says so. */
-function LayerFilter({
+/** The columns filter: all, or one of the 5 closed FeatureTruth states. */
+function TruthFilter({
   features,
-  layer,
-  onLayer,
+  counts,
+  selected,
+  onSelect,
 }: {
   features: Feature[];
-  layer: FeatureIteration | null;
-  onLayer: (next: FeatureIteration | null) => void;
+  counts: SingleTruthCounts;
+  selected: FeatureTruthKind | null;
+  onSelect: (next: FeatureTruthKind | null) => void;
 }) {
   const { locale } = useLocale();
-  const count = (iteration: FeatureIteration) =>
-    features.filter((feature) => feature.iteration === iteration).length;
-  const options: Array<{ id: FeatureIteration | null; label: string; total: number }> = [
+  const options: Array<{ id: FeatureTruthKind | null; label: string; total: number }> = [
     { id: null, label: tr(locale, "全部", "All"), total: features.length },
-    ...ITERATIONS.map((iteration) => ({
-      id: iteration,
-      label: iterationLabel(iteration, locale),
-      total: count(iteration),
+    ...FEATURE_TRUTH_KINDS.map((kind) => ({
+      id: kind,
+      label: featureTruthLabel(kind, locale),
+      total: counts[kind],
     })),
   ];
   return (
-    <div role="group" aria-label={tr(locale, "迭代分层", "Iteration layer")} className="flex flex-wrap gap-1.5">
+    <div role="group" aria-label={tr(locale, "单一真值状态筛选", "Single-truth state filter")} className="flex flex-wrap gap-1.5">
       {options.map((option) => {
-        const on = layer === option.id;
+        const on = selected === option.id;
+        const isDriftAlert = option.id === "unverified_live_drift" && option.total > 0;
         return (
           <button
             key={option.id ?? "all"}
             type="button"
             aria-pressed={on}
-            onClick={() => onLayer(option.id)}
-            className={chip(on)}
+            onClick={() => onSelect(option.id)}
+            className={cx(
+              chip(on),
+              isDriftAlert && !on && "bg-fail-tint text-destructive ring-1 ring-inset ring-destructive/30",
+              FOCUS_RING,
+            )}
           >
+            {option.id && (
+              <span className={cx("size-1.5 rounded-full", TRUTH_INFO[option.id].dot)} />
+            )}
             {option.label}
-            <span className="tnum ml-1.5">{option.total}</span>
+            <span className="tnum ml-1">{option.total}</span>
           </button>
         );
       })}
@@ -872,6 +912,8 @@ function MissionHead({
 }) {
   const { locale } = useLocale();
   const counts = mission.counts;
+  const truthCounts = mission.graph.single_truth_counts;
+  const rootProof = mission.graph.single_truth_root_proof_hash;
   const name = missionText(mission, locale);
   const issues = graphIssues.length;
   return (
@@ -884,32 +926,64 @@ function MissionHead({
           <span className="tnum mr-1.5 text-faint-foreground">#{mission.id}</span>
           {name}
         </p>
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-caption">
+        <div data-single-truth-summary="true" className="flex shrink-0 flex-wrap items-center gap-1.5 text-caption">
           <span
+            data-truth-count="live"
             className="tnum rounded-chip bg-ok-tint px-1.5 py-px text-success"
-            title={tr(locale, "已上线 / 全部能力", "Live / all capabilities")}
+            title={featureTruthBlurb("live", locale)}
           >
-            {tr(locale, `已上线 ${counts.live}/${counts.features}`, `Live ${counts.live}/${counts.features}`)}
+            {tr(locale, `已上线 ${truthCounts.live}/${counts.features}`, `Live ${truthCounts.live}/${counts.features}`)}
           </span>
-          {(mission.graph.chain_verified_count ?? 0) + (mission.graph.chain_pending_count ?? 0) > 0 && (
+          {truthCounts.verified > 0 && (
             <span
-              className={cx(
-                "tnum rounded-chip px-1.5 py-px",
-                (mission.graph.chain_pending_count ?? 0) === 0
-                  ? "bg-ok-tint text-success"
-                  : "bg-muted text-muted-foreground",
-              )}
-              title={mission.graph.root_proof_hash ?? tr(locale, "链式验证树进度", "Chain verification tree progress")}
+              data-truth-count="verified"
+              className="tnum rounded-chip bg-info-tint px-1.5 py-px text-info"
+              title={featureTruthBlurb("verified", locale)}
             >
+              {tr(locale, `已验证 ${truthCounts.verified}`, `Verified ${truthCounts.verified}`)}
+            </span>
+          )}
+          {truthCounts.unproven > 0 && (
+            <span
+              data-truth-count="unproven"
+              className="tnum rounded-chip bg-wait-tint px-1.5 py-px text-warning"
+              title={featureTruthBlurb("unproven", locale)}
+            >
+              {tr(locale, `待证明 ${truthCounts.unproven}`, `Unproven ${truthCounts.unproven}`)}
+            </span>
+          )}
+          {truthCounts.undefined > 0 && (
+            <span
+              data-truth-count="undefined"
+              className="tnum rounded-chip bg-idle-tint px-1.5 py-px text-muted-foreground"
+              title={featureTruthBlurb("undefined", locale)}
+            >
+              {tr(locale, `未定义 ${truthCounts.undefined}`, `Undefined ${truthCounts.undefined}`)}
+            </span>
+          )}
+          {truthCounts.unverified_live_drift > 0 && (
+            <span
+              data-truth-count="unverified_live_drift"
+              data-drift-warning="true"
+              className="tnum inline-flex items-center gap-1 rounded-chip bg-fail-tint px-1.5 py-px font-medium text-destructive"
+              title={featureTruthBlurb("unverified_live_drift", locale)}
+            >
+              <ShieldAlert size={11} aria-hidden="true" />
               {tr(
                 locale,
-                `链式证明 ${mission.graph.chain_verified_count ?? 0}/${
-                  (mission.graph.chain_verified_count ?? 0) + (mission.graph.chain_pending_count ?? 0)
-                }`,
-                `Chain ${mission.graph.chain_verified_count ?? 0}/${
-                  (mission.graph.chain_verified_count ?? 0) + (mission.graph.chain_pending_count ?? 0)
-                }`,
+                `${truthCounts.unverified_live_drift} 处未验漂移`,
+                `${truthCounts.unverified_live_drift} unverified drift`,
               )}
+            </span>
+          )}
+          {rootProof && (
+            <span
+              data-single-truth-root-proof="true"
+              title={rootProof}
+              className="inline-flex items-center gap-1 rounded-chip bg-ok-tint px-1.5 py-px font-mono text-micro text-success"
+            >
+              <ShieldCheck size={11} aria-hidden="true" />
+              {tr(locale, `根证明 ${rootProof.slice(0, 15)}…`, `Root ${rootProof.slice(0, 15)}…`)}
             </span>
           )}
           {counts.blocked > 0 && (
@@ -992,6 +1066,7 @@ function FeatureCard({
         )}
       </div>
       {summary && <p className="line-clamp-2 text-caption text-muted-foreground">{summary}</p>}
+      <FeatureTruthCardMeta feature={feature} locale={locale} />
       {feature.blocked && (
         <p className="rounded-control bg-fail-tint px-2 py-1 text-micro text-destructive">
           {blockerText(feature.blocked, locale)}
@@ -1013,6 +1088,81 @@ function FeatureCard({
       )}
     </Card>
   );
+}
+
+function FeatureTruthCardMeta({
+  feature,
+  locale,
+}: {
+  feature: Feature;
+  locale: "zh" | "en";
+}) {
+  const st = feature.single_truth;
+  switch (st.kind) {
+    case "live":
+      return (
+        <p
+          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-muted-foreground"
+          title={`${st.commit}\n${st.proof_hash}`}
+        >
+          <span className="text-success">{st.commit.slice(0, 8)}</span>
+          <span className="tnum">deploy #{st.deploy_event}</span>
+          <span className="truncate">{st.proof_hash.slice(0, 15)}…</span>
+        </p>
+      );
+    case "verified":
+      return (
+        <p
+          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-muted-foreground"
+          title={`${st.commit}\n${st.proof_hash}`}
+        >
+          <span className="text-info">{st.commit.slice(0, 8)}</span>
+          <span className="truncate">{st.proof_hash.slice(0, 15)}…</span>
+        </p>
+      );
+    case "unverified_live_drift":
+      return (
+        <p
+          data-drift-warning="true"
+          className="flex items-start gap-1.5 rounded-control bg-fail-tint px-2 py-1 text-micro text-destructive"
+          title={st.reason}
+        >
+          <ShieldAlert size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 line-clamp-2">
+            {st.deploy_event > 0 ? `#${st.deploy_event} · ` : ""}
+            {st.reason}
+          </span>
+        </p>
+      );
+    case "unproven": {
+      const missingCount = st.missing_children?.length ?? 0;
+      const depsCount = st.unverified_dependencies?.length ?? 0;
+      return (
+        <div className="flex flex-col gap-0.5 text-micro text-muted-foreground">
+          <p className="line-clamp-2" title={st.reason}>
+            {st.reason}
+          </p>
+          {(missingCount > 0 || depsCount > 0) && (
+            <p className="tnum text-warning">
+              {missingCount > 0
+                ? tr(locale, `缺子验证 ${missingCount} 项`, `${missingCount} unproven child`)
+                : ""}
+              {missingCount > 0 && depsCount > 0 ? " · " : ""}
+              {depsCount > 0
+                ? tr(locale, `未验依赖 ${depsCount} 项`, `${depsCount} unproven dep`)
+                : ""}
+            </p>
+          )}
+        </div>
+      );
+    }
+    case "undefined":
+      return (
+        <p className="text-micro text-faint-foreground">
+          {tr(locale, "未声明验证规约", "No verification spec")}
+        </p>
+      );
+  }
 }
 
 function OwnerLine({

@@ -1,7 +1,15 @@
 // Deterministic feature mind-map tree construction, expansion helpers, and
 // search.
 
-import { STATES, STATE_INFO, type Feature, type FeatureMission, type RelationKind } from "../features.ts";
+import {
+  FEATURE_TRUTH_KINDS,
+  STATES,
+  STATE_INFO,
+  emptySingleTruthCounts,
+  type Feature,
+  type FeatureMission,
+  type RelationKind,
+} from "../features.ts";
 import {
   emptyStateCounts,
   extractTopic,
@@ -38,6 +46,7 @@ export function buildFeatureMindMapTree(
     subtitle: `mission #${mission.id} · ${mission.features.length} capabilities`,
     feature: null,
     stateCounts: emptyStateCounts(),
+    truthCounts: emptySingleTruthCounts(),
     totalFeatures: 0,
     totalFiles: 0,
     descendantCount: 0,
@@ -80,6 +89,7 @@ export function buildFeatureMindMapTree(
       subtitle: feature.id,
       feature,
       stateCounts: emptyStateCounts(),
+      truthCounts: emptySingleTruthCounts(),
       totalFeatures: 1,
       totalFiles: feature.files.length,
       descendantCount: 0,
@@ -125,6 +135,7 @@ export function buildFeatureMindMapTree(
         subtitle: `${slice.length} capabilities`,
         feature: null,
         stateCounts: emptyStateCounts(),
+        truthCounts: emptySingleTruthCounts(),
         totalFeatures: 0,
         totalFiles: 0,
         descendantCount: 0,
@@ -223,6 +234,7 @@ export function buildFeatureMindMapTree(
           subtitle: `${group.items.length} capabilities`,
           feature: null,
           stateCounts: emptyStateCounts(),
+          truthCounts: emptySingleTruthCounts(),
           totalFeatures: 0,
           totalFiles: 0,
           descendantCount: 0,
@@ -246,6 +258,7 @@ export function buildFeatureMindMapTree(
           subtitle: `${items.length} capabilities`,
           feature: null,
           stateCounts: emptyStateCounts(),
+          truthCounts: emptySingleTruthCounts(),
           totalFeatures: 0,
           totalFiles: 0,
           descendantCount: 0,
@@ -260,17 +273,19 @@ export function buildFeatureMindMapTree(
     }
   }
 
-  // Compute depths, stateCounts, totalFeatures, totalFiles, and descendantCount bottom-up.
+  // Compute depths, stateCounts, truthCounts, totalFeatures, totalFiles, and descendantCount bottom-up.
   function populateMetrics(nodeId: string, depth: number): Set<string> {
     const node = nodes[nodeId];
     node.depth = depth;
     const counts = emptyStateCounts();
+    const truthCounts = emptySingleTruthCounts();
     const files = new Set<string>();
     let totalFeatures = 0;
     let descendantCount = 0;
 
     if (node.feature) {
       counts[node.feature.state] += 1;
+      truthCounts[node.feature.single_truth.kind] += 1;
       totalFeatures += 1;
       for (const file of node.feature.files) {
         if (file) files.add(file);
@@ -283,6 +298,9 @@ export function buildFeatureMindMapTree(
       for (const state of STATES) {
         counts[state] += child.stateCounts[state];
       }
+      for (const kind of FEATURE_TRUTH_KINDS) {
+        truthCounts[kind] += child.truthCounts[kind];
+      }
       for (const file of childFiles) {
         files.add(file);
       }
@@ -291,6 +309,7 @@ export function buildFeatureMindMapTree(
     }
 
     node.stateCounts = counts;
+    node.truthCounts = truthCounts;
     node.totalFeatures = totalFeatures;
     node.totalFiles = files.size;
     node.descendantCount = descendantCount;

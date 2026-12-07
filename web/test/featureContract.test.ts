@@ -43,8 +43,25 @@ test("features_response parses with server_build_head and per-mission truth_supp
 
   assert.equal(code.truth_supported, true);
   assert.equal(code.mapping.kind, "file");
+  assert.deepEqual(code.graph.single_truth_counts, {
+    undefined: 2,
+    unproven: 0,
+    verified: 0,
+    live: 0,
+    unverified_live_drift: 0,
+  });
+  assert.equal(code.graph.single_truth_root_proof_hash, null);
+  assert.deepEqual(code.features[0].single_truth, { kind: "undefined" });
   assert.equal(media.truth_supported, false);
   assert.equal(media.mapping.kind, "objectives");
+  assert.deepEqual(media.graph.single_truth_counts, {
+    undefined: 1,
+    unproven: 0,
+    verified: 0,
+    live: 0,
+    unverified_live_drift: 0,
+  });
+  assert.deepEqual(media.features[0].single_truth, { kind: "undefined" });
 });
 
 test("MissionFeatureModel is a closed discriminated union on truth_supported", () => {
@@ -187,6 +204,22 @@ test("view/api/config/source wiring implements the contract end to end", () => {
   assert.match(view, /requestServiceWorkerUpdate\(/, "view refreshes the SW on mismatch");
   assert.match(view, /data-testid="build-update-notice"/, "update notice rendered");
   assert.match(view, /data-truth="unsupported"/, "TruthNote marks non-code state");
+  assert.match(view, /single_truth_counts/, "view renders canonical single_truth_counts");
+  assert.match(view, /single_truth_root_proof_hash/, "view renders single_truth_root_proof_hash");
+  assert.match(view, /data-drift-warning="true"/, "view surfaces unverified_live_drift warning");
+
+  const inspector = read("../src/components/features/FeatureInspector.tsx");
+  assert.match(inspector, /data-single-truth-panel=\{truth\.kind\}/, "inspector renders SingleTruthPanel");
+  assert.match(inspector, /unverified_live_drift/, "inspector handles unverified_live_drift");
+
+  const spine = read("../src/components/features/ActiveSpineView.tsx");
+  assert.match(spine, /data-single-truth=\{truth\.kind\}/, "spine uses canonical single_truth badge");
+
+  const arch = read("../src/components/features/ArchitectureView.tsx");
+  assert.match(arch, /entity\.truthCounts/, "architecture uses canonical truthCounts");
+
+  const mind = read("../src/components/features/FeatureMindMap.tsx");
+  assert.match(mind, /data-single-truth=\{feature\.single_truth\.kind\}/, "mindmap uses canonical single_truth");
 
   const api = read("../src/featuresApi.ts");
   assert.match(api, /mission\.truth_supported === false/, "API gate checks the flag");

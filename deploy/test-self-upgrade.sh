@@ -483,8 +483,10 @@ mock_good_head() {
   printf '0000000000000000000000000000000000000000'
 }
 # Feature contract scenario knobs (all optional):
-#   feature_bad_mode        ok|main_head_mismatch|truth_head_mismatch|
-#                           purity_dirty|features_503|truth_503|bad_json
+#   feature_bad_mode        ok|server_head_only|server_head_mismatch|
+#                           main_head_mismatch|bad_single_truth_counts|
+#                           truth_head_mismatch|purity_dirty|features_503|
+#                           truth_503|bad_json
 #   feature_bad_on_unitver   only apply the bad mode while spawn-serve's
 #                           recorded unit version basename equals this tag
 #                           (so the post-rollback probe on the prev tag is good).
@@ -535,16 +537,28 @@ case "$url" in
         code=503
         body='{"error":"mock feature map unavailable"}'
         ;;
+      server_head_only)
+        body=$(jq -cn --arg h "$head" \
+          '{generated_at_ms:1,server_build_head:$h,live_anchor:{head:$h,ok:true},missions:[]}')
+        ;;
+      server_head_mismatch)
+        body=$(jq -cn --arg h "2222222222222222222222222222222222222222" --arg good "$head" \
+          '{generated_at_ms:1,server_build_head:$h,live_anchor:{head:$good,ok:true},missions:[]}')
+        ;;
       main_head_mismatch)
         body=$(jq -cn --arg h "2222222222222222222222222222222222222222" --arg good "$head" \
           '{generated_at_ms:1,live_anchor:{head:$good,ok:true},main_landings:{state:"read",path:"/mock/feature-landings.json",head:$h,cards:3},missions:[]}')
+        ;;
+      bad_single_truth_counts)
+        body=$(jq -cn --arg h "$head" \
+          '{generated_at_ms:1,server_build_head:$h,live_anchor:{head:$h,ok:true},missions:[{id:1,graph:{single_truth_counts:{undefined:1,unproven:0,verified:0,live:0}}}]}')
         ;;
       bad_json)
         body='{"main_landings":'
         ;;
       *)
         body=$(jq -cn --arg h "$head" \
-          '{generated_at_ms:1,live_anchor:{head:$h,ok:true},main_landings:{state:"read",path:"/mock/feature-landings.json",head:$h,cards:12},missions:[]}')
+          '{generated_at_ms:1,server_build_head:$h,live_anchor:{head:$h,ok:true},main_landings:{state:"read",path:"/mock/feature-landings.json",head:$h,cards:12},missions:[{id:1,graph:{single_truth_counts:{undefined:1,unproven:0,verified:1,live:1,unverified_live_drift:0},single_truth_root_proof_hash:null}}]}')
         ;;
     esac
     ;;
@@ -2904,6 +2918,29 @@ check "(q1) token and DSN leak nowhere in output/state/audit/events/argv" \
   bash -c '! grep -qE "'"$Q_TOKEN_CANARY"'|CANARY_Q_DSN_PW_7f3a" "$1" "$2" "$3/upgrade-state.json" "$3/upgrade-audit.jsonl" "$4" "$5"' \
     _ "$scratch/q1.out" "$scratch/q1.err" "$rsi_q1" "$MOCK_EVENTS_LOG" "$MOCK_CURL_ARGV_LOG"
 
+# (q1b) Contract PASS when server_build_head is present and main_landings is omitted
+# (Wave 3B removal readiness) with empty missions [].
+rsi_q1b="$scratch/rsi-q1b"
+seed_initial_v1 "$rsi_q1b" "control-plane"
+add_feature_landings "$rsi_q1b/releases/v1" "$Q_HEAD_V1"
+make_release "$rsi_q1b" "v2" "control-plane" "dir"
+add_feature_landings "$rsi_q1b/releases/v2" "$Q_HEAD_V2"
+export MOCK_RSI_DIR="$rsi_q1b"
+rm -f "$MOCK_SYSCTL_STATE"/*
+: >"$MOCK_EVENTS_LOG"
+echo "server_head_only" >"$MOCK_SYSCTL_STATE/feature_bad_mode"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=8010 \
+SPAWN_DATABASE_URL="$Q_DSN_CANARY" \
+  bash "$upgrade_sh" --rsi-dir "$rsi_q1b" --role control-plane --version v2 \
+  --verify-feature-contract --serve-token-file "$scratch/q-spawn.env" \
+  --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+  >"$scratch/q1b.out" 2>"$scratch/q1b.err" || rc=$?
+check "(q1b) server_build_head without main_landings passes exit 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(q1b) verified diagnostic names server_build_head" grep -q "feature contract verified: /api/features server_build_head" "$scratch/q1b.out"
+rm -f "$MOCK_SYSCTL_STATE/feature_bad_mode"
+
 # q_negative <name> <new-tag> <bad-mode> <assert-reason-grep>: a contract
 # failure on the NEW tag must fail the probe, auto-roll back to v1 (whose
 # contract is good via tag-scoped mock), record the V1 head with a rollback
@@ -2949,6 +2986,9 @@ q_negative() {
 q_negative q2-purity "v3-dirty" "purity_dirty" "purity.clean is not true"
 q_negative q3-head "v3-headbad" "truth_head_mismatch" "snapshot_head"
 q_negative q4-503 "v3-truth503" "truth_503" "returned HTTP 503"
+q_negative q4b-srvhead "v3-srvheadbad" "server_head_mismatch" "server_build_head="
+q_negative q4c-mainhead "v3-mainheadbad" "main_head_mismatch" "main_landings.head="
+q_negative q4d-counts "v3-badcounts" "bad_single_truth_counts" "single_truth_counts is missing or invalid"
 
 # (q5) The contract gate is enabled by an inline SPAWN_SERVE_TOKEN alone (no
 # flag, no token file): a good contract still passes with 0 rollback and the
