@@ -2731,6 +2731,20 @@ mod tests {
         }));
     }
 
+    /// A short isolated terminal host whose Unix sockets sit under `/tmp` so
+    /// tests never fail `sun_path`'s 107-byte limit on deep `HOME`/`XDG_RUNTIME_DIR`.
+    fn test_terminal_host() -> spawn_host::LocalTerminalHost {
+        let mut host_env = crate::config::terminal_host_env();
+        host_env.runtime_base = Some(std::path::PathBuf::from(format!(
+            "/tmp/spawn-loop-hc-{}",
+            std::process::id()
+        )));
+        spawn_host::LocalTerminalHost::HerdrCore(
+            spawn_host::HerdrCoreHost::on_session("spawn-hc", "spawn-loop-test", host_env)
+                .expect("an isolated short runtime base builds the test terminal host"),
+        )
+    }
+
     /// A loop over `runtime` as `resident_loop` makes it, with the default
     /// settings, its workspace root `root`, and no dispatching.
     fn fleet_over(runtime: crate::runtime::Runtime, root: &std::path::Path) -> super::Fleet {
@@ -2748,7 +2762,7 @@ mod tests {
             spawn: "spawn".to_string(),
             workspace_root: Some(root.to_path_buf()),
             disk: super::disk::Monitor::new(Some(root)),
-            terminals: crate::config::terminal_host().expect("terminals"),
+            terminals: test_terminal_host(),
             config: crate::recover::Config::from_env().expect("recover config"),
             recovery: crate::recover::Recovery::new(),
             pace: Pace::default(),
@@ -2989,5 +3003,42 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(pending(&mut watch), 0, "claimed once the fold committed");
         std::fs::remove_dir_all(&root).expect("remove the root");
+    }
+
+    #[test]
+    fn loop_test_terminal_host_is_independent_of_the_ambient_runtime_path() {
+        let spawn_host::LocalTerminalHost::HerdrCore(core) = test_terminal_host() else {
+            panic!("test_terminal_host must construct a HerdrCore host");
+        };
+        assert_eq!(core.session(), "spawn-loop-test");
+
+        let hostile = std::path::PathBuf::from(format!("/data01/tmp/{}", "x".repeat(168)));
+        assert!(hostile.as_os_str().len() >= 180);
+
+        let mut hostile_env = spawn_host::TerminalHostEnv {
+            home: Some(hostile.clone()),
+            xdg_runtime_dir: Some(hostile),
+            ..spawn_host::TerminalHostEnv::default()
+        };
+        let Err(err) = spawn_host::HerdrCoreHost::on_session(
+            "spawn-hc",
+            "spawn-loop-test",
+            hostile_env.clone(),
+        ) else {
+            panic!("hostile 180-byte runtime path without runtime_base must exceed sun_path");
+        };
+        assert!(
+            err.0.contains("exceeds 107 bytes"),
+            "unexpected error: {}",
+            err.0
+        );
+
+        hostile_env.runtime_base = Some(std::path::PathBuf::from(format!(
+            "/tmp/spawn-loop-hc-{}",
+            std::process::id()
+        )));
+        let ok = spawn_host::HerdrCoreHost::on_session("spawn-hc", "spawn-loop-test", hostile_env)
+            .expect("short runtime_base overrides hostile ambient runtime paths");
+        assert_eq!(ok.session(), "spawn-loop-test");
     }
 }

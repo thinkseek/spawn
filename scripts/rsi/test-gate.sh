@@ -4669,7 +4669,7 @@ git -C "$seed" checkout -q main 2>/dev/null || git -C "$seed" checkout -q -B mai
 # fails (exit 1), and from the fifth on the scenario judges the tree.
 transport=$work/transport
 mkdir -p "$transport"
-cp "$scenarios/protected" "$scenarios/build" "$work/server-client" "$transport/"
+cp "$scenarios/protected" "$scenarios/build" "$objectives/server-client" "$transport/"
 cat >"$transport/501.sh" <<'EOF'
 #!/bin/sh
 case "$(sh "$(dirname "$0")/server-client" count)" in
@@ -5958,5 +5958,31 @@ RELOC_ASSERT_EOF
 expect "relocated SPAWN_GATE_PG_BIN passes --setenv LD_LIBRARY_PATH after --clearenv to initdb and postgres" \
     "$reloc_verify" "RELOCATED_PG_LD_OK"
 echo "ok   relocated SPAWN_GATE_PG_BIN LD_LIBRARY_PATH bwrap regression passed"
+
+# Base build exit 127 (missing host toolchain in sandbox) fails as host fault
+# (exit 3), never as a false "base does not build" rejection; non-127 failures
+# continue to reject as "base does not build".
+base_127_scen=$work/scen-base-build-127
+mkdir -p "$base_127_scen"
+printf 'judge/\n' >"$base_127_scen/protected"
+printf '#!/bin/sh\nexit 0\n' >"$base_127_scen/098.sh"
+printf '#!/bin/sh\nmissing_toolchain_binary_for_gate_127_test\n' >"$base_127_scen/build"
+chmod +x "$base_127_scen/098.sh" "$base_127_scen/build"
+base_127_out=$(judge "$good" "" "$base_127_scen")
+expect "trusted base build exit 127 fails as host fault (exit 3)" "$base_127_out" 'exit=3'
+expect "trusted base build exit 127 names missing host toolchain" \
+    "$(cat "$work/gate.out")" 'trusted base build exited 127 (missing host toolchain in sandbox); failing as host fault'
+refuse "trusted base build exit 127 does not reject base" \
+    "$(cat "$work/gate.out")" 'base does not build'
+
+base_fail_scen=$work/scen-base-build-fail
+mkdir -p "$base_fail_scen"
+printf 'judge/\n' >"$base_fail_scen/protected"
+printf '#!/bin/sh\nexit 0\n' >"$base_fail_scen/099.sh"
+printf '#!/bin/sh\necho "compile error" >&2\nexit 1\n' >"$base_fail_scen/build"
+chmod +x "$base_fail_scen/099.sh" "$base_fail_scen/build"
+base_fail_out=$(judge "$good" "" "$base_fail_scen")
+expect "trusted base build non-127 failure rejects as base does not build" \
+    "$base_fail_out" 'exit=0 {"verdict":"rejected","reason":"base does not build"}'
 
 echo "gate: all cases pass"

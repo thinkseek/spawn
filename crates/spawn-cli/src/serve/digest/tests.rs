@@ -2,6 +2,7 @@
 //! keeps of each, the latest gate failure of a mission, and its Markdown
 //! block's bound.
 
+#![cfg(test)]
 #![allow(clippy::disallowed_methods)] // DB-backed regression reads SPAWN_TEST_DATABASE_URL
 
 use super::{DIGEST_TEXT_MAX, Parts, compose};

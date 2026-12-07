@@ -2865,6 +2865,12 @@ fn a_reaped_gate_without_an_original_outcome_records_an_abort() {
         );
         assert_eq!(db.mission(mission)["tasks"][0]["state"], "reported");
         assert_eq!(source_main(&source), main, "nothing landed");
+        db.admin()
+            .execute(
+                "update mission_missions set gate_abort_due_ms = null where id = $1",
+                &[&mission],
+            )
+            .expect("clear abort backoff between compressed reap iterations");
     }
 
     // The next pass turns the third abort into the halt before ready work can
@@ -5829,6 +5835,12 @@ fn host_faults_past_the_cap_on_one_revision_count_as_aborts() {
     );
 
     // The same revision's next host fault counts too.
+    db.admin()
+        .execute(
+            "update mission_missions set gate_abort_due_ms = null where id = $1",
+            &[&mission],
+        )
+        .expect("clear abort backoff before fourth gate");
     let fourth = judge_once(None);
     assert_eq!(fourth["verdict"], "aborted", "{fourth}");
     assert_eq!(gated(&db, mission).gate_aborts, 2);
@@ -10371,6 +10383,14 @@ printf '{"verdict":"accepted"}\n' >"$SPAWN_GATE_VERDICT"
         let after = gated(db, mission);
         (after.tasks[0].state, after.tasks[0].revisions)
     };
+    let clear_abort_due = || {
+        db.admin()
+            .execute(
+                "update mission_missions set gate_abort_due_ms = null where id = $1",
+                &[&mission],
+            )
+            .expect("clear abort backoff between compressed runs");
+    };
 
     // (1) Run 1: the base disagreed with itself.
     pass();
@@ -10490,6 +10510,7 @@ printf '{"verdict":"accepted"}\n' >"$SPAWN_GATE_VERDICT"
         (1, 0, 0),
         "a base run that exited 2 is an abort and resets both runs"
     );
+    clear_abort_due();
     pass();
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["verdict"], "aborted", "1, then 2 is an abort too");
@@ -10497,6 +10518,7 @@ printf '{"verdict":"accepted"}\n' >"$SPAWN_GATE_VERDICT"
     assert!(gated(&db, mission).halted.is_none());
 
     // Run 6 accepts and lands, ending both runs.
+    clear_abort_due();
     pass();
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["verdict"], "accepted", "{record}");

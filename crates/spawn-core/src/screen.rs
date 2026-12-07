@@ -688,16 +688,37 @@ fn agy_panel_line(line: &str) -> bool {
 }
 
 /// agy's footer below the prompt box whose lower rule is `lower`: the last
-/// non-empty line of the pane, past the box's lower rule and an optional
-/// task panel with its closing rule. Anything else between them is no
-/// layout of agy's, and there is no footer.
-fn agy_footer(lines: &[String], lower: usize) -> Option<&str> {
-    let (footer, between) = lines.get(lower + 1..)?.split_last()?;
-    (!is_rule(footer)
-        && between
-            .iter()
-            .all(|line| is_rule(line) || agy_panel_line(line)))
-    .then_some(footer.as_str())
+/// one to three non-empty lines of the pane (1.5.14 draws a single footer
+/// line; 1.5.25 splits shortcuts/cancel and model/task status across lines),
+/// past the box's lower rule and an optional task panel with its closing rule.
+/// Anything else between them is no layout of agy's, and there is no footer.
+fn agy_footer_lines(lines: &[String], lower: usize) -> Option<&[String]> {
+    let tail = lines.get(lower + 1..)?;
+    let is_footer_start = |line: &str| {
+        let trimmed = line.trim();
+        trimmed.starts_with("esc to cancel") || trimmed.contains("? for shortcuts")
+    };
+    let start = tail
+        .iter()
+        .position(|line| !(is_rule(line) || (agy_panel_line(line) && !is_footer_start(line))))?;
+    let rest = &tail[start..];
+    if rest.is_empty() || rest.iter().any(|line| is_rule(line)) {
+        return None;
+    }
+    if rest.len() == 1 {
+        return Some(rest);
+    }
+    if rest.len() <= 3
+        && is_footer_start(&rest[0])
+        && rest[1..].iter().all(|line| {
+            line.contains('·')
+                || line.contains("/tasks")
+                || line.split('·').any(|part| open_work_part(part.trim()))
+        })
+    {
+        return Some(rest);
+    }
+    None
 }
 
 /// A braille spinner followed by text (`⠋ Thinking`): a running turn.
@@ -727,14 +748,15 @@ fn agy_spinner(line: &str) -> bool {
 /// - a running turn reads `esc to cancel` right under the prompt box, or a
 ///   braille spinner line above it: [`ScreenState::Busy`];
 /// - the prompt box (`>` between two rules) with the `? for shortcuts`
-///   footer: [`ScreenState::Ready`] when empty, [`ScreenState::Drafted`]
-///   when it holds text. A banner above it (an announcement, a warning, the
-///   line of an interrupted turn) is no dialog. The footer is the pane's
-///   last line, below the box and an optional task panel (`●` entries and
-///   a closing rule, `agy_footer`). A footer that counts open background
-///   work (`· 1 subagent(s) · 2 task(s) · /tasks`) is [`ScreenState::Busy`]:
-///   agy is at its prompt, but the turn goes on when that work reports
-///   back.
+///   footer: [`ScreenState::Ready`] when empty (or holding only the mode
+///   placeholder hint, including wrapped 1.5.25 lines below `>`),
+///   [`ScreenState::Drafted`] when it holds text. A banner above it (an
+///   announcement, a warning, the line of an interrupted turn) is no dialog.
+///   The footer sits at the bottom of the pane (1-3 lines, `agy_footer_lines`),
+///   below the box and an optional task panel (`●` entries and a closing
+///   rule). A footer that counts open background work
+///   (`· 1 subagent(s) · 2 task(s) · /tasks`) is [`ScreenState::Busy`]: agy is
+///   at its prompt, but the turn goes on when that work reports back.
 ///
 /// The evidence never holds agy's account line ([`drop_agy_account_lines`]).
 pub fn read_agy_screen(pane: &str) -> ScreenReading {
@@ -763,9 +785,10 @@ pub fn read_agy_screen(pane: &str) -> ScreenReading {
     let Some((at, lower)) = agy_prompt_span(&lines) else {
         return ScreenReading::unknown();
     };
-    let footer = agy_footer(&lines, lower).unwrap_or_default();
-    if footer.trim().starts_with("esc to cancel") {
-        return ScreenReading::new(ScreenState::Busy, footer);
+    let footer_lines = agy_footer_lines(&lines, lower).unwrap_or(&[]);
+    let first_footer = footer_lines.first().map(String::as_str).unwrap_or_default();
+    if first_footer.trim().starts_with("esc to cancel") {
+        return ScreenReading::new(ScreenState::Busy, first_footer);
     }
     if let Some(spinner) = lines[..at.saturating_sub(1)]
         .iter()
@@ -775,23 +798,43 @@ pub fn read_agy_screen(pane: &str) -> ScreenReading {
     {
         return ScreenReading::new(ScreenState::Busy, spinner);
     }
-    if !footer.contains("? for shortcuts") {
+    if !first_footer.contains("? for shortcuts") {
         return ScreenReading::unknown();
     }
-    if footer.split('·').any(|part| open_work_part(part.trim())) {
-        return ScreenReading::new(ScreenState::Busy, footer);
+    if let Some(open_line) = footer_lines
+        .iter()
+        .find(|line| line.split('·').any(|part| open_work_part(part.trim())))
+    {
+        return ScreenReading::new(ScreenState::Busy, open_line);
     }
-    match agy_prompt(&lines[at]) {
-        // A draft wrapped onto the lines under the prompt line is a draft,
-        // whatever its first line holds.
-        Some(_) if lower > at + 1 => ScreenReading::new(ScreenState::Drafted, &lines[at]),
-        Some("") => ScreenReading::new(ScreenState::Ready, &lines[at]),
-        // agy's mode hint in the empty prompt (1.5.17, after a turn).
-        Some(text) if agy_mode_placeholder(text) => {
+    let Some(first_prompt) = agy_prompt(&lines[at]) else {
+        return ScreenReading::unknown();
+    };
+    if lower == at + 1 {
+        if first_prompt.is_empty() || agy_mode_placeholder(first_prompt) {
             ScreenReading::new(ScreenState::Ready, &lines[at])
+        } else {
+            ScreenReading::new(ScreenState::Drafted, &lines[at])
         }
-        Some(_) => ScreenReading::new(ScreenState::Drafted, &lines[at]),
-        None => ScreenReading::unknown(),
+    } else {
+        // agy 1.5.25 renders the empty-prompt mode placeholder on wrapped lines
+        // below `>`. Check the combined box text so wrapped mode hints read Ready
+        // while real wrapped drafts stay Drafted.
+        let combined = std::iter::once(first_prompt.trim())
+            .chain(
+                lines[at + 1..lower]
+                    .iter()
+                    .map(String::as_str)
+                    .map(str::trim),
+            )
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if agy_mode_placeholder(&combined) {
+            ScreenReading::new(ScreenState::Ready, &lines[at])
+        } else {
+            ScreenReading::new(ScreenState::Drafted, &lines[at])
+        }
     }
 }
 
@@ -1082,6 +1125,78 @@ mod agy_tests {
         // No lower rule within reach: no box.
         let unbounded = format!("{RULE}\n> text\n{}? for shortcuts\n", "  more\n".repeat(12));
         assert_eq!(read_agy_screen(&unbounded).state, ScreenState::Unknown);
+    }
+
+    #[test]
+    fn agy_1_5_25_two_line_footer_and_wrapped_mode_placeholder_parse_cleanly() {
+        let footer_2 = "? for shortcuts\nauto · Orchestrator · Gemini 4 Neon · high";
+        let idle_capture = idle_with(
+            "",
+            ">\nAuto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+            footer_2,
+            "",
+        );
+        let reading = read_agy_screen(&idle_capture);
+        assert_eq!(reading.state, ScreenState::Ready, "{reading:?}");
+        assert_eq!(reading.evidence, ">");
+
+        // Mode placeholder itself wrapped across two lines inside the prompt box.
+        for prompt in [
+            ">\nAuto mode: edits & safe commands\nauto-approved (shift+tab to cycle)",
+            "> Auto mode: edits & safe commands\n  auto-approved (shift+tab to cycle)",
+        ] {
+            let wrapped_hint = idle_with("", prompt, footer_2, "");
+            let reading = read_agy_screen(&wrapped_hint);
+            assert_eq!(reading.state, ScreenState::Ready, "{prompt}: {reading:?}");
+        }
+
+        // Running turn with esc to cancel on footer line 1 and model metadata on line 2.
+        let busy_cancel = idle_with(
+            "",
+            ">\nAuto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+            "esc to cancel\nauto · Orchestrator · Gemini 4 Neon · high",
+            "",
+        );
+        let reading = read_agy_screen(&busy_cancel);
+        assert_eq!(reading.state, ScreenState::Busy, "{reading:?}");
+        assert_eq!(reading.evidence, "esc to cancel");
+
+        // Open background work reported on footer line 2, with and without task panel.
+        let open_line2 = "auto · 1 subagent(s) · 2 task(s) · /tasks";
+        let open_footer = format!("? for shortcuts\n{open_line2}");
+        let bare_open = idle_with("", ">", &open_footer, "");
+        let reading = read_agy_screen(&bare_open);
+        assert_eq!(reading.state, ScreenState::Busy, "{reading:?}");
+        assert_eq!(reading.evidence, open_line2);
+
+        let panel_open = with_panel(&open_footer, PANEL);
+        let reading = read_agy_screen(&panel_open);
+        assert_eq!(reading.state, ScreenState::Busy, "{reading:?}");
+        assert_eq!(reading.evidence, open_line2);
+
+        // Real user drafts with the 2-line footer remain Drafted.
+        for draft in ["> fix bug", ">\n  typed text"] {
+            let pane = idle_with("", draft, footer_2, "");
+            assert_eq!(
+                read_agy_screen(&pane).state,
+                ScreenState::Drafted,
+                "{draft}"
+            );
+        }
+
+        // Malformed multi-line tails remain Unknown.
+        for malformed in [
+            format!("{RULE}\n>\n{RULE}\nplain text\n? for shortcuts\n"),
+            format!("{RULE}\n>\n{RULE}\n? for shortcuts\nplain text without dot\n"),
+            format!("{RULE}\n>\n{RULE}\n? for shortcuts\n{RULE}\n"),
+            format!("{RULE}\n>\n{RULE}\n? for shortcuts\nauto · model\nextra · line\ntoo · many\n"),
+        ] {
+            assert_eq!(
+                read_agy_screen(&malformed).state,
+                ScreenState::Unknown,
+                "{malformed:?}"
+            );
+        }
     }
 }
 
