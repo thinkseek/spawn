@@ -1,8 +1,8 @@
-import { ArrowLeft, ArrowRight, ArrowUpRight, Crosshair, GitBranch, RotateCcw } from "lucide-react";
+import { ArrowLeft, ArrowRight, ArrowUpRight, Crosshair, GitBranch, RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useMemo } from "react";
 
 import type { Feature, FeatureLocale, FeatureMission } from "../../features";
-import { STATE_INFO, featureSummary, featureTitle, objectiveName, stateLabel } from "../../features";
+import { TRUTH_INFO, featureSummary, featureTitle, featureTruthDetail, featureTruthLabel, objectiveName } from "../../features";
 import type { ActiveSpineModel, ActiveSpineNode, SpineDependencyNode, SpineWorkSignal } from "../../featuresGraph";
 import { spineLinkText, spineWorkSignalText } from "../../featuresGraph";
 import { Card, FOCUS_RING, cx, tr, useLocale } from "../ui";
@@ -208,16 +208,25 @@ function ColumnShell({
 }
 
 function StateBadge({ feature, locale }: { feature: Feature; locale: FeatureLocale }) {
-  const info = STATE_INFO[feature.state];
+  const truth = feature.single_truth;
+  const info = TRUTH_INFO[truth.kind];
   return (
     <span
+      data-single-truth={truth.kind}
+      title={featureTruthDetail(truth, locale)}
       className={cx(
         "inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium ring-1 ring-inset",
         info.badge,
       )}
     >
-      <span className={cx("size-1.5 rounded-full", info.dot)} />
-      {stateLabel(feature.state, locale)}
+      {truth.kind === "unverified_live_drift" ? (
+        <ShieldAlert size={10} aria-hidden="true" />
+      ) : truth.kind === "verified" || truth.kind === "live" ? (
+        <ShieldCheck size={10} aria-hidden="true" />
+      ) : (
+        <span className={cx("size-1.5 rounded-full", info.dot)} />
+      )}
+      {featureTruthLabel(truth.kind, locale)}
     </span>
   );
 }

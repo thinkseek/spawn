@@ -18,17 +18,19 @@ import {
 import type { ReactNode } from "react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { FeatureLocale, FeatureMission, FeatureState, RelationKind } from "../../features";
+import type { FeatureLocale, FeatureMission, RelationKind, SingleTruthCounts } from "../../features";
 import {
+  FEATURE_TRUTH_KINDS,
   RELATION_KINDS,
   STATE_INFO,
-  STATES,
+  TRUTH_INFO,
   featureKindLabel,
   featureSummary,
+  featureTruthDetail,
+  featureTruthLabel,
   missionText,
   objectiveName,
   relationLabel,
-  stateLabel,
 } from "../../features";
 import type {
   CanvasGestures,
@@ -1149,11 +1151,11 @@ function RelationPill({
   );
 }
 
-function StateMiniBar({
+function TruthMiniBar({
   counts,
   total,
 }: {
-  counts: Record<FeatureState, number>;
+  counts: SingleTruthCounts;
   total: number;
 }) {
   if (total <= 0) return null;
@@ -1164,9 +1166,12 @@ function StateMiniBar({
       className="flex h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-inset"
     >
       {counts.live > 0 && <span style={{ width: pct(counts.live) }} className="bg-ok-mark" />}
-      {counts.verified > 0 && <span style={{ width: pct(counts.verified) }} className="bg-success/65" />}
-      {counts.implemented > 0 && <span style={{ width: pct(counts.implemented) }} className="bg-info" />}
-      {counts.planned > 0 && <span style={{ width: pct(counts.planned) }} className="bg-line-strong" />}
+      {counts.verified > 0 && <span style={{ width: pct(counts.verified) }} className="bg-info" />}
+      {counts.unproven > 0 && <span style={{ width: pct(counts.unproven) }} className="bg-wait-mark" />}
+      {counts.unverified_live_drift > 0 && (
+        <span style={{ width: pct(counts.unverified_live_drift) }} className="bg-fail-mark" />
+      )}
+      {counts.undefined > 0 && <span style={{ width: pct(counts.undefined) }} className="bg-line-strong" />}
     </span>
   );
 }
@@ -1271,13 +1276,15 @@ function MindMapNodeCard({
           <>
             <div className="flex min-w-0 items-center gap-1.5">
               <span
+                data-single-truth={feature.single_truth.kind}
+                title={featureTruthDetail(feature.single_truth, locale)}
                 className={cx(
                   "inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium ring-1 ring-inset",
-                  STATE_INFO[feature.state].badge,
+                  TRUTH_INFO[feature.single_truth.kind].badge,
                 )}
               >
-                <span className={cx("size-1.5 rounded-full", STATE_INFO[feature.state].dot)} />
-                {stateLabel(feature.state, locale)}
+                <span className={cx("size-1.5 rounded-full", TRUTH_INFO[feature.single_truth.kind].dot)} />
+                {featureTruthLabel(feature.single_truth.kind, locale)}
               </span>
               {feature.kind !== "capability" && (
                 <span className="truncate text-micro text-faint-foreground" title={feature.kind}>
@@ -1329,7 +1336,7 @@ function MindMapNodeCard({
             <div className="flex min-w-0 items-center gap-2 text-micro text-faint-foreground">
               {positioned.hasChildren ? (
                 <span className="flex min-w-0 items-center gap-1.5">
-                  <StateMiniBar counts={node.stateCounts} total={node.totalFeatures} />
+                  <TruthMiniBar counts={node.truthCounts} total={node.totalFeatures} />
                   <span className="tnum truncate text-muted-foreground">
                     {tr(locale, `${node.descendantCount} 项`, `${node.descendantCount}`)}
                   </span>
@@ -1399,7 +1406,7 @@ function MindMapNodeCard({
             </div>
             <div className="flex flex-col gap-1 text-micro text-muted-foreground">
               <div className="flex items-center gap-2">
-                <StateMiniBar counts={node.stateCounts} total={node.totalFeatures} />
+                <TruthMiniBar counts={node.truthCounts} total={node.totalFeatures} />
                 <span className="tnum font-medium">
                   {tr(locale, `${node.totalFeatures} 项能力`, `${node.totalFeatures} capabilities`)}
                 </span>
@@ -1411,15 +1418,15 @@ function MindMapNodeCard({
                 )}
               </div>
               <div className="flex items-center gap-2">
-                {STATES.map((state) =>
-                  node.stateCounts[state] > 0 ? (
+                {FEATURE_TRUTH_KINDS.map((kind) =>
+                  node.truthCounts[kind] > 0 ? (
                     <span
-                      key={state}
-                      title={`${node.stateCounts[state]} ${stateLabel(state, locale)}`}
+                      key={kind}
+                      title={`${node.truthCounts[kind]} ${featureTruthLabel(kind, locale)}`}
                       className="tnum inline-flex items-center gap-1"
                     >
-                      <span className={cx("size-1.5 rounded-full", STATE_INFO[state].dot)} />
-                      {node.stateCounts[state]}
+                      <span className={cx("size-1.5 rounded-full", TRUTH_INFO[kind].dot)} />
+                      {node.truthCounts[kind]}
                     </span>
                   ) : null,
                 )}
@@ -1475,7 +1482,7 @@ function MindMapNodeCard({
           aria-hidden="true"
           className={cx(
             "pointer-events-none absolute inset-y-2 left-0 w-[3px] rounded-r-full",
-            STATE_INFO[feature.state].dot,
+            TRUTH_INFO[feature.single_truth.kind].dot,
           )}
         />
       )}

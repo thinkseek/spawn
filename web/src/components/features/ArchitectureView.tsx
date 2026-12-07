@@ -19,7 +19,7 @@ import type {
 } from "../../architectureModel";
 import { entityRelationRole } from "../../architectureModel";
 import type { FeatureLocale } from "../../features";
-import { STATE_INFO, featureSummary, featureTitle, stateLabel } from "../../features";
+import { TRUTH_INFO, featureSummary, featureTitle, featureTruthDetail, featureTruthLabel } from "../../features";
 import { Card, FOCUS_RING, cx, tr, useLocale } from "../ui";
 
 export interface ArchitectureViewProps {
@@ -402,11 +402,29 @@ function EntityCard({
                 {entity.blockedCount}
               </span>
             )}
-            <span className="tnum rounded-chip bg-ok-tint px-1.5 py-px font-medium text-success">
+            {entity.truthCounts.unverified_live_drift > 0 && (
+              <span
+                data-drift-warning="true"
+                className="tnum inline-flex items-center gap-0.5 rounded-chip bg-fail-tint px-1.5 py-px font-medium text-destructive"
+              >
+                <ShieldAlert size={11} aria-hidden="true" />
+                {tr(
+                  locale,
+                  `${entity.truthCounts.unverified_live_drift} 漂移`,
+                  `${entity.truthCounts.unverified_live_drift} drift`,
+                )}
+              </span>
+            )}
+            {entity.truthCounts.verified > 0 && (
+              <span className="tnum rounded-chip bg-info-tint px-1.5 py-px font-medium text-info">
+                {tr(locale, `已验 ${entity.truthCounts.verified}`, `Verified ${entity.truthCounts.verified}`)}
+              </span>
+            )}
+            <span data-truth-count="live" className="tnum rounded-chip bg-ok-tint px-1.5 py-px font-medium text-success">
               {tr(
                 locale,
-                `已上线 ${entity.counts.live}/${entity.totalFeatures}`,
-                `Live ${entity.counts.live}/${entity.totalFeatures}`,
+                `已上线 ${entity.truthCounts.live}/${entity.totalFeatures}`,
+                `Live ${entity.truthCounts.live}/${entity.totalFeatures}`,
               )}
             </span>
             {entity.totalFiles > 0 && (
@@ -417,22 +435,25 @@ function EntityCard({
           </div>
         </div>
 
-        {/* 4-state proportional progress bar */}
+        {/* 5-state closed FeatureTruth proportional progress bar */}
         <div
           aria-hidden="true"
           className="flex h-1.5 w-full overflow-hidden rounded-full bg-inset"
         >
-          {entity.counts.live > 0 && (
-            <div style={{ width: pct(entity.counts.live) }} className="bg-ok-mark" />
+          {entity.truthCounts.live > 0 && (
+            <div style={{ width: pct(entity.truthCounts.live) }} className="bg-ok-mark" />
           )}
-          {entity.counts.verified > 0 && (
-            <div style={{ width: pct(entity.counts.verified) }} className="bg-success/65" />
+          {entity.truthCounts.verified > 0 && (
+            <div style={{ width: pct(entity.truthCounts.verified) }} className="bg-info" />
           )}
-          {entity.counts.implemented > 0 && (
-            <div style={{ width: pct(entity.counts.implemented) }} className="bg-info" />
+          {entity.truthCounts.unproven > 0 && (
+            <div style={{ width: pct(entity.truthCounts.unproven) }} className="bg-wait-mark" />
           )}
-          {entity.counts.planned > 0 && (
-            <div style={{ width: pct(entity.counts.planned) }} className="bg-line-strong" />
+          {entity.truthCounts.unverified_live_drift > 0 && (
+            <div style={{ width: pct(entity.truthCounts.unverified_live_drift) }} className="bg-fail-mark" />
+          )}
+          {entity.truthCounts.undefined > 0 && (
+            <div style={{ width: pct(entity.truthCounts.undefined) }} className="bg-line-strong" />
           )}
         </div>
       </button>
@@ -516,10 +537,10 @@ function EntityCard({
                     )}
                   >
                     <span
-                      title={stateLabel(feature.state, locale)}
+                      title={featureTruthDetail(feature.single_truth, locale)}
                       className={cx(
                         "mt-1.5 size-2 shrink-0 rounded-full",
-                        STATE_INFO[feature.state].dot,
+                        TRUTH_INFO[feature.single_truth.kind].dot,
                       )}
                     />
                     <span className="min-w-0 flex-1">
@@ -541,10 +562,17 @@ function EntityCard({
                         </span>
                       )}
                     </span>
-                    <span className="tnum shrink-0 pt-0.5 text-micro text-faint-foreground">
-                      {feature.files.length > 0
+                    <span
+                      className={cx(
+                        "tnum shrink-0 pt-0.5 text-micro",
+                        feature.single_truth.kind === "unverified_live_drift"
+                          ? "font-medium text-destructive"
+                          : "text-faint-foreground",
+                      )}
+                    >
+                      {feature.files.length > 0 && feature.single_truth.kind !== "unverified_live_drift"
                         ? tr(locale, `${feature.files.length} 文件`, `${feature.files.length}f`)
-                        : stateLabel(feature.state, locale)}
+                        : featureTruthLabel(feature.single_truth.kind, locale)}
                     </span>
                   </button>
                   <button

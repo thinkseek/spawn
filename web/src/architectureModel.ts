@@ -5,7 +5,7 @@
 // rollups, file counts, and clean entity-to-entity upstream/downstream edges.
 // Zero React or DOM imports so it is directly testable under `node --test`.
 
-import type { Feature, FeatureMission, FeatureState } from "./features.ts";
+import { emptySingleTruthCounts, type Feature, type FeatureMission, type FeatureState, type SingleTruthCounts } from "./features.ts";
 import type { RelationIndex } from "./featuresGraph.ts";
 import { buildFeatureMindMapTree } from "./featuresGraph.ts";
 
@@ -32,6 +32,7 @@ export interface ArchitectureEntityCard {
   boundaryEn: string;
   features: Feature[];
   counts: Record<FeatureState, number>;
+  truthCounts: SingleTruthCounts;
   totalFeatures: number;
   totalFiles: number;
   blockedCount: number;
@@ -384,16 +385,19 @@ function emptyStateCounts(): Record<FeatureState, number> {
 
 function summarizeFeatures(features: readonly Feature[]): {
   counts: Record<FeatureState, number>;
+  truthCounts: SingleTruthCounts;
   totalFiles: number;
   blockedCount: number;
   unownedCount: number;
 } {
   const counts = emptyStateCounts();
+  const truthCounts = emptySingleTruthCounts();
   const uniqueFiles = new Set<string>();
   let blockedCount = 0;
   let unownedCount = 0;
   for (const feature of features) {
     counts[feature.state] += 1;
+    truthCounts[feature.single_truth.kind] += 1;
     if (feature.blocked) blockedCount += 1;
     if (feature.unowned) unownedCount += 1;
     for (const file of feature.files) {
@@ -402,6 +406,7 @@ function summarizeFeatures(features: readonly Feature[]): {
   }
   return {
     counts,
+    truthCounts,
     totalFiles: uniqueFiles.size,
     blockedCount,
     unownedCount,
@@ -588,6 +593,7 @@ function buildCanonicalArchitecture(
       boundaryEn: spec.boundaryEn,
       features: bound,
       counts: stats.counts,
+      truthCounts: stats.truthCounts,
       totalFeatures: bound.length,
       totalFiles: stats.totalFiles,
       blockedCount: stats.blockedCount,
@@ -755,6 +761,7 @@ function buildGenericArchitecture(
       boundaryEn: "Decoupled from sibling domains via explicit capability dependency contracts.",
       features: entry.features,
       counts: stats.counts,
+      truthCounts: stats.truthCounts,
       totalFeatures: entry.features.length,
       totalFiles: stats.totalFiles,
       blockedCount: stats.blockedCount,

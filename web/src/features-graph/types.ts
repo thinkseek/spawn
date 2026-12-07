@@ -1,7 +1,7 @@
 // Types for the feature mind map: relation metadata, tree and file indexes,
 // validation issues, positioned layout nodes, and UI options.
 
-import { type Feature, type FeatureState, type RelationKind } from "../features.ts";
+import { type Feature, type FeatureState, type RelationKind, type SingleTruthCounts } from "../features.ts";
 
 export interface RelationMeta {
   label: string;
@@ -88,6 +88,8 @@ export interface MindMapTreeNode {
   feature: Feature | null;
   /** Feature state distribution across this node's subtree (including self if feature). */
   stateCounts: Record<FeatureState, number>;
+  /** Canonical single-truth distribution across this node's subtree. */
+  truthCounts: SingleTruthCounts;
   /** Total feature nodes contained in this subtree (including self if feature). */
   totalFeatures: number;
   /** Unique repository files across this node and its descendants. */

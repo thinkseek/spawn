@@ -75,7 +75,9 @@
 #     the head shipped by the release currently linked at `$rsi_dir/current`
 #     (read from `releases/<tag>/feature-landings.json` `.head`, 40 lowercase
 #     hex): `GET <serve-url>api/features` is HTTP 200 with
-#     `main_landings.head == <head>` and a valid `live_anchor` object, and
+#     `(.server_build_head // .main_landings.head) == <head>`, a valid
+#     `live_anchor` object, and valid `missions[*].graph.single_truth_counts`
+#     when missions are present, and
 #     `GET <serve-url>api/features/truth` is HTTP 200 with
 #     `snapshot_head == <head>` and `purity.clean == true`. Any mismatch,
 #     non-200 or invalid JSON fails the probe and triggers the SAME automatic
@@ -1521,7 +1523,7 @@ probe_feature_contract() {
   local base=${serve_url%/}
   local features_url="$base/api/features"
   local truth_url="$base/api/features/truth"
-  local body_tmp code main_head snap_head purity_clean
+  local body_tmp code release_head head_field snap_head purity_clean
   body_tmp=$(mktemp "${TMPDIR:-/tmp}/spawn-feature-contract.XXXXXX")
   chmod 0600 "$body_tmp"
 
@@ -1535,19 +1537,43 @@ probe_feature_contract() {
     rm -f -- "$body_tmp"
     return 1
   fi
-  main_head=$(jq -r '.main_landings.head // empty' "$body_tmp" 2>/dev/null) || main_head=""
-  if [ -z "$main_head" ]; then
-    LAST_PROBE_REASON="feature contract: /api/features payload has no main_landings.head or is not valid JSON"
+  release_head=$(jq -r '
+    if ((.server_build_head | type) == "string" and (.server_build_head | length) > 0) then .server_build_head
+    elif ((.main_landings.head | type) == "string" and (.main_landings.head | length) > 0) then .main_landings.head
+    else empty end
+  ' "$body_tmp" 2>/dev/null) || release_head=""
+  head_field=$(jq -r '
+    if ((.server_build_head | type) == "string" and (.server_build_head | length) > 0) then "server_build_head"
+    elif ((.main_landings.head | type) == "string" and (.main_landings.head | length) > 0) then "main_landings.head"
+    else "none" end
+  ' "$body_tmp" 2>/dev/null) || head_field="none"
+  if [ -z "$release_head" ]; then
+    LAST_PROBE_REASON="feature contract: /api/features payload has no server_build_head or main_landings.head, or is not valid JSON"
     rm -f -- "$body_tmp"
     return 1
   fi
-  if [ "$main_head" != "$expected_head" ]; then
-    LAST_PROBE_REASON="feature contract: main_landings.head=${main_head:0:12} does not match release head ${expected_head:0:12}"
+  if [ "$release_head" != "$expected_head" ]; then
+    LAST_PROBE_REASON="feature contract: ${head_field}=${release_head:0:12} does not match release head ${expected_head:0:12}"
     rm -f -- "$body_tmp"
     return 1
   fi
   if ! jq -e '.live_anchor | type == "object"' "$body_tmp" >/dev/null 2>&1; then
     LAST_PROBE_REASON="feature contract: /api/features live_anchor is missing or not a JSON object"
+    rm -f -- "$body_tmp"
+    return 1
+  fi
+  if ! jq -e '
+    (.missions | type == "array") and (
+      .missions | all(
+        .graph.single_truth_counts as $c |
+        ($c | type == "object") and (
+          ["undefined", "unproven", "verified", "live", "unverified_live_drift"] |
+          all(. as $k | ($c[$k] | type == "number") and ($c[$k] >= 0) and (($c[$k] | floor) == $c[$k]))
+        )
+      )
+    )
+  ' "$body_tmp" >/dev/null 2>&1; then
+    LAST_PROBE_REASON="feature contract: /api/features mission graph.single_truth_counts is missing or invalid"
     rm -f -- "$body_tmp"
     return 1
   fi
@@ -1577,7 +1603,7 @@ probe_feature_contract() {
   fi
 
   rm -f -- "$body_tmp"
-  say "feature contract verified: /api/features main_landings.head and /api/features/truth snapshot_head are both ${expected_head:0:12}…; purity.clean=true"
+  say "feature contract verified: /api/features ${head_field} and /api/features/truth snapshot_head are both ${expected_head:0:12}…; purity.clean=true"
   return 0
 }
 

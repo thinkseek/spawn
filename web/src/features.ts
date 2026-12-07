@@ -22,6 +22,37 @@ import {
 export const STATES = ["planned", "implemented", "verified", "live"] as const;
 export type FeatureState = (typeof STATES)[number];
 
+/** Canonical single-truth verification verdict per node (closed ADT matching
+ * `serve::feature_map::chain_proof::FeatureTruth`). */
+export const FEATURE_TRUTH_KINDS = [
+  "undefined",
+  "unproven",
+  "verified",
+  "live",
+  "unverified_live_drift",
+] as const;
+export type FeatureTruthKind = (typeof FEATURE_TRUTH_KINDS)[number];
+
+export type FeatureTruth =
+  | { kind: "undefined" }
+  | {
+      kind: "unproven";
+      reason: string;
+      missing_children?: string[];
+      unverified_dependencies?: string[];
+    }
+  | { kind: "verified"; commit: string; proof_hash: string }
+  | { kind: "live"; commit: string; proof_hash: string; deploy_event: number }
+  | { kind: "unverified_live_drift"; deploy_event: number; reason: string };
+
+export interface SingleTruthCounts {
+  undefined: number;
+  unproven: number;
+  verified: number;
+  live: number;
+  unverified_live_drift: number;
+}
+
 /** Where a capability sits in the work, apart from how far its evidence got
  * (`FeatureState`): a task in flight, verified and clear, or still wanting
  * verification or work. */
@@ -67,6 +98,8 @@ export interface FeatureMissionGraph {
   chain_verified_count?: number;
   chain_pending_count?: number;
   root_proof_hash?: string | null;
+  single_truth_counts: SingleTruthCounts;
+  single_truth_root_proof_hash: string | null;
 }
 
 export interface FeatureChainLeafProof {
@@ -129,6 +162,39 @@ export const STATE_INFO: Record<FeatureState, StateInfo> = {
     blurb: "A successful deploy finished after the newest landing",
     badge: "bg-ok-tint text-success ring-success/40",
     dot: "bg-success",
+  },
+};
+
+export const TRUTH_INFO: Record<FeatureTruthKind, StateInfo> = {
+  undefined: {
+    label: "Undefined",
+    blurb: "No verification specification declared in the feature registry",
+    badge: "bg-idle-tint text-muted-foreground ring-surface-border",
+    dot: "bg-idle-mark",
+  },
+  unproven: {
+    label: "Unproven",
+    blurb: "Verification spec exists, but lacks a cryptographically verified chain or proven dependencies",
+    badge: "bg-wait-tint text-warning ring-warning/30",
+    dot: "bg-wait-mark",
+  },
+  verified: {
+    label: "Verified",
+    blurb: "Candidate commit and all production dependencies pass cryptographic chain verification",
+    badge: "bg-info-tint text-info ring-info/30",
+    dot: "bg-info",
+  },
+  live: {
+    label: "Live",
+    blurb: "Cryptographically verified commit matches the live production deploy anchor",
+    badge: "bg-ok-tint text-success ring-success/40",
+    dot: "bg-ok-mark",
+  },
+  unverified_live_drift: {
+    label: "Unverified drift",
+    blurb: "Live deployment claims this feature without a cryptographic verification proof",
+    badge: "bg-fail-tint text-destructive ring-destructive/35",
+    dot: "bg-fail-mark",
   },
 };
 
@@ -297,6 +363,7 @@ export interface Feature {
   evidence: FeatureEvidence;
   chain_verified?: boolean;
   chain_proof?: FeatureChainProof | null;
+  single_truth: FeatureTruth;
 }
 
 export interface FeatureMapping {
@@ -426,7 +493,47 @@ function normalizeRelation(value: unknown): FeatureRelation | null {
   };
 }
 
-function normalizeMissionGraph(value: unknown): FeatureMissionGraph {
+export function emptySingleTruthCounts(): SingleTruthCounts {
+  return {
+    undefined: 0,
+    unproven: 0,
+    verified: 0,
+    live: 0,
+    unverified_live_drift: 0,
+  };
+}
+
+export function countSingleTruth(
+  features: ReadonlyArray<Pick<Feature, "single_truth">>,
+): SingleTruthCounts {
+  const result = emptySingleTruthCounts();
+  for (const feature of features) {
+    result[feature.single_truth.kind] += 1;
+  }
+  return result;
+}
+
+function normalizeSingleTruthCounts(
+  rawCounts: unknown,
+  features: ReadonlyArray<Pick<Feature, "single_truth">>,
+): SingleTruthCounts {
+  if (rawCounts !== null && rawCounts !== undefined && typeof rawCounts === "object") {
+    const raw = object(rawCounts);
+    return {
+      undefined: number(raw.undefined),
+      unproven: number(raw.unproven),
+      verified: number(raw.verified),
+      live: number(raw.live),
+      unverified_live_drift: number(raw.unverified_live_drift),
+    };
+  }
+  return countSingleTruth(features);
+}
+
+function normalizeMissionGraph(
+  value: unknown,
+  features: ReadonlyArray<Pick<Feature, "single_truth">> = [],
+): FeatureMissionGraph {
   const raw = object(value);
   const sharedRaw = object(raw.shared_files);
   const shared_files: Record<string, string[]> = {};
@@ -454,6 +561,8 @@ function normalizeMissionGraph(value: unknown): FeatureMissionGraph {
     ...(raw.root_proof_hash !== undefined
       ? { root_proof_hash: optionalText(raw.root_proof_hash) }
       : {}),
+    single_truth_counts: normalizeSingleTruthCounts(raw.single_truth_counts, features),
+    single_truth_root_proof_hash: optionalText(raw.single_truth_root_proof_hash),
   };
 }
 
@@ -654,10 +763,116 @@ function normalizeI18n(value: unknown): FeatureMapI18n | null {
   };
 }
 
-function normalizeFeature(value: unknown): Feature {
+interface LegacyTruthFallbackCtx {
+  live: boolean;
+  implemented: boolean;
+  verified: boolean;
+  state: FeatureState;
+  chainProof: FeatureChainProof | null;
+  evidenceDeploy: FeatureDeploy | null;
+  liveAnchor: FeatureDeploy | null;
+}
+
+function normalizeSingleTruth(
+  rawTruth: unknown,
+  fallback: LegacyTruthFallbackCtx,
+): FeatureTruth {
+  if (rawTruth !== null && rawTruth !== undefined && typeof rawTruth === "object") {
+    const raw = object(rawTruth);
+    switch (raw.kind) {
+      case "undefined":
+        return { kind: "undefined" };
+      case "unproven": {
+        const missing_children = strings(raw.missing_children);
+        const unverified_dependencies = strings(raw.unverified_dependencies);
+        return {
+          kind: "unproven",
+          reason: text(raw.reason, "unproven"),
+          ...(missing_children.length > 0 ? { missing_children } : {}),
+          ...(unverified_dependencies.length > 0 ? { unverified_dependencies } : {}),
+        };
+      }
+      case "verified": {
+        const commit = optionalText(raw.commit);
+        const proof_hash = optionalText(raw.proof_hash);
+        if (commit && proof_hash) {
+          return { kind: "verified", commit, proof_hash };
+        }
+        return {
+          kind: "unproven",
+          reason: "malformed verified single_truth payload (missing commit or proof_hash)",
+        };
+      }
+      case "live": {
+        const commit = optionalText(raw.commit);
+        const proof_hash = optionalText(raw.proof_hash);
+        const deploy_event = number(raw.deploy_event);
+        if (commit && proof_hash) {
+          return { kind: "live", commit, proof_hash, deploy_event };
+        }
+        return {
+          kind: "unverified_live_drift",
+          deploy_event,
+          reason: "malformed live single_truth payload (missing commit or proof_hash)",
+        };
+      }
+      case "unverified_live_drift":
+        return {
+          kind: "unverified_live_drift",
+          deploy_event: number(raw.deploy_event),
+          reason: text(raw.reason, "live deployment lacks cryptographic verification proof"),
+        };
+      default:
+        break;
+    }
+  }
+
+  // Pure deterministic fallback ONLY when talking to an older backend lacking `single_truth`.
+  // Never promote an unverified deploy to cryptographic `live`.
+  if (fallback.live) {
+    return {
+      kind: "unverified_live_drift",
+      deploy_event: fallback.evidenceDeploy?.event ?? fallback.liveAnchor?.event ?? 0,
+      reason: "legacy feature reports live=true without cryptographic single_truth proof",
+    };
+  }
+  if (fallback.chainProof !== null) {
+    const missing = fallback.chainProof.missing_children;
+    const deps = fallback.chainProof.unverified_dependencies;
+    return {
+      kind: "unproven",
+      reason: fallback.chainProof.reason ?? "legacy payload lacks cryptographic single_truth proof",
+      ...(missing.length > 0 ? { missing_children: missing } : {}),
+      ...(deps.length > 0 ? { unverified_dependencies: deps } : {}),
+    };
+  }
+  if (fallback.implemented || fallback.verified || fallback.state !== "planned") {
+    return {
+      kind: "unproven",
+      reason: "legacy payload lacks cryptographic single_truth proof",
+    };
+  }
+  return { kind: "undefined" };
+}
+
+function normalizeFeature(value: unknown, liveAnchor: FeatureDeploy | null = null): Feature {
   const raw = object(value);
   const evidence = object(raw.evidence);
   const state = stateOf(raw.state);
+  const implemented = bool(raw.implemented);
+  const verified = bool(raw.verified);
+  const live = bool(raw.live);
+  const evidenceDeploy = normalizeDeploy(evidence.deploy);
+  const chainProof = raw.chain_proof !== undefined ? normalizeChainProof(raw.chain_proof) : null;
+  const single_truth = normalizeSingleTruth(raw.single_truth, {
+    live,
+    implemented,
+    verified,
+    state,
+    chainProof,
+    evidenceDeploy,
+    liveAnchor,
+  });
   return {
     id: text(raw.id),
     title: text(raw.title, "Untitled capability"),
@@ -674,9 +889,9 @@ function normalizeFeature(value: unknown): Feature {
     state,
     iteration: iterationOf(raw.iteration),
     // The server's booleans, not the state's: live does not imply verified.
-    implemented: bool(raw.implemented),
-    verified: bool(raw.verified),
-    live: bool(raw.live),
+    implemented,
+    verified,
+    live,
     complete: bool(raw.complete),
     objectives: numbers(raw.objectives),
     objective_rows: list(raw.objective_rows).map(normalizeObjective),
@@ -691,20 +906,22 @@ function normalizeFeature(value: unknown): Feature {
       tasks: list(evidence.tasks).map(normalizeTask),
       landings: list(evidence.landings).map(normalizeLanding),
       verifications: list(evidence.verifications).map(normalizeVerification),
-      deploy: normalizeDeploy(evidence.deploy),
+      deploy: evidenceDeploy,
       last_deploy: normalizeDeploy(evidence.last_deploy),
       newest_landing_at_ms: optionalNumber(evidence.newest_landing_at_ms),
     },
     ...(raw.chain_verified !== undefined ? { chain_verified: bool(raw.chain_verified) } : {}),
-    ...(raw.chain_proof !== undefined ? { chain_proof: normalizeChainProof(raw.chain_proof) } : {}),
+    ...(raw.chain_proof !== undefined ? { chain_proof: chainProof } : {}),
+    single_truth,
   };
 }
 
-function normalizeMission(value: unknown): FeatureMission {
+function normalizeMission(value: unknown, liveAnchor: FeatureDeploy | null = null): FeatureMission {
   const raw = object(value);
   const mapping = object(raw.mapping);
   const counts = object(raw.counts);
   const resident = raw.resident === null || raw.resident === undefined ? null : object(raw.resident);
+  const features = list(raw.features).map((feature) => normalizeFeature(feature, liveAnchor));
   return {
     id: number(raw.id),
     text: text(raw.text),
@@ -745,20 +962,21 @@ function normalizeMission(value: unknown): FeatureMission {
       unowned: number(counts.unowned),
       complete: number(counts.complete),
     },
-    graph: normalizeMissionGraph(raw.graph),
-    features: list(raw.features).map(normalizeFeature),
+    graph: normalizeMissionGraph(raw.graph, features),
+    features,
     unmapped: list(raw.unmapped).map(normalizeObjective),
   };
 }
 
 export function normalizeFeatureMap(value: unknown): FeatureMap {
   const raw = object(value);
+  const live_anchor = normalizeDeploy(raw.live_anchor);
   return {
     generated_at_ms: number(raw.generated_at_ms),
     deploy: normalizeDeploy(raw.deploy),
-    live_anchor: normalizeDeploy(raw.live_anchor),
+    live_anchor,
     server_build_head: optionalText(raw.server_build_head),
-    missions: list(raw.missions).map(normalizeMission),
+    missions: list(raw.missions).map((mission) => normalizeMission(mission, live_anchor)),
     i18n: normalizeI18n(raw.i18n),
   };
 }
@@ -897,6 +1115,70 @@ export function groupByState(features: Feature[]): Array<{
     state,
     info: STATE_INFO[state],
     features: features.filter((feature) => feature.state === state),
+  }));
+}
+
+const TRUTH_ZH: Record<FeatureTruthKind, { label: string; blurb: string }> = {
+  undefined: {
+    label: "未定义",
+    blurb: "能力注册表中尚未声明原子验证规约",
+  },
+  unproven: {
+    label: "待证明",
+    blurb: "已声明验证规约，但尚无密码学验链证明或依赖未闭环",
+  },
+  verified: {
+    label: "已验证",
+    blurb: "候选提交及全部生产依赖均已通过密码学链式验证",
+  },
+  live: {
+    label: "已上线",
+    blurb: "密码学已验提交与当前生产部署锚点一致",
+  },
+  unverified_live_drift: {
+    label: "未验漂移",
+    blurb: "线上运行态声称已上线，但缺少密码学验证证明",
+  },
+};
+
+export function featureTruthLabel(kind: FeatureTruthKind, locale: FeatureLocale): string {
+  return locale === "zh" ? TRUTH_ZH[kind].label : TRUTH_INFO[kind].label;
+}
+
+export function featureTruthBlurb(kind: FeatureTruthKind, locale: FeatureLocale): string {
+  return locale === "zh" ? TRUTH_ZH[kind].blurb : TRUTH_INFO[kind].blurb;
+}
+
+export function featureTruthDetail(truth: FeatureTruth, locale: FeatureLocale): string {
+  switch (truth.kind) {
+    case "undefined":
+      return locale === "zh" ? "未声明验证规约" : "No verification spec";
+    case "unproven":
+      return truth.reason;
+    case "verified":
+      return locale === "zh"
+        ? `提交 ${truth.commit.slice(0, 8)} · 证明 ${truth.proof_hash.slice(0, 15)}…`
+        : `commit ${truth.commit.slice(0, 8)} · proof ${truth.proof_hash.slice(0, 15)}…`;
+    case "live":
+      return locale === "zh"
+        ? `提交 ${truth.commit.slice(0, 8)} · 部署 #${truth.deploy_event} · 证明 ${truth.proof_hash.slice(0, 15)}…`
+        : `commit ${truth.commit.slice(0, 8)} · deploy #${truth.deploy_event} · proof ${truth.proof_hash.slice(0, 15)}…`;
+    case "unverified_live_drift":
+      return locale === "zh"
+        ? `未验线上漂移${truth.deploy_event > 0 ? `（部署 #${truth.deploy_event}）` : ""}：${truth.reason}`
+        : `unverified live drift${truth.deploy_event > 0 ? ` (deploy #${truth.deploy_event})` : ""}: ${truth.reason}`;
+  }
+}
+
+export function groupByTruth(features: Feature[]): Array<{
+  kind: FeatureTruthKind;
+  info: StateInfo;
+  features: Feature[];
+}> {
+  return FEATURE_TRUTH_KINDS.map((kind) => ({
+    kind,
+    info: TRUTH_INFO[kind],
+    features: features.filter((feature) => feature.single_truth.kind === kind),
   }));
 }
 

@@ -2125,7 +2125,7 @@ test("Round 2 acceptance: FeatureMindMap renders HTML RelationPill above cards, 
   const relationArcSrc = mindMapSrc.slice(arcStart, pillFnStart);
   assert.doesNotMatch(relationArcSrc, /<rect\b|<text\b/, "RelationArc must not render SVG <rect>/<text> pills behind cards");
 
-  const pillFnEnd = mindMapSrc.indexOf("function StateMiniBar(", pillFnStart);
+  const pillFnEnd = mindMapSrc.indexOf("function TruthMiniBar(", pillFnStart);
   assert.ok(pillFnEnd > pillFnStart);
   const relationPillSrc = mindMapSrc.slice(pillFnStart, pillFnEnd);
   assert.match(relationPillSrc, /data-mindmap-relation-pill=\{edge\.id\}/);
@@ -2154,4 +2154,59 @@ test("Issue #551: FeatureMapView anchors view-mode buttons via PageHeader leadin
     /<PageHeader[\s\S]*?leading=\{[\s\S]*?aria-label=\{tr\(locale, "能力地图视图模式", "Feature map view mode"\)\}/,
     "FeatureMapView passes view-mode controls through PageHeader leading prop",
   );
+});
+
+test("MindMapTreeNode truthCounts rolls up all 5 FeatureTruth variants without counting unverified_live_drift as live", () => {
+  const mission = makeMission([
+    { id: "dom", kind: "domain", parent: null, single_truth: { kind: "undefined" } },
+    {
+      id: "c-live",
+      parent: "dom",
+      single_truth: {
+        kind: "live",
+        commit: "a".repeat(40),
+        proof_hash: "sha256:" + "1".repeat(64),
+        deploy_event: 5,
+      },
+    },
+    {
+      id: "c-verified",
+      parent: "dom",
+      single_truth: {
+        kind: "verified",
+        commit: "b".repeat(40),
+        proof_hash: "sha256:" + "2".repeat(64),
+      },
+    },
+    {
+      id: "c-unproven",
+      parent: "dom",
+      single_truth: { kind: "unproven", reason: "missing chain" },
+    },
+    {
+      id: "c-drift",
+      parent: "dom",
+      live: true,
+      single_truth: {
+        kind: "unverified_live_drift",
+        deploy_event: 4,
+        reason: "live without proof",
+      },
+    },
+  ]);
+  const tree = buildFeatureMindMapTree(mission);
+  assert.deepEqual(tree.nodes["dom"].truthCounts, {
+    undefined: 1,
+    unproven: 1,
+    verified: 1,
+    live: 1,
+    unverified_live_drift: 1,
+  });
+  assert.deepEqual(tree.nodes[tree.rootId].truthCounts, {
+    undefined: 1,
+    unproven: 1,
+    verified: 1,
+    live: 1,
+    unverified_live_drift: 1,
+  });
 });
