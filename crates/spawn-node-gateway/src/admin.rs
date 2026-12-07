@@ -1422,10 +1422,25 @@ fn rpc_timeout(command: &BridgeRpcCommand) -> Duration {
     Duration::from_millis(wait_ms.min(120_000)).saturating_add(Duration::from_secs(5))
 }
 
+/// Connection deadlines for the loopback-only admin bridge.
+///
+/// Artifacts (baseline bundles and controller packs, up to tens of MiB) travel over
+/// slow international SSH tunnels (~80-120 KiB/s in evening congestion), where the
+/// public gateway's 256 KiB/s body rate floor causes false `400 short_body` aborts.
+/// Per-read stall detection (`http::READ_TIMEOUT = 15s`) still cuts stalled sockets.
+pub const ADMIN_TIMEOUTS: http::Timeouts = http::Timeouts {
+    idle: Duration::from_secs(65),
+    head: Duration::from_secs(10),
+    body_base: Duration::from_mins(1),
+    body_min_rate: 32 * 1024,
+    drain_bytes: 4 * 1024 * 1024,
+    drain_time: Duration::from_secs(2),
+};
+
 /// Serve the bridge on `listener`, which must be bound to a loopback
 /// address (refused otherwise, whatever the configuration said).
 pub fn spawn(listener: TcpListener, admin: &Arc<Admin>) -> io::Result<http::Server> {
-    spawn_with(listener, admin, http::Timeouts::default())
+    spawn_with(listener, admin, ADMIN_TIMEOUTS)
 }
 
 /// [`spawn`] with other connection deadlines.
@@ -1884,5 +1899,12 @@ mod tests {
         s3_srv.join().unwrap();
         assert!(server.drain(Duration::from_secs(2)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admin_timeouts_allow_slow_uplink_artifact_uploads() {
+        assert_eq!(ADMIN_TIMEOUTS.body_min_rate, 32 * 1024);
+        assert!(ADMIN_TIMEOUTS.body(6_780_766) >= Duration::from_secs(260));
+        assert!(ADMIN_TIMEOUTS.body(50 * 1024 * 1024) >= Duration::from_secs(1600));
     }
 }

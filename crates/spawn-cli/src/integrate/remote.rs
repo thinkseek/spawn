@@ -646,6 +646,8 @@ pub(super) fn page_problem(
 const ADMIN_CONNECT: Duration = Duration::from_secs(10);
 /// How long one read or write on the admin bridge may wait without a byte.
 const ADMIN_IO: Duration = Duration::from_mins(2);
+/// Minimum upload throughput assumed for the client-side admin bridge deadline.
+const ADMIN_PUBLISH_MIN_BYTES_PER_SEC: u64 = 32 * 1024;
 /// Proactive client-side idle age limit for pooled keep-alive sockets (below
 /// `spawn-node-gateway`'s 65 s idle close in `http.rs` so stale sockets are
 /// rotated cleanly before the server closes them).
@@ -1565,9 +1567,14 @@ impl AdminBridge {
         }
     }
 
+    /// Client-side per-attempt deadline budget for publishing an artifact of `size` bytes.
+    pub(super) fn publish_budget(size: u64) -> Duration {
+        ADMIN_IO + Duration::from_secs(size / ADMIN_PUBLISH_MIN_BYTES_PER_SEC)
+    }
+
     /// `file` as the artifact `published`: skipped when the gateway holds
     /// it whole already (a cache hit), uploaded otherwise; each try gets a
-    /// deadline of its size at 1 MiB/s at the least. A `400 short_body`
+    /// deadline of its size at 32 KiB/s at the least. A `400 short_body`
     /// (the body ended short of Content-Length on a cut tunnel/reset or at
     /// the bridge's body deadline) is retried on a fresh connection up to
     /// [`ADMIN_PUBLISH_TRIES`] times: the PUT is content-addressed and
@@ -1589,8 +1596,7 @@ impl AdminBridge {
             }
             // A fresh absolute budget per try: a slow or cut first
             // connection must not starve the retry's stream.
-            let deadline =
-                Instant::now() + ADMIN_IO + Duration::from_secs(published.size / (1024 * 1024));
+            let deadline = Instant::now() + Self::publish_budget(published.size);
             if self
                 .head_artifact_while(&published.digest, deadline, stopped)
                 .map_err(|fault| fault.to_string())?
@@ -7062,6 +7068,17 @@ pub(super) mod tests {
                 String::from_utf8_lossy(body)
             );
         }
+    }
+
+    #[test]
+    fn publish_budget_covers_slow_uplink_uploads() {
+        assert_eq!(
+            AdminBridge::publish_budget(6_780_766),
+            ADMIN_IO + Duration::from_secs(6_780_766 / (32 * 1024))
+        );
+        assert!(
+            AdminBridge::publish_budget(50 * 1024 * 1024) >= ADMIN_IO + Duration::from_secs(1600)
+        );
     }
 
     pub(in crate::integrate) fn job_inputs() -> Value {
