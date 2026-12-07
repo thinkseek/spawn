@@ -1319,6 +1319,73 @@ impl<'de> Deserialize<'de> for Red {
 struct SourceRedEpisode {
     scenario: String,
     main: String,
+    #[serde(default)]
+    since_ms: i64,
+    #[serde(default)]
+    red_ms: i64,
+}
+
+/// Which scenario, if any, must be passed as `SPAWN_GATE_BASE_CHECK` for this
+/// judging and credited with `source.main_green` when `base_check` succeeds.
+///
+/// A matching-main probe (`probe == true`) keeps the exact #373 contract: it
+/// never receives `SPAWN_GATE_BASE_CHECK` and only uses `mission.red` to
+/// recognize a passing `base_check`. Otherwise, when `mission.red` is absent
+/// because `m.baseline` already moved past an older-main red episode, fall
+/// back to the source-wide red ledger (`SOURCE_REDS_FOR_SOURCE`) and pick the
+/// newest present `check-*.sh` episode whose `main` differs from `main`.
+fn base_check_target_for_judging(
+    store: &PostgresStore,
+    mission: &Mission,
+    source: &str,
+    main: &str,
+    scenarios: &Path,
+    probe: bool,
+) -> Option<String> {
+    if probe {
+        return mission.red.as_ref().map(|red| red.scenario.clone());
+    }
+    if let Some(red) = &mission.red {
+        return Some(red.scenario.clone());
+    }
+    let reds_value = match store.source_reds_for_source(source) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!(
+                "integrate: mission {}: read source reds for {source} base check: {error}",
+                mission.id
+            );
+            return None;
+        }
+    };
+    let mut episodes: Vec<SourceRedEpisode> = match serde_json::from_value(reds_value) {
+        Ok(episodes) => episodes,
+        Err(error) => {
+            eprintln!(
+                "integrate: mission {}: parse source reds for {source} base check: {error}",
+                mission.id
+            );
+            return None;
+        }
+    };
+    episodes.retain(|ep| {
+        ep.main != main
+            && gate::is_check_name(&ep.scenario)
+            && scenarios.join(&ep.scenario).is_file()
+    });
+    episodes.sort_by(|a, b| {
+        (
+            std::cmp::Reverse(a.red_ms),
+            std::cmp::Reverse(a.since_ms),
+            a.scenario.as_str(),
+        )
+            .cmp(&(
+                std::cmp::Reverse(b.red_ms),
+                std::cmp::Reverse(b.since_ms),
+                b.scenario.as_str(),
+            ))
+    });
+    episodes.into_iter().next().map(|ep| ep.scenario)
 }
 
 /// One of its tasks the integrator may act on.
@@ -7374,13 +7441,15 @@ impl Judge {
         // run as the BASE_CHECK confirmation: green writes `base_check` and
         // clears the row (`source.main_green`), still red folds a new
         // `source.main_red` forward.
+        let base_check_target =
+            base_check_target_for_judging(store, mission, source, main, scenarios, probe);
         gate_env.retain(|(name, _)| {
             name != "SPAWN_GATE_BASE_CHECK" && name != "SPAWN_GATE_RED_UNSOLVED"
         });
         if probe {
             gate_env.push(("SPAWN_GATE_RED_UNSOLVED".to_string(), "1".to_string()));
-        } else if let Some(red) = &mission.red {
-            gate_env.push(("SPAWN_GATE_BASE_CHECK".to_string(), red.scenario.clone()));
+        } else if let Some(scenario) = &base_check_target {
+            gate_env.push(("SPAWN_GATE_BASE_CHECK".to_string(), scenario.clone()));
         }
         let gate_path = pinned(&resolve_gate_script(&self.gate, scenarios));
         // The head's re-judgings ([`rejection`]) run on an older base, where
@@ -7536,8 +7605,9 @@ impl Judge {
         // after (a verdict, a host fault on another check, no room, an
         // abort). Recorded first, so a red the same gate found on another
         // check is the source's next red, not undone by this green.
-        if let (Some(red), Some(passed)) = (&mission.red, base_check.as_deref())
-            && passed == red.scenario
+        if let (Some(expected), Some(passed)) =
+            (base_check_target.as_deref(), base_check.as_deref())
+            && passed == expected
         {
             match store.integrator_record(&json!({
                 "type": "source.main_green", "source": source, "main": main,

@@ -14661,6 +14661,116 @@ fn an_old_main_red_episode_with_a_deleted_check_is_retired_after_main_advances()
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// When main advances past an old red episode whose `check-*.sh` file still
+/// exists, `GATED`'s baseline-filtered `mission.red` is `None`. Judging a
+/// task on the new main must still fall back to the source-wide red ledger,
+/// pass `SPAWN_GATE_BASE_CHECK` without `SPAWN_GATE_RED_UNSOLVED`, record
+/// `source.main_green` on the new main, clear the episode and probe ledgers,
+/// and reconcile the `source_main_red` alert to `cleared`.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn an_old_main_red_episode_with_present_check_runs_base_check_and_clears_after_main_advances() {
+    let base = std::env::temp_dir().join(format!(
+        "spawn-db-old-main-base-check-{}",
+        std::process::id()
+    ));
+    let runs = base.join("runs");
+    let runs_path = runs.display();
+    let gate = format!(
+        "echo \"base_check=${{SPAWN_GATE_BASE_CHECK-}} red_unsolved=${{SPAWN_GATE_RED_UNSOLVED-}}\" >>'{runs_path}'\n\
+         printf '{{\"verdict\":\"accepted\",\"base_check\":\"check-tests.sh\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n"
+    );
+    let (world_base, source, scenarios, integrator) = world("old-main-base-check", &gate);
+    assert_eq!(world_base, base);
+
+    let main_old = source_main(&source);
+    std::fs::write(scenarios.join("check-tests.sh"), "#!/bin/sh\n").expect("the present check");
+
+    let db = Db::new("old_main_base_check");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db
+        .store
+        .task_assign(mission, "ephemeral", "worker-old-base", "brief", "default")
+        .expect("assign a task");
+    seed_red_episode_on_main(
+        &db,
+        &source,
+        mission,
+        task,
+        "check-tests.sh",
+        &main_old,
+        &"e2".repeat(20),
+    );
+    assert_eq!(red_table_count(&db), 1);
+    assert_eq!(probe_table_count(&db), 1);
+
+    let main_new = main_moves(&base, &source, "old-base-advance");
+    let mut admin = db.admin();
+    admin
+        .execute(
+            "update mission_missions set baseline = $1 where id = $2",
+            &[&main_new, &mission],
+        )
+        .expect("move the mission baseline to the new main");
+    assert!(
+        gated(&db, mission).red.is_none(),
+        "the old-main episode is outside the GATED baseline projection"
+    );
+
+    let mut monitor = retire_test_monitor();
+    monitor
+        .check(&db.store)
+        .expect("the first monitor check fires");
+    let open = source_main_red_alerts(&db);
+    assert_eq!(open.len(), 1, "one open source_main_red alert: {open:?}");
+    assert_eq!(open[0]["state"], "open");
+
+    let agent = db.mission(mission)["tasks"][0]["agent_id"]
+        .as_str()
+        .expect("the task's agent")
+        .to_string();
+    push_work(&base, &source, &agent, "work.txt");
+    db.store.task_delivered(task, 1).expect("delivered");
+    assert!(
+        db.store.task_reported(task, "done").expect("reported"),
+        "report task"
+    );
+
+    integrator
+        .pass_on(&db.store)
+        .expect("the base-check judging pass");
+    integrator.settle();
+
+    let recorded_runs: Vec<String> = std::fs::read_to_string(&runs)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        recorded_runs,
+        ["base_check=check-tests.sh red_unsolved="],
+        "stale old-main episode must trigger SPAWN_GATE_BASE_CHECK without RED_UNSOLVED"
+    );
+
+    let greens = control_records(&db, "source.main_green");
+    assert_eq!(greens.len(), 1, "exactly one green record: {greens:?}");
+    assert_eq!(greens[0]["scenario"], json!("check-tests.sh"));
+    assert_eq!(greens[0]["main"], json!(main_new));
+    assert_eq!(greens[0]["red_main"], json!(main_old));
+
+    assert_eq!(red_table_count(&db), 0, "the episode row is cleared");
+    assert_eq!(probe_table_count(&db), 0, "the probe ledger is reaped");
+
+    monitor
+        .check(&db.store)
+        .expect("the second monitor check reconciles");
+    let after = source_main_red_alerts(&db);
+    assert_eq!(after.len(), 1, "the alert row is reconciled: {after:?}");
+    assert_eq!(after[0]["state"], "cleared", "the old-main alert clears");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Issue #523: on the same main two episodes coexist. The GATED
 /// representative is the newer-tie `check-keep.sh`, whose file is present;
 /// `check-old.sh` was deleted and is shadowed as the representative. The
