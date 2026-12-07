@@ -2424,72 +2424,20 @@ pub fn find_test_env_in_production(path: &RepoPath, content: &str) -> Option<Str
 }
 
 fn is_test_only_path(path: &RepoPath) -> bool {
-    let raw = path.as_str();
-    if raw == "rsi/scenarios" || raw.starts_with("rsi/scenarios/") {
-        return true;
-    }
-    let ext_is_rs = std::path::Path::new(raw)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
-    if ext_is_rs && raw.split('/').any(|component| component == "src") {
-        return false;
-    }
-    let mut file = "";
-    for component in raw.split('/') {
-        file = component;
-        if matches!(component, "tests" | "testdata" | "test") {
-            return true;
-        }
-    }
-    file.ends_with(".test.ts")
-        || file.ends_with(".test.tsx")
-        || file.ends_with(".spec.ts")
-        || (file.starts_with("test-")
-            && std::path::Path::new(file)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("sh")))
+    crate::path_role::classify_path(path.as_str()).is_exempt_from_adr013_scan()
 }
 
 /// Whether `path` is a non-executable documentation path exempt from production
 /// `touched_production_sources` snapshot requirements in [`verify_chain`].
 pub fn is_documentation_path(path: &RepoPath) -> bool {
-    std::path::Path::new(path.as_str())
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "md" | "markdown" | "txt" | "rst" | "adoc"
-            )
-        })
+    crate::path_role::classify_path(path.as_str()).is_documentation()
 }
 
 /// Whether `path` is a known non-UTF-8 binary asset exempt from UTF-8
 /// `touched_production_sources` snapshots (still hash-verified in Merkle diffs
 /// and scope-checked against contract leases).
 pub fn is_pure_binary_asset(path: &RepoPath) -> bool {
-    let Some(ext) = std::path::Path::new(path.as_str())
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-    else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "ico"
-            | "bmp"
-            | "woff"
-            | "woff2"
-            | "ttf"
-            | "otf"
-            | "eot"
-            | "pdf"
-    )
+    crate::path_role::classify_path(path.as_str()).is_binary_asset()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -781,6 +781,7 @@
         "crates/spawn-core/src/node_proto/spec.rs",
         "crates/spawn-core/src/node_proto/target.rs",
         "crates/spawn-core/src/observation.rs",
+        "crates/spawn-core/src/path_role.rs",
         "crates/spawn-core/src/port.rs",
         "crates/spawn-core/src/redact.rs",
         "crates/spawn-core/src/screen.rs",
@@ -5405,6 +5406,10 @@
         {
           "kind": "depends_on",
           "target": "cap-web-shell-design-system"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-bridge-events"
         }
       ],
       "provenance": {

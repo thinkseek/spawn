@@ -13,12 +13,12 @@ use std::time::Duration;
 use postgres::Client;
 use serde_json::json;
 use spawn_core::coord::LeaseMode::{Exclusive, Shared};
-use spawn_core::coord::{FileLockLease, TaskContract};
+use spawn_core::coord::{Canonical, FileLockLease, Sha256, TaskContract};
 use spawn_core::port::StoreError;
 use spawn_postgres::{DeliveryFence, PostgresStore, RemoteJobKind, RemoteJobSpec};
 
 mod common;
-use common::coord::{contract, contract_on, lease, refusal, text};
+use common::coord::{contract, contract_on, lease, refusal, sealed, text};
 use common::{admin, store};
 
 /// The source every contract here is on, unless a case names another:
@@ -452,5 +452,193 @@ fn a_task_sent_back_from_a_remote_node_takes_a_contract() {
             .task_contract_held(remote)
             .expect("its contract")
             .is_some()
+    );
+}
+
+fn setup_held_landing_task(store: &PostgresStore, m: i64, task_a: i64, lease_path: &str) -> i64 {
+    let c_a = contract(task_a, m, SOURCE, 1, &[lease(lease_path, Exclusive)]);
+    store
+        .task_contract(&c_a)
+        .expect("task_a acquires exclusive lease");
+
+    store.task_delivered(task_a, 1).expect("delivered");
+    let h_a = sealed(task_a, &c_a);
+    assert!(store.task_reported_handoff(&h_a).expect("sealed report"));
+    let h_a_digest = h_a.digest().expect("handoff digest").to_string();
+    let verifier_digest = Sha256::of(b"gate-bin").to_string();
+    let main_commit = "1".repeat(40);
+    store
+        .integrator_record(&json!({
+            "type": "task.gated",
+            "id": task_a,
+            "revision": 0,
+            "verdict": "accepted",
+            "base": main_commit,
+            "candidate": "c1",
+            "verifier": "gate-node-1",
+            "verifier_digest": verifier_digest,
+            "handoff_digest": h_a_digest,
+            "handoff_commit": h_a.commit.as_str(),
+            "attestation_signature": "A".repeat(86),
+        }))
+        .expect("accepted into landing");
+
+    let lock = store.source_hold_lock(SOURCE).expect("hold lock");
+    let held = store
+        .source_hold(SOURCE, &main_commit, 60, Some("pause landings"))
+        .expect("source hold");
+    drop(lock);
+    let hold_id = held["hold"].as_i64().expect("hold id");
+    assert!(
+        store
+            .task_held(task_a, hold_id, SOURCE)
+            .expect("task held")
+            .is_some()
+    );
+    hold_id
+}
+
+fn assert_task_state_and_held(
+    client: &mut Client,
+    task: i64,
+    expected_state: &str,
+    expected_held_by: Option<i64>,
+) {
+    let (state, held_by): (String, Option<i64>) = client
+        .query_one(
+            "select state, held_by from mission_tasks where id = $1",
+            &[&task],
+        )
+        .map(|r| (r.get(0), r.get(1)))
+        .expect("task row");
+    assert_eq!(state, expected_state);
+    assert_eq!(held_by, expected_held_by);
+}
+
+fn mission_gate_aborts(client: &mut Client, m: i64) -> i32 {
+    client
+        .query_one(
+            "select gate_aborts from mission_missions where id = $1",
+            &[&m],
+        )
+        .expect("mission gate_aborts")
+        .get(0)
+}
+
+#[test]
+fn aborting_a_held_landing_task_respects_landing_lock_clears_held_by_and_releases_leases() {
+    let (store, schema) = store("coord_abort_landing");
+    let m = mission(&store, "abort landing");
+    store
+        .mission_configure(m, Some("/scenarios"), "gate", None, None)
+        .expect("configure");
+    let [task_a, task_b] = ["landing-a", "landing-b"].map(|brief| task(&store, m, brief));
+    let hold_id = setup_held_landing_task(&store, m, task_a, "src/landing/");
+
+    let mut client = admin(&schema);
+    assert_task_state_and_held(&mut client, task_a, "landing", Some(hold_id));
+
+    assert_eq!(
+        refused(
+            &mut client,
+            &contract(task_b, m, SOURCE, 1, &[lease("src/landing/", Exclusive)]),
+        ),
+        "23P01"
+    );
+    assert_collides(
+        hold(&store, m, task_b, &[lease("src/landing/", Exclusive)]),
+        &task_a.to_string(),
+    );
+
+    // 1. Ordinary task_cancel refuses landing tasks.
+    assert!(
+        store.task_cancel(task_a).is_err(),
+        "ordinary task_cancel refuses landing tasks"
+    );
+    assert_task_state_and_held(&mut client, task_a, "landing", Some(hold_id));
+
+    // Owner-only RBAC check: restricted supervisor login cannot abort landing.
+    let mut supervisor = common::as_login(&schema, "spawn_supervisor");
+    let denied = supervisor
+        .execute(
+            "select spawn_task_abort_landing($1, $2)",
+            &[&task_a, &"nope"],
+        )
+        .expect_err("supervisor may not abort landing");
+    assert_eq!(
+        denied.as_db_error().expect("db error").code().code(),
+        "42501"
+    );
+    drop(supervisor);
+
+    // 2. While another connection holds L1, task_abort_landing fails cleanly
+    // with 55P03 and leaves task_a in 'landing'.
+    client
+        .batch_execute("select pg_advisory_lock(1399957337)")
+        .expect("hold L1 on admin connection");
+    let busy = store
+        .task_abort_landing(task_a, Some("verify_chain refused"))
+        .expect_err("abort must refuse while L1 is held");
+    let busy_msg = busy.to_string();
+    assert!(
+        busy_msg.contains("55P03"),
+        "expected 55P03, got: {busy_msg}"
+    );
+    assert!(
+        busy_msg.contains("landing push is in flight"),
+        "expected landing push in flight message, got: {busy_msg}"
+    );
+    assert_task_state_and_held(&mut client, task_a, "landing", Some(hold_id));
+
+    // 3. After L1 is released, task_abort_landing cancels task_a cleanly,
+    // clears held_by, releases coord_leases across refold, and keeps gate_aborts == 0.
+    let unlocked: bool = client
+        .query_one("select pg_advisory_unlock(1399957337)", &[])
+        .expect("release L1")
+        .get(0);
+    assert!(unlocked);
+
+    store
+        .task_abort_landing(task_a, Some("verify_chain refused"))
+        .expect("abort held landing task");
+
+    assert_task_state_and_held(&mut client, task_a, "cancelled", None);
+    assert!(leases_of(&schema, task_a).is_empty(), "leases released");
+    assert_eq!(mission_gate_aborts(&mut client, m), 0);
+
+    let cancel_record: serde_json::Value = client
+        .query_one(
+            "select kind -> 'detail' -> 'record'
+               from spawn_events
+              where session_id = 'session_control'
+                and event_name = 'control.recorded'
+                and kind -> 'detail' -> 'record' ->> 'type' = 'task.cancelled'
+                and (kind -> 'detail' -> 'record' ->> 'id')::bigint = $1
+              order by session_seq desc
+              limit 1",
+            &[&task_a],
+        )
+        .expect("task.cancelled record")
+        .get(0);
+    assert_eq!(cancel_record["from_landing"], json!(true));
+    assert_eq!(cancel_record["reason"], json!("verify_chain refused"));
+    assert_eq!(cancel_record["by"], json!("human"));
+
+    client
+        .batch_execute("select spawn_control_refold()")
+        .expect("refold control stream");
+    assert_task_state_and_held(&mut client, task_a, "cancelled", None);
+    assert!(
+        leases_of(&schema, task_a).is_empty(),
+        "leases stay released after refold"
+    );
+    assert_eq!(mission_gate_aborts(&mut client, m), 0);
+
+    // 4. task_b acquires the released exclusive lease cleanly with zero 23P01 collision.
+    hold(&store, m, task_b, &[lease("src/landing/", Exclusive)])
+        .expect("task_b acquires released exclusive lease");
+    assert_eq!(
+        leases_of(&schema, task_b),
+        vec![row("dir", "src/landing", "exclusive")]
     );
 }

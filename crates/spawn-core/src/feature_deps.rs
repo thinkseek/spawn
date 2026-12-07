@@ -856,42 +856,12 @@ pub fn project(graph: &CodeGraph, registry: &FeatureRegistry) -> FeatureGraph {
     project_with(graph, &FeatureIndex::new(registry))
 }
 
-fn is_python_ext(name: &str) -> bool {
-    std::path::Path::new(name)
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("py") || e.eq_ignore_ascii_case("pyi"))
-}
-
 /// Whether `path` belongs to test, bench, or example sources (`tests/`, `test/`,
-/// `__tests__/`, `benches/`, `examples/`, `tests.rs`, `*_test.rs`, `*_tests.rs`,
-/// `*.test.*`, `*.spec.*`, `test_*.py`, `*_test.py`, `*_test.go`).
+/// `__tests__/`, `benches/`, `examples/`, `testdata/`, `tests.rs`, `*_test.rs`,
+/// `*_tests.rs`, `*.test.*`, `*.spec.*`, `test_*.py`, `*_test.py`, `*_test.go`,
+/// `test-*.sh`), as classified by [`crate::path_role::classify_path`].
 pub fn is_test_only_path(path: &str) -> bool {
-    let trimmed = path.trim_start_matches("./");
-    if trimmed
-        .split('/')
-        .any(|seg| matches!(seg, "tests" | "test" | "__tests__" | "benches" | "examples"))
-    {
-        return true;
-    }
-    let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    name == "tests.rs"
-        || name.ends_with("_test.rs")
-        || name.ends_with("_tests.rs")
-        || name.ends_with("_test.py")
-        || (name.starts_with("test_") && is_python_ext(name))
-        || name.ends_with("_test.go")
-        || [
-            ".test.ts",
-            ".test.tsx",
-            ".spec.ts",
-            ".spec.tsx",
-            ".test.js",
-            ".test.jsx",
-            ".spec.js",
-            ".spec.jsx",
-        ]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
+    crate::path_role::classify_path(path).is_excluded_from_prod_dep_graph()
 }
 
 fn is_prod_file(graph: &CodeGraph, path: &str) -> bool {

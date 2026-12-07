@@ -3027,6 +3027,18 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// Abort a task currently in `landing` (owner only): takes the landing
+    /// hold lock (`L1`) non-blocking (`55P03` if a landing push is in flight)
+    /// before `L0` and `L2`, then emits `task.cancelled` (`from_landing: true`),
+    /// clearing `held_by` and releasing its leases without touching `gate_aborts`.
+    pub fn task_abort_landing(&self, task_id: i64, reason: Option<&str>) -> Result<(), StoreError> {
+        self.execute(
+            "select spawn_task_abort_landing($1, $2)",
+            &[&task_id, &reason.map(masked)],
+        )?;
+        Ok(())
+    }
+
     /// Re-issue `task`, a first delivery spent without typing (owner only,
     /// the dispatcher): cancel it naming `attempts` (every attempt of its
     /// delivery, in order, each `{command, key, error}`) and assign it again,

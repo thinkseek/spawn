@@ -65,6 +65,7 @@ fn spec(id: &str, objectives: &[u32]) -> Spec {
                 }),
             })
             .collect(),
+        verification: None,
     }
 }
 

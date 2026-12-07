@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Current schema version for the feature coverage registry and scan reports.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -348,6 +348,41 @@ pub struct FeatureRelation {
     pub note: Option<String>,
 }
 
+/// Closed check specification for a feature node's atomic verification
+/// proposition (`"verification": { "check": ..., "invariants": [...] }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FeatureCheck {
+    /// A gate scenario must pass.
+    Scenario {
+        /// Scenario name or stem (e.g. `"check-features"`).
+        name: String,
+    },
+    /// A named gate check must pass.
+    Check {
+        /// Check identifier (e.g. `"tests"`, `"clippy"`).
+        name: String,
+    },
+    /// A test command must pass.
+    Test {
+        /// Command executed to verify the feature.
+        command: String,
+    },
+    /// Independent reviewer sign-off is required.
+    Review {},
+}
+
+/// Atomic verification proposition attached to a feature node in the registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureVerificationSpec {
+    /// Closed acceptance criterion verifying the feature's behavior.
+    pub check: FeatureCheck,
+    /// Named coordination invariants enforced on candidate tasks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariants: Vec<String>,
+}
+
 /// Provenance evidence attached to a feature node.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeatureProvenance {
@@ -375,10 +410,15 @@ pub struct FeatureProvenance {
     /// Linked design discussion or issue references.
     #[serde(default)]
     pub discussions: Vec<String>,
+    /// Optional atomic verification specification hoisted from the enclosing
+    /// [`FeatureNode`]'s top-level `"verification"` field so existing
+    /// exhaustive struct literals remain intact.
+    #[serde(skip)]
+    pub(crate) verification: Option<FeatureVerificationSpec>,
 }
 
 /// One genuine feature node in the project feature map.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureNode {
     /// Unique kebab-case feature identifier.
     pub id: String,
@@ -387,22 +427,112 @@ pub struct FeatureNode {
     /// Architectural kind of this node.
     pub kind: FeatureKind,
     /// Optional parent feature ID forming the containment hierarchy.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     /// Concise summary of the feature's responsibility.
     pub summary: String,
     /// Optional status note recorded for operators.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_note: Option<String>,
     /// Repository-relative paths or globs owned by this feature.
-    #[serde(default)]
     pub files: Vec<String>,
     /// Directed typed relations from this node to other feature nodes.
-    #[serde(default)]
     pub relations: Vec<FeatureRelation>,
-    /// Provenance metadata supporting this node.
-    #[serde(default)]
+    /// Provenance metadata supporting this node (also holds hoisted `verification`).
     pub provenance: FeatureProvenance,
+}
+
+impl FeatureNode {
+    /// Optional atomic verification specification declared on this feature node.
+    pub const fn verification(&self) -> Option<&FeatureVerificationSpec> {
+        self.provenance.verification.as_ref()
+    }
+
+    /// Attach or replace this feature node's atomic verification specification.
+    #[must_use]
+    pub fn with_verification(
+        mut self,
+        verification: impl Into<Option<FeatureVerificationSpec>>,
+    ) -> Self {
+        self.provenance.verification = verification.into();
+        self
+    }
+
+    /// Set or clear this feature node's atomic verification specification.
+    pub fn set_verification(&mut self, verification: Option<FeatureVerificationSpec>) {
+        self.provenance.verification = verification;
+    }
+}
+
+#[derive(Serialize)]
+struct FeatureNodeRefWire<'a> {
+    id: &'a str,
+    title: &'a str,
+    kind: FeatureKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<&'a str>,
+    summary: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_note: Option<&'a str>,
+    files: &'a [String],
+    relations: &'a [FeatureRelation],
+    provenance: &'a FeatureProvenance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<&'a FeatureVerificationSpec>,
+}
+
+#[derive(Deserialize)]
+struct FeatureNodeOwnedWire {
+    id: String,
+    title: String,
+    kind: FeatureKind,
+    #[serde(default)]
+    parent: Option<String>,
+    summary: String,
+    #[serde(default)]
+    status_note: Option<String>,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    relations: Vec<FeatureRelation>,
+    #[serde(default)]
+    provenance: FeatureProvenance,
+    #[serde(default)]
+    verification: Option<FeatureVerificationSpec>,
+}
+
+impl Serialize for FeatureNode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        FeatureNodeRefWire {
+            id: &self.id,
+            title: &self.title,
+            kind: self.kind,
+            parent: self.parent.as_deref(),
+            summary: &self.summary,
+            status_note: self.status_note.as_deref(),
+            files: &self.files,
+            relations: &self.relations,
+            provenance: &self.provenance,
+            verification: self.provenance.verification.as_ref(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for FeatureNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut wire = FeatureNodeOwnedWire::deserialize(deserializer)?;
+        wire.provenance.verification = wire.verification;
+        Ok(Self {
+            id: wire.id,
+            title: wire.title,
+            kind: wire.kind,
+            parent: wire.parent,
+            summary: wire.summary,
+            status_note: wire.status_note,
+            files: wire.files,
+            relations: wire.relations,
+            provenance: wire.provenance,
+        })
+    }
 }
 
 /// Versioned, JSON-serializable project feature-map registry.
@@ -1668,8 +1798,8 @@ fn find_rename_candidates(
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundaryPolicy, CompiledBoundary, ExclusionRule, glob_matches, match_directory_exclusion,
-        match_exclusion,
+        BoundaryPolicy, CompiledBoundary, ExclusionRule, FeatureCheck, FeatureNode,
+        FeatureVerificationSpec, glob_matches, match_directory_exclusion, match_exclusion,
     };
 
     #[test]
@@ -1784,5 +1914,78 @@ mod tests {
                 "match_directory_exclusion parity failed for {path}"
             );
         }
+    }
+
+    #[test]
+    fn verification_spec_roundtrip_hoisting_and_unknown_field_rejection() {
+        let roundtrip = |raw: &str, check: FeatureCheck, inv: &[&str]| {
+            let parsed: FeatureVerificationSpec = serde_json::from_str(raw).expect("parse");
+            assert_eq!(parsed.check, check);
+            assert_eq!(parsed.invariants, inv);
+            let encoded = serde_json::to_value(&parsed).expect("encode");
+            assert_eq!(encoded.get("invariants").is_none(), inv.is_empty());
+            let decoded: FeatureVerificationSpec = serde_json::from_value(encoded).expect("decode");
+            assert_eq!(decoded, parsed);
+            parsed
+        };
+        roundtrip(
+            r#"{"check":{"kind":"scenario","name":"check-features"},"invariants":["leases_respected"]}"#,
+            FeatureCheck::Scenario {
+                name: "check-features".into(),
+            },
+            &["leases_respected"],
+        );
+        roundtrip(
+            r#"{"check":{"kind":"check","name":"clippy"}}"#,
+            FeatureCheck::Check {
+                name: "clippy".into(),
+            },
+            &[],
+        );
+        roundtrip(
+            r#"{"check":{"kind":"test","command":"cargo test -p spawn-core"}}"#,
+            FeatureCheck::Test {
+                command: "cargo test -p spawn-core".into(),
+            },
+            &[],
+        );
+        let review = roundtrip(
+            r#"{"check":{"kind":"review"}}"#,
+            FeatureCheck::Review {},
+            &[],
+        );
+        for bogus in [
+            r#"{"check":{"kind":"review"},"extra":1}"#,
+            r#"{"check":{"kind":"review","extra":1}}"#,
+            r#"{"check":{"kind":"scenario","name":"x","extra":true}}"#,
+            r#"{"check":{"kind":"test","name":"wrong-field"}}"#,
+            r#"{"check":{"kind":"bogus"}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<FeatureVerificationSpec>(bogus).is_err(),
+                "{bogus}"
+            );
+        }
+        let plain: FeatureNode = serde_json::from_str(
+            r#"{"id":"cap-demo","title":"Demo","kind":"capability","summary":"Demo"}"#,
+        )
+        .expect("plain");
+        assert_eq!(plain.verification(), None);
+        assert!(
+            serde_json::to_value(&plain)
+                .expect("json")
+                .get("verification")
+                .is_none()
+        );
+        let with_spec = plain.clone().with_verification(review);
+        let spec_json = serde_json::to_value(&with_spec).expect("verified json");
+        assert!(
+            spec_json.get("verification").is_some()
+                && spec_json["provenance"].get("verification").is_none()
+        );
+        let mut decoded: FeatureNode = serde_json::from_value(spec_json).expect("decode node");
+        assert_eq!(decoded, with_spec);
+        decoded.set_verification(None);
+        assert_eq!(decoded, plain);
     }
 }
