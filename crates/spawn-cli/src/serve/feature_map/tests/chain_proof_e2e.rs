@@ -175,74 +175,67 @@ fn write_chain_features_fixture(dir: &std::path::Path) -> (PathBuf, PathBuf) {
 }
 
 fn assert_stage1_pending(stage1: &Value) {
-    assert_eq!(stage1["missions"][0]["graph"]["production_edges"], 1);
-    assert_eq!(stage1["missions"][0]["graph"]["chain_verified_count"], 0);
-    assert_eq!(stage1["missions"][0]["graph"]["chain_pending_count"], 3);
-    assert_eq!(
-        stage1["missions"][0]["graph"]["root_proof_hash"],
-        Value::Null
+    assert!(
+        stage1["missions"][0]["graph"]
+            .get("production_edges")
+            .is_none(),
+        "legacy unverified graph fields must be absent"
     );
-    assert_eq!(feature_row(stage1, "leaf-a")["chain_verified"], false);
-    assert_eq!(feature_row(stage1, "leaf-b")["chain_verified"], false);
-    assert_eq!(feature_row(stage1, "domain-root")["chain_verified"], false);
-    assert_eq!(
-        feature_row(stage1, "domain-root")["chain_proof"]["missing_children"],
-        json!(["leaf-a", "leaf-b"])
+    assert!(
+        stage1["missions"][0]["graph"]
+            .get("chain_verified_count")
+            .is_none()
     );
+    assert!(
+        stage1["missions"][0]["graph"]
+            .get("root_proof_hash")
+            .is_none()
+    );
+    for id in ["leaf-a", "leaf-b", "domain-root"] {
+        let row = feature_row(stage1, id);
+        assert!(row.get("chain_verified").is_none(), "{row}");
+        assert!(row.get("chain_proof").is_none(), "{row}");
+        assert_eq!(row["single_truth"]["kind"], "undefined", "{row}");
+    }
 }
 
 fn assert_stage2_partial(stage2: &Value) {
-    assert_eq!(stage2["missions"][0]["graph"]["chain_verified_count"], 1);
-    assert_eq!(stage2["missions"][0]["graph"]["chain_pending_count"], 2);
-    assert_eq!(
-        stage2["missions"][0]["graph"]["root_proof_hash"],
-        Value::Null
-    );
-    assert_eq!(feature_row(stage2, "leaf-a")["chain_verified"], true);
-    assert_eq!(
-        feature_row(stage2, "leaf-a")["chain_proof"]["kind"],
-        "verified"
-    );
     assert!(
-        feature_row(stage2, "leaf-a")["chain_proof"]["proof_hash"]
-            .as_str()
-            .is_some_and(|h| h.starts_with("sha256:"))
+        stage2["missions"][0]["graph"]
+            .get("chain_verified_count")
+            .is_none()
     );
-    assert_eq!(feature_row(stage2, "leaf-b")["chain_verified"], false);
-    assert_eq!(
-        feature_row(stage2, "domain-root")["chain_proof"]["missing_children"],
-        json!(["leaf-b"])
-    );
+    for id in ["leaf-a", "leaf-b", "domain-root"] {
+        let row = feature_row(stage2, id);
+        assert!(
+            row.get("chain_verified").is_none(),
+            "dummy sig must never emit unverified chain_verified: {row}"
+        );
+        assert!(row.get("chain_proof").is_none(), "{row}");
+        assert_eq!(row["single_truth"]["kind"], "undefined", "{row}");
+    }
 }
 
 fn assert_stage3_complete(stage3: &Value) {
-    assert_eq!(stage3["missions"][0]["graph"]["chain_verified_count"], 3);
-    assert_eq!(stage3["missions"][0]["graph"]["chain_pending_count"], 0);
     assert!(
-        stage3["missions"][0]["graph"]["root_proof_hash"]
-            .as_str()
-            .is_some_and(|h| h.starts_with("sha256:"))
+        stage3["missions"][0]["graph"]
+            .get("chain_verified_count")
+            .is_none()
     );
-    assert_eq!(feature_row(stage3, "leaf-b")["chain_verified"], true);
-    assert_eq!(feature_row(stage3, "domain-root")["chain_verified"], true);
-    assert_eq!(
-        feature_row(stage3, "domain-root")["chain_proof"]["verified_children"],
-        json!(["leaf-a", "leaf-b"])
-    );
-    assert_ne!(
-        feature_row(stage3, "domain-root")["chain_proof"]["proof_hash"],
-        feature_row(stage3, "leaf-a")["chain_proof"]["proof_hash"]
+    assert!(
+        stage3["missions"][0]["graph"]
+            .get("root_proof_hash")
+            .is_none()
     );
     // Undefined legacy features without `verification` stay `undefined` in `single_truth`,
-    // even when dummy `"S".repeat(86)` passes the legacy `gate_signed` SQL bool.
-    assert_eq!(
-        feature_row(stage3, "leaf-a")["single_truth"]["kind"],
-        "undefined"
-    );
-    assert_eq!(
-        feature_row(stage3, "leaf-b")["single_truth"]["kind"],
-        "undefined"
-    );
+    // even when dummy `"S".repeat(86)` passes the legacy `gate_signed` SQL bool,
+    // and never emit unverified legacy `chain_verified` / `chain_proof`.
+    for id in ["leaf-a", "leaf-b", "domain-root"] {
+        let row = feature_row(stage3, id);
+        assert!(row.get("chain_verified").is_none(), "{row}");
+        assert!(row.get("chain_proof").is_none(), "{row}");
+        assert_eq!(row["single_truth"]["kind"], "undefined", "{row}");
+    }
     assert!(
         stage3["missions"][0]["graph"]["single_truth_root_proof_hash"].is_null(),
         "undefined tree must not produce single_truth_root_proof_hash"
@@ -385,18 +378,20 @@ fn sample_single_truth_specs() -> (Vec<super::super::model::Spec>, Vec<Value>) {
         ),
     ];
     let rows = vec![
-        json!({"id": "domain-root", "live": false}),
-        json!({"id": "leaf-a", "live": false}),
-        json!({"id": "leaf-b", "live": false}),
-        json!({"id": "leaf-undef", "live": false}),
-        json!({"id": "leaf-drift", "live": true}),
+        json!({"id": "domain-root"}),
+        json!({"id": "leaf-a"}),
+        json!({"id": "leaf-b"}),
+        json!({"id": "leaf-undef"}),
+        json!({"id": "leaf-drift"}),
     ];
     (specs, rows)
 }
 
 #[test]
 fn single_truth_refuses_dummy_sigs_and_detects_live_drift() {
-    use super::super::chain_proof::{RejectedTaskProof, SingleTruthContext, attach_single_truth};
+    use super::super::chain_proof::{
+        RejectedTaskProof, SingleTruthContext, UnverifiedLandedTask, attach_single_truth,
+    };
 
     let (specs, mut rows) = sample_single_truth_specs();
     let anchor = json!({"event": 99, "ok": true, "head": "aaaa1111"});
@@ -406,14 +401,29 @@ fn single_truth_refuses_dummy_sigs_and_detects_live_drift() {
             task_id: 10,
             objective: None,
             touched_files_set: BTreeSet::from(["crates/a/lib.rs".to_string()]),
+            commit: Some("bbbb2222".to_string()),
             reason: "verify_chain refused task #10: invalid_attestation_signature".to_string(),
         }],
+        unverified_landed_tasks: vec![UnverifiedLandedTask {
+            task_id: 20,
+            objective: None,
+            touched_files_set: BTreeSet::from(["crates/d/lib.rs".to_string()]),
+            commit: Some("aaaa1111".to_string()),
+        }],
+        mission_baseline: None,
         verification_error: None,
     };
     let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
     assert_eq!(rows[3]["single_truth"], json!({"kind": "undefined"}));
     assert_eq!(rows[4]["single_truth"]["kind"], "unverified_live_drift");
     assert_eq!(rows[4]["single_truth"]["deploy_event"], 99);
+    assert!(
+        rows[4]["single_truth"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("task #20")),
+        "{}",
+        rows[4]["single_truth"]
+    );
     assert_eq!(rows[1]["single_truth"]["kind"], "unproven");
     assert!(
         rows[1]["single_truth"]["reason"]
@@ -445,8 +455,7 @@ fn single_truth_rolls_up_dependencies_live_anchor_and_root_hash() {
     };
     let ctx_partial = SingleTruthContext {
         verified_tasks: vec![proof_b.clone()],
-        rejected_tasks: Vec::new(),
-        verification_error: None,
+        ..Default::default()
     };
     let s_partial = attach_single_truth(&specs, Some(&anchor), &ctx_partial, &mut rows_partial);
     assert_eq!(rows_partial[2]["single_truth"]["kind"], "unproven");
@@ -466,8 +475,7 @@ fn single_truth_rolls_up_dependencies_live_anchor_and_root_hash() {
     };
     let ctx_all = SingleTruthContext {
         verified_tasks: vec![proof_b, proof_a],
-        rejected_tasks: Vec::new(),
-        verification_error: None,
+        ..Default::default()
     };
     let s_mixed = attach_single_truth(&specs, Some(&anchor), &ctx_all, &mut rows_mixed);
     assert_eq!(rows_mixed[1]["single_truth"]["kind"], "live");
@@ -480,9 +488,9 @@ fn single_truth_rolls_up_dependencies_live_anchor_and_root_hash() {
 
     let clean_specs = vec![specs[0].clone(), specs[1].clone(), specs[2].clone()];
     let mut clean_rows = vec![
-        json!({"id": "domain-root", "live": false}),
-        json!({"id": "leaf-a", "live": false}),
-        json!({"id": "leaf-b", "live": false}),
+        json!({"id": "domain-root"}),
+        json!({"id": "leaf-a"}),
+        json!({"id": "leaf-b"}),
     ];
     let s_clean = attach_single_truth(&clean_specs, Some(&anchor), &ctx_all, &mut clean_rows);
     assert!(
@@ -536,9 +544,9 @@ fn single_truth_refuses_cycles_and_unknown_adt_fields() {
         ),
     ];
     let mut cycle_rows = vec![
-        json!({"id": "cyc-a", "live": false}),
-        json!({"id": "cyc-b", "live": false}),
-        json!({"id": "cyc-self", "live": false}),
+        json!({"id": "cyc-a"}),
+        json!({"id": "cyc-b"}),
+        json!({"id": "cyc-self"}),
     ];
     let cyc_ctx = SingleTruthContext {
         verified_tasks: vec![
@@ -564,8 +572,7 @@ fn single_truth_refuses_cycles_and_unknown_adt_fields() {
                 proof_hash: Sha256::of(b"cs").to_string(),
             },
         ],
-        rejected_tasks: Vec::new(),
-        verification_error: None,
+        ..Default::default()
     };
     let s_cyc = attach_single_truth(&cycle_specs, Some(&anchor), &cyc_ctx, &mut cycle_rows);
     assert_eq!(cycle_rows[0]["single_truth"]["kind"], "unproven");
@@ -578,5 +585,221 @@ fn single_truth_refuses_cycles_and_unknown_adt_fields() {
     assert!(
         serde_json::from_str::<FeatureTruth>(r#"{"kind":"unproven","reason":"x","extra":1}"#)
             .is_err()
+    );
+}
+
+#[test]
+fn proof_cache_hits_and_invalidates_on_digest_or_policy_change() {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use spawn_core::coord::TrustPolicy;
+
+    use super::super::chain_proof::{
+        CachedTaskOutcome, ProofCacheKey, build_proof_cache_key, trust_policy_digest,
+        verify_task_with_cache,
+    };
+
+    let cache: Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> = Mutex::new(HashMap::new());
+    let cas_dir = PathBuf::from("/tmp/w3b-cache-test-cas");
+    let mut trust = TrustPolicy::default();
+    trust.gate_keys.insert("gate-1".to_string(), [1u8; 32]);
+    let policy_digest = trust_policy_digest(&trust);
+
+    let handoff_a = Sha256::of(b"handoff-a").to_string();
+    let contract_a = Sha256::of(b"contract-a").to_string();
+    let task = json!({
+        "id": 101,
+        "chain": {
+            "contract_digest": contract_a,
+            "handoff_digest": handoff_a,
+            "verifier_digest": Sha256::of(b"verifier-1").to_string(),
+            "gate_verdict": "accepted"
+        }
+    });
+    let key1 = build_proof_cache_key(&task, &policy_digest, &cas_dir).expect("cache key");
+
+    let calls = Cell::new(0usize);
+    let verified = CachedTaskOutcome::Verified {
+        changed_files_set: BTreeSet::from(["crates/a/lib.rs".to_string()]),
+        commit: "a".repeat(40),
+        proof_hash: Sha256::of(b"proof-101").to_string(),
+    };
+
+    let first = verify_task_with_cache(&cache, Some(key1.clone()), || {
+        calls.set(calls.get() + 1);
+        Ok(verified.clone())
+    })
+    .expect("first verification");
+    let second = verify_task_with_cache(&cache, Some(key1), || {
+        calls.set(calls.get() + 1);
+        Ok(verified.clone())
+    })
+    .expect("cached hit");
+    assert_eq!(calls.get(), 1, "identical key must hit cache");
+    assert_eq!(first, second);
+
+    // Changing handoff_digest invalidates cache.
+    let mut updated_task = task.clone();
+    updated_task["chain"]["handoff_digest"] = json!(Sha256::of(b"handoff-b").to_string());
+    let key_handoff_changed =
+        build_proof_cache_key(&updated_task, &policy_digest, &cas_dir).expect("new key");
+    verify_task_with_cache(&cache, Some(key_handoff_changed), || {
+        calls.set(calls.get() + 1);
+        Ok(verified.clone())
+    })
+    .expect("re-verified after handoff change");
+    assert_eq!(calls.get(), 2, "handoff_digest change must miss cache");
+
+    // Changing TrustPolicy invalidates trust_policy_digest and misses cache.
+    trust.gate_keys.insert("gate-1".to_string(), [2u8; 32]);
+    let rotated_policy_digest = trust_policy_digest(&trust);
+    assert_ne!(policy_digest, rotated_policy_digest);
+    let key_policy_changed = build_proof_cache_key(&updated_task, &rotated_policy_digest, &cas_dir)
+        .expect("rotated key");
+    verify_task_with_cache(&cache, Some(key_policy_changed), || {
+        calls.set(calls.get() + 1);
+        Ok(verified.clone())
+    })
+    .expect("re-verified after trust policy rotation");
+    assert_eq!(calls.get(), 3, "trust_policy_digest change must miss cache");
+}
+
+#[test]
+fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use crate::coord_cli::TaskChainVerifyError;
+
+    use super::super::chain_proof::{
+        CachedTaskOutcome, ProofCacheKey, build_proof_cache_key, verify_task_with_cache,
+    };
+
+    let cache: Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> = Mutex::new(HashMap::new());
+    let cas_dir = PathBuf::from("/tmp/w3b-cache-test-cas-2");
+
+    // Empty contract_digest or empty handoff_digest produces None -> cache bypassed.
+    let missing_handoff = json!({
+        "id": 201,
+        "chain": {
+            "contract_digest": Sha256::of(b"c").to_string(),
+            "handoff_digest": ""
+        }
+    });
+    assert!(build_proof_cache_key(&missing_handoff, "tp", &cas_dir).is_none());
+    let empty_contract = json!({
+        "id": 202,
+        "chain": {
+            "contract_digest": "   ",
+            "handoff_digest": Sha256::of(b"h").to_string()
+        }
+    });
+    assert!(build_proof_cache_key(&empty_contract, "tp", &cas_dir).is_none());
+    let calls = Cell::new(0usize);
+    for _ in 0..2 {
+        let out = verify_task_with_cache(&cache, None, || {
+            calls.set(calls.get() + 1);
+            Ok(CachedTaskOutcome::Verified {
+                changed_files_set: BTreeSet::new(),
+                commit: "b".repeat(40),
+                proof_hash: Sha256::of(b"p").to_string(),
+            })
+        })
+        .expect("uncached ok");
+        assert!(matches!(out, CachedTaskOutcome::Verified { .. }));
+    }
+    assert_eq!(calls.get(), 2, "None key must never cache");
+
+    // Cryptographic rejection is cached deterministically.
+    let crypto_task = json!({
+        "id": 203,
+        "chain": {
+            "contract_digest": Sha256::of(b"c-203").to_string(),
+            "handoff_digest": Sha256::of(b"h-203").to_string()
+        }
+    });
+    let crypto_key = build_proof_cache_key(&crypto_task, "tp", &cas_dir).expect("key");
+    let crypto_calls = Cell::new(0usize);
+    for _ in 0..2 {
+        let out = verify_task_with_cache(&cache, Some(crypto_key.clone()), || {
+            crypto_calls.set(crypto_calls.get() + 1);
+            Err(TaskChainVerifyError::Cryptographic(
+                "invalid_signature".to_string(),
+            ))
+        })
+        .expect("cryptographic rejection returned as CachedTaskOutcome::Rejected");
+        assert_eq!(
+            out,
+            CachedTaskOutcome::Rejected {
+                reason: "invalid_signature".to_string()
+            }
+        );
+    }
+    assert_eq!(
+        crypto_calls.get(),
+        1,
+        "cryptographic rejection must be cached"
+    );
+
+    // Transient IO/PG errors are never cached.
+    let transient_task = json!({
+        "id": 204,
+        "chain": {
+            "contract_digest": Sha256::of(b"c-204").to_string(),
+            "handoff_digest": Sha256::of(b"h-204").to_string()
+        }
+    });
+    let transient_key = build_proof_cache_key(&transient_task, "tp", &cas_dir).expect("key");
+    let transient_calls = Cell::new(0usize);
+    for _ in 0..2 {
+        let err = verify_task_with_cache(&cache, Some(transient_key.clone()), || {
+            transient_calls.set(transient_calls.get() + 1);
+            Err(TaskChainVerifyError::Transient("pg timeout".to_string()))
+        })
+        .expect_err("transient error propagates as Err");
+        assert_eq!(err, "pg timeout");
+    }
+    assert_eq!(
+        transient_calls.get(),
+        2,
+        "transient error must never be cached"
+    );
+}
+
+#[test]
+fn proof_cache_bounds_capacity_at_proof_cache_cap() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use super::super::chain_proof::{
+        CachedTaskOutcome, PROOF_CACHE_CAP, ProofCacheKey, verify_task_with_cache,
+    };
+
+    let cache: Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> = Mutex::new(HashMap::new());
+    let cas_dir = PathBuf::from("/tmp/w3b-cache-test-cas-cap");
+    for idx in 0..=(PROOF_CACHE_CAP + 5) {
+        let k = ProofCacheKey {
+            task_id: 1000 + i64::try_from(idx).expect("idx"),
+            contract_digest: format!("c-{idx}"),
+            handoff_digest: format!("h-{idx}"),
+            verifier_digest: None,
+            gate_verdict: None,
+            trust_policy_digest: "tp".to_string(),
+            cas_dir: cas_dir.clone(),
+        };
+        verify_task_with_cache(&cache, Some(k), || {
+            Ok(CachedTaskOutcome::Rejected {
+                reason: "cap".to_string(),
+            })
+        })
+        .expect("insert bounded");
+    }
+    let len = cache.lock().expect("lock cache").len();
+    assert!(
+        len <= PROOF_CACHE_CAP,
+        "cache len {len} > {PROOF_CACHE_CAP}"
     );
 }

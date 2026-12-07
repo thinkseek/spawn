@@ -11,12 +11,12 @@
 
 #![cfg(test)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::MainFacts;
-use super::{NO_MAIN_LANDINGS, build_with_owner_landings_and_fallback};
+use super::build_with_fallback;
 use crate::config::FeatureCoverageSource;
 use crate::feature_inventory::api_coverage_payload_from_source;
 use crate::serve::feature_map::build_truth_payload;
@@ -32,9 +32,9 @@ fn fixture_path() -> PathBuf {
 
 fn temp_contract_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "spawn-feature-contract-{}-{}",
+        "spawn-feature-contract-{}-{:?}",
         std::process::id(),
-        "contract"
+        std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("docs/feature-map")).expect("create contract temp dir");
@@ -128,7 +128,6 @@ fn contract_features_answer(code_registry: &Path) -> Value {
             "tasks": []
         }),
     ];
-    let verification = json!({"landings": [], "verifications": []});
     let deployments = json!([]);
     let live_anchor = json!({
         "event": 900_001,
@@ -139,16 +138,14 @@ fn contract_features_answer(code_registry: &Path) -> Value {
         "reason": ""
     });
     let blockers = json!([]);
-    let main = MainFacts::of(&[], &NO_MAIN_LANDINGS, None);
-    build_with_owner_landings_and_fallback(
+    build_with_fallback(
         &missions,
-        &verification,
         &deployments,
         &live_anchor,
         &blockers,
-        &super::NO_OWNER_FILE_LANDINGS,
-        &main,
         None,
+        None,
+        &BTreeMap::new(),
         CONTRACT_NOW_MS,
     )
 }
@@ -277,5 +274,104 @@ fn export_contract_fixture() {
     std::fs::create_dir_all(path.parent().unwrap()).expect("fixtures dir");
     std::fs::write(&path, out).expect("write contract fixture");
     println!("wrote {}", path.display());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn release_build_head_reads_head_rejects_symlinks_and_falls_back_to_live_anchor() {
+    use super::super::sources::release_build_head;
+
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-release-build-head-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let snap_head = "a".repeat(40);
+    let legacy_head = "b".repeat(40);
+    let snap_path = dir.join("feature-coverage.json");
+    std::fs::write(
+        &snap_path,
+        json!({"snapshot_head": snap_head, "head": legacy_head}).to_string(),
+    )
+    .expect("write coverage snapshot");
+    assert_eq!(
+        release_build_head(&FeatureCoverageSource::PrecomputedSnapshot {
+            snapshot_path: snap_path.clone(),
+        }),
+        Some(snap_head.clone())
+    );
+
+    let head_only_path = dir.join("head-only.json");
+    std::fs::write(&head_only_path, json!({"head": legacy_head}).to_string())
+        .expect("write head-only coverage");
+    assert_eq!(
+        release_build_head(&FeatureCoverageSource::PrecomputedSnapshot {
+            snapshot_path: head_only_path,
+        }),
+        Some(legacy_head.clone())
+    );
+
+    let bad_hex_path = dir.join("bad-hex.json");
+    std::fs::write(
+        &bad_hex_path,
+        json!({"snapshot_head": "not-a-valid-commit"}).to_string(),
+    )
+    .expect("write invalid hex");
+    assert_eq!(
+        release_build_head(&FeatureCoverageSource::PrecomputedSnapshot {
+            snapshot_path: bad_hex_path,
+        }),
+        None
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_path = dir.join("symlink-coverage.json");
+        std::os::unix::fs::symlink(&snap_path, &sym_path).expect("create symlink");
+        assert_eq!(
+            release_build_head(&FeatureCoverageSource::PrecomputedSnapshot {
+                snapshot_path: sym_path,
+            }),
+            None,
+            "O_NOFOLLOW must refuse symlinks"
+        );
+    }
+
+    assert_eq!(
+        release_build_head(&FeatureCoverageSource::LiveRepo {
+            root: dir.clone(),
+            registry: dir.join("registry.json"),
+        }),
+        None
+    );
+
+    let live_anchor = json!({"ok": true, "head": legacy_head});
+    let with_release = build_with_fallback(
+        &[],
+        &json!([]),
+        &live_anchor,
+        &json!([]),
+        Some(&snap_head),
+        None,
+        &BTreeMap::new(),
+        CONTRACT_NOW_MS,
+    );
+    assert_eq!(with_release["server_build_head"], json!(snap_head));
+
+    let fallback_anchor = build_with_fallback(
+        &[],
+        &json!([]),
+        &live_anchor,
+        &json!([]),
+        None,
+        None,
+        &BTreeMap::new(),
+        CONTRACT_NOW_MS,
+    );
+    assert_eq!(fallback_anchor["server_build_head"], json!(legacy_head));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

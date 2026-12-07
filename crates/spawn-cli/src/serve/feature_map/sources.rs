@@ -2,8 +2,17 @@
 //! external.
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::path::Path;
 
+use rustix::fd::OwnedFd;
+use rustix::fs::{CWD, Mode, OFlags};
+use rustix::io::Errno;
+use serde::Deserialize;
 use serde_json::{Map, Value};
+
+use crate::config::FeatureCoverageSource;
+use crate::feature_landings::is_commit_id;
 
 use super::fields::{optional_positive, optional_text, required_positive, required_text};
 use super::model::{Native, Source};
@@ -176,4 +185,70 @@ fn parse_source(entry: &Value, place: &str, mission_id: i64) -> Result<Source, S
             })
         }
     }
+}
+
+const MAX_COVERAGE_HEAD_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct ReleaseCoverageHead {
+    #[serde(default)]
+    snapshot_head: Option<String>,
+    #[serde(default)]
+    head: Option<String>,
+}
+
+/// Open one named entry inside a pinned release directory as a file, never
+/// following a symlink at the final component (`O_NOFOLLOW`). `O_NONBLOCK`
+/// avoids blocking on a FIFO/special entry before `metadata()` rejects it.
+pub(super) fn open_release_file(
+    dir_fd: &OwnedFd,
+    name: impl rustix::path::Arg,
+) -> Result<std::fs::File, Errno> {
+    let fd = rustix::fs::openat(
+        dir_fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(std::fs::File::from(fd))
+}
+
+/// Read the release commit head from a precomputed `feature-coverage.json`
+/// through a pinned release directory descriptor and `O_NOFOLLOW`.
+pub(super) fn release_build_head(source: &FeatureCoverageSource) -> Option<String> {
+    let FeatureCoverageSource::PrecomputedSnapshot { snapshot_path } = source else {
+        return None;
+    };
+    let coverage_name = snapshot_path.file_name()?;
+    let release_dir = snapshot_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir_fd = rustix::fs::openat(
+        CWD,
+        release_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = open_release_file(&dir_fd, coverage_name).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_COVERAGE_HEAD_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_COVERAGE_HEAD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_COVERAGE_HEAD_BYTES {
+        return None;
+    }
+    let parsed: ReleaseCoverageHead = serde_json::from_slice(&bytes).ok()?;
+    parsed
+        .snapshot_head
+        .as_deref()
+        .or(parsed.head.as_deref())
+        .map(str::trim)
+        .filter(|head| is_commit_id(head))
+        .map(str::to_string)
 }

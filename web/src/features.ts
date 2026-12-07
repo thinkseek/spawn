@@ -953,7 +953,7 @@ function normalizeMission(value: unknown, liveAnchor: FeatureDeploy | null = nul
     blocker: normalizeBlocker(raw.blocker),
     shipped_by_deploy: bool(raw.shipped_by_deploy),
     counts: {
-      features: number(counts.features),
+      features: number(counts.features, features.length),
       planned: number(counts.planned),
       implemented: number(counts.implemented),
       verified: number(counts.verified),

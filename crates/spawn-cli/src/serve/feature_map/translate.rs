@@ -35,7 +35,7 @@ use crate::config::{
     feature_translate_llm_config,
 };
 
-use super::values::first_line;
+use super::answer::first_line;
 
 const SEED_JSON: &str = include_str!("../../../../../docs/feature-map/translations.zh.json");
 

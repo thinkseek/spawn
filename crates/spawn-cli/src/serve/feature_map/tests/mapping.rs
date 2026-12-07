@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{derive, facts_of, fallback_specs, mission, parse_mapping, read_mapping};
+use super::{build, fallback_specs, mission, parse_mapping, read_mapping};
 
 /// A mapping is identities and links only, native or external; a typo,
 /// a duplicate objective or a non-http link is refused rather than
@@ -146,8 +146,21 @@ fn legacy_mapping_defaults_remain_backward_compatible() {
     assert_eq!(specs[0].files, Vec::<String>::new());
     assert_eq!(specs[0].relations, Vec::new());
 
-    let facts = facts_of(&[], &[], &[], &[]);
-    let row = derive(&specs[0], &mission(), &facts);
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-legacy-mapping-compat-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let map_path = dir.join("legacy.json");
+    std::fs::write(&map_path, legacy.to_string()).expect("write legacy mapping");
+
+    let mut m = mission();
+    m["features_file"] = json!(map_path.display().to_string());
+    let answer = build(&[m], &json!([]), &Value::Null, &json!([]), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+    let row = &answer["missions"][0]["features"][0];
     assert_eq!(row["parent"], Value::Null);
     assert_eq!(row["kind"], "capability");
     assert_eq!(row["tags"], json!([]));

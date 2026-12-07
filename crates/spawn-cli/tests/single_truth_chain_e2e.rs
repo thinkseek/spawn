@@ -1284,3 +1284,218 @@ fn scenario_5_bottom_up_dependency_rollup_across_production_edge() {
     assert_eq!(rel_done["single_truth"]["kind"], "verified", "{rel_done}");
     assert_eq!(rel_done["single_truth"]["commit"], cand_rel);
 }
+
+#[test]
+fn scenario_3b_unverified_live_drift_when_anchor_ships_unverified_landing() {
+    let env = TruthE2eEnv::new("s3b_drift");
+    let (task_id, base_sha, cand_sha) = env.execute_candidate_and_gate(
+        "w-drift",
+        "cap-workspace-toolchain",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# unverified drift\n",
+        GateSigningMode::TamperedDummy,
+        false,
+    );
+
+    env.store
+        .integrator_record(&json!({
+            "type": "task.landed",
+            "id": task_id,
+            "from": base_sha,
+            "to": cand_sha,
+        }))
+        .expect("record task.landed");
+    let source_str = env.source_git.to_string_lossy().to_string();
+    let owner_ref = format!("refs/spawn-owner/{cand_sha}");
+    let push_req = env
+        .store
+        .source_push_request(
+            &source_str,
+            &cand_sha,
+            &owner_ref,
+            &spawn_postgres::PushRequest::default(),
+        )
+        .expect("source.push_requested");
+    env.store
+        .integrator_record(&json!({
+            "type": "source.moved",
+            "source": source_str,
+            "from": base_sha,
+            "to": cand_sha,
+            "request": push_req,
+            "by": "human",
+        }))
+        .expect("source.moved");
+    let deploy_event = env
+        .store
+        .deploy_record(&json!({
+            "type": "deploy.finished",
+            "ok": true,
+            "head": cand_sha,
+            "by": "landing",
+            "reason": "",
+        }))
+        .expect("deploy.finished");
+
+    let api = env.fetch_api_features();
+    let drift = feature_row(&api, "cap-workspace-toolchain");
+    assert_eq!(
+        drift["single_truth"]["kind"], "unverified_live_drift",
+        "{drift}"
+    );
+    assert_eq!(
+        drift["single_truth"]["deploy_event"], deploy_event,
+        "{drift}"
+    );
+    assert!(
+        drift["single_truth"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains(&format!("task #{task_id}"))),
+        "{drift}"
+    );
+    assert_eq!(
+        feature_row(&api, "cap-dual-arch-release-pipeline")["single_truth"]["kind"],
+        "unproven"
+    );
+    assert_eq!(
+        feature_row(&api, "cap-cli-entrypoint")["single_truth"]["kind"],
+        "undefined"
+    );
+    assert_eq!(
+        api["missions"][0]["graph"]["single_truth_counts"]["unverified_live_drift"],
+        1
+    );
+}
+
+fn query_task_state_and_held(client: &mut postgres::Client, task_id: i64) -> (String, Option<i64>) {
+    client
+        .query_one(
+            "select state, held_by from mission_tasks where id = $1",
+            &[&task_id],
+        )
+        .map(|row| (row.get(0), row.get(1)))
+        .expect("query task state and held_by")
+}
+
+fn hold_landing_task(env: &TruthE2eEnv, task_id: i64, base_sha: &str) -> i64 {
+    let source_str = env.source_git.to_string_lossy().to_string();
+    let lock = env.store.source_hold_lock(&source_str).expect("hold lock");
+    let held = env
+        .store
+        .source_hold(&source_str, base_sha, 60, Some("hold for abort test"))
+        .expect("source_hold");
+    drop(lock);
+    let hold_id = held["hold"].as_i64().expect("hold id");
+    assert!(
+        env.store
+            .task_held(task_id, hold_id, &source_str)
+            .expect("task_held")
+            .is_some(),
+        "landing task must bind hold_id"
+    );
+    hold_id
+}
+
+#[test]
+fn scenario_6_abort_landing_cli_clears_landing_state_leases_and_respects_l1() {
+    let env = TruthE2eEnv::new("s6_abort_landing");
+    let (task_id, base_sha, _) = env.execute_candidate_and_gate(
+        "w-abort-landing",
+        "cap-workspace-toolchain",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# abort landing test\n",
+        GateSigningMode::Valid,
+        false,
+    );
+    let hold_id = hold_landing_task(&env, task_id, &base_sha);
+
+    let mut client =
+        postgres::Client::connect(&env.db_url, postgres::NoTls).expect("connect admin client");
+    assert_eq!(
+        query_task_state_and_held(&mut client, task_id),
+        ("landing".to_string(), Some(hold_id))
+    );
+
+    let id_str = task_id.to_string();
+    let run_abort = || {
+        env.run_spawn(
+            &[
+                "task",
+                "abort-landing",
+                "--id",
+                &id_str,
+                "--reason",
+                "operator abort",
+            ],
+            None,
+        )
+    };
+
+    // While another connection holds L1 (`1399957337`), CLI abort-landing must refuse cleanly.
+    client
+        .batch_execute("select pg_advisory_lock(1399957337)")
+        .expect("acquire L1");
+    let blocked = run_abort();
+    assert!(
+        !blocked.status.success(),
+        "abort-landing must fail while L1 is held"
+    );
+    let blocked_stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        blocked_stderr.contains("55P03") || blocked_stderr.contains("landing push is in flight"),
+        "expected L1 busy refusal, got: {blocked_stderr}"
+    );
+    assert_eq!(
+        query_task_state_and_held(&mut client, task_id),
+        ("landing".to_string(), Some(hold_id))
+    );
+
+    let unlocked: bool = client
+        .query_one("select pg_advisory_unlock(1399957337)", &[])
+        .expect("release L1")
+        .get(0);
+    assert!(unlocked);
+
+    // After L1 is released, CLI abort-landing succeeds, cancels task, clears held_by,
+    // releases leases, and leaves mission gate_aborts untouched.
+    let ok = run_abort();
+    assert!(
+        ok.status.success(),
+        "abort-landing failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&ok.stdout).expect("abort-landing JSON");
+    assert_eq!(reply["task"], task_id);
+    assert_eq!(reply["aborted_landing"], true);
+    assert_eq!(reply["reason"], "operator abort");
+    assert_eq!(
+        query_task_state_and_held(&mut client, task_id),
+        ("cancelled".to_string(), None)
+    );
+
+    let remaining_leases: i64 = client
+        .query_one(
+            "select count(*) from coord_leases where task = $1",
+            &[&task_id],
+        )
+        .expect("count leases")
+        .get(0);
+    assert_eq!(remaining_leases, 0, "leases must be released on abort");
+
+    let gate_aborts: i32 = client
+        .query_one(
+            "select gate_aborts from mission_missions where id = $1",
+            &[&env.mission_id],
+        )
+        .expect("gate_aborts")
+        .get(0);
+    assert_eq!(
+        gate_aborts, 0,
+        "operator abort-landing must not increment gate_aborts"
+    );
+
+    // Reassigning the same feature now succeeds because clippy.toml's lease was freed.
+    let (next_task, _) = env.assign_feature_ok("w-after-abort", "cap-workspace-toolchain", false);
+    assert_ne!(next_task, task_id);
+}

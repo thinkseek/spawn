@@ -14,6 +14,7 @@
 //! commits implement is the feature map's rule.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::io::Read;
 use std::path::Path;
 
@@ -21,14 +22,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spawn_core::feature_coverage::FeatureRegistry;
 
-/// The file's name, beside `feature-coverage.json` in a release.
-pub(crate) const LANDINGS_FILE: &str = "feature-landings.json";
-
 /// The format this build writes and reads.
 pub(crate) const LANDINGS_SCHEMA_VERSION: u32 = 1;
 
 /// The largest file read. An entry is about 75 bytes; 50 cards over 1,232
 /// first-parent commits wrote 0.4 MB.
+#[cfg(test)]
 const MAX_LANDINGS_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The `git log` format [`parse_log`] reads: a record separator, then the
@@ -412,6 +411,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 /// descriptor is fstat-checked to be a regular file, the bytes are read at
 /// most once under the 16 MiB cap, and the parsed document goes through
 /// [`checked`].
+#[cfg(test)]
 pub(crate) fn read_from_file(file: std::fs::File, display_path: &Path) -> Result<Landings, String> {
     let metadata = file
         .metadata()
@@ -445,6 +445,7 @@ pub(crate) fn read(path: &Path) -> Result<Landings, String> {
     read_from_file(file, path)
 }
 
+#[cfg(test)]
 fn checked(landings: Landings) -> Result<Landings, String> {
     if landings.schema_version != LANDINGS_SCHEMA_VERSION {
         return Err(format!(

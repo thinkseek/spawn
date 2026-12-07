@@ -4,8 +4,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use super::super::chain_proof::{SingleTruthContext, VerifiedTaskProof};
 use super::{
-    Declared, Native, derive, facts_of, mission, parse_mapping, parse_mapping_declared,
+    Declared, Native, build, build_with_fallback, mission, parse_mapping, parse_mapping_declared,
     read_mapping,
 };
 
@@ -78,8 +79,25 @@ fn a_registry_maps_provenance_into_sources_and_shares_objectives() {
         ]
     );
     // The Inspector receives every provenance link.
-    let facts = facts_of(&[], &[], &[], &[]);
-    let row = derive(&specs[1], &mission(), &facts);
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-reg-sources-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let reg_path = dir.join("registry.json");
+    std::fs::write(&reg_path, registry.to_string()).expect("write registry");
+    let mut row_mission = mission();
+    row_mission["features_file"] = json!(reg_path.display().to_string());
+    let answer = build(&[row_mission], &json!([]), &Value::Null, &json!([]), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+    let row = answer["missions"][0]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|feature| feature["id"] == "cap-a")
+        .expect("cap-a feature row");
     let shown: Vec<&str> = row["sources"]
         .as_array()
         .unwrap()
@@ -449,13 +467,24 @@ fn mission_ones_own_declared_objectives_still_hold_their_capabilities_planned() 
             .any(|source| source.reference == "external-objective:4/001"),
         "the archived token remains a link beside the new declaration"
     );
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-reg-m1-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let reg_path = dir.join("registry.json");
+    std::fs::write(&reg_path, registry.to_string()).expect("write registry");
     let mut owner = mission();
     owner["id"] = json!(1);
     owner["objectives"] = objectives;
-    let row = derive(&specs[0], &owner, &facts_of(&[], &[], &[], &[]));
-    assert_eq!(row["state"], "planned", "{row}");
-    assert_eq!(row["planned"], true);
-    assert_eq!(row["implemented"], false);
+    owner["features_file"] = json!(reg_path.display().to_string());
+    let answer = build(&[owner], &json!([]), &Value::Null, &json!([]), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+    let row = &answer["missions"][0]["features"][0];
+    assert_eq!(row["objectives"], json!([1]), "{row}");
+    assert_eq!(row["single_truth"]["kind"], "undefined", "{row}");
 }
 
 /// Phase 3: a backlog objective names the capability it advances
@@ -468,7 +497,8 @@ fn an_objective_that_names_its_capability_binds_it_and_decides_its_state() {
         "schema_version": 1,
         "features": [
             {"id": "cap-engine", "title": "Engine", "kind": "capability",
-             "summary": "runs the work", "provenance": {"commits": ["a".repeat(40)]}}
+             "summary": "runs the work", "provenance": {"commits": ["a".repeat(40)]},
+             "verification": {"check": {"kind": "check", "name": "tests"}}}
         ]
     });
     let unmapped =
@@ -496,17 +526,50 @@ fn an_objective_that_names_its_capability_binds_it_and_decides_its_state() {
         "{:?}",
         specs[0].sources
     );
-    // Its state is that objective's records: planned until it lands.
+    // Its Single Truth state follows bound objective's verified proofs.
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-reg-obj-bind-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let reg_path = dir.join("registry.json");
+    std::fs::write(&reg_path, registry.to_string()).expect("write registry");
     let mut owner = mission();
     owner["objectives"] = objectives;
-    let planned = derive(&specs[0], &owner, &facts_of(&[], &[], &[], &[]));
-    assert_eq!(planned["state"], "planned");
-    let landings = vec![
-        json!({"mission": 4, "objective": 7, "task": 70, "landed_ms": 100,
-                               "event": 102, "brief": ""}),
-    ];
-    let landed = derive(&specs[0], &owner, &facts_of(&landings, &[], &[], &[]));
-    assert_eq!(landed["state"], "implemented", "{landed}");
+    owner["features_file"] = json!(reg_path.display().to_string());
+    let unverified = build(&[owner.clone()], &json!([]), &Value::Null, &json!([]), 0);
+    assert_eq!(
+        unverified["missions"][0]["features"][0]["single_truth"]["kind"], "unproven",
+        "{unverified}"
+    );
+    let ctx = SingleTruthContext {
+        verified_tasks: vec![VerifiedTaskProof {
+            task_id: 70,
+            objective: Some(7),
+            changed_files_set: std::collections::BTreeSet::new(),
+            commit: "b".repeat(40),
+            proof_hash: "c".repeat(64),
+        }],
+        ..Default::default()
+    };
+    let single_truth_by_mission = std::collections::BTreeMap::from([(4, ctx)]);
+    let verified = build_with_fallback(
+        &[owner],
+        &json!([]),
+        &Value::Null,
+        &json!([]),
+        None,
+        None,
+        &single_truth_by_mission,
+        0,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        verified["missions"][0]["features"][0]["single_truth"]["kind"], "verified",
+        "{verified}"
+    );
 }
 
 /// Phase 3: while a mission's objectives name their capabilities, the

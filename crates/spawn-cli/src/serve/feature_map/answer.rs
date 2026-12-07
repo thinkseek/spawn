@@ -1,5 +1,5 @@
 //! The whole answer of `GET /api/features` ([`feature_map`]): one store's
-//! records read once, and one row per mission.
+//! records read once, and one single-truth row per mission.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,19 +9,49 @@ use crate::serve::{BAD_REQUEST, now_ms, objective_missions, open_store, paramete
 
 use super::ControlPlaneFallback;
 use super::chain_proof::{
-    SingleTruthContext, attach_chain_proofs, attach_single_truth, merge_into_graph,
-    merge_single_truth_into_graph, verify_mission_tasks_crypto,
+    SingleTruthContext, attach_single_truth, merge_single_truth_into_graph,
+    verify_mission_tasks_crypto,
 };
-use super::evidence::blocker_for_mission;
-use super::main_landings::{MainFacts, MainLandings};
-use super::model::Facts;
-use super::owner_landings::{GatedFileLanding, MAX_OWNER_PUSHES_READ, owner_file_landings_of};
-use super::rollup::{graph_summary, roll_up_domains};
-use super::row::derive;
-use super::shipped::{shipped_by_deploy, with_deployed};
+use super::graph::graph_summary;
+use super::model::{Native, Source, Spec};
+use super::sources::release_build_head;
 use super::specs::specs_for_with_fallback;
 use super::translate::TranslateService;
-use super::values::{counts, first_line, state_rank, text};
+
+const MAX_MAIN_RED_FAILURES: usize = 5;
+
+/// The first line of `text`, trimmed and at most 200 characters.
+pub(super) fn first_line(text: &str) -> String {
+    text.lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(200)
+        .collect()
+}
+
+fn non_empty_trimmed(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn short_commit(commit: &Value) -> String {
+    commit
+        .as_str()
+        .map(|s| s.chars().take(12).collect())
+        .unwrap_or_default()
+}
+
+fn truth_rank(kind: &Value) -> u8 {
+    match kind.as_str() {
+        Some("undefined") => 0,
+        Some("unproven") => 1,
+        Some("verified") => 2,
+        Some("live") => 3,
+        Some("unverified_live_drift") => 4,
+        _ => 5,
+    }
+}
 
 /// `GET /api/features`: the feature map of every open objective mission, or
 /// of `?mission=<id>`, at most `?limit=<n>` missions (default 10, most 50).
@@ -59,13 +89,6 @@ pub(super) fn read_map(
         missions.retain(|mission| mission["id"].as_i64() == Some(wanted));
     }
     missions.truncate(limit);
-    let undeployed = store
-        .scorecard_undeployed_missions()
-        .map_err(|error| error.to_string())?;
-    with_deployed(&mut missions, &undeployed);
-    let verifications = store
-        .verification_facts()
-        .map_err(|error| error.to_string())?;
     let deployments = store.deploy_facts(50).map_err(|error| error.to_string())?;
     let live_anchor = store
         .live_deploy_fact()
@@ -73,15 +96,9 @@ pub(super) fn read_map(
     let blockers = store
         .mission_blockers()
         .map_err(|error| error.to_string())?;
-    let owner_file_landings = owner_file_landings_of(&missions, |source| {
-        store
-            .source_pushes(source, None, MAX_OWNER_PUSHES_READ)
-            .ok()
-    });
     let fallback_registry = crate::config::feature_registry_override();
     let canonical_spawn_repo = crate::config::canonical_spawn_mission_repo();
-    let main_landings = MainLandings::of(&crate::serve::default_feature_coverage_source());
-    let main = MainFacts::of(&missions, &main_landings, canonical_spawn_repo.as_deref());
+    let release_head = release_build_head(&crate::serve::default_feature_coverage_source());
     let control_plane_fallback =
         fallback_registry
             .as_deref()
@@ -114,157 +131,110 @@ pub(super) fn read_map(
             ))
         })
         .collect();
-    Ok(build_with_owner_landings_and_single_truth(
+    Ok(build_map(
         &missions,
-        &verifications,
         &deployments,
         &live_anchor,
         &blockers,
-        &owner_file_landings,
-        &main,
+        release_head.as_deref(),
         control_plane_fallback,
         &single_truth_by_mission,
         now_ms(),
     ))
 }
 
-/// No mission's owner landings: the answer of a read without them.
-#[cfg(test)]
-pub(super) static NO_OWNER_FILE_LANDINGS: BTreeMap<i64, BTreeMap<String, GatedFileLanding>> =
-    BTreeMap::new();
-
-/// No release landings: the answer of a host that reads a source tree.
-#[cfg(test)]
-pub(super) static NO_MAIN_LANDINGS: MainLandings = MainLandings::NoRelease;
-
-/// The whole answer, from already-read records: pure apart from the
-/// mapping files `mission_row` reads.
 #[cfg(test)]
 pub(super) fn build(
     missions: &[Value],
-    verification: &Value,
     deployments: &Value,
     live_anchor: &Value,
     blockers: &Value,
-    now: i64,
-) -> Value {
-    build_with_owner_landings(
-        missions,
-        verification,
-        deployments,
-        live_anchor,
-        blockers,
-        &NO_OWNER_FILE_LANDINGS,
-        now,
-    )
-}
-
-#[cfg(test)]
-pub(super) fn build_with_owner_landings(
-    missions: &[Value],
-    verification: &Value,
-    deployments: &Value,
-    live_anchor: &Value,
-    blockers: &Value,
-    owner_file_landings: &BTreeMap<i64, BTreeMap<String, GatedFileLanding>>,
-    now: i64,
-) -> Value {
-    build_with_owner_landings_and_fallback(
-        missions,
-        verification,
-        deployments,
-        live_anchor,
-        blockers,
-        owner_file_landings,
-        &MainFacts::of(missions, &NO_MAIN_LANDINGS, None),
-        None,
-        now,
-    )
-}
-
-/// `build`, with each mission's gated owner landings per repo file, main's
-/// release-built landings and an optional control-plane
-/// `SPAWN_FEATURE_REGISTRY` read-only fallback.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_with_owner_landings_and_fallback(
-    missions: &[Value],
-    verification: &Value,
-    deployments: &Value,
-    live_anchor: &Value,
-    blockers: &Value,
-    owner_file_landings: &BTreeMap<i64, BTreeMap<String, GatedFileLanding>>,
-    main: &MainFacts<'_>,
-    fallback: Option<ControlPlaneFallback<'_>>,
     now: i64,
 ) -> Value {
     let empty_single_truth = BTreeMap::new();
-    build_with_owner_landings_and_single_truth(
+    build_map(
         missions,
-        verification,
         deployments,
         live_anchor,
         blockers,
-        owner_file_landings,
-        main,
-        fallback,
+        None,
+        None,
         &empty_single_truth,
         now,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn build_with_owner_landings_and_single_truth(
+pub(super) fn build_with_fallback(
     missions: &[Value],
-    verification: &Value,
     deployments: &Value,
     live_anchor: &Value,
     blockers: &Value,
-    owner_file_landings: &BTreeMap<i64, BTreeMap<String, GatedFileLanding>>,
-    main: &MainFacts<'_>,
+    release_head: Option<&str>,
     fallback: Option<ControlPlaneFallback<'_>>,
     single_truth_by_mission: &BTreeMap<i64, SingleTruthContext>,
     now: i64,
 ) -> Value {
-    let facts = Facts {
-        landings: verification["landings"]
-            .as_array()
-            .map_or(&[], Vec::as_slice),
-        verifications: verification["verifications"]
-            .as_array()
-            .map_or(&[], Vec::as_slice),
-        deployments: deployments.as_array().map_or(&[], Vec::as_slice),
-        anchor: live_anchor.as_object().map(|_| live_anchor),
-        blockers: blockers.as_array().map_or(&[], Vec::as_slice),
-        owner_file_landings,
-        main_landings: &main.by_mission,
-    };
+    build_map(
+        missions,
+        deployments,
+        live_anchor,
+        blockers,
+        release_head,
+        fallback,
+        single_truth_by_mission,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_map(
+    missions: &[Value],
+    deployments: &Value,
+    live_anchor: &Value,
+    blockers: &Value,
+    release_head: Option<&str>,
+    fallback: Option<ControlPlaneFallback<'_>>,
+    single_truth_by_mission: &BTreeMap<i64, SingleTruthContext>,
+    now: i64,
+) -> Value {
+    let deployments = deployments.as_array().map_or(&[][..], Vec::as_slice);
+    let anchor = live_anchor.as_object().map(|_| live_anchor);
+    let blockers = blockers.as_array().map_or(&[][..], Vec::as_slice);
     let rows: Vec<Value> = missions
         .iter()
-        .map(|mission| mission_row(mission, &facts, fallback, single_truth_by_mission))
+        .map(|mission| {
+            mission_row(
+                mission,
+                deployments,
+                anchor,
+                blockers,
+                fallback,
+                single_truth_by_mission,
+            )
+        })
         .collect();
-    // The commit this backend's feature data is bound to: the verified
-    // release landings head on a snapshot host, else the newest successful
-    // deploy's head on a live host. The web injects its own build head and
-    // prompts a PWA update when the two differ, so a new backend never keeps
-    // serving a stale cached shell.
-    let server_build_head = main.landings.build_head().map(str::to_owned).or_else(|| {
-        live_anchor
-            .get("head")
-            .and_then(Value::as_str)
-            .filter(|head| !head.is_empty())
-            .map(str::to_owned)
-    });
+    // The commit this backend's feature data is bound to: the precomputed
+    // release snapshot head on a snapshot host, else the newest successful
+    // deploy's head on a live host. The web compares its baked client build
+    // head against this field to prompt an update when a newer release lands.
+    let server_build_head = release_head
+        .map(str::trim)
+        .filter(|head| !head.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            live_anchor
+                .get("head")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|head| !head.is_empty())
+                .map(str::to_owned)
+        });
     let mut answer = json!({
         "generated_at_ms": now,
-        // The newest deploy of any outcome (the display window), and the
-        // newest successful one over the whole log (the live anchor), so the
-        // page can say what it stands on.
-        "deploy": facts.deployments.first().cloned().unwrap_or(Value::Null),
+        "deploy": deployments.first().cloned().unwrap_or(Value::Null),
         "live_anchor": live_anchor.clone(),
-        // The release-built landings of main the files-only capabilities
-        // stand on, or why there are none.
-        "main_landings": main.landings.json(),
         "server_build_head": server_build_head,
         "missions": rows,
     });
@@ -319,44 +289,215 @@ fn backlog_display(
     (backlog_error, backlog_mode, backlog_configured_path)
 }
 
-/// One mission's capabilities, counts, blocker and mapping.
+fn main_red_failures(value: &Value) -> (usize, Vec<String>) {
+    let Some(items) = value.as_array() else {
+        return (0, Vec::new());
+    };
+    let total = items.len();
+    let mut names = Vec::with_capacity(total.min(MAX_MAIN_RED_FAILURES));
+    for item in items {
+        let label = non_empty_trimmed(item).or_else(|| non_empty_trimmed(&item["test"]));
+        let Some(name) = label else {
+            continue;
+        };
+        if !names.iter().any(|seen| seen == name) {
+            names.push(name.to_string());
+            if names.len() >= MAX_MAIN_RED_FAILURES {
+                break;
+            }
+        }
+    }
+    (total, names)
+}
+
+fn blocker_for_mission(blocker: &Value, mission: &Value, anchor: Option<&Value>) -> Option<Value> {
+    if blocker["halt"].is_object() {
+        return Some(json!({
+            "kind": "mission_halted",
+            "reason": blocker["halt"]["reason"],
+            "event": blocker["halt"]["event"],
+            "at_ms": blocker["halt"]["at_ms"],
+        }));
+    }
+    if blocker["paused"].is_object() {
+        return Some(json!({
+            "kind": "mission_paused",
+            "reason": blocker["paused"]["reason"],
+            "event": blocker["paused"]["event"],
+            "at_ms": blocker["paused"]["at_ms"],
+        }));
+    }
+    if blocker["main_red"].is_object() {
+        let red = &blocker["main_red"];
+        let red_main = non_empty_trimmed(&red["main"]);
+        let red_ms = red["red_ms"].as_i64();
+        let mission_baseline = non_empty_trimmed(&mission["baseline"]);
+        let deployed_head = anchor.and_then(|anchor| {
+            if anchor["ok"].as_bool() != Some(true) {
+                return None;
+            }
+            let head = non_empty_trimmed(&anchor["head"])?;
+            match (anchor["at_ms"].as_i64(), red_ms) {
+                (Some(deployed_ms), Some(recorded_ms)) if deployed_ms > recorded_ms => Some(head),
+                _ => None,
+            }
+        });
+        let deploy_moved = red_main.is_some_and(|rm| deployed_head.is_some_and(|dh| dh != rm));
+        let baseline_moved = red_main.is_some_and(|rm| mission_baseline.is_some_and(|mb| mb != rm));
+        let stale = deploy_moved || baseline_moved;
+        let current_main = if deploy_moved {
+            deployed_head
+        } else if baseline_moved {
+            mission_baseline
+        } else {
+            mission_baseline.or(deployed_head)
+        };
+        let (failure_count, failures) = main_red_failures(&red["failures"]);
+        return Some(json!({
+            "kind": "main_red",
+            "scenario": red["scenario"],
+            "main": red_main.map_or(Value::Null, |m| json!(m)),
+            "current_main": current_main.map_or(Value::Null, |m| json!(m)),
+            "stale": stale,
+            "since_ms": red["since_ms"],
+            "red_ms": red["red_ms"],
+            "probed_ms": red["probed_ms"],
+            "failure_count": failure_count,
+            "failures": failures,
+        }));
+    }
+    None
+}
+
+fn source_linked(source: &Source, mission: &Value, deployments: &[Value]) -> bool {
+    match &source.native {
+        None | Some(Native::Verification { .. }) => false,
+        Some(Native::Objective { objective, .. }) => mission["objectives"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|row| row["id"].as_u64() == Some(u64::from(*objective))),
+        Some(Native::Mission(id)) => mission["id"].as_i64() == Some(*id),
+        Some(Native::Task(task)) => mission["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|row| row["id"].as_i64() == Some(*task)),
+        Some(Native::Deploy(event)) => deployments
+            .iter()
+            .any(|deploy| deploy["event"].as_i64() == Some(*event)),
+    }
+}
+
+fn native_title(native: Option<&Native>, mission: &Value, deployments: &[Value]) -> Option<String> {
+    match native? {
+        Native::Objective { objective, .. } => mission["objectives"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"].as_u64() == Some(u64::from(*objective)))
+            .and_then(|row| row["title"].as_str())
+            .map(str::to_string),
+        Native::Mission(id) if mission["id"].as_i64() == Some(*id) => {
+            Some(first_line(mission["text"].as_str().unwrap_or_default()))
+        }
+        Native::Mission(id) => Some(format!("mission {id}")),
+        Native::Task(task) => mission["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"].as_i64() == Some(*task))
+            .map(|row| first_line(row["brief"].as_str().unwrap_or_default())),
+        Native::Verification { .. } => None,
+        Native::Deploy(event) => deployments
+            .iter()
+            .find(|deploy| deploy["event"].as_i64() == Some(*event))
+            .map(|deploy| format!("deploys {}", short_commit(&deploy["head"]))),
+    }
+}
+
+fn sources_json(spec: &Spec, mission: &Value, deployments: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(spec.sources.len());
+    let mut seen = BTreeSet::new();
+    for source in &spec.sources {
+        if !seen.insert(source.reference.clone()) {
+            continue;
+        }
+        let linked = source_linked(source, mission, deployments);
+        let title = source
+            .title
+            .clone()
+            .or_else(|| native_title(source.native.as_ref(), mission, deployments));
+        out.push(json!({
+            "kind": source.kind,
+            "ref": source.reference,
+            "url": source.url,
+            "title": title,
+            "native": source.native.is_some(),
+            "linked": linked,
+        }));
+    }
+    out
+}
+
+fn spec_row(spec: &Spec, mission: &Value, deployments: &[Value]) -> Value {
+    json!({
+        "id": spec.id,
+        "title": spec.title,
+        "summary": spec.summary,
+        "parent": spec.parent,
+        "kind": spec.kind,
+        "tags": spec.tags,
+        "files": spec.files,
+        "relations": spec.relations.iter().map(|rel| json!({
+            "kind": rel.kind,
+            "target": rel.target,
+            "label": rel.label,
+        })).collect::<Vec<_>>(),
+        "objectives": spec.objectives,
+        "sources": sources_json(spec, mission, deployments),
+        "verification": spec.verification,
+    })
+}
+
+/// One mission's capabilities, single-truth verdicts, blocker and mapping.
 fn mission_row(
     mission: &Value,
-    facts: &Facts,
+    deployments: &[Value],
+    anchor: Option<&Value>,
+    blockers: &[Value],
     fallback: Option<ControlPlaneFallback<'_>>,
     single_truth_by_mission: &BTreeMap<i64, SingleTruthContext>,
 ) -> Value {
     let id = mission["id"].as_i64().unwrap_or_default();
     let (specs, mapping) = specs_for_with_fallback(mission, fallback);
-    // A mission supports the dependency-truth enrichment exactly when its
-    // mapping is a readable code feature registry/file (a configured
-    // `objectives.features`, the main-mirror registry, or the control-plane
-    // registry fallback). A plain objectives mapping — e.g. Mission #2's
-    // non-code Media board, which names no `--features` registry — has no
-    // `/api/features/truth?mission=<id>` target (the route answers 400
-    // `no_features_registry`); the web uses this flag to render the clean
-    // non-code state instead of fetching and showing the red error.
     let truth_supported = mapping.get("kind").and_then(Value::as_str) == Some("file");
     let mut features: Vec<Value> = specs
         .iter()
-        .map(|spec| derive(spec, mission, facts))
+        .map(|spec| spec_row(spec, mission, deployments))
         .collect();
-    roll_up_domains(&specs, &mut features);
-    let chain_summary = attach_chain_proofs(&specs, mission, &mut features);
     let default_ctx = SingleTruthContext::default();
     let truth_ctx = single_truth_by_mission.get(&id).unwrap_or(&default_ctx);
-    let single_truth_summary = attach_single_truth(&specs, facts.anchor, truth_ctx, &mut features);
-    // Planned first, then implemented, verified, live: the page's columns.
+    let single_truth_summary = attach_single_truth(&specs, anchor, truth_ctx, &mut features);
+
     features.sort_by(|left, right| {
-        state_rank(&left["state"])
-            .cmp(&state_rank(&right["state"]))
+        truth_rank(&left["single_truth"]["kind"])
+            .cmp(&truth_rank(&right["single_truth"]["kind"]))
             .then_with(|| {
-                text(&left["title"])
+                left["title"]
+                    .as_str()
+                    .unwrap_or_default()
                     .to_lowercase()
-                    .cmp(&text(&right["title"]).to_lowercase())
+                    .cmp(&right["title"].as_str().unwrap_or_default().to_lowercase())
             })
-            .then_with(|| text(&left["id"]).cmp(text(&right["id"])))
+            .then_with(|| {
+                left["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .cmp(right["id"].as_str().unwrap_or_default())
+            })
     });
+
     let covered: BTreeSet<u32> = specs
         .iter()
         .flat_map(|spec| spec.objectives.iter().copied())
@@ -377,13 +518,13 @@ fn mission_row(
             })
         })
         .collect();
-    let blocker = facts
-        .blockers
+    let blocker = blockers
         .iter()
         .find(|blocker| blocker["id"].as_i64() == Some(id))
-        .and_then(|blocker| blocker_for_mission(blocker, mission, facts));
+        .and_then(|blocker| blocker_for_mission(blocker, mission, anchor));
     let (backlog_error, backlog_mode, backlog_configured_path) =
         backlog_display(mission, &mapping, !features.is_empty());
+
     json!({
         "id": id,
         "text": mission["text"],
@@ -399,29 +540,19 @@ fn mission_row(
         "backlog": mission["backlog"],
         "backlog_mode": backlog_mode,
         "backlog_configured_path": backlog_configured_path,
-        // A backlog that cannot be read leaves the fallback empty: say so
-        // rather than render four empty columns as "no capabilities". When
-        // a read-only control-plane registry fallback supplies the mission's
-        // capabilities cleanly on a host without that historical path, keep
-        // the configured path metadata without flashing a false-alarm error.
         "backlog_error": backlog_error,
-        // The mission is a person's request (origin `human`): the owner's
-        // provenance for every capability inside it.
-        "source": {"kind": "mission", "ref": format!("mission:{id}"),
-                   "url": Value::Null, "title": first_line(text(&mission["text"])),
-                   "native": true, "linked": true},
+        "source": {
+            "kind": "mission",
+            "ref": format!("mission:{id}"),
+            "url": Value::Null,
+            "title": first_line(mission["text"].as_str().unwrap_or_default()),
+            "native": true,
+            "linked": true,
+        },
         "mapping": mapping,
-        // Closed-union discriminator for the web's MissionFeatureModel:
-        // false for non-code (objectives-only) missions that have no truth
-        // registry to fetch. Older servers omit it; the web defaults to true.
         "truth_supported": truth_supported,
         "blocker": blocker,
-        "shipped_by_deploy": shipped_by_deploy(mission),
-        "counts": counts(&features),
-        "graph": merge_single_truth_into_graph(
-            merge_into_graph(graph_summary(&specs), &chain_summary),
-            &single_truth_summary,
-        ),
+        "graph": merge_single_truth_into_graph(graph_summary(&specs), &single_truth_summary),
         "features": features,
         "unmapped": unmapped,
     })

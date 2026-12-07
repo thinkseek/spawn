@@ -304,6 +304,84 @@ fn format_chain_violations(violations: &[ChainViolation]) -> String {
     }
 }
 
+/// Classification of a coordination chain verification failure: cryptographic
+/// policy/signature/merkle rejections are deterministic for a fixed
+/// `(task, contract, handoff, verifier, gate, trust, cas_dir)` tuple, whereas
+/// database and CAS storage I/O failures are transient and never cached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskChainVerifyError {
+    Cryptographic(String),
+    Transient(String),
+}
+
+impl TaskChainVerifyError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Cryptographic(msg) | Self::Transient(msg) => msg,
+        }
+    }
+}
+
+/// Assemble and cryptographically verify `task_id`'s coordination chain from PG
+/// and read-only D6 CAS against `trust`, distinguishing deterministic
+/// cryptographic rejections from transient PG/CAS I/O errors.
+pub(crate) fn verify_task_chain_classified(
+    store: &PostgresStore,
+    cas_dir: &std::path::Path,
+    task_id: i64,
+    expected_candidate: Option<&str>,
+    trust: &TrustPolicy,
+) -> Result<(ChainBundle, ChainReceipt), TaskChainVerifyError> {
+    let maybe_evidences = store.task_chain_evidences(&[task_id]).map_err(|error| {
+        TaskChainVerifyError::Transient(format!(
+            "chain evidence query for task #{task_id}: {error}"
+        ))
+    })?;
+    let evidence = maybe_evidences
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or_else(|| {
+            TaskChainVerifyError::Transient(format!(
+                "task #{task_id} has no contract or sealed handoff"
+            ))
+        })?;
+    if let Some(cand) = expected_candidate
+        && evidence.result_commit.as_str() != cand
+    {
+        return Err(TaskChainVerifyError::Cryptographic(format!(
+            "verify_chain refused task #{task_id}: chain result commit {} does not match landing candidate {cand}",
+            evidence.result_commit.as_str()
+        )));
+    }
+    let cas_merkle = open_existing_d6_cas(cas_dir).map_err(TaskChainVerifyError::Transient)?;
+    let context_cas = ContextCas::open(cas_dir).map_err(TaskChainVerifyError::Transient)?;
+    let merkle_changes = compute_d6_merkle_changes(
+        &cas_merkle,
+        &evidence.judged_base_tree,
+        &evidence.result_tree,
+    )
+    .map_err(TaskChainVerifyError::Transient)?;
+    let sources =
+        read_d6_production_sources(&cas_merkle, task_id, &evidence.result_tree, &merkle_changes)
+            .map_err(TaskChainVerifyError::Transient)?;
+    let protected_lists = load_protected_lists(&context_cas, std::slice::from_ref(&evidence))
+        .map_err(TaskChainVerifyError::Transient)?;
+    let bundle = build_bundle(&[evidence], &[merkle_changes], &[sources], protected_lists)
+        .map_err(TaskChainVerifyError::Transient)?;
+    match spawn_core::coord::verify_chain(
+        &bundle,
+        trust,
+        crate::coord_store::keys::verify_ed25519_raw,
+    ) {
+        Ok(receipt) => Ok((bundle, receipt)),
+        Err(violations) => Err(TaskChainVerifyError::Cryptographic(format!(
+            "verify_chain refused task #{task_id}: {}",
+            format_chain_violations(&violations)
+        ))),
+    }
+}
+
 /// Assemble and cryptographically verify `task_id`'s coordination chain from PG
 /// and read-only D6 CAS against `trust`. Refuses candidate mismatches or any
 /// `spawn_core::coord::verify_chain` violation fail-closed.
@@ -314,44 +392,8 @@ pub(crate) fn verify_task_chain(
     expected_candidate: Option<&str>,
     trust: &TrustPolicy,
 ) -> Result<(ChainBundle, ChainReceipt), String> {
-    let maybe_evidences = store
-        .task_chain_evidences(&[task_id])
-        .map_err(|error| format!("chain evidence query for task #{task_id}: {error}"))?;
-    let evidence = maybe_evidences
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(|| format!("task #{task_id} has no contract or sealed handoff"))?;
-    if let Some(cand) = expected_candidate
-        && evidence.result_commit.as_str() != cand
-    {
-        return Err(format!(
-            "verify_chain refused task #{task_id}: chain result commit {} does not match landing candidate {cand}",
-            evidence.result_commit.as_str()
-        ));
-    }
-    let cas_merkle = open_existing_d6_cas(cas_dir)?;
-    let context_cas = ContextCas::open(cas_dir)?;
-    let merkle_changes = compute_d6_merkle_changes(
-        &cas_merkle,
-        &evidence.judged_base_tree,
-        &evidence.result_tree,
-    )?;
-    let sources =
-        read_d6_production_sources(&cas_merkle, task_id, &evidence.result_tree, &merkle_changes)?;
-    let protected_lists = load_protected_lists(&context_cas, std::slice::from_ref(&evidence))?;
-    let bundle = build_bundle(&[evidence], &[merkle_changes], &[sources], protected_lists)?;
-    match spawn_core::coord::verify_chain(
-        &bundle,
-        trust,
-        crate::coord_store::keys::verify_ed25519_raw,
-    ) {
-        Ok(receipt) => Ok((bundle, receipt)),
-        Err(violations) => Err(format!(
-            "verify_chain refused task #{task_id}: {}",
-            format_chain_violations(&violations)
-        )),
-    }
+    verify_task_chain_classified(store, cas_dir, task_id, expected_candidate, trust)
+        .map_err(TaskChainVerifyError::into_message)
 }
 
 /// Execute `spawn context export-chain --tasks ...`.

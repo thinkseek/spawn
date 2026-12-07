@@ -3,7 +3,49 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::{Map, Value, json};
+
 use super::model::Spec;
+
+/// Mission-level graph summary over the capabilities' hierarchy, typed links,
+/// and indexed repo files (highlighting files shared by more than one feature).
+pub(super) fn graph_summary(specs: &[Spec]) -> Value {
+    let mut relations_total: usize = 0;
+    let mut file_owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut hierarchy_roots: Vec<&str> = Vec::new();
+    for spec in specs {
+        relations_total += spec.relations.len();
+        if spec.parent.is_none() {
+            hierarchy_roots.push(&spec.id);
+        }
+        for file in &spec.files {
+            file_owners.entry(file.as_str()).or_default().push(&spec.id);
+        }
+    }
+    let files_indexed = file_owners.len();
+    let mut shared_files = Map::new();
+    for (file, mut owners) in file_owners {
+        if owners.len() > 1 {
+            owners.sort_unstable();
+            owners.dedup();
+            shared_files.insert(
+                file.to_string(),
+                Value::Array(
+                    owners
+                        .into_iter()
+                        .map(|owner| Value::String(owner.to_string()))
+                        .collect(),
+                ),
+            );
+        }
+    }
+    json!({
+        "relations_total": relations_total,
+        "files_indexed": files_indexed,
+        "shared_files": shared_files,
+        "hierarchy_roots": hierarchy_roots,
+    })
+}
 
 /// Cross-feature structural validation:
 /// - Refuse self-links (`parent == id` or `relation.target == id`).

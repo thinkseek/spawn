@@ -161,12 +161,12 @@ fn snapshot_truth_answer(snapshot_path: &Path) -> answers::Answer {
 /// exactly once, pinning the resolved inode across an atomic upgrade). The
 /// truth, coverage and registry siblings are then opened from that single
 /// descriptor with `O_NOFOLLOW`, fstat-checked as regular files and read
-/// once, mirroring [`super::main_landings::MainLandings::of`]. The truth
+/// once, mirroring [`super::sources::open_release_file`]. The truth
 /// file's `snapshot_head`/`registry_sha256` must equal the coverage
 /// snapshot's binding fields and the SHA-256 of the exact registry bytes.
 /// Every gap is an error the caller turns into a 503; there is no crawl
 /// fallback.
-#[allow(clippy::too_many_lines)] // one linear pinned-dir open/read/bind chain, mirroring MainLandings::of
+#[allow(clippy::too_many_lines)] // one linear pinned-dir open/read/bind chain
 fn load_snapshot_truth(snapshot_path: &Path) -> Result<Value, String> {
     let release_dir = snapshot_path
         .parent()
@@ -194,8 +194,8 @@ fn load_snapshot_truth(snapshot_path: &Path) -> Result<Value, String> {
 
     // The truth artifact is a required release member: ENOENT, ELOOP on a
     // symlink, EACCES or a non-regular entry all fail closed.
-    let truth_file = super::main_landings::open_release_file(&dir_fd, SNAPSHOT_TRUTH_FILE)
-        .map_err(|error| {
+    let truth_file =
+        super::sources::open_release_file(&dir_fd, SNAPSHOT_TRUTH_FILE).map_err(|error| {
             format!(
                 "snapshot truth unavailable: open sibling {SNAPSHOT_TRUTH_FILE} through the \
                  pinned release directory with O_NOFOLLOW: {error}; a missing, symlinked or \
@@ -248,7 +248,7 @@ fn load_snapshot_truth(snapshot_path: &Path) -> Result<Value, String> {
     // The coverage snapshot is a required binding member; its strict reader
     // validates schema and the well-formedness of its binding digests.
     let coverage_file =
-        super::main_landings::open_release_file(&dir_fd, coverage_name).map_err(|error| {
+        super::sources::open_release_file(&dir_fd, coverage_name).map_err(|error| {
             format!(
                 "snapshot truth unavailable: open coverage snapshot {} through the pinned \
                  release directory with O_NOFOLLOW: {error}",
@@ -276,7 +276,7 @@ fn load_snapshot_truth(snapshot_path: &Path) -> Result<Value, String> {
     // The sibling registry is required as a regular non-symlink file; its
     // bytes are read once and that same read is hashed and parsed.
     let registry_file =
-        super::main_landings::open_release_file(&dir_fd, "registry.json").map_err(|error| {
+        super::sources::open_release_file(&dir_fd, "registry.json").map_err(|error| {
             format!(
                 "snapshot truth unavailable: open sibling registry.json through the pinned \
                  release directory with O_NOFOLLOW: {error}; a symlink or non-regular entry is \

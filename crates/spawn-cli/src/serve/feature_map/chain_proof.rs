@@ -1,38 +1,24 @@
-//! 1-to-1 Feature Map chain verification proof builder and bottom-up rollup.
+//! Single-truth cryptographic Feature Map verification and bottom-up proof rollup.
 //!
-//! Binds each contracted task's `(base_commit, changed_files, attestation)`
-//! from `mission["tasks"][*]["chain"]` onto the mission's [`Spec`] tree while
-//! excluding test-only dependency edges, then rolls proofs bottom-up via
-//! [`spawn_core::coord::compute_feature_tree_chain_proofs`].
+//! Verifies each contracted task via [`crate::coord_cli::verify_task_chain_classified`]
+//! (backed by a bounded process-local cache keyed on contract/handoff/verifier/gate/
+//! trust-policy/CAS digests), folds proofs bottom-up over `parent` containment and
+//! `ProductionOnly` `depends_on` edges, and reconciles against `live_anchor`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use spawn_core::coord::{
-    FeatureChainNodeInput, FeatureChainStatus, LeafChainProof, Sha256, TrustPolicy,
-    compute_feature_tree_chain_proofs, compute_leaf_proof_hash, compute_mission_root_proof_hash,
-};
+use spawn_core::coord::{Sha256, TrustPolicy};
 use spawn_core::feature_deps::is_test_only_path;
+
+use crate::coord_cli::TaskChainVerifyError;
 
 use super::model::Spec;
 
-/// Mission-level chain verification summary merged into `mission["graph"]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ChainSummary {
-    pub(super) production_edges: usize,
-    pub(super) excluded_test_edges: usize,
-    pub(super) verified_count: usize,
-    pub(super) pending_count: usize,
-    pub(super) root_proof_hash: Option<String>,
-}
-
-struct ParsedTaskProof {
-    objective: Option<u32>,
-    changed_files_set: BTreeSet<String>,
-    proof: LeafChainProof,
-}
+pub(super) const PROOF_CACHE_CAP: usize = 2048;
 
 fn opt_nonempty_str(map: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
     map.get(key)
@@ -42,246 +28,8 @@ fn opt_nonempty_str(map: &serde_json::Map<String, Value>, key: &str) -> Option<S
         .map(str::to_string)
 }
 
-fn bool_field(map: &serde_json::Map<String, Value>, key: &str) -> bool {
-    map.get(key).and_then(Value::as_bool) == Some(true)
-}
-
-fn determine_attestation(
-    gate_verdict: Option<&str>,
-    gate_verifier: Option<&str>,
-    gate_signed: bool,
-    review_by: Option<&str>,
-    review_signed: bool,
-    gated_mission: bool,
-) -> (&'static str, bool, String) {
-    if gate_verdict == Some("accepted") && (review_by.is_some() || review_signed) {
-        let who = match (gate_verifier, review_by) {
-            (Some(g), Some(r)) => format!("{g}+{r}"),
-            (Some(g), None) => g.to_string(),
-            (None, Some(r)) => r.to_string(),
-            (None, None) => String::new(),
-        };
-        return ("gate_and_review", gate_signed && review_signed, who);
-    }
-    if gate_verdict == Some("accepted") {
-        return (
-            "gate",
-            gate_signed,
-            gate_verifier.unwrap_or_default().to_string(),
-        );
-    }
-    if review_by.is_some() || review_signed {
-        return (
-            "review",
-            review_signed && !gated_mission,
-            review_by.unwrap_or_default().to_string(),
-        );
-    }
-    ("unverified", false, String::new())
-}
-
-fn parse_task_chain(task: &Value, gated_mission: bool) -> Option<ParsedTaskProof> {
-    let task_id = task.get("id").and_then(Value::as_i64)?;
-    let chain = task.get("chain").and_then(Value::as_object)?;
-    let objective = task
-        .get("objective")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
-
-    let contract_digest = opt_nonempty_str(chain, "contract_digest").unwrap_or_default();
-    let base_commit = opt_nonempty_str(chain, "base_commit").unwrap_or_default();
-    let handoff_digest = opt_nonempty_str(chain, "handoff_digest").unwrap_or_default();
-    let candidate_commit = opt_nonempty_str(chain, "commit").unwrap_or_default();
-    let verifier_digest = opt_nonempty_str(chain, "verifier_digest");
-
-    let changed_files_set: BTreeSet<String> = chain
-        .get("touched")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|s| s.trim_start_matches("./").to_string())
-        .filter(|path| !path.is_empty() && !is_test_only_path(path))
-        .collect();
-    let changed_files: Vec<String> = changed_files_set.iter().cloned().collect();
-
-    let gate_verdict = opt_nonempty_str(chain, "gate_verdict");
-    let gate_verifier = opt_nonempty_str(chain, "gate_verifier");
-    let gate_signed = bool_field(chain, "gate_signed");
-    let review_by = opt_nonempty_str(chain, "review_by");
-    let review_signed = bool_field(chain, "review_signed");
-
-    let (kind_str, has_signature, attested_by) = determine_attestation(
-        gate_verdict.as_deref(),
-        gate_verifier.as_deref(),
-        gate_signed,
-        review_by.as_deref(),
-        review_signed,
-        gated_mission,
-    );
-
-    let proof_hash = compute_leaf_proof_hash(
-        task_id,
-        &base_commit,
-        &candidate_commit,
-        &changed_files,
-        &contract_digest,
-        &handoff_digest,
-        verifier_digest.as_deref(),
-        kind_str,
-    );
-
-    Some(ParsedTaskProof {
-        objective,
-        changed_files_set,
-        proof: LeafChainProof {
-            task_id,
-            base_commit,
-            candidate_commit,
-            changed_files,
-            contract_digest,
-            handoff_digest,
-            verifier_digest,
-            gate_verdict: gate_verdict.unwrap_or_else(|| "none".to_string()),
-            attestation_kind: kind_str.to_string(),
-            attested_by,
-            has_signature,
-            proof_hash,
-        },
-    })
-}
-
 fn is_test_only_spec(spec: &Spec) -> bool {
     !spec.files.is_empty() && spec.files.iter().all(|path| is_test_only_path(path))
-}
-
-fn match_task_proofs_for_spec(spec: &Spec, task_proofs: &[ParsedTaskProof]) -> Vec<LeafChainProof> {
-    let prod_files: BTreeSet<&str> = spec
-        .files
-        .iter()
-        .map(String::as_str)
-        .filter(|path| !is_test_only_path(path))
-        .collect();
-    let mut matched = Vec::new();
-    for entry in task_proofs {
-        let objective_matches = entry
-            .objective
-            .is_some_and(|obj| spec.objectives.contains(&obj));
-        let file_matches = !prod_files.is_empty()
-            && entry
-                .changed_files_set
-                .iter()
-                .any(|changed| prod_files.contains(changed.as_str()));
-        if objective_matches || file_matches {
-            matched.push(entry.proof.clone());
-        }
-    }
-    matched
-}
-
-/// Derive 1-to-1 chain verification proofs across all `specs` in `mission`,
-/// rolling verified leaves up through the Feature Map tree and attaching
-/// `chain_verified` + `chain_proof` onto each aligned row in `features`.
-pub(super) fn attach_chain_proofs(
-    specs: &[Spec],
-    mission: &Value,
-    features: &mut [Value],
-) -> ChainSummary {
-    let gated_mission = !mission["gate"].is_null();
-    let mut task_proofs: Vec<ParsedTaskProof> = mission["tasks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|task| parse_task_chain(task, gated_mission))
-        .collect();
-    task_proofs.sort_by_key(|item| item.proof.task_id);
-
-    let known_ids: BTreeSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
-    let test_only_ids: BTreeSet<&str> = specs
-        .iter()
-        .filter(|s| is_test_only_spec(s))
-        .map(|s| s.id.as_str())
-        .collect();
-
-    let mut production_edges = 0usize;
-    let mut excluded_test_edges = 0usize;
-    let mut inputs = Vec::with_capacity(specs.len());
-
-    for spec in specs {
-        let mut prod_deps = Vec::new();
-        for rel in &spec.relations {
-            if rel.kind != "depends_on" {
-                continue;
-            }
-            if test_only_ids.contains(spec.id.as_str())
-                || test_only_ids.contains(rel.target.as_str())
-            {
-                excluded_test_edges += 1;
-                continue;
-            }
-            if known_ids.contains(rel.target.as_str()) && rel.target != spec.id {
-                production_edges += 1;
-                prod_deps.push(rel.target.clone());
-            }
-        }
-        inputs.push(FeatureChainNodeInput {
-            id: spec.id.clone(),
-            parent: spec.parent.clone(),
-            is_domain: spec.kind == "domain",
-            production_dependencies: prod_deps,
-            leaf_proofs: match_task_proofs_for_spec(spec, &task_proofs),
-        });
-    }
-
-    let statuses: BTreeMap<String, FeatureChainStatus> = compute_feature_tree_chain_proofs(&inputs);
-    let root_proof_hash = compute_mission_root_proof_hash(&statuses).map(|h| h.to_string());
-    let verified_count = statuses.values().filter(|s| s.is_verified()).count();
-    let pending_count = statuses.len().saturating_sub(verified_count);
-
-    for (spec, row) in specs.iter().zip(features.iter_mut()) {
-        let Some(status) = statuses.get(&spec.id) else {
-            continue;
-        };
-        if let Some(fields) = row.as_object_mut() {
-            fields.insert("chain_verified".to_string(), json!(status.is_verified()));
-            fields.insert(
-                "chain_proof".to_string(),
-                serde_json::to_value(status).unwrap_or(Value::Null),
-            );
-        }
-    }
-
-    ChainSummary {
-        production_edges,
-        excluded_test_edges,
-        verified_count,
-        pending_count,
-        root_proof_hash,
-    }
-}
-
-/// Merge `chain` rollup statistics into the mission's `graph` JSON object.
-pub(super) fn merge_into_graph(mut graph: Value, chain: &ChainSummary) -> Value {
-    if let Some(obj) = graph.as_object_mut() {
-        obj.insert(
-            "production_edges".to_string(),
-            json!(chain.production_edges),
-        );
-        obj.insert(
-            "excluded_test_edges".to_string(),
-            json!(chain.excluded_test_edges),
-        );
-        obj.insert(
-            "chain_verified_count".to_string(),
-            json!(chain.verified_count),
-        );
-        obj.insert(
-            "chain_pending_count".to_string(),
-            json!(chain.pending_count),
-        );
-        obj.insert("root_proof_hash".to_string(), json!(chain.root_proof_hash));
-    }
-    graph
 }
 
 const SINGLE_TRUTH_NODE_DOMAIN: &[u8] = b"spawn-single-truth-node-v1";
@@ -330,7 +78,17 @@ pub(super) struct RejectedTaskProof {
     pub(super) task_id: i64,
     pub(super) objective: Option<u32>,
     pub(super) touched_files_set: BTreeSet<String>,
+    pub(super) commit: Option<String>,
     pub(super) reason: String,
+}
+
+/// Landed task that lacks a valid cryptographic chain verification proof.
+#[derive(Debug, Clone)]
+pub(super) struct UnverifiedLandedTask {
+    pub(super) task_id: i64,
+    pub(super) objective: Option<u32>,
+    pub(super) touched_files_set: BTreeSet<String>,
+    pub(super) commit: Option<String>,
 }
 
 /// Per-mission cryptographic verification context computed from PG + D6 CAS + TrustPolicy.
@@ -338,7 +96,144 @@ pub(super) struct RejectedTaskProof {
 pub(super) struct SingleTruthContext {
     pub(super) verified_tasks: Vec<VerifiedTaskProof>,
     pub(super) rejected_tasks: Vec<RejectedTaskProof>,
+    pub(super) unverified_landed_tasks: Vec<UnverifiedLandedTask>,
+    pub(super) mission_baseline: Option<String>,
     pub(super) verification_error: Option<String>,
+}
+
+/// Canonical cache key binding a deterministic `verify_chain` outcome to its exact inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct ProofCacheKey {
+    pub(super) task_id: i64,
+    pub(super) contract_digest: String,
+    pub(super) handoff_digest: String,
+    pub(super) verifier_digest: Option<String>,
+    pub(super) gate_verdict: Option<String>,
+    pub(super) trust_policy_digest: String,
+    pub(super) cas_dir: PathBuf,
+}
+
+/// Cached deterministic verification outcome (`Verified` or cryptographic `Rejected`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CachedTaskOutcome {
+    Verified {
+        changed_files_set: BTreeSet<String>,
+        commit: String,
+        proof_hash: String,
+    },
+    Rejected {
+        reason: String,
+    },
+}
+
+static VERIFIED_TASK_PROOF_CACHE: OnceLock<Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>>> =
+    OnceLock::new();
+
+fn proof_cache() -> &'static Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> {
+    VERIFIED_TASK_PROOF_CACHE.get_or_init(Mutex::default)
+}
+
+fn push_len_u64(out: &mut Vec<u8>, len: usize) {
+    let n = u64::try_from(len).unwrap_or(u64::MAX);
+    out.extend_from_slice(&n.to_be_bytes());
+}
+
+fn push_key_map(out: &mut Vec<u8>, keys: &BTreeMap<String, [u8; 32]>) {
+    push_len_u64(out, keys.len());
+    for (principal, pubkey) in keys {
+        push_len_prefixed(out, principal.as_bytes());
+        push_len_prefixed(out, pubkey);
+    }
+}
+
+/// Canonical SHA-256 digest of a [`TrustPolicy`], invalidating cached proof
+/// outcomes whenever any trusted gate key, verifier digest, review key, or
+/// producer key changes.
+pub(super) fn trust_policy_digest(trust: &TrustPolicy) -> String {
+    let mut preimage = Vec::new();
+    push_len_prefixed(&mut preimage, b"spawn-trust-policy-cache-v1");
+    push_key_map(&mut preimage, &trust.gate_keys);
+    push_len_u64(&mut preimage, trust.gate_verifier_digests.len());
+    for (principal, digests) in &trust.gate_verifier_digests {
+        push_len_prefixed(&mut preimage, principal.as_bytes());
+        push_len_u64(&mut preimage, digests.len());
+        for digest in digests {
+            push_len_prefixed(&mut preimage, digest.as_bytes());
+        }
+    }
+    push_key_map(&mut preimage, &trust.review_keys);
+    push_key_map(&mut preimage, &trust.producer_keys);
+    Sha256::of(&preimage).to_string()
+}
+
+pub(super) fn build_proof_cache_key(
+    task: &Value,
+    trust_digest: &str,
+    cas_dir: &Path,
+) -> Option<ProofCacheKey> {
+    let task_id = task.get("id").and_then(Value::as_i64)?;
+    let chain = task.get("chain").and_then(Value::as_object)?;
+    let contract_digest = opt_nonempty_str(chain, "contract_digest")?;
+    let handoff_digest = opt_nonempty_str(chain, "handoff_digest")?;
+    let verifier_digest = opt_nonempty_str(chain, "verifier_digest");
+    let gate_verdict = opt_nonempty_str(chain, "gate_verdict");
+    Some(ProofCacheKey {
+        task_id,
+        contract_digest,
+        handoff_digest,
+        verifier_digest,
+        gate_verdict,
+        trust_policy_digest: trust_digest.to_string(),
+        cas_dir: cas_dir.to_path_buf(),
+    })
+}
+
+fn cache_insert(
+    cache: &Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>>,
+    key: ProofCacheKey,
+    outcome: CachedTaskOutcome,
+) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= PROOF_CACHE_CAP && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, outcome);
+}
+
+pub(super) fn verify_task_with_cache<F>(
+    cache: &Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>>,
+    key: Option<ProofCacheKey>,
+    verify: F,
+) -> Result<CachedTaskOutcome, String>
+where
+    F: FnOnce() -> Result<CachedTaskOutcome, TaskChainVerifyError>,
+{
+    if let Some(ref cache_key) = key {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.get(cache_key) {
+            return Ok(cached.clone());
+        }
+    }
+    match verify() {
+        Ok(outcome) => {
+            if let Some(cache_key) = key {
+                cache_insert(cache, cache_key, outcome.clone());
+            }
+            Ok(outcome)
+        }
+        Err(TaskChainVerifyError::Cryptographic(reason)) => {
+            let outcome = CachedTaskOutcome::Rejected { reason };
+            if let Some(cache_key) = key {
+                cache_insert(cache, cache_key, outcome.clone());
+            }
+            Ok(outcome)
+        }
+        Err(TaskChainVerifyError::Transient(err)) => Err(err),
+    }
 }
 
 /// Mission-level summary across the closed [`FeatureTruth`] variants.
@@ -427,9 +322,43 @@ fn task_raw_touched_prod(task: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-/// Cryptographically verify every contracted task in `mission` using `verify_task_chain`.
-/// Never trusts bare `gate_signed` / `review_signed` booleans; fails closed when
-/// `trust` or `cas_dir` is unavailable.
+fn task_commit(task: &Value) -> Option<String> {
+    task.get("chain")
+        .and_then(Value::as_object)
+        .and_then(|chain| opt_nonempty_str(chain, "commit"))
+        .or_else(|| {
+            task.get("candidate")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
+fn collect_unverified_landed_tasks(tasks: &[Value]) -> Vec<UnverifiedLandedTask> {
+    tasks
+        .iter()
+        .filter(|task| task.get("state").and_then(Value::as_str) == Some("landed"))
+        .filter_map(|task| {
+            let task_id = task.get("id").and_then(Value::as_i64)?;
+            let objective = task
+                .get("objective")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            Some(UnverifiedLandedTask {
+                task_id,
+                objective,
+                touched_files_set: task_raw_touched_prod(task),
+                commit: task_commit(task),
+            })
+        })
+        .collect()
+}
+
+/// Cryptographically verify every contracted task in `mission` using
+/// `verify_task_chain_classified` + the bounded proof cache. Never trusts bare
+/// `gate_signed` / `review_signed` booleans; fails closed when `trust` or
+/// `cas_dir` is unavailable.
 pub(super) fn verify_mission_tasks_crypto(
     store: &spawn_postgres::PostgresStore,
     mission: &Value,
@@ -437,7 +366,15 @@ pub(super) fn verify_mission_tasks_crypto(
     trust: Option<&TrustPolicy>,
     config_error: Option<&str>,
 ) -> SingleTruthContext {
-    let mut ctx = SingleTruthContext::default();
+    let mut ctx = SingleTruthContext {
+        mission_baseline: mission
+            .get("baseline")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ..SingleTruthContext::default()
+    };
     let Some(tasks) = mission.get("tasks").and_then(Value::as_array) else {
         return ctx;
     };
@@ -446,22 +383,30 @@ pub(super) fn verify_mission_tasks_crypto(
         .filter(|task| task.get("chain").and_then(Value::as_object).is_some())
         .collect();
     if contracted.is_empty() {
+        ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks);
         return ctx;
     }
     if let Some(err) = config_error {
         ctx.verification_error = Some(err.to_string());
+        ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks);
         return ctx;
     }
     let Some(trust) = trust else {
         ctx.verification_error =
             Some("SPAWN_TRUST_ANCHORS_FILE is not configured for chain verification".to_string());
+        ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks);
         return ctx;
     };
     let Some(cas_dir) = cas_dir else {
         ctx.verification_error =
             Some("D6 CAS store directory is unavailable for chain verification".to_string());
+        ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks);
         return ctx;
     };
+
+    let trust_digest = trust_policy_digest(trust);
+    let cache = proof_cache();
+    let mut verified_ids = BTreeSet::new();
 
     for task in contracted {
         let Some(task_id) = task.get("id").and_then(Value::as_i64) else {
@@ -472,33 +417,55 @@ pub(super) fn verify_mission_tasks_crypto(
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok());
         let fallback_touched = task_raw_touched_prod(task);
-        match crate::coord_cli::verify_task_chain(store, cas_dir, task_id, None, trust) {
-            Ok((bundle, receipt)) => {
-                let link = &bundle.links.as_slice()[0];
-                let changed_files_set: BTreeSet<String> = link
-                    .merkle_changes
-                    .iter()
-                    .map(|change| change.path().as_str().to_string())
-                    .filter(|path| !is_test_only_path(path))
-                    .collect();
+        let commit = task_commit(task);
+        let cache_key = build_proof_cache_key(task, &trust_digest, cas_dir);
+        let outcome = verify_task_with_cache(cache, cache_key, || {
+            let (bundle, receipt) = crate::coord_cli::verify_task_chain_classified(
+                store, cas_dir, task_id, None, trust,
+            )?;
+            let link = &bundle.links.as_slice()[0];
+            let changed_files_set: BTreeSet<String> = link
+                .merkle_changes
+                .iter()
+                .map(|change| change.path().as_str().to_string())
+                .filter(|path| !is_test_only_path(path))
+                .collect();
+            Ok(CachedTaskOutcome::Verified {
+                changed_files_set,
+                commit: link.result.commit.as_str().to_string(),
+                proof_hash: receipt.chain_digest.to_string(),
+            })
+        });
+        match outcome {
+            Ok(CachedTaskOutcome::Verified {
+                changed_files_set,
+                commit,
+                proof_hash,
+            }) => {
+                verified_ids.insert(task_id);
                 ctx.verified_tasks.push(VerifiedTaskProof {
                     task_id,
                     objective,
                     changed_files_set,
-                    commit: link.result.commit.as_str().to_string(),
-                    proof_hash: receipt.chain_digest.to_string(),
+                    commit,
+                    proof_hash,
                 });
             }
-            Err(reason) => {
+            Ok(CachedTaskOutcome::Rejected { reason }) | Err(reason) => {
                 ctx.rejected_tasks.push(RejectedTaskProof {
                     task_id,
                     objective,
                     touched_files_set: fallback_touched,
+                    commit,
                     reason,
                 });
             }
         }
     }
+    ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks)
+        .into_iter()
+        .filter(|t| !verified_ids.contains(&t.task_id))
+        .collect();
     ctx.verified_tasks.sort_by_key(|p| p.task_id);
     ctx
 }
@@ -792,9 +759,69 @@ fn derive_node_base_truth(
     }
 }
 
+fn spec_matches_task(
+    spec: &Spec,
+    prod_files: &BTreeSet<&str>,
+    objective: Option<u32>,
+    touched_files: &BTreeSet<String>,
+) -> bool {
+    let objective_matches = objective.is_some_and(|obj| spec.objectives.contains(&obj));
+    let file_matches = !prod_files.is_empty()
+        && touched_files
+            .iter()
+            .any(|touched| prod_files.contains(touched.as_str()));
+    objective_matches || file_matches
+}
+
+fn short_commit(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
+}
+
+fn unverified_live_drift_reason(
+    spec: &Spec,
+    ctx: &SingleTruthContext,
+    anchor_head: &str,
+) -> Option<String> {
+    let prod_files = spec_prod_files(spec);
+    let baseline_matches = ctx.mission_baseline.as_deref() == Some(anchor_head);
+    if let Some(landed) = ctx
+        .unverified_landed_tasks
+        .iter()
+        .filter(|entry| {
+            spec_matches_task(spec, &prod_files, entry.objective, &entry.touched_files_set)
+                && (entry.commit.as_deref() == Some(anchor_head) || baseline_matches)
+        })
+        .max_by_key(|entry| entry.task_id)
+    {
+        return Some(format!(
+            "landed task #{} on deploy anchor {} lacks cryptographic chain proof",
+            landed.task_id,
+            short_commit(anchor_head)
+        ));
+    }
+    if let Some(rej) = ctx
+        .rejected_tasks
+        .iter()
+        .filter(|entry| {
+            spec_matches_task(spec, &prod_files, entry.objective, &entry.touched_files_set)
+                && (entry.commit.as_deref() == Some(anchor_head) || baseline_matches)
+        })
+        .max_by_key(|entry| entry.task_id)
+    {
+        return Some(format!(
+            "rejected task #{} on deploy anchor {}: {}",
+            rej.task_id,
+            short_commit(anchor_head),
+            rej.reason
+        ));
+    }
+    None
+}
+
 fn reconcile_with_live_anchor(
+    spec: &Spec,
     base_truth: FeatureTruth,
-    legacy_live: bool,
+    ctx: &SingleTruthContext,
     anchor_info: Option<&(i64, String)>,
 ) -> FeatureTruth {
     match base_truth {
@@ -806,24 +833,17 @@ fn reconcile_with_live_anchor(
             },
             _ => FeatureTruth::Verified { commit, proof_hash },
         },
-        other if legacy_live => {
-            let deploy_event = anchor_info.map_or(0, |(ev, _)| *ev);
-            let reason = match &other {
-                FeatureTruth::Undefined {} => {
-                    "legacy feature reports live=true without verification spec or chain proof"
-                        .to_string()
-                }
-                FeatureTruth::Unproven { reason, .. } => {
-                    format!("legacy feature reports live=true despite unproven chain: {reason}")
-                }
-                _ => String::new(),
-            };
-            FeatureTruth::UnverifiedLiveDrift {
-                deploy_event,
-                reason,
+        other => {
+            if let Some((deploy_event, anchor_head)) = anchor_info
+                && let Some(reason) = unverified_live_drift_reason(spec, ctx, anchor_head)
+            {
+                return FeatureTruth::UnverifiedLiveDrift {
+                    deploy_event: *deploy_event,
+                    reason,
+                };
             }
+            other
         }
-        other => other,
     }
 }
 
@@ -860,8 +880,7 @@ pub(super) fn attach_single_truth(
     for (spec, row) in specs.iter().zip(features.iter_mut()) {
         let base_truth =
             derive_node_base_truth(spec, ctx, &own_verified, &proven, &spec_by_id, &graph);
-        let legacy_live = row.get("live").and_then(Value::as_bool) == Some(true);
-        let final_truth = reconcile_with_live_anchor(base_truth, legacy_live, anchor_info.as_ref());
+        let final_truth = reconcile_with_live_anchor(spec, base_truth, ctx, anchor_info.as_ref());
 
         match &final_truth {
             FeatureTruth::Undefined {} => summary.undefined += 1,
