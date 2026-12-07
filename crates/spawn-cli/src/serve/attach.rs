@@ -281,6 +281,10 @@ const WS_COMPACT_AFTER_SENT: usize = 64 * 1024;
 /// while outbound bytes are queued, for this long → 1011 policy close.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Server-side WebSocket Ping cadence when the stream is idle so proxies
+/// (e.g. Cloudflare ~100 s idle timeout) and NATs keep the session alive.
+const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
+
 /// Maximum post-handshake bytes drained from the tiny_http upgraded stream
 /// before the relay lease tail is appended. More means a desync/abuse and
 /// the session is reset.
@@ -1722,6 +1726,7 @@ impl GatewayBridgeClient {
         let mut stream =
             std::net::TcpStream::connect_timeout(&self.0.addr, ADMIN_BRIDGE_CONNECT_TIMEOUT)
                 .map_err(|err| (503, format!("terminal attach relay connect: {err}")))?;
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(ADMIN_BRIDGE_DEFAULT_TIMEOUT));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -3741,6 +3746,10 @@ impl WsOut {
         self.push_frame(OP_PONG, true, payload)
     }
 
+    fn push_ping(&mut self, payload: &[u8]) -> bool {
+        self.push_frame(OP_PING, true, payload)
+    }
+
     /// Send terminal output as one binary message, fragmented at
     /// [`OUT_FRAME_CHUNK`]. Returns `false` if any chunk hit the hard cap;
     /// earlier chunks of the same fragmented message may already be queued.
@@ -4456,6 +4465,7 @@ fn run_session_with_mode<S: AttachStreamOps>(
     let mut ack_stall_since: Option<Instant> = None;
     let mut write_stall_since: Option<Instant> = None;
     let mut protocol_failure: Option<WsProtocolError> = None;
+    let mut last_ws_activity = Instant::now();
     // R5 P2-2: once the herdr outbound socket fails, stop polling/flushing/
     // pulling it and drive an ordered 1011 close to the browser instead of
     // returning immediately and dropping the queued WS tail/close frame.
@@ -4533,6 +4543,15 @@ fn run_session_with_mode<S: AttachStreamOps>(
                 write_stall_since = None;
             }
         }
+        if !close_sent
+            && !client_read_eof
+            && !client_protocol_aborted
+            && out.is_flushed()
+            && now.duration_since(last_ws_activity) >= WS_PING_INTERVAL
+        {
+            let _ = out.push_ping(&[]);
+            last_ws_activity = now;
+        }
 
         // Push queued outbound bytes before waiting. `WsOut::flush` checks
         // the deadline at every loop top immediately before a write and
@@ -4557,6 +4576,9 @@ fn run_session_with_mode<S: AttachStreamOps>(
         match out.flush(&mut client, deadline) {
             Ok(written) => {
                 let flush_now = Instant::now();
+                if written > 0 {
+                    last_ws_activity = flush_now;
+                }
                 note_write_progress(
                     written,
                     out.pending_bytes(),
@@ -4712,6 +4734,9 @@ fn run_session_with_mode<S: AttachStreamOps>(
         match out.flush(&mut client, deadline) {
             Ok(written) => {
                 let flush_now = Instant::now();
+                if written > 0 {
+                    last_ws_activity = flush_now;
+                }
                 note_write_progress(
                     written,
                     out.pending_bytes(),
@@ -4862,6 +4887,10 @@ fn run_session_with_mode<S: AttachStreamOps>(
                         }
                     }
                 }
+            }
+
+            if bytes_read_this_turn > 0 {
+                last_ws_activity = Instant::now();
             }
 
             // 3) Final sweep for any complete event completed after the last
@@ -5590,6 +5619,18 @@ mod tests {
             Ok(n) => panic!("peer read {n} bytes despite Expired"),
             Err(error) => panic!("unexpected peer read error: {error}"),
         }
+    }
+
+    #[test]
+    fn ws_out_push_ping_encodes_control_frame_and_honors_cap() {
+        let mut out = WsOut::default();
+        assert!(out.push_ping(&[]));
+        assert_eq!(out.bytes, vec![0x89, 0x00]);
+        assert_eq!(out.frame_ends, vec![2]);
+
+        let mut full = WsOut::default();
+        assert!(full.push_frame(OP_BINARY, true, &vec![b'a'; MAX_OUTBOUND_BYTES - 10]));
+        assert!(!full.push_ping(b"idle"));
     }
 
     /// R4 required test 6 (WI-4): a compaction that drains an already-written

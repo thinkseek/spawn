@@ -36,6 +36,7 @@ import {
   AgentAttachController,
   ATTACH_MAX_ATTEMPTS,
   OrderedTerminalWriter,
+  type AttachBinaryContext,
   type AttachConnectionState,
   type AttachReadyMessage,
   type AttachSizeMessage,
@@ -85,6 +86,8 @@ interface ViewSession {
   readonly term: XtermTerminal;
   readonly writer: OrderedTerminalWriter;
   readonly tracker: AckCreditTracker;
+  ackTimer: number | null;
+  ackCtx: AttachBinaryContext | null;
 }
 
 /** The real browser capabilities the xterm boot needs. */
@@ -171,6 +174,9 @@ const INITIAL_ROWS = 24;
 const BUFFER_HOOK_LINES = 60;
 const BUFFER_HOOK_MAX_CHARS = 4000;
 const BUFFER_HOOK_THROTTLE_MS = 150;
+/** Coalesce small xterm ack frames so slow/high-RTT links avoid per-chunk WS uplink traffic. */
+const ACK_COALESCE_BYTES = 8 * 1024;
+const ACK_COALESCE_MS = 60;
 /** Debounce for the interactive full-viewport grid recompute. */
 const GRID_RESIZE_DEBOUNCE_MS = 80;
 /** Fallback font size for a reconnecting interactive session before the next
@@ -248,8 +254,24 @@ export function AgentObserveViewport({
     // Dispose one session's FIFO and xterm engine. Defined at effect scope so
     // the React cleanup (which runs after the async boot) can tear down the
     // active session even though createSession lives inside the boot IIFE.
+    const clearAckTimer = (session: ViewSession): void => {
+      if (session.ackTimer !== null) {
+        window.clearTimeout(session.ackTimer);
+        session.ackTimer = null;
+      }
+    };
+    const flushSessionAck = (session: ViewSession): void => {
+      clearAckTimer(session);
+      if (disposed || activeSession !== session) return;
+      const ctx = session.ackCtx;
+      if (!ctx || !ctx.isActive()) return;
+      const frame = session.tracker.collectAck();
+      if (frame) ctx.ack(frame.bytes);
+    };
     const teardownSession = (session: ViewSession): void => {
       clearBufferHookTimer();
+      clearAckTimer(session);
+      session.ackCtx = null;
       try {
         session.writer.dispose();
       } catch {
@@ -453,7 +475,14 @@ export function AgentObserveViewport({
             });
           }
           term.open(host);
-          return { id, term, writer: new OrderedTerminalWriter(), tracker: new AckCreditTracker() };
+          return {
+            id,
+            term,
+            writer: new OrderedTerminalWriter(),
+            tracker: new AckCreditTracker(),
+            ackTimer: null,
+            ackCtx: null,
+          };
         };
 
         if (bootGrid) {
@@ -597,10 +626,20 @@ export function AgentObserveViewport({
                 // Stale write callback (session replaced or viewport gone):
                 // never touch the new tracker and never ack a newer socket.
                 if (disposed || activeSession !== session) return;
+                if (session.ackCtx && session.ackCtx !== ctx && session.ackCtx.isActive()) {
+                  clearAckTimer(session);
+                  const prev = session.tracker.collectAck();
+                  if (prev) session.ackCtx.ack(prev.bytes);
+                }
+                session.ackCtx = ctx;
                 session.tracker.writeCompleted(byteCount);
-                const frame = session.tracker.collectAck();
-                if (frame && ctx.isActive()) {
-                  ctx.ack(frame.bytes);
+                if (session.tracker.coalescedBytes >= ACK_COALESCE_BYTES) {
+                  flushSessionAck(session);
+                } else if (session.ackTimer === null && ctx.isActive()) {
+                  session.ackTimer = window.setTimeout(() => {
+                    session.ackTimer = null;
+                    flushSessionAck(session);
+                  }, ACK_COALESCE_MS);
                 }
                 scheduleBufferHook(session);
               },

@@ -3046,6 +3046,14 @@ test("toolbar polish: conditional Retry, snapshot-only age, unified split pill, 
     (el) => el.nodeName === "A" && el.hasAttribute("data-open-terminal-tab"),
   );
   assert.ok(standaloneAnchor && newTabAnchor, "both anchors live inside the split pill");
+  assert.equal(standaloneAnchor.getAttribute("href"), newTabAnchor.getAttribute("href"));
+  assert.equal(newTabAnchor.getAttribute("target"), "_blank");
+  const attachNotice = detailView.container.find(
+    "connecting notice",
+    (el) => el.getAttribute("data-attach-notice") === "connecting",
+  );
+  assert.equal(attachNotice.findAll((el) => el.nodeName === "A").length, 0);
+
 
   // Always-live auto-attach in Node 22+ (typeof WebSocket === "function"):
   // stays in connecting in MiniDom (no ResizeObserver), omits removed mode
@@ -3079,6 +3087,11 @@ test("toolbar polish: conditional Retry, snapshot-only age, unified split pill, 
     panelSource,
     /\(!attachGateOpen \|\| effectiveAttach\.kind === "fallback"\) &&\s*scopedSnapshotState\.kind === "ready" && \(/,
     "snapshot age renders strictly when exited or in fallback",
+  );
+  assert.match(
+    panelSource,
+    /\(effectiveAttach\.kind === "fallback" \|\| effectiveAttach\.kind === "reconnecting"\) &&\s*effectiveAttach\.canRetry && \(/,
+    "notice strip offers manual Retry during both fallback and reconnecting",
   );
   await detailView.unmount();
 });

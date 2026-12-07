@@ -505,15 +505,8 @@ export function AgentScreenPanel({
                   </span>
                 )}
               </span>
-              <a
-                href={standaloneHref}
-                data-attach-fallback-standalone=""
-                className={cx("agent-observe-notice-retry", FOCUS_RING)}
-              >
-                <ExternalLink size={11} aria-hidden="true" />
-                {tr(locale, "独立界面打开", "Pop out")}
-              </a>
-              {effectiveAttach.kind === "fallback" && effectiveAttach.canRetry && (
+              {(effectiveAttach.kind === "fallback" || effectiveAttach.kind === "reconnecting") &&
+                effectiveAttach.canRetry && (
                 <button
                   type="button"
                   data-attach-fallback-retry

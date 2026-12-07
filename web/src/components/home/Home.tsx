@@ -48,7 +48,6 @@ import { PixelGridLoader, ToolChip } from "../BeautifulPrimitives";
 import {
   FOCUS_RING,
   FOCUS_RING_INSET,
-  LinkHealthBadge,
   cx,
   sinceText,
   useLinkHealth,
@@ -194,7 +193,6 @@ export function SystemStatusHero({
           </span>
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          <LinkHealthBadge compact />
           {(memory || disk) && (
             <a
               href="#/hardware"

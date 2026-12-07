@@ -123,6 +123,7 @@ import {
 } from "./AgentObservabilityCard";
 import { AgentQueueList } from "./AgentQueueList";
 import { AgentScreenPanel } from "./AgentScreenPanel";
+import { loadXterm } from "./xtermLoader";
 
 /** What a composer action builder answers: the action, or why there is none. */
 type BuiltAction = { ok: true; action: TuiAction } | BuildRefusal;
@@ -481,6 +482,17 @@ export function AgentsConsoleView({
     );
     return () => window.clearTimeout(timer);
   }, [requeueConfirmItemId]);
+
+  // Warm the xterm chunk while discovery runs so live attach starts without waiting on JS download.
+  useEffect(() => {
+    if (
+      typeof window !== "undefined" &&
+      typeof WebSocket !== "undefined" &&
+      typeof ResizeObserver !== "undefined"
+    ) {
+      void loadXterm().catch(() => undefined);
+    }
+  }, []);
 
   // Discovery polling (`GET /api/agents[?all=true]`)
   useEffect(() => {

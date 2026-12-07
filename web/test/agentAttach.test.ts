@@ -12,6 +12,7 @@ import {
   AckCreditTracker,
   AgentAttachController,
   AttachTicketHttpError,
+  ATTACH_CONNECT_TIMEOUT_MS,
   ATTACH_MAX_ATTEMPTS,
   ATTACH_WS_PROTOCOL,
   ATTACH_INPUT_MAX_UTF8_BYTES,
@@ -1719,4 +1720,80 @@ test("start normalizes an unknown requested mode to observe and clamps the inter
     interactiveWs.url,
     "ws://console.test/api/agents/t2/attach?cols=500&rows=2",
   );
+});
+
+test("hanging ticket mint triggers connect timeout, aborts signal, and schedules reconnect", async () => {
+  assert.equal(ATTACH_CONNECT_TIMEOUT_MS, 12_000);
+  const signals: AbortSignal[] = [];
+  let mintCount = 0;
+  const h = makeHarness({
+    mintTicket: (_address, signal) => {
+      mintCount += 1;
+      signals.push(signal);
+      if (mintCount === 1) {
+        return new Promise<AttachTicketResponse>(() => {
+          // Never settles: simulates a stalled network request.
+        });
+      }
+      return Promise.resolve({
+        ticket: "recovered-after-mint-timeout",
+        subprotocol: ATTACH_WS_PROTOCOL,
+        protocol: "spawn-attach-ticket",
+        mode: "observe" as const,
+        expires_in_secs: 30,
+      });
+    },
+  });
+
+  h.controller.start("t1");
+  await flushMicrotasks();
+  assert.equal(mintCount, 1);
+  assert.equal(signals[0].aborted, false);
+  assert.equal(lastState(h).kind, "connecting");
+  assert.equal(h.timers.pending.size, 1);
+
+  // Fire the connect timeout timer -> aborts signal and arms reconnect backoff.
+  await h.timers.fireOnly();
+  assert.equal(signals[0].aborted, true, "connect timeout aborts in-flight mintTicket");
+  assert.equal(FakeWebSocket.instances.length, 0);
+  const reconnecting = lastState(h);
+  assert.equal(reconnecting.kind, "reconnecting");
+  assert.equal(reconnecting.reason, "network_error");
+  assert.equal(reconnecting.canRetry, true);
+  assert.equal(h.timers.pending.size, 1);
+
+  // Fire the backoff timer -> retries and reaches live on ready.
+  await h.timers.fireOnly();
+  assert.equal(mintCount, 2);
+  const ws = FakeWebSocket.instances.at(-1);
+  assert.ok(ws);
+  ws.open();
+  ws.receiveText(readyFrame("t1"));
+  assert.equal(lastState(h).kind, "live");
+  assert.equal(h.timers.pending.size, 0, "ready clears the connect timeout");
+});
+
+test("open WebSocket that never sends ready triggers connect timeout, closes 1000, and reconnects", async () => {
+  const h = makeHarness();
+  const ws1 = await startAndOpen(h, "t1");
+  assert.equal(lastState(h).kind, "connecting");
+  assert.equal(h.timers.pending.size, 1);
+
+  // Fire connect timeout while waiting on ready -> closes hung socket 1000.
+  await h.timers.fireOnly();
+  assert.deepEqual(ws1.closed.at(-1), { code: 1000, reason: "connect timeout" });
+  const reconnecting = lastState(h);
+  assert.equal(reconnecting.kind, "reconnecting");
+  assert.equal(reconnecting.reason, "network_error");
+  assert.equal(h.timers.pending.size, 1);
+
+  // Fire backoff timer -> fresh ticket + socket reaches live.
+  await h.timers.fireOnly();
+  assert.equal(h.tickets.length, 2);
+  const ws2 = FakeWebSocket.instances.at(-1);
+  assert.ok(ws2 && ws2 !== ws1);
+  ws2.open();
+  ws2.receiveText(readyFrame("t1"));
+  assert.equal(lastState(h).kind, "live");
+  assert.equal(h.timers.pending.size, 0);
 });
