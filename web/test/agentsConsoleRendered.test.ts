@@ -2247,12 +2247,15 @@ test("a control plane with no terminals of its own lists every agent of the log,
     "agent_resident_rsi",
     "agent_worker_tests_599",
   ]);
-  // Each in the server's words, none of them "waiting" on the judge's
-  // word: one of four labels, its reason and its next action on the row.
+  // Each in the server's words without boilerplate idle filler on the card:
+  // idle omits "它这一轮已结束，没有待办"/"给它安排工作" from card text (kept
+  // in its tooltip), while unreachable and working keep actionable lines.
   const words = rows().map((row) => row.textContent);
-  assert.match(words[0], /空闲它这一轮已结束，没有待办给它安排工作/);
-  assert.match(words[2], /离线近 2 分钟没有 Bridge 确认它的引擎在运行.*检查工厂循环/);
-  assert.match(words[3], /工作中.*看它在做什么/);
+  assert.match(words[0], /^supervisor空闲/);
+  assert.doesNotMatch(words[0], /它这一轮已结束|给它安排工作/);
+  assert.match(rows()[0].getAttribute("title") ?? "", /它这一轮已结束，没有待办 · 给它安排工作/);
+  assert.match(words[2], /离线近 2 分钟没有 Bridge 确认它的引擎在运行/);
+  assert.match(words[3], /工作中/);
   assert.ok(words.every((text) => !/等待/.test(text)), words.join(" | "));
   assert.ok(words.every((text) => !/没有它的终端/.test(text)), "no row repeats the host's terminals");
   assert.match(view.container.textContent, /另有 2 个已退出的智能体/);
@@ -2260,8 +2263,8 @@ test("a control plane with no terminals of its own lists every agent of the log,
 
   await view.click(view.button("含已退出"));
   assert.deepEqual(listed(), fleet.map((agent) => agent.agent_id));
-  assert.match(rows()[4].textContent, /离线它被停止了查看它做过什么/);
-  assert.match(rows()[5].textContent, /离线它从未启动查看它做过什么/);
+  assert.match(rows()[4].textContent, /离线它被停止了/);
+  assert.match(rows()[5].textContent, /离线它从未启动/);
   const labels = new Set(rows().map((row) => /^(supervisor|resident flake|resident rsi|worker tests 599|worker docs 590|worker old 12)(工作中|空闲|等你处理|离线)/.exec(row.textContent)?.[1]));
   assert.ok(!labels.has(undefined), [...labels].join(", "));
   assert.doesNotMatch(view.container.textContent, /另有 \d+ 个已退出的智能体/);
@@ -3094,4 +3097,86 @@ test("toolbar polish: conditional Retry, snapshot-only age, unified split pill, 
     "notice strip offers manual Retry during both fallback and reconnecting",
   );
   await detailView.unmount();
+});
+
+test("Agents sidebar declutters multi-host terminals: omits 外部/未知/80×24 spam and deduplicates names", async () => {
+  const ago = (ms: number) => Date.now() - ms;
+  const fleet = [
+    fleetAgent("session_supervisor", { kind: "idle", since_ms: ago(29 * 60_000) }),
+    fleetAgent("session_resident_ops", { kind: "idle", since_ms: ago(17 * 60_000) }),
+    fleetAgent("session_worker_obj_599", { kind: "idle", since_ms: ago(16 * 3_600_000) }),
+  ];
+  const host = terminalHost([]);
+  const makeManaged = (address: string, owner: string) => ({
+    ...discoveredTerminal(address),
+    name: address,
+    cwd: "/home/ckl",
+    origin: {
+      kind: "spawn_managed" as const,
+      owner_session: owner,
+      terminal_name: address,
+      workspace: "/home/ckl",
+    },
+  });
+  const makeExt = (
+    address: string,
+    name: string,
+    agent: string | null,
+    cwd: string,
+    observeOnly: boolean,
+  ) => ({
+    ...discoveredTerminal(address),
+    name,
+    title: name,
+    agent,
+    cwd,
+    origin: { kind: "external" as const },
+    agent_status: "unknown" as const,
+    labels: observeOnly ? { "spawn.control": "observe_only" } : {},
+  });
+
+  host.listed = [
+    makeManaged("orb/t31", "session_supervisor"),
+    makeManaged("orb/t38", "session_resident_ops"),
+    makeManaged("orb/t34", "session_worker_obj_599"),
+    makeExt("n199/t0", "n199-016-196", "claude", "/home/tiger", false),
+    makeExt("orb/tmux-0", "spawn", null, "/home/ckl", false),
+    makeExt("desktop/proc-101", "codex", "codex", "", true),
+    makeExt("desktop/proc-102", "opencode", "opencode", "/tmp", true),
+    makeExt("desktop/proc-103", "opencode", "opencode", "/home/ckl", true),
+    makeExt("mac24/proc-201", "claude", "claude", "", true),
+  ];
+
+  const view = await mountConsole(host, "desktop/proc-103", {
+    fleet: { agents: fleet, error: null, checkedAt: Date.now() },
+  });
+
+  const agentRows = view.container
+    .find("agents section", (el) => el.nodeName === "SECTION" && el.getAttribute("aria-label") === "智能体")
+    .findAll((el) => el.nodeName === "BUTTON" && el.parentNode?.nodeName === "LI");
+  assert.equal(agentRows.length, 3);
+  assert.ok(agentRows[0].textContent.includes("orb · t31"));
+  assert.doesNotMatch(agentRows[0].textContent, /orb\/t31/);
+  assert.doesNotMatch(agentRows[0].textContent, /可交互|它这一轮已结束|给它安排工作/);
+
+  const otherSection = view.container.find(
+    "other terminals list",
+    (el) => el.nodeName === "UL" && el.textContent.includes("n199 · /home/tiger"),
+  );
+  const extRows = otherSection.findAll((el) => el.nodeName === "BUTTON" && el.parentNode?.nodeName === "LI");
+  assert.equal(extRows.length, 6);
+  const combined = extRows.map((el) => el.textContent).join("\n");
+  assert.doesNotMatch(combined, /外部|未知|80×24|n199-016-196/, "noisy pills, raw dimensions, and hostname titles are removed");
+  assert.ok(extRows[0].textContent.includes("claude") && extRows[0].textContent.includes("n199 · /home/tiger"));
+  assert.ok(extRows[0].textContent.includes("可交互"));
+  assert.ok(extRows[1].textContent.includes("spawn") && extRows[1].textContent.includes("orb · /home/ckl"));
+  assert.ok(extRows[2].textContent.includes("codex") && extRows[2].textContent.includes("desktop · proc-101"));
+  assert.equal(extRows[2].textContent.split("codex").length - 1, 1, "agent/name not duplicated");
+  assert.ok(extRows[3].textContent.includes("opencode") && extRows[3].textContent.includes("desktop · /tmp"));
+  assert.ok(extRows[4].textContent.includes("opencode") && extRows[4].textContent.includes("desktop · /home/ckl"));
+  assert.ok(extRows[5].textContent.includes("claude") && extRows[5].textContent.includes("mac24 · proc-201"));
+  assert.ok(extRows[5].textContent.includes("仅观察"));
+
+  assert.ok(view.container.textContent.includes("其他终端 (6)"));
+  await view.unmount();
 });

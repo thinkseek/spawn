@@ -14,7 +14,9 @@ import {
 import {
   ATTACH_RESIZE_COLS_MIN,
   clampAttachGrid,
+  terminalMachine,
 } from "../../agentAttach.ts";
+import { shortAgentId } from "../../home.ts";
 import { tr, type Locale } from "../../i18n.ts";
 import { cx } from "../ui";
 import type { BadgeTone } from "../ui/badge";
@@ -631,7 +633,7 @@ export function matchesSearch(
  * e.g. bare host processes); interactive terminal carriers stay controllable.
  */
 export function isObserveOnlyTerminal(
-  agent: DiscoveredTerminal | null | undefined,
+  agent: Pick<DiscoveredTerminal, "labels"> | null | undefined,
 ): boolean {
   return agent?.labels?.["spawn.control"] === "observe_only";
 }
@@ -661,7 +663,7 @@ export function preferredDefaultTerminal(
 /** A short badge word for a carrier's interactivity, bilingual, with a
  * tooltip explaining why an observe-only row cannot be typed into. */
 export function terminalControlBadge(
-  terminal: DiscoveredTerminal,
+  terminal: Pick<DiscoveredTerminal, "state" | "labels">,
   locale: Locale,
 ): { label: string; hint: string; tone: "success" | "neutral" | "warning" } {
   if (isObserveOnlyTerminal(terminal)) {
@@ -712,4 +714,116 @@ export function terminalCarrierLabel(
   if (!carrier) return null;
   if (carrier === "process") return tr(locale, "进程", "process");
   return tr(locale, "外部终端", "external-pty");
+}
+
+export interface TerminalSidebarRowMeta {
+  /** Primary display title for the sidebar terminal row. */
+  title: string;
+  /** Compact, deduplicated secondary metadata segments (`machine`, `agent`, `cwd`, or fallback address). */
+  meta: string[];
+  /** Machine host parsed from `terminal.machine` or `terminal.address`, if any. */
+  machine: string | null;
+  /** Address without any leading `<machine>/` or `<machine>:` prefix. */
+  shortAddress: string;
+  /** Known status pill; suppressed (`null`) for live terminals whose agent status is `unknown`. */
+  status: AgentStatusPill | null;
+  /** Full address, grid geometry, control hint, and PID/discovery detail for hover tooltip. */
+  tooltip: string;
+}
+
+/** Strip a leading `<machine>/` or `<machine>:` prefix from a terminal address. */
+export function stripTerminalMachine(address: string, machine: string | null): string {
+  if (!machine) return address;
+  if (address.startsWith(`${machine}/`) || address.startsWith(`${machine}:`)) {
+    return address.slice(machine.length + 1);
+  }
+  return address;
+}
+
+function isHostnameLike(value: string, machine: string | null): boolean {
+  if (!machine) return false;
+  const lower = value.toLowerCase();
+  const host = machine.toLowerCase();
+  return lower === host || lower.startsWith(`${host}-`);
+}
+
+function argvBasename(argv: readonly string[]): string | null {
+  const head = argv[0]?.trim();
+  if (!head) return null;
+  const base = head.split("/").filter(Boolean).pop()?.trim();
+  return base || null;
+}
+
+/**
+ * Derive clean, non-redundant display fields for one terminal row in
+ * `AgentDiscoverySidebar`. Avoids putting machine prefixes or hostname-like
+ * strings (e.g. `n199-016-196`) in the primary title when an agent or process
+ * name is available, deduplicates repeated agent/name tokens, and omits the
+ * noisy `unknown` pill on live external terminals.
+ */
+export function terminalSidebarRow(
+  terminal: Pick<
+    DiscoveredTerminal,
+    "address" | "machine" | "name" | "title" | "argv" | "agent" | "cwd" | "cols" | "rows" | "turn" | "state" | "agent_status" | "labels"
+  >,
+  locale: Locale,
+): TerminalSidebarRowMeta {
+  const machine = terminal.machine?.trim() || terminalMachine(terminal.address);
+  const shortAddress = stripTerminalMachine(terminal.address, machine);
+  const rawName = terminal.name?.trim() || null;
+  const rawTitle = terminal.title?.trim() || null;
+  const rawAgent = terminal.agent?.trim() || null;
+  const agentLabel = rawAgent ? shortAgentId(rawAgent) : null;
+  const procName = argvBasename(terminal.argv);
+
+  const title =
+    (rawName && !isHostnameLike(rawName, machine) && rawName !== terminal.address ? rawName : null) ??
+    (agentLabel || null) ??
+    (rawTitle && !isHostnameLike(rawTitle, machine) && rawTitle !== terminal.address ? rawTitle : null) ??
+    rawName ??
+    procName ??
+    (shortAddress || terminal.address);
+
+  const seen = new Set<string>([title.toLowerCase()]);
+  const meta: string[] = [];
+  const pushMeta = (raw: string | null | undefined) => {
+    const value = raw?.trim();
+    if (!value) return;
+    const key = value.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    meta.push(value);
+  };
+
+  pushMeta(machine);
+  const beforeDetails = meta.length;
+  pushMeta(agentLabel);
+  pushMeta(terminal.cwd);
+  if (meta.length === beforeDetails) {
+    pushMeta(shortAddress);
+  }
+
+  const rawStatus = terminalStatusPill(terminal, locale);
+  const status =
+    terminal.state.state === "live" && terminal.agent_status === "unknown"
+      ? null
+      : rawStatus;
+  const control = terminalControlBadge(terminal, locale);
+  const tooltip = [
+    terminal.address,
+    `${terminal.cols}×${terminal.rows} · T${terminal.turn}`,
+    control.hint,
+    rawStatus.detail,
+  ]
+    .filter((part): part is string => Boolean(part))
+    .join(" · ");
+
+  return {
+    title,
+    meta,
+    machine,
+    shortAddress,
+    status,
+    tooltip,
+  };
 }
