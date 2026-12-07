@@ -171,6 +171,10 @@ pub(crate) const USAGE: &str = "usage:
   spawn task cancel --id N
       (a delivered task's resident is stopped at once, its work set aside on its branch,
        and it is told before its next task; an ephemeral worker is stopped)
+  spawn task abort-landing --id N [--reason <text>]
+      (owner only: aborts a task stuck in `landing` while respecting the L1 landing lock
+       non-blocking, clearing `held_by` and releasing its leases without incrementing `gate_aborts`;
+       prints {task, aborted_landing, reason})
   spawn task release --id N --reason <text> [--by <name>]
       (a task the integrator parked, load-sensitive twice on one pushed commit, is judged again)
   spawn task restart --id N [--reason <text>]
@@ -2599,6 +2603,24 @@ fn put_in_source(source: &str, repo: &str, wanted: &str) -> Result<(String, Stri
     Ok((commit, reference))
 }
 
+fn abort_landing(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+    for name in flags.names() {
+        if !matches!(name, "id" | "reason") {
+            return Err(format!("unknown flag --{name}\n{USAGE}"));
+        }
+    }
+    let task = id(flags, "id")?;
+    let reason = flags.get("reason");
+    store
+        .task_abort_landing(task, reason.as_deref())
+        .map_err(|error| error.to_string())?;
+    Ok(json!({
+        "task": task,
+        "aborted_landing": true,
+        "reason": reason,
+    }))
+}
+
 /// `spawn task ...`
 pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
     if let Some((verb, tail)) = rest.split_first() {
@@ -2636,6 +2658,7 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             store.task_cancel(task).map_err(err)?;
             print(&json!({ "task": task, "cancelled": true }));
         }
+        "abort-landing" => print(&abort_landing(&store, &flags)?),
         // A task the integrator's load-sensitive bound parked
         // (sync/design-load-sensitive-bound.md): a person releases it, by
         // name and with a reason, and its next gate judges it again (owner

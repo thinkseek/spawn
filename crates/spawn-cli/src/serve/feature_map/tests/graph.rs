@@ -81,14 +81,7 @@ fn extended_hierarchy_relations_and_shared_files_flow_into_graph_summary() {
 
     let mut row = mission();
     row["features_file"] = json!(map_path.display().to_string());
-    let answer = build(
-        &[row],
-        &json!({"landings": [], "verifications": []}),
-        &json!([]),
-        &Value::Null,
-        &json!([]),
-        42,
-    );
+    let answer = build(&[row], &json!([]), &Value::Null, &json!([]), 42);
     let m = &answer["missions"][0];
     assert_eq!(m["mapping"]["kind"], "file");
     assert_eq!(m["mapping"]["error"], Value::Null);

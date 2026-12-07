@@ -454,7 +454,7 @@
         "title": "Project Overview & Cross-Cutting Architecture Docs"
       },
       {
-        "file_count": 185,
+        "file_count": 190,
         "id": "cap-bridge-events",
         "kind": "capability",
         "parent": "domain-core-runtime",
@@ -479,7 +479,8 @@
           "tests": [
             "crates/spawn-core/tests/api.rs",
             "crates/spawn-core/tests/audit_lifecycle.rs",
-            "crates/spawn-core/tests/codex_driver.rs"
+            "crates/spawn-core/tests/codex_driver.rs",
+            "crates/spawn-core/tests/gemini_driver.rs"
           ]
         },
         "relations": [],
@@ -589,7 +590,7 @@
         "title": "Spawn CLI Binary Entrypoint & Dispatch"
       },
       {
-        "file_count": 52,
+        "file_count": 54,
         "id": "cap-postgres-event-log",
         "kind": "capability",
         "parent": "domain-storage-postgres",
@@ -1252,7 +1253,7 @@
         "title": "Agent Grading: grading catalog, onboarding exams, routing & calibration"
       },
       {
-        "file_count": 117,
+        "file_count": 118,
         "id": "cap-node-registry",
         "kind": "capability",
         "parent": "domain-missions-fleet",
@@ -1586,7 +1587,7 @@
         "title": "Fleet Backup Bundles, Block Store & Restore Drills"
       },
       {
-        "file_count": 101,
+        "file_count": 109,
         "id": "cap-deploy-and-systemd",
         "kind": "capability",
         "parent": "domain-observability-ops",
@@ -1624,7 +1625,7 @@
         "title": "Host Deployment, systemd Units & Operational Maintenance"
       },
       {
-        "file_count": 160,
+        "file_count": 143,
         "id": "cap-serve-http-api",
         "kind": "capability",
         "parent": "domain-dashboard-web",
@@ -1826,7 +1827,7 @@
         "title": "Dashboard: Live Stream, Master Control, Approvals, Digest & PWA Shell (issue 91 P1a backend, P1b web)"
       },
       {
-        "file_count": 69,
+        "file_count": 52,
         "id": "cap-feature-map-status",
         "kind": "capability",
         "parent": "domain-dashboard-web",
@@ -2391,7 +2392,7 @@
         "title": "Full-Project Feature Map Initiative (t559u)"
       },
       {
-        "file_count": 59,
+        "file_count": 42,
         "id": "t559u-slice-a-mindmap",
         "kind": "slice",
         "parent": "t559u-feature-map-initiative",
@@ -2630,6 +2631,10 @@
           {
             "kind": "depends_on",
             "target": "cap-web-shell-design-system"
+          },
+          {
+            "kind": "depends_on",
+            "target": "cap-bridge-events"
           }
         ],
         "status_note": "PR 1 (pure model and findings in spawn-core::feature_deps), PR 2 (spawn-codegraph Rust extractor and spawn features graph), PR 3 (TypeScript / JavaScript extractor + N1/N2 optimizations), PR 4 (Python extractor: python.rs, pyproject.toml, relative / unit / script-sibling / __init__.py barrel resolution), PR 5 (features check --deps/--purity enforcement & semantic purity guard, polyglot features generate, and semantic-preserving features sync) and PR 6 (read-only GET /api/features/truth + Web UI dependency truth and semantic purity panel) of the issue #100 design.",
@@ -2816,7 +2821,7 @@
         "title": "Fleet Self-Healing & Backoff Recovery"
       },
       {
-        "file_count": 9,
+        "file_count": 10,
         "id": "cap-verifiable-chain-kernel",
         "kind": "capability",
         "parent": "domain-missions-fleet",
@@ -3174,6 +3179,7 @@
             "crates/spawn-core/src/bridge/deny.rs",
             "crates/spawn-core/src/bridge/ending.rs",
             "crates/spawn-core/src/bridge/files.rs",
+            "crates/spawn-core/src/bridge/fold_snapshot.rs",
             "crates/spawn-core/src/bridge/folding.rs",
             "crates/spawn-core/src/bridge/follow.rs",
             "crates/spawn-core/src/bridge/handling.rs",
@@ -3215,6 +3221,7 @@
             "crates/spawn-core/src/bridge/tests/db_down.rs",
             "crates/spawn-core/src/bridge/tests/engine_checks.rs",
             "crates/spawn-core/src/bridge/tests/fakes.rs",
+            "crates/spawn-core/src/bridge/tests/fold_snapshot.rs",
             "crates/spawn-core/src/bridge/tests/gated.rs",
             "crates/spawn-core/src/bridge/tests/hosts.rs",
             "crates/spawn-core/src/bridge/tests/mod.rs",
@@ -3243,6 +3250,7 @@
             "crates/spawn-core/src/contract.rs",
             "crates/spawn-core/src/driver.rs",
             "crates/spawn-core/src/driver_codex.rs",
+            "crates/spawn-core/src/driver_gemini.rs",
             "crates/spawn-core/src/event.rs",
             "crates/spawn-core/src/id.rs",
             "crates/spawn-core/src/ingest/agy.rs",
@@ -3292,6 +3300,7 @@
             "crates/spawn-core/src/node_proto/spec.rs",
             "crates/spawn-core/src/node_proto/target.rs",
             "crates/spawn-core/src/observation.rs",
+            "crates/spawn-core/src/path_role.rs",
             "crates/spawn-core/src/port.rs",
             "crates/spawn-core/src/redact.rs",
             "crates/spawn-core/src/screen.rs",
@@ -3317,6 +3326,7 @@
             "crates/spawn-core/tests/background_jobs.rs",
             "crates/spawn-core/tests/codex_driver.rs",
             "crates/spawn-core/tests/dependency_guard.rs",
+            "crates/spawn-core/tests/gemini_driver.rs",
             "crates/spawn-core/tests/spawn_ipc_v1.rs",
             "crates/spawn-core/tests/waiting_inputs.rs",
             "deploy/systemd/spawn-loop.service",
@@ -3474,6 +3484,8 @@
             "deploy/systemd/spawn-node-gateway.socket",
             "deploy/systemd/spawn-node-gw.service",
             "deploy/systemd/spawn-node-out.service",
+            "deploy/systemd/spawn-ops-patrol.service",
+            "deploy/systemd/spawn-ops-patrol.timer",
             "deploy/systemd/spawn-serve.service",
             "deploy/systemd/spawn-serve.socket",
             "deploy/systemd/spawn-upgrade-watchdog.service",
@@ -3498,16 +3510,22 @@
             "rsi/scenarios/check-sync-units.sh",
             "rsi/scenarios/nightly/149.sh",
             "rsi/scenarios/nightly/238.sh",
+            "scripts/check-code-health.py",
             "scripts/check-docs.py",
             "scripts/check-runtime-dir.sh",
+            "scripts/code-health-watch.json",
             "scripts/fleet-build-manifest.sh",
+            "scripts/fleet-rollout.sh",
             "scripts/fleet-sync-node.sh",
             "scripts/maintenance.sh",
+            "scripts/ops-patrol.sh",
             "scripts/release-spawn.sh",
             "scripts/sandbox.sh",
             "scripts/stage.sh",
+            "scripts/test-check-code-health.sh",
             "scripts/test-check-docs.sh",
             "scripts/test-fleet-build-manifest.sh",
+            "scripts/test-fleet-rollout.sh",
             "scripts/test-fleet-sync-node.sh",
             "scripts/test-maintenance.sh",
             "scripts/test-release-spawn.sh"
@@ -3557,45 +3575,28 @@
             "crates/spawn-cli/src/feature_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/answer.rs",
             "crates/spawn-cli/src/serve/feature_map/chain_proof.rs",
-            "crates/spawn-cli/src/serve/feature_map/evidence.rs",
             "crates/spawn-cli/src/serve/feature_map/fields.rs",
-            "crates/spawn-cli/src/serve/feature_map/file_landing.rs",
             "crates/spawn-cli/src/serve/feature_map/graph.rs",
-            "crates/spawn-cli/src/serve/feature_map/main_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/mapping.rs",
             "crates/spawn-cli/src/serve/feature_map/mod.rs",
             "crates/spawn-cli/src/serve/feature_map/model.rs",
-            "crates/spawn-cli/src/serve/feature_map/owner_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/provenance.rs",
-            "crates/spawn-cli/src/serve/feature_map/rollup.rs",
-            "crates/spawn-cli/src/serve/feature_map/row.rs",
-            "crates/spawn-cli/src/serve/feature_map/shipped.rs",
-            "crates/spawn-cli/src/serve/feature_map/source_rows.rs",
             "crates/spawn-cli/src/serve/feature_map/sources.rs",
             "crates/spawn-cli/src/serve/feature_map/spawn_repo.rs",
             "crates/spawn-cli/src/serve/feature_map/specs.rs",
-            "crates/spawn-cli/src/serve/feature_map/stages.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/chain_proof_e2e.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/contract.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/control_plane.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/deploys.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/first_parent.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/graph.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/main_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/mapping.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/mod.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/owner_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/records.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/registry.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/rollup.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/states.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/translate.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/truth.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/verifications.rs",
             "crates/spawn-cli/src/serve/feature_map/translate.rs",
             "crates/spawn-cli/src/serve/feature_map/truth.rs",
             "crates/spawn-cli/src/serve/feature_map/truth_target.rs",
-            "crates/spawn-cli/src/serve/feature_map/values.rs",
             "crates/spawn-postgres/src/features.rs",
             "crates/spawn-postgres/tests/features.rs",
             "docs/feature-map-mindmap.md",
@@ -4222,6 +4223,7 @@
             "crates/spawn-node-gateway/src/reload.rs",
             "crates/spawn-node-gateway/src/reload/tests.rs",
             "crates/spawn-node-gateway/src/results.rs",
+            "crates/spawn-node-gateway/src/s3_offload.rs",
             "crates/spawn-node-gateway/src/span.rs",
             "crates/spawn-node-gateway/src/terminal_bridge.rs",
             "crates/spawn-node-gateway/tests/admin.rs",
@@ -4316,6 +4318,7 @@
             "crates/spawn-postgres/src/command_queue.rs",
             "crates/spawn-postgres/src/device_tokens.rs",
             "crates/spawn-postgres/src/event_log.rs",
+            "crates/spawn-postgres/src/fold_snapshots.rs",
             "crates/spawn-postgres/src/gateway.rs",
             "crates/spawn-postgres/src/gc.rs",
             "crates/spawn-postgres/src/host.rs",
@@ -4331,6 +4334,7 @@
             "crates/spawn-postgres/tests/device_tokens.rs",
             "crates/spawn-postgres/tests/env_boundary_guard.rs",
             "crates/spawn-postgres/tests/first-shapes.sql",
+            "crates/spawn-postgres/tests/fold_snapshots.rs",
             "crates/spawn-postgres/tests/gc.rs",
             "crates/spawn-postgres/tests/hazards_483_381.rs",
             "crates/spawn-postgres/tests/identity.rs",
@@ -4730,42 +4734,25 @@
             "crates/spawn-cli/src/serve/drain/tests.rs",
             "crates/spawn-cli/src/serve/feature_map/answer.rs",
             "crates/spawn-cli/src/serve/feature_map/chain_proof.rs",
-            "crates/spawn-cli/src/serve/feature_map/evidence.rs",
             "crates/spawn-cli/src/serve/feature_map/fields.rs",
-            "crates/spawn-cli/src/serve/feature_map/file_landing.rs",
             "crates/spawn-cli/src/serve/feature_map/graph.rs",
-            "crates/spawn-cli/src/serve/feature_map/main_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/mapping.rs",
             "crates/spawn-cli/src/serve/feature_map/mod.rs",
             "crates/spawn-cli/src/serve/feature_map/model.rs",
-            "crates/spawn-cli/src/serve/feature_map/owner_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/provenance.rs",
-            "crates/spawn-cli/src/serve/feature_map/rollup.rs",
-            "crates/spawn-cli/src/serve/feature_map/row.rs",
-            "crates/spawn-cli/src/serve/feature_map/shipped.rs",
-            "crates/spawn-cli/src/serve/feature_map/source_rows.rs",
             "crates/spawn-cli/src/serve/feature_map/sources.rs",
             "crates/spawn-cli/src/serve/feature_map/spawn_repo.rs",
             "crates/spawn-cli/src/serve/feature_map/specs.rs",
-            "crates/spawn-cli/src/serve/feature_map/stages.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/chain_proof_e2e.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/control_plane.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/deploys.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/first_parent.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/graph.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/main_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/mapping.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/mod.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/owner_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/records.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/registry.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/rollup.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/states.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/truth.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/verifications.rs",
             "crates/spawn-cli/src/serve/feature_map/truth.rs",
             "crates/spawn-cli/src/serve/feature_map/truth_target.rs",
-            "crates/spawn-cli/src/serve/feature_map/values.rs",
             "crates/spawn-cli/src/serve/gzip.rs",
             "crates/spawn-cli/src/serve/hardware.rs",
             "crates/spawn-cli/src/serve/home.rs",
@@ -5049,7 +5036,8 @@
             "crates/spawn-cli/src/coord_store/bundle.rs",
             "crates/spawn-cli/src/coord_store/cas.rs",
             "crates/spawn-cli/src/coord_store/dag.rs",
-            "crates/spawn-cli/src/coord_store/keys.rs"
+            "crates/spawn-cli/src/coord_store/keys.rs",
+            "crates/spawn-cli/tests/single_truth_chain_e2e.rs"
           ],
           "cap-web-alerts-view": [
             "rsi/backlog/080.json",
@@ -5546,44 +5534,27 @@
           "t559u-slice-a-mindmap": [
             "crates/spawn-cli/src/serve/feature_map/answer.rs",
             "crates/spawn-cli/src/serve/feature_map/chain_proof.rs",
-            "crates/spawn-cli/src/serve/feature_map/evidence.rs",
             "crates/spawn-cli/src/serve/feature_map/fields.rs",
-            "crates/spawn-cli/src/serve/feature_map/file_landing.rs",
             "crates/spawn-cli/src/serve/feature_map/graph.rs",
-            "crates/spawn-cli/src/serve/feature_map/main_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/mapping.rs",
             "crates/spawn-cli/src/serve/feature_map/mod.rs",
             "crates/spawn-cli/src/serve/feature_map/model.rs",
-            "crates/spawn-cli/src/serve/feature_map/owner_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/provenance.rs",
-            "crates/spawn-cli/src/serve/feature_map/rollup.rs",
-            "crates/spawn-cli/src/serve/feature_map/row.rs",
-            "crates/spawn-cli/src/serve/feature_map/shipped.rs",
-            "crates/spawn-cli/src/serve/feature_map/source_rows.rs",
             "crates/spawn-cli/src/serve/feature_map/sources.rs",
             "crates/spawn-cli/src/serve/feature_map/spawn_repo.rs",
             "crates/spawn-cli/src/serve/feature_map/specs.rs",
-            "crates/spawn-cli/src/serve/feature_map/stages.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/chain_proof_e2e.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/control_plane.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/deploys.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/first_parent.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/graph.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/main_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/mapping.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/mod.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/owner_landings.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/records.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/registry.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/rollup.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/states.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/translate.rs",
             "crates/spawn-cli/src/serve/feature_map/tests/truth.rs",
-            "crates/spawn-cli/src/serve/feature_map/tests/verifications.rs",
             "crates/spawn-cli/src/serve/feature_map/translate.rs",
             "crates/spawn-cli/src/serve/feature_map/truth.rs",
             "crates/spawn-cli/src/serve/feature_map/truth_target.rs",
-            "crates/spawn-cli/src/serve/feature_map/values.rs",
             "docs/feature-map-mindmap.md",
             "docs/feature-map/translations.zh.json",
             "web/src/architectureModel.ts",
@@ -7013,27 +6984,12 @@
             "cap-serve-http-api",
             "t559u-slice-a-mindmap"
           ],
-          "crates/spawn-cli/src/serve/feature_map/evidence.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
           "crates/spawn-cli/src/serve/feature_map/fields.rs": [
             "cap-feature-map-status",
             "cap-serve-http-api",
             "t559u-slice-a-mindmap"
           ],
-          "crates/spawn-cli/src/serve/feature_map/file_landing.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
           "crates/spawn-cli/src/serve/feature_map/graph.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
-          "crates/spawn-cli/src/serve/feature_map/main_landings.rs": [
             "cap-feature-map-status",
             "cap-serve-http-api",
             "t559u-slice-a-mindmap"
@@ -7053,32 +7009,7 @@
             "cap-serve-http-api",
             "t559u-slice-a-mindmap"
           ],
-          "crates/spawn-cli/src/serve/feature_map/owner_landings.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
           "crates/spawn-cli/src/serve/feature_map/provenance.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
-          "crates/spawn-cli/src/serve/feature_map/rollup.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
-          "crates/spawn-cli/src/serve/feature_map/row.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
-          "crates/spawn-cli/src/serve/feature_map/shipped.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
-          "crates/spawn-cli/src/serve/feature_map/source_rows.rs": [
             "cap-feature-map-status",
             "cap-serve-http-api",
             "t559u-slice-a-mindmap"
@@ -7098,11 +7029,6 @@
             "cap-serve-http-api",
             "t559u-slice-a-mindmap"
           ],
-          "crates/spawn-cli/src/serve/feature_map/stages.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
           "crates/spawn-cli/src/serve/feature_map/tests/chain_proof_e2e.rs": [
             "cap-feature-map-status",
             "cap-serve-http-api",
@@ -7116,22 +7042,7 @@
             "cap-serve-http-api",
             "t559u-slice-a-mindmap"
           ],
-          "crates/spawn-cli/src/serve/feature_map/tests/deploys.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
-          "crates/spawn-cli/src/serve/feature_map/tests/first_parent.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
           "crates/spawn-cli/src/serve/feature_map/tests/graph.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
-          "crates/spawn-cli/src/serve/feature_map/tests/main_landings.rs": [
             "cap-feature-map-status",
             "cap-serve-http-api",
             "t559u-slice-a-mindmap"
@@ -7146,11 +7057,6 @@
             "cap-serve-http-api",
             "t559u-slice-a-mindmap"
           ],
-          "crates/spawn-cli/src/serve/feature_map/tests/owner_landings.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
           "crates/spawn-cli/src/serve/feature_map/tests/records.rs": [
             "cap-feature-map-status",
             "cap-serve-http-api",
@@ -7161,26 +7067,11 @@
             "cap-serve-http-api",
             "t559u-slice-a-mindmap"
           ],
-          "crates/spawn-cli/src/serve/feature_map/tests/rollup.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
-          "crates/spawn-cli/src/serve/feature_map/tests/states.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
           "crates/spawn-cli/src/serve/feature_map/tests/translate.rs": [
             "cap-feature-map-status",
             "t559u-slice-a-mindmap"
           ],
           "crates/spawn-cli/src/serve/feature_map/tests/truth.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
-          "crates/spawn-cli/src/serve/feature_map/tests/verifications.rs": [
             "cap-feature-map-status",
             "cap-serve-http-api",
             "t559u-slice-a-mindmap"
@@ -7195,11 +7086,6 @@
             "t559u-slice-a-mindmap"
           ],
           "crates/spawn-cli/src/serve/feature_map/truth_target.rs": [
-            "cap-feature-map-status",
-            "cap-serve-http-api",
-            "t559u-slice-a-mindmap"
-          ],
-          "crates/spawn-cli/src/serve/feature_map/values.rs": [
             "cap-feature-map-status",
             "cap-serve-http-api",
             "t559u-slice-a-mindmap"
@@ -7383,6 +7269,9 @@
           "crates/spawn-cli/tests/scorecard_api.rs": [
             "cap-scorecard-and-cost"
           ],
+          "crates/spawn-cli/tests/single_truth_chain_e2e.rs": [
+            "cap-verifiable-chain-kernel"
+          ],
           "crates/spawn-cli/tests/storage.rs": [
             "cap-storage-lifecycle"
           ],
@@ -7515,6 +7404,9 @@
           "crates/spawn-core/src/bridge/files.rs": [
             "cap-bridge-events"
           ],
+          "crates/spawn-core/src/bridge/fold_snapshot.rs": [
+            "cap-bridge-events"
+          ],
           "crates/spawn-core/src/bridge/folding.rs": [
             "cap-bridge-events"
           ],
@@ -7636,6 +7528,9 @@
             "cap-bridge-events"
           ],
           "crates/spawn-core/src/bridge/tests/fakes.rs": [
+            "cap-bridge-events"
+          ],
+          "crates/spawn-core/src/bridge/tests/fold_snapshot.rs": [
             "cap-bridge-events"
           ],
           "crates/spawn-core/src/bridge/tests/gated.rs": [
@@ -7968,6 +7863,9 @@
           "crates/spawn-core/src/driver_codex.rs": [
             "cap-bridge-events"
           ],
+          "crates/spawn-core/src/driver_gemini.rs": [
+            "cap-bridge-events"
+          ],
           "crates/spawn-core/src/event.rs": [
             "cap-bridge-events"
           ],
@@ -8152,6 +8050,9 @@
           "crates/spawn-core/src/observe/snapshot.rs": [
             "cap-semantic-observer"
           ],
+          "crates/spawn-core/src/path_role.rs": [
+            "cap-bridge-events"
+          ],
           "crates/spawn-core/src/port.rs": [
             "cap-bridge-events"
           ],
@@ -8276,6 +8177,9 @@
           ],
           "crates/spawn-core/tests/follow_up_replay_contract.rs": [
             "cap-mission-dispatch"
+          ],
+          "crates/spawn-core/tests/gemini_driver.rs": [
+            "cap-bridge-events"
           ],
           "crates/spawn-core/tests/models.rs": [
             "cap-semantic-observer"
@@ -8647,6 +8551,9 @@
           "crates/spawn-node-gateway/src/results.rs": [
             "cap-node-registry"
           ],
+          "crates/spawn-node-gateway/src/s3_offload.rs": [
+            "cap-node-registry"
+          ],
           "crates/spawn-node-gateway/src/span.rs": [
             "cap-node-registry"
           ],
@@ -8887,6 +8794,9 @@
           "crates/spawn-postgres/src/fleet.rs": [
             "cap-mission-dispatch"
           ],
+          "crates/spawn-postgres/src/fold_snapshots.rs": [
+            "cap-postgres-event-log"
+          ],
           "crates/spawn-postgres/src/follow_ups.rs": [
             "cap-mission-dispatch"
           ],
@@ -9050,6 +8960,9 @@
           ],
           "crates/spawn-postgres/tests/first-shapes.sql": [
             "cap-agent-grading",
+            "cap-postgres-event-log"
+          ],
+          "crates/spawn-postgres/tests/fold_snapshots.rs": [
             "cap-postgres-event-log"
           ],
           "crates/spawn-postgres/tests/follow_up_read_contract.rs": [
@@ -9456,6 +9369,12 @@
             "cap-deploy-and-systemd"
           ],
           "deploy/systemd/spawn-node-out.service": [
+            "cap-deploy-and-systemd"
+          ],
+          "deploy/systemd/spawn-ops-patrol.service": [
+            "cap-deploy-and-systemd"
+          ],
+          "deploy/systemd/spawn-ops-patrol.timer": [
             "cap-deploy-and-systemd"
           ],
           "deploy/systemd/spawn-serve.service": [
@@ -11133,6 +11052,9 @@
           "scripts/blackbox/test-serve-log-restart.sh": [
             "cap-rsi-integration-gate"
           ],
+          "scripts/check-code-health.py": [
+            "cap-deploy-and-systemd"
+          ],
           "scripts/check-docs.py": [
             "cap-deploy-and-systemd"
           ],
@@ -11141,6 +11063,9 @@
           ],
           "scripts/check-test-schemas.sh": [
             "cap-storage-lifecycle"
+          ],
+          "scripts/code-health-watch.json": [
+            "cap-deploy-and-systemd"
           ],
           "scripts/disk.sh": [
             "cap-storage-lifecycle"
@@ -11152,6 +11077,9 @@
           "scripts/fleet-build-manifest.sh": [
             "cap-deploy-and-systemd",
             "cap-dual-arch-release-pipeline"
+          ],
+          "scripts/fleet-rollout.sh": [
+            "cap-deploy-and-systemd"
           ],
           "scripts/fleet-sync-node.sh": [
             "cap-deploy-and-systemd"
@@ -11199,6 +11127,9 @@
           ],
           "scripts/observe3/test_presence_upload.py": [
             "cap-jev-judge-relay"
+          ],
+          "scripts/ops-patrol.sh": [
+            "cap-deploy-and-systemd"
           ],
           "scripts/pg-url.sh": [
             "cap-postgres-event-log"
@@ -11290,6 +11221,9 @@
           "scripts/sweep-test-schemas.sh": [
             "cap-storage-lifecycle"
           ],
+          "scripts/test-check-code-health.sh": [
+            "cap-deploy-and-systemd"
+          ],
           "scripts/test-check-docs.sh": [
             "cap-deploy-and-systemd"
           ],
@@ -11299,6 +11233,9 @@
           "scripts/test-fleet-build-manifest.sh": [
             "cap-deploy-and-systemd",
             "cap-dual-arch-release-pipeline"
+          ],
+          "scripts/test-fleet-rollout.sh": [
+            "cap-deploy-and-systemd"
           ],
           "scripts/test-fleet-sync-node.sh": [
             "cap-deploy-and-systemd"
@@ -12598,13 +12535,13 @@
       },
       "counts": {
         "covered": 2057,
-        "explicit_exclusions": 2,
+        "explicit_exclusions": 3,
         "in_scope": 2057,
         "invalid_relations": 0,
-        "multi_feature_files": 511,
+        "multi_feature_files": 494,
         "orphan_features": 0,
         "stale_references": 0,
-        "total_seen": 2059,
+        "total_seen": 2060,
         "unassociated_wild": 0
       },
       "excluded_files": [
@@ -12619,10 +12556,16 @@
           "path": "crates/spawn-node-proto/testdata/node-protocol-v1/result.log",
           "reason": "Runtime log files are transient diagnostic outputs.",
           "rule_id": "transient-logs"
+        },
+        {
+          "category": "dependency-cache",
+          "path": "web/node_modules/",
+          "reason": "Installed third-party frontend packages are external dependencies, not authored project files.",
+          "rule_id": "node-dependencies"
         }
       ],
       "initiative_id": "t559u",
-      "scanned_at_ms": 1796535756172,
+      "scanned_at_ms": 1796650278367,
       "schema_version": 1,
       "stale_references": [],
       "unassociated_files": []
@@ -12646,9 +12589,6 @@
       "ok": true,
       "reason": ""
     },
-    "main_landings": {
-      "state": "no_release"
-    },
     "missions": [
       {
         "accept": "review",
@@ -12658,76 +12598,17 @@
         "backlog_mode": "local",
         "baseline": null,
         "blocker": null,
-        "counts": {
-          "blocked": 0,
-          "complete": 0,
-          "features": 2,
-          "implemented": 0,
-          "live": 0,
-          "planned": 2,
-          "unowned": 2,
-          "verified": 0
-        },
         "features": [
           {
-            "blocked": null,
-            "chain_proof": {
-              "kind": "pending",
-              "missing_children": [],
-              "partial_leaf_proofs": [],
-              "production_dependencies": [
-                "cap-contract-kernel"
-              ],
-              "reason": "no signed task chain proof bound to this capability",
-              "unverified_dependencies": [
-                "cap-contract-kernel"
-              ]
-            },
-            "chain_verified": false,
-            "complete": false,
-            "evidence": {
-              "deploy": null,
-              "landings": [],
-              "last_deploy": null,
-              "newest_landing_at_ms": null,
-              "tasks": [],
-              "tasks_total": 0,
-              "verifications": []
-            },
             "files": [
               "crates/contract/src/lib.rs"
             ],
-            "gaps": [
-              {
-                "kind": "not_landed",
-                "objectives": [
-                  1
-                ]
-              },
-              {
-                "detail": "no task has ever been assigned for it",
-                "kind": "no_task"
-              }
-            ],
             "id": "cap-contract-code",
-            "implemented": false,
-            "iteration": "pending",
             "kind": "capability",
-            "last_owner": null,
-            "live": false,
-            "objective_rows": [
-              {
-                "id": 1,
-                "status": "open",
-                "title": "Code objective"
-              }
-            ],
             "objectives": [
               1
             ],
-            "owner": null,
             "parent": null,
-            "planned": true,
             "relations": [
               {
                 "kind": "depends_on",
@@ -12748,88 +12629,42 @@
                 "url": null
               }
             ],
-            "state": "planned",
             "summary": "A code-mapped feature for the contract fixture.",
             "summary_zh": null,
             "tags": [],
             "title": "Contract Code Feature",
             "title_zh": null,
-            "unowned": true,
-            "verified": false
+            "verification": null
           },
           {
-            "blocked": null,
-            "chain_proof": {
-              "kind": "pending",
-              "missing_children": [],
-              "partial_leaf_proofs": [],
-              "production_dependencies": [],
-              "reason": "no signed task chain proof bound to this capability",
-              "unverified_dependencies": []
-            },
-            "chain_verified": false,
-            "complete": false,
-            "evidence": {
-              "deploy": null,
-              "landings": [],
-              "last_deploy": null,
-              "newest_landing_at_ms": null,
-              "tasks": [],
-              "tasks_total": 0,
-              "verifications": []
-            },
             "files": [],
-            "gaps": [
-              {
-                "detail": "the capability names no objective",
-                "kind": "no_objective"
-              },
-              {
-                "detail": "no task has ever been assigned for it",
-                "kind": "no_task"
-              }
-            ],
             "id": "cap-contract-kernel",
-            "implemented": false,
-            "iteration": "pending",
             "kind": "capability",
-            "last_owner": null,
-            "live": false,
-            "objective_rows": [],
             "objectives": [],
-            "owner": null,
             "parent": null,
-            "planned": true,
             "relations": [],
             "single_truth": {
               "kind": "undefined"
             },
             "sources": [],
-            "state": "planned",
             "summary": "Shared kernel.",
             "summary_zh": null,
             "tags": [],
             "title": "Contract Kernel",
             "title_zh": null,
-            "unowned": true,
-            "verified": false
+            "verification": null
           }
         ],
         "gate": null,
         "gate_aborts": null,
         "gate_rejections": null,
         "graph": {
-          "chain_pending_count": 2,
-          "chain_verified_count": 0,
-          "excluded_test_edges": 0,
           "files_indexed": 1,
           "hierarchy_roots": [
             "cap-contract-code",
             "cap-contract-kernel"
           ],
-          "production_edges": 1,
           "relations_total": 1,
-          "root_proof_hash": null,
           "shared_files": {},
           "single_truth_counts": {
             "live": 0,
@@ -12848,7 +12683,6 @@
           "path": "<contract-temp-root>/docs/feature-map/registry.json"
         },
         "resident": null,
-        "shipped_by_deploy": false,
         "source": {
           "kind": "mission",
           "linked": true,
@@ -12872,70 +12706,15 @@
         "backlog_mode": "local",
         "baseline": null,
         "blocker": null,
-        "counts": {
-          "blocked": 0,
-          "complete": 0,
-          "features": 1,
-          "implemented": 0,
-          "live": 0,
-          "planned": 1,
-          "unowned": 1,
-          "verified": 0
-        },
         "features": [
           {
-            "blocked": null,
-            "chain_proof": {
-              "kind": "pending",
-              "missing_children": [],
-              "partial_leaf_proofs": [],
-              "production_dependencies": [],
-              "reason": "no signed task chain proof bound to this capability",
-              "unverified_dependencies": []
-            },
-            "chain_verified": false,
-            "complete": false,
-            "evidence": {
-              "deploy": null,
-              "landings": [],
-              "last_deploy": null,
-              "newest_landing_at_ms": null,
-              "tasks": [],
-              "tasks_total": 0,
-              "verifications": []
-            },
             "files": [],
-            "gaps": [
-              {
-                "kind": "not_landed",
-                "objectives": [
-                  1
-                ]
-              },
-              {
-                "detail": "no task has ever been assigned for it",
-                "kind": "no_task"
-              }
-            ],
             "id": "objective-001",
-            "implemented": false,
-            "iteration": "pending",
             "kind": "capability",
-            "last_owner": null,
-            "live": false,
-            "objective_rows": [
-              {
-                "id": 1,
-                "status": "open",
-                "title": "Media asset catalog"
-              }
-            ],
             "objectives": [
               1
             ],
-            "owner": null,
             "parent": null,
-            "planned": true,
             "relations": [],
             "single_truth": {
               "kind": "undefined"
@@ -12950,30 +12729,23 @@
                 "url": null
               }
             ],
-            "state": "planned",
             "summary": null,
             "summary_zh": null,
             "tags": [],
             "title": "Media asset catalog",
             "title_zh": null,
-            "unowned": true,
-            "verified": false
+            "verification": null
           }
         ],
         "gate": null,
         "gate_aborts": null,
         "gate_rejections": null,
         "graph": {
-          "chain_pending_count": 1,
-          "chain_verified_count": 0,
-          "excluded_test_edges": 0,
           "files_indexed": 0,
           "hierarchy_roots": [
             "objective-001"
           ],
-          "production_edges": 0,
           "relations_total": 0,
-          "root_proof_hash": null,
           "shared_files": {},
           "single_truth_counts": {
             "live": 0,
@@ -12992,7 +12764,6 @@
           "path": null
         },
         "resident": null,
-        "shipped_by_deploy": false,
         "source": {
           "kind": "mission",
           "linked": true,
@@ -13018,7 +12789,7 @@
       "basis_without_note": 0,
       "by_code": {
         "implied_only": 5,
-        "test_only_undeclared": 41,
+        "test_only_undeclared": 43,
         "unverifiable": 1
       },
       "enforced_violations": 0,
@@ -13026,11 +12797,11 @@
       "error": 0,
       "ghost": 0,
       "implied_only": 5,
-      "info": 42,
+      "info": 44,
       "inverted": 0,
       "kernel_leak": 0,
       "static_cycle": 0,
-      "test_only_undeclared": 41,
+      "test_only_undeclared": 43,
       "under_declared": 0,
       "unverifiable": 1,
       "waived": 0,
@@ -13045,7 +12816,7 @@
           {
             "from": "crates/spawn-cli/src/missions.rs",
             "kind": "path",
-            "line": 1257,
+            "line": 1265,
             "precision": "item",
             "scope": "prod",
             "to": "crates/spawn-node-proto/src/keys.rs",
@@ -13098,15 +12869,6 @@
           {
             "from": "crates/spawn-cli/src/feature_inventory.rs",
             "kind": "use",
-            "line": 1941,
-            "precision": "item",
-            "scope": "prod",
-            "to": "crates/spawn-core/src/coord/dag/types.rs",
-            "via": "crates/spawn-core/src/coord/dag/mod.rs"
-          },
-          {
-            "from": "crates/spawn-cli/src/feature_inventory.rs",
-            "kind": "use",
             "line": 1942,
             "precision": "item",
             "scope": "prod",
@@ -13115,8 +12877,8 @@
           },
           {
             "from": "crates/spawn-cli/src/feature_inventory.rs",
-            "kind": "path",
-            "line": 1969,
+            "kind": "use",
+            "line": 1943,
             "precision": "item",
             "scope": "prod",
             "to": "crates/spawn-core/src/coord/dag/types.rs",
@@ -13125,7 +12887,7 @@
           {
             "from": "crates/spawn-cli/src/feature_inventory.rs",
             "kind": "path",
-            "line": 1979,
+            "line": 1970,
             "precision": "item",
             "scope": "prod",
             "to": "crates/spawn-core/src/coord/dag/types.rs",
@@ -13134,7 +12896,16 @@
           {
             "from": "crates/spawn-cli/src/feature_inventory.rs",
             "kind": "path",
-            "line": 1997,
+            "line": 1980,
+            "precision": "item",
+            "scope": "prod",
+            "to": "crates/spawn-core/src/coord/dag/types.rs",
+            "via": "crates/spawn-core/src/coord/dag/mod.rs"
+          },
+          {
+            "from": "crates/spawn-cli/src/feature_inventory.rs",
+            "kind": "path",
+            "line": 1998,
             "precision": "item",
             "scope": "prod",
             "to": "crates/spawn-core/src/coord/dag/types.rs",
@@ -14146,7 +13917,7 @@
           {
             "from": "crates/spawn-cli/src/integrate/remote_primary_tests.rs",
             "kind": "path",
-            "line": 913,
+            "line": 922,
             "precision": "item",
             "scope": "test",
             "to": "crates/spawn-cli/src/integrate/host.rs"
@@ -14154,7 +13925,7 @@
           {
             "from": "crates/spawn-cli/src/integrate/remote_primary_tests.rs",
             "kind": "path",
-            "line": 2746,
+            "line": 2866,
             "precision": "item",
             "scope": "test",
             "to": "crates/spawn-cli/src/integrate/host.rs"
@@ -14162,7 +13933,7 @@
           {
             "from": "crates/spawn-cli/src/integrate/remote_primary_tests.rs",
             "kind": "path",
-            "line": 643,
+            "line": 652,
             "precision": "item",
             "scope": "test",
             "to": "crates/spawn-cli/src/integrate/inputs.rs"
@@ -14170,7 +13941,7 @@
           {
             "from": "crates/spawn-cli/src/integrate/remote_primary_tests.rs",
             "kind": "path",
-            "line": 2563,
+            "line": 2683,
             "precision": "item",
             "scope": "test",
             "to": "crates/spawn-cli/src/integrate/judging.rs"
@@ -14178,13 +13949,13 @@
           {
             "from": "crates/spawn-cli/src/integrate/remote_primary_tests.rs",
             "kind": "path",
-            "line": 2786,
+            "line": 2906,
             "precision": "item",
             "scope": "test",
             "to": "crates/spawn-cli/src/integrate/owner.rs"
           }
         ],
-        "evidence_total": 13,
+        "evidence_total": 14,
         "fix": "only tests use it; declare depends_on cap-node-registry -> cap-rsi-integration-gate or a verifies relation",
         "from_any_of": [
           "cap-node-registry"
@@ -14369,7 +14140,7 @@
           {
             "from": "crates/spawn-cli/src/integrate/database_tests.rs",
             "kind": "path",
-            "line": 3971,
+            "line": 3977,
             "precision": "item",
             "scope": "test",
             "to": "crates/spawn-cli/src/alerts/settings.rs",
@@ -14378,7 +14149,7 @@
           {
             "from": "crates/spawn-cli/src/integrate/database_tests.rs",
             "kind": "path",
-            "line": 11892,
+            "line": 11914,
             "precision": "item",
             "scope": "test",
             "to": "crates/spawn-cli/src/alerts/settings.rs",
@@ -14387,7 +14158,7 @@
           {
             "from": "crates/spawn-cli/src/integrate/database_tests.rs",
             "kind": "path",
-            "line": 12052,
+            "line": 12074,
             "precision": "item",
             "scope": "test",
             "to": "crates/spawn-cli/src/alerts/settings.rs",
@@ -14396,7 +14167,7 @@
           {
             "from": "crates/spawn-cli/src/integrate/database_tests.rs",
             "kind": "path",
-            "line": 13871,
+            "line": 13893,
             "precision": "item",
             "scope": "test",
             "to": "crates/spawn-cli/src/alerts/settings.rs",
@@ -14405,7 +14176,7 @@
           {
             "from": "crates/spawn-cli/src/integrate/database_tests.rs",
             "kind": "path",
-            "line": 3979,
+            "line": 3985,
             "precision": "item",
             "scope": "test",
             "to": "crates/spawn-cli/src/alerts/state.rs",
@@ -14650,7 +14421,86 @@
           {
             "from": "web/test/webRenderSmoke.test.ts",
             "kind": "dynamic_import",
-            "line": 878,
+            "line": 971,
+            "precision": "module",
+            "scope": "test",
+            "to": "web/src/components/features/ActiveSpineView.tsx"
+          }
+        ],
+        "evidence_total": 1,
+        "fix": "only tests use it; declare depends_on cap-web-shell-design-system -> cap-feature-map-status or a verifies relation",
+        "from_any_of": [
+          "cap-web-shell-design-system"
+        ],
+        "severity": "info",
+        "to_any_of": [
+          "cap-feature-map-status"
+        ],
+        "waived": false
+      },
+      {
+        "code": "test_only_undeclared",
+        "evidence": [
+          {
+            "from": "web/test/webRenderSmoke.test.ts",
+            "kind": "dynamic_import",
+            "line": 969,
+            "precision": "module",
+            "scope": "test",
+            "to": "web/src/architectureModel.ts"
+          },
+          {
+            "from": "web/test/webRenderSmoke.test.ts",
+            "kind": "dynamic_import",
+            "line": 972,
+            "precision": "module",
+            "scope": "test",
+            "to": "web/src/components/features/ArchitectureView.tsx"
+          },
+          {
+            "from": "web/test/webRenderSmoke.test.ts",
+            "kind": "dynamic_import",
+            "line": 970,
+            "precision": "module",
+            "scope": "test",
+            "to": "web/src/components/features/FeatureInspector.tsx"
+          },
+          {
+            "from": "web/test/webRenderSmoke.test.ts",
+            "kind": "dynamic_import",
+            "line": 966,
+            "precision": "module",
+            "scope": "test",
+            "to": "web/src/features.ts"
+          },
+          {
+            "from": "web/test/webRenderSmoke.test.ts",
+            "kind": "dynamic_import",
+            "line": 968,
+            "precision": "module",
+            "scope": "test",
+            "to": "web/src/featuresGraph.ts"
+          }
+        ],
+        "evidence_total": 5,
+        "fix": "only tests use it; declare depends_on cap-web-shell-design-system -> cap-feature-map-status|t559u-slice-a-mindmap or a verifies relation",
+        "from_any_of": [
+          "cap-web-shell-design-system"
+        ],
+        "severity": "info",
+        "to_any_of": [
+          "cap-feature-map-status",
+          "t559u-slice-a-mindmap"
+        ],
+        "waived": false
+      },
+      {
+        "code": "test_only_undeclared",
+        "evidence": [
+          {
+            "from": "web/test/webRenderSmoke.test.ts",
+            "kind": "dynamic_import",
+            "line": 869,
             "precision": "module",
             "scope": "test",
             "to": "web/src/agentAttach.ts"
@@ -14705,7 +14555,7 @@
           {
             "from": "web/test/webRenderSmoke.test.ts",
             "kind": "dynamic_import",
-            "line": 877,
+            "line": 868,
             "precision": "module",
             "scope": "test",
             "to": "web/src/components/fleet/AgentDetail.tsx"
@@ -14848,7 +14698,7 @@
           {
             "from": "web/test/storePoll.test.ts",
             "kind": "dynamic_import",
-            "line": 1929,
+            "line": 1952,
             "precision": "module",
             "scope": "test",
             "to": "web/src/components/scorecard/ScorecardView.tsx"
@@ -14856,7 +14706,7 @@
           {
             "from": "web/test/storePoll.test.ts",
             "kind": "dynamic_import",
-            "line": 2062,
+            "line": 2085,
             "precision": "module",
             "scope": "test",
             "to": "web/src/components/scorecard/ScorecardView.tsx"
@@ -14887,7 +14737,7 @@
           {
             "from": "web/test/webRenderSmoke.test.ts",
             "kind": "dynamic_import",
-            "line": 871,
+            "line": 862,
             "precision": "module",
             "scope": "test",
             "to": "web/src/components/Terminal.tsx"
@@ -14938,8 +14788,8 @@
     "git_head": "0123456789abcdef0123456789abcdef01234567",
     "graph": {
       "diagnostics": 2,
-      "edges": 37527,
-      "files": 1322,
+      "edges": 38289,
+      "files": 1315,
       "units": 13
     },
     "production_tree": {
@@ -15141,6 +14991,11 @@
           "to": "cap-workspace-toolchain"
         },
         {
+          "file_edges": 1,
+          "from": "cap-feature-dependency-truth",
+          "to": "cap-bridge-events"
+        },
+        {
           "file_edges": 2,
           "from": "cap-feature-dependency-truth",
           "to": "cap-web-shell-design-system"
@@ -15251,7 +15106,7 @@
           "to": "cap-storage-lifecycle"
         },
         {
-          "file_edges": 279,
+          "file_edges": 282,
           "from": "cap-mission-dispatch",
           "to": "cap-bridge-events"
         },
@@ -15266,7 +15121,7 @@
           "to": "cap-git-workspaces"
         },
         {
-          "file_edges": 75,
+          "file_edges": 73,
           "from": "cap-mission-dispatch",
           "to": "cap-postgres-event-log"
         },
@@ -15281,7 +15136,7 @@
           "to": "t565u-wild-file-scan"
         },
         {
-          "file_edges": 327,
+          "file_edges": 328,
           "from": "cap-node-registry",
           "to": "cap-bridge-events"
         },
@@ -15316,7 +15171,7 @@
           "to": "cap-storage-lifecycle"
         },
         {
-          "file_edges": 81,
+          "file_edges": 82,
           "from": "cap-postgres-event-log",
           "to": "cap-bridge-events"
         },
@@ -15336,7 +15191,7 @@
           "to": "cap-bridge-events"
         },
         {
-          "file_edges": 12,
+          "file_edges": 13,
           "from": "cap-rsi-integration-gate",
           "to": "cap-cow-cas-workspaces"
         },
@@ -15406,7 +15261,7 @@
           "to": "cap-alerts-and-acks"
         },
         {
-          "file_edges": 84,
+          "file_edges": 88,
           "from": "cap-serve-http-api",
           "to": "cap-bridge-events"
         },
@@ -15656,7 +15511,7 @@
           "to": "cap-web-shell-design-system"
         },
         {
-          "file_edges": 48,
+          "file_edges": 47,
           "from": "cap-web-session-trace-views",
           "to": "cap-web-shell-design-system"
         },
@@ -15811,7 +15666,7 @@
           "to": "cap-storage-lifecycle"
         }
       ],
-      "excluded_test_edges": 22755,
+      "excluded_test_edges": 23289,
       "waves": [
         [
           "cap-bridge-events",
@@ -15900,13 +15755,13 @@
     },
     "project": "Spawn",
     "projection": {
-      "declared": 12130,
-      "file_edges": 37527,
+      "declared": 12432,
+      "file_edges": 38289,
       "hierarchy": 0,
-      "implied": 254,
-      "internal": 23445,
-      "structural": 1296,
-      "undeclared": 402,
+      "implied": 315,
+      "internal": 23840,
+      "structural": 1293,
+      "undeclared": 409,
       "unowned": 0
     },
     "purity": {

@@ -4,8 +4,6 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::NO_OWNER_FILE_LANDINGS;
-
 fn write_cp_fallback_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "spawn-feature-map-cp-fallback-{}-{:?}",
@@ -75,15 +73,14 @@ fn control_plane_missing_paths_fallback_safely_only_for_spawn_missions() {
         "objectives": [],
         "shipped_by_deploy": true
     });
-    let map = super::build_with_owner_landings_and_fallback(
+    let map = super::build_with_fallback(
         std::slice::from_ref(&spawn_mission),
-        &json!({"landings": [], "verifications": []}),
         &json!([]),
         &Value::Null,
         &json!([]),
-        &NO_OWNER_FILE_LANDINGS,
-        &super::no_main(),
+        None,
         Some(cp),
+        &std::collections::BTreeMap::new(),
         123,
     );
     let row = &map["missions"][0];
@@ -106,15 +103,14 @@ fn control_plane_missing_paths_fallback_safely_only_for_spawn_missions() {
     // Corrupt backlog errors must STILL surface even when control-plane registry fallback is active.
     let mut corrupt_backlog = spawn_mission.clone();
     corrupt_backlog["backlog_error"] = json!("parse /nonexistent/001.json: expected value");
-    let corrupt_map = super::build_with_owner_landings_and_fallback(
+    let corrupt_map = super::build_with_fallback(
         std::slice::from_ref(&corrupt_backlog),
-        &json!({"landings": [], "verifications": []}),
         &json!([]),
         &Value::Null,
         &json!([]),
-        &NO_OWNER_FILE_LANDINGS,
-        &super::no_main(),
+        None,
         Some(cp),
+        &std::collections::BTreeMap::new(),
         123,
     );
     assert_eq!(
@@ -278,15 +274,14 @@ fn external_mission_preserves_missing_backlog_error_even_with_cp_fallback() {
         "objectives": [],
         "shipped_by_deploy": false
     });
-    let answer = super::build_with_owner_landings_and_fallback(
+    let answer = super::build_with_fallback(
         std::slice::from_ref(&external_mission),
-        &json!({"landings": [], "verifications": []}),
         &json!([]),
         &Value::Null,
         &json!([]),
-        &NO_OWNER_FILE_LANDINGS,
-        &super::no_main(),
+        None,
         Some(cp),
+        &std::collections::BTreeMap::new(),
         123,
     );
     assert_eq!(answer["missions"][0]["backlog_error"], "missing");
