@@ -40,6 +40,8 @@ pub mod primary;
 pub mod reload;
 /// Result log and metadata storage helpers.
 pub mod results;
+/// Opt-in S3/R2/COS SigV4 artifact offload and presigned URL generation.
+pub mod s3_offload;
 /// Bounded span/size parsing helpers.
 pub mod span;
 /// Persistent node WebSocket bridge and loopback admin terminal relay.

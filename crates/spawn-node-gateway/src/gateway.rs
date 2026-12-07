@@ -53,6 +53,7 @@ use crate::dbpool::PgPool;
 use crate::http::{self, HandleOutcome, Request, Response, UpgradeResponse};
 use crate::limits::{Class, Limiter, Rates};
 use crate::results::{self, InFlight, Stored};
+use crate::s3_offload::S3Offload;
 use crate::span;
 use crate::terminal_bridge::{TerminalBridge, UpgradeAdmission, ws_accept_key};
 
@@ -88,6 +89,8 @@ pub struct Settings {
     pub cas_dir: Option<PathBuf>,
     /// Per-job/global staging byte caps and idle TTL for CAS upload accounting.
     pub staging_limits: crate::cas_sync::StagingLimits,
+    /// Opt-in S3/R2/COS offload mirror and presigner.
+    pub s3_offload: Option<Arc<S3Offload>>,
     /// Monotonic/wall clock source used for timestamps and signatures.
     pub clock: Clock,
     /// Factory opening a synchronous PostgreSQL store connection for the
@@ -111,6 +114,7 @@ pub struct Gateway {
     pub(crate) cas_staging: Arc<StagingBudget>,
     /// Process-local job-scoped CAS read/write grants (ledger roots + uploads).
     pub(crate) cas_grants: Arc<JobGrants>,
+    s3_offload: Option<Arc<S3Offload>>,
     clock: Clock,
     /// Bounded shared PostgreSQL pool; workers borrow a store only inside
     /// [`Gateway::ledger`] and return it (or drop a broken one).
@@ -300,6 +304,7 @@ impl Gateway {
             cas,
             cas_staging: Arc::new(StagingBudget::new(settings.staging_limits)),
             cas_grants: Arc::new(JobGrants::new()),
+            s3_offload: settings.s3_offload,
             clock: settings.clock,
             db_pool: PgPool::new(settings.connector, settings.db_pool),
             keys,
@@ -893,7 +898,7 @@ impl Gateway {
             .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
-            .filter_map(|grant| match self.grant(grant, node_id, expires_ms) {
+            .filter_map(|grant| match self.grant(grant, node_id, expires_ms, now) {
                 Ok(signed) => Some(signed),
                 Err(error) => {
                     // The node never holds it; its next beat gives the
@@ -929,8 +934,20 @@ impl Gateway {
 
     /// One grant's exact bytes, signed with the primary key over
     /// `spawn-node-grant-v1\n` + hex(SHA-256(bytes)) + `\n`.
-    fn grant(&self, grant: &Value, node_id: &str, expires_ms: u64) -> Result<SignedGrant, String> {
-        let bytes = build_grant(grant, node_id, expires_ms)?;
+    fn grant(
+        &self,
+        grant: &Value,
+        node_id: &str,
+        expires_ms: u64,
+        now_ms: u64,
+    ) -> Result<SignedGrant, String> {
+        let bytes = build_grant_with_offload(
+            grant,
+            node_id,
+            expires_ms,
+            now_ms / 1000,
+            self.s3_offload.as_deref(),
+        )?;
         Ok(SignedGrant::sign(&self.primary, &bytes))
     }
 
@@ -1186,7 +1203,7 @@ impl Gateway {
     fn manifest(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         self.require_cached(checked)?;
         let path = self.artifacts.join(REGISTRY_MANIFEST);
-        let body = match artifacts::manifest_body(&path, now) {
+        let body = match artifacts::manifest_body(&path, now, self.s3_offload.as_deref()) {
             Ok(body) => body,
             Err(artifacts::ManifestError::Missing) => return Err(Answer::NotFound),
             Err(artifacts::ManifestError::Invalid(why)) => {
@@ -1229,6 +1246,18 @@ fn refused_result(job_id: &str, error: results::Refused) -> Answer {
 /// (without the baseline bundle when the ledger says `needs_baseline:
 /// false`); validated, within 8 KiB.
 pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<u8>, String> {
+    build_grant_with_offload(grant, node_id, expires_ms, 0, None)
+}
+
+/// [`build_grant`] with optional S3 offload URL rewriting for mirrored
+/// `/node/v1/artifacts/<digest>` entries.
+pub fn build_grant_with_offload(
+    grant: &Value,
+    node_id: &str,
+    expires_ms: u64,
+    now_unix_secs: u64,
+    s3_offload: Option<&S3Offload>,
+) -> Result<Vec<u8>, String> {
     let ledger: LedgerGrant =
         serde_json::from_value(grant.clone()).map_err(|error| format!("ledger grant: {error}"))?;
     let job: JobSpec = if ledger.spec.is_object() {
@@ -1256,6 +1285,19 @@ pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<
         && let Some(urls) = artifact_urls.as_mut()
     {
         urls.retain(|url| url.role != ArtifactRole::BaselineBundle);
+    }
+    if let Some(s3) = s3_offload
+        && let Some(urls) = artifact_urls.as_mut()
+    {
+        for item in urls.iter_mut() {
+            if let Some(raw_digest) = item.url.strip_prefix("/node/v1/artifacts/")
+                && raw_digest == item.digest
+                && let Ok(digest) = spawn_cas::Digest::parse(raw_digest)
+                && s3.has_mirrored(&digest)
+            {
+                item.url = s3.presign_get(&digest, now_unix_secs, s3.config().presign_ttl_secs);
+            }
+        }
     }
     let grant = Grant {
         v: VERSION,
@@ -1712,6 +1754,7 @@ mod tests {
                 results,
                 cas_dir: None,
                 staging_limits: crate::cas_sync::StagingLimits::default(),
+                s3_offload: None,
                 clock: system_clock(),
                 connector: Arc::new(|| Err("unused mock connector".to_string())),
                 db_pool: crate::dbpool::DEFAULT_DB_POOL,
@@ -1801,6 +1844,7 @@ mod tests {
                 results,
                 cas_dir: None,
                 staging_limits: crate::cas_sync::StagingLimits::default(),
+                s3_offload: None,
                 clock: system_clock(),
                 connector: Arc::new(|| Err("unused mock connector".to_string())),
                 db_pool: crate::dbpool::DEFAULT_DB_POOL,
@@ -2204,6 +2248,186 @@ mod tests {
 
         server.drain(Duration::from_secs(2));
         gw.terminal_bridge.drain(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_grant_with_offload_rewrites_mirrored_urls_and_fits_limit() {
+        let dir = std::env::temp_dir().join(format!("sngw-s3-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let node = "0".repeat(64);
+        let cfg = crate::s3_offload::S3OffloadConfig::from_env(&|name| match name {
+            crate::s3_offload::ENV_S3_ENDPOINT => {
+                Some("https://acct.r2.cloudflarestorage.com".into())
+            }
+            crate::s3_offload::ENV_S3_BUCKET => Some("spawn-art".into()),
+            crate::s3_offload::ENV_S3_CREDENTIALS_FILE => Some("/run/keep/s3.creds".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let creds = crate::s3_offload::S3Credentials::from_parts("AKGRANT", "SKGRANT").unwrap();
+        let s3 = S3Offload::new(cfg, creds, dir.clone());
+
+        for ch in ['a', 'b', 'c'] {
+            let d =
+                spawn_cas::Digest::parse(&format!("sha256:{}", ch.to_string().repeat(64))).unwrap();
+            let p = artifacts::artifact_path(&dir, &d);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"blob").unwrap();
+            let mut m = p.as_os_str().to_os_string();
+            m.push(".s3");
+            std::fs::write(m, b"1\n").unwrap();
+        }
+        let bytes = build_grant_with_offload(
+            &lease(None),
+            &node,
+            1_700_000_900_000,
+            1_700_000_000,
+            Some(&s3),
+        )
+        .unwrap();
+        assert!(bytes.len() <= Limit::Grant.bytes(), "size={}", bytes.len());
+        let grant: Grant = serde_json::from_slice(&bytes).unwrap();
+        grant.validate().unwrap();
+        let urls = grant.artifact_urls.unwrap();
+        assert_eq!(urls.len(), 3);
+        for item in &urls {
+            assert!(
+                item.url.starts_with(
+                    "https://acct.r2.cloudflarestorage.com/spawn-art/artifacts/sha256/"
+                )
+            );
+            assert!(item.url.contains("X-Amz-Signature="));
+            assert!(!item.is_gateway_path());
+        }
+
+        // Remove baseline marker -> only delta & controller_pack rewrite; baseline stays relative.
+        let base_d = spawn_cas::Digest::parse(&format!("sha256:{}", "b".repeat(64))).unwrap();
+        let mut base_m = artifacts::artifact_path(&dir, &base_d)
+            .as_os_str()
+            .to_os_string();
+        base_m.push(".s3");
+        std::fs::remove_file(base_m).unwrap();
+        let s3_fresh = S3Offload::new(
+            s3.config().clone(),
+            crate::s3_offload::S3Credentials::from_parts("AKGRANT", "SKGRANT").unwrap(),
+            dir.clone(),
+        );
+        let partial_bytes = build_grant_with_offload(
+            &lease(None),
+            &node,
+            1_700_000_900_000,
+            1_700_000_000,
+            Some(&s3_fresh),
+        )
+        .unwrap();
+        let partial: Grant = serde_json::from_slice(&partial_bytes).unwrap();
+        partial.validate().unwrap();
+        let purls = partial.artifact_urls.unwrap();
+        assert!(!purls[0].is_gateway_path());
+        assert!(purls[1].is_gateway_path());
+        assert!(!purls[2].is_gateway_path());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gateway_manifest_includes_presigned_url_only_when_mirrored() {
+        let dir = std::env::temp_dir().join(format!("sngw-s3-mf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (art, res) = (dir.join("artifacts"), dir.join("results"));
+        std::fs::create_dir_all(&art).unwrap();
+        std::fs::create_dir_all(&res).unwrap();
+
+        let pack_digest = spawn_cas::sha256_of(b"registry-pack");
+        let reg_hex = "a".repeat(64);
+        std::fs::write(
+            art.join(REGISTRY_MANIFEST),
+            format!(r#"{{"registry":"{reg_hex}","pack":{{"digest":"{pack_digest}","size":13}}}}"#),
+        )
+        .unwrap();
+
+        let cfg = crate::s3_offload::S3OffloadConfig::from_env(&|name| match name {
+            crate::s3_offload::ENV_S3_ENDPOINT => {
+                Some("https://acct.r2.cloudflarestorage.com".into())
+            }
+            crate::s3_offload::ENV_S3_BUCKET => Some("spawn-art".into()),
+            crate::s3_offload::ENV_S3_CREDENTIALS_FILE => Some("/run/keep/s3.creds".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let creds = crate::s3_offload::S3Credentials::from_parts("AKMF", "SKMF").unwrap();
+        let s3 = Arc::new(S3Offload::new(cfg, creds, art.clone()));
+
+        let gw = Arc::new(
+            Gateway::new(Settings {
+                primary: SigningKey::from_seed(&[9u8; 32]).unwrap(),
+                cells: vec!["c1".to_string()],
+                public_prefix: String::new(),
+                artifacts: art.clone(),
+                results: res,
+                cas_dir: None,
+                staging_limits: crate::cas_sync::StagingLimits::default(),
+                s3_offload: Some(s3),
+                clock: system_clock(),
+                connector: Arc::new(|| Err("unused mock connector".to_string())),
+                db_pool: crate::dbpool::DEFAULT_DB_POOL,
+            })
+            .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = crate::spawn_with(listener, &gw, 1, http::Timeouts::default()).unwrap();
+        let signer = spawn_node_proto::NodeSigner::new(
+            SigningKey::from_seed(&[6u8; 32]).unwrap(),
+            &"d".repeat(32),
+        )
+        .unwrap();
+        gw.publish_verified_key(
+            &signer.node_id,
+            signer.key.public_key(),
+            &signer.boot_id,
+            Some("n"),
+        );
+
+        // Unmirrored: no pack.url.
+        let (st1, _, b1) = send_signed_gateway_request(
+            server.addr(),
+            &signer,
+            "/node/v1/registry-manifest",
+            1,
+            &[("Connection", "close")],
+        );
+        assert_eq!(st1, 200);
+        let j1: Value = serde_json::from_slice(&b1).unwrap();
+        assert!(j1["pack"].get("url").is_none());
+
+        // Mirrored: pack.url carries presigned https:// URL.
+        let pfile = artifacts::artifact_path(&art, &pack_digest);
+        std::fs::create_dir_all(pfile.parent().unwrap()).unwrap();
+        std::fs::write(&pfile, b"registry-pack").unwrap();
+        let mut marker = pfile.as_os_str().to_os_string();
+        marker.push(".s3");
+        std::fs::write(marker, b"1\n").unwrap();
+
+        let (st2, _, b2) = send_signed_gateway_request(
+            server.addr(),
+            &signer,
+            "/node/v1/registry-manifest",
+            2,
+            &[("Connection", "close")],
+        );
+        assert_eq!(st2, 200);
+        let j2: Value = serde_json::from_slice(&b2).unwrap();
+        let url = j2["pack"]["url"].as_str().expect("presigned manifest url");
+        assert!(
+            url.starts_with("https://acct.r2.cloudflarestorage.com/spawn-art/artifacts/sha256/")
+        );
+        assert!(url.contains("X-Amz-Signature="));
+
+        server.drain(std::time::Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

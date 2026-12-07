@@ -2731,6 +2731,7 @@
         "crates/spawn-node-gateway/src/main.rs",
         "crates/spawn-node-gateway/src/primary.rs",
         "crates/spawn-node-gateway/src/results.rs",
+        "crates/spawn-node-gateway/src/s3_offload.rs",
         "crates/spawn-node-gateway/src/span.rs",
         "crates/spawn-node-gateway/src/terminal_bridge.rs",
         "crates/spawn-node-gateway/tests/admin.rs",

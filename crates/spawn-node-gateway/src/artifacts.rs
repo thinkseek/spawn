@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use spawn_cas::{Algo, Digest};
 
 use crate::http::{Body, Response};
+use crate::s3_offload::S3Offload;
 
 /// The manifest's file name under `SPAWN_NODE_ARTIFACTS`.
 pub const REGISTRY_MANIFEST: &str = "registry-manifest.json";
@@ -32,8 +33,14 @@ pub enum ManifestError {
 /// JSON) must be an object with `registry` (64 lowercase hex, the cargo
 /// registry's `tree_sha256_v1`) and `pack` (`{digest, size}`: the packed
 /// registry's content address and length); its members are kept, with
-/// `"v": 1` and `"server_time_ms": now` set.
-pub fn manifest_body(path: &Path, now: u64) -> Result<Vec<u8>, ManifestError> {
+/// `"v": 1` and `"server_time_ms": now` set. When `s3_offload` is configured
+/// and the pack digest is already mirrored to S3, `"url"` inside `"pack"` is
+/// populated with a short-lived presigned `https://` URL before signing.
+pub fn manifest_body(
+    path: &Path,
+    now: u64,
+    s3_offload: Option<&S3Offload>,
+) -> Result<Vec<u8>, ManifestError> {
     let invalid = |why: &str| ManifestError::Invalid(why.to_string());
     let metadata = std::fs::symlink_metadata(path).map_err(|_| ManifestError::Missing)?;
     if !metadata.file_type().is_file() {
@@ -46,11 +53,23 @@ pub fn manifest_body(path: &Path, now: u64) -> Result<Vec<u8>, ManifestError> {
     File::open(path)
         .and_then(|file| file.take(MAX_MANIFEST + 1).read_to_end(&mut bytes))
         .map_err(|error| ManifestError::Invalid(error.to_string()))?;
-    manifest_of(&bytes, now)
+    let presign_url = s3_offload.and_then(|s3| {
+        let parsed: serde_json::Value = spawn_node_proto::json::parse(&bytes).ok()?;
+        let digest_str = parsed.pointer("/pack/digest")?.as_str()?;
+        let digest = Digest::parse(digest_str).ok()?;
+        s3.has_mirrored(&digest)
+            .then(|| s3.presign_get(&digest, now / 1000, s3.config().presign_ttl_secs))
+    });
+    manifest_of(&bytes, now, presign_url.as_deref())
 }
 
-/// [`manifest_body`] of a manifest's bytes already read (at most 1 MiB).
-pub fn manifest_of(bytes: &[u8], now: u64) -> Result<Vec<u8>, ManifestError> {
+/// [`manifest_body`] of a manifest's bytes already read (at most 1 MiB),
+/// optionally adding `"url"` inside `"pack"` when mirrored to S3.
+pub fn manifest_of(
+    bytes: &[u8],
+    now: u64,
+    presign_url: Option<&str>,
+) -> Result<Vec<u8>, ManifestError> {
     let invalid = |why: &str| ManifestError::Invalid(why.to_string());
     if bytes.len() as u64 > MAX_MANIFEST {
         return Err(invalid("over 1 MiB"));
@@ -77,6 +96,16 @@ pub fn manifest_of(bytes: &[u8], now: u64) -> Result<Vec<u8>, ManifestError> {
             .is_none()
     {
         return Err(invalid("pack is not {digest, size}"));
+    }
+    if let Some(url) = presign_url
+        && let Some(pack_obj) = manifest
+            .get_mut("pack")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        pack_obj.insert(
+            "url".to_string(),
+            serde_json::Value::String(url.to_string()),
+        );
     }
     manifest.insert("v".to_string(), spawn_node_proto::VERSION.into());
     manifest.insert("server_time_ms".to_string(), now.into());
@@ -269,7 +298,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(REGISTRY_MANIFEST);
-        assert_eq!(manifest_body(&path, 7), Err(ManifestError::Missing));
+        assert_eq!(manifest_body(&path, 7, None), Err(ManifestError::Missing));
         let digest = spawn_cas::sha256_of(b"pack");
         let registry = "a".repeat(64);
         std::fs::write(
@@ -278,11 +307,46 @@ mod tests {
         )
         .unwrap();
         let body: serde_json::Value =
-            serde_json::from_slice(&manifest_body(&path, 7).unwrap()).unwrap();
+            serde_json::from_slice(&manifest_body(&path, 7, None).unwrap()).unwrap();
         assert_eq!(body["v"], 1);
         assert_eq!(body["server_time_ms"], 7);
         assert_eq!(body["registry"], registry.as_str());
         assert_eq!(body["pack"]["size"], 4);
+        assert!(body["pack"].get("url").is_none());
+
+        // When S3 offload is configured and the pack marker is present, pack.url
+        // carries the presigned URL; unmirrored packs omit pack.url.
+        let creds = crate::s3_offload::S3Credentials::from_parts("AKTEST", "SKTEST").unwrap();
+        let cfg = crate::s3_offload::S3OffloadConfig::from_env(&|name| match name {
+            crate::s3_offload::ENV_S3_ENDPOINT => {
+                Some("https://acct.r2.cloudflarestorage.com".into())
+            }
+            crate::s3_offload::ENV_S3_BUCKET => Some("spawn-art".into()),
+            crate::s3_offload::ENV_S3_CREDENTIALS_FILE => Some("/run/keep/s3.creds".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let s3 = crate::s3_offload::S3Offload::new(cfg, creds, dir.clone());
+        let unmirrored: serde_json::Value =
+            serde_json::from_slice(&manifest_body(&path, 7_000, Some(&s3)).unwrap()).unwrap();
+        assert!(unmirrored["pack"].get("url").is_none());
+
+        let pack_file = artifact_path(&dir, &digest);
+        std::fs::create_dir_all(pack_file.parent().unwrap()).unwrap();
+        std::fs::write(&pack_file, b"pack").unwrap();
+        let mut marker = pack_file.as_os_str().to_os_string();
+        marker.push(".s3");
+        std::fs::write(marker, b"1\n").unwrap();
+        let mirrored: serde_json::Value =
+            serde_json::from_slice(&manifest_body(&path, 1_700_000_000_000, Some(&s3)).unwrap())
+                .unwrap();
+        let url = mirrored["pack"]["url"].as_str().expect("presigned url");
+        assert!(
+            url.starts_with("https://acct.r2.cloudflarestorage.com/spawn-art/artifacts/sha256/")
+        );
+        assert!(url.contains("X-Amz-Signature="), "{url}");
+
         for bad in [
             r#"{"registry":"x","pack":{"digest":"sha256:00","size":1}}"#.to_string(),
             format!(r#"{{"registry":"{registry}"}}"#),
@@ -294,7 +358,10 @@ mod tests {
         ] {
             std::fs::write(&path, &bad).unwrap();
             assert!(
-                matches!(manifest_body(&path, 7), Err(ManifestError::Invalid(_))),
+                matches!(
+                    manifest_body(&path, 7, None),
+                    Err(ManifestError::Invalid(_))
+                ),
                 "{bad}"
             );
         }

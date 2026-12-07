@@ -171,6 +171,7 @@ impl Harness {
                 results: results.clone(),
                 cas_dir: Some(cas_dir.clone()),
                 staging_limits,
+                s3_offload: None,
                 clock: Arc::new(move || match ticking.load(Ordering::SeqCst) {
                     0 => now_ms(),
                     fixed => fixed,

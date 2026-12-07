@@ -323,7 +323,7 @@ pub struct Spool {
     cap: u64,
     held: Mutex<Held>,
     /// [`SPOOL_LOCK`], locked: no other gateway sweeps or writes here.
-    _lock: File,
+    lock: File,
 }
 
 /// What the running uploads hold: their bytes, and each one's directory,
@@ -396,7 +396,7 @@ impl Spool {
             root: root.to_path_buf(),
             cap,
             held: Mutex::new(Held::default()),
-            _lock: lock,
+            lock,
         })
     }
 
@@ -445,6 +445,15 @@ impl Spool {
         self.held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        // Explicit `LOCK_UN` releases the open-file-description `flock`
+        // immediately so a concurrent subprocess `fork` -> `execve` holding a
+        // duplicated CLOEXEC fd cannot keep `.spool.lock` locked after drop.
+        let _ = self.lock.unlock();
     }
 }
 
