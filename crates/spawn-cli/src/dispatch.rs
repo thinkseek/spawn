@@ -4817,6 +4817,17 @@ mod tests {
             "external-main polling is cadenced by the loop, not dispatch due_ms"
         );
         assert!(
+            super::digest::external_main_poll_ms() > 0,
+            "loop external-main polling cadence must be positive"
+        );
+        let mut poll_lines = Vec::new();
+        let watched = super::digest::sync_external_main(store.as_ref(), "test", &mut poll_lines);
+        assert_eq!(
+            watched, 1,
+            "local mission source is watched by external-main sync"
+        );
+        assert!(poll_lines.is_empty(), "{poll_lines:?}");
+        assert!(
             !lines1.iter().any(|l| l.contains("external main advance")),
             "{lines1:?}"
         );

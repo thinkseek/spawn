@@ -2332,7 +2332,7 @@ done <"$work/sockets"
 [ -z "$socket_masks" ] ||
     echo "| sockets hidden from the sandbox: $(printf '%s' "$socket_masks" | grep -c .)"
 
-# 0 = built (or nothing to build), 2 = did not build.
+# 0 = built (or nothing to build), 127 = missing toolchain (command not found), 2 = did not build.
 build() {
     [ -f "$scenarios/build" ] || return 0
     # The suite's seam (SPAWN_GATE_TEST_HOLD) holds this sandbox: the build
@@ -2346,6 +2346,9 @@ build() {
     sandbox_hold_here=""
     [ "$build_status" -eq 0 ] || {
         bar '| build: ' "$work/build.log" | tail -n 30
+        if [ "$build_status" -eq 127 ]; then
+            return 127
+        fi
         return 2
     }
 }
@@ -3979,7 +3982,13 @@ if [ -n "$base_keys_only" ]; then
 fi
 if [ "$base_misses" -gt 0 ]; then
     section "base: build"
-    if ! build "$work/baseline"; then
+    base_build_rc=0
+    build "$work/baseline" || base_build_rc=$?
+    if [ "$base_build_rc" -ne 0 ]; then
+        if [ "$base_build_rc" -eq 127 ]; then
+            echo "gate: trusted base build exited 127 (missing host toolchain in sandbox); failing as host fault" >&2
+            exit 3
+        fi
         # A host ENOSPC in the trusted base build's compiler/linker output is
         # no verdict on the base (the full tmpfs slot, e.g. the cold-base
         # concurrent builds): exit 5 with the no-room fact instead of a false

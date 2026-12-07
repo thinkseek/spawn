@@ -55,7 +55,7 @@ db_url = (env("SPAWN_DATABASE_URL") or "").strip()
 rc, j_out, j_err = run(["psql", db_url, "-At", "-F", "|", "-c", SQL], err_stderr=False) if db_url else (0, "", "")
 jobs_text = "(SPAWN_DATABASE_URL unset; remote jobs skipped)" if not db_url else (
     j_out if rc == 0 and j_out else (f"psql {j_err}" if rc is None else f"psql error (exit {rc})" if rc != 0 else "(no active or recent remote jobs)"))
-open_keys, alert_lines = [], []
+open_keys, alert_lines, self_not_taken = [], [], False
 rc, al_out, al_err = run([spawn_bin, "alerts", "--once", "--json"])
 if rc == 0 and al_out:
     try:
@@ -63,10 +63,12 @@ if rc == 0 and al_out:
         for item in (data if isinstance(data, list) else ()):
             if isinstance(item, dict) and item.get("state") == "open":
                 kind = str(item.get("kind") or "alert")
-                key = str(item.get("key") or f"{kind}:{item.get('subject') or ''}")
+                subj = str(item.get("subject") or "")
+                key = str(item.get("key") or f"{kind}:{subj}")
                 text = " ".join(str(item.get("text") or "").split())
-                alert_lines.append(f"[{kind}] {key} | {item.get('subject') or '-'} | {text}")
-                open_keys.append(key)
+                alert_lines.append(f"[{kind}] {key} | {subj or '-'} | {text}")
+                if kind == "message_not_taken" and subj in (ops_session, ops_agent): self_not_taken = True
+                else: open_keys.append(key)
         if not isinstance(data, list): alert_lines.append("alerts json: expected list")
     except (ValueError, TypeError) as exc:
         alert_lines.append(f"alerts json parse err: {type(exc).__name__}")
@@ -100,6 +102,7 @@ if os.path.isfile(state_path):
             last_wake = int(prev.get("last_wake") or prev.get("last_wake_epoch") or 0)
             last_fp = str(prev.get("last_fp") or prev.get("last_fingerprint") or "")
     except (OSError, ValueError, TypeError): last_wake, last_fp = 0, ""
+if self_not_taken and now_s - last_wake < periodic: sys.exit(0)
 if keys and (fp != last_fp or now_s - last_wake >= cooldown): reason = "anomaly"
 elif now_s - last_wake >= periodic: reason = "periodic"
 else: sys.exit(0)

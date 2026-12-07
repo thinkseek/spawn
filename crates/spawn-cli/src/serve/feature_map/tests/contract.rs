@@ -9,6 +9,8 @@
 //! the always-on `checked_in_fixture_locks_contract` test fails if the checked-in
 //! fixture drifts from the contract the builders emit.
 
+#![cfg(test)]
+
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};

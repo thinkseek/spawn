@@ -1189,77 +1189,85 @@ mod truth_tests {
         setup_fixture_repo(&dir.0);
         let registry_file = dir.0.join("docs/feature-map/registry.json");
 
-        with_test_default_project(&dir.0, &registry_file, || {
-            // Bind a strictly read-only role URL and unused writes/node URLs.
-            let state = IpcState::with_test_wait_timeout(
-                RoleUrls::from_explicit(
-                    "postgres://spawn_reader@127.0.0.1:1/spawn".to_string(),
-                    "postgres://spawn_human@127.0.0.1:1/spawn".to_string(),
-                    "postgres://spawn_node_gateway@127.0.0.1:1/spawn".to_string(),
-                ),
-                dir.0.join("cas"),
-                None,
-                std::time::Duration::ZERO,
-            );
+        crate::serve::with_test_feature_coverage_source(
+            crate::config::FeatureCoverageSource::LiveRepo {
+                root: dir.0.clone(),
+                registry: registry_file.clone(),
+            },
+            || {
+                with_test_default_project(&dir.0, &registry_file, || {
+                    // Bind a strictly read-only role URL and unused writes/node URLs.
+                    let state = IpcState::with_test_wait_timeout(
+                        RoleUrls::from_explicit(
+                            "postgres://spawn_reader@127.0.0.1:1/spawn".to_string(),
+                            "postgres://spawn_human@127.0.0.1:1/spawn".to_string(),
+                            "postgres://spawn_node_gateway@127.0.0.1:1/spawn".to_string(),
+                        ),
+                        dir.0.join("cas"),
+                        None,
+                        std::time::Duration::ZERO,
+                    );
 
-            let resp = dispatch_buffered(
-                &ipc_request("GET", "/api/features/truth", "", vec![]),
-                &state,
-            );
-            assert_eq!(resp.status, 200);
-            let etag = resp
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
-                .map(|(_, v)| v.clone())
-                .expect("weak ETag header");
-            assert!(etag.starts_with("W/\""), "expected weak ETag, got {etag}");
-            let body: Value = serde_json::from_slice(&resp.body).unwrap();
-            assert_eq!(body["project"], "fixture-ipc-truth");
-            assert_eq!(body["counts"]["under_declared"], 1);
-            assert_eq!(body["counts"]["enforced_violations"], 1);
-            assert_eq!(body["purity"]["clean"], true);
+                    let resp = dispatch_buffered(
+                        &ipc_request("GET", "/api/features/truth", "", vec![]),
+                        &state,
+                    );
+                    assert_eq!(resp.status, 200);
+                    let etag = resp
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
+                        .map(|(_, v)| v.clone())
+                        .expect("weak ETag header");
+                    assert!(etag.starts_with("W/\""), "expected weak ETag, got {etag}");
+                    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+                    assert_eq!(body["project"], "fixture-ipc-truth");
+                    assert_eq!(body["counts"]["under_declared"], 1);
+                    assert_eq!(body["counts"]["enforced_violations"], 1);
+                    assert_eq!(body["purity"]["clean"], true);
 
-            // Conditional request returns 304 Not Modified with empty body.
-            let not_mod = dispatch_buffered(
-                &ipc_request(
-                    "GET",
-                    "/api/features/truth",
-                    "",
-                    vec![("If-None-Match", &etag)],
-                ),
-                &state,
-            );
-            assert_eq!(not_mod.status, 304);
-            assert!(not_mod.body.is_empty());
+                    // Conditional request returns 304 Not Modified with empty body.
+                    let not_mod = dispatch_buffered(
+                        &ipc_request(
+                            "GET",
+                            "/api/features/truth",
+                            "",
+                            vec![("If-None-Match", &etag)],
+                        ),
+                        &state,
+                    );
+                    assert_eq!(not_mod.status, 304);
+                    assert!(not_mod.body.is_empty());
 
-            // HEAD returns 200 with ETag and empty body.
-            let head_resp = dispatch_buffered(
-                &ipc_request("HEAD", "/api/features/truth", "", vec![]),
-                &state,
-            );
-            assert_eq!(head_resp.status, 200);
-            assert!(head_resp.body.is_empty());
+                    // HEAD returns 200 with ETag and empty body.
+                    let head_resp = dispatch_buffered(
+                        &ipc_request("HEAD", "/api/features/truth", "", vec![]),
+                        &state,
+                    );
+                    assert_eq!(head_resp.status, 200);
+                    assert!(head_resp.body.is_empty());
 
-            // POST is rejected with 405 Allow: GET.
-            let post_resp = dispatch_buffered(
-                &ipc_request("POST", "/api/features/truth", "", vec![]),
-                &state,
-            );
-            assert_eq!(post_resp.status, 405);
+                    // POST is rejected with 405 Allow: GET.
+                    let post_resp = dispatch_buffered(
+                        &ipc_request("POST", "/api/features/truth", "", vec![]),
+                        &state,
+                    );
+                    assert_eq!(post_resp.status, 405);
 
-            // Exhausting the reads pool saturates GET /api/features/truth (proving reads pool binding).
-            let mut permits = Vec::new();
-            for _ in 0..super::super::READS_POOL_SIZE {
-                permits.push(state.pools.reader.try_acquire_slot().unwrap());
-            }
-            let busy = dispatch_buffered(
-                &ipc_request("GET", "/api/features/truth", "", vec![]),
-                &state,
-            );
-            assert_eq!(busy.status, 503);
-            drop(permits);
-        });
+                    // Exhausting the reads pool saturates GET /api/features/truth (proving reads pool binding).
+                    let mut permits = Vec::new();
+                    for _ in 0..super::super::READS_POOL_SIZE {
+                        permits.push(state.pools.reader.try_acquire_slot().unwrap());
+                    }
+                    let busy = dispatch_buffered(
+                        &ipc_request("GET", "/api/features/truth", "", vec![]),
+                        &state,
+                    );
+                    assert_eq!(busy.status, 503);
+                    drop(permits);
+                });
+            },
+        );
     }
 
     #[test]

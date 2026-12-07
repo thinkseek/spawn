@@ -61,7 +61,7 @@ pub(super) fn asset(path: &str) -> Option<&'static Asset> {
 /// Return the asset body served for `web_dir`.
 ///
 /// For `/sw.js`, append the content hash of `web_dir/index.html` to the
-/// `spawn-shell-v3` cache name so every web bundle release automatically changes
+/// `spawn-shell-v4` cache name so every web bundle release automatically changes
 /// the worker bytes/ETag and busts stale browser shell caches.
 pub(super) fn body_for_web(asset: &Asset, web_dir: &Path) -> Cow<'static, str> {
     if asset.path == "/sw.js"
@@ -69,10 +69,10 @@ pub(super) fn body_for_web(asset: &Asset, web_dir: &Path) -> Cow<'static, str> {
     {
         let raw_tag = answers::file_etag(&index_bytes);
         let hex_tag = raw_tag.trim_start_matches("W/\"").trim_end_matches('"');
-        if !hex_tag.is_empty() && asset.body.contains("spawn-shell-v3") {
+        if !hex_tag.is_empty() && asset.body.contains("spawn-shell-v4") {
             return Cow::Owned(asset.body.replacen(
-                "spawn-shell-v3",
-                &format!("spawn-shell-v3-{hex_tag}"),
+                "spawn-shell-v4",
+                &format!("spawn-shell-v4-{hex_tag}"),
                 1,
             ));
         }
@@ -146,13 +146,13 @@ mod tests {
 
         let sw = super::asset("/sw.js").unwrap();
         let fallback = super::body_for_web(sw, &dir_path);
-        assert!(fallback.contains("const VERSION = \"spawn-shell-v3\";"));
+        assert!(fallback.contains("const VERSION = \"spawn-shell-v4\";"));
 
         std::fs::write(dir_path.join("index.html"), b"<html>bundle-a</html>").unwrap();
         let body_a = super::body_for_web(sw, &dir_path);
         let etag_a = super::answers::file_etag(body_a.as_bytes());
-        assert!(body_a.contains("spawn-shell-v3-"));
-        assert!(!body_a.contains("spawn-shell-v3\";"));
+        assert!(body_a.contains("spawn-shell-v4-"));
+        assert!(!body_a.contains("spawn-shell-v4\";"));
 
         std::fs::write(dir_path.join("index.html"), b"<html>bundle-b</html>").unwrap();
         let body_b = super::body_for_web(sw, &dir_path);
