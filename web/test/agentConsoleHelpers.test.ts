@@ -66,7 +66,9 @@ const {
   observePassiveKey,
   shouldUseInteractiveAttach,
   isObserveOnlyTerminal,
+  stripTerminalMachine,
   terminalCarrierLabel,
+  terminalSidebarRow,
 } = await import("../src/components/agents/agentConsoleHelpers.ts");
 
 // ---------------------------------------------------------------------------
@@ -611,4 +613,100 @@ test("Issue #551: AgentObserveViewport honors server-confirmed ready.mode and Ag
     /<div className="relative min-h-\[200px\] flex-1 md:min-h-\[240px\]">/,
     "screen body keeps a non-zero min-height so mobile fallback notices never crush the snapshot underlay",
   );
+});
+
+test("terminalSidebarRow removes hostname noise, duplicate agent tokens, and live unknown status", () => {
+  const base = {
+    machine: null,
+    title: "",
+    argv: ["/bin/sh"],
+    cwd: "",
+    cols: 80,
+    rows: 24,
+    turn: 0,
+    labels: {},
+    state: { state: "live" as const, pid: 1001 },
+    agent_status: "unknown" as const,
+  };
+
+  // Hostname-like name (`n199-016-196` on `n199`) falls back to `agentLabel` ("claude"),
+  // machine & cwd appear once in `meta`, and live `unknown` pill is suppressed.
+  const n199 = terminalSidebarRow(
+    {
+      ...base,
+      address: "n199/t0",
+      name: "n199-016-196",
+      title: "n199-016-196",
+      agent: "claude",
+      cwd: "/home/tiger",
+    },
+    "zh",
+  );
+  assert.equal(n199.title, "claude");
+  assert.deepEqual(n199.meta, ["n199", "/home/tiger"]);
+  assert.equal(n199.status, null);
+  assert.match(n199.tooltip, /n199\/t0 · 80×24 · T0/);
+
+  // Same-name agent & terminal (`codex` with empty cwd) deduplicates `codex`
+  // and keeps `shortAddress` so multiple processes on one host remain distinguishable.
+  const desktopCodex = terminalSidebarRow(
+    {
+      ...base,
+      address: "desktop/proc-4120",
+      name: "codex",
+      agent: "codex",
+      cwd: "",
+      labels: { "spawn.control": "observe_only" },
+    },
+    "zh",
+  );
+  assert.equal(desktopCodex.title, "codex");
+  assert.deepEqual(desktopCodex.meta, ["desktop", "proc-4120"]);
+  assert.equal(desktopCodex.status, null);
+
+  // When `cwd` is present (`opencode` in `/tmp`), `meta` shows `[machine, cwd]` cleanly.
+  const desktopOpenCode = terminalSidebarRow(
+    {
+      ...base,
+      address: "desktop/proc-4121",
+      name: "opencode",
+      agent: "opencode",
+      cwd: "/tmp",
+      labels: { "spawn.control": "observe_only" },
+    },
+    "en",
+  );
+  assert.equal(desktopOpenCode.title, "opencode");
+  assert.deepEqual(desktopOpenCode.meta, ["desktop", "/tmp"]);
+
+  // Known live statuses (idle/working/blocked) and exited terminals still produce a status pill.
+  const idleSpawn = terminalSidebarRow(
+    {
+      ...base,
+      address: "orb/t31",
+      name: "worker-t31",
+      agent: "agent_supervisor",
+      cwd: "/home/ckl",
+      agent_status: "idle",
+    },
+    "zh",
+  );
+  assert.equal(idleSpawn.title, "worker-t31");
+  assert.deepEqual(idleSpawn.meta, ["orb", "supervisor", "/home/ckl"]);
+  assert.equal(idleSpawn.status?.label, "空闲");
+
+  const exitedProc = terminalSidebarRow(
+    {
+      ...base,
+      address: "mac24/proc-99",
+      name: "claude",
+      agent: "claude",
+      cwd: "",
+      state: { state: "exited", cause: { kind: "code", code: 1 } },
+    },
+    "zh",
+  );
+  assert.equal(exitedProc.status?.label, "已退出 (1)");
+  assert.equal(stripTerminalMachine("orb/t31", "orb"), "t31");
+  assert.equal(stripTerminalMachine("t1", null), "t1");
 });
