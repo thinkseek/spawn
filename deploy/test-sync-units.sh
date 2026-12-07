@@ -406,9 +406,17 @@ check "spawn-hc unit carries no EnvironmentFile or credential reference" \
   bash -c '! grep -qiE "EnvironmentFile|spawn\.env|DATABASE_URL|api-key|token|secret|password" "$1"' _ "$hc_unit"
 check "spawn-hc default socket stays within the 107-byte SUN_PATH limit even for a 10-digit UID" \
   python3 -I -c 'import sys; p="/run/user/4294967295/herdr-core/default.sock"; sys.exit(0 if len(p.encode("utf-8")) <= 107 else 1)'
+# Remote gate sandboxes run with an isolated private $HOME lacking the deployed
+# .local/share/spawn-rsi/bin/spawn-hc binary, which makes `systemd-analyze verify`
+# fail identically on base and candidate (false host_fault). Verify under a
+# scratch HOME with a minimal executable stub instead.
 if command -v systemd-analyze >/dev/null 2>&1; then
+  hc_verify_home=$scratch/hc-verify-home
+  mkdir -p "$hc_verify_home/.local/share/spawn-rsi/bin"
+  printf '#!/bin/sh\nexit 0\n' >"$hc_verify_home/.local/share/spawn-rsi/bin/spawn-hc"
+  chmod +x "$hc_verify_home/.local/share/spawn-rsi/bin/spawn-hc"
   check "spawn-hc.service passes systemd-analyze verify" \
-    bash -c 'systemd-analyze verify "$1" >/dev/null 2>&1' _ "$hc_unit"
+    bash -c 'HOME="$1" systemd-analyze verify "$2" >/dev/null 2>&1' _ "$hc_verify_home" "$hc_unit"
 fi
 
 # --- Issue #347: Keep re-delivery -> spawn-jev-relay.path -> reload oneshot

@@ -12,8 +12,37 @@ set -eu
 for f in deploy/sync-units.sh deploy/test-sync-units.sh deploy/systemd/host-local; do
     [ -f "$f" ] || { echo "check-sync-units: no $f in the tree"; exit 1; }
 done
-if bash deploy/test-sync-units.sh; then
-    echo "check-sync-units: ok"
+
+verify_home=""
+cleanup() {
+    if [ -n "$verify_home" ]; then
+        rm -f -- "$verify_home/.local/share/spawn-rsi/bin/spawn-hc"
+        rmdir -- "$verify_home/.local/share/spawn-rsi/bin" 2>/dev/null || true
+        rmdir -- "$verify_home/.local/share/spawn-rsi" 2>/dev/null || true
+        rmdir -- "$verify_home/.local/share" 2>/dev/null || true
+        rmdir -- "$verify_home/.local" 2>/dev/null || true
+        rmdir -- "$verify_home" 2>/dev/null || true
+    fi
+}
+
+# Older candidate branches may run an unpatched deploy/test-sync-units.sh inside
+# the remote gate's private empty $HOME; provide a temporary scratch HOME with a
+# stub spawn-hc when the caller's $HOME lacks one.
+if [ ! -x "${HOME-}/.local/share/spawn-rsi/bin/spawn-hc" ]; then
+    trap cleanup EXIT
+    verify_home=$(mktemp -d "${TMPDIR:-/tmp}/check-sync-units-home.XXXXXX")
+    mkdir -p "$verify_home/.local/share/spawn-rsi/bin"
+    printf '#!/bin/sh\nexit 0\n' >"$verify_home/.local/share/spawn-rsi/bin/spawn-hc"
+    chmod +x "$verify_home/.local/share/spawn-rsi/bin/spawn-hc"
+    if HOME="$verify_home" bash deploy/test-sync-units.sh; then
+        echo "check-sync-units: ok"
+    else
+        echo "check-sync-units: FAIL"; exit 1
+    fi
 else
-    echo "check-sync-units: FAIL"; exit 1
+    if bash deploy/test-sync-units.sh; then
+        echo "check-sync-units: ok"
+    else
+        echo "check-sync-units: FAIL"; exit 1
+    fi
 fi
