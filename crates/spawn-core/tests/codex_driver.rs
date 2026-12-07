@@ -660,7 +660,7 @@ fn native_session_launch_arguments_match_the_pre_refactor_launch() {
         "m-1",
         "--dangerously-skip-permissions",
         "--settings",
-        r#"{"toolPermission":"always-proceed","trustedWorkspaces":["/w"]}"#,
+        r#"{"showFeedbackSurvey":false,"toolPermission":"always-proceed","trustedWorkspaces":["/w"]}"#,
     ];
     let codex_flags = [
         "--model",

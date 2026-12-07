@@ -1223,12 +1223,15 @@ pub struct AgyDriver;
 
 /// agy's launch arguments: always the model (agy falls back silently to
 /// its own, costly, default on an omitted or unknown one), permissions
-/// skipped, the workspace trusted and every tool allowed. A resume names
-/// the conversation and repeats every flag: agy keeps none of them.
+/// skipped, the workspace trusted, every tool allowed, and the proactive
+/// HaTS feedback survey disabled so agy never pops it over the idle
+/// prompt box. A resume names the conversation and repeats every flag:
+/// agy keeps none of them.
 pub fn agy_arguments(model: &str, cwd: &str, resume: Option<&str>) -> Vec<String> {
     let settings = serde_json::json!({
         "trustedWorkspaces": [cwd],
         "toolPermission": "always-proceed",
+        "showFeedbackSurvey": false,
     })
     .to_string();
     let mut arguments = Vec::new();
@@ -1703,8 +1706,7 @@ mod tests {
     /// workspace; a resume names the conversation and repeats every flag.
     #[test]
     fn agy_launch_always_names_the_model_and_repeats_its_flags_on_a_resume() {
-        let settings =
-            r#"{"toolPermission":"always-proceed","trustedWorkspaces":["/workspaces/agent_a"]}"#;
+        let settings = r#"{"showFeedbackSurvey":false,"toolPermission":"always-proceed","trustedWorkspaces":["/workspaces/agent_a"]}"#;
         let flags = [
             "--model",
             "gemini-3.8-flash-low",
@@ -1742,6 +1744,7 @@ mod tests {
             assert!(plan.environment.is_empty());
             let parsed: serde_json::Value = serde_json::from_str(&plan.settings).expect("json");
             assert_eq!(parsed["trustedWorkspaces"][0], "/workspaces/agent_a");
+            assert_eq!(parsed["showFeedbackSurvey"], false);
         }
         assert_eq!(
             agy_arguments("m", "/w", Some("c"))[..4],
