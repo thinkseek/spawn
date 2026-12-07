@@ -128,7 +128,7 @@ pub(crate) const USAGE: &str = "usage:
   spawn mission close --id N --state done|dropped [--summary <text>]
   spawn task assign --mission N --kind ephemeral|resident --worker <label|resident> (--brief <text|-> | --brief-file <path>)
                     [--model default|cheap] [--engine <claude|agy|codex|gemini>] [--model-label <label>] [--again] [--pin]
-                    [--difficulty l1|l2|l3] [--preset <preset_id>] [--contract-file <path> [--cas-dir <dir>]]
+                    [--difficulty l1|l2|l3] [--preset <preset_id>] [(--contract-file <path> | --feature <id> [--registry <path>]) [--cas-dir <dir>]]
       (--contract-file: the task's contract, JSON: goal, and optionally source, base
        {commit, snapshot}, non_goals, leases [{path: {file|dir: ...}, mode: exclusive|shared}],
        invariants, protected (a gate-format protected list file) and acceptance (a review when
@@ -2615,18 +2615,20 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
     let store = open_store()?;
     let err = |error: spawn_core::port::StoreError| error.to_string();
     match verb {
-        // A task assigned with its contract (`--contract-file`): its first
-        // revision is recorded in the same transaction, or neither is.
-        "assign" => match crate::coord_cli::ContractFile::from_flags(&flags)? {
-            None => print(&assign(&store, &flags)?),
-            Some(file) => print(&crate::coord_cli::assign_contracted(
-                &store,
-                &rest[1..],
-                flags,
-                &file,
-                |flags, place| assign_placing(&store, flags, place),
-            )?),
-        },
+        // A task assigned with its contract (`--contract-file` or `--feature`):
+        // its first revision is recorded in the same transaction, or neither is.
+        "assign" => {
+            match crate::coord_cli::ContractFile::from_assign_flags_with_store(&store, &flags)? {
+                None => print(&assign(&store, &flags)?),
+                Some(file) => print(&crate::coord_cli::assign_contracted(
+                    &store,
+                    &rest[1..],
+                    flags,
+                    &file,
+                    |flags, place| assign_placing(&store, flags, place),
+                )?),
+            }
+        }
         "accept" => print(&accept(&store, &flags)?),
         "reject" => print(&reject(&store, &flags)?),
         "cancel" => {
@@ -4179,6 +4181,31 @@ fn land_d6_squash(
     Ok(cand_oid.to_string())
 }
 
+fn verify_contracted_task_land(
+    store: &std::sync::Arc<spawn_postgres::PostgresStore>,
+    ctx: &TaskRepoContext,
+    cas_dir_override: Option<&std::path::Path>,
+    head_sha: &str,
+) -> Result<(), String> {
+    if store
+        .task_contract_held(ctx.task_id)
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let trust = crate::coord_cli::configured_trust_policy()?.ok_or_else(|| {
+        format!(
+            "cannot land contracted task #{}: SPAWN_TRUST_ANCHORS_FILE is not set",
+            ctx.task_id
+        )
+    })?;
+    let cas_dir = resolve_d6_cas_dir(ctx, cas_dir_override)
+        .or_else(|_| crate::coord_store::cas::ContextCas::locate(None))?;
+    crate::coord_cli::verify_task_chain(store, &cas_dir, ctx.task_id, Some(head_sha), &trust)?;
+    Ok(())
+}
+
 fn execute_task_land(
     store: &std::sync::Arc<spawn_postgres::PostgresStore>,
     args: &TaskLandArgs,
@@ -4207,6 +4234,7 @@ fn execute_task_land(
         ));
     }
     let commits = list_commits_ahead(&review_dir, &base_sha, &head_sha)?;
+    verify_contracted_task_land(store, &ctx, cas_dir_override, &head_sha)?;
 
     let new_main_sha: Option<String> = match args.mode {
         LandMode::FfOnly => {

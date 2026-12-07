@@ -7,11 +7,11 @@
 use std::collections::{BTreeMap, HashSet};
 
 use spawn_core::coord::{
-    BaseRef, ChainAttestation, ChainBundle, ChainLink, Invariant, MergeCandidateBinding,
-    MerkleFileChange, NonEmpty, ProductionSource, ProofInputs, ProtectedList, ResultMerge, Sha256,
-    Text, compute_proof_digest,
+    BaseRef, ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation, Invariant,
+    MergeCandidateBinding, MerkleFileChange, NonEmpty, ProductionSource, ProofInputs,
+    ProtectedList, ResultMerge, Sha256, Text, TrustPolicy, compute_proof_digest,
 };
-use spawn_postgres::{TaskAcceptanceEvidence, TaskChainEvidence};
+use spawn_postgres::{PostgresStore, TaskAcceptanceEvidence, TaskChainEvidence};
 
 use super::verify_chain::MAX_CHAIN_BUNDLE_BYTES;
 use crate::coord_store::cas::ContextCas;
@@ -225,6 +225,133 @@ fn load_protected_lists(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_TRUST_POLICY: std::cell::RefCell<Option<TrustPolicy>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Temporarily bind `trust` as the current thread's trust policy in unit tests,
+/// avoiding process-wide `env::set_var` (which is forbidden unsafe code).
+#[cfg(test)]
+pub(crate) fn with_test_trust_policy<T>(trust: &TrustPolicy, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<TrustPolicy>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TRUST_POLICY.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_TRUST_POLICY.with(|slot| slot.borrow_mut().replace(trust.clone()));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Derive a 32-byte Ed25519 public key from `seed` for unit tests outside `coord_cli`
+/// (e.g. `integrate::landing` which cannot reference `spawn_node_proto`).
+#[cfg(test)]
+pub(crate) fn test_ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
+    spawn_node_proto::SigningKey::from_seed(seed)
+        .expect("ed25519 seed")
+        .public_key()
+        .0
+}
+
+/// Sign `msg` with the Ed25519 key derived from `seed`, returning unpadded base64url.
+#[cfg(test)]
+pub(crate) fn test_ed25519_sign_b64u(seed: &[u8; 32], msg: &[u8]) -> String {
+    spawn_node_proto::SigningKey::from_seed(seed)
+        .expect("ed25519 seed")
+        .sign_b64u(msg)
+}
+
+/// Load the out-of-bundle Ed25519 trust policy from `SPAWN_TRUST_ANCHORS_FILE`
+/// when configured. Returns `Ok(None)` when unset; fails closed on unreadable
+/// or invalid trust policy files.
+pub(crate) fn configured_trust_policy() -> Result<Option<TrustPolicy>, String> {
+    #[cfg(test)]
+    if let Some(trust) = TEST_TRUST_POLICY.with(|slot| slot.borrow().clone()) {
+        return Ok(Some(trust));
+    }
+    let Some(raw) = crate::config::env_value("SPAWN_TRUST_ANCHORS_FILE") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    crate::coord_store::keys::load_trust_policy(std::path::Path::new(trimmed)).map(Some)
+}
+
+fn format_chain_violations(violations: &[ChainViolation]) -> String {
+    const MAX_SHOWN: usize = 4;
+    let shown: Vec<String> = violations
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|violation| {
+            serde_json::to_string(violation).unwrap_or_else(|_| format!("{violation:?}"))
+        })
+        .collect();
+    if violations.len() > MAX_SHOWN {
+        format!(
+            "{} (+{} more)",
+            shown.join("; "),
+            violations.len() - MAX_SHOWN
+        )
+    } else {
+        shown.join("; ")
+    }
+}
+
+/// Assemble and cryptographically verify `task_id`'s coordination chain from PG
+/// and read-only D6 CAS against `trust`. Refuses candidate mismatches or any
+/// `spawn_core::coord::verify_chain` violation fail-closed.
+pub(crate) fn verify_task_chain(
+    store: &PostgresStore,
+    cas_dir: &std::path::Path,
+    task_id: i64,
+    expected_candidate: Option<&str>,
+    trust: &TrustPolicy,
+) -> Result<(ChainBundle, ChainReceipt), String> {
+    let maybe_evidences = store
+        .task_chain_evidences(&[task_id])
+        .map_err(|error| format!("chain evidence query for task #{task_id}: {error}"))?;
+    let evidence = maybe_evidences
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or_else(|| format!("task #{task_id} has no contract or sealed handoff"))?;
+    if let Some(cand) = expected_candidate
+        && evidence.result_commit.as_str() != cand
+    {
+        return Err(format!(
+            "verify_chain refused task #{task_id}: chain result commit {} does not match landing candidate {cand}",
+            evidence.result_commit.as_str()
+        ));
+    }
+    let cas_merkle = open_existing_d6_cas(cas_dir)?;
+    let context_cas = ContextCas::open(cas_dir)?;
+    let merkle_changes = compute_d6_merkle_changes(
+        &cas_merkle,
+        &evidence.judged_base_tree,
+        &evidence.result_tree,
+    )?;
+    let sources =
+        read_d6_production_sources(&cas_merkle, task_id, &evidence.result_tree, &merkle_changes)?;
+    let protected_lists = load_protected_lists(&context_cas, std::slice::from_ref(&evidence))?;
+    let bundle = build_bundle(&[evidence], &[merkle_changes], &[sources], protected_lists)?;
+    match spawn_core::coord::verify_chain(
+        &bundle,
+        trust,
+        crate::coord_store::keys::verify_ed25519_raw,
+    ) {
+        Ok(receipt) => Ok((bundle, receipt)),
+        Err(violations) => Err(format!(
+            "verify_chain refused task #{task_id}: {}",
+            format_chain_violations(&violations)
+        )),
+    }
 }
 
 /// Execute `spawn context export-chain --tasks ...`.
