@@ -154,3 +154,134 @@ fn legacy_mapping_defaults_remain_backward_compatible() {
     assert_eq!(row["files"], json!([]));
     assert_eq!(row["relations"], json!([]));
 }
+
+#[test]
+fn registry_verification_spec_validates_closed_adt_and_preserves_omission() {
+    use spawn_core::feature_coverage::{FeatureCheck, FeatureVerificationSpec};
+
+    let valid = json!({
+        "schema_version": 1,
+        "features": [
+            {
+                "id": "dom-a",
+                "title": "Domain A",
+                "kind": "domain",
+                "relations": [{"kind": "contains", "target": "cap-scen"}],
+                "provenance": {}
+            },
+            {
+                "id": "cap-scen",
+                "title": "Scenario Cap",
+                "kind": "capability",
+                "parent": "dom-a",
+                "provenance": {},
+                "verification": {
+                    "check": {"kind": "scenario", "name": "check-features"},
+                    "invariants": ["leases_respected"]
+                }
+            },
+            {
+                "id": "cap-chk",
+                "title": "Check Cap",
+                "kind": "slice",
+                "parent": "dom-a",
+                "provenance": {},
+                "verification": {"check": {"kind": "check", "name": "clippy"}}
+            },
+            {
+                "id": "cap-tst",
+                "title": "Test Cap",
+                "kind": "subsystem",
+                "parent": "dom-a",
+                "provenance": {},
+                "verification": {"check": {"kind": "test", "command": "cargo test -p spawn-core"}}
+            },
+            {
+                "id": "cap-rev",
+                "title": "Review Cap",
+                "kind": "initiative",
+                "provenance": {},
+                "verification": {"check": {"kind": "review"}}
+            },
+            {
+                "id": "cap-null",
+                "title": "Null Verification",
+                "kind": "research-initiative",
+                "provenance": {},
+                "verification": null
+            }
+        ]
+    });
+    let specs = parse_mapping(&valid, 4).expect("valid verification specs");
+    assert_eq!(specs[0].verification, None);
+    assert_eq!(
+        specs[1].verification,
+        Some(FeatureVerificationSpec {
+            check: FeatureCheck::Scenario {
+                name: "check-features".to_string()
+            },
+            invariants: vec!["leases_respected".to_string()],
+        })
+    );
+    assert_eq!(
+        specs[2].verification,
+        Some(FeatureVerificationSpec {
+            check: FeatureCheck::Check {
+                name: "clippy".to_string()
+            },
+            invariants: Vec::new(),
+        })
+    );
+    assert_eq!(
+        specs[3].verification,
+        Some(FeatureVerificationSpec {
+            check: FeatureCheck::Test {
+                command: "cargo test -p spawn-core".to_string()
+            },
+            invariants: Vec::new(),
+        })
+    );
+    assert_eq!(
+        specs[4].verification,
+        Some(FeatureVerificationSpec {
+            check: FeatureCheck::Review {},
+            invariants: Vec::new(),
+        })
+    );
+    assert_eq!(specs[5].verification, None);
+}
+
+#[test]
+fn registry_verification_spec_rejects_invalid_and_legacy_shapes() {
+    for bad in [
+        json!({"schema_version": 1, "features": [{
+            "id": "a", "title": "A", "provenance": {},
+            "verification": {"check": {"kind": "review"}, "extra": 1}
+        }]}),
+        json!({"schema_version": 1, "features": [{
+            "id": "a", "title": "A", "provenance": {},
+            "verification": {"check": {"kind": "review", "extra": true}}
+        }]}),
+        json!({"schema_version": 1, "features": [{
+            "id": "a", "title": "A", "provenance": {},
+            "verification": {"check": {"kind": "manual"}}
+        }]}),
+        json!({"schema_version": 1, "features": [{
+            "id": "a", "title": "A", "provenance": {},
+            "verification": {"check": {"kind": "test", "name": "missing-command"}}
+        }]}),
+        json!({"schema_version": 1, "features": [{
+            "id": "a", "title": "A", "provenance": {},
+            "verification": "not-an-object"
+        }]}),
+        json!({"features": [{
+            "id": "a", "title": "A",
+            "verification": {"check": {"kind": "review"}}
+        }]}),
+        json!({"schema_version": 1, "features": [{
+            "id": "a", "title": "A", "kind": "epic", "provenance": {}
+        }]}),
+    ] {
+        assert!(parse_mapping(&bad, 4).is_err(), "must reject {bad}");
+    }
+}

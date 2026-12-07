@@ -332,6 +332,7 @@ pub(super) fn fallback_specs(mission: &Value) -> Vec<Spec> {
                         objective: number,
                     }),
                 }],
+                verification: None,
             })
         })
         .collect()

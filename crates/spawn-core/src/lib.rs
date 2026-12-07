@@ -35,6 +35,7 @@ pub mod mission;
 pub mod node_proto;
 pub mod observation;
 pub mod observe;
+pub mod path_role;
 pub mod port;
 pub mod redact;
 pub mod screen;

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
+use spawn_core::feature_coverage::{FeatureKind, FeatureVerificationSpec};
 
 use super::fields::{
     files_of, optional_text, relations_of, required_text, tags_of, validate_feature_id,
@@ -14,16 +15,6 @@ use super::provenance::{
     Declared, ObjectiveMissionBinding, provenance_of, resolve_objective_binding,
 };
 use super::sources::sources_of;
-
-/// Allowed values for a feature's `kind` field.
-const FEATURE_KINDS: &[&str] = &[
-    "domain",
-    "capability",
-    "initiative",
-    "slice",
-    "research-initiative",
-    "subsystem",
-];
 
 /// The fields a capability of a plain `{"features": [...]}` mapping takes.
 const MAPPING_FEATURE_FIELDS: &[&str] = &[
@@ -50,7 +41,35 @@ const REGISTRY_FEATURE_FIELDS: &[&str] = &[
     "relations",
     "provenance",
     "status_note",
+    "verification",
 ];
+
+fn parse_feature_kind(object: &Map<String, Value>, at: &str) -> Result<String, String> {
+    let Some(raw) = optional_text(object, "kind", at)?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok("capability".to_string());
+    };
+    serde_json::from_value::<FeatureKind>(Value::String(raw.clone()))
+        .map_err(|error| format!("{at}.kind is invalid (`{raw}`): {error}"))?;
+    Ok(raw)
+}
+
+fn parse_verification(
+    object: &Map<String, Value>,
+    at: &str,
+) -> Result<Option<FeatureVerificationSpec>, String> {
+    let Some(raw) = object.get("verification") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value::<FeatureVerificationSpec>(raw.clone())
+        .map(Some)
+        .map_err(|error| format!("{at}.verification: {error}"))
+}
 
 /// How a registry's numeric `provenance.objectives` entries bind for
 /// `mission_id`.
@@ -221,25 +240,16 @@ pub(super) fn parse_mapping_declared(
         if let Some(parent_id) = &parent {
             validate_feature_id(parent_id, &format!("{at}.parent"))?;
         }
-        let kind = match optional_text(object, "kind", &at)?
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
-            Some(value) if FEATURE_KINDS.contains(&value.as_str()) => value,
-            Some(other) => {
-                return Err(format!(
-                    "{at}.kind must be one of {}, not `{other}`",
-                    FEATURE_KINDS.join(", ")
-                ));
-            }
-            None => "capability".to_string(),
-        };
+        let kind = parse_feature_kind(object, &at)?;
         let tags = tags_of(object, &at)?;
         let files = files_of(object, &at)?;
         let relations = relations_of(object, &at)?;
-        if registry {
+        let verification = if registry {
             optional_text(object, "status_note", &at)?;
-        }
+            parse_verification(object, &at)?
+        } else {
+            None
+        };
         let mut sources = if let Some(binding) = objective_binding {
             provenance_of(object, &at, binding)?
         } else {
@@ -257,6 +267,7 @@ pub(super) fn parse_mapping_declared(
             relations,
             objectives,
             sources,
+            verification,
         });
     }
     validate_graph(&specs, &ids)?;

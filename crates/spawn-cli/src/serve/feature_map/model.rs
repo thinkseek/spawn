@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use spawn_core::feature_coverage::FeatureVerificationSpec;
 
 use super::main_landings::MissionMain;
 use super::owner_landings::GatedFileLanding;
@@ -30,6 +31,9 @@ pub(super) struct Spec {
     pub(super) objectives: Vec<u32>,
     /// Every provenance source the mapping names, native or external.
     pub(super) sources: Vec<Source>,
+    /// Optional atomic verification specification declared on a registry node.
+    #[allow(dead_code)]
+    pub(super) verification: Option<FeatureVerificationSpec>,
 }
 
 /// One typed link from a capability to another capability in the same mission.

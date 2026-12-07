@@ -4802,7 +4802,7 @@ begin
         -- A closed task gives its leases up.
         delete from coord_leases where task = v_id;
         -- Over budget: the work is dropped, and it counts toward the abort halt.
-        update mission_tasks set state = 'cancelled', review_note = p_record ->> 'reason',
+        update mission_tasks set state = 'cancelled', held_by = null, review_note = p_record ->> 'reason',
                                  gate_load_sensitive_pushed = null,
                                  gate_load_sensitive_scenarios = null, gate_parked_pushed = null,
                                  updated_at_ms = p_at
@@ -4874,6 +4874,7 @@ begin
         -- `by` names who cancelled (spawn_task_cancel_by), read by the
         -- scorecard, not by the fold.
         update mission_tasks set state = 'cancelled',
+                                 held_by = null,
                                  gate_load_sensitive_pushed = null,
                                  gate_load_sensitive_scenarios = null, gate_parked_pushed = null,
                                  updated_at_ms = p_at
@@ -8027,6 +8028,43 @@ begin
     end if;
     perform spawn_control_record(jsonb_build_object('type', 'task.cancelled', 'id', p_task,
                                                     'by', spawn_task_cancel_by()));
+end $$;
+
+-- Owner-only cancellation for a task already in `landing` (e.g. a
+-- contracted landing refused by the chain gate). Acquires L1 (`1399957337`)
+-- non-blocking before L0/L2 so it never races an in-flight `spawn_landing_hold`
+-- git push (raising `55P03` instead), clears `held_by` and releases leases via
+-- `task.cancelled` without touching `gate_aborts`.
+create or replace function spawn_task_abort_landing(p_task bigint, p_reason text default null)
+returns void language plpgsql security definer as $$
+declare
+    v_lock_mission bigint;
+begin
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception '% may not abort landing tasks', session_user using errcode = '42501';
+    end if;
+    if not pg_try_advisory_xact_lock(1399957337) then
+        raise exception 'task % landing push is in flight; retry after landing hold clears',
+            p_task using errcode = '55P03';
+    end if;
+    perform spawn_lock_migrate_shared();
+    select mission_id into v_lock_mission from mission_tasks where id = p_task;
+    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    if not exists (
+        select 1 from mission_tasks where id = p_task and state = 'landing'
+    ) then
+        raise exception 'task % is not landing', p_task;
+    end if;
+    if exists (select 1 from spawn_remote_return_locks where task_id = p_task) then
+        raise exception 'task % is publishing a completed remote return; retry once publication settles',
+            p_task using errcode = '55000';
+    end if;
+    perform spawn_control_record(jsonb_strip_nulls(jsonb_build_object(
+        'type', 'task.cancelled',
+        'id', p_task,
+        'by', spawn_task_cancel_by(),
+        'from_landing', true,
+        'reason', nullif(btrim(coalesce(p_reason, '')), ''))));
 end $$;
 
 -- The dispatcher's re-issue, owner only (docs/fleet-architecture.md §3,
@@ -16640,7 +16678,8 @@ begin
         'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
         'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text)',
         'spawn_task_review(bigint, boolean, text, integer, text, text, text)',
-        'spawn_task_cancel(bigint)', 'spawn_task_reissue(bigint, jsonb)',
+        'spawn_task_cancel(bigint)', 'spawn_task_abort_landing(bigint, text)',
+        'spawn_task_reissue(bigint, jsonb)',
         'spawn_task_restart(bigint, text)', 'spawn_task_reassign(bigint, text)',
         'spawn_task_restart_as(bigint, text, text, text)', 'spawn_task_reassign_as(bigint, text, text, text)',
         'spawn_resident_propose(text, text, text)',
