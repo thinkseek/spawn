@@ -76,6 +76,7 @@ export const ATTACH_MAX_ATTEMPTS = 6;
 export const ATTACH_BACKOFF_BASE_MS = 250;
 export const ATTACH_BACKOFF_CAP_MS = 8_000;
 export const ATTACH_JITTER_MAX_MS = 250;
+export const ATTACH_CONNECT_TIMEOUT_MS = 12_000;
 
 export const ATTACH_CLOSE_NORMAL = 1000;
 
@@ -739,6 +740,8 @@ export interface AgentAttachPorts {
   /** Schedulers (browser: window.setTimeout/clearTimeout). */
   setTimer: (fn: () => void, delayMs: number) => AttachTimerHandle;
   clearTimer: (handle: AttachTimerHandle) => void;
+  /** Maximum ms to wait for ticket mint + WS ready before aborting and retrying. */
+  connectTimeoutMs?: number;
   /** Injectable RNG for deterministic jitter in tests. */
   random?: () => number;
   /** Document hidden probe (defaults to false). */
@@ -1067,9 +1070,25 @@ export class AgentAttachController {
 
   private async connect(epoch: number): Promise<void> {
     if (this.destroyed || epoch !== this.generation || this.address === null) return;
+    this.clearScheduledTimer();
     this.attemptsStarted += 1;
     const attempt = this.attemptsStarted;
     this.emitState("connecting", "connecting", false, { attempt });
+
+    const connectTimeoutMs = this.ports.connectTimeoutMs ?? ATTACH_CONNECT_TIMEOUT_MS;
+    if (connectTimeoutMs > 0) {
+      this.timer = this.ports.setTimer(() => {
+        this.timer = null;
+        if (this.destroyed || epoch !== this.generation) return;
+        this.abortTicket();
+        this.closeCurrentSocket("connect timeout");
+        this.handleFailure(
+          epoch,
+          { reason: "network_error", canRetry: true, autoReconnect: true },
+          "connect timeout",
+        );
+      }, connectTimeoutMs);
+    }
 
     const abort = new AbortController();
     this.abort = abort;
@@ -1084,7 +1103,7 @@ export class AgentAttachController {
       this.handleFailure(epoch, classifyTicketError(error), `ticket mint failed: ${errorDetail(error)}`);
       return;
     }
-    if (epoch !== this.generation) return;
+    if (epoch !== this.generation || abort.signal.aborted || this.destroyed) return;
     this.abort = null;
 
     const parsedTicket = parseAttachTicketResponse(ticket);
@@ -1185,6 +1204,7 @@ export class AgentAttachController {
     if (typeof data === "string") {
       const message = parseAttachTextMessage(data);
       if (message === null) return; // malformed/unknown text: ignore
+      this.clearScheduledTimer();
       if (message.type === "ready") {
         // A confirmed session resets the reconnect budget.
         this.attemptsStarted = 0;
@@ -1236,6 +1256,7 @@ export class AgentAttachController {
     detail?: string,
   ): void {
     if (epoch !== this.generation || this.destroyed) return;
+    this.clearScheduledTimer();
 
     if (classification.unauthorized) {
       this.ports.onUnauthorized?.();

@@ -318,3 +318,8 @@ test("Home words a task's state, an agent's role and the conflict line in Chines
   assert.equal(conflictText(2, 1, "zh"), "因冲突打回 3 次（1 次在早前尝试）");
   assert.equal(conflictText(1, 0, "zh"), null);
 });
+
+test("SystemStatusHero omits duplicate LinkHealthBadge (FleetView page header renders it)", () => {
+  const home = readFileSync(new URL("../src/components/home/Home.tsx", import.meta.url), "utf8");
+  assert.equal(home.includes("LinkHealthBadge"), false);
+});

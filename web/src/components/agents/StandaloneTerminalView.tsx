@@ -75,6 +75,7 @@ import {
 } from "./agentConsoleHelpers";
 import { AgentObserveViewport } from "./AgentObserveViewport";
 import { QuickKeyBar } from "./QuickKeyBar";
+import { loadXterm } from "./xtermLoader";
 
 export interface StandaloneTerminalViewProps {
   address: string | null;
@@ -235,6 +236,17 @@ export function StandaloneTerminalView({
   // calls sendInput directly so Ctrl+C/Esc/Tab/Enter go over the interactive
   // WS instead of the guarded HTTP action path.
   const attachControllerRef = useRef<AgentAttachController | null>(null);
+
+  // Warm the xterm chunk while discovery runs so live attach starts without waiting on JS download.
+  useEffect(() => {
+    if (
+      typeof window !== "undefined" &&
+      typeof WebSocket !== "undefined" &&
+      typeof ResizeObserver !== "undefined"
+    ) {
+      void loadXterm().catch(() => undefined);
+    }
+  }, []);
 
   // Non-cancelling discovery poll (`GET /api/agents`): never aborts an
   // active in-flight fetch on tick overlap so slow links still settle.
