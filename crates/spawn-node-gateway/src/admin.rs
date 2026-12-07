@@ -55,6 +55,7 @@ use spawn_node_proto::{is_job_id, json as proto_json};
 use crate::artifacts::{self, MAX_MANIFEST, REGISTRY_MANIFEST};
 use crate::http::{self, Body, HandleOutcome, Request, Response, UpgradeResponse};
 use crate::results::{self, InFlight};
+use crate::s3_offload::S3Offload;
 use crate::terminal_bridge::TerminalBridge;
 
 /// Every admin route starts with this.
@@ -212,6 +213,8 @@ pub struct Admin {
     in_flight: Arc<InFlight>,
     /// Persistent outbound node terminal bridge, if wired.
     bridge: Option<Arc<TerminalBridge>>,
+    /// Opt-in S3/R2/COS artifact offload mirror client.
+    s3_offload: Option<Arc<S3Offload>>,
     terminal_inflight: AtomicUsize,
     terminal_long_waits: AtomicUsize,
 }
@@ -350,7 +353,15 @@ const SCRATCH_DIR: &str = ".tmp";
 /// scratch directory (`spawn gc`) can remove it.
 #[derive(Debug)]
 pub struct ScratchLock {
-    _held: File,
+    held: File,
+}
+
+impl Drop for ScratchLock {
+    fn drop(&mut self) {
+        // Explicit `LOCK_UN` releases the open-file-description `flock`
+        // immediately across any concurrent `fork` -> `execve` CLOEXEC window.
+        let _ = self.held.unlock();
+    }
 }
 
 /// The lock file's name under `<artifacts>`.
@@ -393,7 +404,7 @@ pub fn claim_scratch(artifacts: &Path) -> io::Result<(ScratchLock, usize)> {
         Err(std::fs::TryLockError::Error(error)) => return Err(error),
     }
     let swept = sweep_scratch(&tmp)?;
-    Ok((ScratchLock { _held: file }, swept))
+    Ok((ScratchLock { held: file }, swept))
 }
 
 /// Remove what a crash left of the bridge's scratch files (its own regular
@@ -548,6 +559,7 @@ impl Admin {
             token,
             in_flight,
             bridge: None,
+            s3_offload: None,
             terminal_inflight: AtomicUsize::new(0),
             terminal_long_waits: AtomicUsize::new(0),
         }
@@ -568,9 +580,17 @@ impl Admin {
             token,
             in_flight,
             bridge: Some(bridge),
+            s3_offload: None,
             terminal_inflight: AtomicUsize::new(0),
             terminal_long_waits: AtomicUsize::new(0),
         }
+    }
+
+    /// Attach an optional S3/R2/COS artifact offload mirror client.
+    #[must_use]
+    pub fn with_s3_offload(mut self, s3_offload: Option<Arc<S3Offload>>) -> Self {
+        self.s3_offload = s3_offload;
+        self
     }
 
     /// Whether the request carries the token, once.
@@ -954,6 +974,12 @@ impl Admin {
         if let Err(why) = scratch.persist(&shard, digest.hex()) {
             return self.fault("rename", &why);
         }
+        if let Some(s3) = &self.s3_offload {
+            let local_path = artifacts::artifact_path(&self.artifacts, digest);
+            if let Err(why) = s3.mirror_put(digest, &local_path, len) {
+                eprintln!("spawn-node-gateway: s3 offload mirror failed for {digest}: {why}");
+            }
+        }
         json(
             200,
             &serde_json::json!({"ok": true, "digest": digest.to_string(), "size": len}),
@@ -981,7 +1007,7 @@ impl Admin {
             Ok(bytes) => bytes,
             Err(why) => return self.fault("manifest", &why),
         };
-        if let Err(refused) = artifacts::manifest_of(&bytes, 0) {
+        if let Err(refused) = artifacts::manifest_of(&bytes, 0, None) {
             let why = match refused {
                 artifacts::ManifestError::Invalid(why) => why,
                 artifacts::ManifestError::Missing => "not a regular file".to_string(),
@@ -1767,5 +1793,96 @@ mod tests {
         assert!(
             parse_terminal_route("/internal/v1/terminals/orb/t1/attach?mode=readwrite").is_none()
         );
+    }
+
+    #[test]
+    fn put_artifact_mirrors_to_s3_and_fails_open_on_transient_error() {
+        use std::io::BufRead as _;
+
+        let dir = scratch_dir("put-s3");
+        let (art, res) = (dir.join("art"), dir.join("res"));
+        std::fs::create_dir_all(&art).unwrap();
+        std::fs::create_dir_all(&res).unwrap();
+        let token_str = "admin-s3-test-token-012345";
+        let payload = b"artifact-payload-for-s3-mirror-test";
+        let digest = spawn_cas::sha256_of(payload);
+
+        let s3_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s3_addr = s3_listener.local_addr().unwrap();
+        let s3_srv = std::thread::spawn(move || {
+            for (status, reason) in [("404", "Not Found"), ("200", "OK"), ("500", "Error")] {
+                let (mut stream, _) = s3_listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut clen = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let t = line.trim_end_matches(['\r', '\n']);
+                    if t.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = t.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if clen > 0 {
+                    let mut sink = vec![0u8; clen];
+                    reader.read_exact(&mut sink).unwrap();
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let creds = crate::s3_offload::S3Credentials::from_parts("AKADM", "SKADM").unwrap();
+        let s3 = Arc::new(
+            S3Offload::new_for_loopback_test(
+                &format!("http://{s3_addr}"),
+                "bkt",
+                4,
+                creds,
+                art.clone(),
+            )
+            .unwrap(),
+        );
+        let admin = Admin::new(
+            art.clone(),
+            res,
+            AdminToken::new(token_str).unwrap(),
+            Arc::new(InFlight::default()),
+        )
+        .with_s3_offload(Some(Arc::clone(&s3)));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = spawn(listener, &Arc::new(admin)).unwrap();
+        let send_put = |d: &Digest, bytes: &[u8]| {
+            let mut tcp = std::net::TcpStream::connect(server.addr()).unwrap();
+            write!(
+                tcp,
+                "PUT /internal/v1/artifacts/{d} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token_str}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            ).unwrap();
+            tcp.write_all(bytes).unwrap();
+            let mut resp = String::new();
+            tcp.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        assert!(send_put(&digest, payload).starts_with("HTTP/1.1 200"));
+        assert!(s3.has_mirrored(&digest));
+
+        // Transient 500 from S3 still commits locally and returns HTTP 200 (fail-open).
+        let p2 = b"second-artifact-fail-open";
+        let d2 = spawn_cas::sha256_of(p2);
+        assert!(send_put(&d2, p2).starts_with("HTTP/1.1 200"));
+        assert!(artifacts::artifact_path(&art, &d2).is_file());
+        assert!(!s3.has_mirrored(&d2));
+
+        s3_srv.join().unwrap();
+        assert!(server.drain(Duration::from_secs(2)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

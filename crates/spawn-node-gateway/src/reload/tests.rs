@@ -66,6 +66,7 @@ fn gateway() -> (Gateway, SpoolGuard) {
         results,
         cas_dir: None,
         staging_limits: crate::cas_sync::StagingLimits::default(),
+        s3_offload: None,
         clock: system_clock(),
         connector,
         db_pool: crate::dbpool::DEFAULT_DB_POOL,

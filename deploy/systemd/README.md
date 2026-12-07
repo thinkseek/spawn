@@ -231,6 +231,20 @@ systemctl --user enable --now spawn-node-gateway
 journalctl --user -u spawn-node-gateway -n 5   # listen address, cells, public primary key
 ```
 
+### S3/R2/COS artifact offload (opt-in on `spawn-node-gateway`)
+
+By default `spawn-node-gateway` stores and serves artifacts from local disk. To mirror large packs (such as Cloudflare R2, S3, or COS) and serve short-lived SigV4 presigned `https://` URLs in job grants and `registry-manifest.json`, set the opt-in `SPAWN_NODE_ARTIFACTS_S3_*` variables in `node-gateway.env` alongside Keep credentials:
+
+- **Endpoint & bucket** (required together when enabling offload):
+  - `SPAWN_NODE_ARTIFACTS_S3_ENDPOINT`: `https://host[:port]` (no userinfo, query, or fragment).
+  - `SPAWN_NODE_ARTIFACTS_S3_BUCKET`: destination bucket name.
+- **Optional tuning**:
+  - `SPAWN_NODE_ARTIFACTS_S3_REGION`: SigV4 signing region (default `auto`).
+  - `SPAWN_NODE_ARTIFACTS_S3_PREFIX`: object key prefix inside the bucket (default `artifacts/`, normalized with a trailing `/`).
+  - `SPAWN_NODE_ARTIFACTS_S3_PRESIGN_TTL_SECS`: presigned `GET` lifetime in seconds (default `900`, clamped to `60..=3600`).
+  - `SPAWN_NODE_ARTIFACTS_S3_MIN_BYTES`: minimum artifact size in bytes to offload (default `262144` / 256 KiB; smaller blobs stay local-only).
+- **Credentials**: stored in Keep as `$CREDENTIALS_DIRECTORY/artifacts-s3.credentials` (or override path `SPAWN_NODE_ARTIFACTS_S3_CREDENTIALS_FILE`), regular non-symlink file with mode `0600` or `0400`, containing `ACCESS_KEY_ID=...` and `SECRET_ACCESS_KEY=...`. Missing or partial configuration fails closed at startup; transient S3 upload errors fail open to local gateway serving while logging a warning. These variables are immutable on SIGHUP reload (restart `spawn-node-gateway` to change them).
+
 ### Socket activation, drain and reload (opt-in per host)
 
 `spawn-serve`, `spawn-node-gateway` and `spawn-core` stop gracefully and
@@ -508,6 +522,8 @@ install -m 644 deploy/systemd/spawn-upgrade-watchdog.service deploy/systemd/spaw
 systemctl --user daemon-reload
 systemctl --user enable --now spawn-upgrade-watchdog.timer
 ```
+
+For a single host running co-located control-plane and worker units together, pass `--role unified` to `deploy/self-upgrade.sh` (and `deploy/upgrade-watchdog.sh`). It verifies control-plane binaries (`spawn-node-gateway`) and web assets, runs `--pre-backup-cmd` / `--backup-unit`, drains active `spawn-integrate` (then cleanly stops `spawn-integrate.service` before flipping `current`/`previous`/`bin`/`web` symlinks so `Restart=always` cannot respawn it with `NRestarts > 0`), installs control-plane feature snapshot drop-ins, runs `spawn init-db`, restarts active units in order (`spawn-node-gateway`, `spawn-serve`, `spawn-loop`, `spawn-integrate`, and `spawn-node` if active, leaving cleanly stopped units untouched), checks unit health + HTTP/feature-contract probes + `--worker-settle-secs`, and records `deploy.finished` cleanly (or performs symmetric rollback across all active unified units on failure).
 
 ## Session backups
 

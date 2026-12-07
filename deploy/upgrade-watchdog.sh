@@ -29,7 +29,7 @@ Usage: deploy/upgrade-watchdog.sh [options]
   --rsi-dir <dir>              RSI directory (default: $SPAWN_RSI_DIR or ~/.local/share/spawn-rsi)
   --failure-threshold <N>      Consecutive unhealthy ticks before rollback (default: 3)
   --always-watch               Ignore watch_window_until expiry while status==active
-  --role <control-plane|worker-node>
+  --role <control-plane|worker-node|unified>
   --units <csv>                Explicit systemd units to check/restart
   --serve-url <url>            Control-plane serve HTTP URL
   --serve-expect-codes <csv>   Allowed HTTP codes for serve probe
@@ -37,7 +37,7 @@ Usage: deploy/upgrade-watchdog.sh [options]
   --gateway-expect-codes <csv> Allowed HTTP codes for gateway probe
   --truth-url <url>            Also require GET <url> (normally
                                <serve-url>api/features/truth) HTTP 200 each tick
-                               ($SPAWN_WATCHDOG_TRUTH_URL); control-plane only
+                               ($SPAWN_WATCHDOG_TRUTH_URL); control-plane/unified only
   --serve-token-file <path>    Bearer token / spawn.env file for the truth
                                probe ($SPAWN_WATCHDOG_SERVE_TOKEN_FILE or
                                $SPAWN_SERVE_TOKEN_FILE); token stays in memory
@@ -79,7 +79,7 @@ deployment_is_superseded() {
     fi
   done <<<"$verified_bins"
 
-  if [ "$watch_role" = "control-plane" ]; then
+  if role_has_control_plane "$watch_role"; then
     if [ -e "$rsi_dir/web" ] || [ -L "$rsi_dir/web" ]; then
       [ -L "$rsi_dir/web" ] || return 0
       local web_real expected_web_real=""
@@ -189,7 +189,7 @@ main_watchdog() {
 
   local watch_role=${role_override:-$state_role}
   case "$watch_role" in
-    control-plane | worker-node) ;;
+    control-plane | worker-node | unified) ;;
     *)
       warn "unrecognized role '$watch_role' in state file; skipping"
       exit 0

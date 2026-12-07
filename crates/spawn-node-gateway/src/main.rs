@@ -32,6 +32,7 @@ use spawn_node_gateway::admin::{self, Admin, AdminToken};
 use spawn_node_gateway::config::AdminConfig;
 use spawn_node_gateway::config::{CREDENTIAL_EXIT_CODE, ConfigError, ENV_LISTEN};
 use spawn_node_gateway::http::Server;
+use spawn_node_gateway::s3_offload::{S3Credentials, S3Offload};
 use spawn_node_gateway::{
     Config, Gateway, Settings, StagingLimits, primary, reload, spawn, system_clock,
 };
@@ -84,7 +85,8 @@ fn run() -> Result<(), ConfigError> {
              environment: SPAWN_NODE_GATEWAY_DATABASE_URL (or $CREDENTIALS_DIRECTORY/spawn-node-gateway.database-url), \
              SPAWN_NODE_GATEWAY_KEY_FILE, SPAWN_NODE_ARTIFACTS, SPAWN_NODE_RESULTS (required); \
              SPAWN_NODE_GATEWAY_LISTEN (127.0.0.1:18096), SPAWN_NODE_GATEWAY_CELLS (c0), SPAWN_NODE_GATEWAY_PUBLIC_PREFIX, SPAWN_NODE_GATEWAY_WORKERS (64), SPAWN_NODE_GATEWAY_DB_POOL (6), SPAWN_NODE_GATEWAY_API_PER_WINDOW (200), SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW (2000), SPAWN_RELOAD_FILE (read again on SIGHUP); \
-             SPAWN_NODE_GATEWAY_ADMIN_LISTEN (loopback) with SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE (the admin bridge, both or neither)"
+             SPAWN_NODE_GATEWAY_ADMIN_LISTEN (loopback) with SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE (the admin bridge, both or neither); \
+             SPAWN_NODE_ARTIFACTS_S3_ENDPOINT, SPAWN_NODE_ARTIFACTS_S3_BUCKET, and $CREDENTIALS_DIRECTORY/artifacts-s3.credentials or SPAWN_NODE_ARTIFACTS_S3_CREDENTIALS_FILE (opt-in S3/R2/COS offload)"
         );
         return Ok(());
     }
@@ -104,6 +106,7 @@ fn run() -> Result<(), ConfigError> {
             message,
             exit_code: CREDENTIAL_EXIT_CODE,
         })?;
+    let s3_offload = load_s3_offload(&config)?;
     let key = primary::load_or_create(&config.key_file).map_err(fail)?;
     std::fs::create_dir_all(&config.results)
         .map_err(|error| fail(format!("{}: {error}", config.results.display())))?;
@@ -127,6 +130,7 @@ fn run() -> Result<(), ConfigError> {
             results: config.results.clone(),
             cas_dir: config.cas_dir.clone(),
             staging_limits: StagingLimits::default(),
+            s3_offload: s3_offload.clone(),
             clock: system_clock(),
             connector: Arc::new(move || {
                 PostgresStore::connect_with_options(
@@ -155,11 +159,13 @@ fn run() -> Result<(), ConfigError> {
     // is over.
     let (admin_server, _scratch_lock) = match (&config.admin, admin_token) {
         (Some(settings), Some(token)) => {
-            let (server, lock) = start_admin(settings, &config, token, &gateway)?;
+            let (server, lock) =
+                start_admin(settings, &config, token, &gateway, s3_offload.clone())?;
             (Some(server), Some(lock))
         }
         _ => (None, None),
     };
+    log_s3_offload(s3_offload.as_deref());
     let addr = server.addr();
     let primary = gateway.primary_key();
     eprintln!(
@@ -173,6 +179,35 @@ fn run() -> Result<(), ConfigError> {
     serve_until_drained(server, admin_server, &gateway, config, args)
 }
 
+fn load_s3_offload(config: &Config) -> Result<Option<Arc<S3Offload>>, ConfigError> {
+    config
+        .s3_offload
+        .as_ref()
+        .map(|s3_cfg| {
+            let creds =
+                S3Credentials::load(&s3_cfg.credentials_file).map_err(|message| ConfigError {
+                    message,
+                    exit_code: CREDENTIAL_EXIT_CODE,
+                })?;
+            Ok(Arc::new(S3Offload::new(
+                s3_cfg.clone(),
+                creds,
+                config.artifacts.clone(),
+            )))
+        })
+        .transpose()
+}
+
+fn log_s3_offload(s3_offload: Option<&S3Offload>) {
+    if let Some(s3) = s3_offload {
+        let cfg = s3.config();
+        eprintln!(
+            "spawn-node-gateway: s3 offload enabled (endpoint {}, bucket {}, prefix {}, ttl {}s, min_bytes {})",
+            cfg.endpoint, cfg.bucket, cfg.prefix, cfg.presign_ttl_secs, cfg.min_bytes
+        );
+    }
+}
+
 /// The admin bridge on its own loopback listener, over the gateway's
 /// directories and respecting its uploads in flight. Its port is bound
 /// first, then its scratch directory claimed ([`admin::claim_scratch`]:
@@ -184,6 +219,7 @@ fn start_admin(
     config: &Config,
     token: AdminToken,
     gateway: &Gateway,
+    s3_offload: Option<Arc<S3Offload>>,
 ) -> Result<(Server, admin::ScratchLock), ConfigError> {
     let fail = |message: String| ConfigError {
         message,
@@ -200,13 +236,16 @@ fn start_admin(
     if swept > 0 {
         eprintln!("spawn-node-gateway: admin bridge: {swept} abandoned scratch file(s) removed");
     }
-    let bridge = Arc::new(Admin::with_bridge(
-        config.artifacts.clone(),
-        config.results.clone(),
-        token,
-        gateway.in_flight(),
-        gateway.terminal_bridge(),
-    ));
+    let bridge = Arc::new(
+        Admin::with_bridge(
+            config.artifacts.clone(),
+            config.results.clone(),
+            token,
+            gateway.in_flight(),
+            gateway.terminal_bridge(),
+        )
+        .with_s3_offload(s3_offload),
+    );
     let server =
         admin::spawn(listener, &bridge).map_err(|error| fail(format!("admin bridge: {error}")))?;
     eprintln!(

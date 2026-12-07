@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Zero-downtime smooth self-upgrade for immutable Spawn releases (T0.3a).
 #
-#   deploy/self-upgrade.sh --role <control-plane|worker-node> --version <tag> [options]
-#   deploy/self-upgrade.sh --role <control-plane|worker-node> --rollback [--reason <text>] [options]
+#   deploy/self-upgrade.sh --role <control-plane|worker-node|unified> --version <tag> [options]
+#   deploy/self-upgrade.sh --role <control-plane|worker-node|unified> --rollback [--reason <text>] [options]
 #
 # Immutable release layout under --rsi-dir (default ~/.local/share/spawn-rsi):
 #   releases/<tag>/          spawn, [spawn-node-gateway], [spawn-hc], [spawn-node],
@@ -61,7 +61,12 @@
 #       pass --pre-backup-cmd / --backup-unit). Drains spawn-integrate via Epoch
 #       Drain, preserves independent spawn-hc process trees, and enforces a
 #       worker settle window (--worker-settle-secs, default 5) against crash loops.
-#   - Feature Map contract gate (control-plane only, OPT-IN and therefore
+#     * --role unified: co-located control-plane + worker host (pre-backup ->
+#       drain & clean stop spawn-integrate -> symlink switch -> drop-ins ->
+#       `spawn init-db` -> ordered restart of spawn-node-gateway, spawn-serve,
+#       spawn-loop, spawn-integrate, and active spawn-node -> HTTP/feature-
+#       contract probes + worker settle window -> symmetric rollback).
+#   - Feature Map contract gate (control-plane and unified, OPT-IN and therefore
 #     100% compatible with every existing caller when unset): enabled by
 #     `--verify-feature-contract` / `SPAWN_UPGRADE_VERIFY_FEATURE_CONTRACT=1`,
 #     or whenever a serve token source is present (`--serve-token-file` /
@@ -191,8 +196,17 @@ init_upgrade_defaults() {
   curl_cmd=${SPAWN_UPGRADE_CURL:-curl}
   control_units_default=${SPAWN_UPGRADE_CONTROL_UNITS:-spawn-node-gateway.service,spawn-serve.service}
   worker_units_default=${SPAWN_UPGRADE_WORKER_UNITS:-spawn-loop.service,spawn-integrate.service,spawn-node.service}
+  unified_units_default=${SPAWN_UPGRADE_UNIFIED_UNITS:-${control_units_default},${worker_units_default}}
   LAST_PROBE_REASON=""
   STATE_UNITS=()
+}
+
+role_has_control_plane() {
+  [ "$1" = "control-plane" ] || [ "$1" = "unified" ]
+}
+
+role_has_worker() {
+  [ "$1" = "worker-node" ] || [ "$1" = "unified" ]
 }
 
 run_without_lock_fd() {
@@ -433,7 +447,7 @@ verify_release() {
   [ -n "${seen_paths[spawn]+x}" ] || die_refuse "SHA256SUMS missing required entry 'spawn'"
   [ -x "$release_dir/spawn" ] || die_refuse "release binary not executable: $release_dir/spawn"
 
-  if [ "$check_role" = "control-plane" ]; then
+  if role_has_control_plane "$check_role"; then
     [ -n "${seen_paths[spawn-node-gateway]+x}" ] ||
       die_refuse "SHA256SUMS missing required control-plane binary 'spawn-node-gateway'"
     [ -x "$release_dir/spawn-node-gateway" ] ||
@@ -494,7 +508,7 @@ verify_release() {
     esac
   done
 
-  if [ "$check_role" = "control-plane" ] && [ "$has_web_tar" -eq 0 ] && [ "$has_web_dist_entry" -eq 0 ]; then
+  if role_has_control_plane "$check_role" && [ "$has_web_tar" -eq 0 ] && [ "$has_web_dist_entry" -eq 0 ]; then
     die_refuse "control-plane release missing SHA256SUMS coverage for web/dist/* or web.tar.gz"
   fi
 
@@ -850,6 +864,8 @@ resolve_units_for_role() {
     csv=$units_csv
   elif [ "$target_role" = "control-plane" ]; then
     csv=$control_units_default
+  elif [ "$target_role" = "unified" ]; then
+    csv=$unified_units_default
   else
     csv=$worker_units_default
   fi
@@ -886,8 +902,8 @@ resolve_units_for_role() {
 
 assert_units_db_blind() {
   [ "$db_blind" -eq 1 ] || return 0
-  if [ "$role" = "control-plane" ] && [ "$skip_init_db" -eq 0 ]; then
-    die_refuse "--db-blind refuses control-plane upgrade unless --skip-init-db is set"
+  if role_has_control_plane "$role" && [ "$skip_init_db" -eq 0 ]; then
+    die_refuse "--db-blind refuses $role upgrade unless --skip-init-db is set"
   fi
 
   local -a sysctl_arr=()
@@ -925,8 +941,8 @@ unit_is_cleanly_stopped() {
 
 # rollback-stopped-units in the RSI dir: the units a rollback stopped (with
 # their socket or watcher) and has not yet brought back verified healthy,
-# one `<role> <state> <unit>` line each: the role of the run (control-plane
-# or worker-node), the unit's canonical name (canonical_unit_name), and
+# one `<role> <state> <unit>` line each: the role of the run (control-plane,
+# worker-node, or unified), the unit's canonical name (canonical_unit_name), and
 #   stopping   the rollback is about to stop it (written before its stop),
 #              or its stop failed and its outcome is unknown: left by a
 #              run killed during that stop, or by a failed stop call after
@@ -971,7 +987,7 @@ read_rollback_stopped_entries() {
   f=$(rollback_stopped_file)
   if [ -f "$f" ]; then
     while IFS=' ' read -r r st u extra || [ -n "$r" ]; do
-      case $r in control-plane | worker-node) ;; *) continue ;; esac
+      case $r in control-plane | worker-node | unified) ;; *) continue ;; esac
       case $st in stopping | stopped | restarted) ;; *) continue ;; esac
       if [ -z "$u" ] || [ -n "$extra" ]; then continue; fi
       u=$(canonical_unit_name "$u")
@@ -1584,7 +1600,7 @@ probe_role_health() {
   fi
   local attempt ok unit check_serve=0 check_gw=0
 
-  if [ "$target_role" = "control-plane" ]; then
+  if role_has_control_plane "$target_role"; then
     if unit_list_has "spawn-serve.service" "${units[@]}"; then
       check_serve=1
     fi
@@ -1602,7 +1618,7 @@ probe_role_health() {
         break
       fi
     done
-    if [ "$ok" -eq 1 ] && [ "$target_role" = "control-plane" ]; then
+    if [ "$ok" -eq 1 ] && role_has_control_plane "$target_role"; then
       if [ "$check_serve" -eq 1 ] && ! http_probe "serve" "$serve_url" "$serve_expect_codes"; then
         ok=0
       elif [ "$check_gw" -eq 1 ] && ! http_probe "node-gateway" "$gateway_url" "$gateway_expect_codes"; then
@@ -1699,7 +1715,7 @@ release_has_verified_feature_snapshots() {
 
 sync_control_plane_feature_snapshot_dropins() {
   local tag=$1 target_role=$2 active_unit_count=${3:-0}
-  [ "$target_role" = "control-plane" ] || return 0
+  role_has_control_plane "$target_role" || return 0
 
   local release_dir="$rsi_dir/releases/$tag"
   local rsi_clean=${rsi_dir%/}
@@ -1733,7 +1749,7 @@ sync_control_plane_feature_snapshot_dropins() {
       fi
       tmp="$dropin_dir/.50-feature-coverage-snapshot.conf.tmp.$$"
       if ! {
-        printf '# Managed by deploy/self-upgrade.sh (--role control-plane).\n'
+        printf '# Managed by deploy/self-upgrade.sh (--role %s).\n' "$target_role"
         printf '# Enabled only when verified current/feature-coverage.json and current/registry.json exist.\n'
         printf '[Service]\n'
         printf 'Environment=SPAWN_FEATURE_COVERAGE_SNAPSHOT=%s/current/feature-coverage.json\n' "$dropin_rsi_dir"
@@ -1841,7 +1857,7 @@ perform_rollback() {
   # plane, so record ITS feature-landings head as deploy.finished with a
   # rollback reason. Best-effort and non-fatal, exactly like the forward path;
   # the rollback itself has already succeeded and is audited above.
-  if [ "$target_role" = "control-plane" ]; then
+  if role_has_control_plane "$target_role"; then
     record_control_plane_deploy_finished "$prev_tag" "rollback $from_tag -> $prev_tag" || true
   fi
   return 0
@@ -1881,10 +1897,37 @@ drain_worker_before_switch() {
   else
     die_refuse "spawn-integrate is active but no executable $rsi_dir/bin/spawn is present to drain"
   fi
+
+  # In unified mode, stop spawn-integrate cleanly right after drain (before
+  # switching symlinks) so Restart=always does not immediately respawn it on the
+  # old binary with NRestarts>0 before restart_units runs; record it as stopped
+  # so any post-drain failure rolls back and brings it back cleanly.
+  if [ "$role" = "unified" ] && unit_list_has "spawn-integrate.service" ${STATE_UNITS[@]+"${STATE_UNITS[@]}"}; then
+    local integrate_unit="spawn-integrate.service"
+    local prev_line ran_before after
+    prev_line=$(rollback_stopped_state "$role" "$integrate_unit") || prev_line=""
+    ran_before=$(unit_run_state "$integrate_unit")
+    if ! set_rollback_stopped_state "$role" "$integrate_unit" stopping; then
+      die_refuse "cannot record $integrate_unit in $(rollback_stopped_file)"
+    fi
+    if ! run_without_lock_fd "${sysctl_arr[@]}" stop "$integrate_unit"; then
+      after=unknown
+      [ "$ran_before" = down ] || after=$(unit_run_state "$integrate_unit")
+      if [ "$ran_before" = down ] || [ "$after" = runs ]; then
+        restore_rollback_stopped_state "$role" "$integrate_unit" "$prev_line" || warn "cannot update $(rollback_stopped_file)"
+      elif [ "$ran_before" = runs ] && [ "$after" = down ]; then
+        set_rollback_stopped_state "$role" "$integrate_unit" stopped || warn "cannot update $(rollback_stopped_file)"
+      fi
+      die_refuse "systemctl stop $integrate_unit failed after drain"
+    fi
+    if ! set_rollback_stopped_state "$role" "$integrate_unit" stopped; then
+      die_refuse "cannot record $integrate_unit in $(rollback_stopped_file)"
+    fi
+  fi
 }
 
 run_init_db() {
-  [ "$role" = "control-plane" ] || return 0
+  role_has_control_plane "$role" || return 0
   [ "$skip_init_db" != "1" ] || return 0
   say "running schema migration check (spawn init-db)"
   if [ -n "${SPAWN_UPGRADE_INIT_DB_CMD:-}" ]; then
@@ -1918,7 +1961,7 @@ run_init_db() {
 # failed `spawn mission deployed` is a clear non-fatal warning. The DSN and any
 # command output pass through the secret redactor and are never printed raw.
 record_control_plane_deploy_finished() {
-  [ "$role" = "control-plane" ] || return 0
+  role_has_control_plane "$role" || return 0
   local target_tag=${1:-$version}
   local reason=${2:-"self-upgrade $target_tag"}
   validate_release_tag "$target_tag" || {
@@ -2003,8 +2046,8 @@ parse_self_upgrade_args() {
   done
 
   case "$role" in
-    control-plane | worker-node) ;;
-    *) die_usage "--role must be 'control-plane' or 'worker-node'" ;;
+    control-plane | worker-node | unified) ;;
+    *) die_usage "--role must be 'control-plane', 'worker-node', or 'unified'" ;;
   esac
   if [ "$rollback" -eq 1 ] && [ -n "$version" ]; then
     die_usage "cannot combine --rollback with --version"
@@ -2103,7 +2146,7 @@ main() {
 
   prepare_web_assets "$version"
   run_pre_backup
-  if [ "$role" = "worker-node" ]; then
+  if role_has_worker "$role"; then
     drain_worker_before_switch
   fi
   bootstrap_legacy_live_release cur_tag
@@ -2132,7 +2175,7 @@ main() {
     fail_reason=${LAST_PROBE_REASON:-"unit restart failed"}
   elif ! probe_role_health "$role" "$probe_retries" "$probe_interval" ${units[@]+"${units[@]}"}; then
     fail_reason=${LAST_PROBE_REASON:-"health probe failed"}
-  elif [ "$role" = "worker-node" ] && ! verify_worker_settle "$worker_settle_secs" ${units[@]+"${units[@]}"}; then
+  elif role_has_worker "$role" && ! verify_worker_settle "$worker_settle_secs" ${units[@]+"${units[@]}"}; then
     fail_reason=${LAST_PROBE_REASON:-"worker stability window failed"}
   fi
 

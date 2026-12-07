@@ -3096,5 +3096,136 @@ check "(r2) truth probe saw the 503 on v2 and the healthy 200 after rollback" \
   bash -c 'grep -c "curl:http://127.0.0.1:8787/api/features/truth" "$1" | grep -q "^[2-9]$"' _ "$MOCK_EVENTS_LOG"
 rm -f "$MOCK_SYSCTL_STATE/feature_bad_on_unitver" "$MOCK_SYSCTL_STATE/feature_bad_mode"
 
+# -----------------------------------------------------------------------------
+# Scenario (s): Co-located control-plane + worker role (--role unified)
+# -----------------------------------------------------------------------------
+rsi_s="$scratch/rsi-s"
+seed_initial_v1 "$rsi_s" "control-plane"
+add_feature_landings "$rsi_s/releases/v1" "$Q_HEAD_V1"
+make_release "$rsi_s" "v2" "control-plane" "dir"
+add_feature_landings "$rsi_s/releases/v2" "$Q_HEAD_V2"
+export MOCK_RSI_DIR="$rsi_s"
+rm -f "$MOCK_SYSCTL_STATE"/*
+# Intentionally keep spawn-node.service cleanly stopped while the 4 unified
+# core/worker units are active (gateway, serve, loop, integrate).
+echo "inactive" >"$MOCK_SYSCTL_STATE/active.spawn-node.service"
+echo "inactive" >"$MOCK_SYSCTL_STATE/activestate.spawn-node.service"
+echo "dead" >"$MOCK_SYSCTL_STATE/substate.spawn-node.service"
+echo "success" >"$MOCK_SYSCTL_STATE/result.spawn-node.service"
+: >"$MOCK_EVENTS_LOG"
+
+# (s1) Happy path: backup -> drain (simulating NRestarts=1 on integrate) ->
+# clean stop of spawn-integrate (resetting NRestarts=0) -> symlink flip ->
+# init-db -> ordered restart (gateway -> serve -> loop -> integrate) ->
+# HTTP probes + worker settle -> deploy.finished recorded.
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=10000 \
+SPAWN_DATABASE_URL="$Q_DSN_CANARY" \
+SPAWN_UPGRADE_DRAIN_CMD="printf 'hook:drain\n' >>'$MOCK_EVENTS_LOG'; echo 1 >'$MOCK_SYSCTL_STATE/nrestarts.spawn-integrate.service'" \
+SPAWN_UPGRADE_PRE_BACKUP_CMD="printf 'hook:backup\n' >>'$MOCK_EVENTS_LOG'" \
+  bash "$upgrade_sh" --rsi-dir "$rsi_s" --role unified --version v2 \
+  --probe-retries 1 --probe-interval 0 --worker-settle-secs 1 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+  >"$scratch/s1.out" 2>"$scratch/s1.err" || rc=$?
+check "(s1) unified v1->v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(s1) state active, role=unified, current=v2, excludes inactive spawn-node.service" \
+  jq_ok '.status == "active" and .role == "unified" and .current_version == "v2" and .previous_version == "v1" and .units == ["spawn-node-gateway.service","spawn-serve.service","spawn-loop.service","spawn-integrate.service"]' "$rsi_s/upgrade-state.json"
+check "(s1) cleanly stopped spawn-node.service stayed inactive and un-restarted" \
+  bash -c '[ "$(cat "$1/activestate.spawn-node.service")" = "inactive" ] && ! grep -q "spawn-node.service" "$2"' _ "$MOCK_SYSCTL_STATE" "$MOCK_EVENTS_LOG"
+check "(s1) rollback-stopped-units cleaned up and integrate NRestarts=0" \
+  bash -c '[ ! -e "$1/rollback-stopped-units" ] && [ "$(cat "$2/nrestarts.spawn-integrate.service")" = "0" ]' _ "$rsi_s" "$MOCK_SYSCTL_STATE"
+check "(s1) strict lifecycle order backup < drain < stop(integrate) < init-db < gw < serve < loop < integrate" \
+  bash -c 'awk "
+    /^hook:backup$/ {b=NR}
+    /^hook:drain$/ {d=NR}
+    /^systemctl:stop:spawn-integrate\.service$/ {st=NR}
+    /^spawn:v2:init-db$/ {db=NR}
+    /^systemctl:restart:spawn-node-gateway\.service$/ {gw=NR}
+    /^systemctl:restart:spawn-serve\.service$/ {sv=NR}
+    /^systemctl:restart:spawn-loop\.service$/ {lp=NR}
+    /^systemctl:restart:spawn-integrate\.service$/ {ig=NR}
+    END {exit !(b && d && st && db && gw && sv && lp && ig && b<d && d<st && st<db && db<gw && gw<sv && sv<lp && lp<ig)}
+  " "$1"' _ "$MOCK_EVENTS_LOG"
+check "(s1) HTTP probes ran for serve & gateway and v2 deploy.finished recorded" \
+  bash -c 'grep -qx "curl:http://127.0.0.1:8787/" "$1" && grep -qx "curl:http://127.0.0.1:18096/" "$1" && grep -Fq "spawn:v2:mission deployed --head $Q_HEAD_V2" "$1"' _ "$MOCK_EVENTS_LOG"
+
+# (s2) Post-drain failure (v3 init-db fails): stop(integrate) already ran
+# cleanly before symlink switch, yet automatic rollback brings
+# spawn-integrate.service back on releases/v2 (active/running, NRestarts=0).
+make_release "$rsi_s" "v3" "control-plane" "dir" "1"
+add_feature_landings "$rsi_s/releases/v3" "$Q_HEAD_BAD"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=10100 \
+SPAWN_DATABASE_URL="$Q_DSN_CANARY" \
+SPAWN_UPGRADE_DRAIN_CMD="printf 'hook:drain\n' >>'$MOCK_EVENTS_LOG'" \
+  bash "$upgrade_sh" --rsi-dir "$rsi_s" --role unified --version v3 \
+  --skip-backup --probe-retries 1 --probe-interval 0 --worker-settle-secs 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+  >"$scratch/s2.out" 2>"$scratch/s2.err" || rc=$?
+check "(s2) post-drain init-db failure triggers auto-rollback exit 3 (got $rc)" [ "$rc" -eq 3 ]
+check "(s2) current rolled back to releases/v2 with rolled_back status" \
+  bash -c '[ "$(readlink "$1/current")" = "releases/v2" ] && jq -e ".status==\"rolled_back\" and .role==\"unified\" and .current_version==\"v2\" and .rolled_back_from==\"v3\"" "$1/upgrade-state.json" >/dev/null' _ "$rsi_s"
+check "(s2) post-drain stop occurred AND rollback restarted spawn-integrate back to releases/v2 with NRestarts=0" \
+  bash -c 'grep -qx "systemctl:stop:spawn-integrate.service" "$1" && grep -qx "systemctl:restart:spawn-integrate.service" "$1" && [ "$(cat "$2/activestate.spawn-integrate.service")" = "active" ] && [ "$(cat "$2/substate.spawn-integrate.service")" = "running" ] && [ "$(cat "$2/unitver.spawn-integrate.service")" = "releases/v2" ] && [ "$(cat "$2/nrestarts.spawn-integrate.service")" = "0" ] && [ ! -e "$3/rollback-stopped-units" ]' _ "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE" "$rsi_s"
+
+# (s3) Unified fail-closed pre-switch refusals
+make_release "$rsi_s" "v4-missing-gw" "worker-node" "dir"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+bash "$upgrade_sh" --rsi-dir "$rsi_s" --role unified --version v4-missing-gw \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+  >"$scratch/s3a.out" 2>&1 || rc=$?
+check "(s3a) unified refuses release missing spawn-node-gateway pre-switch (exit $rc)" \
+  bash -c '[ "$1" -eq 1 ] && [ "$(readlink "$2/current")" = "releases/v2" ] && [ ! -s "$3" ]' _ "$rc" "$rsi_s" "$MOCK_EVENTS_LOG"
+rc=0
+bash "$upgrade_sh" --rsi-dir "$rsi_s" --role unified --version v2 --db-blind \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+  >"$scratch/s3b.out" 2>&1 || rc=$?
+check "(s3b) unified --db-blind without --skip-init-db refused (exit $rc)" [ "$rc" -eq 1 ]
+
+# (s4) Upgrade watchdog supports role=unified: healthy tick + 503 rollback
+rsi_s_wd="$scratch/rsi-s-wd"
+seed_initial_v1 "$rsi_s_wd" "control-plane"
+add_feature_landings "$rsi_s_wd/releases/v1" "$Q_HEAD_V1"
+make_release "$rsi_s_wd" "v2" "control-plane" "dir"
+add_feature_landings "$rsi_s_wd/releases/v2" "$Q_HEAD_V2"
+export MOCK_RSI_DIR="$rsi_s_wd"
+rm -f "$MOCK_SYSCTL_STATE"/*
+echo "inactive" >"$MOCK_SYSCTL_STATE/active.spawn-node.service"
+echo "inactive" >"$MOCK_SYSCTL_STATE/activestate.spawn-node.service"
+echo "dead" >"$MOCK_SYSCTL_STATE/substate.spawn-node.service"
+echo "success" >"$MOCK_SYSCTL_STATE/result.spawn-node.service"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=10200 \
+  bash "$upgrade_sh" --rsi-dir "$rsi_s_wd" --role unified --version v2 \
+  --skip-drain --watch-window-secs 600 --probe-retries 1 --probe-interval 0 --worker-settle-secs 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/s4-init.out" 2>&1 || rc=$?
+check "(s4-init) unified watchdog baseline v1->v2 exits 0 (got $rc)" [ "$rc" -eq 0 ]
+
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=10300 \
+  bash "$watchdog_sh" --rsi-dir "$rsi_s_wd" --failure-threshold 2 \
+  --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/s4a.out" 2>&1 || rc=$?
+check "(s4a) watchdog healthy unified tick exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(s4a) state remains active role=unified consecutive_failures=0" \
+  jq_ok '.status == "active" and .role == "unified" and .consecutive_failures == 0 and .current_version == "v2"' "$rsi_s_wd/upgrade-state.json"
+
+echo "v2" >"$MOCK_SYSCTL_STATE/serve_code_by_unitver"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=10350 \
+  bash "$watchdog_sh" --rsi-dir "$rsi_s_wd" --failure-threshold 1 \
+  --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/s4b.out" 2>&1 || rc=$?
+check "(s4b) watchdog 503 threshold rollback on unified exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(s4b) watchdog rolled current back to releases/v1 for role=unified" \
+  bash -c '[ "$(readlink "$1/current")" = "releases/v1" ] && jq -e ".status==\"rolled_back\" and .role==\"unified\" and .current_version==\"v1\" and .rolled_back_from==\"v2\"" "$1/upgrade-state.json" >/dev/null' _ "$rsi_s_wd"
+check "(s4b) all 4 active unified units restarted back onto releases/v1 and spawn-node stayed inactive" \
+  bash -c '[ "$(cat "$1/unitver.spawn-node-gateway.service")" = "releases/v1" ] && [ "$(cat "$1/unitver.spawn-serve.service")" = "releases/v1" ] && [ "$(cat "$1/unitver.spawn-loop.service")" = "releases/v1" ] && [ "$(cat "$1/unitver.spawn-integrate.service")" = "releases/v1" ] && [ "$(cat "$1/activestate.spawn-node.service")" = "inactive" ]' _ "$MOCK_SYSCTL_STATE"
+rm -f "$MOCK_SYSCTL_STATE/serve_code_by_unitver"
+
 echo "test-self-upgrade: $passed passed, $failures failed"
 [ "$failures" -eq 0 ]

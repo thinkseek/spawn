@@ -646,6 +646,10 @@ pub(super) fn page_problem(
 const ADMIN_CONNECT: Duration = Duration::from_secs(10);
 /// How long one read or write on the admin bridge may wait without a byte.
 const ADMIN_IO: Duration = Duration::from_mins(2);
+/// Proactive client-side idle age limit for pooled keep-alive sockets (below
+/// `spawn-node-gateway`'s 65 s idle close in `http.rs` so stale sockets are
+/// rotated cleanly before the server closes them).
+const ADMIN_KEEPALIVE_MAX_IDLE: Duration = Duration::from_secs(50);
 /// How long one look of a wait lasts: a stop is seen within it.
 const ADMIN_SLICE: Duration = Duration::from_millis(150);
 /// How long one try to connect lasts: a stop is seen between tries (the
@@ -829,11 +833,12 @@ type AdminReader<'a> = std::io::BufReader<Deadlined<'a>>;
 pub(super) struct AdminBridge {
     addr: SocketAddr,
     token: String,
-    /// The one idle keep-alive socket, checked out only for the duration of
-    /// one exchange and returned when the answer is fully framed and the
-    /// server keeps the connection alive. A broken/closed socket is dropped
-    /// instead of returned.
-    pool: Arc<Mutex<Option<TcpStream>>>,
+    /// The one idle keep-alive socket and when it last finished an exchange,
+    /// checked out only for one exchange and returned when the answer is
+    /// fully framed and the server keeps the connection alive. A socket idle
+    /// at or past [`ADMIN_KEEPALIVE_MAX_IDLE`] is proactively discarded before
+    /// reuse; a broken/closed socket is dropped instead of returned.
+    pool: Arc<Mutex<Option<(TcpStream, Instant)>>>,
 }
 
 /// Cloning shares the pooled connection (and the address/token); the bridge
@@ -999,6 +1004,28 @@ impl AdminBridge {
         })
     }
 
+    fn take_pooled(&self, now: Instant) -> Option<TcpStream> {
+        let mut guard = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.take() {
+            Some((stream, last_used))
+                if now.saturating_duration_since(last_used) < ADMIN_KEEPALIVE_MAX_IDLE =>
+            {
+                Some(stream)
+            }
+            Some(_) | None => None,
+        }
+    }
+
+    fn put_pooled(&self, stream: TcpStream, now: Instant) {
+        *self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((stream, now));
+    }
+
     fn address(url: &str) -> Result<SocketAddr, String> {
         let shape = || {
             format!(
@@ -1096,11 +1123,7 @@ impl AdminBridge {
         }
         let mut retried = false;
         loop {
-            let pooled = self
-                .pool
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+            let pooled = self.take_pooled(Instant::now());
             let (stream, reused) = match pooled {
                 Some(stream) => (stream, true),
                 None => match self.connect(deadline, stopped) {
@@ -1111,10 +1134,7 @@ impl AdminBridge {
             match self.exchange(&stream, method, target, upload, deadline, stopped) {
                 Ok(answer) => {
                     if Self::socket_reusable(&answer) {
-                        *self
-                            .pool
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream);
+                        self.put_pooled(stream, Instant::now());
                     }
                     // Otherwise `stream` drops here, closing the dirty socket.
                     return Ok(answer);
@@ -2888,14 +2908,17 @@ impl Artifacts {
         self.pack(stage, &members, stopped)
     }
 
-    /// A deterministic POSIX pax tar archive of `members` (relative to `dir`)
-    /// written as an artifact.
+    /// A deterministic gzip-compressed POSIX pax tar archive of `members`
+    /// (relative to `dir`) written as an artifact.
+    ///
+    /// Pipes deterministic GNU `tar` through `gzip -n -c` (stripping filename
+    /// and timestamp from the gzip header) so identical trees always yield the
+    /// exact same SHA-256 digest while compressing registry/controller packs.
     ///
     /// Uses `pax` rather than `ustar` so deep paths exceeding ustar's 100/155
     /// byte limits (such as long crate/vendor paths) pack cleanly while keeping
     /// `exthdr.name` and stripped timestamps deterministic. Requires GNU `tar`
-    /// on `PATH` (for `--pax-option`, `--sort=name`, `--mtime`, and
-    /// `--owner`/`--group`).
+    /// and `gzip` on `PATH`.
     ///
     /// `--hard-dereference` is mandatory: cargo's git db and checkouts trees
     /// alias the same pack/idx/rev inodes with hard links, and without it GNU
@@ -2913,50 +2936,107 @@ impl Artifacts {
         members: &[PathBuf],
         stopped: Stopped<'_>,
     ) -> Result<Published, String> {
-        let out = self.scratch("tar")?;
-        let result = ran(
-            Command::new("tar")
-                .env_remove("TAR_OPTIONS")
-                .args([
-                    "--format=pax",
-                    "--pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime",
-                    "--sort=name",
-                    "--mtime=@0",
-                    "--owner=0",
-                    "--group=0",
-                    "--numeric-owner",
-                    // Expand hard-linked aliases (cargo git db <-> checkouts)
-                    // into independent regular files; see the fn docs.
-                    "--hard-dereference",
-                    "--exclude=.package-cache",
-                    "--exclude=.package-cache-mutate",
-                    "-C",
-                ])
-                .arg(dir)
-                .arg("-cf")
-                .arg(&out)
-                .arg("--")
-                .args(members),
-            "tar",
-        )
-        .and_then(|_| self.put_file(&out, stopped));
+        let out = self.scratch("tar.gz")?;
+        let result =
+            Self::pack_tar_gz(dir, members, &out).and_then(|()| self.put_file(&out, stopped));
         if result.is_err() {
             let _ = std::fs::remove_file(&out);
         }
         result
     }
 
+    fn pack_tar_gz(dir: &Path, members: &[PathBuf], out: &Path) -> Result<(), String> {
+        let out_file = std::fs::File::create(out)
+            .map_err(|error| format!("create {}: {error}", out.display()))?;
+        let mut tar_child = Command::new("tar")
+            .env_remove("TAR_OPTIONS")
+            .args([
+                "--format=pax",
+                "--pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime",
+                "--sort=name",
+                "--mtime=@0",
+                "--owner=0",
+                "--group=0",
+                "--numeric-owner",
+                // Expand hard-linked aliases (cargo git db <-> checkouts)
+                // into independent regular files; see the fn docs.
+                "--hard-dereference",
+                "--exclude=.package-cache",
+                "--exclude=.package-cache-mutate",
+                "-C",
+            ])
+            .arg(dir)
+            .args(["-cf", "-", "--"])
+            .args(members)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("cannot run tar: {error}"))?;
+        let tar_stdout = tar_child
+            .stdout
+            .take()
+            .ok_or_else(|| "tar stdout pipe missing".to_string())?;
+        let mut tar_stderr = tar_child
+            .stderr
+            .take()
+            .ok_or_else(|| "tar stderr pipe missing".to_string())?;
+        let gzip_child = match Command::new("gzip")
+            .env_remove("GZIP")
+            .args(["-n", "-c"])
+            .stdin(Stdio::from(tar_stdout))
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = tar_child.wait();
+                return Err(format!("cannot run gzip: {error}"));
+            }
+        };
+        let (tar_err_res, gzip_res, tar_res) = std::thread::scope(|scope| {
+            let stderr_handle = scope.spawn(move || {
+                let mut buf = Vec::new();
+                let res = tar_stderr.read_to_end(&mut buf);
+                (res, buf)
+            });
+            let gzip_res = gzip_child.wait_with_output();
+            let tar_res = tar_child.wait();
+            let tar_err_res = stderr_handle.join();
+            (tar_err_res, gzip_res, tar_res)
+        });
+        let tar_status = tar_res.map_err(|error| format!("wait tar: {error}"))?;
+        let tar_stderr_bytes = match tar_err_res {
+            Ok((Ok(_), buf)) => buf,
+            Ok((Err(error), _)) => return Err(format!("read tar stderr: {error}")),
+            Err(_) => return Err("tar stderr reader panicked".to_string()),
+        };
+        let gzip_out = gzip_res.map_err(|error| format!("wait gzip: {error}"))?;
+        if !tar_status.success() {
+            return Err(format!(
+                "tar failed ({tar_status}): {}",
+                String::from_utf8_lossy(&tar_stderr_bytes).trim()
+            ));
+        }
+        if !gzip_out.status.success() {
+            return Err(format!(
+                "gzip failed ({}): {}",
+                gzip_out.status,
+                String::from_utf8_lossy(&gzip_out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+
     /// Cache namespace for registry packs. Versioned because the cache key is
     /// the registry *tree* digest ([`registry_sha256`]), which dereferencing
-    /// hard links does not change (same paths and file bytes), while the pack
-    /// serialization does: `registry-v1` packs could contain TypeHardLink
-    /// (`'1'`) entries that the spawn-node extractor refuses. A warm
-    /// `<artifacts>/.cache/registry-<tree-sha>` from a pre-fix integrator must
-    /// not be reused after upgrade, so the fixed pack is rebuilt under
-    /// `registry-v2` (the old ref file is a tiny orphan; the old blob is
-    /// reaped by artifact GC once `registry-manifest.json` names the new
-    /// pack). Bridge-mode staging is wiped per integrate run anyway.
-    const REGISTRY_PACK_CACHE_KIND: &str = "registry-v2";
+    /// hard links or gzip compression does not change (same paths and file
+    /// bytes), while the pack serialization does: `registry-v2` held
+    /// uncompressed pax tar whereas `registry-v3` compresses deterministically
+    /// with `gzip -n` (old ref files are tiny orphans and old blobs are reaped
+    /// by artifact GC once `registry-manifest.json` names the new pack).
+    const REGISTRY_PACK_CACHE_KIND: &str = "registry-v3";
 
     /// The registry's manifest: `tree_sha256_v1` of `$CARGO_HOME/registry`
     /// and `$CARGO_HOME/git` ([`registry_sha256`]) and its pack (cached per
@@ -7839,9 +7919,17 @@ pub(super) mod tests {
             assert!(line.contains(" 0/0 "), "{line}");
             assert!(line.contains("1970-01-01"), "{line}");
         }
-        // POSIX ustar/pax magic.
+        // Deterministic gzip-compressed pax tar archive.
         let bytes = std::fs::read(artifacts.path_of(&first.digest)).unwrap();
-        assert_eq!(&bytes[257..263], b"ustar\0");
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b], "expected gzip magic");
+        assert_eq!(&bytes[4..8], &[0, 0, 0, 0], "gzip -n must zero mtime");
+        let gunzip = Command::new("gzip")
+            .args(["-dc"])
+            .arg(artifacts.path_of(&first.digest))
+            .output()
+            .unwrap();
+        assert!(gunzip.status.success());
+        assert_eq!(&gunzip.stdout[257..263], b"ustar\0");
         // A snapshot elsewhere, packed under the controller's place.
         let snapshot = dir.0.join("snapshot");
         let copied = Command::new("cp")
@@ -8587,6 +8675,31 @@ pub(super) mod tests {
                 .registry_manifest(&dir.0.join("none"), &|| false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pack_produces_deterministic_compressed_gzip_and_bumps_registry_cache_v3() {
+        assert_eq!(Artifacts::REGISTRY_PACK_CACHE_KIND, "registry-v3");
+        let dir = Scratch::new("gzip-pack");
+        let src = dir.0.join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        let compressible = "deterministic-spawn-registry-pack-content\n".repeat(512);
+        std::fs::write(src.join("sub/blob.txt"), &compressible).unwrap();
+        let art_a = Artifacts::new(dir.0.join("art-a"));
+        let art_b = Artifacts::new(dir.0.join("art-b"));
+        let members = [PathBuf::from("sub")];
+        let p1 = art_a.pack(&src, &members, &|| false).unwrap();
+        let p2 = art_b.pack(&src, &members, &|| false).unwrap();
+        assert_eq!(p1, p2);
+        assert!(
+            p1.size < compressible.len() as u64 / 4,
+            "expected material gzip compression ({} vs {} raw)",
+            p1.size,
+            compressible.len()
+        );
+        let bytes = std::fs::read(art_a.path_of(&p1.digest)).unwrap();
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+        assert_eq!(&bytes[4..8], &[0, 0, 0, 0]);
     }
 
     /// A ledger in a schema of its own, with nodes a test enrolls and
@@ -12295,6 +12408,57 @@ mod keepalive_pool_tests {
             .call("GET", "/b", Upload::Empty, deadline, stopped)
             .unwrap();
         assert_eq!(mock.connections.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proactive_idle_rotation_discards_socket_past_threshold() {
+        let dir = scratch_dir("idle-rotate");
+        let mock = KeepAliveMock::start();
+        let bridge = mock.call_bridge(&dir);
+        let stopped: Stopped<'_> = &|| false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+
+        bridge
+            .call("HEAD", "/first", Upload::Empty, deadline, stopped)
+            .unwrap();
+        assert_eq!(mock.connections.load(Ordering::SeqCst), 1);
+
+        // Inspect exact boundary on take_pooled without sleeping 50s:
+        // 49s keeps the socket; 50s discards it.
+        let (stream, last_used) = bridge
+            .pool
+            .lock()
+            .unwrap()
+            .take()
+            .expect("pooled socket after keep-alive exchange");
+        bridge.put_pooled(stream, last_used);
+        let kept = bridge
+            .take_pooled(
+                last_used + super::ADMIN_KEEPALIVE_MAX_IDLE.saturating_sub(Duration::from_secs(1)),
+            )
+            .expect("49s idle socket must still be reused");
+        bridge.put_pooled(kept, last_used);
+        assert!(
+            bridge
+                .take_pooled(last_used + super::ADMIN_KEEPALIVE_MAX_IDLE)
+                .is_none(),
+            "50s idle socket must be discarded proactively"
+        );
+        // Re-populate and backdate past 50s -> call() proactively opens connection #3.
+        bridge
+            .call("HEAD", "/reseed", Upload::Empty, deadline, stopped)
+            .unwrap();
+        assert_eq!(mock.connections.load(Ordering::SeqCst), 2);
+        if let Some(old) = Instant::now().checked_sub(super::ADMIN_KEEPALIVE_MAX_IDLE) {
+            let (s, _) = bridge.pool.lock().unwrap().take().unwrap();
+            bridge.put_pooled(s, old);
+            bridge
+                .call("GET", "/rotated", Upload::Empty, deadline, stopped)
+                .unwrap();
+            assert_eq!(mock.connections.load(Ordering::SeqCst), 3);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 
 use crate::dbpool::DEFAULT_DB_POOL;
 use crate::limits::{API_PER_WINDOW, ARTIFACT_PER_WINDOW, Rates};
+use crate::s3_offload::S3OffloadConfig;
 
 /// Environment variable holding the systemd `LoadCredential=` runtime directory.
 pub const ENV_CREDENTIALS_DIRECTORY: &str = "CREDENTIALS_DIRECTORY";
@@ -137,6 +138,8 @@ pub struct Config {
     pub notify_socket: Option<String>,
     /// The loopback admin bridge, when configured.
     pub admin: Option<AdminConfig>,
+    /// Opt-in S3/R2/COS artifact offload configuration, when enabled.
+    pub s3_offload: Option<S3OffloadConfig>,
 }
 
 impl std::fmt::Debug for Config {
@@ -157,6 +160,7 @@ impl std::fmt::Debug for Config {
             .field("reload_file", &self.reload_file)
             .field("notify_socket", &self.notify_socket)
             .field("admin", &self.admin)
+            .field("s3_offload", &self.s3_offload)
             .finish()
     }
 }
@@ -278,6 +282,7 @@ impl Config {
             home.as_deref().map(OsStr::new),
         );
         let admin = admin_config(&env)?;
+        let s3_offload = S3OffloadConfig::from_env(&env)?;
         // The admin bridge opens the artifacts' root without following a
         // symlink: with it on, the path must name the directory itself. A
         // gateway without it takes the path as ever.
@@ -303,6 +308,7 @@ impl Config {
                 .map(PathBuf::from),
             notify_socket: env(ENV_NOTIFY_SOCKET).filter(|value| !value.is_empty()),
             admin,
+            s3_offload,
         })
     }
 
@@ -311,7 +317,7 @@ impl Config {
     /// ([`Config::rates`]) change in place; the process's own plumbing (the
     /// reload file, the manager's socket) is not compared.
     pub fn immutable_changes(&self, next: &Config) -> Vec<&'static str> {
-        [
+        let mut changed: Vec<&'static str> = [
             (ENV_DATABASE_URL, self.database_url != next.database_url),
             (ENV_KEY_FILE, self.key_file != next.key_file),
             (ENV_LISTEN, self.listen != next.listen),
@@ -336,7 +342,12 @@ impl Config {
         ]
         .into_iter()
         .filter_map(|(name, changed)| changed.then_some(name))
-        .collect()
+        .collect();
+        changed.extend(S3OffloadConfig::changed_env_keys(
+            self.s3_offload.as_ref(),
+            next.s3_offload.as_ref(),
+        ));
+        changed
     }
 }
 
@@ -778,5 +789,31 @@ mod tests {
         assert!(!err_sym.message.contains(keep_pw));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s3_offload_config_is_opt_in_and_immutable_on_reload() {
+        use crate::s3_offload::{
+            ENV_S3_BUCKET, ENV_S3_CREDENTIALS_FILE, ENV_S3_ENDPOINT, ENV_S3_MIN_BYTES,
+        };
+        let off = Config::from_env(env(&BASE), &[]).unwrap();
+        assert_eq!(off.s3_offload, None);
+
+        let mut on_pairs = BASE.to_vec();
+        on_pairs.extend([
+            (ENV_S3_ENDPOINT, "https://acct.r2.cloudflarestorage.com"),
+            (ENV_S3_BUCKET, "spawn-art"),
+            (
+                ENV_S3_CREDENTIALS_FILE,
+                "/run/keep/artifacts-s3.credentials",
+            ),
+        ]);
+        let on = Config::from_env(env(&on_pairs), &[]).unwrap();
+        assert!(on.s3_offload.is_some());
+        assert!(!off.immutable_changes(&on).is_empty());
+
+        on_pairs.push((ENV_S3_MIN_BYTES, "524288"));
+        let next = Config::from_env(env(&on_pairs), &[]).unwrap();
+        assert_eq!(on.immutable_changes(&next), [ENV_S3_MIN_BYTES]);
     }
 }
