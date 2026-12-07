@@ -245,3 +245,253 @@ fn a_decision_names_its_subject_its_text_and_what_it_supersedes() {
         "over 2 KiB"
     );
 }
+
+#[test]
+fn feature_contract_derives_all_frontier_nodes_and_lease_modes() {
+    use spawn_core::coord::{FileLockLease, LeaseMode, LeasePath, RepoPath, Text};
+
+    let registry_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/feature-map/registry.json");
+    let reg_str = registry_path.to_str().expect("utf8 registry path");
+
+    let toolchain =
+        super::revision::ContractFile::from_feature("cap-workspace-toolchain", Some(reg_str))
+            .expect("cap-workspace-toolchain derives contract");
+    assert_eq!(
+        toolchain.feature.as_deref(),
+        Some("cap-workspace-toolchain")
+    );
+    assert!(
+        toolchain
+            .input
+            .invariants
+            .contains(&Invariant::LeasesRespected {})
+    );
+    assert!(
+        toolchain
+            .input
+            .invariants
+            .contains(&Invariant::NoBuildTimeCode {})
+    );
+    assert!(toolchain.input.leases.contains(&FileLockLease {
+        path: LeasePath::File(RepoPath::new("Cargo.toml").expect("Cargo.toml")),
+        mode: LeaseMode::Shared,
+    }));
+    assert!(toolchain.input.leases.contains(&FileLockLease {
+        path: LeasePath::File(RepoPath::new("clippy.toml").expect("clippy.toml")),
+        mode: LeaseMode::Exclusive,
+    }));
+
+    let expected_acceptance = [
+        (
+            "cap-workspace-toolchain",
+            Acceptance::Check {
+                name: Text::new("clippy").expect("clippy"),
+            },
+        ),
+        (
+            "cap-project-documentation",
+            Acceptance::Test {
+                name: Text::new("python3 scripts/check-docs.py").expect("docs"),
+            },
+        ),
+        (
+            "cap-bridge-events",
+            Acceptance::Test {
+                name: Text::new("cargo test -p spawn-core").expect("spawn-core"),
+            },
+        ),
+        (
+            "cap-resource-envelopes",
+            Acceptance::Scenario {
+                name: Text::new("nightly/029").expect("029"),
+            },
+        ),
+        (
+            "cap-deploy-and-systemd",
+            Acceptance::Scenario {
+                name: Text::new("check-sync-units").expect("sync"),
+            },
+        ),
+        (
+            "cap-web-shell-design-system",
+            Acceptance::Scenario {
+                name: Text::new("check-web").expect("web"),
+            },
+        ),
+        (
+            "t565u-wild-file-scan",
+            Acceptance::Scenario {
+                name: Text::new("check-features").expect("features"),
+            },
+        ),
+        (
+            "cap-dual-arch-release-pipeline",
+            Acceptance::Test {
+                name: Text::new(
+                    "bash scripts/test-release-spawn.sh && bash scripts/test-fleet-build-manifest.sh",
+                )
+                .expect("release"),
+            },
+        ),
+    ];
+    for (id, expected) in expected_acceptance {
+        let cf = super::revision::ContractFile::from_feature(id, Some(reg_str))
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!(cf.input.acceptance, vec![expected], "{id}");
+        assert!(!cf.input.leases.is_empty(), "{id} empty leases");
+    }
+}
+
+#[test]
+fn feature_contract_rejects_undefined_missing_and_flag_conflicts() {
+    let registry_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/feature-map/registry.json");
+    let reg_str = registry_path.to_str().expect("utf8 registry path");
+
+    let err_undef =
+        super::revision::ContractFile::from_feature("cap-cli-entrypoint", Some(reg_str))
+            .err()
+            .expect("undefined feature must fail closed");
+    assert!(err_undef.contains("undefined feature"), "{err_undef}");
+
+    let err_missing =
+        super::revision::ContractFile::from_feature("cap-does-not-exist", Some(reg_str))
+            .err()
+            .expect("missing feature must fail closed");
+    assert!(err_missing.contains("unknown feature"), "{err_missing}");
+
+    let conflict_flags = Flags::parse(&[
+        "--contract-file".to_string(),
+        "a.json".to_string(),
+        "--feature".to_string(),
+        "cap-workspace-toolchain".to_string(),
+    ])
+    .expect("flags");
+    assert!(super::revision::ContractFile::from_assign_flags(&conflict_flags).is_err());
+
+    let orphan_registry_flags = Flags::parse(&[
+        "--registry".to_string(),
+        reg_str.to_string(),
+        "--mission".to_string(),
+        "1".to_string(),
+    ])
+    .expect("flags");
+    assert!(super::revision::ContractFile::from_assign_flags(&orphan_registry_flags).is_err());
+}
+
+fn write_custom_feature_registry(dir: &std::path::Path) -> std::path::PathBuf {
+    use serde_json::json;
+
+    let custom_reg = dir.join("registry.json");
+    std::fs::write(
+        &custom_reg,
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "initiative_id": "demo",
+            "boundary": {
+                "project_name": "Demo",
+                "description": "Test registry",
+                "included_categories": [],
+                "exclusions": []
+            },
+            "features": [
+                {
+                    "id": "feat-test-only",
+                    "title": "Test only",
+                    "kind": "capability",
+                    "summary": "Only tests",
+                    "files": ["crates/demo/tests/e2e.rs"],
+                    "verification": {
+                        "check": { "kind": "check", "name": "tests" },
+                        "invariants": []
+                    }
+                },
+                {
+                    "id": "feat-mixed",
+                    "title": "Mixed",
+                    "kind": "capability",
+                    "summary": "Prod and test",
+                    "files": ["crates/demo/src/lib.rs", "crates/demo/tests/unit.rs"],
+                    "verification": {
+                        "check": { "kind": "review" },
+                        "invariants": ["registry_covers_files"]
+                    }
+                },
+                {
+                    "id": "feat-bad-inv",
+                    "title": "Bad inv",
+                    "kind": "capability",
+                    "summary": "Unknown invariant",
+                    "files": ["crates/demo/src/bad.rs"],
+                    "verification": {
+                        "check": { "kind": "check", "name": "clippy" },
+                        "invariants": ["not_a_real_invariant"]
+                    }
+                },
+                {
+                    "id": "feat-protected",
+                    "title": "Protected inv",
+                    "kind": "capability",
+                    "summary": "Needs protected list",
+                    "files": ["crates/demo/src/prot.rs"],
+                    "verification": {
+                        "check": { "kind": "check", "name": "clippy" },
+                        "invariants": ["protected_paths_untouched"]
+                    }
+                }
+            ]
+        }))
+        .expect("json"),
+    )
+    .expect("write custom reg");
+    custom_reg
+}
+
+#[test]
+fn feature_contract_handles_mixed_prod_test_review_and_invalid_invariants() {
+    use spawn_core::coord::{FileLockLease, LeaseMode, LeasePath, RepoPath};
+
+    let scratch = Scratch::new("feature_contract_edges");
+    let custom_reg = write_custom_feature_registry(&scratch.0);
+    let custom_str = custom_reg.to_str().expect("utf8");
+    assert!(
+        super::revision::ContractFile::from_feature("feat-test-only", Some(custom_str))
+            .err()
+            .expect("test-only rejected")
+            .contains("no production files")
+    );
+    let mixed =
+        super::revision::ContractFile::from_feature("feat-mixed", Some(custom_str)).expect("mixed");
+    assert_eq!(mixed.input.leases.len(), 1);
+    assert!(mixed.input.leases.contains(&FileLockLease {
+        path: LeasePath::File(RepoPath::new("crates/demo/src/lib.rs").expect("path")),
+        mode: LeaseMode::Exclusive,
+    }));
+    assert_eq!(mixed.input.acceptance, vec![Acceptance::Review {}]);
+    assert!(
+        mixed
+            .input
+            .invariants
+            .contains(&Invariant::LeasesRespected {})
+    );
+    assert!(
+        mixed
+            .input
+            .invariants
+            .contains(&Invariant::RegistryCoversFiles {})
+    );
+
+    assert!(
+        super::revision::ContractFile::from_feature("feat-bad-inv", Some(custom_str))
+            .err()
+            .expect("unknown invariant rejected")
+            .contains("unknown verification invariant")
+    );
+    assert!(
+        super::revision::ContractFile::from_feature("feat-protected", Some(custom_str))
+            .err()
+            .expect("protected invariant rejected")
+            .contains("protected_paths_untouched")
+    );
+}

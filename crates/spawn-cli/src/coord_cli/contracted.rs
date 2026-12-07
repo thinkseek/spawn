@@ -112,6 +112,9 @@ pub(crate) fn assign_contracted(
         unkept,
     }
     .view();
+    if let Some(feature_id) = &file.feature {
+        answer["feature"] = json!(feature_id);
+    }
     Ok(answer)
 }
 

@@ -596,6 +596,16 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "check",
+          "name": "clippy"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -631,6 +641,15 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "python3 scripts/check-docs.py"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -856,6 +875,16 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-core"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -1642,6 +1671,15 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "nightly/029"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -3618,6 +3656,16 @@
           "docs/upgrading.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-sync-units"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -4335,6 +4383,15 @@
           "docs/view-architecture.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-web"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -5356,6 +5413,17 @@
         "discussions": [
           "owner-t565u-wild-file-scan"
         ]
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-features"
+        },
+        "invariants": [
+          "leases_respected",
+          "registry_covers_files",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -5647,15 +5715,16 @@
       "parent": "domain-missions-fleet",
       "summary": "The unified verifiable chain and DAG orchestration kernel: signed chain export, the DAG store with content-addressed keys and bundles, the CLI dag/verify-chain commands, fast preflight, and runtime wiring through integrate and missions, gated by the A01-A13 chain matrix (PR #535).",
       "files": [
-        "crates/spawn-cli/src/coord_cli/verify_chain.rs",
-        "crates/spawn-cli/src/coord_cli/export_chain.rs",
-        "crates/spawn-cli/src/coord_cli/dag_cmd.rs",
-        "crates/spawn-cli/src/coord_cli/preflight.rs",
         "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
+        "crates/spawn-cli/src/coord_cli/dag_cmd.rs",
+        "crates/spawn-cli/src/coord_cli/export_chain.rs",
+        "crates/spawn-cli/src/coord_cli/preflight.rs",
+        "crates/spawn-cli/src/coord_cli/verify_chain.rs",
+        "crates/spawn-cli/src/coord_store/bundle.rs",
+        "crates/spawn-cli/src/coord_store/cas.rs",
         "crates/spawn-cli/src/coord_store/dag.rs",
         "crates/spawn-cli/src/coord_store/keys.rs",
-        "crates/spawn-cli/src/coord_store/bundle.rs",
-        "crates/spawn-cli/src/coord_store/cas.rs"
+        "crates/spawn-cli/tests/single_truth_chain_e2e.rs"
       ],
       "relations": [
         {
@@ -5731,6 +5800,16 @@
         "artifacts": [],
         "discussions": [
           "https://github.com/thinkseek/spawn/pull/545"
+        ]
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "bash scripts/test-release-spawn.sh && bash scripts/test-fleet-build-manifest.sh"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
         ]
       }
     }

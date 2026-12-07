@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use crate::serve::{BAD_REQUEST, now_ms, objective_missions, open_store, parameter};
 
 use super::ControlPlaneFallback;
-use super::chain_proof::{attach_chain_proofs, merge_into_graph};
+use super::chain_proof::{
+    SingleTruthContext, attach_chain_proofs, attach_single_truth, merge_into_graph,
+    merge_single_truth_into_graph, verify_mission_tasks_crypto,
+};
 use super::evidence::blocker_for_mission;
 use super::main_landings::{MainFacts, MainLandings};
 use super::model::Facts;
@@ -86,7 +89,32 @@ pub(super) fn read_map(
                 registry,
                 canonical_spawn_repo: canonical_spawn_repo.as_deref(),
             });
-    Ok(build_with_owner_landings_and_fallback(
+    let (trust, trust_err) = match crate::coord_cli::configured_trust_policy() {
+        Ok(trust) => (trust, None),
+        Err(err) => (None, Some(err)),
+    };
+    let (cas_dir, cas_err) = match crate::coord_store::cas::ContextCas::locate(None) {
+        Ok(dir) => (Some(dir), None),
+        Err(err) => (None, Some(err)),
+    };
+    let config_err = trust_err.or(cas_err);
+    let single_truth_by_mission: BTreeMap<i64, SingleTruthContext> = missions
+        .iter()
+        .filter_map(|m| {
+            let id = m["id"].as_i64()?;
+            Some((
+                id,
+                verify_mission_tasks_crypto(
+                    store,
+                    m,
+                    cas_dir.as_deref(),
+                    trust.as_ref(),
+                    config_err.as_deref(),
+                ),
+            ))
+        })
+        .collect();
+    Ok(build_with_owner_landings_and_single_truth(
         &missions,
         &verifications,
         &deployments,
@@ -95,6 +123,7 @@ pub(super) fn read_map(
         &owner_file_landings,
         &main,
         control_plane_fallback,
+        &single_truth_by_mission,
         now_ms(),
     ))
 }
@@ -156,6 +185,7 @@ pub(super) fn build_with_owner_landings(
 /// `build`, with each mission's gated owner landings per repo file, main's
 /// release-built landings and an optional control-plane
 /// `SPAWN_FEATURE_REGISTRY` read-only fallback.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_with_owner_landings_and_fallback(
     missions: &[Value],
@@ -166,6 +196,34 @@ pub(super) fn build_with_owner_landings_and_fallback(
     owner_file_landings: &BTreeMap<i64, BTreeMap<String, GatedFileLanding>>,
     main: &MainFacts<'_>,
     fallback: Option<ControlPlaneFallback<'_>>,
+    now: i64,
+) -> Value {
+    let empty_single_truth = BTreeMap::new();
+    build_with_owner_landings_and_single_truth(
+        missions,
+        verification,
+        deployments,
+        live_anchor,
+        blockers,
+        owner_file_landings,
+        main,
+        fallback,
+        &empty_single_truth,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_with_owner_landings_and_single_truth(
+    missions: &[Value],
+    verification: &Value,
+    deployments: &Value,
+    live_anchor: &Value,
+    blockers: &Value,
+    owner_file_landings: &BTreeMap<i64, BTreeMap<String, GatedFileLanding>>,
+    main: &MainFacts<'_>,
+    fallback: Option<ControlPlaneFallback<'_>>,
+    single_truth_by_mission: &BTreeMap<i64, SingleTruthContext>,
     now: i64,
 ) -> Value {
     let facts = Facts {
@@ -183,7 +241,7 @@ pub(super) fn build_with_owner_landings_and_fallback(
     };
     let rows: Vec<Value> = missions
         .iter()
-        .map(|mission| mission_row(mission, &facts, fallback))
+        .map(|mission| mission_row(mission, &facts, fallback, single_truth_by_mission))
         .collect();
     // The commit this backend's feature data is bound to: the verified
     // release landings head on a snapshot host, else the newest successful
@@ -266,6 +324,7 @@ fn mission_row(
     mission: &Value,
     facts: &Facts,
     fallback: Option<ControlPlaneFallback<'_>>,
+    single_truth_by_mission: &BTreeMap<i64, SingleTruthContext>,
 ) -> Value {
     let id = mission["id"].as_i64().unwrap_or_default();
     let (specs, mapping) = specs_for_with_fallback(mission, fallback);
@@ -284,6 +343,9 @@ fn mission_row(
         .collect();
     roll_up_domains(&specs, &mut features);
     let chain_summary = attach_chain_proofs(&specs, mission, &mut features);
+    let default_ctx = SingleTruthContext::default();
+    let truth_ctx = single_truth_by_mission.get(&id).unwrap_or(&default_ctx);
+    let single_truth_summary = attach_single_truth(&specs, facts.anchor, truth_ctx, &mut features);
     // Planned first, then implemented, verified, live: the page's columns.
     features.sort_by(|left, right| {
         state_rank(&left["state"])
@@ -356,7 +418,10 @@ fn mission_row(
         "blocker": blocker,
         "shipped_by_deploy": shipped_by_deploy(mission),
         "counts": counts(&features),
-        "graph": merge_into_graph(graph_summary(&specs), &chain_summary),
+        "graph": merge_single_truth_into_graph(
+            merge_into_graph(graph_summary(&specs), &chain_summary),
+            &single_truth_summary,
+        ),
         "features": features,
         "unmapped": unmapped,
     })
