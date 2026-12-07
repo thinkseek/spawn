@@ -2432,6 +2432,113 @@ fn node_required_sends_a_red_mains_red_unsolved_probe_to_a_node_and_finds_it_gre
     assert_eq!(gated[0]["env"]["runner"], "node:n1");
 }
 
+/// Under `node-required`, when `main` and `mission_missions.baseline` have
+/// advanced past an old red episode whose `check-tests.sh` still exists,
+/// `mission.red` is `None`. Judging on the new main must still fall back to
+/// `source_reds_for_source`, pass `SPAWN_GATE_BASE_CHECK=check-tests.sh`
+/// without `SPAWN_GATE_RED_UNSOLVED`, record `source.main_green`, and clear
+/// `mission_source_reds`.
+#[test]
+fn node_required_passes_base_check_for_old_main_red_episode_and_clears_it() {
+    let world = required_world("required_old_red", Duration::from_secs(30));
+    ensure_check_tests_present(&world);
+    let main_old =
+        crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
+            .expect("main_old")
+            .trim()
+            .to_string();
+    world
+        .ledger
+        .store
+        .integrator_record(&json!({
+            "type": "source.main_red", "source": world.source, "main": main_old,
+            "scenario": "check-tests.sh", "runs": "1, 1",
+            "failures": [{"test": "api::tests::adds", "message": "m", "class": "work"}],
+            "task": world.task, "mission": world.mission,
+        }))
+        .expect("main_old is red");
+
+    let git = crate::sources::test_git;
+    let clone = world.dir.0.join("advance");
+    let clone_path = clone.to_string_lossy().to_string();
+    git(&["clone", "-q", &world.source, &clone_path]).expect("clone");
+    std::fs::write(clone.join("advance.txt"), "moved\n").expect("write advance");
+    super::tests::commit_in(&clone_path, "advance main");
+    git(&["-C", &clone_path, "push", "-q", "origin", "main"]).expect("push main");
+    let main_new = git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
+        .expect("main_new")
+        .trim()
+        .to_string();
+    assert_ne!(main_old, main_new);
+
+    let mut admin = world.ledger.admin();
+    admin
+        .execute(
+            "update mission_missions set baseline = $1 where id = $2",
+            &[&main_new, &world.mission],
+        )
+        .expect("update mission baseline");
+    let missions: Vec<super::Mission> =
+        serde_json::from_value(world.ledger.store.gated_missions().expect("gated missions"))
+            .expect("deserialize missions");
+    let mission = missions
+        .into_iter()
+        .find(|found| found.id == world.mission)
+        .expect("the mission");
+    assert!(
+        mission.red.is_none(),
+        "old-main episode is absent from GATED mission.red"
+    );
+
+    let mut node = world.node("n1");
+    let results = world.results.clone();
+    let ran = std::thread::spawn(move || {
+        let grant = node.lease(Duration::from_mins(1)).expect("a grant");
+        let mut verdict: Value =
+            serde_json::from_str(&verdict_for("accepted", &grant)).expect("a verdict");
+        verdict["base_check"] = json!("check-tests.sh");
+        let verdict = verdict.to_string();
+        node.finish(
+            &results,
+            &grant,
+            Some(0),
+            Some(&verdict),
+            "| node gate\n",
+            |_| {},
+        );
+        grant
+    });
+    world.pass();
+    let grant = ran.join().expect("the node");
+    assert_eq!(
+        grant["spec"]["env"]["SPAWN_GATE_BASE_CHECK"], "check-tests.sh",
+        "stale old-main episode sends SPAWN_GATE_BASE_CHECK in grant"
+    );
+    assert!(
+        grant["spec"]["env"]
+            .get("SPAWN_GATE_RED_UNSOLVED")
+            .is_none(),
+        "new-main base check does not carry SPAWN_GATE_RED_UNSOLVED: {:?}",
+        grant["spec"]["env"]
+    );
+    assert_eq!(world.local_runs(), 0, "no gate on this host");
+    assert_eq!(world.tripped(), 0, "no build on this host");
+    let greens = world.ledger.records("source.main_green");
+    assert_eq!(greens.len(), 1, "{greens:?}");
+    assert_eq!(greens[0]["scenario"], "check-tests.sh");
+    assert_eq!(greens[0]["main"], main_new);
+    assert_eq!(greens[0]["red_main"], main_old);
+    let reds_remaining: i64 = admin
+        .query_one("select count(*) from mission_source_reds", &[])
+        .expect("red count")
+        .get(0);
+    assert_eq!(reds_remaining, 0, "mission_source_reds must be cleared");
+    let gated = world.gated();
+    assert_eq!(gated.len(), 1, "{gated:?}");
+    assert_eq!(gated[0]["verdict"], "accepted");
+    assert_eq!(gated[0]["env"]["runner"], "node:n1");
+}
+
 /// A node gate's fact that main is red on `check-tests.sh` (exit 6, `on`
 /// `main`), failing on the work's own test.
 const NODE_RED: &str = r#"{"v":1,"host_fault":true,"on":"main","scenario":"check-tests.sh","runs":"1, 1","failures":[{"test":"api::tests::adds","message":"assertion failed"}]}"#;

@@ -478,8 +478,8 @@ export SPAWN_DATABASE_URL SPAWN_GIT_REPO SPAWN_WORKSPACE_ROOT SPAWN_CLAUDE_PROGR
     SPAWN_TEST_DATABASE_LOG SPAWN_DATABASE_LOG SPAWN_ALERT_TMPFS_PATH
 # Host thresholds the host never crosses (the usual run) and ones it always
 # does (the restarted loop of (6)).
-USUAL="SPAWN_ALERT_MEMORY_LOW_MB=1 SPAWN_ALERT_MEMORY_OK_MB=1 SPAWN_ALERT_TMPFS_HIGH_MB=100000000 SPAWN_ALERT_TMPFS_OK_MB=100000000 SPAWN_DISK_FLOOR_GB=0"
-CROSSED="SPAWN_ALERT_MEMORY_LOW_MB=100000000 SPAWN_ALERT_MEMORY_OK_MB=100000000 SPAWN_ALERT_TMPFS_HIGH_MB=1 SPAWN_ALERT_TMPFS_OK_MB=1 SPAWN_DISK_FLOOR_GB=1000000"
+USUAL="SPAWN_ALERT_MEMORY_LOW_MB=1 SPAWN_ALERT_MEMORY_OK_MB=1 SPAWN_ALERT_TMPFS_HIGH_MB=100000000 SPAWN_ALERT_TMPFS_OK_MB=100000000 SPAWN_DISK_FLOOR_GB=0 SPAWN_DISPATCH=1"
+CROSSED="SPAWN_ALERT_MEMORY_LOW_MB=100000000 SPAWN_ALERT_MEMORY_OK_MB=100000000 SPAWN_ALERT_TMPFS_HIGH_MB=1 SPAWN_ALERT_TMPFS_OK_MB=1 SPAWN_DISK_FLOOR_GB=1000000 SPAWN_DISPATCH=0"
 mkdir -p "$SPAWN_WORKSPACE_ROOT" "$WORK/integrator"
 : >"$SPAWN_MISSION_FILE"
 : >"$WORK/integrate.log"
@@ -524,6 +524,7 @@ stop_loop() {
 integrate_once() {
     capture env -u SPAWN_TEST_DATABASE_URL SPAWN_GATE="$WORK/fake-gate.sh" \
         SPAWN_GATE_MIN_FREE_GB=0 SPAWN_GATE_MIN_FREE_MEMORY_MB=1 \
+        SPAWN_GATE_ABORT_BACKOFF_SECS=0 \
         "$SPAWN_BIN" integrate --once --root "$WORK/integrator"
     cat "$WORK/out.txt" "$WORK/err.txt" >>"$WORK/integrate.log"
     [ "$status" -eq 0 ] || harness "integrate exited $status: $(err | tail -n 3)"
@@ -1121,6 +1122,8 @@ harness() {
 MEASURE="" # BB_031_MEASURE is not carried: every check fails here, as in the gate
 
 controller=$(cd "$(dirname "$0")/../.." && pwd)
+# Shared setup and exit-policy helpers; not a discovered scenario.
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 [ -f "$controller/scripts/blackbox/assertions.sh" ] ||
     harness "no $controller/scripts/blackbox/assertions.sh"
 for tool in psql pg_dump pg_restore gpg git jq od sha256sum python3 tar gzip awk sed cmp; do
