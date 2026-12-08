@@ -704,6 +704,94 @@ activate_release_links() {
   fi
 }
 
+file_mtime_epoch() {
+  local p=$1
+  stat -c %Y -- "$p" 2>/dev/null || stat -f %m -- "$p" 2>/dev/null || printf '0'
+}
+
+prune_unretained_subdir() {
+  local subdir=$1 out_var=$2
+  [ -d "$subdir" ] && [ ! -L "$subdir" ] || return 0
+  local sub_real entry base entry_real
+  sub_real=$(readlink -f -- "$subdir") || return 0
+  shopt -s nullglob dotglob
+  for entry in "$subdir"/*; do
+    base=$(basename -- "$entry")
+    case "$base" in . | .. | .*) continue ;; esac
+    [ ! -L "$entry" ] && [ -d "$entry" ] || continue
+    validate_release_tag "$base" || continue
+    [ -z "${retained[$base]+x}" ] || continue
+    entry_real=$(readlink -f -- "$entry") || continue
+    if [ "$entry_real" = "$sub_real/$base" ]; then
+      chmod -R u+rwX -- "$entry" 2>/dev/null || true
+      if rm -rf -- "$entry" && [ -n "$out_var" ]; then
+        eval "${out_var}+=(\"\$base\")"
+      fi
+    fi
+  done
+  shopt -u nullglob dotglob
+}
+
+prune_old_releases() {
+  local keep_releases=3 pre_retention_secs=1209600
+  local releases_dir="$rsi_dir/releases"
+  [ -d "$releases_dir" ] && [ ! -L "$releases_dir" ] || return 0
+
+  local -A retained=()
+  local tag cur_s prev_s
+  cur_s=$(link_release_tag "$rsi_dir/current")
+  prev_s=$(link_release_tag "$rsi_dir/previous")
+  for tag in "$cur_s" "$prev_s" "${1-}" "${2-}"; do
+    [ -n "$tag" ] && validate_release_tag "$tag" && retained["$tag"]=1
+  done
+
+  local state_file="$rsi_dir/upgrade-state.json"
+  if [ -e "$state_file" ]; then
+    local state_tags=""
+    if ! state_tags=$(jq -r '.current_version // empty, .previous_version // empty, .target_version // empty' "$state_file" 2>/dev/null); then
+      warn "unreadable upgrade-state.json; skipping post-upgrade release prune"
+      return 0
+    fi
+    while IFS= read -r tag; do
+      [ -n "$tag" ] && validate_release_tag "$tag" && retained["$tag"]=1
+    done <<<"$state_tags"
+  fi
+
+  local now_ep entry base mt sorted_lines
+  now_ep=$(now_epoch)
+  local -a rows=()
+  shopt -s nullglob dotglob
+  for entry in "$releases_dir"/*; do
+    base=$(basename -- "$entry")
+    case "$base" in . | .. | .*) continue ;; esac
+    [ ! -L "$entry" ] && [ -d "$entry" ] || continue
+    validate_release_tag "$base" || continue
+    mt=$(file_mtime_epoch "$entry")
+    [[ "$mt" =~ ^[0-9]+$ ]] || mt=0
+    rows+=("${mt}"$'\t'"${base}")
+  done
+  shopt -u nullglob dotglob
+  [ "${#rows[@]}" -gt 0 ] || return 0
+
+  sorted_lines=$(printf '%s\n' "${rows[@]}" | LC_ALL=C sort -t$'\t' -k1,1nr -k2,2r)
+  local idx=0
+  while IFS=$'\t' read -r mt base; do
+    [ -n "$base" ] || continue
+    if [ "$idx" -lt "$keep_releases" ] || { [[ "$base" == pre-upgrade-* ]] && [ $((now_ep - mt)) -le "$pre_retention_secs" ]; }; then
+      retained["$base"]=1
+    fi
+    idx=$((idx + 1))
+  done <<<"$sorted_lines"
+
+  local -a pruned_tags=()
+  prune_unretained_subdir "$releases_dir" pruned_tags
+  prune_unretained_subdir "$rsi_dir/web-extracted" ""
+
+  if [ "${#pruned_tags[@]}" -gt 0 ]; then
+    say "pruned ${#pruned_tags[@]} old release(s): ${pruned_tags[*]}"
+  fi
+}
+
 bootstrap_legacy_live_release() {
   local out_var=$1
   if [ -e "$rsi_dir/current" ] && [ ! -L "$rsi_dir/current" ]; then
@@ -2358,6 +2446,7 @@ main() {
   # records prev_tag symmetrically. Never fatal: the upgrade already succeeded
   # and is audited above.
   record_control_plane_deploy_finished "$version" "self-upgrade $version"
+  prune_old_releases "$version" "$prev_for_state" || warn "post-upgrade release prune failed"
   exit 0
 }
 

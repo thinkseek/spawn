@@ -3401,5 +3401,44 @@ for f in "$repo/scripts/fleet-sync-node.sh" "$repo/scripts/fleet-rollout.sh"; do
     bash -c 'n=$(grep -cE "^\s*curl -fsSL.*--max-time [0-9]+" "$1"); [ "$n" -gt 0 ] && [ "$(grep -cE "^\s*curl -fsSL.*--speed-limit 32768 --speed-time 60" "$1")" -eq "$n" ]' _ "$f"
 done
 
+# (v1) Post-upgrade automatic release pruning retains current/previous/top-3 + recent pre-upgrade-*
+rsi_v1="$scratch/rsi-v1"
+seed_initial_v1 "$rsi_v1" "worker-node"
+export MOCK_RSI_DIR="$rsi_v1"
+rm -f "$MOCK_SYSCTL_STATE"/*
+for tag in v2 v3 v4 v5; do
+  make_release "$rsi_v1" "$tag" "worker-node" "dir"
+  mkdir -p "$rsi_v1/web-extracted/$tag"
+done
+mkdir -p "$rsi_v1/web-extracted/v1"
+make_release "$rsi_v1" "pre-upgrade-20261201T000000Z" "worker-node" "dir"
+make_release "$rsi_v1" "pre-upgrade-20261101T000000Z" "worker-node" "dir"
+# Stamp deterministic mtimes relative to SPAWN_UPGRADE_NOW_EPOCH=2000000000 (2033-05-18 UTC)
+touch -d "@1999990000" "$rsi_v1/releases/v1"
+touch -d "@1999991000" "$rsi_v1/releases/v2"
+touch -d "@1999992000" "$rsi_v1/releases/v3"
+touch -d "@1999993000" "$rsi_v1/releases/v4"
+touch -d "@1999994000" "$rsi_v1/releases/v5"
+touch -d "@1999500000" "$rsi_v1/releases/pre-upgrade-20261201T000000Z" # ~5.8d old -> kept
+touch -d "@1998000000" "$rsi_v1/releases/pre-upgrade-20261101T000000Z" # ~23d old -> pruned
+ln -sfn "releases/v4" "$rsi_v1/current"
+ln -sfn "releases/v3" "$rsi_v1/previous"
+
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=2000000000 \
+  bash "$upgrade_sh" --rsi-dir "$rsi_v1" --role worker-node --db-blind --version v5 \
+  --skip-drain --worker-settle-secs 0 --probe-retries 1 --probe-interval 0 \
+  --units spawn-node.service --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" \
+  >"$scratch/v1.out" 2>&1 || rc=$?
+check "(v1) worker-node v4->v5 upgrade with release pruning exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(v1) current=v5, previous=v4, v3 (top-3), and recent pre-upgrade-* kept; v1, v2, web-extracted/{v1,v2}, old pre-upgrade-* pruned" \
+  bash -c '
+    [ -d "$1/releases/v5" ] && [ -d "$1/releases/v4" ] && [ -d "$1/releases/v3" ] &&
+    [ -d "$1/releases/pre-upgrade-20261201T000000Z" ] &&
+    [ ! -e "$1/releases/v1" ] && [ ! -e "$1/releases/v2" ] &&
+    [ ! -e "$1/web-extracted/v1" ] && [ ! -e "$1/web-extracted/v2" ] &&
+    [ ! -e "$1/releases/pre-upgrade-20261101T000000Z" ]
+  ' _ "$rsi_v1"
+
 echo "test-self-upgrade: $passed passed, $failures failed"
 [ "$failures" -eq 0 ]
