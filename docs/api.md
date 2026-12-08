@@ -434,6 +434,17 @@ compatible and never printing credentials:
     whose message omits synthetic `spawn checkpoint` subjects (carrying
     `Spawn-Task` and `Spawn-Head` trailers), fetches it, and atomically updates
     `refs/heads/main`.
+  - A D6-ledger target (a D6 mission, or a source whose task refs live in the
+    ledger) stays gate-only: before either mode lands anything, one check asks
+    `spawn_task_landing_bound`, and without an accepted gate verdict bound to
+    the project the land is refused once, for both modes, naming the two ways
+    forward as copy-pasteable commands: `spawn mission configure --id <mission>
+    --gate <scenarios dir>` (the integrator then judges and lands the task) and,
+    when the mission has a source, `spawn mission push --source <source>
+    --commit <head_sha> --wait 60` (the owner lands the reviewed head; the commit
+    must be in the source or the checkout it runs from). A task's `head_sha` is
+    not always on the source's `spawn/<agent>`: a D6 task's
+    `refs/spawn/tasks/<id>/head` may exist only in the ledger.
 
 ## External `refs/heads/main` advancement detection (PR #171)
 

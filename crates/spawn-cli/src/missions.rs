@@ -212,7 +212,8 @@ pub(crate) const USAGE: &str = "usage:
   spawn task land <id> [--ff-only | --squash] [--dry-run] [--json]
       (lands the task's preserved ref onto refs/heads/main in the mission bare repository;
        defaults to --ff-only, --squash creates one clean commit without checkpoint history,
-       --dry-run validates without updating refs/heads/main)
+       --dry-run validates without updating refs/heads/main; a D6 ledger's main moves only on an
+       accepted gate verdict, and without one the land is refused naming the next commands)
   spawn task contract <id> [--contract-file <path>] [--cas-dir <dir>]
       (the task's latest contract {task, revision, digest, contract}, written back into the
        context namespace and pinned for the task; with --contract-file its next revision is
@@ -4095,6 +4096,43 @@ fn resolve_land_target<'a>(
     Ok(LandTarget::LocalGit(git_dir))
 }
 
+/// [`resolve_land_target`], refusing a D6 target before anything lands
+/// unless an accepted gate verdict binds the task to its project
+/// (`spawn_task_landing_bound`, what `spawn_ref_land_main` requires): D6's
+/// main stays gate-only, so a reviewed (`accept=review`) task is told the two
+/// ways forward instead of each mode's low-level refusal.
+fn bound_land_target<'a>(
+    store: &spawn_postgres::PostgresStore,
+    ctx: &'a TaskRepoContext,
+    resolved: &ResolvedTaskRefs,
+) -> Result<LandTarget<'a>, String> {
+    let target = resolve_land_target(store, ctx, resolved)?;
+    let LandTarget::D6Ledger { project, .. } = &target else {
+        return Ok(target);
+    };
+    if store
+        .task_landing_bound(project, ctx.task_id)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(target);
+    }
+    let push = ctx.source.as_deref().map_or_else(String::new, |source| {
+        format!(
+            "\n  spawn mission push --source {} --commit {} --wait 60   (land the reviewed head as \
+             the owner, from a checkout holding it)",
+            shell_quote(source),
+            resolved.head_sha
+        )
+    });
+    Err(format!(
+        "cannot land task #{} in D6 ledger: no accepted gate verdict binds it to project {project} \
+         (no accepted gate candidate), and D6's main advances only through one. Next:\n  \
+         spawn mission configure --id {} --gate <scenarios dir>   (gate the mission: the \
+         integrator judges and lands its tasks){push}",
+        ctx.task_id, ctx.mission_id
+    ))
+}
+
 fn open_d6_workspace_for_land(
     store: &std::sync::Arc<spawn_postgres::PostgresStore>,
     ctx: &TaskRepoContext,
@@ -4283,7 +4321,7 @@ fn execute_task_land(
             if args.dry_run {
                 Some(head_sha.clone())
             } else {
-                match resolve_land_target(store, &ctx, &resolved)? {
+                match bound_land_target(store, &ctx, &resolved)? {
                     LandTarget::LocalGit(git_dir) => {
                         run_git_raw(
                             git_dir,
@@ -4314,7 +4352,7 @@ fn execute_task_land(
             if args.dry_run {
                 None
             } else {
-                match resolve_land_target(store, &ctx, &resolved)? {
+                match bound_land_target(store, &ctx, &resolved)? {
                     LandTarget::LocalGit(git_dir) => Some(commit_squash_and_update_main(
                         &ctx, git_dir, &base_sha, &head_sha, &commits, &work, &tree_oid,
                     )?),
@@ -6696,6 +6734,19 @@ mod database_tests {
                 .expect_err("ungated live d6 task land must fail closed");
             assert!(!err.contains("spawn ship"), "{err}");
             assert!(err.contains(expected), "{err}");
+            // P1: one refusal for both modes, naming the two ways forward.
+            for next in [
+                format!(
+                    "spawn mission configure --id {} --gate <scenarios dir>",
+                    f.ctx.mission_id
+                ),
+                format!(
+                    "spawn mission push --source '{}' --commit {} --wait 60",
+                    f.project, f.resolved.head_sha
+                ),
+            ] {
+                assert!(err.contains(&next), "{next}: {err}");
+            }
         }
 
         assert_eq!(f.cas_file_count(), cas_files_before);
