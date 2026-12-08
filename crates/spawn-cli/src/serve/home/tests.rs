@@ -1517,6 +1517,119 @@ fn a_lost_node_pins_no_degraded_on_an_idle_fleet_with_capacity() {
     );
 }
 
+/// Issue #622: a lost intermittent node (a laptop asleep) leaves Home
+/// healthy while an always-on worker is live, work open or not, and its own
+/// card still says it is lost; with every always-on worker lost the cluster
+/// is degraded as before.
+#[test]
+fn a_sleeping_intermittent_node_leaves_home_healthy_while_an_always_on_node_is_live() {
+    let mut laptop = v1_node("mac24");
+    laptop.spec =
+        Some(json!({"v": 1, "labels": ["darwin", "aarch64", "availability:intermittent"]}));
+    laptop.last_beat_ms = Some(1_000_000 - 200_000);
+    let merged = super::super::merge_nodes_with_v1(
+        json!([]),
+        &[v1_node("n252"), laptop],
+        1_000_000,
+        0,
+        spawn_postgres::DEFAULT_NODE_LOST_MS,
+        None,
+    );
+    assert_eq!(merged[0]["always_on"], true, "{merged:#}");
+    assert_eq!(merged[1]["always_on"], false, "{merged:#}");
+    // Open work on the board: no "healthy idle" history rule to lean on.
+    let mut busy = inputs(healthy_supervisor());
+    busy.nodes = Ok(merged);
+    busy.missions = Ok(board());
+    let home = build(&busy);
+    assert!(
+        !home
+            .system_status
+            .reasons
+            .iter()
+            .any(|reason| matches!(reason, HealthReason::NodeOffline { .. })),
+        "{:?}",
+        home.system_status.reasons
+    );
+    let card = serde_json::to_value(&home.cluster).expect("cluster json");
+    let mac = card["nodes"]
+        .as_array()
+        .and_then(|nodes| nodes.iter().find(|node| node["name"] == "mac24"))
+        .expect("the laptop keeps its card");
+    assert_eq!(mac["state"], "lost");
+    assert_eq!(mac["always_on"], false);
+    assert_eq!(card["nodes"][0]["always_on"], true, "the control plane");
+
+    // Only the laptop's loss: with nothing else unhealthy, the tone is healthy.
+    let nodes = json!([
+        {"name": "n252", "state": "live", "heartbeat": {"at_ms": NOW - 1_000}},
+        {"name": "mac24", "state": "lost", "heartbeat": null, "always_on": false},
+    ]);
+    let mut quiet = inputs(healthy_supervisor());
+    quiet.nodes = Ok(nodes);
+    quiet.missions = Ok(board());
+    let cluster = super::fleet::cluster(quiet.nodes.as_ref().ok(), NOW);
+    assert!(super::fleet::node_reasons(&cluster, false).is_empty());
+
+    // Every always-on worker lost: degraded, the laptop named with them.
+    let all_down = json!([
+        {"name": "n252", "state": "lost", "heartbeat": null},
+        {"name": "mac24", "state": "lost", "heartbeat": null, "always_on": false},
+    ]);
+    let mut down = inputs(healthy_supervisor());
+    down.nodes = Ok(all_down);
+    let home = build(&down);
+    assert_eq!(home.system_status.tone, SystemHealthTone::Degraded);
+    assert!(
+        home.system_status
+            .reasons
+            .contains(&HealthReason::NodeOffline {
+                nodes: vec!["mac24".to_string(), "n252".to_string()]
+            }),
+        "{:?}",
+        home.system_status.reasons
+    );
+    // Only an intermittent worker live does not excuse a lost one.
+    let laptop_only = json!([
+        {"name": "n252", "state": "lost", "heartbeat": null},
+        {"name": "mac24", "state": "live", "heartbeat": {"at_ms": NOW - 1_000}, "always_on": false},
+    ]);
+    let cluster = super::fleet::cluster(Some(&laptop_only), NOW);
+    assert_eq!(
+        super::fleet::node_reasons(&cluster, false),
+        [HealthReason::NodeOffline {
+            nodes: vec!["n252".to_string()]
+        }]
+    );
+}
+
+/// The healthy case of issue #622 end to end: work is open (so the
+/// "healthy idle" rule does not apply) and the only node down is an
+/// intermittent one asleep: `/api/home` answers `healthy`. Before the
+/// class, the same reads were `degraded` (`node_offline`).
+#[test]
+fn home_is_healthy_when_only_an_intermittent_node_sleeps_with_work_open() {
+    let mut busy = inputs(healthy_supervisor());
+    busy.nodes = Ok(json!([
+        {"name": "orb", "state": "live", "heartbeat": {"at_ms": NOW - 1_000}},
+        {"name": "desktop", "state": "lost", "heartbeat": null, "always_on": false},
+    ]));
+    busy.home_facts = Some(Ok(json!({"open_tasks": 1, "remote_residents": []})));
+    let home = build(&busy);
+    assert_eq!(
+        home.system_status.tone,
+        SystemHealthTone::Healthy,
+        "{:?}",
+        home.system_status.reasons
+    );
+    // The same reads with the desktop always on: an outage.
+    busy.nodes = Ok(json!([
+        {"name": "orb", "state": "live", "heartbeat": {"at_ms": NOW - 1_000}},
+        {"name": "desktop", "state": "lost", "heartbeat": null},
+    ]));
+    assert_eq!(build(&busy).system_status.tone, SystemHealthTone::Degraded);
+}
+
 // ---------------------------------------------------------------------------
 // Stale duplicate escalation folding and task-scoped alert navigation
 // (2026-12-06 fleet cleanliness pass)

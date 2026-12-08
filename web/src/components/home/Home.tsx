@@ -36,6 +36,7 @@ import {
   doingText,
   gib,
   homeAgentName,
+  nodeAvailability,
   reasonTone,
   reasonWords,
   supervisorBadge,
@@ -107,7 +108,12 @@ function compactHeartbeatAge(ms: number | null, now: number, locale: Locale): st
   return tr(locale, `${day}天前`, `${day}d ago`);
 }
 
-function nodeStateTone(state: HomeNodeSummary["state"]): { dot: string; labelZh: string; labelEn: string; text: string } {
+function nodeStateTone(node: HomeNodeSummary): { dot: string; labelZh: string; labelEn: string; text: string } {
+  const { state } = node;
+  if (state === "lost" && nodeAvailability(node).kind === "intermittent") {
+    // A machine that sleeps (issue #622): said as it is, never as an outage.
+    return { dot: "bg-faint-foreground", labelZh: "离线/休眠", labelEn: "Offline / asleep", text: "text-muted-foreground" };
+  }
   if (state === "live") {
     return { dot: "bg-ok-mark", labelZh: "在线", labelEn: "Live", text: "text-success" };
   }
@@ -431,6 +437,11 @@ export function ClusterNodesStrip({
     (cachedHardware?.nodes ?? []).map((entry) => [entry.name, entry]),
   );
   const liveCount = cluster.nodes.filter((node) => node.state === "live").length;
+  // An intermittent node asleep is expected (issue #622): the count still
+  // says it is not live, the badge does not warn for it.
+  const allWell = cluster.nodes.every(
+    (node) => node.state === "live" || (node.state === "lost" && nodeAvailability(node).kind === "intermittent"),
+  );
 
   return (
     <HomeCard
@@ -438,7 +449,7 @@ export function ClusterNodesStrip({
       title={tr(locale, "节点实时矩阵", "Cluster Nodes")}
       meta={
         <div className="flex items-center gap-2">
-          <Badge tone={liveCount === cluster.nodes.length ? "success" : "warning"}>
+          <Badge tone={allWell ? "success" : "warning"}>
             {tr(locale, `${liveCount}/${cluster.nodes.length} 在线`, `${liveCount}/${cluster.nodes.length} live`)}
           </Badge>
           <Button
@@ -454,7 +465,7 @@ export function ClusterNodesStrip({
     >
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {cluster.nodes.map((node) => {
-          const tone = nodeStateTone(node.state);
+          const tone = nodeStateTone(node);
           const hw = hwByName.get(node.name) ?? null;
           return (
             <button
@@ -479,7 +490,9 @@ export function ClusterNodesStrip({
                 <span className="shrink-0 rounded-chip bg-surface px-1.5 py-px text-micro text-muted-foreground shadow-hairline">
                   {node.kind === "control_plane"
                     ? tr(locale, "控制面", "Control")
-                    : tr(locale, "节点", "Worker")}
+                    : nodeAvailability(node).kind === "intermittent"
+                      ? tr(locale, "间歇节点", "Intermittent")
+                      : tr(locale, "节点", "Worker")}
                 </span>
               </div>
               <div className="tnum flex items-center justify-between gap-2 text-micro">

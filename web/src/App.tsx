@@ -1,5 +1,5 @@
 import { ShieldAlert, WifiOff } from "lucide-react";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import {
   bindCurrentDeviceCookie,
@@ -62,6 +62,7 @@ import { useHomePoll } from "./homeResource";
 import { registerDataWarmers, registerRouteLoaders, scheduleIdlePrefetch, shouldSkipIdlePrefetch } from "./routePrefetch";
 import { peekGlobalAgents, warmGlobalAgents } from "./agentRuntimeApi";
 import { updateSseLinkState } from "./linkHealth";
+import { transportHealth, type LiveStatus } from "./stream";
 import { Loading, Skeleton } from "./components/ui/skeleton";
 import { useStableCallback } from "./hooks/useStableCallback";
 
@@ -607,6 +608,16 @@ export default function App() {
   );
 }
 
+/** Re-render on each status of the page's live stream (stream.ts). */
+function subscribeLiveStatus(onChange: () => void): () => void {
+  const unsubscribe = live.subscribe((signal) => {
+    if (signal.kind === "status") onChange();
+  });
+  return () => void unsubscribe();
+}
+
+const liveStatus = (): LiveStatus => live.status;
+
 function DashboardShell({
   hasStoredToken,
   signingOut,
@@ -639,6 +650,8 @@ function DashboardShell({
         }
         if (sseState === "live") {
           updateSseLinkState("connected", null);
+        } else if (sseState === "probing") {
+          updateSseLinkState("probing", null);
         } else if (sseState === "retrying") {
           updateSseLinkState("reconnecting", sseError);
         } else {
@@ -873,6 +886,10 @@ function DashboardShell({
   // One name per agent (design §4.5), unique across the board.
   const pollNames = useMemo(() => agentNames(fleetPoll.data?.agents ?? [], context), [fleetPoll.data, context]);
   // The badge: what Home's queue asks the owner to act on, the server's count.
+  // The sidebar's "server unreachable" is the live stream's alone (issue
+  // #622): a board whose read fails says so where it is drawn.
+  const streamStatus = useSyncExternalStore(subscribeLiveStatus, liveStatus, liveStatus);
+  const transport = useMemo(() => transportHealth(streamStatus), [streamStatus]);
   const humanCount = useMemo(
     () => ({
       count: home.data?.action_required.act_count ?? 0,
@@ -992,7 +1009,7 @@ function DashboardShell({
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-app-shell text-label text-foreground md:flex-row">
       <MobileNav
         view={view}
-        error={overview.error}
+        transport={transport}
         attention={humanCount}
         onNavigate={setView}
         onOpenMaster={openMaster}
@@ -1002,7 +1019,7 @@ function DashboardShell({
       />
       <Sidebar
         view={view}
-        error={overview.error}
+        transport={transport}
         attention={humanCount}
         onNavigate={setView}
         onOpenMaster={openMaster}

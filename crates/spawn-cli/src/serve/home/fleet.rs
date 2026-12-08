@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::missions::{Task, mission_name};
 use super::{CONTROL_PLANE, HealthReason, SupervisorDownCause, int, items, text};
+use crate::nodes::availability::NodeAvailability;
 use crate::supervise::{Placement, SUPERVISOR_SESSION};
 
 // ---------------------------------------------------------------------------
@@ -438,6 +439,22 @@ pub(in crate::serve) struct HomeNodeSummary {
     pub(in crate::serve) kind: NodeKind,
     pub(in crate::serve) state: NodeState,
     pub(in crate::serve) last_seen_ms: Option<i64>,
+    /// Issue #622: whether its loss is an outage
+    /// ([`crate::nodes::availability`]); the control plane always is.
+    #[serde(rename = "always_on", serialize_with = "serialize_always_on")]
+    pub(in crate::serve) availability: NodeAvailability,
+}
+
+/// [`HomeNodeSummary::availability`] as the API says it (`always_on`).
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `serialize_with` passes the field by reference"
+)]
+fn serialize_always_on<S: serde::Serializer>(
+    availability: &NodeAvailability,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(availability.always_on())
 }
 
 /// How the control plane and its workers are laid out.
@@ -511,6 +528,7 @@ fn worker(node: &Value) -> Option<HomeNodeSummary> {
         kind: NodeKind::Worker,
         state,
         last_seen_ms,
+        availability: NodeAvailability::of_node(node),
     })
 }
 
@@ -522,6 +540,7 @@ pub(in crate::serve) fn cluster(nodes: Option<&Value>, now: i64) -> ClusterNodes
         // It answers this read.
         state: NodeState::Live,
         last_seen_ms: Some(now),
+        availability: NodeAvailability::AlwaysOn,
     };
     let Some(nodes) = nodes else {
         return ClusterNodesSummary {
@@ -564,20 +583,36 @@ pub(in crate::serve) fn cluster(nodes: Option<&Value>, now: i64) -> ClusterNodes
 /// the cluster has capacity, so it pins no `degraded`. A lost worker still
 /// says so whenever work is open (it may be what the work waits on) or no
 /// worker is live (the cluster has lost its capacity).
+///
+/// Intermittent nodes (issue #622): a lost intermittent worker (a laptop
+/// asleep) is no outage while an always-on worker is live, work open or
+/// not; its own card still says it is lost. With no always-on worker live
+/// it counts like any other.
 pub(in crate::serve) fn node_reasons(
     cluster: &ClusterNodesSummary,
     idle: bool,
 ) -> Vec<HealthReason> {
-    let named = |state: NodeState| -> Vec<String> {
+    let workers = || {
         cluster
             .nodes
             .iter()
-            .filter(|node| node.kind == NodeKind::Worker && node.state == state)
+            .filter(|node| node.kind == NodeKind::Worker)
+    };
+    let named = |state: NodeState| -> Vec<String> {
+        workers()
+            .filter(|node| node.state == state)
             .map(|node| node.name.clone())
             .collect()
     };
+    let always_on_live = workers().any(|node| {
+        node.state == NodeState::Live && node.availability == NodeAvailability::AlwaysOn
+    });
     let mut reasons = Vec::new();
-    let lost = named(NodeState::Lost);
+    let lost: Vec<String> = workers()
+        .filter(|node| node.state == NodeState::Lost)
+        .filter(|node| !always_on_live || node.availability == NodeAvailability::AlwaysOn)
+        .map(|node| node.name.clone())
+        .collect();
     // Idle with a live worker: a lost one is history (nothing waits on it).
     let history = idle && !named(NodeState::Live).is_empty();
     if !lost.is_empty() && !history {

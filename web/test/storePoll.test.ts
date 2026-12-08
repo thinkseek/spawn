@@ -452,6 +452,7 @@ const {
   useStorePoll,
   useStoreResetCount,
   nextCheckedAt,
+  nextFreshness,
   resolveSseIntervalMs,
   pollStoreKey,
   LIVE_STRETCH,
@@ -2220,4 +2221,25 @@ test("R4 R3-3: real ScorecardView clears mission 42 on the FIRST post-reset comm
     await miniSettle();
     appStore.resume();
   }
+});
+
+test("nextFreshness (issue #622): one read's freshness, apart from the stream, stable across 304 ticks", () => {
+  const read = { hasData: false, dataChanged: false, error: null as string | null, updatedAt: null as number | null };
+  const pending = nextFreshness(null, read);
+  assert.deepEqual(pending, { kind: "pending" });
+  assert.equal(nextFreshness(pending, read), pending, "the same object while nothing changed");
+  const seeded = nextFreshness(pending, { ...read, hasData: true });
+  assert.deepEqual(seeded, { kind: "stale_cached", lastConfirmedAtMs: null });
+  const fresh = nextFreshness(seeded, { ...read, hasData: true, dataChanged: true, updatedAt: 1_000 });
+  assert.deepEqual(fresh, { kind: "live_fresh", confirmedAtMs: 1_000 });
+  // A "not modified" answer moves updatedAt, not the freshness object.
+  assert.equal(nextFreshness(fresh, { ...read, hasData: true, updatedAt: 2_000 }), fresh);
+  const changed = nextFreshness(fresh, { ...read, hasData: true, dataChanged: true, updatedAt: 3_000 });
+  assert.deepEqual(changed, { kind: "live_fresh", confirmedAtMs: 3_000 });
+  // /api/features answers 500: this read failed, the confirmed copy stays.
+  const failed = nextFreshness(changed, { ...read, hasData: true, error: "HTTP 500", updatedAt: 3_000 });
+  assert.deepEqual(failed, { kind: "subscription_failed", reason: "HTTP 500", lastConfirmedAtMs: 3_000 });
+  assert.equal(nextFreshness(failed, { ...read, hasData: true, error: "HTTP 500", updatedAt: 3_000 }), failed);
+  const neverRead = nextFreshness(null, { ...read, error: "HTTP 500" });
+  assert.deepEqual(neverRead, { kind: "subscription_failed", reason: "HTTP 500", lastConfirmedAtMs: null });
 });

@@ -441,9 +441,15 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
           </Suspense>
         </RouteErrorBoundary>
       ) : !data ? (
-        <div className="grid flex-1 place-items-center text-label text-muted-foreground">
-          {poll.error
-            ? tr(locale, `无法读取能力地图：${poll.error}`, `The feature map could not be read: ${poll.error}`)
+        <div role="status" className="grid flex-1 place-items-center text-label text-muted-foreground">
+          {/* This board's own read failure (issue #622): said here, never as
+              the server out of reach. */}
+          {poll.freshness?.kind === "subscription_failed"
+            ? tr(
+                locale,
+                `无法读取能力地图：${poll.freshness.reason}`,
+                `The feature map could not be read: ${poll.freshness.reason}`,
+              )
             : tr(locale, "正在读取能力地图…", "Reading the map…")}
         </div>
       ) : !mission || !tree || !activeSpine ? (

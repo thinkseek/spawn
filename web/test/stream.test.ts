@@ -8,6 +8,8 @@ import {
   STALE_MS,
   recordType,
   LiveStream,
+  PROBE_GRACE_MS,
+  PROBE_URL,
   SseParser,
   UNAUTHORIZED_RETRY_MS,
   backoffMs,
@@ -15,6 +17,8 @@ import {
   streamHeaders,
   streamUrl,
   topicsOf,
+  transportHealth,
+  transportUp,
 } from "../src/stream.ts";
 
 test("the parser follows the event-stream rules: fields, comments, ids, retry", () => {
@@ -445,22 +449,80 @@ test("a server that never sends its headers is a quiet stream, dropped and made 
   assert.equal(calls, 1);
 });
 
-test("a page shown again makes a stale stream again at once, with no pause", async () => {
+test("a page shown again probes a stale stream first: kept when the server answers, made again at once when not", async () => {
+  for (const probeAnswers of [true, false]) {
+    const time = clock();
+    const urls: string[] = [];
+    let listener: (() => void) | null = null;
+    const page = { visibilityState: "visible", addEventListener: (_: string, fn: () => void) => void (listener = fn) };
+    const stream = new LiveStream(
+      deps(
+        {
+          fetch: async (url) => {
+            urls.push(url);
+            if (url === PROBE_URL) {
+              if (!probeAnswers) throw new TypeError("Failed to fetch");
+              return response(200, ["{}"]);
+            }
+            return response(200, ['event: ready\ndata: {"latest_event_id":1,"replayed":0}\n\n', "id: 2\nevent: tool.started\ndata: {}\n\n"], true);
+          },
+          document: page,
+          // Shared tabs: a hidden tab keeps its stream (only a lone one closes it).
+          channel: channels(),
+          locks: lock(),
+        },
+        time,
+      ),
+    );
+    const states: string[] = [];
+    stream.subscribe((signal) => signal.kind === "status" && states.push(signal.status.state));
+    stream.start();
+    await tick();
+    await tick();
+    assert.equal(stream.status.state, "live");
+    // A sleeping laptop: the clock jumps past the keepalive before any timer runs.
+    time.jump(STALE_MS + 1);
+    listener!();
+    await tick();
+    await tick();
+    await tick();
+    assert.equal(urls[1], PROBE_URL, "one light probe before anything else");
+    assert.ok(states.includes("probing"));
+    if (probeAnswers) {
+      assert.deepEqual(urls, ["/api/stream", PROBE_URL], "the stream is kept: no reconnect, no replay");
+      assert.equal(stream.status.state, "live");
+      assert.equal(stream.lastEventId, 2, "the cursor is kept");
+      // Kept with one keepalive's grace: still silent after it, it is dropped.
+      time.advance(PROBE_GRACE_MS - 1);
+      await tick();
+      assert.equal(stream.status.state, "live");
+      time.advance(1);
+      await tick();
+      await tick();
+      assert.equal(stream.status.state, "retrying", "a silent kept stream is still dropped");
+      assert.match(stream.status.error ?? "", /quiet/);
+    } else {
+      assert.deepEqual(urls, ["/api/stream", PROBE_URL, "/api/stream?after=2"], "made again at once, from the cursor");
+      assert.equal(stream.status.state, "live");
+    }
+    stream.stop();
+  }
+});
+
+test("a browser offline is probed, never taken: a stream the server still answers is kept with its cursor", async () => {
   const time = clock();
-  let calls = 0;
-  let listener: (() => void) | null = null;
-  const page = { visibilityState: "visible", addEventListener: (_: string, fn: () => void) => void (listener = fn) };
+  const urls: string[] = [];
+  const window: Record<string, () => void> = {};
+  let probeOk = true;
   const stream = new LiveStream(
     deps(
       {
-        fetch: async () => {
-          calls += 1;
-          return response(200, ['event: ready\ndata: {"latest_event_id":1,"replayed":0}\n\n'], true);
+        fetch: async (url) => {
+          urls.push(url);
+          if (url === PROBE_URL) return probeOk ? response(200, ["{}"]) : response(503, []);
+          return response(200, ['event: ready\ndata: {"latest_event_id":5,"replayed":0}\n\n'], true);
         },
-        document: page,
-        // Shared tabs: a hidden tab keeps its stream (only a lone one closes it).
-        channel: channels(),
-        locks: lock(),
+        online: { addEventListener: (type, fn) => void (window[type] = fn) },
       },
       time,
     ),
@@ -469,13 +531,77 @@ test("a page shown again makes a stale stream again at once, with no pause", asy
   await tick();
   await tick();
   assert.equal(stream.status.state, "live");
-  // A sleeping laptop: the clock jumps past the keepalive before any timer runs.
-  time.jump(STALE_MS + 1);
-  listener!();
+  // A loopback page: the OS says offline, the server still answers.
+  window.offline!();
+  assert.equal(stream.status.state, "probing");
+  assert.deepEqual(transportHealth(stream.status), { kind: "probing" });
   await tick();
   await tick();
-  assert.equal(calls, 2, "made again at once");
+  assert.deepEqual(urls, ["/api/stream", PROBE_URL]);
   assert.equal(stream.status.state, "live");
+  assert.equal(stream.lastEventId, 5);
+  // Truly gone: the probe fails, and only then is the stream made again.
+  probeOk = false;
+  window.offline!();
+  for (let i = 0; i < 6; i += 1) await tick();
+  assert.deepEqual(urls, ["/api/stream", PROBE_URL, PROBE_URL, "/api/stream?after=5"]);
+  stream.stop();
+});
+
+test("a stale watch that fires long after it was due (the machine slept) probes before dropping", async () => {
+  const time = clock();
+  const urls: string[] = [];
+  const stream = new LiveStream(
+    deps(
+      {
+        fetch: async (url) => {
+          urls.push(url);
+          if (url === PROBE_URL) return response(200, ["{}"]);
+          return response(200, ['event: ready\ndata: {"latest_event_id":1,"replayed":0}\n\n'], true);
+        },
+      },
+      time,
+    ),
+  );
+  stream.start();
+  await tick();
+  await tick();
+  time.jump(3 * STALE_MS);
+  time.advance(0);
+  await tick();
+  await tick();
+  assert.deepEqual(urls, ["/api/stream", PROBE_URL], "probed, not dropped");
+  assert.equal(stream.status.state, "live");
+  // Watched again from the probe: kept through the grace, dropped after it.
+  time.advance(PROBE_GRACE_MS - 1);
+  await tick();
+  assert.equal(stream.status.state, "live");
+  assert.deepEqual(urls, ["/api/stream", PROBE_URL]);
+  time.advance(1);
+  await tick();
+  await tick();
+  assert.equal(stream.status.state, "retrying");
+  stream.stop();
+});
+
+test("transport health is the stream's status as one closed kind", () => {
+  const base = { retry_at_ms: null, attempt: 0, error: null, leader: true, last_event_id: null };
+  assert.deepEqual(transportHealth({ ...base, state: "live" }), { kind: "connected" });
+  assert.deepEqual(transportHealth({ ...base, state: "probing" }), { kind: "probing" });
+  assert.deepEqual(transportHealth({ ...base, state: "unauthorized" }), { kind: "auth_blocked" });
+  for (const state of ["idle", "paused", "connecting"] as const) {
+    assert.deepEqual(transportHealth({ ...base, state }), { kind: "connecting" });
+  }
+  assert.deepEqual(transportHealth({ ...base, state: "retrying", attempt: 3, retry_at_ms: 9_000, error: "HTTP 503" }), {
+    kind: "backoff_reconnecting",
+    attempt: 3,
+    nextRetryAtMs: 9_000,
+    reason: "HTTP 503",
+  });
+  assert.equal(transportUp({ kind: "connected" }), true);
+  assert.equal(transportUp({ kind: "probing" }), true);
+  assert.equal(transportUp({ kind: "connecting" }), false);
+  assert.equal(transportUp({ kind: "auth_blocked" }), false);
 });
 
 test("tabs that cannot share a stream close it while hidden and resume from the cursor", async () => {

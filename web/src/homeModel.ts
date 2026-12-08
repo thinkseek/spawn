@@ -57,11 +57,24 @@ export interface HomeSystemStatus {
 export type NodeKind = "control_plane" | "worker";
 export type NodeState = "live" | "degraded" | "lost";
 
+/** Whether a node's loss is an outage (issue #622): a server is always on;
+ * a machine that sleeps (a laptop, a workstation) is intermittent, and its
+ * loss leaves the cluster healthy while an always-on worker is live. */
+export type NodeAvailabilityClass = { readonly kind: "always_on" } | { readonly kind: "intermittent" };
+
 export interface HomeNodeSummary {
   name: string;
   kind: NodeKind;
   state: NodeState;
   last_seen_ms: number | null;
+  /** As the server says it; read it as [`nodeAvailability`]. An answer from
+   * before the class has none, and every node in it was always on. */
+  always_on: boolean;
+}
+
+/** A node's availability class, from the server's `always_on`. */
+export function nodeAvailability(node: Pick<HomeNodeSummary, "always_on">): NodeAvailabilityClass {
+  return node.always_on ? { kind: "always_on" } : { kind: "intermittent" };
 }
 
 export type ClusterTopology =
@@ -496,6 +509,7 @@ function cluster(value: unknown): ClusterNodesSummary {
         kind: oneOf(node.kind, ["control_plane", "worker"] as const, `${path}.kind`),
         state: oneOf(node.state, ["live", "degraded", "lost"] as const, `${path}.state`),
         last_seen_ms: optNum(node.last_seen_ms, `${path}.last_seen_ms`),
+        always_on: node.always_on === undefined ? true : bool(node.always_on, `${path}.always_on`),
       };
     }),
   };

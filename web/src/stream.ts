@@ -20,6 +20,16 @@
 //   [`STALE_MS`] (the server's keepalive is every 15 s) is dropped and made
 //   again. A page that shows again, or a network that comes back, connects
 //   at once instead of waiting out its pause.
+// - Probe-Before-Reconnect (issue #622): a page shown again, a network
+//   back, a browser `offline` (often false on loopback and on waking from
+//   sleep) or a stale timer that fired late (the machine slept) never
+//   drops an open stream on its own say: the stream is first probed with
+//   one light read ([`PROBE_URL`]). Only a probe that fails (or a 401)
+//   makes the stream again; one that answers keeps the stream and its
+//   cursor, and gives it [`PROBE_GRACE_MS`] to send its next keepalive.
+// - Transport health ([`TransportHealth`], [`transportHealth`]) is this
+//   module's alone: whether one board's read failed is that read's
+//   (storePoll.ts `ResourceFreshness`), never the stream's.
 // - Tabs share one stream: the tab holding the Web Lock [`LOCK_NAME`] is
 //   the leader, reads the stream and forwards every signal to the others
 //   over the `BroadcastChannel` [`CHANNEL_NAME`]; when it closes, the next
@@ -42,6 +52,17 @@ export const BACKOFF_MAX_MS = 30_000;
 export const STALE_MS = 40_000;
 /** A 401 or 403 is not worth trying every second: the token is wrong. */
 export const UNAUTHORIZED_RETRY_MS = 60_000;
+/** The light read that says whether the server answers this page
+ * (crates/spawn-cli/src/serve: no database read past its token check). */
+export const PROBE_URL = "/api/auth/session";
+/** A stream quiet longer than this (one keepalive and some) is probed when
+ * the page shows again or the network comes back. */
+export const PROBE_QUIET_MS = 20_000;
+/** A probe with no answer by then has failed. */
+export const PROBE_TIMEOUT_MS = 5_000;
+/** After a probe that answers, the stream has this long to send a byte
+ * (a keepalive is every 15 s) before it is taken for dead. */
+export const PROBE_GRACE_MS = 20_000;
 
 /** One dispatched frame of an event stream. */
 export interface SseFrame {
@@ -155,6 +176,8 @@ export type LiveState =
   | "paused"
   | "connecting"
   | "live"
+  /** Live, and being checked with one light read before any reconnect. */
+  | "probing"
   | "retrying"
   | "unauthorized";
 
@@ -162,11 +185,55 @@ export interface LiveStatus {
   state: LiveState;
   /** When the next attempt is made, while retrying. */
   retry_at_ms: number | null;
+  /** Failed attempts since the stream was last live (0 when live). */
+  attempt: number;
   /** Why the last attempt failed, if it did. */
   error: string | null;
   /** This tab reads the stream itself (false: another tab shares it). */
   leader: boolean;
   last_event_id: number | null;
+}
+
+/** The transport's health, as the shell shows it (issue #622). */
+export type TransportHealth =
+  /** Not live yet, with no failure to say: starting, or closed while hidden. */
+  | { readonly kind: "connecting" }
+  | { readonly kind: "connected" }
+  | { readonly kind: "probing" }
+  | {
+      readonly kind: "backoff_reconnecting";
+      readonly attempt: number;
+      readonly nextRetryAtMs: number | null;
+      readonly reason: string | null;
+    }
+  | { readonly kind: "auth_blocked" };
+
+/** A stream status as its transport health. */
+export function transportHealth(status: LiveStatus): TransportHealth {
+  switch (status.state) {
+    case "live":
+      return { kind: "connected" };
+    case "probing":
+      return { kind: "probing" };
+    case "retrying":
+      return {
+        kind: "backoff_reconnecting",
+        attempt: status.attempt,
+        nextRetryAtMs: status.retry_at_ms,
+        reason: status.error,
+      };
+    case "unauthorized":
+      return { kind: "auth_blocked" };
+    case "idle":
+    case "paused":
+    case "connecting":
+      return { kind: "connecting" };
+  }
+}
+
+/** Whether signals flow: connected, or connected and being probed. */
+export function transportUp(health: TransportHealth): boolean {
+  return health.kind === "connected" || health.kind === "probing";
 }
 
 /** The pause before attempt `attempt` (0 first): `min` doubling to `max`,
@@ -663,8 +730,8 @@ export interface LiveDeps {
   channel?: (() => ChannelLike | null) | null;
   locks?: LocksLike | null;
   document?: VisibilityLike | null;
-  /** Where `online` is heard (the window). */
-  online?: { addEventListener(type: "online", listener: () => void): void } | null;
+  /** Where `online` and `offline` are heard (the window). */
+  online?: { addEventListener(type: "online" | "offline", listener: () => void): void } | null;
   now?: () => number;
   random?: () => number;
   setTimer?: (callback: () => void, ms: number) => unknown;
@@ -691,6 +758,8 @@ export class LiveStream {
   private staleTimer: unknown = null;
   private abort: AbortController | null = null;
   private lastByteAt = 0;
+  /** Chunks read from any stream: a probe asks whether one came meanwhile. */
+  private chunksRead = 0;
   /** Tabs do not share this stream: it is closed while the tab is hidden. */
   private solo = false;
   private paused = false;
@@ -699,7 +768,16 @@ export class LiveStream {
   private releaseLock: (() => void) | null = null;
   /** The stream being ended is made again at once, without a pause. */
   private reconnectNow = false;
-  private current: LiveStatus = { state: "idle", retry_at_ms: null, error: null, leader: false, last_event_id: null };
+  /** The probe in flight (Probe-Before-Reconnect), if any. */
+  private probeAbort: AbortController | null = null;
+  private current: LiveStatus = {
+    state: "idle",
+    retry_at_ms: null,
+    attempt: 0,
+    error: null,
+    leader: false,
+    last_event_id: null,
+  };
 
   constructor(deps: LiveDeps) {
     this.deps = {
@@ -766,6 +844,9 @@ export class LiveStream {
       else if (this.solo) this.pause();
     });
     this.deps.online?.addEventListener("online", () => this.wake());
+    // The browser's word that the network is gone is checked, never taken:
+    // an open stream is probed and kept when the server still answers.
+    this.deps.online?.addEventListener("offline", () => this.check(true));
     const locks = this.channel ? this.deps.locks : null;
     if (!locks) {
       this.solo = true;
@@ -789,6 +870,7 @@ export class LiveStream {
     this.reconnectNow = false;
     this.attempt = 0;
     this.clear();
+    this.probeAbort?.abort();
     this.abort?.abort();
     const stepDown = !this.solo && this.leader;
     if (stepDown) this.leader = false;
@@ -836,16 +918,65 @@ export class LiveStream {
     if (this.solo && this.hidden()) return;
     this.paused = false;
     if (this.abort !== null) {
-      if (this.deps.now() - this.lastByteAt > STALE_MS) {
-        // Ended now and made again by its own connect, with no pause.
-        this.reconnectNow = true;
-        this.abort.abort();
-      }
+      this.check(false);
       return;
     }
     this.clear();
     this.attempt = 0;
     void this.connect();
+  }
+
+  /** Probe-Before-Reconnect: an open stream quiet past [`PROBE_QUIET_MS`]
+   * (or any open one, `always`) is checked with one light read; only a
+   * failed check makes it again. A follower asks the leader to wake. */
+  private check(always: boolean): void {
+    if (!this.started || this.stopped) return;
+    if (!this.leader) {
+      if (!always) this.post({ type: "wake" });
+      return;
+    }
+    const controller = this.abort;
+    if (controller === null) return;
+    if (!always && this.deps.now() - this.lastByteAt < PROBE_QUIET_MS) return;
+    void this.probe(controller);
+  }
+
+  private async probe(stream: AbortController): Promise<void> {
+    if (this.probeAbort !== null) return;
+    const probe = new AbortController();
+    this.probeAbort = probe;
+    const chunksBefore = this.chunksRead;
+    if (this.current.state === "live") this.setStatus({ state: "probing" });
+    const timer = this.deps.setTimer(() => probe.abort(), PROBE_TIMEOUT_MS);
+    let answered = false;
+    try {
+      const response = await this.deps.fetch(PROBE_URL, {
+        headers: this.deps.headers(),
+        signal: probe.signal,
+        cache: "no-store",
+      });
+      answered = response.ok;
+      void response.body?.getReader().cancel().catch(() => undefined);
+    } catch {
+      answered = false;
+    } finally {
+      this.deps.clearTimer(timer);
+      this.probeAbort = null;
+    }
+    // The stream ended (or was replaced) meanwhile: its own connect decides.
+    if (this.abort !== stream || this.stopped) return;
+    // A byte since the probe began proves the stream itself.
+    const heard = this.chunksRead !== chunksBefore;
+    if (answered || heard) {
+      // Kept, with (unless it spoke meanwhile) one keepalive's grace before
+      // the stale watch, armed again here, drops it.
+      if (!heard) this.lastByteAt = Math.max(this.lastByteAt, this.deps.now() - STALE_MS + PROBE_GRACE_MS);
+      this.watchStale(stream);
+      if (this.current.state === "probing") this.setStatus({ state: "live" });
+      return;
+    }
+    this.reconnectNow = true;
+    stream.abort();
   }
 
   /** Close the stream while the tab is hidden (tabs not sharing one); the
@@ -934,6 +1065,7 @@ export class LiveStream {
     this.setStatus({
       state: unauthorized ? "unauthorized" : "retrying",
       retry_at_ms: this.deps.now() + wait,
+      attempt: this.attempt,
       error,
     });
     this.timer = this.deps.setTimer(() => {
@@ -944,11 +1076,24 @@ export class LiveStream {
 
   private watchStale(controller: AbortController): void {
     if (this.staleTimer !== null) this.deps.clearTimer(this.staleTimer);
+    // Due when the last byte turns [`STALE_MS`] old.
+    const wait = Math.max(0, STALE_MS - (this.deps.now() - this.lastByteAt));
+    const dueAt = this.deps.now() + wait;
     this.staleTimer = this.deps.setTimer(() => {
       this.staleTimer = null;
-      if (this.abort === controller && this.deps.now() - this.lastByteAt >= STALE_MS) controller.abort();
-      else if (this.abort === controller) this.watchStale(controller);
-    }, STALE_MS);
+      if (this.abort !== controller) return;
+      const now = this.deps.now();
+      if (now - this.lastByteAt < STALE_MS) {
+        this.watchStale(controller);
+      } else if (now - dueAt >= STALE_MS) {
+        // The timer fired long after it was due: the machine slept, and the
+        // silence says nothing of the stream. Probe it; the probe arms the
+        // watch again or makes the stream again.
+        void this.probe(controller);
+      } else {
+        controller.abort();
+      }
+    }, wait);
   }
 
   private async connect(): Promise<void> {
@@ -1009,6 +1154,7 @@ export class LiveStream {
       const { done, value } = await reader.read();
       if (done) return "the stream ended";
       this.lastByteAt = this.deps.now();
+      this.chunksRead += 1;
       for (const frame of parser.feed(decoder.decode(value, { stream: true }))) {
         if (frame.retry !== null) this.retryFloor = frame.retry;
         const { signal, cursor } = frameSignal(frame, this.cursor);
@@ -1016,7 +1162,7 @@ export class LiveStream {
         if (!signal) continue;
         if (signal.kind === "ready") {
           this.attempt = 0;
-          this.setStatus({ state: "live", retry_at_ms: null, error: null });
+          this.setStatus({ state: "live", retry_at_ms: null, attempt: 0, error: null });
         }
         this.send(signal);
         if (signal.kind === "event" && this.current.last_event_id !== this.cursor) {

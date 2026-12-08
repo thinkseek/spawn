@@ -8,7 +8,9 @@
 
 import { tr, type Locale } from "./i18n.ts";
 
-export type SseLinkState = "connected" | "connecting" | "reconnecting" | "offline";
+/** The live stream's state as the shell shows it; `probing` is connected,
+ * and being checked before any reconnect (stream.ts, issue #622). */
+export type SseLinkState = "connected" | "probing" | "connecting" | "reconnecting" | "offline";
 export type LinkTone = "live" | "slow" | "reconnecting" | "offline";
 
 /** HTTP read latency threshold (ms) counting toward slow-read telemetry. */
@@ -88,9 +90,30 @@ function commit(next: LinkHealthSnapshot): void {
   }
 }
 
-/** Pure derivation of overall transport health tone from the current snapshot. */
+/** Whether the live stream carries signals now (connected, or probed). */
+export function sseUp(state: SseLinkState): boolean {
+  return state === "connected" || state === "probing";
+}
+
+/** What one board's failed read says (issue #622): `auth` a token to give,
+ * `read` that board's read alone failed while the live stream is up (the
+ * server is reached), `disconnected` the stream is down too. */
+export type PollFailure = "auth" | "read" | "disconnected";
+
+/** A board's failed read (its `error`) by the live stream's state. */
+export function pollFailure(error: string, sseState: SseLinkState): PollFailure {
+  if (sanitizeLinkError(error) === "HTTP 401") return "auth";
+  return sseUp(sseState) ? "read" : "disconnected";
+}
+
+/** Pure derivation of overall transport health tone from the current
+ * snapshot. While the live stream is up the server is reached: neither the
+ * browser's `offline` (often false on loopback and on waking) nor failed
+ * board reads (one read's failure, issue #622) make the link offline; the
+ * reads that fail only make it slow. */
 export function deriveLinkTone(snap: LinkHealthSnapshot): LinkTone {
-  if (!snap.browserOnline || snap.sseState === "offline" || snap.consecutiveFailures >= 3) {
+  const up = sseUp(snap.sseState);
+  if (!up && (!snap.browserOnline || snap.sseState === "offline" || snap.consecutiveFailures >= 3)) {
     return "offline";
   }
   if (snap.sseState === "reconnecting" || snap.sseState === "connecting") {
@@ -226,13 +249,14 @@ export function updateSseLinkState(
   });
 }
 
-/** Update browser online/offline state from navigator events. */
+/** Update browser online/offline state from navigator events. The live
+ * stream's state is the stream's to say: an `offline` the stream's probe
+ * disproves leaves it connected ([`deriveLinkTone`]). */
 export function setBrowserOnline(online: boolean): void {
   if (snapshot.browserOnline === online) return;
   commit({
     ...snapshot,
     browserOnline: online,
-    sseState: !online ? "offline" : snapshot.sseState === "offline" ? "connecting" : snapshot.sseState,
   });
 }
 

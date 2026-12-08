@@ -23,7 +23,7 @@ import {
   subscribeAuthSync,
 } from "./api.ts";
 import { markFresh } from "./validated.ts";
-import { topicsOf, type LiveSignal, type LiveTopic } from "./stream.ts";
+import { topicsOf, transportHealth, transportUp, type LiveSignal, type LiveTopic } from "./stream.ts";
 import { ResourceStore } from "./framework/store.ts";
 import { HOME_URL, peekHome } from "./homeApi.ts";
 import { normalizeHome, type Home } from "./homeModel.ts";
@@ -120,7 +120,9 @@ export function ensureAppStoreBridge(): void {
         signal.status.state === "paused" ||
         signal.status.state === "unauthorized" ||
         signal.status.state === "idle";
-      appStore.setSseConnected(signal.status.state === "live", {
+      // A probe (issue #622) checks a stream that is still open: signals
+      // still flow, so the stretched cadence stays and no read is kicked.
+      appStore.setSseConnected(transportUp(transportHealth(signal.status)), {
         kick: !stopLike,
       });
     } else {

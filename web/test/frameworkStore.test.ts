@@ -367,7 +367,7 @@ test("invalidateTopics fans out to active tagged URLs with fresh ETag reads; sig
   const countBeforeStatus = sf.requests.length;
   const status: LiveSignal = {
     kind: "status",
-    status: { state: "live", retry_at_ms: null, error: null, leader: true, last_event_id: 12 },
+    status: { state: "live", retry_at_ms: null, attempt: 0, error: null, leader: true, last_event_id: 12 },
   };
   store.invalidateSignal(status);
   assert.equal(sf.requests.length, countBeforeStatus);

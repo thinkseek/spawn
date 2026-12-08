@@ -60,12 +60,58 @@ export function pollStoreKey(key: string): string {
   return `poll:${key}`;
 }
 
+/** How fresh one board's read is (issue #622): this module's alone, apart
+ * from the live stream's health (stream.ts `TransportHealth`). A read that
+ * failed is that board's to say where it is drawn; it never says the
+ * server is out of reach.
+ * - `pending`: nothing read yet;
+ * - `live_fresh`: the server confirmed what is shown (since `confirmedAtMs`,
+ *   kept across "not modified" answers so they do not re-render);
+ * - `stale_cached`: a copy painted before any answer of this page (a seed),
+ *   never confirmed yet (`lastConfirmedAtMs` null);
+ * - `subscription_failed`: the last read failed (`reason`); what is shown,
+ *   if anything, is the copy confirmed at `lastConfirmedAtMs`. */
+export type ResourceFreshness =
+  | { readonly kind: "pending" }
+  | { readonly kind: "live_fresh"; readonly confirmedAtMs: number }
+  | { readonly kind: "stale_cached"; readonly lastConfirmedAtMs: number | null }
+  | { readonly kind: "subscription_failed"; readonly reason: string; readonly lastConfirmedAtMs: number | null };
+
+const PENDING: ResourceFreshness = { kind: "pending" };
+
+/** The next freshness of a read: `previous` itself (the same object) when
+ * nothing it says changed, so a "not modified" answer re-renders nothing. */
+export function nextFreshness(
+  previous: ResourceFreshness | null,
+  read: { hasData: boolean; dataChanged: boolean; error: string | null; updatedAt: number | null },
+): ResourceFreshness {
+  if (read.error !== null) {
+    return previous?.kind === "subscription_failed" &&
+      previous.reason === read.error &&
+      previous.lastConfirmedAtMs === read.updatedAt
+      ? previous
+      : { kind: "subscription_failed", reason: read.error, lastConfirmedAtMs: read.updatedAt };
+  }
+  if (read.updatedAt !== null) {
+    return previous?.kind === "live_fresh" && !read.dataChanged
+      ? previous
+      : { kind: "live_fresh", confirmedAtMs: read.updatedAt };
+  }
+  if (read.hasData) {
+    return previous?.kind === "stale_cached" ? previous : { kind: "stale_cached", lastConfirmedAtMs: null };
+  }
+  return previous?.kind === "pending" ? previous : PENDING;
+}
+
 /** The poll result shape every board view already consumes (identical to
  * the legacy `api.ts` `PollResult<T>`). `checkedAt` is the last real server
  * confirmation time and is only maintained for polls passing `checked: true`. */
 export interface PollResult<T> {
   data: T | null;
   error: string | null;
+  /** How fresh this read is ([`ResourceFreshness`]); every `useStorePoll`
+   * result carries it (a result assembled by hand may not). */
+  freshness?: ResourceFreshness;
   /** When the last confirmed answer arrived (its `updatedAt`), a "not
    * modified" one included. Kept only for a poll that asks (`checked`);
    * null before the first settled confirmation and never moved by loading
@@ -173,6 +219,7 @@ interface PollProjection<T> {
   data: T | null;
   error: string | null;
   checkedAt: number | null;
+  freshness: ResourceFreshness;
   /** Last snapshot `updatedAt` observed by this projection (P1-5). */
   lastUpdatedAt: number | null;
   result: PollResult<T>;
@@ -213,7 +260,13 @@ function projectPollResult<T>(
     cache.checked !== checked ||
     cache.resetCount !== resetCount
   ) {
-    const result: PollResult<T> = { data, error, checkedAt: null };
+    const freshness = nextFreshness(null, {
+      hasData: data !== null,
+      dataChanged: true,
+      error,
+      updatedAt: snapshot.updatedAt,
+    });
+    const result: PollResult<T> = { data, error, checkedAt: null, freshness };
     return {
       key: storeKey,
       checked,
@@ -222,12 +275,19 @@ function projectPollResult<T>(
       data,
       error,
       checkedAt: null,
+      freshness,
       lastUpdatedAt: snapshot.updatedAt,
       result,
     };
   }
 
   const dataChanged = !Object.is(cache.data, data);
+  const freshness = nextFreshness(cache.freshness, {
+    hasData: data !== null,
+    dataChanged,
+    error,
+    updatedAt: snapshot.updatedAt,
+  });
   const checkedAt = nextCheckedAt({
     checked,
     updatedAt: snapshot.updatedAt,
@@ -243,7 +303,8 @@ function projectPollResult<T>(
   if (
     Object.is(cache.data, data) &&
     cache.error === error &&
-    cache.checkedAt === checkedAt
+    cache.checkedAt === checkedAt &&
+    cache.freshness === freshness
   ) {
     return {
       ...cache,
@@ -257,6 +318,7 @@ function projectPollResult<T>(
     data,
     error,
     checkedAt: checked ? checkedAt : null,
+    freshness,
   };
   return {
     key: storeKey,
@@ -266,6 +328,7 @@ function projectPollResult<T>(
     data,
     error,
     checkedAt,
+    freshness,
     lastUpdatedAt: snapshot.updatedAt,
     result,
   };

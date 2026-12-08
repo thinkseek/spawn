@@ -6361,6 +6361,12 @@ fn v1_node_json(
         "drained": node.drained,
         "degraded": node.degraded,
         "lost": v1_node_is_lost(node, now, lost_after_ms),
+        // Issue #622: whether its loss is an outage (its spec's
+        // `availability:intermittent` label says it is not).
+        "always_on": crate::nodes::availability::NodeAvailability::from_labels(
+            hw.labels.iter().map(String::as_str),
+        )
+        .always_on(),
         "host_fault_strikes": node.host_fault_strikes,
         "last_beat_ms": node.last_beat_ms,
         // Why a beating node still takes no grant: its own beat's state,
@@ -6540,10 +6546,14 @@ fn merged_nodes(store: &spawn_postgres::PostgresStore) -> Result<Value, String> 
 /// The store's nodes as the web reads them: without where each is reached
 /// (its ssh destination, its tcp or udp endpoint, its coordinator's URL),
 /// its note nor its public key; how it is reached (`transport`, `mode`,
-/// its hops' names in `via`), its `state`, `role` and `zone` stay.
+/// its hops' names in `via`), its `state`, `role` and `zone` stay. Every
+/// node says `always_on` (issue #622): a P1 join's own `false` is kept,
+/// anything else is `true` ([`crate::nodes::availability`]).
 fn public_nodes(mut nodes: Value) -> Value {
     for node in nodes.as_array_mut().into_iter().flatten() {
+        let always_on = crate::nodes::availability::NodeAvailability::of_node(node).always_on();
         if let Some(node) = node.as_object_mut() {
+            node.insert("always_on".to_string(), Value::Bool(always_on));
             node.remove("ssh");
             node.remove("endpoint");
             node.remove("note");
