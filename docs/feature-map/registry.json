@@ -4543,7 +4543,11 @@
         "web/test/webRenderSmoke.test.ts",
         "web/test/storePoll.test.ts",
         "web/src/delayedStatus.ts",
-        "web/test/delayedStatus.test.ts"
+        "web/test/delayedStatus.test.ts",
+        "web/src/hooks/useStableCallback.ts",
+        "web/test/useStableCallback.test.ts",
+        "web/scripts/primitiveStyleLint.ts",
+        "web/test/primitiveStyleLint.test.ts"
       ],
       "relations": [],
       "provenance": {
@@ -4562,7 +4566,9 @@
           "web/test/theme.test.ts",
           "web/test/validated.test.ts",
           "web/test/drawerLayout.test.ts",
-          "web/test/delayedStatus.test.ts"
+          "web/test/delayedStatus.test.ts",
+          "web/test/useStableCallback.test.ts",
+          "web/test/primitiveStyleLint.test.ts"
         ],
         "deploys": [],
         "artifacts": [
@@ -5256,7 +5262,10 @@
         "web/e2e/geometry.mjs",
         "web/e2e/home-answers.json",
         "web/e2e/journeys.mjs",
-        "web/test/e2eGeometry.test.ts"
+        "web/test/e2eGeometry.test.ts",
+        "web/e2e/memory.mjs",
+        "web/e2e/memorySoak.mjs",
+        "web/test/e2eMemory.test.ts"
       ],
       "relations": [
         {
@@ -5301,7 +5310,9 @@
         "commits": [],
         "tests": [
           "web/test/e2eGeometry.test.ts",
-          "web/e2e/journeys.mjs"
+          "web/e2e/journeys.mjs",
+          "web/test/e2eMemory.test.ts",
+          "web/e2e/memorySoak.mjs"
         ],
         "deploys": [],
         "artifacts": [
