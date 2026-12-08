@@ -1435,7 +1435,7 @@ fn strip_handoff_from_git_tree(
     main: &str,
     tree: &str,
 ) -> Result<String, String> {
-    let handoff = crate::deliver::HANDOFF;
+    let handoff = spawn_core::coord::handoff::HANDOFF_PATH;
     let tree_entry = git(&["--git-dir", mirror_path, "ls-tree", tree, "--", handoff])?;
     let main_entry = git(&["--git-dir", mirror_path, "ls-tree", main, "--", handoff])?;
     let tree_trimmed = tree_entry.trim();

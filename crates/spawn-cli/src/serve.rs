@@ -1,11 +1,11 @@
 //! HTTP API and static files for the observer UI: 34 GET route patterns
-//! (`GET /api/stream` among them) and nine POST routes. Seven are a
-//! person's writes: an input to a session, a key, a restart or a reassign
-//! of a stalled worker, the resume of a halted mission, a message to the
-//! supervisor ([`master_message`]) and the answer to an approval prompt
-//! (`POST /api/approvals/<session_id>/act`). Two are the feature registry's: a fresh scan, which changes
-//! nothing, and a file's association ([`feature_scan_post`],
-//! [`feature_associate_post`]). Every route is a row of [`ROUTES`], which
+//! (`GET /api/stream` among them) and 11 POST routes. Eight are a person's
+//! writes: session input, key, restart or reassign, mission resume, a
+//! message to the supervisor ([`master_message`]), approval act
+//! (`POST /api/approvals/<session_id>/act`) and attention triage
+//! (`POST /api/attention/triage`). Two are the feature registry's: scan and
+//! file association ([`feature_scan_post`], [`feature_associate_post`]). One
+//! is read-only side chat (`POST /api/sessions/<id>/side-chat`). Every route is a row of [`ROUTES`], which
 //! the router dispatches on; every route, with its method and CLI twin, is
 //! listed in docs/api.md, and a test keeps the two equal. The 11 routes
 //! issue 98 renamed answer under their old spellings too, 14 alias patterns
@@ -17299,7 +17299,7 @@ mod tests {
                 "duplicate route in routes.json: {method} {pattern}"
             );
         }
-        assert_eq!(super::ROUTES.len(), 43);
+        assert_eq!(super::ROUTES.len(), 45);
         for &(method, pattern) in super::ROUTES {
             let entry = by_key.get(&(method, pattern)).unwrap_or_else(|| {
                 panic!("missing canonical route in routes.json: {method} {pattern}")
@@ -17312,12 +17312,16 @@ mod tests {
                 assert_eq!(method, "POST", "{pattern}");
                 assert_eq!(entry["pool"], "writes", "{pattern}");
                 assert_eq!(entry["idempotency_key"], true, "{pattern}");
-                let expected_role =
-                    if matches!(pattern, "/api/features/scan" | "/api/features/associate") {
-                        "none"
-                    } else {
-                        "spawn_human"
-                    };
+                let expected_role = if matches!(
+                    pattern,
+                    "/api/features/scan"
+                        | "/api/features/associate"
+                        | "/api/sessions/<id>/side-chat"
+                ) {
+                    "none"
+                } else {
+                    "spawn_human"
+                };
                 assert_eq!(entry["pg_role"], expected_role, "{pattern}");
             }
         }

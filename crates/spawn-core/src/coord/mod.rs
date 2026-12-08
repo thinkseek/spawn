@@ -37,7 +37,7 @@ mod extend;
 mod facts;
 mod feature_proof;
 pub mod fission;
-mod handoff;
+pub mod handoff;
 mod lease;
 mod path;
 mod protected;
@@ -74,7 +74,7 @@ pub use fission::{
     admit_split, lease_subset_of, parse_split_json,
 };
 pub use handoff::{
-    Artifact, Blocker, DraftFact, Evidence, EvidenceRef, Fact, Failure, HandoffDraft,
+    Artifact, Blocker, DraftFact, Evidence, EvidenceRef, Fact, Failure, HANDOFF_PATH, HandoffDraft,
     HandoffPacket, Outcome,
 };
 pub use lease::{FileLockLease, LeaseMode, LeasePath, leases_conflict};
