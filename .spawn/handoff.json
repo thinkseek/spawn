@@ -1,0 +1,28 @@
+{
+  "contract": "sha256:90dac4f93af792631b851bcdc2f523b0c3537b7adcf71aa6204bf10e6284474d",
+  "outcome": {
+    "type": "done"
+  },
+  "summary": "docs/architecture.md 末尾新增第 11 节一条中文要点，记录单调 spawn task split（子租约含于父租约且彼此不相交、继承父不变量、coord_splits 与 coord_chain_bundles 连续链校验）以及契约未点名基线时外部快进 main 的自动 D6 快照补水。python3 scripts/check-docs.py 通过。",
+  "facts": [
+    {
+      "claim": "docs/architecture.md 末尾新增一条中文要点，覆盖单调 spawn task split（不相交子租约、继承不变量、coord_splits + coord_chain_bundles 连续链校验）与未点名基线时外部快进 main 的自动 D6 快照补水",
+      "evidence": {
+        "type": "blob",
+        "path": "docs/architecture.md"
+      }
+    },
+    {
+      "claim": "python3 scripts/check-docs.py 通过：33 markdown files, 414 links, 0 wild files",
+      "evidence": {
+        "type": "check",
+        "name": "features",
+        "passed": true
+      }
+    }
+  ],
+  "artifacts": [
+    "docs/architecture.md"
+  ],
+  "open": []
+}
