@@ -1,6 +1,10 @@
 //! `upgrade`: the builds Home's page compares against its own bundle
 //! (`versionSkew`, #623), and the last self-upgrade by its `update_id`.
 //!
+//! `server_build_sha` stamps this `thinkseek/spawn` control plane; enrolled
+//! workers run `thinkseek/spawn-node` and carry optional `node_version` plus
+//! the closed-ADT `rollout` verdict (`nodes/rollout.rs`, #350).
+//!
 //! `deploy/self-upgrade.sh` records each run in `<rsi>/upgrade-state.json`
 //! under one `update_id`: `upgrading` (Pending), `trial_prepared` (the new
 //! release linked, its units not yet restarted), then `active` (Committed)
@@ -53,11 +57,26 @@ pub(in crate::serve) enum UpgradeLifecycle {
     },
 }
 
+/// A worker's rollout verdict against the active `spawn_node_release` ledger
+/// (`nodes/rollout.rs`, #350), projected for Home's version-skew notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(in crate::serve) enum NodeRolloutStatus {
+    Current { tag: String },
+    Upgrading { tag: Option<String> },
+    RolledBack { tag: String },
+    Behind { tag: String },
+}
+
 /// A worker's build, as `/api/nodes` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(in crate::serve) struct NodeBuild {
     pub(in crate::serve) name: String,
     pub(in crate::serve) build_sha: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::serve) node_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::serve) rollout: Option<NodeRolloutStatus>,
 }
 
 /// `upgrade`.
@@ -79,6 +98,31 @@ pub(super) fn from_inputs(inputs: &Inputs, nodes: Option<&Value>) -> HomeUpgrade
     )
 }
 
+fn non_empty_text(value: &Value, key: &str) -> Option<String> {
+    text(value, key)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn node_rollout(value: &Value) -> Option<NodeRolloutStatus> {
+    match text(value, "state")? {
+        "current" => Some(NodeRolloutStatus::Current {
+            tag: non_empty_text(value, "tag")?,
+        }),
+        "upgrading" => Some(NodeRolloutStatus::Upgrading {
+            tag: non_empty_text(value, "tag"),
+        }),
+        "rolled_back" => Some(NodeRolloutStatus::RolledBack {
+            tag: non_empty_text(value, "tag")?,
+        }),
+        "behind" => Some(NodeRolloutStatus::Behind {
+            tag: non_empty_text(value, "tag")?,
+        }),
+        _ => None,
+    }
+}
+
 pub(in crate::serve) fn upgrade(
     server_build_sha: Option<&str>,
     nodes: Option<&Value>,
@@ -90,13 +134,15 @@ pub(in crate::serve) fn upgrade(
         .flatten()
         .filter(|node| text(node, "status") != Some("revoked"))
         .filter_map(|node| {
-            let sha = text(node, "build_sha")
-                .or_else(|| text(&node["heartbeat"], "build_sha"))
-                .map(str::trim)
-                .filter(|sha| !sha.is_empty())?;
+            let sha = non_empty_text(node, "build_sha")
+                .or_else(|| non_empty_text(&node["heartbeat"], "build_sha"))?;
+            let node_version = non_empty_text(node, "node_version")
+                .or_else(|| non_empty_text(&node["heartbeat"], "version"));
             Some(NodeBuild {
                 name: text(node, "name")?.to_string(),
-                build_sha: sha.to_string(),
+                build_sha: sha,
+                node_version,
+                rollout: node_rollout(&node["rollout"]),
             })
         })
         .collect();
@@ -235,15 +281,132 @@ mod tests {
             vec![
                 NodeBuild {
                     name: "edge".into(),
-                    build_sha: "aaaa".into()
+                    build_sha: "aaaa".into(),
+                    node_version: None,
+                    rollout: None,
                 },
                 NodeBuild {
                     name: "orb".into(),
-                    build_sha: "bbbb".into()
+                    build_sha: "bbbb".into(),
+                    node_version: None,
+                    rollout: None,
                 },
             ]
         );
+        let serialized = serde_json::to_value(&answer.nodes[0]).expect("json");
+        assert!(serialized.get("node_version").is_none());
+        assert!(serialized.get("rollout").is_none());
         assert_eq!(answer.last, None);
         assert_eq!(upgrade(Some(""), None, None).server_build_sha, None);
+    }
+
+    #[test]
+    fn workers_project_node_version_from_top_level_and_heartbeat() {
+        let nodes = json!([
+            {
+                "name": "n1-top",
+                "status": "active",
+                "build_sha": "1111111",
+                "node_version": " 0.1.21 ",
+            },
+            {
+                "name": "n2-beat",
+                "status": "active",
+                "build_sha": "2222222",
+                "heartbeat": {"version": " 0.1.20 "},
+            },
+            {
+                "name": "n3-blank",
+                "status": "active",
+                "build_sha": "3333333",
+                "node_version": "   ",
+            },
+        ]);
+        let answer = upgrade(Some("f9bf0300"), Some(&nodes), None);
+        assert_eq!(
+            answer
+                .nodes
+                .iter()
+                .map(|n| (n.name.as_str(), n.node_version.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("n1-top", Some("0.1.21")),
+                ("n2-beat", Some("0.1.20")),
+                ("n3-blank", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn workers_project_closed_rollout_variants() {
+        let nodes = json!([
+            {"name": "n1-current", "status": "active", "build_sha": "6b698b0be839",
+             "rollout": {"state": "current", "tag": "v0.1.21", "text": "current"}},
+            {"name": "n2-upgrading-tagged", "status": "active", "build_sha": "1111111",
+             "rollout": {"state": "upgrading", "seq": 5, "tag": "v0.1.21", "build_sha": "6b698b0b"}},
+            {"name": "n3-upgrading-stale", "status": "active", "build_sha": "2222222",
+             "rollout": {"state": "upgrading", "seq": 2, "tag": null, "build_sha": "3333333"}},
+            {"name": "n4-rolled-back", "status": "active", "build_sha": "4444444",
+             "rollout": {"state": "rolled_back", "seq": 5, "tag": "v0.1.21", "reason": "crash_loop"}},
+            {"name": "n5-behind", "status": "active", "build_sha": "5555555",
+             "rollout": {"state": "behind", "tag": "v0.1.21"}},
+            {"name": "n6-invalid", "status": "active", "build_sha": "6666666",
+             "rollout": {"state": "unknown", "tag": "v0.1.21"}},
+            {"name": "n7-empty-tag", "status": "active", "build_sha": "7777777",
+             "rollout": {"state": "behind", "tag": "  "}},
+            {"name": "n8-null", "status": "active", "build_sha": "8888888", "rollout": null},
+        ]);
+        let answer = upgrade(Some("f9bf0300"), Some(&nodes), None);
+        let actual: Vec<(&str, Option<&NodeRolloutStatus>)> = answer
+            .nodes
+            .iter()
+            .map(|n| (n.name.as_str(), n.rollout.as_ref()))
+            .collect();
+        let current = NodeRolloutStatus::Current {
+            tag: "v0.1.21".into(),
+        };
+        let up_tagged = NodeRolloutStatus::Upgrading {
+            tag: Some("v0.1.21".into()),
+        };
+        let up_stale = NodeRolloutStatus::Upgrading { tag: None };
+        let rolled_back = NodeRolloutStatus::RolledBack {
+            tag: "v0.1.21".into(),
+        };
+        let behind = NodeRolloutStatus::Behind {
+            tag: "v0.1.21".into(),
+        };
+        assert_eq!(
+            actual,
+            vec![
+                ("n1-current", Some(&current)),
+                ("n2-upgrading-tagged", Some(&up_tagged)),
+                ("n3-upgrading-stale", Some(&up_stale)),
+                ("n4-rolled-back", Some(&rolled_back)),
+                ("n5-behind", Some(&behind)),
+                ("n6-invalid", None),
+                ("n7-empty-tag", None),
+                ("n8-null", None),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&answer.nodes[0]).unwrap()["rollout"],
+            json!({"state": "current", "tag": "v0.1.21"})
+        );
+        assert_eq!(
+            serde_json::to_value(&answer.nodes[1]).unwrap()["rollout"],
+            json!({"state": "upgrading", "tag": "v0.1.21"})
+        );
+        assert_eq!(
+            serde_json::to_value(&answer.nodes[2]).unwrap()["rollout"],
+            json!({"state": "upgrading", "tag": null})
+        );
+        assert_eq!(
+            serde_json::to_value(&answer.nodes[3]).unwrap()["rollout"],
+            json!({"state": "rolled_back", "tag": "v0.1.21"})
+        );
+        assert_eq!(
+            serde_json::to_value(&answer.nodes[4]).unwrap()["rollout"],
+            json!({"state": "behind", "tag": "v0.1.21"})
+        );
     }
 }

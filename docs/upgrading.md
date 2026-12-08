@@ -577,10 +577,12 @@ zero-downtime protocol:
   with its `SPAWN_*`, `HOME` and `PATH` passed by name and its update_id,
   writing to `<rsi>/upgrade-logs/<update_id>.log`; the invoker dying does
   not stop it.
-- **Version skew.** Home compares its own bundle's build, the control
-  plane's `SPAWN_BUILD_SHA` and each worker's reported build
-  (`web/src/versionSkew.ts`) and names the stale bundle (with a reload) or
-  the nodes behind.
+- **Version skew.** Home compares its own bundle's build against the
+  control plane's `SPAWN_BUILD_SHA` (`thinkseek/spawn`), and evaluates worker
+  nodes (`thinkseek/spawn-node`) from each node's `rollout` verdict (against
+  the active `spawn_node_release`) or fleet build divergence
+  (`web/src/versionSkew.ts`), naming a stale browser bundle (with reload) or
+  behind/rolled-back/diverged nodes without cross-repository SHA mismatches.
 - **Slow links fail, never hang (#606 guard).** Artifact downloads on the
   upgrade chain (`scripts/fleet-sync-node.sh`, `scripts/fleet-rollout.sh`)
   stream to disk (`curl -o`, never buffered whole in memory) and abort

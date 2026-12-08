@@ -22,20 +22,49 @@ export type UpgradeLifecycle =
     }
   | { kind: "rollback_failed"; update_id: string; failed_version: string; reason: string; at_ms: number };
 
+export type NodeRolloutStatus =
+  | { readonly state: "current"; readonly tag: string }
+  | { readonly state: "upgrading"; readonly tag: string | null }
+  | { readonly state: "rolled_back"; readonly tag: string }
+  | { readonly state: "behind"; readonly tag: string };
+
+export interface HomeNodeBuild {
+  name: string;
+  build_sha: string;
+  node_version?: string | null;
+  rollout?: NodeRolloutStatus | null;
+}
+
 export interface HomeUpgrade {
   server_build_sha: string | null;
-  nodes: Array<{ name: string; build_sha: string }>;
+  nodes: HomeNodeBuild[];
   last: UpgradeLifecycle | null;
+}
+
+export interface BehindNode {
+  readonly name: string;
+  readonly sha: string;
+  readonly version: string | null;
+  readonly targetTag: string;
+  readonly rolloutState: "behind" | "rolled_back";
+}
+
+export interface DivergedNode {
+  readonly name: string;
+  readonly sha: string;
+  readonly version: string | null;
 }
 
 export type VersionSkewStatus =
   | { readonly kind: "aligned" }
   | {
       readonly kind: "skewed";
-      /** "" when this bundle does not know its build (a dev or tarball build). */
+      /** "" when this bundle matches or does not know its build. */
       readonly clientSha: string;
+      /** "" when server_build_sha is absent (node-only skew). */
       readonly serverSha: string;
-      readonly behindNodes: readonly { readonly name: string; readonly sha: string }[];
+      readonly behindNodes: readonly BehindNode[];
+      readonly divergedNodes: readonly DivergedNode[];
     };
 
 const SHA = /^[0-9a-f]{7,64}$/;
@@ -50,18 +79,68 @@ export function sameBuild(left: string, right: string): boolean | null {
   return a.startsWith(b) || b.startsWith(a);
 }
 
-/** The skew between this bundle, the control plane and its workers. An
- *  unknown server build is never a skew: there is nothing to compare to. */
+function nodeVersion(node: HomeNodeBuild): string | null {
+  const trimmed = node.node_version?.trim() ?? "";
+  return trimmed !== "" ? trimmed : null;
+}
+
+/** The skew between this bundle and the control plane (`thinkseek/spawn`),
+ *  plus worker-node skew (`thinkseek/spawn-node`) from each node's rollout
+ *  verdict or fleet build divergence. Node SHAs are never compared against
+ *  `server_build_sha` because `spawn` and `spawn-node` are separate repos. */
 export function versionSkew(clientSha: string, upgrade: HomeUpgrade | null): VersionSkewStatus {
-  const serverSha = upgrade?.server_build_sha?.trim() ?? "";
-  if (upgrade === null || serverSha === "") return { kind: "aligned" };
+  if (upgrade === null) return { kind: "aligned" };
+  const serverSha = upgrade.server_build_sha?.trim() ?? "";
   const client = clientSha.trim();
-  const behindNodes = upgrade.nodes
-    .filter((node) => sameBuild(node.build_sha, serverSha) === false)
-    .map((node) => ({ name: node.name, sha: node.build_sha }));
-  const clientBehind = sameBuild(client, serverSha) === false;
-  if (!clientBehind && behindNodes.length === 0) return { kind: "aligned" };
-  return { kind: "skewed", clientSha: clientBehind ? client : "", serverSha, behindNodes };
+  const clientBehind = serverSha !== "" && sameBuild(client, serverSha) === false;
+
+  const hasRollout = upgrade.nodes.some((node) => node.rollout !== null && node.rollout !== undefined);
+  const behindNodes: BehindNode[] = [];
+  const divergedNodes: DivergedNode[] = [];
+
+  if (hasRollout) {
+    for (const node of upgrade.nodes) {
+      const r = node.rollout;
+      if (r && (r.state === "behind" || r.state === "rolled_back")) {
+        behindNodes.push({
+          name: node.name,
+          sha: node.build_sha,
+          version: nodeVersion(node),
+          targetTag: r.tag,
+          rolloutState: r.state,
+        });
+      }
+    }
+  } else {
+    const validNodes = upgrade.nodes.filter((node) => sameBuild(node.build_sha, node.build_sha) === true);
+    const byLength = [...validNodes].sort((a, b) => b.build_sha.trim().length - a.build_sha.trim().length);
+    const clusters: string[] = [];
+    for (const node of byLength) {
+      if (!clusters.some((rep) => sameBuild(node.build_sha, rep) === true)) {
+        clusters.push(node.build_sha);
+      }
+    }
+    if (clusters.length >= 2) {
+      for (const node of validNodes) {
+        divergedNodes.push({
+          name: node.name,
+          sha: node.build_sha,
+          version: nodeVersion(node),
+        });
+      }
+    }
+  }
+
+  if (!clientBehind && behindNodes.length === 0 && divergedNodes.length === 0) {
+    return { kind: "aligned" };
+  }
+  return {
+    kind: "skewed",
+    clientSha: clientBehind ? client : "",
+    serverSha,
+    behindNodes,
+    divergedNodes,
+  };
 }
 
 /** A committed upgrade is news for this long; a failed one until closed. */
@@ -74,8 +153,11 @@ export function upgradeNoticeKey(last: UpgradeLifecycle): string {
 }
 
 export function skewNoticeKey(skew: Extract<VersionSkewStatus, { kind: "skewed" }>): string {
-  const nodes = skew.behindNodes.map((node) => `${node.name}@${node.sha}`).join(",");
-  return `skew:${skew.clientSha}:${skew.serverSha}:${nodes}`;
+  const behind = skew.behindNodes
+    .map((node) => `${node.name}@${node.sha}->${node.targetTag}:${node.rolloutState}`)
+    .join(",");
+  const diverged = skew.divergedNodes.map((node) => `${node.name}@${node.sha}`).join(",");
+  return `skew:${skew.clientSha}:${skew.serverSha}:${behind}:${diverged}`;
 }
 
 /** The upgrade to tell the owner of, or null: none recorded, closed, or a
