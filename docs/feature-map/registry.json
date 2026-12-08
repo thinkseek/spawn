@@ -2881,6 +2881,7 @@
         "crates/spawn-cli/src/remote_main_sync.rs",
         "crates/spawn-cli/src/remote_redispatch.rs",
         "crates/spawn-cli/src/nodes.rs",
+        "crates/spawn-cli/src/nodes/availability.rs",
         "crates/spawn-cli/src/nodes/power.rs",
         "crates/spawn-cli/src/nodes/power/tests.rs",
         "crates/spawn-cli/src/nodes/tests.rs",
@@ -3031,6 +3032,7 @@
           "0f8c968de"
         ],
         "tests": [
+          "crates/spawn-cli/src/nodes/availability.rs",
           "crates/spawn-cli/src/nodes/power/tests.rs",
           "crates/spawn-cli/src/nodes/tests.rs",
           "crates/spawn-node-gateway/tests/cas_batch.rs",
@@ -4088,6 +4090,8 @@
         ],
         "tests": [
           "crates/spawn-cli/src/serve.rs",
+          "crates/spawn-cli/src/serve/home/tests.rs",
+          "crates/spawn-cli/src/serve/hardware.rs",
           "crates/spawn-cli/tests/viewer_token.rs",
           "crates/spawn-cli/src/serve/home/upgrade.rs"
         ],
@@ -4825,7 +4829,10 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [],
+        "tests": [
+          "web/test/homeModel.test.ts",
+          "web/test/webRenderSmoke.test.ts"
+        ],
         "deploys": [],
         "artifacts": [],
         "discussions": []

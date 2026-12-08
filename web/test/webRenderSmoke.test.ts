@@ -1137,3 +1137,37 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
   assert.ok(archHtml.includes('data-drift-warning="true"'));
   assert.ok(archHtml.includes("1 漂移"));
 });
+
+test("issue #622: with the live stream up, a board's failed read is that board's alone; the sidebar stays online", async () => {
+  const { updateSseLinkState, resetLinkHealthForTests } = await import("../src/linkHealth.ts");
+  const { LiveStatus } = await import("../src/components/ui.tsx");
+  const { Sidebar } = await import("../src/components/Sidebar.tsx");
+  const noop = (): void => {};
+  const sidebar = (transport: unknown): string =>
+    render(
+      h(Sidebar, {
+        view: "features",
+        transport,
+        attention: { count: 0, error: null },
+        onNavigate: noop,
+      }),
+    );
+  i18n.setLocale("en");
+  resetLinkHealthForTests(true);
+  updateSseLinkState("connected");
+  // /api/features answered 500 while the stream is live.
+  const board = render(h(LiveStatus, { error: "HTTP 500: Internal Server Error", label: "Updated" }));
+  assert.ok(board.includes("Read failed (HTTP 500)"), board);
+  assert.ok(!board.includes("Disconnected"), board);
+  const online = sidebar({ kind: "connected" });
+  assert.ok(!online.includes("Server unreachable"), "the sidebar never blames the server for one read");
+  assert.ok(!sidebar({ kind: "probing" }).includes("Server unreachable"), "a probe is no outage");
+
+  // The stream itself down: now the server is out of reach, on both.
+  updateSseLinkState("reconnecting", "Failed to fetch");
+  const down = render(h(LiveStatus, { error: "Failed to fetch", label: "Updated" }));
+  assert.ok(down.includes("Disconnected"), down);
+  const offline = sidebar({ kind: "backoff_reconnecting", attempt: 2, nextRetryAtMs: null, reason: "HTTP 503" });
+  assert.ok(offline.includes("Server unreachable"), offline);
+  resetLinkHealthForTests(true);
+});

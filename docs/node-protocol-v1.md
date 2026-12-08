@@ -206,6 +206,7 @@ The gateway bounds every wait, so slow or idle peers cannot hold a worker for mo
 `POST /node/v1/spec` (at most 64 KiB) carries `v`, `name`, `cell_id`, `labels`, `resources_total` (`cores`, `mem_mb`, `disk_mb`), `capacities_total`, `tmpfs_budget_mb`, `holds` and optionally `versions`.
 The gateway hashes the body itself and never takes the node's word for `spec_sha256`.
 The ledger takes it only from the node's current boot (`409 beat_first` otherwise). The answer is `200 {"v":1,"server_time_ms":N,"changed":bool}`.
+A node that sleeps (a laptop, a workstation) puts `availability:intermittent` among its `labels` (issue #622): the control plane then reads it as `always_on: false`, and its loss leaves the cluster healthy while an always-on node is live. The label changes no scheduling; a node without it is always on.
 
 ### 3.4 Holds and scheduling
 

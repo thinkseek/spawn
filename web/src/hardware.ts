@@ -37,6 +37,9 @@ export interface HardwareNode {
   kind: HardwareNodeKind;
   state: string;
   schedulable: boolean | null;
+  /** Issue #622: false for a machine that sleeps (its loss is no outage);
+   * true for a server, and for an answer from before the field. */
+  always_on: boolean;
   arch: string | null;
   os: string | null;
   labels: string[];
@@ -244,6 +247,7 @@ export function normalizeHardware(raw: unknown): HardwareResponse {
       kind,
       state: txt(n.state) ?? "live",
       schedulable: typeof n.schedulable === "boolean" ? n.schedulable : null,
+      always_on: n.always_on !== false,
       arch: txt(n.arch),
       os: txt(n.os),
       labels,

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_postgres::{NodeDisk, NodeDiskRole, NodeRelease, NodeV1, PostgresStore};
 
+use crate::nodes::availability::NodeAvailability;
 use crate::nodes::rollout::{rollout_for, rollout_json};
 
 use super::answers;
@@ -817,6 +818,9 @@ struct NodeHardwareCard {
     kind: &'static str,
     state: String,
     schedulable: Option<bool>,
+    /// Issue #622: whether its loss is an outage
+    /// ([`crate::nodes::availability`]).
+    availability: NodeAvailability,
     arch: Option<String>,
     os: Option<String>,
     labels: Vec<String>,
@@ -881,6 +885,7 @@ fn card_from_v1(
         kind: "node-v1",
         state,
         schedulable,
+        availability: NodeAvailability::from_labels(hw.labels.iter().map(String::as_str)),
         arch: hw.arch,
         os: hw.os,
         labels: hw.labels,
@@ -927,6 +932,7 @@ fn card_from_p1(node: &Value) -> Option<NodeHardwareCard> {
         kind: "node-p1",
         state: node["state"].as_str().unwrap_or("live").to_string(),
         schedulable: node["schedulable"].as_bool(),
+        availability: NodeAvailability::of_node(node),
         arch: node["arch"].as_str().map(str::to_string),
         os: node["os"].as_str().map(str::to_string),
         labels: Vec::new(),
@@ -958,6 +964,7 @@ fn card_from_local_host(host: &LocalHostSnapshot) -> NodeHardwareCard {
         kind: "control-plane",
         state: "live".to_string(),
         schedulable: Some(true),
+        availability: NodeAvailability::AlwaysOn,
         arch: Some(host.arch.clone()),
         os: Some(host.os.clone()),
         labels: vec![
@@ -1350,6 +1357,7 @@ fn card_to_json(card: &NodeHardwareCard, samples_count: usize) -> Value {
         "kind": card.kind,
         "state": card.state,
         "schedulable": card.schedulable,
+        "always_on": card.availability.always_on(),
         "arch": card.arch,
         "os": card.os,
         "labels": card.labels,
@@ -1560,6 +1568,7 @@ pub(in crate::serve) fn hardware_answer(query: &str) -> answers::Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nodes::availability::INTERMITTENT_LABEL as INTERMITTENT;
 
     fn sample_v1(name: &str) -> NodeV1 {
         NodeV1 {
@@ -1634,6 +1643,20 @@ mod tests {
         assert_eq!(hw_mac.cores, None);
         assert_eq!(hw_mac.cpu_pct, None);
         assert_eq!(hw_mac.mem_used_pct, None);
+    }
+
+    #[test]
+    fn hardware_cards_say_always_on_from_v1_labels_and_p1_joins() {
+        let server = card_from_v1(&sample_v1("n252"), 1_000_000, 30_000, 20, None);
+        assert_eq!(card_to_json(&server, 0)["always_on"], true);
+        let mut laptop = sample_v1("mac24");
+        laptop.spec = Some(json!({"v": 1, "labels": ["darwin", "aarch64", INTERMITTENT]}));
+        let laptop = card_from_v1(&laptop, 1_000_000, 30_000, 20, None);
+        assert_eq!(card_to_json(&laptop, 0)["always_on"], false);
+        let p1 = card_from_p1(&json!({"name": "desk", "always_on": false})).expect("p1 card");
+        assert_eq!(card_to_json(&p1, 0)["always_on"], false);
+        let legacy = card_from_p1(&json!({"name": "old"})).expect("p1 card");
+        assert_eq!(card_to_json(&legacy, 0)["always_on"], true);
     }
 
     #[test]
@@ -1733,6 +1756,7 @@ mod tests {
             kind,
             state: "live".into(),
             schedulable: Some(true),
+            availability: NodeAvailability::AlwaysOn,
             arch: Some("x86_64".into()),
             os: Some("linux".into()),
             labels: vec![],

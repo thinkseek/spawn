@@ -14,6 +14,7 @@ import {
   copyFreshness,
   doingText,
   homeAgentName,
+  nodeAvailability,
   normalizeHome,
   reasonTone,
   reasonWords,
@@ -592,4 +593,17 @@ test("actionDestination parses task/mission ids from escalation lines and falls 
     zh: "打开 Agent",
     en: "Open agent",
   });
+});
+
+test("a node's availability class (issue #622): only always_on false is intermittent; an older answer is always on", () => {
+  assert.deepEqual(nodeAvailability({ always_on: true }), { kind: "always_on" });
+  assert.deepEqual(nodeAvailability({ always_on: false }), { kind: "intermittent" });
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"));
+  fixture.cluster.nodes[1].always_on = false;
+  delete fixture.cluster.nodes[2].always_on;
+  const home = normalizeHome(fixture);
+  assert.deepEqual(nodeAvailability(home.cluster.nodes[1]), { kind: "intermittent" });
+  assert.deepEqual(nodeAvailability(home.cluster.nodes[2]), { kind: "always_on" }, "absent: always on");
+  fixture.cluster.nodes[1].always_on = "false";
+  assert.throws(() => normalizeHome(fixture), /cluster\.nodes\[1\]\.always_on/);
 });

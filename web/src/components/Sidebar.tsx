@@ -35,6 +35,7 @@ import {
   type NavView,
 } from "../navigation";
 import { prefetchIntent, type PrefetchTarget } from "../routePrefetch";
+import type { TransportHealth } from "../stream";
 import type { ThemeChoice } from "../theme";
 import { THEME_CHOICES, THEME_KEY, useTheme } from "../theme";
 import { useStoredChoice } from "./ViewToggle";
@@ -48,8 +49,10 @@ export interface HumanCount {
 
 interface SidebarProps {
   view: NavView;
-  /** Why the overview could not be read: the server is out of reach. */
-  error: string | null;
+  /** The live stream's health (stream.ts): the only judge of whether the
+   * server is out of reach. One board's failed read is that board's to say
+   * (issue #622), never the sidebar's. */
+  transport: TransportHealth;
   /** What requires human decision on Home (never raw alert noise). */
   attention: HumanCount;
   onNavigate: (view: NavView) => void;
@@ -107,10 +110,12 @@ function NavSectionLabel({ label }: { label: string }) {
   );
 }
 
-/** Only an outage is worth a line: the server could not be read. */
-function OfflineNote({ error, compact = false }: { error: string | null; compact?: boolean }) {
+/** Only an outage is worth a line: the live stream is down and backing off. */
+function OfflineNote({ transport, compact = false }: { transport: TransportHealth; compact?: boolean }) {
   const { locale } = useLocale();
-  if (!error) return null;
+  if (transport.kind !== "backoff_reconnecting") return null;
+  const error =
+    transport.reason ?? tr(locale, `第 ${transport.attempt} 次重连`, `reconnect attempt ${transport.attempt}`);
   const label = tr(locale, "无法连接服务端", "Server unreachable");
   return (
     <span
@@ -270,7 +275,7 @@ function DevicesButton({
 
 export const Sidebar = memo(function Sidebar({
   view,
-  error,
+  transport,
   attention,
   onNavigate,
   onOpenMaster,
@@ -354,7 +359,7 @@ export const Sidebar = memo(function Sidebar({
       >
         {compact ? (
           <>
-            <OfflineNote error={error} compact />
+            <OfflineNote transport={transport} compact />
             {onOpenDevices && <DevicesButton onOpenDevices={onOpenDevices} deviceLabel={deviceLabel} compact />}
             <LocaleSwitch compact />
             <ThemeSwitch compact />
@@ -362,7 +367,7 @@ export const Sidebar = memo(function Sidebar({
           </>
         ) : (
           <>
-            <OfflineNote error={error} />
+            <OfflineNote transport={transport} />
             {onOpenDevices && <DevicesButton onOpenDevices={onOpenDevices} deviceLabel={deviceLabel} />}
             <div className="flex items-center gap-1.5">
               <LocaleSwitch />
@@ -479,7 +484,7 @@ const DRAWER_FOCUSABLE_SELECTOR =
  * slide-over drawer holding the navigation and the page's preferences. */
 export const MobileNav = memo(function MobileNav({
   view,
-  error,
+  transport,
   attention,
   onNavigate,
   onOpenMaster,
@@ -566,7 +571,7 @@ export const MobileNav = memo(function MobileNav({
         <span className="min-w-0 flex-1 truncate text-body font-semibold text-foreground">
           {navLabel(view, locale)}
         </span>
-        <OfflineNote error={error} compact />
+        <OfflineNote transport={transport} compact />
         {onOpenMaster && (
           <button
             type="button"
@@ -628,7 +633,7 @@ export const MobileNav = memo(function MobileNav({
             </div>
 
             <div className="shrink-0 space-y-2 border-t border-sidebar-border px-3 py-2.5">
-              <OfflineNote error={error} />
+              <OfflineNote transport={transport} />
               {onOpenDevices && (
                 <DevicesButton
                   onOpenDevices={() => {

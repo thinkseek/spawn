@@ -306,6 +306,18 @@ function NodeCard({
               <span aria-hidden="true" className={cx("size-1.5 rounded-full", tone.dot)} />
               {node.state}
             </span>
+            {!node.always_on && (
+              <span
+                title={tr(
+                  locale,
+                  "间歇在线（会休眠）：离线不计入集群全局异常",
+                  "Intermittent (sleeps): its loss is no cluster outage",
+                )}
+                className="rounded-chip bg-inset px-1.5 py-px text-micro text-muted-foreground shadow-hairline"
+              >
+                {tr(locale, "间歇", "intermittent")}
+              </span>
+            )}
           </div>
         </div>
         <div className="flex shrink-0 flex-col items-end">

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::open_store;
 use crate::verify::now_ms;
 
+pub(crate) mod availability;
 pub(crate) mod power;
 mod release;
 pub(crate) mod rollout;

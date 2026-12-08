@@ -121,8 +121,16 @@ test("failures degrade from slow to offline after 3 consecutive misses and recov
   recordReadStart();
   recordReadFailure("timeout", 3_000);
   assert.equal(getLinkHealth().consecutiveFailures, 3);
-  assert.equal(deriveLinkTone(getLinkHealth()), "offline");
+  // Issue #622: the stream is up, so the server is reached: failed board
+  // reads are those reads' failures, never "offline".
+  assert.equal(deriveLinkTone(getLinkHealth()), "slow");
   assert.equal(getLinkHealth().lastError, "timeout");
+  updateSseLinkState("probing");
+  assert.equal(deriveLinkTone(getLinkHealth()), "slow");
+  // The stream down as well: now the link is offline.
+  updateSseLinkState("reconnecting", "EOF");
+  assert.equal(deriveLinkTone(getLinkHealth()), "offline");
+  updateSseLinkState("connected");
 
   recordReadStart();
   recordReadSuccess(85, 4_000);
@@ -156,6 +164,17 @@ test("browser online/offline and subscribers update cleanly", () => {
   unsub();
   updateSseLinkState("connected");
   assert.equal(notifications, 3);
+});
+
+test("a browser offline the live stream disproves leaves the link up (issue #622)", () => {
+  resetLinkHealthForTests(true);
+  updateSseLinkState("connected");
+  setBrowserOnline(false);
+  assert.equal(getLinkHealth().sseState, "connected", "the stream's state is the stream's");
+  assert.notEqual(deriveLinkTone(getLinkHealth()), "offline");
+  updateSseLinkState("reconnecting", "Failed to fetch");
+  assert.equal(deriveLinkTone(getLinkHealth()), "offline");
+  assert.equal(linkStatusLabel(getLinkHealth(), "en"), "Network offline");
 });
 
 test("sanitizeLinkError strips raw bodies, paths, and tokens into closed telemetry labels", () => {

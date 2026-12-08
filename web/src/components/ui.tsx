@@ -1,4 +1,4 @@
-import { RefreshCw, WifiOff, X } from "lucide-react";
+import { CircleAlert, RefreshCw, WifiOff, X } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 
@@ -7,6 +7,7 @@ import {
   deriveLinkTone,
   getLinkHealth,
   linkStatusLabel,
+  pollFailure,
   sanitizeLinkError,
   subscribeLinkHealth,
   type LinkHealthSnapshot,
@@ -154,17 +155,30 @@ export function LiveStatus({
   freshness?: "fresh" | "aging" | "frozen";
 }) {
   const { locale } = useLocale();
+  const { sseState } = useLinkHealth();
   if (error) {
     const safeError = sanitizeLinkError(error) ?? "transport error";
+    const failure = pollFailure(error, sseState);
+    if (failure === "read") {
+      // The live stream is up: this board's read alone failed (issue #622).
+      return (
+        <span
+          role="status"
+          title={safeError}
+          className="inline-flex h-6 items-center gap-1.5 rounded-md bg-wait-tint px-2 text-caption font-medium text-warning ring-1 ring-warning/25 ring-inset"
+        >
+          <CircleAlert size={12} aria-hidden="true" />
+          {tr(locale, `读取失败（${safeError}）`, `Read failed (${safeError})`)}
+        </span>
+      );
+    }
     return (
       <span
         title={safeError}
         className="inline-flex h-6 items-center gap-1.5 rounded-md bg-fail-tint px-2 text-caption font-medium text-destructive ring-1 ring-destructive/25 ring-inset"
       >
         <WifiOff size={12} />
-        {safeError.startsWith("HTTP 401")
-          ? tr(locale, "需要令牌", "Token needed")
-          : tr(locale, "连接断开", "Disconnected")}
+        {failure === "auth" ? tr(locale, "需要令牌", "Token needed") : tr(locale, "连接断开", "Disconnected")}
       </span>
     );
   }
