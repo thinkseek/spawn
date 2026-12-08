@@ -161,6 +161,10 @@ impl AgentHandoff {
 /// The largest report an agent returns: 64 KiB.
 pub const MAX_AGENT_REPORT_BYTES: usize = 64 * 1024;
 
+/// Upper bound on reported `tmpfs_peak_mb` (16 TiB in MiB; strictly below
+/// [`super::codec::MAX_SAFE`] and `i64::MAX`).
+pub const MAX_TMPFS_MB: u64 = 16 * 1024 * 1024;
+
 /// What an agent job gives back (AR-5C, Go `result.AgentReturn`): the
 /// commits it made on `base`, as a git bundle of `base..head` that follows
 /// the log in the result's body (`bundle_bytes` long, hashing to
@@ -268,6 +272,9 @@ pub struct ResultMeta {
     /// An agent job's work and report (AR-5C); its bundle follows the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_return: Option<AgentReturn>,
+    /// Peak tmpfs usage in MiB observed by the node watchdog (L0 gates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmpfs_peak_mb: Option<u64>,
 }
 
 /// How a job ended, read from a [`ResultMeta`] in the order of section 6.2
@@ -346,6 +353,9 @@ impl ResultMeta {
         }
         if let Some(agent_return) = &self.agent_return {
             agent_return.validate()?;
+        }
+        if self.tmpfs_peak_mb.is_some_and(|mb| mb > MAX_TMPFS_MB) {
+            return Err(Error::Body("tmpfs_peak_mb"));
         }
         self.outcome().map(|_| ())
     }
@@ -857,5 +867,34 @@ mod tests {
             assert_eq!(meta.validate(), Err(error.clone()), "{meta:?}");
             assert_eq!(ResultMeta::parse(&meta.to_bytes()), Err(error), "{meta:?}");
         }
+    }
+
+    /// `tmpfs_peak_mb` is omitted when `None`, round-trips within `0..=MAX_TMPFS_MB`,
+    /// and rejects values above `MAX_TMPFS_MB`.
+    #[test]
+    fn tmpfs_peak_mb_validates_and_round_trips() {
+        let absent = accepted();
+        assert_eq!(absent.tmpfs_peak_mb, None);
+        assert!(
+            !String::from_utf8_lossy(&absent.to_bytes()).contains("tmpfs_peak_mb"),
+            "None must be omitted on the wire"
+        );
+        for mb in [0, 59_392, MAX_TMPFS_MB] {
+            let meta = ResultMeta {
+                tmpfs_peak_mb: Some(mb),
+                ..accepted()
+            };
+            let parsed = ResultMeta::parse(&meta.to_bytes()).expect("within MAX_TMPFS_MB");
+            assert_eq!(parsed.tmpfs_peak_mb, Some(mb));
+        }
+        let over = ResultMeta {
+            tmpfs_peak_mb: Some(MAX_TMPFS_MB + 1),
+            ..accepted()
+        };
+        assert_eq!(over.validate(), Err(Error::Body("tmpfs_peak_mb")));
+        assert_eq!(
+            ResultMeta::parse(&over.to_bytes()),
+            Err(Error::Body("tmpfs_peak_mb"))
+        );
     }
 }

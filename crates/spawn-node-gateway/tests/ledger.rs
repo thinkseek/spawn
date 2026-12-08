@@ -143,6 +143,7 @@ fn result_body_with(
         env: None,
         wrapper_error: None,
         agent_return: None,
+        tmpfs_peak_mb: None,
     };
     tweak(&mut meta);
     let line = meta.to_bytes();
