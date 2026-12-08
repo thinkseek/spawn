@@ -5,8 +5,15 @@ import {
   Send,
   ShieldAlert,
   Square,
+  X,
 } from "lucide-react";
-import { useRef, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useState,
+  useRef,
+  type ClipboardEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 
 import {
   isValidScreenGuard,
@@ -18,6 +25,21 @@ import {
   type QueueMutationState,
   type TuiSnapshot,
 } from "../../agentRuntime.ts";
+import {
+  PROMPT_STASH_STORAGE_KEY,
+  classifyPaste,
+  draftBlocks,
+  formatBytes,
+  parseStash,
+  pushStash,
+  removeStash,
+  resolveComposerKey,
+  serializeBlocks,
+  splitBlocks,
+  type FollowUpRoute,
+  type FoldedPaste,
+  type PromptStashEntry,
+} from "../../composerErgonomics.ts";
 import type { Locale } from "../../i18n.ts";
 import { Card, FOCUS_RING, cx, tr } from "../ui";
 import {
@@ -44,7 +66,14 @@ export interface AgentComposerPanelProps {
   onTextDraftChange: (text: string) => void;
   actionSubmitting: boolean;
   queueSubmitting: boolean;
-  onQueueDispatch: () => void;
+  /** Large pastes folded into chips; they leave after the typed text. */
+  folds: readonly FoldedPaste[];
+  onFoldsChange: (folds: FoldedPaste[]) => void;
+  /** The session a stashed draft is noted against (display only). */
+  stashScope: string | null;
+  onQueueDispatch: (route: FollowUpRoute) => void;
+  /** Alt+Up on an empty draft: edit the newest waiting queue item. */
+  onRecallQueued: () => void;
   onInterrupt: () => void;
   /** The waiting queue, rendered at the foot of the workbench. */
   queue: ReactNode;
@@ -99,6 +128,35 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
       {props.queue}
     </section>
   );
+}
+
+const STASH_ROW =
+  "flex items-center gap-2 rounded-control px-2 py-1 text-caption hover:bg-surface-hover";
+
+function newId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function loadStash(): PromptStashEntry[] {
+  try {
+    return parseStash(localStorage.getItem(PROMPT_STASH_STORAGE_KEY));
+  } catch {
+    return [];
+  }
+}
+
+/** The Prompt Stash, persisted in localStorage (in memory without it). */
+function usePromptStash(): [PromptStashEntry[], (next: PromptStashEntry[]) => void] {
+  const [stash, setStash] = useState(loadStash);
+  const save = (next: PromptStashEntry[]) => {
+    setStash(next);
+    try {
+      localStorage.setItem(PROMPT_STASH_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Storage full or unavailable: the stash lives for this page only.
+    }
+  };
+  return [stash, save];
 }
 
 function ByteCount({ text }: { text: string }) {
@@ -276,18 +334,27 @@ function ComposerBody(props: AgentComposerPanelProps) {
     capabilities,
     textDraft,
     onTextDraftChange,
+    folds,
+    onFoldsChange,
+    stashScope,
     actionSubmitting,
     queueSubmitting,
     onQueueDispatch,
+    onRecallQueued,
     onInterrupt,
   } = props;
 
   const isWorking =
     !capabilities.terminalExited &&
     (activeSnapshot?.agent_status ?? selectedSummary?.agent_status) === "working";
-  const bytes = utf8ByteLength(textDraft);
+  const outgoing = serializeBlocks(draftBlocks(textDraft, folds));
+  const bytes = utf8ByteLength(outgoing);
   const overBytes = bytes > MAX_QUEUE_TEXT_BYTES;
-  const emptyDraft = textDraft.trim().length === 0;
+  const emptyDraft = outgoing.trim().length === 0;
+  const [stash, saveStash] = usePromptStash();
+  const [stashOpen, setStashOpen] = useState(false);
+  const [expandedFold, setExpandedFold] = useState<string | null>(null);
+  const forceInlineAtRef = useRef(-Infinity);
   const showByteCount = bytes >= MAX_QUEUE_TEXT_BYTES * 0.75 || overBytes;
 
   const sendDisabled = queueSubmitting || isReadOnly || emptyDraft || overBytes;
@@ -306,8 +373,8 @@ function ComposerBody(props: AgentComposerPanelProps) {
       : isWorking
         ? tr(
             locale,
-            "代理运行中：输入消息将自动排队或适时送达；直接点「中断」发送 Ctrl+C",
-            "Agent working: messages queue or deliver automatically; click Stop to send Ctrl+C",
+            "代理运行中：Enter 排队适时送达，Ctrl/⌘+Enter 立即插话；直接点「中断」发送 Ctrl+C",
+            "Agent working: Enter queues, Ctrl/⌘+Enter steers now; click Stop to send Ctrl+C",
           )
         : tr(
             locale,
@@ -338,19 +405,75 @@ function ComposerBody(props: AgentComposerPanelProps) {
       e.keyCode === 229 ||
       native.keyCode === 229 ||
       performance.now() - compositionEndedAtRef.current < 50;
-    // During IME composition Enter commits the candidate; never submit and
-    // never preventDefault (the IME owns the key).
-    if (imeCommitInFlight) return;
-    if (e.key !== "Enter") return;
-    // Shift+Enter keeps the native newline. Ctrl/Cmd+Enter also sends.
-    if (e.shiftKey && !(e.ctrlKey || e.metaKey)) return;
-    // Plain/Ctrl+Enter is ours: suppress the textarea's newline insertion
-    // FIRST, even when the send cannot run (a held key repeats or the send is
-    // disabled), so a held/disabled Enter never inserts a newline or bumps
-    // the draft store.
+    // During IME composition Enter commits the candidate; no shortcut fires
+    // and nothing is prevented (the IME owns the key).
+    const intent = resolveComposerKey(
+      {
+        key: e.key,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        shiftKey: e.shiftKey,
+        altKey: e.altKey,
+        repeat: e.repeat,
+        composing: imeCommitInFlight,
+      },
+      { busy: isWorking, draftEmpty: emptyDraft },
+    );
+    switch (intent.kind) {
+      case "none":
+        return;
+      case "force_inline_paste":
+        // The browser pastes; the paste that follows stays inline.
+        forceInlineAtRef.current = performance.now();
+        return;
+    }
+    // The key is ours: suppress the textarea's own handling FIRST, even when
+    // the action cannot run (a held key, a disabled send), so it never
+    // inserts a newline or opens the browser's save dialog.
     e.preventDefault();
-    if (e.repeat || sendDisabled) return;
-    onQueueDispatch();
+    switch (intent.kind) {
+      case "swallow":
+        return;
+      case "send":
+        if (!sendDisabled) onQueueDispatch(intent.route);
+        return;
+      case "recall_queued":
+        onRecallQueued();
+        return;
+      case "stash_push":
+        saveStash(
+          pushStash(stash, {
+            id: newId(),
+            sessionScope: stashScope,
+            blocks: draftBlocks(textDraft, folds),
+            createdAtMs: Date.now(),
+          }),
+        );
+        onTextDraftChange("");
+        onFoldsChange([]);
+        return;
+      case "stash_restore":
+        if (stash.length === 1) restoreStash(stash[0]);
+        else setStashOpen(stash.length > 1);
+        return;
+    }
+  };
+
+  const restoreStash = (entry: PromptStashEntry) => {
+    const { text, folds: restored } = splitBlocks(entry.blocks);
+    onTextDraftChange(text);
+    onFoldsChange(restored);
+    saveStash(removeStash(stash, entry.id));
+    setStashOpen(false);
+  };
+
+  const handleDraftPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const forceInline = performance.now() - forceInlineAtRef.current < 1000;
+    forceInlineAtRef.current = -Infinity;
+    const decision = classifyPaste(e.clipboardData.getData("text/plain"), forceInline, newId());
+    if (decision.kind === "inline") return;
+    e.preventDefault();
+    onFoldsChange([...folds, decision.block]);
   };
 
   return (
@@ -363,6 +486,7 @@ function ComposerBody(props: AgentComposerPanelProps) {
           onKeyDown={handleDraftKeyDown}
           onCompositionStart={handleDraftCompositionStart}
           onCompositionEnd={handleDraftCompositionEnd}
+          onPaste={handleDraftPaste}
           disabled={isReadOnly}
           placeholder={placeholder}
           aria-label={tr(locale, "给代理的指令", "Message for the agent")}
@@ -388,7 +512,7 @@ function ComposerBody(props: AgentComposerPanelProps) {
               type="button"
               data-composer-send="true"
               disabled={sendDisabled}
-              onClick={onQueueDispatch}
+              onClick={() => onQueueDispatch({ kind: "default_auto" })}
               title={sendTitle}
               className={cx(PRIMARY_BUTTON, FOCUS_RING)}
             >
@@ -414,9 +538,90 @@ function ComposerBody(props: AgentComposerPanelProps) {
         )}
       </div>
 
-      {showByteCount && (
-        <div className="flex justify-end">
-          <ByteCount text={textDraft} />
+      {folds.length > 0 && (
+        <ul className="flex flex-wrap gap-1.5" aria-label={tr(locale, "折叠的粘贴", "Folded pastes")}>
+          {folds.map((fold) => (
+            <li key={fold.id} data-folded-paste={fold.id} className="max-w-full rounded-control bg-surface-hover text-caption shadow-hairline">
+              <div className="flex items-center gap-1 pl-2">
+                <button
+                  type="button"
+                  aria-expanded={expandedFold === fold.id}
+                  onClick={() => setExpandedFold((curr) => (curr === fold.id ? null : fold.id))}
+                  className={cx("min-w-0 truncate py-1 font-mono text-micro", FOCUS_RING)}
+                >
+                  {fold.label}
+                </button>
+                <button
+                  type="button"
+                  data-folded-paste-remove=""
+                  aria-label={tr(locale, "移除这段粘贴", "Remove this paste")}
+                  onClick={() => onFoldsChange(folds.filter((f) => f.id !== fold.id))}
+                  className={cx("rounded p-1 text-muted-foreground hover:text-foreground", FOCUS_RING)}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              </div>
+              {expandedFold === fold.id && (
+                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all border-t border-surface-border px-2 py-1 font-mono text-micro text-muted-foreground">
+                  {fold.previewHead}
+                  {fold.previewHead.length < fold.fullText.length ? "…" : ""}
+                </pre>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {stashOpen && stash.length > 0 && (
+        <div
+          role="dialog"
+          aria-label={tr(locale, "暂存的草稿", "Stashed drafts")}
+          data-prompt-stash=""
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setStashOpen(false);
+          }}
+          className="max-h-60 overflow-y-auto rounded-control border border-surface-border bg-surface p-1 shadow-card"
+        >
+          {stash.map((entry) => (
+            <div key={entry.id} className={STASH_ROW}>
+              <button
+                type="button"
+                onClick={() => restoreStash(entry)}
+                className={cx("min-w-0 flex-1 truncate text-left", FOCUS_RING)}
+              >
+                {serializeBlocks(entry.blocks).split("\n", 1)[0] || "…"}
+              </button>
+              <span className="tnum shrink-0 font-mono text-micro text-faint-foreground">
+                {formatBytes(utf8ByteLength(serializeBlocks(entry.blocks)))}
+              </span>
+              <button
+                type="button"
+                aria-label={tr(locale, "删除这条暂存", "Delete this stashed draft")}
+                onClick={() => saveStash(removeStash(stash, entry.id))}
+                className={cx("shrink-0 rounded p-1 text-muted-foreground hover:text-foreground", FOCUS_RING)}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {(showByteCount || stash.length > 0) && (
+        <div className="flex items-center justify-end gap-3">
+          {stash.length > 0 && (
+            <button
+              type="button"
+              data-prompt-stash-toggle=""
+              aria-expanded={stashOpen}
+              onClick={() => setStashOpen((v) => !v)}
+              title={tr(locale, "Ctrl/⌘+S 暂存或取回草稿", "Ctrl/⌘+S stashes or restores a draft")}
+              className={cx("text-micro text-muted-foreground underline hover:text-foreground", FOCUS_RING)}
+            >
+              {tr(locale, `暂存 ${stash.length}`, `Stash ${stash.length}`)}
+            </button>
+          )}
+          {showByteCount && <ByteCount text={outgoing} />}
         </div>
       )}
     </div>

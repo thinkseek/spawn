@@ -2464,7 +2464,7 @@ test("UX simplification: auto-routes queue on exited terminal and auto on idle/w
   // Working -> placeholder explains auto queue/deliver & interrupt, dispatches with mode: "auto".
   state = "working";
   await view.click(view.button(REFRESH));
-  assert.match(draftField(view).getAttribute("placeholder") ?? "", /代理运行中：输入消息将自动排队或适时送达/);
+  assert.match(draftField(view).getAttribute("placeholder") ?? "", /代理运行中：Enter 排队适时送达，Ctrl\/⌘\+Enter 立即插话/);
   await view.type(draftField(view), "working prompt");
   await view.click(sendButton(view));
   assert.equal(host.deliveries.length, 2);
@@ -2479,6 +2479,56 @@ test("UX simplification: auto-routes queue on exited terminal and auto on idle/w
   assert.equal(host.deliveries.length, 3);
   assert.equal(host.deliveries[2].body.mode, "queue");
   assert.equal(Object.prototype.hasOwnProperty.call(host.deliveries[2].body, "expected_guard"), false);
+  await view.unmount();
+});
+
+test("#617 composer ergonomics: Ctrl+Enter steers a busy agent, big pastes fold into chips, Ctrl+S stashes", async () => {
+  const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => ({ ...snapshotOf(address, turn), agent_status: "working" });
+  const view = await mountConsole(host, "t1");
+  const draft = draftField(view);
+
+  // Busy: Ctrl+Enter is the opposite action and steers.
+  await view.type(draft, "steer now");
+  const steer = fire(draft, "keydown", { key: "Enter", ctrlKey: true });
+  await settle();
+  assert.equal(steer.defaultPrevented, true);
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.deliveries[0].body.mode, "steer");
+
+  // A 32 KiB paste folds into a chip and leaves after the typed text.
+  const big = "y".repeat(32_768);
+  await view.type(draft, "look:");
+  const paste = fire(draft, "paste", { clipboardData: { getData: () => big } });
+  await settle();
+  assert.equal(paste.defaultPrevented, true);
+  const chips = () => view.container.findAll((el) => el.hasAttribute("data-folded-paste"));
+  assert.equal(chips().length, 1);
+  assert.equal(draft.value, "look:");
+  // Ctrl+S stashes the whole draft (chip included) and empties the composer.
+  const push = fire(draft, "keydown", { key: "s", ctrlKey: true });
+  await settle();
+  assert.equal(push.defaultPrevented, true);
+  assert.equal(draft.value, "");
+  assert.equal(chips().length, 0);
+  // Ctrl+S on the empty draft restores it, chip and all.
+  fire(draft, "keydown", { key: "s", ctrlKey: true });
+  await settle();
+  assert.equal(draft.value, "look:");
+  assert.equal(chips().length, 1);
+  // The send byte limit still counts the folded text: nothing leaves.
+  fire(draft, "keydown", { key: "Enter" });
+  await settle();
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(sendButton(view).hasAttribute("disabled"), true);
+  // Removing the chip leaves the typed text to send on the default route.
+  await view.click(view.container.findAll((el) => el.hasAttribute("data-folded-paste-remove"))[0]);
+  assert.equal(chips().length, 0);
+  fire(draft, "keydown", { key: "Enter" });
+  await settle();
+  assert.equal(host.deliveries.length, 2);
+  assert.equal(host.deliveries[1].body.mode, "auto");
+  assert.equal(host.deliveries[1].body.text, "look:");
   await view.unmount();
 });
 

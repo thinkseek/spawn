@@ -5109,7 +5109,7 @@ test("Simplified UI removes legacy Direct Keyboard / Keys drawer / manual dispat
   );
   assert.match(panel, /<AgentObserveViewport[\s\S]*?interactive=\{interactiveAttach\}/);
   // Single-click immediate interrupt and auto-routed dispatch stay wired.
-  assert.match(view, /const queueMode: AgentQueueMode = freshCaps\.terminalExited \? "queue" : "auto";/);
+  assert.match(view, /const queueMode: AgentQueueMode = routeQueueMode\(route, freshCaps\.terminalExited\);/);
   assert.match(composer, /data-composer-stop="true"/);
 });
 
