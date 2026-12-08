@@ -489,5 +489,17 @@
       }
     ],
     "tone": "degraded"
+  },
+  "upgrade": {
+    "last": {
+      "at_ms": 1800000000000,
+      "failed_version": "v42",
+      "kind": "rolled_back",
+      "reason": "health probe failed: spawn-serve answered 503",
+      "restored_version": "v41",
+      "update_id": "upd-20270115T090000Z-1a2b3c4d"
+    },
+    "nodes": [],
+    "server_build_sha": "0123456789ab"
   }
 }

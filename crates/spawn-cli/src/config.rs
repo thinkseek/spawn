@@ -618,6 +618,24 @@ pub(crate) fn feature_coverage_source() -> FeatureCoverageSource {
     FeatureCoverageSource::resolve_with(env_value, &cwd)
 }
 
+/// The self-upgrade's `upgrade-state.json` (#623), in the RSI directory
+/// `deploy/self-upgrade.sh` defaults to: `SPAWN_RSI_DIR`, else
+/// `SPAWN_LIVE`, else `$HOME/.local/share/spawn-rsi`.
+pub(crate) fn upgrade_state_path() -> Option<PathBuf> {
+    upgrade_state_path_with(env_value)
+}
+
+fn upgrade_state_path_with<F>(env: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    env("SPAWN_RSI_DIR")
+        .or_else(|| env("SPAWN_LIVE"))
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".local/share/spawn-rsi")))
+        .map(|dir| dir.join("upgrade-state.json"))
+}
+
 /// Resolve the canonical local bare Spawn mission repository path
 /// (`<live>/missions/spawn.git`) from the process environment boundary.
 pub(crate) fn canonical_spawn_mission_repo() -> Option<PathBuf> {
@@ -2216,6 +2234,34 @@ mod workspace_tests {
                 registry: PathBuf::from("/srv/cwd/docs/feature-map/registry.json"),
             }
         );
+    }
+
+    #[test]
+    fn upgrade_state_path_follows_the_self_upgrade_rsi_dir_precedence() {
+        use super::upgrade_state_path_with;
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_string())
+            }
+        };
+        assert_eq!(
+            upgrade_state_path_with(env(&[("SPAWN_RSI_DIR", "/rsi"), ("SPAWN_LIVE", "/live")])),
+            Some(PathBuf::from("/rsi/upgrade-state.json"))
+        );
+        assert_eq!(
+            upgrade_state_path_with(env(&[("SPAWN_LIVE", "/live"), ("HOME", "/home/u")])),
+            Some(PathBuf::from("/live/upgrade-state.json"))
+        );
+        assert_eq!(
+            upgrade_state_path_with(env(&[("HOME", "/home/u")])),
+            Some(PathBuf::from(
+                "/home/u/.local/share/spawn-rsi/upgrade-state.json"
+            ))
+        );
+        assert_eq!(upgrade_state_path_with(env(&[])), None);
     }
 
     #[test]

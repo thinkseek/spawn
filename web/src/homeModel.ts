@@ -10,10 +10,13 @@
 import type { Locale } from "./i18n.ts";
 import { tr } from "./i18n.ts";
 import { labelWords } from "./approvals.ts";
+import type { HomeUpgrade, UpgradeLifecycle } from "./versionSkew.ts";
 import { ageText, alertTitle, escalationTitle, haltWords, oneLine, taskLabelText } from "./home.ts";
 
 // ---------------------------------------------------------------------------
 // The ADT
+
+export type { HomeUpgrade, UpgradeLifecycle } from "./versionSkew.ts";
 
 export type SystemHealthTone = "healthy" | "attention" | "degraded";
 export type HomeSource = "nodes" | "attention" | "missions" | "alerts" | "approvals";
@@ -292,6 +295,8 @@ export interface Home {
   agents: AgentsSummary;
   missions: MissionsSummary;
   action_required: ActionRequiredSummary;
+  /** Null from a server older than #623. */
+  upgrade: HomeUpgrade | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -899,6 +904,61 @@ export function normalizeHome(value: unknown): Home {
     agents: agents(raw.agents),
     missions: missions(raw.missions),
     action_required: actionRequired(raw.action_required),
+    upgrade: raw.upgrade === undefined || raw.upgrade === null ? null : upgrade(raw.upgrade),
+  };
+}
+
+const LIFECYCLE_KINDS = ["pending", "trial_prepared", "committed", "rolled_back", "rollback_failed"] as const;
+
+function lifecycle(value: unknown, path: string): UpgradeLifecycle {
+  const raw = obj(value, path);
+  const kind = oneOf(raw.kind, LIFECYCLE_KINDS, `${path}.kind`);
+  const update_id = str(raw.update_id, `${path}.update_id`);
+  switch (kind) {
+    case "pending":
+    case "trial_prepared":
+      return {
+        kind,
+        update_id,
+        from_version: str(raw.from_version, `${path}.from_version`),
+        to_version: str(raw.to_version, `${path}.to_version`),
+      };
+    case "committed":
+      return { kind, update_id, version: str(raw.version, `${path}.version`), at_ms: num(raw.at_ms, `${path}.at_ms`) };
+    case "rolled_back":
+      return {
+        kind,
+        update_id,
+        restored_version: str(raw.restored_version, `${path}.restored_version`),
+        failed_version: str(raw.failed_version, `${path}.failed_version`),
+        reason: str(raw.reason, `${path}.reason`),
+        at_ms: num(raw.at_ms, `${path}.at_ms`),
+      };
+    case "rollback_failed":
+      return {
+        kind,
+        update_id,
+        failed_version: str(raw.failed_version, `${path}.failed_version`),
+        reason: str(raw.reason, `${path}.reason`),
+        at_ms: num(raw.at_ms, `${path}.at_ms`),
+      };
+    default:
+      return unknownKind(path, kind);
+  }
+}
+
+function upgrade(value: unknown): HomeUpgrade {
+  const raw = obj(value, "upgrade");
+  return {
+    server_build_sha: optStr(raw.server_build_sha, "upgrade.server_build_sha"),
+    nodes: arr(raw.nodes, "upgrade.nodes").map((entry, index) => {
+      const node = obj(entry, `upgrade.nodes[${index}]`);
+      return {
+        name: str(node.name, `upgrade.nodes[${index}].name`),
+        build_sha: str(node.build_sha, `upgrade.nodes[${index}].build_sha`),
+      };
+    }),
+    last: raw.last === null || raw.last === undefined ? null : lifecycle(raw.last, "upgrade.last"),
   };
 }
 
