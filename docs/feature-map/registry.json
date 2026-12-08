@@ -4429,7 +4429,7 @@
       "title": "Web Shell, Routing, Auth Token & Design System",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "React/Vite/Tailwind app shell, routing (seven listed views, retired routes redirected), sidebar & mobile nav, design tokens, affectUI & reusable UI primitives (`useNow` among them), ETag fetch client, pnpm frozen install, and contrast verification.",
+      "summary": "React/Vite/Tailwind app shell, routing (seven listed views, retired routes redirected), sidebar & mobile nav, design tokens, affectUI & reusable UI primitives (`useNow` and the `useDelayedStatus` anti-flicker hysteresis among them), ETag fetch client, pnpm frozen install, and contrast verification.",
       "files": [
         "docs/view-architecture.md",
         "rsi/backlog/119.json",
@@ -4535,7 +4535,9 @@
         "web/test/frameworkBoundary.test.ts",
         "web/test/frameworkW5Hardening.test.ts",
         "web/test/webRenderSmoke.test.ts",
-        "web/test/storePoll.test.ts"
+        "web/test/storePoll.test.ts",
+        "web/src/delayedStatus.ts",
+        "web/test/delayedStatus.test.ts"
       ],
       "relations": [],
       "provenance": {
@@ -4553,7 +4555,8 @@
           "web/test/token.test.ts",
           "web/test/theme.test.ts",
           "web/test/validated.test.ts",
-          "web/test/drawerLayout.test.ts"
+          "web/test/drawerLayout.test.ts",
+          "web/test/delayedStatus.test.ts"
         ],
         "deploys": [],
         "artifacts": [

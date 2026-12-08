@@ -8,6 +8,7 @@ import { actionDestination, type ChoiceOption, type HomeActionItem } from "../..
 import { subjectWords } from "../../homeModel";
 import { requestReplyFocus } from "../../replyFocus";
 import { newKey } from "../../input";
+import { useDelayedStatus } from "../../delayedStatus";
 import { HomeCard } from "../aui/HomeCard";
 import { Button } from "../aui/kit";
 import { PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
@@ -147,7 +148,10 @@ function QuickReply({
 }) {
   const { locale } = useLocale();
   const [text, setText] = useState("");
-  if (probe.state === "checking") {
+  // A probe answered within 400 ms never flashes the hint; once shown it holds 400 ms.
+  const checking = useDelayedStatus("probe", probe.state === "checking" ? probe : null);
+  if (probe.state === "checking" && checking === null) return null;
+  if (checking !== null) {
     return (
       <p className="text-caption text-faint-foreground">
         {tr(locale, "正在确认这里能否回复它…", "Checking whether it can be answered from here…")}

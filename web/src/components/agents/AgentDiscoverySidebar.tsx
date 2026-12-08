@@ -9,6 +9,7 @@ import {
 } from "../../agentRuntime.ts";
 import { statusSince, statusWords, type StatusTone } from "../../agentStatus.ts";
 import { relativeTime } from "../../format.ts";
+import { useDelayedStatus } from "../../delayedStatus.ts";
 import { currentToolText, shortAgentId } from "../../home.ts";
 import type { Locale } from "../../i18n.ts";
 import { hashFor } from "../../navigation.ts";
@@ -310,6 +311,8 @@ export function AgentDiscoverySidebar({
   // then observe-only `proc-*` screens, so the interactive agent terminals
   // are never buried under read-only host processes.
   const orderedTerminals = [...visibleAgents].sort(compareTerminalListOrder);
+  // A discovery that answers within 400 ms never flashes the skeleton; once shown it holds 400 ms.
+  const discovering = useDelayedStatus("terminals", terminalsRead.kind === "reading" && rawAgents.length === 0 ? true : null);
   return (
     <section
       aria-label={tr(locale, "终端列表", "Terminals")}
@@ -390,7 +393,7 @@ export function AgentDiscoverySidebar({
           {tr(locale, "其他终端", "Other terminals")}
           {orderedTerminals.length > 0 && ` (${orderedTerminals.length})`}
         </h2>
-          {terminalsRead.kind === "reading" && rawAgents.length === 0 ? (
+          {discovering !== null ? (
             <div
               aria-busy="true"
               aria-label={tr(locale, "正在发现终端…", "Discovering terminals…")}
