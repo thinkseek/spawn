@@ -2186,7 +2186,6 @@ test("MindMapTreeNode truthCounts rolls up all 5 FeatureTruth variants without c
     {
       id: "c-drift",
       parent: "dom",
-      live: true,
       single_truth: {
         kind: "unverified_live_drift",
         deploy_event: 4,

@@ -318,7 +318,6 @@ test("ArchitectureEntityCard truthCounts separates unverified_live_drift from cr
     if (feature.id === "cap-cli-entrypoint") {
       return {
         ...feature,
-        live: true,
         single_truth: {
           kind: "live",
           commit: "1".repeat(40),
@@ -330,11 +329,10 @@ test("ArchitectureEntityCard truthCounts separates unverified_live_drift from cr
     if (feature.id === "cap-serve-http-api") {
       return {
         ...feature,
-        live: true,
         single_truth: {
           kind: "unverified_live_drift",
           deploy_event: 11,
-          reason: "legacy live=true without chain proof",
+          reason: "landed task #11 on deploy anchor lacks cryptographic chain proof",
         },
       };
     }
@@ -345,5 +343,6 @@ test("ArchitectureEntityCard truthCounts separates unverified_live_drift from cr
   assert.ok(cliCard);
   assert.equal(cliCard.truthCounts.live, 1);
   assert.equal(cliCard.truthCounts.unverified_live_drift, 1);
-  assert.equal(cliCard.truthCounts.undefined, cliCard.totalFeatures - 2);
+  assert.equal(cliCard.truthCounts.unproven, cliCard.totalFeatures - 2);
+  assert.equal(cliCard.truthCounts.undefined, 0);
 });

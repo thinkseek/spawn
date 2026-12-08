@@ -865,13 +865,16 @@ test("blockers format active and stale main_red contexts in Chinese and English"
   );
 });
 
-test("chain verification proof fields normalize 1-to-1 on features and mission graph", () => {
-  const proofHash = "sha256:" + "a".repeat(64);
-  const rootHash = "sha256:" + "b".repeat(64);
+test("removed legacy chain and deploy fields are stripped from normalized map", () => {
+  const proofA = "sha256:" + "a".repeat(64);
+  const rootProof = "sha256:" + "f".repeat(64);
   const map = normalizeFeatureMap({
+    main_landings: { head: "0".repeat(40), pr: 99 },
     missions: [
       {
         id: 7,
+        shipped_by_deploy: true,
+        main_landings: { head: "0".repeat(40) },
         graph: {
           relations_total: 2,
           files_indexed: 3,
@@ -881,67 +884,61 @@ test("chain verification proof fields normalize 1-to-1 on features and mission g
           excluded_test_edges: 2,
           chain_verified_count: 1,
           chain_pending_count: 1,
-          root_proof_hash: rootHash,
+          root_proof_hash: "sha256:" + "b".repeat(64),
+          single_truth_counts: {
+            undefined: 1,
+            unproven: 0,
+            verified: 1,
+            live: 0,
+            unverified_live_drift: 0,
+          },
+          single_truth_root_proof_hash: rootProof,
         },
         features: [
           feature({
             id: "leaf-a",
             chain_verified: true,
-            chain_proof: {
-              kind: "verified",
-              proof_hash: proofHash,
-              base_commit: "1".repeat(40),
-              changed_files: ["src/a.rs"],
-              verified_children: [],
-              production_dependencies: [],
-              leaf_proofs: [
-                {
-                  task_id: 11,
-                  base_commit: "1".repeat(40),
-                  candidate_commit: "2".repeat(40),
-                  changed_files: ["src/a.rs"],
-                  contract_digest: "sha256:" + "c".repeat(64),
-                  handoff_digest: "sha256:" + "d".repeat(64),
-                  verifier_digest: null,
-                  gate_verdict: "accepted",
-                  attestation_kind: "gate",
-                  attested_by: "gate-1",
-                  has_signature: true,
-                  proof_hash: proofHash,
-                },
-              ],
-            },
+            chain_proof: { kind: "verified", proof_hash: "sha256:" + "c".repeat(64) },
+            single_truth: { kind: "verified", commit: "2".repeat(40), proof_hash: proofA },
           }),
           feature({
             id: "dom",
             kind: "domain",
             chain_verified: false,
-            chain_proof: {
-              kind: "pending",
-              reason: "waiting on child chain proofs: leaf-b",
-              missing_children: ["leaf-b"],
-              unverified_dependencies: [],
-              partial_leaf_proofs: [],
-              production_dependencies: [],
-            },
+            chain_proof: { kind: "pending", reason: "legacy" },
+            single_truth: { kind: "undefined" },
           }),
         ],
       },
     ],
   });
   const m = map.missions[0];
-  assert.equal(m.graph.production_edges, 1);
-  assert.equal(m.graph.excluded_test_edges, 2);
-  assert.equal(m.graph.chain_verified_count, 1);
-  assert.equal(m.graph.chain_pending_count, 1);
-  assert.equal(m.graph.root_proof_hash, rootHash);
-  assert.equal(m.features[0].chain_verified, true);
-  assert.equal(m.features[0].chain_proof?.kind, "verified");
-  assert.equal(m.features[0].chain_proof?.proof_hash, proofHash);
-  assert.equal(m.features[0].chain_proof?.leaf_proofs.length, 1);
-  assert.equal(m.features[1].chain_verified, false);
-  assert.equal(m.features[1].chain_proof?.kind, "pending");
-  assert.deepEqual(m.features[1].chain_proof?.missing_children, ["leaf-b"]);
+  assert.equal("main_landings" in map, false);
+  assert.equal("main_landings" in m, false);
+  assert.equal("shipped_by_deploy" in m, false);
+  assert.equal("production_edges" in m.graph, false);
+  assert.equal("excluded_test_edges" in m.graph, false);
+  assert.equal("chain_verified_count" in m.graph, false);
+  assert.equal("chain_pending_count" in m.graph, false);
+  assert.equal("root_proof_hash" in m.graph, false);
+  assert.equal("chain_verified" in m.features[0], false);
+  assert.equal("chain_proof" in m.features[0], false);
+  assert.equal("chain_verified" in m.features[1], false);
+  assert.equal("chain_proof" in m.features[1], false);
+  assert.deepEqual(m.graph.single_truth_counts, {
+    undefined: 1,
+    unproven: 0,
+    verified: 1,
+    live: 0,
+    unverified_live_drift: 0,
+  });
+  assert.equal(m.graph.single_truth_root_proof_hash, rootProof);
+  assert.deepEqual(m.features[0].single_truth, {
+    kind: "verified",
+    commit: "2".repeat(40),
+    proof_hash: proofA,
+  });
+  assert.deepEqual(m.features[1].single_truth, { kind: "undefined" });
 });
 
 test("single_truth closed ADT normalizes all 5 variants, counts, root proof, and fail-closed checks", () => {
@@ -985,11 +982,10 @@ test("single_truth closed ADT normalizes all 5 variants, counts, root proof, and
           }),
           feature({
             id: "d",
-            live: true,
             single_truth: {
               kind: "unverified_live_drift",
               deploy_event: 41,
-              reason: "legacy feature reports live=true despite unproven chain",
+              reason: "landed task #41 on deploy anchor lacks cryptographic chain proof",
             },
           }),
         ],
@@ -1003,8 +999,19 @@ test("single_truth closed ADT normalizes all 5 variants, counts, root proof, and
           }),
           feature({
             id: "bad-live",
-            live: true,
             single_truth: { kind: "live", commit: commitB, proof_hash: "", deploy_event: 7 },
+          }),
+          feature({
+            id: "bad-live-no-event",
+            single_truth: { kind: "live", commit: commitB, proof_hash: proofB },
+          }),
+          feature({
+            id: "bad-drift-no-event",
+            single_truth: { kind: "unverified_live_drift", reason: "missing event" },
+          }),
+          feature({
+            id: "bad-kind",
+            single_truth: { kind: "shipped" },
           }),
         ],
       },
@@ -1041,7 +1048,7 @@ test("single_truth closed ADT normalizes all 5 variants, counts, root proof, and
   assert.deepEqual(m11.features[4].single_truth, {
     kind: "unverified_live_drift",
     deploy_event: 41,
-    reason: "legacy feature reports live=true despite unproven chain",
+    reason: "landed task #41 on deploy anchor lacks cryptographic chain proof",
   });
 
   const grouped = groupByTruth(m11.features);
@@ -1057,13 +1064,18 @@ test("single_truth closed ADT normalizes all 5 variants, counts, root proof, and
   );
   assert.deepEqual(countSingleTruth(m11.features), m11.graph.single_truth_counts);
 
-  // Malformed verified / live payloads fail closed and never falsely promote.
+  // Malformed verified / live / drift / unknown variants fail closed to unproven.
   const m12 = map.missions[1];
-  assert.equal(m12.features[0].single_truth.kind, "unproven");
-  assert.equal(m12.features[1].single_truth.kind, "unverified_live_drift");
-  if (m12.features[1].single_truth.kind === "unverified_live_drift") {
-    assert.equal(m12.features[1].single_truth.deploy_event, 7);
+  for (const entry of m12.features) {
+    assert.equal(entry.single_truth.kind, "unproven", `${entry.id} must fail closed`);
   }
+  assert.deepEqual(m12.graph.single_truth_counts, {
+    undefined: 0,
+    unproven: 5,
+    verified: 0,
+    live: 0,
+    unverified_live_drift: 0,
+  });
 
   for (const kind of FEATURE_TRUTH_KINDS) {
     assert.ok(TRUTH_INFO[kind]);
@@ -1076,38 +1088,41 @@ test("single_truth closed ADT normalizes all 5 variants, counts, root proof, and
   assert.match(featureTruthDetail(m11.features[4].single_truth, "zh"), /未验线上漂移/);
 });
 
-test("legacy fallback without single_truth maps live=true to unverified_live_drift and never pretends Live", () => {
-  const legacyMap = normalizeFeatureMap({
+test("missing or malformed single_truth fails closed to unproven regardless of legacy flags", () => {
+  const map = normalizeFeatureMap({
     live_anchor: { event: 88, ok: true, head: "c".repeat(40) },
+    main_landings: { head: "c".repeat(40), pr: 12 },
     missions: [
       {
         id: 5,
+        shipped_by_deploy: true,
         graph: {},
         features: [
-          feature({ id: "legacy-planned", state: "planned" }),
+          feature({ id: "missing-planned", state: "planned" }),
           feature({
-            id: "legacy-impl",
+            id: "missing-impl",
             state: "implemented",
             implemented: true,
+            chain_verified: true,
             chain_proof: {
-              kind: "pending",
-              reason: "missing signature",
-              missing_children: ["child-x"],
-              unverified_dependencies: ["dep-y"],
+              kind: "verified",
+              proof_hash: "sha256:" + "1".repeat(64),
             },
           }),
           feature({
-            id: "legacy-verified-unproven",
+            id: "null-verified",
             state: "verified",
             implemented: true,
             verified: true,
+            single_truth: null,
           }),
           feature({
-            id: "legacy-live-unproven",
+            id: "array-live",
             state: "live",
             implemented: true,
             verified: true,
             live: true,
+            single_truth: ["live"],
             evidence: {
               tasks: [],
               landings: [],
@@ -1116,41 +1131,30 @@ test("legacy fallback without single_truth maps live=true to unverified_live_dri
             },
           }),
           feature({
-            id: "legacy-live-anchor-fallback",
+            id: "string-live",
             state: "live",
             implemented: true,
             live: true,
+            single_truth: "live",
           }),
         ],
       },
     ],
   });
 
-  const mission = legacyMap.missions[0];
-  assert.deepEqual(mission.features[0].single_truth, { kind: "undefined" });
-  assert.deepEqual(mission.features[1].single_truth, {
-    kind: "unproven",
-    reason: "missing signature",
-    missing_children: ["child-x"],
-    unverified_dependencies: ["dep-y"],
-  });
-  assert.equal(mission.features[2].single_truth.kind, "unproven");
-  assert.deepEqual(mission.features[3].single_truth, {
-    kind: "unverified_live_drift",
-    deploy_event: 91,
-    reason: "legacy feature reports live=true without cryptographic single_truth proof",
-  });
-  assert.deepEqual(mission.features[4].single_truth, {
-    kind: "unverified_live_drift",
-    deploy_event: 88,
-    reason: "legacy feature reports live=true without cryptographic single_truth proof",
-  });
+  const mission = map.missions[0];
+  for (const entry of mission.features) {
+    assert.deepEqual(entry.single_truth, {
+      kind: "unproven",
+      reason: "missing or malformed single_truth payload",
+    });
+  }
   assert.deepEqual(mission.graph.single_truth_counts, {
-    undefined: 1,
-    unproven: 2,
+    undefined: 0,
+    unproven: mission.features.length,
     verified: 0,
     live: 0,
-    unverified_live_drift: 2,
+    unverified_live_drift: 0,
   });
   assert.equal(mission.graph.single_truth_root_proof_hash, null);
 });

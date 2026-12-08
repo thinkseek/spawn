@@ -62,6 +62,14 @@ test("features_response parses with server_build_head and per-mission truth_supp
     unverified_live_drift: 0,
   });
   assert.deepEqual(media.features[0].single_truth, { kind: "undefined" });
+  assert.equal("main_landings" in fixture.features_response, false);
+  assert.equal("shipped_by_deploy" in code, false);
+  assert.equal("shipped_by_deploy" in media, false);
+  assert.equal("chain_verified_count" in code.graph, false);
+  assert.equal("chain_pending_count" in code.graph, false);
+  assert.equal("root_proof_hash" in code.graph, false);
+  assert.equal("chain_verified" in code.features[0], false);
+  assert.equal("chain_proof" in code.features[0], false);
 });
 
 test("MissionFeatureModel is a closed discriminated union on truth_supported", () => {
@@ -108,6 +116,8 @@ test("legacy payloads without truth_supported default to code-registry (backward
   const mission = legacy.missions[0];
   assert.equal(mission.truth_supported, true, "omitted flag defaults to supported");
   assert.equal(legacy.server_build_head, null, "omitted build head normalizes to null");
+  assert.equal("shipped_by_deploy" in mission, false);
+  assert.equal("chain_verified_count" in mission.graph, false);
   assert.equal(missionFeatureModel(mission)?.kind, "code-registry");
   assert.equal(missionTruthSupported(mission), true);
 });
@@ -220,6 +230,20 @@ test("view/api/config/source wiring implements the contract end to end", () => {
 
   const mind = read("../src/components/features/FeatureMindMap.tsx");
   assert.match(mind, /data-single-truth=\{feature\.single_truth\.kind\}/, "mindmap uses canonical single_truth");
+
+  const featuresSrc = read("../src/features.ts");
+  const legacyToken =
+    /\b(chain_verified|chain_verified_count|chain_pending_count|shipped_by_deploy|LegacyTruthFallbackCtx|main_landings|FeatureChainProof|FeatureChainLeafProof|normalizeChainProof)\b/;
+  for (const [label, src] of [
+    ["features.ts", featuresSrc],
+    ["FeatureMapView.tsx", view],
+    ["FeatureInspector.tsx", inspector],
+    ["ActiveSpineView.tsx", spine],
+    ["ArchitectureView.tsx", arch],
+    ["FeatureMindMap.tsx", mind],
+  ]) {
+    assert.doesNotMatch(src, legacyToken, `${label} must not reference removed legacy truth fields`);
+  }
 
   const api = read("../src/featuresApi.ts");
   assert.match(api, /mission\.truth_supported === false/, "API gate checks the flag");

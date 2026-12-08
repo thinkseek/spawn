@@ -459,6 +459,27 @@ function missions(now, summary) {
 
 function feature(now, id, title, kind, parent, state, extra = {}) {
   const implemented = state !== "planned";
+  const single_truth =
+    extra.single_truth ??
+    (state === "live"
+      ? {
+          kind: "live",
+          commit: "e595b459".padEnd(40, "0"),
+          proof_hash: "sha256:" + "a".repeat(64),
+          deploy_event: 90_300,
+        }
+      : state === "verified"
+        ? {
+            kind: "verified",
+            commit: "e595b459".padEnd(40, "0"),
+            proof_hash: "sha256:" + "b".repeat(64),
+          }
+        : state === "implemented"
+          ? {
+              kind: "unproven",
+              reason: "awaiting cryptographic chain proof",
+            }
+          : { kind: "undefined" });
   return {
     id,
     title,
@@ -475,6 +496,7 @@ function feature(now, id, title, kind, parent, state, extra = {}) {
     verified: state === "verified" || state === "live",
     live: state === "live",
     complete: state === "live",
+    single_truth,
     objectives: extra.objectives ?? [],
     objective_rows: (extra.objectives ?? []).map((objective) => ({ id: objective, title: `Objective ${objective}`, status: "met" })),
     sources: [],
@@ -559,7 +581,6 @@ function featureMap(now, state) {
     blocker: state.blocker
       ? { kind: "main_red", reason: "check-web failed on main", event: 90_412, at_ms: now - 12 * MIN, task: null, agent_id: null, session_id: null, scenario: "check-web" }
       : null,
-    shipped_by_deploy: true,
     counts: {
       features: features.length,
       planned: count((f) => f.state === "planned"),
@@ -575,6 +596,14 @@ function featureMap(now, state) {
       files_indexed: 0,
       shared_files: {},
       hierarchy_roots: ["domain-dashboard-web", "domain-missions-fleet", "domain-storage-postgres"],
+      single_truth_counts: {
+        undefined: count((f) => f.single_truth.kind === "undefined"),
+        unproven: count((f) => f.single_truth.kind === "unproven"),
+        verified: count((f) => f.single_truth.kind === "verified"),
+        live: count((f) => f.single_truth.kind === "live"),
+        unverified_live_drift: count((f) => f.single_truth.kind === "unverified_live_drift"),
+      },
+      single_truth_root_proof_hash: null,
     },
     features,
     unmapped: [],
