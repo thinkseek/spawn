@@ -243,6 +243,7 @@ mod acks;
 mod activity;
 mod agent_queue;
 mod alerts;
+mod attention_triage;
 mod command_queue;
 mod commit_map;
 pub mod control_mask;
@@ -281,6 +282,10 @@ mod wake;
 
 pub use acks::{AckRecord, ReportAnswer};
 pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMatch};
+pub use attention_triage::{
+    MAX_SNOOZE_MS, MAX_TRIAGE_TARGET_BYTES, TriageApplied, TriageMark, TriageMarks, TriageSet,
+    TriageTo,
+};
 pub use control_mask::stored_text as control_stored_text;
 pub use coord::{SplitChildRecorded, SplitChildSpec, TaskSplitRecorded, credential_free};
 pub use coord_assign::{Assignment, Contracted};

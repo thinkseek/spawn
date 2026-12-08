@@ -65,6 +65,7 @@ export function HomeView({
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-7">
           <ActionRequired
             items={home.action_required.items}
+            agents={home.agents.items}
             actCount={home.action_required.act_count}
             error={safeError}
             onOpenAgent={onOpenAgent}

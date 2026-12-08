@@ -21,7 +21,10 @@
               "label": "WAITING_FOR_USER_INPUT",
               "text": null
             },
-            "tone": "act"
+            "tone": "act",
+            "attention": {
+              "kind": "active"
+            }
           }
         ],
         "know_count": 0
@@ -216,7 +219,10 @@
               "label": "WAITING_FOR_USER_INPUT",
               "text": null
             },
-            "tone": "act"
+            "tone": "act",
+            "attention": {
+              "kind": "active"
+            }
           }
         ],
         "know_count": 0
@@ -411,7 +417,10 @@
               "label": "WAITING_FOR_USER_INPUT",
               "text": null
             },
-            "tone": "act"
+            "tone": "act",
+            "attention": {
+              "kind": "active"
+            }
           },
           {
             "agent_id": "agent_worker_9",
@@ -450,7 +459,10 @@
               "label": "Allow Bash: pnpm --dir web run build",
               "summary": "Do you want to allow this command?"
             },
-            "tone": "act"
+            "tone": "act",
+            "attention": {
+              "kind": "active"
+            }
           }
         ],
         "know_count": 0
@@ -659,7 +671,10 @@
               "label": "WAITING_FOR_USER_INPUT",
               "text": null
             },
-            "tone": "act"
+            "tone": "act",
+            "attention": {
+              "kind": "active"
+            }
           }
         ],
         "know_count": 0
@@ -860,7 +875,10 @@
               "label": "WAITING_FOR_USER_INPUT",
               "text": null
             },
-            "tone": "act"
+            "tone": "act",
+            "attention": {
+              "kind": "active"
+            }
           }
         ],
         "know_count": 0

@@ -4,7 +4,7 @@ import { ArrowRight, ChevronDown, ChevronUp, CircleAlert, CircleCheck, Flag, Inf
 import { postApprovalAct, postResume } from "../../api";
 import type { ApprovalKind } from "../../approvals";
 import { actVerdict, kindText, probeWritable, textActBody } from "../../approvals";
-import { actionDestination, type ChoiceOption, type HomeActionItem } from "../../homeModel";
+import { actionDestination, type ChoiceOption, type HomeActionItem, type HomeAgentSummary } from "../../homeModel";
 import { subjectWords } from "../../homeModel";
 import { requestReplyFocus } from "../../replyFocus";
 import { newKey } from "../../input";
@@ -17,6 +17,7 @@ import { FOCUS_RING, cx, sinceText, tr, useLocale, useNow } from "../ui";
 import { CausalStatusBadge } from "../causal/CausalChain";
 import { chainFromAlertAction } from "../../causalTrace.ts";
 import { TriageArmBar, TriageKeyHint, TriagePreview, useTriage } from "./TriagePanel";
+import { TriageFolds, TriageRowActions, UndoToast, useAttentionTriage } from "./AttentionTriage";
 
 type Probe = { state: "checking" } | { state: "yes" } | { state: "no"; reason: string };
 
@@ -268,11 +269,14 @@ function target(item: HomeActionItem): string | null {
  */
 export function ActionRequired({
   items,
+  agents = [],
   actCount,
   error,
   onOpenAgent,
 }: {
   items: readonly HomeActionItem[];
+  /** Home's agents: the running ones fold under Working (#620). */
+  agents?: readonly HomeAgentSummary[];
   actCount: number;
   /** Home's read failed (the list is the last one read, or none). */
   error: string | null;
@@ -288,23 +292,26 @@ export function ActionRequired({
   // owns its expansion in the triage reducer so j/k/Enter keep working).
   const [knowExpanded, setKnowExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const keys = useRef(new Map<string, string>());
+  // The owner's triage (#620): only the active items are the queue.
+  const attention = useAttentionTriage(items, agents);
+  const queue = attention.sections.active;
   const shown = useMemo(
     () =>
-      items.filter((item) => {
+      queue.filter((item) => {
         const at = answered.get(item.key);
         return at === undefined || clock - at >= HIDE_MS;
       }),
-    [items, answered, clock],
+    [queue, answered, clock],
   );
   // Answered moments ago: no longer to act on, but the card keeps one line
   // for each, saying it was sent, so a reply never just vanishes.
   const sent = useMemo(
     () =>
-      items.filter((item) => {
+      queue.filter((item) => {
         const at = answered.get(item.key);
         return at !== undefined && clock - at < HIDE_MS;
       }),
-    [items, answered, clock],
+    [queue, answered, clock],
   );
   useEffect(() => {
     if (answered.size === 0) return;
@@ -329,7 +336,12 @@ export function ActionRequired({
   // The keyboard-first triage layer owns the act queue only; it must be
   // installed before the empty-queue early return so hook order is stable.
   const triage = useTriage(acts);
-  if (!error && shown.length === 0 && sent.length === 0) return null;
+  // Drag-to-settle runs over the rows in their shown order.
+  const dragOrder = [...acts, ...(knowOpen ? knows : [])].map((item) => item.key);
+  attention.setDragKeys(dragOrder);
+  const { working, snoozed, settled } = attention.sections;
+  const folded = working.length + snoozed.length + settled.length;
+  if (!error && shown.length === 0 && sent.length === 0 && folded === 0 && !attention.token && !attention.error) return null;
 
   const setOutcome = (key: string, outcome: Outcome) => setOutcomes((map) => new Map(map).set(key, outcome));
   const done = (key: string, text: string) => {
@@ -447,12 +459,16 @@ export function ActionRequired({
       <li
         key={item.key}
         data-action-key={item.key}
+        data-drag-selected={attention.range.has(item.key) ? "true" : undefined}
+        onPointerEnter={() => attention.enter(dragOrder.indexOf(item.key))}
         data-triage-active={actIndex !== undefined ? (triageActive ? "true" : "false") : undefined}
         data-row-expanded={expanded ? "true" : "false"}
         onClick={() => toggleRow(item, actIndex)}
         className={cx(
           "flex min-w-0 cursor-pointer flex-wrap items-start gap-x-3 gap-y-2 rounded-md py-2.5 first:pt-0 last:pb-0",
           triageActive && "relative z-10 bg-surface-hover/60 ring-2 ring-ring/70",
+          attention.range.has(item.key) && "bg-info-tint",
+          attention.dragging && "select-none",
         )}
       >
         {icon}
@@ -559,6 +575,7 @@ export function ActionRequired({
                 {locale === "zh" ? destination.zh : destination.en}
               </Button>
             )}
+            <TriageRowActions triage={attention} index={dragOrder.indexOf(item.key)} itemKey={item.key} />
             {actIndex !== undefined && (
               <button
                 type="button"
@@ -644,6 +661,8 @@ export function ActionRequired({
           {knowOpen && <ul className="mt-2 divide-y divide-surface-border">{knows.map((item) => row(item))}</ul>}
         </div>
       )}
+      <TriageFolds triage={attention} title={(item) => subjectWords(item, locale, now).title} />
+      <UndoToast triage={attention} />
     </HomeCard>
   );
 }

@@ -164,6 +164,7 @@ mod answers;
 pub(crate) mod approvals;
 pub(crate) mod attach;
 pub(crate) mod attention;
+mod attention_triage;
 mod auth_token;
 pub(crate) mod capabilities;
 pub(crate) mod core_lines;
@@ -3221,6 +3222,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/missions/<id>/resume"),
     ("POST", "/api/master/message"),
     ("POST", "/api/approvals/<session_id>/act"),
+    ("POST", "/api/attention/triage"),
     ("POST", "/api/features/scan"),
     ("POST", "/api/features/associate"),
 ];
@@ -3595,6 +3597,11 @@ fn handle_api_request(
         "/api/approvals/<session_id>/act" => {
             return guarded
                 .handle(|request| approvals::act(request, id, &access, shared))
+                .map(|()| None);
+        }
+        "/api/attention/triage" => {
+            return guarded
+                .handle(|request| attention_triage::respond(request, &access, shared))
                 .map(|()| None);
         }
         "/api/features/scan" => {
@@ -16780,7 +16787,7 @@ mod tests {
         );
         let gets = super::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
         let posts = super::ROUTES.iter().filter(|(m, _)| *m == "POST").count();
-        assert_eq!((gets, posts), (34, 10));
+        assert_eq!((gets, posts), (34, 11));
         assert!(
             doc.contains(&format!(
                 "serves {gets} GET route patterns and {posts} POST routes"

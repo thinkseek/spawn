@@ -669,9 +669,10 @@ fn held(client: &mut Client, role: &str) -> Held {
 }
 
 /// The functions granted to a database's human login (schema.sql).
-const HUMAN_FUNCTIONS: [&str; 8] = [
+const HUMAN_FUNCTIONS: [&str; 9] = [
     "spawn_human_agent_events_ingest(text,jsonb) EXECUTE",
     "spawn_human_agent_queue(text,text,jsonb) EXECUTE",
+    "spawn_human_attention_triage(jsonb) EXECUTE",
     "spawn_human_device_tokens(text,jsonb) EXECUTE",
     "spawn_human_input(text,text,text) EXECUTE",
     "spawn_human_key(text,text,text) EXECUTE",

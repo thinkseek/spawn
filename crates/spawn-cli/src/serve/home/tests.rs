@@ -56,6 +56,7 @@ fn inputs(agents: Value) -> Inputs {
         home_facts: None,
         server_build_sha: None,
         upgrade_state: None,
+        triage: Ok(spawn_postgres::TriageMarks::default()),
     }
 }
 
@@ -1933,4 +1934,121 @@ fn remote_and_terminal_task_alerts_filter_moot_and_commandless_items() {
     });
     let keys: Vec<&str> = summary.items.iter().map(|i| i.key.as_str()).collect();
     assert_eq!(keys, ["alert:remote_agent_unreported:j56"]);
+}
+
+/// #620: the bucket is the server's: unmarked or woken by a newer event or
+/// a passed snooze is active; else settled or snoozed as the owner marked.
+#[test]
+fn attention_bucket_wakes_on_a_newer_event_and_a_passed_snooze() {
+    use super::actions::{AttentionBucket, bucket};
+    use spawn_postgres::TriageMark;
+    let settled = TriageMark::Settled { at_ms: NOW };
+    let snoozed = TriageMark::Snoozed {
+        at_ms: NOW,
+        until_ms: NOW + 60_000,
+    };
+    assert_eq!(bucket(Some(NOW), None, NOW), AttentionBucket::Active {});
+    assert_eq!(
+        bucket(Some(NOW - 1), Some(&settled), NOW + 1),
+        AttentionBucket::Settled { settled_at_ms: NOW }
+    );
+    // An item of unknown age stays as the owner marked it.
+    assert_eq!(
+        bucket(None, Some(&settled), NOW + 1),
+        AttentionBucket::Settled { settled_at_ms: NOW }
+    );
+    // A newer approval, failure or message wakes a settled or snoozed item.
+    assert_eq!(
+        bucket(Some(NOW + 1), Some(&settled), NOW + 2),
+        AttentionBucket::Active {}
+    );
+    assert_eq!(
+        bucket(Some(NOW + 1), Some(&snoozed), NOW + 2),
+        AttentionBucket::Active {}
+    );
+    assert_eq!(
+        bucket(Some(NOW - 1), Some(&snoozed), NOW + 59_999),
+        AttentionBucket::Snoozed {
+            wake_at_ms: NOW + 60_000
+        }
+    );
+    // The database's clock passes the snooze: active again.
+    assert_eq!(
+        bucket(Some(NOW - 1), Some(&snoozed), NOW + 60_000),
+        AttentionBucket::Active {}
+    );
+    assert_eq!(
+        serde_json::to_value([
+            AttentionBucket::Active {},
+            AttentionBucket::Snoozed { wake_at_ms: 7 },
+            AttentionBucket::Settled { settled_at_ms: 3 },
+        ])
+        .expect("json"),
+        json!([{"kind": "active"}, {"kind": "snoozed", "wake_at_ms": 7},
+               {"kind": "settled", "settled_at_ms": 3}])
+    );
+}
+
+/// #620: Home buckets each item by the stored triage, and counts (and
+/// asks the owner for) the active ones only; an unread triage fails open.
+#[test]
+fn home_buckets_items_by_the_triage_and_counts_only_active_ones() {
+    use spawn_postgres::{TriageMark, TriageMarks};
+    let mut input = inputs(json!([]));
+    input.attention = Ok(json!({
+        "pending": [
+            {"session_id": "session_w1", "agent_id": "agent_w1", "why": "stalled",
+             "line": "task #21 has not moved", "tag": "t1", "since_ms": NOW - 500},
+            {"session_id": "session_w2", "agent_id": "agent_w2", "why": "stalled",
+             "line": "task #22 has not moved", "tag": "t2", "since_ms": NOW - 400},
+        ],
+        "told": [], "holds": [], "supervisor": null,
+    }));
+    let before = build(&input);
+    let keys: Vec<String> = before
+        .action_required
+        .items
+        .iter()
+        .map(|item| item.key.clone())
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(before.action_required.act_count, 2);
+    let mut marks = TriageMarks {
+        now_ms: NOW,
+        ..TriageMarks::default()
+    };
+    marks
+        .marks
+        .insert(keys[0].clone(), TriageMark::Settled { at_ms: NOW - 100 });
+    // Snoozed before its event: the event is newer, so it wakes.
+    marks.marks.insert(
+        keys[1].clone(),
+        TriageMark::Snoozed {
+            at_ms: NOW - 450,
+            until_ms: NOW + 1,
+        },
+    );
+    input.triage = Ok(marks);
+    let home = build(&input);
+    let json = serde_json::to_value(&home.action_required).expect("json");
+    assert_eq!(
+        json["items"][0]["attention"],
+        json!({"kind": "settled", "settled_at_ms": NOW - 100})
+    );
+    assert_eq!(json["items"][1]["attention"], json!({"kind": "active"}));
+    assert_eq!(home.action_required.act_count, 1);
+    assert!(
+        home.system_status.reasons.iter().any(
+            |reason| matches!(reason, HealthReason::HumanActionNeeded { count } if *count == 1)
+        )
+    );
+    input.triage = Err("no triage".to_string());
+    let open = build(&input);
+    assert_eq!(open.action_required.act_count, 2);
+    assert!(
+        open.freshness
+            .incomplete
+            .iter()
+            .any(|failed| failed.source == HomeSource::Attention)
+    );
 }

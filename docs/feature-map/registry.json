@@ -4004,7 +4004,10 @@
         "rsi/scenarios/nightly/check-j03-human.sh",
         "web/test/canonicalRoutes.test.ts",
         "web/test/homeAlerts.test.ts",
-        "crates/spawn-cli/src/serve/home/upgrade.rs"
+        "crates/spawn-cli/src/serve/home/upgrade.rs",
+        "crates/spawn-cli/src/serve/attention_triage.rs",
+        "crates/spawn-postgres/src/attention_triage.rs",
+        "crates/spawn-postgres/tests/attention_triage.rs"
       ],
       "relations": [
         {
@@ -4093,7 +4096,8 @@
           "crates/spawn-cli/src/serve/home/tests.rs",
           "crates/spawn-cli/src/serve/hardware.rs",
           "crates/spawn-cli/tests/viewer_token.rs",
-          "crates/spawn-cli/src/serve/home/upgrade.rs"
+          "crates/spawn-cli/src/serve/home/upgrade.rs",
+          "crates/spawn-postgres/tests/attention_triage.rs"
         ],
         "deploys": [],
         "artifacts": [],
@@ -4202,7 +4206,10 @@
         "web/src/components/causal/CausalChain.tsx",
         "web/src/components/home/TriagePanel.tsx",
         "web/test/causalTrace.test.ts",
-        "web/test/triage.test.ts"
+        "web/test/triage.test.ts",
+        "web/src/attentionTriage.ts",
+        "web/src/components/home/AttentionTriage.tsx",
+        "web/test/attentionTriage.test.ts"
       ],
       "relations": [
         {
@@ -4291,7 +4298,8 @@
           "web/test/pwa.test.ts",
           "web/test/nodes.test.ts",
           "web/test/validated.test.ts",
-          "web/test/composerErgonomics.test.ts"
+          "web/test/composerErgonomics.test.ts",
+          "web/test/attentionTriage.test.ts"
         ],
         "deploys": [],
         "artifacts": [
@@ -4684,7 +4692,9 @@
         "web/src/homeModel.ts",
         "web/test/homeModel.test.ts",
         "web/test/fixtures/home-answer.json",
-        "web/src/components/home/UpgradeNotices.tsx"
+        "web/src/components/home/UpgradeNotices.tsx",
+        "web/src/attentionTriage.ts",
+        "web/src/components/home/AttentionTriage.tsx"
       ],
       "relations": [
         {
@@ -4741,7 +4751,9 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [],
+        "tests": [
+          "web/test/attentionTriage.test.ts"
+        ],
         "deploys": [],
         "artifacts": [],
         "discussions": []
