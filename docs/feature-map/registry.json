@@ -4536,7 +4536,9 @@
         "web/test/frameworkBoundary.test.ts",
         "web/test/frameworkW5Hardening.test.ts",
         "web/test/webRenderSmoke.test.ts",
-        "web/test/storePoll.test.ts"
+        "web/test/storePoll.test.ts",
+        "web/src/delayedStatus.ts",
+        "web/test/delayedStatus.test.ts"
       ],
       "relations": [],
       "provenance": {
@@ -4554,7 +4556,8 @@
           "web/test/token.test.ts",
           "web/test/theme.test.ts",
           "web/test/validated.test.ts",
-          "web/test/drawerLayout.test.ts"
+          "web/test/drawerLayout.test.ts",
+          "web/test/delayedStatus.test.ts"
         ],
         "deploys": [],
         "artifacts": [
