@@ -116,11 +116,13 @@ pub(crate) fn stub(
         through = held.contract.context.through_event,
     );
     let tail = format!(
-        "{CREDENTIALS_LINE}\n{PROCESSES_LINE}\n\nWhen the task is done, or you cannot go on, write \
-`{HANDOFF}` once, at the end: JSON {{\"contract\": \"<that digest>\", \"outcome\": {{\"type\": \
-\"done\"}} (or blocked/failed), \"summary\", \"facts\" (claims with evidence: a file, a test or \
-a check), \"artifacts\" (paths), \"open\"}}. Spawn seals and checks it against the contract \
-before any gate. Then stop and wait."
+        "{CREDENTIALS_LINE}\n{PROCESSES_LINE}\n\nWhen done or blocked, write `{HANDOFF}` once: \
+JSON {{\"contract\":\"<digest>\",\"outcome\":{{\"type\":\"done\"}}|\
+{{\"type\":\"blocked\",\"on\":[...]}}|{{\"type\":\"failed\",\"failure\":...}},\
+\"summary\":\"...\",\"facts\":[{{\"claim\":\"...\",\"evidence\":{{\"type\":\"blob\",\
+\"path\":\"<file>\"}}|{{\"type\":\"test\",\"name\":\"...\",\"passed\":true}}|\
+{{\"type\":\"check\",\"name\":\"...\",\"passed\":true}}}}],\"artifacts\":[\"<file>\"],\
+\"open\":[]}}. Spawn seals it before any gate. Stop and wait."
     );
     let mut room =
         STUB_CAP.saturating_sub(binding.len() + intro.len() + tail.len() + 2 * SEPARATOR.len());

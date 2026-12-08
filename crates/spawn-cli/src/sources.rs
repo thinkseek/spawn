@@ -755,6 +755,48 @@ pub(crate) fn hydrate_source_main_snapshot(
     Ok(hydrated)
 }
 
+/// Hydrate `commit_oid` from a bare `mirror` into the D6 CAS store and PG
+/// snapshot ledger under `reaching_ref` (diagnostics only), without touching
+/// or bootstrapping any D6 `main` ref. No-op when `commit_oid` already has a
+/// snapshot row or when `root` has no initialized D6 CAS store.
+pub(crate) fn hydrate_mirror_commit_snapshot(
+    store: &PostgresStore,
+    root: &Path,
+    mirror: &Path,
+    commit_oid: &str,
+    reaching_ref: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    if store
+        .get_snapshot_by_oid(commit_oid)
+        .map_err(|error| format!("look up D6 snapshot of {commit_oid}: {error}"))?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let cas_dir = crate::config::D6RuntimeConfig::from_env()?.effective_cas_dir(root);
+    if !cas_dir.join(spawn_cas::CAS_MARKER).is_file() {
+        return Ok(());
+    }
+    let oid = GitOid::parse_hex(commit_oid)
+        .map_err(|error| format!("parse commit oid {commit_oid}: {error}"))?;
+    let _hold = hold_safe_mirror_within(mirror, deadline).map_err(|error| error.to_string())?;
+    let cas = CasMerkleStore::open(&cas_dir)
+        .map_err(|error| format!("open D6 CAS store at {}: {error}", cas_dir.display()))?;
+    crate::storage::ensure_store_gc_fence_bound(&cas, store)?;
+    let ledger = BorrowedPgRefLedger::new(store);
+    let project = mirror.to_string_lossy().into_owned();
+    spawn_host::GitBorderAdapter::new()
+        .import_bare_commit(&cas, &ledger, &project, mirror, oid, reaching_ref)
+        .map_err(|error| {
+            format!(
+                "import commit {commit_oid} from {}: {error}",
+                mirror.display()
+            )
+        })?;
+    Ok(())
+}
+
 /// Resolve workspace backend settings for `root` without claiming the root on disk
 /// or caching into [`WorkspaceSettings::from_env`]'s process-global `OnceLock`.
 /// Validates `SPAWN_WORKSPACE_BACKEND` and refuses retired markers/directories fail-closed.
