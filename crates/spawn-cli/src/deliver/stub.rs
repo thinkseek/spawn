@@ -34,7 +34,7 @@ pub(crate) const CONTRACT_FILE: &str = ".spawn/context/contract.json";
 pub(crate) const CONTEXT_DIR: &str = ".spawn/context";
 
 /// Where a worker writes its handoff draft, relative to its workspace.
-pub(crate) const HANDOFF: &str = ".spawn/handoff.json";
+pub(crate) const HANDOFF: &str = spawn_core::coord::handoff::HANDOFF_PATH;
 
 /// The file of the record `digest` in [`CONTEXT_DIR`]: its pack's entry
 /// ([`super::context_pack::record_entry`], `records/<hex>.json`), as a

@@ -773,7 +773,11 @@ fn d6_landing_candidate_strips_handoff_preserves_siblings_and_lands_parallel_chi
             &main0_tree,
             &[
                 d6_put_file(&cas, "docs/api.md", "api v1\n"),
-                d6_put_file(&cas, crate::deliver::HANDOFF, "{\"task\":1}\n"),
+                d6_put_file(
+                    &cas,
+                    spawn_core::coord::handoff::HANDOFF_PATH,
+                    "{\"task\":1}\n",
+                ),
             ],
         )
         .expect("child1 tree");
@@ -791,7 +795,11 @@ fn d6_landing_candidate_strips_handoff_preserves_siblings_and_lands_parallel_chi
             &main0_tree,
             &[
                 d6_put_file(&cas, "docs/architecture.md", "arch v1\n"),
-                d6_put_file(&cas, crate::deliver::HANDOFF, "{\"task\":2}\n"),
+                d6_put_file(
+                    &cas,
+                    spawn_core::coord::handoff::HANDOFF_PATH,
+                    "{\"task\":2}\n",
+                ),
             ],
         )
         .expect("child2 tree");
@@ -845,7 +853,11 @@ fn d6_landing_candidate_strips_handoff_preserves_siblings_and_lands_parallel_chi
             &c2_snap.tree,
             &[
                 d6_put_file(&cas, ".spawn/other.txt", "keep me\n"),
-                d6_put_file(&cas, crate::deliver::HANDOFF, "{\"task\":3}\n"),
+                d6_put_file(
+                    &cas,
+                    spawn_core::coord::handoff::HANDOFF_PATH,
+                    "{\"task\":3}\n",
+                ),
             ],
         )
         .expect("child3 tree");
@@ -874,7 +886,11 @@ fn d6_landing_candidate_strips_handoff_preserves_siblings_and_lands_parallel_chi
     let seeded_main = cas
         .apply_mutations(
             &main0_tree,
-            &[d6_put_file(&cas, crate::deliver::HANDOFF, "main-handoff\n")],
+            &[d6_put_file(
+                &cas,
+                spawn_core::coord::handoff::HANDOFF_PATH,
+                "main-handoff\n",
+            )],
         )
         .expect("seeded main");
     let mutated_cand = cas
@@ -882,7 +898,7 @@ fn d6_landing_candidate_strips_handoff_preserves_siblings_and_lands_parallel_chi
             &seeded_main,
             &[d6_put_file(
                 &cas,
-                crate::deliver::HANDOFF,
+                spawn_core::coord::handoff::HANDOFF_PATH,
                 "worker-handoff\n",
             )],
         )
@@ -919,7 +935,11 @@ fn git_landing_candidate_strips_handoff_and_preserves_siblings_in_bare_mirror() 
     git(&["-C", &seed_str, "checkout", "-q", "-b", "child1", &main0]).expect("b1");
     std::fs::write(seed.join("docs/api.md"), "api v1\n").expect("api v1");
     std::fs::create_dir_all(seed.join(".spawn")).expect(".spawn");
-    std::fs::write(seed.join(crate::deliver::HANDOFF), "{\"task\":1}\n").expect("h1");
+    std::fs::write(
+        seed.join(spawn_core::coord::handoff::HANDOFF_PATH),
+        "{\"task\":1}\n",
+    )
+    .expect("h1");
     super::super::tests::commit_in(&seed_str, "child 1");
     let child1 = git(&["-C", &seed_str, "rev-parse", "HEAD"]).expect("child1");
     git(&[
@@ -935,7 +955,11 @@ fn git_landing_candidate_strips_handoff_and_preserves_siblings_in_bare_mirror() 
     git(&["-C", &seed_str, "checkout", "-q", "-b", "child2", &main0]).expect("b2");
     std::fs::write(seed.join("docs/architecture.md"), "arch v1\n").expect("arch v1");
     std::fs::create_dir_all(seed.join(".spawn")).expect(".spawn");
-    std::fs::write(seed.join(crate::deliver::HANDOFF), "{\"task\":2}\n").expect("h2");
+    std::fs::write(
+        seed.join(spawn_core::coord::handoff::HANDOFF_PATH),
+        "{\"task\":2}\n",
+    )
+    .expect("h2");
     super::super::tests::commit_in(&seed_str, "child 2");
     let child2 = git(&["-C", &seed_str, "rev-parse", "HEAD"]).expect("child2");
     git(&[
@@ -980,7 +1004,11 @@ fn git_landing_candidate_strips_handoff_and_preserves_siblings_in_bare_mirror() 
     git(&["-C", &seed_str, "checkout", "-q", "-b", "child3", &main0]).expect("b3");
     std::fs::create_dir_all(seed.join(".spawn")).expect(".spawn");
     std::fs::write(seed.join(".spawn/other.txt"), "keep me\n").expect("other");
-    std::fs::write(seed.join(crate::deliver::HANDOFF), "{\"task\":3}\n").expect("h3");
+    std::fs::write(
+        seed.join(spawn_core::coord::handoff::HANDOFF_PATH),
+        "{\"task\":3}\n",
+    )
+    .expect("h3");
     super::super::tests::commit_in(&seed_str, "child 3");
     let child3 = git(&["-C", &seed_str, "rev-parse", "HEAD"]).expect("child3");
     git(&[
@@ -1003,10 +1031,18 @@ fn git_landing_candidate_strips_handoff_and_preserves_siblings_in_bare_mirror() 
     // If main already held `.spawn/handoff.json`, stripping restores main's entry verbatim.
     git(&["-C", &seed_str, "checkout", "-q", "-b", "seeded", &main0]).expect("b4");
     std::fs::create_dir_all(seed.join(".spawn")).expect(".spawn");
-    std::fs::write(seed.join(crate::deliver::HANDOFF), "main-handoff\n").expect("h main");
+    std::fs::write(
+        seed.join(spawn_core::coord::handoff::HANDOFF_PATH),
+        "main-handoff\n",
+    )
+    .expect("h main");
     super::super::tests::commit_in(&seed_str, "seeded main");
     let seeded_main = git(&["-C", &seed_str, "rev-parse", "HEAD"]).expect("seeded_main");
-    std::fs::write(seed.join(crate::deliver::HANDOFF), "worker-handoff\n").expect("h worker");
+    std::fs::write(
+        seed.join(spawn_core::coord::handoff::HANDOFF_PATH),
+        "worker-handoff\n",
+    )
+    .expect("h worker");
     super::super::tests::commit_in(&seed_str, "worker commit");
     let worker_commit = git(&["-C", &seed_str, "rev-parse", "HEAD"]).expect("worker_commit");
     git(&[
@@ -1031,7 +1067,7 @@ fn git_landing_candidate_strips_handoff_and_preserves_siblings_in_bare_mirror() 
             "--git-dir",
             &mirror,
             "show",
-            &format!("{c4}:{}", crate::deliver::HANDOFF)
+            &format!("{c4}:{}", spawn_core::coord::handoff::HANDOFF_PATH)
         ])
         .expect("show handoff"),
         "main-handoff"
