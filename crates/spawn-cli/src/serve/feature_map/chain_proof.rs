@@ -98,6 +98,8 @@ pub(super) struct SingleTruthContext {
     pub(super) verified_tasks: Vec<VerifiedTaskProof>,
     pub(super) rejected_tasks: Vec<RejectedTaskProof>,
     pub(super) unverified_landed_tasks: Vec<UnverifiedLandedTask>,
+    pub(super) verified_chain_head: Option<String>,
+    pub(super) verified_chain_commits: BTreeSet<String>,
     pub(super) mission_baseline: Option<String>,
     pub(super) verification_error: Option<String>,
 }
@@ -131,8 +133,45 @@ pub(super) enum CachedTaskOutcome {
 static VERIFIED_TASK_PROOF_CACHE: OnceLock<Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>>> =
     OnceLock::new();
 
+/// Canonical cache key binding a continuous multi-link landed chain verification
+/// outcome to its exact task order, per-task contract/handoff/bundle digests,
+/// trust policy, CAS directory, and live PG split provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct MissionChainCacheKey {
+    pub(super) ordered_task_ids: Vec<i64>,
+    pub(super) task_keys: Vec<ProofCacheKey>,
+    pub(super) split_provenance_digest: String,
+}
+
+/// Verified per-link output cached inside [`CachedMissionChainOutcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CachedChainLinkProof {
+    pub(super) task_id: i64,
+    pub(super) changed_files_set: BTreeSet<String>,
+    pub(super) commit: String,
+    pub(super) proof_hash: String,
+}
+
+/// Deterministic outcome of verifying a contiguous contracted landed sequence:
+/// longest unbroken verified prefix plus downstream cryptographic rejections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CachedMissionChainOutcome {
+    pub(super) verified_links: Vec<CachedChainLinkProof>,
+    pub(super) verified_head: Option<String>,
+    pub(super) rejected: Vec<(i64, String)>,
+}
+
+static MISSION_CHAIN_PROOF_CACHE: OnceLock<
+    Mutex<HashMap<MissionChainCacheKey, CachedMissionChainOutcome>>,
+> = OnceLock::new();
+
 fn proof_cache() -> &'static Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> {
     VERIFIED_TASK_PROOF_CACHE.get_or_init(Mutex::default)
+}
+
+fn mission_chain_cache() -> &'static Mutex<HashMap<MissionChainCacheKey, CachedMissionChainOutcome>>
+{
+    MISSION_CHAIN_PROOF_CACHE.get_or_init(Mutex::default)
 }
 
 fn push_len_u64(out: &mut Vec<u8>, len: usize) {
@@ -339,15 +378,15 @@ fn task_raw_touched_prod(task: &Value) -> BTreeSet<String> {
 }
 
 fn task_commit(task: &Value) -> Option<String> {
-    task.get("chain")
-        .and_then(Value::as_object)
-        .and_then(|chain| opt_nonempty_str(chain, "commit"))
+    task.get("candidate")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .or_else(|| {
-            task.get("candidate")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
+            task.get("chain")
+                .and_then(Value::as_object)
+                .and_then(|chain| opt_nonempty_str(chain, "commit"))
         })
 }
 
@@ -398,6 +437,255 @@ struct VerifyTaskContext<'a> {
     trust: &'a TrustPolicy,
     trust_digest: &'a str,
     cache: &'a Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>>,
+}
+
+fn task_objective(task: &Value) -> Option<u32> {
+    task.get("objective")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+fn is_contracted_task(task: &Value) -> bool {
+    task.get("chain").and_then(Value::as_object).is_some()
+}
+
+fn split_provenance_cache_digest(
+    parents: &[spawn_core::coord::TaskContract],
+    splits: &[spawn_core::coord::SplitEdge],
+) -> Option<String> {
+    let mut preimage = Vec::new();
+    push_len_prefixed(&mut preimage, b"spawn-split-provenance-cache-v1");
+    push_len_u64(&mut preimage, parents.len());
+    for parent in parents {
+        let bytes = serde_json::to_vec(parent).ok()?;
+        push_len_prefixed(&mut preimage, &bytes);
+    }
+    push_len_u64(&mut preimage, splits.len());
+    for edge in splits {
+        let bytes = serde_json::to_vec(edge).ok()?;
+        push_len_prefixed(&mut preimage, &bytes);
+    }
+    Some(Sha256::of(&preimage).to_string())
+}
+
+fn build_mission_chain_cache_key(
+    ctx_in: &VerifyTaskContext<'_>,
+    tasks: &[&Value],
+    ordered_ids: &[i64],
+) -> Option<MissionChainCacheKey> {
+    let mut task_keys = Vec::with_capacity(tasks.len());
+    let mut contract_digests = Vec::with_capacity(tasks.len());
+    for (task, &task_id) in tasks.iter().zip(ordered_ids) {
+        let key = resolve_task_cache_key(
+            ctx_in.store,
+            task,
+            task_id,
+            ctx_in.trust_digest,
+            ctx_in.effective_cas_dir,
+            ctx_in.thin_mode,
+        )?;
+        contract_digests.push(key.contract_digest.parse::<Sha256>().ok()?);
+        task_keys.push(key);
+    }
+    let (parents, splits) = ctx_in
+        .store
+        .get_split_provenance_for_contracts(&contract_digests)
+        .ok()?;
+    let split_provenance_digest = split_provenance_cache_digest(&parents, &splits)?;
+    Some(MissionChainCacheKey {
+        ordered_task_ids: ordered_ids.to_vec(),
+        task_keys,
+        split_provenance_digest,
+    })
+}
+
+fn mission_chain_cache_insert(
+    cache: &Mutex<HashMap<MissionChainCacheKey, CachedMissionChainOutcome>>,
+    key: MissionChainCacheKey,
+    outcome: CachedMissionChainOutcome,
+) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= PROOF_CACHE_CAP && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, outcome);
+}
+
+fn verify_mission_chain_with_cache<F>(
+    cache: &Mutex<HashMap<MissionChainCacheKey, CachedMissionChainOutcome>>,
+    key: Option<MissionChainCacheKey>,
+    verify: F,
+) -> Result<CachedMissionChainOutcome, String>
+where
+    F: FnOnce() -> Result<CachedMissionChainOutcome, TaskChainVerifyError>,
+{
+    if let Some(ref cache_key) = key {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.get(cache_key) {
+            return Ok(cached.clone());
+        }
+    }
+    let outcome = verify().map_err(TaskChainVerifyError::into_message)?;
+    if let Some(cache_key) = key {
+        mission_chain_cache_insert(cache, cache_key, outcome.clone());
+    }
+    Ok(outcome)
+}
+
+fn extract_verified_chain_links(
+    bundle: &spawn_core::coord::ChainBundle,
+    receipt: &spawn_core::coord::ChainReceipt,
+) -> (Vec<CachedChainLinkProof>, Option<String>) {
+    let proof_hash = receipt.chain_digest.to_string();
+    let links = bundle
+        .links
+        .iter()
+        .map(|link| CachedChainLinkProof {
+            task_id: link.contract.task,
+            changed_files_set: link
+                .merkle_changes
+                .iter()
+                .map(|change| change.path().as_str().to_string())
+                .filter(|path| !is_test_only_path(path))
+                .collect(),
+            commit: link.result.commit.as_str().to_string(),
+            proof_hash: proof_hash.clone(),
+        })
+        .collect();
+    (links, Some(receipt.head.commit.as_str().to_string()))
+}
+
+fn verify_contiguous_landed_chain(
+    ctx_in: &VerifyTaskContext<'_>,
+    ordered_ids: &[i64],
+) -> Result<CachedMissionChainOutcome, TaskChainVerifyError> {
+    match crate::coord_cli::verify_mission_chain_classified(
+        ctx_in.store,
+        ctx_in.cas_dir,
+        ordered_ids,
+        ctx_in.trust,
+    ) {
+        Ok((bundle, receipt)) => {
+            let (verified_links, verified_head) = extract_verified_chain_links(&bundle, &receipt);
+            Ok(CachedMissionChainOutcome {
+                verified_links,
+                verified_head,
+                rejected: Vec::new(),
+            })
+        }
+        Err(TaskChainVerifyError::Transient(err)) => Err(TaskChainVerifyError::Transient(err)),
+        Err(TaskChainVerifyError::Cryptographic(full_reason)) => {
+            let mut lo = 0usize;
+            let mut hi = ordered_ids.len();
+            let mut best_prefix = None;
+            let mut break_reason = full_reason;
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                match crate::coord_cli::verify_mission_chain_classified(
+                    ctx_in.store,
+                    ctx_in.cas_dir,
+                    &ordered_ids[..mid],
+                    ctx_in.trust,
+                ) {
+                    Ok(ok) => {
+                        lo = mid;
+                        best_prefix = Some(ok);
+                    }
+                    Err(TaskChainVerifyError::Cryptographic(reason)) => {
+                        hi = mid;
+                        break_reason = reason;
+                    }
+                    Err(TaskChainVerifyError::Transient(err)) => {
+                        return Err(TaskChainVerifyError::Transient(err));
+                    }
+                }
+            }
+            let (verified_links, verified_head) = best_prefix.as_ref().map_or_else(
+                || (Vec::new(), None),
+                |(b, r)| extract_verified_chain_links(b, r),
+            );
+            let rejected = ordered_ids[lo..]
+                .iter()
+                .map(|&task_id| (task_id, break_reason.clone()))
+                .collect();
+            Ok(CachedMissionChainOutcome {
+                verified_links,
+                verified_head,
+                rejected,
+            })
+        }
+    }
+}
+
+fn push_rejected_task(out: &mut SingleTruthContext, task: &Value, task_id: i64, reason: String) {
+    out.rejected_tasks.push(RejectedTaskProof {
+        task_id,
+        objective: task_objective(task),
+        touched_files_set: task_raw_touched_prod(task),
+        commit: task_commit(task),
+        reason,
+    });
+}
+
+fn verify_landed_sequence(
+    contiguous_landed: &[&Value],
+    post_gap_contracted: &[(&Value, i64)],
+    verify_ctx: &VerifyTaskContext<'_>,
+    verified_ids: &mut BTreeSet<i64>,
+    out: &mut SingleTruthContext,
+) {
+    if !contiguous_landed.is_empty() {
+        let ordered_ids: Vec<i64> = contiguous_landed
+            .iter()
+            .filter_map(|task| task.get("id").and_then(Value::as_i64))
+            .collect();
+        let by_id: HashMap<i64, &Value> = contiguous_landed
+            .iter()
+            .filter_map(|&task| task.get("id").and_then(Value::as_i64).map(|id| (id, task)))
+            .collect();
+        let cache_key = build_mission_chain_cache_key(verify_ctx, contiguous_landed, &ordered_ids);
+        match verify_mission_chain_with_cache(mission_chain_cache(), cache_key, || {
+            verify_contiguous_landed_chain(verify_ctx, &ordered_ids)
+        }) {
+            Ok(outcome) => {
+                out.verified_chain_head = outcome.verified_head;
+                for link in outcome.verified_links {
+                    verified_ids.insert(link.task_id);
+                    out.verified_chain_commits.insert(link.commit.clone());
+                    let objective = by_id.get(&link.task_id).and_then(|t| task_objective(t));
+                    out.verified_tasks.push(VerifiedTaskProof {
+                        task_id: link.task_id,
+                        objective,
+                        changed_files_set: link.changed_files_set,
+                        commit: link.commit,
+                        proof_hash: link.proof_hash,
+                    });
+                }
+                for (task_id, reason) in outcome.rejected {
+                    if let Some(&task) = by_id.get(&task_id) {
+                        push_rejected_task(out, task, task_id, reason);
+                    }
+                }
+            }
+            Err(err) => {
+                out.verification_error = Some(err);
+            }
+        }
+    }
+    for &(task, gap_id) in post_gap_contracted {
+        if let Some(task_id) = task.get("id").and_then(Value::as_i64) {
+            push_rejected_task(
+                out,
+                task,
+                task_id,
+                format!("broken horizontal continuity after uncontracted landed task #{gap_id}"),
+            );
+        }
+    }
 }
 
 fn verify_one_contracted_task(
@@ -471,11 +759,70 @@ fn verify_one_contracted_task(
     }
 }
 
+struct PartitionedTasks<'a> {
+    contiguous_landed: Vec<&'a Value>,
+    post_gap_contracted: Vec<(&'a Value, i64)>,
+    other_contracted: Vec<&'a Value>,
+}
+
+fn partition_mission_tasks(tasks: &[Value]) -> PartitionedTasks<'_> {
+    let mut landed_tasks: Vec<&Value> = Vec::new();
+    let mut other_contracted: Vec<&Value> = Vec::new();
+    for task in tasks {
+        match task.get("state").and_then(Value::as_str) {
+            Some("landed") => landed_tasks.push(task),
+            Some("cancelled") => {}
+            _ if is_contracted_task(task) => other_contracted.push(task),
+            _ => {}
+        }
+    }
+    landed_tasks.sort_by_key(|task| {
+        (
+            task.get("landed_seq")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MAX),
+            task.get("updated_at_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MAX),
+            task.get("id").and_then(Value::as_i64).unwrap_or(i64::MAX),
+        )
+    });
+
+    let mut seen_contracted = false;
+    let mut gap_task_id: Option<i64> = None;
+    let mut contiguous_landed: Vec<&Value> = Vec::new();
+    let mut post_gap_contracted: Vec<(&Value, i64)> = Vec::new();
+    for task in landed_tasks {
+        let contracted_task = is_contracted_task(task);
+        if !seen_contracted {
+            if contracted_task {
+                seen_contracted = true;
+                contiguous_landed.push(task);
+            }
+        } else if let Some(gap_id) = gap_task_id {
+            if contracted_task {
+                post_gap_contracted.push((task, gap_id));
+            }
+        } else if contracted_task {
+            contiguous_landed.push(task);
+        } else {
+            gap_task_id = Some(task.get("id").and_then(Value::as_i64).unwrap_or(0));
+        }
+    }
+    PartitionedTasks {
+        contiguous_landed,
+        post_gap_contracted,
+        other_contracted,
+    }
+}
+
 /// Cryptographically verify every contracted task in `mission` using
-/// `verify_task_chain_classified` (via PG + D6 CAS when `cas_dir` is available,
-/// or via persisted self-authenticating `ChainBundle` on thin control planes)
-/// and the bounded proof cache. Never trusts bare `gate_signed` or
-/// `review_signed` booleans; fails closed when `trust` is unavailable.
+/// `verify_mission_chain_classified` for the contiguous landed sequence and
+/// `verify_task_chain_classified` for non-landed contracted candidates (from PG
+/// and D6 CAS when `cas_dir` is available, or from persisted
+/// self-authenticating `ChainBundle` on thin control planes) backed by bounded
+/// proof caches. Never trusts bare `gate_signed` or `review_signed` booleans;
+/// fails closed when `trust` is unavailable.
 pub(super) fn verify_mission_tasks_crypto(
     store: &spawn_postgres::PostgresStore,
     mission: &Value,
@@ -495,11 +842,11 @@ pub(super) fn verify_mission_tasks_crypto(
     let Some(tasks) = mission.get("tasks").and_then(Value::as_array) else {
         return ctx;
     };
-    let contracted: Vec<&Value> = tasks
-        .iter()
-        .filter(|task| task.get("chain").and_then(Value::as_object).is_some())
-        .collect();
-    if contracted.is_empty() {
+    let partition = partition_mission_tasks(tasks);
+    if partition.contiguous_landed.is_empty()
+        && partition.post_gap_contracted.is_empty()
+        && partition.other_contracted.is_empty()
+    {
         ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks);
         return ctx;
     }
@@ -527,8 +874,14 @@ pub(super) fn verify_mission_tasks_crypto(
         cache: proof_cache(),
     };
     let mut verified_ids = BTreeSet::new();
-
-    for task in contracted {
+    verify_landed_sequence(
+        &partition.contiguous_landed,
+        &partition.post_gap_contracted,
+        &verify_ctx,
+        &mut verified_ids,
+        &mut ctx,
+    );
+    for task in partition.other_contracted {
         verify_one_contracted_task(task, &verify_ctx, &mut verified_ids, &mut ctx);
     }
     ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks)
@@ -853,21 +1206,6 @@ fn unverified_live_drift_reason(
 ) -> Option<String> {
     let prod_files = spec_prod_files(spec);
     let baseline_matches = ctx.mission_baseline.as_deref() == Some(anchor_head);
-    if let Some(landed) = ctx
-        .unverified_landed_tasks
-        .iter()
-        .filter(|entry| {
-            spec_matches_task(spec, &prod_files, entry.objective, &entry.touched_files_set)
-                && (entry.commit.as_deref() == Some(anchor_head) || baseline_matches)
-        })
-        .max_by_key(|entry| entry.task_id)
-    {
-        return Some(format!(
-            "landed task #{} on deploy anchor {} lacks cryptographic chain proof",
-            landed.task_id,
-            short_commit(anchor_head)
-        ));
-    }
     if let Some(rej) = ctx
         .rejected_tasks
         .iter()
@@ -884,6 +1222,21 @@ fn unverified_live_drift_reason(
             rej.reason
         ));
     }
+    if let Some(landed) = ctx
+        .unverified_landed_tasks
+        .iter()
+        .filter(|entry| {
+            spec_matches_task(spec, &prod_files, entry.objective, &entry.touched_files_set)
+                && (entry.commit.as_deref() == Some(anchor_head) || baseline_matches)
+        })
+        .max_by_key(|entry| entry.task_id)
+    {
+        return Some(format!(
+            "landed task #{} on deploy anchor {} lacks cryptographic chain proof",
+            landed.task_id,
+            short_commit(anchor_head)
+        ));
+    }
     None
 }
 
@@ -895,11 +1248,17 @@ fn reconcile_with_live_anchor(
 ) -> FeatureTruth {
     match base_truth {
         FeatureTruth::Verified { commit, proof_hash } => match anchor_info {
-            Some((deploy_event, anchor_head)) if anchor_head == &commit => FeatureTruth::Live {
-                commit,
-                proof_hash,
-                deploy_event: *deploy_event,
-            },
+            Some((deploy_event, anchor_head))
+                if anchor_head == &commit
+                    || (ctx.verified_chain_head.as_deref() == Some(anchor_head.as_str())
+                        && ctx.verified_chain_commits.contains(&commit)) =>
+            {
+                FeatureTruth::Live {
+                    commit,
+                    proof_hash,
+                    deploy_event: *deploy_event,
+                }
+            }
             _ => FeatureTruth::Verified { commit, proof_hash },
         },
         other => {

@@ -6047,6 +6047,7 @@
         "crates/spawn-cli/src/coord_store/cas.rs",
         "crates/spawn-cli/src/coord_store/dag.rs",
         "crates/spawn-cli/src/coord_store/keys.rs",
+        "crates/spawn-cli/tests/continuous_fork_chain_e2e.rs",
         "crates/spawn-cli/tests/single_truth_chain_e2e.rs"
       ],
       "relations": [

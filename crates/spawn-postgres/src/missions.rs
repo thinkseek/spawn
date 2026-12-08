@@ -1733,6 +1733,14 @@ from (
                      'brief', left(k.brief, 600), 'review_note', left(k.review_note, 2000),
                      'created_by', k.created_by, 'created_at_ms', k.created_at_ms,
                      'delivered_at_ms', k.delivered_at_ms, 'updated_at_ms', k.updated_at_ms,
+                     'landed_seq', case when k.state = 'landed' then (
+                       select max(e.session_seq)
+                         from spawn_events e
+                        where e.session_id = 'session_control'
+                          and e.event_name = 'control.recorded'
+                          and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed'
+                          and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+                     ) end,
                      'chain', case when exists (select 1 from coord_contracts c where c.task = k.id) then (
                        select jsonb_build_object(
                                 'contract_digest', ch.contract_digest,

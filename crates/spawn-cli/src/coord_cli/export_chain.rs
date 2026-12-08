@@ -820,7 +820,6 @@ fn verify_mission_chain_inner(
 /// ordered multi-link mission chain `[0..n]` in ONE [`spawn_core::coord::verify_chain`]
 /// call so any continuity break, split tampering, or snapshot equivocation
 /// fails closed.
-#[allow(dead_code)]
 pub(crate) fn verify_mission_chain_classified(
     store: &PostgresStore,
     cas_dir: Option<&std::path::Path>,
