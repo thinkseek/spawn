@@ -218,6 +218,9 @@ pub(crate) const USAGE: &str = "usage:
        context namespace and pinned for the task; with --contract-file its next revision is
        written first, keeping the source and base unless the file names its own, the bundle
        folded again. Lease collisions are refused as with assign)
+  spawn task split <parent-task-id> --split-file <path> [--parent-budget <u64>] [--cas-dir <dir>]
+      (atomically cancels the open contracted parent task, releases its leases, assigns
+       1..=4 child tasks with scoped contracts binding split_from, and records SplitEdge)
   spawn resident propose --name <name> --charter <text> [--pool <pool>]
   spawn resident approve --name <name>
   spawn resident retire --name <name>";
@@ -2629,6 +2632,7 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             "diff" => return task_diff_cmd(tail),
             "land" => return task_land_cmd(tail),
             "contract" => return crate::coord_cli::task_contract_command(tail),
+            "split" => return crate::coord_cli::task_split_command(tail),
             "remote" => return task_remote_cmd(tail),
             _ => {}
         }

@@ -12,11 +12,13 @@
 //! canonical encoding, and every reader checks the digest the log names
 //! against the bytes it rebuilt before it hands the record on.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
 use serde::Deserialize;
 use serde_json::Value;
 use spawn_core::coord::{
     BaseRef, Canonical, CoordError, DecisionRecord, FileLockLease, HandoffPacket, LeaseMode,
-    LeasePath, RepoPath, Sha256, Sibling, TaskContract,
+    LeasePath, RepoPath, Sha256, Sibling, SplitEdge, TaskContract,
 };
 use spawn_core::id::CommitId;
 use spawn_core::port::StoreError;
@@ -454,6 +456,132 @@ select e.kind -> 'detail' -> 'record'
 const SNAPSHOT_BY_ID: &str = "select id, git_oid, tree, parents from spawn_snapshots where id = $1";
 const SNAPSHOT_BY_OID: &str =
     "select id, git_oid, tree, parents from spawn_snapshots where git_oid = $1";
+const SPLIT_BY_PARENT: &str = r"
+select parent_contract, parent_depth, parent_budget, children, child_budgets, split_edge
+  from coord_splits
+ where parent_contract = $1";
+const CONTRACT_BY_DIGEST: &str = r"
+select contract
+  from coord_contracts
+ where digest = $1
+ order by task, revision
+ limit 1";
+
+fn parse_held_contract(task: i64, value: Value) -> Result<HeldContract, StoreError> {
+    let held: HeldContract = serde_json::from_value(value)
+        .map_err(|error| StoreError::Backend(format!("task {task}'s contract: {error}")))?;
+    held.check(task).map_err(StoreError::Backend)?;
+    Ok(held)
+}
+
+/// Read and digest-verify task `task`'s latest contract revision inside `tx`.
+pub(crate) fn read_held_contract_tx(
+    tx: &mut postgres::Transaction<'_>,
+    task: i64,
+) -> Result<Option<HeldContract>, StoreError> {
+    let Some(row) = tx
+        .query_opt(HELD_CONTRACT, &[&task])
+        .map_err(|error| crate::backend(&error))?
+    else {
+        return Ok(None);
+    };
+    parse_held_contract(task, row.get(0)).map(Some)
+}
+
+fn decode_split_edge_row(
+    row: &postgres::Row,
+    expected_parent: &Sha256,
+) -> Result<SplitEdge, StoreError> {
+    let parent_col: String = row.get(0);
+    let depth_col: i32 = row.get(1);
+    let budget_col: i64 = row.get(2);
+    let children_col: Vec<String> = row.get(3);
+    let child_budgets_col: Vec<i64> = row.get(4);
+    let edge: SplitEdge = parse("split_edge", row.get(5))?;
+    let expected_str = expected_parent.to_string();
+    if edge.parent_contract != *expected_parent || parent_col != expected_str {
+        return Err(StoreError::Backend(format!(
+            "coord_splits row for {expected_str} disagrees with split_edge parent {}",
+            edge.parent_contract
+        )));
+    }
+    if i32::from(edge.parent_depth) != depth_col {
+        return Err(StoreError::Backend(format!(
+            "coord_splits row for {expected_str} depth {depth_col} disagrees with {}",
+            edge.parent_depth
+        )));
+    }
+    if edge.parent_budget == 0 || i64::try_from(edge.parent_budget).ok() != Some(budget_col) {
+        return Err(StoreError::Backend(format!(
+            "coord_splits row for {expected_str} budget {budget_col} disagrees with {}",
+            edge.parent_budget
+        )));
+    }
+    let edge_children: Vec<String> = edge.children.iter().map(ToString::to_string).collect();
+    if edge_children.is_empty() || edge_children != children_col {
+        return Err(StoreError::Backend(format!(
+            "coord_splits row for {expected_str} children disagree with split_edge"
+        )));
+    }
+    let edge_budgets = edge
+        .child_budgets
+        .iter()
+        .map(|budget| {
+            i64::try_from(*budget).map_err(|_| {
+                StoreError::Backend(format!(
+                    "coord_splits row for {expected_str} child budget {budget} exceeds i64"
+                ))
+            })
+        })
+        .collect::<Result<Vec<i64>, _>>()?;
+    if edge_budgets != child_budgets_col {
+        return Err(StoreError::Backend(format!(
+            "coord_splits row for {expected_str} child_budgets disagree with split_edge"
+        )));
+    }
+    Ok(edge)
+}
+
+fn get_split_edge_by_parent_tx(
+    tx: &mut postgres::Transaction<'_>,
+    parent_contract: &Sha256,
+) -> Result<Option<SplitEdge>, StoreError> {
+    let key = parent_contract.to_string();
+    let Some(row) = tx
+        .query_opt(SPLIT_BY_PARENT, &[&key])
+        .map_err(|error| crate::backend(&error))?
+    else {
+        return Ok(None);
+    };
+    decode_split_edge_row(&row, parent_contract).map(Some)
+}
+
+fn parse_and_verify_contract(digest: &Sha256, body: Value) -> Result<TaskContract, StoreError> {
+    let contract: TaskContract = parse("contract", body)?;
+    let actual = contract
+        .digest()
+        .map_err(|error| StoreError::Backend(format!("contract {digest}: {error}")))?;
+    if actual != *digest {
+        return Err(StoreError::Backend(format!(
+            "the contract recorded as {digest} rebuilds as {actual}"
+        )));
+    }
+    Ok(contract)
+}
+
+fn get_contract_by_digest_tx(
+    tx: &mut postgres::Transaction<'_>,
+    digest: &Sha256,
+) -> Result<Option<TaskContract>, StoreError> {
+    let key = digest.to_string();
+    let Some(row) = tx
+        .query_opt(CONTRACT_BY_DIGEST, &[&key])
+        .map_err(|error| crate::backend(&error))?
+    else {
+        return Ok(None);
+    };
+    parse_and_verify_contract(digest, row.get(0)).map(Some)
+}
 
 impl PostgresStore {
     /// Task `task`'s latest contract revision, checked against its recorded
@@ -462,10 +590,111 @@ impl PostgresStore {
         let Some(value) = self.query_opt_json(HELD_CONTRACT, &[&task])? else {
             return Ok(None);
         };
-        let held: HeldContract = serde_json::from_value(value)
-            .map_err(|error| StoreError::Backend(format!("task {task}'s contract: {error}")))?;
-        held.check(task).map_err(StoreError::Backend)?;
-        Ok(Some(held))
+        parse_held_contract(task, value).map(Some)
+    }
+
+    /// Read the [`SplitEdge`] recorded for `parent_contract` in `coord_splits`,
+    /// or `None` when no split exists for that contract.
+    pub fn get_split_edge_by_parent(
+        &self,
+        parent_contract: &Sha256,
+    ) -> Result<Option<SplitEdge>, StoreError> {
+        let key = parent_contract.to_string();
+        let Some(row) = self.query_opt(SPLIT_BY_PARENT, &[&key])? else {
+            return Ok(None);
+        };
+        decode_split_edge_row(&row, parent_contract).map(Some)
+    }
+
+    /// Read and digest-verify a [`TaskContract`] by its canonical `digest` from
+    /// `coord_contracts`, or `None` if no contract matches.
+    pub fn get_contract_by_digest(
+        &self,
+        digest: &Sha256,
+    ) -> Result<Option<TaskContract>, StoreError> {
+        let key = digest.to_string();
+        let Some(row) = self.query_opt(CONTRACT_BY_DIGEST, &[&key])? else {
+            return Ok(None);
+        };
+        parse_and_verify_contract(digest, row.get(0)).map(Some)
+    }
+
+    /// Collect all ancestor contracts, sibling contracts, and [`SplitEdge`]s
+    /// required to prove the split provenance of `link_contract_digests`.
+    ///
+    /// Recursively walks `split_from.parent_contract` up to the root in one
+    /// `REPEATABLE READ` snapshot, gathering every ancestor `TaskContract`, every
+    /// `SplitEdge`, and every non-link sibling `TaskContract` referenced by each
+    /// `SplitEdge.children` (deduplicated deterministically, excluding digests in
+    /// `link_contract_digests`).
+    pub fn get_split_provenance_for_contracts(
+        &self,
+        link_contract_digests: &[Sha256],
+    ) -> Result<(Vec<TaskContract>, Vec<SplitEdge>), StoreError> {
+        if link_contract_digests.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let link_set: BTreeSet<Sha256> = link_contract_digests.iter().copied().collect();
+        let mut queue: VecDeque<Sha256> = link_set.iter().copied().collect();
+        let mut visited: BTreeSet<Sha256> = BTreeSet::new();
+        let mut collected_contracts: BTreeMap<Sha256, TaskContract> = BTreeMap::new();
+        let mut collected_splits: BTreeMap<Sha256, SplitEdge> = BTreeMap::new();
+
+        let mut client = self.lock();
+        let mut tx = client
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .map_err(|error| crate::backend(&error))?;
+
+        while let Some(digest) = queue.pop_front() {
+            if !visited.insert(digest) {
+                continue;
+            }
+            let maybe_contract = if let Some(existing) = collected_contracts.get(&digest) {
+                Some(existing.clone())
+            } else {
+                get_contract_by_digest_tx(&mut tx, &digest)?
+            };
+            let Some(contract) = maybe_contract else {
+                continue;
+            };
+            if !link_set.contains(&digest) {
+                collected_contracts.insert(digest, contract.clone());
+            }
+            let Some(split_ref) = &contract.split_from else {
+                continue;
+            };
+            let parent_digest = split_ref.parent_contract;
+            queue.push_back(parent_digest);
+            if collected_splits.contains_key(&parent_digest) {
+                continue;
+            }
+            let Some(edge) = get_split_edge_by_parent_tx(&mut tx, &parent_digest)? else {
+                continue;
+            };
+            for &sib_digest in &edge.children {
+                if link_set.contains(&sib_digest) || collected_contracts.contains_key(&sib_digest) {
+                    continue;
+                }
+                if let Some(sib_contract) = get_contract_by_digest_tx(&mut tx, &sib_digest)? {
+                    collected_contracts.insert(sib_digest, sib_contract);
+                }
+            }
+            collected_splits.insert(parent_digest, edge);
+        }
+
+        tx.commit().map_err(|error| crate::backend(&error))?;
+
+        let parent_contracts: Vec<TaskContract> = collected_contracts.into_values().collect();
+        let mut splits: Vec<SplitEdge> = collected_splits.into_values().collect();
+        splits.sort_by(|left, right| {
+            left.parent_depth
+                .cmp(&right.parent_depth)
+                .then_with(|| left.parent_contract.cmp(&right.parent_contract))
+        });
+        Ok((parent_contracts, splits))
     }
 
     /// The coordination record whose canonical bytes have `digest`: a
@@ -851,16 +1080,9 @@ fn read_task_base_tx(
     tx: &mut postgres::Transaction<'_>,
     task: i64,
 ) -> Result<Option<TaskBaseTx>, StoreError> {
-    let Some(held_val) = tx
-        .query_opt(HELD_CONTRACT, &[&task])
-        .map_err(|error| crate::backend(&error))?
-        .map(|row| row.get::<_, Value>(0))
-    else {
+    let Some(held) = read_held_contract_tx(tx, task)? else {
         return Ok(None);
     };
-    let held: HeldContract = serde_json::from_value(held_val)
-        .map_err(|error| StoreError::Backend(format!("task {task}'s contract: {error}")))?;
-    held.check(task).map_err(StoreError::Backend)?;
     let task_row = tx
         .query_opt(
             "select k.agent_id, k.revisions, (m.gate is not null)
@@ -1113,7 +1335,7 @@ fn read_task_evidence_tx(
 }
 
 /// A record of kind `what` from its `jsonb` value.
-fn parse<R: Canonical>(what: &str, body: Value) -> Result<R, StoreError> {
+fn parse<R: serde::de::DeserializeOwned>(what: &str, body: Value) -> Result<R, StoreError> {
     serde_json::from_value(body).map_err(|error| {
         StoreError::Backend(format!("the recorded {what} does not parse: {error}"))
     })

@@ -77,6 +77,27 @@ pub(crate) fn read_capped(reader: impl Read, cap: usize, what: &str) -> Result<V
     Ok(bytes)
 }
 
+/// Read and validate a protected-paths file relative to `dir` within [`RECORD_CAP`].
+pub(crate) fn read_protected_bytes(dir: &Path, path: &Path) -> Result<ProtectedBytes, String> {
+    let shown = path.display();
+    let relative = path
+        .to_str()
+        .ok_or_else(|| format!("the protected list {shown} is not a UTF-8 path"))?;
+    let limit = u64::try_from(RECORD_CAP).unwrap_or(u64::MAX);
+    let (bytes, _, more) =
+        spawn_host::agent_files::read_regular(dir, &TreePath::from(relative), limit)
+            .map_err(|error| format!("the protected list {shown}: {error}"))?
+            .ok_or_else(|| format!("the protected list {shown} is not there"))?;
+    if more {
+        return Err(format!(
+            "the protected list {shown} is over {RECORD_CAP} bytes"
+        ));
+    }
+    ProtectedList::parse(&bytes).map_err(|error| format!("{shown}: {error}"))?;
+    let digest = Sha256::of(&bytes);
+    Ok(ProtectedBytes { bytes, digest })
+}
+
 /// What Spawn fills in around a [`ContractInput`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Binding {
@@ -119,23 +140,7 @@ impl ContractInput {
         let Some(path) = &self.protected else {
             return Ok(None);
         };
-        let shown = path.display();
-        let relative = path
-            .to_str()
-            .ok_or_else(|| format!("the protected list {shown} is not a UTF-8 path"))?;
-        let limit = u64::try_from(RECORD_CAP).unwrap_or(u64::MAX);
-        let (bytes, _, more) =
-            spawn_host::agent_files::read_regular(dir, &TreePath::from(relative), limit)
-                .map_err(|error| format!("the protected list {shown}: {error}"))?
-                .ok_or_else(|| format!("the protected list {shown} is not there"))?;
-        if more {
-            return Err(format!(
-                "the protected list {shown} is over {RECORD_CAP} bytes"
-            ));
-        }
-        ProtectedList::parse(&bytes).map_err(|error| format!("{shown}: {error}"))?;
-        let digest = Sha256::of(&bytes);
-        Ok(Some(ProtectedBytes { bytes, digest }))
+        read_protected_bytes(dir, path).map(Some)
     }
 
     /// The invariants the contract keeps: the file's, and the protected

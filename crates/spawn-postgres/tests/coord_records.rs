@@ -6,20 +6,24 @@
 //! tail `control_record_stream_after` reads, is the whole replay, and never
 //! resumes another database's stream.
 
+use std::collections::BTreeSet;
+
 use postgres::Client;
 use serde_json::json;
-use spawn_core::control::{
-    ControlRecord, ReplayCheckpointError, ReplayState, ReportBody, replay_task_episodes,
-};
 use spawn_core::coord::LeaseMode::{Exclusive, Shared};
 use spawn_core::coord::{
-    Canonical, DecisionRecord, HandoffPacket, Sha256, Subject, Supersedes, Text,
+    Canonical, ContractSplitRef, DecisionRecord, HandoffPacket, Sha256, SplitEdge, Subject,
+    Supersedes, TaskContract, Text,
 };
-use spawn_postgres::PostgresStore;
+use spawn_core::port::StoreError;
+use spawn_postgres::{PostgresStore, SplitChildSpec};
 
 mod common;
 use common::coord::{PACKET, contract, lease, refusal, text};
 use common::{admin, store};
+use spawn_core::control::{
+    ControlRecord, ReplayCheckpointError, ReplayState, ReportBody, replay_task_episodes,
+};
 
 const SOURCE: &str = "/tmp/spawn-coord-repo";
 
@@ -378,4 +382,364 @@ fn chain_bundle_upsert_read_refold_and_reader_permissions() {
         store.get_chain_bundle(task_id).expect("cleared by refold"),
         None
     );
+}
+
+#[test]
+fn split_edge_save_idempotency_conflict_reader_and_refold() {
+    let (store, schema) = store("coord_splits_basic");
+    let m = mission(&store);
+    let p_task = task(&store, m, "split edge parent");
+    let c1_task = task(&store, m, "child one");
+    let c2_task = task(&store, m, "child two");
+
+    let parent_c = contract(p_task, m, SOURCE, 1, &[lease("src/", Exclusive)]);
+    let parent_digest = parent_c.digest().expect("parent digest");
+    let c1_digest = contract(c1_task, m, SOURCE, 1, &[lease("src/a.rs", Exclusive)])
+        .digest()
+        .expect("c1 digest");
+    let c2_digest = contract(c2_task, m, SOURCE, 1, &[lease("src/b.rs", Exclusive)])
+        .digest()
+        .expect("c2 digest");
+
+    assert_eq!(
+        store
+            .get_split_edge_by_parent(&parent_digest)
+            .expect("missing edge"),
+        None
+    );
+
+    let edge = SplitEdge {
+        parent_contract: parent_digest,
+        parent_depth: 0,
+        parent_budget: 100,
+        children: vec![c1_digest, c2_digest],
+        child_budgets: vec![40, 60],
+    };
+    store
+        .save_split_edge(p_task, m, &edge)
+        .expect("save split edge");
+    assert_eq!(
+        store
+            .get_split_edge_by_parent(&parent_digest)
+            .expect("read edge"),
+        Some(edge.clone())
+    );
+
+    // Byte-identical save is idempotent.
+    store
+        .save_split_edge(p_task, m, &edge)
+        .expect("byte-identical save is idempotent");
+
+    // Conflicting overwrite for the same parent_contract fails closed as Rejected.
+    let conflicting = SplitEdge {
+        child_budgets: vec![50, 50],
+        ..edge.clone()
+    };
+    assert!(matches!(
+        store.save_split_edge(p_task, m, &conflicting),
+        Err(StoreError::Rejected(_))
+    ));
+
+    // Read-only `spawn_reader` role can SELECT coord_splits via store methods,
+    // and cannot write coord_splits.
+    let reader_url =
+        spawn_postgres::role_url_with_passfile(&common::schema_url(&schema), "spawn_reader", None)
+            .expect("reader url");
+    let reader_store = PostgresStore::connect_with_options(
+        &reader_url,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("connect reader");
+    assert_eq!(
+        reader_store
+            .get_split_edge_by_parent(&parent_digest)
+            .expect("reader reads coord_splits"),
+        Some(edge)
+    );
+    let mut reader_raw = common::as_login(&schema, "spawn_reader");
+    let write_err = reader_raw
+        .execute(
+            "insert into coord_splits (parent_contract, parent_task, mission, parent_depth, \
+             parent_budget, children, child_budgets, split_edge, at_ms) \
+             values ('sha256:' || repeat('a', 64), $1, $2, 0, 10, array['sha256:' || repeat('b', 64)], \
+             array[10]::bigint[], '{}'::jsonb, 1)",
+            &[&p_task, &m],
+        )
+        .expect_err("reader cannot insert coord_splits");
+    assert_eq!(refusal(&write_err).0, "42501");
+    drop(reader_raw);
+    drop(reader_store);
+
+    // `spawn_control_refold()` clears `coord_splits`.
+    let mut client = admin(&schema);
+    client
+        .batch_execute("select spawn_control_refold()")
+        .expect("refold");
+    assert_eq!(
+        store
+            .get_split_edge_by_parent(&parent_digest)
+            .expect("cleared by refold"),
+        None
+    );
+}
+
+fn split_child_spec(
+    parent: &TaskContract,
+    worker: &str,
+    path: &str,
+    budget: u64,
+) -> SplitChildSpec {
+    SplitChildSpec {
+        worker: worker.to_string(),
+        brief: format!("deliver {path}"),
+        model: "default".to_string(),
+        goal: Text::new(format!("work on {path}")).expect("goal"),
+        non_goals: Vec::new(),
+        leases: BTreeSet::from([lease(path, Exclusive)]),
+        invariants: parent.invariants.clone(),
+        acceptance: parent.acceptance.clone(),
+        context: parent.context.clone(),
+        budget,
+    }
+}
+
+fn assert_split_provenance(
+    store: &PostgresStore,
+    query: &[Sha256],
+    expected_edges: &[SplitEdge],
+    expected_contracts: &[Sha256],
+) {
+    let (contracts, edges) = store
+        .get_split_provenance_for_contracts(query)
+        .expect("split provenance");
+    assert_eq!(edges, expected_edges);
+    let actual: BTreeSet<Sha256> = contracts.iter().map(|c| c.digest().expect("d")).collect();
+    let expected: BTreeSet<Sha256> = expected_contracts.iter().copied().collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn task_split_contracted_atomic_multi_depth_and_provenance_walk() {
+    let (store, schema) = store("coord_split_txn");
+    let m = mission(&store);
+    let root_task = task(&store, m, "root task");
+    let root_contract = contract(root_task, m, SOURCE, 1, &[lease("src/", Exclusive)]);
+    store.task_contract(&root_contract).expect("root contract");
+    let root_digest = root_contract.digest().expect("root digest");
+    assert_eq!(
+        store
+            .get_contract_by_digest(&root_digest)
+            .expect("by digest"),
+        Some(root_contract.clone())
+    );
+
+    let c_specs = [
+        split_child_spec(&root_contract, "c1", "src/sub/", 60),
+        split_child_spec(&root_contract, "c2", "src/leaf.rs", 40),
+    ];
+    let split_0 = store
+        .task_split_contracted(root_task, 100, &c_specs)
+        .expect("depth-0 split");
+    assert_eq!(
+        (
+            split_0.parent_task,
+            split_0.parent_contract,
+            split_0.children.len()
+        ),
+        (root_task, root_digest, 2)
+    );
+
+    let mut client = admin(&schema);
+    let p_state: String = client
+        .query_one(
+            "select state from mission_tasks where id = $1",
+            &[&root_task],
+        )
+        .expect("state")
+        .get(0);
+    let p_leases: i64 = client
+        .query_one(
+            "select count(*) from coord_leases where task = $1",
+            &[&root_task],
+        )
+        .expect("leases")
+        .get(0);
+    assert_eq!((p_state.as_str(), p_leases), ("cancelled", 0));
+
+    let dup = [split_child_spec(&root_contract, "dup", "src/x.rs", 10)];
+    assert!(matches!(
+        store.task_split_contracted(root_task, 100, &dup),
+        Err(StoreError::Rejected(_))
+    ));
+
+    let (c1, c2) = (&split_0.children[0], &split_0.children[1]);
+    assert_eq!(
+        c1.contract.split_from,
+        Some(ContractSplitRef {
+            parent_contract: root_digest,
+            parent_depth: 0,
+            parent_budget: 100,
+            allocated_budget: 60,
+        })
+    );
+    assert_eq!(
+        store
+            .get_split_edge_by_parent(&root_digest)
+            .expect("edge 0"),
+        Some(split_0.split_edge.clone())
+    );
+
+    let over = [split_child_spec(&root_contract, "g", "src/sub/a.rs", 10)];
+    assert!(matches!(
+        store.task_split_contracted(c1.task, 61, &over),
+        Err(StoreError::Rejected(_))
+    ));
+    let g_specs = [
+        split_child_spec(&root_contract, "g1", "src/sub/a.rs", 25),
+        split_child_spec(&root_contract, "g2", "src/sub/b.rs", 35),
+    ];
+    let split_1 = store
+        .task_split_contracted(c1.task, 60, &g_specs)
+        .expect("depth-1 split");
+    assert_eq!(split_1.split_edge.parent_depth, 1);
+    let (g1, g2) = (&split_1.children[0], &split_1.children[1]);
+
+    let too_deep = [split_child_spec(&root_contract, "deep", "src/sub/a.rs", 10)];
+    assert!(matches!(
+        store.task_split_contracted(g1.task, 25, &too_deep),
+        Err(StoreError::Rejected(_))
+    ));
+
+    assert_split_provenance(
+        &store,
+        &[g1.digest],
+        &[split_0.split_edge.clone(), split_1.split_edge.clone()],
+        &[root_digest, c1.digest, c2.digest, g2.digest],
+    );
+    assert_split_provenance(
+        &store,
+        &[g1.digest, g2.digest, c2.digest],
+        &[split_0.split_edge, split_1.split_edge],
+        &[root_digest, c1.digest],
+    );
+}
+
+#[test]
+fn task_split_contracted_rolls_back_atomically_on_external_lease_collision() {
+    let (store, schema) = store("coord_split_rollback");
+    let m = mission(&store);
+    let parent_task = task(&store, m, "parent rollback");
+    let parent_contract = contract(
+        parent_task,
+        m,
+        SOURCE,
+        1,
+        &[lease("rb/a.rs", Exclusive), lease("rb/b.rs", Exclusive)],
+    );
+    store
+        .task_contract(&parent_contract)
+        .expect("parent contract");
+    let parent_digest = parent_contract.digest().expect("parent digest");
+
+    // Another open task already holds a conflicting lease on `rb/b.rs`!
+    let blocker = task(&store, m, "external blocker");
+    let mut client = admin(&schema);
+    client
+        .execute(
+            "insert into coord_leases (source, kind, path, mode, task, revision)
+             values ($1, 'file', 'rb/b.rs', 'exclusive', $2, 1)",
+            &[&SOURCE, &blocker],
+        )
+        .expect("insert blocker lease");
+
+    // Child 1 (`rb/a.rs`) succeeds inside the transaction, then Child 2 (`rb/b.rs`)
+    // triggers a 23P01 collision against `blocker`. Entire txn MUST roll back!
+    let err = store
+        .task_split_contracted(
+            parent_task,
+            100,
+            &[
+                split_child_spec(&parent_contract, "c1", "rb/a.rs", 50),
+                split_child_spec(&parent_contract, "c2", "rb/b.rs", 50),
+            ],
+        )
+        .expect_err("external lease collision must roll back split");
+    assert!(
+        matches!(&err, StoreError::Rejected(msg) if msg.contains("23P01")),
+        "expected Rejected(23P01), got {err:?}"
+    );
+
+    let parent_state: String = client
+        .query_one(
+            "select state from mission_tasks where id = $1",
+            &[&parent_task],
+        )
+        .expect("parent state")
+        .get(0);
+    assert_eq!(parent_state, "assigned", "parent remains open");
+
+    let total_tasks: i64 = client
+        .query_one("select count(*) from mission_tasks", &[])
+        .expect("task count")
+        .get(0);
+    assert_eq!(total_tasks, 2, "only parent and blocker exist; 0 children");
+
+    let parent_lease_count: i64 = client
+        .query_one(
+            "select count(*) from coord_leases where task = $1",
+            &[&parent_task],
+        )
+        .expect("parent leases")
+        .get(0);
+    assert_eq!(parent_lease_count, 2, "parent leases restored intact");
+
+    assert_eq!(
+        store
+            .get_split_edge_by_parent(&parent_digest)
+            .expect("no split edge"),
+        None
+    );
+}
+
+#[test]
+fn canonical_contract_sql_accepts_valid_split_from_and_refuses_null_or_unknown() {
+    let (store, schema) = store("coord_split_canonical");
+    let m = mission(&store);
+    let t = task(&store, m, "split_from canonical");
+    let mut c = contract(t, m, SOURCE, 1, &[lease("src/a.rs", Exclusive)]);
+    c.split_from = Some(ContractSplitRef {
+        parent_contract: Sha256::of(b"parent"),
+        parent_depth: 0,
+        parent_budget: 100,
+        allocated_budget: 50,
+    });
+    let canonical = text(&c);
+
+    let mut client = admin(&schema);
+    let null_split = canonical.replacen(
+        &format!(
+            "\"split_from\":{{\"parent_contract\":\"{}\",\"parent_depth\":0,\"parent_budget\":100,\"allocated_budget\":50}}",
+            Sha256::of(b"parent")
+        ),
+        "\"split_from\":null",
+        1,
+    );
+    let extra_field = canonical.replacen(
+        "\"allocated_budget\":50",
+        "\"allocated_budget\":50,\"extra\":1",
+        1,
+    );
+    for (label, bad) in [
+        ("split_from null", null_split),
+        ("extra field", extra_field),
+    ] {
+        let err = client
+            .query_one("select spawn_task_contract($1)", &[&bad])
+            .expect_err(label);
+        assert_eq!(refusal(&err).0, "22023", "{label}");
+    }
+
+    store
+        .task_contract(&c)
+        .expect("valid canonical contract with split_from accepted by SQL");
 }

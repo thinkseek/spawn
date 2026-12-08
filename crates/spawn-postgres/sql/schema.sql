@@ -2752,6 +2752,21 @@ create table if not exists coord_chain_bundles (
     sealed_at_ms bigint not null
 );
 
+-- `coord_splits`: immutable fission split provenance (`SplitEdge`) recorded
+-- atomically when a parent task splits into 1..=4 child tasks.
+create table if not exists coord_splits (
+    parent_contract text primary key check (parent_contract ~ '^sha256:[0-9a-f]{64}$'),
+    parent_task     bigint not null references mission_tasks (id) on delete cascade,
+    mission         bigint not null,
+    parent_depth    integer not null check (parent_depth >= 0),
+    parent_budget   bigint not null check (parent_budget > 0),
+    children        text[] not null check (cardinality(children) between 1 and 4),
+    child_budgets   bigint[] not null check (cardinality(child_budgets) = cardinality(children)),
+    split_edge      jsonb not null,
+    at_ms           bigint not null
+);
+create index if not exists coord_splits_mission on coord_splits (mission);
+
 -- `coord_leases`: the leases of each open task's latest contract revision,
 -- on its source: a file, or a directory and everything below it, held
 -- exclusive or shared. A task's leases go when it closes (landed,
@@ -5349,6 +5364,7 @@ begin
     delete from spawn_alerts;
     delete from coord_leases;
     delete from coord_chain_bundles;
+    delete from coord_splits;
     delete from coord_contracts;
     delete from coord_decisions;
     delete from mission_tasks;
@@ -6909,10 +6925,25 @@ declare
     v_leases text;
     v_invariants text;
     v_acceptance text;
+    v_split_from text := '';
 begin
-    perform spawn_coord_fields(p, 'a contract',
-        array['task', 'revision', 'mission', 'source', 'base', 'goal', 'non_goals', 'leases',
-              'invariants', 'acceptance', 'context']);
+    if p ? 'split_from' then
+        perform spawn_coord_fields(p, 'a contract',
+            array['task', 'revision', 'mission', 'source', 'base', 'goal', 'non_goals', 'leases',
+                  'invariants', 'acceptance', 'context', 'split_from']);
+        perform spawn_coord_fields(p -> 'split_from', 'a contract''s split_from',
+            array['parent_contract', 'parent_depth', 'parent_budget', 'allocated_budget']);
+        v_split_from := format(
+            ',"split_from":{"parent_contract":%s,"parent_depth":%s,"parent_budget":%s,"allocated_budget":%s}',
+            spawn_coord_sha(p -> 'split_from' -> 'parent_contract', 'a contract''s split_from parent_contract'),
+            spawn_coord_int(p -> 'split_from' -> 'parent_depth', 'a contract''s split_from parent_depth', 0, 255),
+            spawn_coord_int(p -> 'split_from' -> 'parent_budget', 'a contract''s split_from parent_budget', 0, 18446744073709551615),
+            spawn_coord_int(p -> 'split_from' -> 'allocated_budget', 'a contract''s split_from allocated_budget', 0, 18446744073709551615));
+    else
+        perform spawn_coord_fields(p, 'a contract',
+            array['task', 'revision', 'mission', 'source', 'base', 'goal', 'non_goals', 'leases',
+                  'invariants', 'acceptance', 'context']);
+    end if;
     perform spawn_coord_fields(p -> 'base', 'a contract''s base', array['commit', 'snapshot']);
     perform spawn_coord_fields(p -> 'context', 'a contract''s context',
                                array['bundle', 'through_event']);
@@ -6937,7 +6968,7 @@ begin
     return spawn_coord_record(format(
         '{"task":%s,"revision":%s,"mission":%s,"source":%s,"base":{"commit":%s,"snapshot":%s},'
         '"goal":%s,"non_goals":[%s],"leases":[%s],"invariants":[%s],"acceptance":[%s],'
-        '"context":{"bundle":%s,"through_event":%s}}',
+        '"context":{"bundle":%s,"through_event":%s}%s}',
         spawn_coord_i64(p -> 'task', 'a contract''s task'),
         spawn_coord_int(p -> 'revision', 'a contract''s revision', 0, 4294967295),
         spawn_coord_i64(p -> 'mission', 'a contract''s mission'),
@@ -6947,7 +6978,8 @@ begin
         spawn_coord_text(p -> 'goal', 'a contract''s goal', 4096),
         v_non_goals, v_leases, v_invariants, v_acceptance,
         spawn_coord_sha(p -> 'context' -> 'bundle', 'a contract''s bundle'),
-        spawn_coord_i64(p -> 'context' -> 'through_event', 'a contract''s through_event')));
+        spawn_coord_i64(p -> 'context' -> 'through_event', 'a contract''s through_event'),
+        v_split_from));
 end $$;
 
 -- The canonical text of the decision `p` (`DecisionRecord`): about a
@@ -16677,7 +16709,7 @@ order by g.tag, c.id;
 revoke all on mission_missions, mission_residents, mission_tasks, mission_source_holds,
                mission_source_reds, mission_source_red_probes, spawn_alerts,
                mission_retired_objectives,
-               grading_presets, coord_contracts, coord_chain_bundles, coord_leases, coord_decisions from public;
+               grading_presets, coord_contracts, coord_chain_bundles, coord_splits, coord_leases, coord_decisions from public;
 -- Every mission function: search_path pinned, closed to public. The
 -- supervisor may call the ones it decides with; the rest are the owner's
 -- (humans, the dispatcher, the integrator).
@@ -16768,7 +16800,7 @@ begin
                    'mission_source_holds, mission_source_reds, mission_source_red_probes, '
                    'spawn_alerts, '
                    'mission_retired_objectives, grading_presets, '
-                   'coord_contracts, coord_chain_bundles, coord_leases, coord_decisions, '
+                   'coord_contracts, coord_chain_bundles, coord_splits, coord_leases, coord_decisions, '
                    'spawn_alert_scores, spawn_decisions, spawn_interventions, spawn_outcomes, '
                    'spawn_escalations, spawn_human_intents to %I',
                    spawn_login_role('spawn_supervisor'));
