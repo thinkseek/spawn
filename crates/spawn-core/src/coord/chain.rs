@@ -7,8 +7,8 @@
 //! deterministic pass without reading environment variables, files, or a
 //! database:
 //!
-//! - link-to-link causal continuity (`links[0].contract.base == anchor` and
-//!   `links[k + 1].contract.base == links[k].result`);
+//! - link-to-link causal continuity (`links[0].judged_base() == anchor` and
+//!   `links[k + 1].judged_base() == links[k].result`);
 //! - handoff & D6 merge binding (`Outcome::Done {}`, `handoff.task ==
 //!   contract.task`, `handoff.contract == contract.digest()`, and either
 //!   [`ResultMerge::Direct`] with `result.commit == handoff.commit` or a gate-
@@ -422,9 +422,9 @@ pub struct SplitEdge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChainBundle {
-    /// Initial baseline commit and snapshot before link 0.
+    /// Judged base of link 0 (`links[0].judged_base()`), not necessarily its `contract.base`.
     pub anchor: BaseRef,
-    /// Ordered sequence of executed links (`links[0].contract.base == anchor`).
+    /// Ordered sequence of executed links (`links[0].judged_base() == anchor`).
     pub links: NonEmpty<Vec<ChainLink>>,
     /// Non-leaf parent contracts referenced by [`SplitEdge`]s.
     #[serde(default)]
@@ -462,7 +462,7 @@ pub enum ChainViolation {
     AnchorMismatch {
         /// Expected anchor from [`ChainBundle::anchor`].
         expected: BaseRef,
-        /// Actual base recorded in `links[0].contract.base`.
+        /// Actual base recorded in `links[0].judged_base()`.
         actual: BaseRef,
     },
     /// Link `index` does not start from the previous link's `result`.
@@ -1083,6 +1083,11 @@ fn record_link_heads(
     seen_heads: &mut BTreeMap<String, Sha256>,
     violations: &mut Vec<ChainViolation>,
 ) {
+    if index == 0 {
+        seen_heads
+            .entry(link.contract.base.commit.as_str().to_owned())
+            .or_insert(link.contract.base.snapshot);
+    }
     record_head_snapshot(index, "result", &link.result, seen_heads, violations);
     if let ResultMerge::Merged(binding) = &link.result_merge {
         let handoff_ref = BaseRef {
@@ -1158,16 +1163,21 @@ fn verify_link_continuity(
     }
     match continuity.prev_result {
         None => {
-            if link.contract.base != *anchor {
+            if link.judged_base() != anchor {
                 violations.push(ChainViolation::AnchorMismatch {
                     expected: anchor.clone(),
-                    actual: link.contract.base.clone(),
+                    actual: link.judged_base().clone(),
                 });
             }
-            if link.judged_base() != anchor {
+            if link.contract.base != *anchor
+                && !matches!(
+                    link.attestation,
+                    ChainAttestation::Gate { .. } | ChainAttestation::GateAndReview { .. }
+                )
+            {
                 violations.push(ChainViolation::InvalidMergeBinding {
                     index,
-                    reason: "link 0 judged_base must match bundle anchor".to_string(),
+                    reason: "link 0 advanced judged_base requires a Gate attestation".to_string(),
                 });
             }
         }
