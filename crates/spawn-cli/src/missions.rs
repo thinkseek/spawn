@@ -129,6 +129,10 @@ pub(crate) const USAGE: &str = "usage:
   spawn task assign --mission N --kind ephemeral|resident --worker <label|resident> (--brief <text|-> | --brief-file <path>)
                     [--model default|cheap] [--engine <claude|agy|codex|gemini>] [--model-label <label>] [--again] [--pin]
                     [--difficulty l1|l2|l3] [--preset <preset_id>] [(--contract-file <path> | --feature <id> [--registry <path>]) [--cas-dir <dir>]]
+                    [--placement local|remote]
+      (--placement: where an ephemeral task runs, over its mission's placement; the owner or the
+       supervisor. remote: no session here delivers it, the integrator dispatches it to a node
+       from the source's main (a mission with a source); refused for a resident)
       (--contract-file: the task's contract, JSON: goal, and optionally source, base
        {commit, snapshot}, non_goals, leases [{path: {file|dir: ...}, mode: exclusive|shared}],
        invariants, protected (a gate-format protected list file) and acceptance (a review when
@@ -862,8 +866,41 @@ pub(crate) fn assign_with_options(
     )
 }
 
-/// [`assign_with_options`], the task written by `place`.
+/// [`assign_with_options`], the task written by `place`, run where
+/// `--placement` says (`local` or `remote`, over its mission's
+/// `objectives.placement`; the store refuses a resident or, for `remote`, a
+/// mission without a source). The supervisor may place its task on a node:
+/// the integrator dispatches it with the owner's credentials, and nothing of
+/// the integrator's settings is read here.
 fn assign_placed(
+    store: &spawn_postgres::PostgresStore,
+    flags: &Flags,
+    reader: &mut impl std::io::BufRead,
+    reprobe_interval_ms: i64,
+    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, spawn_core::port::StoreError>,
+) -> Result<Value, String> {
+    let placement = flags.get("placement");
+    let mut answer = assign_routed(
+        store,
+        flags,
+        reader,
+        reprobe_interval_ms,
+        &mut |assignment| {
+            place(&Assignment {
+                placement: placement.as_deref(),
+                ..*assignment
+            })
+        },
+    )?;
+    if let Some(placement) = placement {
+        answer["placement"] = json!(placement);
+    }
+    Ok(answer)
+}
+
+/// [`assign_placed`] past its placement: the task routed and written by
+/// `place`.
+fn assign_routed(
     store: &spawn_postgres::PostgresStore,
     flags: &Flags,
     reader: &mut impl std::io::BufRead,
@@ -6081,6 +6118,63 @@ mod database_tests {
             &["again", "pin"],
         )
         .unwrap()
+    }
+
+    /// P2: `--placement` reaches the store on every assignment path and is
+    /// answered; the store's refusal of a sourceless remote task is said.
+    #[test]
+    fn assign_placement_is_recorded_answered_and_refused_without_a_source() {
+        let schema = TestSchema::new("cli_missions_placement");
+        let store = schema.store();
+        let sourced = store
+            .mission_add("Placed", &json!(["/srv/acme"]), "human")
+            .unwrap();
+        let bare = store.mission_add("Bare", &json!([]), "human").unwrap();
+        let assign = |mission: i64, extra: &[&str]| {
+            let mission = mission.to_string();
+            let mut words = vec![
+                "--mission",
+                &mission,
+                "--kind",
+                "ephemeral",
+                "--worker",
+                "w",
+            ];
+            words.extend_from_slice(extra);
+            super::assign_with_reader(&store, &flags(&words), &mut Cursor::new(b""))
+        };
+        let routed = assign(
+            sourced,
+            &["--brief", "remote review", "--placement", "remote"],
+        );
+        let routed = routed.expect("placed on a node");
+        assert_eq!(routed["placement"], json!("remote"));
+        let direct = assign(
+            sourced,
+            &[
+                "--brief",
+                "direct",
+                "--model",
+                "cheap",
+                "--placement",
+                "local",
+            ],
+        )
+        .expect("placed here");
+        assert_eq!(direct["placement"], json!("local"));
+        let rows = store.delivery_rows().unwrap();
+        for (answer, placement) in [(&routed, "remote"), (&direct, "local")] {
+            let row = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == answer["task"])
+                .unwrap();
+            assert_eq!(row["placement"], json!(placement), "{row}");
+        }
+        let error = assign(bare, &["--brief", "nowhere", "--placement", "remote"])
+            .expect_err("a remote task needs a source");
+        assert!(error.contains("has no source"), "{error}");
     }
 
     #[test]

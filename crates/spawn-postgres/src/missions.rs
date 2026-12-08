@@ -178,12 +178,12 @@ from (
          m.gate is not null as gated,
          m.state as mission_state,
          m.halted is not null as mission_halted,
-         -- Where its mission places its work (`objectives.placement`,
-         -- Phase 3): `remote` means nothing on this host delivers it,
-         -- restarts it, resumes it, reports it or retires a worker for it,
-         -- from its first delivery to its report.
-         case when m.objectives ->> 'placement' = 'remote' then 'remote' else 'local' end
-           as placement,
+         -- Where its work runs: its own `placement` (`spawn task assign
+         -- --placement`), else its mission's (`objectives.placement`, Phase
+         -- 3): `remote` means nothing on this host delivers it, restarts it,
+         -- resumes it, reports it or retires a worker for it, from its first
+         -- delivery to its report.
+         coalesce(k.placement, m.objectives ->> 'placement', 'local') as placement,
          r.charter, r.name as resident
     from mission_tasks k
     join mission_missions m on m.id = k.mission_id

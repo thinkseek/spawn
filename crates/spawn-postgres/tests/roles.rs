@@ -757,7 +757,7 @@ const SUPERVISOR_FUNCTIONS: [&str; 18] = [
     "spawn_objective_retire(jsonb) EXECUTE",
     "spawn_resident_propose(text,text,text) EXECUTE",
     "spawn_resident_retire(text) EXECUTE",
-    "spawn_task_assign(bigint,text,text,text,text,boolean,boolean,integer,text,jsonb,text,text) EXECUTE",
+    "spawn_task_assign(bigint,text,text,text,text,boolean,boolean,integer,text,jsonb,text,text,text) EXECUTE",
     "spawn_task_cancel(bigint) EXECUTE",
     "spawn_task_contract(text) EXECUTE",
     "spawn_task_reassign(bigint,text) EXECUTE",

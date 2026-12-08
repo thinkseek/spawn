@@ -2677,6 +2677,14 @@ begin
 end
 $$;
 
+-- Where an ephemeral task runs when its assigner said (`task.assigned`
+-- `placement`, `spawn task assign --placement`): it wins over its mission's
+-- `objectives.placement`, and both dispatchers read the same
+-- `coalesce(k.placement, m.objectives ->> 'placement', 'local')`. Set once
+-- by the fold, never moved: the local and remote dispatchers never disagree.
+alter table mission_tasks add column if not exists placement text
+    check (placement in ('local', 'remote'));
+
 -- Agent grading: a grade or difficulty's rank from its wire name (`l1` to
 -- `l3`), or from a bare rank (`1` to `3`) as a record might hold it; null
 -- for anything else.
@@ -4354,7 +4362,7 @@ begin
                                    created_by, objective, scenario, model, reissue_of,
                                    continues, reassign_of, pinned, difficulty, preset_id,
                                    first_preset_id, quality_rejections, engine, model_label,
-                                   created_at_ms, updated_at_ms)
+                                   placement, created_at_ms, updated_at_ms)
         values (v_id, (p_record ->> 'mission_id')::bigint, p_record ->> 'kind',
                 p_record ->> 'agent_id', p_record ->> 'session_id', p_record ->> 'brief',
                 p_record ->> 'created_by', (p_record ->> 'objective')::integer,
@@ -4373,6 +4381,7 @@ begin
                 coalesce((p_record ->> 'quality_rejections')::integer, 0),
                 p_record ->> 'engine',
                 p_record ->> 'model_label',
+                p_record ->> 'placement',
                 p_at, p_at);
         update mission_missions set state = 'active', updated_at_ms = p_at
          where id = (p_record ->> 'mission_id')::bigint and state = 'open';
@@ -5603,6 +5612,8 @@ drop function if exists spawn_task_assign(bigint, text, text, text, text, boolea
                                           integer, text);
 drop function if exists spawn_task_assign(bigint, text, text, text, text, boolean, boolean,
                                           integer, text, jsonb);
+drop function if exists spawn_task_assign(bigint, text, text, text, text, boolean, boolean,
+                                          integer, text, jsonb, text, text);
 -- `p_pin` (objective 239, `--pin`): the task stays with its worker, never
 -- stolen; the record names `pinned` true, and nothing otherwise.
 -- Agent grading (docs/agent-grading.md): `p_difficulty` (1 to 3, `l1` to
@@ -5619,7 +5630,10 @@ drop function if exists spawn_task_assign(bigint, text, text, text, text, boolea
 -- unflagged assignment, recorded as `classification` so the record says
 -- why it was routed where it was; and a named preset's
 -- `execution_profile`, recorded when it has one. Without either the
--- record is as before.
+-- record is as before. `p_placement` (`--placement local|remote`, the owner
+-- or the supervisor): where an ephemeral task runs, over its mission's
+-- `objectives.placement`; `remote` needs a mission with a source (a node
+-- starts from its main). Recorded as `placement` only when given.
 create or replace function spawn_task_assign(p_mission bigint, p_kind text, p_worker text,
                                              p_brief text, p_model text default 'default',
                                              p_again boolean default false,
@@ -5628,7 +5642,8 @@ create or replace function spawn_task_assign(p_mission bigint, p_kind text, p_wo
                                              p_preset text default null,
                                              p_classification jsonb default null,
                                              p_engine text default null,
-                                             p_model_label text default null)
+                                             p_model_label text default null,
+                                             p_placement text default null)
 returns bigint language plpgsql security definer as $$
 declare
     v_caller text := spawn_mission_caller();
@@ -5672,6 +5687,17 @@ begin
     end if;
     if p_model_label is not null and p_engine = 'claude' then
         raise exception 'claude takes no direct --model-label (%)', p_model_label;
+    end if;
+    if p_placement is not null and p_placement not in ('local', 'remote') then
+        raise exception 'a task''s placement is local or remote, not %', p_placement;
+    end if;
+    if p_placement is not null and p_kind is distinct from 'ephemeral' then
+        raise exception 'a resident runs where its mission places it: --placement is for an ephemeral task';
+    end if;
+    if p_placement = 'remote'
+       and (select m.sources ->> 0 from mission_missions m where m.id = p_mission) is null then
+        raise exception 'mission % has no source: a remote task starts from its source''s main',
+            p_mission;
     end if;
     if p_preset is not null then
         select * into v_preset from grading_presets where preset_id = p_preset;
@@ -5752,7 +5778,9 @@ begin
         || case when p_engine is not null or p_model_label is not null
                 then jsonb_strip_nulls(jsonb_build_object('engine', p_engine,
                                                           'model_label', nullif(trim(p_model_label), '')))
-                else '{}'::jsonb end);
+                else '{}'::jsonb end
+        || case when p_placement is not null
+                then jsonb_build_object('placement', p_placement) else '{}'::jsonb end);
     return v_id;
 end $$;
 
@@ -5910,6 +5938,8 @@ begin
        or exists (select 1 from mission_tasks k
                    where k.id = p_task and k.state = 'revise'
                      and spawn_task_is_remote_delivery(k.id))
+       -- Placed on a node by its assigner: only the integrator delivers it.
+       or exists (select 1 from mission_tasks k where k.id = p_task and k.placement = 'remote')
        or exists (select 1 from spawn_remote_return_locks l
                     join mission_tasks k on k.id = l.task_id
                    where k.agent_id = p_agent)
@@ -8250,7 +8280,7 @@ end $$;
 -- `spawn-dispatch` and `reissued_as` the new task, whose `task.assigned`
 -- names `reissue_of` and copies the old task's mission, kind, worker (a
 -- resident's; an ephemeral task gets a new worker with the same label, as
--- `spawn_task_assign` names it), brief, model, objective, scenario and
+-- `spawn_task_assign` names it), brief, model, objective, scenario, placement and
 -- `created_by`. Refused for a task that is not `assigned` at revision 0,
 -- one that is itself a re-issue, or one the closure rule holds. Returns the
 -- new task's id.
@@ -8309,7 +8339,8 @@ begin
         'difficulty', case when v_old.difficulty <> 2 then 'l' || v_old.difficulty end,
         'preset_id', v_old.preset_id,
         'first_preset_id', nullif(v_old.first_preset_id, v_old.preset_id),
-        'quality_rejections', nullif(v_old.quality_rejections, 0))));
+        'quality_rejections', nullif(v_old.quality_rejections, 0),
+        'placement', v_old.placement)));
     return v_id;
 end $$;
 
@@ -8477,7 +8508,8 @@ begin
         'difficulty', case when v_old.difficulty <> 2 then 'l' || v_old.difficulty end,
         'preset_id', v_old.preset_id,
         'first_preset_id', nullif(v_old.first_preset_id, v_old.preset_id),
-        'quality_rejections', nullif(v_old.quality_rejections, 0))));
+        'quality_rejections', nullif(v_old.quality_rejections, 0),
+        'placement', v_old.placement)));
     return jsonb_build_object('task', v_id, 'session_id', v_session, 'agent_id', v_agent);
 end $$;
 
@@ -16855,7 +16887,7 @@ declare
 begin
     foreach v_function in array array[
         'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
-        'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text)',
+        'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text, text)',
         'spawn_task_review(bigint, boolean, text, integer, text, text, text)',
         'spawn_task_cancel(bigint)', 'spawn_task_abort_landing(bigint, text)',
         'spawn_task_reissue(bigint, jsonb)',
@@ -16923,7 +16955,7 @@ begin
     end loop;
     foreach v_function in array array[
         'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
-        'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text)',
+        'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text, text)',
         'spawn_task_review(bigint, boolean, text, integer, text, text, text)',
         'spawn_task_cancel(bigint)', 'spawn_task_restart(bigint, text)',
         'spawn_task_reassign(bigint, text)', 'spawn_resident_propose(text, text, text)',
