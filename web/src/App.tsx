@@ -63,6 +63,7 @@ import { registerDataWarmers, registerRouteLoaders, scheduleIdlePrefetch, should
 import { peekGlobalAgents, warmGlobalAgents } from "./agentRuntimeApi";
 import { updateSseLinkState } from "./linkHealth";
 import { Loading, Skeleton } from "./components/ui/skeleton";
+import { useStableCallback } from "./hooks/useStableCallback";
 
 // Only Overview (FleetView) stays in the main entry chunk; every secondary,
 // diagnostic, trace, and chart view splits into its own on-demand chunk.
@@ -212,8 +213,9 @@ export default function App() {
     setAuth({ kind: "authenticated", hasStoredToken: getServeToken() !== null });
   }, [invalidateAuthOps]);
 
-  const invalidateAuthOpsRef = useRef(invalidateAuthOps);
-  invalidateAuthOpsRef.current = invalidateAuthOps;
+  // The coordinator is built once; it calls through to the latest render's
+  // invalidation without keeping the first render's scope alive.
+  const invalidatePendingOps = useStableCallback(invalidateAuthOps);
   const signOutCoordinatorRef = useRef<ReturnType<typeof createSignOutCoordinator> | null>(null);
   if (signOutCoordinatorRef.current === null) {
     signOutCoordinatorRef.current = createSignOutCoordinator({
@@ -223,7 +225,7 @@ export default function App() {
       getSync: getAuthCredentialSyncEpoch,
       getAuthSync: getAuthSyncEpoch,
       stopLive: () => live.stop(),
-      invalidatePendingOps: () => invalidateAuthOpsRef.current(),
+      invalidatePendingOps,
       logout: (body, signal) => logoutCurrentDevice(body, signal),
       clearTokenForSignOut: clearServeTokenForSignOut,
       onSignedOut: ({ problem }) =>
@@ -454,6 +456,7 @@ export default function App() {
 
   if (auth.kind === "checking") {
     return (
+      // primitive-style-allow: this Loading is the unstyled status wrapper standing in for the whole app shell, so it wears the shell's own page colours
       <Loading
         label={tr(locale, "正在校验会话并连接控制面…", "Verifying session & connecting control plane…")}
         className="flex h-dvh w-full overflow-hidden bg-app-shell text-foreground"

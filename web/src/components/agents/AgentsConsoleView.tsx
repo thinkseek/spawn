@@ -110,6 +110,7 @@ import {
   type FollowUpRoute,
   type FoldedPaste,
 } from "../../composerErgonomics.ts";
+import { useStableCallback } from "../../hooks/useStableCallback";
 import { AgentComposerPanel } from "./AgentComposerPanel";
 import {
   DISCOVERY_POLL_MS,
@@ -844,11 +845,12 @@ export function AgentsConsoleView({
   // Track 2B: the observe stream closed with 1000 because the PTY exited.
   // Force an immediate snapshot refresh so the fallback/underlay shows the
   // exited screen; the panel offers manual Retry for a fresh attach session.
-  const handleAttachTerminalExited = useCallback(() => {
+  // Stable: the observe stream keeps it across reconnects and selections.
+  const handleAttachTerminalExited = useStableCallback(() => {
     if (!selectedAddress) return;
     const ctrl = new AbortController();
     void refreshSnapshotOnce(selectedAddress, true, ctrl.signal).catch(() => undefined);
-  }, [selectedAddress, refreshSnapshotOnce]);
+  });
 
   // Incremental observability events & process tree polling
   useEffect(() => {
@@ -1252,7 +1254,8 @@ export function AgentsConsoleView({
    * dispatch then pins that snapshot's guard inside the serialized chain, so
    * a reload/poll that moved the menu before the action's turn refuses with
    * no POST instead of answering the new screen with the old chords. */
-  const handleChoiceClick = (choice: TuiChoice) => {
+  // Stable across the screen panel's frequent re-renders (every snapshot poll).
+  const handleChoiceClick = useStableCallback((choice: TuiChoice) => {
     if (!selectedAddress || actionSubmitting || composerReadOnly) return;
     const targetAddress = selectedAddress;
     const clickedSnapshot =
@@ -1288,7 +1291,7 @@ export function AgentsConsoleView({
       if (pinRefusal !== null) return pinRefusal;
       return buildSendKeysAction({ keys: chords, useGuard: true, capabilities: fresh });
     });
-  };
+  });
 
   const handleInterrupt = async () => {
     if (

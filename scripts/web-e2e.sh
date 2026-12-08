@@ -2,8 +2,11 @@
 # The web console's browser journeys (docs/ui-blueprint.md, J-UI-01 ..
 # J-UI-08): each at desktop 1440x900 and mobile 390x844 in a real headless
 # Chrome/Chromium, against the built UI and a fixture `spawn serve`
-# (web/e2e/). Node 22+ built-ins only: no package is added (web/package.json
-# and web/pnpm-lock.yaml stay the reviewed set, rsi/scenarios/check-web.sh).
+# (web/e2e/). Then the page-switch memory soak (web/e2e/memorySoak.mjs):
+# Home -> Missions -> Agents -> Features, its JS heap and DOM nodes after GC
+# held to web/e2e/memory.mjs's budget. Node 22+ built-ins only: no package
+# is added (web/package.json and web/pnpm-lock.yaml stay the reviewed set,
+# rsi/scenarios/check-web.sh).
 #
 #   scripts/web-e2e.sh [--skip-build] [--screenshots <dir>]
 #
@@ -31,7 +34,7 @@ while [ $# -gt 0 ]; do
         shift
         ;;
     -h | --help)
-        sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *)
@@ -67,7 +70,7 @@ fi
 export CHROME_BIN="$chrome"
 
 status=0
-(cd "$web" && node --test --test-concurrency=1 --test-reporter=spec e2e/journeys.mjs) || status=$?
+(cd "$web" && node --test --test-concurrency=1 --test-reporter=spec e2e/journeys.mjs e2e/memorySoak.mjs) || status=$?
 if [ "$status" -ne 0 ]; then
     echo "web-e2e: FAIL (node --test exit $status)"
     exit 1
