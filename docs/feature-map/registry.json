@@ -3916,6 +3916,7 @@
         "crates/spawn-cli/src/serve/home/actions.rs",
         "crates/spawn-cli/src/serve/home/fleet.rs",
         "crates/spawn-cli/src/serve/home/missions.rs",
+        "crates/spawn-cli/src/serve/home/test_fixtures.rs",
         "crates/spawn-cli/src/serve/home/tests.rs",
         "crates/spawn-cli/src/serve/input_cache.rs",
         "crates/spawn-cli/src/serve/ipc/admit.rs",
@@ -4094,6 +4095,7 @@
         ],
         "tests": [
           "crates/spawn-cli/src/serve.rs",
+          "crates/spawn-cli/src/serve/home/test_fixtures.rs",
           "crates/spawn-cli/src/serve/home/tests.rs",
           "crates/spawn-cli/src/serve/hardware.rs",
           "crates/spawn-cli/tests/viewer_token.rs",
