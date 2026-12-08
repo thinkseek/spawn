@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import type { Mission, MissionTask, TaskStage } from "../src/missions.ts";
@@ -596,4 +597,25 @@ test("a held source's title keeps what the card showed: reason, who took it and 
   assert.equal(holdTitle(hold, now), "source held · expires in 2 h · 2 tasks waiting\nrelease freeze\ntaken by human 1 h ago at main 0123456789ab\nwaiting: T221, T222");
   assert.equal(holdTitle({ ...hold, reason: null, by: null, held_at_ms: null, main: null, waiting: [] }, now), "source held · expires in 2 h");
   assert.equal(holdTitle({ ...hold, reason: null, held_at_ms: null, main: null, waiting: [] }, now), "source held · expires in 2 h\ntaken by human", "who took it, when that is all it knows");
+});
+
+test("LaneLabel: its header truncates instead of colliding, and a running lane is a dot, not a third 进行中", () => {
+  const src = readFileSync(new URL("../src/components/missions/MissionTimeline.tsx", import.meta.url), "utf8");
+  const label = src.slice(src.indexOf("function LaneLabel("), src.indexOf("\nfunction ", src.indexOf("function LaneLabel(") + 1));
+  assert.match(label, /"pointer-events-auto flex min-w-0 max-w-full items-center gap-2 overflow-hidden /);
+  assert.match(label, /"min-w-\[4rem\] max-w-\[24rem\] truncate [^"]*">\s*\{lane\.name\}/);
+  assert.match(label, /"flex shrink-0 items-center gap-1\.5 whitespace-nowrap /, "the state word never shrinks under its neighbours");
+  assert.match(label, /"tnum hidden min-w-0 flex-1 truncate /, "the day line takes the rest and truncates");
+  assert.doesNotMatch(label, /min-w-0 shrink items-center/, "no shrinking box around shrink-0 text");
+  assert.match(
+    label,
+    /lane\.state === "active" && !lane\.halted \? \(\s*<span\s+role="img"\s+aria-label=\{stateWord\}\s+title=\{stateWord\}\s+className=\{cx\("size-1\.5 shrink-0 rounded-full", state\.dot\)\}/,
+    "active: the dot alone, named for screen readers",
+  );
+  assert.match(src, /` · \$\{timeline\.openCount\} 在途`/, "the summary counts in-flight tasks as 在途");
+  assert.doesNotMatch(src, /openCount\} 进行中/);
+
+  const bar = readFileSync(new URL("../src/components/missions/MissionsView.tsx", import.meta.url), "utf8");
+  assert.match(bar, /active: \{ dot: "bg-success", zh: "运行中", en: "running" \}/);
+  assert.match(bar, /\{tone \? tr\(locale, tone\.zh, tone\.en\) : state\}/, "no raw English state word in Chinese");
 });

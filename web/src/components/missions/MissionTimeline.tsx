@@ -678,7 +678,7 @@ export function MissionTimeline({
               </span>
               <span className="tnum truncate text-faint-foreground">
                 {tr(locale, `${totalTasks} 个任务`, `${totalTasks} task${totalTasks === 1 ? "" : "s"}`)}
-                {timeline.openCount > 0 && tr(locale, ` · ${timeline.openCount} 进行中`, ` · ${timeline.openCount} open`)}
+                {timeline.openCount > 0 && tr(locale, ` · ${timeline.openCount} 在途`, ` · ${timeline.openCount} open`)}
               </span>
             </div>
             <Overview
@@ -1219,6 +1219,7 @@ function LaneLabel({
   const state = LANE_STATE[lane.state];
   // Its day, not its lifetime (design §2.3); the totals are in the title.
   const { locale } = useLocale();
+  const stateWord = locale === "zh" ? state.zh : state.label;
   const day = laneToday(whole, now);
   const today = laneTodayText(day, now, locale);
   const lifetime = laneLifetimeText(lane.counts);
@@ -1235,7 +1236,7 @@ function LaneLabel({
         aria-expanded={!collapsed}
         onClick={onToggle}
         className={cx(
-          "pointer-events-auto flex min-w-0 items-center gap-2 rounded-md bg-page-canvas py-0.5 pr-2 text-left",
+          "pointer-events-auto flex min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-md bg-page-canvas py-0.5 pr-2 text-left",
           FOCUS_RING,
         )}
       >
@@ -1249,20 +1250,31 @@ function LaneLabel({
         <span className="tnum shrink-0 font-mono text-caption text-faint-foreground">
           #{lane.mission.id ?? "?"}
         </span>
-        <span className="min-w-0 max-w-[24rem] truncate text-label font-semibold text-foreground">
+        <span className="min-w-[4rem] max-w-[24rem] truncate text-label font-semibold text-foreground">
           {lane.name}
         </span>
-        <span className={cx("flex min-w-0 shrink items-center gap-1.5 text-caption", state.text)}>
-          <span aria-hidden="true" className={cx("size-1.5 shrink-0 rounded-full", state.dot)} />
-          <span className="shrink-0">{locale === "zh" ? state.zh : state.label}</span>
-          {lane.halted && (
-            <span className="min-w-0 truncate text-warning/90" title={lane.halted}>
-              · {lane.halted}
-            </span>
-          )}
-        </span>
+        {/* A running lane is its green dot alone: "进行中" is already the
+            filter chip's and the group heading's word. */}
+        {lane.state === "active" && !lane.halted ? (
+          <span
+            role="img"
+            aria-label={stateWord}
+            title={stateWord}
+            className={cx("size-1.5 shrink-0 rounded-full", state.dot)}
+          />
+        ) : (
+          <span className={cx("flex shrink-0 items-center gap-1.5 whitespace-nowrap text-caption", state.text)}>
+            <span aria-hidden="true" className={cx("size-1.5 shrink-0 rounded-full", state.dot)} />
+            {stateWord}
+          </span>
+        )}
+        {lane.halted && (
+          <span className="min-w-0 truncate text-caption text-warning/90" title={lane.halted}>
+            · {lane.halted}
+          </span>
+        )}
         <span
-          className="tnum hidden min-w-0 truncate text-caption text-muted-foreground sm:inline"
+          className="tnum hidden min-w-0 flex-1 truncate text-caption text-muted-foreground sm:inline"
           title={`${today}${day.lastBack?.reason ? `\n\n${titleReason(day.lastBack.reason)}\n` : ""}\n${lifetime}\naccepted by ${lane.mission.gate ? (lane.mission.accept === "gate" ? "the gate" : "review, then the gate") : "review"}`}
         >
           {today}
