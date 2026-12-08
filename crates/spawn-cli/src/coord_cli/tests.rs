@@ -540,3 +540,460 @@ fn feature_contract_handles_mixed_prod_test_review_and_invalid_invariants() {
             .contains("protected_paths_untouched")
     );
 }
+
+fn seed_bare_main_and_ff_commit(
+    root: &std::path::Path,
+) -> (String, String, String, std::path::PathBuf) {
+    use crate::sources::test_git;
+
+    let seed = root.join("seed");
+    let source = root.join("source.git");
+    std::fs::create_dir_all(&seed).expect("seed dir");
+    let seed_str = seed.to_string_lossy().to_string();
+    let source_str = source.to_string_lossy().to_string();
+
+    test_git(&["init", "-q", "-b", "main", &seed_str]).expect("init seed");
+    std::fs::write(seed.join("README.md"), "v1\n").expect("write v1");
+    test_git(&["-C", &seed_str, "add", "-A"]).expect("add v1");
+    test_git(&["-C", &seed_str, "commit", "-q", "-m", "v1"]).expect("commit v1");
+    let c1 = test_git(&["-C", &seed_str, "rev-parse", "HEAD"]).expect("rev-parse c1");
+
+    test_git(&["clone", "-q", "--bare", &seed_str, &source_str]).expect("clone bare");
+
+    std::fs::write(seed.join("README.md"), "v2\n").expect("write v2");
+    test_git(&["-C", &seed_str, "add", "-A"]).expect("add v2");
+    test_git(&["-C", &seed_str, "commit", "-q", "-m", "v2"]).expect("commit v2");
+    let c2 = test_git(&["-C", &seed_str, "rev-parse", "HEAD"]).expect("rev-parse c2");
+
+    (source_str, c1, c2, seed)
+}
+
+#[test]
+fn main_base_hydrates_externally_fast_forwarded_bare_main_and_is_idempotent() {
+    use crate::sources::{BorrowedPgRefLedger, mirror_path, test_git};
+    use spawn_cas::Digest;
+    use spawn_host::{CasMerkleStore, GitBorderAdapter};
+    use spawn_postgres::testing::TestSchema;
+
+    let scratch = Scratch::new("hydrate_ff");
+    let schema = TestSchema::new("coord_hydrate_ff");
+    let store = schema.store();
+    let ws_root = scratch.0.join("ws");
+    let cas_dir = ws_root.join(".d6/cas");
+    std::fs::create_dir_all(&cas_dir).expect("cas dir");
+    let (source_str, c1, c2, seed) = seed_bare_main_and_ff_commit(&scratch.0);
+    let seed_str = seed.to_string_lossy().to_string();
+
+    let cas = CasMerkleStore::open(&cas_dir).expect("open cas");
+    crate::storage::ensure_store_gc_fence_bound(&cas, &store).expect("bind gc fence");
+    let expected_project = mirror_path(&ws_root, Some(&source_str))
+        .expect("mirror path")
+        .to_string_lossy()
+        .into_owned();
+    GitBorderAdapter::new()
+        .import_bare_repo(
+            &cas,
+            &BorrowedPgRefLedger::new(&store),
+            &expected_project,
+            std::path::Path::new(&source_str),
+            "seed c1",
+        )
+        .expect("import c1");
+
+    test_git(&[
+        "-C",
+        &seed_str,
+        "push",
+        "-q",
+        &source_str,
+        "HEAD:refs/heads/main",
+    ])
+    .expect("external ff push c2");
+    assert!(
+        store.get_snapshot_by_oid(&c2).expect("query c2").is_none(),
+        "c2 must start un-imported"
+    );
+
+    let snap_1 = store
+        .get_snapshot_by_oid(&c1)
+        .expect("query c1")
+        .expect("c1 snapshot");
+    let base_first =
+        super::revision::main_base(&store, Some(&cas_dir), &source_str).expect("hydrate c2");
+    assert_eq!(base_first.commit.as_str(), c2);
+
+    let snap_2 = store
+        .get_snapshot_by_oid(&c2)
+        .expect("query c2 after hydrate")
+        .expect("c2 snapshot must exist");
+    assert_eq!(base_first.snapshot.to_string(), snap_2.id);
+    assert_eq!(snap_2.parents, vec![snap_1.id.clone()]);
+    assert_eq!(snap_2.project, expected_project);
+    let tree_digest = Digest::parse(&snap_2.tree).expect("tree digest");
+    assert!(cas.cas().has(&tree_digest), "CAS must hold hydrated tree");
+
+    let refs = store.list_refs(Some(&expected_project)).expect("list refs");
+    let main_ref = refs
+        .iter()
+        .find(|r| r.name == "main" && r.kind == spawn_postgres::RefKind::Main)
+        .expect("existing main ref");
+    assert_eq!(
+        main_ref.snapshot, snap_1.id,
+        "existing D6 gate-owned main ref must not be overwritten"
+    );
+
+    let base_second =
+        super::revision::main_base(&store, Some(&cas_dir), &source_str).expect("idempotent base");
+    assert_eq!(base_second, base_first);
+    let refs_after = store.list_refs(Some(&expected_project)).expect("list refs");
+    assert_eq!(refs_after.len(), refs.len());
+}
+
+#[test]
+fn main_base_fails_closed_without_initialized_cas_or_importable_source() {
+    use crate::sources::test_git;
+    use spawn_postgres::testing::TestSchema;
+
+    let scratch = Scratch::new("hydrate_fail_closed");
+    let schema = TestSchema::new("coord_hydrate_fail_closed");
+    let store = schema.store();
+    let (source_str, _c1, c2, seed) = seed_bare_main_and_ff_commit(&scratch.0);
+    let seed_str = seed.to_string_lossy().to_string();
+    test_git(&[
+        "-C",
+        &seed_str,
+        "push",
+        "-q",
+        &source_str,
+        "HEAD:refs/heads/main",
+    ])
+    .expect("push c2");
+
+    let err_none = super::revision::main_base(&store, None, &source_str)
+        .expect_err("cas_dir = None must fail closed");
+    assert!(err_none.contains("has no D6 snapshot"), "{err_none}");
+    assert!(
+        store.get_snapshot_by_oid(&c2).expect("q").is_none(),
+        "must not synthesize snapshot"
+    );
+
+    let unmarked_dir = scratch.0.join("unmarked");
+    std::fs::create_dir_all(&unmarked_dir).expect("unmarked dir");
+    let err_unmarked = super::revision::main_base(&store, Some(&unmarked_dir), &source_str)
+        .expect_err("unmarked cas_dir must fail closed");
+    assert!(
+        err_unmarked.contains("has no D6 snapshot"),
+        "{err_unmarked}"
+    );
+    assert!(
+        !unmarked_dir.join(spawn_cas::CAS_MARKER).exists(),
+        "must never initialize unmarked directory"
+    );
+    assert!(store.get_snapshot_by_oid(&c2).expect("q").is_none());
+
+    let cas_dir = scratch.0.join("ws/.d6/cas");
+    let _ = spawn_cas::Store::open(&cas_dir).expect("init cas");
+    assert!(
+        crate::sources::hydrate_source_main_snapshot(
+            &store,
+            Some(&cas_dir),
+            "/nonexistent/spawn-repo.git",
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        )
+        .expect("nonexistent repo returns Ok(None)")
+        .is_none()
+    );
+    assert!(
+        crate::sources::hydrate_source_main_snapshot(
+            &store,
+            Some(&cas_dir),
+            &source_str,
+            "not-a-hex-oid",
+        )
+        .expect("bogus oid returns Ok(None)")
+        .is_none()
+    );
+}
+
+#[test]
+fn main_base_hydrates_fresh_project_and_bootstraps_main_ref() {
+    use crate::sources::{mirror_path, test_git};
+    use spawn_host::CasMerkleStore;
+    use spawn_postgres::testing::TestSchema;
+
+    let scratch = Scratch::new("hydrate_fresh");
+    let schema = TestSchema::new("coord_hydrate_fresh");
+    let store = schema.store();
+    let ws_root = scratch.0.join("ws");
+    let cas_dir = ws_root.join(".d6/cas");
+    let _ = spawn_cas::Store::open(&cas_dir).expect("init cas");
+    let (source_str, c1, c2, seed) = seed_bare_main_and_ff_commit(&scratch.0);
+    let seed_str = seed.to_string_lossy().to_string();
+    test_git(&[
+        "-C",
+        &seed_str,
+        "push",
+        "-q",
+        &source_str,
+        "HEAD:refs/heads/main",
+    ])
+    .expect("push c2");
+
+    let base =
+        super::revision::main_base(&store, Some(&cas_dir), &source_str).expect("fresh hydrate");
+    assert_eq!(base.commit.as_str(), c2);
+    assert!(store.get_snapshot_by_oid(&c1).expect("q c1").is_some());
+    assert!(store.get_snapshot_by_oid(&c2).expect("q c2").is_some());
+
+    let expected_project = mirror_path(&ws_root, Some(&source_str))
+        .expect("mirror path")
+        .to_string_lossy()
+        .into_owned();
+    let refs = store.list_refs(Some(&expected_project)).expect("list refs");
+    let main_ref = refs
+        .iter()
+        .find(|r| r.name == "main" && r.kind == spawn_postgres::RefKind::Main)
+        .expect("bootstrapped main ref");
+    assert_eq!(main_ref.snapshot, base.snapshot.to_string());
+
+    let cas = CasMerkleStore::open(&cas_dir).expect("reopen cas");
+    crate::storage::ensure_store_gc_fence_bound(&cas, &store)
+        .expect("refs.journal and spawn_ref_log must stay in sync");
+}
+
+struct BareObjectiveHydrationFixture {
+    store: spawn_postgres::PostgresStore,
+    _schema: spawn_postgres::testing::TestSchema,
+    dir: std::path::PathBuf,
+    seed: std::path::PathBuf,
+    source_git: std::path::PathBuf,
+    backlog: std::path::PathBuf,
+    ws_root: std::path::PathBuf,
+    mission_id: i64,
+}
+
+impl Drop for BareObjectiveHydrationFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl BareObjectiveHydrationFixture {
+    fn new(case: &str) -> Self {
+        use crate::objectives::test_sample_feature_registry;
+        use crate::sources::{BorrowedPgRefLedger, mirror_path, test_git};
+        use serde_json::json;
+        use spawn_host::{CasMerkleStore, GitBorderAdapter};
+
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-obj-hydrate-{case}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let seed = dir.join("seed");
+        let source_git = dir.join("source.git");
+        let backlog = dir.join("backlog");
+        let gate = dir.join("gate");
+        let ws_root = dir.join("ws");
+        let cas_dir = ws_root.join(".d6/cas");
+        std::fs::create_dir_all(seed.join("docs/feature-map")).expect("reg dir");
+        std::fs::create_dir_all(seed.join("crates/demo/src")).expect("src dir");
+        std::fs::create_dir_all(&backlog).expect("backlog dir");
+        std::fs::create_dir_all(&gate).expect("gate dir");
+        std::fs::create_dir_all(&cas_dir).expect("cas dir");
+
+        std::fs::write(seed.join("crates/demo/src/a.rs"), "pub fn a() {}\n").expect("a.rs");
+        std::fs::write(seed.join("crates/demo/src/b.rs"), "pub fn b() {}\n").expect("b.rs");
+        std::fs::write(
+            seed.join("crates/demo/src/shared.rs"),
+            "pub fn shared() {}\n",
+        )
+        .expect("shared.rs");
+        std::fs::write(
+            seed.join("docs/feature-map/registry.json"),
+            serde_json::to_vec_pretty(&test_sample_feature_registry()).expect("registry json"),
+        )
+        .expect("write registry");
+
+        let seed_str = seed.display().to_string();
+        let source_str = source_git.display().to_string();
+        test_git(&["init", "-q", "-b", "main", &seed_str]).expect("git init");
+        test_git(&["-C", &seed_str, "add", "-A"]).expect("git add");
+        test_git(&["-C", &seed_str, "commit", "-q", "-m", "v1"]).expect("git commit");
+        test_git(&["clone", "-q", "--bare", &seed_str, &source_str]).expect("clone bare");
+
+        let schema = spawn_postgres::testing::TestSchema::new(case);
+        let store = schema.store();
+        let cas = CasMerkleStore::open(&cas_dir).expect("open cas");
+        crate::storage::ensure_store_gc_fence_bound(&cas, &store).expect("bind gc fence");
+        let project = mirror_path(&ws_root, Some(&source_str))
+            .expect("mirror path")
+            .to_string_lossy()
+            .into_owned();
+        GitBorderAdapter::new()
+            .import_bare_repo(
+                &cas,
+                &BorrowedPgRefLedger::new(&store),
+                &project,
+                &source_git,
+                "seed v1",
+            )
+            .expect("import v1");
+
+        store
+            .resident_propose_in("rsi", "Objective resident", Some("workers"))
+            .expect("propose");
+        store.resident_approve("rsi").expect("approve");
+        let mission_id = store
+            .mission_add("hydrate-obj", &json!([source_str]), "human")
+            .expect("mission_add");
+        store
+            .mission_configure(
+                mission_id,
+                Some(&gate.display().to_string()),
+                "gate",
+                None,
+                Some(&json!({
+                    "backlog": backlog.display().to_string(),
+                    "resident": "rsi",
+                    "workers": 4
+                })),
+            )
+            .expect("configure");
+
+        Self {
+            store,
+            _schema: schema,
+            dir,
+            seed,
+            source_git,
+            backlog,
+            ws_root,
+            mission_id,
+        }
+    }
+
+    fn mission_snapshot(&self) -> crate::objectives::TestMission {
+        let missions: Vec<crate::objectives::TestMission> =
+            serde_json::from_value(self.store.gated_missions().expect("gated")).expect("missions");
+        missions
+            .into_iter()
+            .find(|m| m.id == self.mission_id)
+            .expect("mission snapshot")
+    }
+
+    fn advance_main_v2(&self) -> String {
+        use crate::sources::test_git;
+
+        let seed_str = self.seed.display().to_string();
+        let source_str = self.source_git.display().to_string();
+        std::fs::write(
+            self.seed.join("crates/demo/src/b.rs"),
+            "pub fn b() -> i32 { 2 }\n",
+        )
+        .expect("update b.rs");
+        test_git(&["-C", &seed_str, "add", "-A"]).expect("add v2");
+        test_git(&["-C", &seed_str, "commit", "-q", "-m", "v2"]).expect("commit v2");
+        let commit_2 = test_git(&["-C", &seed_str, "rev-parse", "HEAD"]).expect("rev-parse v2");
+        test_git(&[
+            "-C",
+            &seed_str,
+            "push",
+            "-q",
+            &source_str,
+            "HEAD:refs/heads/main",
+        ])
+        .expect("external ff push v2");
+        commit_2
+    }
+
+    fn write_feature_objective(&self, id: u32, file: &str, feature: &str) {
+        use serde_json::json;
+
+        std::fs::write(
+            self.backlog.join(file),
+            serde_json::to_vec_pretty(&json!({
+                "id": id,
+                "title": format!("Deliver {feature}"),
+                "prompt": format!("Implement {feature}."),
+                "feature": feature,
+            }))
+            .expect("objective json"),
+        )
+        .expect("write objective");
+    }
+}
+
+#[test]
+fn objective_assign_hydrates_externally_advanced_bare_main_and_fails_closed_without_cas() {
+    use std::collections::BTreeSet;
+
+    let fix = BareObjectiveHydrationFixture::new("obj_hydrate_main");
+    let source_str = fix.source_git.display().to_string();
+    let commit_2 = fix.advance_main_v2();
+    assert!(
+        fix.store
+            .get_snapshot_by_oid(&commit_2)
+            .expect("q c2")
+            .is_none(),
+        "commit_2 must not be imported before assign"
+    );
+
+    let unmarked_dir = fix.dir.join("unmarked");
+    std::fs::create_dir_all(&unmarked_dir).expect("unmarked dir");
+    for missing_cas in [None, Some(unmarked_dir.as_path())] {
+        let err = crate::objectives::resolve_objective_base(&fix.store, missing_cas, &source_str)
+            .expect_err("must fail closed without initialized CAS");
+        assert!(err.contains("has no D6 snapshot"), "{err}");
+    }
+    assert!(
+        !unmarked_dir.join(spawn_cas::CAS_MARKER).exists(),
+        "unmarked dir must not gain a CAS marker"
+    );
+    assert!(
+        fix.store
+            .get_snapshot_by_oid(&commit_2)
+            .expect("q")
+            .is_none()
+    );
+
+    fix.write_feature_objective(1, "001.json", "cap-defined");
+    let none = BTreeSet::new();
+    let first = crate::objectives::assign_next(
+        &fix.store,
+        Some(&fix.ws_root),
+        &fix.mission_snapshot(),
+        &none,
+    )
+    .expect("assign 001 with auto hydration");
+    assert_eq!(first.len(), 1);
+    let held_1 = fix
+        .store
+        .task_contract_held(first[0])
+        .expect("q held 1")
+        .expect("held 1");
+    let snap_2 = fix
+        .store
+        .get_snapshot_by_oid(&commit_2)
+        .expect("q hydrated")
+        .expect("hydrated snapshot");
+    assert_eq!(held_1.contract.base.commit.as_str(), commit_2);
+    assert_eq!(held_1.contract.base.snapshot.to_string(), snap_2.id);
+
+    fix.write_feature_objective(2, "002.json", "cap-sibling");
+    let second = crate::objectives::assign_next(
+        &fix.store,
+        Some(&fix.ws_root),
+        &fix.mission_snapshot(),
+        &none,
+    )
+    .expect("assign 002 idempotent fast path");
+    assert_eq!(second.len(), 1);
+    let held_2 = fix
+        .store
+        .task_contract_held(second[0])
+        .expect("q held 2")
+        .expect("held 2");
+    assert_eq!(held_2.contract.base, held_1.contract.base);
+}

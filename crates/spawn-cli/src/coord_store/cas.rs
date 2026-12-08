@@ -88,6 +88,11 @@ impl ContextCas {
         Self { store }
     }
 
+    /// Root directory of the backing D6 CAS store.
+    pub(crate) fn root(&self) -> &Path {
+        self.store.root()
+    }
+
     /// Put `record`'s canonical bytes in, as their digest.
     pub(crate) fn put<R: Canonical>(&self, record: &R) -> Result<Sha256, String> {
         let bytes = record.encode().map_err(|error| error.to_string())?;

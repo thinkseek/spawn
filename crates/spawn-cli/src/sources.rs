@@ -37,6 +37,7 @@
 //! would allow.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -44,7 +45,7 @@ use std::time::{Duration, Instant};
 
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, Mode, OFlags};
-use spawn_cas::{Digest, ExtraGcRoots, GitOid};
+use spawn_cas::{Digest, ExtraGcRoots, GitOid, JournalEntry};
 use spawn_core::id::{BranchName, CommitId, WorkspaceId};
 use spawn_core::port::{BaseMerge, Branch, Commit, Hold, SetAside, WorkspaceError, WorkspaceStore};
 use spawn_host::d6_workspace::D6Workspace;
@@ -53,7 +54,7 @@ use spawn_host::{
     CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, LocalWorkspaceStore,
     RefLedger, SnapshotRecord,
 };
-use spawn_postgres::{PostgresStore, RefKind};
+use spawn_postgres::{PostgresStore, RefKind, SnapshotRow};
 
 use crate::push::{Pushed, Pusher, pushed_ref};
 
@@ -586,6 +587,172 @@ impl RefLedger for BorrowedPgRefLedger<'_> {
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
         pg_retire_project_refs(self.0, project, reason)
     }
+}
+
+/// Derive the workspace root when `cas_dir` follows `<ws_root>/.d6/cas`.
+fn workspace_root_for_cas(cas_dir: &Path) -> Option<PathBuf> {
+    if cas_dir.file_name() != Some(OsStr::new("cas")) {
+        return None;
+    }
+    let d6_dir = cas_dir.parent()?;
+    if d6_dir.file_name() != Some(OsStr::new(".d6")) {
+        return None;
+    }
+    d6_dir
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// Locate a local bare repo, local checkout `.git`, or safe mirror holding `oid_hex`.
+fn locate_main_commit_repo(
+    source: &str,
+    oid_hex: &str,
+    mirror: Option<&Path>,
+    border: &spawn_host::GitBorderAdapter,
+) -> Result<Option<(PathBuf, Option<MirrorHold>)>, String> {
+    if on_this_host(source) {
+        let src_path = Path::new(source);
+        if border.is_importable_bare_repo(src_path)
+            && ref_commit(src_path, oid_hex).as_deref() == Some(oid_hex)
+        {
+            return Ok(Some((src_path.to_path_buf(), None)));
+        }
+        let dot_git = src_path.join(".git");
+        if std::fs::symlink_metadata(&dot_git)
+            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            && border.is_importable_bare_repo(&dot_git)
+            && ref_commit(&dot_git, oid_hex).as_deref() == Some(oid_hex)
+        {
+            return Ok(Some((dot_git, None)));
+        }
+    }
+    if let Some(mirror) = mirror
+        && std::fs::symlink_metadata(mirror).is_ok()
+    {
+        let hold = hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
+        if border.is_importable_bare_repo(mirror)
+            && ref_commit(mirror, oid_hex).as_deref() == Some(oid_hex)
+        {
+            return Ok(Some((mirror.to_path_buf(), Some(hold))));
+        }
+    }
+    Ok(None)
+}
+
+/// Bootstrap D6 `main` for `project` when none exists yet; leave an existing `main` untouched.
+fn bootstrap_project_main_if_absent(
+    cas: &CasMerkleStore,
+    ledger: &BorrowedPgRefLedger<'_>,
+    project: &str,
+    oid: GitOid,
+    snap: &SnapshotRow,
+) -> Result<(), String> {
+    let has_main = || -> Result<bool, String> {
+        let refs = ledger
+            .list_refs(Some(project))
+            .map_err(|error| format!("list D6 refs for {project}: {error}"))?;
+        Ok(refs
+            .iter()
+            .any(|row| row.name == "main" && row.kind == D6RefKind::Main))
+    };
+    if has_main()? {
+        return Ok(());
+    }
+    let snap_digest = Digest::parse(&snap.id)
+        .map_err(|error| format!("parse hydrated D6 snapshot digest {}: {error}", snap.id))?;
+    let _journal_lock = cas
+        .lock_refs_journal()
+        .map_err(|error| format!("lock D6 refs journal for {project}: {error}"))?;
+    if has_main()? {
+        return Ok(());
+    }
+    match ledger.land_main_ref(
+        project,
+        "main",
+        None,
+        &snap_digest,
+        None,
+        "hydrate source main",
+    ) {
+        Ok(seq) => cas
+            .cas()
+            .append_ref_journal(&JournalEntry {
+                seq,
+                project: project.to_string(),
+                name: "main".to_string(),
+                kind: D6RefKind::Main.as_str().to_string(),
+                old_snapshot: None,
+                new_snapshot: snap_digest,
+                git_oid: oid,
+                at_ms: snap.created_at_ms,
+            })
+            .map_err(|error| format!("append refs.journal for {project}'s main ref: {error}")),
+        Err(D6StoreError::Ledger(_)) if has_main()? => Ok(()),
+        Err(error) => Err(format!(
+            "bootstrap D6 main ref for {project} at {}: {error}",
+            oid.to_hex()
+        )),
+    }
+}
+
+/// Look up `main_oid` in `spawn_snapshots`, hydrating it into CAS and PG from
+/// `source`'s local repository or mirror when an initialized D6 CAS is given.
+pub(crate) fn hydrate_source_main_snapshot(
+    store: &PostgresStore,
+    cas_dir: Option<&Path>,
+    source: &str,
+    main_oid: &str,
+) -> Result<Option<SnapshotRow>, String> {
+    if let Some(snapshot) = store.get_snapshot_by_oid(main_oid).map_err(|error| {
+        format!("look up the D6 snapshot of {source}'s main {main_oid}: {error}")
+    })? {
+        return Ok(Some(snapshot));
+    }
+    let Some(cas_dir) = cas_dir.filter(|dir| dir.join(spawn_cas::CAS_MARKER).is_file()) else {
+        return Ok(None);
+    };
+    let Ok(oid) = GitOid::parse_hex(main_oid) else {
+        return Ok(None);
+    };
+    let oid_hex = oid.to_hex();
+    let ws_root = workspace_root_for_cas(cas_dir).or_else(crate::config::workspace_root_dir);
+    let mirror = ws_root
+        .as_deref()
+        .and_then(|root| mirror_path(root, Some(source)).ok());
+    let project = mirror.as_ref().map_or_else(
+        || source.to_string(),
+        |path| path.to_string_lossy().into_owned(),
+    );
+    let border = spawn_host::GitBorderAdapter::new();
+    let Some((import_repo, _hold)) =
+        locate_main_commit_repo(source, &oid_hex, mirror.as_deref(), &border)?
+    else {
+        return Ok(None);
+    };
+    let cas = CasMerkleStore::open(cas_dir)
+        .map_err(|error| format!("open D6 CAS store at {}: {error}", cas_dir.display()))?;
+    crate::storage::ensure_store_gc_fence_bound(&cas, store)?;
+    let ledger = BorrowedPgRefLedger::new(store);
+    border
+        .import_bare_commit(
+            &cas,
+            &ledger,
+            &project,
+            &import_repo,
+            oid,
+            "refs/heads/main",
+        )
+        .map_err(|error| format!("hydrate D6 snapshot for {source}'s main {main_oid}: {error}"))?;
+    let hydrated = store.get_snapshot_by_oid(&oid_hex).map_err(|error| {
+        format!("look up the hydrated D6 snapshot of {source}'s main {main_oid}: {error}")
+    })?;
+    if let Some(ref snap) = hydrated
+        && ref_commit(&import_repo, "refs/heads/main").as_deref() == Some(oid_hex.as_str())
+    {
+        bootstrap_project_main_if_absent(&cas, &ledger, &project, oid, snap)?;
+    }
+    Ok(hydrated)
 }
 
 /// Resolve workspace backend settings for `root` without claiming the root on disk
@@ -4433,6 +4600,30 @@ mod tests {
         }
         assert_eq!(ensure_mirror(&root, None).expect("scratch"), scratch_path);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workspace_root_for_cas_derives_root_only_for_d6_cas_suffix() {
+        use super::workspace_root_for_cas;
+        use std::path::PathBuf;
+
+        assert_eq!(
+            workspace_root_for_cas(Path::new("/home/ckl/.local/share/spawn-rsi/ws/.d6/cas")),
+            Some(PathBuf::from("/home/ckl/.local/share/spawn-rsi/ws"))
+        );
+        assert_eq!(
+            workspace_root_for_cas(Path::new("/home/ckl/.local/share/spawn-rsi/ws/.d6/cas/")),
+            Some(PathBuf::from("/home/ckl/.local/share/spawn-rsi/ws"))
+        );
+        assert_eq!(
+            workspace_root_for_cas(Path::new("/var/lib/spawn/custom/cas")),
+            None
+        );
+        assert_eq!(
+            workspace_root_for_cas(Path::new("/.d6/cas")),
+            Some(PathBuf::from("/"))
+        );
+        assert_eq!(workspace_root_for_cas(Path::new(".d6/cas")), None);
     }
 
     #[derive(Default)]

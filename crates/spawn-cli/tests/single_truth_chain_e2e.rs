@@ -1717,3 +1717,218 @@ fn scenario_7_thin_control_plane_self_authenticating_verification() {
         Some(deploy_event),
     );
 }
+
+fn push_external_main_commit(
+    source_git: &Path,
+    clone_dir: &Path,
+    rel_file: &str,
+    content: &str,
+    message: &str,
+) -> String {
+    let source_str = source_git.to_string_lossy().to_string();
+    let clone_str = clone_dir.to_string_lossy().to_string();
+    git_cmd(&["clone", "-q", &source_str, &clone_str]);
+    let target = clone_dir.join(rel_file);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).expect("mkdir");
+    }
+    fs::write(&target, content).expect("write external main edit");
+    let sha = commit_all(clone_dir, message);
+    git_cmd(&[
+        "-C",
+        &clone_str,
+        "push",
+        "-q",
+        "origin",
+        "HEAD:refs/heads/main",
+    ]);
+    sha
+}
+
+fn run_spawn_minimal_env(cwd: &Path, db_url: &str, args: &[&str]) -> Output {
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    Command::new(SPAWN_BIN)
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", path_env)
+        .env("SPAWN_DATABASE_URL", db_url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run spawn minimal env")
+}
+
+fn assign_feature_minimal_env(
+    env: &TruthE2eEnv,
+    cas_dir: &Path,
+    worker: &str,
+    feature: &str,
+    brief: &str,
+) -> Output {
+    let mission_str = env.mission_id.to_string();
+    let reg_str = registry_path().to_string_lossy().to_string();
+    let cas_str = cas_dir.to_string_lossy().to_string();
+    run_spawn_minimal_env(
+        &env.base_dir,
+        &env.db_url,
+        &[
+            "task",
+            "assign",
+            "--mission",
+            &mission_str,
+            "--kind",
+            "ephemeral",
+            "--worker",
+            worker,
+            "--feature",
+            feature,
+            "--registry",
+            &reg_str,
+            "--cas-dir",
+            &cas_str,
+            "--brief",
+            brief,
+        ],
+    )
+}
+
+fn verify_hydrated_task_chain(env: &TruthE2eEnv, task_id: i64, base_oid: &str, snap_id: &str) {
+    let cand_sha = env.produce_commit(task_id, "clippy.toml", "msrv = \"1.95\"\n# hydrated base\n");
+    let handoff_digest = env.deliver_and_seal_handoff(task_id, &cand_sha, "clippy.toml");
+    env.record_gate_verdict(
+        task_id,
+        base_oid,
+        &cand_sha,
+        handoff_digest,
+        GateSigningMode::Valid,
+    );
+    let export_out = env.export_chain(task_id);
+    assert!(
+        export_out.status.success(),
+        "export-chain failed: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let bundle: ChainBundle = serde_json::from_slice(&export_out.stdout).expect("parse bundle");
+    assert_eq!(bundle.anchor.commit.as_str(), base_oid);
+    assert_eq!(bundle.anchor.snapshot.to_string(), snap_id);
+    let changed_paths: BTreeSet<&str> = bundle.links[0]
+        .merkle_changes
+        .iter()
+        .map(|entry| entry.path().as_str())
+        .collect();
+    assert_eq!(changed_paths, BTreeSet::from(["clippy.toml"]));
+    let verify_out = env.verify_chain_stdin(&export_out.stdout);
+    assert!(
+        verify_out.status.success(),
+        "verify-chain failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+}
+
+fn assert_unmarked_cas_fails_closed(env: &TruthE2eEnv) {
+    let commit_3 = push_external_main_commit(
+        &env.source_git,
+        &env.base_dir.join("ext-ff-c3"),
+        "README-external.md",
+        "external rollout v3\n",
+        "external fast-forward rollout v3",
+    );
+    let unmarked_cas = env.base_dir.join("unmarked-cas");
+    fs::create_dir_all(&unmarked_cas).expect("unmarked cas dir");
+    let fail_out = assign_feature_minimal_env(
+        env,
+        &unmarked_cas,
+        "w-fail-closed",
+        "cap-project-documentation",
+        "must fail closed",
+    );
+    assert!(
+        !fail_out.status.success(),
+        "unmarked --cas-dir must fail closed"
+    );
+    assert!(
+        env.store
+            .get_snapshot_by_oid(&commit_3)
+            .expect("q c3")
+            .is_none(),
+        "commit_3 must remain un-imported"
+    );
+}
+
+#[test]
+fn external_fast_forward_main_auto_hydrates_on_assign_and_verifies_chain() {
+    let env = TruthE2eEnv::new("e2e_ext_main_hydrate");
+    let commit_1 = source_main_oid(&env.source_git);
+    let snap_1 = env
+        .store
+        .get_snapshot_by_oid(&commit_1)
+        .expect("q c1")
+        .expect("c1 snapshot");
+
+    let commit_2 = push_external_main_commit(
+        &env.source_git,
+        &env.base_dir.join("ext-ff-c2"),
+        "README-external.md",
+        "external rollout v2\n",
+        "external fast-forward rollout",
+    );
+    assert_eq!(source_main_oid(&env.source_git), commit_2);
+    assert!(
+        env.store
+            .get_snapshot_by_oid(&commit_2)
+            .expect("q c2")
+            .is_none(),
+        "commit_2 must start un-imported before task assign"
+    );
+
+    // Exact live `orb` CLI shape: only PATH + SPAWN_DATABASE_URL + `--cas-dir <ws>/.d6/cas`.
+    let assign_out = assign_feature_minimal_env(
+        &env,
+        &env.cas_dir,
+        "w-ext-main",
+        "cap-workspace-toolchain",
+        "hydrate external main",
+    );
+    assert!(
+        assign_out.status.success(),
+        "assign --feature with --cas-dir failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&assign_out.stdout),
+        String::from_utf8_lossy(&assign_out.stderr)
+    );
+    let body_1: Value = serde_json::from_slice(&assign_out.stdout).expect("assign 1 json");
+    let t1 = body_1["task"].as_i64().expect("task 1 id");
+    assert_eq!(body_1["contract"]["base"], commit_2);
+
+    let snap_2 = env
+        .store
+        .get_snapshot_by_oid(&commit_2)
+        .expect("q c2 after assign")
+        .expect("commit_2 hydrated into spawn_snapshots");
+    assert_eq!(snap_2.parents, vec![snap_1.id]);
+
+    // Second assignment against already-hydrated commit_2 hits the fast path idempotently.
+    let assign_2_out = assign_feature_minimal_env(
+        &env,
+        &env.cas_dir,
+        "w-ext-main-2",
+        "cap-dual-arch-release-pipeline",
+        "idempotent fast path",
+    );
+    assert!(
+        assign_2_out.status.success(),
+        "second assign failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&assign_2_out.stdout),
+        String::from_utf8_lossy(&assign_2_out.stderr)
+    );
+    let t2 = serde_json::from_slice::<Value>(&assign_2_out.stdout).expect("assign 2 json")["task"]
+        .as_i64()
+        .expect("task 2 id");
+    let held_1 = env.store.task_contract_held(t1).expect("q h1").expect("h1");
+    let held_2 = env.store.task_contract_held(t2).expect("q h2").expect("h2");
+    assert_eq!(held_2.contract.base, held_1.contract.base);
+
+    verify_hydrated_task_chain(&env, t1, &commit_2, &snap_2.id);
+    assert_unmarked_cas_fails_closed(&env);
+}
