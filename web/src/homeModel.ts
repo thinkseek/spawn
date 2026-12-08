@@ -7,6 +7,7 @@
 // Pure (no DOM, no fetch): `node --test` loads it as it is
 // (web/test/homeModel.test.ts). The read itself is homeApi.ts.
 
+import type { AttentionBucket } from "./attentionTriage.ts";
 import type { Locale } from "./i18n.ts";
 import { tr } from "./i18n.ts";
 import { labelWords } from "./approvals.ts";
@@ -283,6 +284,8 @@ export interface HomeActionItem {
   agent_id: string | null;
   subject: ActionSubject;
   capability: ActionCapability;
+  /** Its bucket by the owner's triage (#620), the server's verdict. */
+  attention: AttentionBucket;
 }
 
 export interface ActionRequiredSummary {
@@ -871,6 +874,23 @@ function capability(value: unknown, path: string): ActionCapability {
   }
 }
 
+/** An item's triage bucket; a server older than #620 sends none: active. */
+function attentionBucket(value: unknown, path: string): AttentionBucket {
+  if (value === undefined) return { kind: "active" };
+  const raw = obj(value, path);
+  const kind = oneOf(raw.kind, ["active", "snoozed", "settled"] as const, `${path}.kind`);
+  switch (kind) {
+    case "active":
+      return { kind };
+    case "snoozed":
+      return { kind, wake_at_ms: num(raw.wake_at_ms, `${path}.wake_at_ms`) };
+    case "settled":
+      return { kind, settled_at_ms: num(raw.settled_at_ms, `${path}.settled_at_ms`) };
+    default:
+      return unknownKind(path, kind);
+  }
+}
+
 function actionRequired(value: unknown): ActionRequiredSummary {
   const raw = obj(value, "action_required");
   return {
@@ -887,6 +907,7 @@ function actionRequired(value: unknown): ActionRequiredSummary {
         agent_id: optStr(item.agent_id, `${path}.agent_id`),
         subject: subject(item.subject, `${path}.subject`),
         capability: capability(item.capability, `${path}.capability`),
+        attention: attentionBucket(item.attention, `${path}.attention`),
       };
     }),
   };

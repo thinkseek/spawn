@@ -1,3 +1,4 @@
+import type { TriageSet } from "./attentionTriage.ts";
 import { normalizeAttention, type Attention } from "./attention.ts";
 import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
@@ -1062,6 +1063,16 @@ export async function postApprovalAct(
   signal?: AbortSignal,
 ): Promise<{ status: number | null; body: unknown }> {
   return postJson(actUrl(sessionId), body, signal, keyHeader(body));
+}
+
+/** `POST /api/attention/triage` with one batch (attentionTriage.ts): the
+ * server applies it in one transaction and answers the batch that undoes
+ * it. Status null when the server was not reached. */
+export async function postAttentionTriage(
+  set: readonly TriageSet[],
+  signal?: AbortSignal,
+): Promise<{ status: number | null; body: unknown }> {
+  return postJson("/api/attention/triage", { set }, signal);
 }
 
 /** `POST /api/master/message` with `{text, mode, key}` or `{"probe": true}`

@@ -6,7 +6,7 @@ Every route `spawn serve` answers under `/api/`, on one page. The router is
 dispatch on one table, `ROUTES`; what each answer holds is documented on its
 handler there. Words are as in the [glossary](./glossary.md).
 
-`main` serves 34 GET route patterns and 10 POST routes. (Before issue 98's
+`main` serves 34 GET route patterns and 11 POST routes. (Before issue 98's
 canonical names it was 28 GET patterns: a session's commands and
 judgements were one pattern, `/api/fleet/<session>/<view>`, and are two
 routes now.) A `<name>` in a path is one non-empty segment: `<id>` a
@@ -131,6 +131,7 @@ writes nothing, so the page knows before it offers the box.
 | POST | `/api/missions/<id>/resume` | Resumes the mission from the named halt, `{"halt", "key"}` | `spawn mission resume --id N` (which also ends a pause) | web (Home, Needs you) |
 | POST | `/api/master/message` | A person's message to the supervisor, `{"text", "mode", "key"}` (`mode` auto, steer, queue or restart; auto by default), through `spawn_human_master_message`: a stopped or stopping supervisor is woken first, the message typed when its turn ends; 202 with the command ids; the same request again answers the first call's ids, another under the key is 409 | `spawn submit --principal human --session session_supervisor --action '{"type":"input",...}'` (no wake, no mode) | web (Home, `master.ts`: Master Control, with the offline outbox `outbox.ts`) |
 | POST | `/api/approvals/<session_id>/act` | Answers one prompt of `/api/approvals`, `{"action", "approval_id", "choice_id", "keys", "text", "key"}`: `allow`, `allow_always` and `deny` need the item's `approval_id` (400 without) and press its keys only while the pane still shows that prompt (409 otherwise); `choice_id`, the option's `id`, presses that option, which must be of the action (409 otherwise), and without it an action several options share is 409 (ambiguous); `keys` presses named keys, with an `approval_id` only while that prompt shows (409 otherwise) and with a `choice_id` that option's keys; `text` types a text; 202 with the command ids | `spawn submit --principal human --action '{"type":"key",...}'`, one per key | web (Home, `approvals.ts`: the approvals queue's buttons) |
+| POST | `/api/attention/triage` | The owner's triage of Home's attention items (#620), `{"set": [{"target", "to"}]}`: `target` an `action_required` item's `key`, `to` one of `{"kind": "active"}` (wake), `{"kind": "settled"}` or `{"kind": "snoozed", "for_ms"}` (1 ms to 30 days on the server's clock); 1 to 200 distinct targets applied in one transaction (`spawn_human_attention_triage`), unknown kinds or fields 400. 200 `{"now_ms", "undo"}`, `undo` the batch that puts every target back, posted as is to undo. `/api/home` then says each item's bucket (`attention`); a newer event of an item wakes it | — | web (Home, Action Required: settle / snooze / wake, drag-to-settle, 5 s Undo) |
 | POST | `/api/features/scan` | A fresh read-only scan of the feature registry's coverage; changes no file | `spawn features scan` | web (Coverage) |
 | POST | `/api/features/associate` | Associates one file with features and saves the registry | `spawn features associate --path <file> --feature <id>` | web (Coverage) |
 
@@ -544,7 +545,9 @@ empty and is named in `freshness.incomplete`; it never fails the answer.
                            | {"kind": "inline_text", "session_id", "command"}
                            | {"kind": "resume_mission", "mission", "halt"}
                            | {"kind": "read_only", "command"}
-                           | {"kind": "info_only"}}]},
+                           | {"kind": "info_only"},
+               "attention": {"kind": "active"} | {"kind": "snoozed", "wake_at_ms"}
+                          | {"kind": "settled", "settled_at_ms"}}]},
   "upgrade": {                                          // #623: versionSkew + the last self-upgrade
     "server_build_sha": null | "0123456789ab",          // this process's SPAWN_BUILD_SHA
     "nodes": [{"name", "build_sha"}],                   // enrolled workers that report a build, by name
@@ -575,8 +578,13 @@ so healthy-idle checks never mistake a lost node for an outage when no task is
 open and a live worker exists); `missions.active + halted + paused + idle +
 completed == total`; `cluster.topology` is `single_host` only when neither
 the P1 joins nor the `spawn-node` v1 enrolments name a node (a revoked v1
-node is none); `action_required.act_count` counts the items whose `tone` is
-`act`, and is the sidebar's badge. Each fact is one reason: a lost node is
+node is none); `action_required.act_count` counts the active items whose
+`tone` is `act` (`know_count` the active `know` ones), and is the sidebar's
+badge. Each item's `attention` is its bucket by the owner's triage
+(`POST /api/attention/triage`, #620), the server's verdict on its own clock:
+`active` unless settled or snoozed, and an item whose `since_ms` is newer
+than its triage (a new approval, failure or message) or whose snooze has
+passed is `active` again. Each fact is one reason: a lost node is
 `node_offline` (never also an `outage_alert`), a down supervisor is
 `supervisor_down` (never also `resident_missing`), an unreachable always-on
 agent is its own reason (never `agents_unreachable`).

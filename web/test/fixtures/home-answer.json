@@ -4,6 +4,9 @@
     "items": [
       {
         "agent_id": "agent_w4",
+        "attention": {
+          "kind": "active"
+        },
         "capability": {
           "command": null,
           "kind": "inline_text",
@@ -22,6 +25,9 @@
       },
       {
         "agent_id": null,
+        "attention": {
+          "kind": "active"
+        },
         "capability": {
           "command": "spawn deploy --retry",
           "kind": "read_only"
@@ -40,6 +46,9 @@
       },
       {
         "agent_id": "agent_w3",
+        "attention": {
+          "kind": "active"
+        },
         "capability": {
           "approval_id": "session_w3:perm",
           "kind": "choices",
@@ -79,6 +88,9 @@
       },
       {
         "agent_id": null,
+        "attention": {
+          "kind": "active"
+        },
         "capability": {
           "halt": 91,
           "kind": "resume_mission",
@@ -100,6 +112,9 @@
       },
       {
         "agent_id": null,
+        "attention": {
+          "kind": "active"
+        },
         "capability": {
           "kind": "info_only"
         },

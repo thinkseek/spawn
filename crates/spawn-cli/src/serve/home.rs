@@ -121,6 +121,8 @@ pub(super) struct Inputs {
     pub(super) server_build_sha: Option<String>,
     /// `upgrade-state.json`; `None` when absent or unreadable.
     pub(super) upgrade_state: Option<Value>,
+    /// The owner's triage of the queue (#620); unread, every item is active.
+    pub(super) triage: Result<spawn_postgres::TriageMarks, String>,
 }
 
 /// The answer ([module docs](self)).
@@ -350,6 +352,13 @@ pub(super) fn home(freshness: super::Freshness) -> Result<Value, String> {
     Ok(answer)
 }
 
+/// Forget the kept answer, so the next read sees a write just made (the
+/// owner's triage, #620) instead of one up to [`CACHE_TTL`] old.
+pub(super) fn forget() {
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner).kept = None;
+    *ANSWER_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
 fn cached_answer() -> Option<Arc<super::answers::Answer>> {
     let guard = ANSWER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     guard
@@ -433,7 +442,7 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
     let label_ctx = super::label_context(freshness)?;
     let disk_raw = super::host_disk(freshness)?;
     let disk = crate::disk::report(&disk_raw);
-    let (agents, restarts_24h, now_ms, home_facts) = {
+    let (agents, restarts_24h, now_ms, (home_facts, triage)) = {
         let store = super::open_store()?;
         let mut agents = store.fleet_board().map_err(super::err)?;
         super::labels::label_fleet(&mut agents, &label_ctx);
@@ -448,7 +457,8 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
             .as_i64()
             .unwrap_or_else(super::now_ms);
         let restarts = health["ladder_24h"]["liveness"].as_i64().unwrap_or(0);
-        (agents, restarts, now, facts)
+        let triage = store.attention_triage().map_err(super::err);
+        (agents, restarts, now, (facts, triage))
     };
     let missions = super::missions("summary=1");
     let approvals = super::approvals::approvals_with(Some(&agents), missions.as_ref().ok())
@@ -470,10 +480,12 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
         upgrade_state: crate::config::upgrade_state_path()
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|raw| serde_json::from_slice(&raw).ok()),
+        triage,
     })
 }
 
 /// The answer from what was read.
+#[allow(clippy::too_many_lines)] // one read of each source, then each reason
 pub(super) fn build(inputs: &Inputs) -> Home {
     let mut incomplete = Vec::new();
     let mut take = |source: HomeSource, result: &Result<Value, String>| -> Option<Value> {
@@ -516,7 +528,7 @@ pub(super) fn build(inputs: &Inputs) -> Home {
     let always_on = fleet::always_on(rows, &context, inputs.supervised, inputs.restarts_24h);
     let agents = fleet::agents(rows, &context);
     let missions = missions::missions(board.as_ref(), now);
-    let action_required = actions::action_required(&actions::Sources {
+    let mut action_required = actions::action_required(&actions::Sources {
         rows,
         attention: attention.as_ref(),
         board: board.as_ref(),
@@ -524,6 +536,7 @@ pub(super) fn build(inputs: &Inputs) -> Home {
         approvals: approvals.as_ref(),
         now,
     });
+    triaged(&mut action_required, &inputs.triage, &mut incomplete);
     let host_resources = host_resources(&inputs.memory, &inputs.disk);
     let mut reasons = Vec::new();
     reasons.extend(outage_reason(alerts.as_ref(), rows));
@@ -576,6 +589,22 @@ pub(super) fn build(inputs: &Inputs) -> Home {
         missions,
         action_required,
         upgrade: upgrade::from_inputs(inputs, nodes.as_ref()),
+    }
+}
+
+/// `queue` in the owner's triage's buckets (#620). An unread triage fails
+/// open: every item stays active, and the answer says why.
+fn triaged(
+    queue: &mut actions::ActionRequiredSummary,
+    triage: &Result<spawn_postgres::TriageMarks, String>,
+    incomplete: &mut Vec<Incomplete>,
+) {
+    match triage {
+        Ok(marks) => actions::apply_triage(queue, marks),
+        Err(error) => incomplete.push(Incomplete {
+            source: HomeSource::Attention,
+            error: error.chars().take(ERROR_CHARS).collect(),
+        }),
     }
 }
 

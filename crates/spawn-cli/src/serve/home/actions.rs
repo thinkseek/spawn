@@ -29,6 +29,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 use serde_json::Value;
+use spawn_postgres::{TriageMark, TriageMarks};
 
 use super::missions::{is_active_mission, mission_name};
 use super::{int, items, text};
@@ -263,6 +264,65 @@ pub(in crate::serve) struct HomeActionItem {
     pub(in crate::serve) agent_id: Option<String>,
     pub(in crate::serve) subject: ActionSubject,
     pub(in crate::serve) capability: ActionCapability,
+    /// Its bucket by the owner's triage ([`apply_triage`]).
+    pub(in crate::serve) attention: AttentionBucket,
+}
+
+/// An item's attention bucket (#620), the server's one verdict: no page
+/// derives it from its own clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(in crate::serve) enum AttentionBucket {
+    /// In the queue.
+    Active {},
+    /// Snoozed by the owner until `wake_at_ms` (the database's clock).
+    Snoozed { wake_at_ms: i64 },
+    /// Settled by the owner at `settled_at_ms`.
+    Settled { settled_at_ms: i64 },
+}
+
+/// The bucket of an item whose source event is from `since_ms` under the
+/// owner's `mark`, at `now_ms`: active when unmarked, when its event is
+/// newer than the mark (a new approval, failure or message wakes it), or
+/// when its snooze has passed; else settled or snoozed as marked.
+pub(in crate::serve) fn bucket(
+    since_ms: Option<i64>,
+    mark: Option<&TriageMark>,
+    now_ms: i64,
+) -> AttentionBucket {
+    let Some(&mark) = mark else {
+        return AttentionBucket::Active {};
+    };
+    let (TriageMark::Settled { at_ms } | TriageMark::Snoozed { at_ms, .. }) = mark;
+    if since_ms.is_some_and(|since| since > at_ms) {
+        return AttentionBucket::Active {};
+    }
+    match mark {
+        TriageMark::Settled { at_ms } => AttentionBucket::Settled {
+            settled_at_ms: at_ms,
+        },
+        TriageMark::Snoozed { until_ms, .. } if now_ms < until_ms => AttentionBucket::Snoozed {
+            wake_at_ms: until_ms,
+        },
+        TriageMark::Snoozed { .. } => AttentionBucket::Active {},
+    }
+}
+
+/// Put each item of `summary` in its bucket by `marks`, and count only the
+/// active ones: a settled or snoozed item asks nothing of the owner.
+pub(in crate::serve) fn apply_triage(summary: &mut ActionRequiredSummary, marks: &TriageMarks) {
+    for item in &mut summary.items {
+        item.attention = bucket(item.since_ms, marks.marks.get(&item.key), marks.now_ms);
+    }
+    let active = |tone| {
+        summary
+            .items
+            .iter()
+            .filter(|item| item.tone == tone && item.attention == AttentionBucket::Active {})
+            .count()
+    };
+    summary.act_count = active(ActionTone::Act);
+    summary.know_count = active(ActionTone::Know);
 }
 
 /// `action_required`: acts first, then knows; the oldest first within.
@@ -498,6 +558,7 @@ fn question(sources: &Sources) -> Option<HomeActionItem> {
             .last()
     });
     Some(HomeActionItem {
+        attention: AttentionBucket::Active {},
         key: "question".to_string(),
         tone: ActionTone::Act,
         since_ms: int(question, "asked_at_ms"),
@@ -524,6 +585,7 @@ fn escalations(sources: &Sources, halted_mission_ids: &BTreeSet<i64>) -> Vec<Hom
         // `host` and `missions` name no agent's session.
         let session = agent.map(|_| session_id);
         HomeActionItem {
+            attention: AttentionBucket::Active {},
             key: format!(
                 "attention:{}:{session_id}",
                 text(escalation, "tag").unwrap_or_default()
@@ -569,6 +631,7 @@ fn halted(sources: &Sources) -> Vec<HomeActionItem> {
             let halt = &mission["halt"];
             let event = int(halt, "event");
             Some(HomeActionItem {
+                attention: AttentionBucket::Active {},
                 key: format!("halted:{id}"),
                 tone: ActionTone::Act,
                 since_ms: int(halt, "at_ms").or_else(|| int(mission, "updated_at_ms")),
@@ -613,6 +676,7 @@ fn holds(sources: &Sources) -> Vec<HomeActionItem> {
             }
             let source = text(hold, "source")?;
             Some(HomeActionItem {
+                attention: AttentionBucket::Active {},
                 key: format!("hold:{}", hold["hold"]),
                 tone: ActionTone::Act,
                 since_ms: int(hold, "held_at_ms"),
@@ -688,6 +752,7 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
                 .map(str::to_string);
             let capability_session = subject_row.map(|_| subject);
             Some(HomeActionItem {
+                attention: AttentionBucket::Active {},
                 key: format!("alert:{}", text(alert, "key").unwrap_or_default()),
                 tone: ActionTone::Act,
                 since_ms: int(alert, "fired_at_ms"),
@@ -775,6 +840,7 @@ fn approval(item: &Value) -> Option<HomeActionItem> {
         _ => return None,
     };
     Some(HomeActionItem {
+        attention: AttentionBucket::Active {},
         key: format!("approval:{id}"),
         tone: ActionTone::Act,
         since_ms: int(item, "detected_at_ms"),

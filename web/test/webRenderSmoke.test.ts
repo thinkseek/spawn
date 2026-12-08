@@ -229,6 +229,7 @@ function alertItemFixture(overrides: AnyProps = {}): AnyProps {
       text: "command `cargo test` exited 1",
     },
     capability: { kind: "read_only", command: "spawn alert judge command_failed:123 right" },
+    attention: { kind: "active" },
     ...overrides,
   };
 }
@@ -242,6 +243,7 @@ function nonAlertItemFixture(): AnyProps {
     agent_id: "agent_w1",
     subject: { kind: "supervisor_question", text: "Which provider should we wire next?" },
     capability: { kind: "info_only" },
+    attention: { kind: "active" },
   };
 }
 
@@ -725,6 +727,29 @@ test("TriageArmBar shows the exact right/false CLI commands bilingually and null
 
   const nonAlert = render(h(TriageArmBar, { item: nonAlertItemFixture(), verdict: "right", onCancel: noop }));
   assert.equal(nonAlert, "", "arm bar exists only for alert judgeable items");
+});
+
+test("#620 ActionRequired queues only active items, with Settle/Snooze, and folds Working, Snoozed and Settled", () => {
+  const settled = { ...nonAlertItemFixture(), key: "q:settled", attention: { kind: "settled", settled_at_ms: T0 } };
+  const snoozed = { ...nonAlertItemFixture(), key: "q:snoozed", attention: { kind: "snoozed", wake_at_ms: T0 + 1 } };
+  const agents = [
+    { session_id: "session_busy", agent_id: "agent_busy", bucket: "running", label: "busy worker" },
+    { session_id: "session_idle", agent_id: "agent_idle", bucket: "idle", label: "idle worker" },
+  ];
+  setEn();
+  const html = render(
+    h(ActionRequired, { items: [alertItemFixture(), settled, snoozed], agents, actCount: 1, error: null, onOpenAgent: noop }),
+  );
+  assert.ok(html.includes('data-triage-settle="alert:command_failed:123"'), html);
+  assert.ok(html.includes('data-triage-snooze="alert:command_failed:123"'));
+  assert.ok(!html.includes('data-action-key="q:settled"'), "a settled item is not in the queue");
+  assert.ok(!html.includes('data-action-key="q:snoozed"'), "a snoozed item is not in the queue");
+  assert.ok(html.includes('data-triage-fold="working"') && html.includes("Working 1"));
+  assert.ok(html.includes('data-triage-fold="snoozed"') && html.includes("Snoozed 1"));
+  assert.ok(html.includes('data-triage-fold="settled"') && html.includes("Settled 1"));
+  // Only settled items: the card still shows, so they can be woken.
+  const folded = render(h(ActionRequired, { items: [settled], actCount: 0, error: null, onOpenAgent: noop }));
+  assert.ok(folded.includes('data-triage-fold="settled"'), folded);
 });
 
 test("P1-5 a judged alert renders owner_judged badge with no judge command or arm bar in zh/en", () => {
