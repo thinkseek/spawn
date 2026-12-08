@@ -1134,7 +1134,54 @@ fn scenario_1_happy_path_end_to_end_and_api_features_single_truth() {
 #[test]
 fn scenario_2_undefined_feature_assign_refused_without_persisted_rows() {
     let env = TruthE2eEnv::new("s2_undef");
-    let out = env.assign_feature("w-undef", "cap-cli-entrypoint", false);
+    let synth_reg = env.base_dir.join("synthetic-undefined-registry.json");
+    fs::write(
+        &synth_reg,
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "initiative_id": "demo",
+            "boundary": {
+                "project_name": "Demo",
+                "description": "Synthetic undefined registry",
+                "included_categories": [],
+                "exclusions": []
+            },
+            "features": [
+                {
+                    "id": "cap-synthetic-undefined",
+                    "title": "Synthetic Undefined Capability",
+                    "kind": "capability",
+                    "summary": "Intentionally lacks verification spec",
+                    "files": ["clippy.toml"]
+                }
+            ]
+        }))
+        .expect("serialize synthetic undefined registry"),
+    )
+    .expect("write synthetic undefined registry");
+    let mission_str = env.mission_id.to_string();
+    let cas_str = env.cas_dir.to_string_lossy().to_string();
+    let synth_reg_str = synth_reg.to_string_lossy().to_string();
+    let out = env.run_spawn(
+        &[
+            "task",
+            "assign",
+            "--mission",
+            &mission_str,
+            "--kind",
+            "ephemeral",
+            "--worker",
+            "w-undef",
+            "--feature",
+            "cap-synthetic-undefined",
+            "--cas-dir",
+            &cas_str,
+            "--again",
+            "--registry",
+            &synth_reg_str,
+        ],
+        None,
+    );
     assert!(
         !out.status.success(),
         "undefined feature assignment unexpectedly succeeded"
@@ -1409,7 +1456,7 @@ fn scenario_3b_unverified_live_drift_when_anchor_ships_unverified_landing() {
     );
     assert_eq!(
         feature_row(&api, "cap-cli-entrypoint")["single_truth"]["kind"],
-        "undefined"
+        "unproven"
     );
     assert_eq!(
         api["missions"][0]["graph"]["single_truth_counts"]["unverified_live_drift"],

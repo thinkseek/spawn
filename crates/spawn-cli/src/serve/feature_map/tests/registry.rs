@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::super::chain_proof::{SingleTruthContext, VerifiedTaskProof};
 use super::{
     Declared, Native, build, build_with_fallback, mission, parse_mapping, parse_mapping_declared,
-    read_mapping,
+    read_mapping, specs_for_with_fallback,
 };
 
 /// A `schema_version: 1` registry: nodes carry `provenance`, a parent and
@@ -622,4 +622,99 @@ fn a_declared_objective_stops_a_historical_prefix_from_being_rebound() {
     assert!(specs[0].objectives.is_empty(), "{:?}", specs[0].sources);
     assert!(specs[0].sources.is_empty(), "{:?}", specs[0].sources);
     assert_eq!(specs[1].objectives, vec![1]);
+}
+
+fn resolve_repo_scenario_file(repo_root: &Path, raw: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    let without_prefix = trimmed.strip_prefix("rsi/scenarios/").unwrap_or(trimmed);
+    let rel = without_prefix.strip_suffix(".sh").unwrap_or(without_prefix);
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || !Path::new(rel)
+            .components()
+            .all(|comp| matches!(comp, std::path::Component::Normal(_)))
+    {
+        return Err(format!("invalid scenario name {raw:?}"));
+    }
+    let path = repo_root.join("rsi/scenarios").join(format!("{rel}.sh"));
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|err| format!("missing scenario {}: {err}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("scenario {} is not a regular file", path.display()));
+    }
+    Ok(path)
+}
+
+/// Permanent Single Truth projection ratchet over `docs/feature-map/registry.json`:
+/// `specs_for_with_fallback` parses all non-domain `verification` specs, every
+/// `Scenario` resolves to a regular `.sh` file under `rsi/scenarios/`, and running
+/// `build` yields `single_truth_counts.undefined == 0` across all 55 nodes
+/// (including all 8 `domain` parent rollups).
+#[test]
+fn the_repository_registry_has_complete_verification_and_zero_undefined_single_truth() {
+    use spawn_core::feature_coverage::FeatureCheck;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let reg_path = repo_root.join("docs/feature-map/registry.json");
+    let mut row_mission = mission();
+    row_mission["features_file"] = json!(reg_path.display().to_string());
+
+    let (specs, mapping) = specs_for_with_fallback(&row_mission, None);
+    assert_eq!(mapping["kind"], "file", "{mapping}");
+    assert!(mapping["error"].is_null(), "{mapping}");
+    assert!(
+        specs.len() >= 55,
+        "expected >= 55 specs, got {}",
+        specs.len()
+    );
+
+    let mut domain_count = 0usize;
+    for spec in &specs {
+        if spec.kind == "domain" {
+            domain_count += 1;
+            continue;
+        }
+        let verif = spec
+            .verification
+            .as_ref()
+            .unwrap_or_else(|| panic!("non-domain `{}` missing verification", spec.id));
+        if let FeatureCheck::Scenario { name } = &verif.check {
+            resolve_repo_scenario_file(&repo_root, name)
+                .unwrap_or_else(|err| panic!("feature `{}`: {err}", spec.id));
+        }
+        for inv in &verif.invariants {
+            assert!(
+                matches!(
+                    inv.trim(),
+                    "leases_respected"
+                        | "registry_covers_files"
+                        | "base_tests_kept"
+                        | "no_build_time_code"
+                ),
+                "feature `{}` invalid invariant {inv:?}",
+                spec.id
+            );
+        }
+    }
+    assert!(domain_count >= 8, "expected >= 8 domain rollups");
+
+    let answer = build(&[row_mission], &json!([]), &Value::Null, &json!([]), 0);
+    let counts = &answer["missions"][0]["graph"]["single_truth_counts"];
+    assert_eq!(
+        counts["undefined"], 0,
+        "expected 0 undefined single_truth nodes, got {counts}"
+    );
+
+    let features = answer["missions"][0]["features"]
+        .as_array()
+        .expect("features array");
+    assert_eq!(features.len(), specs.len());
+    for row in features {
+        assert_ne!(
+            row["single_truth"]["kind"], "undefined",
+            "feature `{}` ({}) rolled up as undefined: {row}",
+            row["id"], row["kind"]
+        );
+    }
 }

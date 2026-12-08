@@ -345,15 +345,60 @@ fn feature_contract_derives_all_frontier_nodes_and_lease_modes() {
 
 #[test]
 fn feature_contract_rejects_undefined_missing_and_flag_conflicts() {
+    use serde_json::json;
+    use spawn_core::coord::Text;
+
     let registry_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../docs/feature-map/registry.json");
     let reg_str = registry_path.to_str().expect("utf8 registry path");
 
+    let scratch = Scratch::new("feature_contract_undef");
+    let undef_reg = scratch.0.join("registry.json");
+    std::fs::write(
+        &undef_reg,
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "initiative_id": "demo",
+            "boundary": {
+                "project_name": "Demo",
+                "description": "Test registry",
+                "included_categories": [],
+                "exclusions": []
+            },
+            "features": [
+                {
+                    "id": "feat-undefined",
+                    "title": "Undefined capability",
+                    "kind": "capability",
+                    "summary": "Lacks verification spec",
+                    "files": ["crates/demo/src/undef.rs"]
+                }
+            ]
+        }))
+        .expect("json"),
+    )
+    .expect("write synthetic undefined reg");
+    let undef_reg_str = undef_reg.to_str().expect("utf8 synthetic registry path");
+
     let err_undef =
-        super::revision::ContractFile::from_feature("cap-cli-entrypoint", Some(reg_str))
+        super::revision::ContractFile::from_feature("feat-undefined", Some(undef_reg_str))
             .err()
             .expect("undefined feature must fail closed");
     assert!(err_undef.contains("undefined feature"), "{err_undef}");
+
+    let cli = super::revision::ContractFile::from_feature("cap-cli-entrypoint", Some(reg_str))
+        .expect("cap-cli-entrypoint now carries a defined verification spec");
+    assert_eq!(cli.feature.as_deref(), Some("cap-cli-entrypoint"));
+    assert_eq!(
+        cli.input.acceptance,
+        vec![Acceptance::Test {
+            name: Text::new(
+                "cargo test -p spawn-cli --test help --test agent_cli --test config_toml"
+            )
+            .expect("cli test acceptance"),
+        }]
+    );
+    assert!(!cli.input.leases.is_empty());
 
     let err_missing =
         super::revision::ContractFile::from_feature("cap-does-not-exist", Some(reg_str))
