@@ -4007,7 +4007,8 @@
         "crates/spawn-cli/src/serve/home/upgrade.rs",
         "crates/spawn-cli/src/serve/attention_triage.rs",
         "crates/spawn-postgres/src/attention_triage.rs",
-        "crates/spawn-postgres/tests/attention_triage.rs"
+        "crates/spawn-postgres/tests/attention_triage.rs",
+        "crates/spawn-cli/src/serve/host_pressure.rs"
       ],
       "relations": [
         {
@@ -4097,7 +4098,8 @@
           "crates/spawn-cli/src/serve/hardware.rs",
           "crates/spawn-cli/tests/viewer_token.rs",
           "crates/spawn-cli/src/serve/home/upgrade.rs",
-          "crates/spawn-postgres/tests/attention_triage.rs"
+          "crates/spawn-postgres/tests/attention_triage.rs",
+          "crates/spawn-cli/src/serve/host_pressure.rs"
         ],
         "deploys": [],
         "artifacts": [],
@@ -4209,7 +4211,10 @@
         "web/test/triage.test.ts",
         "web/src/attentionTriage.ts",
         "web/src/components/home/AttentionTriage.tsx",
-        "web/test/attentionTriage.test.ts"
+        "web/test/attentionTriage.test.ts",
+        "web/src/hostPressureMute.ts",
+        "web/src/components/hardware/HostPressureBanner.tsx",
+        "web/test/hostPressureMute.test.ts"
       ],
       "relations": [
         {
@@ -4299,7 +4304,8 @@
           "web/test/nodes.test.ts",
           "web/test/validated.test.ts",
           "web/test/composerErgonomics.test.ts",
-          "web/test/attentionTriage.test.ts"
+          "web/test/attentionTriage.test.ts",
+          "web/test/hostPressureMute.test.ts"
         ],
         "deploys": [],
         "artifacts": [

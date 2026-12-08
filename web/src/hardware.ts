@@ -5,6 +5,7 @@
 // can execute this module directly. The rollout ADT/parser lives in the
 // equally-pure `nodes.ts` (Issue #350).
 
+import { pressureOf, type HostPressure } from "./hostPressureMute.ts";
 import { rolloutOf, type NodeRollout } from "./nodes.ts";
 import { readObjectOrNull as obj, readOptionalNumber as num } from "./wire.ts";
 
@@ -63,6 +64,9 @@ export interface HardwareNode {
   /** Issue #350 rollout verdict for node-v1 cards; null for p1/control-plane
    * cards and when no release is active or the projection is malformed. */
   rollout: NodeRollout | null;
+  /** Issue #621: the severe pressure kinds of a live node, each with its
+   * episode's start; empty when none (or from an older server). */
+  pressure: HostPressure[];
   last_seen_ms: number | null;
   samples_count: number;
 }
@@ -269,6 +273,7 @@ export function normalizeHardware(raw: unknown): HardwareResponse {
       build_sha: txt(n.build_sha),
       node_version: txt(n.node_version),
       rollout: rolloutOf(n.rollout),
+      pressure: pressureOf(n.pressure),
       last_seen_ms: num(n.last_seen_ms),
       samples_count: Math.max(0, Math.round(nonNegNum(n.samples_count))),
     });
