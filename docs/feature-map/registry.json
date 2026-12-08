@@ -4150,6 +4150,7 @@
         "web/src/components/agents/agentConsoleHelpers.ts",
         "web/src/components/agents/xtermLoader.ts",
         "web/src/components/agents/xtermTheme.ts",
+        "web/src/composerErgonomics.ts",
         "web/src/components/fleet/AgentDetail.tsx",
         "web/src/components/fleet/FleetView.tsx",
         "web/src/components/fleet/MasterComposer.tsx",
@@ -4173,6 +4174,7 @@
         "web/test/agentRuntime.test.ts",
         "web/test/agentsConsoleRendered.test.ts",
         "web/test/approvals.test.ts",
+        "web/test/composerErgonomics.test.ts",
         "web/test/hardware.test.ts",
         "web/test/liveTopics.test.ts",
         "web/test/master.test.ts",
@@ -4279,7 +4281,8 @@
           "web/test/outbox.test.ts",
           "web/test/pwa.test.ts",
           "web/test/nodes.test.ts",
-          "web/test/validated.test.ts"
+          "web/test/validated.test.ts",
+          "web/test/composerErgonomics.test.ts"
         ],
         "deploys": [],
         "artifacts": [

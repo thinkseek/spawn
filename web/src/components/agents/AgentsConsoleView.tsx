@@ -102,6 +102,14 @@ import {
   useLocale,
 } from "../ui";
 import { Badge } from "../ui/badge";
+import {
+  draftBlocks,
+  latestRecallableQueueItem,
+  routeQueueMode,
+  serializeBlocks,
+  type FollowUpRoute,
+  type FoldedPaste,
+} from "../../composerErgonomics.ts";
 import { AgentComposerPanel } from "./AgentComposerPanel";
 import {
   DISCOVERY_POLL_MS,
@@ -321,6 +329,10 @@ export function AgentsConsoleView({
   // judged against what has been sent by then, not against a render.
   const queueKeyUsesRef = useRef(new Map<string, QueueKeyUse>());
   const textDraft = useDraft();
+  // Large pastes folded out of the composer text (#617); they leave with it.
+  const [composerFolds, setComposerFolds] = useState<FoldedPaste[]>([]);
+  const composerFoldsRef = useRef(composerFolds);
+  composerFoldsRef.current = composerFolds;
 
   // Queue list interactive state. `queueOpen` is the operator's choice for
   // the selection on show; null follows the queue (open while items wait).
@@ -1445,16 +1457,18 @@ export function AgentsConsoleView({
     setHeldQueueKey((curr) => (curr === sent ? fresh : curr));
   };
 
-  const handleQueueDispatch = async () => {
+  const handleQueueDispatch = async (route: FollowUpRoute) => {
     if (!selectedAddress || queueSubmitting || composerReadOnly) return;
     const targetAddress = selectedAddress;
     const freshCaps = capabilitiesNow(targetAddress);
-    // Auto-route by execution state: durable queue when exited, otherwise auto.
-    const queueMode: AgentQueueMode = freshCaps.terminalExited ? "queue" : "auto";
+    // Auto-route by execution state: durable queue when exited, otherwise
+    // auto, or steer when the operator asked for the opposite of waiting.
+    const queueMode: AgentQueueMode = routeQueueMode(route, freshCaps.terminalExited);
+    const sentFolds = composerFolds;
     const identity: QueueRequestIdentity = {
       address: targetAddress,
       mode: queueMode,
-      text: textDraft.text,
+      text: serializeBlocks(draftBlocks(textDraft.text, sentFolds)),
     };
     // A key the operator typed leaves as typed. A key of the view's own leaves
     // with this request only if it serves it: one sent as another request, or
@@ -1499,7 +1513,9 @@ export function AgentsConsoleView({
         : tr(locale, `#${item.id} 已加入队列${replayNote}`, `#${item.id} queued${replayNote}`);
       succeedQueueMutation(targetAddress, "dispatch", summaryMsg);
       // Only the draft that was dispatched: one typed since stays.
-      textDraft.release(draftVersion);
+      if (textDraft.release(draftVersion) && composerFoldsRef.current === sentFolds) {
+        setComposerFolds([]);
+      }
       refreshAfterQueueMutation(targetAddress, true);
     } else {
       handleQueueMutationFailure(targetAddress, "dispatch", res.error);
@@ -2035,7 +2051,17 @@ export function AgentsConsoleView({
                 onTextDraftChange={textDraft.set}
                 actionSubmitting={actionSubmitting}
                 queueSubmitting={queueSubmitting}
-                onQueueDispatch={() => void handleQueueDispatch()}
+                folds={composerFolds}
+                onFoldsChange={setComposerFolds}
+                stashScope={selectedAddress}
+                onQueueDispatch={(route) => void handleQueueDispatch(route)}
+                onRecallQueued={() => {
+                  const item = latestRecallableQueueItem(queueData?.items ?? [], editingItemId);
+                  if (item === null) return;
+                  setQueueOpen(true);
+                  setEditingItemId(item.id);
+                  editDraft.set(item.text);
+                }}
                 onInterrupt={() => void handleInterrupt()}
                 queue={
                   <AgentQueueList
