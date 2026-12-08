@@ -42,6 +42,7 @@
     "crates/spawn-cli/src/serve/core_lines.rs": 2242,
     "crates/spawn-cli/src/serve/device_auth.rs": 2337,
     "crates/spawn-cli/src/serve/hardware.rs": 2255,
+    "crates/spawn-cli/src/serve/home/tests.rs": 2054,
     "crates/spawn-cli/src/serve/ipc/routes.rs": 2066,
     "crates/spawn-cli/src/serve/transport.rs": 4276,
     "crates/spawn-cli/src/serve/transport/tests.rs": 4852,

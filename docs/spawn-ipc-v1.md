@@ -48,7 +48,7 @@ To guarantee dashboard read storms or SSE catch-ups never starve node heartbeats
 | Pool | Default Max Concurrency / Slots | Used By |
 | --- | --- | --- |
 | `reads` | **`6`** | All 34 canonical `GET /api/*` routes (including the Home aggregate `/api/home`) plus the out-of-table read-only `GET\|HEAD` routes `/api/features/truth`, `/api/episodes` and `/api/hardware`, the agent queue list (`GET /api/agents/<addr>/queue`), and `GET /ipc/v1/hello` (`spawn_reader`) |
-| `writes` | **`2`** | All 9 canonical `POST /api/*` routes plus the agent queue mutations (`/api/agents/<addr>/queue...`, which require the human write pool) and `POST /api/agents/<addr>/events/sync`; `spawn_human` backs the SQL writes (the seven session/mission/message/approval writes and agent queue storage), while PG role `none` backs the two feature-map routes |
+| `writes` | **`2`** | All 11 canonical `POST /api/*` routes plus the agent queue mutations (`/api/agents/<addr>/queue...`, which require the human write pool) and `POST /api/agents/<addr>/events/sync`; `spawn_human` backs the SQL writes (the eight session/mission/message/approval/attention-triage writes and agent queue storage), while PG role `none` backs the two feature-map routes and the read-only session side-chat route |
 | `node` | **`6`** | All 7 `POST /ipc/v1/node/*` routes (`spawn_node_gateway` for the six ledger bridge endpoints; `/ipc/v1/node/cas` runs with PG role `none`) |
 | `events` | **`2`** | `GET /ipc/v1/events` long-lived NDJSON upstream subscription (`spawn_reader`) |
 
@@ -72,13 +72,13 @@ Liveness, schema/protocol version, and event-stream baseline probe:
 }
 ```
 
-### 3.2 `GET|POST /api/*` (43 Canonical Patterns: 34 GET + 9 POST)
+### 3.2 `GET|POST /api/*` (45 Canonical Patterns: 34 GET + 11 POST)
 
 Exact HTTP byte passthrough (`docs/api.md` contract preserved 1-to-1; Go `front` forwards via `httputil.ReverseProxy` over `net/http.Transport` UDS dialer):
 
-- **34 Canonical `GET` routes** (same status, `ETag`, `Cache-Control`, JSON bytes): the `ROUTES` table in `crates/spawn-cli/src/serve.rs` defines 34 GET patterns and 9 POST patterns; the 34th GET is the Home aggregate **`/api/home`** (added by #397). The contract test `serve::tests::routes_match_docs_api_md` parses `docs/api.md` and asserts `(gets, posts) == (34, 9)`.
+- **34 Canonical `GET` routes** (same status, `ETag`, `Cache-Control`, JSON bytes): the `ROUTES` table in `crates/spawn-cli/src/serve.rs` defines 34 GET patterns and 11 POST patterns; the 34th GET is the Home aggregate **`/api/home`** (added by #397). The contract test `serve::tests::routes_match_docs_api_md` parses `docs/api.md` and asserts `(gets, posts) == (34, 11)`.
 - **3 Out-of-Table Read-Only `GET|HEAD` routes**: `/api/features/truth` and `/api/episodes` (intentionally outside `routes.json` / the `docs/api.md` main tables, contract-locked in `crates/spawn-core/tests/spawn_ipc_v1.rs`) and **`/api/hardware`** (the hardware telemetry aggregate documented in `docs/api.md` and consumed by the live `#/hardware` view; dispatched directly in `serve/ipc/routes.rs::dispatch_buffered`). All three execute on the `reads` pool as `spawn_reader` via `handle_api_get`, rejecting any non-`GET`/`HEAD` method with `405 Method Not Allowed` (`Allow: GET`). The `spawn_ipc_v1.rs` out-of-table lock currently names only truth + episodes, so hardware is covered by the `docs/api.md` route contract and the IPC dispatch/405 tests.
-- **9 Canonical `POST` routes** (`/api/sessions/<id>/{input,key,restart,reassign}`, `/api/missions/<id>/resume`, `/api/master/message`, `/api/approvals/<session_id>/act`, `/api/features/{scan,associate}`), dispatched through `handle_api_post` on the `writes` pool with the framing-level mandatory `Idempotency-Key`.
+- **11 Canonical `POST` routes** (`/api/sessions/<id>/{input,key,restart,reassign,side-chat}`, `/api/missions/<id>/resume`, `/api/master/message`, `/api/approvals/<session_id>/act`, `/api/attention/triage`, `/api/features/{scan,associate}`), dispatched through `handle_api_post` on the `writes` pool with the framing-level mandatory `Idempotency-Key`.
 - **Agent runtime & queue family (out-of-table, served over UDS)**: `serve::parse_agent_route` classifies `/api/agents` (list), `/api/agents/<addr>/snapshot`, `/api/agents/<addr>/events`, `/api/agents/<addr>/events/sync` (`EventsSync`, POST), `POST /api/agents/<addr>/action`, and the queue family `/api/agents/<addr>/queue` (collection GET/POST and `…/queue/drain`) plus `/api/agents/<addr>/queue/<item>` (GET/PATCH/DELETE and POST actions `reorder`, `promote`, `requeue`); `handle_agent_ipc_route` / `handle_agent_ipc_queue_route` in `serve/ipc/routes.rs` call the same `serve` handlers as the TCP engine (including `gateway_bridge` pass-through for remote `<node>/<local>` terminals, keeping controllable external terminals interactive, `#487`/`#549`). Queue listing uses the `reader` pool; queue storage mutations and `events/sync` require the human write pool (`ipc_agent_queue_pools`, which errors "agent queue storage requires human write role pool" when it is absent). The global agent list/snapshot/events handlers are served from the Herdr discovery/screen path (`HerdrGlobalClient` or `gateway_bridge`) and take no PG-pool slot; the action handler likewise drives the Herdr global client or `gateway_bridge` directly. The agent handler caps action/sync and non-GET queue bodies at 16 KiB. Principal handling is `ipc_agent_principal`: an `x-spawn-role` value other than `owner`/`admin`, a truthy `x-spawn-viewer`, or an `sv1.` bearer yields `ReadOnlyViewer` (mutation rejected `403`), otherwise the principal is `LocalOwner` — the same authorization semantics documented for the agent endpoints in `docs/api.md`.
 - **Legacy aliases (14 patterns in `ALIASES`)** are reachable over UDS through the shared `route()` fallback in `serve/ipc/routes.rs`, which uses the same `fit`/rewrite matching as the TCP `serve` engine: a legacy path is answered exactly as its canonical successor, with `Link: <canonical>; rel="successor-version"`; the first use of each spelling is logged. Aliases never alter canonical behavior.
 
@@ -132,9 +132,11 @@ This table is locked by compile/unit tests (`crates/spawn-cli/src/serve.rs::ipc_
 | `/api/sessions/<id>/key` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
 | `/api/sessions/<id>/restart` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
 | `/api/sessions/<id>/reassign` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
+| `/api/sessions/<id>/side-chat` | `POST` | `writes` (`2`) | `none` | **Mandatory** |
 | `/api/missions/<id>/resume` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
 | `/api/master/message` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
 | `/api/approvals/<session_id>/act` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
+| `/api/attention/triage` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
 | `/api/features/scan` | `POST` | `writes` (`2`) | `none` | **Mandatory** |
 | `/api/features/associate` | `POST` | `writes` (`2`) | `none` | **Mandatory** |
 | `/api/agents/<addr>/action` | `POST` | handler path (`HerdrGlobalClient` / `gateway_bridge`; no PG pool) | handler principal (`ipc_agent_principal`) | **Mandatory** (framing rule) |

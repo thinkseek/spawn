@@ -670,13 +670,21 @@ fn measured_touched_excludes_handoff_packet() {
         &base_root,
         &[
             file(&cas, "src/lib.rs", "v2\n"),
-            file(&cas, crate::deliver::HANDOFF, "{\"task\":1}\n"),
+            file(
+                &cas,
+                spawn_core::coord::handoff::HANDOFF_PATH,
+                "{\"task\":1}\n",
+            ),
         ],
     );
     let head_handoff_only = tree(
         &cas,
         &base_root,
-        &[file(&cas, crate::deliver::HANDOFF, "{\"task\":1}\n")],
+        &[file(
+            &cas,
+            spawn_core::coord::handoff::HANDOFF_PATH,
+            "{\"task\":1}\n",
+        )],
     );
 
     let measured = Measured {

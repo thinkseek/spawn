@@ -17,6 +17,9 @@ use super::text::{NonEmpty, Text};
 use super::wire::Canonical;
 use crate::id::CommitId;
 
+/// Workspace-relative path of the contracted task handoff draft.
+pub const HANDOFF_PATH: &str = ".spawn/handoff.json";
+
 /// A worker's account of its turn (`.spawn/handoff.json`), unsealed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -169,7 +169,10 @@ pub(super) fn canonical_ipc_routes() -> Vec<IpcRoute> {
         let (pool, role, idempotency_required) = if method == "GET" {
             (PoolKind::Reads, PgRole::Reader, false)
         } else {
-            let role = if matches!(pattern, "/api/features/scan" | "/api/features/associate") {
+            let role = if matches!(
+                pattern,
+                "/api/features/scan" | "/api/features/associate" | "/api/sessions/<id>/side-chat"
+            ) {
                 PgRole::None
             } else {
                 PgRole::Human

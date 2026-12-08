@@ -88,7 +88,7 @@ impl<'a> Measured<'a> {
     /// The paths the task changed from its effective base.
     pub(crate) fn touched(&self) -> Result<BTreeSet<RepoPath>, String> {
         let mut paths = self.base.touched(&self.head)?;
-        paths.retain(|path| path.as_str() != crate::deliver::HANDOFF);
+        paths.retain(|path| path.as_str() != spawn_core::coord::handoff::HANDOFF_PATH);
         Ok(paths)
     }
 

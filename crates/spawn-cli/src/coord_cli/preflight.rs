@@ -305,7 +305,7 @@ fn check_scope_and_protected(
             || contract.invariants.contains(&Invariant::LeasesRespected {});
         if enforce_leases {
             for path in touched {
-                if path.as_str() == crate::deliver::HANDOFF {
+                if path.as_str() == spawn_core::coord::handoff::HANDOFF_PATH {
                     continue;
                 }
                 if !contract.leases.iter().any(|lease| lease.path.covers(path)) {
@@ -320,7 +320,7 @@ fn check_scope_and_protected(
         }
     }
     for path in touched {
-        if path.as_str() == crate::deliver::HANDOFF {
+        if path.as_str() == spawn_core::coord::handoff::HANDOFF_PATH {
             continue;
         }
         if protected_lists
@@ -529,7 +529,8 @@ mod tests {
             split_from: None,
         };
         let protected = ProtectedList::parse(b".spawn/\nsecret.txt\n").expect("protected list");
-        let handoff = RepoPath::new(crate::deliver::HANDOFF).expect("handoff path");
+        let handoff =
+            RepoPath::new(spawn_core::coord::handoff::HANDOFF_PATH).expect("handoff path");
         let allowed = RepoPath::new("docs/api.md").expect("allowed path");
 
         let mut violations = Vec::new();
@@ -556,7 +557,7 @@ mod tests {
         assert!(
             !violations
                 .iter()
-                .any(|v| v.path.as_deref() == Some(crate::deliver::HANDOFF)),
+                .any(|v| v.path.as_deref() == Some(spawn_core::coord::handoff::HANDOFF_PATH)),
             "handoff must never appear in preflight violations: {violations:?}"
         );
         assert!(
