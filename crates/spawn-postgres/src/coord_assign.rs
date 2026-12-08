@@ -49,6 +49,8 @@ pub struct Assignment<'a> {
     pub engine: Option<&'a str>,
     /// The engine's own label of its model.
     pub model_label: Option<&'a str>,
+    /// `local` or `remote`, over its mission's `objectives.placement`.
+    pub placement: Option<&'a str>,
 }
 
 impl<'a> Assignment<'a> {
@@ -75,6 +77,7 @@ impl<'a> Assignment<'a> {
             classification: None,
             engine: None,
             model_label: None,
+            placement: None,
         }
     }
 }
@@ -90,7 +93,8 @@ const CONTRACTED_HELD: &str = "select k.id from mission_tasks k
  order by k.id";
 
 /// The one statement every assignment runs.
-const ASSIGN: &str = "select spawn_task_assign($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
+const ASSIGN: &str =
+    "select spawn_task_assign($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
 
 /// The statement an objective assignment runs.
 const OBJECTIVE_ASSIGN: &str = "select spawn_objective_assign($1, $2, $3, $4, $5, $6, $7, $8, $9)";
@@ -168,6 +172,7 @@ impl PostgresStore {
                     &assignment.classification,
                     &assignment.engine,
                     &assignment.model_label,
+                    &assignment.placement,
                 ],
             )?
             .get(0))
@@ -204,6 +209,7 @@ impl PostgresStore {
                     &assignment.classification,
                     &assignment.engine,
                     &assignment.model_label,
+                    &assignment.placement,
                 ],
             )
             .map_err(|error| backend(&error))?

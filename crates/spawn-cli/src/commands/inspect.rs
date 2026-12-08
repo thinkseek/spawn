@@ -202,6 +202,7 @@ fn collect_open_tasks(missions: &Value) -> Vec<Value> {
                 "session_id": task.get("session_id").and_then(Value::as_str),
                 "difficulty": task.get("difficulty").and_then(Value::as_str),
                 "preset_id": task.get("preset_id").and_then(Value::as_str),
+                "served_model": task.get("served_model").and_then(Value::as_str),
                 "title": title,
                 "updated_at_ms": task.get("updated_at_ms").and_then(Value::as_i64),
             });
@@ -467,6 +468,7 @@ mod tests {
                             "session_id": "session_worker_b",
                             "difficulty": "l2",
                             "preset_id": "topdown-l2-neon",
+                            "served_model": "gemini-3-pro",
                             "brief": "First line title\nSecond line details",
                             "updated_at_ms": 500
                         },
@@ -566,6 +568,7 @@ mod tests {
         assert_eq!(tasks[0]["id"], 11);
         assert_eq!(tasks[1]["id"], 12);
         assert_eq!(tasks[1]["title"], "First line title");
+        assert_eq!(tasks[1]["served_model"], "gemini-3-pro");
 
         let open_alerts = report["alerts"].as_array().expect("alerts array");
         assert_eq!(open_alerts.len(), 1);

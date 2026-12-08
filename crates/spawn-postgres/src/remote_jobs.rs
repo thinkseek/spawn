@@ -2630,7 +2630,8 @@ impl PostgresStore {
     /// task placed remotely.
     ///
     /// The predicates, over existing tables only: the task is `assigned`
-    /// in an open, active, non-paused, non-halted mission placed `remote`;
+    /// in an open, active, non-paused, non-halted mission, placed `remote`
+    /// by its own `placement` or else its mission's;
     /// no return publication lock is open for it; and no sibling task of
     /// the same session is still being worked (`delivered`, `reported`,
     /// `landing`, or `accepted` with a gate to land through), so one
@@ -2662,7 +2663,7 @@ impl PostgresStore {
                     and m.state in ('open', 'active')
                     and m.pause_event is null
                     and m.halted is null
-                    and coalesce(m.objectives ->> 'placement', 'local') = 'remote'
+                    and coalesce(k.placement, m.objectives ->> 'placement', 'local') = 'remote'
                     and not exists (select 1 from spawn_remote_return_locks l
                                      where l.task_id = k.id)
                     and not exists (select 1 from mission_tasks sib
