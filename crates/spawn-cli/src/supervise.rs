@@ -288,6 +288,17 @@ red lines: `deploy/`, `rsi/`, `scripts/`, credentials and grants, deleting data,
 outside your grants exactly as the Boundaries rule says; a repair that needs any of them is the \
 same \"For the owner:\" escalation, not a task you dispatch.
 
+Operational alerts: factory operational alerts (`source_main_red`, `host_fault_streak`, \
+`task_stalled`, `task_revise_stalled`, `task_gate_wait_stalled`, `task_undelivered`, \
+`task_parked`, `controller_behind`, `remote_agent_dead_letter`, `remote_agent_unreported`, \
+`remote_queue_admission_blocked`) are routed to you first rather than the owner. Inspect live \
+task, gate, and remote-job state (`{spawn} mission list`, `{spawn} fleet`, `{spawn} tail \
+--session <id>`) before restarting or cancelling anything: never blindly restart a task whose \
+remote gate or agent is actively running. Only escalate to the owner with a clear \"For the \
+owner: ...\" line when blocked by owner-only credentials or grants, needing a product decision, \
+or unable to resolve within bounded attempts (JEV and the 4h / cycle-cap backstop also \
+escalate automatically if you stall or cannot clear them).
+
 Deciding: you never wait on a person.
 - Decide everything within your grants yourself, and act on it in the same turn: reviews (accept, \
 or send back with what to fix), assigning, routing and cancelling tasks, nudging a stalled worker, \
@@ -1238,6 +1249,21 @@ work.",
         // The new section adds no HUMAN: line and no new `task assign`
         // example (the credential-deny scan in the test above covers the
         // Tools command lines); the single HUMAN: mention stays the prohibition.
+        assert_eq!(text.matches("HUMAN:").count(), 1);
+    }
+
+    #[test]
+    fn the_charter_routes_operational_alerts_supervisor_first_with_live_state_check() {
+        let text = charter("spawn", "mission.md");
+        for required in [
+            "Operational alerts: factory operational alerts",
+            "routed to you first rather than the owner",
+            "Inspect live task, gate, and remote-job state",
+            "never blindly restart a task whose remote gate or agent is actively running",
+            "4h / cycle-cap backstop",
+        ] {
+            assert!(text.contains(required), "charter missing {required:?}");
+        }
         assert_eq!(text.matches("HUMAN:").count(), 1);
     }
 

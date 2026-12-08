@@ -152,6 +152,23 @@ pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 44] = [
     "validator_defect",
 ];
 
+/// Operational alert kinds routed to `agent_supervisor` first while the
+/// supervisor and JEV are healthy and within the escalation window/cap.
+pub(in crate::serve) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 11] =
+    crate::dispatch::digest::SUPERVISOR_FIRST_ALERT_KINDS;
+
+/// Maximum duration (4 h) an operational alert stays with `agent_supervisor`
+/// before escalating back to Home.
+pub(in crate::serve) const SUPERVISOR_ESCALATION_WINDOW_MS: i64 = 4 * 60 * 60_000;
+
+/// Host-fault streak count at or above which `host_fault_streak` escalates
+/// back to Home even inside [`SUPERVISOR_ESCALATION_WINDOW_MS`].
+pub(in crate::serve) const SUPERVISOR_HOST_FAULT_STREAK_CAP: i64 = 10;
+
+/// JEV `stuck` probability at or above which `session_supervisor` is treated
+/// as stuck (matches `alerts::stuck::LIKELY` and `observe::classify::LIKELY`).
+const SUPERVISOR_STUCK_LIKELY: f64 = 0.5;
+
 /// Whether the owner acts on an item, or only knows of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -419,6 +436,8 @@ fn task_stall_is_settled(sources: &Sources, tag: &str, escalation_session: Optio
 /// Whether an escalation duplicates an item already in the act queue:
 /// - a `stall-mission-<id>-…` escalation for a halted mission whose own
 ///   `halted:<id>` act row is present (the halt row carries the resume);
+/// - an `op-alert-…` escalation (handled via `alerts()` and supervisor-first
+///   routing so it neither leaks mid-turn nor duplicates escalated alerts);
 /// - a `stall-<task>-…` escalation whose task reached a terminal state and
 ///   whose worker session is gone/unwatched.
 fn escalation_is_duplicate(
@@ -427,6 +446,12 @@ fn escalation_is_duplicate(
     halted_mission_ids: &BTreeSet<i64>,
 ) -> bool {
     let tag = text(escalation, "tag").unwrap_or_default();
+    if tag
+        .split_whitespace()
+        .any(|part| part.starts_with("op-alert-"))
+    {
+        return true;
+    }
     if stall_mission_id(tag).is_some_and(|mission_id| halted_mission_ids.contains(&mission_id)) {
         return true;
     }
@@ -434,9 +459,8 @@ fn escalation_is_duplicate(
     task_stall_is_settled(sources, tag, session)
 }
 
-/// Parse the numeric id after a `task #<N>` mention.
-fn parse_task_hash(text: &str) -> Option<i64> {
-    let marker = "task #";
+/// Parse the numeric id after `marker` (e.g. `task #<N>` or `mission #<N>`).
+fn parse_hash_id(text: &str, marker: &str) -> Option<i64> {
     let at = text.find(marker)? + marker.len();
     let digits: String = text[at..]
         .chars()
@@ -451,19 +475,97 @@ fn alert_task_id(alert: &Value, subject: &str) -> Option<i64> {
     if let Some(id) = alert["evidence"].get("task").and_then(Value::as_i64) {
         return Some(id);
     }
-    parse_task_hash(subject).or_else(|| parse_task_hash(text(alert, "key").unwrap_or_default()))
+    parse_hash_id(subject, "task #")
+        .or_else(|| parse_hash_id(text(alert, "key").unwrap_or_default(), "task #"))
+}
+
+/// Find a mission `id` on `board`.
+fn board_mission(board: Option<&Value>, mission_id: i64) -> Option<&Value> {
+    items(board?, "missions").find(|mission| int(mission, "id") == Some(mission_id))
+}
+
+/// The mission id a mission-scoped alert names: `evidence.mission`,
+/// `mission #<N>` in subject, or `mission_halted:<id>:...` in key.
+fn alert_mission_id(alert: &Value, subject: &str) -> Option<i64> {
+    if let Some(id) = alert["evidence"].get("mission").and_then(Value::as_i64) {
+        return Some(id);
+    }
+    parse_hash_id(subject, "mission #").or_else(|| {
+        text(alert, "key")
+            .and_then(|key| key.strip_prefix("mission_halted:"))
+            .and_then(|rest| rest.split(':').next())
+            .and_then(|id| id.parse::<i64>().ok())
+    })
+}
+
+fn mission_matches_source(mission: &Value, source: &str) -> bool {
+    items(mission, "sources").any(|entry| entry.as_str() == Some(source))
+        || text(mission, "source") == Some(source)
+}
+
+fn commits_match(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if a.len().min(b.len()) < 7 || !a.is_ascii() || !b.is_ascii() {
+        return false;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long.get(..short.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(short))
 }
 
 /// Whether an open alert no longer applies:
 /// - an `agent_stuck` alert about a session that ended;
 /// - any task-scoped alert whose task on `board` reached a terminal state;
 /// - a `remote_agent_unreported` or `remote_agent_dead_letter` alert whose task
-///   on `board` is no longer `delivered`.
+///   on `board` is no longer `delivered`;
+/// - a `mission_halted` alert whose mission on `board` is inactive or un-halted;
+/// - a `source_main_red` alert whose active mission(s) on that source moved off
+///   the alert's `evidence.main` commit.
 fn moot(alert: &Value, rows: &[Value], board: Option<&Value>) -> bool {
     let kind = text(alert, "kind");
     let subject = text(alert, "subject").unwrap_or_default();
     if kind == Some("agent_stuck") && row_of(rows, subject).is_some_and(|row| row["live"] != true) {
         return true;
+    }
+    if kind == Some("mission_halted")
+        && let Some(mission) =
+            alert_mission_id(alert, subject).and_then(|id| board_mission(board, id))
+        && (!is_active_mission(mission) || text(mission, "halted").is_none())
+    {
+        return true;
+    }
+    if kind == Some("source_main_red")
+        && let Some(board) = board
+        && let Some(alert_source) =
+            text(&alert["evidence"], "source").or_else(|| (!subject.is_empty()).then_some(subject))
+        && let Some(alert_main) = text(&alert["evidence"], "main")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let baselines: Vec<&str> = items(board, "missions")
+            .filter(|mission| {
+                is_active_mission(mission) && mission_matches_source(mission, alert_source)
+            })
+            .filter_map(|mission| {
+                text(mission, "baseline")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .collect();
+        if !baselines.is_empty()
+            && baselines
+                .iter()
+                .all(|baseline| !commits_match(baseline, alert_main))
+        {
+            return true;
+        }
     }
     if let Some(task) = alert_task_id(alert, subject).and_then(|task_id| board_task(board, task_id))
     {
@@ -696,6 +798,79 @@ fn holds(sources: &Sources) -> Vec<HomeActionItem> {
         .collect()
 }
 
+/// Whether JEV's current judgement marks `session_supervisor` stuck.
+fn supervisor_judged_stuck(sup: &Value) -> bool {
+    match &sup["judgement"]["stuck"] {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(num) => num
+            .as_f64()
+            .is_none_or(|score| score >= SUPERVISOR_STUCK_LIKELY),
+        _ => true,
+    }
+}
+
+/// Whether an operational alert stays with `agent_supervisor` instead of
+/// surfacing on Home. Returns `true` ONLY when:
+/// 1. `kind` is in [`SUPERVISOR_FIRST_ALERT_KINDS`];
+/// 2. `session_supervisor` is live (neither `ended` nor `unreachable`);
+/// 3. JEV has not judged `session_supervisor` stuck, and there is no open
+///    non-stale `agent_stuck` alert for `session_supervisor`;
+/// 4. JEV itself is healthy (no open `judge_down` alert);
+/// 5. the alert is under [`SUPERVISOR_ESCALATION_WINDOW_MS`] (4 h) and, for
+///    `host_fault_streak`, strictly below [`SUPERVISOR_HOST_FAULT_STREAK_CAP`]
+///    (10).
+fn supervisor_handling_alert(alert: &Value, sources: &Sources) -> bool {
+    let Some(kind) = text(alert, "kind") else {
+        return false;
+    };
+    if !SUPERVISOR_FIRST_ALERT_KINDS.contains(&kind) {
+        return false;
+    }
+    let Some(sup) = row_of(sources.rows, "session_supervisor") else {
+        return false;
+    };
+    if sup["live"] != true || matches!(text(&sup["status"], "kind"), Some("ended" | "unreachable"))
+    {
+        return false;
+    }
+    if supervisor_judged_stuck(sup) {
+        return false;
+    }
+    let mut sup_stuck_alert = false;
+    let mut judge_down = false;
+    for open in live_alerts_on(sources.alerts, sources.rows, sources.board) {
+        match text(open, "kind") {
+            Some("agent_stuck")
+                if text(open, "subject") == Some("session_supervisor")
+                    && !stale(open, sources.rows) =>
+            {
+                sup_stuck_alert = true;
+            }
+            Some("judge_down") => judge_down = true,
+            _ => {}
+        }
+    }
+    if sup_stuck_alert || judge_down {
+        return false;
+    }
+    let Some(fired_at_ms) = int(alert, "fired_at_ms") else {
+        return false;
+    };
+    if sources.now.saturating_sub(fired_at_ms) >= SUPERVISOR_ESCALATION_WINDOW_MS {
+        return false;
+    }
+    if kind == "host_fault_streak" {
+        let streak = int(&alert["evidence"], "count")
+            .or_else(|| int(&alert["evidence"], "streak"))
+            .unwrap_or(0);
+        if streak >= SUPERVISOR_HOST_FAULT_STREAK_CAP {
+            return false;
+        }
+    }
+    true
+}
+
 /// The open alerts worth acting on.
 fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActionItem> {
     live_alerts_on(sources.alerts, sources.rows, sources.board)
@@ -705,6 +880,7 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
             if NOISY_ALERT_KINDS.contains(&kind)
                 || stale(alert, sources.rows)
                 || (kind == "mission_halted" && halted_missions.contains(subject))
+                || supervisor_handling_alert(alert, sources)
             {
                 return None;
             }

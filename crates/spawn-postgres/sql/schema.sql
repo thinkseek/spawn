@@ -4212,6 +4212,62 @@ delete from mission_source_red_probes p
                where m.sources ->> 0 = p.source)
    and not exists (select 1 from mission_source_reds r where r.source = p.source);
 
+-- Idempotent upgrade reconcile: remove stale red-main ledger rows whose
+-- recorded `main` commit no longer matches any active gating mission's
+-- non-empty `baseline` on that source (for example after an earlier
+-- `source.moved` moved main past the red commit before the fold cleaned up
+-- reds on move). Conservative when a source has no active gating mission
+-- with a non-empty baseline (standalone fixtures or freshly added/resumed
+-- missions), so `upgrade.rs` and unanchored live reds stay intact.
+do $cleanup_stale_source_reds$
+begin
+    delete from mission_source_reds r
+     where exists (
+               select 1
+                 from mission_missions m
+                where m.sources ->> 0 = r.source
+                  and m.gate is not null
+                  and nullif(m.baseline, '') is not null
+                  and (
+                    m.state in ('open', 'active')
+                    or exists (
+                      select 1
+                        from mission_tasks k
+                        left join mission_residents res on res.agent_id = k.agent_id
+                       where k.mission_id = m.id
+                         and k.state not in ('cancelled', 'landed')
+                         and spawn_task_may_continue(k.state, m.state, true, res.state)
+                    )
+                  )
+           )
+       and not exists (
+               select 1
+                 from mission_missions m
+                where m.sources ->> 0 = r.source
+                  and m.gate is not null
+                  and nullif(m.baseline, '') is not null
+                  and (
+                    m.state in ('open', 'active')
+                    or exists (
+                      select 1
+                        from mission_tasks k
+                        left join mission_residents res on res.agent_id = k.agent_id
+                       where k.mission_id = m.id
+                         and k.state not in ('cancelled', 'landed')
+                         and spawn_task_may_continue(k.state, m.state, true, res.state)
+                    )
+                  )
+                  and coalesce(spawn_commit_now(m.baseline), m.baseline)
+                      = coalesce(spawn_commit_now(r.main), r.main)
+           );
+    delete from mission_source_red_probes p
+     where exists (select 1 from mission_missions m
+                    where m.sources ->> 0 = p.source)
+       and not exists (select 1 from mission_source_reds r
+                        where r.source = p.source);
+end
+$cleanup_stale_source_reds$;
+
 -- Whether task `p_task` may move to `p_to` under the closure rule: its
 -- current state and `p_to` both hold. False for a task that does not exist.
 create or replace function spawn_task_may_move(p_task bigint, p_to text)
@@ -4457,6 +4513,19 @@ begin
            and jsonb_typeof(p_record -> 'without_baseline') = 'array'
            and id in (select m::bigint
                         from jsonb_array_elements_text(p_record -> 'without_baseline') m);
+        -- When a source's main moves to a new commit (`to`), any red-main
+        -- ledger entry recorded against an older main commit is stale and must
+        -- not pin `source_main_red` alerts or probe state after the move.
+        if nullif(p_record ->> 'to', '') is not null then
+            delete from mission_source_reds
+             where source = p_record ->> 'source'
+               and coalesce(spawn_commit_now(main), main)
+                   is distinct from coalesce(spawn_commit_now(p_record ->> 'to'), p_record ->> 'to');
+            delete from mission_source_red_probes p
+             where p.source = p_record ->> 'source'
+               and not exists (select 1 from mission_source_reds r
+                                where r.source = p.source);
+        end if;
     when 'source.held' then
         -- The owner holds landings on a source (spawn_source_hold): the
         -- source's active hold is this one. A hold on a source already held

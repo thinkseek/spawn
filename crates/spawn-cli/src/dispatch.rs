@@ -590,6 +590,10 @@ pub(crate) enum Why {
     /// command succeeds `reconcile_told_follow_ups` marks the row `told`.
     /// News, see [`Why::is_news`].
     FollowUp,
+    /// An open factory operational alert routed to the supervisor first
+    /// ([`digest::supervisor_operational_alerts`]): told once per newly fired
+    /// alert (`fired_event_id`), never lingering in `Plan::told`.
+    OperationalAlert,
 }
 
 impl Why {
@@ -625,6 +629,7 @@ impl Why {
                 | Self::ModelFinal
                 | Self::MainAdvanced
                 | Self::FollowUp
+                | Self::OperationalAlert
         )
     }
 }
@@ -1147,6 +1152,11 @@ fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
         Ok(rows) => host.extend(digest::main_advanced_news(&rows)),
         Err(spawn_core::port::StoreError::Rejected(_)) => {}
         Err(error) => return Err(format!("alert rows: {error}")),
+    }
+    match store.open_alert_rows_of(&digest::SUPERVISOR_FIRST_ALERT_KINDS) {
+        Ok(rows) => host.extend(digest::supervisor_operational_alerts(&rows, &host)),
+        Err(spawn_core::port::StoreError::Rejected(_)) => {}
+        Err(error) => return Err(format!("open operational alert rows: {error}")),
     }
     Ok(host)
 }

@@ -460,5 +460,11 @@ fn a_gate_configured_mission_fires_the_gate_wait_stall() {
         text.contains("no gate verdict has moved the task out of reported"),
         "{text}"
     );
+    assert!(
+        text.contains(
+            "check integrator and live gate state first; only if no gate is actively running"
+        ),
+        "{text}"
+    );
     assert!(!text.contains("silent retry loop"), "{text}");
 }

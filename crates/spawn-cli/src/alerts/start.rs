@@ -232,17 +232,20 @@ impl Monitor {
         self.seed_task_stall_since(store)?;
         let rows = store.alert_rows().map_err(|error| error.to_string())?;
         self.seed_rows(&rows["rows"]);
+        let pre_existing_halted = self.pre_existing_halted_missions();
         self.seed_stuck_ended(store)?;
         let replay = HistoryReplay {
             mirror_wm,
             snapshot: mirror_snapshot.as_deref(),
         };
         self.replay_history_with_page_size(store, &rows, &replay, now, lines, page_limit)?;
+        self.sync_mirror_unhalted(&mirror, &pre_existing_halted);
         let mut events = Vec::new();
         // An alert read back whose missions all closed while the loop was
         // down, or before it fired (an owner alert of before objective 056,
         // one per mission), names no open mission: it clears now.
         self.closed_defects(None, now, &mut events);
+        self.reconcile_mission_halted(now, &mut events);
         self.start_parked(&mirror, now, &mut events);
         let observations = store
             .alert_observations()

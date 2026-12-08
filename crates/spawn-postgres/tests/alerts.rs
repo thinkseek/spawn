@@ -14,7 +14,7 @@ use spawn_core::event::{EventKind, NewEvent, SessionSeq, Source};
 use spawn_core::id::{AgentId, SessionId};
 use spawn_core::observation::{Confidence, Observation, SemanticState};
 use spawn_core::port::EventLog;
-use spawn_postgres::{PostgresStore, role_url_with_passfile};
+use spawn_postgres::{PostgresStore, PushRequest, role_url_with_passfile};
 
 fn alert(client: &mut Client, key: &str) -> Value {
     client
@@ -1080,4 +1080,205 @@ fn alert_mirror_and_control_deliver_early_xid_for_update_writer_and_skip_folded(
         tail["records"].as_array().is_some_and(Vec::is_empty),
         "neither R nor S may replay past {next_wm}: {tail}"
     );
+}
+
+fn move_source_main(store: &PostgresStore, source: &str, from: &str, to: &str) -> i64 {
+    let req = store
+        .source_push_request(
+            source,
+            to,
+            &format!("refs/spawn-owner/{to}"),
+            &PushRequest::default(),
+        )
+        .expect("source_push_request");
+    store
+        .integrator_record(&json!({
+            "type": "source.moved",
+            "source": source,
+            "from": from,
+            "to": to,
+            "request": req,
+        }))
+        .expect("record source.moved")
+}
+
+#[test]
+fn alert_history_includes_source_moved_and_open_rows_filters_state() {
+    let (store, _schema) = store("alerts_hist_src_moved");
+    let source = "/data01/test-history-source-moved";
+    let main_from = "1".repeat(40);
+    let main_to = "2".repeat(40);
+
+    let mission = store
+        .mission_add("history moved", &json!([source]), "human")
+        .expect("add mission");
+    let halt_id = store
+        .integrator_record(&json!({
+            "type": "mission.halted",
+            "id": mission,
+            "reason": "main_moved",
+        }))
+        .expect("halt mission");
+    let moved_id = move_source_main(&store, source, &main_from, &main_to);
+
+    let page = store
+        .alert_history_page(0, 100, None, "0", 0)
+        .expect("alert_history_page");
+    let ids = payload_event_ids(&page);
+    assert!(
+        ids.contains(&halt_id),
+        "history includes mission.halted: {page}"
+    );
+    assert!(
+        ids.contains(&moved_id),
+        "history includes source.moved: {page}"
+    );
+
+    let open_key = "source_main_red:open";
+    let cleared_key = "source_main_red:cleared";
+    let other_key = "drill_failed:other";
+    store
+        .alert_record(&json!({
+            "type": "alert.fired", "key": open_key, "kind": "source_main_red",
+            "subject": source, "evidence": {"source": source, "main": main_to},
+            "text": "still red", "notice": false,
+        }))
+        .expect("fire open");
+    store
+        .alert_record(&json!({
+            "type": "alert.fired", "key": cleared_key, "kind": "source_main_red",
+            "subject": source, "evidence": {"source": source, "main": main_from},
+            "text": "was red", "notice": false,
+        }))
+        .expect("fire to clear");
+    store
+        .alert_record(&json!({
+            "type": "alert.cleared", "key": cleared_key, "kind": "source_main_red",
+            "subject": source, "evidence": {"red": false},
+        }))
+        .expect("clear");
+    store
+        .alert_record(&json!({
+            "type": "alert.fired", "key": other_key, "kind": "drill_failed",
+            "subject": "drill", "evidence": {}, "text": "drill failed", "notice": false,
+        }))
+        .expect("fire other");
+
+    let open_rows = store
+        .open_alert_rows_of(&["source_main_red", "host_fault_streak"])
+        .expect("open_alert_rows_of");
+    let keys: Vec<&str> = open_rows
+        .iter()
+        .filter_map(|row| row["key"].as_str())
+        .collect();
+    assert_eq!(keys, vec![open_key]);
+}
+
+fn seed_gated_red_source(
+    store: &PostgresStore,
+    source: &str,
+    main: &str,
+    worker: &str,
+    candidate: &str,
+) -> (i64, i64) {
+    let mission = store
+        .mission_add(&format!("mission {worker}"), &json!([source]), "human")
+        .expect("add mission");
+    store
+        .mission_configure(
+            mission,
+            Some(&format!("{source}/scenarios")),
+            "gate",
+            None,
+            None,
+        )
+        .expect("configure gate");
+    let task = store
+        .task_assign(mission, "ephemeral", worker, "brief", "default")
+        .expect("assign task");
+    move_source_main(store, source, &"0".repeat(40), main);
+    record_stale_red_with_probe(store, source, main, task, mission, candidate);
+    (mission, task)
+}
+
+fn record_stale_red_with_probe(
+    store: &PostgresStore,
+    source: &str,
+    main: &str,
+    task: i64,
+    mission: i64,
+    candidate: &str,
+) {
+    let failures = json!([{"test": "t::case", "message": "fail", "class": "Class::Work"}]);
+    store
+        .integrator_record(&json!({
+            "type": "source.main_red",
+            "source": source,
+            "main": main,
+            "scenario": "check-tests.sh",
+            "failures": failures,
+            "task": task,
+            "mission": mission,
+        }))
+        .expect("record source.main_red");
+    store
+        .integrator_record(&json!({
+            "type": "source.main_probe",
+            "source": source,
+            "main": main,
+            "scenario": "check-tests.sh",
+            "task": task,
+            "mission": mission,
+            "probe_ms": 3_600_000,
+            "candidate": candidate,
+        }))
+        .expect("record source.main_probe");
+}
+
+#[test]
+fn source_moved_and_idempotent_cleanup_remove_stale_source_reds() {
+    let (store, schema) = store("alerts_stale_reds_cleanup");
+    let mut client = admin(&schema);
+    let source_a = "/data01/stale-red-a";
+    let source_b = "/data01/stale-red-b";
+    let old_main = "a".repeat(40);
+    let new_main = "b".repeat(40);
+    let other_main = "c".repeat(40);
+
+    let (m_a, t_a) = seed_gated_red_source(&store, source_a, &old_main, "w_a", &"d".repeat(40));
+    let (_m_b, _t_b) = seed_gated_red_source(&store, source_b, &other_main, "w_b", &"f".repeat(40));
+
+    // Moving source_a to new_main deletes source_a's stale old_main red & probe, leaving source_b intact.
+    move_source_main(&store, source_a, &old_main, &new_main);
+
+    let reds = store.alert_source_reds().expect("reds after move")["reds"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(reds.len(), 1, "only source_b stays red: {reds:?}");
+    assert_eq!(reds[0]["source"], source_b);
+    let probe_count = |client: &mut Client, source: &str| -> i64 {
+        client
+            .query_one(
+                "select count(*) from mission_source_red_probes where source = $1",
+                &[&source],
+            )
+            .expect("probe count")
+            .get(0)
+    };
+    assert_eq!(probe_count(&mut client, source_a), 0);
+
+    // Simulate a pre-fix stale row on source_a (baseline = new_main, ledger = old_main)
+    // alongside source_b's matching red row, then verify repeated migrate() cleanup is idempotent.
+    record_stale_red_with_probe(&store, source_a, &old_main, t_a, m_a, &"e".repeat(40));
+    store.migrate().expect("first idempotent re-migrate");
+    store.migrate().expect("second idempotent re-migrate");
+
+    let after_migrate = store.alert_source_reds().expect("reds after migrate")["reds"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(after_migrate.len(), 1, "{after_migrate:?}");
+    assert_eq!(after_migrate[0]["source"], source_b);
+    assert_eq!(probe_count(&mut client, source_a), 0);
 }

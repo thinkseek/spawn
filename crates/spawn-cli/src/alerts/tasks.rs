@@ -515,6 +515,14 @@ impl Monitor {
         }
         let waited_ms = now.saturating_sub(since);
         let command = restart_command(id);
+        let action_hint = if watch.requires_gate {
+            format!(
+                "check integrator and live gate state first; only if no gate is actively running, \
+                 `{command}` gives it a fresh execution"
+            )
+        } else {
+            format!("`{command}` gives it a fresh execution")
+        };
         out.push(Event::Fire {
             key,
             kind,
@@ -535,8 +543,7 @@ impl Monitor {
             // about the cause (e.g. a judging-slot loop) is made here; the
             // integrator's own bounded-repeat records carry that diagnosis.
             text: format!(
-                "task #{id} has been in `{state}` for {} s (threshold {} s): {}; \
-                 `{command}` gives it a fresh execution",
+                "task #{id} has been in `{state}` for {} s (threshold {} s): {}; {action_hint}",
                 waited_ms / 1000,
                 threshold / 1000,
                 watch.stalled_what,
