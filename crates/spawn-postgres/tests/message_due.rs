@@ -397,3 +397,62 @@ fn same_millisecond_transcript_events_use_event_id_order_and_the_partial_index()
 
     assert_claude_plan(&mut client, sent, at);
 }
+
+/// P5: an input the Bridge cancelled untyped (a `continue` nudge superseded
+/// by the worker's progress, say) is tracked (`succeeded` is null), yet it
+/// is never typed: on a long-lived session whose execution never ends it
+/// reads `ended`, so its alert never fires, and an open one is read again by
+/// the incremental step (its `command.finished`) and clears. An untyped
+/// input still waiting is not ended, and a typed one keeps its execution's.
+#[test]
+fn a_cancelled_untyped_input_on_a_live_session_has_ended() {
+    let (store, schema): (PostgresStore, _) = store("due_cancelled_untyped");
+    let mut client = admin(&schema);
+    event(
+        &mut client,
+        "bridge",
+        Some("exec_1:started"),
+        "execution.started",
+        &json!({"engine": "claude", "workspace": "ws_1", "command_id": 1}),
+        s(0),
+    );
+    marker_seen(&mut client, s(1));
+    let waiting = input(&mut client, "bb-waiting", s(20), None);
+    let cancelled = input(&mut client, "bb-cancelled", s(20), None);
+    let typed_one = input(&mut client, "bb-typed", s(20), Some(s(21)));
+    typed(&mut client, typed_one, s(21));
+    let done: String = client
+        .query_one(
+            "select spawn_cancel($1, null, 'superseded by worker progress')",
+            &[&cancelled],
+        )
+        .expect("the cancel")
+        .get(0);
+    assert_eq!(done, "done");
+    let at = s(500);
+    let read = message(&mut client, cancelled, at);
+    assert_eq!(
+        (
+            &read["tracked"],
+            &read["typed"],
+            &read["ended"],
+            &read["not_taken"]
+        ),
+        (&json!(true), &json!(false), &json!(true), &json!(true)),
+        "{read}"
+    );
+    assert_eq!(message(&mut client, waiting, at)["ended"], false);
+    assert_eq!(message(&mut client, typed_one, at)["ended"], false);
+
+    let now = store.now_ms().expect("the clock");
+    let reading = store
+        .alert_messages_since(BOUND, i64::MAX, &[], &[cancelled], now - 60_000)
+        .expect("the incremental reading");
+    let row = reading["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["command_id"] == json!(cancelled))
+        .unwrap_or_else(|| panic!("its open alert is read again: {reading}"));
+    assert_eq!(row["ended"], true, "{row}");
+}

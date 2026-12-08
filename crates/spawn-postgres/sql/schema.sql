@@ -15442,8 +15442,9 @@ $$;
 --   being due: that is the stuck agent's alert, not this one.
 -- - `typed`: whether the Bridge recorded it typed; `ended`: the session ended
 --   with it (what the alert clears on): the execution it was typed into, or
---   its own start's, ended; or, never typed or started, it finished while no
---   execution that is still live ran.
+--   its own start's, ended; or, never typed or started, it was cancelled
+--   (its `succeeded` is null, so it is tracked, yet it is never typed), or
+--   it finished while no execution that is still live ran.
 -- - `later_taken` and `later_taken_at_ms` (objective 138): for a tracked
 --   message typed and not taken, the first `message.taken` (by event id) of
 --   its session naming a later command (a greater id), its command and
@@ -15585,9 +15586,12 @@ begin
                               and x.source = 'bridge' and x.execution_id = s.execution_id)
          order by s.id desc limit 1;
         -- An unfinished one has not ended: the Bridge finishes it, and a
-        -- start or resume before it may give it an execution yet.
-        v_ended := p_state in ('finished', 'failed', 'cancelled')
-                   and (v_live_since is null or v_live_since > coalesce(p_finished, p_now));
+        -- start or resume before it may give it an execution yet. A
+        -- cancelled one is never typed into any execution: nothing is left
+        -- for a long-lived session to take.
+        v_ended := p_state = 'cancelled'
+                   or (p_state in ('finished', 'failed')
+                       and (v_live_since is null or v_live_since > coalesce(p_finished, p_now)));
     end if;
     -- Its answer (objective 046): the agent's ack, or the report of the
     -- task it delivered, recorded once (`message.acted`, keyed
