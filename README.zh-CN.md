@@ -24,7 +24,6 @@ Spawn 在隔离的 D6 工作区中运行编码 agent，并将每条 transcript�
 | [`thinkseek/spawn-node`](https://github.com/thinkseek/spawn-node) | Go `spawn-node`：工作节点守护进程，以及不接触数据库的 edge、节点网关、出站前端，经本地 socket 连接 `spawn serve --ipc` |
 | [`thinkseek/spawn-android`](https://github.com/thinkseek/spawn-android) | 看板 API 的 Android 客户端：简报、Feature Map、节点、只读 agent 视图 |
 | [`thinkseek/spawn-gate`](https://github.com/thinkseek/spawn-gate) [`v0.1.1`](https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.1) | 独立门禁与静态分析工具：`spawn-gate` 与 `spawn-check`，由提交 `a7ed7202c44538d7b07eef2c6751f139f8ea12c4` 编译为 Linux x86_64 与 aarch64 静态 musl 二进制 |
-| [`thinkseek/spawn-dsl`](https://github.com/thinkseek/spawn-dsl) [`v0.1.1`](https://github.com/thinkseek/spawn-dsl/releases/tag/v0.1.1) | 独立 DSL 发布，提供 Linux x86_64 与 aarch64 静态 musl 二进制 |
 
 上述独立仓库与本工作区之间没有任何 Cargo path/git 依赖或 submodule 耦合。`scripts/rsi/gate-fetch.sh spawn-gate`（或 `spawn-check`）依据 [`deploy/gate/pin-manifest.json`](./deploy/gate/pin-manifest.json) 解析宿主机二进制：严格校验精确字节数与 SHA-256，已校验缓存可离线复用，下载产物以非符号链接 `0755` 原子安装。
 
@@ -150,7 +149,7 @@ spawn features check --deps enforce
 python3 -I scripts/check-docs.py  # 文档链接、锚点、中英文一致、校验和与注册表门禁
 ```
 
-落地门禁对一棵树跑全部检查：`scripts/rsi/gate.sh $PWD/.git HEAD HEAD $PWD/rsi/scenarios`（构建、clippy、测试、`scripts/e2e.sh`、黑盒场景、web 构建）；[`scripts/rsi/layer2-e2e/`](./scripts/rsi/layer2-e2e/README.md) 运行 Layer-2 端到端验收套件。
+落地门禁对一棵树跑全部检查：`scripts/rsi/gate.sh $PWD/.git HEAD HEAD $PWD/rsi/scenarios`（构建、clippy、测试、`scripts/e2e.sh`、黑盒场景、web 构建）。
 
 ## 文档
 
@@ -170,22 +169,18 @@ python3 -I scripts/check-docs.py  # 文档链接、锚点、中英文一致、�
 
 ## 文档索引
 
-上表收录核心契约文档；本索引补充 Web 控制台与视图层、存储与基准、observe3 在场、加密端到端通道以及 Feature Map 的专题指南。所有链接均为相对链接，两个语言版本的链接集合完全一致。
+上表收录核心契约文档；本索引补充 Web 控制台与视图层、存储与基准、加密端到端通道以及 Feature Map 的专题指南。所有链接均为相对链接，两个语言版本的链接集合完全一致。
 
 | 文档 | 内容 |
 | --- | --- |
 | [docs/ui-blueprint.md](./docs/ui-blueprint.md) | Web 控制台蓝图：信息架构、每个 UI 变更都要对照的四层约定，以及九个无头 Chromium 浏览器旅程（`J-UI-01`–`J-UI-09`） |
 | [docs/view-architecture.md](./docs/view-architecture.md) | 视图层（读模型）设计（中文）：SQL 读视图的 L0–L4 分层、粒度、主键、排序键与新鲜度 |
-| [docs/storage-benchmark.md](./docs/storage-benchmark.md) | 存储基准：端到端 checkpoint/CAS 主机适配器演练，以及大规模真实 agent 舰队黄金基准 |
 | [docs/recoverable-storage-keys.md](./docs/recoverable-storage-keys.md) | `fm-cas/v1` 可恢复内容寻址存储与确定性键规范，经 `spawn backup cas` 暴露 |
 | [docs/always-on-benchmark.md](./docs/always-on-benchmark.md) | Always-On 生产基准套件与 Go/No-Go 记分卡：在 1 CPU / 1 GiB / PostgreSQL 16 的受限包络下运行 |
-| [docs/observe3-agent-presence.md](./docs/observe3-agent-presence.md) | observe3 agent 在场导出器：从本地页面服务生成脱敏的舰队在场文档，供只读查看器使用 |
-| [docs/observe3-presence-upload.md](./docs/observe3-presence-upload.md) | observe3 在场上报：仅出站 HTTPS 投递在场文档，默认关闭并带严格的配置与令牌门槛 |
 | [docs/spawn-e2e-v2.md](./docs/spawn-e2e-v2.md) | `spawn-e2e-v2` 端到端加密浏览器/节点通道与 PKCS#8 Ed25519 密钥格式矩阵（Phase 0 冻结契约） |
 | [docs/feature-map-mindmap.md](./docs/feature-map-mindmap.md) | Feature Map 思维导图：交互式能力图谱、纯图/布局引擎与 React 画布分层 |
 | [docs/feature-map/coverage-spec.md](./docs/feature-map/coverage-spec.md) | Feature 注册表覆盖率规范：野文件统计、兄弟注册表对齐与发布三元组绑定 |
 | [deploy/backup/README.md](./deploy/backup/README.md) | 离机 PostgreSQL 备份、加密归档包、Cloudflare R2 对象锁与恢复演练 |
-| [scripts/rsi/layer2-e2e/README.md](./scripts/rsi/layer2-e2e/README.md) | Layer-2 端到端验收测试套、遥测契约与五重门禁判定口径 |
 
 ## 许可证
 

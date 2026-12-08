@@ -354,7 +354,7 @@ Herdr（唯一终端后端，PR #150 已彻底移除 `tmux` 并显式拒绝 `SPA
 | 步骤 | 命令 |
 | --- | --- |
 | 唯一门禁 | `scripts/rsi/gate.sh <repo> <base> <candidate> rsi/scenarios`：`rsi/scenarios/build` 构建，`check-clippy`、`check-tests`（需 `SPAWN_TEST_DATABASE_URL`）、`check-e2e`、`check-blackbox`、`check-web` 逐个必过 |
-| 端到端 | `scripts/e2e.sh`（真 PG、真 git、嵌入式 `herdr-core` 与脚本化引擎）；[`scripts/rsi/layer2-e2e/`](../scripts/rsi/layer2-e2e/README.md)（Layer-2 五重门禁验收测试套） |
+| 端到端 | `scripts/e2e.sh`（真 PG、真 git、嵌入式 `herdr-core` 与脚本化引擎） |
 | 黑盒 | `scripts/blackbox/run-scenarios.sh`：CLI 契约、工作区导出（不含 `.git`）、提示落屏、视图与授权；`python3 -I scripts/check-docs.py`（文档一致性与注册表门禁）；`module_boundary_guard`（`spawn-cli` 层隔离与纯核 DAG 静态检查） |
 
 缺少 `SPAWN_TEST_DATABASE_URL` 时 PG 测试显式 panic，不静默跳过。
