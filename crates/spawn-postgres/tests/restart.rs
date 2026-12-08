@@ -11,13 +11,18 @@
 //! A real database is required (`SPAWN_TEST_DATABASE_URL`); every case runs
 //! in a schema of its own.
 
+use std::collections::BTreeMap;
+
 use postgres::Client;
 use postgres::error::SqlState;
 use serde_json::{Value, json};
 use spawn_core::event::{ArtifactRef, CheckpointReason, EventKind, NewEvent, Source};
 use spawn_core::id::{AgentId, BranchName, CommitId, IdempotencyKey, SessionId};
 use spawn_core::port::EventLog;
-use spawn_postgres::{HumanTask, MoveRefusal, PostgresStore, role_url_with_passfile};
+use spawn_postgres::{
+    DeliveryFence, HumanTask, MoveRefusal, PostgresStore, RemoteJobKind, RemoteJobSpec,
+    role_url_with_passfile,
+};
 
 mod common;
 use common::{admin, schema_url, store};
@@ -497,4 +502,124 @@ fn an_interruption_may_be_restarted_or_reassigned() {
         "cause": "moved", "evidence": {}, "path": "final", "attempt": 1,
     })));
     assert!(error.contains("not an interruption cause"), "{error}");
+}
+
+fn deliver_remote_restart_task(
+    store: &spawn_postgres::PostgresStore,
+    mission: i64,
+    label: &str,
+    job_id: &str,
+) -> i64 {
+    let base = "c".repeat(40);
+    let task = store
+        .task_assign(mission, "ephemeral", label, "Do it.", "default")
+        .expect("assign");
+    let agent = format!("agent_worker_{label}_{task}");
+    let session = format!("session_worker_{label}_{task}");
+    let spec = RemoteJobSpec {
+        job_id: job_id.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: Some(mission),
+        task_id: Some(task),
+        spec: json!({"timeout_s": 3600, "inputs": {"engine": "claude",
+                     "terminal": job_id, "workspace": {"repo": "spawn", "base": &base},
+                     "prompt_mode": "oneshot", "initial_prompt": "Do it."},
+                     "artifact_urls": [{"role": "baseline_bundle",
+                     "url": format!("/node/v1/artifacts/sha256:{}", "a".repeat(64)),
+                     "digest": format!("sha256:{}", "a".repeat(64)), "size": 4096}]}),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            ("agent_claude".to_string(), 1),
+            ("tmpfs_mb".to_string(), 32_768),
+        ]),
+        base_commit: Some(base),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: None,
+    };
+    assert!(
+        store
+            .task_delivered_remote(
+                task,
+                &DeliveryFence {
+                    revisions: 0,
+                    agent_id: &agent,
+                    session_id: &session
+                },
+                &spec
+            )
+            .expect("delivered")
+    );
+    task
+}
+
+#[test]
+fn remote_restart_accepts_non_running_agent_jobs_and_refuses_active_or_locked() {
+    let (store, schema) = store("restart_remote_states");
+    let mut client = admin(&schema);
+    let mission = store
+        .mission_add("Remote", &json!([]), "human")
+        .expect("add");
+
+    for (idx, state) in ["completed", "cancelled", "fallback_local", "dead_letter"]
+        .iter()
+        .enumerate()
+    {
+        let job_id = format!("agent-restart-ok-{idx}");
+        let task = deliver_remote_restart_task(&store, mission, &format!("ok{idx}"), &job_id);
+        client
+            .execute(
+                "update spawn_remote_jobs set state = $1 where job_id = $2",
+                &[state, &job_id],
+            )
+            .expect("set state");
+        let answer = store
+            .task_restart(task, Some("remote recovery"))
+            .unwrap_or_else(|e| panic!("{state} should restart: {e}"));
+        assert_eq!(answer["redispatch"], true, "{state}");
+        assert_eq!(answer["old_remote_job"], job_id);
+        assert_eq!(task_row(&mut client, task)["state"], "assigned");
+    }
+
+    for (idx, state) in ["queued", "leased", "result_pending"].iter().enumerate() {
+        let job_id = format!("agent-restart-no-{idx}");
+        let task = deliver_remote_restart_task(&store, mission, &format!("no{idx}"), &job_id);
+        client
+            .execute(
+                "update spawn_remote_jobs \
+                 set state = $1, \
+                     node_id = case when $1 in ('leased', 'result_pending') then 'node-a' end, \
+                     lease_expires_ms = case when $1 in ('leased', 'result_pending') then 9999999999999 end \
+                 where job_id = $2",
+                &[state, &job_id],
+            )
+            .expect("set state");
+        let err = refusal(store.task_restart(task, Some("too early")));
+        assert!(
+            err.contains("cannot be restarted locally"),
+            "{state}: {err}"
+        );
+    }
+
+    let locked_job = "agent-restart-locked";
+    let locked_task = deliver_remote_restart_task(&store, mission, "locked", locked_job);
+    client
+        .execute(
+            "update spawn_remote_jobs set state = 'completed' where job_id = $1",
+            &[&locked_job],
+        )
+        .expect("set completed");
+    client
+        .execute(
+            "insert into spawn_remote_return_locks \
+             (task_id, job_id, lease_epoch, head, reserved_at_ms, writer_id, fence_token, deadline_ms) \
+             values ($1, $2, 1, $3, 1, 'w', 'f', 9999999999999)",
+            &[&locked_task, &locked_job, &"d".repeat(40)],
+        )
+        .expect("lock");
+    let err = refusal(store.task_restart(locked_task, None));
+    assert!(err.contains("reserved return publication"), "{err}");
 }

@@ -116,6 +116,10 @@ const ALERT_TITLES: Record<string, string> = {
   server_error: "A server error was recorded",
   source_main_red: "A source main is red on a gate scenario",
   host_fault_streak: "A mission keeps getting host-fault verdicts",
+  remote_agent_dead_letter: "A remote agent job is dead-lettered",
+  remote_agent_unreported: "A remote agent's report was refused",
+  remote_queue_admission_blocked: "A queued remote agent job cannot be admitted",
+  rewrite_refused: "A history rewrite was refused",
 };
 
 const ALERT_TITLES_ZH: Record<string, string> = {
@@ -143,6 +147,10 @@ const ALERT_TITLES_ZH: Record<string, string> = {
   server_error: "已记录服务器错误",
   source_main_red: "源码 main 在门禁场景上为红",
   host_fault_streak: "任务线连续收到宿主故障裁决",
+  remote_agent_dead_letter: "远端代理作业进入死信",
+  remote_agent_unreported: "远端代理提交被拒绝",
+  remote_queue_admission_blocked: "远端代理排队受阻",
+  rewrite_refused: "历史改写被拒绝",
 };
 
 /** A message not taken whose evidence says Spawn has read no line of the

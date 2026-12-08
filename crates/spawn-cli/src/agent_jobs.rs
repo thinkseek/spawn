@@ -63,7 +63,8 @@ use spawn_core::node_proto::result::{
 use spawn_core::port::StoreError;
 use spawn_postgres::{
     DeliveryFence, FaultNext, HeldContract, NodeReturn, PostgresStore, Publication,
-    RemoteAgentCompleted, RemoteJobKind, RemoteJobSpec, Reservation, ReturnState, ReturnWriter,
+    RemoteAgentCompleted, RemoteJobKind, RemoteJobSpec, RemoteReportRefusedOutcome, Reservation,
+    ReturnState, ReturnWriter,
 };
 
 use crate::Flags;
@@ -83,6 +84,33 @@ const MAX_TIMEOUT: Duration = Duration::from_hours(24);
 /// The largest inline prompt (brief and footer): a grant is capped at 8 KiB
 /// and carries the rest of the job beside it.
 pub(crate) const MAX_PROMPT_BYTES: usize = 6 * 1024;
+
+/// Default cap on a remote task's automatic revision rounds (the initial
+/// delivery is not a revision). Shared by automatic re-dispatch and
+/// unattended report-refusal auto-bounce.
+pub(crate) const MAX_AUTO_REMOTE_REVISIONS: i32 = 6;
+
+/// Environment variable overriding [`MAX_AUTO_REMOTE_REVISIONS`].
+pub(crate) const MAX_REVISIONS_ENV: &str = "SPAWN_REMOTE_AGENT_MAX_REVISIONS";
+
+/// Parse the automatic remote revision cap from an environment value,
+/// falling back to [`MAX_AUTO_REMOTE_REVISIONS`] when unset, invalid, or
+/// negative. Zero disables automatic revision rounds.
+pub(crate) fn parse_max_auto_remote_revisions(raw: Option<&str>) -> i32 {
+    raw.and_then(|value| value.trim().parse::<i32>().ok())
+        .filter(|value| *value >= 0)
+        .unwrap_or(MAX_AUTO_REMOTE_REVISIONS)
+}
+
+/// Read the automatic remote revision cap using `lookup`.
+pub(crate) fn max_auto_remote_revisions_from(lookup: &impl Fn(&str) -> Option<String>) -> i32 {
+    parse_max_auto_remote_revisions(lookup(MAX_REVISIONS_ENV).as_deref())
+}
+
+/// Read the automatic remote revision cap from the deployment environment.
+pub(crate) fn max_auto_remote_revisions() -> i32 {
+    max_auto_remote_revisions_from(&crate::config::env_value)
+}
 
 /// What an unattended agent takes of a node's L0, in MiB (32 GiB).
 pub(crate) const UNATTENDED_TMPFS_MB: i64 = 32_768;
@@ -1067,10 +1095,25 @@ pub(crate) fn ending(meta: &ResultMeta) -> Result<&AgentReturn, Failure> {
                 Failure::node("wrapper_error", format!("the node's wrapper: {wrapper}"))
             }
         },
-        Ok(RunOutcome::Signalled(_) | RunOutcome::Exited { .. }) => match &meta.agent_return {
-            Some(returned) => return Ok(returned),
-            None => Failure::node("no_agent_return", "the result names no agent_return"),
-        },
+        Ok(outcome @ (RunOutcome::Signalled(_) | RunOutcome::Exited { .. })) => {
+            match &meta.agent_return {
+                Some(returned) => {
+                    let zero_work = returned.head == returned.base && returned.bundle_bytes == 0;
+                    match outcome {
+                        RunOutcome::Exited { code, .. } if code != 0 && zero_work => Failure::node(
+                            "agent_failed_no_work",
+                            format!("the agent exited with code {code} and produced no commits"),
+                        ),
+                        RunOutcome::Signalled(signal) if zero_work => Failure::node(
+                            "agent_failed_no_work",
+                            format!("the agent died of signal {signal:?} and produced no commits"),
+                        ),
+                        _ => return Ok(returned),
+                    }
+                }
+                None => Failure::node("no_agent_return", "the result names no agent_return"),
+            }
+        }
     };
     Err(failure)
 }
@@ -1598,18 +1641,41 @@ fn report(
             valid(store, results, job, Collected::Unclaimed(why))
         }
         // Refused for good (the task's rules, never the ledger's trouble):
-        // a person is told once, then the run is valid, its work kept on
-        // the agent's branch; never tried again on every pass. An alert
-        // not written yet leaves the run for the next pass, which writes
-        // it before the result goes.
+        // unattended tasks below the automatic revision cap bounce back to
+        // `revise` with the refusal note so `remote_redispatch` retries
+        // without firing a dead-end alert. Terminal/non-current tasks emit no
+        // alert either. Attended tasks or cap-exhausted tasks fire
+        // `remote_agent_unreported` once with an actionable restart command.
         Err(error) if refused_for_good(&error) => {
             let why = format!(
                 "task {task} refused the report ({error}); the work is on the agent's branch at \
                  {head}"
             );
-            match alert_unreported(store, &job.job_id, task, &why) {
-                Ok(()) => valid(store, results, job, Collected::Unclaimed(why)),
-                Err(alert) => Collected::Later(format!("{why}; its alert: {alert}")),
+            let max_revisions = max_auto_remote_revisions();
+            match store.task_remote_report_refused(task, &job.job_id, &why, max_revisions) {
+                Ok(RemoteReportRefusedOutcome::Bounced { revisions }) => {
+                    println!(
+                        "spawn: task #{task}: remote agent job {} report refused ({error}); \
+                         auto-bounced to revise (revision {revisions}/{max_revisions})",
+                        job.job_id
+                    );
+                    valid(store, results, job, Collected::Unclaimed(why))
+                }
+                Ok(
+                    RemoteReportRefusedOutcome::Terminal { .. }
+                    | RemoteReportRefusedOutcome::NotCurrent { .. },
+                ) => valid(store, results, job, Collected::Unclaimed(why)),
+                Ok(
+                    RemoteReportRefusedOutcome::Attended { .. }
+                    | RemoteReportRefusedOutcome::CapExhausted { .. }
+                    | RemoteReportRefusedOutcome::CannotRevise { .. },
+                ) => match alert_unreported(store, &job.job_id, task, &why) {
+                    Ok(()) => valid(store, results, job, Collected::Unclaimed(why)),
+                    Err(alert) => Collected::Later(format!("{why}; its alert: {alert}")),
+                },
+                Err(bounce_error) => Collected::Later(format!(
+                    "{why}; auto-revise transition failed: {bounce_error}"
+                )),
             }
         }
         Err(error) => Collected::Later(format!("report task {task}: {error}")),
@@ -1641,7 +1707,12 @@ fn alert_unreported(
     let record = json!({
         "type": "alert.fired", "key": key, "kind": "remote_agent_unreported",
         "subject": format!("task #{task}"),
-        "evidence": {"job_id": job_id, "task": task, "reason": why},
+        "evidence": {
+            "job_id": job_id,
+            "task": task,
+            "reason": why,
+            "command": format!("spawn task restart --id {task} --reason 'remote report refused'"),
+        },
         "text": format!(
             "task #{task}: its remote agent job {job_id} returned work the task did not take \
              ({why}): a person decides what the task gets next"
@@ -3104,10 +3175,19 @@ pub(crate) fn alert_dead_letter(store: &PostgresStore, job_id: &str, task: Optio
         Some(task) => format!("task #{task}"),
         None => format!("remote job {job_id}"),
     };
+    let mut evidence = json!({"job_id": job_id, "task": task, "reason": why});
+    if let (Some(task), Some(object)) = (task, evidence.as_object_mut()) {
+        object.insert(
+            "command".to_string(),
+            json!(format!(
+                "spawn task restart --id {task} --reason 'remote agent dead-lettered'"
+            )),
+        );
+    }
     let record = json!({
         "type": "alert.fired", "key": key, "kind": "remote_agent_dead_letter",
         "subject": subject,
-        "evidence": {"job_id": job_id, "task": task, "reason": why},
+        "evidence": evidence,
         "text": format!(
             "{subject}: its remote agent job {job_id} is dead-lettered ({why}); this host never \
              runs it instead: a person decides what the task gets next"
@@ -3153,10 +3233,13 @@ pub(crate) fn reconcile_dead_letter_alerts(store: &PostgresStore) -> usize {
     for alert in stale {
         let mut evidence = alert.evidence.clone();
         if let Some(object) = evidence.as_object_mut() {
-            object.insert(
-                "reconcile_reason".to_string(),
-                json!("task terminal or canonical remote job superseded"),
-            );
+            let reason = match alert.kind.as_str() {
+                "remote_queue_admission_blocked" => {
+                    "queue admission blocker cleared, job progressed, or task superseded"
+                }
+                _ => "task terminal, no longer delivered, or canonical remote job superseded",
+            };
+            object.insert("reconcile_reason".to_string(), json!(reason));
         }
         let record = json!({
             "type": "alert.cleared",
@@ -3169,8 +3252,8 @@ pub(crate) fn reconcile_dead_letter_alerts(store: &PostgresStore) -> usize {
             Ok(_) => {
                 cleared += 1;
                 println!(
-                    "spawn: cleared stale dead-letter alert {} ({})",
-                    alert.key, alert.subject
+                    "spawn: cleared stale {} alert {} ({})",
+                    alert.kind, alert.key, alert.subject
                 );
             }
             Err(error)

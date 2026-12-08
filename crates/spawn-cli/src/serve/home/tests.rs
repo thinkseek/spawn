@@ -1111,9 +1111,22 @@ fn the_alert_placement_lists_are_consistent() {
             "{critical} cannot be both always-action and noisy"
         );
     }
-    assert_eq!(super::actions::ALL_ALERT_KINDS.len(), 40);
+    assert_eq!(super::actions::ALL_ALERT_KINDS.len(), 44);
     assert_eq!(super::actions::CRITICAL_ALERT_KINDS.len(), 17);
     assert_eq!(super::actions::NOISY_ALERT_KINDS.len(), 7);
+    for kind in [
+        "remote_agent_dead_letter",
+        "remote_agent_unreported",
+        "remote_queue_admission_blocked",
+        "rewrite_refused",
+    ] {
+        assert!(super::actions::ALL_ALERT_KINDS.contains(&kind), "{kind}");
+        assert!(
+            !super::actions::CRITICAL_ALERT_KINDS.contains(&kind),
+            "{kind}"
+        );
+        assert!(!super::actions::NOISY_ALERT_KINDS.contains(&kind), "{kind}");
+    }
     // The red-main blind-spot closure (2026-12-04) places both new kinds
     // always-on Home: a red source main and its host-fault streak are
     // owner-actionable factory stalls, not log-only noise.
@@ -1625,6 +1638,7 @@ fn task_stall_escalation_for_terminal_task_with_gone_worker_is_folded_out() {
 
 #[test]
 fn task_scoped_alert_resolves_worker_from_board_but_keeps_its_command_capability() {
+    let rows = vec![row("session_w2", "agent_w2", "worker", &working())];
     let board = json!({
         "missions": [{
             "id": 4, "mission_name": "RSI", "state": "active", "halted": null,
@@ -1644,7 +1658,7 @@ fn task_scoped_alert_resolves_worker_from_board_but_keeps_its_command_capability
                       "command": "spawn task restart --id 22"}},
     ]);
     let summary = super::actions::action_required(&super::actions::Sources {
-        rows: &[],
+        rows: &rows,
         attention: None,
         board: Some(&board),
         alerts: Some(&alerts),
@@ -1667,6 +1681,12 @@ fn task_scoped_alert_resolves_worker_from_board_but_keeps_its_command_capability
 
 #[test]
 fn task_scoped_alert_without_evidence_task_parses_the_subject() {
+    let rows = vec![row(
+        "session_resident_acme_core",
+        "agent_resident_acme_core",
+        "resident",
+        &working(),
+    )];
     let board = json!({
         "missions": [{
             "id": 7, "mission_name": "Supply", "state": "active", "halted": null,
@@ -1684,7 +1704,7 @@ fn task_scoped_alert_without_evidence_task_parses_the_subject() {
          "evidence": {"command": "spawn task restart --id 31"}},
     ]);
     let summary = super::actions::action_required(&super::actions::Sources {
-        rows: &[],
+        rows: &rows,
         attention: None,
         board: Some(&board),
         alerts: Some(&alerts),
@@ -1700,4 +1720,95 @@ fn task_scoped_alert_without_evidence_task_parses_the_subject() {
         summary.items[0].agent_id.as_deref(),
         Some("agent_resident_acme_core")
     );
+}
+
+#[test]
+fn task_scoped_alert_omits_ghost_agent_links_when_session_is_absent_or_ended() {
+    let ended = json!({"kind": "ended", "at_ms": NOW, "end": {"how": "exited"}});
+    let rows = vec![row("session_ended", "agent_ended", "worker", &ended)];
+    let board = json!({
+        "missions": [{
+            "id": 7, "mission_name": "Supply", "state": "active", "halted": null,
+            "tasks": [
+                {"id": 41, "state": "delivered", "session_id": "session_remote_only", "agent_id": "agent_remote"},
+                {"id": 42, "state": "delivered", "session_id": "session_ended", "agent_id": "agent_ended"},
+            ],
+        }],
+        "residents": [], "holds": [],
+    });
+    let alerts = json!([
+        {"key": "remote_agent_dead:j1", "kind": "remote_agent_dead_letter",
+         "subject": "task #41", "state": "open", "text": "dead", "fired_at_ms": NOW - 60_000,
+         "evidence": {"task": 41, "command": "spawn task restart --id 41"}},
+        {"key": "remote_agent_unreported:j2", "kind": "remote_agent_unreported",
+         "subject": "task #42", "state": "open", "text": "refused", "fired_at_ms": NOW - 50_000,
+         "evidence": {"task": 42, "command": "spawn task restart --id 42"}},
+    ]);
+    let summary = super::actions::action_required(&super::actions::Sources {
+        rows: &rows,
+        attention: None,
+        board: Some(&board),
+        alerts: Some(&alerts),
+        approvals: None,
+        now: NOW,
+    });
+    assert_eq!(summary.items.len(), 2);
+    for item in &summary.items {
+        assert_eq!(item.session_id, None, "no ghost agent link: {item:?}");
+        assert_eq!(item.agent_id, None, "no ghost agent id: {item:?}");
+        assert!(matches!(item.capability, ActionCapability::ReadOnly { .. }));
+    }
+}
+
+#[test]
+fn remote_and_terminal_task_alerts_filter_moot_and_commandless_items() {
+    let board = json!({
+        "missions": [{
+            "id": 9, "mission_name": "Remote", "state": "active", "halted": null,
+            "tasks": [
+                {"id": 51, "state": "cancelled"},
+                {"id": 52, "state": "accepted"},
+                {"id": 53, "state": "landed"},
+                {"id": 54, "state": "revise"},
+                {"id": 55, "state": "reported"},
+                {"id": 56, "state": "delivered"},
+            ],
+        }],
+        "residents": [], "holds": [],
+    });
+    let alerts = json!([
+        {"key": "task_stalled:51", "kind": "task_stalled", "subject": "task #51", "state": "open",
+         "text": "cancelled", "fired_at_ms": NOW - 10_000, "evidence": {"task": 51}},
+        {"key": "task_stalled:52", "kind": "task_stalled", "subject": "task #52", "state": "open",
+         "text": "accepted", "fired_at_ms": NOW - 9_000, "evidence": {"task": 52}},
+        {"key": "task_stalled:53", "kind": "task_stalled", "subject": "task #53", "state": "open",
+         "text": "landed", "fired_at_ms": NOW - 8_000, "evidence": {"task": 53}},
+        {"key": "remote_agent_unreported:j54", "kind": "remote_agent_unreported", "subject": "task #54",
+         "state": "open", "text": "bounced", "fired_at_ms": NOW - 7_000,
+         "evidence": {"task": 54, "command": "spawn task restart --id 54"}},
+        {"key": "remote_agent_dead:j55", "kind": "remote_agent_dead_letter", "subject": "task #55",
+         "state": "open", "text": "reported", "fired_at_ms": NOW - 6_000,
+         "evidence": {"task": 55, "command": "spawn task restart --id 55"}},
+        {"key": "remote_agent_dead:j56_nocmd", "kind": "remote_agent_dead_letter", "subject": "task #56",
+         "state": "open", "text": "legacy", "fired_at_ms": NOW - 5_000, "evidence": {"task": 56}},
+        {"key": "remote_agent_unreported:j56_nocmd", "kind": "remote_agent_unreported", "subject": "task #56",
+         "state": "open", "text": "legacy", "fired_at_ms": NOW - 4_000, "evidence": {"task": 56}},
+        {"key": "remote_queue_blocked:j56:x", "kind": "remote_queue_admission_blocked", "subject": "task #56",
+         "state": "open", "text": "legacy", "fired_at_ms": NOW - 3_000, "evidence": {"task": 56}},
+        {"key": "rewrite_refused:w:56:c", "kind": "rewrite_refused", "subject": "task #56",
+         "state": "open", "text": "legacy", "fired_at_ms": NOW - 2_000, "evidence": {"task": 56}},
+        {"key": "remote_agent_unreported:j56", "kind": "remote_agent_unreported", "subject": "task #56",
+         "state": "open", "text": "live", "fired_at_ms": NOW - 1_000,
+         "evidence": {"task": 56, "command": "spawn task restart --id 56 --reason 'remote report refused'"}},
+    ]);
+    let summary = super::actions::action_required(&super::actions::Sources {
+        rows: &[],
+        attention: None,
+        board: Some(&board),
+        alerts: Some(&alerts),
+        approvals: None,
+        now: NOW,
+    });
+    let keys: Vec<&str> = summary.items.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(keys, ["alert:remote_agent_unreported:j56"]);
 }

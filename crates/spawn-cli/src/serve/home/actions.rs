@@ -104,7 +104,7 @@ pub(in crate::serve) const NOISY_ALERT_KINDS: [&str; 7] = [
 /// side of `web/test/homeAlerts.test.ts`'s drift contract: a kind added to
 /// the alert step must be placed here (always-action, noisy, or
 /// command-gated in [`alerts`]) and titled in `web/src/home.ts`.
-pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 40] = [
+pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 44] = [
     "admission_wait",
     "agent_stuck",
     "archive_failed",
@@ -132,6 +132,10 @@ pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 40] = [
     "node_lost",
     "owner_request_waiting",
     "postgres_crash",
+    "remote_agent_dead_letter",
+    "remote_agent_unreported",
+    "remote_queue_admission_blocked",
+    "rewrite_refused",
     "scenario_red",
     "server_error",
     "source_away",
@@ -390,13 +394,32 @@ fn alert_task_id(alert: &Value, subject: &str) -> Option<i64> {
     parse_task_hash(subject).or_else(|| parse_task_hash(text(alert, "key").unwrap_or_default()))
 }
 
-/// An `agent_stuck` alert about a session that ended: nothing is left to
-/// act on.
-fn moot(alert: &Value, rows: &[Value]) -> bool {
-    text(alert, "kind") == Some("agent_stuck")
-        && text(alert, "subject")
-            .and_then(|session| row_of(rows, session))
-            .is_some_and(|row| row["live"] != true)
+/// Whether an open alert no longer applies:
+/// - an `agent_stuck` alert about a session that ended;
+/// - any task-scoped alert whose task on `board` reached a terminal state;
+/// - a `remote_agent_unreported` or `remote_agent_dead_letter` alert whose task
+///   on `board` is no longer `delivered`.
+fn moot(alert: &Value, rows: &[Value], board: Option<&Value>) -> bool {
+    let kind = text(alert, "kind");
+    let subject = text(alert, "subject").unwrap_or_default();
+    if kind == Some("agent_stuck") && row_of(rows, subject).is_some_and(|row| row["live"] != true) {
+        return true;
+    }
+    if let Some(task) = alert_task_id(alert, subject).and_then(|task_id| board_task(board, task_id))
+    {
+        let state = text(task, "state").unwrap_or_default();
+        if TERMINAL_TASK_STATES.contains(&state) {
+            return true;
+        }
+        if matches!(
+            kind,
+            Some("remote_agent_unreported" | "remote_agent_dead_letter")
+        ) && state != "delivered"
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// An `agent_stuck` alert whose live session was judged again after it
@@ -415,16 +438,25 @@ fn stale(alert: &Value, rows: &[Value]) -> bool {
         && row["judgement"]["stuck"].is_null()
 }
 
-/// The open alerts that still apply.
+/// The open alerts that still apply (without board-task filtering).
 pub(in crate::serve) fn live_alerts<'a>(
     alerts: Option<&'a Value>,
     rows: &'a [Value],
+) -> impl Iterator<Item = &'a Value> {
+    live_alerts_on(alerts, rows, None)
+}
+
+/// The open alerts that still apply against `rows` and optional `board`.
+fn live_alerts_on<'a>(
+    alerts: Option<&'a Value>,
+    rows: &'a [Value],
+    board: Option<&'a Value>,
 ) -> impl Iterator<Item = &'a Value> {
     alerts
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(move |alert| text(alert, "state") == Some("open") && !moot(alert, rows))
+        .filter(move |alert| text(alert, "state") == Some("open") && !moot(alert, rows, board))
 }
 
 /// The item for a session to act on, else nothing to press here.
@@ -602,7 +634,7 @@ fn holds(sources: &Sources) -> Vec<HomeActionItem> {
 
 /// The open alerts worth acting on.
 fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActionItem> {
-    live_alerts(sources.alerts, sources.rows)
+    live_alerts_on(sources.alerts, sources.rows, sources.board)
         .filter_map(|alert| {
             let kind = text(alert, "kind")?;
             let subject = text(alert, "subject").unwrap_or_default();
@@ -631,22 +663,30 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
                 return None;
             }
             // A task-scoped alert (`task #N` subject or `evidence.task`)
-            // names no session: resolve its worker from the mission board so
-            // the web row can open the agent and deep-link the task. This
-            // fills navigation context ONLY: the capability keeps its old
-            // semantics — an InlineText reply exists only when the alert
-            // subject itself is a fleet-row session; a board-resolved task
-            // with a CLI command stays `ReadOnly { command }`.
-            let row = row_of(sources.rows, subject);
+            // names no session: resolve its worker from the mission board only
+            // when that worker still has a live fleet row (`row["live"] == true`)
+            // so ended/remote workers never render a broken `Open agent` link
+            // (deep-linking `Open T#` comes from `subject` on the web side).
+            // This fills navigation context ONLY: an InlineText reply exists
+            // only when the alert subject itself names a live fleet-row
+            // session; a board-resolved task with a CLI command stays
+            // `ReadOnly { command }`.
+            let subject_row = row_of(sources.rows, subject).filter(|row| row["live"] == true);
             let task = alert_task_id(alert, subject)
                 .and_then(|task_id| board_task(sources.board, task_id));
-            let nav_session = row
-                .map(|_| subject.to_string())
-                .or_else(|| task.and_then(|task| text(task, "session_id").map(str::to_string)));
-            let nav_agent = row
-                .and_then(|row| text(row, "agent_id").map(str::to_string))
-                .or_else(|| task.and_then(|task| text(task, "agent_id").map(str::to_string)));
-            let capability_session = row.map(|_| subject);
+            let task_row = task
+                .and_then(|task| text(task, "session_id"))
+                .and_then(|session| row_of(sources.rows, session))
+                .filter(|row| row["live"] == true);
+            let nav_row = subject_row.or(task_row);
+            let nav_session = nav_row
+                .and_then(|row| text(row, "session_id"))
+                .map(str::to_string);
+            let nav_agent = nav_row
+                .and_then(|row| text(row, "agent_id"))
+                .or_else(|| task_row.and(task).and_then(|task| text(task, "agent_id")))
+                .map(str::to_string);
+            let capability_session = subject_row.map(|_| subject);
             Some(HomeActionItem {
                 key: format!("alert:{}", text(alert, "key").unwrap_or_default()),
                 tone: ActionTone::Act,
