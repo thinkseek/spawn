@@ -10,6 +10,7 @@
 // earlier mute of another kind.
 
 import type { DiscoveredTerminal } from "./agent-runtime/types.ts";
+import { readStoredJson, writeStoredJson, type KeyValueStore } from "./browserStorage.ts";
 import { readObjectOrNull as obj, readOptionalNumber as num } from "./wire.ts";
 
 export type HostPressureKind = "memory" | "cpu" | "disk";
@@ -54,9 +55,8 @@ export function pressureOf(raw: unknown): HostPressure[] {
 
 /** The choices one item offers: `until_clear` only with a known start. */
 export function muteChoices(pressure: HostPressure): HostPressureMuteChoice[] {
-  return pressure.severeSinceMs === null
-    ? ["one_hour", "until_tomorrow_morning"]
-    : ["until_clear", "one_hour", "until_tomorrow_morning"];
+  const timed: HostPressureMuteChoice[] = ["one_hour", "until_tomorrow_morning"];
+  return pressure.severeSinceMs === null ? timed : ["until_clear", ...timed];
 }
 
 /** The next 09:00 local time strictly after `nowMs`'s day: tomorrow morning. */
@@ -101,13 +101,11 @@ export function visiblePressures(
   mutes: readonly HostPressureMute[],
   nowMs: number,
 ): VisiblePressure[] {
-  const out: VisiblePressure[] = [];
-  for (const node of nodes) {
-    for (const pressure of node.pressure) {
-      if (!mutes.some((m) => silences(m, node.name, pressure, nowMs))) out.push({ node: node.name, pressure });
-    }
-  }
-  return out;
+  return nodes.flatMap((node) =>
+    node.pressure
+      .filter((pressure) => !mutes.some((m) => silences(m, node.name, pressure, nowMs)))
+      .map((pressure) => ({ node: node.name, pressure })),
+  );
 }
 
 /** The mutes still able to silence something: a timed one before its end,
@@ -129,39 +127,26 @@ export function liveMutes(
 export const HOST_PRESSURE_MUTES_KEY = "spawn.hostPressure.mutes.v1";
 const MUTES_KEEP = 64;
 
-type KeyValueStore = Pick<Storage, "getItem" | "setItem">;
-
 function muteOf(raw: unknown): HostPressureMute | null {
   const m = obj(raw);
   const policy = obj(m?.policy);
   if (!m || !policy || typeof m.node !== "string" || m.node === "" || !isKind(m.kind)) return null;
-  if (policy.kind === "until_clear") {
-    const since = num(policy.severeSinceMs);
-    return since === null ? null : { node: m.node, kind: m.kind, policy: { kind: "until_clear", severeSinceMs: since } };
-  }
-  if (policy.kind === "timed") {
-    const until = num(policy.untilMs);
-    return until === null ? null : { node: m.node, kind: m.kind, policy: { kind: "timed", untilMs: until } };
-  }
+  const since = policy.kind === "until_clear" ? num(policy.severeSinceMs) : null;
+  const until = policy.kind === "timed" ? num(policy.untilMs) : null;
+  if (since !== null) return { node: m.node, kind: m.kind, policy: { kind: "until_clear", severeSinceMs: since } };
+  if (until !== null) return { node: m.node, kind: m.kind, policy: { kind: "timed", untilMs: until } };
   return null;
 }
 
 export function readMutes(store: KeyValueStore | null): HostPressureMute[] {
-  try {
-    const raw = JSON.parse(store?.getItem(HOST_PRESSURE_MUTES_KEY) ?? "[]") as unknown;
-    return Array.isArray(raw) ? raw.map(muteOf).filter((m): m is HostPressureMute => m !== null) : [];
-  } catch {
-    return [];
-  }
+  const raw = readStoredJson(store, HOST_PRESSURE_MUTES_KEY, []);
+  return Array.isArray(raw) ? raw.map(muteOf).filter((m): m is HostPressureMute => m !== null) : [];
 }
 
+/** Keep the newest mutes; storage full or blocked, they hold for this page only. */
 export function writeMutes(store: KeyValueStore | null, mutes: readonly HostPressureMute[]): HostPressureMute[] {
   const next = mutes.slice(-MUTES_KEEP);
-  try {
-    store?.setItem(HOST_PRESSURE_MUTES_KEY, JSON.stringify(next));
-  } catch {
-    // Storage full or blocked: the mute holds for this page only.
-  }
+  writeStoredJson(store, HOST_PRESSURE_MUTES_KEY, next);
   return next;
 }
 
@@ -188,17 +173,12 @@ export function topOffenders(
   limit = 3,
 ): TopResourceOffender[] {
   if (node.os?.toLowerCase() !== "linux" || kind !== "memory") return [];
-  const out: TopResourceOffender[] = [];
-  for (const agent of agents) {
+  const out = agents.flatMap((agent): TopResourceOffender[] => {
     const onNode = agent.machine === null ? node.kind === "control-plane" : agent.machine === node.name;
     const rssKib = agent.telemetry?.total_rss_kib ?? 0;
-    if (!onNode || agent.state.state !== "live" || agent.state.pid === null || rssKib <= 0) continue;
-    out.push({
-      label: agent.name ?? agent.agent ?? agent.address,
-      address: agent.address,
-      pid: agent.state.pid,
-      rssBytes: rssKib * 1024,
-    });
-  }
+    if (!onNode || agent.state.state !== "live" || agent.state.pid === null || rssKib <= 0) return [];
+    const label = agent.name ?? agent.agent ?? agent.address;
+    return [{ label, address: agent.address, pid: agent.state.pid, rssBytes: rssKib * 1024 }];
+  });
   return out.sort((a, b) => b.rssBytes - a.rssBytes || a.address.localeCompare(b.address)).slice(0, Math.max(0, limit));
 }

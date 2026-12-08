@@ -5,8 +5,8 @@
 // owner's triage (`POST /api/attention/triage`), shows it at once, and
 // refreshes Home so the server's answer replaces what it showed.
 
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { AlarmClock, Bell, Check, ChevronDown, ChevronRight, Loader2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type ButtonHTMLAttributes } from "react";
+import { AlarmClock, Bell, Check, ChevronDown, ChevronRight, Loader2, type LucideIcon } from "lucide-react";
 
 import { postAttentionTriage } from "../../api";
 import { appStore } from "../../appStore";
@@ -33,14 +33,9 @@ import { FOCUS_RING, cx, tr, useLocale } from "../ui";
 
 /** What a sent triage shows until the next read of Home says the server's. */
 function shownBucket(to: TriageTo): AttentionBucket {
-  switch (to.kind) {
-    case "active":
-      return { kind: "active" };
-    case "settled":
-      return { kind: "settled", settled_at_ms: Date.now() };
-    case "snoozed":
-      return { kind: "snoozed", wake_at_ms: Date.now() + to.for_ms };
-  }
+  if (to.kind === "settled") return { kind: "settled", settled_at_ms: Date.now() };
+  if (to.kind === "snoozed") return { kind: "snoozed", wake_at_ms: Date.now() + to.for_ms };
+  return { kind: "active" };
 }
 
 /** The triage state of one Action Required card. */
@@ -56,15 +51,13 @@ export function useAttentionTriage(items: readonly HomeActionItem[], agents: rea
   const working = useRef<ReadonlySet<string>>(new Set());
   const [returned, setReturned] = useState<ReadonlySet<string>>(() => new Set());
   useEffect(() => {
-    const asking = new Set(
-      items.flatMap((item) => (item.attention.kind === "active" && item.session_id ? [item.session_id] : [])),
-    );
+    // This read's sections as the server sent them: who asks, who works.
+    const read = triageSections(items, agents, new Set());
+    const asking = new Set(read.active.flatMap((item) => (item.session_id ? [item.session_id] : [])));
     // Read now: the updater runs later, after `working` holds this read's set.
     const wasWorking = working.current;
     setReturned((before) => returnedFromWorking(before, wasWorking, asking));
-    working.current = new Set(
-      agents.filter((agent) => agent.bucket === "running" && !asking.has(agent.session_id)).map((agent) => agent.session_id),
-    );
+    working.current = new Set(read.working.map((agent) => agent.session_id));
   }, [items, agents]);
   const sections = useMemo(() => triageSections(bucketed, agents, returned), [bucketed, agents, returned]);
 
@@ -172,15 +165,59 @@ export type AttentionTriage = ReturnType<typeof useAttentionTriage>;
 const CHIP =
   "inline-flex h-7 select-none items-center gap-1 rounded-control bg-surface px-2.5 text-caption font-medium text-foreground shadow-btn transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50";
 
+/** Each triage's chip: its icon and `[zh, en]` label. */
+const CHIP_COPY: Record<TriageKind, { icon: LucideIcon; label: readonly [string, string] }> = {
+  settle: { icon: Check, label: ["结案", "Settle"] },
+  snooze: { icon: AlarmClock, label: ["延后 1 小时", "Snooze 1h"] },
+  wake: { icon: Bell, label: ["唤醒", "Wake"] },
+};
+
+/** Each triage's toast once done, `[zh, en]` for `n` items. */
+const DONE_COPY: Record<TriageKind, (n: number) => readonly [string, string]> = {
+  settle: (n) => [`已结案 ${n} 项`, `Settled ${n}`],
+  snooze: (n) => [`已延后 ${n} 项`, `Snoozed ${n}`],
+  wake: (n) => [`已唤醒 ${n} 项`, `Woke ${n}`],
+};
+
+/** Each folded section's toggle, `[zh, en]` for `n` rows. */
+const FOLD_COPY = {
+  working: (n: number) => [`工作中 ${n}（无需处理）`, `Working ${n} (nothing to do)`],
+  snoozed: (n: number) => [`已延后 ${n}`, `Snoozed ${n}`],
+  settled: (n: number) => [`已结案 ${n}`, `Settled ${n}`],
+} as const satisfies Record<string, (n: number) => readonly [string, string]>;
+
+/** One item's triage chip, `data-triage-<kind>` naming the item. */
+function TriageChip({
+  triage,
+  kind,
+  itemKey,
+  ...events
+}: { triage: AttentionTriage; kind: TriageKind; itemKey: string } & ButtonHTMLAttributes<HTMLButtonElement>) {
+  const { locale } = useLocale();
+  const { icon: Icon, label } = CHIP_COPY[kind];
+  return (
+    <button
+      type="button"
+      {...{ [`data-triage-${kind}`]: itemKey }}
+      disabled={triage.busy}
+      className={cx(CHIP, FOCUS_RING)}
+      {...events}
+    >
+      <Icon size={12} aria-hidden="true" />
+      {tr(locale, ...label)}
+    </button>
+  );
+}
+
 /** An active row's Settle (press and drag for a range) and Snooze. */
 export function TriageRowActions({ triage, index, itemKey }: { triage: AttentionTriage; index: number; itemKey: string }) {
   const { locale } = useLocale();
   return (
     <>
-      <button
-        type="button"
-        data-triage-settle={itemKey}
-        disabled={triage.busy}
+      <TriageChip
+        triage={triage}
+        kind="settle"
+        itemKey={itemKey}
         title={tr(locale, "按住并拖过多行可批量结案（Esc 取消）", "Press and drag over rows to settle several (Esc cancels)")}
         onPointerDown={(event) => {
           if (event.button !== 0) return;
@@ -193,36 +230,14 @@ export function TriageRowActions({ triage, index, itemKey }: { triage: Attention
             void triage.apply("settle", [itemKey]);
           }
         }}
-        className={cx(CHIP, FOCUS_RING)}
-      >
-        <Check size={12} aria-hidden="true" />
-        {tr(locale, "结案", "Settle")}
-      </button>
-      <button
-        type="button"
-        data-triage-snooze={itemKey}
-        disabled={triage.busy}
-        onClick={() => void triage.apply("snooze", [itemKey])}
-        className={cx(CHIP, FOCUS_RING)}
-      >
-        <AlarmClock size={12} aria-hidden="true" />
-        {tr(locale, "延后 1 小时", "Snooze 1h")}
-      </button>
+      />
+      <TriageChip triage={triage} kind="snooze" itemKey={itemKey} onClick={() => void triage.apply("snooze", [itemKey])} />
     </>
   );
 }
 
-function Fold({
-  name,
-  count,
-  label,
-  children,
-}: {
-  name: string;
-  count: number;
-  label: string;
-  children: React.ReactNode;
-}) {
+function Fold({ name, count, children }: { name: keyof typeof FOLD_COPY; count: number; children: React.ReactNode }) {
+  const { locale } = useLocale();
   const [open, setOpen] = useState(false);
   if (count === 0) return null;
   return (
@@ -234,7 +249,7 @@ function Fold({
         className={cx("inline-flex items-center gap-1 rounded-chip text-caption text-faint-foreground hover:text-foreground", FOCUS_RING)}
       >
         {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
-        {label}
+        {tr(locale, ...FOLD_COPY[name](count))}
       </button>
       {open && <ul className="mt-1.5 space-y-1">{children}</ul>}
     </div>
@@ -249,26 +264,10 @@ export function TriageFolds({
   triage: AttentionTriage;
   title: (item: HomeActionItem) => string;
 }) {
-  const { locale } = useLocale();
-  const { working, snoozed, settled } = triage.sections;
-  const wakeRow = (item: HomeActionItem) => (
-    <li key={item.key} data-triage-row={item.key} className="flex min-w-0 items-center gap-2">
-      <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">{title(item)}</span>
-      <button
-        type="button"
-        data-triage-wake={item.key}
-        disabled={triage.busy}
-        onClick={() => void triage.apply("wake", [item.key])}
-        className={cx(CHIP, FOCUS_RING)}
-      >
-        <Bell size={12} aria-hidden="true" />
-        {tr(locale, "唤醒", "Wake")}
-      </button>
-    </li>
-  );
+  const { working } = triage.sections;
   return (
     <>
-      <Fold name="working" count={working.length} label={tr(locale, `工作中 ${working.length}（无需处理）`, `Working ${working.length} (nothing to do)`)}>
+      <Fold name="working" count={working.length}>
         {working.map((agent) => (
           <li key={agent.session_id} data-triage-working={agent.session_id} className="flex min-w-0 items-center gap-2 text-caption text-muted-foreground">
             <Loader2 size={12} className="shrink-0 animate-spin" aria-hidden="true" />
@@ -276,12 +275,16 @@ export function TriageFolds({
           </li>
         ))}
       </Fold>
-      <Fold name="snoozed" count={snoozed.length} label={tr(locale, `已延后 ${snoozed.length}`, `Snoozed ${snoozed.length}`)}>
-        {snoozed.map(wakeRow)}
-      </Fold>
-      <Fold name="settled" count={settled.length} label={tr(locale, `已结案 ${settled.length}`, `Settled ${settled.length}`)}>
-        {settled.map(wakeRow)}
-      </Fold>
+      {(["snoozed", "settled"] as const).map((name) => (
+        <Fold key={name} name={name} count={triage.sections[name].length}>
+          {triage.sections[name].map((item) => (
+            <li key={item.key} data-triage-row={item.key} className="flex min-w-0 items-center gap-2">
+              <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">{title(item)}</span>
+              <TriageChip triage={triage} kind="wake" itemKey={item.key} onClick={() => void triage.apply("wake", [item.key])} />
+            </li>
+          ))}
+        </Fold>
+      ))}
     </>
   );
 }
@@ -291,13 +294,6 @@ export function UndoToast({ triage }: { triage: AttentionTriage }) {
   const { locale } = useLocale();
   const { token, error } = triage;
   if (!token && !error) return null;
-  const done = token
-    ? {
-        settle: tr(locale, `已结案 ${token.targetIds.length} 项`, `Settled ${token.targetIds.length}`),
-        snooze: tr(locale, `已延后 ${token.targetIds.length} 项`, `Snoozed ${token.targetIds.length}`),
-        wake: tr(locale, `已唤醒 ${token.targetIds.length} 项`, `Woke ${token.targetIds.length}`),
-      }[token.kind]
-    : null;
   return (
     <div
       role="status"
@@ -306,7 +302,7 @@ export function UndoToast({ triage }: { triage: AttentionTriage }) {
     >
       {token ? (
         <>
-          <span className="min-w-0 truncate">{done}</span>
+          <span className="min-w-0 truncate">{tr(locale, ...DONE_COPY[token.kind](token.targetIds.length))}</span>
           <button
             type="button"
             data-undo-action={token.actionId}

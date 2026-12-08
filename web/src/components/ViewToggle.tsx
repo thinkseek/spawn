@@ -6,6 +6,7 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
 
+import { browserStorage, readStoredText, writeStoredText } from "../browserStorage";
 import { cx } from "./ui";
 
 export interface ViewOption<T extends string> {
@@ -22,20 +23,13 @@ export function useStoredChoice<T extends string>(
   fallback: T,
 ): [T, (next: T) => void] {
   const [value, setValue] = useState<T>(() => {
-    try {
-      const stored = window.localStorage.getItem(key);
-      return options.includes(stored as T) ? (stored as T) : fallback;
-    } catch {
-      return fallback;
-    }
+    const stored = readStoredText(browserStorage(), key);
+    return options.includes(stored as T) ? (stored as T) : fallback;
   });
   const choose = (next: T) => {
     setValue(next);
-    try {
-      window.localStorage.setItem(key, next);
-    } catch {
-      // Private mode: the choice lasts for this page only.
-    }
+    // Private mode: the choice lasts for this page only.
+    writeStoredText(browserStorage(), key, next);
   };
   return [value, choose];
 }

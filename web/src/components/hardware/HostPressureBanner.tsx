@@ -3,6 +3,7 @@ import { AlertTriangle } from "lucide-react";
 
 import { fetchGlobalAgents, peekGlobalAgents, postGlobalAgentAction } from "../../agentRuntimeApi";
 import type { DiscoveredTerminal } from "../../agent-runtime/types";
+import { browserStorage } from "../../browserStorage";
 import { formatMemBytes, type HardwareNode } from "../../hardware";
 import {
   liveMutes,
@@ -23,35 +24,19 @@ import { tr, type Locale } from "../ui";
 
 const AGENTS_REFRESH_MS = 15_000;
 
-function browserStore(): Storage | null {
-  try {
-    return typeof window === "undefined" ? null : window.localStorage;
-  } catch {
-    return null;
-  }
-}
+/** Each pressure kind's name, `[zh, en]`. */
+const KIND_TEXT: Record<HostPressureKind, readonly [string, string]> = {
+  memory: ["内存", "Memory"],
+  cpu: ["CPU", "CPU"],
+  disk: ["磁盘", "Disk"],
+};
 
-function kindText(kind: HostPressureKind, locale: Locale): string {
-  switch (kind) {
-    case "memory":
-      return tr(locale, "内存", "Memory");
-    case "cpu":
-      return "CPU";
-    case "disk":
-      return tr(locale, "磁盘", "Disk");
-  }
-}
-
-function choiceText(choice: HostPressureMuteChoice, locale: Locale): string {
-  switch (choice) {
-    case "until_clear":
-      return tr(locale, "恢复前隐藏", "Hide until clear");
-    case "one_hour":
-      return tr(locale, "静音 1 小时", "Mute 1h");
-    case "until_tomorrow_morning":
-      return tr(locale, "静音到明早 9 点", "Mute until 9am");
-  }
-}
+/** Each mute choice's button, `[zh, en]`. */
+const CHOICE_TEXT: Record<HostPressureMuteChoice, readonly [string, string]> = {
+  until_clear: ["恢复前隐藏", "Hide until clear"],
+  one_hour: ["静音 1 小时", "Mute 1h"],
+  until_tomorrow_morning: ["静音到明早 9 点", "Mute until 9am"],
+};
 
 /** The agents list while some shown memory pressure is on a Linux node:
  * the cached answer at once, then a read every [`AGENTS_REFRESH_MS`]. */
@@ -144,21 +129,18 @@ export function HostPressureBanner({
   now: number;
   locale: Locale;
 }) {
-  const [mutes, setMutes] = useState(() => readMutes(browserStore()));
+  const [mutes, setMutes] = useState(() => readMutes(browserStorage()));
   const visible = visiblePressures(nodes, mutes, now);
   const nodeOf = (name: string) => nodes.find((n) => n.name === name);
   const agents = useAgentsWhile(
-    visible.some((v) => {
-      const node = nodeOf(v.node);
-      return v.pressure.kind === "memory" && node?.os?.toLowerCase() === "linux";
-    }),
+    visible.some((v) => v.pressure.kind === "memory" && nodeOf(v.node)?.os?.toLowerCase() === "linux"),
   );
   if (visible.length === 0) return null;
 
   const mute = (item: VisiblePressure, choice: HostPressureMuteChoice) => {
     const next = muteFor(item.node, item.pressure, choice, Date.now());
     if (next === null) return;
-    setMutes(writeMutes(browserStore(), [...liveMutes(mutes, nodes, Date.now()), next]));
+    setMutes(writeMutes(browserStorage(), [...liveMutes(mutes, nodes, Date.now()), next]));
   };
 
   return (
@@ -172,16 +154,13 @@ export function HostPressureBanner({
         const node = nodeOf(item.node);
         const offenders = node ? topOffenders(node, item.pressure.kind, agents) : [];
         const since = item.pressure.severeSinceMs;
+        const kind = tr(locale, ...KIND_TEXT[item.pressure.kind]);
         return (
           <div key={`${item.node}:${item.pressure.kind}`} className="flex min-w-0 flex-col gap-1.5" data-testid="pressure-item">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <AlertTriangle size={14} aria-hidden="true" className="shrink-0" />
               <span className="min-w-0 font-medium">
-                {tr(
-                  locale,
-                  `${item.node} ${kindText(item.pressure.kind, locale)}严重压力`,
-                  `${item.node}: severe ${kindText(item.pressure.kind, locale).toLowerCase()} pressure`,
-                )}
+                {tr(locale, `${item.node} ${kind}严重压力`, `${item.node}: severe ${kind.toLowerCase()} pressure`)}
               </span>
               <span className="tnum text-muted-foreground">
                 {since === null
@@ -191,7 +170,7 @@ export function HostPressureBanner({
               <span className="ml-auto flex flex-wrap gap-1">
                 {muteChoices(item.pressure).map((choice) => (
                   <Button key={choice} size="sm" variant="ghost" onClick={() => mute(item, choice)}>
-                    {choiceText(choice, locale)}
+                    {tr(locale, ...CHOICE_TEXT[choice])}
                   </Button>
                 ))}
               </span>

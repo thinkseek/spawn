@@ -3,6 +3,8 @@
  * Pure module at import time (no React/DOM dependency at module evaluation) so
  * both the browser UI and `node --test` execute it directly. */
 
+import { browserStorage, readStoredText, writeStoredText } from "./browserStorage.ts";
+
 export const LOCALE_KEY = "spawn.locale";
 export const LOCALE_CHOICES = ["zh", "en"] as const;
 export type Locale = (typeof LOCALE_CHOICES)[number];
@@ -26,15 +28,9 @@ export function tr(locale: Locale, zh: string, en: string): string {
   return locale === "zh" ? zh : en;
 }
 
+/** The stored locale; storage missing or blocked reads as the default. */
 function readStoredLocale(): Locale {
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      return normalizeLocale(window.localStorage.getItem(LOCALE_KEY), DEFAULT_LOCALE);
-    }
-  } catch {
-    // Ignore storage read errors in restricted environments.
-  }
-  return DEFAULT_LOCALE;
+  return normalizeLocale(readStoredText(browserStorage(), LOCALE_KEY), DEFAULT_LOCALE);
 }
 
 /** Current active UI locale (`"zh"` by default). */
@@ -60,13 +56,8 @@ export function setLocale(next: Locale): void {
   const normalized = normalizeLocale(next, DEFAULT_LOCALE);
   const changed = getLocale() !== normalized;
   currentLocale = normalized;
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.setItem(LOCALE_KEY, normalized);
-    }
-  } catch {
-    // Ignore storage write errors in private mode.
-  }
+  // Storage write errors in private mode are ignored.
+  writeStoredText(browserStorage(), LOCALE_KEY, normalized);
   syncDocumentLocale(normalized);
   if (changed) notifyLocaleListeners();
 }
