@@ -2548,6 +2548,7 @@
         "crates/spawn-cli/src/integrate/judge_t1.rs",
         "crates/spawn-cli/src/integrate/judging.rs",
         "crates/spawn-cli/src/integrate/landing.rs",
+        "crates/spawn-cli/src/integrate/landing_tests.rs",
         "crates/spawn-cli/src/integrate/main_red_tests.rs",
         "crates/spawn-cli/src/integrate/owner.rs",
         "crates/spawn-cli/src/integrate/remote.rs",
