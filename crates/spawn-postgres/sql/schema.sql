@@ -2742,6 +2742,16 @@ alter table coord_contracts add column if not exists valid_digests text[] not nu
     default array[]::text[];
 create index if not exists coord_contracts_digest on coord_contracts (digest);
 
+-- `coord_chain_bundles`: self-authenticating verified `ChainBundle` JSON
+-- sealed at landing time so a thin control plane without local D6 CAS can
+-- cross-bind against live PG evidence and verify against local TrustPolicy.
+create table if not exists coord_chain_bundles (
+    task         bigint primary key references mission_tasks (id) on delete cascade,
+    chain_digest text   not null check (chain_digest ~ '^sha256:[0-9a-f]{64}$'),
+    bundle       jsonb  not null,
+    sealed_at_ms bigint not null
+);
+
 -- `coord_leases`: the leases of each open task's latest contract revision,
 -- on its source: a file, or a directory and everything below it, held
 -- exclusive or shared. A task's leases go when it closes (landed,
@@ -5338,6 +5348,7 @@ begin
     delete from mission_source_red_probes;
     delete from spawn_alerts;
     delete from coord_leases;
+    delete from coord_chain_bundles;
     delete from coord_contracts;
     delete from coord_decisions;
     delete from mission_tasks;
@@ -16666,7 +16677,7 @@ order by g.tag, c.id;
 revoke all on mission_missions, mission_residents, mission_tasks, mission_source_holds,
                mission_source_reds, mission_source_red_probes, spawn_alerts,
                mission_retired_objectives,
-               grading_presets, coord_contracts, coord_leases, coord_decisions from public;
+               grading_presets, coord_contracts, coord_chain_bundles, coord_leases, coord_decisions from public;
 -- Every mission function: search_path pinned, closed to public. The
 -- supervisor may call the ones it decides with; the rest are the owner's
 -- (humans, the dispatcher, the integrator).
@@ -16757,7 +16768,7 @@ begin
                    'mission_source_holds, mission_source_reds, mission_source_red_probes, '
                    'spawn_alerts, '
                    'mission_retired_objectives, grading_presets, '
-                   'coord_contracts, coord_leases, coord_decisions, '
+                   'coord_contracts, coord_chain_bundles, coord_leases, coord_decisions, '
                    'spawn_alert_scores, spawn_decisions, spawn_interventions, spawn_outcomes, '
                    'spawn_escalations, spawn_human_intents to %I',
                    spawn_login_role('spawn_supervisor'));

@@ -110,11 +110,9 @@ pub(super) fn read_map(
         Ok(trust) => (trust, None),
         Err(err) => (None, Some(err)),
     };
-    let (cas_dir, cas_err) = match crate::coord_store::cas::ContextCas::locate(None) {
-        Ok(dir) => (Some(dir), None),
-        Err(err) => (None, Some(err)),
-    };
-    let config_err = trust_err.or(cas_err);
+    let cas_dir = crate::coord_store::cas::ContextCas::locate(None)
+        .ok()
+        .filter(|dir| dir.join(spawn_cas::CAS_MARKER).is_file());
     let single_truth_by_mission: BTreeMap<i64, SingleTruthContext> = missions
         .iter()
         .filter_map(|m| {
@@ -126,7 +124,7 @@ pub(super) fn read_map(
                     m,
                     cas_dir.as_deref(),
                     trust.as_ref(),
-                    config_err.as_deref(),
+                    trust_err.as_deref(),
                 ),
             ))
         })

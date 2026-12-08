@@ -19,6 +19,7 @@ use crate::coord_cli::TaskChainVerifyError;
 use super::model::Spec;
 
 pub(super) const PROOF_CACHE_CAP: usize = 2048;
+pub(super) const PG_BUNDLE_CACHE_SENTINEL: &str = "<pg-bundle>";
 
 fn opt_nonempty_str(map: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
     map.get(key)
@@ -169,7 +170,7 @@ pub(super) fn trust_policy_digest(trust: &TrustPolicy) -> String {
 pub(super) fn build_proof_cache_key(
     task: &Value,
     trust_digest: &str,
-    cas_dir: &Path,
+    cas_dir: Option<&Path>,
 ) -> Option<ProofCacheKey> {
     let task_id = task.get("id").and_then(Value::as_i64)?;
     let chain = task.get("chain").and_then(Value::as_object)?;
@@ -184,7 +185,10 @@ pub(super) fn build_proof_cache_key(
         verifier_digest,
         gate_verdict,
         trust_policy_digest: trust_digest.to_string(),
-        cas_dir: cas_dir.to_path_buf(),
+        cas_dir: cas_dir.map_or_else(
+            || PathBuf::from(PG_BUNDLE_CACHE_SENTINEL),
+            Path::to_path_buf,
+        ),
     })
 }
 
@@ -356,9 +360,10 @@ fn collect_unverified_landed_tasks(tasks: &[Value]) -> Vec<UnverifiedLandedTask>
 }
 
 /// Cryptographically verify every contracted task in `mission` using
-/// `verify_task_chain_classified` + the bounded proof cache. Never trusts bare
-/// `gate_signed` / `review_signed` booleans; fails closed when `trust` or
-/// `cas_dir` is unavailable.
+/// `verify_task_chain_classified` (via PG + D6 CAS when `cas_dir` is available,
+/// or via persisted self-authenticating `ChainBundle` on thin control planes)
+/// and the bounded proof cache. Never trusts bare `gate_signed` or
+/// `review_signed` booleans; fails closed when `trust` is unavailable.
 pub(super) fn verify_mission_tasks_crypto(
     store: &spawn_postgres::PostgresStore,
     mission: &Value,
@@ -394,12 +399,6 @@ pub(super) fn verify_mission_tasks_crypto(
     let Some(trust) = trust else {
         ctx.verification_error =
             Some("SPAWN_TRUST_ANCHORS_FILE is not configured for chain verification".to_string());
-        ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks);
-        return ctx;
-    };
-    let Some(cas_dir) = cas_dir else {
-        ctx.verification_error =
-            Some("D6 CAS store directory is unavailable for chain verification".to_string());
         ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks);
         return ctx;
     };

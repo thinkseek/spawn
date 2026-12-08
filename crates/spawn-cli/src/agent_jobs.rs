@@ -3286,7 +3286,31 @@ struct QueueBlockerReport {
     runnable_nodes: i64,
     blocker: Value,
     #[serde(default)]
-    detail: String,
+    detail: Option<String>,
+}
+
+fn format_queue_blocker_text(
+    subject: &str,
+    report: &QueueBlockerReport,
+    blocker: &QueueAdmissionBlocker,
+) -> String {
+    let deadline = report
+        .queue_deadline_ms
+        .map(|ms| format!(" (queue deadline {ms})"))
+        .unwrap_or_default();
+    let detail_suffix = report
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" {s}"))
+        .unwrap_or_default();
+    format!(
+        "{subject}: queued remote agent job {} has made 0 attempts past its queue \
+         deadline{deadline}; it is not admitted because {}.{detail_suffix}",
+        report.job_id,
+        blocker.reason_line(),
+    )
 }
 
 /// Every integrator pass: for each Queued agent job with `attempts == 0` past
@@ -3328,17 +3352,7 @@ pub(crate) fn queue_admission_watch(store: &PostgresStore) {
             Some(task) => format!("task #{task}"),
             None => format!("remote job {}", report.job_id),
         };
-        let deadline = report
-            .queue_deadline_ms
-            .map(|ms| format!(" (queue deadline {ms})"))
-            .unwrap_or_default();
-        let text = format!(
-            "{subject}: queued remote agent job {} has made 0 attempts past its queue \
-             deadline{deadline}; it is not admitted because {}. {}",
-            report.job_id,
-            blocker.reason_line(),
-            report.detail
-        );
+        let text = format_queue_blocker_text(&subject, &report, &blocker);
         let record = json!({
             "type": "alert.fired",
             "key": key,

@@ -62,6 +62,28 @@ impl PostgresStore {
         )?;
         Ok(row.get(0))
     }
+
+    /// Upsert a verified self-authenticating [`ChainBundle`] JSON for `task_id`
+    /// along with its canonical `chain_digest` (`sha256:<64 hex>`) and the
+    /// database clock timestamp from [`Self::now_ms`].
+    pub fn save_chain_bundle(
+        &self,
+        task_id: i64,
+        chain_digest: &str,
+        bundle: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let sealed_at_ms = self.now_ms()?;
+        self.execute(
+            "insert into coord_chain_bundles (task, chain_digest, bundle, sealed_at_ms)
+             values ($1, $2, $3, $4)
+             on conflict (task) do update set
+                 chain_digest = excluded.chain_digest,
+                 bundle       = excluded.bundle,
+                 sealed_at_ms = excluded.sealed_at_ms",
+            &[&task_id, &chain_digest, bundle, &sealed_at_ms],
+        )?;
+        Ok(())
+    }
 }
 
 /// A sealed handoff as a report's SQL takes it: its JSON, refused when it

@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use spawn_core::coord::{
-    BaseRef, ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation, Invariant,
-    MergeCandidateBinding, MerkleFileChange, NonEmpty, ProductionSource, ProofInputs,
+    BaseRef, Canonical, ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation,
+    Invariant, MergeCandidateBinding, MerkleFileChange, NonEmpty, ProductionSource, ProofInputs,
     ProtectedList, ResultMerge, Sha256, Text, TrustPolicy, compute_proof_digest,
 };
 use spawn_postgres::{PostgresStore, TaskAcceptanceEvidence, TaskChainEvidence};
@@ -322,12 +322,180 @@ impl TaskChainVerifyError {
     }
 }
 
-/// Assemble and cryptographically verify `task_id`'s coordination chain from PG
-/// and read-only D6 CAS against `trust`, distinguishing deterministic
+fn crypto_refuse(task_id: i64, msg: impl std::fmt::Display) -> TaskChainVerifyError {
+    TaskChainVerifyError::Cryptographic(format!("verify_chain refused task #{task_id}: {msg}"))
+}
+
+fn verify_bundle_against_trust(
+    task_id: i64,
+    bundle: &ChainBundle,
+    trust: &TrustPolicy,
+) -> Result<ChainReceipt, TaskChainVerifyError> {
+    spawn_core::coord::verify_chain(bundle, trust, crate::coord_store::keys::verify_ed25519_raw)
+        .map_err(|violations| crypto_refuse(task_id, format_chain_violations(&violations)))
+}
+
+fn cross_bind_persisted_bundle(
+    task_id: i64,
+    evidence: &TaskChainEvidence,
+    bundle: &ChainBundle,
+) -> Result<(), TaskChainVerifyError> {
+    let [link] = bundle.links.as_slice() else {
+        return Err(crypto_refuse(
+            task_id,
+            format!(
+                "persisted ChainBundle has {} links, expected 1",
+                bundle.links.len()
+            ),
+        ));
+    };
+    if link.contract.task != task_id {
+        return Err(crypto_refuse(
+            task_id,
+            format!(
+                "persisted ChainBundle contract binds task #{}, not #{task_id}",
+                link.contract.task
+            ),
+        ));
+    }
+    let contract_digest = link
+        .contract
+        .digest()
+        .map_err(|error| crypto_refuse(task_id, format!("persisted contract digest: {error}")))?;
+    if contract_digest != evidence.held.digest {
+        return Err(crypto_refuse(
+            task_id,
+            format!(
+                "persisted contract digest {contract_digest} does not match PG {}",
+                evidence.held.digest
+            ),
+        ));
+    }
+    let handoff_digest = link
+        .handoff
+        .digest()
+        .map_err(|error| crypto_refuse(task_id, format!("persisted handoff digest: {error}")))?;
+    if handoff_digest != evidence.handoff_digest {
+        return Err(crypto_refuse(
+            task_id,
+            format!(
+                "persisted handoff digest {handoff_digest} does not match PG {}",
+                evidence.handoff_digest
+            ),
+        ));
+    }
+    if link.result.commit != evidence.result_commit
+        || link.result.snapshot != evidence.result_snapshot
+    {
+        return Err(crypto_refuse(
+            task_id,
+            format!(
+                "persisted result {}:{} does not match PG {}:{}",
+                link.result.commit.as_str(),
+                link.result.snapshot,
+                evidence.result_commit.as_str(),
+                evidence.result_snapshot
+            ),
+        ));
+    }
+    let expected_merge =
+        merge_binding_for(evidence).map_err(|error| crypto_refuse(task_id, error))?;
+    if link.result_merge != expected_merge {
+        return Err(crypto_refuse(
+            task_id,
+            "persisted result_merge does not match live PG evidence",
+        ));
+    }
+    if link.producer.as_str() != evidence.producer {
+        return Err(crypto_refuse(
+            task_id,
+            format!(
+                "persisted producer {:?} does not match PG {:?}",
+                link.producer.as_str(),
+                evidence.producer
+            ),
+        ));
+    }
+    let expected_attestation =
+        attestation_for(evidence).map_err(|error| crypto_refuse(task_id, error))?;
+    if link.attestation != expected_attestation {
+        return Err(crypto_refuse(
+            task_id,
+            "persisted attestation does not match live PG evidence",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_persisted_bundle_against_evidence(
+    task_id: i64,
+    evidence: &TaskChainEvidence,
+    persisted_digest: &str,
+    raw_bundle: &serde_json::Value,
+    trust: &TrustPolicy,
+) -> Result<(ChainBundle, ChainReceipt), TaskChainVerifyError> {
+    let raw_bytes = serde_json::to_vec(raw_bundle).map_err(|error| {
+        crypto_refuse(
+            task_id,
+            format!("persisted ChainBundle serialization: {error}"),
+        )
+    })?;
+    if raw_bytes.len() > MAX_CHAIN_BUNDLE_BYTES {
+        return Err(crypto_refuse(
+            task_id,
+            format!(
+                "persisted ChainBundle is {} bytes, exceeding the {MAX_CHAIN_BUNDLE_BYTES}-byte limit",
+                raw_bytes.len()
+            ),
+        ));
+    }
+    let bundle: ChainBundle = serde_json::from_slice(&raw_bytes).map_err(|error| {
+        crypto_refuse(task_id, format!("malformed persisted ChainBundle: {error}"))
+    })?;
+    cross_bind_persisted_bundle(task_id, evidence, &bundle)?;
+    let receipt = verify_bundle_against_trust(task_id, &bundle, trust)?;
+    if receipt.chain_digest.to_string() != persisted_digest {
+        return Err(crypto_refuse(
+            task_id,
+            format!(
+                "persisted chain_digest {persisted_digest} does not match verified {}",
+                receipt.chain_digest
+            ),
+        ));
+    }
+    Ok((bundle, receipt))
+}
+
+/// Serialize `bundle` within [`MAX_CHAIN_BUNDLE_BYTES`] and upsert it in
+/// `coord_chain_bundles` for thin control-plane verification.
+pub(crate) fn persist_verified_chain_bundle(
+    store: &PostgresStore,
+    task_id: i64,
+    bundle: &ChainBundle,
+    receipt: &ChainReceipt,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(bundle)
+        .map_err(|error| format!("serialize chain bundle for task #{task_id}: {error}"))?;
+    if bytes.len() > MAX_CHAIN_BUNDLE_BYTES {
+        return Err(format!(
+            "chain bundle for task #{task_id} is {} bytes, exceeding the {MAX_CHAIN_BUNDLE_BYTES}-byte limit",
+            bytes.len()
+        ));
+    }
+    let bundle_val: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("decode chain bundle JSON for task #{task_id}: {error}"))?;
+    store
+        .save_chain_bundle(task_id, &receipt.chain_digest.to_string(), &bundle_val)
+        .map_err(|error| format!("persist chain bundle for task #{task_id}: {error}"))
+}
+
+/// Assemble (from PG + local D6 CAS) or load (from PG `coord_chain_bundles` on
+/// a thin control plane without local D6 CAS) and cryptographically verify
+/// `task_id`'s coordination chain against `trust`, distinguishing deterministic
 /// cryptographic rejections from transient PG/CAS I/O errors.
 pub(crate) fn verify_task_chain_classified(
     store: &PostgresStore,
-    cas_dir: &std::path::Path,
+    cas_dir: Option<&std::path::Path>,
     task_id: i64,
     expected_candidate: Option<&str>,
     trust: &TrustPolicy,
@@ -349,45 +517,65 @@ pub(crate) fn verify_task_chain_classified(
     if let Some(cand) = expected_candidate
         && evidence.result_commit.as_str() != cand
     {
-        return Err(TaskChainVerifyError::Cryptographic(format!(
-            "verify_chain refused task #{task_id}: chain result commit {} does not match landing candidate {cand}",
-            evidence.result_commit.as_str()
-        )));
+        return Err(crypto_refuse(
+            task_id,
+            format!(
+                "chain result commit {} does not match landing candidate {cand}",
+                evidence.result_commit.as_str()
+            ),
+        ));
     }
-    let cas_merkle = open_existing_d6_cas(cas_dir).map_err(TaskChainVerifyError::Transient)?;
-    let context_cas = ContextCas::open(cas_dir).map_err(TaskChainVerifyError::Transient)?;
-    let merkle_changes = compute_d6_merkle_changes(
-        &cas_merkle,
-        &evidence.judged_base_tree,
-        &evidence.result_tree,
-    )
-    .map_err(TaskChainVerifyError::Transient)?;
-    let sources =
-        read_d6_production_sources(&cas_merkle, task_id, &evidence.result_tree, &merkle_changes)
+    if let Some(dir) = cas_dir.filter(|d| d.join(spawn_cas::CAS_MARKER).is_file()) {
+        let cas_merkle = open_existing_d6_cas(dir).map_err(TaskChainVerifyError::Transient)?;
+        let context_cas = ContextCas::open(dir).map_err(TaskChainVerifyError::Transient)?;
+        let merkle_changes = compute_d6_merkle_changes(
+            &cas_merkle,
+            &evidence.judged_base_tree,
+            &evidence.result_tree,
+        )
+        .map_err(TaskChainVerifyError::Transient)?;
+        let sources = read_d6_production_sources(
+            &cas_merkle,
+            task_id,
+            &evidence.result_tree,
+            &merkle_changes,
+        )
+        .map_err(TaskChainVerifyError::Transient)?;
+        let protected_lists = load_protected_lists(&context_cas, std::slice::from_ref(&evidence))
             .map_err(TaskChainVerifyError::Transient)?;
-    let protected_lists = load_protected_lists(&context_cas, std::slice::from_ref(&evidence))
-        .map_err(TaskChainVerifyError::Transient)?;
-    let bundle = build_bundle(&[evidence], &[merkle_changes], &[sources], protected_lists)
-        .map_err(TaskChainVerifyError::Transient)?;
-    match spawn_core::coord::verify_chain(
-        &bundle,
-        trust,
-        crate::coord_store::keys::verify_ed25519_raw,
-    ) {
-        Ok(receipt) => Ok((bundle, receipt)),
-        Err(violations) => Err(TaskChainVerifyError::Cryptographic(format!(
-            "verify_chain refused task #{task_id}: {}",
-            format_chain_violations(&violations)
-        ))),
+        let bundle = build_bundle(&[evidence], &[merkle_changes], &[sources], protected_lists)
+            .map_err(TaskChainVerifyError::Transient)?;
+        let receipt = verify_bundle_against_trust(task_id, &bundle, trust)?;
+        Ok((bundle, receipt))
+    } else {
+        let (persisted_digest, raw_bundle) = store
+            .get_chain_bundle(task_id)
+            .map_err(|error| {
+                TaskChainVerifyError::Transient(format!(
+                    "chain bundle query for task #{task_id}: {error}"
+                ))
+            })?
+            .ok_or_else(|| {
+                TaskChainVerifyError::Transient(format!(
+                    "task #{task_id} has no persisted ChainBundle for thin control-plane verification"
+                ))
+            })?;
+        verify_persisted_bundle_against_evidence(
+            task_id,
+            &evidence,
+            &persisted_digest,
+            &raw_bundle,
+            trust,
+        )
     }
 }
 
-/// Assemble and cryptographically verify `task_id`'s coordination chain from PG
-/// and read-only D6 CAS against `trust`. Refuses candidate mismatches or any
+/// Assemble or load and cryptographically verify `task_id`'s coordination chain
+/// against `trust`. Refuses candidate mismatches or any
 /// `spawn_core::coord::verify_chain` violation fail-closed.
 pub(crate) fn verify_task_chain(
     store: &PostgresStore,
-    cas_dir: &std::path::Path,
+    cas_dir: Option<&std::path::Path>,
     task_id: i64,
     expected_candidate: Option<&str>,
     trust: &TrustPolicy,
@@ -455,7 +643,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use spawn_core::coord::{
-        Acceptance, AttestationKind, AttestationStatement, Canonical, ChainViolation, ContextRef,
+        Acceptance, AttestationKind, AttestationStatement, ChainViolation, ContextRef,
         FileLockLease, HandoffPacket, LeaseMode, LeasePath, Outcome, RepoPath,
         ReviewAttestationStatement, TaskContract, TrustPolicy, attestation_statement_bytes,
         merkle_changes_digest, review_attestation_statement_bytes, verify_chain,
@@ -884,5 +1072,121 @@ mod tests {
         let receipt = verify_chain(&bundle, &trust, verify_ed25519_raw)
             .expect("gate-and-review mixed bundle verifies");
         assert_eq!(receipt.link_count, 1);
+    }
+
+    fn sample_signed_gate_bundle(
+        task: i64,
+        seed_byte: u8,
+    ) -> (TaskChainEvidence, ChainBundle, ChainReceipt, TrustPolicy) {
+        let gate_key = test_signing_key(seed_byte);
+        let vd = Sha256::of(b"gate-bin-persisted");
+        let mut trust = TrustPolicy::default();
+        trust.insert_gate_key("gate-runner-p", gate_key.public_key().0);
+        trust.insert_gate_verifier_digest("gate-runner-p", vd);
+        let acc = NonEmpty::new(vec![Acceptance::Check {
+            name: Text::new("tests").expect("check"),
+        }])
+        .expect("acc");
+        let src_bytes = b"pub fn thin_edge() {}\n";
+        let merkle = vec![MerkleFileChange::Added {
+            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
+            result_blob: Sha256::of(src_bytes),
+        }];
+        let src = vec![ProductionSource {
+            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
+            content: String::from_utf8_lossy(src_bytes).into_owned(),
+        }];
+        let mut ev = sample_evidence(
+            task,
+            &"1".repeat(40),
+            &"2".repeat(40),
+            Sha256::of(b"s0"),
+            Sha256::of(b"s1"),
+            "worker-42",
+            acc,
+        );
+        let ed = Sha256::of(b"gate-ev-42");
+        let sig = sign_link_statement(
+            &gate_key,
+            &ev,
+            &merkle,
+            "gate-runner-p",
+            AttestationKind::Gate {
+                verifier_digest: vd,
+                evidence_digest: ed,
+            },
+        );
+        ev.acceptance = TaskAcceptanceEvidence::Gate {
+            verifier: "gate-runner-p".to_string(),
+            verifier_digest: vd,
+            evidence_digest: ed,
+            signature: sig,
+        };
+        let bundle = build_bundle(
+            std::slice::from_ref(&ev),
+            &[merkle],
+            &[src],
+            BTreeMap::new(),
+        )
+        .expect("build bundle");
+        let receipt = verify_chain(&bundle, &trust, verify_ed25519_raw).expect("verify bundle");
+        (ev, bundle, receipt, trust)
+    }
+
+    #[test]
+    fn persisted_bundle_cross_binds_against_live_evidence_and_fails_closed() {
+        let (ev, bundle, receipt, trust) = sample_signed_gate_bundle(42, 11);
+        let digest_str = receipt.chain_digest.to_string();
+        let raw_bundle = serde_json::to_value(&bundle).expect("bundle value");
+
+        let (verified_bundle, verified_receipt) =
+            verify_persisted_bundle_against_evidence(42, &ev, &digest_str, &raw_bundle, &trust)
+                .expect("valid persisted bundle verifies");
+        assert_eq!(verified_bundle, bundle);
+        assert_eq!(verified_receipt, receipt);
+
+        let mut wrong_producer = ev.clone();
+        wrong_producer.producer = "other-worker".to_string();
+        let mut wrong_commit = ev.clone();
+        wrong_commit.result_commit = CommitId::new("9".repeat(40)).expect("commit");
+        let mut tampered_bundle = raw_bundle.clone();
+        tampered_bundle["links"][0]["proof"] =
+            serde_json::json!(Sha256::of(b"tampered-proof").to_string());
+        let mut multi_link = raw_bundle.clone();
+        let first_link = multi_link["links"][0].clone();
+        multi_link["links"]
+            .as_array_mut()
+            .expect("links array")
+            .push(first_link);
+
+        let wrong_digest = Sha256::of(b"wrong-chain-digest").to_string();
+        let malformed = serde_json::json!({"not": "a bundle"});
+        for (case_name, task, case_ev, case_digest, case_bundle) in [
+            ("malformed", 42, &ev, &digest_str, &malformed),
+            ("wrong_digest", 42, &ev, &wrong_digest, &raw_bundle),
+            (
+                "wrong_producer",
+                42,
+                &wrong_producer,
+                &digest_str,
+                &raw_bundle,
+            ),
+            ("wrong_commit", 42, &wrong_commit, &digest_str, &raw_bundle),
+            ("wrong_task", 99, &ev, &digest_str, &raw_bundle),
+            ("tampered_proof", 42, &ev, &digest_str, &tampered_bundle),
+            ("multi_link", 42, &ev, &digest_str, &multi_link),
+        ] {
+            let err = verify_persisted_bundle_against_evidence(
+                task,
+                case_ev,
+                case_digest,
+                case_bundle,
+                &trust,
+            );
+            assert!(
+                matches!(err, Err(TaskChainVerifyError::Cryptographic(_))),
+                "{case_name} must fail closed as Cryptographic, got {err:?}"
+            );
+        }
     }
 }

@@ -618,7 +618,10 @@ fn proof_cache_hits_and_invalidates_on_digest_or_policy_change() {
             "gate_verdict": "accepted"
         }
     });
-    let key1 = build_proof_cache_key(&task, &policy_digest, &cas_dir).expect("cache key");
+    let key1 = build_proof_cache_key(&task, &policy_digest, Some(&cas_dir)).expect("cache key");
+    let thin_key = build_proof_cache_key(&task, &policy_digest, None).expect("thin cache key");
+    assert_eq!(thin_key.cas_dir, PathBuf::from("<pg-bundle>"));
+    assert_ne!(key1, thin_key);
 
     let calls = Cell::new(0usize);
     let verified = CachedTaskOutcome::Verified {
@@ -644,7 +647,7 @@ fn proof_cache_hits_and_invalidates_on_digest_or_policy_change() {
     let mut updated_task = task.clone();
     updated_task["chain"]["handoff_digest"] = json!(Sha256::of(b"handoff-b").to_string());
     let key_handoff_changed =
-        build_proof_cache_key(&updated_task, &policy_digest, &cas_dir).expect("new key");
+        build_proof_cache_key(&updated_task, &policy_digest, Some(&cas_dir)).expect("new key");
     verify_task_with_cache(&cache, Some(key_handoff_changed), || {
         calls.set(calls.get() + 1);
         Ok(verified.clone())
@@ -656,8 +659,9 @@ fn proof_cache_hits_and_invalidates_on_digest_or_policy_change() {
     trust.gate_keys.insert("gate-1".to_string(), [2u8; 32]);
     let rotated_policy_digest = trust_policy_digest(&trust);
     assert_ne!(policy_digest, rotated_policy_digest);
-    let key_policy_changed = build_proof_cache_key(&updated_task, &rotated_policy_digest, &cas_dir)
-        .expect("rotated key");
+    let key_policy_changed =
+        build_proof_cache_key(&updated_task, &rotated_policy_digest, Some(&cas_dir))
+            .expect("rotated key");
     verify_task_with_cache(&cache, Some(key_policy_changed), || {
         calls.set(calls.get() + 1);
         Ok(verified.clone())
@@ -689,7 +693,7 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
             "handoff_digest": ""
         }
     });
-    assert!(build_proof_cache_key(&missing_handoff, "tp", &cas_dir).is_none());
+    assert!(build_proof_cache_key(&missing_handoff, "tp", Some(&cas_dir)).is_none());
     let empty_contract = json!({
         "id": 202,
         "chain": {
@@ -697,7 +701,7 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
             "handoff_digest": Sha256::of(b"h").to_string()
         }
     });
-    assert!(build_proof_cache_key(&empty_contract, "tp", &cas_dir).is_none());
+    assert!(build_proof_cache_key(&empty_contract, "tp", Some(&cas_dir)).is_none());
     let calls = Cell::new(0usize);
     for _ in 0..2 {
         let out = verify_task_with_cache(&cache, None, || {
@@ -721,7 +725,7 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
             "handoff_digest": Sha256::of(b"h-203").to_string()
         }
     });
-    let crypto_key = build_proof_cache_key(&crypto_task, "tp", &cas_dir).expect("key");
+    let crypto_key = build_proof_cache_key(&crypto_task, "tp", Some(&cas_dir)).expect("key");
     let crypto_calls = Cell::new(0usize);
     for _ in 0..2 {
         let out = verify_task_with_cache(&cache, Some(crypto_key.clone()), || {
@@ -752,7 +756,7 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
             "handoff_digest": Sha256::of(b"h-204").to_string()
         }
     });
-    let transient_key = build_proof_cache_key(&transient_task, "tp", &cas_dir).expect("key");
+    let transient_key = build_proof_cache_key(&transient_task, "tp", Some(&cas_dir)).expect("key");
     let transient_calls = Cell::new(0usize);
     for _ in 0..2 {
         let err = verify_task_with_cache(&cache, Some(transient_key.clone()), || {
