@@ -374,6 +374,7 @@ pub(crate) struct Plan {
 /// (whose source and base stand unless the file names its own).
 pub(crate) fn plan(
     store: &PostgresStore,
+    cas_dir: Option<&Path>,
     mission: i64,
     file: &ContractFile,
     prior: Option<&TaskContract>,
@@ -398,7 +399,7 @@ pub(crate) fn plan(
     let base = match (&input.base, prior) {
         (Some(base), _) => base.clone(),
         (None, Some(prior)) => prior.base.clone(),
-        (None, None) => main_base(store, source.as_str())?,
+        (None, None) => main_base(store, cas_dir, source.as_str())?,
     };
     Ok(Plan {
         mission,
@@ -516,11 +517,13 @@ pub(crate) fn publish(
 
 /// The base of a task on `source` with no base named: the source's main
 /// now, and the D6 snapshot that holds it.
-fn main_base(store: &PostgresStore, source: &str) -> Result<BaseRef, String> {
+pub(super) fn main_base(
+    store: &PostgresStore,
+    cas_dir: Option<&Path>,
+    source: &str,
+) -> Result<BaseRef, String> {
     let (_, main) = crate::sources::source_head(source)?;
-    let snapshot = store
-        .get_snapshot_by_oid(&main)
-        .map_err(|error| format!("look up the D6 snapshot of {source}'s main {main}: {error}"))?
+    let snapshot = crate::sources::hydrate_source_main_snapshot(store, cas_dir, source, &main)?
         .ok_or_else(|| {
             format!(
                 "{source}'s main {main} has no D6 snapshot: name the base in the contract file \

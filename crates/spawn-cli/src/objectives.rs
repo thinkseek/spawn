@@ -1587,11 +1587,13 @@ fn derive_feature_contract_spec(
     })
 }
 
-fn resolve_objective_base(store: &PostgresStore, source: &str) -> Result<BaseRef, String> {
+pub(crate) fn resolve_objective_base(
+    store: &PostgresStore,
+    cas_dir: Option<&Path>,
+    source: &str,
+) -> Result<BaseRef, String> {
     let (_, main) = crate::sources::source_head(source)?;
-    let snapshot = store
-        .get_snapshot_by_oid(&main)
-        .map_err(|error| format!("look up the D6 snapshot of {source}'s main {main}: {error}"))?
+    let snapshot = crate::sources::hydrate_source_main_snapshot(store, cas_dir, source, &main)?
         .ok_or_else(|| {
             format!(
                 "{source}'s main {main} has no D6 snapshot: register its snapshot before assigning a contracted feature objective"
@@ -1674,7 +1676,12 @@ fn assign_contracted_objective(
     })?;
     let (bytes, label) = load_feature_registry_bytes(&source_str, params.root)?;
     let spec = derive_feature_contract_spec(feature_id, &bytes, &label)?;
-    let base = resolve_objective_base(params.store, &source_str)?;
+    let cas = resolve_objective_cas(params.root)?;
+    let base = resolve_objective_base(
+        params.store,
+        cas.as_ref().map(ContextCas::root),
+        &source_str,
+    )?;
     let (folded, context) =
         fold_objective_bundle(params.store, params.mission_id, spec.invariants.clone())?;
     let build_contract = |task: i64| TaskContract {
@@ -1694,7 +1701,6 @@ fn assign_contracted_objective(
     spawn_postgres::credential_free("contract", &build_contract(1))
         .map_err(|error| error.to_string())?;
 
-    let cas = resolve_objective_cas(params.root)?;
     let kept = match &cas {
         Some(cas) => crate::coord_store::bundle::keep(cas, &folded)?,
         None => Vec::new(),
@@ -2086,6 +2092,14 @@ fn retire_record(flags: &crate::Flags) -> Result<serde_json::Value, String> {
         json!({"type": "objective.retired", "id": mission, "objective": objective,
               "kind": required("kind")?, "by": required("by")?, "reason": required("reason")?}),
     )
+}
+
+#[cfg(test)]
+pub(crate) type TestMission = Mission;
+
+#[cfg(test)]
+pub(crate) fn test_sample_feature_registry() -> serde_json::Value {
+    tests::sample_feature_registry()
 }
 
 #[cfg(test)]
@@ -3598,7 +3612,7 @@ mod tests {
         }
     }
 
-    fn sample_feature_registry() -> serde_json::Value {
+    pub(super) fn sample_feature_registry() -> serde_json::Value {
         json!({
             "schema_version": 1,
             "initiative_id": "demo",

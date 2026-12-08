@@ -11,8 +11,9 @@
 //! ([`crate::coord_store::cas`]) is how workers and nodes read a record by
 //! digest without the database; an open task's records are pinned there,
 //! and a record that was evicted is rebuilt from the log ([`show`]).
-//! Nothing here writes the D6 `tree` or `blob` namespaces (`export_chain`
-//! reads them read-only with `OnDamage::Keep`).
+//! Nothing here writes the D6 `tree` or `blob` namespaces directly (`export_chain`
+//! reads them read-only with `OnDamage::Keep`; missing `main` base hydration delegates to
+//! `crate::sources::hydrate_source_main_snapshot`).
 
 mod contracted;
 mod dag_cmd;
@@ -136,7 +137,7 @@ pub(crate) fn task_contract_command(rest: &[String]) -> Result<i32, String> {
                     .ok_or_else(|| format!("no task {task}"))?;
                 (mission, 1, None)
             };
-            let plan = revision::plan(&store, mission, &file, prior)?;
+            let plan = revision::plan(&store, Some(cas.root()), mission, &file, prior)?;
             let written = contracted::write_revision(&store, &cas, task, revision, &file, &plan)
                 .map_err(revision::Refusal::message)?;
             json!({ "task": task, "contract": written.view() })

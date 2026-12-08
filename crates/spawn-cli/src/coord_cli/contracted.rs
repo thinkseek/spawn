@@ -74,7 +74,7 @@ pub(crate) fn assign_contracted(
         .and_then(|text| text.parse::<i64>().ok())
         .ok_or("--mission N is required")?;
     let cas = open_cas(&flags)?;
-    let plan = plan(store, mission, file, None)?;
+    let plan = plan(store, Some(cas.root()), mission, file, None)?;
     let staged = stage(store, &cas, 0, file, &plan).map_err(Refusal::message)?;
     let flags = if flags.get("brief").is_some() || flags.get("brief-file").is_some() {
         flags
