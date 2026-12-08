@@ -382,6 +382,17 @@ fn node_return_event(
     })
 }
 
+/// Historical tmpfs sizing sample from a finished remote gate job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateTmpfsSample {
+    /// Peak tmpfs usage in MiB reported by the node watchdog, when positive.
+    pub peak_mb: Option<i64>,
+    /// Tmpfs or spilled scratch reservation in MiB from the job's `cost`.
+    pub requested_mb: i64,
+    /// True when the job ended with `wrapper_error = "tmpfs_budget_exceeded"`.
+    pub overflowed: bool,
+}
+
 /// An `agent` job a node completed and nobody has consumed yet
 /// ([`PostgresStore::remote_agent_jobs_completed`]): its result waits in
 /// `<results>/<job_id>.<lease_epoch>/`, since judging it valid or a fault
@@ -3049,6 +3060,51 @@ impl PostgresStore {
                ) t",
             &[&kind, &clamped],
         )?)
+    }
+
+    /// Most recent finished `gate`/`gate_shadow` tmpfs samples for `repo`
+    /// within the last 14 days, newest first, bounded to `1..=50`.
+    pub fn recent_gate_tmpfs_samples(
+        &self,
+        repo: &str,
+        limit: i64,
+    ) -> Result<Vec<GateTmpfsSample>, StoreError> {
+        const WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
+        let clamped = limit.clamp(1, 50);
+        let rows = self.query(
+            "select case when jsonb_typeof(result -> 'tmpfs_peak_mb') = 'number'
+                              and (result ->> 'tmpfs_peak_mb') ~ '^[1-9][0-9]{0,17}$'
+                         then (result ->> 'tmpfs_peak_mb')::bigint
+                         else null end as peak_mb,
+                    coalesce(
+                        case when jsonb_typeof(cost -> 'tmpfs_mb') = 'number'
+                                  and (cost ->> 'tmpfs_mb') ~ '^[1-9][0-9]{0,17}$'
+                             then (cost ->> 'tmpfs_mb')::bigint end,
+                        case when jsonb_typeof(cost -> 'scratch_mb') = 'number'
+                                  and (cost ->> 'scratch_mb') ~ '^[1-9][0-9]{0,17}$'
+                             then (cost ->> 'scratch_mb')::bigint end,
+                        0::bigint
+                    ) as requested_mb,
+                    coalesce(result ->> 'wrapper_error' = 'tmpfs_budget_exceeded', false) as overflowed
+               from spawn_remote_jobs
+              where kind in ('gate', 'gate_shadow')
+                and state in ('completed', 'fallback_local', 'dead_letter', 'cancelled')
+                and spec -> 'inputs' ->> 'repo' = $1
+                and finished_at_ms is not null
+                and finished_at_ms >= spawn_now_ms() - $2
+                and result is not null
+              order by finished_at_ms desc, job_id desc
+              limit $3",
+            &[&repo, &WINDOW_MS, &clamped],
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|row| GateTmpfsSample {
+                peak_mb: row.get(0),
+                requested_mb: row.get(1),
+                overflowed: row.get(2),
+            })
+            .collect())
     }
 }
 

@@ -85,9 +85,9 @@ use spawn_host::git_border::{BorderRefTarget, GitBorderAdapter};
 use spawn_host::workspace::DynRefLedger;
 use spawn_host::{CasMerkleStore, RefLedger};
 use spawn_postgres::{
-    FaultNext, FaultOutcome, MAX_NODE_FAILOVER_MS, MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS,
-    MIN_NODE_LOST_MS, NodeFailoverPolicy, PostgresStore, RemoteJob, RemoteJobKind, RemoteJobSpec,
-    RemoteJobState, SweepOutcome,
+    FaultNext, FaultOutcome, GateTmpfsSample, MAX_NODE_FAILOVER_MS, MIN_NODE_GRACE_MS,
+    MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS, NodeFailoverPolicy, PostgresStore, RemoteJob,
+    RemoteJobKind, RemoteJobSpec, RemoteJobState, SweepOutcome,
 };
 
 use crate::gate::{self, GateFailure, Shortfall};
@@ -182,6 +182,24 @@ pub(super) const GATE_TIMEOUT_S: u64 = 7200;
 /// (`signal 7`). Active gate nodes (`n252` 960 GiB, `n199` 128 GiB) both
 /// advertise `tmpfs_budget_mb >= 81_920`.
 pub(super) const GATE_TMPFS_MB: i64 = 81_920;
+
+/// Minimum adaptive gate tmpfs reservation (24 GiB).
+pub(super) const ADAPTIVE_TMPFS_FLOOR_MB: i64 = 24_576;
+
+/// Cold-start fallback when no historical peak or overflow signal exists (80 GiB).
+pub(super) const ADAPTIVE_TMPFS_DEFAULT_MB: i64 = GATE_TMPFS_MB;
+
+/// Maximum adaptive gate tmpfs reservation (256 GiB).
+pub(super) const ADAPTIVE_TMPFS_CEILING_MB: i64 = 262_144;
+
+/// Fixed headroom added above 1.35x peak: 8 GiB `min_free_gb` floor + 4 GiB node margin.
+pub(super) const ADAPTIVE_TMPFS_HEADROOM_MB: i64 = 12_288;
+
+/// Rounding granularity for adaptive reservations (4 GiB steps).
+pub(super) const ADAPTIVE_TMPFS_STEP_MB: i64 = 4_096;
+
+/// Number of recent finished gate runs sampled per repo at enqueue time.
+const ADAPTIVE_TMPFS_SAMPLE_LIMIT: i64 = 10;
 
 /// The free-space floor a node's gate checks in its tmpfs (F4: the gate cap
 /// is 48 GiB, nothing seeded, a floor of 8).
@@ -4729,7 +4747,13 @@ pub(super) struct GateJob {
 impl GateJob {
     /// The job as `spawn_remote_job_enqueue` takes it: its `spec` is what
     /// the gateway puts in the grant beside the row's own fields.
+    #[cfg(test)]
     pub(super) fn spec(&self) -> RemoteJobSpec {
+        self.spec_with_tmpfs_mb(GATE_TMPFS_MB)
+    }
+
+    /// Like [`Self::spec`], reserving `tmpfs_mb` MiB of L0 tmpfs in `cost`.
+    pub(super) fn spec_with_tmpfs_mb(&self, tmpfs_mb: i64) -> RemoteJobSpec {
         let mut inputs = json!({"repo": self.repo});
         for field in super::inputs::FIELDS {
             inputs[field] = self.inputs.get(field).cloned().unwrap_or(Value::Null);
@@ -4754,7 +4778,7 @@ impl GateJob {
             requires: self.requires.clone(),
             cost: BTreeMap::from([
                 ("gate_sandbox".to_string(), 1),
-                ("tmpfs_mb".to_string(), GATE_TMPFS_MB),
+                ("tmpfs_mb".to_string(), tmpfs_mb),
             ]),
             base_commit: self.inputs["base"].as_str().map(str::to_string),
             max_attempts: None,
@@ -4764,10 +4788,53 @@ impl GateJob {
     }
 }
 
-/// Queue `job` (`spawn_remote_job_enqueue`).
+/// Compute the next gate's `tmpfs_mb` reservation from recent finished runs.
+///
+/// Uses `max(peak * 1.35 + headroom, overflow_req * 1.5)`, rounded up to
+/// [`ADAPTIVE_TMPFS_STEP_MB`] and clamped to
+/// `[ADAPTIVE_TMPFS_FLOOR_MB, ADAPTIVE_TMPFS_CEILING_MB]`. Falls back to
+/// [`ADAPTIVE_TMPFS_DEFAULT_MB`] when neither signal is present.
+pub(super) fn adaptive_gate_tmpfs_mb(samples: &[GateTmpfsSample]) -> i64 {
+    let from_peak = samples
+        .iter()
+        .filter_map(|s| s.peak_mb.filter(|&mb| mb > 0))
+        .max()
+        .map(|peak| {
+            peak.saturating_mul(135)
+                .saturating_div(100)
+                .saturating_add(ADAPTIVE_TMPFS_HEADROOM_MB)
+        });
+    let from_overflow = samples
+        .iter()
+        .filter(|s| s.overflowed && s.requested_mb > 0)
+        .map(|s| s.requested_mb)
+        .max()
+        .map(|req| req.saturating_mul(3).saturating_div(2));
+    let Some(raw) = from_peak.max(from_overflow) else {
+        return ADAPTIVE_TMPFS_DEFAULT_MB;
+    };
+    let rounded = raw
+        .saturating_add(ADAPTIVE_TMPFS_STEP_MB - 1)
+        .saturating_div(ADAPTIVE_TMPFS_STEP_MB)
+        .saturating_mul(ADAPTIVE_TMPFS_STEP_MB);
+    rounded.clamp(ADAPTIVE_TMPFS_FLOOR_MB, ADAPTIVE_TMPFS_CEILING_MB)
+}
+
+/// Queue `job` (`spawn_remote_job_enqueue`), sizing `tmpfs_mb` from recent
+/// finished runs for `job.repo` and falling back to [`GATE_TMPFS_MB`].
 pub(super) fn enqueue(store: &PostgresStore, job: &GateJob) -> Result<String, String> {
+    let tmpfs_mb = match store.recent_gate_tmpfs_samples(&job.repo, ADAPTIVE_TMPFS_SAMPLE_LIMIT) {
+        Ok(samples) => adaptive_gate_tmpfs_mb(&samples),
+        Err(error) => {
+            eprintln!(
+                "integrate: adaptive tmpfs lookup failed for {}: {error}; using default {} MiB",
+                job.repo, GATE_TMPFS_MB
+            );
+            GATE_TMPFS_MB
+        }
+    };
     store
-        .remote_job_enqueue(&job.spec())
+        .remote_job_enqueue(&job.spec_with_tmpfs_mb(tmpfs_mb))
         .map_err(|error| error.to_string())
 }
 
@@ -7124,6 +7191,7 @@ pub(super) mod tests {
             ])),
             wrapper_error: None,
             agent_return: None,
+            tmpfs_peak_mb: None,
         };
         (meta, log)
     }
@@ -9006,6 +9074,124 @@ pub(super) mod tests {
             row(&judge_stored(&low, &job_inputs())),
             (SCRATCH_BUDGET_EXCEEDED, true, Some(FaultNext::Queued))
         );
+    }
+
+    #[test]
+    fn adaptive_gate_tmpfs_mb_handles_cold_start_peaks_clamps_and_overflows() {
+        let s = |peak_mb, requested_mb, overflowed| GateTmpfsSample {
+            peak_mb,
+            requested_mb,
+            overflowed,
+        };
+        let cases: &[(&[GateTmpfsSample], i64)] = &[
+            (&[], GATE_TMPFS_MB),
+            (
+                &[s(None, 81_920, false), s(Some(0), 81_920, false)],
+                GATE_TMPFS_MB,
+            ),
+            (&[s(Some(6_144), 81_920, false)], 24_576),
+            (&[s(Some(59_392), 81_920, false)], 94_208),
+            (&[s(Some(112_640), 131_072, false)], 167_936),
+            (&[s(Some(512_000), 262_144, false)], 262_144),
+            (&[s(None, 81_920, true)], 122_880),
+            // Combined peak + overflow picks the larger signal.
+            (
+                &[s(Some(59_392), 81_920, false), s(None, 81_920, true)],
+                122_880,
+            ),
+            (
+                &[s(Some(112_640), 163_840, false), s(None, 81_920, true)],
+                167_936,
+            ),
+        ];
+        for (samples, want) in cases {
+            assert_eq!(adaptive_gate_tmpfs_mb(samples), *want, "{samples:?}");
+        }
+    }
+
+    #[test]
+    fn enqueue_sizes_tmpfs_from_recent_peak_and_overflow_history() {
+        let ledger = Ledger::new("adaptive_gate_tmpfs");
+        let results = Scratch::new("adaptive-tmpfs-results");
+        let node = ledger.enroll("n252", 1, &json!({"pg": "16"}));
+        let job_for = |repo: &str| GateJob {
+            repo: repo.to_string(),
+            ..gate_job(JUDGING)
+        };
+        let samples = |repo: &str| ledger.store.recent_gate_tmpfs_samples(repo, 10).unwrap();
+        let cost_mb = |id: &str| -> i64 {
+            ledger.store.remote_job(id).unwrap().unwrap().cost["tmpfs_mb"]
+                .as_i64()
+                .unwrap()
+        };
+        let lease_epoch = |id: &str| {
+            ledger
+                .beat(&node)
+                .into_iter()
+                .find(|(g, _)| g == id)
+                .expect("job granted")
+                .1
+        };
+
+        // Cold start reserves GATE_TMPFS_MB (80 GiB).
+        let first_id = enqueue(&ledger.store, &job_for("spawn")).unwrap();
+        assert_eq!(cost_mb(&first_id), GATE_TMPFS_MB);
+        let epoch1 = lease_epoch(&first_id);
+        let ok = verdict("accepted");
+        let (mut m1, log1) = meta(
+            &first_id,
+            epoch1,
+            Some(0),
+            Some(&ok),
+            "",
+            "",
+            Some(&job_inputs()),
+        );
+        m1.tmpfs_peak_mb = Some(59_392);
+        ledger.complete(&results.0, &node, &m1, &log1);
+        assert_eq!(
+            samples("spawn"),
+            vec![GateTmpfsSample {
+                peak_mb: Some(59_392),
+                requested_mb: GATE_TMPFS_MB,
+                overflowed: false,
+            }]
+        );
+        let second_id = enqueue(&ledger.store, &job_for("spawn")).unwrap();
+        assert_eq!(cost_mb(&second_id), 94_208);
+        assert!(ledger.store.remote_job_take_local(&second_id, 0).unwrap());
+
+        // Repo isolation: "other" starts at GATE_TMPFS_MB, then scales 1.5x on overflow.
+        assert!(samples("other").is_empty());
+        let other_id = enqueue(&ledger.store, &job_for("other")).unwrap();
+        assert_eq!(cost_mb(&other_id), GATE_TMPFS_MB);
+        let ep_o = lease_epoch(&other_id);
+        let (mut overflow_meta, overflow_log) =
+            meta(&other_id, ep_o, None, None, "", "", Some(&job_inputs()));
+        overflow_meta.wrapper_error = Some(TMPFS_BUDGET_EXCEEDED.to_string());
+        ledger.complete(&results.0, &node, &overflow_meta, &overflow_log);
+        assert_eq!(
+            samples("other"),
+            vec![GateTmpfsSample {
+                peak_mb: None,
+                requested_mb: GATE_TMPFS_MB,
+                overflowed: true,
+            }]
+        );
+        let other_scaled = enqueue(&ledger.store, &job_for("other")).unwrap();
+        assert_eq!(cost_mb(&other_scaled), 122_880);
+
+        // Samples older than 14 days fall outside the window -> back to cold-start default.
+        ledger
+            .admin()
+            .execute(
+                "update spawn_remote_jobs set finished_at_ms = spawn_now_ms() - 15 * 86400000::bigint where job_id = $1",
+                &[&first_id],
+            )
+            .unwrap();
+        assert!(samples("spawn").is_empty());
+        let third_id = enqueue(&ledger.store, &job_for("spawn")).unwrap();
+        assert_eq!(cost_mb(&third_id), GATE_TMPFS_MB);
     }
 
     /// The ledger end to end, without a strike: a verdict leaves no fault;

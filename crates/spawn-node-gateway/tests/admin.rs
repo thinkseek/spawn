@@ -771,6 +771,7 @@ fn result_body(job_id: &str, epoch: u64, log: &[u8]) -> (Vec<u8>, Vec<u8>) {
         env: None,
         wrapper_error: None,
         agent_return: None,
+        tmpfs_peak_mb: None,
     };
     let line = meta.to_bytes();
     let body = spawn_node_proto::result::build_body(&line, log);

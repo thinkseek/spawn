@@ -130,6 +130,7 @@ fn meta(job: &str, epoch: i64, returned: Option<AgentReturn>) -> (ResultMeta, Ve
         env: None,
         wrapper_error: None,
         agent_return: returned,
+        tmpfs_peak_mb: None,
     };
     (meta, log)
 }
