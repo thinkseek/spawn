@@ -2108,6 +2108,14 @@ fn a_contracted_task_goes_with_its_context_pack_and_reports_its_sealed_handoff()
     let facts = world.facts();
     assert_eq!(facts.state, "reported");
     assert_eq!(world.agent_branch().as_deref(), Some(head.as_str()));
+    assert!(
+        world
+            .store
+            .get_snapshot_by_oid(&head)
+            .expect("snapshot query")
+            .is_some(),
+        "sealed return's commit is hydrated into D6"
+    );
 }
 
 /// A contracted task's return with no handoff in its commit is never taken
@@ -2136,6 +2144,14 @@ fn a_contracted_return_without_a_handoff_is_raised_never_taken_as_prose() {
     assert!(world.records("task.reported").is_empty(), "no prose taken");
     assert_eq!(world.agent_branch().as_deref(), Some(head.as_str()));
     assert!(world.completed().is_empty(), "judged valid at {epoch}");
+    assert!(
+        world
+            .store
+            .get_snapshot_by_oid(&head)
+            .expect("snapshot query")
+            .is_some(),
+        "refused return's commit is still hydrated into D6"
+    );
 }
 
 /// `files` (path and text) committed on the source's main, as a person's
@@ -5590,5 +5606,170 @@ fn push_head_still_refuses_same_history_divergence() {
         ]),
         "",
         "nothing was archived because no replacement was attempted"
+    );
+}
+
+#[test]
+fn handoff_footer_documents_exact_evidence_schema_parseable_as_draft() {
+    use spawn_core::coord::{EvidenceRef, HandoffDraft, Outcome};
+
+    assert!(
+        HANDOFF_FOOTER.len() < MAX_PROMPT_BYTES,
+        "footer {} >= {MAX_PROMPT_BYTES}",
+        HANDOFF_FOOTER.len()
+    );
+    for expected in [
+        "\"type\": \"done\"",
+        "\"type\": \"blob\"",
+        "\"type\": \"test\"",
+        "\"type\": \"check\"",
+        "\"artifacts\": [\"<file>\"]",
+        "\"open\": []",
+    ] {
+        assert!(
+            HANDOFF_FOOTER.contains(expected),
+            "missing {expected} in {HANDOFF_FOOTER}"
+        );
+    }
+
+    let sample = json!({
+        "contract": format!("sha256:{}", "a".repeat(64)),
+        "outcome": {"type": "done"},
+        "summary": "Updated schema prompts and hydrated returned commits.",
+        "facts": [
+            {"claim": "source updated", "evidence": {"type": "blob", "path": "src/lib.rs"}},
+            {"claim": "unit test passes", "evidence": {"type": "test", "name": "schema_ok", "passed": true}},
+            {"claim": "clippy clean", "evidence": {"type": "check", "name": "clippy", "passed": true}}
+        ],
+        "artifacts": ["src/lib.rs"],
+        "open": []
+    })
+    .to_string();
+    let draft: HandoffDraft = serde_json::from_str(&sample).expect("parse HandoffDraft");
+    assert_eq!(draft.outcome, Outcome::Done {});
+    assert_eq!(draft.facts.len(), 3);
+    assert!(matches!(draft.facts[0].evidence, EvidenceRef::Blob { .. }));
+    assert!(matches!(
+        draft.facts[1].evidence,
+        EvidenceRef::Test { passed: true, .. }
+    ));
+    assert!(matches!(
+        draft.facts[2].evidence,
+        EvidenceRef::Check { passed: true, .. }
+    ));
+
+    let blocked: Outcome = serde_json::from_value(json!({
+        "type": "blocked",
+        "on": [{"type": "environment", "what": "missing tool"}]
+    }))
+    .expect("parse blocked outcome");
+    assert!(matches!(blocked, Outcome::Blocked { .. }));
+    let failed: Outcome = serde_json::from_value(json!({
+        "type": "failed",
+        "failure": {"type": "budget"}
+    }))
+    .expect("parse failed outcome");
+    assert!(matches!(failed, Outcome::Failed { .. }));
+}
+
+#[test]
+fn hydrate_mirror_commit_snapshot_imports_commit_without_touching_main() {
+    let world = World::new("hydrate_mirror_d6", "Fix the parser.");
+    let mirror = world.mirror();
+    let mirror_s = mirror.to_string_lossy().to_string();
+    let (_base, head, _bundle) = world.work_with(&[("src/hydrated.rs", "pub fn ok() {}\n")]);
+    let clone = world
+        .dir
+        .0
+        .join("node-work-1")
+        .to_string_lossy()
+        .to_string();
+    let reaching_ref = "refs/heads/spawn/w";
+    git(&[
+        "-C",
+        &clone,
+        "push",
+        "-q",
+        &mirror_s,
+        &format!("{head}:{reaching_ref}"),
+    ]);
+
+    crate::sources::hydrate_mirror_commit_snapshot(
+        &world.store,
+        &world.root(),
+        &mirror,
+        &head,
+        reaching_ref,
+        probe_deadline(),
+    )
+    .expect("no-op without .spawn-cas marker");
+    assert!(
+        world
+            .store
+            .get_snapshot_by_oid(&head)
+            .expect("query")
+            .is_none(),
+        "no snapshot written without initialized CAS"
+    );
+    let cas_dir = crate::config::D6RuntimeConfig::from_env()
+        .expect("D6 config")
+        .effective_cas_dir(&world.root());
+    assert!(
+        !cas_dir.join(spawn_cas::CAS_MARKER).exists(),
+        "no-op never creates .spawn-cas"
+    );
+
+    let _ = spawn_cas::Store::open(&cas_dir).expect("init cas");
+    crate::sources::hydrate_mirror_commit_snapshot(
+        &world.store,
+        &world.root(),
+        &mirror,
+        &head,
+        reaching_ref,
+        probe_deadline(),
+    )
+    .expect("hydrate commit into D6");
+
+    let snap1 = world
+        .store
+        .get_snapshot_by_oid(&head)
+        .expect("query")
+        .expect("hydrated snapshot row");
+    let cas = spawn_host::CasMerkleStore::open(&cas_dir).expect("open cas");
+    let tree =
+        crate::deliver::D6Tree::of_commit(&cas, &world.store, &head).expect("D6Tree::of_commit");
+    assert_eq!(tree.root().to_string(), snap1.tree);
+    assert!(cas.read_tree_cached(tree.root()).is_ok());
+
+    assert!(
+        world
+            .store
+            .list_refs(Some(&mirror_s))
+            .expect("list refs")
+            .is_empty(),
+        "refs/heads/main D6 ref stays absent/untouched"
+    );
+
+    crate::sources::hydrate_mirror_commit_snapshot(
+        &world.store,
+        &world.root(),
+        &mirror,
+        &head,
+        reaching_ref,
+        probe_deadline(),
+    )
+    .expect("idempotent repeat call");
+    let snap2 = world
+        .store
+        .get_snapshot_by_oid(&head)
+        .expect("query")
+        .expect("hydrated snapshot row");
+    assert_eq!(snap2.id, snap1.id);
+    assert!(
+        world
+            .store
+            .list_refs(Some(&mirror_s))
+            .expect("list refs")
+            .is_empty()
     );
 }

@@ -101,10 +101,13 @@ pub(crate) const HANDOFF_FOOTER: &str = "Your task's contract is `.spawn/context
      `.spawn/context/records/`, your earlier sealed handoffs in `.spawn/context/memory.json` when \
      present. When the work is done, commit it in this workspace, then write `.spawn/handoff.json` \
      once: JSON {\"contract\": \"<that sha256>\", \"outcome\": {\"type\": \"done\"} (or \
-     blocked/failed), \"summary\", \"facts\" (claims with evidence: a file, a test or a check), \
-     \"artifacts\" (paths), \"open\"}, and commit it too (`git add -f .spawn/handoff.json`): Spawn \
-     seals it from that commit before any gate. Delete any temporary or scratch files you created \
-     before committing. Never commit `.spawn/context/`.";
+     {\"type\": \"blocked\", \"on\": [...]} / {\"type\": \"failed\", \"failure\": ...}), \
+     \"summary\": \"...\", \"facts\": [{\"claim\": \"...\", \"evidence\": {\"type\": \"blob\", \
+     \"path\": \"<file>\"} | {\"type\": \"test\", \"name\": \"...\", \"passed\": true} | \
+     {\"type\": \"check\", \"name\": \"...\", \"passed\": true}}], \"artifacts\": [\"<file>\"], \
+     \"open\": []}, and commit it too (`git add -f .spawn/handoff.json`): Spawn seals it from that \
+     commit before any gate. Delete any temporary or scratch files you created before committing. \
+     Never commit `.spawn/context/`.";
 
 /// What a remote agent's prompt adds when its context carries its
 /// resident's memory and no contract.
@@ -2065,12 +2068,27 @@ fn record(
     let reported_as =
         crate::deliver::remote_report(store, root, mirror, facts.id, base, head, probe_deadline())
             .map_err(|error| Stop::Later(format!("seal task {}'s handoff: {error}", facts.id)))?;
+    let agent = facts.agent_id.as_str();
+    let reaching_ref = format!("refs/heads/spawn/{agent}");
+    crate::sources::hydrate_mirror_commit_snapshot(
+        store,
+        root,
+        mirror,
+        head,
+        &reaching_ref,
+        probe_deadline(),
+    )
+    .map_err(|error| {
+        Stop::Later(format!(
+            "hydrate task {}'s returned commit in D6: {error}",
+            facts.id
+        ))
+    })?;
     let (handoff, unsealed) = match &reported_as {
         RemoteReport::Prose => (None, None),
         RemoteReport::Sealed(packet) => (Some(packet), None),
         RemoteReport::Refused(why) => (None, Some(why.as_str())),
     };
-    let agent = facts.agent_id.as_str();
     let artifact = ArtifactRef {
         project: crate::integrate::mirror_repo(mirror),
         branch: BranchName::new(agent).map_err(|error| Stop::Later(error.to_string()))?,

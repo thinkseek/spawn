@@ -364,3 +364,19 @@ fn a_revived_stub_keeps_one_binding_within_its_bound_across_restarts() {
         format!("{}{interruption}", task_prompt(&plain))
     );
 }
+
+#[test]
+fn the_stub_shows_the_tagged_handoff_evidence_schema_within_cap() {
+    let text = stub("New task.", 612, 7, &held(612, None), &[]);
+    assert!(text.len() <= STUB_CAP, "{} bytes: {text}", text.len());
+    for expected in [
+        "\"outcome\":{\"type\":\"done\"}",
+        "\"type\":\"blob\"",
+        "\"type\":\"test\"",
+        "\"type\":\"check\"",
+        "\"artifacts\":[\"<file>\"]",
+        "\"open\":[]",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in {text}");
+    }
+}
