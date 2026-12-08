@@ -2526,3 +2526,75 @@ fn binary_assets_are_exempt_from_production_source_snapshots() {
     };
     assert!(verify_chain(&bundle, &trust, test_verify_sig).is_ok());
 }
+
+fn adv(task: i64, base: &BaseRef, judged: &BaseRef, res: &BaseRef, gate: bool) -> ChainLink {
+    let (p, hs) = (
+        "crates/spawn-core/src/coord/mod.rs",
+        sha(&format!("h-{task}")),
+    );
+    let ch = vec![modified_change(p, SAMPLE_PROD_CODE)];
+    let result_merge = if gate {
+        ResultMerge::Merged(MergeCandidateBinding {
+            base_snapshot: base.snapshot,
+            judged_base: judged.clone(),
+            handoff_commit: commit(&format!("{task:0>40}")),
+            handoff_snapshot: hs,
+            result_parents: NonEmpty::new(vec![judged.snapshot, hs]).expect("parents"),
+        })
+    } else {
+        ResultMerge::Rebased {
+            judged_base: judged.clone(),
+        }
+    };
+    let params = SealParams {
+        contract: scoped_contract(task, base.clone(), LeasePath::File(path(p))),
+        result: res.clone(),
+        result_merge,
+        producer: "worker-cli",
+        sources: sources_for_changes(&ch, SAMPLE_PROD_CODE),
+        merkle_changes: ch,
+    };
+    if gate {
+        return seal_with_gate(params, "gate-n252", "wave-0");
+    }
+    seal_with_review(params, "codex-reviewer", "codex-reviewer", "adv")
+}
+
+fn verify_at(anchor: &BaseRef, links: Vec<ChainLink>) -> Result<ChainReceipt, Vec<ChainViolation>> {
+    let mut bundle = single_leaf_bundle();
+    (bundle.anchor, bundle.links) = (anchor.clone(), NonEmpty::new(links).expect("links"));
+    verify_chain(&bundle, &default_trust(), test_verify_sig)
+}
+
+fn ext_refs() -> [BaseRef; 4] {
+    ["e0", "e1", "e2", "e3"].map(|h| base_ref(&format!("{h:0<40}"), h))
+}
+
+#[test]
+fn link0_merged_gate_external_advance_anchors_at_judged_base() {
+    let [m0, m_ext, r1, _] = ext_refs();
+    let link = adv(901, &m0, &m_ext, &r1, true);
+    assert_eq!(verify_at(&m_ext, vec![link]).expect("ok").anchor, m_ext);
+}
+
+#[test]
+fn link0_rebased_review_only_cannot_advance_judged_base() {
+    let [m0, m_ext, r1, _] = ext_refs();
+    let errs = verify_at(&m_ext, vec![adv(902, &m0, &m_ext, &r1, false)]).expect_err("refused");
+    let reason = "link 0 advanced judged_base requires a Gate attestation".to_string();
+    assert!(errs.contains(&ChainViolation::InvalidMergeBinding { index: 0, reason }));
+}
+
+#[test]
+fn standalone_and_chained_siblings_with_stale_contract_base_verify() {
+    let [m0, m_ext, r1, r2] = ext_refs();
+    let c2 = adv(904, &m0, &r1, &r2, true);
+    assert_eq!(verify_at(&r1, vec![c2.clone()]).expect("[c2]").anchor, r1);
+    let c1 = adv(903, &m0, &m_ext, &r1, true);
+    assert_eq!(
+        verify_at(&m_ext, vec![c1, c2])
+            .expect("[c1, c2]")
+            .link_count,
+        2
+    );
+}

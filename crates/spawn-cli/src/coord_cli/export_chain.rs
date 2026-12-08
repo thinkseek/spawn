@@ -49,7 +49,6 @@ pub(crate) fn build_bundle(
             sources_by_task.len()
         ));
     }
-    let anchor = evidences[0].held.contract.base.clone();
     let mut links = Vec::with_capacity(evidences.len());
     for ((evidence, merkle_changes), sources) in
         evidences.iter().zip(merkle_by_task).zip(sources_by_task)
@@ -88,7 +87,7 @@ pub(crate) fn build_bundle(
     }
     let links = NonEmpty::new(links).map_err(|error| format!("chain links: {error}"))?;
     Ok(ChainBundle {
-        anchor,
+        anchor: links[0].judged_base().clone(),
         links,
         parent_contracts,
         splits,
@@ -707,22 +706,18 @@ fn verify_mission_chain_thin(
                 format!("invalid persisted chain_digest {persisted_digest:?}: {error}"),
             )
         })?;
-        if ordered_task_ids.len() == 1
-            || single_bundle.links[0].judged_base() == &single_bundle.links[0].contract.base
-        {
-            let single_receipt = verify_bundle_against_trust(task_id, &single_bundle, trust)?;
-            if single_receipt.chain_digest.to_string() != persisted_digest {
-                return Err(crypto_refuse(
-                    task_id,
-                    format!(
-                        "persisted chain_digest {persisted_digest} does not match verified {}",
-                        single_receipt.chain_digest
-                    ),
-                ));
-            }
-            if ordered_task_ids.len() == 1 {
-                return Ok((single_bundle, single_receipt));
-            }
+        let single_receipt = verify_bundle_against_trust(task_id, &single_bundle, trust)?;
+        if single_receipt.chain_digest.to_string() != persisted_digest {
+            return Err(crypto_refuse(
+                task_id,
+                format!(
+                    "persisted chain_digest {persisted_digest} does not match verified {}",
+                    single_receipt.chain_digest
+                ),
+            ));
+        }
+        if ordered_task_ids.len() == 1 {
+            return Ok((single_bundle, single_receipt));
         }
         protected_paths_set.extend(single_bundle.protected_paths);
         for (list_digest, list_body) in single_bundle.protected_lists {
@@ -742,7 +737,7 @@ fn verify_mission_chain_thin(
     let links = NonEmpty::new(links)
         .map_err(|error| crypto_refuse(ordered_task_ids[0], format!("chain links: {error}")))?;
     let combined = ChainBundle {
-        anchor: links[0].contract.base.clone(),
+        anchor: links[0].judged_base().clone(),
         links,
         parent_contracts: expected_parents,
         splits: expected_splits,
@@ -1950,13 +1945,10 @@ mod tests {
         chk_crypto(run_mc(Some(&cas_dir), &[c2.task, c1.task]));
 
         persist_verified_chain_bundle(&store, c1.task, &b1, &r1).expect("persist c1");
-        let mut c2_b = b1.clone();
-        c2_b.links = NonEmpty::new(vec![full_b.links[1].clone()]).expect("c2 link");
-        c2_b.parent_contracts = vec![parent_contract, c1.contract.clone()];
-        let c2_val = serde_json::to_value(&c2_b).expect("c2 json");
-        store
-            .save_chain_bundle(c2.task, &Sha256::of(b"c2-p").to_string(), &c2_val)
-            .expect("c2");
+        let (b2, r2) =
+            verify_task_chain_classified(&store, Some(&cas_dir), c2.task, Some(&m2), &trust)
+                .expect("c2");
+        persist_verified_chain_bundle(&store, c2.task, &b2, &r2).expect("persist c2");
 
         verify_task_chain_classified(&store, None, c1.task, Some(&m1), &trust).expect("thin c1");
         let (thin_b, thin_r) = run_mc(None, &[c1.task, c2.task]).expect("thin 2");
