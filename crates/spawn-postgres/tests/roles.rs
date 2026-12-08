@@ -782,11 +782,12 @@ const GATEWAY_FUNCTIONS: [&str; 8] = [
 ];
 
 /// The relations a database's supervisor login selects by a grant of its own.
-const SUPERVISOR_SELECTS: [&str; 24] = [
+const SUPERVISOR_SELECTS: [&str; 25] = [
     "coord_chain_bundles",
     "coord_contracts",
     "coord_decisions",
     "coord_leases",
+    "coord_splits",
     "grading_presets",
     "mission_missions",
     "mission_residents",

@@ -282,7 +282,7 @@ mod wake;
 pub use acks::{AckRecord, ReportAnswer};
 pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMatch};
 pub use control_mask::stored_text as control_stored_text;
-pub use coord::credential_free;
+pub use coord::{SplitChildRecorded, SplitChildSpec, TaskSplitRecorded, credential_free};
 pub use coord_assign::{Assignment, Contracted};
 pub use coord_drift::{DriftTarget, PendingDrift};
 pub use coord_read::{

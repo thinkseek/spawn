@@ -22,6 +22,7 @@ mod input;
 mod preflight;
 mod revision;
 mod show;
+mod split;
 mod verify_chain;
 
 #[cfg(test)]
@@ -35,15 +36,17 @@ use serde_json::json;
 use spawn_core::coord::Invariant;
 
 pub(crate) use contracted::assign_contracted;
+#[allow(unused_imports)]
 pub(crate) use export_chain::{
     TaskChainVerifyError, configured_trust_policy, persist_verified_chain_bundle,
-    verify_task_chain, verify_task_chain_classified,
+    verify_mission_chain_classified, verify_task_chain, verify_task_chain_classified,
 };
 #[cfg(test)]
 pub(crate) use export_chain::{
     test_ed25519_public_key, test_ed25519_sign_b64u, with_test_trust_policy,
 };
 pub(crate) use revision::ContractFile;
+pub(crate) use split::task_split_command;
 
 /// `spawn decide`'s usage.
 pub(crate) const DECIDE_USAGE: &str = "usage: spawn decide --about mission:N|task:N|fleet (--text <text|-> | --text-file <path>) [--supersedes <digest>] [--cas-dir <dir>]
