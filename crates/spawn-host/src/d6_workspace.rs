@@ -2403,6 +2403,21 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
         ready()?;
         self.keep_stale_locked(branch, &directory)?;
         self.settle_pending(branch);
+        if let Ok(Some(head)) = self.branch_snapshot(branch)
+            && !self.is_stale(branch)
+        {
+            let locks_dir = self.locks_dir();
+            let _ = crate::reflink::target_cache::harvest_warm_target(
+                &self.root,
+                &locks_dir,
+                &directory,
+                &head.tree,
+                || {
+                    self.mounted_work_tree(&directory, &head.tree)
+                        .is_ok_and(|(work_tree, _)| work_tree == head.tree)
+                },
+            );
+        }
         Self::remove_workspace_tree(&directory, "remove")?;
         self.remove_counterpart_dir_if_exists(branch, &directory)?;
         self.invalidate_stat_cache(branch, Some(&directory));
@@ -4829,6 +4844,17 @@ impl<L: RefLedger> D6Workspace<L> {
         match fs::remove_dir_all(directory) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                crate::reflink::target_cache::remove_tree_forced(directory);
+                match fs::remove_dir_all(directory) {
+                    Ok(()) => Ok(()),
+                    Err(retry) if retry.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(retry) => Err(WorkspaceError::Unavailable(format!(
+                        "{label} {}: {retry}",
+                        directory.display()
+                    ))),
+                }
+            }
             Err(err) => Err(WorkspaceError::Unavailable(format!(
                 "{label} {}: {err}",
                 directory.display()
@@ -4864,7 +4890,7 @@ impl<L: RefLedger> D6Workspace<L> {
         if let Some((tmpfs_base, est_bytes, quota_bytes)) =
             self.try_reserve_l1_for_mount(branch, &head.tree)?
         {
-            match self.stage_and_install_in_base(&tmpfs_base, branch, &head.id, layer_dir, ready) {
+            match self.stage_and_install_in_base(&tmpfs_base, branch, head, layer_dir, ready) {
                 Ok(ws_id) => {
                     let actual_used =
                         measure_dir_bytes(Path::new(ws_id.path())).unwrap_or(est_bytes);
@@ -4886,14 +4912,14 @@ impl<L: RefLedger> D6Workspace<L> {
                 }
             }
         }
-        self.stage_and_install_in_base(&self.root.clone(), branch, &head.id, layer_dir, ready)
+        self.stage_and_install_in_base(&self.root.clone(), branch, head, layer_dir, ready)
     }
 
     fn stage_and_install_in_base(
         &self,
         base_root: &Path,
         branch: &str,
-        expected_head: &Digest,
+        head: &LedgerSnapshot,
         layer_dir: &Path,
         ready: &dyn Fn() -> Result<(), String>,
     ) -> Result<WorkspaceId, WorkspaceError> {
@@ -4902,9 +4928,17 @@ impl<L: RefLedger> D6Workspace<L> {
             let _ = fs::remove_dir_all(&staged);
             return Err(err);
         }
-        let res = self.install_staged_mount_in(base_root, branch, expected_head, &staged, ready);
+        let locks_dir = self.locks_dir();
+        let _ = crate::reflink::target_cache::seed_warm_target(
+            &self.root,
+            &locks_dir,
+            &self.store,
+            &staged,
+            &head.tree,
+        );
+        let res = self.install_staged_mount_in(base_root, branch, &head.id, &staged, ready);
         if res.is_err() {
-            let _ = fs::remove_dir_all(&staged);
+            let _ = Self::remove_workspace_tree(&staged, "cleanup staged");
         }
         res
     }

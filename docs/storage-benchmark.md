@@ -456,3 +456,13 @@ and `8/8` tests in the retired `d6_layer0_cutover` suite (preserved for historic
 | `ws_lifecycle_storm` (`d6` historical baseline before `d6-shadow` sunset) | 8 threads, 26 lifecycle cycles (border `fsck` clean) | `p50_ms=250.37` · `p95_ms=272.53` · `max_ms=274.96` |
 | `d6_l1_backpressure` | L1 quota/space fallback -> demote (`921600` B) -> recover | `fallback_ms=4.07` · `demote_ms=31.21` · `recover_ms=21.16` |
 
+## Worktree Marginal Footprint vs Native `git worktree`
+
+Kernel `FIEMAP` measurements across `N = 1, 2, 3, 5` mounted worktrees on Linux 5.4 `ext4` (with `P4s` `[profile.dev]` + CoW/`ext4-3p-ro` warm `target/` cache, compared against native `git worktree` with `1` shared `.git` object store and cold `target/`):
+
+| Workload / Config | Native `git worktree` (`Δ / +1 wt`) | D6 Storage Floor (`Δ / +1 wt`) | Reduction |
+| --- | --- | --- | --- |
+| Source edits (`Δ_src`, 10 files) | `51.82 MiB / wt` (`N=5`: `1,018.8 MiB`) | `0.30 MiB / wt` on CoW (`51.81 MiB` on plain `ext4`) | `-99.43%` (CoW) |
+| Binary asset (`Δ_asset`, `100 MiB` + `4 MiB` patch + 10 src files) | `151.82 MiB / wt` (`N=5`: `1,718.8 MiB`) | `4.30 MiB / wt` on CoW | `-97.17%` (CoW) |
+| Build leaf crate edit (`Δ_target`, Profile L) | `3,343.03 MiB / wt` (`117.3s`) | `30.52 MiB / wt` on CoW (`509.0 MiB` base, `47.5s`) | `-99.09%` (`-99.84%` w/ 32K+zstd-3: `5.43 MiB`) |
+| Build core crate edit (`Δ_target`, Profile C) | `3,343.02 MiB / wt` (`119.8s`, `N=5` `17.32 GiB`) | `280.92 MiB / wt` on CoW (`286.97 MiB` on `ext4` via `0444` 3p hardlinks) | `-91.60%` CoW / `-91.42%` `ext4` (`-98.62%` w/ 32K+zstd-3: `46.69 MiB`) |
