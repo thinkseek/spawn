@@ -12,8 +12,8 @@ use spawn_cas::{
     sha256_of,
 };
 use spawn_node_proto::cas_batch::{
-    CAS_BATCH_MAX_PAYLOAD_BYTES, CasBatchGetRecord, CasBatchGetRequest, CasBatchPutResponse,
-    decode_batch_put, encode_batch_get_response,
+    BatchGetEncoder, CAS_BATCH_MAX_PAYLOAD_BYTES, CasBatchGetRequest, CasBatchPutResponse,
+    decode_batch_put,
 };
 use spawn_node_proto::cas_sync::{
     CAS_GLOBAL_MAX_STAGED_BYTES, CAS_JOB_MAX_STAGED_BYTES, CAS_MAX_OBJECT_BYTES,
@@ -931,6 +931,16 @@ pub(crate) const MAX_CACHED_ROOTS: usize = 2_048;
 /// A closure larger than this many digests is expanded for the current view
 /// but never cached.
 pub(crate) const MAX_CACHED_CLOSURE_DIGESTS: usize = 262_144;
+/// Hard budget on the SUM of digests held across every cached root closure.
+///
+/// [`MAX_CACHED_ROOTS`] and [`MAX_CACHED_CLOSURE_DIGESTS`] alone admit
+/// `2_048 * 262_144` (~537M) cached digests; each owned [`Digest`] plus its
+/// hash-set slot costs on the order of 100 bytes, i.e. tens of GiB in the
+/// worst case. This budget bounds the whole cache to the size of ONE maximal
+/// closure (a few tens of MiB): inserts evict least-recently-used roots until
+/// the new closure fits. Arc-shared sets held by in-flight views stay alive
+/// until those views drop, exactly as with root-count eviction.
+pub(crate) const MAX_TOTAL_CACHED_DIGESTS: usize = 262_144;
 /// Per-job cap on process-observed upload digests retained in the grant's
 /// `uploaded` set (PR#399 R5 P1-6: raised from 65_536 to 262_144 to match the
 /// 3-hop/9-object-per-turn and large lineage sync shapes the R5 DR tests
@@ -1002,18 +1012,46 @@ impl JobGrantView {
 ///
 /// `entries` maps a root digest to its Arc-shared expanded closure; `order`
 /// lists roots most-recently-used LAST (its front is the LRU victim). A cache
-/// hit touches the root to the MRU end; an insertion at [`MAX_CACHED_ROOTS`]
-/// evicts exactly the front entry (one root) rather than clearing every cached
+/// hit touches the root to the MRU end; an insertion evicts front entries one
+/// at a time only until the new closure fits under BOTH the root-count cap
+/// ([`MAX_CACHED_ROOTS`]) and the total-digest budget
+/// ([`MAX_TOTAL_CACHED_DIGESTS`]), rather than clearing every cached
 /// expansion, so a high-concurrency fleet no longer pays a full re-expansion
-/// storm at the cap. Targeted invalidation (`retain_containing`) and the
-/// structural `clear` keep the correctness rules of [`JobGrants`].
-#[derive(Debug, Default)]
+/// storm at the cap. `total_digests` is the exact sum of `entries` set sizes
+/// and is maintained by every mutation. Targeted invalidation
+/// (`retain_containing`) and the structural `clear` keep the correctness
+/// rules of [`JobGrants`].
+#[derive(Debug)]
 struct ClosureCache {
     entries: HashMap<Digest, Arc<HashSet<Digest>>>,
     order: VecDeque<Digest>,
+    /// Sum of `set.len()` over every value in `entries`.
+    total_digests: usize,
+    /// Root-count cap ([`MAX_CACHED_ROOTS`] in production).
+    max_roots: usize,
+    /// Total-digest budget ([`MAX_TOTAL_CACHED_DIGESTS`] in production).
+    max_total_digests: usize,
+}
+
+impl Default for ClosureCache {
+    fn default() -> Self {
+        Self::with_limits(MAX_CACHED_ROOTS, MAX_TOTAL_CACHED_DIGESTS)
+    }
 }
 
 impl ClosureCache {
+    /// An empty cache with explicit caps (production uses
+    /// [`ClosureCache::default`]; tests inject small caps).
+    fn with_limits(max_roots: usize, max_total_digests: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_digests: 0,
+            max_roots,
+            max_total_digests,
+        }
+    }
+
     /// Return the cached closure for `root` and mark it most-recently-used.
     fn get(&mut self, root: &Digest) -> Option<Arc<HashSet<Digest>>> {
         let arc = self.entries.get(root).cloned()?;
@@ -1021,23 +1059,42 @@ impl ClosureCache {
         Some(arc)
     }
 
-    /// Insert `root`'s expanded closure, evicting the LRU entry one at a time
-    /// until there is room at the cap. An existing root is replaced and
-    /// refreshed to the MRU end.
+    /// Insert `root`'s expanded closure at the MRU end, evicting LRU entries
+    /// one at a time until it fits under both the root-count cap and the
+    /// total-digest budget. An existing entry for `root` is replaced (its
+    /// old size is released first). A closure larger than the whole budget
+    /// is not cached at all, matching [`MAX_CACHED_CLOSURE_DIGESTS`]; any
+    /// stale entry for the same root is still dropped.
     fn insert(&mut self, root: Digest, arc: Arc<HashSet<Digest>>) {
-        if self.entries.contains_key(&root) {
-            self.entries.insert(root.clone(), arc);
-            self.touch(&root);
+        self.remove(&root);
+        let new_len = arc.len();
+        if new_len > self.max_total_digests || self.max_roots == 0 {
             return;
         }
-        while self.entries.len() >= MAX_CACHED_ROOTS {
+        while self.entries.len() >= self.max_roots
+            || self.total_digests + new_len > self.max_total_digests
+        {
             let Some(lru) = self.order.pop_front() else {
                 break;
             };
-            self.entries.remove(&lru);
+            if let Some(evicted) = self.entries.remove(&lru) {
+                self.total_digests -= evicted.len();
+            }
         }
+        self.total_digests += new_len;
         self.entries.insert(root.clone(), arc);
         self.order.push_back(root);
+    }
+
+    /// Remove `root` (entry, recency slot and digest accounting); no-op when
+    /// absent.
+    fn remove(&mut self, root: &Digest) {
+        if let Some(old) = self.entries.remove(root) {
+            self.total_digests -= old.len();
+            if let Some(position) = self.order.iter().position(|existing| existing == root) {
+                self.order.remove(position);
+            }
+        }
     }
 
     /// Move `root` to the MRU end of the recency order (no-op when absent).
@@ -1053,8 +1110,15 @@ impl ClosureCache {
     /// may complete another root's graph), then drop any recency entries whose
     /// map entry was removed.
     fn retain_containing(&mut self, digest: &Digest) {
-        self.entries
-            .retain(|root, set| root != digest && !set.contains(digest));
+        let mut released = 0usize;
+        self.entries.retain(|root, set| {
+            let keep = root != digest && !set.contains(digest);
+            if !keep {
+                released += set.len();
+            }
+            keep
+        });
+        self.total_digests -= released;
         self.order.retain(|root| self.entries.contains_key(root));
     }
 
@@ -1063,6 +1127,27 @@ impl ClosureCache {
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.total_digests = 0;
+    }
+
+    /// Sum of digests across every cached closure (test assertions).
+    #[cfg(test)]
+    fn total_digests(&self) -> usize {
+        self.total_digests
+    }
+
+    /// Recomputes the digest sum from scratch and checks the recency order
+    /// mirrors the map exactly (test invariant).
+    #[cfg(test)]
+    fn assert_consistent(&self) {
+        let recomputed: usize = self.entries.values().map(|set| set.len()).sum();
+        assert_eq!(self.total_digests, recomputed, "total_digests drifted");
+        assert_eq!(self.order.len(), self.entries.len(), "order/entries size");
+        for root in &self.order {
+            assert!(self.entries.contains_key(root), "order holds a dead root");
+        }
+        assert!(self.entries.len() <= self.max_roots);
+        assert!(self.total_digests <= self.max_total_digests);
     }
 
     /// Number of cached roots (test/observability assertions).
@@ -1986,17 +2071,22 @@ impl Gateway {
         let cas = self.cas_store()?;
         // ONE Arc-shared view for the whole batch (roots/uploaded/closures).
         let view = self.cas_grants.view(cas, &req.job_id, req.lease_epoch, now);
-        let mut records = Vec::with_capacity(req.digests.len());
+        // Single-buffer encoding: each found object is appended to the SCB1
+        // frame and its read buffer dropped immediately, so the peak is one
+        // response body (<= 16 MiB payload) plus one in-flight object
+        // (<= 4 MiB) instead of every payload held twice.
+        let raw_digests = req.raw_digests();
+        let mut encoder = BatchGetEncoder::new(raw_digests.len());
         let mut payload_total = 0u64;
         let mut truncated = false;
-        for raw in req.raw_digests() {
-            let digest = Digest::from_raw_sha256(raw);
+        for raw in &raw_digests {
             if truncated {
-                records.push(CasBatchGetRecord::truncated_retry(raw));
+                encoder.push_truncated_retry(raw);
                 continue;
             }
+            let digest = Digest::from_raw_sha256(*raw);
             if !view.allows(&digest) {
-                records.push(CasBatchGetRecord::not_found(raw));
+                encoder.push_not_found(raw);
                 continue;
             }
             // batch-get is read-only: corrupt slots are reported status 0
@@ -2009,18 +2099,18 @@ impl Gateway {
                         // found object always fits and at least one `found`
                         // record is encoded when any object is present.
                         truncated = true;
-                        records.push(CasBatchGetRecord::truncated_retry(raw));
+                        encoder.push_truncated_retry(raw);
                     } else {
                         payload_total += len;
-                        records.push(CasBatchGetRecord::found(raw, bytes));
+                        encoder.push_found(raw, &bytes);
                     }
                 }
                 // Missing, corrupt or an individual storage read failure:
                 // status 0, indistinguishable from an unauthorized digest.
-                Ok(None) | Err(_) => records.push(CasBatchGetRecord::not_found(raw)),
+                Ok(None) | Err(_) => encoder.push_not_found(raw),
             }
         }
-        let body = encode_batch_get_response(&records);
+        let body = encoder.finish();
         Ok(Response::bytes(200, body).header("Content-Type", "application/octet-stream"))
     }
 
@@ -3367,6 +3457,172 @@ mod staging_budget_tests {
         cache.clear();
         assert!(cache.is_empty());
         assert!(!cache.contains_key(&root(0)));
+    }
+
+    /// Builds a closure set of `len` distinct digests tagged by `tag`.
+    fn closure_of(tag: &str, len: usize) -> Arc<HashSet<Digest>> {
+        Arc::new(
+            (0..len)
+                .map(|i| sha256_of(format!("closure-budget-{tag}-{i}").as_bytes()))
+                .collect(),
+        )
+    }
+
+    /// The production budget bounds the whole cache to one maximal closure,
+    /// not `MAX_CACHED_ROOTS * MAX_CACHED_CLOSURE_DIGESTS`.
+    #[test]
+    fn closure_cache_total_digest_budget_constants_are_bounded() {
+        assert_eq!(MAX_TOTAL_CACHED_DIGESTS, 262_144);
+        const { assert!(MAX_TOTAL_CACHED_DIGESTS >= MAX_CACHED_CLOSURE_DIGESTS) };
+        const { assert!(MAX_TOTAL_CACHED_DIGESTS < MAX_CACHED_ROOTS * MAX_CACHED_CLOSURE_DIGESTS) };
+        let cache = ClosureCache::default();
+        assert_eq!(cache.max_roots, MAX_CACHED_ROOTS);
+        assert_eq!(cache.max_total_digests, MAX_TOTAL_CACHED_DIGESTS);
+        assert_eq!(cache.total_digests(), 0);
+    }
+
+    /// Inserts evict LRU roots until the new closure fits the total-digest
+    /// budget (even when the root-count cap has room), a hit protects a root,
+    /// and a closure larger than the entire budget is never cached.
+    #[test]
+    fn closure_cache_enforces_total_digest_budget_with_lru_eviction() {
+        let mut cache = ClosureCache::with_limits(100, 10);
+        let root = |i: usize| sha256_of(format!("closure-budget-root-{i}").as_bytes());
+
+        cache.insert(root(0), closure_of("a", 4));
+        cache.insert(root(1), closure_of("b", 3));
+        cache.insert(root(2), closure_of("c", 3));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.total_digests(), 10);
+        cache.assert_consistent();
+
+        // Touch root 0 so root 1 becomes the LRU victim.
+        assert!(cache.get(&root(0)).is_some());
+        // A 3-digest closure needs 3 free: evicting root 1 (3) is enough.
+        cache.insert(root(3), closure_of("d", 3));
+        assert!(!cache.contains_key(&root(1)), "LRU root evicted for budget");
+        assert!(cache.contains_key(&root(0)), "touched root survives");
+        assert!(cache.contains_key(&root(2)));
+        assert!(cache.contains_key(&root(3)));
+        assert_eq!(cache.total_digests(), 10);
+        cache.assert_consistent();
+
+        // A 7-digest closure evicts root 2 (3) then root 0 (4).
+        cache.insert(root(4), closure_of("e", 7));
+        assert!(!cache.contains_key(&root(2)));
+        assert!(!cache.contains_key(&root(0)));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_digests(), 10);
+        cache.assert_consistent();
+
+        // Exactly the whole budget fits by evicting everything else.
+        cache.insert(root(5), closure_of("f", 10));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_digests(), 10);
+        cache.assert_consistent();
+
+        // Larger than the whole budget: not cached, nothing else evicted.
+        cache.insert(root(6), closure_of("g", 11));
+        assert!(!cache.contains_key(&root(6)));
+        assert!(cache.contains_key(&root(5)));
+        assert_eq!(cache.total_digests(), 10);
+        cache.assert_consistent();
+
+        // The root-count cap still applies independently of the budget.
+        let mut by_count = ClosureCache::with_limits(2, 1_000);
+        for i in 0..5 {
+            by_count.insert(root(100 + i), closure_of(&format!("n{i}"), 1));
+            by_count.assert_consistent();
+        }
+        assert_eq!(by_count.len(), 2);
+        assert_eq!(by_count.total_digests(), 2);
+        assert!(by_count.contains_key(&root(103)));
+        assert!(by_count.contains_key(&root(104)));
+    }
+
+    /// Overwriting a cached root releases its old size before admitting the
+    /// new one; shrinking never evicts, growing evicts only what is needed,
+    /// and an oversized overwrite drops the stale entry.
+    #[test]
+    fn closure_cache_overwrite_keeps_total_digest_accounting_exact() {
+        let mut cache = ClosureCache::with_limits(100, 10);
+        let root = |i: usize| sha256_of(format!("closure-overwrite-root-{i}").as_bytes());
+        cache.insert(root(0), closure_of("a", 5));
+        cache.insert(root(1), closure_of("b", 5));
+        assert_eq!(cache.total_digests(), 10);
+
+        // Shrink root 0 in place: 5 -> 2, nobody evicted, root 0 is now MRU.
+        cache.insert(root(0), closure_of("a2", 2));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_digests(), 7);
+        cache.assert_consistent();
+
+        // Repeated identical overwrites never inflate the count.
+        for _ in 0..10 {
+            cache.insert(root(0), closure_of("a2", 2));
+        }
+        assert_eq!(cache.total_digests(), 7);
+        cache.assert_consistent();
+
+        // Grow root 0 to 6: 6 + 5 > 10, so LRU root 1 is evicted.
+        cache.insert(root(0), closure_of("a3", 6));
+        assert!(!cache.contains_key(&root(1)));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_digests(), 6);
+        cache.assert_consistent();
+
+        // Oversized overwrite: the stale closure must not linger.
+        cache.insert(root(0), closure_of("a4", 11));
+        assert!(cache.is_empty());
+        assert_eq!(cache.total_digests(), 0);
+        cache.assert_consistent();
+    }
+
+    /// Targeted invalidation and structural clear release exactly the digests
+    /// of the entries they drop.
+    #[test]
+    fn closure_cache_invalidation_releases_total_digest_accounting() {
+        let mut cache = ClosureCache::with_limits(100, 100);
+        let root = |i: usize| sha256_of(format!("closure-invalidate-root-{i}").as_bytes());
+        let shared = sha256_of(b"closure-invalidate-shared-blob");
+        let with_shared = |tag: &str, len: usize| {
+            let mut set: HashSet<Digest> = (*closure_of(tag, len)).clone();
+            set.insert(shared.clone());
+            Arc::new(set)
+        };
+
+        cache.insert(root(0), with_shared("a", 9)); // 10
+        cache.insert(root(1), closure_of("b", 20)); // 20
+        cache.insert(root(2), with_shared("c", 29)); // 30
+        cache.insert(root(3), closure_of("d", 5)); // 5
+        assert_eq!(cache.total_digests(), 65);
+
+        // Drops roots 0 and 2 (contain `shared`): 65 - 10 - 30 = 25.
+        cache.retain_containing(&shared);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_digests(), 25);
+        cache.assert_consistent();
+
+        // Drops the entry keyed by the digest itself: 25 - 5 = 20.
+        cache.retain_containing(&root(3));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_digests(), 20);
+        cache.assert_consistent();
+
+        // A digest nobody holds releases nothing.
+        cache.retain_containing(&sha256_of(b"closure-invalidate-absent"));
+        assert_eq!(cache.total_digests(), 20);
+
+        // The freed budget is reusable: 20 + 80 = 100 fits without eviction.
+        cache.insert(root(4), closure_of("e", 80));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_digests(), 100);
+        cache.assert_consistent();
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.total_digests(), 0);
+        cache.assert_consistent();
     }
 
     /// PR#399 R6 P1-6: a lineage ancestor that has neither a snapshot/commit

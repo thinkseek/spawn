@@ -11,7 +11,7 @@
 //! short-lived presigned `https://` URLs; unmirrored or transient-failure
 //! artifacts transparently serve from the local gateway.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs::OpenOptions;
 use std::io::{self, Read as _, Write as _};
@@ -357,12 +357,70 @@ impl S3Credentials {
     }
 }
 
+/// Maximum digests remembered in memory as already mirrored. Past this the
+/// oldest entry is evicted (FIFO); an evicted digest is transparently
+/// re-learned from its `<artifact>.s3` sidecar on the next
+/// [`S3Offload::has_mirrored`] check, so eviction costs one `lstat`, never a
+/// re-upload. At ~100 bytes per owned [`Digest`] plus set/queue slots this
+/// caps the cache at a few MiB instead of growing with every artifact the
+/// gateway process ever mirrored.
+pub const MAX_MIRRORED_CACHE: usize = 16_384;
+
+/// Bounded FIFO set of digests known to be mirrored.
+///
+/// `set` answers membership; `order` holds the same digests oldest-first so
+/// the front is the eviction victim. Both always contain exactly the same
+/// digests and never exceed `capacity`.
+#[derive(Debug)]
+struct MirroredCache {
+    set: HashSet<Digest>,
+    order: VecDeque<Digest>,
+    capacity: usize,
+}
+
+impl MirroredCache {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn contains(&self, digest: &Digest) -> bool {
+        self.set.contains(digest)
+    }
+
+    /// Records `digest`, evicting the oldest entries while over capacity. A
+    /// digest already present keeps its position (mirrored state is
+    /// immutable, so there is nothing to refresh).
+    fn insert(&mut self, digest: &Digest) {
+        if self.capacity == 0 || self.set.contains(digest) {
+            return;
+        }
+        while self.set.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.set.remove(&oldest);
+        }
+        self.set.insert(digest.clone());
+        self.order.push_back(digest.clone());
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        debug_assert_eq!(self.set.len(), self.order.len());
+        self.set.len()
+    }
+}
+
 /// Stateful S3/R2/COS mirror and presigner for gateway artifacts.
 pub struct S3Offload {
     config: S3OffloadConfig,
     credentials: S3Credentials,
     artifacts_root: PathBuf,
-    mirrored: Mutex<HashSet<Digest>>,
+    mirrored: Mutex<MirroredCache>,
     #[cfg(test)]
     allow_http_loopback: bool,
 }
@@ -388,7 +446,7 @@ impl S3Offload {
             config,
             credentials,
             artifacts_root,
-            mirrored: Mutex::new(HashSet::new()),
+            mirrored: Mutex::new(MirroredCache::with_capacity(MAX_MIRRORED_CACHE)),
             #[cfg(test)]
             allow_http_loopback: false,
         }
@@ -428,7 +486,7 @@ impl S3Offload {
             },
             credentials,
             artifacts_root,
-            mirrored: Mutex::new(HashSet::new()),
+            mirrored: Mutex::new(MirroredCache::with_capacity(MAX_MIRRORED_CACHE)),
             allow_http_loopback: true,
         })
     }
@@ -497,8 +555,9 @@ impl S3Offload {
         )
     }
 
-    /// True if `digest` is known mirrored in memory or via a regular
-    /// non-symlink `<artifact>.s3` sidecar marker (populating the cache on hit).
+    /// True if `digest` is known mirrored in the bounded in-memory cache or
+    /// via a regular non-symlink `<artifact>.s3` sidecar marker (populating
+    /// the cache on hit, so a digest evicted from the cache recovers here).
     pub fn has_mirrored(&self, digest: &Digest) -> bool {
         {
             let guard = self
@@ -515,7 +574,7 @@ impl S3Offload {
                 .mirrored
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.insert(digest.clone());
+            guard.insert(digest);
             return true;
         }
         false
@@ -572,7 +631,7 @@ impl S3Offload {
             .mirrored
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(digest.clone());
+        guard.insert(digest);
     }
 
     #[cfg(test)]
@@ -1581,6 +1640,104 @@ mod tests {
 
         server.join().unwrap();
         assert_recorded_s3_requests(&requests.lock().unwrap(), &digest, payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mirrored_cache_stays_bounded_and_evicts_oldest_first() {
+        assert_eq!(MAX_MIRRORED_CACHE, 16_384);
+        let digest = |i: usize| spawn_cas::sha256_of(format!("mirrored-{i}").as_bytes());
+
+        let mut cache = MirroredCache::with_capacity(4);
+        for i in 0..4 {
+            cache.insert(&digest(i));
+        }
+        assert_eq!(cache.len(), 4);
+        // Re-inserting a present digest neither grows nor reorders.
+        cache.insert(&digest(0));
+        assert_eq!(cache.len(), 4);
+        // Each new digest evicts exactly the oldest one.
+        cache.insert(&digest(4));
+        assert_eq!(cache.len(), 4);
+        assert!(!cache.contains(&digest(0)));
+        assert!((1..=4).all(|i| cache.contains(&digest(i))));
+        for i in 5..100 {
+            cache.insert(&digest(i));
+            assert_eq!(cache.len(), 4);
+        }
+        assert!((96..100).all(|i| cache.contains(&digest(i))));
+        assert!(!cache.contains(&digest(95)));
+
+        // Zero capacity caches nothing (disk sidecar remains authoritative).
+        let mut none = MirroredCache::with_capacity(0);
+        none.insert(&digest(1));
+        assert_eq!(none.len(), 0);
+
+        // The production cap holds under far more inserts than it admits.
+        let mut prod = MirroredCache::with_capacity(MAX_MIRRORED_CACHE);
+        for i in 0..MAX_MIRRORED_CACHE + 1_000 {
+            prod.insert(&digest(i));
+        }
+        assert_eq!(prod.len(), MAX_MIRRORED_CACHE);
+        assert!(!prod.contains(&digest(999)));
+        assert!(prod.contains(&digest(1_000)));
+    }
+
+    #[test]
+    fn has_mirrored_recovers_evicted_digest_from_s3_sidecar() {
+        let dir = scratch_dir("mirrored-evict");
+        let art_root = dir.join("artifacts");
+        let creds = S3Credentials::from_parts("AKIDLOOP", "SECRETLOOP").unwrap();
+        let offload = S3Offload::new_for_loopback_test(
+            "http://127.0.0.1:9",
+            "test-bucket",
+            1,
+            creds,
+            art_root.clone(),
+        )
+        .unwrap();
+        // Shrink the cache so eviction is cheap to exercise.
+        *offload.mirrored.lock().unwrap() = MirroredCache::with_capacity(2);
+
+        let digests: Vec<Digest> = (0..3)
+            .map(|i| spawn_cas::sha256_of(format!("sidecar-{i}").as_bytes()))
+            .collect();
+        for digest in &digests {
+            let local = artifacts::artifact_path(&art_root, digest);
+            std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+            write_marker_atomic(&marker_path_for(&local)).unwrap();
+        }
+        // Without a sidecar the digest is not mirrored and is not cached.
+        let unmarked = spawn_cas::sha256_of(b"sidecar-absent");
+        assert!(!offload.has_mirrored(&unmarked));
+        assert_eq!(offload.mirrored.lock().unwrap().len(), 0);
+
+        // Sidecar hits populate the cache; the third evicts the first.
+        for digest in &digests {
+            assert!(offload.has_mirrored(digest));
+        }
+        {
+            let cache = offload.mirrored.lock().unwrap();
+            assert_eq!(cache.len(), 2);
+            assert!(!cache.contains(&digests[0]));
+            assert!(cache.contains(&digests[1]) && cache.contains(&digests[2]));
+        }
+
+        // The evicted digest is still reported mirrored via its sidecar and
+        // re-enters the cache (evicting the next oldest), staying bounded.
+        assert!(offload.has_mirrored(&digests[0]));
+        {
+            let cache = offload.mirrored.lock().unwrap();
+            assert_eq!(cache.len(), 2);
+            assert!(cache.contains(&digests[0]));
+            assert!(!cache.contains(&digests[1]));
+        }
+        // mirror_put on an evicted-but-marked digest short-circuits to
+        // Ok(true) with no network call (the endpoint is a closed port).
+        let local1 = artifacts::artifact_path(&art_root, &digests[1]);
+        assert!(offload.mirror_put(&digests[1], &local1, 100).unwrap());
+        assert!(offload.mirrored.lock().unwrap().contains(&digests[1]));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

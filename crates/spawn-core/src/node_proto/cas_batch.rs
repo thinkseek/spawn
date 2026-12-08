@@ -7,8 +7,8 @@
 //!
 //! * `POST /node/v1/cas/batch-get` carries a signed strict-JSON
 //!   [`CasBatchGetRequest`] (cap [`CAS_BATCH_GET_MAX_BODY`]) and answers with
-//!   the binary [`CasBatchGetRecord`] stream encoded by
-//!   [`encode_batch_get_response`];
+//!   the binary [`CasBatchGetRecord`] stream encoded incrementally by
+//!   [`BatchGetEncoder`] (or, equivalently, [`encode_batch_get_response`]);
 //! * `PUT /node/v1/cas/batch-put?job_id=…&lease_epoch=…` carries the binary
 //!   [`CasBatchPutEntry`] stream decoded by [`decode_batch_put`] (body cap
 //!   [`CAS_BATCH_MAX_BODY`]) and answers signed JSON.
@@ -329,24 +329,133 @@ impl CasBatchGetRecord {
     }
 }
 
-/// Encodes the `batch-get` response: magic + `u32 BE count` + one record
-/// per request digest in strict request order.
-pub fn encode_batch_get_response(records: &[CasBatchGetRecord]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        12 + records
-            .iter()
-            .map(CasBatchGetRecord::encoded_len)
-            .sum::<usize>(),
-    );
-    out.extend_from_slice(CAS_BATCH_MAGIC);
-    out.extend_from_slice(&len_be_u32(records.len()));
-    for record in records {
-        out.extend_from_slice(&record.digest);
-        out.push(record.status);
-        out.extend_from_slice(&len_be_u32(record.payload.len()));
-        out.extend_from_slice(&record.payload);
+/// Incremental single-buffer `batch-get` response encoder.
+///
+/// The gateway streams each record straight into ONE output buffer as it
+/// reads the object from disk, so a full 16 MiB response costs one copy of
+/// the payload bytes instead of the previous two (an owned
+/// `Vec<CasBatchGetRecord>` holding every payload, then a second
+/// concatenated body). [`BatchGetEncoder::new`] writes the 8-byte
+/// [`CAS_BATCH_MAGIC`] and the big-endian `u32` record count up front; each
+/// `push_*` appends exactly one `digest(32) | status(1) | len(u32 BE) |
+/// payload` record; [`BatchGetEncoder::finish`] returns the frame.
+///
+/// The output is byte-for-byte identical to [`encode_batch_get_response`]
+/// (which is implemented on top of this encoder). The caller owns the
+/// [`CAS_BATCH_MAX_PAYLOAD_BYTES`] cap and the status choice; the encoder
+/// enforces that exactly `count` records are pushed, because a short or
+/// long frame would desynchronise the client decoder.
+#[derive(Debug)]
+pub struct BatchGetEncoder {
+    out: Vec<u8>,
+    declared: usize,
+    written: usize,
+}
+
+impl BatchGetEncoder {
+    /// Encoded size of one record head: 32 digest bytes, 1 status byte and
+    /// the 4-byte `u32 BE` payload length.
+    const RECORD_HEAD: usize = 32 + 1 + 4;
+
+    /// Starts a response that will carry exactly `count` records (the
+    /// request digest count, `1..=`[`CAS_BATCH_MAX_OBJECTS`] on the wire).
+    /// Pre-sizes the buffer for the header plus every record head; found
+    /// payloads grow it as they are appended.
+    pub fn new(count: usize) -> Self {
+        Self::with_payload_capacity(count, 0)
     }
-    out
+
+    /// Like [`BatchGetEncoder::new`] but additionally reserves
+    /// `payload_bytes` for record payloads (used when the total is already
+    /// known, as in [`encode_batch_get_response`]).
+    pub fn with_payload_capacity(count: usize, payload_bytes: usize) -> Self {
+        let mut out = Vec::with_capacity(
+            CAS_BATCH_MAGIC.len() + 4 + count * Self::RECORD_HEAD + payload_bytes,
+        );
+        out.extend_from_slice(CAS_BATCH_MAGIC);
+        out.extend_from_slice(&len_be_u32(count));
+        Self {
+            out,
+            declared: count,
+            written: 0,
+        }
+    }
+
+    /// Appends one record with an arbitrary status. Private so every public
+    /// path goes through a named status constructor.
+    fn push(&mut self, digest: &[u8; 32], status: u8, payload: &[u8]) {
+        assert!(
+            self.written < self.declared,
+            "BatchGetEncoder: more records pushed than the declared count {}",
+            self.declared
+        );
+        self.out.reserve(Self::RECORD_HEAD + payload.len());
+        self.out.extend_from_slice(digest);
+        self.out.push(status);
+        self.out.extend_from_slice(&len_be_u32(payload.len()));
+        self.out.extend_from_slice(payload);
+        self.written += 1;
+    }
+
+    /// Appends a [`CAS_BATCH_STATUS_FOUND`] record carrying `payload` (the
+    /// verified object or raw chunk-index bytes), copied once into the frame.
+    pub fn push_found(&mut self, digest: &[u8; 32], payload: &[u8]) {
+        self.push(digest, CAS_BATCH_STATUS_FOUND, payload);
+    }
+
+    /// Appends an empty [`CAS_BATCH_STATUS_NOT_FOUND`] record (unauthorized,
+    /// missing or corrupt: deliberately indistinguishable).
+    pub fn push_not_found(&mut self, digest: &[u8; 32]) {
+        self.push(digest, CAS_BATCH_STATUS_NOT_FOUND, &[]);
+    }
+
+    /// Appends an empty [`CAS_BATCH_STATUS_TRUNCATED_RETRY`] record (the
+    /// response payload cap was reached at or before this position).
+    pub fn push_truncated_retry(&mut self, digest: &[u8; 32]) {
+        self.push(digest, CAS_BATCH_STATUS_TRUNCATED_RETRY, &[]);
+    }
+
+    /// Appends an already-built record verbatim.
+    pub fn push_record(&mut self, record: &CasBatchGetRecord) {
+        self.push(&record.digest, record.status, &record.payload);
+    }
+
+    /// Records pushed so far.
+    pub fn records_written(&self) -> usize {
+        self.written
+    }
+
+    /// Bytes encoded so far, header included.
+    pub fn encoded_len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Returns the complete SCB1 frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fewer records were pushed than the count declared in
+    /// [`BatchGetEncoder::new`]; emitting such a frame would violate the
+    /// wire contract.
+    pub fn finish(self) -> Vec<u8> {
+        assert_eq!(
+            self.written, self.declared,
+            "BatchGetEncoder: pushed record count must equal the declared count"
+        );
+        self.out
+    }
+}
+
+/// Encodes the `batch-get` response: magic + `u32 BE count` + one record
+/// per request digest in strict request order. Implemented through
+/// [`BatchGetEncoder`] so both paths share one framing implementation.
+pub fn encode_batch_get_response(records: &[CasBatchGetRecord]) -> Vec<u8> {
+    let payload_bytes = records.iter().map(|record| record.payload.len()).sum();
+    let mut encoder = BatchGetEncoder::with_payload_capacity(records.len(), payload_bytes);
+    for record in records {
+        encoder.push_record(record);
+    }
+    encoder.finish()
 }
 
 /// Decodes a `batch-get` response (client parity and tests), validating the
@@ -672,6 +781,124 @@ mod tests {
         bad.extend_from_slice(&3u32.to_be_bytes());
         bad.extend_from_slice(b"abc");
         assert!(decode_batch_get_response(&bad).is_err());
+    }
+
+    /// Pushes one record of `kind` (0/1/2) through the incremental encoder.
+    fn push_kind(encoder: &mut BatchGetEncoder, record: &CasBatchGetRecord) {
+        match record.status {
+            CAS_BATCH_STATUS_NOT_FOUND => encoder.push_not_found(&record.digest),
+            CAS_BATCH_STATUS_FOUND => encoder.push_found(&record.digest, &record.payload),
+            CAS_BATCH_STATUS_TRUNCATED_RETRY => encoder.push_truncated_retry(&record.digest),
+            other => panic!("unexpected status {other}"),
+        }
+    }
+
+    fn encode_incrementally(records: &[CasBatchGetRecord]) -> Vec<u8> {
+        let mut encoder = BatchGetEncoder::new(records.len());
+        for (i, record) in records.iter().enumerate() {
+            assert_eq!(encoder.records_written(), i);
+            push_kind(&mut encoder, record);
+        }
+        let expected_len = 12
+            + records
+                .iter()
+                .map(CasBatchGetRecord::encoded_len)
+                .sum::<usize>();
+        assert_eq!(encoder.encoded_len(), expected_len);
+        encoder.finish()
+    }
+
+    #[test]
+    fn batch_get_encoder_matches_encode_batch_get_response_byte_for_byte() {
+        // Hand-picked mixed sequences, including the gateway's typical shape
+        // (found..., truncated_retry tail) and empty/large payloads.
+        let fixtures: Vec<Vec<CasBatchGetRecord>> = vec![
+            vec![CasBatchGetRecord::not_found(raw(0x01))],
+            vec![CasBatchGetRecord::found(raw(0x02), Vec::new())],
+            vec![CasBatchGetRecord::truncated_retry(raw(0x03))],
+            vec![
+                CasBatchGetRecord::not_found(raw(0x01)),
+                CasBatchGetRecord::found(raw(0x02), b"object-bytes".to_vec()),
+                CasBatchGetRecord::truncated_retry(raw(0x03)),
+                CasBatchGetRecord::found(raw(0x04), vec![0x5a; 10_000]),
+                CasBatchGetRecord::not_found(raw(0x05)),
+            ],
+            vec![
+                CasBatchGetRecord::found(raw(0x10), vec![1; CAS_MAX_OBJECT_BYTES]),
+                CasBatchGetRecord::found(raw(0x11), vec![2; 7]),
+                CasBatchGetRecord::not_found(raw(0x12)),
+                CasBatchGetRecord::truncated_retry(raw(0x13)),
+                CasBatchGetRecord::truncated_retry(raw(0x14)),
+            ],
+        ];
+        for records in &fixtures {
+            let reference = encode_batch_get_response(records);
+            let incremental = encode_incrementally(records);
+            assert_eq!(incremental, reference);
+            assert_eq!(decode_batch_get_response(&incremental).unwrap(), *records);
+        }
+
+        // Deterministic pseudo-random sweep over every status mix up to the
+        // 256-record contract maximum.
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..64 {
+            let count = 1 + (next() as usize % CAS_BATCH_MAX_OBJECTS);
+            let records: Vec<_> = (0..count)
+                .map(|i| {
+                    let mut digest = [0u8; 32];
+                    for byte in &mut digest {
+                        *byte = (next() & 0xff) as u8;
+                    }
+                    digest[0] = u8::try_from(i % 256).unwrap();
+                    match next() % 3 {
+                        0 => CasBatchGetRecord::not_found(digest),
+                        1 => {
+                            let len = next() as usize % 2048;
+                            let fill = (next() & 0xff) as u8;
+                            CasBatchGetRecord::found(digest, vec![fill; len])
+                        }
+                        _ => CasBatchGetRecord::truncated_retry(digest),
+                    }
+                })
+                .collect();
+            assert_eq!(
+                encode_incrementally(&records),
+                encode_batch_get_response(&records),
+                "round {round} count {count}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_get_encoder_header_is_written_up_front() {
+        let encoder = BatchGetEncoder::new(3);
+        assert_eq!(encoder.encoded_len(), 12);
+        assert_eq!(encoder.records_written(), 0);
+        let mut expected = CAS_BATCH_MAGIC.to_vec();
+        expected.extend_from_slice(&3u32.to_be_bytes());
+        assert_eq!(&encoder.out[..], &expected[..]);
+    }
+
+    #[test]
+    #[should_panic(expected = "pushed record count must equal the declared count")]
+    fn batch_get_encoder_rejects_short_frames() {
+        let mut encoder = BatchGetEncoder::new(2);
+        encoder.push_not_found(&raw(1));
+        let _ = encoder.finish();
+    }
+
+    #[test]
+    #[should_panic(expected = "more records pushed than the declared count")]
+    fn batch_get_encoder_rejects_long_frames() {
+        let mut encoder = BatchGetEncoder::new(1);
+        encoder.push_not_found(&raw(1));
+        encoder.push_truncated_retry(&raw(2));
     }
 
     /// Fuzz-edge sweep: arbitrary short bodies must never panic and only
