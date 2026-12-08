@@ -998,6 +998,16 @@ async function postWrite(
   );
 }
 
+/** `POST /api/sessions/<id>/side-chat` with `{question, context, turns}`:
+ * a read-only side question (sideChat.ts); nothing reaches the session. */
+export async function postSideChat(
+  sessionId: string,
+  body: { question: string; context: string; turns: { question: string; answer: string }[] },
+  signal?: AbortSignal,
+): Promise<{ status: number | null; body: unknown }> {
+  return postJson(`/api/sessions/${encodeURIComponent(sessionId)}/side-chat`, body, signal);
+}
+
 /** POST `body` as JSON to `url` with the page's headers: the HTTP status,
  * null when the server was not reached, and its JSON answer. */
 async function postJson(

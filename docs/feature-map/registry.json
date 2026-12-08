@@ -3926,6 +3926,8 @@
         "crates/spawn-cli/src/serve/labels.rs",
         "crates/spawn-cli/src/serve/reload.rs",
         "crates/spawn-cli/src/serve/reload/tests.rs",
+        "crates/spawn-cli/src/serve/side_chat.rs",
+        "crates/spawn-cli/src/serve/small_model.rs",
         "crates/spawn-cli/src/serve/storage.rs",
         "crates/spawn-cli/src/serve/stream.rs",
         "crates/spawn-cli/src/serve/transport.rs",
@@ -5199,7 +5201,12 @@
         "web/test/trace.test.ts",
         "web/test/traceWindow.test.ts",
         "web/src/sessionSteps.ts",
-        "web/test/sessionSteps.test.ts"
+        "web/test/sessionSteps.test.ts",
+        "web/src/timelineNoise.ts",
+        "web/test/timelineNoise.test.ts",
+        "web/src/sideChat.ts",
+        "web/test/sideChat.test.ts",
+        "web/src/components/trace/SideChatPanel.tsx"
       ],
       "relations": [
         {
@@ -5216,7 +5223,10 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [],
+        "tests": [
+          "web/test/timelineNoise.test.ts",
+          "web/test/sideChat.test.ts"
+        ],
         "deploys": [],
         "artifacts": [],
         "discussions": []
@@ -5224,7 +5234,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "node --test web/test/sessionStream.test.ts web/test/trace.test.ts"
+          "command": "node --test web/test/sessionStream.test.ts web/test/trace.test.ts web/test/timelineNoise.test.ts web/test/sideChat.test.ts"
         },
         "invariants": [
           "leases_respected"
