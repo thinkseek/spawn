@@ -433,23 +433,64 @@ pub struct RemoteAgentRevision {
     pub timeout_s: Option<u64>,
 }
 
-/// An open `remote_agent_dead_letter` alert whose task has moved past the
-/// dead job it names ([`PostgresStore::stale_dead_letter_alerts`], RC10):
-/// the task was cancelled/accepted/landed, vanished, or was restarted and
-/// re-dispatched onto a fresh canonical job. The integrator clears each with
-/// an `alert.cleared` record so a cancelled task no longer leaves a yellow
-/// alert open for the fleet's lifetime (production task #8 / alert
-/// `remote_agent_dead:agent-e645ff5b7107-7x0h7ia2`, 2026-12-05).
+/// An open remote-agent alert that no longer describes a live condition
+/// ([`PostgresStore::stale_dead_letter_alerts`], covering
+/// `remote_agent_dead_letter`, `remote_agent_unreported`, and
+/// `remote_queue_admission_blocked`): the task left `delivered`, reached a
+/// terminal state, moved onto a fresh canonical job, or the queued job's
+/// admission blocker cleared. The integrator clears each with an
+/// `alert.cleared` record so resolved remote-agent failures never linger open
+/// for the fleet's lifetime.
 #[derive(Clone, Debug)]
 pub struct DeadLetterAlert {
-    /// The alert key (`remote_agent_dead:<job_id>`).
+    /// The alert key (`remote_agent_dead:<job_id>`,
+    /// `remote_agent_unreported:<job_id>`, or `remote_queue_blocked:<job_id>:...`).
     pub key: String,
-    /// The alert kind (`remote_agent_dead_letter`).
+    /// The alert kind (`remote_agent_dead_letter`, `remote_agent_unreported`,
+    /// or `remote_queue_admission_blocked`).
     pub kind: String,
     /// The alert subject (`task #N` or `remote job <id>`).
     pub subject: String,
-    /// The fired evidence (`{job_id, task, reason}`).
+    /// The fired evidence (`{job_id, task, reason, ...}`).
     pub evidence: Value,
+}
+
+/// Outcome of auto-bouncing an unattended remote task whose report was refused
+/// for good (`spawn_task_remote_report_refused`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RemoteReportRefusedOutcome {
+    /// Unattended `delivered` task below the auto-revision cap: bounced to
+    /// `revise` via `task.reviewed` (`revisions` incremented).
+    Bounced {
+        /// New task revision counter after the bounce.
+        revisions: i32,
+    },
+    /// Task is already terminal (`cancelled`, `accepted`, `landed`, or missing).
+    Terminal {
+        /// Task state observed under the mission lock.
+        state: String,
+    },
+    /// Task is no longer `delivered` on `job_id`.
+    NotCurrent {
+        /// Task state observed under the mission lock.
+        state: String,
+    },
+    /// Job was attended (`attended_on` set): needs owner attention, not auto-revise.
+    Attended {
+        /// Current task revision counter.
+        revisions: i32,
+    },
+    /// Automatic revision cap reached (`revisions >= max_revisions`).
+    CapExhausted {
+        /// Current task revision counter.
+        revisions: i32,
+    },
+    /// Mission or resident closure rule forbids moving to `revise`.
+    CannotRevise {
+        /// Current task revision counter.
+        revisions: i32,
+    },
 }
 
 /// An assigned task its mission places on a node
@@ -2416,29 +2457,84 @@ impl PostgresStore {
             .collect())
     }
 
-    /// Open dead-letter alerts that no longer describe a live wait: their
-    /// evidence names a task that is gone, in a terminal state
-    /// (`cancelled`/`accepted`/`landed`), or whose canonical remote job
-    /// (`spawn_task_remote_job`) is no longer the dead job in the alert key
-    /// — the RC7 restart re-dispatched it onto a fresh job. Alerts without a
-    /// numeric task in evidence (job-only) are left for a person, as are
-    /// alerts whose task is still `delivered` on exactly that dead job.
+    /// Open remote-agent alerts that no longer describe a live wait across all
+    /// three remote-agent alert kinds (`remote_agent_dead_letter`,
+    /// `remote_agent_unreported`, and `remote_queue_admission_blocked`):
+    /// - `remote_agent_dead_letter` / `remote_agent_unreported`: their
+    ///   evidence names a numeric task that is missing, no longer `delivered`
+    ///   (terminal, reported, or bounced to `revise`), or whose canonical
+    ///   remote job (`spawn_task_remote_job`) moved onto a fresh job; job-only
+    ///   dead-letter alerts without a numeric task stay open for a person;
+    /// - `remote_queue_admission_blocked`: the named job is no longer a
+    ///   zero-attempt `queued` agent job, its task moved off `delivered` or
+    ///   onto another job, or `spawn_remote_queue_blockers()` no longer reports
+    ///   the same admission blocker for that job.
     pub fn stale_dead_letter_alerts(&self) -> Result<Vec<DeadLetterAlert>, StoreError> {
         Ok(self
             .query(
                 "select a.key, a.kind, a.subject, a.evidence
                    from spawn_alerts a
-                  where a.kind = 'remote_agent_dead_letter'
-                    and a.state = 'open'
-                    and jsonb_typeof(a.evidence -> 'task') = 'number'
+                  where a.state = 'open'
                     and (
-                      not exists (select 1 from mission_tasks t
-                                   where t.id = (a.evidence ->> 'task')::bigint)
-                      or exists (select 1 from mission_tasks t
-                                  where t.id = (a.evidence ->> 'task')::bigint
-                                    and t.state in ('cancelled', 'accepted', 'landed'))
-                      or spawn_task_remote_job((a.evidence ->> 'task')::bigint)
-                         is distinct from substring(a.key from '^remote_agent_dead:(.+)$')
+                      (
+                        a.kind in ('remote_agent_dead_letter', 'remote_agent_unreported')
+                        and jsonb_typeof(a.evidence -> 'task') = 'number'
+                        and (
+                          not exists (select 1 from mission_tasks t
+                                       where t.id = (a.evidence ->> 'task')::bigint
+                                         and t.state = 'delivered')
+                          or spawn_task_remote_job((a.evidence ->> 'task')::bigint)
+                             is distinct from coalesce(
+                               nullif(a.evidence ->> 'job_id', ''),
+                               case a.kind
+                                 when 'remote_agent_dead_letter'
+                                   then substring(a.key from '^remote_agent_dead:(.+)$')
+                                 else substring(a.key from '^remote_agent_unreported:(.+)$')
+                               end
+                             )
+                        )
+                      )
+                      or (
+                        a.kind = 'remote_queue_admission_blocked'
+                        and (
+                          not exists (select 1 from spawn_remote_jobs j
+                                       where j.job_id = coalesce(
+                                               nullif(a.evidence ->> 'job_id', ''),
+                                               substring(a.key from '^remote_queue_blocked:([^:]+):')
+                                             )
+                                         and j.kind = 'agent'
+                                         and j.state = 'queued'
+                                         and j.attempts = 0)
+                          or (
+                            jsonb_typeof(a.evidence -> 'task') = 'number'
+                            and (
+                              not exists (select 1 from mission_tasks t
+                                           where t.id = (a.evidence ->> 'task')::bigint
+                                             and t.state = 'delivered')
+                              or spawn_task_remote_job((a.evidence ->> 'task')::bigint)
+                                 is distinct from coalesce(
+                                   nullif(a.evidence ->> 'job_id', ''),
+                                   substring(a.key from '^remote_queue_blocked:([^:]+):')
+                                 )
+                            )
+                          )
+                          or not exists (
+                            select 1
+                              from jsonb_array_elements(spawn_remote_queue_blockers()) b
+                             where b ->> 'job_id' = coalesce(
+                                     nullif(a.evidence ->> 'job_id', ''),
+                                     substring(a.key from '^remote_queue_blocked:([^:]+):')
+                                   )
+                               and b -> 'blocker' is not null
+                               and b -> 'blocker' <> 'null'::jsonb
+                               and b -> 'blocker' ->> 'kind' is distinct from 'ready'
+                               and (
+                                 a.evidence -> 'blocker' is null
+                                 or b -> 'blocker' = a.evidence -> 'blocker'
+                               )
+                          )
+                        )
+                      )
                     )
                   order by a.key",
                 &[],
@@ -2451,6 +2547,23 @@ impl PostgresStore {
                 evidence: row.get::<_, Value>(3),
             })
             .collect())
+    }
+
+    /// Auto-bounce an unattended `delivered` remote task whose report was
+    /// refused for good (`spawn_task_remote_report_refused`) back to `revise`
+    /// when `revisions < max_revisions`, returning the closed outcome.
+    pub fn task_remote_report_refused(
+        &self,
+        task: i64,
+        job_id: &str,
+        reason: &str,
+        max_revisions: i32,
+    ) -> Result<RemoteReportRefusedOutcome, StoreError> {
+        let masked = crate::missions::masked(reason);
+        decode(self.query_json(
+            "select spawn_task_remote_report_refused($1, $2, $3, $4)",
+            &[&task, &job_id, &masked, &max_revisions],
+        )?)
     }
 
     /// Every unattended remote `revise` task the integrator may

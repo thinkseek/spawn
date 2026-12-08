@@ -330,7 +330,8 @@ pub use remote_jobs::{
     NodeUpgrade, NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication, RemoteAgentCompleted,
     RemoteAgentRevision, RemoteCheckpointRow, RemoteDeliveryFence, RemoteJob, RemoteJobKind,
     RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState, RemotePlacementTask,
-    Reservation, ResultPreflight, ReturnState, ReturnWriter, SweepOutcome,
+    RemoteReportRefusedOutcome, Reservation, ResultPreflight, ReturnState, ReturnWriter,
+    SweepOutcome,
 };
 pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;

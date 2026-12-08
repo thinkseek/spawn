@@ -221,6 +221,17 @@ const HOLDING_ALERT_KINDS = new Set([
   // verdicts past the threshold is a sustained factory stall awaiting the
   // owner (the `/host/` regex would otherwise read it as a flaky blip).
   "host_fault_streak",
+  "remote_agent_dead_letter",
+  "remote_agent_unreported",
+  "remote_queue_admission_blocked",
+  "rewrite_refused",
+]);
+/** Alert kinds whose free text summarizes actual gate verdicts. */
+const GATE_VERDICT_ALERT_KINDS = new Set([
+  "scenario_red",
+  "source_main_red",
+  "gate_base_disagrees",
+  "validator_defect",
 ]);
 const TRANSIENT_ALERT_KINDS = new Set([
   "disk_low",
@@ -496,7 +507,16 @@ export function chainFromAlertAction(item: HomeActionItem): CausalChain | null {
   const alert = item.subject;
   const evidence = `${alert.subject}\n${alert.text}`;
   const sha = extractEmbeddedSha(evidence);
-  const verdicts = extractVerdictWords(evidence);
+  const alertKind = alert.alert_kind.trim().toLowerCase();
+  // Only scan free text for gate verdict words when the alert is a gate alert
+  // (or an explicit "gate verdict" non-holding alert): free text like
+  // "rejected: its handoff was not sealed" in remote_agent_unreported must not
+  // fabricate a gate checkpoint or misclassify the alert as `main_red`.
+  const verdicts =
+    GATE_VERDICT_ALERT_KINDS.has(alertKind) ||
+    (!HOLDING_ALERT_KINDS.has(alertKind) && /\bgate\s+verdict\b/i.test(evidence))
+      ? extractVerdictWords(evidence)
+      : [];
   const scenario = extractScenarioName(evidence);
   // R2 P1-5: an alert the owner already judged carries the verdict on the
   // subject. That explicit fact takes precedence over red/flaky words in

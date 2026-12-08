@@ -627,3 +627,62 @@ test("R3 P1-3 legacy task with no gates still renders the top-level gate_log on 
   assert.equal(scenario.jump?.target, "gate_log");
   assert.equal(scenario.jump?.gateAtMs, null);
 });
+
+test("non-gate remote-agent and rewrite-refused alerts stay holding despite rejected/timeout prose", () => {
+  const unreported = chainFromAlertAction(
+    alertItem({
+      key: "alert:remote_agent_unreported:agent-abc-1",
+      session_id: null,
+      agent_id: null,
+      subject: {
+        kind: "alert",
+        alert_key: "remote_agent_unreported:agent-abc-1",
+        alert_kind: "remote_agent_unreported",
+        subject: "task #42",
+        text: "task #42: its remote agent job agent-abc-1 returned work the task did not take (task 42 refused the report (rejected: its handoff was not sealed: missing .spawn/handoff.json); the work is on the agent's branch at abcdef1): a person decides what the task gets next",
+      },
+      capability: { kind: "read_only", command: "spawn task restart --id 42 --reason 'remote report refused'" },
+    }),
+  );
+  assert.ok(unreported);
+  assert.equal(unreported?.status, "holding");
+  assert.equal(unreported?.nodes[1].title, "—");
+
+  for (const [kind, text] of [
+    ["remote_agent_dead_letter", "job dead-lettered after timeout"],
+    ["remote_queue_admission_blocked", "queued job blocked; earlier attempt rejected"],
+    ["rewrite_refused", "writer refused: rejected stale rewrite"],
+  ] as const) {
+    const chain = chainFromAlertAction(
+      alertItem({
+        key: `alert:${kind}:1`,
+        subject: {
+          kind: "alert",
+          alert_key: `${kind}:1`,
+          alert_kind: kind,
+          subject: "task #42",
+          text,
+        },
+      }),
+    );
+    assert.equal(chain?.status, "holding", `${kind} must classify as holding`);
+    assert.equal(chain?.nodes[1].title, "—", `${kind} must not fabricate a gate checkpoint`);
+  }
+
+  for (const kind of ["scenario_red", "source_main_red"] as const) {
+    const chain = chainFromAlertAction(
+      alertItem({
+        key: `alert:${kind}:1`,
+        subject: {
+          kind: "alert",
+          alert_key: `${kind}:1`,
+          alert_kind: kind,
+          subject: "mission #1",
+          text: "gate verdict rejected on scenario=nightly-e2e",
+        },
+      }),
+    );
+    assert.equal(chain?.status, "main_red", `${kind} remains main_red`);
+    assert.equal(chain?.nodes[1].title, "rejected");
+  }
+});

@@ -22,7 +22,7 @@
 //!   ([`crate::integrate::AgentResults::configured`]) — without one there is
 //!   nowhere for the returns to be collected.
 //! - `SPAWN_REMOTE_AGENT_MAX_REVISIONS` (default
-//!   [`MAX_AUTO_REMOTE_REVISIONS`]) caps how many revision rounds are
+//!   [`agent_jobs::MAX_AUTO_REMOTE_REVISIONS`]) caps how many revision rounds are
 //!   auto-dispatched; a task past the cap is logged once per key and left
 //!   for a person.
 //! - A dispatch error (the ledger, the mirror, the merge push) is logged
@@ -44,7 +44,9 @@ use std::time::{Duration, Instant};
 
 use spawn_postgres::{PostgresStore, RemoteAgentRevision, RemotePlacementTask};
 
-use crate::agent_jobs::{self, Remote};
+use crate::agent_jobs::{self, MAX_REVISIONS_ENV, Remote, max_auto_remote_revisions};
+#[cfg(test)]
+pub(crate) use crate::agent_jobs::{MAX_AUTO_REMOTE_REVISIONS, max_auto_remote_revisions_from};
 use crate::integrate::AgentResults;
 
 #[path = "integrate/effect_pool.rs"]
@@ -59,11 +61,6 @@ pub(crate) mod watchdog;
 
 use effect_pool::{EffectKey, EffectOutcome, EffectPool, SubmitError};
 
-/// Default cap on a task's revision rounds the automatic re-dispatch
-/// drives (the initial delivery is not a revision). Past it the task waits
-/// for an operator.
-pub(crate) const MAX_AUTO_REMOTE_REVISIONS: i32 = 6;
-
 /// The revision round of a task's first delivery: a task sent back is at
 /// revision 1 or more, so a first delivery's key never meets a revision's
 /// in [`RedispatchState`].
@@ -72,9 +69,6 @@ pub(crate) const FIRST_DELIVERY: i32 = 0;
 /// Kill-switch environment variable: a falsy value disables automatic
 /// re-dispatch.
 const KILL_SWITCH_ENV: &str = "SPAWN_REMOTE_AGENT_AUTO_REDISPATCH";
-
-/// Cap environment variable for [`MAX_AUTO_REMOTE_REVISIONS`].
-const MAX_REVISIONS_ENV: &str = "SPAWN_REMOTE_AGENT_MAX_REVISIONS";
 
 /// Reporting deadline for one background remote dispatch. The underlying
 /// source and merge operations have their own shorter bounds.
@@ -452,16 +446,11 @@ fn auto_redispatch_enabled(lookup: &impl Fn(&str) -> Option<String>) -> bool {
 }
 
 /// The revision cap from the environment, falling back to
-/// [`MAX_AUTO_REMOTE_REVISIONS`] for an unset, unparseable or negative
-/// value. Zero is a valid cap (every revision is past it).
+/// [`agent_jobs::MAX_AUTO_REMOTE_REVISIONS`] for an unset, unparseable or
+/// negative value. Zero is a valid cap (every revision is past it).
+#[cfg(test)]
 fn max_revisions(lookup: &impl Fn(&str) -> Option<String>) -> i32 {
-    parse_max_revisions(lookup(MAX_REVISIONS_ENV).as_deref())
-}
-
-fn parse_max_revisions(raw: Option<&str>) -> i32 {
-    raw.and_then(|value| value.trim().parse::<i32>().ok())
-        .filter(|value| *value >= 0)
-        .unwrap_or(MAX_AUTO_REMOTE_REVISIONS)
+    max_auto_remote_revisions_from(lookup)
 }
 
 fn is_falsy(value: &str) -> bool {
@@ -552,7 +541,7 @@ pub(crate) fn redispatch_revisions_from_env(
         }
     };
     let enabled = auto_redispatch_enabled(&crate::config::env_value);
-    let cap = max_revisions(&crate::config::env_value);
+    let cap = max_auto_remote_revisions();
     let now = Instant::now();
     let lines = redispatch_revisions(&rows, enabled, cap, now, state, |row| {
         dispatch_remote_row(store, root, row)

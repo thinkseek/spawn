@@ -13,7 +13,7 @@ use spawn_core::coord::{
 };
 use spawn_core::node_proto::codec::{EMPTY_SHA256, sha256_hex};
 use spawn_core::node_proto::grant::{ArtifactRole, Grant};
-use spawn_core::node_proto::result::{AGENT_DRAINED, TMPFS_BUDGET_EXCEEDED};
+use spawn_core::node_proto::result::{AGENT_DRAINED, Signal, TMPFS_BUDGET_EXCEEDED};
 use spawn_postgres::testing::{TestSchema, test_connect_options};
 use spawn_postgres::{FaultOutcome, NodeEnroll, RemoteJobState};
 
@@ -366,12 +366,39 @@ fn every_ending_of_a_run_is_its_return_or_the_nodes_failure() {
             "{how}"
         );
     }
-    // A run that exited with its return, whatever its status: the return.
-    let returned = agent_return(BASE, BASE, &[], "done");
-    let (mut meta, _) = meta(JOB, 1, Some(returned.clone()));
-    assert_eq!(ending(&meta), Ok(&returned));
-    meta.exit_code = Some(1);
-    assert_eq!(ending(&meta), Ok(&returned));
+    // Exit 0 with zero commits returns the return.
+    let zero_work = agent_return(BASE, BASE, &[], "done");
+    let (mut meta_zero, _) = meta(JOB, 1, Some(zero_work.clone()));
+    assert_eq!(ending(&meta_zero), Ok(&zero_work));
+
+    // Failed non-zero exit or signal with zero commits faults and requeues (`agent_failed_no_work`).
+    meta_zero.exit_code = Some(1);
+    let failed = ending(&meta_zero).expect_err("non-zero exit with zero work faults");
+    assert_eq!(
+        (failed.evidence.as_str(), failed.strike, failed.next),
+        ("agent_failed_no_work", true, FaultNext::Queued)
+    );
+    meta_zero.exit_code = None;
+    meta_zero.signal = Some(Signal::Name("SIGKILL".to_string()));
+    let signalled = ending(&meta_zero).expect_err("signal with zero work faults");
+    assert_eq!(
+        (
+            signalled.evidence.as_str(),
+            signalled.strike,
+            signalled.next
+        ),
+        ("agent_failed_no_work", true, FaultNext::Queued)
+    );
+
+    // Partial work (`head != base` and `bundle_bytes > 0`) stays accepted even on non-zero exit or signal.
+    let head = "2".repeat(40);
+    let partial = agent_return(BASE, &head, b"# v2 git bundle\n", "partial");
+    let (mut meta_partial, _) = meta(JOB, 1, Some(partial.clone()));
+    meta_partial.exit_code = Some(1);
+    assert_eq!(ending(&meta_partial), Ok(&partial));
+    meta_partial.exit_code = None;
+    meta_partial.signal = Some(Signal::Number(15));
+    assert_eq!(ending(&meta_partial), Ok(&partial));
 }
 
 #[test]
@@ -2119,8 +2146,10 @@ fn a_contracted_task_goes_with_its_context_pack_and_reports_its_sealed_handoff()
 }
 
 /// A contracted task's return with no handoff in its commit is never taken
-/// as prose: a person is told why no handoff sealed, the run is judged
-/// valid, its work kept on the agent's branch, the task still delivered.
+/// as prose: for an unattended task under the auto-revision cap, collection
+/// bounces the task to `revise` (with the refusal note) for automatic
+/// re-dispatch without firing `remote_agent_unreported`, keeping the work on
+/// the agent's branch.
 #[test]
 fn a_contracted_return_without_a_handoff_is_raised_never_taken_as_prose() {
     let world = World::new("contracted_unsealed", "Fix the parser.");
@@ -2139,8 +2168,27 @@ fn a_contracted_return_without_a_handoff_is_raised_never_taken_as_prose() {
         .into_iter()
         .filter(|record| record["key"] == key.as_str())
         .collect();
-    assert_eq!(alerts.len(), 1, "a person is told once");
-    assert_eq!(world.facts().state, "delivered");
+    assert!(
+        alerts.is_empty(),
+        "unattended below-cap refusal auto-bounces without firing remote_agent_unreported: {alerts:?}"
+    );
+    let facts = world.facts();
+    assert_eq!(facts.state, "revise");
+    assert_eq!(facts.revisions, 1);
+    assert!(
+        facts
+            .review_note
+            .as_deref()
+            .is_some_and(|n| n.contains("its handoff was not sealed")),
+        "{:?}",
+        facts.review_note
+    );
+    let waiting = world
+        .store
+        .remote_agent_revisions_waiting()
+        .expect("waiting revisions");
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].task_id, world.task);
     assert!(world.records("task.reported").is_empty(), "no prose taken");
     assert_eq!(world.agent_branch().as_deref(), Some(head.as_str()));
     assert!(world.completed().is_empty(), "judged valid at {epoch}");
@@ -2222,7 +2270,9 @@ fn an_inherited_handoff_is_refused_never_sealed() {
         assert_eq!(id, &job);
         assert!(why.contains("afresh"), "{why}");
         assert!(world.records("task.reported").is_empty(), "never sealed");
-        assert_eq!(world.facts().state, "delivered");
+        assert!(world.records("alert.fired").is_empty(), "auto-bounced");
+        assert_eq!(world.facts().state, "revise");
+        assert_eq!(world.facts().revisions, 1);
     }
 }
 
@@ -5772,4 +5822,259 @@ fn hydrate_mirror_commit_snapshot_imports_commit_without_touching_main() {
             .expect("list refs")
             .is_empty()
     );
+}
+
+fn enroll_named(store: &PostgresStore, name: &str, seed: u8) -> String {
+    let spec = json!({"v": 1, "name": name, "cell_id": "c0", "labels": ["sandbox:namespace"],
+                      "resources_total": {"cores": 192, "mem_mb": 2_062_000, "disk_mb": 3_600_000},
+                      "capacities_total": {"gate_sandbox": 12, "agent_claude": 8},
+                      "tmpfs_budget_mb": 1_048_576, "holds": {},
+                      "versions": {"spawn-hc": "0.4.1", "agent-runtime": "2",
+                                   "agent-jail": "bwrap 0.9.0", "context-pack": "1"}});
+    let (token, pubkey) = ([seed; 32], [seed.wrapping_add(100); 32]);
+    store
+        .node_enroll_token(name, None, &token, 600_000)
+        .expect("token");
+    store
+        .node_gw_enroll(
+            &NodeEnroll {
+                token_sha256: &token,
+                pubkey: &pubkey,
+                boot_id: BOOT,
+                spec_sha256: SPEC_SHA,
+                spec: &spec,
+            },
+            |answer| answer["ok"] == true,
+        )
+        .expect("enroll")
+        .answer["node_id"]
+        .as_str()
+        .expect("node_id")
+        .to_string()
+}
+
+/// Failed zero-work runs fault and requeue on another node, then escalate via
+/// two-node poison detection to `dead_letter` with a runnable restart command.
+#[test]
+fn failed_zero_work_runs_requeue_then_poison_dead_letter_with_restart_command() {
+    let world = World::new("zero_work_poison", "Fix the parser.");
+    let node2 = enroll_named(&world.store, "n253", 37);
+    let said = world.dispatch().expect("dispatched");
+    let job = said["remote_job"].as_str().expect("job").to_string();
+    let base = said["base"].as_str().expect("base").to_string();
+
+    let (leased1, epoch1, _) = world.lease();
+    assert_eq!(leased1, job);
+    let (mut meta1, log1) = meta(&job, epoch1, Some(agent_return(&base, &base, &[], "")));
+    meta1.exit_code = Some(1);
+    world.finish(&meta1, &log1, &[]);
+    let first = world.collect();
+    assert!(matches!(
+        first.as_slice(),
+        [(id, Collected::Faulted { failure, next: Some(FaultNext::Queued) })]
+            if id == &job && failure.evidence == "agent_failed_no_work"
+    ));
+
+    let answer2 = world
+        .store
+        .node_gw_beat(&node2, BOOT, 1, &agent_beat(), |_| true)
+        .expect("beat 2")
+        .answer;
+    let epoch2 = answer2["grants"][0]["lease_epoch"]
+        .as_i64()
+        .expect("epoch2");
+    let (mut meta2, log2) = meta(&job, epoch2, Some(agent_return(&base, &base, &[], "")));
+    meta2.exit_code = Some(1);
+    let result2 = world.stage(&meta2, &log2, &[]);
+    world
+        .store
+        .node_gw_result(&node2, &job, epoch2, &result2, |_| true)
+        .expect("result 2");
+    let second = world.collect();
+    assert!(matches!(
+        second.as_slice(),
+        [(id, Collected::Faulted { next: Some(FaultNext::DeadLetter), .. })] if id == &job
+    ));
+    let alerts = world.dead_alerts(&job);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(
+        alerts[0]["evidence"]["command"],
+        json!(format!(
+            "spawn task restart --id {} --reason 'remote agent dead-lettered'",
+            world.task
+        ))
+    );
+}
+
+/// Attended refusal fires `remote_agent_unreported` with restart command, and
+/// `task_restart` + `reconcile_dead_letter_alerts` auto-clear it cleanly; also
+/// verifies cap-exhausted bounce fallback and cancelled-task no-op behavior.
+#[test]
+fn refused_report_attended_cap_and_terminal_paths_and_reconcile() {
+    let world = World::new("refused_attended", "Fix the parser.");
+    world.contract(&[dir_lease("src")], true);
+    let attended = Remote {
+        attended_on: Some("n252".to_string()),
+        ..world.remote()
+    };
+    let said = dispatch(
+        &world.store,
+        &world.root(),
+        &attended,
+        &world.lookup(),
+        DispatchMode::Manual,
+    )
+    .expect("attended dispatch");
+    let job = said["remote_job"].as_str().expect("job").to_string();
+    let (leased, epoch, _) = world.lease();
+    assert_eq!(leased, job);
+    let (base, head, bundle) = world.work();
+    let (meta1, log1) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
+    world.finish(&meta1, &log1, &bundle);
+    let res = world.collect();
+    assert!(matches!(res.as_slice(), [(id, Collected::Unclaimed(_))] if id == &job));
+    assert_eq!(world.facts().state, "delivered");
+    let key = format!("remote_agent_unreported:{job}");
+    let fired = world
+        .records("alert.fired")
+        .into_iter()
+        .find(|r| r["key"] == key.as_str())
+        .expect("alert fired");
+    assert_eq!(
+        fired["evidence"]["command"],
+        json!(format!(
+            "spawn task restart --id {} --reason 'remote report refused'",
+            world.task
+        ))
+    );
+    assert_eq!(reconcile_dead_letter_alerts(&world.store), 0);
+    let restarted = world
+        .store
+        .task_restart(world.task, Some("remote report refused"))
+        .expect("completed remote job restarts");
+    assert_eq!(restarted["redispatch"], true);
+    assert_eq!(reconcile_dead_letter_alerts(&world.store), 1);
+
+    // At auto-revision cap, unattended refusal fires alert instead of bouncing.
+    let cap_world = World::new("refused_at_cap", "Fix the parser.");
+    cap_world.contract(&[dir_lease("src")], true);
+    cap_world
+        .admin()
+        .execute(
+            "update mission_tasks set revisions = $1 where id = $2",
+            &[&MAX_AUTO_REMOTE_REVISIONS, &cap_world.task],
+        )
+        .expect("set revisions at cap");
+    let (cap_job, _, _) = cap_world.complete_delivery();
+    let _ = cap_world.collect();
+    assert_eq!(cap_world.facts().state, "delivered");
+    assert_eq!(cap_world.facts().revisions, MAX_AUTO_REMOTE_REVISIONS);
+    assert!(
+        cap_world
+            .records("alert.fired")
+            .iter()
+            .any(|r| r["key"] == format!("remote_agent_unreported:{cap_job}"))
+    );
+
+    // Terminal task never bounces and fires zero unreported alerts.
+    let term = World::new("refused_terminal", "Fix the parser.");
+    term.store.task_cancel(term.task).expect("cancel");
+    let outcome = term
+        .store
+        .task_remote_report_refused(term.task, "agent-none", "late", MAX_AUTO_REMOTE_REVISIONS)
+        .expect("outcome");
+    assert_eq!(
+        outcome,
+        RemoteReportRefusedOutcome::Terminal {
+            state: "cancelled".to_string()
+        }
+    );
+    assert!(term.records("alert.fired").is_empty());
+}
+
+/// `reconcile_dead_letter_alerts` auto-clears stale
+/// `remote_queue_admission_blocked` alerts once the blocker clears or job moves.
+#[test]
+fn queue_admission_blocked_alert_reconciles_when_blocker_resolves() {
+    let schema = TestSchema::new("aj_reconcile_qblock");
+    let store = PostgresStore::connect_in_schema_with_options(
+        schema.url(),
+        &schema,
+        &test_connect_options(),
+    )
+    .expect("connect");
+    let spec = json!({"v": 1, "name": "nold", "cell_id": "c0", "labels": ["sandbox:namespace"],
+                      "resources_total": {"cores": 192, "mem_mb": 2_062_000, "disk_mb": 3_600_000},
+                      "capacities_total": {"gate_sandbox": 12, "agent_claude": 8},
+                      "tmpfs_budget_mb": 1_048_576, "holds": {},
+                      "versions": {"spawn-hc": "0.4.1", "agent-runtime": "2",
+                                   "agent-jail": "bwrap 0.9.0"}});
+    let (token, pubkey) = ([72_u8; 32], [172_u8; 32]);
+    store
+        .node_enroll_token("nold", None, &token, 600_000)
+        .expect("token");
+    store
+        .node_gw_enroll(
+            &NodeEnroll {
+                token_sha256: &token,
+                pubkey: &pubkey,
+                boot_id: BOOT,
+                spec_sha256: SPEC_SHA,
+                spec: &spec,
+            },
+            |a| a["ok"] == true,
+        )
+        .expect("enroll");
+    let ctx_digest = format!("sha256:{}", "0".repeat(64));
+    let job = RemoteJobSpec {
+        job_id: "a4-reconcile-ctx-001".to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: json!({"timeout_s": 14_400, "inputs": {"engine": "claude",
+                     "terminal": "a4-reconcile-ctx-001",
+                     "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                     "prompt_mode": "oneshot", "context_digest": ctx_digest},
+                     "artifact_urls": [{"role": "context_pack", "digest": ctx_digest,
+                     "size": 4096, "url": "https://example.invalid/ctx.pack"}]}),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            ("agent_claude".to_string(), 1),
+            ("tmpfs_mb".to_string(), 32_768),
+        ]),
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: Some(1),
+        attended_on: None,
+    };
+    store.remote_job_enqueue(&job).expect("enqueue");
+    assert_eq!(reconcile_dead_letter_alerts(&store), 0);
+    assert_eq!(
+        store
+            .alert_rows_of(&["remote_queue_admission_blocked"])
+            .expect("rows")
+            .len(),
+        1
+    );
+    // Once a capable node joins and beats ready, the job is leased and reconciliation clears the alert.
+    let node2 = enroll_named(&store, "nnew", 73);
+    store
+        .node_gw_beat(&node2, BOOT, 1, &agent_beat(), |_| true)
+        .expect("beat");
+    assert_eq!(reconcile_dead_letter_alerts(&store), 1);
+    assert_eq!(reconcile_dead_letter_alerts(&store), 0);
+    let open = store
+        .alert_rows_of(&["remote_queue_admission_blocked"])
+        .expect("rows")
+        .into_iter()
+        .filter(|row| row["state"] == "open")
+        .count();
+    assert_eq!(open, 0);
 }

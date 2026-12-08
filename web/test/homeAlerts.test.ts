@@ -22,20 +22,116 @@ import { alertTitle } from "../src/home.ts";
 
 const REPO_ROOT = new URL("../../", import.meta.url);
 const ALERTS_DIR = new URL("crates/spawn-cli/src/alerts/", REPO_ROOT);
+const SPAWN_CLI_SRC = new URL("crates/spawn-cli/src/", REPO_ROOT);
 const ACTIONS_RS = new URL("crates/spawn-cli/src/serve/home/actions.rs", REPO_ROOT);
 const HOME_TS = new URL("web/src/home.ts", REPO_ROOT);
 
+/** Collect every non-test `.rs` file URL recursively under `dir`. */
+function collectNonTestRustFiles(dir: URL): URL[] {
+  const files: URL[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (entry.name === "tests") continue;
+      files.push(...collectNonTestRustFiles(new URL(`${entry.name}/`, dir)));
+    } else if (
+      entry.name.endsWith(".rs") &&
+      entry.name !== "tests.rs" &&
+      !entry.name.endsWith("_tests.rs")
+    ) {
+      files.push(new URL(entry.name, dir));
+    }
+  }
+  return files;
+}
+
+/** Extract `"kind"` values from top-level `"type": "alert.fired"` object
+ * literals in non-test Rust source, skipping notice-only records (such as
+ * `agy_version_untested` in `serve/capabilities.rs`, which folds to
+ * `state = 'notice'` and never reaches Home's open alert queue). */
+function extractAlertFiredKinds(source: string): string[] {
+  const kinds: string[] = [];
+  const braceStack: number[] = [];
+  const firedStarts = new Set<number>();
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "/" && source[i + 1] === "/") {
+      const nl = source.indexOf("\n", i + 2);
+      i = nl === -1 ? source.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      i = end === -1 ? source.length : end + 2;
+      continue;
+    }
+    if (ch === "'") {
+      if (source[i + 1] === "\\" && source[i + 3] === "'") {
+        i += 4;
+        continue;
+      }
+      if (source[i + 1] !== "'" && source[i + 2] === "'") {
+        i += 3;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      if (braceStack.length > 0 && /^"type"\s*:\s*"alert\.fired"/.test(source.slice(i))) {
+        firedStarts.add(braceStack[braceStack.length - 1]);
+      }
+      i += 1;
+      while (i < source.length) {
+        if (source[i] === "\\") {
+          i += 2;
+        } else if (source[i] === '"') {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (ch === "{") {
+      braceStack.push(i);
+    } else if (ch === "}") {
+      const start = braceStack.pop();
+      if (start !== undefined && firedStarts.has(start)) {
+        const block = source.slice(start, i + 1);
+        if (!/"notice"\s*:\s*true\b/.test(block)) {
+          const kind = /"kind"\s*:\s*"([a-z_]+)"/.exec(block);
+          if (kind) kinds.push(kind[1]);
+        }
+      }
+    }
+    i += 1;
+  }
+  return kinds;
+}
+
+function nonTestSource(text: string): string {
+  const testModule = /\n#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*mod\s+[A-Za-z0-9_]+\b/.exec(text);
+  return testModule ? text.slice(0, testModule.index) : text;
+}
+
 /** Every `kind: "..."` and `const ...KIND: &str = "..."` the alert steps
- * raise in non-test source, and the kinds the module doc lists. */
+ * raise in non-test source, every non-notice `"type": "alert.fired"` emitter
+ * across `crates/spawn-cli/src/`, and the kinds the module doc lists. */
 function serverAlertKinds(): { raised: Set<string>; documented: Set<string> } {
   const raised = new Set<string>();
   for (const name of readdirSync(ALERTS_DIR).filter((file) => file.endsWith(".rs"))) {
-    const text = readFileSync(new URL(name, ALERTS_DIR), "utf8");
-    const cut = text.indexOf("\n#[cfg(test)]");
-    const source = cut === -1 ? text : text.slice(0, cut);
+    const source = nonTestSource(readFileSync(new URL(name, ALERTS_DIR), "utf8"));
     for (const match of source.matchAll(/\bkind:\s*"([a-z_]+)"/g)) raised.add(match[1]);
     for (const match of source.matchAll(/\bconst [A-Z_]*KIND: &str = "([a-z_]+)";/g)) {
       raised.add(match[1]);
+    }
+  }
+  for (const file of collectNonTestRustFiles(SPAWN_CLI_SRC)) {
+    const text = readFileSync(file, "utf8");
+    if (/^\s*#!\[cfg\(test\)\]/m.test(text)) continue;
+    const source = nonTestSource(text);
+    for (const kind of extractAlertFiredKinds(source)) {
+      raised.add(kind);
     }
   }
   const doc = readFileSync(new URL("mod.rs", ALERTS_DIR), "utf8");
@@ -112,7 +208,25 @@ test("the Home placement lists are a disjoint partition of the universe", () => 
   }
   // Every remaining universe kind is command-gated in the Rust filter.
   const placed = new Set([...CRITICAL_KINDS, ...NOISY_KINDS]);
-  assert.equal(ALL_KINDS.filter((kind) => !placed.has(kind)).length, 16);
+  assert.equal(ALL_KINDS.length, 44);
+  assert.equal(ALL_KINDS.filter((kind) => !placed.has(kind)).length, 20);
+});
+
+test("remote-agent and rewrite-refused alert kinds are command-gated with explicit EN and ZH titles", () => {
+  for (const kind of [
+    "remote_agent_dead_letter",
+    "remote_agent_unreported",
+    "remote_queue_admission_blocked",
+    "rewrite_refused",
+  ]) {
+    assert.ok(ALL_KINDS.includes(kind), `${kind} is in ALL_ALERT_KINDS`);
+    assert.ok(!CRITICAL_KINDS.includes(kind), `${kind} stays out of CRITICAL_ALERT_KINDS`);
+    assert.ok(!NOISY_KINDS.includes(kind), `${kind} stays out of NOISY_ALERT_KINDS`);
+    assert.ok(EN_TITLES.has(kind), `ALERT_TITLES has an English title for ${kind}`);
+    assert.ok(ZH_TITLES.has(kind), `ALERT_TITLES_ZH has a Chinese title for ${kind}`);
+    assert.notEqual(alertTitle({ kind, subject: "task #9" }, null, "en"), `${kind.replaceAll("_", " ")} · task #9`);
+    assert.notEqual(alertTitle({ kind, subject: "task #9" }, null, "zh"), `${kind.replaceAll("_", " ")} · task #9`);
+  }
 });
 
 test("every always-action alert kind has explicit English and Chinese titles", () => {

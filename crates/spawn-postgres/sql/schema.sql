@@ -6631,6 +6631,67 @@ begin
                                     p_job);
 end $$;
 
+-- Owner-only auto-bounce for an unattended remote task whose report was
+-- refused for good (`22023` or `42501`): moves `delivered -> revise` via a
+-- standard `task.reviewed` record (`accepted: false`) so `remote_redispatch`
+-- retries with the refusal note, without firing `remote_agent_unreported`.
+-- Terminal/non-current tasks, attended jobs, cap-exhausted tasks, and
+-- closed missions return a closed outcome without mutating state.
+create or replace function spawn_task_remote_report_refused(
+    p_task bigint,
+    p_job text,
+    p_reason text,
+    p_max_revisions integer
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_lock_mission bigint;
+    v_task mission_tasks%rowtype;
+    v_attended_on text;
+    v_note text;
+begin
+    perform spawn_lock_migrate_shared();
+    select mission_id into v_lock_mission from mission_tasks where id = p_task;
+    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception '% may not record remote report refusals', session_user using errcode = '42501';
+    end if;
+    select * into v_task from mission_tasks where id = p_task;
+    if v_task.id is null then
+        return jsonb_build_object('outcome', 'terminal', 'state', 'missing');
+    end if;
+    if v_task.state in ('cancelled', 'accepted', 'landed') then
+        return jsonb_build_object('outcome', 'terminal', 'state', v_task.state);
+    end if;
+    if v_task.state <> 'delivered'
+       or p_job is null
+       or spawn_task_remote_job(p_task) is distinct from p_job then
+        return jsonb_build_object('outcome', 'not_current', 'state', v_task.state);
+    end if;
+    select j.attended_on into v_attended_on
+      from spawn_remote_jobs j
+     where j.job_id = p_job;
+    if v_attended_on is not null then
+        return jsonb_build_object('outcome', 'attended', 'revisions', v_task.revisions);
+    end if;
+    if v_task.revisions >= greatest(coalesce(p_max_revisions, 0), 0) then
+        return jsonb_build_object('outcome', 'cap_exhausted', 'revisions', v_task.revisions);
+    end if;
+    if not spawn_task_may_move(p_task, 'revise') then
+        return jsonb_build_object('outcome', 'cannot_revise', 'revisions', v_task.revisions);
+    end if;
+    v_note := coalesce(nullif(btrim(coalesce(p_reason, '')), ''), 'remote report refused');
+    perform spawn_control_record(jsonb_build_object(
+        'type', 'task.reviewed',
+        'id', p_task,
+        'accepted', false,
+        'note', v_note,
+        'revision', v_task.revisions,
+        'by', 'remote-report-refused',
+        'remote_job', p_job
+    ));
+    return jsonb_build_object('outcome', 'bounced', 'revisions', v_task.revisions + 1);
+end $$;
+
 -- Append one record to the control stream under an idempotency key (the
 -- event's source key) and fold it. The same key again is the event already
 -- made: nothing is appended or folded twice.
@@ -8228,15 +8289,17 @@ begin
         select spawn_task_remote_job(p_task) into v_remote_job;
         select j.state, j.kind into v_job_state, v_job_kind
           from spawn_remote_jobs j where j.job_id = v_remote_job;
-        -- A dead-lettered agent job has no live remote execution: restart
+        -- A terminal/non-running agent job (`dead_letter`, `completed`,
+        -- `cancelled`, `fallback_local`) has no live remote execution: restart
         -- resets the task for a FRESH remote dispatch (the CLI calls
         -- agent_jobs::dispatch immediately after this record; the automatic
-        -- remote-redispatch pass covers a failed CLI dispatch). This is the
-        -- path the task_stalled alert's `spawn task restart --id N` advice
-        -- promises (production task #8, 2026-12-05).
-        if v_job_kind = 'agent' and v_job_state = 'dead_letter' then
+        -- remote-redispatch pass covers a failed CLI dispatch). This covers
+        -- both `remote_agent_dead_letter` and `remote_agent_unreported`
+        -- (`completed`) restart commands as well as `task_stalled`.
+        if v_job_kind = 'agent'
+           and v_job_state in ('dead_letter', 'completed', 'cancelled', 'fallback_local') then
             if exists (select 1 from spawn_remote_return_locks l where l.task_id = p_task) then
-                raise exception 'task %: its dead remote job % has a reserved return publication; retry shortly',
+                raise exception 'task %: its remote job % has a reserved return publication; retry shortly',
                     p_task, v_remote_job using errcode = '55000';
             end if;
             select count(*) + 1 into v_n
@@ -8263,7 +8326,7 @@ begin
                 'revisions', v_task.revisions,
                 'reset_state', case when v_task.revisions > 0 then 'revise' else 'assigned' end);
         end if;
-        raise exception 'task % is delivered to a remote node (job % is %, kind %): its remote job cannot be restarted locally; for a live or failed lease use `spawn remote-agent recover --job-id %`, and only a dead-lettered agent job takes `spawn task restart` redispatch',
+        raise exception 'task % is delivered to a remote node (job % is %, kind %): its remote job cannot be restarted locally; for a live or failed lease use `spawn remote-agent recover --job-id %`, and only a non-running agent job (dead_letter, completed, cancelled, fallback_local) takes `spawn task restart` redispatch',
             p_task, coalesce(v_remote_job, '?'), coalesce(v_job_state, 'unknown'),
             coalesce(v_job_kind, 'unknown'), coalesce(v_remote_job, '?')
             using errcode = '55000';
@@ -16738,6 +16801,7 @@ begin
         'spawn_session_local_submit(text, text, text, text, jsonb)',
         'spawn_remote_job_dead_unalerted(text, text, text, bigint)',
         'spawn_task_reported_remote(bigint, text, text, text, jsonb, text)',
+        'spawn_task_remote_report_refused(bigint, text, text, integer)',
         'spawn_task_report_lock(bigint)',
         'spawn_task_remote_return_current(bigint, text, bigint)',
         'spawn_task_remote_return_reserve(bigint, text, bigint, text, text, text, bigint)',
