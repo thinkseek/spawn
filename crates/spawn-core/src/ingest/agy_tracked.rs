@@ -27,6 +27,7 @@ pub(super) fn agy_close_tracked_id(
 ) -> Option<Normalized> {
     let closed = cursor.open_jobs.remove(id) || cursor.open_subagents.remove(id);
     closed.then(|| {
+        cursor.closed_jobs.insert(id.to_string());
         keyed(
             EventKind::JobEnded {
                 job_id: id.to_string(),
@@ -45,6 +46,7 @@ pub(super) fn agy_drain_all_open_work(
 ) -> Vec<Normalized> {
     let mut all: std::collections::BTreeSet<String> = std::mem::take(&mut cursor.open_jobs);
     all.extend(std::mem::take(&mut cursor.open_subagents));
+    cursor.closed_jobs.extend(all.iter().cloned());
     all.into_iter()
         .map(|id| {
             keyed(

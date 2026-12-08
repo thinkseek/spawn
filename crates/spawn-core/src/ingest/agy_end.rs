@@ -19,6 +19,31 @@ pub(super) fn agy_is_still_running_notice(text: &str) -> bool {
         })
 }
 
+/// Whether a `SYSTEM_MESSAGE` from `sender` explicitly announces that
+/// background task `sender` ended (`Task id "<sender>" finished with result:`,
+/// `failed`, `was canceled`, `stopped`, `was killed`, `timed out`, etc.).
+/// Used when `cursor.open_jobs` is cold after a restart so terminal
+/// `JobEnded` events are not dropped while unrelated notices stay ignored.
+pub(super) fn agy_is_explicit_task_end(text: &str, sender: &str) -> bool {
+    let body = agy_message_body(text);
+    let Some(first) = body.lines().map(str::trim).find(|line| {
+        !line.is_empty() && !line.starts_with("Created At:") && !line.starts_with("Completed At:")
+    }) else {
+        return false;
+    };
+    let lower = first.to_ascii_lowercase();
+    let prefix = format!("task id \"{}\" ", sender.to_ascii_lowercase());
+    let Some(rest) = lower.strip_prefix(&prefix) else {
+        return false;
+    };
+    if rest.contains("still running") {
+        return false;
+    }
+    rest.starts_with("finished with result")
+        || rest.starts_with("exited with code ")
+        || agy_end_from_phrase(rest).is_some()
+}
+
 /// System-wide stop/force-cancellation notice closing all open tasks and subagents.
 pub(super) fn agy_stops_all_work(text: &str) -> Option<JobEnd> {
     let lower = agy_message_body(text).to_ascii_lowercase();

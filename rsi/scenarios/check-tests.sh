@@ -95,6 +95,12 @@
 #   check-tests.sh --aggregate-failures <log>...
 #       run scripts/rsi/failed-tests.awk over the given shard logs in order
 #       and print the aggregated FAILED/CRASHED lines.
+#
+# What it needs of the host, read by the gate before anything runs
+# (scripts/rsi/gate.sh "Preflight"): doctest targets run under rustdoc, so
+# missing rustdoc fails fast as cannot_judge instead of building all test
+# binaries first.
+# needs: tool:rustdoc
 set -eu
 
 TAB=$(printf '\t')

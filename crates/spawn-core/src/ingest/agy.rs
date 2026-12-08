@@ -4,7 +4,8 @@
 use serde_json::Value;
 
 use super::agy_end::{
-    agy_is_still_running_notice, agy_job_end, agy_stops_all_work, agy_subagent_end,
+    agy_is_explicit_task_end, agy_is_still_running_notice, agy_job_end, agy_stops_all_work,
+    agy_subagent_end,
 };
 use super::agy_generic::agy_generic;
 use super::agy_ids::agy_sender;
@@ -55,6 +56,7 @@ pub fn agy_line(line: &str, cursor: &mut crate::driver::LineCursor) -> Vec<Norma
         cursor.pending_cancels.clear();
         cursor.open_jobs.clear();
         cursor.open_subagents.clear();
+        cursor.closed_jobs.clear();
     }
     let field = |name: &str| value.get(name).and_then(Value::as_str);
     let native = cursor.native.clone();
@@ -116,6 +118,7 @@ fn agy_system_message(
             return Vec::new();
         }
         if cursor.open_jobs.remove(sender) {
+            cursor.closed_jobs.insert(sender.to_string());
             return vec![keyed(
                 EventKind::JobEnded {
                     job_id: sender.to_string(),
@@ -125,6 +128,7 @@ fn agy_system_message(
             )];
         }
         if cursor.open_subagents.remove(sender) {
+            cursor.closed_jobs.insert(sender.to_string());
             return vec![keyed(
                 EventKind::JobEnded {
                     job_id: sender.to_string(),
@@ -134,6 +138,16 @@ fn agy_system_message(
             )];
         }
         if sender != "system" {
+            if !cursor.closed_jobs.contains(sender) && agy_is_explicit_task_end(content, sender) {
+                cursor.closed_jobs.insert(sender.to_string());
+                return vec![keyed(
+                    EventKind::JobEnded {
+                        job_id: sender.to_string(),
+                        how: agy_job_end(content),
+                    },
+                    key(&format!("job:{sender}:ended")),
+                )];
+            }
             return Vec::new();
         }
     }

@@ -900,9 +900,11 @@ bash "$upgrade_sh" --rsi-dir "$rsi_d" --role worker-node --version v2 \
 check "(d) worker-node upgrade v1->v2 exits 0 (got $rc)" [ "$rc" -eq 0 ]
 check "(d) drain ran before symlink switch (saw current=releases/v1)" grep -qx "drain_saw_current=releases/v1" "$MOCK_EVENTS_LOG"
 check "(d) drain ran before spawn-loop restart" \
-  bash -c 'awk "/^spawn:v1:integrate --drain$/{d=NR} /^systemctl:restart:spawn-loop\.service$/{l=NR} END{exit !(d && l && d < l)}" "$1"' _ "$MOCK_EVENTS_LOG"
+  bash -c 'awk "/^spawn:v1:integrate --drain$/{d=NR} /^systemctl:stop:spawn-integrate\.service$/{st=NR} /^systemctl:restart:spawn-loop\.service$/{l=NR} END{exit !(d && st && l && d < st && st < l)}" "$1"' _ "$MOCK_EVENTS_LOG"
 check "(d) worker-node restarted loop, integrate, and node in order" \
   bash -c 'awk "/^systemctl:restart:spawn-loop\.service$/{a=NR} /^systemctl:restart:spawn-integrate\.service$/{b=NR} /^systemctl:restart:spawn-node\.service$/{c=NR} END{exit !(a && b && c && a < b && b < c)}" "$1"' _ "$MOCK_EVENTS_LOG"
+check "(d) rollback-stopped-units cleaned up and integrate NRestarts=0" \
+  bash -c '[ ! -e "$1/rollback-stopped-units" ] && [ "$(cat "$2/nrestarts.spawn-integrate.service")" = "0" ]' _ "$rsi_d" "$MOCK_SYSCTL_STATE"
 check "(d) detached spawn-hc PID $hc_pid survived worker-node upgrade" kill -0 "$hc_pid"
 
 # Inject probe failure during worker-node v3-fail -> verify rollback preserves spawn-hc PID too
@@ -914,10 +916,40 @@ bash "$upgrade_sh" --rsi-dir "$rsi_d" --role worker-node --version v3-fail \
   --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/d2.out" 2>&1 || rc=$?
 check "(d2) worker-node failed probe triggers auto-rollback exit 3 (got $rc)" [ "$rc" -eq 3 ]
 check "(d2) current rolled back to releases/v2" [ "$(readlink "$rsi_d/current")" = "releases/v2" ]
+check "(d2) post-drain stop occurred AND rollback restarted spawn-integrate back to releases/v2 with NRestarts=0" \
+  bash -c 'grep -qx "systemctl:stop:spawn-integrate.service" "$1" && grep -qx "systemctl:restart:spawn-integrate.service" "$1" && [ "$(cat "$2/activestate.spawn-integrate.service")" = "active" ] && [ "$(cat "$2/substate.spawn-integrate.service")" = "running" ] && [ "$(cat "$2/unitver.spawn-integrate.service")" = "releases/v2" ] && [ "$(cat "$2/nrestarts.spawn-integrate.service")" = "0" ] && [ ! -e "$3/rollback-stopped-units" ]' _ "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE" "$rsi_d"
 check "(d2) detached spawn-hc PID $hc_pid STILL alive after worker rollback" kill -0 "$hc_pid"
 kill "$hc_pid" 2>/dev/null || true
 wait "$hc_pid" 2>/dev/null || true
 hc_pid=""
+
+# (d3) Worker-node drain simulating Restart=always NRestarts=1 bump during drain:
+# stopping spawn-integrate.service post-drain resets NRestarts=0 cleanly before
+# restart_units runs, matching unified mode.
+rsi_d3="$scratch/rsi-d3"
+seed_initial_v1 "$rsi_d3" "worker-node"
+make_release "$rsi_d3" "v2" "worker-node" "none"
+export MOCK_RSI_DIR="$rsi_d3"
+rm -f "$MOCK_SYSCTL_STATE"/*
+echo "active" >"$MOCK_SYSCTL_STATE/active.spawn-integrate.service"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_DRAIN_CMD="printf 'hook:drain\n' >>'$MOCK_EVENTS_LOG'; echo 1 >'$MOCK_SYSCTL_STATE/nrestarts.spawn-integrate.service'" \
+  bash "$upgrade_sh" --rsi-dir "$rsi_d3" --role worker-node --version v2 \
+  --probe-retries 1 --probe-interval 0 --worker-settle-secs 1 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/d3.out" 2>&1 || rc=$?
+check "(d3) worker-node v1->v2 upgrade with post-drain stop exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(d3) strict order drain < stop(integrate) < loop < integrate < node" \
+  bash -c 'awk "
+    /^hook:drain$/ {d=NR}
+    /^systemctl:stop:spawn-integrate\.service$/ {st=NR}
+    /^systemctl:restart:spawn-loop\.service$/ {lp=NR}
+    /^systemctl:restart:spawn-integrate\.service$/ {ig=NR}
+    /^systemctl:restart:spawn-node\.service$/ {nd=NR}
+    END {exit !(d && st && lp && ig && nd && d<st && st<lp && lp<ig && ig<nd)}
+  " "$1"' _ "$MOCK_EVENTS_LOG"
+check "(d3) integrate active/running with NRestarts=0 and no leftover rollback-stopped-units" \
+  bash -c '[ "$(cat "$1/activestate.spawn-integrate.service")" = "active" ] && [ "$(cat "$1/substate.spawn-integrate.service")" = "running" ] && [ "$(cat "$1/nrestarts.spawn-integrate.service")" = "0" ] && [ ! -e "$2/rollback-stopped-units" ]' _ "$MOCK_SYSCTL_STATE" "$rsi_d3"
 
 # -----------------------------------------------------------------------------
 # Scenario (e): Watchdog threshold, reset, expiry, & debounce

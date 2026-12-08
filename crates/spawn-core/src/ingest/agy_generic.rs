@@ -57,6 +57,7 @@ pub(super) fn agy_generic(
                 }
                 crate::driver::PendingCancel::AllSubagents { how } => {
                     let all = std::mem::take(&mut cursor.open_subagents);
+                    cursor.closed_jobs.extend(all.iter().cloned());
                     for id in all {
                         events.push(keyed(
                             EventKind::JobEnded {
@@ -75,6 +76,7 @@ pub(super) fn agy_generic(
         && let Some(id) = agy_task_id(content)
         && cursor.open_jobs.insert(id.to_string())
     {
+        cursor.closed_jobs.remove(id);
         events.push(keyed(
             EventKind::JobStarted {
                 job_id: id.to_string(),
@@ -90,6 +92,7 @@ pub(super) fn agy_generic(
         && let Some(id) = agy_subagent(content)
         && cursor.open_subagents.insert(id.clone())
     {
+        cursor.closed_jobs.remove(&id);
         events.push(keyed(
             EventKind::JobStarted {
                 job_id: id.clone(),
