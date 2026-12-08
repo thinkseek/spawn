@@ -572,3 +572,128 @@ fn a_reported_task_keeps_the_contract_its_report_passed_until_it_is_sent_back() 
         Some(one.digest().expect("a digest").to_string())
     );
 }
+
+fn configure_objective_mission(store: &PostgresStore) -> i64 {
+    let m = mission(store);
+    store
+        .resident_propose_in("rsi", "Objective resident", Some("workers"))
+        .expect("propose");
+    store.resident_approve("rsi").expect("approve");
+    store
+        .mission_configure(
+            m,
+            Some("/tmp/gate.sh"),
+            "gate",
+            None,
+            Some(&json!({"backlog": "/tmp/backlog", "resident": "rsi", "workers": 4})),
+        )
+        .expect("configure");
+    m
+}
+
+fn assign_objective_contract(
+    store: &PostgresStore,
+    m: i64,
+    objective: i32,
+    scenario: &str,
+    build: impl FnOnce(i64) -> Result<TaskContract, String>,
+) -> Result<spawn_postgres::Contracted, StoreError> {
+    store.objective_assign_contracted(
+        m,
+        objective,
+        Some(scenario),
+        &format!("Objective {objective}"),
+        None,
+        "default",
+        2,
+        None,
+        None,
+        build,
+    )
+}
+
+#[test]
+fn an_objective_assigned_with_a_refused_contract_leaves_no_task_assigned() {
+    let (store, schema) = store("coord_objective_assign_atomic");
+    let m = configure_objective_mission(&store);
+    let mut client = admin(&schema);
+
+    let holder = assign_objective_contract(&store, m, 1, "/scenarios/001.sh", |task| {
+        Ok(contract(task, m, SOURCE, 1, &[lease("src/a/", Exclusive)]))
+    })
+    .expect("assigned with its contract");
+    let held = store
+        .task_contract_held(holder.task)
+        .expect("read")
+        .expect("its contract");
+    assert_eq!((held.revision, &held.contract), (1, &holder.contract));
+    assert_eq!(assigned(&mut client, m), (1, 1));
+    let row = client
+        .query_one(
+            "select objective, scenario from mission_tasks where id = $1",
+            &[&holder.task],
+        )
+        .expect("task row");
+    assert_eq!(row.get::<_, Option<i32>>(0), Some(1));
+    assert_eq!(
+        row.get::<_, Option<String>>(1).as_deref(),
+        Some("/scenarios/001.sh")
+    );
+
+    let collision = assign_objective_contract(&store, m, 2, "/scenarios/002.sh", |task| {
+        Ok(contract(
+            task,
+            m,
+            SOURCE,
+            1,
+            &[lease("src/a/x.rs", Exclusive)],
+        ))
+    });
+    match collision {
+        Err(StoreError::Rejected(message)) => assert!(
+            message.contains("23P01")
+                && message.contains(&format!("those task {} holds", holder.task)),
+            "{message}"
+        ),
+        other => panic!("a lease collision, not {other:?}"),
+    }
+    assert_eq!(
+        assigned(&mut client, m),
+        (1, 1),
+        "the collision rolled the objective assignment back: no task, no record"
+    );
+
+    let secret = assign_objective_contract(&store, m, 2, "/scenarios/002.sh", |task| {
+        let mut leaky = contract(task, m, SOURCE, 1, &[]);
+        leaky.goal = Text::new("run PGPASSWORD=hunter2hunter2 psql").expect("a goal");
+        Ok(leaky)
+    });
+    assert!(
+        matches!(&secret, Err(StoreError::Rejected(why)) if why.contains("credential")),
+        "{secret:?}"
+    );
+    let unbuilt = assign_objective_contract(&store, m, 2, "/scenarios/002.sh", |_| {
+        Err("no contract".into())
+    });
+    assert!(
+        matches!(&unbuilt, Err(StoreError::Rejected(why)) if why.contains("no contract")),
+        "{unbuilt:?}"
+    );
+    assert_eq!(
+        assigned(&mut client, m),
+        (1, 1),
+        "none of the refused contracts left a task"
+    );
+
+    // Rolled-back attempts did not leave objective 2 open or in flight: a disjoint lease commits.
+    let second = assign_objective_contract(&store, m, 2, "/scenarios/002.sh", |task| {
+        Ok(contract(task, m, SOURCE, 1, &[lease("src/b/", Exclusive)]))
+    })
+    .expect("disjoint objective succeeds");
+    let held_second = store
+        .task_contract_held(second.task)
+        .expect("read")
+        .expect("second contract");
+    assert_eq!(held_second.contract, second.contract);
+    assert_eq!(assigned(&mut client, m), (2, 2));
+}
