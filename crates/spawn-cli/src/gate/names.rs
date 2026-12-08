@@ -107,9 +107,11 @@ fn is_valid_test_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'))
 }
 
-/// Passing named Rust unit/integration tests reported by the verdict JSON
-/// (`verified_tests`) or, when omitted by legacy emitters, by stdout
-/// `VERIFIED_TESTS <t1> <t2> ...` lines.
+/// Passing named Rust unit/integration tests reported primarily via unprefixed
+/// stdout `VERIFIED_TESTS <t1> <t2> ...` lines emitted by
+/// `scripts/rsi/gate.sh::verdict()` (keeping `$SPAWN_GATE_VERDICT` strictly
+/// under `spawn-node`'s 64 KiB `MaxVerdict` cap), while JSON `verified_tests`
+/// remains accepted for compatibility.
 pub(super) fn verified_tests_of(value: &serde_json::Value, output: &str) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut tests = Vec::new();
