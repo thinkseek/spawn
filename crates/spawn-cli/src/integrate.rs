@@ -6155,6 +6155,8 @@ impl Judge {
                 Err(error) => return Err(error.to_string()),
             }
         };
+        let merged_tree =
+            landing::strip_handoff_from_d6_tree(d6.store(), &main_snap.tree, &merged_tree)?;
         let (name, email) = LANDING_IDENTITY;
         let secs = now_ms().div_euclid(1000);
         let at_ms = secs.saturating_mul(1000);

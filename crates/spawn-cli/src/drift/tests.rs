@@ -655,3 +655,39 @@ fn a_second_checkpoint_of_the_same_sibling_does_not_drift_the_holder_again() {
     let asked = replans_asked(&[sibling_drift(holder, sibling, 100, rebase)]);
     assert!(asked.is_empty());
 }
+
+#[test]
+fn measured_touched_excludes_handoff_packet() {
+    let scratch = Scratch::new("measured-excludes-handoff");
+    let cas = CasMerkleStore::open(scratch.0.join("cas")).expect("a store");
+    let base_root = tree(
+        &cas,
+        &empty_tree_digest(),
+        &[file(&cas, "src/lib.rs", "v1\n")],
+    );
+    let head_with_work = tree(
+        &cas,
+        &base_root,
+        &[
+            file(&cas, "src/lib.rs", "v2\n"),
+            file(&cas, crate::deliver::HANDOFF, "{\"task\":1}\n"),
+        ],
+    );
+    let head_handoff_only = tree(
+        &cas,
+        &base_root,
+        &[file(&cas, crate::deliver::HANDOFF, "{\"task\":1}\n")],
+    );
+
+    let measured = Measured {
+        base: D6Tree::of_root(&cas, base_root.clone()),
+        head: D6Tree::of_root(&cas, head_with_work),
+    };
+    assert_eq!(measured.touched(), Ok(paths(&["src/lib.rs"])));
+
+    let handoff_only = Measured {
+        base: D6Tree::of_root(&cas, base_root),
+        head: D6Tree::of_root(&cas, head_handoff_only),
+    };
+    assert_eq!(handoff_only.touched(), Ok(BTreeSet::new()));
+}
