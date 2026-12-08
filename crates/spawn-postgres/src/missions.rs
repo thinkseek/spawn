@@ -769,7 +769,9 @@ macro_rules! active_holds {
 /// ([`PostgresStore::task_stages`]), park status, and native grading
 /// projection (`difficulty`, `routed_difficulty`, `preset_id`,
 /// `first_preset_id`, `quality_rejections`, `tier_role`, `engine_label`,
-/// `model_label`, `execution_profile`, and `rework_step_up`).
+/// `model_label`, `execution_profile`, and `rework_step_up`), and what it
+/// ran on (`spawn_task_models`: `served_model`, `launch_engine`,
+/// `launch_model`).
 macro_rules! mission_tasks_json {
     () => {
         r"coalesce((select jsonb_agg(jsonb_build_object(
@@ -806,7 +808,7 @@ macro_rules! mission_tasks_json {
                          'first_preset_id', k.first_preset_id,
                          'preset_id', k.preset_id) end,
                  'created_by', k.created_by, 'created_at_ms', k.created_at_ms,
-                 'updated_at_ms', k.updated_at_ms) order by k.id)
+                 'updated_at_ms', k.updated_at_ms) || spawn_task_models(k.id) order by k.id)
                from mission_tasks k
                left join grading_presets gp on gp.preset_id = k.preset_id
                cross join lateral (

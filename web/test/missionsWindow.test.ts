@@ -153,7 +153,9 @@ test("formatTaskGrading renders L1, L2, and L3 direct-routed and explicit unrout
     presetBadge: "topdown-l1-mechanical",
     engineLabel: "claude",
     modelLabel: "deepseek-v4.1-flash",
-    engineModelLabel: "claude/deepseek-v4.1-flash",
+    engineModelLabel: null,
+    presetLabel: "deepseek-v4.1-flash",
+    modelDrift: false,
     executionProfile: "mechanical-l1",
     qualityRejections: 0,
     hasReworkHistory: false,
@@ -161,9 +163,9 @@ test("formatTaskGrading renders L1, L2, and L3 direct-routed and explicit unrout
     compactReworkBadge: null,
     reworkNote: null,
     difficultyTitle: "Difficulty L1 · tier mechanical-offload",
-    presetTitle: "Preset topdown-l1-mechanical · profile mechanical-l1 · claude/deepseek-v4.1-flash",
+    presetTitle: "Preset topdown-l1-mechanical · profile mechanical-l1 · preset label deepseek-v4.1-flash",
     reworkTitle: "",
-    tooltipLine: "L1 · mechanical-offload · topdown-l1-mechanical · claude/deepseek-v4.1-flash",
+    tooltipLine: "L1 · mechanical-offload · topdown-l1-mechanical",
     reworkStepUp: null,
   });
 
@@ -198,7 +200,8 @@ test("formatTaskGrading renders L1, L2, and L3 direct-routed and explicit unrout
   });
   assert.equal(l3?.difficultyBadge, "L3");
   assert.equal(l3?.difficultyTone, "purple");
-  assert.equal(l3?.engineModelLabel, "claude-fable-5-2");
+  assert.equal(l3?.engineModelLabel, null);
+  assert.equal(l3?.presetLabel, "claude-fable-5-2");
 
   const explicitUnroutedL1 = formatTaskGrading({
     difficulty: "l1",
@@ -208,6 +211,45 @@ test("formatTaskGrading renders L1, L2, and L3 direct-routed and explicit unrout
   assert.equal(explicitUnroutedL1?.difficultyBadge, "L1");
   assert.equal(explicitUnroutedL1?.tierRole, "mechanical-offload");
   assert.equal(explicitUnroutedL1?.steppedUp, false);
+});
+
+test("formatTaskGrading shows what a task ran on, demotes a preset's label and flags drift only on a non-Claude launch", () => {
+  const preset = {
+    difficulty: "l2",
+    routed_difficulty: "l2",
+    preset_id: "api-l2",
+    first_preset_id: "api-l2",
+    quality_rejections: 0,
+  } as const;
+  // A label-only preset (its engine label names no driver): Claude Code ran,
+  // and the label is never shown as `engine/model`.
+  const labelOnly = formatTaskGrading({
+    ...preset,
+    engine_label: "model_api",
+    model_label: "gpt-5",
+    served_model: "claude-sonnet-5-5",
+    launch_engine: "claude",
+    launch_model: "deepseek-v4.1",
+  });
+  assert.equal(labelOnly?.engineModelLabel, "claude-sonnet-5-5");
+  assert.equal(labelOnly?.presetLabel, "gpt-5");
+  assert.equal(labelOnly?.modelDrift, false, "Claude Code's relay model is no launch label");
+  assert.ok(!labelOnly?.tooltipLine.includes("model_api/gpt-5"), labelOnly?.tooltipLine);
+
+  const agy = { ...preset, engine_label: "agy", model_label: "gemini-pro", launch_engine: "agy" };
+  assert.equal(formatTaskGrading({ ...agy, launch_model: "gemini-pro" })?.engineModelLabel, "agy/gemini-pro");
+  assert.equal(
+    formatTaskGrading({ ...agy, launch_model: "gemini-pro", served_model: "gemini-pro" })?.modelDrift,
+    false,
+  );
+  const drifted = formatTaskGrading({ ...agy, launch_model: "gemini-pro", served_model: "gemini-flash" });
+  assert.equal(drifted?.engineModelLabel, "gemini-flash");
+  assert.equal(drifted?.modelDrift, true);
+  assert.equal(formatTaskGrading({ ...agy, served_model: "gemini-flash" })?.modelDrift, false, "no launch model");
+
+  // A plain unrouted task still shows what served it.
+  const plain = formatTaskGrading({ difficulty: "l2", routed_difficulty: "l2", served_model: "claude-opus-5-5" });
+  assert.equal(plain?.engineModelLabel, "claude-opus-5-5");
 });
 
 test("formatTaskGrading handles same-tier quality rejection without step-up", () => {

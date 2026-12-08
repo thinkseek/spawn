@@ -234,6 +234,9 @@ test("taskGradingSummary suppresses plain unrouted historical l2 tasks while sho
     qualityRejections: 0,
     engineLabel: "agy",
     modelLabel: "gemini-pro-orchestrator-neon",
+    servedModel: null,
+    launchEngine: null,
+    launchModel: null,
     executionProfile: "neon-mainline",
     reworkStepUp: null,
   });
@@ -268,6 +271,9 @@ test("taskGradingSummary suppresses plain unrouted historical l2 tasks while sho
     qualityRejections: 1,
     engineLabel: "agy",
     modelLabel: "gemini-pro-orchestrator-neon",
+    servedModel: null,
+    launchEngine: null,
+    launchModel: null,
     executionProfile: "neon-mainline",
     reworkStepUp: {
       quality_rejections: 1,

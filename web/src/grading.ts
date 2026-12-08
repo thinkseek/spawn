@@ -75,6 +75,11 @@ export interface TaskGradingInput {
   quality_rejections?: number | null;
   engine_label?: string | null;
   model_label?: string | null;
+  /** What it ran on: its latest recorded call's model, and the engine and
+   * model its session's start recorded (`spawn_task_models`). */
+  served_model?: string | null;
+  launch_engine?: string | null;
+  launch_model?: string | null;
   execution_profile?: string | null;
   rework_step_up?: TaskReworkStepUp | null;
 }
@@ -90,6 +95,9 @@ export interface TaskGradingSummary {
   qualityRejections: number;
   engineLabel: string | null;
   modelLabel: string | null;
+  servedModel: string | null;
+  launchEngine: string | null;
+  launchModel: string | null;
   executionProfile: string | null;
   reworkStepUp: TaskReworkStepUp | null;
 }
@@ -295,6 +303,9 @@ export function taskGradingSummary(task: TaskGradingInput): TaskGradingSummary |
   );
   const engineLabel = optionalText(task.engine_label);
   const modelLabel = optionalText(task.model_label);
+  const servedModel = optionalText(task.served_model);
+  const launchEngine = optionalText(task.launch_engine);
+  const launchModel = optionalText(task.launch_model);
   const executionProfile = optionalText(task.execution_profile);
   const rawTierRole = normalizeTierRole(task.tier_role);
 
@@ -312,7 +323,8 @@ export function taskGradingSummary(task: TaskGradingInput): TaskGradingSummary |
     reworkStepUp === null &&
     executionProfile === null &&
     engineLabel === null &&
-    modelLabel === null;
+    modelLabel === null &&
+    servedModel === null;
   if (isPlainDefaultUnrouted) {
     return null;
   }
@@ -326,6 +338,7 @@ export function taskGradingSummary(task: TaskGradingInput): TaskGradingSummary |
     tierRole === null &&
     engineLabel === null &&
     modelLabel === null &&
+    servedModel === null &&
     executionProfile === null &&
     qualityRejections === 0 &&
     reworkStepUp === null
@@ -348,6 +361,9 @@ export function taskGradingSummary(task: TaskGradingInput): TaskGradingSummary |
     qualityRejections,
     engineLabel,
     modelLabel,
+    servedModel,
+    launchEngine,
+    launchModel,
     executionProfile,
     reworkStepUp,
   };

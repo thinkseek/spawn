@@ -1994,7 +1994,8 @@ fn mission_summary_line(mission: &Value) -> &str {
 }
 
 /// Human-readable `spawn mission list --table` view showing missions,
-/// tasks, grading (`difficulty`, `tier_role`, `preset_id`) and rework step-up history.
+/// tasks, the model each ran on (`served_model`, else its profile), grading
+/// (`difficulty`, `tier_role`, `preset_id`) and rework step-up history.
 fn format_mission_board_table(board: &Value) -> String {
     let missions = board["missions"].as_array().map_or(&[][..], Vec::as_slice);
     if missions.is_empty() {
@@ -2027,7 +2028,10 @@ fn format_mission_board_table(board: &Value) -> String {
                 .as_i64()
                 .map_or_else(|| "T?".to_string(), |id| format!("T{id}"));
             let t_state = task["state"].as_str().unwrap_or("-");
-            let model = task["model"].as_str().unwrap_or("-");
+            let model = task["served_model"]
+                .as_str()
+                .or_else(|| task["model"].as_str())
+                .unwrap_or("-");
             let diff = task["difficulty"].as_str().unwrap_or("-");
             let tier = task["tier_role"].as_str().unwrap_or("-");
             let preset = task["preset_id"].as_str().unwrap_or("-");
@@ -5811,6 +5815,7 @@ mod tests {
                         "quality_rejections": 1,
                         "engine_label": "agy",
                         "model_label": "gemini-pro-orchestrator-neon",
+                        "served_model": "gemini-3-pro",
                         "execution_profile": "neon-mainline",
                         "rework_step_up": {
                             "quality_rejections": 1,
@@ -5847,6 +5852,8 @@ mod tests {
             "{table}"
         );
         assert!(table.contains("T101"), "{table}");
+        assert!(table.contains("revise     gemini-3-pro"), "{table}");
+        assert!(!table.contains("gemini-pro-orchestrator-neon"), "{table}");
         assert!(table.contains("mainline"), "{table}");
         assert!(table.contains("topdown-l2-neon"), "{table}");
         assert!(

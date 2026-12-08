@@ -68,8 +68,14 @@ export interface TaskGradingView {
   presetBadge: string | null;
   engineLabel: string | null;
   modelLabel: string | null;
-  /** `"engine/model"`, or whichever one is present, else null. */
+  /** What it ran on: its served model, else its recorded launch
+   * (`"engine/model"` or the engine), else null; never a preset's label. */
   engineModelLabel: string | null;
+  /** The preset's model label, demoted: a label for people until a start or
+   * a call says what ran (a label-only preset runs Claude Code). */
+  presetLabel: string | null;
+  /** A non-Claude engine whose recorded launch model is not what served it. */
+  modelDrift: boolean;
   executionProfile: string | null;
   qualityRejections: number;
   hasReworkHistory: boolean;
@@ -349,6 +355,9 @@ function normalizeTask(value: unknown): MissionTask | null {
     quality_rejections: optionalNonNegativeInt(value.quality_rejections),
     engine_label: optionalText(value.engine_label),
     model_label: optionalText(value.model_label),
+    served_model: optionalText(value.served_model),
+    launch_engine: optionalText(value.launch_engine),
+    launch_model: optionalText(value.launch_model),
     execution_profile: optionalText(value.execution_profile),
     rework_step_up: normalizeTaskReworkStepUp(value.rework_step_up),
     held_by: optionalNumber(value.held_by),
@@ -604,6 +613,9 @@ export function formatTaskGrading(task: TaskGradingInput): TaskGradingView | nul
     qualityRejections,
     engineLabel,
     modelLabel,
+    servedModel,
+    launchEngine,
+    launchModel,
     executionProfile,
     reworkStepUp,
   } = summary;
@@ -627,8 +639,15 @@ export function formatTaskGrading(task: TaskGradingInput): TaskGradingView | nul
 
   const presetTrajectory = rerouted ? `${firstPresetId} → ${presetId}` : null;
   const presetBadge = presetTrajectory ?? presetId;
-  const engineModelLabel =
-    engineLabel && modelLabel ? `${engineLabel}/${modelLabel}` : (engineLabel ?? modelLabel ?? null);
+  const launched = launchEngine && launchModel ? `${launchEngine}/${launchModel}` : launchEngine;
+  const engineModelLabel = servedModel ?? launched;
+  const presetLabel = modelLabel;
+  const modelDrift =
+    launchEngine !== null &&
+    launchEngine !== "claude" &&
+    launchModel !== null &&
+    servedModel !== null &&
+    servedModel !== launchModel;
   const hasReworkHistory =
     steppedUp || rerouted || qualityRejections > 0 || reworkStepUp !== null;
 
@@ -670,6 +689,7 @@ export function formatTaskGrading(task: TaskGradingInput): TaskGradingView | nul
         : null,
     executionProfile ? `profile ${executionProfile}` : null,
     engineModelLabel,
+    presetLabel ? `preset label ${presetLabel}` : null,
   ]
     .filter((part): part is string => part !== null && part !== "")
     .join(" · ");
@@ -714,6 +734,8 @@ export function formatTaskGrading(task: TaskGradingInput): TaskGradingView | nul
     engineLabel,
     modelLabel,
     engineModelLabel,
+    presetLabel,
+    modelDrift,
     executionProfile,
     qualityRejections,
     hasReworkHistory,

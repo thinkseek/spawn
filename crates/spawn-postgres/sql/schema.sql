@@ -3326,6 +3326,9 @@ create table if not exists spawn_cost_messages (
 create index if not exists spawn_cost_messages_time on spawn_cost_messages (at_ms);
 create index if not exists spawn_cost_messages_mission on spawn_cost_messages (mission_id, at_ms);
 create index if not exists spawn_cost_messages_event on spawn_cost_messages (event_at_ms);
+-- A task's latest call (`spawn_task_models`), read per task on the board.
+create index if not exists spawn_cost_messages_task on spawn_cost_messages (task_id, at_ms)
+    where task_id is not null;
 
 -- One message's cost at `p_rates` (`{input, output, cache_write, cache_read}`,
 -- US dollars per million tokens): each count times its rate over a million,
@@ -16245,6 +16248,27 @@ create index if not exists spawn_events_gate_base_disagrees
 -- or a review's (`accepted`, `rejected`); `took_ms` is the time since the
 -- task's previous record (none on the first). Runs as the owner, so the
 -- supervisor's login, which may not read `spawn_events`, reads it too.
+-- What task `p_task` ran on, beside its label: `served_model`, its latest
+-- recorded call's model (`spawn_cost_messages`, a node's calls included);
+-- `launch_engine` and `launch_model`, its session's latest `execution.started`
+-- engine and `launch.model`. Runs as the owner: the supervisor's login reads
+-- neither table.
+create or replace function spawn_task_models(p_task bigint)
+returns jsonb language sql stable security definer as $$
+    select jsonb_build_object(
+        'served_model', (select c.model from spawn_cost_messages c
+                          where c.task_id = p_task order by c.at_ms desc limit 1),
+        'launch_engine', (select s.kind -> 'detail' ->> 'engine'),
+        'launch_model', (select s.kind -> 'detail' -> 'launch' ->> 'model'))
+      from (select 1) one
+      left join lateral (
+        select e.kind from mission_tasks k
+          join spawn_events e on e.session_id = k.session_id
+                             and e.event_name = 'execution.started'
+         where k.id = p_task
+         order by e.id desc limit 1) s on true
+$$;
+
 create or replace function spawn_task_stages(p_task bigint)
 returns jsonb language sql stable security definer as $$
     -- A verdict's `class`, `inputs` and `env` (objective 035) as recorded,
@@ -16938,7 +16962,7 @@ begin
         'spawn_cost_archive_record(jsonb, jsonb)',
         'spawn_cost_session_record(jsonb, jsonb, jsonb)',
         'spawn_objective_assign(bigint, integer, text, text, bigint, text, integer, text, jsonb)',
-        'spawn_task_stages(bigint)',
+        'spawn_task_stages(bigint)', 'spawn_task_models(bigint)',
         'spawn_landing_hold(bigint)', 'spawn_landing_release()',
         'spawn_source_holdable(text)', 'spawn_source_hold_lock(text)',
         'spawn_source_hold(text, text, integer, text)', 'spawn_source_release(text)',
@@ -16959,7 +16983,7 @@ begin
         'spawn_task_review(bigint, boolean, text, integer, text, text, text)',
         'spawn_task_cancel(bigint)', 'spawn_task_restart(bigint, text)',
         'spawn_task_reassign(bigint, text)', 'spawn_resident_propose(text, text, text)',
-        'spawn_resident_retire(text)', 'spawn_task_stages(bigint)',
+        'spawn_resident_retire(text)', 'spawn_task_stages(bigint)', 'spawn_task_models(bigint)',
         'spawn_objective_retire(jsonb)', 'spawn_task_reroute(bigint, text, integer, integer)',
         'spawn_task_contract(text)', 'spawn_decision_record(text)'] loop
         execute format('grant execute on function %s to %I', v_function,
@@ -16995,6 +17019,8 @@ begin
     execute format('grant select on all tables in schema %I to %I', current_schema(),
                    spawn_login_role('spawn_reader'));
     execute format('grant execute on function spawn_task_stages(bigint) to %I',
+                   spawn_login_role('spawn_reader'));
+    execute format('grant execute on function spawn_task_models(bigint) to %I',
                    spawn_login_role('spawn_reader'));
     -- The board and the dispatcher's stall facts name the job a delivered
     -- task waits on now, which is the end of that delivery's recovery

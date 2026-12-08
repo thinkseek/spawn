@@ -75,7 +75,7 @@ export function TaskGradingDetails({ grading }: { grading: TaskGradingView }) {
           </dd>
         </>
       )}
-      {(grading.presetId || grading.engineModelLabel || grading.executionProfile) && (
+      {(grading.presetId || grading.engineModelLabel || grading.executionProfile || grading.presetLabel) && (
         <>
           <dt className="text-muted-foreground">
             {grading.presetId ? tr(locale, "预设", "Preset") : tr(locale, "模型", "Model")}
@@ -97,11 +97,25 @@ export function TaskGradingDetails({ grading }: { grading: TaskGradingView }) {
             {grading.engineModelLabel && (
               <span
                 className={cx(
-                  "font-mono text-caption text-muted-foreground",
+                  "font-mono text-caption text-foreground",
                   (grading.presetId || grading.executionProfile) && "ml-1.5",
                 )}
               >
                 {grading.engineModelLabel}
+              </span>
+            )}
+            {grading.modelDrift && (
+              <Badge
+                tone="warning"
+                className="ml-1.5"
+                title={tr(locale, "启动模型与实际服务模型不同", "launch model differs from the served model")}
+              >
+                {tr(locale, "模型漂移", "model drift")}
+              </Badge>
+            )}
+            {grading.presetLabel && (
+              <span className="ml-1.5 text-caption text-faint-foreground">
+                {tr(locale, "预设标签", "preset label")} <span className="font-mono">{grading.presetLabel}</span>
               </span>
             )}
           </dd>
