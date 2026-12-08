@@ -201,3 +201,152 @@ fn subagent_explicit_kill_and_server_restart_notice_close_work() {
     );
     assert!(!cursor.work_open());
 }
+
+#[test]
+fn cold_cursor_recovers_explicit_task_end_without_prior_open_jobs() {
+    use super::key;
+
+    let mut cursor = cursor();
+    assert!(!cursor.work_open());
+
+    let cases = [
+        (
+            20,
+            format!("{CONV}/task-2"),
+            format!(
+                "[Message] timestamp=x sender={CONV}/task-2 priority=HIGH \
+                 content=Task id \"{CONV}/task-2\" finished with result:\n\
+                 Command exited with code 0."
+            ),
+            JobEnd::Completed,
+        ),
+        (
+            21,
+            format!("{CONV}/task-3"),
+            format!(
+                "[Message] timestamp=x sender={CONV}/task-3 priority=HIGH \
+                 content=Task id \"{CONV}/task-3\" finished with result:\n\
+                 Command exited with code 1."
+            ),
+            JobEnd::Failed,
+        ),
+        (
+            22,
+            format!("{CONV}/task-4"),
+            format!(
+                "[Message] timestamp=x sender={CONV}/task-4 priority=HIGH \
+                 content=Task id \"{CONV}/task-4\" failed with error: boom"
+            ),
+            JobEnd::Failed,
+        ),
+        (
+            23,
+            format!("{CONV}/task-5"),
+            format!(
+                "[Message] timestamp=x sender={CONV}/task-5 priority=HIGH \
+                 content=Task id \"{CONV}/task-5\" was canceled with result:\n\
+                 Tool execution was canceled"
+            ),
+            JobEnd::Stopped,
+        ),
+        (
+            24,
+            format!("{CONV}/task-6"),
+            format!(
+                "[Message] timestamp=x sender={CONV}/task-6 priority=HIGH \
+                 content=Task id \"{CONV}/task-6\" stopped"
+            ),
+            JobEnd::Stopped,
+        ),
+        (
+            25,
+            format!("{CONV}/task-7"),
+            format!(
+                "[Message] timestamp=x sender={CONV}/task-7 priority=HIGH \
+                 content=Task id \"{CONV}/task-7\" timed out after 300s"
+            ),
+            JobEnd::Expired,
+        ),
+    ];
+
+    for (step, job_id, body, expected_how) in cases {
+        let events = agy_line(&system(step, &body), &mut cursor);
+        assert_eq!(events.len(), 1, "step {step} should emit JobEnded");
+        assert_eq!(
+            events[0].kind,
+            EventKind::JobEnded {
+                job_id: job_id.clone(),
+                how: expected_how,
+            }
+        );
+        assert_eq!(key(&events[0]), format!("{CONV}:{step}:job:{job_id}:ended"));
+    }
+
+    // Duplicate notice for an already-recovered cold task emits nothing.
+    let dup = system(
+        26,
+        &format!(
+            "[Message] timestamp=x sender={CONV}/task-2 priority=HIGH \
+             content=Task id \"{CONV}/task-2\" finished with result:\n\
+             Command exited with code 0."
+        ),
+    );
+    assert!(agy_line(&dup, &mut cursor).is_empty());
+    assert!(!cursor.work_open());
+}
+
+#[test]
+fn cold_cursor_ignores_still_running_and_unrelated_system_messages() {
+    let mut cursor = cursor();
+    assert!(!cursor.work_open());
+
+    let ignored = [
+        (
+            10,
+            format!(
+                "[Message] timestamp=x sender={CONV}/task-8 priority=HIGH \
+                 content=Background command is still running after 300s: sleep 600"
+            ),
+        ),
+        (
+            11,
+            format!(
+                "[Message] timestamp=x sender={CONV}/task-8 priority=HIGH \
+                 content=Task id \"{CONV}/task-8\" is still running after 300s"
+            ),
+        ),
+        (
+            12,
+            format!(
+                "<SYSTEM_MESSAGE>\n[Message] timestamp=x sender={SUB} priority=HIGH \
+                 content=Done, I fixed the failed test.\n</SYSTEM_MESSAGE>"
+            ),
+        ),
+        (
+            13,
+            "[Message] timestamp=x sender=peer-1 priority=HIGH content=build failed".to_string(),
+        ),
+        (
+            14,
+            format!(
+                "[Message] timestamp=x sender={CONV}/task-2 priority=HIGH \
+                 content=Task id \"{CONV}/task-9\" finished with result:\nCommand exited with code 0."
+            ),
+        ),
+        (
+            15,
+            "<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=system priority=LOW \
+             content=Reminder: keep going.\n</SYSTEM_MESSAGE>"
+                .to_string(),
+        ),
+    ];
+
+    for (step, body) in ignored {
+        let events = agy_line(&system(step, &body), &mut cursor);
+        assert!(
+            events.is_empty(),
+            "step {step} should emit nothing, got {events:?}"
+        );
+    }
+    assert!(!cursor.work_open());
+}

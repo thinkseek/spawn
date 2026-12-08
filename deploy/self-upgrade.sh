@@ -1924,11 +1924,12 @@ drain_worker_before_switch() {
     die_refuse "spawn-integrate is active but no executable $rsi_dir/bin/spawn is present to drain"
   fi
 
-  # In unified mode, stop spawn-integrate cleanly right after drain (before
-  # switching symlinks) so Restart=always does not immediately respawn it on the
-  # old binary with NRestarts>0 before restart_units runs; record it as stopped
-  # so any post-drain failure rolls back and brings it back cleanly.
-  if [ "$role" = "unified" ] && unit_list_has "spawn-integrate.service" ${STATE_UNITS[@]+"${STATE_UNITS[@]}"}; then
+  # Stop spawn-integrate cleanly right after drain (before switching symlinks)
+  # for any worker-bearing role (worker-node or unified) so Restart=always does
+  # not immediately respawn it on the old binary with NRestarts>0 before
+  # restart_units runs; record it as stopped so any post-drain failure rolls
+  # back and brings it back cleanly.
+  if role_has_worker "$role" && unit_list_has "spawn-integrate.service" ${STATE_UNITS[@]+"${STATE_UNITS[@]}"}; then
     local integrate_unit="spawn-integrate.service"
     local prev_line ran_before after
     prev_line=$(rollback_stopped_state "$role" "$integrate_unit") || prev_line=""

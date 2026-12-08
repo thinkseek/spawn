@@ -333,6 +333,11 @@ pub struct LineCursor {
     /// agy's subagents created and not reported back (their conversation
     /// ids).
     pub open_subagents: std::collections::BTreeSet<String>,
+    /// agy's background jobs and subagents already closed through this cursor,
+    /// used to suppress duplicate late `SYSTEM_MESSAGE` notices while still
+    /// recovering explicit task-end notices when `open_jobs` is cold after a
+    /// restart.
+    pub closed_jobs: std::collections::BTreeSet<String>,
     /// The step of the last agy line read: steps an interrupt left out
     /// (Esc writes no line) are gaps, never waited for.
     pub last_step: Option<u64>,

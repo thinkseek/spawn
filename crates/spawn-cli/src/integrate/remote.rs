@@ -174,15 +174,14 @@ pub(super) const ADMIN_TOKEN_FILE_ENV: &str = "SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FI
 /// `timed_out`).
 pub(super) const GATE_TIMEOUT_S: u64 = 7200;
 
-/// What a gate takes of a node: one gate sandbox and its tmpfs, the 48 GiB
-/// gate cap plus 4 GiB headroom (F3). A cold-base gate builds the base's
-/// test target and the candidate's target concurrently during the base
-/// listing, alongside the gate's private PostgreSQL: the warm peak is
-/// ~17 GiB and the cold-base concurrent peak ~28-30 GiB, so the old
-/// 16 GiB cap / 20 GiB charge filled the slot with rustc's
-/// "IO failure on output stream: No space left on device" (os error 28)
-/// and the linker's `signal 7 [Bus error]` on N252.
-pub(super) const GATE_TMPFS_MB: i64 = 53_248;
+/// What a gate takes of a node: one gate sandbox and its tmpfs, reserved at
+/// 80 GiB (`81_920` MiB). Cold-base double-run builds (building both base
+/// and candidate test targets alongside the gate's private PostgreSQL)
+/// reach ~53-60 GiB, exceeding the prior 52 GiB (`53_248` MiB) reservation
+/// and triggering rustc ENOSPC (`os error 28`) or linker `Bus error`
+/// (`signal 7`). Active gate nodes (`n252` 960 GiB, `n199` 128 GiB) both
+/// advertise `tmpfs_budget_mb >= 81_920`.
+pub(super) const GATE_TMPFS_MB: i64 = 81_920;
 
 /// The free-space floor a node's gate checks in its tmpfs (F4: the gate cap
 /// is 48 GiB, nothing seeded, a floor of 8).
