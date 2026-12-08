@@ -35,6 +35,7 @@ import {
 import { SegmentedControl } from "../aui/kit";
 import { Card, EmptyState, LinkHealthBadge, LiveStatus, PageHeader, cx, tr, useLinkHealth, useLocale, useNow, type Locale } from "../ui";
 import { Loading, Skeleton } from "../ui/skeleton";
+import { HostPressureBanner } from "./HostPressureBanner";
 import { TelemetryChart } from "./TelemetryChart";
 
 const POLL_MS = 15_000;
@@ -691,6 +692,7 @@ export function HardwareView({
       <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
         {data ? (
           <div aria-busy={switching} className="flex min-w-0 flex-col gap-4">
+            <HostPressureBanner nodes={data.nodes} now={now} locale={locale} />
             <Summary data={data} locale={locale} />
             <Card>
               {/* Own header row: the title never shrinks; the scope line wraps

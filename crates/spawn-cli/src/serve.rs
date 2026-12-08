@@ -175,6 +175,7 @@ pub(crate) mod feature_map;
 mod gzip;
 mod hardware;
 mod home;
+mod host_pressure;
 mod input_cache;
 mod ipc;
 mod labels;

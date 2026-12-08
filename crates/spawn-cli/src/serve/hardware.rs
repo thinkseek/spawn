@@ -30,6 +30,7 @@ use crate::nodes::availability::NodeAvailability;
 use crate::nodes::rollout::{rollout_for, rollout_json};
 
 use super::answers;
+use super::host_pressure::{PressureEntry, PressureEpisodes, PressureKind, severe_kinds};
 use super::ipc::RoleConnPool;
 use super::{
     BAD_REQUEST, open_optional_store, parameter, percent_decoded, run_with_reader_pool_status,
@@ -412,6 +413,8 @@ struct RingState {
     last_proc_stat: Option<(u64, u64)>,
     /// This host as the sampler last saw it; none before its first tick.
     latest_host: Option<LocalHostSnapshot>,
+    /// Issue #621: the open host pressure episodes, advanced by the sampler.
+    episodes: PressureEpisodes,
     nodes: BTreeMap<String, VecDeque<TelemetrySample>>,
 }
 
@@ -550,6 +553,31 @@ impl HardwareTelemetryStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .latest_host = Some(host);
+    }
+
+    /// Advance the pressure episodes over the live cards; sampler only.
+    fn advance_episodes(&self, cards: &[NodeHardwareCard], now_ms: i64) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .episodes
+            .advance(
+                cards
+                    .iter()
+                    .filter(|c| card_is_live(c, now_ms))
+                    .map(|c| (c.name.as_str(), card_severe_kinds(c))),
+                now_ms,
+            );
+    }
+
+    /// The `pressure` a card shows: its severe kinds while live, each with
+    /// its episode's start when the sampler has seen it.
+    fn pressure_of(&self, card: &NodeHardwareCard, now_ms: i64) -> Vec<PressureEntry> {
+        if !card_is_live(card, now_ms) {
+            return Vec::new();
+        }
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.episodes.entries(&card.name, &card_severe_kinds(card))
     }
 
     fn latest_host(&self) -> Option<LocalHostSnapshot> {
@@ -769,6 +797,7 @@ fn sampler_tick(reader_pool: Option<&Arc<RoleConnPool>>) {
         cards.push(card_from_local_host(&host));
     }
     hw_store.record_samples(&live_ring_samples(&cards, now), now);
+    hw_store.advance_episodes(&cards, now);
     hw_store.flush_due(now);
 }
 
@@ -777,16 +806,10 @@ fn sampler_tick(reader_pool: Option<&Arc<RoleConnPool>>) {
 fn live_ring_samples(cards: &[NodeHardwareCard], now_ms: i64) -> Vec<(&str, TelemetrySample)> {
     cards
         .iter()
-        .filter(|c| {
-            matches!(c.state.as_str(), "live" | "active" | "drained" | "degraded")
-                || c.kind == "control-plane"
-        })
-        .filter_map(|c| {
+        .filter(|c| card_is_live(c, now_ms))
+        .map(|c| {
             let at = c.last_seen_ms.unwrap_or(now_ms);
-            if now_ms.saturating_sub(at) > 120_000 {
-                return None;
-            }
-            Some((
+            (
                 c.name.as_str(),
                 TelemetrySample {
                     at_ms: at,
@@ -797,9 +820,20 @@ fn live_ring_samples(cards: &[NodeHardwareCard], now_ms: i64) -> Vec<(&str, Tele
                     mem_total_bytes: c.mem_total_bytes,
                     mem_used_pct: c.mem_used_pct,
                 },
-            ))
+            )
         })
         .collect()
+}
+
+/// A card seen live within the last two minutes.
+fn card_is_live(c: &NodeHardwareCard, now_ms: i64) -> bool {
+    (matches!(c.state.as_str(), "live" | "active" | "drained" | "degraded")
+        || c.kind == "control-plane")
+        && now_ms.saturating_sub(c.last_seen_ms.unwrap_or(now_ms)) <= 120_000
+}
+
+fn card_severe_kinds(c: &NodeHardwareCard) -> BTreeSet<PressureKind> {
+    severe_kinds(c.cpu_pct, c.mem_used_pct, &c.disks)
 }
 
 fn epoch_now_ms() -> i64 {
@@ -1351,7 +1385,11 @@ fn compute_summary(
     })
 }
 
-fn card_to_json(card: &NodeHardwareCard, samples_count: usize) -> Value {
+fn card_to_json(
+    card: &NodeHardwareCard,
+    samples_count: usize,
+    pressure: &[PressureEntry],
+) -> Value {
     json!({
         "name": card.name,
         "kind": card.kind,
@@ -1380,6 +1418,7 @@ fn card_to_json(card: &NodeHardwareCard, samples_count: usize) -> Value {
         "node_version": card.node_version,
         "last_seen_ms": card.last_seen_ms,
         "rollout": card.rollout,
+        "pressure": pressure,
         "samples_count": samples_count,
     })
 }
@@ -1461,13 +1500,25 @@ fn build_hardware_payload(
     let nodes_json: Vec<Value> = if let Some(counts) = ring_counts_from_selected {
         cards
             .iter()
-            .map(|c| card_to_json(c, counts.get(&c.name).copied().unwrap_or(0)))
+            .map(|c| {
+                card_to_json(
+                    c,
+                    counts.get(&c.name).copied().unwrap_or(0),
+                    &hw_store.pressure_of(c, now_ms),
+                )
+            })
             .collect()
     } else {
         let all_ring = hw_store.snapshot_samples(since_ms, until_ms, None);
         cards
             .iter()
-            .map(|c| card_to_json(c, all_ring.get(&c.name).map_or(0, Vec::len)))
+            .map(|c| {
+                card_to_json(
+                    c,
+                    all_ring.get(&c.name).map_or(0, Vec::len),
+                    &hw_store.pressure_of(c, now_ms),
+                )
+            })
             .collect()
     };
 
@@ -1648,15 +1699,15 @@ mod tests {
     #[test]
     fn hardware_cards_say_always_on_from_v1_labels_and_p1_joins() {
         let server = card_from_v1(&sample_v1("n252"), 1_000_000, 30_000, 20, None);
-        assert_eq!(card_to_json(&server, 0)["always_on"], true);
+        assert_eq!(card_to_json(&server, 0, &[])["always_on"], true);
         let mut laptop = sample_v1("mac24");
         laptop.spec = Some(json!({"v": 1, "labels": ["darwin", "aarch64", INTERMITTENT]}));
         let laptop = card_from_v1(&laptop, 1_000_000, 30_000, 20, None);
-        assert_eq!(card_to_json(&laptop, 0)["always_on"], false);
+        assert_eq!(card_to_json(&laptop, 0, &[])["always_on"], false);
         let p1 = card_from_p1(&json!({"name": "desk", "always_on": false})).expect("p1 card");
-        assert_eq!(card_to_json(&p1, 0)["always_on"], false);
+        assert_eq!(card_to_json(&p1, 0, &[])["always_on"], false);
         let legacy = card_from_p1(&json!({"name": "old"})).expect("p1 card");
-        assert_eq!(card_to_json(&legacy, 0)["always_on"], true);
+        assert_eq!(card_to_json(&legacy, 0, &[])["always_on"], true);
     }
 
     #[test]
@@ -2176,7 +2227,7 @@ mod tests {
         );
         assert_eq!(card.disk_total_bytes, Some(expected_total));
         assert_eq!(card.disk_free_bytes, Some(expected_free));
-        let json_card = card_to_json(&card, 5);
+        let json_card = card_to_json(&card, 5, &[]);
         assert_eq!(json_card["disk_total_bytes"], json!(expected_total));
         assert_eq!(json_card["disk_free_bytes"], json!(expected_free));
         assert_eq!(json_card["disks"].as_array().map(Vec::len), Some(4));
@@ -2240,7 +2291,7 @@ mod tests {
             20,
             Some(&release),
         );
-        let json_card = card_to_json(&card, 0);
+        let json_card = card_to_json(&card, 0, &[]);
         assert_eq!(json_card["rollout"]["state"], "rolled_back");
         assert_eq!(json_card["rollout"]["reason"], "no_beat");
         assert_eq!(
@@ -2258,7 +2309,10 @@ mod tests {
             20,
             Some(&release),
         );
-        assert_eq!(card_to_json(&current_card, 0)["rollout"]["text"], "current");
+        assert_eq!(
+            card_to_json(&current_card, 0, &[])["rollout"]["text"],
+            "current"
+        );
 
         // No active release -> explicit null (the web hides the chip).
         let bare_card = card_from_v1(
@@ -2268,12 +2322,71 @@ mod tests {
             20,
             None,
         );
-        assert_eq!(card_to_json(&bare_card, 0)["rollout"], Value::Null);
+        assert_eq!(card_to_json(&bare_card, 0, &[])["rollout"], Value::Null);
 
         // P1 and control-plane cards never carry a rollout.
         assert_eq!(
-            card_to_json(&card_from_local_host(&sample_local_host(Some(1.0), 1)), 0)["rollout"],
+            card_to_json(
+                &card_from_local_host(&sample_local_host(Some(1.0), 1)),
+                0,
+                &[]
+            )["rollout"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn pressure_episode_starts_at_the_sampler_tick_and_a_get_only_reads_it() {
+        let store = HardwareTelemetryStore::from_path(None);
+        let now = 2_000_000_000_000_i64;
+        let host = |at_ms: i64, mem_used_pct: f64| LocalHostSnapshot {
+            at_ms,
+            arch: "x86_64".into(),
+            os: "linux".into(),
+            cores: Some(4),
+            load1: Some(1.0),
+            cpu_pct: Some(10.0),
+            mem_total_bytes: Some(1000),
+            mem_available_bytes: Some(50),
+            mem_used_bytes: Some(950),
+            mem_used_pct: Some(mem_used_pct),
+            disk_total_bytes: None,
+            disk_free_bytes: None,
+            disks: Vec::new(),
+        };
+        let pressure = |at: i64| {
+            build_hardware_payload("window=1h", at, &store, None).expect("payload")["nodes"][0]
+                ["pressure"]
+                .clone()
+        };
+
+        store.set_latest_host(host(now, 95.0));
+        assert_eq!(
+            pressure(now),
+            json!([{ "kind": "memory", "severe_since_ms": null }]),
+            "severe before any tick: start unknown"
+        );
+        assert_eq!(pressure(now + 1), pressure(now), "a GET opens no episode");
+
+        let tick = |at: i64, pct: f64| {
+            store.set_latest_host(host(at, pct));
+            store.advance_episodes(&[card_from_local_host(&host(at, pct))], at);
+        };
+        tick(now, 95.0);
+        tick(now + 60_000, 96.0);
+        assert_eq!(
+            pressure(now + 60_000),
+            json!([{ "kind": "memory", "severe_since_ms": now }])
+        );
+        tick(now + 120_000, 50.0);
+        assert_eq!(pressure(now + 120_000), json!([]));
+        tick(now + 180_000, 91.0);
+        assert_eq!(
+            pressure(now + 180_000),
+            json!([{ "kind": "memory", "severe_since_ms": now + 180_000 }]),
+            "a relapse is a new episode"
+        );
+        // A card not seen for over two minutes shows no pressure.
+        assert_eq!(pressure(now + 180_000 + 121_000), json!([]));
     }
 }
