@@ -1,6 +1,7 @@
 //! A task assignment as `spawn_task_assign` takes it ([`Assignment`]),
-//! and a task assigned with its first contract in one transaction
-//! ([`PostgresStore::task_assign_contracted`]): a contract the store
+//! and a task or objective assigned with its first contract in one
+//! transaction ([`PostgresStore::task_assign_contracted`],
+//! [`PostgresStore::objective_assign_contracted`]): a contract the store
 //! refuses (a lease collision, `23P01`; credential-shaped text) rolls the
 //! assignment back, so no reader ever sees the task assigned without the
 //! contract it was assigned with, and the dispatcher never delivers it
@@ -90,6 +91,28 @@ const CONTRACTED_HELD: &str = "select k.id from mission_tasks k
 
 /// The one statement every assignment runs.
 const ASSIGN: &str = "select spawn_task_assign($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
+
+/// The statement an objective assignment runs.
+const OBJECTIVE_ASSIGN: &str = "select spawn_objective_assign($1, $2, $3, $4, $5, $6, $7, $8, $9)";
+
+fn finish_contracted(
+    mut transaction: postgres::Transaction<'_>,
+    task: i64,
+    contract: impl FnOnce(i64) -> Result<TaskContract, String>,
+) -> Result<Contracted, StoreError> {
+    let contract = contract(task).map_err(StoreError::Rejected)?;
+    let text = canonical_text("contract", &contract)?;
+    let event: i64 = transaction
+        .query_one("select spawn_task_contract($1)", &[&text])
+        .map_err(|error| backend(&error))?
+        .get(0);
+    transaction.commit().map_err(|error| backend(&error))?;
+    Ok(Contracted {
+        task,
+        event,
+        contract,
+    })
+}
 
 /// A task assigned with its first contract.
 #[derive(Debug, Clone, PartialEq)]
@@ -185,17 +208,50 @@ impl PostgresStore {
             )
             .map_err(|error| backend(&error))?
             .get(0);
-        let contract = contract(task).map_err(StoreError::Rejected)?;
-        let text = canonical_text("contract", &contract)?;
-        let event: i64 = transaction
-            .query_one("select spawn_task_contract($1)", &[&text])
+        finish_contracted(transaction, task, contract)
+    }
+
+    /// Assign an objective task via `spawn_objective_assign` and record, in
+    /// the same transaction, the contract `contract` makes for its id as its
+    /// first revision. Either both are committed or neither: a contract
+    /// refused for any reason (its leases collide, `23P01`, the error naming
+    /// the holders; its text holds credential-shaped text; it is not its
+    /// task's) leaves no task behind. `contract` runs inside the transaction
+    /// and must not use this store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn objective_assign_contracted(
+        &self,
+        mission: i64,
+        objective: i32,
+        scenario: Option<&str>,
+        brief: &str,
+        continues: Option<i64>,
+        model: &str,
+        difficulty: i32,
+        preset: Option<&str>,
+        classification: Option<&Value>,
+        contract: impl FnOnce(i64) -> Result<TaskContract, String>,
+    ) -> Result<Contracted, StoreError> {
+        let brief = masked(brief);
+        let mut client = self.lock();
+        let mut transaction = client.transaction().map_err(|error| backend(&error))?;
+        let task: i64 = transaction
+            .query_one(
+                OBJECTIVE_ASSIGN,
+                &[
+                    &mission,
+                    &objective,
+                    &scenario,
+                    &brief,
+                    &continues,
+                    &model,
+                    &difficulty,
+                    &preset,
+                    &classification,
+                ],
+            )
             .map_err(|error| backend(&error))?
             .get(0);
-        transaction.commit().map_err(|error| backend(&error))?;
-        Ok(Contracted {
-            task,
-            event,
-            contract,
-        })
+        finish_contracted(transaction, task, contract)
     }
 }

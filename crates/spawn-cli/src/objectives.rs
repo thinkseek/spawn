@@ -122,10 +122,18 @@ use serde::Deserialize;
 use spawn_postgres::PostgresStore;
 
 use serde_json::json;
+use spawn_core::coord::{
+    Acceptance, BaseRef, Canonical, ContextRef, FileLockLease, Invariant, LeaseMode, LeasePath,
+    NonEmpty, RepoPath, TaskContract, Text,
+};
 use spawn_core::event::ModelProfile;
+use spawn_core::feature_coverage::{FeatureCheck, FeatureRegistry, FeatureVerificationSpec};
 use spawn_core::grading::{DifficultyClassification, RoutingDecision, TaskDifficulty};
+use spawn_core::id::CommitId;
 use spawn_core::mission::TaskState;
+use spawn_core::path_role::classify_path;
 
+use crate::coord_store::cas::ContextCas;
 use crate::integrate::Mission;
 
 pub(crate) mod project;
@@ -1348,6 +1356,7 @@ pub(crate) fn assign_next(
         let explicit_model = explicit_model_override(config, task);
         match assign(
             store,
+            root,
             mission,
             task,
             &landings,
@@ -1379,9 +1388,380 @@ fn explicit_model_override(config: &serde_json::Value, task: &Task) -> Option<Mo
     })
 }
 
+struct DerivedFeatureSpec {
+    goal: Text<4096>,
+    leases: BTreeSet<FileLockLease>,
+    invariants: BTreeSet<Invariant>,
+    acceptance: NonEmpty<Vec<Acceptance>>,
+}
+
+struct ObjectiveContractParams<'a> {
+    store: &'a PostgresStore,
+    root: Option<&'a Path>,
+    mission_id: i64,
+    objective: i32,
+    feature_id: Option<&'a str>,
+    scenario: Option<&'a str>,
+    brief: &'a str,
+    continues: Option<i64>,
+    model: &'a str,
+    difficulty: i32,
+    preset: Option<&'a str>,
+    classification: Option<&'a serde_json::Value>,
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn acceptance_from_feature_check(check: &FeatureCheck) -> Result<Acceptance, String> {
+    match check {
+        FeatureCheck::Scenario { name } => Ok(Acceptance::Scenario {
+            name: Text::new(name)
+                .map_err(|error| format!("verification check scenario: {error}"))?,
+        }),
+        FeatureCheck::Check { name } => Ok(Acceptance::Check {
+            name: Text::new(name).map_err(|error| format!("verification check name: {error}"))?,
+        }),
+        FeatureCheck::Test { command } => Ok(Acceptance::Test {
+            name: Text::new(command)
+                .map_err(|error| format!("verification check test: {error}"))?,
+        }),
+        FeatureCheck::Review {} => Ok(Acceptance::Review {}),
+    }
+}
+
+fn invariants_from_verification(
+    spec: &FeatureVerificationSpec,
+) -> Result<BTreeSet<Invariant>, String> {
+    let mut out = BTreeSet::new();
+    for raw in &spec.invariants {
+        let invariant = match raw.trim() {
+            "leases_respected" => Invariant::LeasesRespected {},
+            "registry_covers_files" => Invariant::RegistryCoversFiles {},
+            "base_tests_kept" => Invariant::BaseTestsKept {},
+            "no_build_time_code" => Invariant::NoBuildTimeCode {},
+            "protected_paths_untouched" => {
+                return Err(
+                    "invariant `protected_paths_untouched` requires a digest-bound protected list file"
+                        .to_string(),
+                );
+            }
+            other => return Err(format!("unknown verification invariant {other:?}")),
+        };
+        out.insert(invariant);
+    }
+    Ok(out)
+}
+
+fn load_feature_registry_bytes(
+    source: &str,
+    root: Option<&Path>,
+) -> Result<(Vec<u8>, String), String> {
+    let rel = crate::feature_inventory::DEFAULT_REGISTRY_REL;
+    let src_path = Path::new(source);
+    let direct = src_path.join(rel);
+    if direct.is_file() {
+        let bytes = std::fs::read(&direct)
+            .map_err(|error| format!("read feature registry {}: {error}", direct.display()))?;
+        return Ok((bytes, direct.display().to_string()));
+    }
+    if src_path.is_dir()
+        && let Ok(Some(text)) = crate::sources::main_blob(src_path, rel)
+    {
+        return Ok((text.into_bytes(), format!("{source}:{rel}")));
+    }
+    if let Some(ws_root) = root
+        .map(Path::to_path_buf)
+        .or_else(crate::config::workspace_root_dir)
+        && let Ok(mirror) = crate::sources::mirror_path(&ws_root, Some(source))
+        && mirror.is_dir()
+        && let Ok(Some(text)) = crate::sources::main_blob(&mirror, rel)
+    {
+        return Ok((text.into_bytes(), format!("{}:{rel}", mirror.display())));
+    }
+    if let Some(env_reg) = crate::config::feature_registry_override() {
+        let bytes = std::fs::read(&env_reg)
+            .map_err(|error| format!("read feature registry {}: {error}", env_reg.display()))?;
+        return Ok((bytes, env_reg.display().to_string()));
+    }
+    if let Some(env_root) = crate::config::feature_root_override() {
+        let path = env_root.join(rel);
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("read feature registry {}: {error}", path.display()))?;
+        return Ok((bytes, path.display().to_string()));
+    }
+    Err(format!("cannot locate {rel} for source {source}"))
+}
+
+fn derive_feature_contract_spec(
+    feature_id: &str,
+    bytes: &[u8],
+    source_label: &str,
+) -> Result<DerivedFeatureSpec, String> {
+    let feature_id = feature_id.trim();
+    if feature_id.is_empty() {
+        return Err("objective feature id must be non-empty".to_string());
+    }
+    let registry: FeatureRegistry = serde_json::from_slice(bytes)
+        .map_err(|error| format!("parse feature registry {source_label}: {error}"))?;
+    let node = registry
+        .features
+        .iter()
+        .find(|feat| feat.id == feature_id)
+        .ok_or_else(|| format!("unknown feature `{feature_id}` in {source_label}"))?;
+    let verification = node.verification().ok_or_else(|| {
+        format!("undefined feature `{feature_id}`: no verification spec in {source_label}")
+    })?;
+
+    let mut owner_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for feat in &registry.features {
+        let unique_paths: BTreeSet<&str> = feat
+            .files
+            .iter()
+            .map(|raw| raw.trim().trim_start_matches("./"))
+            .collect();
+        for path in unique_paths {
+            *owner_counts.entry(path).or_default() += 1;
+        }
+    }
+
+    let mut leases = BTreeSet::new();
+    for raw_path in &node.files {
+        let norm = raw_path.trim().trim_start_matches("./");
+        if classify_path(norm).is_excluded_from_prod_dep_graph() {
+            continue;
+        }
+        if norm.contains('*') || norm.contains('?') {
+            return Err(format!(
+                "feature `{feature_id}` lists glob path {raw_path:?}, which cannot be leased as a concrete production file"
+            ));
+        }
+        if norm.ends_with('/') {
+            return Err(format!(
+                "feature `{feature_id}` lists directory path {raw_path:?}, which cannot be leased as a file"
+            ));
+        }
+        let repo_path = RepoPath::new(norm).map_err(|error| {
+            format!("feature `{feature_id}` invalid file path {raw_path:?}: {error}")
+        })?;
+        let mode = if owner_counts.get(norm).copied().unwrap_or(1) <= 1 {
+            LeaseMode::Exclusive
+        } else {
+            LeaseMode::Shared
+        };
+        leases.insert(FileLockLease {
+            path: LeasePath::File(repo_path),
+            mode,
+        });
+    }
+    if leases.is_empty() {
+        return Err(format!(
+            "feature `{feature_id}` has no production files to lease"
+        ));
+    }
+
+    let mut invariants = invariants_from_verification(verification)?;
+    invariants.insert(Invariant::LeasesRespected {});
+    let acceptance = NonEmpty::new(vec![acceptance_from_feature_check(&verification.check)?])
+        .map_err(|error| error.to_string())?;
+    let raw_goal = format!(
+        "Deliver verified feature `{feature_id}`: {}",
+        node.title.trim()
+    );
+    let goal = Text::new(truncate_utf8_bytes(&raw_goal, 4096))
+        .map_err(|error| format!("feature `{feature_id}` goal: {error}"))?;
+
+    Ok(DerivedFeatureSpec {
+        goal,
+        leases,
+        invariants,
+        acceptance,
+    })
+}
+
+fn resolve_objective_base(store: &PostgresStore, source: &str) -> Result<BaseRef, String> {
+    let (_, main) = crate::sources::source_head(source)?;
+    let snapshot = store
+        .get_snapshot_by_oid(&main)
+        .map_err(|error| format!("look up the D6 snapshot of {source}'s main {main}: {error}"))?
+        .ok_or_else(|| {
+            format!(
+                "{source}'s main {main} has no D6 snapshot: register its snapshot before assigning a contracted feature objective"
+            )
+        })?;
+    Ok(BaseRef {
+        commit: CommitId::new(main).map_err(|error| error.to_string())?,
+        snapshot: snapshot.id.parse().map_err(|error| format!("{error}"))?,
+    })
+}
+
+fn resolve_objective_cas(root: Option<&Path>) -> Result<Option<ContextCas>, String> {
+    if let Some(ws_root) = root {
+        let local = ws_root.join(".d6").join("cas");
+        if local.join(spawn_cas::CAS_MARKER).is_file() {
+            return ContextCas::open(&local).map(Some);
+        }
+    }
+    let d6 = crate::config::D6RuntimeConfig::from_env()?;
+    if let Some(dir) = d6.cas_dir.as_deref()
+        && dir.join(spawn_cas::CAS_MARKER).is_file()
+    {
+        return ContextCas::open(dir).map(Some);
+    }
+    if root.is_none()
+        && let Some(ws_root) = crate::config::workspace_root_dir()
+    {
+        let local = d6.effective_cas_dir(&ws_root);
+        if local.join(spawn_cas::CAS_MARKER).is_file() {
+            return ContextCas::open(&local).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn fold_objective_bundle(
+    store: &PostgresStore,
+    mission_id: i64,
+    invariants: BTreeSet<Invariant>,
+) -> Result<(crate::coord_store::bundle::Folded, ContextRef), String> {
+    let folded = crate::coord_store::bundle::fold(store, mission_id, 0, invariants)?;
+    if folded.omitted.any() {
+        eprintln!(
+            "context: mission {mission_id}'s bundle names {} fact(s), {} sibling lease(s) and {} \
+             decision(s); {} (at most {} facts, and the record cap)",
+            folded.facts.len(),
+            folded.bundle.siblings.len(),
+            folded.bundle.decisions.len(),
+            folded.omitted.line(),
+            crate::coord_store::bundle::MAX_BUNDLE_FACTS
+        );
+    }
+    let bundle = folded.bundle.digest().map_err(|error| error.to_string())?;
+    let context = ContextRef {
+        bundle,
+        through_event: folded.bundle.through_event,
+    };
+    Ok((folded, context))
+}
+
+fn assign_contracted_objective(
+    params: &ObjectiveContractParams<'_>,
+    feature_id: &str,
+) -> Result<i64, String> {
+    let source_str = params
+        .store
+        .mission_source(params.mission_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "mission {} has no source: cannot derive contract for feature `{feature_id}`",
+                params.mission_id
+            )
+        })?;
+    let source = Text::<200>::new(source_str.clone()).map_err(|error| {
+        format!(
+            "mission {}'s source cannot be a contract's ({error})",
+            params.mission_id
+        )
+    })?;
+    let (bytes, label) = load_feature_registry_bytes(&source_str, params.root)?;
+    let spec = derive_feature_contract_spec(feature_id, &bytes, &label)?;
+    let base = resolve_objective_base(params.store, &source_str)?;
+    let (folded, context) =
+        fold_objective_bundle(params.store, params.mission_id, spec.invariants.clone())?;
+    let build_contract = |task: i64| TaskContract {
+        task,
+        revision: 1,
+        mission: params.mission_id,
+        source: source.clone(),
+        base: base.clone(),
+        goal: spec.goal.clone(),
+        non_goals: Vec::new(),
+        leases: spec.leases.clone(),
+        invariants: spec.invariants.clone(),
+        acceptance: spec.acceptance.clone(),
+        context: context.clone(),
+        split_from: None,
+    };
+    spawn_postgres::credential_free("contract", &build_contract(1))
+        .map_err(|error| error.to_string())?;
+
+    let cas = resolve_objective_cas(params.root)?;
+    let kept = match &cas {
+        Some(cas) => crate::coord_store::bundle::keep(cas, &folded)?,
+        None => Vec::new(),
+    };
+    let contracted = params
+        .store
+        .objective_assign_contracted(
+            params.mission_id,
+            params.objective,
+            params.scenario,
+            params.brief,
+            params.continues,
+            params.model,
+            params.difficulty,
+            params.preset,
+            params.classification,
+            |task| Ok(build_contract(task)),
+        )
+        .map_err(|error| {
+            let msg = error.to_string();
+            if msg.contains(" collide with those task ") {
+                format!("no task assigned: lease conflict (23P01): {msg}")
+            } else {
+                msg
+            }
+        })?;
+
+    if let Some(cas) = cas
+        && let Err(error) = cas.put(&contracted.contract).and_then(|digest| {
+            let mut pinned = kept;
+            pinned.push(digest);
+            cas.pin_task(contracted.task, &pinned)
+        })
+    {
+        eprintln!(
+            "integrate: mission {} objective {} task {}: context store publish warning ({error})",
+            params.mission_id, params.objective, contracted.task
+        );
+    }
+    Ok(contracted.task)
+}
+
+fn dispatch_objective_assignment(params: &ObjectiveContractParams<'_>) -> Result<i64, String> {
+    if let Some(feature_id) = params.feature_id {
+        assign_contracted_objective(params, feature_id)
+    } else {
+        params
+            .store
+            .objective_assign_classified(
+                params.mission_id,
+                params.objective,
+                params.scenario,
+                params.brief,
+                params.continues,
+                params.model,
+                params.difficulty,
+                params.preset,
+                params.classification,
+            )
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// Assign one objective of `mission`; the task's id.
 fn assign(
     store: &PostgresStore,
+    root: Option<&Path>,
     mission: &Mission,
     task: &Task,
     landings: &[Landing],
@@ -1427,19 +1807,20 @@ fn assign(
             None,
         ),
     };
-    let assigned = store
-        .objective_assign_classified(
-            mission.id,
-            id,
-            scenario.as_deref(),
-            &text,
-            continues.map(|overrun| overrun.task),
-            model,
-            difficulty,
-            preset,
-            classification.as_ref(),
-        )
-        .map_err(|error| error.to_string())?;
+    let assigned = dispatch_objective_assignment(&ObjectiveContractParams {
+        store,
+        root,
+        mission_id: mission.id,
+        objective: id,
+        feature_id: task.feature.as_deref(),
+        scenario: scenario.as_deref(),
+        brief: &text,
+        continues: continues.map(|overrun| overrun.task),
+        model,
+        difficulty,
+        preset,
+        classification: classification.as_ref(),
+    })?;
     if let Some((decision, classified)) = &route {
         say_route(
             mission.id,
@@ -3078,5 +3459,423 @@ mod tests {
             "no mirror there"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ObjectiveFixture {
+        store: super::PostgresStore,
+        schema: spawn_postgres::testing::TestSchema,
+        dir: std::path::PathBuf,
+        repo: std::path::PathBuf,
+        ws_root: std::path::PathBuf,
+        cas_dir: std::path::PathBuf,
+        mission_id: i64,
+        main_oid: String,
+        snap_id: String,
+    }
+
+    impl Drop for ObjectiveFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl ObjectiveFixture {
+        fn new(case: &str, registry: &serde_json::Value) -> Self {
+            use crate::sources::test_git;
+            use spawn_core::coord::Sha256;
+
+            let dir = std::env::temp_dir().join(format!(
+                "spawn-obj-contracted-{case}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let repo = dir.join("repo");
+            let backlog = repo.join("rsi/backlog");
+            let reg_dir = repo.join("docs/feature-map");
+            let gate = dir.join("gate");
+            let ws_root = dir.join("ws");
+            let cas_dir = ws_root.join(".d6/cas");
+            std::fs::create_dir_all(&backlog).expect("backlog dir");
+            std::fs::create_dir_all(&reg_dir).expect("reg dir");
+            std::fs::create_dir_all(&gate).expect("gate dir");
+            std::fs::create_dir_all(&ws_root).expect("ws root");
+            let _ = spawn_cas::Store::open(&cas_dir).expect("cas store");
+
+            std::fs::create_dir_all(repo.join("crates/demo/src")).expect("src dir");
+            std::fs::write(repo.join("crates/demo/src/a.rs"), "pub fn a() {}\n").expect("a.rs");
+            std::fs::write(repo.join("crates/demo/src/b.rs"), "pub fn b() {}\n").expect("b.rs");
+            std::fs::write(
+                repo.join("crates/demo/src/shared.rs"),
+                "pub fn shared() {}\n",
+            )
+            .expect("shared.rs");
+            std::fs::write(
+                reg_dir.join("registry.json"),
+                serde_json::to_vec_pretty(registry).expect("registry json"),
+            )
+            .expect("write registry");
+
+            let repo_str = repo.display().to_string();
+            test_git(&["init", "-q", "-b", "main", &repo_str]).expect("git init");
+            test_git(&["-C", &repo_str, "add", "-A"]).expect("git add");
+            test_git(&["-C", &repo_str, "commit", "-q", "-m", "init"]).expect("git commit");
+            let main_oid =
+                test_git(&["-C", &repo_str, "rev-parse", "refs/heads/main"]).expect("rev-parse");
+
+            let schema = spawn_postgres::testing::TestSchema::new(case);
+            let store = schema.store();
+            let snap_id = Sha256::of(format!("snap-{main_oid}").as_bytes()).to_string();
+            let tree_id = Sha256::of(format!("tree-{main_oid}").as_bytes()).to_string();
+            store
+                .record_snapshot(&snap_id, &main_oid, &tree_id, &[], &repo_str, 1_000)
+                .expect("record base snapshot");
+            store
+                .resident_propose_in("rsi", "Objective resident", Some("workers"))
+                .expect("propose");
+            store.resident_approve("rsi").expect("approve");
+            let mission_id = store
+                .mission_add("contracted-obj", &json!([repo_str]), "human")
+                .expect("mission_add");
+            store
+                .mission_configure(
+                    mission_id,
+                    Some(&gate.display().to_string()),
+                    "gate",
+                    None,
+                    Some(&json!({
+                        "backlog": backlog.display().to_string(),
+                        "resident": "rsi",
+                        "workers": 4
+                    })),
+                )
+                .expect("configure");
+
+            Self {
+                store,
+                schema,
+                dir,
+                repo,
+                ws_root,
+                cas_dir,
+                mission_id,
+                main_oid,
+                snap_id,
+            }
+        }
+
+        fn write_objective(&self, file: &str, body: &serde_json::Value) {
+            std::fs::write(
+                self.repo.join("rsi/backlog").join(file),
+                serde_json::to_vec_pretty(body).expect("obj json"),
+            )
+            .expect("write objective");
+        }
+
+        fn mission_snapshot(&self) -> super::Mission {
+            let missions: Vec<super::Mission> =
+                serde_json::from_value(self.store.gated_missions().expect("gated"))
+                    .expect("missions");
+            missions
+                .into_iter()
+                .find(|m| m.id == self.mission_id)
+                .expect("mission snapshot")
+        }
+
+        fn task_count(&self) -> i64 {
+            let mut client = postgres::Client::connect(self.schema.url(), postgres::NoTls)
+                .expect("admin connect");
+            client
+                .batch_execute(&format!("set search_path to {}", self.schema.name()))
+                .expect("search_path");
+            client
+                .query_one(
+                    "select count(*) from mission_tasks where mission_id = $1",
+                    &[&self.mission_id],
+                )
+                .expect("task count")
+                .get(0)
+        }
+    }
+
+    fn sample_feature_registry() -> serde_json::Value {
+        json!({
+            "schema_version": 1,
+            "initiative_id": "demo",
+            "boundary": {
+                "project_name": "Demo",
+                "description": "Test registry",
+                "included_categories": [],
+                "exclusions": []
+            },
+            "features": [
+                {
+                    "id": "cap-defined",
+                    "title": "Defined Feature",
+                    "kind": "capability",
+                    "summary": "Has verification spec",
+                    "files": [
+                        "crates/demo/src/a.rs",
+                        "crates/demo/src/shared.rs",
+                        "crates/demo/tests/unit.rs"
+                    ],
+                    "verification": {
+                        "check": { "kind": "check", "name": "clippy" },
+                        "invariants": ["no_build_time_code"]
+                    }
+                },
+                {
+                    "id": "cap-sibling",
+                    "title": "Sibling Feature",
+                    "kind": "capability",
+                    "summary": "Shares shared.rs",
+                    "files": [
+                        "crates/demo/src/b.rs",
+                        "crates/demo/src/shared.rs"
+                    ],
+                    "verification": {
+                        "check": { "kind": "test", "command": "cargo test -p demo" },
+                        "invariants": []
+                    }
+                },
+                {
+                    "id": "cap-undefined",
+                    "title": "Undefined Feature",
+                    "kind": "capability",
+                    "summary": "Missing verification spec",
+                    "files": ["crates/demo/src/b.rs"]
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn objective_with_defined_feature_assigns_contracted_task_atomically() {
+        use crate::coord_store::cas::{ContextCas, digest_of};
+        use spawn_core::coord::{
+            Acceptance, FileLockLease, Invariant, LeaseMode, LeasePath, RepoPath, Text,
+        };
+
+        let fix = ObjectiveFixture::new("obj_feature_ok", &sample_feature_registry());
+        fix.write_objective(
+            "001.json",
+            &json!({
+                "id": 1,
+                "title": "Deliver cap-defined",
+                "prompt": "Implement cap-defined cleanly.",
+                "feature": "cap-defined"
+            }),
+        );
+        fix.write_objective(
+            "002.json",
+            &json!({
+                "id": 2,
+                "title": "Hand-written objective",
+                "prompt": "No feature field here."
+            }),
+        );
+
+        let none = BTreeSet::new();
+        let assigned = super::assign_next(
+            &fix.store,
+            Some(&fix.ws_root),
+            &fix.mission_snapshot(),
+            &none,
+        )
+        .expect("assign contracted and hand-written objectives");
+        assert_eq!(assigned.len(), 2);
+        let (t1, t2) = (assigned[0], assigned[1]);
+
+        let held = fix
+            .store
+            .task_contract_held(t1)
+            .expect("query held contract")
+            .expect("feature objective must carry revision-1 TaskContract");
+        assert_eq!(held.revision, 1);
+        assert_eq!(held.contract.task, t1);
+        assert_eq!(held.contract.mission, fix.mission_id);
+        assert_eq!(
+            held.contract.source.as_str(),
+            fix.repo.display().to_string()
+        );
+        assert_eq!(held.contract.base.commit.as_str(), fix.main_oid);
+        assert_eq!(held.contract.base.snapshot.to_string(), fix.snap_id);
+        assert_eq!(
+            held.contract.acceptance.as_slice(),
+            [Acceptance::Check {
+                name: Text::new("clippy").expect("clippy")
+            }]
+        );
+        assert!(
+            held.contract
+                .invariants
+                .contains(&Invariant::LeasesRespected {})
+        );
+        assert!(
+            held.contract
+                .invariants
+                .contains(&Invariant::NoBuildTimeCode {})
+        );
+        assert_eq!(held.contract.leases.len(), 2, "test file excluded");
+        assert!(held.contract.leases.contains(&FileLockLease {
+            path: LeasePath::File(RepoPath::new("crates/demo/src/a.rs").expect("a.rs")),
+            mode: LeaseMode::Exclusive,
+        }));
+        assert!(held.contract.leases.contains(&FileLockLease {
+            path: LeasePath::File(RepoPath::new("crates/demo/src/shared.rs").expect("shared.rs")),
+            mode: LeaseMode::Shared,
+        }));
+
+        let cas = ContextCas::open(&fix.cas_dir).expect("open cas");
+        assert!(
+            cas.get(&held.digest)
+                .expect("read contract bytes")
+                .is_some(),
+            "contract bytes published to CAS"
+        );
+        let pinned = cas.pinned(t1).expect("read pins");
+        assert!(pinned.contains(&digest_of(&held.digest)));
+        assert!(pinned.contains(&digest_of(&held.contract.context.bundle)));
+
+        assert!(
+            fix.store
+                .task_contract_held(t2)
+                .expect("query hand-written")
+                .is_none(),
+            "hand-written objective without feature remains uncontracted"
+        );
+    }
+
+    #[test]
+    fn objective_with_undefined_feature_fails_closed_with_zero_tasks() {
+        let fix = ObjectiveFixture::new("obj_feature_undef", &sample_feature_registry());
+        fix.write_objective(
+            "001.json",
+            &json!({
+                "id": 1,
+                "title": "Undefined capability",
+                "prompt": "Should fail closed.",
+                "feature": "cap-undefined"
+            }),
+        );
+
+        let none = BTreeSet::new();
+        let err = super::assign_next(
+            &fix.store,
+            Some(&fix.ws_root),
+            &fix.mission_snapshot(),
+            &none,
+        )
+        .expect_err("undefined feature must fail closed");
+        assert!(
+            err.contains("undefined feature") && err.contains("no verification spec"),
+            "{err}"
+        );
+        assert_eq!(
+            fix.task_count(),
+            0,
+            "zero tasks persisted on undefined feature"
+        );
+
+        fix.write_objective(
+            "001.json",
+            &json!({
+                "id": 1,
+                "title": "Unknown capability",
+                "prompt": "Should fail closed.",
+                "feature": "cap-does-not-exist"
+            }),
+        );
+        let err_missing = super::assign_next(
+            &fix.store,
+            Some(&fix.ws_root),
+            &fix.mission_snapshot(),
+            &none,
+        )
+        .expect_err("unknown feature must fail closed");
+        assert!(err_missing.contains("unknown feature"), "{err_missing}");
+        assert_eq!(
+            fix.task_count(),
+            0,
+            "zero tasks persisted on unknown feature"
+        );
+    }
+
+    #[test]
+    fn objective_lease_collision_rolls_back_atomically_with_zero_tasks() {
+        use spawn_core::coord::{
+            Acceptance, ContextRef, FileLockLease, Invariant, LeaseMode, LeasePath, NonEmpty,
+            RepoPath, Sha256, TaskContract, Text,
+        };
+        use spawn_postgres::Assignment;
+
+        let fix = ObjectiveFixture::new("obj_feature_collision", &sample_feature_registry());
+        let holder = fix
+            .store
+            .task_assign_contracted(
+                &Assignment::new(
+                    fix.mission_id,
+                    "ephemeral",
+                    "w-holder",
+                    "hold a.rs",
+                    "default",
+                ),
+                |task| {
+                    Ok(TaskContract {
+                        task,
+                        revision: 1,
+                        mission: fix.mission_id,
+                        source: Text::new(fix.repo.display().to_string()).expect("source"),
+                        base: super::BaseRef {
+                            commit: super::CommitId::new(fix.main_oid.clone()).expect("commit"),
+                            snapshot: fix.snap_id.parse().expect("snap"),
+                        },
+                        goal: Text::new("Hold a.rs exclusively").expect("goal"),
+                        non_goals: Vec::new(),
+                        leases: BTreeSet::from([FileLockLease {
+                            path: LeasePath::File(
+                                RepoPath::new("crates/demo/src/a.rs").expect("a.rs"),
+                            ),
+                            mode: LeaseMode::Exclusive,
+                        }]),
+                        invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
+                        acceptance: NonEmpty::new(vec![Acceptance::Review {}]).expect("acc"),
+                        context: ContextRef {
+                            bundle: Sha256::of(b"holder-bundle"),
+                            through_event: 1,
+                        },
+                        split_from: None,
+                    })
+                },
+            )
+            .expect("assign holder");
+        assert_eq!(fix.task_count(), 1);
+
+        fix.write_objective(
+            "001.json",
+            &json!({
+                "id": 1,
+                "title": "Colliding feature",
+                "prompt": "Requests exclusive lease on a.rs.",
+                "feature": "cap-defined"
+            }),
+        );
+        let none = BTreeSet::new();
+        let err = super::assign_next(
+            &fix.store,
+            Some(&fix.ws_root),
+            &fix.mission_snapshot(),
+            &none,
+        )
+        .expect_err("lease collision must roll back");
+        assert!(
+            err.contains("23P01") && err.contains(&format!("task {}", holder.task)),
+            "{err}"
+        );
+        assert_eq!(
+            fix.task_count(),
+            1,
+            "rolled back objective assignment leaves zero extra tasks"
+        );
     }
 }

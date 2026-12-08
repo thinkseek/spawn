@@ -112,6 +112,7 @@ pub(super) struct ProofCacheKey {
     pub(super) gate_verdict: Option<String>,
     pub(super) trust_policy_digest: String,
     pub(super) cas_dir: PathBuf,
+    pub(super) persisted_chain_digest: Option<String>,
 }
 
 /// Cached deterministic verification outcome (`Verified` or cryptographic `Rejected`).
@@ -167,10 +168,20 @@ pub(super) fn trust_policy_digest(trust: &TrustPolicy) -> String {
     Sha256::of(&preimage).to_string()
 }
 
+fn persisted_bundle_cache_digest(chain_digest: &str, raw_bundle: &Value) -> Option<String> {
+    let bytes = serde_json::to_vec(raw_bundle).ok()?;
+    let mut preimage = Vec::new();
+    push_len_prefixed(&mut preimage, b"spawn-persisted-chain-bundle-v1");
+    push_len_prefixed(&mut preimage, chain_digest.as_bytes());
+    push_len_prefixed(&mut preimage, &bytes);
+    Some(Sha256::of(&preimage).to_string())
+}
+
 pub(super) fn build_proof_cache_key(
     task: &Value,
     trust_digest: &str,
     cas_dir: Option<&Path>,
+    persisted_chain_digest: Option<String>,
 ) -> Option<ProofCacheKey> {
     let task_id = task.get("id").and_then(Value::as_i64)?;
     let chain = task.get("chain").and_then(Value::as_object)?;
@@ -189,6 +200,7 @@ pub(super) fn build_proof_cache_key(
             || PathBuf::from(PG_BUNDLE_CACHE_SENTINEL),
             Path::to_path_buf,
         ),
+        persisted_chain_digest,
     })
 }
 
@@ -359,6 +371,106 @@ fn collect_unverified_landed_tasks(tasks: &[Value]) -> Vec<UnverifiedLandedTask>
         .collect()
 }
 
+fn resolve_task_cache_key(
+    store: &spawn_postgres::PostgresStore,
+    task: &Value,
+    task_id: i64,
+    trust_digest: &str,
+    effective_cas_dir: Option<&Path>,
+    thin_mode: bool,
+) -> Option<ProofCacheKey> {
+    if !thin_mode {
+        return build_proof_cache_key(task, trust_digest, effective_cas_dir, None);
+    }
+    match store.get_chain_bundle(task_id) {
+        Ok(Some((digest, raw_bundle))) => persisted_bundle_cache_digest(&digest, &raw_bundle)
+            .and_then(|fp| build_proof_cache_key(task, trust_digest, effective_cas_dir, Some(fp))),
+        Ok(None) => build_proof_cache_key(task, trust_digest, effective_cas_dir, None),
+        Err(_) => None,
+    }
+}
+
+struct VerifyTaskContext<'a> {
+    store: &'a spawn_postgres::PostgresStore,
+    cas_dir: Option<&'a Path>,
+    effective_cas_dir: Option<&'a Path>,
+    thin_mode: bool,
+    trust: &'a TrustPolicy,
+    trust_digest: &'a str,
+    cache: &'a Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>>,
+}
+
+fn verify_one_contracted_task(
+    task: &Value,
+    ctx_in: &VerifyTaskContext<'_>,
+    verified_ids: &mut BTreeSet<i64>,
+    out: &mut SingleTruthContext,
+) {
+    let Some(task_id) = task.get("id").and_then(Value::as_i64) else {
+        return;
+    };
+    let objective = task
+        .get("objective")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let fallback_touched = task_raw_touched_prod(task);
+    let commit = task_commit(task);
+    let cache_key = resolve_task_cache_key(
+        ctx_in.store,
+        task,
+        task_id,
+        ctx_in.trust_digest,
+        ctx_in.effective_cas_dir,
+        ctx_in.thin_mode,
+    );
+    let outcome = verify_task_with_cache(ctx_in.cache, cache_key, || {
+        let (bundle, receipt) = crate::coord_cli::verify_task_chain_classified(
+            ctx_in.store,
+            ctx_in.cas_dir,
+            task_id,
+            None,
+            ctx_in.trust,
+        )?;
+        let link = &bundle.links.as_slice()[0];
+        let changed_files_set: BTreeSet<String> = link
+            .merkle_changes
+            .iter()
+            .map(|change| change.path().as_str().to_string())
+            .filter(|path| !is_test_only_path(path))
+            .collect();
+        Ok(CachedTaskOutcome::Verified {
+            changed_files_set,
+            commit: link.result.commit.as_str().to_string(),
+            proof_hash: receipt.chain_digest.to_string(),
+        })
+    });
+    match outcome {
+        Ok(CachedTaskOutcome::Verified {
+            changed_files_set,
+            commit,
+            proof_hash,
+        }) => {
+            verified_ids.insert(task_id);
+            out.verified_tasks.push(VerifiedTaskProof {
+                task_id,
+                objective,
+                changed_files_set,
+                commit,
+                proof_hash,
+            });
+        }
+        Ok(CachedTaskOutcome::Rejected { reason }) | Err(reason) => {
+            out.rejected_tasks.push(RejectedTaskProof {
+                task_id,
+                objective,
+                touched_files_set: fallback_touched,
+                commit,
+                reason,
+            });
+        }
+    }
+}
+
 /// Cryptographically verify every contracted task in `mission` using
 /// `verify_task_chain_classified` (via PG + D6 CAS when `cas_dir` is available,
 /// or via persisted self-authenticating `ChainBundle` on thin control planes)
@@ -404,62 +516,20 @@ pub(super) fn verify_mission_tasks_crypto(
     };
 
     let trust_digest = trust_policy_digest(trust);
-    let cache = proof_cache();
+    let has_local_cas = cas_dir.is_some_and(|d| d.join(spawn_cas::CAS_MARKER).is_file());
+    let verify_ctx = VerifyTaskContext {
+        store,
+        cas_dir,
+        effective_cas_dir: has_local_cas.then_some(cas_dir).flatten(),
+        thin_mode: !has_local_cas,
+        trust,
+        trust_digest: &trust_digest,
+        cache: proof_cache(),
+    };
     let mut verified_ids = BTreeSet::new();
 
     for task in contracted {
-        let Some(task_id) = task.get("id").and_then(Value::as_i64) else {
-            continue;
-        };
-        let objective = task
-            .get("objective")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok());
-        let fallback_touched = task_raw_touched_prod(task);
-        let commit = task_commit(task);
-        let cache_key = build_proof_cache_key(task, &trust_digest, cas_dir);
-        let outcome = verify_task_with_cache(cache, cache_key, || {
-            let (bundle, receipt) = crate::coord_cli::verify_task_chain_classified(
-                store, cas_dir, task_id, None, trust,
-            )?;
-            let link = &bundle.links.as_slice()[0];
-            let changed_files_set: BTreeSet<String> = link
-                .merkle_changes
-                .iter()
-                .map(|change| change.path().as_str().to_string())
-                .filter(|path| !is_test_only_path(path))
-                .collect();
-            Ok(CachedTaskOutcome::Verified {
-                changed_files_set,
-                commit: link.result.commit.as_str().to_string(),
-                proof_hash: receipt.chain_digest.to_string(),
-            })
-        });
-        match outcome {
-            Ok(CachedTaskOutcome::Verified {
-                changed_files_set,
-                commit,
-                proof_hash,
-            }) => {
-                verified_ids.insert(task_id);
-                ctx.verified_tasks.push(VerifiedTaskProof {
-                    task_id,
-                    objective,
-                    changed_files_set,
-                    commit,
-                    proof_hash,
-                });
-            }
-            Ok(CachedTaskOutcome::Rejected { reason }) | Err(reason) => {
-                ctx.rejected_tasks.push(RejectedTaskProof {
-                    task_id,
-                    objective,
-                    touched_files_set: fallback_touched,
-                    commit,
-                    reason,
-                });
-            }
-        }
+        verify_one_contracted_task(task, &verify_ctx, &mut verified_ids, &mut ctx);
     }
     ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks)
         .into_iter()
@@ -936,4 +1006,80 @@ pub(super) fn merge_single_truth_into_graph(
         );
     }
     graph
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::Mutex;
+
+    use serde_json::json;
+
+    use super::{
+        CachedTaskOutcome, ProofCacheKey, build_proof_cache_key, persisted_bundle_cache_digest,
+        verify_task_with_cache,
+    };
+
+    #[test]
+    fn proof_cache_key_differs_when_persisted_chain_digest_changes() {
+        let task = json!({
+            "id": 42,
+            "chain": {
+                "contract_digest": "sha256:aaaa",
+                "handoff_digest": "sha256:bbbb",
+                "verifier_digest": "sha256:cccc",
+                "gate_verdict": "accepted"
+            }
+        });
+        let key_none = build_proof_cache_key(&task, "tp", None, None).expect("key none");
+        let key_v1 = build_proof_cache_key(&task, "tp", None, Some("sha256:1111".to_string()))
+            .expect("key v1");
+        let key_v2 = build_proof_cache_key(&task, "tp", None, Some("sha256:2222".to_string()))
+            .expect("key v2");
+
+        assert_ne!(key_none, key_v1);
+        assert_ne!(key_v1, key_v2);
+
+        let cache: Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> = Mutex::new(HashMap::new());
+        let calls = Cell::new(0usize);
+        let verified = CachedTaskOutcome::Verified {
+            changed_files_set: BTreeSet::new(),
+            commit: "a".repeat(40),
+            proof_hash: "sha256:proof".to_string(),
+        };
+
+        verify_task_with_cache(&cache, Some(key_v1.clone()), || {
+            calls.set(calls.get() + 1);
+            Ok(verified.clone())
+        })
+        .expect("v1 first");
+        verify_task_with_cache(&cache, Some(key_v1), || {
+            calls.set(calls.get() + 1);
+            Ok(verified.clone())
+        })
+        .expect("v1 hit");
+        assert_eq!(calls.get(), 1);
+
+        verify_task_with_cache(&cache, Some(key_v2), || {
+            calls.set(calls.get() + 1);
+            Ok(CachedTaskOutcome::Rejected {
+                reason: "tampered bundle".to_string(),
+            })
+        })
+        .expect("v2 invalidates cache");
+        assert_eq!(calls.get(), 2);
+
+        let fp_orig =
+            persisted_bundle_cache_digest("sha256:d1", &json!({"links": [{"sig": "ok"}]}))
+                .expect("fp orig");
+        let fp_digest_changed =
+            persisted_bundle_cache_digest("sha256:d2", &json!({"links": [{"sig": "ok"}]}))
+                .expect("fp digest changed");
+        let fp_tampered_bundle =
+            persisted_bundle_cache_digest("sha256:d1", &json!({"links": [{"sig": "bad"}]}))
+                .expect("fp tampered bundle");
+        assert_ne!(fp_orig, fp_digest_changed);
+        assert_ne!(fp_orig, fp_tampered_bundle);
+    }
 }
