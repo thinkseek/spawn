@@ -338,9 +338,7 @@
           "crates/spawn-jev/tests/api.rs"
         ],
         "deploys": [],
-        "artifacts": [
-          "docs/observe3-agent-presence.md"
-        ],
+        "artifacts": [],
         "discussions": []
       }
     },
@@ -1440,7 +1438,6 @@
         "crates/spawn-host/tests/identity.rs",
         "crates/spawn-host/tests/runtime_files.rs",
         "crates/spawn-postgres/tests/sources.rs",
-        "docs/storage-benchmark.md",
         "docs/storage.md",
         "rsi/backlog/003.json",
         "rsi/backlog/004.json",
@@ -1459,9 +1456,7 @@
         "rsi/scenarios/nightly/173.sh",
         "rsi/scenarios/nightly/178.sh",
         "rsi/scenarios/nightly/194.sh",
-        "rsi/scenarios/nightly/205.sh",
-        "scripts/storage-benchmark-compare.py",
-        "scripts/storage-cluster-benchmark.py"
+        "rsi/scenarios/nightly/205.sh"
       ],
       "relations": [
         {
@@ -1497,7 +1492,6 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/storage-benchmark.md",
           "docs/storage.md"
         ],
         "discussions": []
@@ -1971,10 +1965,10 @@
     },
     {
       "id": "cap-jev-judge-relay",
-      "title": "Jev Judge Client, Model Relay & Agent Presence",
+      "title": "Jev Judge Client & Model Relay",
       "kind": "capability",
       "parent": "domain-observer-jev",
-      "summary": "Zero-dependency HTTP/1.1 Jev judge client (`spawn-jev`), credential-isolated model/Jev relays, judge health watch, and observe3 presence tools.",
+      "summary": "Zero-dependency HTTP/1.1 Jev judge client (`spawn-jev`), credential-isolated model/Jev relays, and judge health watch.",
       "files": [
         "crates/spawn-cli/src/context.rs",
         "crates/spawn-cli/src/judge_watch.rs",
@@ -1984,31 +1978,19 @@
         "crates/spawn-jev/tests/api.rs",
         "crates/spawn-jev/tests/out_sock.rs",
         "crates/spawn-jev/tests/relay.rs",
-        "deploy/systemd/spawn-agent-presence-upload.service",
-        "deploy/systemd/spawn-agent-presence-upload.timer",
-        "deploy/systemd/spawn-agent-presence.service",
-        "deploy/systemd/spawn-agent-presence.timer",
         "deploy/systemd/spawn-jev-relay.path",
         "deploy/systemd/spawn-jev-relay-reload.service",
         "deploy/systemd/spawn-jev-relay.service",
         "deploy/systemd/spawn-model-relay.path",
         "deploy/systemd/spawn-model-relay.service",
-        "docs/observe3-agent-presence.md",
-        "docs/observe3-presence-upload.md",
         "rsi/backlog/039.json",
-        "rsi/scenarios/check-agent-presence.sh",
         "rsi/scenarios/check-model-relay.sh",
-        "rsi/scenarios/check-presence-upload.sh",
         "rsi/scenarios/nightly/039.sh",
         "rsi/scenarios/nightly/201.sh",
         "scripts/jev-relay-test.py",
         "scripts/jev-relay.py",
         "scripts/model-relay-test.py",
-        "scripts/model-relay.py",
-        "scripts/observe3/agent_presence.py",
-        "scripts/observe3/presence_upload.py",
-        "scripts/observe3/test_agent_presence.py",
-        "scripts/observe3/test_presence_upload.py"
+        "scripts/model-relay.py"
       ],
       "relations": [
         {
@@ -2040,10 +2022,7 @@
           "crates/spawn-cli/tests/model_relay.rs"
         ],
         "deploys": [],
-        "artifacts": [
-          "docs/observe3-agent-presence.md",
-          "docs/observe3-presence-upload.md"
-        ],
+        "artifacts": [],
         "discussions": []
       },
       "verification": {
@@ -2649,11 +2628,6 @@
         "scripts/rsi/gate-fetch.sh",
         "scripts/rsi/gate-pg.sh",
         "scripts/rsi/gate.sh",
-        "scripts/rsi/layer2-e2e/README.md",
-        "scripts/rsi/layer2-e2e/init-3domain-fixture.sh",
-        "scripts/rsi/layer2-e2e/run-layer2-e2e.sh",
-        "scripts/rsi/layer2-e2e/test-layer2-e2e.sh",
-        "scripts/rsi/layer2-e2e/verify_invariants.py",
         "scripts/rsi/nightly.sh",
         "scripts/rsi/test-check-credential-prints.sh",
         "scripts/rsi/test-check-tests-sharding.sh",
@@ -3716,10 +3690,6 @@
         "deploy/sync-units.sh",
         "deploy/systemd/README.md",
         "deploy/systemd/host-local",
-        "deploy/systemd/spawn-agent-presence-upload.service",
-        "deploy/systemd/spawn-agent-presence-upload.timer",
-        "deploy/systemd/spawn-agent-presence.service",
-        "deploy/systemd/spawn-agent-presence.timer",
         "deploy/systemd/spawn-backup-bundle.service",
         "deploy/systemd/spawn-backup-bundle.timer",
         "deploy/systemd/spawn-backup-restore-drill-controllers.service",

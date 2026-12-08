@@ -16,8 +16,7 @@ file whole. Measured on this host (git 2.56, btrfs):
 | A 200 MiB binary committed to git, with 1 MiB rewritten between checkpoints | **3.1 s** on the Bridge's loop, **+211 MiB** in the repository each time; repacking three versions still takes 622 MiB |
 
 So each kind of object goes where its shape fits, and a workspace file
-over a size cap stays out of workspace checkpoints (below). The repeatable end-to-end benchmark
-for these host storage paths is in [storage-benchmark.md](storage-benchmark.md).
+over a size cap stays out of workspace checkpoints (below).
 
 ## Kinds of object
 
@@ -704,8 +703,7 @@ that took them landed them in `main` (Supply PA's `main` got
   workspace baseline, retired in Purge-1: the deleted git store ran an extra
   `git ls-files --with-tree=<parent>` subprocess plus 16 exclude pathspecs,
   measured on a 321-file tree at 17–18 ms vs 13–15 ms unchanged and 21–22 ms
-  vs 17–18 ms with one edit; see [storage-benchmark.md](storage-benchmark.md)
-  for D6 benchmarks.)*
+  vs 17–18 ms with one edit.)*
 
 ## The transcript archive
 

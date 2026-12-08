@@ -24,7 +24,6 @@ Spawn runs coding agents inside isolated D6 workspaces and records every transcr
 | [`thinkseek/spawn-node`](https://github.com/thinkseek/spawn-node) | Go `spawn-node`: worker-node daemon plus the database-free edge, node-gateway, and outbound fronts talking to `spawn serve --ipc` over a local socket |
 | [`thinkseek/spawn-android`](https://github.com/thinkseek/spawn-android) | Android client for the dashboard API: briefing, feature map, nodes, and read-only agent views |
 | [`thinkseek/spawn-gate`](https://github.com/thinkseek/spawn-gate) [`v0.1.1`](https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.1) | Standalone gate and static-analysis tools: `spawn-gate` and `spawn-check`, built as static musl binaries for Linux x86_64 and aarch64 from commit `a7ed7202c44538d7b07eef2c6751f139f8ea12c4` |
-| [`thinkseek/spawn-dsl`](https://github.com/thinkseek/spawn-dsl) [`v0.1.1`](https://github.com/thinkseek/spawn-dsl/releases/tag/v0.1.1) | Standalone DSL release with static musl binaries for Linux x86_64 and aarch64 |
 
 The standalone repositories have no path/git Cargo dependency or submodule edge into this workspace. `scripts/rsi/gate-fetch.sh spawn-gate` (or `spawn-check`) resolves the host binary against [`deploy/gate/pin-manifest.json`](./deploy/gate/pin-manifest.json): exact byte size and SHA-256 are mandatory, verified cache entries work offline, and downloads are installed atomically as non-symlink `0755` files.
 
@@ -150,7 +149,7 @@ spawn features check --deps enforce
 python3 -I scripts/check-docs.py  # Docs links, anchors, EN/ZH parity, checksums, registry
 ```
 
-The landing gate runs every check on one tree: `scripts/rsi/gate.sh $PWD/.git HEAD HEAD $PWD/rsi/scenarios` (build, clippy, tests, `scripts/e2e.sh`, black-box scenarios, web build); [`scripts/rsi/layer2-e2e/`](./scripts/rsi/layer2-e2e/README.md) runs the Layer-2 end-to-end acceptance harness.
+The landing gate runs every check on one tree: `scripts/rsi/gate.sh $PWD/.git HEAD HEAD $PWD/rsi/scenarios` (build, clippy, tests, `scripts/e2e.sh`, black-box scenarios, web build).
 
 ## Documentation
 
@@ -170,22 +169,18 @@ The landing gate runs every check on one tree: `scripts/rsi/gate.sh $PWD/.git HE
 
 ## Documentation map
 
-The table above indexes the core contracts. This map adds the specialized public guides for the web console and view layer, storage and benchmarks, observe3 presence, the encrypted end-to-end channel and the feature map. Every link is relative.
+The table above indexes the core contracts. This map adds the specialized public guides for the web console and view layer, storage and benchmarks, the encrypted end-to-end channel and the feature map. Every link is relative.
 
 | Document | Content |
 | --- | --- |
 | [docs/ui-blueprint.md](./docs/ui-blueprint.md) | Web console blueprint: information architecture, the four layers every UI change is checked against, and the nine headless-Chromium browser journeys (`J-UI-01`–`J-UI-09`) |
 | [docs/view-architecture.md](./docs/view-architecture.md) | View-layer read-model design (written in Chinese): the L0–L4 layers, granularity, primary keys, sort keys and freshness of the SQL read views |
-| [docs/storage-benchmark.md](./docs/storage-benchmark.md) | Storage benchmark: end-to-end checkpoint/CAS host-adapter exercises plus the large real-agent fleet golden benchmark |
 | [docs/recoverable-storage-keys.md](./docs/recoverable-storage-keys.md) | `fm-cas/v1` specification for recoverable content-addressed storage and deterministic keys, exposed through `spawn backup cas` |
 | [docs/always-on-benchmark.md](./docs/always-on-benchmark.md) | Always-On production benchmark suite and go/no-go scorecard under a constrained 1 CPU / 1 GiB / PostgreSQL 16 envelope |
-| [docs/observe3-agent-presence.md](./docs/observe3-agent-presence.md) | observe3 agent-presence exporter: a sanitized fleet-presence document built from the local page service for the read-only viewer |
-| [docs/observe3-presence-upload.md](./docs/observe3-presence-upload.md) | observe3 presence upload: outbound-only HTTPS delivery of the presence document, off by default with strict configuration and token gates |
 | [docs/spawn-e2e-v2.md](./docs/spawn-e2e-v2.md) | `spawn-e2e-v2` end-to-end encrypted browser/node channel and the PKCS#8 Ed25519 key-format matrix (Phase 0 frozen contract) |
 | [docs/feature-map-mindmap.md](./docs/feature-map-mindmap.md) | Feature Map mind map: the interactive capability graph, its pure graph/layout engine and the React canvas seams |
 | [docs/feature-map/coverage-spec.md](./docs/feature-map/coverage-spec.md) | Feature registry coverage specification: wild-file accounting, sibling-registry parity and release-triple binding |
 | [deploy/backup/README.md](./deploy/backup/README.md) | Off-host PostgreSQL backups, encrypted bundles, Cloudflare R2 object lock and restore drills |
-| [scripts/rsi/layer2-e2e/README.md](./scripts/rsi/layer2-e2e/README.md) | Layer-2 end-to-end acceptance harness, telemetry contract and five-gate verdict semantics |
 
 ## License
 
