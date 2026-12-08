@@ -264,3 +264,7 @@ scripts/rsi/test-gate.sh                                          # 门禁自身
 ## 10. 依赖约束
 
 “零 async”是 Spawn 自己源码的纪律：Spawn 的代码里没有 `async fn`、`.await`，也不启动、不持有 async 运行时；需要等待的地方用线程、阻塞调用和超时。依赖内部不受此限：阻塞的 `postgres` 驱动是 `tokio-postgres` 的同步包装，内部链接并驱动 `tokio`，这不改变 Spawn 源码同步阻塞的事实。不使用 chrono、uuid、rand，不使用 HTTP 客户端库。时间统一为 `i64` 毫秒。`spawn-jev`（`#![forbid(unsafe_code)]`、`#![warn(missing_docs)]`）由标准库 socket 手写同步客户端，支持直连 HTTP/1.1（`Transfer-Encoding: chunked`）以及经 `SPAWN_OUT_SOCK` 本地 UDS 拨号 `spawn-node-out.service`（`/out/v1/jev/call`，拨号前做非符号链接 / 属主 UID / `0600` 校验）；上游 API Key 仅由 `spawn-node-out.service` 通过 systemd `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` 注入，不进 Spawn 主环境变量。
+
+## 11. 任务分裂与基线补水
+
+- 单调的 `spawn task split`：一次拆分原子取消父任务并释放其租约，把 1 至 4 个子任务的租约收进父租约之内且彼此不相交，子契约原样继承父不变量；拆分边写入 `coord_splits`（同一父契约只记一次），落地时把已校验的链封进 `coord_chain_bundles`，`verify_chain` 按链接续、分裂图无环与预算不增做连续校验，任一断裂即 fail-closed。契约未点名基线时，取源当前的 `main`：外部快进把 `main` 推进到尚无 D6 快照的提交时，自动从本地仓库或镜像把该提交补进 CAS 与 `spawn_snapshots`，再用作基线；补不进来则拒绝，不退回空树。
