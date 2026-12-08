@@ -137,6 +137,9 @@ impl Monitor {
                 continue;
             }
             let key = format!("validator_defect:{source}:{scenario}:{event_id}");
+            if self.known.contains_key(&key) {
+                continue;
+            }
             self.defects.push(Defect {
                 key: key.clone(),
                 owner: true,

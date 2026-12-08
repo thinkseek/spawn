@@ -2,6 +2,8 @@
 //! owner's pause, `gate_base_disagrees`, `scenario_red` and `mission_idle`,
 //! with the fold of a mission's counters they compare.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 
 use super::state::{Event, Mission, Monitor};
@@ -200,6 +202,12 @@ impl Monitor {
             "mission.closed" => {
                 self.closed_defects(Some((id, event_id)), 0, out);
                 self.clear_idle(id, event_id, "mission.closed", out);
+                for key in self.open_keys("mission_halted", &format!("mission #{id}")) {
+                    out.push(Event::Clear {
+                        key,
+                        evidence: json!({"event_id": event_id, "record": "mission.closed"}),
+                    });
+                }
             }
             "mission.resumed" => {
                 for key in self.open_keys("mission_halted", &format!("mission #{id}")) {
@@ -236,6 +244,104 @@ impl Monitor {
                     key,
                     evidence: json!({"event_id": event_id, "record": "source.moved"}),
                 });
+            }
+        }
+    }
+
+    fn halted_mission_id(key: &str, subject: &str) -> Option<i64> {
+        subject
+            .strip_prefix("mission #")
+            .and_then(|s| s.parse::<i64>().ok())
+            .or_else(|| {
+                key.strip_prefix("mission_halted:")
+                    .and_then(|rest| rest.split(':').next())
+                    .and_then(|s| s.parse::<i64>().ok())
+            })
+    }
+
+    /// Mission ids that already hold an open `mission_halted` row in
+    /// `spawn_alerts` before startup history replay runs.
+    pub(super) fn pre_existing_halted_missions(&self) -> BTreeSet<i64> {
+        self.known
+            .iter()
+            .filter(|(_, row)| row.open() && row.kind == "mission_halted")
+            .filter_map(|(key, row)| Self::halted_mission_id(key, &row.subject))
+            .collect()
+    }
+
+    /// Restore authoritative un-halted / closed mirror state for missions that
+    /// already had an open `mission_halted` row before startup replay, so an
+    /// in-window `mission.halted` replayed before an un-tracked/SQL un-halt
+    /// never masks the mirror truth.
+    pub(super) fn sync_mirror_unhalted(&mut self, mirror: &Value, pre_existing: &BTreeSet<i64>) {
+        if pre_existing.is_empty() {
+            return;
+        }
+        for entry in mirror["missions"].as_array().into_iter().flatten() {
+            let Some(id) = entry["id"].as_i64() else {
+                continue;
+            };
+            if !pre_existing.contains(&id) {
+                continue;
+            }
+            let Some(mission) = self.missions.get_mut(&id) else {
+                continue;
+            };
+            if entry["halted"].is_null() {
+                mission.halted = None;
+            }
+            if let Some(state) = entry["state"].as_str() {
+                mission.state = state.to_string();
+            }
+            if let Some(closed_event) = entry["closed_event"].as_i64() {
+                mission.closed_event = Some(closed_event);
+            }
+        }
+    }
+
+    /// Startup reconciliation for open `mission_halted` alerts: clear any
+    /// still-open `mission_halted` alert whose mirrored mission is no longer
+    /// halted (`halted.is_none()`), is closed (`closed()` / `closed_event`), or
+    /// is absent from `self.missions` (so an older `source.moved` or close
+    /// outside the history replay window never leaves a zombie alert open).
+    pub(super) fn reconcile_mission_halted(&self, now: i64, out: &mut Vec<Event>) {
+        for (key, row) in &self.known {
+            if !row.open() || row.kind != "mission_halted" {
+                continue;
+            }
+            let Some(mission_id) = Self::halted_mission_id(key, &row.subject) else {
+                continue;
+            };
+            match self.missions.get(&mission_id) {
+                None => out.push(Event::Clear {
+                    key: key.clone(),
+                    evidence: json!({"reason": "mission absent", "reading_ms": now}),
+                }),
+                Some(mission) if mission.closed() || mission.closed_event.is_some() => {
+                    let fired = row.evidence["event_id"].as_i64();
+                    let evidence = match (mission.closed_event, fired) {
+                        (Some(closed_event), Some(fired)) if closed_event > fired => json!({
+                            "reason": "mission closed",
+                            "event_id": closed_event,
+                            "record": "mission.closed",
+                            "reading_ms": now,
+                        }),
+                        (closed_event, _) => json!({
+                            "reason": "mission closed",
+                            "closed_event_id": closed_event,
+                            "reading_ms": now,
+                        }),
+                    };
+                    out.push(Event::Clear {
+                        key: key.clone(),
+                        evidence,
+                    });
+                }
+                Some(mission) if mission.halted.is_none() => out.push(Event::Clear {
+                    key: key.clone(),
+                    evidence: json!({"reason": "mission no longer halted", "reading_ms": now}),
+                }),
+                Some(_) => {}
             }
         }
     }

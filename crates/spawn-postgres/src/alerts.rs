@@ -380,6 +380,16 @@ select coalesce(jsonb_agg(",
     r"), '[]'::jsonb) from spawn_alerts a where a.kind = any($1)"
 );
 
+/// The open alert rows of the kinds `$1` names, each and in the order
+/// `ROWS` gives them: read by the dispatcher to route open operational
+/// alerts to `agent_supervisor` without scanning cleared history.
+pub(crate) const OPEN_ROWS_OF: &str = concat!(
+    r"
+select coalesce(jsonb_agg(",
+    alert_rows!(),
+    r"), '[]'::jsonb) from spawn_alerts a where a.state = 'open' and a.kind = any($1)"
+);
+
 /// The committed control records after `$1` (in `(commit_xid, id)` order) below
 /// the `xid8` watermark, at most `$2`, optionally excluding transactions already
 /// visible in the textual snapshot `$3` (`pg_current_snapshot()::text`): what
@@ -473,7 +483,7 @@ select coalesce((
 /// [`snapshot_visible_pred`] does.
 macro_rules! history_record_types {
     () => {
-        "('mission.halted', 'mission.resumed', 'admission.waiting', 'admission.admitted',
+        "('mission.halted', 'mission.resumed', 'source.moved', 'admission.waiting', 'admission.admitted',
               'backup.dumped', 'backup.bundled', 'backup.verified',
               'backup.drilled.controllers', 'backup.drilled.missions',
               'backup.drilled.transcripts', 'backup.drilled.sync',
@@ -1103,6 +1113,17 @@ impl PostgresStore {
             Value::Array(rows) => Ok(rows),
             other => Err(StoreError::Corrupt(format!(
                 "alert rows of {kinds:?} are not a list: {other}"
+            ))),
+        }
+    }
+
+    /// The open alert rows of `kinds` only, as [`Self::alert_rows`] gives each
+    /// (`OPEN_ROWS_OF`).
+    pub fn open_alert_rows_of(&self, kinds: &[&str]) -> Result<Vec<Value>, StoreError> {
+        match self.query_json(OPEN_ROWS_OF, &[&kinds])? {
+            Value::Array(rows) => Ok(rows),
+            other => Err(StoreError::Corrupt(format!(
+                "open alert rows of {kinds:?} are not a list: {other}"
             ))),
         }
     }

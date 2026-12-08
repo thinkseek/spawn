@@ -1531,3 +1531,102 @@ fn an_older_record_clears_nothing_at_a_first_start_or_after_a_restart() {
         );
     });
 }
+
+#[test]
+fn restart_clears_mission_halted_via_source_moved_and_reconciles_unhalted_zombie() {
+    in_schema("alerts_src_moved_zombie", |store, client| {
+        let source = "/data01/restart-source-moved";
+        record(
+            client,
+            3,
+            &format!(
+                r#"{{"type":"mission.added","id":1,"text":"m1","origin":"human","sources":["{source}"]}}"#
+            ),
+        );
+        record(
+            client,
+            3,
+            &format!(
+                r#"{{"type":"mission.added","id":2,"text":"m2","origin":"human","sources":["{source}"]}}"#
+            ),
+        );
+        record(
+            client,
+            3,
+            &format!(
+                r#"{{"type":"mission.added","id":3,"text":"m3","origin":"human","sources":["{source}"]}}"#
+            ),
+        );
+        let h1 = record(
+            client,
+            2,
+            r#"{"type":"mission.halted","id":1,"reason":"main_moved"}"#,
+        );
+        let h2 = record(
+            client,
+            2,
+            r#"{"type":"mission.halted","id":2,"reason":"main_moved"}"#,
+        );
+        let h3 = record(
+            client,
+            2,
+            r#"{"type":"mission.halted","id":3,"reason":"still_halted"}"#,
+        );
+        refold(client);
+
+        let live = started(store);
+        assert_eq!(alert(client, &format!("mission_halted:1:{h1}")).0, "open");
+        assert_eq!(alert(client, &format!("mission_halted:2:{h2}")).0, "open");
+        assert_eq!(alert(client, &format!("mission_halted:3:{h3}")).0, "open");
+        drop(live);
+
+        // 1) source.moved recorded while loop is down clears mission 1 via history replay on cold start.
+        let moved = record(
+            client,
+            1,
+            &format!(
+                r#"{{"type":"source.moved","source":"{source}","from":"{}","to":"{}","clear":[1],"by":"human"}}"#,
+                "1".repeat(40),
+                "2".repeat(40)
+            ),
+        );
+        // 2) Simulate an ancient/direct un-halt of mission 2 with no record in the 7-day history window.
+        //    Mission 3 remains genuinely halted.
+        refold(client);
+        client
+            .execute(
+                "update mission_missions set halted = null, halt_event = null where id = 2",
+                &[],
+            )
+            .expect("unhalt mission 2 in mirror");
+
+        let _restarted = started(store);
+        assert_eq!(
+            alert(client, &format!("mission_halted:1:{h1}")),
+            ("cleared".to_string(), Some(moved)),
+            "cold-start history replay of source.moved clears mission 1's alert"
+        );
+        assert_eq!(
+            alert(client, &format!("mission_halted:2:{h2}")).0,
+            "cleared",
+            "startup reconciliation clears zombie mission_halted when mirror is un-halted"
+        );
+        assert_eq!(
+            alert(client, &format!("mission_halted:3:{h3}")).0,
+            "open",
+            "genuinely halted mission 3 stays open"
+        );
+
+        // Re-running startup reconciliation on another restart is idempotent.
+        let _restarted_again = started(store);
+        assert_eq!(
+            alert(client, &format!("mission_halted:1:{h1}")).0,
+            "cleared"
+        );
+        assert_eq!(
+            alert(client, &format!("mission_halted:2:{h2}")).0,
+            "cleared"
+        );
+        assert_eq!(alert(client, &format!("mission_halted:3:{h3}")).0, "open");
+    });
+}

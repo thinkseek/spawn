@@ -97,6 +97,9 @@ pub(crate) fn heading(why: Why) -> &'static str {
              contract revision, or cancel it)"
         }
         Why::FollowUp => "scheduled follow-up",
+        Why::OperationalAlert => {
+            "operational alert (supervisor first — handle or escalate with 'For the owner:')"
+        }
     }
 }
 
@@ -2225,6 +2228,101 @@ pub(crate) fn main_advanced_news(alert_rows: &[Value]) -> Vec<Escalation> {
         .collect()
 }
 
+/// Operational factory alert kinds routed to `agent_supervisor` first while
+/// the supervisor and JEV are healthy and within the escalation window/cap.
+pub(crate) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 11] = [
+    "source_main_red",
+    "host_fault_streak",
+    "task_stalled",
+    "task_revise_stalled",
+    "task_gate_wait_stalled",
+    "task_undelivered",
+    "task_parked",
+    "controller_behind",
+    "remote_agent_dead_letter",
+    "remote_agent_unreported",
+    "remote_queue_admission_blocked",
+];
+
+/// Open operational alerts from `spawn_alerts` turned into one-shot digest
+/// items (`Why::OperationalAlert`) for `agent_supervisor`. Deduplicated within
+/// the batch by `(key, fired_event_id)` and across digests via the deterministic
+/// `host op-alert-<fired_event_id>-<key_hash>` tag in `told`, while skipping
+/// items already covered in the same digest by `Why::MainRed` or a parked
+/// `Why::GateHostFault`.
+pub(crate) fn supervisor_operational_alerts(
+    alert_rows: &[Value],
+    existing_host: &[Escalation],
+) -> Vec<Escalation> {
+    let mut seen: BTreeSet<(&str, i64)> = BTreeSet::new();
+    alert_rows
+        .iter()
+        .filter(|row| row["state"].as_str() == Some("open"))
+        .filter_map(|row| {
+            let kind = row["kind"].as_str()?;
+            if !SUPERVISOR_FIRST_ALERT_KINDS.contains(&kind) {
+                return None;
+            }
+            let key = row["key"].as_str().filter(|k| !k.is_empty())?;
+            let fired_event_id = row["fired_event_id"].as_i64().filter(|id| *id > 0)?;
+            if !seen.insert((key, fired_event_id)) {
+                return None;
+            }
+            let evidence = &row["evidence"];
+            if kind == "source_main_red" {
+                let source = evidence["source"]
+                    .as_str()
+                    .or_else(|| row["subject"].as_str());
+                if existing_host.iter().any(|item| {
+                    item.why == Why::MainRed && source.is_some_and(|s| item.line.contains(s))
+                }) {
+                    return None;
+                }
+            }
+            if kind == "task_parked"
+                && let Some(task) = evidence["task"].as_i64()
+            {
+                let marker = format!("task #{task} ");
+                if existing_host.iter().any(|item| {
+                    item.why == Why::GateHostFault
+                        && item.line.contains("is parked:")
+                        && item.line.contains(&marker)
+                }) {
+                    return None;
+                }
+            }
+            let subject = row["subject"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("factory");
+            let raw_text = row["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(key);
+            let body: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut line = format!("[{kind}] {subject}: {body}");
+            if let Some(cmd) = evidence["command"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !body.contains(cmd)
+            {
+                let _ = write!(line, " (command: {cmd})");
+            }
+            let key_hash = crate::sources::fnv(key) & 0xffff_ffff;
+            Some(Escalation {
+                session_id: HOST_SESSION.to_string(),
+                id: format!("op-alert-{fired_event_id}-{key_hash:08x}"),
+                why: Why::OperationalAlert,
+                line,
+                since_ms: row["fired_at_ms"].as_i64(),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -3130,5 +3228,154 @@ mod tests {
         assert_eq!(cache.cached_len(), 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn sample_operational_alert_rows() -> Vec<Value> {
+        vec![
+            json!({
+                "key": "controller_behind:4:100",
+                "kind": "controller_behind",
+                "subject": "mission #4",
+                "state": "open",
+                "text": "mission #4 controller is behind\nby 2 commits",
+                "fired_event_id": 501,
+                "fired_at_ms": 9_000_000,
+                "evidence": {"command": "spawn deploy --check"},
+            }),
+            json!({
+                "key": "controller_behind:4:100",
+                "kind": "controller_behind",
+                "subject": "mission #4",
+                "state": "open",
+                "text": "duplicate",
+                "fired_event_id": 501,
+                "fired_at_ms": 9_000_000,
+                "evidence": {},
+            }),
+            json!({
+                "key": "task_undelivered:7:10",
+                "kind": "task_undelivered",
+                "subject": "task #7",
+                "state": "cleared",
+                "text": "cleared",
+                "fired_event_id": 502,
+                "fired_at_ms": 9_000_000,
+                "evidence": {},
+            }),
+            json!({
+                "key": "drill_failed:503",
+                "kind": "drill_failed",
+                "subject": "drill",
+                "state": "open",
+                "text": "drill failed",
+                "fired_event_id": 503,
+                "fired_at_ms": 9_000_000,
+                "evidence": {},
+            }),
+            json!({
+                "key": "source_main_red:/srv/a.git:check-tests.sh:10",
+                "kind": "source_main_red",
+                "subject": "/srv/a.git",
+                "state": "open",
+                "text": "source /srv/a.git red",
+                "fired_event_id": 504,
+                "fired_at_ms": 9_000_000,
+                "evidence": {"source": "/srv/a.git"},
+            }),
+            json!({
+                "key": "task_parked:88:505",
+                "kind": "task_parked",
+                "subject": "task #88",
+                "state": "open",
+                "text": "parked",
+                "fired_event_id": 505,
+                "fired_at_ms": 9_000_000,
+                "evidence": {"task": 88},
+            }),
+            json!({
+                "key": "remote_agent_dead_letter:job1",
+                "kind": "remote_agent_dead_letter",
+                "subject": "task #99",
+                "state": "open",
+                "text": "remote job dead-lettered",
+                "fired_event_id": 506,
+                "fired_at_ms": 9_000_100,
+                "evidence": {"task": 99, "command": "spawn task restart --id 99"},
+            }),
+        ]
+    }
+
+    #[test]
+    fn supervisor_operational_alerts_deduplicate_and_send_once() {
+        assert!(Why::OperationalAlert.is_news());
+        let rows = sample_operational_alert_rows();
+        let existing_host = [
+            Escalation {
+                session_id: HOST_SESSION.to_string(),
+                id: "main-red-1".to_string(),
+                why: Why::MainRed,
+                line: "source /srv/a.git main abc is red".to_string(),
+                since_ms: Some(8_000_000),
+            },
+            Escalation {
+                session_id: HOST_SESSION.to_string(),
+                id: "gate-host-fault-2".to_string(),
+                why: Why::GateHostFault,
+                line: "task #88 of mission #4 is parked: load-sensitive".to_string(),
+                since_ms: Some(8_500_000),
+            },
+        ];
+
+        let items = supervisor_operational_alerts(&rows, &existing_host);
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(items[0].why, Why::OperationalAlert);
+        assert_eq!(items[0].session_id, HOST_SESSION);
+        assert!(items[0].id.starts_with("op-alert-501-"));
+        assert!(!items[0].line.contains('\n'));
+        assert!(items[0].line.contains("[controller_behind] mission #4:"));
+        assert!(items[0].line.contains("(command: spawn deploy --check)"));
+
+        assert_eq!(items[1].why, Why::OperationalAlert);
+        assert!(items[1].id.starts_with("op-alert-506-"));
+        assert!(
+            items[1]
+                .line
+                .contains("[remote_agent_dead_letter] task #99:")
+        );
+        assert!(
+            items[1]
+                .line
+                .contains("(command: spawn task restart --id 99)")
+        );
+
+        let mut sup = idle_supervisor_facts(Vec::new());
+        let plan_first = crate::dispatch::decide_with(
+            std::slice::from_ref(&sup),
+            &crate::deliver::Work::default(),
+            &items,
+            true,
+            10_000_000,
+            "spawn",
+        );
+        assert_eq!(plan_first.pending.len(), 2);
+        assert_eq!(plan_first.orders.len(), 1);
+        let CommandAction::Input { tags, .. } = &plan_first.orders[0].action else {
+            panic!("expected digest input");
+        };
+        assert!(tags.contains(&items[0].tag()));
+        assert!(tags.contains(&items[1].tag()));
+
+        sup.told.extend(tags.iter().cloned());
+        let plan_after = crate::dispatch::decide_with(
+            &[sup],
+            &crate::deliver::Work::default(),
+            &items,
+            true,
+            10_000_500,
+            "spawn",
+        );
+        assert!(plan_after.pending.is_empty());
+        assert!(plan_after.told.is_empty());
+        assert!(plan_after.orders.is_empty());
     }
 }

@@ -875,6 +875,93 @@ fn source_moved_clear_clears_open_mission_halted_alert() {
     assert!(m.missions[&1].halted.is_none());
 }
 
+#[test]
+fn reconcile_mission_halted_clears_stale_and_mission_closed_clears_live() {
+    let mut m = monitor();
+    for id in [1_i64, 2, 3, 4] {
+        feed(
+            &mut m,
+            id,
+            1_000,
+            json!({"type": "mission.added", "id": id, "text": format!("m{id}")}),
+        );
+    }
+    // Mission 1: halted then un-halted via mirror (simulating startup state).
+    let h1 = feed(
+        &mut m,
+        10,
+        1_000,
+        json!({"type": "mission.halted", "id": 1, "reason": "main_moved"}),
+    );
+    commit(&mut m, &h1);
+    m.missions.get_mut(&1).unwrap().halted = None;
+
+    // Mission 2: halted then closed via mirror.
+    let h2 = feed(
+        &mut m,
+        20,
+        1_000,
+        json!({"type": "mission.halted", "id": 2, "reason": "three_rejections"}),
+    );
+    commit(&mut m, &h2);
+    m.missions.get_mut(&2).unwrap().state = "done".to_string();
+    m.missions.get_mut(&2).unwrap().closed_event = Some(25);
+
+    // Mission 3: open alert whose mission is absent from self.missions.
+    let h3 = feed(
+        &mut m,
+        30,
+        1_000,
+        json!({"type": "mission.halted", "id": 3, "reason": "stale"}),
+    );
+    commit(&mut m, &h3);
+    m.missions.remove(&3);
+
+    // Mission 4: genuinely still active & halted.
+    let h4 = feed(
+        &mut m,
+        40,
+        1_000,
+        json!({"type": "mission.halted", "id": 4, "reason": "still_halted"}),
+    );
+    commit(&mut m, &h4);
+
+    let mut out = Vec::new();
+    m.reconcile_mission_halted(5_000, &mut out);
+    let cleared = decided(&m, out);
+    let cleared_keys: BTreeSet<String> = cleared
+        .iter()
+        .filter_map(|e| match e {
+            Event::Clear { key, .. } => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(cleared_keys.contains("mission_halted:1:10"));
+    assert!(cleared_keys.contains("mission_halted:2:20"));
+    assert!(cleared_keys.contains("mission_halted:3:30"));
+    assert!(!cleared_keys.contains("mission_halted:4:40"));
+    commit(&mut m, &cleared);
+    assert!(!m.is_open("mission_halted:1:10"));
+    assert!(!m.is_open("mission_halted:2:20"));
+    assert!(!m.is_open("mission_halted:3:30"));
+    assert!(m.is_open("mission_halted:4:40"));
+
+    // Live mission.closed on mission 4 also clears its open mission_halted alert.
+    let closed4 = feed(
+        &mut m,
+        50,
+        6_000,
+        json!({"type": "mission.closed", "id": 4, "state": "done"}),
+    );
+    let live_cleared = decided(&m, closed4);
+    assert!(
+        live_cleared
+            .iter()
+            .any(|e| matches!(e, Event::Clear { key, .. } if key == "mission_halted:4:40")),
+        "mission.closed must clear open mission_halted: {live_cleared:?}"
+    );
+}
+
 /// What a restart reads again: an open halt of record 20, then the
 /// records of the history in order. A resume older than the halt, a
 /// good drill older than the failed one, an `up` older than its `down`

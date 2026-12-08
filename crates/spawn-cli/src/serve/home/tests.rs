@@ -1758,3 +1758,363 @@ fn home_buckets_items_by_the_triage_and_counts_only_active_ones() {
             .any(|failed| failed.source == HomeSource::Attention)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Stale mission/source moot filters & supervisor-first alert routing backstop
+
+#[test]
+fn stale_mission_halted_and_source_main_red_alerts_are_moot_on_home() {
+    let old_main = "1111111111111111111111111111111111111111";
+    let new_main = "2222222222222222222222222222222222222222";
+    let matching_main = "3333333333333333333333333333333333333333";
+    let board = json!({
+        "missions": [
+            {"id": 10, "state": "active", "halted": null, "sources": ["/srv/a"], "baseline": new_main, "tasks": []},
+            {"id": 11, "state": "done", "halted": null, "sources": ["/srv/b"], "baseline": null, "tasks": []},
+            {"id": 12, "state": "active", "halted": "three rejections", "sources": ["/srv/c"], "baseline": matching_main, "tasks": []},
+            {"id": 13, "state": "active", "halted": null, "sources": ["/srv/d"], "baseline": null, "tasks": []},
+        ],
+        "residents": [],
+        "holds": [],
+    });
+    let alerts = json!([
+        // Un-halted active mission 10 -> moot.
+        {"key": "mission_halted:10:1", "kind": "mission_halted", "subject": "mission #10",
+         "state": "open", "text": "stale halt", "fired_at_ms": NOW - 5_000, "evidence": {"mission": 10}},
+        // Closed mission 11 -> moot.
+        {"key": "mission_halted:11:2", "kind": "mission_halted", "subject": "mission #11",
+         "state": "open", "text": "closed halt", "fired_at_ms": NOW - 5_000, "evidence": {}},
+        // Genuinely halted mission 12 -> handled by halted:12 row, not moot.
+        {"key": "mission_halted:12:3", "kind": "mission_halted", "subject": "mission #12",
+         "state": "open", "text": "active halt", "fired_at_ms": NOW - 5_000, "evidence": {"mission": 12}},
+        // Mission 99 absent from board -> conservatively shown.
+        {"key": "mission_halted:99:4", "kind": "mission_halted", "subject": "mission #99",
+         "state": "open", "text": "off-page halt", "fired_at_ms": NOW - 5_000, "evidence": {}},
+        // /srv/a moved to new_main -> old_main source_main_red is moot.
+        {"key": "source_main_red:/srv/a:check:1", "kind": "source_main_red", "subject": "/srv/a",
+         "state": "open", "text": "old red", "fired_at_ms": NOW - 5_000,
+         "evidence": {"source": "/srv/a", "main": old_main}},
+        // /srv/c still has baseline == matching_main (8-char prefix match) -> kept!
+        {"key": "source_main_red:/srv/c:check:2", "kind": "source_main_red", "subject": "/srv/c",
+         "state": "open", "text": "still red", "fired_at_ms": NOW - 4_000,
+         "evidence": {"source": "/srv/c", "main": "33333333"}},
+        // /srv/d has baseline null -> conservatively kept!
+        {"key": "source_main_red:/srv/d:check:3", "kind": "source_main_red", "subject": "/srv/d",
+         "state": "open", "text": "unanchored red", "fired_at_ms": NOW - 3_000,
+         "evidence": {"source": "/srv/d", "main": old_main}},
+    ]);
+
+    let summary = super::actions::action_required(&super::actions::Sources {
+        rows: &[],
+        attention: None,
+        board: Some(&board),
+        alerts: Some(&alerts),
+        approvals: None,
+        now: NOW,
+    });
+    let keys: Vec<&str> = summary.items.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "alert:mission_halted:99:4",
+            "alert:source_main_red:/srv/c:check:2",
+            "alert:source_main_red:/srv/d:check:3",
+            "halted:12",
+        ]
+    );
+    // Conservative when board is None: neither mission_halted nor source_main_red is suppressed.
+    let no_board = queue_with_alerts(&alerts);
+    assert_eq!(no_board.items.len(), 7);
+}
+
+fn op_alert_fixture(
+    key: &str,
+    kind: &str,
+    subject: &str,
+    fired_at_ms: i64,
+    evidence: &Value,
+) -> Value {
+    json!({
+        "key": key,
+        "kind": kind,
+        "subject": subject,
+        "state": "open",
+        "text": format!("{kind} on {subject}"),
+        "fired_at_ms": fired_at_ms,
+        "evidence": evidence,
+    })
+}
+
+fn operational_and_kept_alerts_fixture() -> Value {
+    json!([
+        op_alert_fixture(
+            "k1",
+            "source_main_red",
+            "/srv/s",
+            NOW - 60_000,
+            &json!({"source": "/srv/s"})
+        ),
+        op_alert_fixture(
+            "k2",
+            "host_fault_streak",
+            "mission #1",
+            NOW - 60_000,
+            &json!({"count": 9})
+        ),
+        op_alert_fixture(
+            "k3",
+            "task_stalled",
+            "task #1",
+            NOW - 60_000,
+            &json!({"command": "spawn task restart --id 1"})
+        ),
+        op_alert_fixture(
+            "k4",
+            "task_revise_stalled",
+            "task #2",
+            NOW - 60_000,
+            &json!({"command": "spawn task restart --id 2"})
+        ),
+        op_alert_fixture(
+            "k5",
+            "task_gate_wait_stalled",
+            "task #3",
+            NOW - 60_000,
+            &json!({"command": "spawn task restart --id 3"})
+        ),
+        op_alert_fixture(
+            "k6",
+            "task_undelivered",
+            "task #4",
+            NOW - 60_000,
+            &json!({})
+        ),
+        op_alert_fixture(
+            "k7",
+            "task_parked",
+            "task #5",
+            NOW - 60_000,
+            &json!({"command": "spawn task release --id 5"})
+        ),
+        op_alert_fixture(
+            "k8",
+            "controller_behind",
+            "mission #2",
+            NOW - 60_000,
+            &json!({})
+        ),
+        op_alert_fixture(
+            "k9",
+            "remote_agent_dead_letter",
+            "task #6",
+            NOW - 60_000,
+            &json!({"command": "spawn task restart --id 6"})
+        ),
+        op_alert_fixture(
+            "k10",
+            "remote_agent_unreported",
+            "task #7",
+            NOW - 60_000,
+            &json!({"command": "spawn task restart --id 7"})
+        ),
+        op_alert_fixture(
+            "k11",
+            "remote_queue_admission_blocked",
+            "task #8",
+            NOW - 60_000,
+            &json!({"command": "spawn node list"})
+        ),
+        op_alert_fixture("keep1", "drill_failed", "drill", NOW - 60_000, &json!({})),
+        op_alert_fixture(
+            "keep2",
+            "backup_budget",
+            "r2",
+            NOW - 60_000,
+            &json!({"command": "spawn backup prune"})
+        ),
+        op_alert_fixture(
+            "keep3",
+            "mission_halted",
+            "mission #9",
+            NOW - 60_000,
+            &json!({})
+        ),
+        op_alert_fixture("keep4", "server_error", "serve", NOW - 60_000, &json!({})),
+    ])
+}
+
+fn action_keys(rows: &[Value], alerts: &Value, attention: Option<&Value>) -> Vec<String> {
+    super::actions::action_required(&super::actions::Sources {
+        rows,
+        attention,
+        board: None,
+        alerts: Some(alerts),
+        approvals: None,
+        now: NOW,
+    })
+    .items
+    .into_iter()
+    .map(|i| i.key)
+    .collect()
+}
+
+#[test]
+fn supervisor_first_routing_hides_operational_alerts_when_healthy_and_escalates_on_faults() {
+    use super::actions::{ALL_ALERT_KINDS, SUPERVISOR_FIRST_ALERT_KINDS};
+
+    for kind in SUPERVISOR_FIRST_ALERT_KINDS {
+        assert!(ALL_ALERT_KINDS.contains(&kind), "{kind} in ALL_ALERT_KINDS");
+    }
+    assert_eq!(
+        SUPERVISOR_FIRST_ALERT_KINDS,
+        crate::dispatch::digest::SUPERVISOR_FIRST_ALERT_KINDS
+    );
+
+    let op_alerts = operational_and_kept_alerts_fixture();
+    let mut healthy_sup = row(
+        "session_supervisor",
+        "agent_supervisor",
+        "supervisor",
+        &working(),
+    );
+    healthy_sup["judgement"] = json!({"stuck": 0.05, "state": "WORKING"});
+    let attention = json!({
+        "supervisor": {
+            "session_id": "session_supervisor",
+            "agent_id": "agent_supervisor",
+            "execution_id": "exec_session_supervisor",
+            "question": {"text": "Deploy?", "human": {"text": "Deploy now?"}, "asked_at_ms": NOW - 5_000},
+        },
+        "pending": [
+            {"session_id": "host", "agent_id": null, "why": "operational alert",
+             "line": "[controller_behind] mission #2", "tag": "host op-alert-1-deadbeef", "since_ms": NOW - 10_000},
+        ],
+        "told": [],
+        "holds": [],
+    });
+    assert_eq!(
+        action_keys(&[healthy_sup.clone()], &op_alerts, Some(&attention)),
+        [
+            "alert:keep1",
+            "alert:keep2",
+            "alert:keep3",
+            "alert:keep4",
+            "question"
+        ]
+    );
+
+    // Supervisor missing / ended / unreachable / JEV stuck -> escalates all 11 operational alerts.
+    assert_eq!(action_keys(&[], &op_alerts, None).len(), 15);
+    let ended_sup = row(
+        "session_supervisor",
+        "agent_supervisor",
+        "supervisor",
+        &json!({"kind": "ended", "at_ms": NOW, "end": {"how": "exited"}}),
+    );
+    assert_eq!(action_keys(&[ended_sup], &op_alerts, None).len(), 15);
+    let mut unreachable_sup = healthy_sup.clone();
+    unreachable_sup["status"] = json!({"kind": "unreachable", "since_ms": NOW - 1_000});
+    assert_eq!(action_keys(&[unreachable_sup], &op_alerts, None).len(), 15);
+
+    let mut jev_stuck_sup = healthy_sup;
+    jev_stuck_sup["judgement"] = json!({"stuck": 0.5});
+    assert_eq!(action_keys(&[jev_stuck_sup], &op_alerts, None).len(), 15);
+}
+
+#[test]
+fn supervisor_first_routing_escalates_on_supervisor_stuck_alert_judge_down_and_caps() {
+    use super::actions::{SUPERVISOR_ESCALATION_WINDOW_MS, SUPERVISOR_HOST_FAULT_STREAK_CAP};
+
+    let op_alerts = operational_and_kept_alerts_fixture();
+    let mut healthy_sup = row(
+        "session_supervisor",
+        "agent_supervisor",
+        "supervisor",
+        &working(),
+    );
+    healthy_sup["judgement"] = json!({"stuck": 0.05, "state": "WORKING"});
+
+    // Open non-stale agent_stuck for session_supervisor escalates; stale agent_stuck does not.
+    let mut with_sup_stuck = op_alerts.as_array().unwrap().clone();
+    with_sup_stuck.push(op_alert_fixture(
+        "sup_stuck",
+        "agent_stuck",
+        "session_supervisor",
+        NOW - 30_000,
+        &json!({}),
+    ));
+    assert_eq!(
+        action_keys(
+            &[healthy_sup.clone()],
+            &Value::Array(with_sup_stuck.clone()),
+            None
+        )
+        .len(),
+        16
+    );
+    let mut rejudged_sup = healthy_sup.clone();
+    rejudged_sup["judged_at_ms"] = json!(NOW - 10_000);
+    rejudged_sup["judgement"] = json!({"stuck": Value::Null, "state": "WORKING"});
+    assert_eq!(
+        action_keys(&[rejudged_sup], &Value::Array(with_sup_stuck), None),
+        ["alert:keep1", "alert:keep2", "alert:keep3", "alert:keep4"]
+    );
+
+    // Open judge_down escalates operational alerts to Home.
+    let mut with_judge_down = op_alerts.as_array().unwrap().clone();
+    with_judge_down.push(op_alert_fixture(
+        "jdown",
+        "judge_down",
+        "jev",
+        NOW - 30_000,
+        &json!({}),
+    ));
+    assert_eq!(
+        action_keys(&[healthy_sup.clone()], &Value::Array(with_judge_down), None).len(),
+        16
+    );
+
+    // 4h window backstop, host_fault_streak 10-cycle cap, and missing fired_at_ms fail-open.
+    let backstop_alerts = json!([
+        op_alert_fixture(
+            "age_under",
+            "controller_behind",
+            "mission #1",
+            NOW - SUPERVISOR_ESCALATION_WINDOW_MS + 1,
+            &json!({})
+        ),
+        op_alert_fixture(
+            "age_exact",
+            "controller_behind",
+            "mission #2",
+            NOW - SUPERVISOR_ESCALATION_WINDOW_MS,
+            &json!({})
+        ),
+        op_alert_fixture(
+            "streak_under",
+            "host_fault_streak",
+            "mission #3",
+            NOW - 1_000,
+            &json!({"count": SUPERVISOR_HOST_FAULT_STREAK_CAP - 1})
+        ),
+        op_alert_fixture(
+            "streak_cap",
+            "host_fault_streak",
+            "mission #4",
+            NOW - 1_000,
+            &json!({"count": SUPERVISOR_HOST_FAULT_STREAK_CAP})
+        ),
+        op_alert_fixture(
+            "streak_absent",
+            "host_fault_streak",
+            "mission #5",
+            NOW - 1_000,
+            &json!({})
+        ),
+        json!({"key": "no_fired_at", "kind": "controller_behind", "subject": "mission #6", "state": "open", "text": "missing ts", "evidence": {}}),
+    ]);
+    assert_eq!(
+        action_keys(&[healthy_sup], &backstop_alerts, None),
+        ["alert:age_exact", "alert:streak_cap", "alert:no_fired_at"]
+    );
+}
