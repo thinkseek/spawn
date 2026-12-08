@@ -180,6 +180,8 @@ mod labels;
 mod prov;
 mod pwa;
 mod reload;
+mod side_chat;
+mod small_model;
 mod storage;
 mod stream;
 mod transport;
@@ -3215,6 +3217,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/sessions/<id>/key"),
     ("POST", "/api/sessions/<id>/restart"),
     ("POST", "/api/sessions/<id>/reassign"),
+    ("POST", "/api/sessions/<id>/side-chat"),
     ("POST", "/api/missions/<id>/resume"),
     ("POST", "/api/master/message"),
     ("POST", "/api/approvals/<session_id>/act"),
@@ -3572,6 +3575,11 @@ fn handle_api_request(
         "/api/sessions/<id>/reassign" => {
             return guarded
                 .handle(|request| moved(request, id, "reassign", &access, shared))
+                .map(|()| None);
+        }
+        "/api/sessions/<id>/side-chat" => {
+            return guarded
+                .handle(|request| side_chat::respond(request, id, &access, shared))
                 .map(|()| None);
         }
         "/api/master/message" => {
@@ -16762,7 +16770,7 @@ mod tests {
         );
         let gets = super::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
         let posts = super::ROUTES.iter().filter(|(m, _)| *m == "POST").count();
-        assert_eq!((gets, posts), (34, 9));
+        assert_eq!((gets, posts), (34, 10));
         assert!(
             doc.contains(&format!(
                 "serves {gets} GET route patterns and {posts} POST routes"

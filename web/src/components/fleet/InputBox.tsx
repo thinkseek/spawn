@@ -13,6 +13,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { postInput } from "../../api";
 import { fetchCommands } from "../../fleet";
 import { clockTime } from "../../format";
+import { COMPOSER_QUOTE_EVENT, takeComposerQuote } from "../../sideChat";
 import type { CommandState, Progress, Sent, Writable } from "../../input";
 import {
   keepsKey,
@@ -92,6 +93,24 @@ export function InputBox({
   }, [commands]);
   const area = useRef<HTMLTextAreaElement>(null);
   const id = useId();
+
+  // A Side Chat answer quoted for this session (sideChat.ts) joins the draft.
+  useEffect(() => {
+    const take = () => {
+      try {
+        const quote = takeComposerQuote(window.sessionStorage, sessionId);
+        if (quote !== null) setText((current) => `${current}${quote}`);
+      } catch {
+        // No sessionStorage: nothing was quoted.
+      }
+    };
+    take();
+    const onQuote = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === sessionId) take();
+    };
+    window.addEventListener(COMPOSER_QUOTE_EVENT, onQuote);
+    return () => window.removeEventListener(COMPOSER_QUOTE_EVENT, onQuote);
+  }, [sessionId]);
 
   useLayoutEffect(() => {
     const element = area.current;

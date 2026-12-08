@@ -8,9 +8,11 @@ import {
   FileSearch,
   GitCommitHorizontal,
   Info,
+  MessageCircleQuestion,
   MessageSquare,
   Play,
   Repeat,
+  Search,
   Terminal,
   Wrench,
 } from "lucide-react";
@@ -32,7 +34,11 @@ import {
   type StreamStepKind,
   type StreamTurn,
 } from "../../sessionStream";
+import { SIDE_CHAT_CLOSED, sideChatContext, sideChatStep, type SideChatAction } from "../../sideChat";
+import { TOOL_NOISE_MODES, noiseRows, type ToolNoiseMode, type ToolNoiseModeKind } from "../../timelineNoise";
 import type { KnownCommand, KnownExecution } from "../../trace";
+import { useStoredChoice } from "../ViewToggle";
+import { SideChatPanel } from "./SideChatPanel";
 import { EmptyState, FOCUS_RING_INSET, cx, tr, useLocale, type Locale } from "../ui";
 import { useNowWhile } from "../timeaxis/useTimeWindow";
 
@@ -273,9 +279,18 @@ function StepRow({
   );
 }
 
+/** The stream's noise filter as the turns read it (timelineNoise.ts). */
+interface NoiseView {
+  mode: ToolNoiseMode;
+  query: string;
+  revealed: ReadonlySet<string>;
+}
+
 function TurnSection({
   turn,
   filter,
+  noise,
+  onReveal,
   locale,
   expandedSteps,
   onToggleStep,
@@ -284,6 +299,8 @@ function TurnSection({
 }: {
   turn: StreamTurn;
   filter: StreamFilter;
+  noise: NoiseView;
+  onReveal: (ids: readonly string[]) => void;
   locale: Locale;
   expandedSteps: ReadonlySet<string>;
   onToggleStep: (id: string) => void;
@@ -291,7 +308,10 @@ function TurnSection({
   showAllSteps: boolean;
   onToggleShowAll: (turnId: string) => void;
 }) {
-  const visible = useMemo(() => filterStreamSteps(turn.steps, filter), [turn.steps, filter]);
+  const visible = useMemo(
+    () => noiseRows(filterStreamSteps(turn.steps, filter), noise.mode, noise.query, noise.revealed),
+    [turn.steps, filter, noise],
+  );
   const stepWindow = useMemo(
     () => boundStepWindow(visible, STEP_WINDOW_DEFAULT, showAllSteps),
     [visible, showAllSteps],
@@ -375,15 +395,31 @@ function TurnSection({
       ) : (
         <>
           <ol>
-            {stepWindow.shown.map((step) => (
-              <StepRow
-                key={step.id}
-                step={step}
-                locale={locale}
-                expanded={expandedSteps.has(step.id)}
-                onToggle={() => onToggleStep(step.id)}
-              />
-            ))}
+            {stepWindow.shown.map((row) =>
+              row.kind === "step" ? (
+                <StepRow
+                  key={row.step.id}
+                  step={row.step}
+                  locale={locale}
+                  expanded={expandedSteps.has(row.step.id)}
+                  onToggle={() => onToggleStep(row.step.id)}
+                />
+              ) : (
+                <li key={row.id} className="border-b border-surface-border/70 last:border-b-0">
+                  <button
+                    type="button"
+                    data-testid="noise-fold"
+                    onClick={() => onReveal(row.ids)}
+                    className={cx(
+                      "w-full px-3 py-1 text-left text-micro text-faint-foreground hover:bg-surface-hover sm:px-4",
+                      FOCUS_RING_INSET,
+                    )}
+                  >
+                    {tr(locale, `已折叠 ${row.ids.length} 个成功的工具步骤`, `${row.ids.length} successful tool steps folded`)}
+                  </button>
+                </li>
+              ),
+            )}
           </ol>
           {hasMore && (
             <div className="border-t border-surface-border/70 bg-inset/25 px-3 py-1.5 text-center sm:px-4">
@@ -426,8 +462,8 @@ const TURN_PROMPT_ESTIMATE = 48;
 const STEP_ROW_ESTIMATE = 58;
 const TURN_EMPTY_ESTIMATE = 44;
 
-function estimateTurnHeight(turn: StreamTurn, filter: StreamFilter, showAllSteps: boolean): number {
-  const visible = filterStreamSteps(turn.steps, filter);
+function estimateTurnHeight(turn: StreamTurn, filter: StreamFilter, noise: NoiseView, showAllSteps: boolean): number {
+  const visible = noiseRows(filterStreamSteps(turn.steps, filter), noise.mode, noise.query, noise.revealed);
   const shown = boundStepWindow(visible, STEP_WINDOW_DEFAULT, showAllSteps).shown;
   let height = TURN_HEADER_ESTIMATE;
   if (turn.prompt) height += TURN_PROMPT_ESTIMATE;
@@ -444,6 +480,8 @@ function TurnCardSlot({
   turn,
   top,
   filter,
+  noise,
+  onReveal,
   locale,
   expandedSteps,
   onToggleStep,
@@ -454,6 +492,8 @@ function TurnCardSlot({
   turn: StreamTurn;
   top: number;
   filter: StreamFilter;
+  noise: NoiseView;
+  onReveal: (ids: readonly string[]) => void;
   locale: Locale;
   expandedSteps: ReadonlySet<string>;
   onToggleStep: (id: string) => void;
@@ -478,6 +518,8 @@ function TurnCardSlot({
       <TurnSection
         turn={turn}
         filter={filter}
+        noise={noise}
+        onReveal={onReveal}
         locale={locale}
         expandedSteps={expandedSteps}
         onToggleStep={onToggleStep}
@@ -494,12 +536,14 @@ function TurnCardSlot({
  * durations, category badges, slow/loop flags, and expandable raw details.
  */
 export function SessionStreamView({
+  sessionId,
   events,
   executions,
   commands,
   to = null,
   header,
 }: {
+  sessionId: string;
   events: TimelineEvent[];
   executions: readonly KnownExecution[];
   commands: ReadonlyMap<string, KnownCommand>;
@@ -508,6 +552,17 @@ export function SessionStreamView({
 }) {
   const { locale } = useLocale();
   const [filter, setFilter] = useState<StreamFilter>("all");
+  // The noise mode is kept per device; the search and revealed folds are
+  // this view's own, so clearing the search restores the mode's view.
+  const [noiseKind, setNoiseKind] = useStoredChoice<ToolNoiseModeKind>("spawn.timeline.noise", TOOL_NOISE_MODES, "show_all");
+  const [query, setQuery] = useState("");
+  const [revealed, setRevealed] = useState<ReadonlySet<string>>(() => new Set());
+  const noise = useMemo<NoiseView>(() => ({ mode: { kind: noiseKind }, query, revealed }), [noiseKind, query, revealed]);
+  const reveal = useCallback((ids: readonly string[]) => {
+    setRevealed((current) => new Set([...current, ...ids]));
+  }, []);
+  const [sideChat, setSideChat] = useState(SIDE_CHAT_CLOSED);
+  const sideChatDo = useCallback((action: SideChatAction) => setSideChat((s) => sideChatStep(s, action)), []);
   const hasRunning = executions.some((e) => e.ended_at_ms === null);
   const now = useNowWhile(hasRunning);
 
@@ -566,10 +621,10 @@ export function SessionStreamView({
       model.turns.map((turn, index) => {
         const cardHeight =
           cardHeights.get(turn.id) ??
-          estimateTurnHeight(turn, filter, showAllTurns.has(turn.id));
+          estimateTurnHeight(turn, filter, noise, showAllTurns.has(turn.id));
         return cardHeight + (index < model.turns.length - 1 ? TURN_GAP_PX : 0);
       }),
-    [model.turns, cardHeights, filter, showAllTurns],
+    [model.turns, cardHeights, filter, noise, showAllTurns],
   );
   const layout = useMemo(() => VirtualLayout.variable(turnHeights), [turnHeights]);
 
@@ -610,6 +665,62 @@ export function SessionStreamView({
             </button>
           ))}
         </div>
+        <div
+          role="group"
+          aria-label={tr(locale, "工具降噪", "Tool noise")}
+          className="flex items-center gap-1"
+        >
+          {TOOL_NOISE_MODES.map((id) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                setNoiseKind(id);
+                setRevealed(new Set());
+              }}
+              aria-pressed={noiseKind === id}
+              title={noiseTitle(id, locale)}
+              className={cx(
+                "rounded-chip px-2 py-0.5 text-micro font-medium transition-colors",
+                FOCUS_RING_INSET,
+                noiseKind === id
+                  ? "bg-surface-selected text-foreground shadow-hairline"
+                  : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+              )}
+            >
+              {noiseLabel(id, locale)}
+            </button>
+          ))}
+        </div>
+        <label className="flex h-6 items-center gap-1 rounded border border-surface-border px-1.5 text-muted-foreground">
+          <Search size={12} aria-hidden="true" />
+          <input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            aria-label={tr(locale, "查找步骤（展开被隐藏的匹配项）", "Find steps (shows hidden matches)")}
+            placeholder={tr(locale, "查找", "Find")}
+            className="w-24 bg-transparent text-micro text-foreground outline-none placeholder:text-faint-foreground"
+          />
+        </label>
+        <button
+          type="button"
+          // Keep the page's text selection: it seeds the side question.
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => {
+            const selected = window.getSelection()?.toString().trim() ?? "";
+            sideChatDo({ kind: "open", quotedExcerpt: selected === "" ? null : selected });
+          }}
+          aria-pressed={sideChat.kind !== "discarded"}
+          title={tr(locale, "选中文字后点击即可就选中内容提问", "Select text first to ask about it")}
+          className={cx(
+            "inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro font-medium text-info hover:bg-surface-hover",
+            FOCUS_RING_INSET,
+          )}
+        >
+          <MessageCircleQuestion size={12} aria-hidden="true" />
+          {tr(locale, "侧聊", "Side chat")}
+        </button>
       </div>
 
       {/* One line of counts for the whole session. */}
@@ -653,6 +764,7 @@ export function SessionStreamView({
         )}
       </div>
 
+      <div className="relative flex min-h-0 flex-1">
       <VirtualViewport
         layout={layout}
         scrollRef={scrollRef}
@@ -674,6 +786,8 @@ export function SessionStreamView({
               turn={turn}
               top={layout.offsetAt(index)}
               filter={filter}
+              noise={noise}
+              onReveal={reveal}
               locale={locale}
               expandedSteps={expandedSteps}
               onToggleStep={toggleStep}
@@ -684,6 +798,42 @@ export function SessionStreamView({
           );
         }}
       />
+      {sideChat.kind !== "discarded" && (
+        <SideChatPanel
+          sessionId={sessionId}
+          state={sideChat}
+          context={() => sideChatContext(model.turns)}
+          onAnswered={(turn) => sideChatDo({ kind: "answered", turn })}
+          onClose={() => sideChatDo({ kind: "close" })}
+        />
+      )}
+      </div>
     </div>
   );
+}
+
+function noiseLabel(kind: ToolNoiseModeKind, locale: Locale): string {
+  switch (kind) {
+    case "show_all":
+      return tr(locale, "全部显示", "Show all");
+    case "hide_successful":
+      return tr(locale, "隐藏成功", "Hide successful");
+    case "hide_all":
+      return tr(locale, "隐藏工具", "Hide tools");
+    case "zen":
+      return tr(locale, "禅模式", "Zen");
+  }
+}
+
+function noiseTitle(kind: ToolNoiseModeKind, locale: Locale): string {
+  switch (kind) {
+    case "show_all":
+      return tr(locale, "显示全部工具调用", "Every tool call");
+    case "hide_successful":
+      return tr(locale, "成功的工具调用折叠；运行中、失败、审批与升级始终显示", "Fold successful tool calls; running, failed, approvals and escalations stay");
+    case "hide_all":
+      return tr(locale, "隐藏工具过程，保留思考、状态与异常", "Hide tool steps; keep thinking, status and failures");
+    case "zen":
+      return tr(locale, "仅保留指令、答复与需要人工的异常", "Only instructions, answers and what needs a person");
+  }
 }

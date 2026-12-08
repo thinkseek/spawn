@@ -180,6 +180,7 @@ export function Timeline({
   );
   return mode === "stream" ? (
     <SessionStreamView
+      sessionId={sessionId}
       events={events}
       executions={executions}
       commands={commands}
