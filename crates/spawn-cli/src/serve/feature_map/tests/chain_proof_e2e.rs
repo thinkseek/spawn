@@ -412,6 +412,7 @@ fn single_truth_refuses_dummy_sigs_and_detects_live_drift() {
         }],
         mission_baseline: None,
         verification_error: None,
+        ..SingleTruthContext::default()
     };
     let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
     assert_eq!(rows[3]["single_truth"], json!({"kind": "undefined"}));
@@ -811,4 +812,597 @@ fn proof_cache_bounds_capacity_at_proof_cache_cap() {
         len <= PROOF_CACHE_CAP,
         "cache len {len} > {PROOF_CACHE_CAP}"
     );
+}
+
+fn put_src_tree(cas: &spawn_host::CasMerkleStore, files: &[(&[u8], &[u8])]) -> spawn_cas::Digest {
+    use spawn_cas::{Tree, TreeEntry, TreeEntryKind};
+
+    let entries = files
+        .iter()
+        .map(|(name, body)| {
+            let (blob, size) = cas.put_bytes_blob(body).expect("put blob");
+            TreeEntry {
+                kind: TreeEntryKind::File,
+                name: (*name).to_vec(),
+                id: blob.as_bytes(),
+                size,
+            }
+        })
+        .collect();
+    let src_tree = cas
+        .put_tree_cached(&Tree::from_entries(entries).expect("src tree"))
+        .expect("put src tree");
+    let root = TreeEntry {
+        kind: TreeEntryKind::Dir,
+        name: b"src".to_vec(),
+        id: src_tree.as_bytes(),
+        size: 0,
+    };
+    cas.put_tree_cached(&Tree::from_entries(vec![root]).expect("root tree"))
+        .expect("put root tree")
+}
+
+fn record_warm_snap(
+    store: &PostgresStore,
+    source: &str,
+    label: &str,
+    hex: &str,
+    tree: &spawn_cas::Digest,
+    parents: &[&spawn_cas::Digest],
+) -> Sha256 {
+    let snap_id = Sha256::of(label.as_bytes());
+    let parent_strs: Vec<String> = parents.iter().copied().map(ToString::to_string).collect();
+    let oid = spawn_cas::GitOid::parse_hex(hex).expect("git oid");
+    store
+        .record_snapshot(
+            &snap_id.to_string(),
+            &oid.to_hex(),
+            &tree.to_string(),
+            &parent_strs,
+            source,
+            1_000,
+        )
+        .expect("record snapshot");
+    snap_id
+}
+
+struct WarmSplitFixture {
+    _dir: TempDir,
+    _schema: spawn_postgres::testing::TestSchema,
+    db_url: String,
+    store: PostgresStore,
+    cas_dir: PathBuf,
+    mission_id: i64,
+    parent_task: i64,
+    parent_digest: Sha256,
+    c1: i64,
+    c2: i64,
+    specs: Vec<super::super::model::Spec>,
+    trust: spawn_core::coord::TrustPolicy,
+}
+
+struct GateChildInput<'a> {
+    commits: (&'a str, &'a str, &'a str),
+    result_snap: Sha256,
+    touched_path: &'a str,
+    merkle: &'a [spawn_core::coord::MerkleFileChange],
+    result_merge: spawn_core::coord::ResultMerge,
+}
+
+fn seal_and_gate_split_child(
+    store: &PostgresStore,
+    child: &spawn_postgres::SplitChildRecorded,
+    input: GateChildInput<'_>,
+    gate_seed: &[u8; 32],
+    vd: Sha256,
+) {
+    use spawn_core::coord::{
+        AttestationKind, AttestationStatement, attestation_statement_bytes, merkle_changes_digest,
+    };
+    use spawn_postgres::evidence_record_digest;
+
+    let (hc, jb, rc) = input.commits;
+    store.task_delivered(child.task, 1).expect("deliver");
+    let handoff = HandoffPacket {
+        task: child.task,
+        contract: child.digest,
+        commit: CommitId::new(hc).expect("hc"),
+        outcome: Outcome::Done {},
+        summary: Text::new("done").expect("summary"),
+        facts: Vec::new(),
+        artifacts: Vec::new(),
+        touched: BTreeSet::from([RepoPath::new(input.touched_path).expect("path")]),
+        open: Vec::new(),
+    };
+    let hd = handoff.digest().expect("hd");
+    assert!(store.task_reported_handoff(&handoff).expect("report"));
+    let tc = store
+        .task_signing_context(child.task)
+        .expect("ctx")
+        .expect("ctx");
+    let mut gated = json!({
+        "type": "task.gated", "id": child.task, "verdict": "accepted", "revision": tc.revisions,
+        "handoff_digest": hd.to_string(), "handoff_commit": hc,
+        "base": jb, "candidate": rc,
+        "verifier": "gate-runner-wc", "verifier_digest": vd.to_string(), "log": "ok",
+    });
+    let ev_digest = evidence_record_digest("task.gated", &gated).expect("ev digest");
+    let stmt = AttestationStatement {
+        contract: child.digest,
+        handoff: hd,
+        producer: Text::new(&tc.producer).expect("p"),
+        result: BaseRef {
+            commit: CommitId::new(rc).expect("rc"),
+            snapshot: input.result_snap,
+        },
+        result_merge: input.result_merge,
+        acceptance: tc.held.contract.acceptance,
+        merkle_changes_digest: merkle_changes_digest(input.merkle),
+        signer: Text::new("gate-runner-wc").expect("signer"),
+        kind: AttestationKind::Gate {
+            verifier_digest: vd,
+            evidence_digest: ev_digest,
+        },
+    };
+    let sig = crate::coord_cli::test_ed25519_sign_b64u(
+        gate_seed,
+        &attestation_statement_bytes(&stmt).expect("stmt"),
+    );
+    gated["attestation_signature"] = json!(sig);
+    store.integrator_record(&gated).expect("record task.gated");
+}
+
+struct WarmSnaps {
+    m0: String,
+    m1: String,
+    h1: String,
+    m2: String,
+    s0: Sha256,
+    s1: Sha256,
+    handoff1: Sha256,
+    s2: Sha256,
+}
+
+fn seed_warm_snaps(
+    store: &PostgresStore,
+    cas: &spawn_host::CasMerkleStore,
+    source: &str,
+) -> WarmSnaps {
+    let (a_bytes, b_bytes, keep) = (
+        b"pub fn a() -> u32 { 1 }\n",
+        b"pub fn b() -> u32 { 2 }\n",
+        b"pub fn keep() {}\n",
+    );
+    let (m0, m1, h1, m2) = (
+        "1".repeat(40),
+        "2".repeat(40),
+        "3".repeat(40),
+        "4".repeat(40),
+    );
+    let t0 = put_src_tree(cas, &[(b"keep.rs", keep)]);
+    let t1 = put_src_tree(cas, &[(b"b.rs", b_bytes), (b"keep.rs", keep)]);
+    let th1 = put_src_tree(cas, &[(b"a.rs", a_bytes), (b"keep.rs", keep)]);
+    let t2 = put_src_tree(
+        cas,
+        &[(b"a.rs", a_bytes), (b"b.rs", b_bytes), (b"keep.rs", keep)],
+    );
+    let dig = |s: &str| spawn_cas::Digest::parse(&Sha256::of(s.as_bytes()).to_string()).expect("d");
+    let (s0_d, s1_d, handoff1_d) = (dig("wc-s0"), dig("wc-s1"), dig("wc-sh1"));
+    WarmSnaps {
+        s0: record_warm_snap(store, source, "wc-s0", &m0, &t0, &[]),
+        s1: record_warm_snap(store, source, "wc-s1", &m1, &t1, &[&s0_d]),
+        handoff1: record_warm_snap(store, source, "wc-sh1", &h1, &th1, &[&s0_d]),
+        s2: record_warm_snap(store, source, "wc-s2", &m2, &t2, &[&s1_d, &handoff1_d]),
+        m0,
+        m1,
+        h1,
+        m2,
+    }
+}
+
+struct WarmTrust<'a> {
+    policy: &'a spawn_core::coord::TrustPolicy,
+    gate_seed: &'a [u8; 32],
+    vd: Sha256,
+}
+
+fn create_warm_split(
+    store: &PostgresStore,
+    source: &str,
+    mission_id: i64,
+    snaps: &WarmSnaps,
+) -> (i64, Sha256, TaskContract, spawn_postgres::TaskSplitRecorded) {
+    use spawn_postgres::SplitChildSpec;
+
+    let acc = NonEmpty::new(vec![Acceptance::Check {
+        name: Text::new("tests").expect("ok"),
+    }])
+    .expect("acc");
+    let parent_task = store
+        .task_assign(mission_id, "ephemeral", "parent", "parent", "default")
+        .expect("assign parent");
+    let parent_contract = TaskContract {
+        task: parent_task,
+        revision: 1,
+        mission: mission_id,
+        source: Text::new(source).expect("src"),
+        base: BaseRef {
+            commit: CommitId::new(&snaps.m0).expect("m0"),
+            snapshot: snaps.s0,
+        },
+        goal: Text::new("split parent").expect("goal"),
+        non_goals: Vec::new(),
+        leases: BTreeSet::from([FileLockLease {
+            path: LeasePath::Dir(RepoPath::new("src").expect("dir")),
+            mode: LeaseMode::Exclusive,
+        }]),
+        invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
+        acceptance: acc.clone(),
+        context: ContextRef {
+            bundle: Sha256::of(b"wc-bundle"),
+            through_event: 1,
+        },
+        split_from: None,
+    };
+    store
+        .task_contract(&parent_contract)
+        .expect("record parent");
+    let parent_digest = parent_contract.digest().expect("parent digest");
+
+    let mk_child = |name: &str, file: &str| SplitChildSpec {
+        worker: name.to_string(),
+        brief: format!("deliver {file}"),
+        model: "default".to_string(),
+        goal: Text::new(format!("deliver {file}")).expect("goal"),
+        non_goals: Vec::new(),
+        leases: BTreeSet::from([FileLockLease {
+            path: LeasePath::File(RepoPath::new(file).expect("file")),
+            mode: LeaseMode::Exclusive,
+        }]),
+        invariants: parent_contract.invariants.clone(),
+        acceptance: acc.clone(),
+        context: parent_contract.context.clone(),
+        budget: 50,
+    };
+    let split = store
+        .task_split_contracted(
+            parent_task,
+            100,
+            &[mk_child("wc-1", "src/a.rs"), mk_child("wc-2", "src/b.rs")],
+        )
+        .expect("split parent");
+    (parent_task, parent_digest, parent_contract, split)
+}
+
+fn gate_land_and_persist_warm_children(
+    store: &PostgresStore,
+    cas_dir: &std::path::Path,
+    snaps: &WarmSnaps,
+    parent_contract: TaskContract,
+    split: spawn_postgres::TaskSplitRecorded,
+    trust: &WarmTrust<'_>,
+) -> (i64, i64) {
+    use spawn_core::coord::{MerkleFileChange, ResultMerge};
+
+    let (c1, c2) = (&split.children[0], &split.children[1]);
+    let chg = |p: &str, bytes: &[u8]| {
+        vec![MerkleFileChange::Added {
+            path: RepoPath::new(p).expect("p"),
+            result_blob: Sha256::of(bytes),
+        }]
+    };
+    let merged = ResultMerge::Merged(spawn_core::coord::MergeCandidateBinding {
+        base_snapshot: snaps.s0,
+        judged_base: BaseRef {
+            commit: CommitId::new(&snaps.m1).expect("m1"),
+            snapshot: snaps.s1,
+        },
+        handoff_commit: CommitId::new(&snaps.h1).expect("h1"),
+        handoff_snapshot: snaps.handoff1,
+        result_parents: NonEmpty::new(vec![snaps.s1, snaps.handoff1]).expect("parents"),
+    });
+    seal_and_gate_split_child(
+        store,
+        c2,
+        GateChildInput {
+            commits: (&snaps.m1, &snaps.m0, &snaps.m1),
+            result_snap: snaps.s1,
+            touched_path: "src/b.rs",
+            merkle: &chg("src/b.rs", b"pub fn b() -> u32 { 2 }\n"),
+            result_merge: ResultMerge::Direct {},
+        },
+        trust.gate_seed,
+        trust.vd,
+    );
+    seal_and_gate_split_child(
+        store,
+        c1,
+        GateChildInput {
+            commits: (&snaps.h1, &snaps.m1, &snaps.m2),
+            result_snap: snaps.s2,
+            touched_path: "src/a.rs",
+            merkle: &chg("src/a.rs", b"pub fn a() -> u32 { 1 }\n"),
+            result_merge: merged,
+        },
+        trust.gate_seed,
+        trust.vd,
+    );
+    store
+        .integrator_record(
+            &json!({"type": "task.landed", "id": c2.task, "from": snaps.m0, "to": snaps.m1}),
+        )
+        .expect("land c2");
+    store
+        .integrator_record(
+            &json!({"type": "task.landed", "id": c1.task, "from": snaps.m1, "to": snaps.m2}),
+        )
+        .expect("land c1");
+
+    let (b_c2, r_c2) = crate::coord_cli::verify_task_chain_classified(
+        store,
+        Some(cas_dir),
+        c2.task,
+        Some(&snaps.m1),
+        trust.policy,
+    )
+    .expect("verify c2");
+    crate::coord_cli::persist_verified_chain_bundle(store, c2.task, &b_c2, &r_c2)
+        .expect("persist c2");
+    let (full_b, _) = crate::coord_cli::verify_mission_chain_classified(
+        store,
+        Some(cas_dir),
+        &[c2.task, c1.task],
+        trust.policy,
+    )
+    .expect("verify full 2-link");
+    let (c1_task, c2_task) = (c1.task, c2.task);
+    let mut c1_bundle = b_c2;
+    c1_bundle.anchor = c1.contract.base.clone();
+    c1_bundle.links = NonEmpty::new(vec![full_b.links[1].clone()]).expect("c1 link");
+    c1_bundle.parent_contracts = vec![parent_contract, c2.contract.clone()];
+    c1_bundle.splits = vec![split.split_edge];
+    store
+        .save_chain_bundle(
+            c1_task,
+            &Sha256::of(b"wc-c1-persisted").to_string(),
+            &serde_json::to_value(&c1_bundle).expect("c1 json"),
+        )
+        .expect("persist c1");
+    (c1_task, c2_task)
+}
+
+fn setup_warm_split_fixture() -> WarmSplitFixture {
+    use spawn_core::coord::TrustPolicy;
+    use spawn_host::CasMerkleStore;
+    use spawn_postgres::testing::TestSchema;
+
+    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
+        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database");
+    let schema = TestSchema::new("feature_map_warm_cache");
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let db_url = format!("{url}{sep}options=-csearch_path%3D{}", schema.name());
+    let store = PostgresStore::connect_in_schema_with_options(
+        &url,
+        &schema,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("connect schema");
+    let dir = TempDir::new("warm-cache");
+    let cas_dir = dir.0.join("cas");
+    let cas = CasMerkleStore::open(&cas_dir).expect("open cas");
+    let source = "/tmp/spawn-warm-cache-repo";
+    let mission_id = store
+        .mission_add("Warm Cache Split Mission", &json!([source]), "human")
+        .expect("mission_add");
+    let backlog = dir.0.join("backlog");
+    fs::create_dir_all(&backlog).expect("backlog");
+    store
+        .mission_configure(
+            mission_id,
+            Some("/bin/true"),
+            "gate",
+            None,
+            Some(&json!({"backlog": backlog.display().to_string(), "resident": "rsi"})),
+        )
+        .expect("mission_configure");
+
+    let gate_seed = [33u8; 32];
+    let vd = Sha256::of(b"gate-bin-warm-cache");
+    let mut trust = TrustPolicy::default();
+    trust.insert_gate_key(
+        "gate-runner-wc",
+        crate::coord_cli::test_ed25519_public_key(&gate_seed),
+    );
+    trust.insert_gate_verifier_digest("gate-runner-wc", vd);
+
+    let snaps = seed_warm_snaps(&store, &cas, source);
+    let (parent_task, parent_digest, parent_contract, split) =
+        create_warm_split(&store, source, mission_id, &snaps);
+    let warm_trust = WarmTrust {
+        policy: &trust,
+        gate_seed: &gate_seed,
+        vd,
+    };
+    let (c1, c2) = gate_land_and_persist_warm_children(
+        &store,
+        &cas_dir,
+        &snaps,
+        parent_contract,
+        split,
+        &warm_trust,
+    );
+    WarmSplitFixture {
+        _dir: dir,
+        _schema: schema,
+        db_url,
+        store,
+        cas_dir,
+        mission_id,
+        parent_task,
+        parent_digest,
+        c1,
+        c2,
+        specs: vec![
+            test_spec("leaf-a", "capability", None, Some("src/a.rs"), &[], true),
+            test_spec("leaf-b", "capability", None, Some("src/b.rs"), &[], true),
+        ],
+        trust,
+    }
+}
+
+fn eval_truth_kinds(
+    fix: &WarmSplitFixture,
+    mission: &Value,
+    cas_dir: Option<&std::path::Path>,
+) -> (super::super::chain_proof::SingleTruthContext, Vec<String>) {
+    use super::super::chain_proof::{attach_single_truth, verify_mission_tasks_crypto};
+    let ctx = verify_mission_tasks_crypto(&fix.store, mission, cas_dir, Some(&fix.trust), None);
+    let mut rows = vec![json!({"id": "leaf-a"}), json!({"id": "leaf-b"})];
+    attach_single_truth(&fix.specs, None, &ctx, &mut rows);
+    let kinds = rows
+        .iter()
+        .map(|r| {
+            r["single_truth"]["kind"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    (ctx, kinds)
+}
+
+fn assert_split_row_invalidation(fix: &WarmSplitFixture, mission: &Value) {
+    let mut adm = postgres::Client::connect(&fix.db_url, postgres::NoTls).expect("admin client");
+    let pd = fix.parent_digest.to_string();
+    let saved_split = adm
+        .query_one(
+            "select parent_task, mission, parent_depth, parent_budget, children, child_budgets, split_edge, at_ms from coord_splits where parent_contract = $1",
+            &[&pd],
+        )
+        .expect("read coord_splits");
+    let (p_task, p_mission, p_depth, p_budget): (i64, i64, i32, i64) = (
+        saved_split.get(0),
+        saved_split.get(1),
+        saved_split.get(2),
+        saved_split.get(3),
+    );
+    let children_col: Vec<String> = saved_split.get(4);
+    let child_budgets_col: Vec<i64> = saved_split.get(5);
+    let split_edge_col: Value = saved_split.get(6);
+    let at_ms: i64 = saved_split.get(7);
+
+    adm.execute(
+        "delete from coord_splits where parent_contract = $1",
+        &[&pd],
+    )
+    .expect("delete coord_splits");
+    for cas in [Some(fix.cas_dir.as_path()), None] {
+        let (ctx_del, kinds_del) = eval_truth_kinds(fix, mission, cas);
+        assert_eq!(kinds_del, vec!["unproven", "unproven"]);
+        assert!(ctx_del.verified_tasks.is_empty());
+        assert_eq!(ctx_del.unverified_landed_tasks.len(), 2);
+    }
+
+    let mut bad_edge = split_edge_col.clone();
+    bad_edge["child_budgets"] = json!([49, 51]);
+    let bad_budgets = vec![49_i64, 51_i64];
+    adm.execute(
+        "insert into coord_splits (parent_contract, parent_task, mission, parent_depth, parent_budget, children, child_budgets, split_edge, at_ms) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        &[&pd, &p_task, &p_mission, &p_depth, &p_budget, &children_col, &bad_budgets, &bad_edge, &at_ms],
+    )
+    .expect("insert tampered coord_splits");
+    for cas in [Some(fix.cas_dir.as_path()), None] {
+        let (ctx_bad, kinds_bad) = eval_truth_kinds(fix, mission, cas);
+        assert_eq!(kinds_bad, vec!["unproven", "unproven"]);
+        assert!(ctx_bad.verified_tasks.is_empty());
+    }
+
+    adm.execute(
+        "update coord_splits set child_budgets = $2, split_edge = $3 where parent_contract = $1",
+        &[&pd, &child_budgets_col, &split_edge_col],
+    )
+    .expect("restore coord_splits");
+    for cas in [Some(fix.cas_dir.as_path()), None] {
+        assert_eq!(
+            eval_truth_kinds(fix, mission, cas).1,
+            vec!["verified", "verified"]
+        );
+    }
+}
+
+#[test]
+fn warm_proof_cache_invalidates_on_pg_bundle_and_split_tampering() {
+    let fix = setup_warm_split_fixture();
+    let missions = fix.store.objective_missions().expect("objective_missions");
+    let mission = missions
+        .as_array()
+        .expect("missions")
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(fix.mission_id))
+        .expect("mission present")
+        .clone();
+    let seq_for = |id: i64| -> i64 {
+        mission["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .find(|t| t["id"].as_i64() == Some(id))
+            .and_then(|t| t["landed_seq"].as_i64())
+            .expect("landed_seq")
+    };
+    assert!(fix.c1 < fix.c2);
+    assert!(
+        seq_for(fix.c2) < seq_for(fix.c1),
+        "c2 landed first so landed_seq must order c2 before c1"
+    );
+
+    let (ctx_thin1, kinds_thin1) = eval_truth_kinds(&fix, &mission, None);
+    let (ctx_thin2, kinds_thin2) = eval_truth_kinds(&fix, &mission, None);
+    assert_eq!(kinds_thin1, vec!["verified", "verified"]);
+    assert_eq!(kinds_thin2, vec!["verified", "verified"]);
+    assert_eq!(ctx_thin2.verified_tasks.len(), 2);
+    assert!(
+        !ctx_thin1
+            .rejected_tasks
+            .iter()
+            .any(|r| r.task_id == fix.parent_task),
+        "cancelled split parent must never appear in rejected_tasks"
+    );
+
+    let (c1_dig, c1_orig) = fix
+        .store
+        .get_chain_bundle(fix.c1)
+        .expect("get c1 bundle")
+        .expect("c1 bundle present");
+    let mut c1_tampered = c1_orig.clone();
+    c1_tampered["links"][0]["attestation"]["signature"] = json!("A".repeat(86));
+    fix.store
+        .save_chain_bundle(fix.c1, &c1_dig, &c1_tampered)
+        .expect("tamper c1 bundle");
+    let (ctx_tamp, kinds_tamp) = eval_truth_kinds(&fix, &mission, None);
+    assert_eq!(kinds_tamp, vec!["unproven", "verified"]);
+    assert!(
+        ctx_tamp
+            .unverified_landed_tasks
+            .iter()
+            .any(|t| t.task_id == fix.c1),
+        "tampered c1 must remain in unverified_landed_tasks"
+    );
+    fix.store
+        .save_chain_bundle(fix.c1, &c1_dig, &c1_orig)
+        .expect("restore c1 bundle");
+    assert_eq!(
+        eval_truth_kinds(&fix, &mission, None).1,
+        vec!["verified", "verified"]
+    );
+
+    assert_eq!(
+        eval_truth_kinds(&fix, &mission, Some(&fix.cas_dir)).1,
+        vec!["verified", "verified"]
+    );
+    assert_eq!(
+        eval_truth_kinds(&fix, &mission, Some(&fix.cas_dir)).1,
+        vec!["verified", "verified"]
+    );
+    assert_split_row_invalidation(&fix, &mission);
 }

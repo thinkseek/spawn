@@ -36,7 +36,6 @@ use serde_json::json;
 use spawn_core::coord::Invariant;
 
 pub(crate) use contracted::assign_contracted;
-#[allow(unused_imports)]
 pub(crate) use export_chain::{
     TaskChainVerifyError, configured_trust_policy, persist_verified_chain_bundle,
     verify_mission_chain_classified, verify_task_chain, verify_task_chain_classified,
