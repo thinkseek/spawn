@@ -994,7 +994,24 @@ verdict() {
     gate_times
     stage_emit gate "$1" "$(($(stage_now) - gate_started))" total
     gate_ensure_bin
-    emit_rc=0
+    if [ "$1" = accepted ] && [ -s "$work/list-verified-tests" ]; then
+        LC_ALL=C sort -u "$work/list-verified-tests" |
+            awk '
+                /^[A-Za-z0-9_:-]+$/ {
+                    line = (n == 0) ? ("VERIFIED_TESTS " $0) : (line " " $0)
+                    n++
+                    if (n == 40) {
+                        print line
+                        n = 0
+                    }
+                }
+                END {
+                    if (n > 0) {
+                        print line
+                    }
+                }
+            '
+    fi
     "$SPAWN_GATE_BIN" emit-verdict "$1" \
         --base "$base_commit" \
         --candidate "$candidate_commit" \
@@ -1006,37 +1023,8 @@ verdict() {
         --validator-defects-file "$work/list-validator-defects" \
         --quarantined-file "$work/list-quarantined" \
         --main-red-file "$work/list-red-scenarios" \
-        --base-check "${base_check_passed-}" || emit_rc=$?
-    if [ "$emit_rc" -eq 0 ] && [ "$1" = accepted ] && [ -n "${SPAWN_GATE_VERDICT-}" ] &&
-        [ -f "$SPAWN_GATE_VERDICT" ] && [ -s "$work/list-verified-tests" ]; then
-        LC_ALL=C sort -u "$work/list-verified-tests" >"$work/list-verified-tests.sorted"
-        if [ -s "$work/list-verified-tests.sorted" ] &&
-            awk '
-                NR == FNR {
-                    if ($0 ~ /^[A-Za-z0-9_:-]+$/) {
-                        arr = arr (arr ? "," : "") "\"" $0 "\""
-                    }
-                    next
-                }
-                {
-                    if (arr != "" && sub(/}[[:space:]]*$/, "")) {
-                        if ($0 ~ /^\{[[:space:]]*$/) {
-                            print $0 "\"verified_tests\":[" arr "]}"
-                        } else {
-                            print $0 ",\"verified_tests\":[" arr "]}"
-                        }
-                    } else {
-                        print $0
-                    }
-                }
-            ' "$work/list-verified-tests.sorted" "$SPAWN_GATE_VERDICT" >"$SPAWN_GATE_VERDICT.new" &&
-            [ -s "$SPAWN_GATE_VERDICT.new" ]; then
-            mv -f "$SPAWN_GATE_VERDICT.new" "$SPAWN_GATE_VERDICT"
-        else
-            rm -f "$SPAWN_GATE_VERDICT.new"
-        fi
-    fi
-    exit "$emit_rc"
+        --base-check "${base_check_passed-}"
+    exit $?
 }
 
 # host_fault <scenario> <on> <runs> <reason> [<evidence> [<tree>]]: no verdict on the candidate,

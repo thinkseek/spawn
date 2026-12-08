@@ -5985,4 +5985,71 @@ base_fail_out=$(judge "$good" "" "$base_fail_scen")
 expect "trusted base build non-127 failure rejects as base does not build" \
     "$base_fail_out" 'exit=0 {"verdict":"rejected","reason":"base does not build"}'
 
+# Verified test names travel on gate stdout as grouped 40-per-line
+# VERIFIED_TESTS lines before the compact verdict JSON line rather than
+# splicing thousands of names into $SPAWN_GATE_VERDICT (64 KiB MaxVerdict cap).
+vt_scen=$work/scen-verified-tests-size
+mkdir -p "$vt_scen"
+printf 'judge/\n' >"$vt_scen/protected"
+printf '#!/bin/sh\nexit 0\n' >"$vt_scen/build"
+printf '#!/bin/sh\nexit 0\n' >"$vt_scen/097.sh"
+cat >"$vt_scen/check-many-tests.sh" <<'VT_SCEN_EOF'
+#!/bin/sh
+set -eu
+i=2999
+while [ "$i" -ge 0 ]; do
+    printf 'VERIFIED_TESTS crate_pkg::mod_0::test_%04d\n' "$i"
+    i=$((i - 1))
+done
+printf 'VERIFIED_TESTS bad/slash crate_pkg::mod_0::test_0000\n'
+VT_SCEN_EOF
+chmod +x "$vt_scen/build" "$vt_scen/097.sh" "$vt_scen/check-many-tests.sh"
+vt_out=$(judge "$good" "" "$vt_scen")
+expect "3,000 verified tests still produce an accepted verdict" "$vt_out" 'exit=0 {"verdict":"accepted"}'
+refuse "SPAWN_GATE_VERDICT does not splice verified_tests" "$(cat "$integrator/verdict")" '"verified_tests"'
+expect "stdout ends with the compact verdict JSON line" \
+    "$(tail -n 1 "$work/gate.out")" "$(cat "$integrator/verdict")"
+vt_verify=$(python3 - "$integrator/verdict" "$work/gate.out" <<'VT_ASSERT_EOF'
+import json, sys
+
+verdict_path, gate_out_path = sys.argv[1:3]
+with open(verdict_path, "rb") as fh:
+    raw_verdict = fh.read()
+if len(raw_verdict) >= 4096:
+    raise SystemExit(f"verdict file too large: {len(raw_verdict)} bytes")
+verdict_obj = json.loads(raw_verdict.decode("utf-8"))
+if "verified_tests" in verdict_obj:
+    raise SystemExit(f"unexpected verified_tests key in verdict file: {verdict_obj}")
+
+with open(gate_out_path, encoding="utf-8") as fh:
+    lines = [line.rstrip("\r\n") for line in fh]
+if not lines:
+    raise SystemExit("empty gate.out")
+if lines[-1].encode("utf-8") != raw_verdict.strip():
+    raise SystemExit("gate.out trailing line does not match verdict file")
+
+vt_indices = [idx for idx, line in enumerate(lines) if line.startswith("VERIFIED_TESTS ")]
+if len(vt_indices) != 75:
+    raise SystemExit(f"expected 75 grouped VERIFIED_TESTS lines, got {len(vt_indices)}")
+expected_indices = list(range(len(lines) - 1 - len(vt_indices), len(lines) - 1))
+if vt_indices != expected_indices:
+    raise SystemExit("VERIFIED_TESTS lines must appear contiguously right before the final verdict JSON line")
+
+tokens = []
+for idx in vt_indices:
+    row = lines[idx][len("VERIFIED_TESTS "):].split(" ")
+    if not (1 <= len(row) <= 40):
+        raise SystemExit(f"unexpected VERIFIED_TESTS token count {len(row)} on line {idx + 1}")
+    tokens.extend(row)
+
+expected = [f"crate_pkg::mod_0::test_{i:04d}" for i in range(3000)]
+if tokens != expected:
+    raise SystemExit(f"mismatch: len={len(tokens)} first={tokens[:3]} last={tokens[-3:]}")
+
+print("VERIFIED_TESTS_STDOUT_OK")
+VT_ASSERT_EOF
+)
+expect "grouped VERIFIED_TESTS stdout lines preserve 3,000 deduplicated sorted tests under 4 KiB verdict" \
+    "$vt_verify" "VERIFIED_TESTS_STDOUT_OK"
+
 echo "gate: all cases pass"

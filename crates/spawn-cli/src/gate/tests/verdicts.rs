@@ -243,3 +243,63 @@ fn a_verdict_extracts_verified_tests_from_json_and_fallback_output() {
     let verdict = fallback.judge(&path_only()).expect("verdict");
     assert_eq!(verdict.verified_tests, ["unit::one", "unit::two"]);
 }
+
+#[test]
+fn stdout_verified_tests_supports_3000_tests_with_compact_verdict_and_ignores_spoofs() {
+    let gate = FakeGate::new("");
+    let verified_lines_path = gate.directory.path().join("verified_lines.txt");
+    let captured_verdict_path = gate.directory.path().join("captured_verdict.json");
+
+    let expected: Vec<String> = (0..3000)
+        .map(|i| format!("crate_pkg::mod_0::test_{i:04}"))
+        .collect();
+    let mut verified_lines = String::new();
+    for chunk in expected.chunks(40) {
+        verified_lines.push_str("VERIFIED_TESTS ");
+        verified_lines.push_str(&chunk.join(" "));
+        verified_lines.push('\n');
+    }
+    std::fs::write(&verified_lines_path, &verified_lines).expect("verified_lines");
+
+    let compact_verdict = "{\"v\":1,\"verdict\":\"accepted\",\"passed\":[\"check-tests.sh\"],\"base\":\"base\",\"candidate\":\"candidate\"}";
+    let script = format!(
+        "echo '| VERIFIED_TESTS spoof::bar'\n\
+         echo 'VERIFIED_TESTS spoof::err' >&2\n\
+         cat '{}'\n\
+         printf '%s\\n' '{compact_verdict}' >\"$SPAWN_GATE_VERDICT\"\n\
+         cp \"$SPAWN_GATE_VERDICT\" '{}'\n\
+         printf '%s\\n' '{compact_verdict}'\n",
+        verified_lines_path.display(),
+        captured_verdict_path.display(),
+    );
+    std::fs::write(gate.directory.path().join("gate.sh"), script).expect("gate");
+
+    let verdict = gate.judge(&path_only()).expect("verdict");
+    let captured = std::fs::read_to_string(&captured_verdict_path).expect("captured verdict");
+    assert!(
+        captured.len() < 1024,
+        "verdict file must stay compact (< 1 KiB), got {} bytes",
+        captured.len()
+    );
+    assert!(
+        !captured.contains("verified_tests"),
+        "verdict file must not splice verified_tests: {captured}"
+    );
+    assert!(verdict.accepted);
+    assert_eq!(verdict.verified_tests.len(), 3000);
+    assert_eq!(
+        verdict.verified_tests.first().map(String::as_str),
+        Some("crate_pkg::mod_0::test_0000")
+    );
+    assert_eq!(
+        verdict.verified_tests.last().map(String::as_str),
+        Some("crate_pkg::mod_0::test_2999")
+    );
+    assert_eq!(verdict.verified_tests, expected);
+    assert!(
+        !verdict.verified_tests.iter().any(|t| t.contains("spoof")),
+        "prefixed stdout/stderr lines must not be extracted as VERIFIED_TESTS"
+    );
+    assert!(verdict.output.trim_end().ends_with('}'));
+    assert_eq!(verdict.output.matches("\"verdict\"").count(), 1);
+}
