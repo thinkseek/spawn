@@ -983,7 +983,7 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
         graph: {
           single_truth_counts: {
             undefined: 1,
-            unproven: 1,
+            unproven: 2,
             verified: 1,
             live: 1,
             unverified_live_drift: 1,
@@ -1013,20 +1013,25 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
             id: "cap-live",
             title: "Live Cap",
             kind: "capability",
-            live: true,
-            verified: true,
             single_truth: { kind: "live", commit: commitA, proof_hash: proofA, deploy_event: 77 },
           },
           {
             id: "cap-drift",
             title: "Drifted Cap",
             kind: "capability",
-            live: true,
             single_truth: {
               kind: "unverified_live_drift",
               deploy_event: 76,
-              reason: "legacy live=true without signed chain proof",
+              reason: "landed task #42 on deploy anchor a1b2c3d4a1b2 lacks cryptographic chain proof",
             },
+          },
+          {
+            id: "cap-missing-truth",
+            title: "Missing Truth Cap",
+            kind: "capability",
+            live: true,
+            verified: true,
+            chain_verified: true,
           },
         ],
       },
@@ -1037,8 +1042,10 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
   const fileIndex = buildFileIndex(mission.features);
   const relationIndex = buildRelationIndex(mission.features);
 
+  assert.equal(tree.nodes["cap-missing-truth"].feature?.single_truth.kind, "unproven");
+
   setEn();
-  for (const id of ["cap-undef", "cap-unproven", "cap-verified", "cap-live", "cap-drift"]) {
+  for (const id of ["cap-undef", "cap-unproven", "cap-verified", "cap-live", "cap-drift", "cap-missing-truth"]) {
     const html = render(
       h(FeatureInspector, {
         mission,
@@ -1053,6 +1060,23 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
     );
     assert.ok(html.includes(`data-single-truth-panel="${tree.nodes[id].feature!.single_truth.kind}"`));
   }
+
+  const missingHtml = render(
+    h(FeatureInspector, {
+      mission,
+      node: tree.nodes["cap-missing-truth"],
+      tree,
+      fileIndex,
+      relationIndex,
+      onSelectNode: noop,
+      onOpenSession: noop,
+      onClose: noop,
+    }),
+  );
+  assert.ok(missingHtml.includes('data-single-truth-panel="unproven"'));
+  assert.ok(!missingHtml.includes('data-single-truth-panel="live"'));
+  assert.ok(!missingHtml.includes('data-single-truth-panel="verified"'));
+  assert.ok(!missingHtml.includes('data-single-truth-panel="unverified_live_drift"'));
 
   const liveHtml = render(
     h(FeatureInspector, {
