@@ -69,6 +69,7 @@ const {
   stripTerminalMachine,
   terminalCarrierLabel,
   terminalSidebarRow,
+  terminalInputMode,
 } = await import("../src/components/agents/agentConsoleHelpers.ts");
 
 // ---------------------------------------------------------------------------
@@ -709,4 +710,17 @@ test("terminalSidebarRow removes hostname noise, duplicate agent tokens, and liv
   assert.equal(exitedProc.status?.label, "已退出 (1)");
   assert.equal(stripTerminalMachine("orb/t31", "orb"), "t31");
   assert.equal(stripTerminalMachine("t1", null), "t1");
+});
+
+test("terminalInputMode: the reply box only when there is no live interactive terminal to type in", () => {
+  const live = { closed: false, liveAddress: "orb/t1", interactiveAttach: true, attachState: "live" } as const;
+  assert.deepEqual(terminalInputMode(live), { kind: "interactive" });
+  for (const attachState of ["idle", "connecting", "reconnecting"] as const) {
+    assert.deepEqual(terminalInputMode({ ...live, attachState }), { kind: "connecting" }, attachState);
+  }
+  const fallback = { kind: "fallback" };
+  assert.deepEqual(terminalInputMode({ ...live, attachState: "fallback" }), fallback, "failed, disconnected or exited");
+  assert.deepEqual(terminalInputMode({ ...live, liveAddress: null }), fallback, "no terminal");
+  assert.deepEqual(terminalInputMode({ ...live, interactiveAttach: false }), fallback, "observe-only");
+  assert.deepEqual(terminalInputMode({ ...live, closed: true }), fallback, "closed");
 });

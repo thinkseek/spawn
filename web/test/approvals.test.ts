@@ -289,10 +289,18 @@ test("Home replies to an attention item in place, and its Open agent puts the re
 
   const detail = readFileSync(new URL("../src/components/fleet/AgentDetail.tsx", import.meta.url), "utf8");
   const reply = detail.indexOf('data-agent-reply="true"');
-  assert.ok(reply > detail.indexOf("<AgentSummary"), "the reply bar follows the summary");
-  assert.ok(reply < detail.indexOf("<RecentTools"), "and comes before the tools and the screen");
-  assert.ok(reply < detail.indexOf("<AgentScreen"));
+  const moves = detail.indexOf("<WorkerMoves");
+  assert.ok(moves > detail.indexOf("<AgentSummary") && moves < reply, "the worker's moves sit flush under the summary");
+  assert.ok(detail.indexOf('<div className="grid gap-3 p-3 sm:p-4') < reply, "the reply bar shares the padded column");
+  assert.ok(reply < detail.indexOf("<AgentScreen"), "and comes before the screen and the tools");
+  assert.ok(detail.indexOf("<AgentScreen") < detail.indexOf("<RecentTools"));
   assert.equal((detail.match(/<InputBox/g) ?? []).length, 1, "one input box");
+  // Terminal first: the box only when there is no live interactive terminal
+  // to type in; else what it waits on, and the terminal takes the focus.
+  assert.match(detail, /inputMode\.kind === "fallback" \? \(\s*<section\s+ref=\{replyRef\}\s+data-agent-reply="true"/);
+  assert.match(detail, /请直接在下方实时终端输入回复/);
+  assert.match(detail, /focusTerminal=\{focusReply\}/);
+  assert.match(detail, /onInputMode=\{setInputMode\}/);
   assert.match(detail, /takeReplyFocus\(sessionId\)/);
   assert.doesNotMatch(detail, /useState\(\(\) => takeReplyFocus\(sessionId\)\)/, "takeReplyFocus must run in an effect, not a render initializer");
   assert.match(detail, /autoFocus=\{focusReply\}/);
