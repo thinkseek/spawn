@@ -227,6 +227,7 @@ pub(crate) use seal_d6::D6Tree;
 pub(crate) use seal_git::{RemoteReport, feature_slice_at, remote_report};
 pub(crate) use start_hook::context_start_hook;
 pub(crate) use status::delivery_status;
+pub(crate) use stub::HANDOFF;
 pub(crate) use waits::{
     DELIVERY_RETRIES, NOT_READY_WARN_THRESHOLD, NotReadyStreak, Waits, env_not_ready_ms,
     retry_wait_ms, trailing_not_ready_streak,

@@ -87,7 +87,9 @@ impl<'a> Measured<'a> {
 
     /// The paths the task changed from its effective base.
     pub(crate) fn touched(&self) -> Result<BTreeSet<RepoPath>, String> {
-        self.base.touched(&self.head)
+        let mut paths = self.base.touched(&self.head)?;
+        paths.retain(|path| path.as_str() != crate::deliver::HANDOFF);
+        Ok(paths)
     }
 
     /// The paths a three-way merge of (effective base, `main`, head) would
