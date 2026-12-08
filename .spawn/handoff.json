@@ -1,0 +1,28 @@
+{
+  "contract": "sha256:9302bb05fb1c11806e244fc5b38d4f165d021f6352efba3c11489ae07c7e3452",
+  "outcome": {
+    "type": "done"
+  },
+  "summary": "Added exactly one concise accurate English bullet to docs/api.md under '## Operator CLI, preflight diagnostics & terminal backend'. The bullet documents `spawn task split <parent-task-id> --split-file <path> [--parent-budget <u64>] [--cas-dir <dir>]` (PR #614): a strict deny-unknown-fields split file drives a monotonic atomic 1..=4 child fork in one Postgres transaction that cancels the open contracted parent, inserts revision-1 children bound via split_from to the parent contract digest (child budget sum <= parent budget, fission depth capped at MAX_FISSION_DEPTH=2, child leases contained in the parent and pairwise disjoint, parent invariants inherited), and persists SplitEdge provenance (parent_contract, parent_depth, parent_budget, children digests, child_budgets) in immutable coord_splits for `spawn context verify-chain`. It also documents the closed five-variant internally tagged single_truth ADT on GET /api/features (PR #598, FeatureTruth in crates/spawn-cli/src/serve/feature_map/chain_proof.rs): kind `undefined`, `unproven`, `verified`, `live`, `unverified_live_drift`, attached to every feature row, with graph single_truth_counts and single_truth_root_proof_hash. Only docs/api.md was modified (one insertion, two valid relative source links). Verified with `python3 scripts/check-docs.py`: OK, 33 markdown files, 416 links (26 anchors), 27 checksum entries, 55 registry features / 2636 file refs, 0 wild files, exit 0. Work committed as 64264f754f on the detached task base f9bf03006b; this handoff is committed separately with git add -f.",
+  "facts": [
+    {
+      "claim": "docs/api.md contains the required single Operator-CLI bullet documenting the spawn task split 1..=4 atomic SplitEdge fork and the closed five-variant single_truth ADT on GET /api/features; the lease diff changes only docs/api.md (one insertion).",
+      "evidence": {
+        "type": "blob",
+        "path": "docs/api.md"
+      }
+    },
+    {
+      "claim": "The acceptance check `features` (python3 scripts/check-docs.py) passes on the committed tree: OK - 33 markdown files, 416 links (26 anchors), 27 checksum entries, 55 registry features / 2636 file refs, 0 wild files; exit code 0.",
+      "evidence": {
+        "type": "check",
+        "name": "features",
+        "passed": true
+      }
+    }
+  ],
+  "artifacts": [
+    "docs/api.md"
+  ],
+  "open": []
+}
