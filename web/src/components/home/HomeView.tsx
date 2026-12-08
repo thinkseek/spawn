@@ -8,9 +8,11 @@ import {
   SupervisorCard,
   SystemStatusHero,
 } from "./Home";
+import { UpgradeNotices } from "./UpgradeNotices";
 
 /**
- * Home, top to bottom, from `GET /api/home` alone: full-width system health
+ * Home, top to bottom, from `GET /api/home` alone: the upgrade outcome and
+ * version-skew notices (#623), full-width system health
  * + active diagnostics and cluster node matrix, followed by a 2-column
  * operational cockpit (needs-attention + missions on left, supervisor +
  * working agents on right).
@@ -46,6 +48,7 @@ export function HomeView({
 
   return (
     <>
+      <UpgradeNotices home={home} />
       <SystemStatusHero
         status={home.system_status}
         cluster={home.cluster}

@@ -148,11 +148,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# fetch <file|url> <dest>
+# fetch <file|url> <dest>: a URL streams to <dest> on disk (never buffered
+# whole in memory) and fails, never hangs, once it stays under 32 KiB/s (the
+# #606 admin `body_min_rate`) for 60s (#623).
 fetch() {
   if is_url "$1"; then
     command -v curl >/dev/null 2>&1 || die "curl is needed to fetch $(shown "$1")"
-    curl -fsSL --proto '=https,http' --retry 3 --max-time 600 -o "$2" -- "$1" ||
+    curl -fsSL --proto '=https,http' --retry 3 --max-time 600 --speed-limit 32768 --speed-time 60 -o "$2" -- "$1" ||
       die "could not fetch $(shown "$1")"
   else
     [ -f "$1" ] || die "no such file: $1"

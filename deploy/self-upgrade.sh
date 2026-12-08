@@ -13,8 +13,29 @@
 #   bin/<binary> -> ../current/<binary>
 #   web -> web-extracted/<tag> | current/web/dist | current/web
 #   upgrade-state.json       sanitized closed-state record
-#                            (status: upgrading|active|rolled_back|rollback_failed|superseded)
+#                            (status: upgrading|trial_prepared|active|rolled_back|
+#                            rollback_failed|superseded), keyed by its `update_id`
 #   upgrade-audit.jsonl      sanitized append-only transition log (secrets redacted)
+#   upgrade-logs/<update_id>.log  output of a run handed off to a transient unit
+#
+# Activation gate and update_id (#623): every non-dry-run run gets one
+# `update_id` (`--update-id <id>`, else `upd-<utc>-<random>`), written into
+# upgrade-state.json and every audit line of its transitions: `upgrading`
+# (Pending) before the switch, `trial_prepared` once the new release is
+# linked and before its units restart, then `active` (Committed) only after
+# every probe passed, or `rolled_back` / `rollback_failed` with the reason.
+# A watchdog rollback keeps the update_id of the upgrade it undoes, so
+# `/api/home` (`upgrade.last`) tells the operator which update was rolled back.
+# Before the switch the run prints one `impact:` line (the units it restarts,
+# the brief HTTP/UI interruption, spawn-hc sessions surviving).
+#
+# Self-hosted runs (#623): a non-dry-run started from inside the cgroup of a
+# unit it would restart (a terminal or agent under spawn-serve.service, say)
+# would be killed by its own restart. It detects that (its /proc/self/cgroup
+# path at or under the unit's `ControlGroup`), and re-runs itself detached in
+# a transient unit (`--systemd-run`, default `systemd-run --user`, with
+# `--collect --wait`), passing its SPAWN_* environment by name and its
+# update_id, writing to upgrade-logs/<update_id>.log.
 #
 # Safety invariants:
 #   - Verifies SHA256SUMS (strict multi-path mapping + symlink escape check),
@@ -165,6 +186,8 @@ init_upgrade_defaults() {
   rollback=0
   reason=""
   dry_run=0
+  update_id=""
+  systemd_run_cmd="systemd-run --user"
   units_csv=""
   units_set=0
   db_blind=${SPAWN_UPGRADE_DB_BLIND:-0}
@@ -780,9 +803,11 @@ write_upgrade_state() {
   now_iso=$(iso_from_epoch "$now_ep")
   clean_reason=$(sanitize_text "$reason_raw")
   units_json=$(json_array_from_args ${STATE_UNITS[@]+"${STATE_UNITS[@]}"})
+  current_update_id
   tmp="$rsi_dir/.upgrade-state.json.tmp.$$"
   jq -n \
     --argjson schema_version 1 \
+    --arg update_id "$update_id" \
     --arg status "$status" \
     --arg role "$role_val" \
     --arg current_version "$cur_ver" \
@@ -798,6 +823,7 @@ write_upgrade_state() {
     --arg reason "$clean_reason" \
     '{
       schema_version: $schema_version,
+      update_id: $update_id,
       status: $status,
       role: $role,
       current_version: $current_version,
@@ -822,7 +848,9 @@ append_upgrade_audit() {
   now_ep=$(now_epoch)
   now_iso=$(iso_from_epoch "$now_ep")
   clean_reason=$(sanitize_text "$reason_raw")
+  current_update_id
   jq -cn \
+    --arg update_id "$update_id" \
     --arg timestamp "$now_iso" \
     --argjson timestamp_epoch "$now_ep" \
     --arg actor "$actor" \
@@ -832,6 +860,7 @@ append_upgrade_audit() {
     --arg to_version "$to_ver" \
     --arg reason "$clean_reason" \
     '{
+      update_id: $update_id,
       timestamp: $timestamp,
       timestamp_epoch: $timestamp_epoch,
       actor: $actor,
@@ -841,6 +870,77 @@ append_upgrade_audit() {
       to_version: $to_version,
       reason: $reason
     }' >>"$rsi_dir/upgrade-audit.jsonl"
+}
+
+# current_update_id: keeps this run's update_id; a run that has none (the
+# watchdog, acting on the upgrade it watches) takes the one recorded in
+# upgrade-state.json.
+current_update_id() {
+  [ -z "$update_id" ] || return 0
+  update_id=$(jq -r '.update_id // empty' "$rsi_dir/upgrade-state.json" 2>/dev/null) || update_id=""
+}
+
+new_update_id() {
+  local rand
+  rand=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+  printf 'upd-%s-%s\n' "$(compact_utc_from_epoch "$(now_epoch)")" "$rand"
+}
+
+# self_cgroup_path: this process's cgroup (the unified hierarchy's, else
+# the v1 name=systemd one); empty when unknown.
+self_cgroup_path() {
+  local line path=""
+  [ -r /proc/self/cgroup ] || return 0
+  while IFS= read -r line; do
+    case $line in 0::* | *:name=systemd:*) path=${line#*:*:} ;; esac
+  done </proc/self/cgroup
+  printf '%s\n' "$path"
+}
+
+# self_hosting_unit <unit>...: prints the first of the units whose cgroup
+# this process runs in (at or under its ControlGroup), so its restart would
+# kill this run; fails when none.
+self_hosting_unit() {
+  local self_cg unit cg
+  local -a sysctl_arr=()
+  self_cg=$(self_cgroup_path)
+  [ -n "$self_cg" ] || return 1
+  split_cmd_array "$systemctl_cmd" sysctl_arr
+  for unit in "$@"; do
+    cg=$("${sysctl_arr[@]}" show -p ControlGroup --value "$unit" 2>/dev/null) || cg=""
+    if [ -n "$cg" ] && { [ "$self_cg" = "$cg" ] || [ "${self_cg#"$cg"/}" != "$self_cg" ]; }; then
+      printf '%s\n' "$unit"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# handoff_if_self_hosted <unit>... -- <arg>...: when this run lives inside
+# one of the units, re-runs the script with the same arguments and this
+# update_id in a transient unit and exits with its status (never returns);
+# otherwise returns.
+handoff_if_self_hosted() {
+  local -a candidates=() run_arr=() env_args=()
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+    candidates+=("$1")
+    shift
+  done
+  shift
+  local host_unit
+  host_unit=$(self_hosting_unit ${candidates[@]+"${candidates[@]}"}) || return 0
+  local transient="spawn-self-upgrade-$update_id" log_dir="$rsi_dir/upgrade-logs" name
+  mkdir -p -- "$log_dir"
+  split_cmd_array "$systemd_run_cmd" run_arr
+  local -a names=()
+  mapfile -t names < <(compgen -e | grep '^SPAWN_' || true)
+  for name in HOME PATH TMPDIR XDG_CONFIG_HOME XDG_RUNTIME_DIR ${names[@]+"${names[@]}"}; do
+    [ -z "${!name+x}" ] || env_args+=("--setenv=$name")
+  done
+  say "impact: running inside $host_unit, which this run restarts: handing off to transient unit $transient (log: $log_dir/$update_id.log)"
+  exec "${run_arr[@]}" --collect --wait --quiet --unit "$transient" \
+    -p "StandardOutput=append:$log_dir/$update_id.log" -p "StandardError=append:$log_dir/$update_id.log" \
+    ${env_args[@]+"${env_args[@]}"} -- bash "$(readlink -f -- "${BASH_SOURCE[0]}")" "$@" --update-id "$update_id"
 }
 
 # canonical_unit_name <name>: <name> as systemd names the unit: one
@@ -2042,6 +2142,8 @@ parse_self_upgrade_args() {
       --role) need_val "$@"; role=$2; shift ;;
       --version) need_val "$@"; version=$2; shift ;;
       --rollback) rollback=1 ;;
+      --update-id) need_val "$@"; update_id=$2; shift ;;
+      --systemd-run) need_val "$@"; systemd_run_cmd=$2; shift ;;
       --reason) [ "$#" -ge 2 ] || die_usage "--reason requires a value"; reason=$2; shift ;;
       --dry-run) dry_run=1 ;;
       --units) need_val "$@"; units_csv=$2; units_set=1; shift ;;
@@ -2082,6 +2184,8 @@ parse_self_upgrade_args() {
   if [ "$rollback" -eq 0 ] && [ -z "$version" ]; then
     die_usage "give either --version <tag> or --rollback"
   fi
+  [ -z "$update_id" ] || [[ "$update_id" =~ ^[A-Za-z0-9._-]{1,64}$ ]] ||
+    die_usage "--update-id must be 1-64 characters of [A-Za-z0-9._-]"
   require_nonneg_int "--drain-timeout" "$drain_timeout" 1
   require_nonneg_int "--probe-retries" "$probe_retries" 1
   require_nonneg_int "--probe-interval" "$probe_interval" 0
@@ -2108,6 +2212,7 @@ read_state_units_if_available() {
 main() {
   init_upgrade_defaults
   trap cleanup_self_upgrade_tmp EXIT
+  local -a orig_args=("$@")
   parse_self_upgrade_args "$@"
 
   local tool
@@ -2116,6 +2221,13 @@ main() {
   done
 
   [ -d "$rsi_dir" ] || die_refuse "rsi directory not found: $rsi_dir"
+  if [ "$dry_run" -eq 0 ]; then
+    [ -n "$update_id" ] || update_id=$(new_update_id)
+    # Before the lock, which the transient unit's run takes.
+    local -a hosts=()
+    resolve_units_for_role "$role" hosts installed
+    handoff_if_self_hosted ${hosts[@]+"${hosts[@]}"} -- "${orig_args[@]}"
+  fi
   eval "exec ${LOCK_FD}>>\"\$rsi_dir/self-upgrade.lock\""
   flock -n "$LOCK_FD" || die_refuse "another upgrade or watchdog holds $rsi_dir/self-upgrade.lock"
 
@@ -2187,11 +2299,15 @@ main() {
     prev_for_state=$prev_tag
   fi
 
+  say "impact: update_id=$update_id role=$role ${cur_tag:-none} -> $version restarts ${#units[@]} unit(s): ${units[*]:-none}; HTTP/UI pause briefly while they restart, spawn-hc sessions survive and drained work resumes after the restart; a failed probe rolls back to ${prev_for_state:-none}"
   write_upgrade_state "upgrading" "$role" "$version" "$prev_for_state" \
     "$started_iso" "$started_ep" 0 0 "" "activating $version"
   append_upgrade_audit "self-upgrade" "upgrading" "$role" "${cur_tag:-none}" "$version" "activating $version"
 
   activate_release_links "$version" 1
+  write_upgrade_state "trial_prepared" "$role" "$version" "$prev_for_state" \
+    "$started_iso" "$started_ep" 0 0 "" "trial of $version prepared"
+  append_upgrade_audit "self-upgrade" "trial_prepared" "$role" "${cur_tag:-none}" "$version" "trial of $version prepared"
 
   local fail_reason=""
   if ! sync_control_plane_feature_snapshot_dropins "$version" "$role" "${#units[@]}"; then

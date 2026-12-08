@@ -550,6 +550,46 @@ zero-downtime protocol:
    reboot starts the socket again: put it away as `deploy/systemd/README.md`
    ("Socket activation") says, until a release that takes it is back.
 
+### Activation gate, `update_id` and self-hosted runs (#623)
+
+- **One `update_id` per run.** Every non-dry-run (`--update-id <id>`, else
+  `upd-<utc>-<random>`) is written into `upgrade-state.json` and every
+  `upgrade-audit.jsonl` line of its transitions: `upgrading` (Pending, before
+  the switch), `trial_prepared` (the new release linked, its units about to
+  restart), then `active` (Committed) only after every probe and the settle
+  window pass, else `rolled_back` / `rollback_failed` with the reason. The
+  watchdog's rollback keeps the update_id it undoes. `GET /api/home`
+  `upgrade.last` reads it back, so after reconnecting Home says "upgraded to
+  `<version>`" or "upgrade to `<failed>` failed and was rolled back to
+  `<restored>`: `<reason>`" for that update, once (each notice is closed by
+  its own event; [api](api.md) "Home").
+- **Impact summary.** Before the switch the run prints one `impact:` line:
+  the update_id, `from -> to`, the units it restarts, that HTTP/UI pause
+  briefly while spawn-hc sessions survive and drained work resumes, and the
+  release a failed probe rolls back to. Home shows the same for an upgrade
+  under way, with the running agents, in-flight tasks and nodes.
+- **Self-hosted runs hand off to a transient unit.** Started from inside a
+  unit it would restart (a terminal or agent under `spawn-serve.service`:
+  its `/proc/self/cgroup` at or under that unit's `ControlGroup`), a run
+  would be killed by its own restart. It re-runs itself instead, before it
+  takes the lock, as `systemd-run --user --collect --wait --unit
+  spawn-self-upgrade-<update_id>` (`--systemd-run` overrides the command)
+  with its `SPAWN_*`, `HOME` and `PATH` passed by name and its update_id,
+  writing to `<rsi>/upgrade-logs/<update_id>.log`; the invoker dying does
+  not stop it.
+- **Version skew.** Home compares its own bundle's build, the control
+  plane's `SPAWN_BUILD_SHA` and each worker's reported build
+  (`web/src/versionSkew.ts`) and names the stale bundle (with a reload) or
+  the nodes behind.
+- **Slow links fail, never hang (#606 guard).** Artifact downloads on the
+  upgrade chain (`scripts/fleet-sync-node.sh`, `scripts/fleet-rollout.sh`)
+  stream to disk (`curl -o`, never buffered whole in memory) and abort
+  under 32 KiB/s for 60 s (`--speed-limit 32768 --speed-time 60`, the admin
+  bridge's `body_min_rate`); the gateway cuts an upload slower than its
+  `body_min_rate` at its body deadline
+  (`a_body_slower_than_body_min_rate_is_cut_off_at_its_deadline`). Prefer an
+  in-network or presigned mirror for `artifacts=`.
+
 ### Expand-Contract forward and backward compatibility (`N-1 <-> N`)
 
 Safe automated rollback between releases `N-1` and `N` requires every schema,

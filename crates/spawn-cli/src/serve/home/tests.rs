@@ -54,6 +54,8 @@ fn inputs(agents: Value) -> Inputs {
         alerts: Ok(json!([])),
         approvals: Ok(json!([])),
         home_facts: None,
+        server_build_sha: None,
+        upgrade_state: None,
     }
 }
 
@@ -904,6 +906,13 @@ fn rich_inputs() -> Inputs {
         "options": [{"id": "1", "label": "Yes", "keys": ["1"], "danger": false, "action": "allow"},
                     {"id": "3", "label": "No", "keys": ["3"], "danger": false, "action": "deny"}]}]),
     );
+    input.server_build_sha = Some("0123456789ab".to_string());
+    input.upgrade_state = Some(json!({
+        "schema_version": 1, "update_id": "upd-20270115T090000Z-1a2b3c4d", "status": "rolled_back",
+        "role": "control-plane", "current_version": "v41", "previous_version": "v41",
+        "rolled_back_from": "v42", "updated_at_epoch": NOW / 1000,
+        "reason": "health probe failed: spawn-serve answered 503", "units": [],
+    }));
     input
 }
 

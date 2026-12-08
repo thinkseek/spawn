@@ -1157,6 +1157,70 @@ mod tests {
         assert_eq!(strip_eol(b"a\x00c\r\n"), None);
     }
 
+    /// #606/#623 guard: an upload that keeps trickling bytes (so no single
+    /// read stalls for `READ_TIMEOUT`) but stays under `body_min_rate` is
+    /// cut off at its body deadline, never left to hang the worker.
+    #[test]
+    fn a_body_slower_than_body_min_rate_is_cut_off_at_its_deadline() {
+        use std::sync::mpsc::sync_channel;
+
+        struct ReadBody(SyncSender<(io::Result<usize>, Duration)>);
+        impl Handler for ReadBody {
+            fn handle(&mut self, request: &mut Request<'_>) -> Response {
+                let started = Instant::now();
+                let mut sink = Vec::new();
+                let read = request.body().read_to_end(&mut sink);
+                let _ = self.0.send((read, started.elapsed()));
+                Response {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: Body::Bytes(Vec::new()),
+                }
+            }
+            fn malformed(&mut self, _peer: IpAddr) -> Response {
+                Response {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: Body::Bytes(Vec::new()),
+                }
+            }
+        }
+
+        let timeouts = Timeouts {
+            body_base: Duration::from_millis(300),
+            body_min_rate: 1024 * 1024,
+            ..Timeouts::default()
+        };
+        // 64 KiB at 1 MiB/s: a 300 ms deadline in all.
+        assert_eq!(timeouts.body(64 * 1024), Duration::from_millis(300));
+        let (tx, rx) = sync_channel(1);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let server = spawn(listener, 1, timeouts, move || ReadBody(tx.clone())).expect("spawn");
+        let mut client = TcpStream::connect(server.addr()).expect("connect");
+        write!(
+            client,
+            "PUT /artifact HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n"
+        )
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let trickle = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) && client.write_all(b"x").is_ok() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        let (read, took) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the slow body is cut off within its deadline, never left hanging");
+        stop.store(true, Ordering::Relaxed);
+        trickle.join().unwrap();
+        assert!(read.is_err(), "a short body must fail, got {read:?}");
+        assert!(took < Duration::from_secs(3), "cut off after {took:?}");
+        assert!(server.drain(Duration::from_secs(2)));
+    }
+
     #[test]
     fn default_idle_timeout_is_65_seconds() {
         assert_eq!(Timeouts::default().idle, Duration::from_secs(65));

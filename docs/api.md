@@ -42,7 +42,7 @@ to a second ago ([`serve/answers.rs`](../crates/spawn-cli/src/serve/answers.rs))
 | Method | Path | Answers | CLI twin | Read by |
 | --- | --- | --- | --- | --- |
 | GET | `/api/overview` | Every session's state and judgement, without the judgement's evidence | – | web (`api.ts`) |
-| GET | `/api/home` | Home's one read model, every figure worked out on the server: `system_status` (a tone and every reason behind it), `cluster` (control plane and enrolled workers), `supervisor` (always present, one closed state, its notes), `always_on`, `agents` (one bucket each), `missions`, `action_required` (one folded queue, `act_count` is the sidebar badge) and `freshness`; kept 2 s for every reader ("Home" below, [`serve/home.rs`](../crates/spawn-cli/src/serve/home.rs)) | – | web (Home, sidebar badge: `homeApi.ts`) |
+| GET | `/api/home` | Home's one read model, every figure worked out on the server: `system_status` (a tone and every reason behind it), `cluster` (control plane and enrolled workers), `supervisor` (always present, one closed state, its notes), `always_on`, `agents` (one bucket each), `missions`, `action_required` (one folded queue, `act_count` is the sidebar badge), `upgrade` (builds for the version-skew notice and the last self-upgrade by `update_id`) and `freshness`; kept 2 s for every reader ("Home" below, [`serve/home.rs`](../crates/spawn-cli/src/serve/home.rs)) | – | web (Home, sidebar badge: `homeApi.ts`) |
 | GET | `/api/fleet` | The fleet board: every session with its judgement, activity and label, plus the host's health, the decision ladder, gate-room waits and `nodes` (`/api/nodes`' list) | `spawn fleet`: the sessions alone, without the health | web (Agents, Show, agent detail) |
 | GET | `/api/attention` | The Escalations queue, computed by the dispatcher's own code; the supervisor's question and "For the owner:" lines | – | web (Agents: who is escalated); `/api/home` reads it |
 | GET | `/api/missions` | The mission board: missions, each task with its stages, last gate verdict, native grading/preset fields (`difficulty`, `routed_difficulty`, `preset_id`, `first_preset_id`, `tier_role`, `quality_rejections`, `engine_label`, `model_label`, `execution_profile`, `rework_step_up`), and the owner's holds; texts as first lines | `spawn mission list [--limit N] [--json \| --table]` (same board; route adds labels); `spawn mission episodes [--mission N] [--strict] [--verify-parity] [--json]` (episode replay & parity) | web (Missions) |
@@ -543,9 +543,25 @@ empty and is named in `freshness.incomplete`; it never fails the answer.
                            | {"kind": "inline_text", "session_id", "command"}
                            | {"kind": "resume_mission", "mission", "halt"}
                            | {"kind": "read_only", "command"}
-                           | {"kind": "info_only"}}]}
+                           | {"kind": "info_only"}}]},
+  "upgrade": {                                          // #623: versionSkew + the last self-upgrade
+    "server_build_sha": null | "0123456789ab",          // this process's SPAWN_BUILD_SHA
+    "nodes": [{"name", "build_sha"}],                   // enrolled workers that report a build, by name
+    "last": null                                        // no upgrade-state.json, no update_id, or superseded
+          | {"kind": "pending" | "trial_prepared", "update_id", "from_version", "to_version"}
+          | {"kind": "committed", "update_id", "version", "at_ms"}
+          | {"kind": "rolled_back", "update_id", "restored_version", "failed_version", "reason", "at_ms"}
+          | {"kind": "rollback_failed", "update_id", "failed_version", "reason", "at_ms"}
+  }
 }
 ```
+
+`upgrade.last` is `deploy/self-upgrade.sh`'s `upgrade-state.json` (in
+`SPAWN_RSI_DIR`, else `SPAWN_LIVE`, else `~/.local/share/spawn-rsi`) read
+by its `update_id`; the watchdog's rollback keeps the update_id it undoes.
+The page compares `server_build_sha` and each node's build with its own
+bundle (`web/src/versionSkew.ts`) and tells a skew, a commit or a rollback
+once per event ([upgrading](upgrading.md)).
 
 Invariants the server keeps: `agents.running + idle + waiting_human +
 unreachable == total` (every agent that has not ended, in the one bucket

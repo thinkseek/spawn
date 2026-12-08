@@ -26,6 +26,9 @@
 #   (l) #4: Full secret redaction across state, audit, stdout, stderr, and captured hook/init-db output
 #   (m) #5: Flock FD closed before running hooks (background child never wedges lock)
 #   (n) R4: Owner clean-stop vs crash distinction in watchdog and manual --rollback
+#   (t) #623 update_id lifecycle (Pending -> TrialPrepared -> Committed |
+#       RolledBack, kept by the watchdog), self-hosted transient-unit handoff
+#   (u) #606 body_min_rate guard on the upgrade chain's downloads
 #   (p) The first rollback across socket activation's units: spawn-serve,
 #       spawn-node-gateway and spawn-core stay Type=simple (NotifyAccess=main),
 #       so manual --rollback and the watchdog's rollback to a release that
@@ -307,6 +310,13 @@ case "$cmd" in
       FragmentPath)
         if [ -f "$state_dir/fragmentpath.$unit" ]; then
           cat "$state_dir/fragmentpath.$unit"
+        else
+          echo ""
+        fi
+        ;;
+      ControlGroup)
+        if [ -f "$state_dir/controlgroup.$unit" ]; then
+          cat "$state_dir/controlgroup.$unit"
         else
           echo ""
         fi
@@ -2717,7 +2727,7 @@ SPAWN_UPGRADE_NOW_EPOCH=2000 MOCK_UNIT_DIR=$p_units setsid -w bash "$upgrade_sh"
   --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p15-up.out" 2>&1 || rc=$?
 check "(p15) the upgrade is killed (got $rc) after restarting the gateway, at spawn-serve's restart" \
   bash -c '[ "$1" -eq 137 ] && grep -qx "systemctl:restart:spawn-node-gateway.service" "$2" && grep -qx "systemctl:restart:spawn-serve.service" "$2" &&
-    jq -e ".status == \"upgrading\"" "$3/upgrade-state.json" >/dev/null' _ "$rc" "$MOCK_EVENTS_LOG" "$rsi_p15"
+    jq -e ".status == \"trial_prepared\"" "$3/upgrade-state.json" >/dev/null' _ "$rc" "$MOCK_EVENTS_LOG" "$rsi_p15"
 check "(p15) the gateway, restarted, is recorded restarted" p_record_is "$rsi_p15" "control-plane restarted spawn-node-gateway.service"
 rm -f "$MOCK_SYSCTL_STATE/kill_run_on_restart.spawn-serve.service"
 p_owner_stop spawn-node-gateway.service
@@ -3298,6 +3308,98 @@ check "(s4b) watchdog rolled current back to releases/v1 for role=unified" \
 check "(s4b) all 4 active unified units restarted back onto releases/v1 and spawn-node stayed inactive" \
   bash -c '[ "$(cat "$1/unitver.spawn-node-gateway.service")" = "releases/v1" ] && [ "$(cat "$1/unitver.spawn-serve.service")" = "releases/v1" ] && [ "$(cat "$1/unitver.spawn-loop.service")" = "releases/v1" ] && [ "$(cat "$1/unitver.spawn-integrate.service")" = "releases/v1" ] && [ "$(cat "$1/activestate.spawn-node.service")" = "inactive" ]' _ "$MOCK_SYSCTL_STATE"
 rm -f "$MOCK_SYSCTL_STATE/serve_code_by_unitver"
+
+# (t) #623 activation gate: one update_id across Pending -> TrialPrepared ->
+# Committed | RolledBack, kept by the watchdog's rollback of the update it
+# watches.
+rsi_t="$scratch/rsi-t"
+seed_initial_v1 "$rsi_t" "control-plane"
+make_release "$rsi_t" "v2" "control-plane" "dir"
+make_release "$rsi_t" "v3-bad" "control-plane" "dir"
+export MOCK_RSI_DIR="$rsi_t"
+rm -f "${MOCK_SYSCTL_STATE:?}"/*
+rc=0
+bash "$upgrade_sh" --rsi-dir "$rsi_t" --role control-plane --version v2 --update-id upd-t1 \
+  --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/t1.out" 2>&1 || rc=$?
+check "(t1) committed upgrade records update_id upd-t1 as active (rc $rc)" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status==\"active\" and .update_id==\"upd-t1\" and .current_version==\"v2\"" "$2/upgrade-state.json" >/dev/null' _ "$rc" "$rsi_t"
+check "(t1) audit walks upgrading -> trial_prepared -> active under upd-t1" \
+  bash -c '[ "$(jq -r "select(.update_id==\"upd-t1\") | .event" "$1/upgrade-audit.jsonl" | paste -sd,)" = "upgrading,trial_prepared,active" ]' _ "$rsi_t"
+check "(t1) impact summary printed before the switch" \
+  grep -q "impact: update_id=upd-t1 role=control-plane v1 -> v2 restarts 2 unit(s)" "$scratch/t1.out"
+echo "v3-bad" >"$MOCK_SYSCTL_STATE/serve_code_by_unitver"
+rc=0
+bash "$upgrade_sh" --rsi-dir "$rsi_t" --role control-plane --version v3-bad --update-id upd-t2 \
+  --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/t2.out" 2>&1 || rc=$?
+check "(t2) failed trial rolls back (exit 3, got $rc) recording RolledBack{upd-t2, reason}" \
+  bash -c '[ "$1" -eq 3 ] && jq -e ".status==\"rolled_back\" and .update_id==\"upd-t2\" and .rolled_back_from==\"v3-bad\" and .current_version==\"v2\" and (.reason|length>0)" "$2/upgrade-state.json" >/dev/null' _ "$rc" "$rsi_t"
+check "(t2) audit walks upgrading -> trial_prepared -> rolled_back under upd-t2" \
+  bash -c '[ "$(jq -r "select(.update_id==\"upd-t2\") | .event" "$1/upgrade-audit.jsonl" | paste -sd,)" = "upgrading,trial_prepared,rolled_back" ]' _ "$rsi_t"
+rm -f "$MOCK_SYSCTL_STATE/serve_code_by_unitver"
+rc=0
+bash "$upgrade_sh" --rsi-dir "$rsi_t" --role control-plane --version v3-bad --update-id upd-t3 \
+  --probe-retries 1 --probe-interval 0 --watch-window-secs 600 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/t3.out" 2>&1 || rc=$?
+check "(t3) v2 -> v3-bad commits as upd-t3 (rc $rc)" jq_ok '.status == "active" and .update_id == "upd-t3"' "$rsi_t/upgrade-state.json"
+echo "v3-bad" >"$MOCK_SYSCTL_STATE/serve_code_by_unitver"
+rc=0
+bash "$watchdog_sh" --rsi-dir "$rsi_t" --failure-threshold 1 --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/t3w.out" 2>&1 || rc=$?
+check "(t3) watchdog rollback keeps the watched update_id upd-t3 (rc $rc)" \
+  jq_ok '.status == "rolled_back" and .update_id == "upd-t3" and .rolled_back_from == "v3-bad"' "$rsi_t/upgrade-state.json"
+rm -f "$MOCK_SYSCTL_STATE/serve_code_by_unitver"
+rc=0
+bash "$upgrade_sh" --rsi-dir "$rsi_t" --role control-plane --version v2 --update-id 'bad id' \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >/dev/null 2>&1 || rc=$?
+check "(t4) malformed --update-id is a usage error (exit 2, got $rc)" [ "$rc" -eq 2 ]
+
+# (t5) Self-hosted run: from inside spawn-serve.service's cgroup the run hands
+# itself to a transient unit, which finishes the upgrade even though the
+# invoker dies (the mock systemd-run detaches it, then exits as if SIGKILLed).
+cat >"$mock_bin/systemd-run" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >"${MOCK_SYSTEMD_RUN_ARGV:?}"
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+shift
+( "$@" >"$MOCK_SYSTEMD_RUN_ARGV.out" 2>&1; echo "$?" >"$MOCK_SYSTEMD_RUN_ARGV.rc" ) </dev/null &
+exit 137
+EOF
+chmod 755 "$mock_bin/systemd-run"
+rsi_t5="$scratch/rsi-t5"
+seed_initial_v1 "$rsi_t5" "control-plane"
+make_release "$rsi_t5" "v2" "control-plane" "dir"
+export MOCK_RSI_DIR="$rsi_t5" MOCK_SYSTEMD_RUN_ARGV="$scratch/t5.argv"
+rm -f "${MOCK_SYSCTL_STATE:?}"/*
+echo "/user.slice/app.slice/spawn-serve.service" >"$MOCK_SYSCTL_STATE/controlgroup.spawn-serve.service"
+rc=0
+bash -c 'source "$1"; shift; self_cgroup_path() { echo /user.slice/app.slice/spawn-serve.service/agent; }; main "$@"' _ \
+  "$upgrade_sh" --rsi-dir "$rsi_t5" --role control-plane --version v2 --update-id upd-t5 \
+  --probe-retries 1 --probe-interval 0 --systemd-run "$mock_bin/systemd-run --user" \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/t5.out" 2>&1 || rc=$?
+for _ in $(seq 1 100); do
+  [ -s "$scratch/t5.argv.rc" ] && break
+  sleep 0.1
+done
+check "(t5) self-hosted run hands off to transient unit spawn-self-upgrade-upd-t5 (--collect --wait, log path)" \
+  bash -c '[ "$1" -eq 137 ] && grep -q -- "--collect --wait --quiet --unit spawn-self-upgrade-upd-t5" "$2" && grep -q "StandardOutput=append:$3/upgrade-logs/upd-t5.log" "$2" && grep -q -- "--setenv=HOME" "$2" && grep -q "handing off to transient unit spawn-self-upgrade-upd-t5" "$4"' _ "$rc" "$scratch/t5.argv" "$rsi_t5" "$scratch/t5.out"
+check "(t5) transient run completed the upgrade after its invoker died" \
+  bash -c '[ "$(cat "$1.rc")" = 0 ] && [ "$(readlink "$2/current")" = "releases/v2" ] && jq -e ".status==\"active\" and .update_id==\"upd-t5\"" "$2/upgrade-state.json" >/dev/null' _ "$scratch/t5.argv" "$rsi_t5"
+rc=0
+bash "$upgrade_sh" --rsi-dir "$rsi_t5" --role control-plane --rollback --update-id upd-t6 \
+  --probe-retries 1 --probe-interval 0 --systemd-run /bin/false \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/t6.out" 2>&1 || rc=$?
+check "(t6) a run outside every restarted unit's cgroup never hands off (rc $rc)" \
+  bash -c '[ "$1" -eq 0 ] && ! grep -q "handing off" "$2"' _ "$rc" "$scratch/t6.out"
+
+# (u) #606 body_min_rate guard (#623): every artifact download on the
+# upgrade chain streams to disk with curl -o and fails below 32 KiB/s for
+# 60s instead of hanging.
+for f in "$repo/scripts/fleet-sync-node.sh" "$repo/scripts/fleet-rollout.sh"; do
+  check "(u) $(basename "$f"): every curl download carries --speed-limit 32768 --speed-time 60" \
+    bash -c 'n=$(grep -cE "^\s*curl -fsSL.*--max-time [0-9]+" "$1"); [ "$n" -gt 0 ] && [ "$(grep -cE "^\s*curl -fsSL.*--speed-limit 32768 --speed-time 60" "$1")" -eq "$n" ]' _ "$f"
+done
 
 echo "test-self-upgrade: $passed passed, $failures failed"
 [ "$failures" -eq 0 ]

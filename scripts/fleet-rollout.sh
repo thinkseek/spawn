@@ -270,10 +270,10 @@ if [ -n "$artifact_dir" ]; then
   cp -- "$artifact_dir/spawn-linux-aarch64.tar.gz" "$stage/"
   cp -- "$artifact_dir/SHA256SUMS.aarch64" "$stage/"
 else
-  curl -fsSL --retry 3 --max-time 600 \
+  curl -fsSL --retry 3 --max-time 600 --speed-limit 32768 --speed-time 60 \
     -o "$stage/spawn-linux-aarch64.tar.gz" \
     "$release_base/$tag/spawn-linux-aarch64.tar.gz"
-  curl -fsSL --retry 3 --max-time 120 \
+  curl -fsSL --retry 3 --max-time 120 --speed-limit 32768 --speed-time 60 \
     -o "$stage/SHA256SUMS.aarch64" \
     "$release_base/$tag/SHA256SUMS.aarch64"
 fi

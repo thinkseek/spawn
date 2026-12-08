@@ -43,6 +43,9 @@
 //!   panes, escalations, halted missions, held sources and the alerts worth
 //!   acting on, each with the one way it is acted on (`capability`).
 //!   `act_count` is the sidebar's badge.
+//! - `upgrade`: this control plane's build, each worker's, and the last
+//!   self-upgrade by its `update_id` (`upgrade-state.json`, #623); the
+//!   page tells a version skew and a rollback from them.
 //! - `freshness`: when it was worked out, the ages at which a copy of it is
 //!   stale or frozen, and the reads that failed (`incomplete`): a failed
 //!   read leaves its part empty and says so, it never fails the answer.
@@ -55,6 +58,7 @@ mod fleet;
 mod missions;
 #[cfg(test)]
 mod tests;
+mod upgrade;
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -113,6 +117,10 @@ pub(super) struct Inputs {
     pub(super) alerts: Result<Value, String>,
     /// `/api/approvals`' `items`.
     pub(super) approvals: Result<Value, String>,
+    /// The build this process runs (`SPAWN_BUILD_SHA`).
+    pub(super) server_build_sha: Option<String>,
+    /// `upgrade-state.json`; `None` when absent or unreadable.
+    pub(super) upgrade_state: Option<Value>,
 }
 
 /// The answer ([module docs](self)).
@@ -127,6 +135,7 @@ pub(super) struct Home {
     pub(super) agents: AgentsSummary,
     pub(super) missions: MissionsSummary,
     pub(super) action_required: ActionRequiredSummary,
+    pub(super) upgrade: upgrade::HomeUpgrade,
 }
 
 /// One of the reads that may fail without failing the answer.
@@ -457,6 +466,10 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
         home_facts: Some(home_facts),
         alerts: super::alerts("active=1"),
         approvals,
+        server_build_sha: spawn_core::server_error::build_sha(),
+        upgrade_state: crate::config::upgrade_state_path()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|raw| serde_json::from_slice(&raw).ok()),
     })
 }
 
@@ -530,9 +543,7 @@ pub(super) fn build(inputs: &Inputs) -> Home {
             count: action_required.act_count,
         });
     }
-    if let Some(memory) = memory_reason(&inputs.memory) {
-        reasons.push(memory);
-    }
+    reasons.extend(memory_reason(&inputs.memory));
     if !incomplete.is_empty() {
         reasons.push(HealthReason::FreshnessStale {
             sources: incomplete.iter().map(|failed| failed.source).collect(),
@@ -564,6 +575,7 @@ pub(super) fn build(inputs: &Inputs) -> Home {
         agents,
         missions,
         action_required,
+        upgrade: upgrade::from_inputs(inputs, nodes.as_ref()),
     }
 }
 
