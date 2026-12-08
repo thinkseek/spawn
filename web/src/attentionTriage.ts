@@ -12,6 +12,7 @@
 // Pure: `node --test` loads it as it is.
 
 import type { AgentLiveBucket } from "./homeModel.ts";
+import { readObjectOrNull as obj } from "./wire.ts";
 
 /** An item's bucket, as `/api/home` says it. */
 export type AttentionBucket =
@@ -39,15 +40,14 @@ export const SNOOZE_MS = 60 * 60 * 1000;
 /** How long a triage can be undone. */
 export const UNDO_MS = 5_000;
 
+const TRIAGE_TO: Readonly<Record<TriageKind, TriageTo>> = {
+  settle: { kind: "settled" },
+  snooze: { kind: "snoozed", for_ms: SNOOZE_MS },
+  wake: { kind: "active" },
+};
+
 export function triageTo(kind: TriageKind): TriageTo {
-  switch (kind) {
-    case "settle":
-      return { kind: "settled" };
-    case "snooze":
-      return { kind: "snoozed", for_ms: SNOOZE_MS };
-    case "wake":
-      return { kind: "active" };
-  }
+  return TRIAGE_TO[kind];
 }
 
 /** One batch: every target to the same bucket. */
@@ -188,8 +188,8 @@ export function isUndoShortcut(event: {
 }
 
 function readTo(value: unknown): TriageTo | null {
-  if (typeof value !== "object" || value === null) return null;
-  const raw = value as Record<string, unknown>;
+  const raw = obj(value);
+  if (raw === null) return null;
   if (raw.kind === "active" || raw.kind === "settled") return { kind: raw.kind };
   if (raw.kind === "snoozed" && typeof raw.for_ms === "number" && raw.for_ms > 0) {
     return { kind: "snoozed", for_ms: raw.for_ms };
@@ -199,12 +199,11 @@ function readTo(value: unknown): TriageTo | null {
 
 /** The `undo` batch of a triage's answer; null when the answer is not one. */
 export function readUndo(body: unknown): TriageSet[] | null {
-  if (typeof body !== "object" || body === null) return null;
-  const undo = (body as Record<string, unknown>).undo;
+  const undo = obj(body)?.undo;
   if (!Array.isArray(undo)) return null;
   const sets: TriageSet[] = [];
   for (const entry of undo) {
-    const raw = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>) : null;
+    const raw = obj(entry);
     const to = raw ? readTo(raw.to) : null;
     if (!raw || typeof raw.target !== "string" || !to) return null;
     sets.push({ target: raw.target, to });

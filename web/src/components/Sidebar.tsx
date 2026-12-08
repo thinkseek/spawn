@@ -38,6 +38,7 @@ import { prefetchIntent, type PrefetchTarget } from "../routePrefetch";
 import type { TransportHealth } from "../stream";
 import type { ThemeChoice } from "../theme";
 import { THEME_CHOICES, THEME_KEY, useTheme } from "../theme";
+import { browserStorage, readStoredText } from "../browserStorage";
 import { useStoredChoice } from "./ViewToggle";
 import { FOCUS_RING_INSET, cx, useLocale } from "./ui";
 
@@ -765,14 +766,11 @@ export function ThemeSwitch({ compact = false }: { compact?: boolean }) {
   useTheme(choice);
 
   useEffect(() => {
+    // A storage read error reads as nothing stored: no sync across sibling mounts.
     const sync = () => {
-      try {
-        const stored = window.localStorage.getItem(THEME_KEY);
-        if (THEME_CHOICES.includes(stored as ThemeChoice) && stored !== choice) {
-          choose(stored as ThemeChoice);
-        }
-      } catch {
-        // Ignore storage read errors when syncing across sibling mounts.
+      const stored = readStoredText(browserStorage(), THEME_KEY);
+      if (THEME_CHOICES.includes(stored as ThemeChoice) && stored !== choice) {
+        choose(stored as ThemeChoice);
       }
     };
     window.addEventListener(THEME_EVENT, sync);

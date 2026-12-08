@@ -69,6 +69,8 @@ export type VersionSkewStatus =
 
 const SHA = /^[0-9a-f]{7,64}$/;
 
+import { readStoredJson, writeStoredJson, type KeyValueStore } from "./browserStorage.ts";
+
 /** Two build stamps name one build when one is a prefix of the other (a
  *  12-character stamp and the full commit, say). Anything that is not a
  *  lowercase hex SHA of 7+ characters is unknown, never a skew. */
@@ -196,25 +198,16 @@ export function upgradeImpact(home: {
 export const DISMISSED_STORAGE_KEY = "spawn.home.dismissedNotices";
 const DISMISSED_KEEP = 32;
 
-type KeyValueStore = Pick<Storage, "getItem" | "setItem">;
-
 export function readDismissed(store: KeyValueStore | null): Set<string> {
-  try {
-    const raw = JSON.parse(store?.getItem(DISMISSED_STORAGE_KEY) ?? "[]") as unknown;
-    return new Set(Array.isArray(raw) ? raw.filter((key): key is string => typeof key === "string") : []);
-  } catch {
-    return new Set();
-  }
+  const raw = readStoredJson(store, DISMISSED_STORAGE_KEY, []);
+  return new Set(Array.isArray(raw) ? raw.filter((key): key is string => typeof key === "string") : []);
 }
 
+/** Close `key`; storage full or blocked, it stays closed for this page only. */
 export function writeDismissed(store: KeyValueStore | null, key: string): Set<string> {
   const keys = [...readDismissed(store)].filter((kept) => kept !== key);
   keys.push(key);
   const next = keys.slice(-DISMISSED_KEEP);
-  try {
-    store?.setItem(DISMISSED_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Storage full or blocked: the notice stays closed for this page only.
-  }
+  writeStoredJson(store, DISMISSED_STORAGE_KEY, next);
   return new Set(next);
 }

@@ -40,6 +40,7 @@ import {
   type FoldedPaste,
   type PromptStashEntry,
 } from "../../composerErgonomics.ts";
+import { browserStorage, readStoredText, writeStoredJson } from "../../browserStorage";
 import type { Locale } from "../../i18n.ts";
 import { Card, FOCUS_RING, cx, tr } from "../ui";
 import {
@@ -137,24 +138,13 @@ function newId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function loadStash(): PromptStashEntry[] {
-  try {
-    return parseStash(localStorage.getItem(PROMPT_STASH_STORAGE_KEY));
-  } catch {
-    return [];
-  }
-}
-
-/** The Prompt Stash, persisted in localStorage (in memory without it). */
+/** The Prompt Stash, persisted in localStorage (in memory without it: a
+ * full or unavailable store keeps the stash for this page only). */
 function usePromptStash(): [PromptStashEntry[], (next: PromptStashEntry[]) => void] {
-  const [stash, setStash] = useState(loadStash);
+  const [stash, setStash] = useState(() => parseStash(readStoredText(browserStorage(), PROMPT_STASH_STORAGE_KEY)));
   const save = (next: PromptStashEntry[]) => {
     setStash(next);
-    try {
-      localStorage.setItem(PROMPT_STASH_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // Storage full or unavailable: the stash lives for this page only.
-    }
+    writeStoredJson(browserStorage(), PROMPT_STASH_STORAGE_KEY, next);
   };
   return [stash, save];
 }

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { AlertTriangle, CheckCircle2, RefreshCw, X } from "lucide-react";
 
+import { browserStorage } from "../../browserStorage";
 import { CLIENT_BUILD_HEAD, requestServiceWorkerUpdate } from "../../buildHead";
 import type { Home, UpgradeLifecycle } from "../../homeModel";
 import {
@@ -16,14 +17,6 @@ import {
   type VersionSkewStatus,
 } from "../../versionSkew";
 import { FOCUS_RING, cx, tr, useLocale, useNow, type Locale } from "../ui";
-
-function browserStore(): Storage | null {
-  try {
-    return typeof window === "undefined" ? null : window.localStorage;
-  } catch {
-    return null;
-  }
-}
 
 const short = (sha: string) => sha.trim().slice(0, 8);
 
@@ -110,19 +103,14 @@ const TONE = {
   danger: "border-destructive/30 bg-destructive/10 text-foreground",
 } as const;
 
-function lifecycleTone(last: UpgradeLifecycle): keyof typeof TONE {
-  switch (last.kind) {
-    case "pending":
-    case "trial_prepared":
-      return "info";
-    case "committed":
-      return "success";
-    case "rolled_back":
-      return "warning";
-    case "rollback_failed":
-      return "danger";
-  }
-}
+/** Each upgrade outcome's tone. */
+const LIFECYCLE_TONE: Record<UpgradeLifecycle["kind"], keyof typeof TONE> = {
+  pending: "info",
+  trial_prepared: "info",
+  committed: "success",
+  rolled_back: "warning",
+  rollback_failed: "danger",
+};
 
 function Notice({
   tone,
@@ -173,8 +161,8 @@ function Notice({
 export function UpgradeNotices({ home }: { home: Home }) {
   const { locale } = useLocale();
   const now = useNow(60_000);
-  const [dismissed, setDismissed] = useState(() => readDismissed(browserStore()));
-  const close = (key: string) => setDismissed(writeDismissed(browserStore(), key));
+  const [dismissed, setDismissed] = useState(() => readDismissed(browserStorage()));
+  const close = (key: string) => setDismissed(writeDismissed(browserStorage(), key));
   const last = upgradeNotice(home.upgrade?.last ?? null, now, dismissed);
   const skew = versionSkew(CLIENT_BUILD_HEAD, home.upgrade);
   const skewKey = skew.kind === "skewed" ? skewNoticeKey(skew) : null;
@@ -183,7 +171,7 @@ export function UpgradeNotices({ home }: { home: Home }) {
     <div className="flex flex-col gap-2" data-testid="upgrade-notices">
       {last && (
         <Notice
-          tone={lifecycleTone(last)}
+          tone={LIFECYCLE_TONE[last.kind]}
           testId={`upgrade-notice-${last.kind}`}
           text={upgradeText(last, home, locale)}
           onClose={() => close(upgradeNoticeKey(last))}
