@@ -36,7 +36,8 @@ use spawn_core::coord::Invariant;
 
 pub(crate) use contracted::assign_contracted;
 pub(crate) use export_chain::{
-    TaskChainVerifyError, configured_trust_policy, verify_task_chain, verify_task_chain_classified,
+    TaskChainVerifyError, configured_trust_policy, persist_verified_chain_bundle,
+    verify_task_chain, verify_task_chain_classified,
 };
 #[cfg(test)]
 pub(crate) use export_chain::{

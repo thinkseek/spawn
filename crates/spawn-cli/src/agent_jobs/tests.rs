@@ -5233,6 +5233,57 @@ fn queue_admission_watch_fires_one_deduped_context_pack_alert() {
     );
 }
 
+#[test]
+fn queue_blocker_report_handles_null_missing_and_present_detail() {
+    let base = json!({
+        "job_id": "agent-null-detail-001",
+        "task_id": 77,
+        "mission_id": 4,
+        "cell_id": "c0",
+        "attempts": 0,
+        "queue_deadline_ms": 12345,
+        "now_ms": 12399,
+        "active_nodes": 1,
+        "runnable_nodes": 0,
+        "blocker": {
+            "kind": "missing_version_capability",
+            "capability": "context-pack",
+            "required": "1"
+        }
+    });
+
+    let mut with_null = base.clone();
+    with_null["detail"] = json!(null);
+    let parsed_null: QueueBlockerReport =
+        serde_json::from_value(with_null).expect("null detail must deserialize");
+    assert_eq!(parsed_null.detail, None);
+    let blocker =
+        QueueAdmissionBlocker::from_report_value(&parsed_null.blocker).expect("blocker parses");
+    let text_null = format_queue_blocker_text("task #77", &parsed_null, &blocker);
+    assert!(
+        text_null.ends_with('.'),
+        "null detail must omit trailing space/null: {text_null:?}"
+    );
+
+    let parsed_omitted: QueueBlockerReport =
+        serde_json::from_value(base.clone()).expect("omitted detail must deserialize");
+    assert_eq!(parsed_omitted.detail, None);
+
+    let mut with_detail = base;
+    with_detail["detail"] = json!("node n252 lacks context-pack");
+    let parsed_detail: QueueBlockerReport =
+        serde_json::from_value(with_detail).expect("string detail must deserialize");
+    assert_eq!(
+        parsed_detail.detail.as_deref(),
+        Some("node n252 lacks context-pack")
+    );
+    let text_detail = format_queue_blocker_text("task #77", &parsed_detail, &blocker);
+    assert!(
+        text_detail.ends_with(". node n252 lacks context-pack"),
+        "present detail must append after period: {text_detail:?}"
+    );
+}
+
 struct LineageFixture {
     _dir: Scratch,
     seed_s: String,

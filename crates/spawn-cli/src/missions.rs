@@ -4225,7 +4225,14 @@ fn verify_contracted_task_land(
     })?;
     let cas_dir = resolve_d6_cas_dir(ctx, cas_dir_override)
         .or_else(|_| crate::coord_store::cas::ContextCas::locate(None))?;
-    crate::coord_cli::verify_task_chain(store, &cas_dir, ctx.task_id, Some(head_sha), &trust)?;
+    let (bundle, receipt) = crate::coord_cli::verify_task_chain(
+        store,
+        Some(&cas_dir),
+        ctx.task_id,
+        Some(head_sha),
+        &trust,
+    )?;
+    crate::coord_cli::persist_verified_chain_bundle(store, ctx.task_id, &bundle, &receipt)?;
     Ok(())
 }
 

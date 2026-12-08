@@ -705,7 +705,14 @@ fn verify_contracted_landing(
         format!("cannot land contracted task #{task_id}: SPAWN_TRUST_ANCHORS_FILE is not set")
     })?;
     let cas_dir = resolve_landing_cas_dir(store, root, mirror)?;
-    crate::coord_cli::verify_task_chain(store, &cas_dir, task_id, Some(candidate), &trust)?;
+    let (bundle, receipt) = crate::coord_cli::verify_task_chain(
+        store,
+        Some(&cas_dir),
+        task_id,
+        Some(candidate),
+        &trust,
+    )?;
+    crate::coord_cli::persist_verified_chain_bundle(store, task_id, &bundle, &receipt)?;
     Ok(())
 }
 
@@ -1890,6 +1897,13 @@ mod tests {
         assert_eq!(
             git(&["--git-dir", &source, "rev-parse", "refs/heads/main"]).expect("main"),
             good_cand
+        );
+        assert!(
+            store
+                .get_chain_bundle(good_task.id)
+                .expect("query persisted chain bundle")
+                .is_some(),
+            "contracted landing must persist verified ChainBundle in coord_chain_bundles"
         );
     }
 }

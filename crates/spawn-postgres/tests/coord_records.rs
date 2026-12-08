@@ -302,3 +302,80 @@ fn refold_rebuilds_the_coord_tables_and_checkpoints_resume_the_real_stream() {
         })
     );
 }
+
+#[test]
+fn chain_bundle_upsert_read_refold_and_reader_permissions() {
+    let (store, schema) = store("coord_chain_bundles");
+    let m = mission(&store);
+    let task_id = task(&store, m, "bundle persistence");
+
+    assert_eq!(
+        store.get_chain_bundle(task_id).expect("missing bundle"),
+        None
+    );
+
+    let digest1 = Sha256::of(b"bundle-v1").to_string();
+    let v1 = json!({"v": 1, "task": task_id});
+    store
+        .save_chain_bundle(task_id, &digest1, &v1)
+        .expect("save v1");
+    assert_eq!(
+        store.get_chain_bundle(task_id).expect("read v1"),
+        Some((digest1, v1))
+    );
+
+    let digest2 = Sha256::of(b"bundle-v2").to_string();
+    let v2 = json!({"v": 2, "task": task_id});
+    store
+        .save_chain_bundle(task_id, &digest2, &v2)
+        .expect("upsert v2");
+    assert_eq!(
+        store.get_chain_bundle(task_id).expect("read v2"),
+        Some((digest2.clone(), v2.clone()))
+    );
+
+    // Invalid chain_digest format is rejected by the SQL CHECK constraint.
+    assert!(
+        store
+            .save_chain_bundle(task_id, "not-a-sha256", &v2)
+            .is_err(),
+        "invalid chain_digest must be rejected"
+    );
+
+    // Read-only `spawn_reader` role can SELECT coord_chain_bundles but cannot write.
+    let reader_url =
+        spawn_postgres::role_url_with_passfile(&common::schema_url(&schema), "spawn_reader", None)
+            .expect("reader url");
+    let reader_store = PostgresStore::connect_with_options(
+        &reader_url,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("connect reader");
+    assert_eq!(
+        reader_store
+            .get_chain_bundle(task_id)
+            .expect("reader select"),
+        Some((digest2, v2))
+    );
+    assert!(
+        reader_store
+            .save_chain_bundle(
+                task_id,
+                &Sha256::of(b"forged").to_string(),
+                &json!({"forged": true})
+            )
+            .is_err(),
+        "reader must not write coord_chain_bundles"
+    );
+    drop(reader_store);
+
+    // `spawn_control_refold()` clears `coord_chain_bundles` alongside `coord_contracts`.
+    let mut client = admin(&schema);
+    client
+        .batch_execute("select spawn_control_refold()")
+        .expect("refold");
+    assert_eq!(
+        store.get_chain_bundle(task_id).expect("cleared by refold"),
+        None
+    );
+}

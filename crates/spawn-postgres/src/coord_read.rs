@@ -730,6 +730,17 @@ impl PostgresStore {
             has_mission_gate: base.has_mission_gate,
         }))
     }
+
+    /// Read the persisted `(chain_digest, bundle)` row for `task_id` from
+    /// `coord_chain_bundles`, or `None` when none has been sealed yet.
+    pub fn get_chain_bundle(&self, task_id: i64) -> Result<Option<(String, Value)>, StoreError> {
+        Ok(self
+            .query_opt(
+                "select chain_digest, bundle from coord_chain_bundles where task = $1",
+                &[&task_id],
+            )?
+            .map(|row| (row.get(0), row.get(1))))
+    }
 }
 
 struct SnapshotMeta {

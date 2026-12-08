@@ -806,6 +806,20 @@ impl TruthE2eEnv {
             &self.anchors_path,
             &self.base_dir,
         );
+        self.fetch_api_features_from(&mut srv)
+    }
+
+    fn fetch_api_features_thin(&self, thin_ws_root: &Path) -> Value {
+        let mut srv = ServeProcess::start_thin(
+            &self.db_url,
+            thin_ws_root,
+            &self.anchors_path,
+            &self.base_dir,
+        );
+        self.fetch_api_features_from(&mut srv)
+    }
+
+    fn fetch_api_features_from(&self, srv: &mut ServeProcess) -> Value {
         let reply = srv
             .get(&format!("/api/features?mission={}", self.mission_id))
             .expect("GET /api/features");
@@ -932,34 +946,70 @@ struct ServeProcess {
 }
 
 impl ServeProcess {
-    fn start(db_url: &str, ws_root: &Path, cas_dir: &Path, anchors: &Path, scratch: &Path) -> Self {
-        let home = scratch.join("serve-home");
-        let xdg = scratch.join("serve-xdg");
+    fn spawn_configured(
+        db_env: (&str, &str),
+        cwd: &Path,
+        ws_root: &Path,
+        cas_dir: Option<&Path>,
+        anchors: &Path,
+        scratch: &Path,
+        tag: &str,
+    ) -> Self {
+        let home = scratch.join(format!("serve-home-{tag}"));
+        let xdg = scratch.join(format!("serve-xdg-{tag}"));
         fs::create_dir_all(&home).expect("home");
         fs::create_dir_all(&xdg).expect("xdg");
-        let log_path = scratch.join("serve.log");
+        let log_path = scratch.join(format!("serve-{tag}.log"));
         let log = fs::File::create(&log_path).expect("serve log");
         let stdout = log.try_clone().expect("clone log");
         let path_env = std::env::var("PATH").unwrap_or_default();
 
-        let child = Command::new(SPAWN_BIN)
-            .arg("serve")
-            .current_dir(scratch)
+        let mut cmd = Command::new(SPAWN_BIN);
+        cmd.arg("serve")
+            .current_dir(cwd)
             .env_clear()
             .env("PATH", path_env)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &xdg)
             .env("SPAWN_SERVE_ADDRESS", "127.0.0.1:0")
-            .env("SPAWN_SERVE_DATABASE_URL", db_url)
+            .env(db_env.0, db_env.1)
             .env("SPAWN_WORKSPACE_ROOT", ws_root)
-            .env("SPAWN_D6_CAS_DIR", cas_dir)
             .env("SPAWN_TRUST_ANCHORS_FILE", anchors)
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .expect("spawn serve");
+            .stderr(Stdio::from(log));
+        if let Some(cas) = cas_dir {
+            cmd.env("SPAWN_D6_CAS_DIR", cas);
+        }
+        if let Some(pgpass) = std::env::var_os("PGPASSFILE") {
+            cmd.env("PGPASSFILE", pgpass);
+        }
+        let child = cmd.spawn().expect("spawn serve");
         Self { child, log_path }
+    }
+
+    fn start(db_url: &str, ws_root: &Path, cas_dir: &Path, anchors: &Path, scratch: &Path) -> Self {
+        Self::spawn_configured(
+            ("SPAWN_SERVE_DATABASE_URL", db_url),
+            scratch,
+            ws_root,
+            Some(cas_dir),
+            anchors,
+            scratch,
+            "full",
+        )
+    }
+
+    fn start_thin(db_url: &str, thin_ws_root: &Path, anchors: &Path, scratch: &Path) -> Self {
+        Self::spawn_configured(
+            ("SPAWN_DATABASE_URL", db_url),
+            thin_ws_root,
+            thin_ws_root,
+            None,
+            anchors,
+            scratch,
+            "thin",
+        )
     }
 
     fn bound_port(&mut self) -> Result<u16, String> {
@@ -1498,4 +1548,125 @@ fn scenario_6_abort_landing_cli_clears_landing_state_leases_and_respects_l1() {
     // Reassigning the same feature now succeeds because clippy.toml's lease was freed.
     let (next_task, _) = env.assign_feature_ok("w-after-abort", "cap-workspace-toolchain", false);
     assert_ne!(next_task, task_id);
+}
+
+fn assert_thin_proven_row(
+    api: &Value,
+    expected_kind: &str,
+    cand_sha: &str,
+    deploy_event: Option<i64>,
+) {
+    assert!(api["missions"][0]["verification_error"].is_null(), "{api}");
+    let row = feature_row(api, "cap-workspace-toolchain");
+    assert_eq!(row["single_truth"]["kind"], expected_kind, "{row}");
+    assert_eq!(row["single_truth"]["commit"], cand_sha, "{row}");
+    assert!(
+        row["single_truth"]["proof_hash"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("sha256:")),
+        "{row}"
+    );
+    if let Some(ev) = deploy_event {
+        assert_eq!(row["single_truth"]["deploy_event"], ev, "{row}");
+    }
+}
+
+fn assert_thin_tamper_rejected(api: &Value, expected_kind: &str, deploy_event: Option<i64>) {
+    let row = feature_row(api, "cap-workspace-toolchain");
+    assert_eq!(row["single_truth"]["kind"], expected_kind, "{row}");
+    if let Some(ev) = deploy_event {
+        assert_eq!(row["single_truth"]["deploy_event"], ev, "{row}");
+    }
+    assert!(
+        row["single_truth"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("verify_chain refused")),
+        "{row}"
+    );
+}
+
+#[test]
+fn scenario_7_thin_control_plane_self_authenticating_verification() {
+    let env = TruthE2eEnv::new("s7_thin_cp");
+    let (task_id, _, cand_sha) = env.execute_candidate_and_gate(
+        "w-thin-cp",
+        "cap-workspace-toolchain",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# w4a thin control-plane\n",
+        GateSigningMode::Valid,
+        false,
+    );
+
+    let land_out = env.task_land(task_id);
+    assert_eq!(
+        land_out.status.code(),
+        Some(0),
+        "task land stdout={} stderr={}",
+        String::from_utf8_lossy(&land_out.stdout),
+        String::from_utf8_lossy(&land_out.stderr)
+    );
+    assert_eq!(source_main_oid(&env.source_git), cand_sha);
+
+    let (saved_digest, saved_bundle) = env
+        .store
+        .get_chain_bundle(task_id)
+        .expect("query coord_chain_bundles")
+        .expect("landed contracted task must persist ChainBundle");
+
+    // Host B: empty SPAWN_WORKSPACE_ROOT (no `.d6/cas`), only SPAWN_DATABASE_URL + SPAWN_TRUST_ANCHORS_FILE.
+    let thin_ws_root = env.base_dir.join("thin-host-empty-ws");
+    fs::create_dir_all(&thin_ws_root).expect("create empty thin ws");
+    assert!(!thin_ws_root.join(".d6").exists());
+
+    let api_verified = env.fetch_api_features_thin(&thin_ws_root);
+    assert_thin_proven_row(&api_verified, "verified", &cand_sha, None);
+    let other_row = feature_row(&api_verified, "cap-dual-arch-release-pipeline");
+    assert_eq!(other_row["single_truth"]["kind"], "unproven", "{other_row}");
+    assert_eq!(
+        other_row["single_truth"]["reason"], "no cryptographically verified task for feature",
+        "{other_row}"
+    );
+
+    // Tampering persisted `bundle` fails closed on Host B (`unproven`).
+    let mut tampered_bundle = saved_bundle.clone();
+    tampered_bundle["links"][0]["attestation"]["signature"] = json!("A".repeat(86));
+    env.store
+        .save_chain_bundle(task_id, &saved_digest, &tampered_bundle)
+        .expect("persist tampered bundle");
+    assert_thin_tamper_rejected(
+        &env.fetch_api_features_thin(&thin_ws_root),
+        "unproven",
+        None,
+    );
+
+    // Restoring valid bundle + `deploy.finished` promotes to `live`.
+    env.store
+        .save_chain_bundle(task_id, &saved_digest, &saved_bundle)
+        .expect("restore valid bundle");
+    let deploy_event = env
+        .store
+        .deploy_record(&json!({
+            "type": "deploy.finished",
+            "ok": true,
+            "head": cand_sha,
+            "by": "landing",
+            "reason": "",
+        }))
+        .expect("deploy.finished");
+    assert_thin_proven_row(
+        &env.fetch_api_features_thin(&thin_ws_root),
+        "live",
+        &cand_sha,
+        Some(deploy_event),
+    );
+
+    // Tampering persisted bundle after deploy fails closed (`unverified_live_drift`).
+    env.store
+        .save_chain_bundle(task_id, &saved_digest, &tampered_bundle)
+        .expect("re-tamper bundle");
+    assert_thin_tamper_rejected(
+        &env.fetch_api_features_thin(&thin_ws_root),
+        "unverified_live_drift",
+        Some(deploy_event),
+    );
 }
