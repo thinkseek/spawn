@@ -1006,6 +1006,16 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-cli --test help --test agent_cli --test config_toml"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -1103,6 +1113,16 @@
           "crates/spawn-postgres/sql/schema.sql"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-schema-upgrade"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -1351,6 +1371,16 @@
           "docs/storage.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-storage-extents"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -1471,6 +1501,16 @@
           "docs/storage.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-host --test branches --test identity"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -1576,6 +1616,16 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-host --test runner"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -1634,6 +1684,16 @@
           "docs/storage.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-host --test resume_copies"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -1770,6 +1830,16 @@
           "docs/d6-cas-v1.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-cas"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -1830,6 +1900,16 @@
           "docs/storage.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-host --test local_workspace"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -1877,6 +1957,16 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-core --test observe_tiers --test screen_audit"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -1955,6 +2045,16 @@
           "docs/observe3-presence-upload.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-model-relay"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -2382,6 +2482,16 @@
           "docs/fleet-architecture.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "099"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -2639,6 +2749,16 @@
           "docs/rsi.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-test-gate"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -2731,6 +2851,16 @@
           "evals/onboarding/README.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-postgres --test grading"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -2919,6 +3049,16 @@
           "docs/node-protocol-v1.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-node-proto"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -3063,6 +3203,16 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-cli --test cost_page --test scorecard_api"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -3248,6 +3398,16 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-postgres --test alerts --test acks"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -3340,6 +3500,16 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-credential-health"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -3509,6 +3679,16 @@
           "docs/storage.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "186"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -3908,6 +4088,16 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-j05-operator"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -4095,6 +4285,16 @@
           "docs/fleet-architecture.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-cli serve::approvals::tests && cargo test -p spawn-cli serve::stream::tests"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -4211,6 +4411,16 @@
           "docs/landing-notes/2026-11-22-pr82.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-cli feature_map::tests::registry"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -4509,6 +4719,15 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "056"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -4588,6 +4807,15 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "040"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -4626,6 +4854,15 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "nightly/080"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -4709,6 +4946,15 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "059"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -4752,6 +4998,15 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "nightly/072"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -4821,6 +5076,15 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "nightly/066"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -4873,6 +5137,15 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "052"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -4939,6 +5212,15 @@
         "deploys": [],
         "artifacts": [],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "node --test web/test/sessionStream.test.ts web/test/trace.test.ts"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -5008,6 +5290,15 @@
           "docs/ui-blueprint.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "bash scripts/web-e2e.sh"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -5080,6 +5371,16 @@
         "discussions": [
           "owner-t559u-feature-map-initiative",
           "owner-t565u-wild-file-scan"
+        ]
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-features"
+        },
+        "invariants": [
+          "leases_respected",
+          "registry_covers_files"
         ]
       }
     },
@@ -5173,6 +5474,16 @@
           "docs/feature-map-mindmap.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-cli feature_map::tests::graph"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -5311,6 +5622,17 @@
         "discussions": [
           "owner-t565u-wild-file-scan"
         ]
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-core --test feature_coverage"
+        },
+        "invariants": [
+          "leases_respected",
+          "registry_covers_files",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -5448,6 +5770,17 @@
         "discussions": [
           "https://github.com/acupof-ai/Spawn/issues/100"
         ]
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-cli --test features_sync --test features_graph"
+        },
+        "invariants": [
+          "leases_respected",
+          "registry_covers_files",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -5500,6 +5833,16 @@
           "docs/feature-map/library-extraction-analysis.md"
         ],
         "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-cli --test recoverable_storage"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -5553,6 +5896,15 @@
         "discussions": [
           "owner-t567u-t568u-distributed-research"
         ]
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "python3 scripts/check-docs.py"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
       }
     },
     {
@@ -5605,6 +5957,16 @@
           "https://github.com/thinkseek/spawn/pull/549",
           "https://github.com/thinkseek/spawn/pull/558"
         ]
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-cli serve::attach::tests"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
       }
     },
     {
@@ -5654,6 +6016,16 @@
         "artifacts": [],
         "discussions": [
           "https://github.com/thinkseek/spawn/pull/559"
+        ]
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "bash scripts/blackbox/test-e2e-stub.sh"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
         ]
       }
     },
@@ -5707,6 +6079,16 @@
         "artifacts": [],
         "discussions": [
           "https://github.com/thinkseek/spawn/pull/535"
+        ]
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-cli --test verify_chain"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
         ]
       }
     },

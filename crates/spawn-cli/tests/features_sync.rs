@@ -738,3 +738,207 @@ fn landings_lists_each_cards_first_parent_commits_and_refuses_a_shallow_clone() 
         String::from_utf8_lossy(&cut_short.stderr)
     );
 }
+
+fn resolve_scenario_script(repo_root: &Path, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    let without_prefix = trimmed.strip_prefix("rsi/scenarios/").unwrap_or(trimmed);
+    let rel = without_prefix.strip_suffix(".sh").unwrap_or(without_prefix);
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || !Path::new(rel)
+            .components()
+            .all(|comp| matches!(comp, std::path::Component::Normal(_)))
+    {
+        return Err(format!("invalid scenario token {raw:?}"));
+    }
+    let path = repo_root.join("rsi/scenarios").join(format!("{rel}.sh"));
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|err| format!("missing scenario script {}: {err}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "scenario script {} is not a regular file",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+fn validate_node_verification(
+    repo_root: &Path,
+    node: &spawn_core::feature_coverage::FeatureNode,
+) -> Result<(), String> {
+    use spawn_core::coord::Text;
+    use spawn_core::feature_coverage::{FeatureCheck, FeatureKind};
+
+    let Some(spec) = node.verification() else {
+        if node.kind == FeatureKind::Domain {
+            return Ok(());
+        }
+        return Err(format!(
+            "non-domain feature `{}` lacks a `verification` spec",
+            node.id
+        ));
+    };
+
+    match &spec.check {
+        FeatureCheck::Scenario { name } => {
+            Text::<200>::new(name)
+                .map_err(|err| format!("feature `{}` invalid scenario name: {err}", node.id))?;
+            resolve_scenario_script(repo_root, name)
+                .map_err(|err| format!("feature `{}` scenario {name:?}: {err}", node.id))?;
+        }
+        FeatureCheck::Check { name } => {
+            if name.trim().is_empty() {
+                return Err(format!("feature `{}` check name is empty", node.id));
+            }
+            Text::<200>::new(name)
+                .map_err(|err| format!("feature `{}` invalid check name: {err}", node.id))?;
+        }
+        FeatureCheck::Test { command } => {
+            if command.trim().is_empty() {
+                return Err(format!("feature `{}` test command is empty", node.id));
+            }
+            Text::<200>::new(command)
+                .map_err(|err| format!("feature `{}` invalid test command: {err}", node.id))?;
+        }
+        FeatureCheck::Review {} => {}
+    }
+
+    for inv in &spec.invariants {
+        let trimmed = inv.trim();
+        if !matches!(
+            trimmed,
+            "leases_respected" | "registry_covers_files" | "base_tests_kept" | "no_build_time_code"
+        ) {
+            return Err(format!(
+                "feature `{}` uses unsupported verification invariant {trimmed:?}",
+                node.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn has_defined_descendant(
+    id: &str,
+    by_id: &std::collections::BTreeMap<&str, &spawn_core::feature_coverage::FeatureNode>,
+    children_by_parent: &std::collections::BTreeMap<&str, Vec<&str>>,
+) -> bool {
+    let mut stack = vec![id];
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if cur != id
+            && let Some(node) = by_id.get(cur)
+            && node.verification().is_some()
+        {
+            return true;
+        }
+        if let Some(kids) = children_by_parent.get(cur) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    false
+}
+
+fn count_undefined_single_truth_nodes(
+    registry: &spawn_core::feature_coverage::FeatureRegistry,
+) -> usize {
+    use spawn_core::feature_coverage::FeatureKind;
+    use std::collections::BTreeMap;
+
+    let by_id: BTreeMap<&str, _> = registry
+        .features
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let mut children_by_parent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for node in &registry.features {
+        if let Some(parent) = node.parent.as_deref()
+            && by_id.contains_key(parent)
+            && parent != node.id
+        {
+            children_by_parent
+                .entry(parent)
+                .or_default()
+                .push(node.id.as_str());
+        }
+    }
+
+    registry
+        .features
+        .iter()
+        .filter(|node| {
+            if node.kind == FeatureKind::Domain {
+                node.verification().is_none()
+                    && !has_defined_descendant(&node.id, &by_id, &children_by_parent)
+            } else {
+                node.verification().is_none()
+            }
+        })
+        .count()
+}
+
+/// Permanent CI ratchet: every non-domain feature in `docs/feature-map/registry.json`
+/// declares a valid `verification` spec, every `Scenario` check resolves to an
+/// existing regular `.sh` file under `rsi/scenarios/`, Single Truth rollup yields
+/// zero `undefined` capabilities across all domains and leaves, and the enforced
+/// `spawn features check --deps enforce --purity enforce` gate passes cleanly.
+#[test]
+fn registry_verification_coverage_ratchet_enforces_complete_specs_and_scenarios() {
+    use spawn_core::feature_coverage::{FeatureKind, FeatureRegistry, SCHEMA_VERSION};
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let reg_path = repo_root.join("docs/feature-map/registry.json");
+    let raw = std::fs::read_to_string(&reg_path).expect("read docs/feature-map/registry.json");
+    let registry: FeatureRegistry =
+        serde_json::from_str(&raw).expect("parse repository FeatureRegistry");
+    assert_eq!(registry.schema_version, SCHEMA_VERSION);
+
+    let domain_count = registry
+        .features
+        .iter()
+        .filter(|node| node.kind == FeatureKind::Domain)
+        .count();
+    let non_domain_count = registry.features.len().saturating_sub(domain_count);
+    assert!(domain_count >= 8, "expected >= 8 domain rollups");
+    assert!(non_domain_count >= 47, "expected >= 47 non-domain features");
+
+    for node in &registry.features {
+        validate_node_verification(&repo_root, node)
+            .unwrap_or_else(|err| panic!("verification ratchet failure: {err}"));
+    }
+
+    let undefined = count_undefined_single_truth_nodes(&registry);
+    assert_eq!(
+        undefined, 0,
+        "all repository features (including {domain_count} domain rollups) must have 0 undefined single_truth nodes"
+    );
+
+    let root_s = repo_root.to_string_lossy().into_owned();
+    let reg_s = reg_path.to_string_lossy().into_owned();
+    let chk = spawn_features(&[
+        "check",
+        "--root",
+        &root_s,
+        "--registry",
+        &reg_s,
+        "--deps",
+        "enforce",
+        "--purity",
+        "enforce",
+        "--json",
+    ]);
+    let chk_err = String::from_utf8_lossy(&chk.stderr);
+    let chk_json: serde_json::Value = serde_json::from_slice(&chk.stdout).expect("check json");
+    assert_eq!(chk.status.code(), Some(0), "{chk_err}\n{chk_json:#}");
+    assert_eq!(chk_json["counts"]["unassociated_wild"], 0);
+    assert_eq!(chk_json["counts"]["stale_references"], 0);
+    assert_eq!(chk_json["counts"]["orphan_features"], 0);
+    assert_eq!(chk_json["counts"]["invalid_relations"], 0);
+    assert_eq!(chk_json["deps_enforced_violations"], serde_json::json!([]));
+    assert_eq!(chk_json["purity"]["counts"]["error"], 0);
+}
