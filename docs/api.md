@@ -549,8 +549,13 @@ empty and is named in `freshness.incomplete`; it never fails the answer.
                "attention": {"kind": "active"} | {"kind": "snoozed", "wake_at_ms"}
                           | {"kind": "settled", "settled_at_ms"}}]},
   "upgrade": {                                          // #623: versionSkew + the last self-upgrade
-    "server_build_sha": null | "0123456789ab",          // this process's SPAWN_BUILD_SHA
-    "nodes": [{"name", "build_sha"}],                   // enrolled workers that report a build, by name
+    "server_build_sha": null | "0123456789ab",          // this process's SPAWN_BUILD_SHA (thinkseek/spawn)
+    "nodes": [{                                         // enrolled workers that report a build, by name (thinkseek/spawn-node)
+      "name": "worker-1",
+      "build_sha": "6b698b0be839",
+      "node_version": "0.1.21",                         // optional, omitted when unknown
+      "rollout": {"state": "current" | "upgrading" | "rolled_back" | "behind", "tag": "v0.1.21" | null} // optional, omitted when none
+    }],
     "last": null                                        // no upgrade-state.json, no update_id, or superseded
           | {"kind": "pending" | "trial_prepared", "update_id", "from_version", "to_version"}
           | {"kind": "committed", "update_id", "version", "at_ms"}
@@ -563,9 +568,11 @@ empty and is named in `freshness.incomplete`; it never fails the answer.
 `upgrade.last` is `deploy/self-upgrade.sh`'s `upgrade-state.json` (in
 `SPAWN_RSI_DIR`, else `SPAWN_LIVE`, else `~/.local/share/spawn-rsi`) read
 by its `update_id`; the watchdog's rollback keeps the update_id it undoes.
-The page compares `server_build_sha` and each node's build with its own
-bundle (`web/src/versionSkew.ts`) and tells a skew, a commit or a rollback
-once per event ([upgrading](upgrading.md)).
+The page compares `server_build_sha` against its own browser bundle
+(`thinkseek/spawn`), while worker nodes (`thinkseek/spawn-node`) are checked
+via their `rollout` verdict (when a `spawn_node_release` is active) or
+fleet-wide build divergence (`web/src/versionSkew.ts`) and tells a skew, a
+commit or a rollback once per event ([upgrading](upgrading.md)).
 
 Invariants the server keeps: `agents.running + idle + waiting_human +
 unreachable == total` (every agent that has not ended, in the one bucket

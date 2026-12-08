@@ -18,8 +18,10 @@ import {
   type UpgradeLifecycle,
 } from "../src/versionSkew.ts";
 
-const SERVER = "0123456789abcdef0123456789abcdef01234567";
+const SERVER = "f9bf03006b58a5f9b4297669fd3aceafd63043b3";
 const OLD = "fedcba9876543210fedcba9876543210fedcba98";
+const NODE_SHA = "6b698b0be8390123456789abcdef0123456789ab";
+const NODE_OLD_SHA = "11223344556677889900aabbccddeeff00112233";
 const NOW = 1_800_000_000_000;
 
 function upgrade(over: Partial<HomeUpgrade> = {}): HomeUpgrade {
@@ -33,36 +35,179 @@ test("one build stamped short and full is the same build; non-SHAs are unknown",
   assert.equal(sameBuild("dev-build", SERVER), null);
 });
 
-test("client, control plane and nodes on one build are aligned", () => {
-  const status = versionSkew(SERVER, upgrade({ nodes: [{ name: "orb", build_sha: SERVER.slice(0, 12) }] }));
-  assert.deepEqual(status, { kind: "aligned" });
+test("cross-repo live fleet (spawn vs spawn-node v0.1.21) is aligned with current rollout, null rollout, or omitted rollout", () => {
+  const client = SERVER.slice(0, 12);
+  const workerNames = ["desktop", "laptop", "nas", "pi", "workstation"];
+  const withCurrent = workerNames.map((name) => ({
+    name,
+    build_sha: NODE_SHA,
+    node_version: "0.1.21",
+    rollout: { state: "current" as const, tag: "v0.1.21" },
+  }));
+  assert.deepEqual(versionSkew(client, upgrade({ server_build_sha: client, nodes: withCurrent })), { kind: "aligned" });
+
+  const withNullRollout = workerNames.map((name) => ({
+    name,
+    build_sha: NODE_SHA,
+    node_version: "0.1.21",
+    rollout: null,
+  }));
+  assert.deepEqual(versionSkew(client, upgrade({ server_build_sha: client, nodes: withNullRollout })), { kind: "aligned" });
+
+  const withOmittedRollout = workerNames.map((name) => ({
+    name,
+    build_sha: NODE_SHA,
+  }));
+  assert.deepEqual(versionSkew(client, upgrade({ server_build_sha: client, nodes: withOmittedRollout })), { kind: "aligned" });
 });
 
-test("a stale bundle and a worker behind are one skew, naming both", () => {
-  const status = versionSkew(OLD, upgrade({
-    nodes: [
-      { name: "edge", build_sha: SERVER },
-      { name: "orb", build_sha: OLD.slice(0, 12) },
+test("behind and rolled_back rollout states skew while current and upgrading stay aligned", () => {
+  assert.deepEqual(
+    versionSkew(
+      SERVER,
+      upgrade({
+        nodes: [
+          { name: "desktop", build_sha: NODE_SHA, node_version: "0.1.22", rollout: { state: "current", tag: "v0.1.22" } },
+          { name: "edge", build_sha: NODE_OLD_SHA, node_version: "0.1.21", rollout: { state: "upgrading", tag: "v0.1.22" } },
+          { name: "orb", build_sha: NODE_OLD_SHA, node_version: "0.1.20", rollout: { state: "upgrading", tag: null } },
+        ],
+      }),
+    ),
+    { kind: "aligned" },
+  );
+
+  const status = versionSkew(
+    SERVER,
+    upgrade({
+      nodes: [
+        { name: "desktop", build_sha: NODE_SHA, node_version: "0.1.22", rollout: { state: "current", tag: "v0.1.22" } },
+        { name: "edge", build_sha: NODE_OLD_SHA, node_version: "0.1.21", rollout: { state: "behind", tag: "v0.1.22" } },
+        { name: "orb", build_sha: NODE_OLD_SHA.slice(0, 12), node_version: "0.1.20", rollout: { state: "rolled_back", tag: "v0.1.22" } },
+      ],
+    }),
+  );
+  assert.deepEqual(status, {
+    kind: "skewed",
+    clientSha: "",
+    serverSha: SERVER,
+    behindNodes: [
+      { name: "edge", sha: NODE_OLD_SHA, version: "0.1.21", targetTag: "v0.1.22", rolloutState: "behind" },
+      { name: "orb", sha: NODE_OLD_SHA.slice(0, 12), version: "0.1.20", targetTag: "v0.1.22", rolloutState: "rolled_back" },
     ],
-  }));
+    divergedNodes: [],
+  });
+});
+
+test("combined client skew and behind nodes surface both together", () => {
+  const status = versionSkew(
+    OLD,
+    upgrade({
+      nodes: [
+        { name: "edge", build_sha: NODE_SHA, node_version: "0.1.22", rollout: { state: "current", tag: "v0.1.22" } },
+        { name: "orb", build_sha: NODE_OLD_SHA, node_version: "0.1.21", rollout: { state: "behind", tag: "v0.1.22" } },
+      ],
+    }),
+  );
   assert.deepEqual(status, {
     kind: "skewed",
     clientSha: OLD,
     serverSha: SERVER,
-    behindNodes: [{ name: "orb", sha: OLD.slice(0, 12) }],
+    behindNodes: [{ name: "orb", sha: NODE_OLD_SHA, version: "0.1.21", targetTag: "v0.1.22", rolloutState: "behind" }],
+    divergedNodes: [],
   });
 });
 
-test("a node behind with an aligned bundle leaves the client out of the skew", () => {
-  const status = versionSkew(SERVER, upgrade({ nodes: [{ name: "orb", build_sha: OLD }] }));
-  assert.equal(status.kind, "skewed");
-  if (status.kind === "skewed") assert.equal(status.clientSha, "");
+test("without rollout, fleet divergence skews only on distinct hex builds and folds prefix SHAs", () => {
+  assert.deepEqual(
+    versionSkew(
+      SERVER,
+      upgrade({
+        nodes: [
+          { name: "desktop", build_sha: NODE_SHA.slice(0, 8), node_version: "0.1.21" },
+          { name: "edge", build_sha: NODE_SHA, node_version: "0.1.21" },
+        ],
+      }),
+    ),
+    { kind: "aligned" },
+  );
+
+  assert.deepEqual(
+    versionSkew(
+      SERVER,
+      upgrade({
+        nodes: [
+          { name: "desktop", build_sha: NODE_SHA, node_version: "0.1.21" },
+          { name: "legacy", build_sha: "dev-build" },
+        ],
+      }),
+    ),
+    { kind: "aligned" },
+  );
+
+  const diverged = versionSkew(
+    SERVER,
+    upgrade({
+      nodes: [
+        { name: "desktop", build_sha: NODE_SHA, node_version: "0.1.21" },
+        { name: "orb", build_sha: NODE_OLD_SHA.slice(0, 12), node_version: "0.1.20" },
+        { name: "legacy", build_sha: "dev-build" },
+      ],
+    }),
+  );
+  assert.deepEqual(diverged, {
+    kind: "skewed",
+    clientSha: "",
+    serverSha: SERVER,
+    behindNodes: [],
+    divergedNodes: [
+      { name: "desktop", sha: NODE_SHA, version: "0.1.21" },
+      { name: "orb", sha: NODE_OLD_SHA.slice(0, 12), version: "0.1.20" },
+    ],
+  });
 });
 
-test("an unknown server build, an older server or a dev bundle is never a skew", () => {
-  assert.deepEqual(versionSkew(OLD, upgrade({ server_build_sha: null })), { kind: "aligned" });
+test("unknown server_build_sha still detects node skew, while null upgrade or dev bundle with aligned nodes is aligned", () => {
   assert.deepEqual(versionSkew(OLD, null), { kind: "aligned" });
-  assert.deepEqual(versionSkew("", upgrade()), { kind: "aligned" });
+  assert.deepEqual(versionSkew("", upgrade({ nodes: [{ name: "desktop", build_sha: NODE_SHA }] })), { kind: "aligned" });
+  assert.deepEqual(versionSkew(OLD, upgrade({ server_build_sha: null })), { kind: "aligned" });
+  assert.deepEqual(
+    versionSkew(
+      OLD,
+      upgrade({
+        server_build_sha: null,
+        nodes: [{ name: "orb", build_sha: NODE_OLD_SHA, rollout: { state: "behind", tag: "v0.1.22" } }],
+      }),
+    ),
+    {
+      kind: "skewed",
+      clientSha: "",
+      serverSha: "",
+      behindNodes: [{ name: "orb", sha: NODE_OLD_SHA, version: null, targetTag: "v0.1.22", rolloutState: "behind" }],
+      divergedNodes: [],
+    },
+  );
+  assert.deepEqual(
+    versionSkew(
+      "",
+      upgrade({
+        server_build_sha: null,
+        nodes: [
+          { name: "desktop", build_sha: NODE_SHA },
+          { name: "orb", build_sha: NODE_OLD_SHA },
+        ],
+      }),
+    ),
+    {
+      kind: "skewed",
+      clientSha: "",
+      serverSha: "",
+      behindNodes: [],
+      divergedNodes: [
+        { name: "desktop", sha: NODE_SHA, version: null },
+        { name: "orb", sha: NODE_OLD_SHA, version: null },
+      ],
+    },
+  );
 });
 
 const committed: UpgradeLifecycle = { kind: "committed", update_id: "upd-1", version: "v2", at_ms: NOW - 60_000 };
@@ -97,10 +242,20 @@ test("closing a pending notice never hides the same update's outcome", () => {
 });
 
 test("each skew event has its own key", () => {
-  const first = versionSkew(OLD, upgrade());
-  const second = versionSkew(OLD, upgrade({ nodes: [{ name: "orb", build_sha: OLD }] }));
-  assert.ok(first.kind === "skewed" && second.kind === "skewed");
-  if (first.kind === "skewed" && second.kind === "skewed") assert.notEqual(skewNoticeKey(first), skewNoticeKey(second));
+  const clientOnly = versionSkew(OLD, upgrade());
+  const behind = versionSkew(OLD, upgrade({ nodes: [{ name: "orb", build_sha: NODE_OLD_SHA, rollout: { state: "behind", tag: "v0.1.21" } }] }));
+  const rolledBackEvent = versionSkew(OLD, upgrade({ nodes: [{ name: "orb", build_sha: NODE_OLD_SHA, rollout: { state: "rolled_back", tag: "v0.1.21" } }] }));
+  const nextRelease = versionSkew(OLD, upgrade({ nodes: [{ name: "orb", build_sha: NODE_OLD_SHA, rollout: { state: "behind", tag: "v0.1.22" } }] }));
+  const diverged = versionSkew(OLD, upgrade({
+    nodes: [
+      { name: "desktop", build_sha: NODE_SHA },
+      { name: "orb", build_sha: NODE_OLD_SHA },
+    ],
+  }));
+  const events = [clientOnly, behind, rolledBackEvent, nextRelease, diverged];
+  assert.ok(events.every((event) => event.kind === "skewed"));
+  const keys = events.map((event) => skewNoticeKey(event as Extract<typeof event, { kind: "skewed" }>));
+  assert.equal(new Set(keys).size, events.length);
 });
 
 test("closed notices persist, newest kept, and a broken store reads as none", () => {
@@ -126,16 +281,49 @@ test("the impact of an upgrade under way is the running work and the nodes", () 
   assert.deepEqual(impact, { runningAgents: 3, inFlightTasks: 4, nodes: ["control-plane"] });
 });
 
-test("the strict reader takes the upgrade part and refuses an unknown lifecycle", async () => {
+test("the strict reader parses node_version and rollout variants, handles N-1 omissions, and refuses unknown states", async () => {
   const { readFileSync } = await import("node:fs");
   const { upgrade: _served, ...fixture } = JSON.parse(
     readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"),
   ) as Record<string, unknown>;
   assert.equal(normalizeHome(fixture).upgrade, null, "a server older than #623 says no upgrade");
-  const withUpgrade = { ...fixture, upgrade: { server_build_sha: SERVER, nodes: [], last: rolledBack } };
-  assert.deepEqual(normalizeHome(withUpgrade).upgrade?.last, rolledBack);
+
+  const nodesInput = [
+    { name: "n1", build_sha: NODE_SHA, node_version: "0.1.21", rollout: { state: "current", tag: "v0.1.21" } },
+    { name: "n2", build_sha: NODE_OLD_SHA, rollout: { state: "upgrading", tag: "v0.1.22" } },
+    { name: "n3", build_sha: NODE_OLD_SHA, rollout: { state: "upgrading", tag: null } },
+    { name: "n4", build_sha: NODE_OLD_SHA, node_version: "0.1.20", rollout: { state: "rolled_back", tag: "v0.1.22" } },
+    { name: "n5", build_sha: NODE_OLD_SHA, rollout: { state: "behind", tag: "v0.1.22" } },
+    { name: "n6-n1", build_sha: NODE_SHA },
+  ];
+  const withUpgrade = { ...fixture, upgrade: { server_build_sha: SERVER, nodes: nodesInput, last: rolledBack } };
+  const parsed = normalizeHome(withUpgrade);
+  assert.deepEqual(parsed.upgrade?.last, rolledBack);
+  assert.deepEqual(parsed.upgrade?.nodes, [
+    { name: "n1", build_sha: NODE_SHA, node_version: "0.1.21", rollout: { state: "current", tag: "v0.1.21" } },
+    { name: "n2", build_sha: NODE_OLD_SHA, node_version: null, rollout: { state: "upgrading", tag: "v0.1.22" } },
+    { name: "n3", build_sha: NODE_OLD_SHA, node_version: null, rollout: { state: "upgrading", tag: null } },
+    { name: "n4", build_sha: NODE_OLD_SHA, node_version: "0.1.20", rollout: { state: "rolled_back", tag: "v0.1.22" } },
+    { name: "n5", build_sha: NODE_OLD_SHA, node_version: null, rollout: { state: "behind", tag: "v0.1.22" } },
+    { name: "n6-n1", build_sha: NODE_SHA, node_version: null, rollout: null },
+  ]);
+
   assert.throws(
     () => normalizeHome({ ...fixture, upgrade: { server_build_sha: null, nodes: [], last: { kind: "exploded", update_id: "x" } } }),
     /upgrade\.last\.kind/,
+  );
+  assert.throws(
+    () => normalizeHome({
+      ...fixture,
+      upgrade: { server_build_sha: SERVER, nodes: [{ name: "n1", build_sha: NODE_SHA, rollout: { state: "stalled", tag: "v0.1.21" } }], last: null },
+    }),
+    /upgrade\.nodes\[0\]\.rollout\.state/,
+  );
+  assert.throws(
+    () => normalizeHome({
+      ...fixture,
+      upgrade: { server_build_sha: SERVER, nodes: [{ name: "n1", build_sha: NODE_SHA, rollout: { state: "behind" } }], last: null },
+    }),
+    /upgrade\.nodes\[0\]\.rollout\.tag/,
   );
 });

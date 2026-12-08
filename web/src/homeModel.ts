@@ -11,13 +11,13 @@ import type { AttentionBucket } from "./attentionTriage.ts";
 import type { Locale } from "./i18n.ts";
 import { tr } from "./i18n.ts";
 import { labelWords } from "./approvals.ts";
-import type { HomeUpgrade, UpgradeLifecycle } from "./versionSkew.ts";
+import type { HomeNodeBuild, HomeUpgrade, NodeRolloutStatus, UpgradeLifecycle } from "./versionSkew.ts";
 import { ageText, alertTitle, escalationTitle, haltWords, oneLine, taskLabelText } from "./home.ts";
 
 // ---------------------------------------------------------------------------
 // The ADT
 
-export type { HomeUpgrade, UpgradeLifecycle } from "./versionSkew.ts";
+export type { HomeNodeBuild, HomeUpgrade, NodeRolloutStatus, UpgradeLifecycle } from "./versionSkew.ts";
 
 export type SystemHealthTone = "healthy" | "attention" | "degraded";
 export type HomeSource = "nodes" | "attention" | "missions" | "alerts" | "approvals";
@@ -982,15 +982,36 @@ function lifecycle(value: unknown, path: string): UpgradeLifecycle {
   }
 }
 
+const NODE_ROLLOUT_STATES = ["current", "upgrading", "rolled_back", "behind"] as const;
+
+function nodeRollout(value: unknown, path: string): NodeRolloutStatus | null {
+  if (value === null || value === undefined) return null;
+  const raw = obj(value, path);
+  const state = oneOf(raw.state, NODE_ROLLOUT_STATES, `${path}.state`);
+  switch (state) {
+    case "current":
+    case "rolled_back":
+    case "behind":
+      return { state, tag: str(raw.tag, `${path}.tag`) };
+    case "upgrading":
+      return { state, tag: optStr(raw.tag, `${path}.tag`) };
+    default:
+      return unknownKind(path, state);
+  }
+}
+
 function upgrade(value: unknown): HomeUpgrade {
   const raw = obj(value, "upgrade");
   return {
     server_build_sha: optStr(raw.server_build_sha, "upgrade.server_build_sha"),
-    nodes: arr(raw.nodes, "upgrade.nodes").map((entry, index) => {
-      const node = obj(entry, `upgrade.nodes[${index}]`);
+    nodes: arr(raw.nodes, "upgrade.nodes").map((entry, index): HomeNodeBuild => {
+      const path = `upgrade.nodes[${index}]`;
+      const node = obj(entry, path);
       return {
-        name: str(node.name, `upgrade.nodes[${index}].name`),
-        build_sha: str(node.build_sha, `upgrade.nodes[${index}].build_sha`),
+        name: str(node.name, `${path}.name`),
+        build_sha: str(node.build_sha, `${path}.build_sha`),
+        node_version: optStr(node.node_version, `${path}.node_version`),
+        rollout: nodeRollout(node.rollout, `${path}.rollout`),
       };
     }),
     last: raw.last === null || raw.last === undefined ? null : lifecycle(raw.last, "upgrade.last"),

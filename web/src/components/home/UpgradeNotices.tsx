@@ -11,6 +11,8 @@ import {
   upgradeNoticeKey,
   versionSkew,
   writeDismissed,
+  type BehindNode,
+  type DivergedNode,
   type VersionSkewStatus,
 } from "../../versionSkew";
 import { FOCUS_RING, cx, tr, useLocale, useNow, type Locale } from "../ui";
@@ -23,7 +25,19 @@ function browserStore(): Storage | null {
   }
 }
 
-const short = (sha: string) => sha.slice(0, 8);
+const short = (sha: string) => sha.trim().slice(0, 8);
+
+function nodeLabel(node: BehindNode | DivergedNode, locale: Locale): string {
+  const version = node.version?.trim() ?? "";
+  const base =
+    version !== ""
+      ? `${node.name} v${version.replace(/^v/, "")} (${short(node.sha)})`
+      : `${node.name} ${short(node.sha)}`;
+  if ("rolloutState" in node && node.rolloutState === "rolled_back") {
+    return `${base}${tr(locale, "（已回滚）", " (rolled back)")}`;
+  }
+  return base;
+}
 
 function upgradeText(last: UpgradeLifecycle, home: Home, locale: Locale): string {
   switch (last.kind) {
@@ -65,8 +79,26 @@ function skewText(skew: Extract<VersionSkewStatus, { kind: "skewed" }>, locale: 
     );
   }
   if (skew.behindNodes.length > 0) {
-    const nodes = skew.behindNodes.map((node) => `${node.name} ${short(node.sha)}`).join(", ");
-    parts.push(tr(locale, `节点版本落后于控制面 ${short(skew.serverSha)}：${nodes}`, `nodes behind control plane ${short(skew.serverSha)}: ${nodes}`));
+    const byTag = new Map<string, BehindNode[]>();
+    for (const node of skew.behindNodes) {
+      const group = byTag.get(node.targetTag);
+      if (group) {
+        group.push(node);
+      } else {
+        byTag.set(node.targetTag, [node]);
+      }
+    }
+    const sortedTags = [...byTag.keys()].sort((a, b) => a.localeCompare(b));
+    for (const tag of sortedTags) {
+      const list = (byTag.get(tag) ?? []).map((node) => nodeLabel(node, locale)).join(", ");
+      parts.push(
+        tr(locale, `节点版本落后于目标版本 ${tag}：${list}`, `nodes behind node release ${tag}: ${list}`),
+      );
+    }
+  }
+  if (skew.divergedNodes.length > 0) {
+    const list = skew.divergedNodes.map((node) => nodeLabel(node, locale)).join(", ");
+    parts.push(tr(locale, `节点版本不一致：${list}`, `nodes running different builds: ${list}`));
   }
   return `${tr(locale, "版本偏斜：", "Version skew: ")}${parts.join(tr(locale, "；", "; "))}`;
 }
