@@ -32,6 +32,11 @@ fn cargo_and_node_runs_need_a_positive_test_count() {
         (true, 2)
     );
     assert_eq!(judge("test", node, 0, "# tests 0\n# pass 0\n"), (false, 0));
+    assert_eq!(
+        judge("test", node, 0, "ℹ tests 41\nℹ pass 41\nℹ fail 0\n"),
+        (true, 41)
+    );
+    assert_eq!(judge("test", node, 0, "ℹ tests 0\nℹ pass 0\n"), (false, 0));
     assert_eq!(judge("test", cargo, 101, ok), (false, 7));
 }
 
