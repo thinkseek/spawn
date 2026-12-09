@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
+use spawn_core::feature_coverage::{FeatureRegistry, IntentClause};
 use spawn_postgres::PostgresStore;
 
 use super::{FEATURE_BACKLOGS, Landing, Outcome, Task, assignable, is_open, task_of};
@@ -21,6 +22,7 @@ use crate::feature_inventory::DEFAULT_REGISTRY_REL as REGISTRY;
 
 const AGENT: &str = "agent_worker_planner_";
 const SNAPSHOT_MAX: usize = 3500;
+const ROOT_INTENT_MAX: usize = 900;
 const STUCK_AFTER: usize = 3;
 const GATE_CHECK: &str = "check-features.sh";
 
@@ -42,6 +44,8 @@ struct Planned<'a> {
     backlog: String,
     tasks: Vec<Task>,
     landings: Vec<Landing>,
+    /// The registry's root intent clauses at main (Rule ①), if declared.
+    intent: Vec<IntentClause>,
 }
 
 /// Plan each due mission (`spawn integrate`, after the feature sync), and
@@ -143,6 +147,8 @@ fn ready<'a>(
     let blobs = crate::sources::main_blobs(Path::new(source), &backlog, ".json")?;
     let tasks = blobs.iter().map(|(path, text)| task_of(text, path));
     let landings = store.objective_landings(id).map_err(text)?;
+    let registry = crate::sources::main_blob(Path::new(source), REGISTRY)?;
+    let registry = registry.and_then(|text| serde_json::from_str::<FeatureRegistry>(&text).ok());
     Ok(Planned {
         mission,
         id,
@@ -150,6 +156,7 @@ fn ready<'a>(
         backlog,
         tasks: tasks.collect::<Result<_, _>>()?,
         landings: serde_json::from_value(landings).map_err(text)?,
+        intent: registry.map(|registry| registry.intent).unwrap_or_default(),
     })
 }
 
@@ -298,13 +305,14 @@ fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> Strin
     } else {
         format!("Intent: {intent}\n")
     };
+    let (anchor, derives) = root_intent(&at.intent);
     let text = format!(
-        "Frontier planner: mission {id}, main {head}.\n{intent}Append this domain's next \
+        "Frontier planner: mission {id}, main {head}.\n{intent}{anchor}Append this domain's next \
          objectives as `{dir}/NNN.json` ({{id, title, prompt, feature, after}}). Rules:\n- ids \
          are append-only, from {next} on; never change or remove an objective.\n- at most 5 new \
          objectives.\n- never add a `domain` node to {REGISTRY}.\n- each `feature` has a \
-         `verification` and an existing production file in {REGISTRY} (you may add both).\n- \
-         `spawn features check` must pass.\nTruth now: {counts}"
+         `verification` and an existing production file in {REGISTRY} (you may add both).\n\
+         {derives}- `spawn features check` must pass.\nTruth now: {counts}"
     );
     let closed = at.tasks.iter().filter(|task| !is_open(task, &at.landings));
     let closed: Vec<String> = closed.map(|task| task.id.to_string()).collect();
@@ -331,6 +339,37 @@ fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> Strin
         lines.push_str(&line);
     }
     text + &lines + &tail
+}
+
+/// The bounded `Root intent:` section and its `derives_from` rule bullet,
+/// both empty when the registry declares no intent.
+fn root_intent(intent: &[IntentClause]) -> (String, &'static str) {
+    if intent.is_empty() {
+        return (String::new(), "");
+    }
+    let mut root = "Root intent:".to_string();
+    for (shown, clause) in intent.iter().enumerate() {
+        let mut line = format!(
+            "\n- {}: {}",
+            clip(&clause.id, 40),
+            clip(&clause.statement, 160)
+        );
+        if !clause.counterexamples.is_empty() {
+            let _ = write!(
+                line,
+                " (not: {})",
+                clip(&clause.counterexamples.join("; "), 120)
+            );
+        }
+        if root.len() + line.len() > ROOT_INTENT_MAX {
+            let _ = write!(root, "\n({} more not shown)", intent.len() - shown);
+            break;
+        }
+        root.push_str(&line);
+    }
+    root.push('\n');
+    let rule = "- each capability's `derives_from` names root intent ids (every id covered).\n";
+    (root, rule)
 }
 
 /// The planner's contract file: registry and backlog leased, `features` check.
@@ -718,6 +757,7 @@ mod tests {
             tasks: vec![super::super::Task::for_test(7, false)],
             landings: serde_json::from_value(json!([{"objective": 7}, {"objective": 9}]))
                 .expect("landings"),
+            intent: Vec::new(),
         };
         let mut features: Vec<Value> = (0..300)
             .map(|n| {
@@ -746,5 +786,43 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("more not shown"), "{text}");
+    }
+
+    /// A declared root intent is rendered near the top (id, statement,
+    /// counterexamples) with its `derives_from` rule, still bounded.
+    #[test]
+    fn the_snapshot_renders_the_root_intent_within_bounds() {
+        let mission = json!({"text": "y".repeat(500)});
+        let clause = |id: &str| spawn_core::feature_coverage::IntentClause {
+            id: id.to_string(),
+            statement: format!("Serve {id} {}", "s".repeat(400)),
+            counterexamples: vec!["manual deploys".to_string(), "c".repeat(400)],
+            ..Default::default()
+        };
+        let planned = Planned {
+            mission: &mission,
+            id: 4,
+            head: "f".repeat(40),
+            backlog: "docs/feature-map/backlog/core".to_string(),
+            tasks: Vec::new(),
+            landings: Vec::new(),
+            intent: (0..20).map(|n| clause(&format!("i{n}"))).collect(),
+        };
+        let features: Vec<Value> = (0..300)
+            .map(|n| json!({"id": format!("cap-{n:03}"), "single_truth": {"kind": "undefined"}}))
+            .collect();
+        let text = snapshot(&planned, &features, &[]);
+        assert!(text.len() <= super::SNAPSHOT_MAX, "{}", text.len());
+        let root = text
+            .find("Root intent:\n- i0: Serve i0 ")
+            .expect("root intent");
+        assert!(root < text.find("Append").expect("rules"), "{text}");
+        assert!(text.contains("(not: manual deploys; c"), "{text}");
+        assert!(text.contains("more not shown)\nAppend"), "{text}");
+        assert!(
+            text.contains("`derives_from` names root intent ids"),
+            "{text}"
+        );
+        assert!(text.contains("- undefined cap-000"), "{text}");
     }
 }

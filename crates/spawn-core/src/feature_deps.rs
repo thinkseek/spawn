@@ -2253,6 +2253,7 @@ mod tests {
                     provenance: FeatureProvenance::default(),
                 })
                 .collect(),
+            intent: Vec::new(),
         }
     }
 

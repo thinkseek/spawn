@@ -53,6 +53,7 @@
     "crates/spawn-core/src/coord/chain.rs": 3767,
     "crates/spawn-core/src/coord/tests/chain.rs": 2528,
     "crates/spawn-core/src/driver.rs": 2364,
+    "crates/spawn-core/src/feature_coverage.rs": 2222,
     "crates/spawn-core/src/feature_deps.rs": 3119,
     "crates/spawn-core/src/follow_up.rs": 2001,
     "crates/spawn-core/src/grading.rs": 3195,

@@ -20732,6 +20732,7 @@ mod tests {
                 relations: Vec::new(),
                 provenance: FeatureProvenance::default(),
             }],
+            intent: Vec::new(),
         };
         crate::feature_inventory::save_registry_atomic(&reg_path, &reg).expect("save registry");
         let snapshot_payload =
@@ -20945,6 +20946,7 @@ mod tests {
                 relations: Vec::new(),
                 provenance: FeatureProvenance::default(),
             }],
+            intent: Vec::new(),
         };
         crate::feature_inventory::save_registry_atomic(&mission_reg, &reg)
             .expect("save mission reg");

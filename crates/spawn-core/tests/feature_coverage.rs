@@ -108,6 +108,7 @@ fn fixture_registry() -> FeatureRegistry {
                 provenance: FeatureProvenance::default(),
             },
         ],
+        intent: Vec::new(),
     }
 }
 
@@ -352,6 +353,7 @@ fn validates_cycles_self_links_dangling_relations_and_orphans() {
                 provenance: FeatureProvenance::default(),
             },
         ],
+        intent: Vec::new(),
     };
 
     let consistency = validate_registry(&broken);
@@ -831,6 +833,7 @@ fn orphan_features_detects_direct_transitive_dangling_self_parent_and_isolated_c
             cyc_a,
             cyc_b,
         ],
+        intent: Vec::new(),
     };
 
     let consistency = validate_registry(&reg);
