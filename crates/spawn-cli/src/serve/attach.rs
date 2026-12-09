@@ -7127,6 +7127,9 @@ mod tests {
             "Close echo must be the final flushed bytes: {seen:?}"
         );
 
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+
         // The mock core observed the channel-7 WIRE_CLOSE queued by the
         // half-close arm (idempotent with the WS Close event's queue).
         let recorded = mock_frames.lock().unwrap();
@@ -7137,9 +7140,6 @@ mod tests {
             "expected channel-7 WIRE_CLOSE, recorded={recorded:?}"
         );
         drop(recorded);
-
-        drop(herdr);
-        mock.join().expect("mock herdr thread joined");
     }
 
     #[test]

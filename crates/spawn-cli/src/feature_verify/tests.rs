@@ -32,6 +32,11 @@ fn cargo_and_node_runs_need_a_positive_test_count() {
         (true, 2)
     );
     assert_eq!(judge("test", node, 0, "# tests 0\n# pass 0\n"), (false, 0));
+    assert_eq!(
+        judge("test", node, 0, "ℹ tests 41\nℹ pass 41\nℹ fail 0\n"),
+        (true, 41)
+    );
+    assert_eq!(judge("test", node, 0, "ℹ tests 0\nℹ pass 0\n"), (false, 0));
     assert_eq!(judge("test", cargo, 101, ok), (false, 7));
 }
 
@@ -45,6 +50,8 @@ fn scripts_must_exit_zero_without_a_vacuous_skip() {
     );
     let not_run = "the gate and its tests are the base's: not run\n";
     assert_eq!(judge("scenario", "check-test-gate", 0, not_run), (false, 0));
+    let partial = "note: no non-UTF-8 locale: the non-UTF-8 revision case is not run\n";
+    assert_eq!(judge("scenario", "check-test-gate", 0, partial), (true, 0));
     assert_eq!(
         judge("test", "python3 scripts/check-docs.py", 0, "ok\n"),
         (true, 0)
@@ -249,4 +256,40 @@ fn only_runs_merge_into_a_verified_stored_attestation_and_refuse_tampering() {
     resigned.signer = Text::new("someone-else").unwrap();
     let (re_text, re_sig) = stored(&key, &resigned);
     assert!(merge(&row(&re_text, &re_sig), fresh, &pubkey).is_err());
+}
+
+#[test]
+fn nightly_scenarios_stage_at_scenarios_root_so_controller_resolves() {
+    let dir = scratch("nightly");
+    let repo = dir.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    let reg = json!({"features": [
+        {"id": "cap-nightly", "verification": {"check": {"kind": "scenario", "name": "nightly/demo"}}},
+    ]})
+    .to_string();
+    write(&repo, "docs/feature-map/registry.json", &reg);
+    write(
+        &repo,
+        "rsi/scenarios/nightly/demo.sh",
+        "ctl=$(cd \"$(dirname \"$0\")/../..\" && pwd)\n\
+         [ -f \"$ctl/docs/feature-map/registry.json\" ]\n\
+         echo nightly-ok\n",
+    );
+    write(&repo, "scripts/rsi/gate.sh", "#!/bin/sh\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "init"]);
+    let args: Vec<String> = [
+        "--commit",
+        "HEAD",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--dry-run",
+        "--only",
+        "cap-nightly",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(cmd_verify(&args).unwrap(), 0);
 }

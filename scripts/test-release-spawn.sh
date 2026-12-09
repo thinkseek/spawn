@@ -182,6 +182,21 @@ if [ "\${1-}" = "features" ] && [ "\${2-}" = "landings" ]; then
   printf '{"cards":{"cap-a":[{"at_ms":1,"pr":null,"sha":"%s"}]},"deliverables":{"cap-a":["Cargo.toml"]},"head":"%s","registry_sha256":"%s","schema_version":1}\n' "\$head_sha" "\$head_sha" "\$reg_sha" > "\$out_f"
   exit 0
 fi
+if [ "\${1-}" = "features" ] && [ "\${2-}" = "truth" ]; then
+  shift 2
+  reg="" out_f=""
+  while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+      --registry) reg="\$2"; shift 2 ;;
+      --out) out_f="\$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  head_sha=\$(git rev-parse HEAD)
+  reg_sha=\$(sha256sum "\$reg" | cut -d' ' -f1)
+  printf '{"schema_version":1,"project":"spawn-test","today":"1970-01-01","counts":{"by_code":{}},"findings":[],"purity":{"clean":true,"counts":{}},"graph":{"units":1,"files":1,"edges":0},"production_tree":{"excluded_test_edges":0},"snapshot_head":"%s","registry_sha256":"%s"}\n' "\$head_sha" "\$reg_sha" > "\$out_f"
+  exit 0
+fi
 exit 1
 EOF
 chmod 0755 "$mock_spawn_sh"

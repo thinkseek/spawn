@@ -80,8 +80,12 @@ fn judge(kind: &str, check: &str, exit: i32, output: &str) -> (bool, u32) {
         counts.fold(0, u32::saturating_add)
     };
     let cargo_tests = u32::from(cargo) * count("test result: ok. ");
-    let tests = cargo_tests.saturating_add(u32::from(node) * count("# pass "));
-    let vacuous = output.contains("nothing to check") || output.contains("not run");
+    let node_tests = count("# pass ").saturating_add(count("ℹ pass "));
+    let tests = cargo_tests.saturating_add(u32::from(node) * node_tests);
+    let vacuous = output.lines().any(|line| {
+        let line = line.trim();
+        line == "not run" || line.ends_with(": not run") || line.contains("nothing to check")
+    });
     let substantive = if cargo || node { tests > 0 } else { !vacuous };
     (exit == 0 && substantive, tests)
 }
@@ -146,7 +150,21 @@ fn run_checks(repo: &Path, commit: &str, work: &Path, all: &Selected) -> Results
             let need = need.trim_end_matches('/');
             let _ = symlink(abs.join(need), ctl.join(need));
         }
-        let mut argv = vec![ctl.join(script).display().to_string()];
+        let staged = match check
+            .strip_prefix("nightly/")
+            .filter(|_| *kind == "scenario")
+        {
+            Some(rest) => {
+                let top = format!(
+                    "rsi/scenarios/check-nightly-{}-run.sh",
+                    rest.replace('/', "-")
+                );
+                std::fs::copy(ctl.join(&script), ctl.join(&top)).map_err(err)?;
+                top
+            }
+            None => script,
+        };
+        let mut argv = vec![ctl.join(staged).display().to_string()];
         if *kind == "test" {
             argv = vec!["-c".into(), check.clone()];
         }
