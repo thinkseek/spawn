@@ -469,6 +469,34 @@ impl BacklogAt {
     }
 }
 
+/// A relative `backlog`'s tasks, by id, from the feature map's snapshot of
+/// it (`mission_feature_maps.backlog`, `{path, files: [{path, text}]}`, as
+/// `spawn integrate` read main): none unless `snapshot` is of that directory.
+pub(crate) fn tasks_from_snapshot(
+    snapshot: &serde_json::Value,
+    backlog: &str,
+) -> Option<Result<Vec<Task>, String>> {
+    let directory = mirror_directory(backlog).ok()?;
+    if snapshot["path"].as_str() != Some(directory.as_str()) {
+        return None;
+    }
+    let files = snapshot["files"].as_array()?;
+    let tasks = files
+        .iter()
+        .map(|file| {
+            let path = file["path"].as_str().unwrap_or_default();
+            let text = file["text"]
+                .as_str()
+                .ok_or_else(|| format!("main:{path} has no text"))?;
+            task_of(text, &format!("main:{path}"))
+        })
+        .collect::<Result<Vec<Task>, String>>();
+    Some(tasks.map(|mut tasks| {
+        tasks.sort_by_key(|task| task.id);
+        tasks
+    }))
+}
+
 /// A relative path in a source (a backlog directory, a registry file)
 /// checked and written without a slash at either end: segments of letters,
 /// digits, `.`, `_` and `-`, none of them `.` or `..`, and no `-` first (git

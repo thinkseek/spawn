@@ -226,13 +226,13 @@ fn the_live_feature_map_keeps_its_sync_record_until_clean() {
     let path = "docs/feature-map/registry.json";
     let counts = json!({"in_scope": 2, "unassociated_wild": 2, "stale_references": 0});
     store
-        .feature_map_upsert(9, &"a".repeat(40), path, None, &counts, false)
+        .feature_map_upsert(9, &"a".repeat(40), path, None, &counts, false, None)
         .unwrap();
     store
         .feature_map_sync_mark(9, Some(&"a".repeat(40)), Some(77), 2)
         .unwrap();
     store
-        .feature_map_upsert(9, &"b".repeat(40), path, Some("{}"), &counts, false)
+        .feature_map_upsert(9, &"b".repeat(40), path, Some("{}"), &counts, false, None)
         .unwrap();
     let row = &store.feature_map_rows().unwrap()["9"];
     assert_eq!(row["head_commit"], "b".repeat(40));
@@ -244,8 +244,13 @@ fn the_live_feature_map_keeps_its_sync_record_until_clean() {
     assert_eq!(row["sync_attempts"], 2, "unclean keeps the attempts");
     assert!(row["updated_at_ms"].as_i64().is_some(), "{row}");
     assert!(row.get("mission_id").is_none());
+    assert_eq!(
+        row["backlog"],
+        Value::Null,
+        "no relative backlog, none stored"
+    );
     store
-        .feature_map_upsert(9, &"c".repeat(40), path, Some("{}"), &json!({}), true)
+        .feature_map_upsert(9, &"c".repeat(40), path, Some("{}"), &json!({}), true, None)
         .unwrap();
     let row = &store.feature_map_rows().unwrap()["9"];
     assert_eq!(row["sync_attempts"], 0, "clean resets them");
@@ -254,6 +259,34 @@ fn the_live_feature_map_keeps_its_sync_record_until_clean() {
     let row = &store.feature_map_rows().unwrap()["9"];
     assert_eq!(row["sync_task"], Value::Null);
     assert_eq!(row["sync_commit"], Value::Null);
+}
+
+/// A relative backlog's files at head are stored as JSONB, read back whole
+/// by id, replaced by the next snapshot and cleared by one without them.
+#[test]
+fn the_live_feature_map_round_trips_a_relative_backlog() {
+    let (store, _schema) = store("feature_map_backlog");
+    let path = "docs/feature-map/registry.json";
+    let backlog = json!({"path": "rsi/backlog", "files": [
+        {"path": "rsi/backlog/1.json", "text": "{\"id\": 1, \"prompt\": \"p\"}"},
+        {"path": "rsi/backlog/2.json", "text": "{\"id\": 2, \"prompt\": \"é\\n\"}"}]});
+    let head = "a".repeat(40);
+    store
+        .feature_map_upsert(9, &head, path, None, &json!({}), false, Some(&backlog))
+        .unwrap();
+    assert_eq!(store.feature_map_rows().unwrap()["9"]["backlog"], backlog);
+    let next = json!({"path": "rsi/backlog", "files": []});
+    store
+        .feature_map_upsert(9, &head, path, None, &json!({}), false, Some(&next))
+        .unwrap();
+    assert_eq!(store.feature_map_rows().unwrap()["9"]["backlog"], next);
+    store
+        .feature_map_upsert(9, &"b".repeat(40), path, None, &json!({}), false, None)
+        .unwrap();
+    assert_eq!(
+        store.feature_map_rows().unwrap()["9"]["backlog"],
+        Value::Null
+    );
 }
 
 /// A mission's signed baseline is keyed by (mission, commit), replaced whole

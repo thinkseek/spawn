@@ -101,15 +101,17 @@ pub(crate) const FEATURE_MAP_ROWS: &str = r"
 select coalesce(jsonb_object_agg(f.mission_id::text, to_jsonb(f) - 'mission_id'), '{}'::jsonb)
   from mission_feature_maps f";
 
-/// One mission's snapshot (`$1`..`$5`); `$6`, clean, resets its sync attempts.
+/// One mission's snapshot (`$1`..`$5`, `$7` its relative backlog's files);
+/// `$6`, clean, resets its sync attempts.
 pub(crate) const FEATURE_MAP_UPSERT: &str = r"
 insert into mission_feature_maps
-       (mission_id, head_commit, registry_path, registry, counts, updated_at_ms)
-values ($1, $2, $3, $4, $5, spawn_now_ms())
+       (mission_id, head_commit, registry_path, registry, counts, updated_at_ms, backlog)
+values ($1, $2, $3, $4, $5, spawn_now_ms(), $7)
 on conflict (mission_id) do update
-   set (head_commit, registry_path, registry, counts, updated_at_ms, sync_attempts) =
+   set (head_commit, registry_path, registry, counts, updated_at_ms, sync_attempts, backlog) =
        (excluded.head_commit, excluded.registry_path, excluded.registry, excluded.counts,
-        excluded.updated_at_ms, case when $6 then 0 else mission_feature_maps.sync_attempts end)";
+        excluded.updated_at_ms, case when $6 then 0 else mission_feature_maps.sync_attempts end,
+        excluded.backlog)";
 
 impl PostgresStore {
     /// The newest `deploy.finished` records, newest first, at most `limit`
@@ -136,7 +138,10 @@ impl PostgresStore {
         self.query_json(FEATURE_MAP_ROWS, &[])
     }
 
-    /// Store `mission`'s snapshot at `head` (`FEATURE_MAP_UPSERT`).
+    /// Store `mission`'s snapshot at `head` (`FEATURE_MAP_UPSERT`): its
+    /// registry, coverage and, for a relative backlog, `backlog`
+    /// (`{path, files: [{path, text}]}`) as main holds it.
+    #[allow(clippy::too_many_arguments)]
     pub fn feature_map_upsert(
         &self,
         mission: i64,
@@ -145,9 +150,10 @@ impl PostgresStore {
         registry: Option<&str>,
         counts: &Value,
         clean: bool,
+        backlog: Option<&Value>,
     ) -> Result<u64, StoreError> {
-        let params: [&(dyn postgres::types::ToSql + Sync); 6] =
-            [&mission, &head, &path, &registry, counts, &clean];
+        let params: [&(dyn postgres::types::ToSql + Sync); 7] =
+            [&mission, &head, &path, &registry, counts, &clean, &backlog];
         self.execute(FEATURE_MAP_UPSERT, &params)
     }
 

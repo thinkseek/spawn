@@ -365,10 +365,20 @@ fn a_live_snapshot_is_the_mapping_only_when_it_parses() {
     let mut default_reg = row.clone();
     default_reg["features_file"] = json!("/srv/controllers/spawn/docs/feature-map/registry.json");
     default_reg["backlog_error"] = json!("No such file or directory (os error 2)");
-    let map = build(&[default_reg], &json!([]), &Value::Null, &json!([]), 0);
+    let map = build(
+        &[default_reg.clone()],
+        &json!([]),
+        &Value::Null,
+        &json!([]),
+        0,
+    );
     assert_eq!(map["missions"][0]["mapping"]["live"], true);
     assert_eq!(map["missions"][0]["backlog_error"], Value::Null);
     assert_eq!(map["missions"][0]["backlog_mode"], "control_plane_registry");
+    // A control plane with no mirror, before the backlog's first snapshot.
+    default_reg["backlog_error"] = json!("/ws/m.git is not a mirror of its own (no HEAD file)");
+    let map = build(&[default_reg], &json!([]), &Value::Null, &json!([]), 0);
+    assert_eq!(map["missions"][0]["backlog_error"], Value::Null);
 
     row["features_file"] = json!("/m/own-features.json");
     let map = build(&[row], &json!([]), &Value::Null, &json!([]), 0);
@@ -403,6 +413,7 @@ fn a_review_mission_maps_its_live_snapshot_through_the_store() {
             Some(&registry),
             &json!({}),
             true,
+            None,
         )
         .expect("a snapshot");
     let map = read_map(&store, Some(review), 50).expect("read_map");
