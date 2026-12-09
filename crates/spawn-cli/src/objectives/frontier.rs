@@ -235,6 +235,24 @@ fn gate_missing(mission: &Value) -> Option<String> {
     (!held).then(|| format!("gate {gate:?} has no {GATE_CHECK}"))
 }
 
+/// The sorted `Gate checks/scenarios:` line naming the mission gate's
+/// scripts without `.sh`, clipped to stay bounded.
+fn gate_checks(mission: &Value) -> String {
+    let gate = Path::new(str_of(&mission["gate"]));
+    let names = crate::gate::scenario_names(gate).unwrap_or_default();
+    let mut line = String::new();
+    for name in names.iter().filter_map(|name| name.strip_suffix(".sh")) {
+        if line.len() + name.len() > 600 {
+            line.push_str(" ...");
+            break;
+        }
+        line.push(' ');
+        line.push_str(name);
+    }
+    let line = if line.is_empty() { " none" } else { &line };
+    format!("Gate checks/scenarios:{line}\n")
+}
+
 fn outcomes(store: &PostgresStore, id: i64) -> Result<Vec<Outcome>, String> {
     serde_json::from_value(store.objective_outcomes(id).map_err(text)?).map_err(text)
 }
@@ -306,13 +324,15 @@ fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> Strin
         format!("Intent: {intent}\n")
     };
     let (anchor, derives) = root_intent(&at.intent);
+    let gate = gate_checks(at.mission);
     let text = format!(
-        "Frontier planner: mission {id}, main {head}.\n{intent}{anchor}Append this domain's next \
+        "Frontier planner: mission {id}, main {head}.\n{intent}{anchor}{gate}Append this domain's next \
          objectives as `{dir}/NNN.json` ({{id, title, prompt, feature, after}}). Rules:\n- ids \
          are append-only, from {next} on; never change or remove an objective.\n- at most 5 new \
          objectives.\n- never add a `domain` node to {REGISTRY}.\n- each `feature` has a \
-         `verification` and an existing production file in {REGISTRY} (you may add both).\n\
-         {derives}- `spawn features check` must pass.\nTruth now: {counts}"
+         `verification` and an existing production file in {REGISTRY} (you may add both).\n- \
+         each `verification.check` names a gate check/scenario listed above (or a test when \
+         `check-tests` is listed); never invent a missing scenario name.\n{derives}- `spawn features check` must pass.\nTruth now: {counts}"
     );
     let closed = at.tasks.iter().filter(|task| !is_open(task, &at.landings));
     let closed: Vec<String> = closed.map(|task| task.id.to_string()).collect();
@@ -769,7 +789,10 @@ mod tests {
         features.push(json!({"id": "cap-live", "single_truth": {"kind": "live"}}));
         let text = snapshot(&planned, &features, &[]);
         assert!(text.len() <= super::SNAPSHOT_MAX, "{}", text.len());
-        let intent = format!(".\nIntent: Ship the core {}\nAppend", "y".repeat(226));
+        let intent = format!(
+            ".\nIntent: Ship the core {}\nGate checks/scenarios: none\nAppend",
+            "y".repeat(226)
+        );
         assert!(text.contains(&intent), "{text}");
         assert!(
             text.contains("from 10 on") && text.contains("Closed objectives: 7"),
@@ -786,6 +809,54 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("more not shown"), "{text}");
+    }
+
+    /// The gate's scripts are listed sorted, without `.sh`, before the
+    /// rules, whose verification bullet requires naming one; still bounded.
+    #[test]
+    fn the_snapshot_lists_gate_checks_within_bounds() {
+        let gate = std::env::temp_dir().join(format!("spawn-frontier-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&gate);
+        std::fs::create_dir_all(&gate).expect("gate");
+        for name in ["check-tests.sh", "check-features.sh", "notes.txt"] {
+            std::fs::write(gate.join(name), "#!/bin/sh\n").expect("script");
+        }
+        for n in 0..200 {
+            std::fs::write(gate.join(format!("check-x{n:03}.sh")), "").expect("script");
+        }
+        let mission = json!({"text": "y".repeat(500), "gate": gate.to_str().expect("utf8")});
+        let planned = Planned {
+            mission: &mission,
+            id: 4,
+            head: "f".repeat(40),
+            backlog: "docs/feature-map/backlog/core".to_string(),
+            tasks: Vec::new(),
+            landings: Vec::new(),
+            intent: Vec::new(),
+        };
+        let features: Vec<Value> = (0..300)
+            .map(|n| json!({"id": format!("cap-{n:03}"), "single_truth": {"kind": "undefined"}}))
+            .collect();
+        let text = snapshot(&planned, &features, &[]);
+        let _ = std::fs::remove_dir_all(&gate);
+        assert!(text.len() <= super::SNAPSHOT_MAX, "{}", text.len());
+        let line = text
+            .find("Gate checks/scenarios: check-features check-tests check-x000 ")
+            .expect("sorted gate checks");
+        assert!(line < text.find("Append").expect("rules"), "{text}");
+        assert!(
+            !text.contains("notes") && text.contains(" ...\nAppend"),
+            "{text}"
+        );
+        assert!(
+            text.contains("each `verification.check` names a gate check/scenario listed above"),
+            "{text}"
+        );
+        assert!(
+            text.contains("never invent a missing scenario name"),
+            "{text}"
+        );
+        assert!(text.contains("- undefined cap-000"), "{text}");
     }
 
     /// A declared root intent is rendered near the top (id, statement,
@@ -818,7 +889,10 @@ mod tests {
             .expect("root intent");
         assert!(root < text.find("Append").expect("rules"), "{text}");
         assert!(text.contains("(not: manual deploys; c"), "{text}");
-        assert!(text.contains("more not shown)\nAppend"), "{text}");
+        assert!(
+            text.contains("more not shown)\nGate checks/scenarios: none\nAppend"),
+            "{text}"
+        );
         assert!(
             text.contains("`derives_from` names root intent ids"),
             "{text}"
