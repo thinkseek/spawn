@@ -32,6 +32,9 @@ import { markNeedsHuman, needsHuman } from "./attention";
 import { RouteErrorBoundary, retryableLazy } from "./components/RouteErrorBoundary";
 import { MobileNav, LocaleSwitch, Sidebar, ThemeSwitch } from "./components/Sidebar";
 import { TokenGate } from "./components/TokenGate";
+import { CommandPalette } from "./components/CommandPalette";
+import { useAttentionAlerts } from "./attentionAlerts";
+import { actionDestination, subjectWords, type HomeActionItem } from "./homeModel";
 import {
   createSignOutCoordinator,
   isDeviceTokenFormat,
@@ -897,6 +900,12 @@ function DashboardShell({
     }),
     [home.data, home.error],
   );
+  // The tab title's `(N)` and the opt-in desktop alert, each opening its item.
+  useAttentionAlerts(humanCount.count, home.data?.action_required.items ?? null, (item: HomeActionItem) => {
+    const to = actionDestination(item);
+    const href = to?.kind === "hash" ? to.href : hashFor({ view: "fleet", detail: to?.sessionId ?? null });
+    return { title: subjectWords(item, locale, Date.now()).title, href };
+  });
   const setView = useCallback((next: View) => setRoute({ view: next, detail: null }), []);
   const showAgents = useCallback(() => setView("agents"), [setView]);
   const showMissions = useCallback(() => setView("missions"), [setView]);
@@ -1026,6 +1035,17 @@ function DashboardShell({
         onOpenDevices={openDevices}
         deviceLabel={authSession?.device?.label ?? null}
         onSignOut={canSignOut ? handleSidebarSignOut : undefined}
+      />
+      <CommandPalette
+        data={{
+          agents: fleetPoll.data?.agents ?? [],
+          names: pollNames,
+          terminals: peekGlobalAgents,
+          missions: missions.data?.missions ?? [],
+          nodes: home.data?.cluster.nodes ?? [],
+          onOpenMaster: openMaster,
+          onOpenDevices: openDevices,
+        }}
       />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">

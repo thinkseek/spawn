@@ -6,6 +6,7 @@
 import { useEffect } from "react";
 
 export const THEME_KEY = "spawn.theme";
+export const THEME_EVENT = "spawn:theme-change";
 export const THEME_CHOICES = ["system", "light", "dark"] as const;
 export type ThemeChoice = (typeof THEME_CHOICES)[number];
 
