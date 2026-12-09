@@ -4,9 +4,11 @@
 //! (`golden`) and strict-parse refusals (`wire`), the bounded values
 //! (`values`), the lease algebra's laws (`lease`) and the exhaustive drift
 //! truth table (`classify`), the fact fold and lease extension (`extend`),
-//! and stateless chain verification (`chain`). `samples` builds the records
+//! stateless chain verification (`chain`) and baseline
+//! attestations (`baseline`). `samples` builds the records
 //! the golden vectors encode.
 
+mod baseline;
 mod chain;
 mod classify;
 mod extend;

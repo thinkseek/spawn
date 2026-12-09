@@ -151,6 +151,31 @@ impl PostgresStore {
         self.execute(FEATURE_MAP_UPSERT, &params)
     }
 
+    /// Store `mission`'s signed baseline `statement` at `commit`, replacing it.
+    pub fn feature_attestation_upsert(
+        &self,
+        mission: i64,
+        commit: &str,
+        statement: &str,
+        signature: &str,
+    ) -> Result<u64, StoreError> {
+        let sql = "insert into mission_feature_attestations values ($1, $2, $3, $4, spawn_now_ms()) \
+                   on conflict (mission_id, commit) do update set (statement, signature, at_ms) \
+                   = (excluded.statement, excluded.signature, excluded.at_ms)";
+        self.execute(sql, &[&mission, &commit, &statement, &signature])
+    }
+
+    /// `mission`'s signed baseline at `commit`: `{statement, signature, at_ms}`.
+    pub fn feature_attestation_get(
+        &self,
+        mission: i64,
+        commit: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        let sql = "select jsonb_build_object('statement', statement, 'signature', signature, \
+                   'at_ms', at_ms) from mission_feature_attestations where mission_id = $1 and commit = $2";
+        self.query_opt_json(sql, &[&mission, &commit])
+    }
+
     /// Set `mission`'s sync head, pending task and attempts.
     pub fn feature_map_sync_mark(
         &self,

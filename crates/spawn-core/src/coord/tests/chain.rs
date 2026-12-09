@@ -52,11 +52,11 @@ fn full_invariants() -> BTreeSet<Invariant> {
     ])
 }
 
-fn test_pubkey(label: &str) -> [u8; 32] {
+pub(super) fn test_pubkey(label: &str) -> [u8; 32] {
     *sha(&format!("pubkey:{label}")).as_bytes()
 }
 
-fn b64u_encode_64(bytes: &[u8; 64]) -> String {
+pub(super) fn b64u_encode_64(bytes: &[u8; 64]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(86);
     for group in 0..21 {
@@ -78,7 +78,7 @@ fn b64u_encode_64(bytes: &[u8; 64]) -> String {
     out
 }
 
-fn keyed_tag(pubkey: &[u8; 32], message: &[u8]) -> [u8; 64] {
+pub(super) fn keyed_tag(pubkey: &[u8; 32], message: &[u8]) -> [u8; 64] {
     let mut pre = Vec::with_capacity(32 + message.len());
     pre.extend_from_slice(pubkey);
     pre.extend_from_slice(message);
@@ -93,11 +93,11 @@ fn keyed_tag(pubkey: &[u8; 32], message: &[u8]) -> [u8; 64] {
     sig
 }
 
-fn test_verify_sig(pubkey: &[u8; 32], message: &[u8], sig: &[u8]) -> bool {
+pub(super) fn test_verify_sig(pubkey: &[u8; 32], message: &[u8], sig: &[u8]) -> bool {
     sig == keyed_tag(pubkey, message)
 }
 
-fn sign_statement(pubkey_label: &str, statement: &AttestationStatement) -> Text<128> {
+pub(super) fn sign_statement(pubkey_label: &str, statement: &AttestationStatement) -> Text<128> {
     let bytes = attestation_statement_bytes(statement).expect("statement bytes");
     let tag = keyed_tag(&test_pubkey(pubkey_label), &bytes);
     text(&b64u_encode_64(&tag))

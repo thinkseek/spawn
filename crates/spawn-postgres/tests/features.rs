@@ -255,3 +255,35 @@ fn the_live_feature_map_keeps_its_sync_record_until_clean() {
     assert_eq!(row["sync_task"], Value::Null);
     assert_eq!(row["sync_commit"], Value::Null);
 }
+
+/// A mission's signed baseline is keyed by (mission, commit), replaced whole
+/// on a re-sign, and absent for any other mission or commit.
+#[test]
+fn feature_attestations_upsert_and_read_back_by_mission_and_commit() {
+    let (store, _schema) = store("feature_attestations");
+    let commit = "a".repeat(40);
+    assert_eq!(store.feature_attestation_get(9, &commit).unwrap(), None);
+    assert_eq!(
+        store
+            .feature_attestation_upsert(9, &commit, "stmt-1", "sig-1")
+            .unwrap(),
+        1
+    );
+    let row = store.feature_attestation_get(9, &commit).unwrap().unwrap();
+    assert_eq!(row["statement"], "stmt-1");
+    assert_eq!(row["signature"], "sig-1");
+    assert!(row["at_ms"].as_i64().is_some(), "{row}");
+    store
+        .feature_attestation_upsert(9, &commit, "stmt-2", "sig-2")
+        .unwrap();
+    let row = store.feature_attestation_get(9, &commit).unwrap().unwrap();
+    assert_eq!(
+        (row["statement"].as_str(), row["signature"].as_str()),
+        (Some("stmt-2"), Some("sig-2"))
+    );
+    assert_eq!(store.feature_attestation_get(10, &commit).unwrap(), None);
+    assert_eq!(
+        store.feature_attestation_get(9, &"b".repeat(40)).unwrap(),
+        None
+    );
+}

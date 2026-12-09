@@ -25,6 +25,7 @@
 //! what a checkpoint does to its task's leases ([`extension`]); and
 //! stateless verification of a chain bundle ([`verify_chain`]).
 
+mod baseline;
 mod bundle;
 mod chain;
 mod classify;
@@ -47,6 +48,7 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
+pub use baseline::{BaselineAttestationStatement, BaselineCheckResult, baseline_check_digest};
 pub use bundle::{ContextBundle, DecisionRecord, Sibling, Subject, Supersedes};
 pub use chain::{
     AttestationKind, AttestationStatement, ChainAttestation, ChainBundle, ChainLink, ChainReceipt,

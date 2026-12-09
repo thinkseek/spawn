@@ -2917,12 +2917,12 @@ impl TaskRepoContext {
     }
 }
 
-struct TempDirGuard {
-    path: std::path::PathBuf,
+pub(crate) struct TempDirGuard {
+    pub(crate) path: std::path::PathBuf,
 }
 
 impl TempDirGuard {
-    fn create(prefix: &str) -> Result<Self, String> {
+    pub(crate) fn create(prefix: &str) -> Result<Self, String> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
