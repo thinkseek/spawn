@@ -212,6 +212,22 @@ fn run_checks(
     Ok(results)
 }
 
+/// An explicit `--gate` always wins; the mission's gate only stands in for a
+/// commit without its own `rsi/scenarios`.
+fn resolve_gate(
+    explicit: Option<String>,
+    tree: &Path,
+    mission_gate: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    match explicit {
+        Some(dir) => std::fs::canonicalize(&dir)
+            .map(Some)
+            .map_err(|e| format!("--gate {dir}: {e}")),
+        None if tree.join("rsi/scenarios").is_dir() => Ok(None),
+        None => Ok(mission_gate()),
+    }
+}
+
 pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
     let (mut flags, mut dry_run) = (BTreeMap::<&str, Vec<String>>::new(), false);
     let mut rest = args.iter();
@@ -247,13 +263,10 @@ pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
         let row = store.as_ref()?.mission_by_id(mission?).ok()??;
         Some(PathBuf::from(row["gate"].as_str()?)).filter(|gate| gate.is_dir())
     };
-    let gate = match flag("--gate") {
-        Some(dir) => Some(std::fs::canonicalize(&dir).map_err(|e| format!("--gate {dir}: {e}"))?),
-        None => mission_gate(),
-    };
     let work = TempDirGuard::create("spawn-baseline")?;
     let tree = work.path.join("tree");
     export_tree(&repo, &commit, &tree)?;
+    let gate = resolve_gate(flag("--gate"), &tree, mission_gate)?;
     let scenarios = gate.clone().unwrap_or_else(|| tree.join("rsi/scenarios"));
     let registry = std::fs::read(tree.join("docs/feature-map/registry.json")).map_err(err)?;
     let signer = spawn_core::coord::Text::new(signer.unwrap_or("dry-run".into()));

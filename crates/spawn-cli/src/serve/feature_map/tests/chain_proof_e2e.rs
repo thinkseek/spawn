@@ -1011,7 +1011,7 @@ fn create_warm_split(
     source: &str,
     mission_id: i64,
     snaps: &WarmSnaps,
-) -> (i64, Sha256, TaskContract, spawn_postgres::TaskSplitRecorded) {
+) -> (i64, Sha256, spawn_postgres::TaskSplitRecorded) {
     use spawn_postgres::SplitChildSpec;
 
     let acc = NonEmpty::new(vec![Acceptance::Check {
@@ -1071,15 +1071,14 @@ fn create_warm_split(
             &[mk_child("wc-1", "src/a.rs"), mk_child("wc-2", "src/b.rs")],
         )
         .expect("split parent");
-    (parent_task, parent_digest, parent_contract, split)
+    (parent_task, parent_digest, split)
 }
 
 fn gate_land_and_persist_warm_children(
     store: &PostgresStore,
     cas_dir: &std::path::Path,
     snaps: &WarmSnaps,
-    parent_contract: TaskContract,
-    split: spawn_postgres::TaskSplitRecorded,
+    split: &spawn_postgres::TaskSplitRecorded,
     trust: &WarmTrust<'_>,
 ) -> (i64, i64) {
     use spawn_core::coord::{MerkleFileChange, ResultMerge};
@@ -1148,37 +1147,29 @@ fn gate_land_and_persist_warm_children(
     .expect("verify c2");
     crate::coord_cli::persist_verified_chain_bundle(store, c2.task, &b_c2, &r_c2)
         .expect("persist c2");
-    let (full_b, _) = crate::coord_cli::verify_mission_chain_classified(
+    let (b_c1, r_c1) = crate::coord_cli::verify_task_chain_classified(
         store,
         Some(cas_dir),
-        &[c2.task, c1.task],
+        c1.task,
+        Some(&snaps.m2),
         trust.policy,
     )
-    .expect("verify full 2-link");
-    let (c1_task, c2_task) = (c1.task, c2.task);
-    let mut c1_bundle = b_c2;
-    c1_bundle.anchor = c1.contract.base.clone();
-    c1_bundle.links = NonEmpty::new(vec![full_b.links[1].clone()]).expect("c1 link");
-    c1_bundle.parent_contracts = vec![parent_contract, c2.contract.clone()];
-    c1_bundle.splits = vec![split.split_edge];
-    store
-        .save_chain_bundle(
-            c1_task,
-            &Sha256::of(b"wc-c1-persisted").to_string(),
-            &serde_json::to_value(&c1_bundle).expect("c1 json"),
-        )
+    .expect("verify c1");
+    crate::coord_cli::persist_verified_chain_bundle(store, c1.task, &b_c1, &r_c1)
         .expect("persist c1");
-    (c1_task, c2_task)
+    (c1.task, c2.task)
 }
 
-fn setup_warm_split_fixture() -> WarmSplitFixture {
+/// Each caller passes its own `tag` and `seed_byte`, so tests sharing the
+/// process-global proof caches never share a source, gate key or cache key.
+fn setup_warm_split_fixture(tag: &str, seed_byte: u8) -> WarmSplitFixture {
     use spawn_core::coord::TrustPolicy;
     use spawn_host::CasMerkleStore;
     use spawn_postgres::testing::TestSchema;
 
     let url = std::env::var("SPAWN_TEST_DATABASE_URL")
         .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database");
-    let schema = TestSchema::new("feature_map_warm_cache");
+    let schema = TestSchema::new(&format!("feature_map_warm_{tag}"));
     let sep = if url.contains('?') { '&' } else { '?' };
     let db_url = format!("{url}{sep}options=-csearch_path%3D{}", schema.name());
     let store = PostgresStore::connect_in_schema_with_options(
@@ -1190,7 +1181,7 @@ fn setup_warm_split_fixture() -> WarmSplitFixture {
     let dir = TempDir::new("warm-cache");
     let cas_dir = dir.0.join("cas");
     let cas = CasMerkleStore::open(&cas_dir).expect("open cas");
-    let source = "/tmp/spawn-warm-cache-repo";
+    let source = &format!("/tmp/spawn-warm-cache-repo-{tag}");
     let mission_id = store
         .mission_add("Warm Cache Split Mission", &json!([source]), "human")
         .expect("mission_add");
@@ -1206,7 +1197,7 @@ fn setup_warm_split_fixture() -> WarmSplitFixture {
         )
         .expect("mission_configure");
 
-    let gate_seed = [33u8; 32];
+    let gate_seed = [seed_byte; 32];
     let vd = Sha256::of(b"gate-bin-warm-cache");
     let mut trust = TrustPolicy::default();
     trust.insert_gate_key(
@@ -1216,21 +1207,14 @@ fn setup_warm_split_fixture() -> WarmSplitFixture {
     trust.insert_gate_verifier_digest("gate-runner-wc", vd);
 
     let snaps = seed_warm_snaps(&store, &cas, source);
-    let (parent_task, parent_digest, parent_contract, split) =
-        create_warm_split(&store, source, mission_id, &snaps);
+    let (parent_task, parent_digest, split) = create_warm_split(&store, source, mission_id, &snaps);
     let warm_trust = WarmTrust {
         policy: &trust,
         gate_seed: &gate_seed,
         vd,
     };
-    let (c1, c2) = gate_land_and_persist_warm_children(
-        &store,
-        &cas_dir,
-        &snaps,
-        parent_contract,
-        split,
-        &warm_trust,
-    );
+    let (c1, c2) =
+        gate_land_and_persist_warm_children(&store, &cas_dir, &snaps, &split, &warm_trust);
     WarmSplitFixture {
         _dir: dir,
         _schema: schema,
@@ -1340,7 +1324,7 @@ fn assert_split_row_invalidation(fix: &WarmSplitFixture, mission: &Value) {
 
 #[test]
 fn warm_proof_cache_invalidates_on_pg_bundle_and_split_tampering() {
-    let fix = setup_warm_split_fixture();
+    let fix = setup_warm_split_fixture("cache", 33);
     let missions = fix.store.objective_missions().expect("objective_missions");
     let mission = missions
         .as_array()
@@ -1442,7 +1426,7 @@ fn shared_source_ctx(
 fn shared_source_landings_chain_across_siblings_and_recorded_moves() {
     use spawn_postgres::SourceMovedEdge;
 
-    let fix = setup_warm_split_fixture();
+    let fix = setup_warm_split_fixture("shared", 34);
     let missions = fix.store.objective_missions().expect("objective_missions");
     let mission = missions
         .as_array()
@@ -1524,7 +1508,7 @@ fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
         BaselineAttestationStatement, BaselineCheckResult, baseline_check_digest,
     };
 
-    let fix = setup_warm_split_fixture();
+    let fix = setup_warm_split_fixture("baseline", 35);
     let missions = fix.store.objective_missions().expect("objective_missions");
     let mut missions = missions.as_array().expect("missions").iter();
     let mission = missions
@@ -1556,7 +1540,7 @@ fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
         results: ["leaf-a", "leaf-b", "leaf-c"].map(result).to_vec(),
     };
     let text = String::from_utf8(statement.encode().expect("encode")).expect("utf8");
-    let signature = crate::coord_cli::test_ed25519_sign_b64u(&[33; 32], text.as_bytes());
+    let signature = crate::coord_cli::test_ed25519_sign_b64u(&[35; 32], text.as_bytes());
     let stored = fix
         .store
         .feature_attestation_upsert(fix.mission_id, &m0, &text, &signature);

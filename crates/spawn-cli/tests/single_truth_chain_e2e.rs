@@ -975,6 +975,8 @@ impl ServeProcess {
             .env(db_env.0, db_env.1)
             .env("SPAWN_WORKSPACE_ROOT", ws_root)
             .env("SPAWN_TRUST_ANCHORS_FILE", anchors)
+            // `init_bare_source_repo(scratch)`: the live anchor is scoped to it.
+            .env("SPAWN_MISSION_REPO", scratch.join("source.git"))
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(log));

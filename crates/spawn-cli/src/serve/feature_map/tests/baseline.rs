@@ -15,7 +15,7 @@ use spawn_postgres::PostgresStore;
 use spawn_postgres::testing::TestSchema;
 
 use super::super::chain_proof::{
-    SingleTruthSummary, attach_single_truth, merge_single_truth_into_graph,
+    SingleTruthSummary, VerifiedTaskProof, attach_single_truth, merge_single_truth_into_graph,
     verify_mission_tasks_crypto,
 };
 use super::chain_proof_e2e::test_spec;
@@ -107,8 +107,18 @@ fn evaluate_mission(
     peers: Vec<i64>,
     head: &str,
 ) -> (Vec<Value>, SingleTruthSummary, bool) {
+    evaluate_with(fix, mission, peers, head, Vec::new())
+}
+
+fn evaluate_with(
+    fix: &Fixture,
+    mission: &Value,
+    peers: Vec<i64>,
+    head: &str,
+    older_tasks: Vec<VerifiedTaskProof>,
+) -> (Vec<Value>, SingleTruthSummary, bool) {
     let anchor = json!({"event": 7, "ok": true, "head": head});
-    let ctx = verify_mission_tasks_crypto(
+    let mut ctx = verify_mission_tasks_crypto(
         &fix.store,
         mission,
         (!peers.is_empty()).then(|| (Vec::new(), &[][..], peers)),
@@ -117,6 +127,7 @@ fn evaluate_mission(
         Some(&fix.trust),
         None,
     );
+    ctx.verified_tasks.extend(older_tasks);
     let mut leaf_a = test_spec(
         "leaf-a",
         "capability",
@@ -277,4 +288,32 @@ fn a_baseline_at_the_missions_own_main_verifies_and_names_its_failures() {
     assert_eq!(truths[1]["commit"], main.as_str());
     let reason = format!("baseline check did not pass at {} (exit 3)", &main[..12]);
     assert_eq!(truths[2]["reason"], reason, "{truths:?}");
+}
+
+/// A direct baseline at the target that failed `leaf-a`'s check, or ran
+/// another one, fails closed: an older verified task never masks it.
+#[test]
+fn a_failing_direct_baseline_is_never_masked_by_an_older_verified_task() {
+    let fix = fixture("feature_map_baseline_no_mask");
+    let head = "a7".repeat(20);
+    let older = VerifiedTaskProof {
+        task_id: 3,
+        objective: Some(9),
+        changed_files_set: ["crates/a/lib.rs".to_string()].into(),
+        commit: "0b".repeat(20),
+        proof_hash: Sha256::of(b"older task").to_string(),
+    };
+    let mission = json!({"id": fix.mission, "baseline": null, "tasks": []});
+    let mut failed = statement(&head);
+    failed.results[0].passed = false;
+    failed.results[0].exit = 1;
+    let mut changed = statement(&head);
+    changed.results[0].check_digest = baseline_check_digest("check", "clippy");
+    for broken in [failed, changed] {
+        store_signed(&fix, &head, &broken, &fix.key);
+        let (truths, _, verified) =
+            evaluate_with(&fix, &mission, Vec::new(), &head, vec![older.clone()]);
+        assert!(verified);
+        assert_eq!(truths[1]["kind"], "unproven", "{truths:?}");
+    }
 }

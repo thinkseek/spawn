@@ -12,7 +12,7 @@ use spawn_node_proto::SigningKey;
 
 use crate::missions::TempDirGuard;
 
-use super::{cmd_verify, judge, merge, run, select, verifier_digest};
+use super::{cmd_verify, judge, merge, resolve_gate, run, select, verifier_digest};
 
 fn scratch(tag: &str) -> TempDirGuard {
     TempDirGuard::create(&format!("spawn-fv-{tag}")).unwrap()
@@ -246,6 +246,19 @@ fn an_external_gate_runs_its_own_scenarios_against_the_parent_tree() {
     );
     let missing = dir.path.join("missing");
     assert!(cmd_verify(&args(&["--gate", missing.to_str().unwrap()])).is_err());
+
+    // The mission's gate never overrides a commit's own `rsi/scenarios`; it
+    // only stands in for a tree without one, and `--gate` always wins.
+    let mission = || Some(scenarios.clone());
+    assert_eq!(resolve_gate(None, &repo, mission).unwrap(), None);
+    let explicit = resolve_gate(Some(gate.to_string()), &repo, mission).unwrap();
+    assert_eq!(explicit, Some(std::fs::canonicalize(&scenarios).unwrap()));
+    let bare = dir.path.join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    assert_eq!(
+        resolve_gate(None, &bare, mission).unwrap(),
+        Some(scenarios.clone())
+    );
 }
 
 fn result(id: &str, passed: bool) -> BaselineCheckResult {

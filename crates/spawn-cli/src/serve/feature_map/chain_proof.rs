@@ -1452,15 +1452,16 @@ pub(super) fn attach_single_truth(
             if spec.kind == "domain" || spec.verification.is_none() {
                 return None;
             }
-            let baseline = || baseline_result(spec, ctx).and_then(Result::ok);
             let task = || {
                 match_verified_for_spec(spec, &ctx.verified_tasks)
                     .map(|proof| (proof.commit.clone(), proof.proof_hash.clone()))
             };
-            let own = if direct {
-                baseline().or_else(task)
-            } else {
-                task().or_else(baseline)
+            // A direct baseline that ran this check and failed (or ran another
+            // check) fails closed: an older task proof never masks it.
+            let own = match (direct, baseline_result(spec, ctx)) {
+                (true, Some(result)) => result.ok(),
+                (true, None) => task(),
+                (false, result) => task().or_else(|| result.and_then(Result::ok)),
             }?;
             Some((spec.id.clone(), own))
         })
