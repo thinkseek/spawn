@@ -186,6 +186,16 @@ fn mirror_specs(
     let mission_id = mission["id"].as_i64().unwrap_or_default();
     let path = given.unwrap_or(DEFAULT_REGISTRY_REL);
     let shown = format!("main:{path}");
+    if !mirror.join("HEAD").is_file() {
+        let error = format!(
+            "workspace unavailable: {} is not a mirror of its own (no HEAD file)",
+            mirror.display()
+        );
+        return (
+            fallback,
+            json!({"kind": "objectives", "path": shown, "error": error}),
+        );
+    }
     let read = crate::objectives::mirror_directory(path)
         .and_then(|path| crate::sources::main_blob(mirror, &path));
     let text = match read {

@@ -385,6 +385,47 @@ fn a_live_snapshot_is_the_mapping_only_when_it_parses() {
     assert_eq!(map["missions"][0]["mapping"]["live"], Value::Null);
 }
 
+/// A registry relation's `note` (`FeatureRelation.note`, `null` or text) is
+/// read as its label, so the live snapshot stays the mapping.
+#[test]
+fn a_live_snapshot_with_relation_notes_is_the_mapping() {
+    let mut row = mission();
+    let registry = json!({"schema_version": 1, "initiative_id": "demo",
+           "boundary": {"project_name": "demo", "description": "all",
+                        "included_categories": [], "exclusions": []},
+           "features": [
+               {"id": "domain-core", "title": "Core", "kind": "domain", "parent": null,
+                "summary": "the core", "files": ["src/lib.rs"],
+                "relations": [{"kind": "contains", "target": "cap-a", "note": null},
+                              {"kind": "contains", "target": "cap-b", "note": " why "}]},
+               {"id": "cap-a", "title": "A", "kind": "capability", "parent": "domain-core",
+                "summary": "a", "files": [], "relations": []},
+               {"id": "cap-b", "title": "B", "kind": "capability", "parent": "domain-core",
+                "summary": "b", "files": [], "relations": []}]});
+    row["feature_map_live"] = json!({"head_commit": "c".repeat(40),
+                                     "registry": registry.to_string(),
+                                     "registry_path": "docs/feature-map/registry.json"});
+    let map = build(&[row], &json!([]), &Value::Null, &json!([]), 0);
+    let mapped = &map["missions"][0];
+    assert_eq!(mapped["mapping"]["live"], true, "{}", mapped["mapping"]);
+    assert_eq!(mapped["mapping"]["error"], Value::Null);
+    let core = mapped["features"].as_array().unwrap().iter();
+    let core = core
+        .clone()
+        .find(|f| f["id"] == "domain-core")
+        .expect("the domain");
+    let label = |target: &str| {
+        let relations = core["relations"].as_array().unwrap().iter();
+        relations
+            .clone()
+            .find(|r| r["target"] == target)
+            .expect("the relation")["label"]
+            .clone()
+    };
+    assert_eq!(label("cap-a"), Value::Null);
+    assert_eq!(label("cap-b"), "why", "{}", core["relations"]);
+}
+
 /// Through a real store: a review mission with a source and no objectives
 /// is on the map, its backlog mode `none` and its capabilities the live
 /// snapshot's, beside the deploy's build head.

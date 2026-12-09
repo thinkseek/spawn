@@ -156,7 +156,7 @@ pub(super) fn relations_of(object: &Map<String, Value>, at: &str) -> Result<Vec<
             .ok_or_else(|| format!("{place} is an object"))?;
         if let Some(key) = obj
             .keys()
-            .find(|key| !matches!(key.as_str(), "kind" | "target" | "label"))
+            .find(|key| !matches!(key.as_str(), "kind" | "target" | "label" | "note"))
         {
             return Err(format!("{place} has an unknown field `{key}`"));
         }
@@ -179,6 +179,17 @@ pub(super) fn relations_of(object: &Map<String, Value>, at: &str) -> Result<Vec<
                 "{place}.label is at most 120 characters without control characters"
             ));
         }
+        let note = optional_text(obj, "note", &place)?
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
+        if let Some(note_text) = &note
+            && (note_text.chars().count() > 500 || note_text.chars().any(char::is_control))
+        {
+            return Err(format!(
+                "{place}.note is at most 500 characters without control characters"
+            ));
+        }
+        let label = label.or(note);
         if let Some(existing) = out
             .iter_mut()
             .find(|existing| existing.kind == kind && existing.target == target)
