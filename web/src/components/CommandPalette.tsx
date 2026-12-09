@@ -1,7 +1,7 @@
 // The global command palette (Cmd/Ctrl+K): jump to any view, agent, terminal,
 // mission or node, or run a quick action, over the app's in-memory reads.
 import { Command } from "lucide-react";
-import { useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { desktopAlertsOptedIn, toggleDesktopAlerts } from "../attentionAlerts";
 import { browserStorage, writeStoredText } from "../browserStorage";
@@ -22,7 +22,7 @@ export function PaletteButton() {
   return (
     <button
       type="button"
-      onClick={() => window.dispatchEvent(new Event(OPEN_EVENT))}
+      onClick={(e) => window.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: e.currentTarget }))}
       title={tr(locale, `命令面板（${keys}）`, `Command palette (${keys})`)}
       aria-label={tr(locale, "命令面板", "Command palette")}
       className={cx(
@@ -94,47 +94,54 @@ export function CommandPalette({ data }: { data: PaletteData }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
+  // The invoker, captured before opening (once the input autofocuses, activeElement is the palette);
+  // focus returns to it when the palette is dismissed, but not after a choice.
+  const previousFocus = useRef<HTMLElement | null>(null);
+  const closePalette = (restore: boolean) => {
+    if (restore && previousFocus.current?.isConnected) previousFocus.current.focus();
+    previousFocus.current = null;
+    setOpen(false);
+  };
 
   useEffect(() => {
+    const openPalette = (invoker = document.activeElement as HTMLElement | null) => {
+      previousFocus.current = invoker;
+      setQuery("");
+      setActive(0);
+      setOpen(true);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (!isPaletteShortcut(e, (e.target as Element | null)?.closest?.(".xterm") != null, isMac())) return;
       e.preventDefault();
-      setOpen((was) => !was);
+      return open ? closePalette(true) : openPalette();
     };
-    const onOpen = () => setOpen(true);
+    const onOpen = (e: Event) => openPalette((e as CustomEvent<HTMLElement | null>).detail ?? undefined);
     window.addEventListener("keydown", onKey);
-    window.addEventListener(OPEN_EVENT, onOpen);
+    if (!open) window.addEventListener(OPEN_EVENT, onOpen);
     return () => {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener(OPEN_EVENT, onOpen);
     };
-  }, []);
-  useEffect(() => {
-    if (!open) return;
-    const previous = document.activeElement as HTMLElement | null;
-    setQuery("");
-    setActive(0);
-    return () => previous?.focus?.();
   }, [open]);
 
   if (!open) return null;
   const shown = filterPaletteItems(paletteEntries(data, locale, setLocale).map(toItem), query);
 
   const choose = (item: PaletteItem | undefined) => {
-    setOpen(false);
+    closePalette(false);
     item?.onSelect();
   };
   const onKeyDown = (e: ReactKeyboardEvent) => {
     if (!["ArrowDown", "ArrowUp", "Enter", "Escape"].includes(e.key) || e.nativeEvent.isComposing) return;
     e.preventDefault();
-    if (e.key === "Escape") setOpen(false);
+    if (e.key === "Escape") closePalette(true);
     else if (e.key === "Enter") choose(shown[active]);
     else setActive((curr) => nextActiveIndex(curr, e.key === "ArrowDown" ? 1 : -1, shown.length));
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center px-3 pt-[12vh]">
-      <div aria-hidden="true" onClick={() => setOpen(false)} className="animate-fade-in absolute inset-0 bg-black/55" />
+      <div aria-hidden="true" onClick={() => closePalette(true)} className="animate-fade-in absolute inset-0 bg-black/55" />
       <div
         role="dialog"
         aria-modal="true"
