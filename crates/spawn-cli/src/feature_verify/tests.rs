@@ -250,3 +250,39 @@ fn only_runs_merge_into_a_verified_stored_attestation_and_refuse_tampering() {
     let (re_text, re_sig) = stored(&key, &resigned);
     assert!(merge(&row(&re_text, &re_sig), fresh, &pubkey).is_err());
 }
+
+#[test]
+fn nightly_scenarios_stage_at_scenarios_root_so_controller_resolves() {
+    let dir = scratch("nightly");
+    let repo = dir.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    let reg = json!({"features": [
+        {"id": "cap-nightly", "verification": {"check": {"kind": "scenario", "name": "nightly/demo"}}},
+    ]})
+    .to_string();
+    write(&repo, "docs/feature-map/registry.json", &reg);
+    write(
+        &repo,
+        "rsi/scenarios/nightly/demo.sh",
+        "ctl=$(cd \"$(dirname \"$0\")/../..\" && pwd)\n\
+         [ -f \"$ctl/docs/feature-map/registry.json\" ]\n\
+         echo nightly-ok\n",
+    );
+    write(&repo, "scripts/rsi/gate.sh", "#!/bin/sh\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "init"]);
+    let args: Vec<String> = [
+        "--commit",
+        "HEAD",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--dry-run",
+        "--only",
+        "cap-nightly",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(cmd_verify(&args).unwrap(), 0);
+}
