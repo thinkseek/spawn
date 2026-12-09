@@ -1389,6 +1389,7 @@ mod truth_tests {
                 relations: Vec::new(),
                 provenance: FeatureProvenance::default(),
             }],
+            intent: Vec::new(),
         };
         crate::feature_inventory::save_registry_atomic(&reg_path, &reg).unwrap();
         let snapshot_payload =

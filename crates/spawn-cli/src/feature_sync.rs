@@ -266,6 +266,7 @@ fn coverage(source: &str, head: &str, registry: Option<&FeatureRegistry>) -> Fal
         initiative_id: "project".to_string(),
         boundary: BoundaryPolicy::default_generic_boundary("project"),
         features: Vec::new(),
+        intent: Vec::new(),
     };
     let now = spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0;
     Ok(scan_coverage(registry.unwrap_or(&generic), &inventory, now).counts)

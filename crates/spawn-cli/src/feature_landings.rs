@@ -540,6 +540,7 @@ mod tests {
             initiative_id: "t".to_string(),
             boundary: BoundaryPolicy::default_spawn_boundary(),
             features: cards,
+            intent: Vec::new(),
         }
     }
 

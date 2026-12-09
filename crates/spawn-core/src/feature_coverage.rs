@@ -415,6 +415,10 @@ pub struct FeatureProvenance {
     /// exhaustive struct literals remain intact.
     #[serde(skip)]
     pub(crate) verification: Option<FeatureVerificationSpec>,
+    /// Root intent clause ids hoisted from the enclosing [`FeatureNode`]'s
+    /// top-level `"derives_from"` field (same pattern as `verification`).
+    #[serde(skip)]
+    pub(crate) derives_from: Vec<String>,
 }
 
 /// One genuine feature node in the project feature map.
@@ -460,6 +464,18 @@ impl FeatureNode {
     pub fn set_verification(&mut self, verification: Option<FeatureVerificationSpec>) {
         self.provenance.verification = verification;
     }
+
+    /// Root intent clause ids this feature derives from (Rule ①).
+    pub fn derives_from(&self) -> &[String] {
+        &self.provenance.derives_from
+    }
+
+    /// Attach or replace the root intent clause ids this feature derives from.
+    #[must_use]
+    pub fn with_derives_from(mut self, ids: Vec<String>) -> Self {
+        self.provenance.derives_from = ids;
+        self
+    }
 }
 
 #[derive(Serialize)]
@@ -477,6 +493,8 @@ struct FeatureNodeRefWire<'a> {
     provenance: &'a FeatureProvenance,
     #[serde(skip_serializing_if = "Option::is_none")]
     verification: Option<&'a FeatureVerificationSpec>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    derives_from: &'a [String],
 }
 
 #[derive(Deserialize)]
@@ -497,6 +515,8 @@ struct FeatureNodeOwnedWire {
     provenance: FeatureProvenance,
     #[serde(default)]
     verification: Option<FeatureVerificationSpec>,
+    #[serde(default)]
+    derives_from: Vec<String>,
 }
 
 impl Serialize for FeatureNode {
@@ -512,6 +532,7 @@ impl Serialize for FeatureNode {
             relations: &self.relations,
             provenance: &self.provenance,
             verification: self.provenance.verification.as_ref(),
+            derives_from: &self.provenance.derives_from,
         }
         .serialize(serializer)
     }
@@ -521,6 +542,7 @@ impl<'de> Deserialize<'de> for FeatureNode {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut wire = FeatureNodeOwnedWire::deserialize(deserializer)?;
         wire.provenance.verification = wire.verification;
+        wire.provenance.derives_from = wire.derives_from;
         Ok(Self {
             id: wire.id,
             title: wire.title,
@@ -546,6 +568,86 @@ pub struct FeatureRegistry {
     pub boundary: BoundaryPolicy,
     /// Registered feature nodes.
     pub features: Vec<FeatureNode>,
+    /// Closed root intent clauses every capability must derive from (Rule ①).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intent: Vec<IntentClause>,
+}
+
+/// One closed root intent clause anchoring the feature map (Rule ①).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentClause {
+    /// Stable clause identifier referenced by features' `derives_from`.
+    pub id: String,
+    /// Normative statement of the intent.
+    pub statement: String,
+    /// Illustrative examples satisfying the intent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
+    /// Illustrative counterexamples violating the intent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counterexamples: Vec<String>,
+}
+
+/// Rule ① root-intent continuity problems: with no declared `intent`, only
+/// stray `derives_from` is reported; otherwise clauses must be well-formed and
+/// unique, every `derives_from` id declared, every non-root feature derived,
+/// and every clause covered by at least one feature.
+pub fn intent_problems(registry: &FeatureRegistry) -> Vec<String> {
+    let mut problems = Vec::new();
+    if registry.intent.is_empty() {
+        for feature in registry
+            .features
+            .iter()
+            .filter(|f| !f.derives_from().is_empty())
+        {
+            problems.push(format!(
+                "feature `{}` sets `derives_from` but registry declares no `intent`",
+                feature.id
+            ));
+        }
+        return problems;
+    }
+    let mut declared = BTreeSet::new();
+    for clause in &registry.intent {
+        if clause.id.trim().is_empty() || clause.statement.trim().is_empty() {
+            problems.push(format!(
+                "intent clause `{}` needs a non-empty id and statement",
+                clause.id
+            ));
+        }
+        if !declared.insert(clause.id.as_str()) {
+            problems.push(format!(
+                "intent clause `{}` is declared more than once",
+                clause.id
+            ));
+        }
+    }
+    let mut covered = BTreeSet::new();
+    for feature in &registry.features {
+        if feature.derives_from().is_empty() && !feature.kind.may_be_root() {
+            problems.push(format!(
+                "feature `{}` is orphaned: no `derives_from` intent",
+                feature.id
+            ));
+        }
+        for id in feature.derives_from() {
+            if declared.contains(id.as_str()) {
+                covered.insert(id.as_str());
+            } else {
+                problems.push(format!(
+                    "feature `{}` derives from undeclared intent `{id}`",
+                    feature.id
+                ));
+            }
+        }
+    }
+    for id in declared.difference(&covered) {
+        problems.push(format!(
+            "intent clause `{id}` is not derived by any feature"
+        ));
+    }
+    problems
 }
 
 /// One file observed by the IO adapter inside the project root.
@@ -1799,7 +1901,8 @@ fn find_rename_candidates(
 mod tests {
     use super::{
         BoundaryPolicy, CompiledBoundary, ExclusionRule, FeatureCheck, FeatureNode,
-        FeatureVerificationSpec, glob_matches, match_directory_exclusion, match_exclusion,
+        FeatureRegistry, FeatureVerificationSpec, IntentClause, glob_matches, intent_problems,
+        match_directory_exclusion, match_exclusion,
     };
 
     #[test]
@@ -1987,5 +2090,133 @@ mod tests {
         assert_eq!(decoded, with_spec);
         decoded.set_verification(None);
         assert_eq!(decoded, plain);
+    }
+
+    fn intent_registry(
+        intent: &[(&str, &str)],
+        features: &[(&str, &str, &[&str])],
+    ) -> FeatureRegistry {
+        let features = features
+            .iter()
+            .map(|(id, kind, derives)| {
+                let raw = format!(r#"{{"id":"{id}","title":"T","kind":"{kind}","summary":"S"}}"#);
+                serde_json::from_str::<FeatureNode>(&raw)
+                    .expect("node")
+                    .with_derives_from(derives.iter().map(|d| (*d).to_string()).collect())
+            })
+            .collect();
+        let intent = intent
+            .iter()
+            .map(|(id, statement)| IntentClause {
+                id: (*id).into(),
+                statement: (*statement).into(),
+                ..IntentClause::default()
+            })
+            .collect();
+        FeatureRegistry {
+            schema_version: 1,
+            initiative_id: "t".into(),
+            boundary: BoundaryPolicy::default_spawn_boundary(),
+            features,
+            intent,
+        }
+    }
+
+    #[test]
+    fn intent_problems_enforce_rule_one_bidirectionally() {
+        let has = |reg: &FeatureRegistry, needle: &str| {
+            let problems = intent_problems(reg);
+            assert!(
+                problems.iter().any(|p| p.contains(needle)),
+                "{needle}: {problems:?}"
+            );
+        };
+        // Backwards-compatible: no intent and no derives_from is clean.
+        let legacy = intent_registry(&[], &[("dom", "domain", &[]), ("cap", "capability", &[])]);
+        assert!(intent_problems(&legacy).is_empty());
+        has(
+            &intent_registry(&[], &[("cap", "capability", &["i1"])]),
+            "declares no `intent`",
+        );
+        // Valid mapping: root may omit derives_from; every capability and clause linked.
+        let ok = intent_registry(
+            &[("i1", "one"), ("i2", "two")],
+            &[
+                ("dom", "domain", &[]),
+                ("a", "capability", &["i1"]),
+                ("b", "slice", &["i2", "i1"]),
+            ],
+        );
+        assert!(
+            intent_problems(&ok).is_empty(),
+            "{:?}",
+            intent_problems(&ok)
+        );
+        has(
+            &intent_registry(
+                &[("i1", "one"), ("i2", "two")],
+                &[("a", "capability", &["i1"])],
+            ),
+            "`i2` is not derived",
+        );
+        has(
+            &intent_registry(
+                &[("i1", "one")],
+                &[("a", "capability", &["i1"]), ("b", "capability", &[])],
+            ),
+            "`b` is orphaned",
+        );
+        has(
+            &intent_registry(&[("i1", "one")], &[("a", "capability", &["i1", "ghost"])]),
+            "undeclared intent `ghost`",
+        );
+        has(
+            &intent_registry(
+                &[("i1", "one"), ("i1", "dup")],
+                &[("a", "capability", &["i1"])],
+            ),
+            "more than once",
+        );
+        has(
+            &intent_registry(&[("i1", " ")], &[("a", "capability", &["i1"])]),
+            "non-empty id and statement",
+        );
+        has(
+            &intent_registry(
+                &[(" ", "x"), ("i1", "one")],
+                &[("a", "capability", &["i1", " "])],
+            ),
+            "non-empty id and statement",
+        );
+    }
+
+    #[test]
+    fn intent_and_derives_from_roundtrip_omitting_empty_fields() {
+        let legacy = intent_registry(&[], &[("a", "capability", &[])]);
+        let json = serde_json::to_value(&legacy).expect("json");
+        assert!(json.get("intent").is_none() && json["features"][0].get("derives_from").is_none());
+        let mut reg = intent_registry(&[("i1", "one")], &[("a", "capability", &["i1"])]);
+        reg.intent[0].counterexamples = vec!["never".into()];
+        let json = serde_json::to_value(&reg).expect("json");
+        assert_eq!(
+            json["features"][0]["derives_from"],
+            serde_json::json!(["i1"])
+        );
+        assert!(
+            json["features"][0]["provenance"]
+                .get("derives_from")
+                .is_none()
+        );
+        assert!(json["intent"][0].get("examples").is_none());
+        assert_eq!(
+            json["intent"][0]["counterexamples"],
+            serde_json::json!(["never"])
+        );
+        let decoded: FeatureRegistry = serde_json::from_value(json).expect("decode");
+        assert_eq!(decoded, reg);
+        assert!(
+            serde_json::from_str::<IntentClause>(r#"{"id":"i","statement":"s","bogus":1}"#)
+                .is_err()
+        );
     }
 }

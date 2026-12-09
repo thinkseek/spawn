@@ -1177,16 +1177,28 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     for problem in &backlog {
         eprintln!("backlog: {problem}");
     }
+    // Rule ①: root intent <-> capability `derives_from` continuity.
+    let intent = spawn_core::feature_coverage::intent_problems(&registry);
+    for problem in &intent {
+        eprintln!("intent: {problem}");
+    }
+    let mut payload =
+        serde_json::to_value(&report).map_err(|error| format!("serialize scan report: {error}"))?;
+    if let (false, Some(obj)) = (intent.is_empty(), payload.as_object_mut()) {
+        obj.insert("intent_problems".to_string(), json!(intent));
+    }
 
     if opts.deps == GateMode::Off && opts.purity == GateMode::Off {
         if opts.json {
-            let text = serde_json::to_string_pretty(&report)
+            let text = serde_json::to_string_pretty(&payload)
                 .map_err(|error| format!("serialize scan report: {error}"))?;
             println!("{text}");
         } else {
             print_human_report(&report);
         }
-        return Ok(i32::from(!report.is_clean() || !backlog.is_empty()));
+        return Ok(i32::from(
+            !report.is_clean() || !backlog.is_empty() || !intent.is_empty(),
+        ));
     }
 
     let policy = load_optional_truth_policy(opts.policy.as_deref())?;
@@ -1200,8 +1212,6 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
         (opts.purity != GateMode::Off).then(|| feature_deps::check_purity(&registry, Some(&graph)));
 
     if opts.json {
-        let mut payload = serde_json::to_value(&report)
-            .map_err(|error| format!("serialize scan report: {error}"))?;
         if let Some(obj) = payload.as_object_mut() {
             if let Some(truth_report) = &truth {
                 obj.insert("deps_mode".to_string(), json!(opts.deps.as_str()));
@@ -1258,7 +1268,7 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     let deps_fail = opts.deps == GateMode::Enforce && !enforced.is_empty();
     let purity_fail =
         opts.purity == GateMode::Enforce && purity.as_ref().is_some_and(|p| !p.is_clean());
-    if !report.is_clean() || !backlog.is_empty() || deps_fail || purity_fail {
+    if !report.is_clean() || !backlog.is_empty() || !intent.is_empty() || deps_fail || purity_fail {
         Ok(1)
     } else {
         Ok(0)
@@ -2711,6 +2721,7 @@ fn build_generated_registry(
         initiative_id,
         boundary,
         features,
+        intent: Vec::new(),
     };
     infer_acyclic_depends(&graph, &mut registry);
     let consistency = validate_registry(&registry);
@@ -3235,6 +3246,7 @@ mod tests {
                     provenance: FeatureProvenance::default(),
                 },
             ],
+            intent: Vec::new(),
         }
     }
 
@@ -3761,6 +3773,7 @@ mod tests {
                     &["core/Cargo.toml", "core/src/lib.rs", "core/src/util.rs"],
                 ),
             ],
+            intent: Vec::new(),
         }
     }
 
@@ -4142,6 +4155,7 @@ mod tests {
                     &["proto/envelope.go"],
                 ),
             ],
+            intent: Vec::new(),
         };
         save_registry_atomic(&project.0.join("registry.json"), &reg).expect("save go registry");
 
@@ -4436,6 +4450,47 @@ mod tests {
         let unverified = r#"{"id": 1, "title": "Core", "prompt": "p", "feature": "domain-core"}"#;
         fs::write(root.join(objective), unverified).expect("unverified objective");
         assert_eq!(cmd_check(&args), Ok(1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `features check` fails closed on Rule ① once `intent` is declared: an
+    /// uncovered clause or an orphan capability fails; a full mapping passes.
+    #[test]
+    fn features_check_fails_closed_on_root_intent_discontinuity() {
+        let root = temp_fixture("intent-check");
+        fs::create_dir_all(root.join("crates/demo/src")).expect("src");
+        fs::write(root.join("crates/demo/src/lib.rs"), "pub fn api() {}\n").expect("lib");
+        let registry_path = root.join(DEFAULT_REGISTRY_REL);
+        let args = [
+            "--root".to_string(),
+            root.display().to_string(),
+            "--registry".to_string(),
+            registry_path.display().to_string(),
+        ];
+        let check = |intent: serde_json::Value, derives: serde_json::Value| {
+            let registry: FeatureRegistry = serde_json::from_value(json!({
+                "schema_version": SCHEMA_VERSION, "initiative_id": "t",
+                "boundary": BoundaryPolicy::default_spawn_boundary(), "intent": intent,
+                "features": [
+                    {"id": "domain-core", "title": "Core", "kind": "domain", "summary": "core",
+                     "files": [DEFAULT_REGISTRY_REL]},
+                    {"id": "cap-api", "title": "API", "kind": "capability", "summary": "api",
+                     "parent": "domain-core", "files": ["crates/demo/src/lib.rs"],
+                     "derives_from": derives}]}))
+            .expect("a registry");
+            save_registry_atomic(&registry_path, &registry).expect("save");
+            cmd_check(&args)
+        };
+        let one = json!([{"id": "i1", "statement": "serve the api"}]);
+        let two = json!([{"id": "i1", "statement": "a"}, {"id": "i2", "statement": "b"}]);
+        assert_eq!(check(one.clone(), json!(["i1"])), Ok(0));
+        assert_eq!(check(two, json!(["i1"])), Ok(1), "uncovered intent");
+        assert_eq!(check(one, json!([])), Ok(1), "orphan capability");
+        assert_eq!(
+            check(json!([]), json!(["i1"])),
+            Ok(1),
+            "derives_from without intent"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
