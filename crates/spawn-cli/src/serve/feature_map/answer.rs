@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use crate::serve::{BAD_REQUEST, feature_missions, now_ms, open_store, parameter};
+use crate::serve::{BAD_REQUEST, err, feature_missions, now_ms, open_store, parameter};
 
 use super::ControlPlaneFallback;
 use super::chain_proof::{
@@ -96,6 +96,10 @@ pub(super) fn read_map(
     let blockers = store
         .mission_blockers()
         .map_err(|error| error.to_string())?;
+    let sources: BTreeSet<&str> = missions.iter().filter_map(first_source).collect();
+    let sources: Vec<&str> = sources.into_iter().collect();
+    let siblings = store.source_missions(&sources).map_err(err)?;
+    let moves = store.source_moved_transitions(&sources).map_err(err)?;
     let fallback_registry = crate::config::feature_registry_override();
     let canonical_spawn_repo = crate::config::canonical_spawn_mission_repo();
     let release_head = release_build_head(&crate::serve::default_feature_coverage_source());
@@ -117,12 +121,20 @@ pub(super) fn read_map(
         .iter()
         .filter_map(|m| {
             let id = m["id"].as_i64()?;
+            let stream = first_source(m).map(|source| {
+                let shared = siblings.as_array().into_iter().flatten();
+                let shared = shared.filter(|sibling| first_source(sibling) == Some(source));
+                let tasks = shared.flat_map(|s| s["tasks"].as_array().into_iter().flatten());
+                let landed = tasks.filter(|task| task["state"] == "landed").collect();
+                (landed, moves.get(source).map_or(&[][..], Vec::as_slice))
+            });
             Some((
                 id,
                 verify_mission_tasks_crypto(
                     store,
                     m,
-                    Some(&live_anchor),
+                    stream,
+                    anchor_for(m, Some(&live_anchor), canonical_spawn_repo.as_deref()),
                     cas_dir.as_deref(),
                     trust.as_ref(),
                     trust_err.as_deref(),
@@ -137,9 +149,24 @@ pub(super) fn read_map(
         &blockers,
         release_head.as_deref(),
         control_plane_fallback,
+        canonical_spawn_repo.as_deref(),
         &single_truth_by_mission,
         now_ms(),
     ))
+}
+
+/// `mission`'s first source, the one its landings move.
+fn first_source(mission: &Value) -> Option<&str> {
+    mission["sources"][0].as_str().filter(|s| !s.is_empty())
+}
+
+/// `anchor` only for a Spawn mission: Spawn's deploys never anchor another project.
+fn anchor_for<'a>(
+    mission: &Value,
+    anchor: Option<&'a Value>,
+    canonical: Option<&std::path::Path>,
+) -> Option<&'a Value> {
+    anchor.filter(|_| super::is_spawn_repo_mission_with(mission, canonical))
 }
 
 #[cfg(test)]
@@ -158,6 +185,7 @@ pub(super) fn build(
         blockers,
         None,
         None,
+        Some(std::path::Path::new("/m/missions/spawn.git")),
         &empty_single_truth,
         now,
     )
@@ -182,6 +210,7 @@ pub(super) fn build_with_fallback(
         blockers,
         release_head,
         fallback,
+        fallback.and_then(|fallback| fallback.canonical_spawn_repo),
         single_truth_by_mission,
         now,
     )
@@ -195,6 +224,7 @@ fn build_map(
     blockers: &Value,
     release_head: Option<&str>,
     fallback: Option<ControlPlaneFallback<'_>>,
+    canonical: Option<&std::path::Path>,
     single_truth_by_mission: &BTreeMap<i64, SingleTruthContext>,
     now: i64,
 ) -> Value {
@@ -207,7 +237,7 @@ fn build_map(
             mission_row(
                 mission,
                 deployments,
-                anchor,
+                anchor_for(mission, anchor, canonical),
                 blockers,
                 fallback,
                 single_truth_by_mission,

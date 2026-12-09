@@ -102,6 +102,7 @@ fn evaluate(fix: &Fixture, head: &str) -> (Vec<Value>, SingleTruthSummary, bool)
     let ctx = verify_mission_tasks_crypto(
         &fix.store,
         &mission,
+        None,
         Some(&anchor),
         None,
         Some(&fix.trust),

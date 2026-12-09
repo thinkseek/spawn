@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::coord::{BaselineAttestationStatement, Sha256, TrustPolicy, baseline_check_digest};
 use spawn_core::feature_deps::is_test_only_path;
+use spawn_postgres::SourceMovedEdge;
 
 use crate::coord_cli::TaskChainVerifyError;
 
@@ -639,21 +640,37 @@ fn push_rejected_task(out: &mut SingleTruthContext, task: &Value, task_id: i64, 
     });
 }
 
+/// Whether the recorded moves strictly between `prev` and `next` landing step
+/// main, with no gap, from `prev`'s result to the base `next` was judged on.
+fn moves_bridge(prev: &Value, next: &Value, moves: &[SourceMovedEdge]) -> bool {
+    let seq = |task: &Value| task["landed_seq"].as_i64().unwrap_or(i64::MAX);
+    let (range, chain_base) = (seq(prev)..seq(next), next["chain"]["base_commit"].as_str());
+    let base = next["base"].as_str().or(chain_base);
+    let (start, mut at) = (task_commit(prev), task_commit(prev));
+    for edge in moves.iter().filter(|e| range.contains(&e.session_seq)) {
+        at = at.filter(|at| *at == edge.from).map(|_| edge.to.clone());
+    }
+    base.is_some() && start.as_deref() != base && at.as_deref() == base
+}
+
 fn verify_landed_sequence(
-    contiguous_landed: &[&Value],
+    landed: &[&Value],
+    moves: &[SourceMovedEdge],
     post_gap_contracted: &[(&Value, i64)],
+    own_tasks: &[Value],
     verify_ctx: &VerifyTaskContext<'_>,
     verified_ids: &mut BTreeSet<i64>,
     out: &mut SingleTruthContext,
 ) {
-    if !contiguous_landed.is_empty() {
+    for contiguous_landed in landed.chunk_by(|prev, next| !moves_bridge(prev, next, moves)) {
         let ordered_ids: Vec<i64> = contiguous_landed
             .iter()
             .filter_map(|task| task.get("id").and_then(Value::as_i64))
             .collect();
-        let by_id: HashMap<i64, &Value> = contiguous_landed
+        // Own tasks only: a sibling's link proves the shared files, never an objective.
+        let by_id: HashMap<i64, &Value> = own_tasks
             .iter()
-            .filter_map(|&task| task.get("id").and_then(Value::as_i64).map(|id| (id, task)))
+            .filter_map(|task| task.get("id").and_then(Value::as_i64).map(|id| (id, task)))
             .collect();
         let cache_key = build_mission_chain_cache_key(verify_ctx, contiguous_landed, &ordered_ids);
         match verify_mission_chain_with_cache(mission_chain_cache(), cache_key, || {
@@ -682,6 +699,9 @@ fn verify_landed_sequence(
             Err(err) => {
                 out.verification_error = Some(err);
             }
+        }
+        if !ordered_ids.iter().all(|id| verified_ids.contains(id)) {
+            break;
         }
     }
     for &(task, gap_id) in post_gap_contracted {
@@ -773,7 +793,10 @@ struct PartitionedTasks<'a> {
     other_contracted: Vec<&'a Value>,
 }
 
-fn partition_mission_tasks(tasks: &[Value]) -> PartitionedTasks<'_> {
+fn partition_mission_tasks<'a>(
+    tasks: &'a [Value],
+    stream: Option<Vec<&'a Value>>,
+) -> PartitionedTasks<'a> {
     let mut landed_tasks: Vec<&Value> = Vec::new();
     let mut other_contracted: Vec<&Value> = Vec::new();
     for task in tasks {
@@ -784,6 +807,7 @@ fn partition_mission_tasks(tasks: &[Value]) -> PartitionedTasks<'_> {
             _ => {}
         }
     }
+    let mut landed_tasks = stream.unwrap_or(landed_tasks);
     landed_tasks.sort_by_key(|task| {
         (
             task.get("landed_seq")
@@ -795,6 +819,7 @@ fn partition_mission_tasks(tasks: &[Value]) -> PartitionedTasks<'_> {
             task.get("id").and_then(Value::as_i64).unwrap_or(i64::MAX),
         )
     });
+    landed_tasks.dedup_by_key(|task| task.get("id").and_then(Value::as_i64));
 
     let mut seen_contracted = false;
     let mut gap_task_id: Option<i64> = None;
@@ -808,7 +833,7 @@ fn partition_mission_tasks(tasks: &[Value]) -> PartitionedTasks<'_> {
                 contiguous_landed.push(task);
             }
         } else if let Some(gap_id) = gap_task_id {
-            if contracted_task {
+            if contracted_task && tasks.iter().any(|own| own["id"] == task["id"]) {
                 post_gap_contracted.push((task, gap_id));
             }
         } else if contracted_task {
@@ -834,6 +859,7 @@ fn partition_mission_tasks(tasks: &[Value]) -> PartitionedTasks<'_> {
 pub(super) fn verify_mission_tasks_crypto(
     store: &spawn_postgres::PostgresStore,
     mission: &Value,
+    stream: Option<(Vec<&Value>, &[SourceMovedEdge])>,
     live_anchor: Option<&Value>,
     cas_dir: Option<&Path>,
     trust: Option<&TrustPolicy>,
@@ -854,7 +880,8 @@ pub(super) fn verify_mission_tasks_crypto(
     let Some(tasks) = mission.get("tasks").and_then(Value::as_array) else {
         return ctx;
     };
-    let partition = partition_mission_tasks(tasks);
+    let (stream, moves) = stream.unzip();
+    let partition = partition_mission_tasks(tasks, stream);
     if partition.contiguous_landed.is_empty()
         && partition.post_gap_contracted.is_empty()
         && partition.other_contracted.is_empty()
@@ -888,7 +915,9 @@ pub(super) fn verify_mission_tasks_crypto(
     let mut verified_ids = BTreeSet::new();
     verify_landed_sequence(
         &partition.contiguous_landed,
+        moves.unwrap_or_default(),
         &partition.post_gap_contracted,
+        tasks,
         &verify_ctx,
         &mut verified_ids,
         &mut ctx,

@@ -2,7 +2,8 @@
 
 use serde_json::{Value, json};
 
-use super::{build, mission, read_map};
+use super::super::chain_proof::{SingleTruthContext, VerifiedTaskProof};
+use super::{build, build_with_fallback, mission, read_map};
 
 /// A backlog that could not be read is named in the answer: the page
 /// must not show empty columns as "no capabilities".
@@ -465,4 +466,86 @@ fn a_review_mission_maps_its_live_snapshot_through_the_store() {
     assert_eq!(mapped["mapping"]["head"], "e".repeat(40));
     assert_eq!(mapped["features"][0]["id"], "domain-core");
     assert_eq!(map["server_build_head"], "d".repeat(40));
+}
+
+/// Spawn's own deploy anchors only a Spawn mission: another project's
+/// capability stays `verified` on its own proof (never `live` on Spawn's
+/// deploy), and its red main is judged against its own baseline, never
+/// marked stale because Spawn deployed something newer.
+#[test]
+fn the_spawn_deploy_anchor_never_scopes_another_project() {
+    let head = "d".repeat(40);
+    let red_main = "e".repeat(40);
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-anchor-scope-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let reg_path = dir.join("registry.json");
+    let registry = json!({"schema_version": 1, "features": [
+        {"id": "cap-engine", "title": "Engine", "kind": "capability", "summary": "runs",
+         "verification": {"check": {"kind": "check", "name": "tests"}}}]});
+    std::fs::write(&reg_path, registry.to_string()).expect("write registry");
+    let row = |id: i64, source: &str| {
+        let mut row = mission();
+        row["id"] = json!(id);
+        row["sources"] = json!([source]);
+        row["baseline"] = json!(red_main);
+        row["features_file"] = json!(reg_path.display().to_string());
+        row["objectives"] = json!([{"id": 7, "title": "Engine", "status": "open",
+            "landings": [], "solved_on_base": null, "feature": "cap-engine"}]);
+        row
+    };
+    let missions = [
+        row(4, "https://github.com/thinkseek/spawn.git"),
+        row(5, "https://github.com/thinkseek/langlogic.git"),
+    ];
+    let proof = |task_id| SingleTruthContext {
+        verified_tasks: vec![VerifiedTaskProof {
+            task_id,
+            objective: Some(7),
+            changed_files_set: std::collections::BTreeSet::new(),
+            commit: head.clone(),
+            proof_hash: "c".repeat(64),
+        }],
+        ..Default::default()
+    };
+    let truths = std::collections::BTreeMap::from([(4, proof(70)), (5, proof(71))]);
+    let anchor = json!({"event": 9, "at_ms": 3_000, "ok": true, "head": head});
+    let blocker = |id| {
+        json!({"id": id, "halt": null, "paused": null, "main_red": {
+        "scenario": "tests", "main": red_main, "since_ms": 1_000, "red_ms": 2_000,
+        "probed_ms": null, "failures": []}})
+    };
+    let map = build_with_fallback(
+        &missions,
+        &json!([anchor]),
+        &anchor,
+        &json!([blocker(4), blocker(5)]),
+        None,
+        None,
+        &truths,
+        0,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let (spawn, other) = (&map["missions"][0], &map["missions"][1]);
+    assert_eq!(
+        spawn["features"][0]["single_truth"]["kind"], "live",
+        "{spawn}"
+    );
+    assert_eq!(spawn["features"][0]["single_truth"]["deploy_event"], 9);
+    assert_eq!(spawn["blocker"]["stale"], true, "{spawn}");
+    assert_eq!(
+        other["features"][0]["single_truth"]["kind"], "verified",
+        "{other}"
+    );
+    assert!(
+        other["features"][0]["single_truth"]
+            .get("deploy_event")
+            .is_none()
+    );
+    assert_eq!(other["blocker"]["stale"], false, "{other}");
+    assert_eq!(other["blocker"]["current_main"], red_main);
 }

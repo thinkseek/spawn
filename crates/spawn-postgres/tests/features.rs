@@ -320,3 +320,47 @@ fn feature_attestations_upsert_and_read_back_by_mission_and_commit() {
         None
     );
 }
+
+/// Every mission whose first source is one of a set, in any state (a closed
+/// sibling's landings still moved the shared main), and each such source's
+/// recorded `source.moved` edges, oldest first.
+#[test]
+fn source_missions_span_every_state_and_moves_come_oldest_first() {
+    let (store, _schema) = store("feature_source_missions");
+    let (shared, other) = ("/m/shared.git", "/m/other.git");
+    let open = store
+        .mission_add("open", &json!([shared]), "human")
+        .expect("open");
+    let done = store
+        .mission_add("done", &json!([shared, other]), "human")
+        .expect("done");
+    store
+        .mission_add("other", &json!([other, shared]), "human")
+        .expect("other");
+    store.mission_close(done, "done", "shipped").expect("close");
+    let rows = store.source_missions(&[shared]).expect("source missions");
+    let ids: Vec<i64> = rows
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    assert_eq!(ids, [open, done], "{rows}");
+    assert_eq!(rows[1]["state"], "done");
+    assert!(rows[0]["tasks"].is_array(), "{rows}");
+
+    let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    store.source_moved(shared, &a, &b).expect("a to b");
+    store.source_moved(other, &a, &c).expect("another source");
+    store.source_moved(shared, &b, &c).expect("b to c");
+    let moves = store
+        .source_moved_transitions(&[shared, "/m/none.git"])
+        .expect("moves");
+    assert_eq!(moves.keys().collect::<Vec<_>>(), [shared]);
+    let edges: Vec<(&str, &str)> = moves[shared]
+        .iter()
+        .map(|e| (e.from.as_str(), e.to.as_str()))
+        .collect();
+    assert_eq!(edges, [(a.as_str(), b.as_str()), (b.as_str(), c.as_str())]);
+    assert!(moves[shared][0].session_seq < moves[shared][1].session_seq);
+}
