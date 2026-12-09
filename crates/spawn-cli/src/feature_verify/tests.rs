@@ -50,6 +50,8 @@ fn scripts_must_exit_zero_without_a_vacuous_skip() {
     );
     let not_run = "the gate and its tests are the base's: not run\n";
     assert_eq!(judge("scenario", "check-test-gate", 0, not_run), (false, 0));
+    let partial = "note: no non-UTF-8 locale: the non-UTF-8 revision case is not run\n";
+    assert_eq!(judge("scenario", "check-test-gate", 0, partial), (true, 0));
     assert_eq!(
         judge("test", "python3 scripts/check-docs.py", 0, "ok\n"),
         (true, 0)

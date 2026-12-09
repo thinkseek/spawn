@@ -82,7 +82,7 @@ fn judge(kind: &str, check: &str, exit: i32, output: &str) -> (bool, u32) {
     let cargo_tests = u32::from(cargo) * count("test result: ok. ");
     let node_tests = count("# pass ").saturating_add(count("ℹ pass "));
     let tests = cargo_tests.saturating_add(u32::from(node) * node_tests);
-    let vacuous = output.contains("nothing to check") || output.contains("not run");
+    let vacuous = output.contains("nothing to check") || output.contains(": not run");
     let substantive = if cargo || node { tests > 0 } else { !vacuous };
     (exit == 0 && substantive, tests)
 }
