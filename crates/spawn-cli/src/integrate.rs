@@ -524,11 +524,11 @@ pub(crate) const REMOTE_SPOOL_LOCK: &str = remote::SPOOL_LOCK;
 #[cfg(test)]
 use landing::SUMMARY_CHARS;
 use landing::{
-    LANDING_IDENTITY, Landing, Reading, TITLE_CHARS, commit_landing, cut, land, landing_candidate,
+    LANDING_IDENTITY, Landing, Reading, TITLE_CHARS, cut, land, landing_candidate,
     landing_elsewhere, main_moved, materialize_candidate, merged_tree, read_main, short_commit,
     solved_on_base, stale_on_main_move, unlandable,
 };
-pub(crate) use landing::{SOLVED_ON_BASE, landing_message};
+pub(crate) use landing::{SOLVED_ON_BASE, commit_landing, landing_message};
 
 #[cfg(test)]
 use verdicts::{
@@ -2619,6 +2619,8 @@ pub(crate) fn integrate(rest: &[String]) -> Result<i32, String> {
         .with_cpu(cpu)
         .with_units(units)
         .with_lock(lock);
+    integrator.feature_sync =
+        crate::config::env_value("SPAWN_FEATURE_SYNC").as_deref() != Some("0");
     // Primary remote gate dispatch on spawn-node v1 (remote.rs), first: it
     // decides whether anything of a gate runs on this host at all.
     integrator = integrator.with_nodes_from_env();
@@ -3166,6 +3168,8 @@ struct Integrator {
     /// and its fold-backed backoff; this only stops the fast in-process
     /// repeat before that record exists.
     silent_repeats: Arc<SilentRepeatTracker>,
+    /// Each pass syncs the feature map unless `SPAWN_FEATURE_SYNC=0` (tests: off).
+    feature_sync: bool,
 }
 
 /// A drain: no gate, owner judging or base warm starts any more; the
@@ -3583,6 +3587,7 @@ impl Integrator {
             remote_reclaimed: std::cell::Cell::new(false),
             redispatch: RefCell::new(crate::remote_redispatch::RedispatchState::default()),
             silent_repeats: SilentRepeatTracker::new(),
+            feature_sync: false,
         }
     }
 
@@ -4508,6 +4513,9 @@ impl Integrator {
         crate::dispatch::digest::sync_external_main(store, "integrate", &mut sync_lines);
         for line in sync_lines {
             println!("{line}");
+        }
+        if self.feature_sync {
+            crate::feature_sync::sync(store);
         }
         self.poll_warm(store, steps.is_ok());
         Self::sweep_nodes(store);

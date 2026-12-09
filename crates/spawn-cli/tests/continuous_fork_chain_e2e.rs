@@ -1858,6 +1858,7 @@ fn run_integrate_once(env: &ForkE2eEnv, objective_json: &Value, reg_path: &Path)
         &[
             ("SPAWN_GATE", &gate_str),
             ("SPAWN_INTEGRATE_WARM", "0"),
+            ("SPAWN_FEATURE_SYNC", "0"),
             ("SPAWN_FEATURE_REGISTRY", &reg_str),
         ],
     )

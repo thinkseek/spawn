@@ -1158,3 +1158,27 @@ test("missing or malformed single_truth fails closed to unproven regardless of l
   });
   assert.equal(mission.graph.single_truth_root_proof_hash, null);
 });
+
+test("a review mission's live main mapping and backlog_mode none normalize", () => {
+  const map = normalizeFeatureMap({
+    missions: [
+      {
+        id: 8,
+        text: "Project",
+        backlog_mode: "none",
+        backlog_error: null,
+        mapping: { kind: "file", path: "main:docs/feature-map/registry.json", error: null, live: true, head: "e".repeat(40) },
+        features: [feature({ id: "domain-core" })],
+      },
+      { id: 9, text: "Old", mapping: { kind: "file", path: "/m/registry.json", error: null } },
+    ],
+  });
+  const [live, old] = map.missions;
+  assert.equal(live.backlog_mode, "none");
+  assert.equal(live.mapping.live, true);
+  assert.equal(live.mapping.head, "e".repeat(40));
+  assert.equal(backlogModeLabel("none", "en"), "No backlog");
+  assert.equal(backlogModeLabel("none", "zh"), "无 backlog");
+  assert.equal(old.mapping.live, false);
+  assert.equal(old.mapping.head, null);
+});

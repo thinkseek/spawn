@@ -1698,7 +1698,10 @@ pub(crate) const OBJECTIVE_BACKLOGS: &str = objective_backlogs_body!();
 /// `retired`, the objectives retired by hand (objective 210, `[{objective,
 /// by, reason, caller, at_ms}]`, oldest first), as [`MISSION_BOARD`] gives
 /// them.
-pub(crate) const OBJECTIVE_MISSIONS: &str = r"
+macro_rules! mission_rows {
+    ($missions:literal) => {
+        concat!(
+            r"
 select coalesce(jsonb_agg(row_to_json(x) order by x.id), '[]'::jsonb)
 from (
   select m.id, m.text, m.state, m.sources, m.gate, m.accept, m.budget, m.baseline, m.halted,
@@ -1819,8 +1822,22 @@ from (
                      order by k.id desc)
                    from mission_tasks k where k.mission_id = m.id), '[]'::jsonb) as tasks
     from mission_missions m
-   where m.objectives is not null and m.state in ('open', 'active')
-) x";
+   where ",
+            $missions,
+            "\n) x"
+        )
+    };
+}
+
+/// The open objective missions, as above.
+pub(crate) const OBJECTIVE_MISSIONS: &str =
+    mission_rows!("m.objectives is not null and m.state in ('open', 'active')");
+
+/// [`OBJECTIVE_MISSIONS`] of every open mission with objectives or a source.
+pub(crate) const FEATURE_MISSIONS: &str = mission_rows!(
+    "(m.objectives is not null or jsonb_array_length(m.sources) > 0) \
+     and m.state in ('open', 'active')"
+);
 
 /// One task of an objective mission with its full brief, report, last gate
 /// log, and every gate verdict with its log, oldest first; null when there
@@ -3217,6 +3234,12 @@ impl PostgresStore {
     /// verdicts: the RSI page.
     pub fn objective_missions(&self) -> Result<Value, StoreError> {
         self.query_json(OBJECTIVE_MISSIONS, &[])
+    }
+
+    /// Every open mission with objectives or a source, as
+    /// [`Self::objective_missions`] reads each (`FEATURE_MISSIONS`).
+    pub fn feature_missions(&self) -> Result<Value, StoreError> {
+        self.query_json(FEATURE_MISSIONS, &[])
     }
 
     /// One task with its brief, report and every gate verdict with its log;

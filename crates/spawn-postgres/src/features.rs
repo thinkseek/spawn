@@ -96,6 +96,21 @@ select coalesce(jsonb_agg(jsonb_build_object(
   cross join lateral spawn_commit_now_rows(m.baseline) mb
  where m.state in ('open', 'active')";
 
+/// Every mission's live feature-map snapshot (`mission_feature_maps`) by id.
+pub(crate) const FEATURE_MAP_ROWS: &str = r"
+select coalesce(jsonb_object_agg(f.mission_id::text, to_jsonb(f) - 'mission_id'), '{}'::jsonb)
+  from mission_feature_maps f";
+
+/// One mission's snapshot (`$1`..`$5`); `$6`, clean, resets its sync attempts.
+pub(crate) const FEATURE_MAP_UPSERT: &str = r"
+insert into mission_feature_maps
+       (mission_id, head_commit, registry_path, registry, counts, updated_at_ms)
+values ($1, $2, $3, $4, $5, spawn_now_ms())
+on conflict (mission_id) do update
+   set (head_commit, registry_path, registry, counts, updated_at_ms, sync_attempts) =
+       (excluded.head_commit, excluded.registry_path, excluded.registry, excluded.counts,
+        excluded.updated_at_ms, case when $6 then 0 else mission_feature_maps.sync_attempts end)";
+
 impl PostgresStore {
     /// The newest `deploy.finished` records, newest first, at most `limit`
     /// (clamped to 1..=100), each `{event, at_ms, ok, head, by, reason}`
@@ -114,5 +129,38 @@ impl PostgresStore {
     /// (`MISSION_BLOCKERS`): `[{id, halt, paused, main_red}]`.
     pub fn mission_blockers(&self) -> Result<Value, StoreError> {
         self.query_json(MISSION_BLOCKERS, &[])
+    }
+
+    /// Every mission's live feature-map snapshot (`FEATURE_MAP_ROWS`).
+    pub fn feature_map_rows(&self) -> Result<Value, StoreError> {
+        self.query_json(FEATURE_MAP_ROWS, &[])
+    }
+
+    /// Store `mission`'s snapshot at `head` (`FEATURE_MAP_UPSERT`).
+    pub fn feature_map_upsert(
+        &self,
+        mission: i64,
+        head: &str,
+        path: &str,
+        registry: Option<&str>,
+        counts: &Value,
+        clean: bool,
+    ) -> Result<u64, StoreError> {
+        let params: [&(dyn postgres::types::ToSql + Sync); 6] =
+            [&mission, &head, &path, &registry, counts, &clean];
+        self.execute(FEATURE_MAP_UPSERT, &params)
+    }
+
+    /// Set `mission`'s sync head, pending task and attempts.
+    pub fn feature_map_sync_mark(
+        &self,
+        mission: i64,
+        commit: Option<&str>,
+        task: Option<i64>,
+        attempts: i32,
+    ) -> Result<u64, StoreError> {
+        let sql = "update mission_feature_maps \
+                   set (sync_commit, sync_task, sync_attempts) = ($2, $3, $4) where mission_id = $1";
+        self.execute(sql, &[&mission, &commit, &task, &attempts])
     }
 }

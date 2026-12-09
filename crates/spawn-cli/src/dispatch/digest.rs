@@ -1543,7 +1543,7 @@ fn short_sha(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
-fn read_local_main(source: &str) -> Result<Option<String>, String> {
+pub(crate) fn read_local_main(source: &str) -> Result<Option<String>, String> {
     if source.contains("://") || !Path::new(source).is_absolute() || !Path::new(source).is_dir() {
         return Ok(None);
     }
@@ -1644,7 +1644,9 @@ pub(crate) fn summarize_main_move(source: &str, old_sha: &str, new_sha: &str) ->
     }
 }
 
-fn watched_local_sources(store: &PostgresStore) -> Result<BTreeMap<String, Vec<i64>>, String> {
+pub(crate) fn watched_local_sources(
+    store: &PostgresStore,
+) -> Result<BTreeMap<String, Vec<i64>>, String> {
     let rows = store
         .alert_mission_sources()
         .map_err(|error| format!("alert mission sources: {error}"))?;

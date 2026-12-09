@@ -105,7 +105,7 @@ pub(in crate::serve) const NOISY_ALERT_KINDS: [&str; 7] = [
 /// side of `web/test/homeAlerts.test.ts`'s drift contract: a kind added to
 /// the alert step must be placed here (always-action, noisy, or
 /// command-gated in [`alerts`]) and titled in `web/src/home.ts`.
-pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 44] = [
+pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 45] = [
     "admission_wait",
     "agent_stuck",
     "archive_failed",
@@ -119,6 +119,7 @@ pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 44] = [
     "deploy_failed",
     "disk_low",
     "drill_failed",
+    "feature_map_sync_stuck",
     "gate_base_disagrees",
     "guardrail_out_of_range",
     "host_fault_streak",

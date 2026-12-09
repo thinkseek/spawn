@@ -288,6 +288,7 @@ export const BACKLOG_MODES = [
   "local_fallback",
   "control_plane_registry",
   "error",
+  "none",
 ] as const;
 export type BacklogMode = (typeof BACKLOG_MODES)[number];
 
@@ -336,6 +337,8 @@ export interface FeatureMapping {
   kind: "objectives" | "file";
   path: string | null;
   error: string | null;
+  live?: boolean;
+  head?: string | null;
 }
 
 export interface FeatureMission {
@@ -822,6 +825,8 @@ function normalizeMission(value: unknown): FeatureMission {
       kind: mapping.kind === "file" ? "file" : "objectives",
       path: optionalText(mapping.path),
       error: optionalText(mapping.error),
+      live: mapping.live === true,
+      head: optionalText(mapping.head),
     },
     // New servers always send the bool; older payloads omit it and default
     // to true so the truth enrichment keeps its legacy fetch behaviour.
@@ -1304,6 +1309,7 @@ const BACKLOG_MODE_ZH: Record<BacklogMode, { label: string; note: string }> = {
     note: "本机没有 backlog，展示控制面能力注册表的只读快照",
   },
   error: { label: "backlog 读取失败", note: "backlog 无法读取，目标进度未知" },
+  none: { label: "无 backlog", note: "评审或新项目任务：能力来自源仓库 main 上的注册表" },
 };
 
 const BACKLOG_MODE_EN: Record<BacklogMode, { label: string; note: string }> = {
@@ -1317,6 +1323,7 @@ const BACKLOG_MODE_EN: Record<BacklogMode, { label: string; note: string }> = {
     note: "No local backlog here: a read-only snapshot of the control plane's registry",
   },
   error: { label: "Backlog unreadable", note: "The backlog could not be read: objective progress is unknown" },
+  none: { label: "No backlog", note: "A review or new-project mission: capabilities come from its main's registry" },
 };
 
 /** Where a mission's backlog came from, in a person's words. */
