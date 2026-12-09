@@ -4543,7 +4543,14 @@
         "web/test/primitiveStyleLint.test.ts",
         "web/src/versionSkew.ts",
         "web/test/versionSkew.test.ts",
-        "web/test/browserStorage.test.ts"
+        "web/test/browserStorage.test.ts",
+        "web/src/commandPalette.ts",
+        "web/src/components/CommandPalette.tsx",
+        "web/src/shiftGuard.ts",
+        "web/src/attentionAlerts.ts",
+        "web/test/commandPalette.test.ts",
+        "web/test/shiftGuard.test.ts",
+        "web/test/attentionAlerts.test.ts"
       ],
       "relations": [],
       "provenance": {
@@ -4566,7 +4573,10 @@
           "web/test/useStableCallback.test.ts",
           "web/test/primitiveStyleLint.test.ts",
           "web/test/versionSkew.test.ts",
-          "web/test/browserStorage.test.ts"
+          "web/test/browserStorage.test.ts",
+          "web/test/commandPalette.test.ts",
+          "web/test/shiftGuard.test.ts",
+          "web/test/attentionAlerts.test.ts"
         ],
         "deploys": [],
         "artifacts": [

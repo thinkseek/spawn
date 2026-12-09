@@ -1,4 +1,5 @@
 import { Bot, ExternalLink, Search, SquareTerminal } from "lucide-react";
+import { useRef } from "react";
 
 import { terminalMachine } from "../../agentAttach.ts";
 import { compareTerminalListOrder, type ReadState, type Roster, type RosterAgent } from "../../agentRoster.ts";
@@ -10,6 +11,7 @@ import {
 import { statusSince, statusWords, type StatusTone } from "../../agentStatus.ts";
 import { relativeTime } from "../../format.ts";
 import { useDelayedStatus } from "../../delayedStatus.ts";
+import { useShiftGuard } from "../../shiftGuard.ts";
 import { currentToolText, shortAgentId } from "../../home.ts";
 import type { Locale } from "../../i18n.ts";
 import { hashFor } from "../../navigation.ts";
@@ -311,6 +313,8 @@ export function AgentDiscoverySidebar({
   // then observe-only `proc-*` screens, so the interactive agent terminals
   // are never buried under read-only host processes.
   const orderedTerminals = [...visibleAgents].sort(compareTerminalListOrder);
+  const terminalList = useRef<HTMLUListElement>(null);
+  useShiftGuard(terminalList, orderedTerminals.map((terminal) => terminal.address).join("\n"));
   // A discovery that answers within 400 ms never flashes the skeleton; once shown it holds 400 ms.
   const discovering = useDelayedStatus("terminals", terminalsRead.kind === "reading" && rawAgents.length === 0 ? true : null);
   return (
@@ -425,7 +429,7 @@ export function AgentDiscoverySidebar({
                   className="px-3 py-10"
                 />
               ) : (
-                <ul className="space-y-1">
+                <ul ref={terminalList} className="space-y-1">
                   {orderedTerminals.map((terminal) => {
                     const selected = terminal.address === selectedAddress;
                     const row = terminalSidebarRow(terminal, locale);
