@@ -181,3 +181,77 @@ fn the_feature_map_path_is_a_mission_setting_an_absolute_file_path() {
     let read = store.objective_missions().expect("the mission");
     assert!(read[0]["objectives"].get("features").is_none());
 }
+
+/// The feature map reads every open mission with objectives or a source (a
+/// review mission, a new project), in the objective missions' row shape;
+/// the objective missions stay those with objectives alone.
+#[test]
+fn feature_missions_add_review_missions_with_sources_to_objective_missions() {
+    let (store, _schema) = store("feature_missions");
+    let objective = store.mission_add("RSI", &json!([]), "human").unwrap();
+    store
+        .mission_configure(
+            objective,
+            Some("/m/gate"),
+            "gate",
+            None,
+            Some(&json!({"backlog": "/m/backlog", "resident": "rsi"})),
+        )
+        .unwrap();
+    let review = store
+        .mission_add("Project", &json!(["/m/project.git"]), "human")
+        .unwrap();
+    store.mission_add("Talk", &json!([]), "human").unwrap();
+    let ids = |rows: Value| -> Vec<i64> {
+        let rows = rows.as_array().unwrap().iter();
+        rows.map(|row| row["id"].as_i64().unwrap()).collect()
+    };
+    assert_eq!(ids(store.objective_missions().unwrap()), [objective]);
+    let features = store.feature_missions().unwrap();
+    assert_eq!(ids(features.clone()), [objective, review]);
+    assert_eq!(features[1]["objectives"], Value::Null);
+    assert_eq!(features[1]["gate"], Value::Null);
+    assert_eq!(features[1]["sources"], json!(["/m/project.git"]));
+    assert_eq!(features[1]["tasks"], json!([]));
+    let objective_row = &store.objective_missions().unwrap()[0];
+    assert_eq!(&features[0], objective_row, "the same row shape");
+}
+
+/// A mission's live snapshot is stored by head, keeps its sync record and
+/// attempts until a clean registry resets them, and reads back by id.
+#[test]
+fn the_live_feature_map_keeps_its_sync_record_until_clean() {
+    let (store, _schema) = store("feature_map_rows");
+    assert_eq!(store.feature_map_rows().unwrap(), json!({}));
+    let path = "docs/feature-map/registry.json";
+    let counts = json!({"in_scope": 2, "unassociated_wild": 2, "stale_references": 0});
+    store
+        .feature_map_upsert(9, &"a".repeat(40), path, None, &counts, false)
+        .unwrap();
+    store
+        .feature_map_sync_mark(9, Some(&"a".repeat(40)), Some(77), 2)
+        .unwrap();
+    store
+        .feature_map_upsert(9, &"b".repeat(40), path, Some("{}"), &counts, false)
+        .unwrap();
+    let row = &store.feature_map_rows().unwrap()["9"];
+    assert_eq!(row["head_commit"], "b".repeat(40));
+    assert_eq!(row["registry_path"], path);
+    assert_eq!(row["registry"], "{}");
+    assert_eq!(row["counts"], counts);
+    assert_eq!(row["sync_commit"], "a".repeat(40));
+    assert_eq!(row["sync_task"], 77);
+    assert_eq!(row["sync_attempts"], 2, "unclean keeps the attempts");
+    assert!(row["updated_at_ms"].as_i64().is_some(), "{row}");
+    assert!(row.get("mission_id").is_none());
+    store
+        .feature_map_upsert(9, &"c".repeat(40), path, Some("{}"), &json!({}), true)
+        .unwrap();
+    let row = &store.feature_map_rows().unwrap()["9"];
+    assert_eq!(row["sync_attempts"], 0, "clean resets them");
+    assert_eq!(row["sync_task"], 77, "the task is the sync's to clear");
+    store.feature_map_sync_mark(9, None, None, 0).unwrap();
+    let row = &store.feature_map_rows().unwrap()["9"];
+    assert_eq!(row["sync_task"], Value::Null);
+    assert_eq!(row["sync_commit"], Value::Null);
+}

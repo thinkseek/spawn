@@ -417,7 +417,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
             ))}
           </select>
         )}
-        {!coverage && <TruthNote read={truthRead} />}
+        {!coverage && <TruthNote read={truthRead} noBacklog={mission?.backlog_mode === "none"} />}
         {!coverage && (
         <LiveStatus
           error={poll.error}
@@ -992,6 +992,12 @@ function MissionHead({
               {tr(locale, `根证明 ${rootProof.slice(0, 15)}…`, `Root ${rootProof.slice(0, 15)}…`)}
             </span>
           )}
+          {mission.mapping.live && mission.mapping.head && (
+            <span data-mapping-live="true" title={`${mission.mapping.path} @ ${mission.mapping.head}`}
+              className="rounded-chip bg-info-tint px-1.5 py-px font-mono text-micro text-info">
+              main {mission.mapping.head.slice(0, 12)}
+            </span>
+          )}
           {counts.blocked > 0 && (
             <span className="tnum rounded-chip bg-fail-tint px-1.5 py-px text-destructive">
               {tr(locale, `${counts.blocked} 个阻塞`, `${counts.blocked} blocked`)}
@@ -1209,15 +1215,17 @@ function OwnerLine({
  *  when there is no report to stand on (the read failed), the report
  *  checked nothing (zero code units analysed), or the active mission is a
  *  non-code objectives mission with no registry to check. */
-function TruthNote({ read }: { read: TruthRead | null }) {
+function TruthNote({ read, noBacklog }: { read: TruthRead | null; noBacklog: boolean }) {
   const { locale } = useLocale();
   if (read === null) return null;
   if (read.kind === "unsupported") {
-    const text = tr(
-      locale,
-      "非代码任务：未配置代码特性注册表，依赖校验不适用",
-      "Non-code mission: no code feature registry configured; dependency checks do not apply",
-    );
+    const text = noBacklog
+      ? tr(locale, "main 上尚无特性注册表：由同步任务生成", "No feature registry on main yet: a sync task generates one")
+      : tr(
+          locale,
+          "非代码任务：未配置代码特性注册表，依赖校验不适用",
+          "Non-code mission: no code feature registry configured; dependency checks do not apply",
+        );
     return (
       <span
         data-testid="feature-truth-note"

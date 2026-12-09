@@ -2484,6 +2484,8 @@
         ".github/workflows/docs-check.yml",
         ".github/workflows/lint.yml",
         "crates/spawn-cli/src/feature_landings.rs",
+        "crates/spawn-cli/src/feature_sync.rs",
+        "crates/spawn-cli/src/feature_sync/tests.rs",
         "crates/spawn-cli/src/gate/bounded.rs",
         "crates/spawn-cli/src/gate/control.rs",
         "crates/spawn-cli/src/gate/cpu.rs",

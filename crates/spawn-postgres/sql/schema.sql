@@ -17008,6 +17008,19 @@ insert into spawn_grants (principal, agent_id, scope) values
     ('spawn_supervisor', 'agent_resident_*', 'all')
 on conflict (principal, agent_id) do nothing;
 
+-- A mission's registry, coverage and sync task at main (feature_sync.rs).
+create table if not exists mission_feature_maps (
+    mission_id    bigint primary key,
+    head_commit   text   not null,
+    registry_path text   not null,
+    registry      text,
+    counts        jsonb,
+    sync_commit   text,
+    sync_task     bigint,
+    sync_attempts integer not null default 0,
+    updated_at_ms bigint  not null
+);
+
 -- `spawn serve` connects with this login. It reads every table and writes
 -- nothing, so the dashboard cannot change the log or the queue even if it is
 -- tricked into running a query. Its password is set like the supervisor's.

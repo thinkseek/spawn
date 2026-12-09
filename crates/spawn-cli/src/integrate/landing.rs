@@ -363,7 +363,7 @@ fn commit_landing_held(
 /// ([`commit_landing_held`]); the owner's merge is written in the owner's
 /// source itself (`owner_merge`), which is no mirror of this root's and may
 /// borrow its objects.
-pub(super) fn commit_landing(mirror_path: &str, arguments: &[&str]) -> Result<String, String> {
+pub(crate) fn commit_landing(mirror_path: &str, arguments: &[&str]) -> Result<String, String> {
     let (name, email) = LANDING_IDENTITY;
     let output = sources::controller_git()
         .args(["--git-dir", mirror_path, "commit-tree", "--no-gpg-sign"])
