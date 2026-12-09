@@ -1172,6 +1172,11 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     let registry = load_registry(&opts.registry)?;
     let inventory = collect_inventory(&opts.root, &registry.boundary)?;
     let report = scan_coverage(&registry, &inventory, now_ms());
+    // A planned backlog the integrator could not contract fails the check.
+    let backlog = crate::objectives::backlog_problems(&opts.root, &registry);
+    for problem in &backlog {
+        eprintln!("backlog: {problem}");
+    }
 
     if opts.deps == GateMode::Off && opts.purity == GateMode::Off {
         if opts.json {
@@ -1181,7 +1186,7 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
         } else {
             print_human_report(&report);
         }
-        return Ok(i32::from(!report.is_clean()));
+        return Ok(i32::from(!report.is_clean() || !backlog.is_empty()));
     }
 
     let policy = load_optional_truth_policy(opts.policy.as_deref())?;
@@ -1253,7 +1258,7 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     let deps_fail = opts.deps == GateMode::Enforce && !enforced.is_empty();
     let purity_fail =
         opts.purity == GateMode::Enforce && purity.as_ref().is_some_and(|p| !p.is_clean());
-    if !report.is_clean() || deps_fail || purity_fail {
+    if !report.is_clean() || !backlog.is_empty() || deps_fail || purity_fail {
         Ok(1)
     } else {
         Ok(0)
@@ -4394,5 +4399,43 @@ mod tests {
 
         let _ = fs::remove_dir_all(&scratch);
         let _ = fs::remove_dir_all(&git_root);
+    }
+
+    /// `features check` fails closed on a planned backlog the integrator
+    /// could not read: the same tree passes with a sound objective file.
+    #[test]
+    fn features_check_fails_closed_on_an_invalid_planned_backlog() {
+        let root = temp_fixture("backlog-check");
+        let objective = "docs/feature-map/backlog/core/001.json";
+        let registry: FeatureRegistry = serde_json::from_value(json!({
+            "schema_version": SCHEMA_VERSION, "initiative_id": "t",
+            "boundary": BoundaryPolicy::default_spawn_boundary(),
+            "features": [
+                {"id": "domain-core", "title": "Core", "kind": "domain", "summary": "core",
+                 "files": [DEFAULT_REGISTRY_REL, objective]},
+                {"id": "cap-api", "title": "API", "kind": "capability", "summary": "api",
+                 "parent": "domain-core", "files": ["crates/demo/src/lib.rs"],
+                 "verification": {"check": {"kind": "check", "name": "clippy"}}}]}))
+        .expect("a registry");
+        fs::create_dir_all(root.join("crates/demo/src")).expect("src");
+        fs::write(root.join("crates/demo/src/lib.rs"), "pub fn api() {}\n").expect("lib");
+        fs::create_dir_all(root.join("docs/feature-map/backlog/core")).expect("backlog");
+        let registry_path = root.join(DEFAULT_REGISTRY_REL);
+        save_registry_atomic(&registry_path, &registry).expect("save");
+        let args = [
+            "--root".to_string(),
+            root.display().to_string(),
+            "--registry".to_string(),
+            registry_path.display().to_string(),
+        ];
+        let sound = r#"{"id": 1, "title": "API", "prompt": "p", "feature": "cap-api"}"#;
+        fs::write(root.join(objective), sound).expect("objective");
+        assert_eq!(cmd_check(&args), Ok(0));
+        fs::write(root.join(objective), "{ not json").expect("broken objective");
+        assert_eq!(cmd_check(&args), Ok(1));
+        let unverified = r#"{"id": 1, "title": "Core", "prompt": "p", "feature": "domain-core"}"#;
+        fs::write(root.join(objective), unverified).expect("unverified objective");
+        assert_eq!(cmd_check(&args), Ok(1));
+        let _ = fs::remove_dir_all(&root);
     }
 }

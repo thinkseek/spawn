@@ -136,6 +136,7 @@ use spawn_core::path_role::classify_path;
 use crate::coord_store::cas::ContextCas;
 use crate::integrate::Mission;
 
+pub(crate) mod frontier;
 pub(crate) mod project;
 
 /// Gate verdicts quoted in an objective task's brief.
@@ -777,6 +778,48 @@ pub(crate) fn order_problems(backlog: &[Task]) -> Vec<String> {
     problems
 }
 
+/// Where a project's planned backlogs live, one directory per domain.
+pub(crate) const FEATURE_BACKLOGS: &str = "docs/feature-map/backlog";
+
+/// What is wrong with the backlogs under `tree`'s [`FEATURE_BACKLOGS`]: an
+/// unreadable objective, an order no pass meets, or a feature the integrator
+/// could not contract or whose production files `tree` does not hold.
+pub(crate) fn backlog_problems(tree: &Path, registry: &FeatureRegistry) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(tree.join(FEATURE_BACKLOGS)) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
+    dirs.retain(|dir| dir.is_dir());
+    dirs.sort();
+    let mut problems = Vec::new();
+    for dir in dirs {
+        let at = dir.strip_prefix(tree).unwrap_or(&dir).display().to_string();
+        let loaded = load_backlog(&dir);
+        problems.extend(loaded.as_ref().err().cloned());
+        let backlog = loaded.unwrap_or_default();
+        let order = order_problems(&backlog).into_iter();
+        problems.extend(order.map(|problem| format!("{at}: {problem}")));
+        for task in &backlog {
+            let spec = task
+                .feature
+                .as_deref()
+                .ok_or_else(|| "it names no feature".to_string());
+            let spec = spec.and_then(|id| derive_feature_contract_spec(id, registry, "registry"));
+            let held = |spec: &DerivedFeatureSpec| {
+                let mut roots = spec.leases.iter().map(|lease| lease.path.root().as_str());
+                roots.any(|path| tree.join(path).is_file())
+            };
+            let problem = match spec {
+                Ok(spec) if held(&spec) => continue,
+                Ok(_) => "its feature has no production file in the tree".to_string(),
+                Err(error) => error,
+            };
+            problems.push(format!("{at}: objective {}: {problem}", task.id));
+        }
+    }
+    problems
+}
+
 /// The strongly connected components of the graph `edges` (node `n`'s
 /// successors are `edges[n]`), by Tarjan's algorithm with an explicit
 /// stack: O(nodes + edges).
@@ -1301,9 +1344,10 @@ pub(crate) fn brief(
 /// in flight, fewest attempts first ([`choose`]). `settled`: tasks this
 /// pass aborted, or under a gate now; they do not yield, and `mission` is
 /// the pass's read, so an aborted task's slot frees only from the next
-/// pass on. Returns the ids of the tasks assigned. A first assignment that
-/// fails is the error; a later one ends the filling, logged, keeping what
-/// was assigned.
+/// pass on. Returns the ids of the tasks assigned. An objective that cannot
+/// be assigned (an uncontractable feature, a lease conflict) is passed over
+/// for the next open one; its error is logged, or is the error when no
+/// objective could be assigned.
 pub(crate) fn assign_next(
     store: &PostgresStore,
     root: Option<&Path>,
@@ -1379,8 +1423,11 @@ pub(crate) fn assign_next(
             held.iter().collect::<Vec<_>>()
         );
     }
-    let mut assigned = Vec::new();
-    for task in choose(&objectives, &landings, &in_flight, &attempts, &held, free) {
+    let (mut assigned, mut first, all) = (Vec::new(), None, usize::MAX);
+    for task in choose(&objectives, &landings, &in_flight, &attempts, &held, all) {
+        if assigned.len() == free {
+            break;
+        }
         let explicit_model = explicit_model_override(config, task);
         match assign(
             store,
@@ -1392,17 +1439,19 @@ pub(crate) fn assign_next(
             explicit_model,
         ) {
             Ok(id) => assigned.push(id),
-            Err(error) if assigned.is_empty() => return Err(error),
             Err(error) => {
                 eprintln!(
                     "integrate: mission {} objective {}: {error}",
                     mission.id, task.id
                 );
-                break;
+                first.get_or_insert(error);
             }
         }
     }
-    Ok(assigned)
+    match first {
+        Some(error) if assigned.is_empty() => Err(error),
+        _ => Ok(assigned),
+    }
 }
 
 /// Returns the explicit model profile override for `task`, checking the
@@ -1531,15 +1580,13 @@ fn load_feature_registry_bytes(
 
 fn derive_feature_contract_spec(
     feature_id: &str,
-    bytes: &[u8],
+    registry: &FeatureRegistry,
     source_label: &str,
 ) -> Result<DerivedFeatureSpec, String> {
     let feature_id = feature_id.trim();
     if feature_id.is_empty() {
         return Err("objective feature id must be non-empty".to_string());
     }
-    let registry: FeatureRegistry = serde_json::from_slice(bytes)
-        .map_err(|error| format!("parse feature registry {source_label}: {error}"))?;
     let node = registry
         .features
         .iter()
@@ -1703,7 +1750,9 @@ fn assign_contracted_objective(
         )
     })?;
     let (bytes, label) = load_feature_registry_bytes(&source_str, params.root)?;
-    let spec = derive_feature_contract_spec(feature_id, &bytes, &label)?;
+    let registry: FeatureRegistry = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("parse feature registry {label}: {error}"))?;
+    let spec = derive_feature_contract_spec(feature_id, &registry, &label)?;
     let cas = resolve_objective_cas(params.root)?;
     let base = resolve_objective_base(
         params.store,
@@ -3786,6 +3835,82 @@ mod tests {
                 .is_none(),
             "hand-written objective without feature remains uncontracted"
         );
+    }
+
+    /// An objective the integrator cannot contract is passed over: the next
+    /// open one is still assigned, and the pass is no error.
+    #[test]
+    fn an_uncontractable_objective_is_passed_over_for_the_next() {
+        let fix = ObjectiveFixture::new("obj_skip_uncontractable", &sample_feature_registry());
+        let objective = |id: u32, feature: &str| json!({"id": id, "title": feature, "prompt": "Do it.", "feature": feature});
+        fix.write_objective("001.json", &objective(1, "cap-undefined"));
+        fix.write_objective("002.json", &objective(2, "cap-defined"));
+        let none = BTreeSet::new();
+        let assigned = super::assign_next(
+            &fix.store,
+            Some(&fix.ws_root),
+            &fix.mission_snapshot(),
+            &none,
+        )
+        .expect("the next objective assigned");
+        assert_eq!(assigned.len(), 1);
+        let held = fix
+            .store
+            .task_contract_held(assigned[0])
+            .expect("q")
+            .expect("held");
+        assert!(held.contract.goal.as_str().contains("cap-defined"));
+    }
+
+    /// The planned backlogs' problems: unreadable files, unknown or
+    /// unverified features, features with no production file in the tree,
+    /// objectives without a feature, and orders no pass meets.
+    #[test]
+    fn backlog_problems_name_what_the_integrator_could_not_contract() {
+        let dir =
+            std::env::temp_dir().join(format!("spawn-backlog-problems-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let registry: super::FeatureRegistry =
+            serde_json::from_value(sample_feature_registry()).expect("registry");
+        assert!(
+            super::backlog_problems(&dir, &registry).is_empty(),
+            "no backlog"
+        );
+        let core = dir.join(super::FEATURE_BACKLOGS).join("core");
+        std::fs::create_dir_all(&core).expect("core");
+        std::fs::create_dir_all(dir.join(super::FEATURE_BACKLOGS).join("web")).expect("web");
+        std::fs::create_dir_all(dir.join("crates/demo/src")).expect("src");
+        std::fs::write(dir.join("crates/demo/src/a.rs"), "pub fn a() {}\n").expect("a.rs");
+        let objectives = [
+            json!({"id": 1, "title": "ok", "prompt": "p", "feature": "cap-defined"}),
+            json!({"id": 2, "title": "t", "prompt": "p", "feature": "cap-undefined"}),
+            json!({"id": 3, "title": "t", "prompt": "p", "feature": "cap-sibling"}),
+            json!({"id": 4, "title": "t", "prompt": "p"}),
+            json!({"id": 5, "title": "t", "prompt": "p", "feature": "cap-defined", "after": [6]}),
+            json!({"id": 6, "title": "t", "prompt": "p", "feature": "cap-defined", "after": [5]}),
+        ];
+        for objective in &objectives {
+            let file = core.join(format!("{:03}.json", objective["id"]));
+            std::fs::write(file, objective.to_string()).expect("objective");
+        }
+        std::fs::write(dir.join(super::FEATURE_BACKLOGS).join("web/1.json"), "{").expect("bad");
+        let problems = super::backlog_problems(&dir, &registry).join("\n");
+        assert!(!problems.contains("objective 1:"), "{problems}");
+        assert!(
+            problems.contains("objective 2: undefined feature"),
+            "{problems}"
+        );
+        assert!(problems.contains("objective 3: its feature has no production file"));
+        assert!(
+            problems.contains("objective 4: it names no feature"),
+            "{problems}"
+        );
+        assert!(
+            problems.contains("objectives 5, 6 come after each other"),
+            "{problems}"
+        );
+        assert!(problems.contains("web/1.json"), "{problems}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

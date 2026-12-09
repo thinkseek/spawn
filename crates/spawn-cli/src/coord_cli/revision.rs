@@ -102,6 +102,17 @@ pub(crate) struct ContractFile {
 }
 
 impl ContractFile {
+    /// A contract file's JSON built in code (`crate::objectives::frontier`).
+    pub(crate) fn of(contract: &serde_json::Value) -> Result<Self, String> {
+        let input = ContractInput::parse(contract.to_string().as_bytes())?;
+        let (dir, feature) = (PathBuf::from("."), None);
+        Ok(Self {
+            input,
+            dir,
+            feature,
+        })
+    }
+
     /// The `--contract-file` of `flags`, read and checked; none without one.
     pub(crate) fn from_flags(flags: &Flags) -> Result<Option<Self>, String> {
         let Some(path) = flags.get("contract-file") else {

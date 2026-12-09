@@ -208,8 +208,8 @@ test("the Home placement lists are a disjoint partition of the universe", () => 
   }
   // Every remaining universe kind is command-gated in the Rust filter.
   const placed = new Set([...CRITICAL_KINDS, ...NOISY_KINDS]);
-  assert.equal(ALL_KINDS.length, 45);
-  assert.equal(ALL_KINDS.filter((kind) => !placed.has(kind)).length, 21);
+  assert.equal(ALL_KINDS.length, 46);
+  assert.equal(ALL_KINDS.filter((kind) => !placed.has(kind)).length, 22);
 });
 
 test("remote-agent and rewrite-refused alert kinds are command-gated with explicit EN and ZH titles", () => {
@@ -219,6 +219,7 @@ test("remote-agent and rewrite-refused alert kinds are command-gated with explic
     "remote_queue_admission_blocked",
     "rewrite_refused",
     "feature_map_sync_stuck",
+    "frontier_planner_stuck",
   ]) {
     assert.ok(ALL_KINDS.includes(kind), `${kind} is in ALL_ALERT_KINDS`);
     assert.ok(!CRITICAL_KINDS.includes(kind), `${kind} stays out of CRITICAL_ALERT_KINDS`);

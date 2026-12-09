@@ -71,15 +71,17 @@ pub(crate) fn feature_map(query: &str) -> Result<Value, String> {
         .unwrap_or(10)
         .clamp(1, 50);
     let store = open_store()?;
-    read_map(&store, mission, limit)
+    let mut answer = read_map(&store, mission, limit)?;
+    TranslateService::global().enrich_map_response(&mut answer);
+    Ok(answer)
 }
 
 /// The answer from one store: the live anchor comes from the whole deploy
 /// log (`live_deploy_fact`), not from the display window `deploy_facts(50)`
 /// returns, so a burst of failures never hides the deploy that shipped the
 /// source. The reads are separate so a test can drive this wiring with a
-/// store the way `feature_map` does.
-pub(super) fn read_map(
+/// store the way `feature_map` does. Untranslated: pure reads, no thread.
+pub(crate) fn read_map(
     store: &spawn_postgres::PostgresStore,
     mission: Option<i64>,
     limit: usize,
@@ -260,15 +262,13 @@ fn build_map(
                 .filter(|head| !head.is_empty())
                 .map(str::to_owned)
         });
-    let mut answer = json!({
+    json!({
         "generated_at_ms": now,
         "deploy": deployments.first().cloned().unwrap_or(Value::Null),
         "live_anchor": live_anchor.clone(),
         "server_build_head": server_build_head,
         "missions": rows,
-    });
-    TranslateService::global().enrich_map_response(&mut answer);
-    answer
+    })
 }
 
 fn is_missing_backlog_error(error: Option<&str>) -> bool {
