@@ -134,7 +134,7 @@ fn merge(row: &Value, fresh: Statement, pubkey: &[u8; 32]) -> Result<Statement, 
 
 /// Run checks in `<work>/tree`: an external `gate`'s scripts in place, else from a
 /// controller export whose `# needs: controller:` paths link to `repo`'s, as the gate does.
-/// Schema-upgrade and web checks, and scripts reading `SPAWN_BASELINE_TREE`, see the parent.
+/// Schema-upgrade and web checks, plus external-gate scripts reading `SPAWN_BASELINE_TREE`, see the parent.
 fn run_checks(
     repo: &Path,
     commit: &str,
@@ -161,7 +161,7 @@ fn run_checks(
     };
     let needs_base = |kind: &str, check: &str| {
         matches!(check, SCHEMA_UPGRADE | "check-web")
-            || text(kind, check).contains("SPAWN_BASELINE_TREE")
+            || (gate.is_some() && text(kind, check).contains("SPAWN_BASELINE_TREE"))
     };
     let rev = format!("{commit}^");
     let parent = git(repo, &["rev-parse", "--verify", "-q", &rev]);

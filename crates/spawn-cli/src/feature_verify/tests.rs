@@ -261,6 +261,36 @@ fn an_external_gate_runs_its_own_scenarios_against_the_parent_tree() {
     );
 }
 
+#[test]
+fn in_tree_skip_optimization_scripts_do_not_receive_a_baseline_tree() {
+    let dir = scratch("in-tree-base");
+    let repo = dir.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    let reg = json!({"features": [
+        {"id": "cap-opt", "verification": {"check": {"kind": "check", "name": "opt"}}},
+    ]});
+    write(&repo, "docs/feature-map/registry.json", &reg.to_string());
+    let probe = "if [ -n \"${SPAWN_BASELINE_TREE-}\" ]; then echo 'check-opt: not run'; \
+                 else echo ran; fi\n";
+    write(&repo, "rsi/scenarios/check-opt.sh", probe);
+    write(&repo, "scripts/rsi/gate.sh", "#!/bin/sh\n");
+    write(&repo, "version", "one\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "one"]);
+    write(&repo, "version", "two\n");
+    git(&repo, &["commit", "-qam", "two"]);
+    let args = [
+        "--commit",
+        "HEAD",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--dry-run",
+    ];
+    let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+    assert_eq!(cmd_verify(&args).unwrap(), 0, "in-tree scripts run in full");
+}
+
 fn result(id: &str, passed: bool) -> BaselineCheckResult {
     BaselineCheckResult {
         id: id.to_string(),
