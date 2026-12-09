@@ -4,6 +4,8 @@
 //! verifier digest, a changed check, a failed check or another commit
 //! never does.
 
+#![cfg(test)]
+
 use serde_json::{Value, json};
 use spawn_core::coord::{
     BaselineAttestationStatement, BaselineCheckResult, Sha256, Text, TrustPolicy,
@@ -15,7 +17,7 @@ use spawn_postgres::PostgresStore;
 use spawn_postgres::testing::TestSchema;
 
 use super::super::chain_proof::{
-    SingleTruthSummary, attach_single_truth, merge_single_truth_into_graph,
+    SingleTruthSummary, VerifiedTaskProof, attach_single_truth, merge_single_truth_into_graph,
     verify_mission_tasks_crypto,
 };
 use super::chain_proof_e2e::test_spec;
@@ -98,26 +100,48 @@ fn store_signed(
 
 fn evaluate(fix: &Fixture, head: &str) -> (Vec<Value>, SingleTruthSummary, bool) {
     let mission = json!({"id": fix.mission, "baseline": null, "tasks": []});
+    evaluate_mission(fix, &mission, Vec::new(), head)
+}
+
+fn evaluate_mission(
+    fix: &Fixture,
+    mission: &Value,
+    peers: Vec<i64>,
+    head: &str,
+) -> (Vec<Value>, SingleTruthSummary, bool) {
+    evaluate_with(fix, mission, peers, head, Vec::new())
+}
+
+fn evaluate_with(
+    fix: &Fixture,
+    mission: &Value,
+    peers: Vec<i64>,
+    head: &str,
+    older_tasks: Vec<VerifiedTaskProof>,
+) -> (Vec<Value>, SingleTruthSummary, bool) {
     let anchor = json!({"event": 7, "ok": true, "head": head});
-    let ctx = verify_mission_tasks_crypto(
+    let mut ctx = verify_mission_tasks_crypto(
         &fix.store,
-        &mission,
-        None,
+        mission,
+        (!peers.is_empty()).then(|| (Vec::new(), &[][..], peers)),
         Some(&anchor),
         None,
         Some(&fix.trust),
         None,
     );
+    ctx.verified_tasks.extend(older_tasks);
+    let mut leaf_a = test_spec(
+        "leaf-a",
+        "capability",
+        Some("domain-root"),
+        Some("crates/a/lib.rs"),
+        &[],
+        true,
+    );
+    leaf_a.objectives = vec![9];
     let specs = vec![
         test_spec("domain-root", "domain", None, None, &[], false),
-        test_spec(
-            "leaf-a",
-            "capability",
-            Some("domain-root"),
-            Some("crates/a/lib.rs"),
-            &[],
-            true,
-        ),
+        leaf_a,
         test_spec(
             "leaf-b",
             "capability",
@@ -229,4 +253,69 @@ fn changed_checks_and_failed_results_stay_unproven() {
         "{truths:?}"
     );
     assert!(summary.root_proof_hash.is_none());
+}
+
+/// Another project's mission, whose main `B` is not the deploy head, takes
+/// the signed baseline at `B`, a sibling mission's on its source too:
+/// `verified` at `B`, never `live`, not poisoned by an earlier landing that
+/// lacks a chain proof, and a check that failed at `B` names that failure.
+#[test]
+fn a_baseline_at_the_missions_own_main_verifies_and_names_its_failures() {
+    let fix = fixture("feature_map_baseline_own_main");
+    let source = json!(["/tmp/spawn-baseline-repo"]);
+    let sibling = fix.store.mission_add("Sibling", &source, "human").unwrap();
+    let (main, deploy) = ("e5".repeat(20), "f6".repeat(20));
+    let mut failed = statement(&main);
+    failed.results[1].passed = false;
+    failed.results[1].exit = 3;
+    let bytes = failed.encode().unwrap();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    let signature = fix.key.sign_b64u(&bytes);
+    let stored = fix
+        .store
+        .feature_attestation_upsert(sibling, &main, &text, &signature);
+    stored.unwrap();
+    let unproven_landing =
+        json!({"id": 1, "state": "landed", "objective": 9, "candidate": "0a".repeat(20)});
+    let mission = json!({"id": fix.mission, "baseline": main, "tasks": [unproven_landing]});
+
+    assert!(!evaluate_mission(&fix, &mission, Vec::new(), &deploy).2);
+    let (truths, _, verified) = evaluate_mission(&fix, &mission, vec![sibling], &deploy);
+    assert!(verified, "the sibling's baseline at main is found");
+    assert_eq!(
+        kinds(&truths),
+        ["unproven", "verified", "unproven"],
+        "{truths:?}"
+    );
+    assert_eq!(truths[1]["commit"], main.as_str());
+    let reason = format!("baseline check did not pass at {} (exit 3)", &main[..12]);
+    assert_eq!(truths[2]["reason"], reason, "{truths:?}");
+}
+
+/// A direct baseline at the target that failed `leaf-a`'s check, or ran
+/// another one, fails closed: an older verified task never masks it.
+#[test]
+fn a_failing_direct_baseline_is_never_masked_by_an_older_verified_task() {
+    let fix = fixture("feature_map_baseline_no_mask");
+    let head = "a7".repeat(20);
+    let older = VerifiedTaskProof {
+        task_id: 3,
+        objective: Some(9),
+        changed_files_set: ["crates/a/lib.rs".to_string()].into(),
+        commit: "0b".repeat(20),
+        proof_hash: Sha256::of(b"older task").to_string(),
+    };
+    let mission = json!({"id": fix.mission, "baseline": null, "tasks": []});
+    let mut failed = statement(&head);
+    failed.results[0].passed = false;
+    failed.results[0].exit = 1;
+    let mut changed = statement(&head);
+    changed.results[0].check_digest = baseline_check_digest("check", "clippy");
+    for broken in [failed, changed] {
+        store_signed(&fix, &head, &broken, &fix.key);
+        let (truths, _, verified) =
+            evaluate_with(&fix, &mission, Vec::new(), &head, vec![older.clone()]);
+        assert!(verified);
+        assert_eq!(truths[1]["kind"], "unproven", "{truths:?}");
+    }
 }

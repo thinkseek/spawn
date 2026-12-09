@@ -12,7 +12,7 @@ use spawn_node_proto::SigningKey;
 
 use crate::missions::TempDirGuard;
 
-use super::{cmd_verify, judge, merge, run, select, verifier_digest};
+use super::{cmd_verify, judge, merge, resolve_gate, run, select, verifier_digest};
 
 fn scratch(tag: &str) -> TempDirGuard {
     TempDirGuard::create(&format!("spawn-fv-{tag}")).unwrap()
@@ -150,18 +150,9 @@ fn the_verifier_digest_is_the_gates_and_dry_runs_judge_an_exported_commit() {
     );
     let head = git(&repo, &["rev-parse", "HEAD"]);
 
-    let scenarios = spawn_cas::scenarios_sha256(&repo.join("rsi/scenarios")).unwrap();
-    let gate = crate::feature_landings::sha256_file_hex(&repo.join("scripts/rsi/gate.sh")).unwrap();
-    let mut preimage = b"spawn-gate-verifier-v1".to_vec();
-    for hex in [&scenarios, &gate] {
-        preimage.extend_from_slice(
-            format!("sha256:{hex}")
-                .parse::<Sha256>()
-                .unwrap()
-                .as_bytes(),
-        );
-    }
-    assert_eq!(verifier_digest(&repo).unwrap(), Sha256::of(&preimage));
+    let scenarios = repo.join("rsi/scenarios");
+    let expected = gate_digest(&scenarios, &repo.join("scripts/rsi/gate.sh"));
+    assert_eq!(verifier_digest(&repo, &scenarios).unwrap(), expected);
 
     let args = |extra: &[&str]| -> Vec<String> {
         let mut args = vec![
@@ -189,6 +180,85 @@ fn the_verifier_digest_is_the_gates_and_dry_runs_judge_an_exported_commit() {
     .map(str::to_string)
     .collect();
     assert_eq!(cmd_verify(&vacuous).unwrap(), 1, "a vacuous script fails");
+}
+
+/// `sha256("spawn-gate-verifier-v1" || tree_sha256_v1(scenarios) || sha256(gate))`.
+fn gate_digest(scenarios: &Path, gate: &Path) -> Sha256 {
+    let scenarios = spawn_cas::scenarios_sha256(scenarios).unwrap();
+    let gate = crate::feature_landings::sha256_file_hex(gate).unwrap();
+    let mut preimage = b"spawn-gate-verifier-v1".to_vec();
+    for hex in [&scenarios, &gate] {
+        let digest = format!("sha256:{hex}").parse::<Sha256>().unwrap();
+        preimage.extend_from_slice(digest.as_bytes());
+    }
+    Sha256::of(&preimage)
+}
+
+/// An external controller's `--gate <ctl>/rsi/scenarios`: its digest binds the
+/// controller's own gate script, its scripts run in place on the commit, and a
+/// script reading `SPAWN_BASELINE_TREE` sees `commit^`.
+#[test]
+fn an_external_gate_runs_its_own_scenarios_against_the_parent_tree() {
+    let dir = scratch("external");
+    let (repo, ctl) = (dir.path.join("repo"), dir.path.join("ctl"));
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    let reg = json!({"features": [
+        {"id": "cap-x", "verification": {"check": {"kind": "check", "name": "x"}}},
+    ]});
+    write(&repo, "docs/feature-map/registry.json", &reg.to_string());
+    write(&repo, "rsi/scenarios/check-x.sh", "exit 1\n");
+    write(&repo, "scripts/rsi/gate.sh", "#!/bin/sh\n");
+    write(&repo, "version", "one\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "one"]);
+    write(&repo, "version", "two\n");
+    git(&repo, &["commit", "-qam", "two"]);
+    let probe =
+        "[ \"$(cat \"$SPAWN_BASELINE_TREE/version\")\" = one ] && [ \"$(cat version)\" = two ]\n";
+    write(&ctl, "rsi/scenarios/check-x.sh", probe);
+    write(
+        &ctl,
+        "scripts/rsi/gate.sh",
+        "#!/bin/sh\n# the controller's gate\n",
+    );
+
+    let scenarios = ctl.join("rsi/scenarios");
+    let expected = gate_digest(&scenarios, &ctl.join("scripts/rsi/gate.sh"));
+    assert_eq!(verifier_digest(&repo, &scenarios).unwrap(), expected);
+    let args = |extra: &[&str]| -> Vec<String> {
+        let mut args = vec![
+            "--commit",
+            "HEAD",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--dry-run",
+        ];
+        args.extend_from_slice(extra);
+        args.into_iter().map(str::to_string).collect()
+    };
+    let gate = scenarios.to_str().unwrap();
+    assert_eq!(cmd_verify(&args(&["--gate", gate])).unwrap(), 0);
+    assert_eq!(
+        cmd_verify(&args(&[])).unwrap(),
+        1,
+        "the in-tree script fails"
+    );
+    let missing = dir.path.join("missing");
+    assert!(cmd_verify(&args(&["--gate", missing.to_str().unwrap()])).is_err());
+
+    // The mission's gate never overrides a commit's own `rsi/scenarios`; it
+    // only stands in for a tree without one, and `--gate` always wins.
+    let mission = || Some(scenarios.clone());
+    assert_eq!(resolve_gate(None, &repo, mission).unwrap(), None);
+    let explicit = resolve_gate(Some(gate.to_string()), &repo, mission).unwrap();
+    assert_eq!(explicit, Some(std::fs::canonicalize(&scenarios).unwrap()));
+    let bare = dir.path.join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    assert_eq!(
+        resolve_gate(None, &bare, mission).unwrap(),
+        Some(scenarios.clone())
+    );
 }
 
 fn result(id: &str, passed: bool) -> BaselineCheckResult {

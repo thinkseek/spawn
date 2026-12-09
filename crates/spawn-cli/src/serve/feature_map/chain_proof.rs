@@ -107,6 +107,8 @@ pub(super) struct SingleTruthContext {
     pub(super) rejected_tasks: Vec<RejectedTaskProof>,
     pub(super) unverified_landed_tasks: Vec<UnverifiedLandedTask>,
     pub(super) verified_chain_head: Option<String>,
+    /// The commit the first verified landed chain starts from.
+    pub(super) verified_chain_anchor: Option<String>,
     pub(super) verified_chain_commits: BTreeSet<String>,
     pub(super) mission_baseline: Option<String>,
     pub(super) verification_error: Option<String>,
@@ -167,6 +169,8 @@ pub(super) struct CachedChainLinkProof {
 pub(super) struct CachedMissionChainOutcome {
     pub(super) verified_links: Vec<CachedChainLinkProof>,
     pub(super) verified_head: Option<String>,
+    /// The chain's anchor, when the whole sequence verified.
+    pub(super) verified_anchor: Option<String>,
     pub(super) rejected: Vec<(i64, String)>,
 }
 
@@ -583,6 +587,7 @@ fn verify_contiguous_landed_chain(
             Ok(CachedMissionChainOutcome {
                 verified_links,
                 verified_head,
+                verified_anchor: Some(receipt.anchor.commit.as_str().to_string()),
                 rejected: Vec::new(),
             })
         }
@@ -624,6 +629,7 @@ fn verify_contiguous_landed_chain(
             Ok(CachedMissionChainOutcome {
                 verified_links,
                 verified_head,
+                verified_anchor: None,
                 rejected,
             })
         }
@@ -678,6 +684,8 @@ fn verify_landed_sequence(
         }) {
             Ok(outcome) => {
                 out.verified_chain_head = outcome.verified_head;
+                out.verified_chain_anchor =
+                    out.verified_chain_anchor.take().or(outcome.verified_anchor);
                 for link in outcome.verified_links {
                     verified_ids.insert(link.task_id);
                     out.verified_chain_commits.insert(link.commit.clone());
@@ -788,6 +796,8 @@ fn verify_one_contracted_task(
 }
 
 struct PartitionedTasks<'a> {
+    /// Landings before the newest one `reanchor` accepted: behind its signed baseline.
+    behind_baseline: Vec<&'a Value>,
     contiguous_landed: Vec<&'a Value>,
     post_gap_contracted: Vec<(&'a Value, i64)>,
     other_contracted: Vec<&'a Value>,
@@ -796,6 +806,7 @@ struct PartitionedTasks<'a> {
 fn partition_mission_tasks<'a>(
     tasks: &'a [Value],
     stream: Option<Vec<&'a Value>>,
+    mut reanchor: impl FnMut(&Value) -> bool,
 ) -> PartitionedTasks<'a> {
     let mut landed_tasks: Vec<&Value> = Vec::new();
     let mut other_contracted: Vec<&Value> = Vec::new();
@@ -820,6 +831,10 @@ fn partition_mission_tasks<'a>(
         )
     });
     landed_tasks.dedup_by_key(|task| task.get("id").and_then(Value::as_i64));
+    let start = landed_tasks
+        .iter()
+        .rposition(|t| is_contracted_task(t) && reanchor(t));
+    let behind_baseline = landed_tasks.drain(..start.unwrap_or(0)).collect();
 
     let mut seen_contracted = false;
     let mut gap_task_id: Option<i64> = None;
@@ -843,6 +858,7 @@ fn partition_mission_tasks<'a>(
         }
     }
     PartitionedTasks {
+        behind_baseline,
         contiguous_landed,
         post_gap_contracted,
         other_contracted,
@@ -859,7 +875,7 @@ fn partition_mission_tasks<'a>(
 pub(super) fn verify_mission_tasks_crypto(
     store: &spawn_postgres::PostgresStore,
     mission: &Value,
-    stream: Option<(Vec<&Value>, &[SourceMovedEdge])>,
+    stream: Option<(Vec<&Value>, &[SourceMovedEdge], Vec<i64>)>,
     live_anchor: Option<&Value>,
     cas_dir: Option<&Path>,
     trust: Option<&TrustPolicy>,
@@ -875,13 +891,40 @@ pub(super) fn verify_mission_tasks_crypto(
         ..SingleTruthContext::default()
     };
     let anchor_head = parse_live_anchor(live_anchor).map(|(_, head)| head);
-    let target = anchor_head.or_else(|| ctx.mission_baseline.clone());
-    ctx.baseline = load_verified_baseline(store, mission, target.as_deref(), trust);
+    let target = anchor_head.clone().or_else(|| ctx.mission_baseline.clone());
+    let (stream, moves, peers) =
+        stream.map_or((None, &[][..], Vec::new()), |(l, m, p)| (Some(l), m, p));
+    let own = mission.get("id").and_then(Value::as_i64);
+    let missions: Vec<i64> = own
+        .into_iter()
+        .chain(peers.into_iter().filter(|p| Some(*p) != own))
+        .collect();
+    let baseline_at = |at: Option<&str>| load_verified_baseline(store, &missions, at, trust);
+    ctx.baseline = baseline_at(target.as_deref())
+        .or_else(|| baseline_at(anchor_head.and(ctx.mission_baseline.clone()).as_deref()));
     let Some(tasks) = mission.get("tasks").and_then(Value::as_array) else {
         return ctx;
     };
-    let (stream, moves) = stream.unzip();
-    let partition = partition_mission_tasks(tasks, stream);
+    // Without a baseline at the target, the newest landing judged on a signed
+    // baseline `B` starts the chain: what landed before it is behind `B`.
+    let attested = match (&ctx.baseline, trust) {
+        (None, Some(_)) => store
+            .feature_attestation_commits(&missions)
+            .unwrap_or_default(),
+        _ => BTreeSet::new(),
+    };
+    let mut reanchor = None;
+    let partition = partition_mission_tasks(tasks, stream, |task| {
+        let base = task["base"]
+            .as_str()
+            .map(str::trim)
+            .filter(|b| !b.is_empty());
+        let base = base.or(task["chain"]["base_commit"].as_str());
+        reanchor = base
+            .filter(|b| attested.contains(*b))
+            .and_then(|b| baseline_at(Some(b)));
+        reanchor.is_some()
+    });
     if partition.contiguous_landed.is_empty()
         && partition.post_gap_contracted.is_empty()
         && partition.other_contracted.is_empty()
@@ -915,7 +958,7 @@ pub(super) fn verify_mission_tasks_crypto(
     let mut verified_ids = BTreeSet::new();
     verify_landed_sequence(
         &partition.contiguous_landed,
-        moves.unwrap_or_default(),
+        moves,
         &partition.post_gap_contracted,
         tasks,
         &verify_ctx,
@@ -925,51 +968,78 @@ pub(super) fn verify_mission_tasks_crypto(
     for task in partition.other_contracted {
         verify_one_contracted_task(task, &verify_ctx, &mut verified_ids, &mut ctx);
     }
+    let behind = |id: i64| partition.behind_baseline.iter().any(|t| t["id"] == id);
     ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks)
         .into_iter()
-        .filter(|t| !verified_ids.contains(&t.task_id))
+        .filter(|t| !verified_ids.contains(&t.task_id) && !behind(t.task_id))
         .collect();
     ctx.verified_tasks.sort_by_key(|p| p.task_id);
+    let unbroken = partition.post_gap_contracted.is_empty();
+    if let Some(b) = reanchor.filter(|b| unbroken && carries_forward(&ctx, b, target.as_deref())) {
+        let commit = b.statement.commit.as_str().to_string();
+        ctx.verified_chain_commits.insert(commit);
+        ctx.baseline = Some(b);
+    }
     ctx
 }
 
-/// The baseline stored at `target`, if it names it and verifies as a gate attestation.
+/// Whether `b` carries forward to `target`: a chain from `b`'s commit itself
+/// verified, with nothing rejected or unproven, up to the target.
+fn carries_forward(ctx: &SingleTruthContext, b: &VerifiedBaseline, target: Option<&str>) -> bool {
+    ctx.rejected_tasks.is_empty()
+        && ctx.unverified_landed_tasks.is_empty()
+        && ctx.verified_chain_anchor.as_deref() == Some(b.statement.commit.as_str())
+        && target.is_some()
+        && ctx.verified_chain_head.as_deref() == target
+}
+
+/// The first of `missions`' baselines at `target` that names it and verifies as a gate attestation.
 fn load_verified_baseline(
     store: &spawn_postgres::PostgresStore,
-    mission: &Value,
+    missions: &[i64],
     target: Option<&str>,
     trust: Option<&TrustPolicy>,
 ) -> Option<VerifiedBaseline> {
-    let (mission, target) = (mission.get("id")?.as_i64()?, target?);
-    let row = store.feature_attestation_get(mission, target).ok()??;
-    let text = row.get("statement")?.as_str()?;
-    let statement = BaselineAttestationStatement::decode(text.as_bytes()).ok()?;
-    let verify = crate::coord_store::keys::verify_ed25519_raw;
-    let trusted = statement.verify_trusted(row.get("signature")?.as_str()?, trust?, verify);
-    let ok = trusted && statement.commit.as_str() == target;
-    let digest = Sha256::of(text.as_bytes());
-    ok.then_some(VerifiedBaseline { statement, digest })
+    let (target, trust) = (target?, trust?);
+    missions.iter().find_map(|&mission| {
+        let row = store.feature_attestation_get(mission, target).ok()??;
+        let text = row.get("statement")?.as_str()?;
+        let statement = BaselineAttestationStatement::decode(text.as_bytes()).ok()?;
+        let verify = crate::coord_store::keys::verify_ed25519_raw;
+        let trusted = statement.verify_trusted(row.get("signature")?.as_str()?, trust, verify);
+        let ok = trusted && statement.commit.as_str() == target;
+        let digest = Sha256::of(text.as_bytes());
+        ok.then_some(VerifiedBaseline { statement, digest })
+    })
 }
 
 type Own = (String, String);
 
-/// `spec`'s proof when its baseline result passed its check at `at`, with no drift.
-fn baseline_proof(spec: &Spec, ctx: &SingleTruthContext, at: Option<&str>) -> Option<Own> {
+/// `spec`'s result in the trusted baseline: its proof when its check passed
+/// there, else why not. The baseline attests the whole tree at its commit, so
+/// landings before it never poison it.
+fn baseline_result(spec: &Spec, ctx: &SingleTruthContext) -> Option<Result<Own, String>> {
     let baseline = ctx.baseline.as_ref()?;
     let commit = baseline.statement.commit.as_str();
     let (kind, check) = spec.verification.as_ref()?.check.run_parts()?;
     let results = &baseline.statement.results;
     let result = results.iter().find(|r| r.id == spec.id)?;
-    if !result.passed
-        || result.check_digest != baseline_check_digest(kind, check)
-        || at != Some(commit)
-        || unverified_live_drift_reason(spec, ctx, commit).is_some()
-    {
-        return None;
+    let at = short_commit(commit);
+    if result.check_digest != baseline_check_digest(kind, check) {
+        return Some(Err(format!("baseline at {at} ran another check")));
+    }
+    if !result.passed {
+        let exit = result.exit;
+        return Some(Err(format!(
+            "baseline check did not pass at {at} (exit {exit})"
+        )));
     }
     let (digest, id) = (&baseline.digest, &spec.id);
     let leaf = format!("spawn-single-truth-baseline-leaf-v1\n{digest}\n{id}");
-    Some((commit.to_string(), Sha256::of(leaf.as_bytes()).to_string()))
+    Some(Ok((
+        commit.to_string(),
+        Sha256::of(leaf.as_bytes()).to_string(),
+    )))
 }
 
 fn spec_prod_files(spec: &Spec) -> BTreeSet<&str> {
@@ -1238,7 +1308,9 @@ fn derive_node_base_truth(
     if spec.verification.is_none() {
         return FeatureTruth::Undefined {};
     }
-    let reason = if let Some(rej) = match_rejected_reason(spec, ctx) {
+    let baseline_failure = baseline_result(spec, ctx).and_then(Result::err);
+    let baseline_failure = baseline_failure.filter(|_| !own_verified.contains_key(&spec.id));
+    let reason = if let Some(rej) = baseline_failure.or_else(|| match_rejected_reason(spec, ctx)) {
         rej
     } else if own_verified.contains_key(&spec.id) {
         if !unverified_dependencies.is_empty() {
@@ -1368,17 +1440,29 @@ pub(super) fn attach_single_truth(
     let spec_by_id: BTreeMap<&str, &Spec> = specs.iter().map(|s| (s.id.as_str(), s)).collect();
     let anchor_info = parse_live_anchor(live_anchor);
     let anchor_head = anchor_info.as_ref().map(|(_, head)| head.as_str());
-    let target = anchor_head.or(ctx.mission_baseline.as_deref());
+    // A baseline at the target binds it; one carried forward from an older
+    // commit yields to the landings after it.
+    let direct = ctx.baseline.as_ref().is_some_and(|b| {
+        let at = Some(b.statement.commit.as_str());
+        anchor_head == at || ctx.mission_baseline.as_deref() == at
+    });
     let own_verified: BTreeMap<String, (String, String)> = specs
         .iter()
         .filter_map(|spec| {
             if spec.kind == "domain" || spec.verification.is_none() {
                 return None;
             }
-            let own = baseline_proof(spec, ctx, target).or_else(|| {
+            let task = || {
                 match_verified_for_spec(spec, &ctx.verified_tasks)
                     .map(|proof| (proof.commit.clone(), proof.proof_hash.clone()))
-            })?;
+            };
+            // A direct baseline that ran this check and failed (or ran another
+            // check) fails closed: an older task proof never masks it.
+            let own = match (direct, baseline_result(spec, ctx)) {
+                (true, Some(result)) => result.ok(),
+                (true, None) => task(),
+                (false, result) => task().or_else(|| result.and_then(Result::ok)),
+            }?;
             Some((spec.id.clone(), own))
         })
         .collect();
