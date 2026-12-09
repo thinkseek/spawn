@@ -357,3 +357,37 @@ fn a_mirror_backed_mission_reads_its_registry_at_main() {
     assert!(mapping["error"].is_string(), "main is unborn: {mapping}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A thin control plane's `backlog_mirror` that is no mirror (no `HEAD`)
+/// is named as such, and no `.sources-<name>.lock` is created for it.
+#[test]
+fn a_mirror_without_head_is_refused_without_locking() {
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-feature-map-no-mirror-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".sources")).expect("the root's .sources");
+    let mission = json!({
+        "id": 9,
+        "backlog_mirror": dir.join(".sources/absent.git").display().to_string(),
+        "features_file": null,
+        "objectives": [{"id": 1, "title": "One"}],
+    });
+    let (specs, mapping) = super::specs_for_with_fallback(&mission, None);
+    assert_eq!(specs.len(), 1);
+    assert_eq!(mapping["kind"], "objectives");
+    let error = mapping["error"].as_str().expect("an error");
+    assert!(error.contains("not a mirror of its own"), "{error}");
+    let locks: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".lock"))
+        .collect();
+    assert!(
+        locks.is_empty(),
+        "no lock beside the root's .sources: {locks:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
