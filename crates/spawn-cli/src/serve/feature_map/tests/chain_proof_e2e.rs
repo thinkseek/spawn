@@ -1256,8 +1256,15 @@ fn eval_truth_kinds(
     cas_dir: Option<&std::path::Path>,
 ) -> (super::super::chain_proof::SingleTruthContext, Vec<String>) {
     use super::super::chain_proof::{attach_single_truth, verify_mission_tasks_crypto};
-    let ctx =
-        verify_mission_tasks_crypto(&fix.store, mission, None, cas_dir, Some(&fix.trust), None);
+    let ctx = verify_mission_tasks_crypto(
+        &fix.store,
+        mission,
+        None,
+        None,
+        cas_dir,
+        Some(&fix.trust),
+        None,
+    );
     let mut rows = vec![json!({"id": "leaf-a"}), json!({"id": "leaf-b"})];
     attach_single_truth(&fix.specs, None, &ctx, &mut rows);
     let kinds = rows
@@ -1406,4 +1413,106 @@ fn warm_proof_cache_invalidates_on_pg_bundle_and_split_tampering() {
         vec!["verified", "verified"]
     );
     assert_split_row_invalidation(&fix, &mission);
+}
+
+fn shared_source_ctx(
+    fix: &WarmSplitFixture,
+    own: &[Value],
+    landed: &[&Value],
+    moves: &[spawn_postgres::SourceMovedEdge],
+) -> super::super::chain_proof::SingleTruthContext {
+    let mission = json!({"id": fix.mission_id, "baseline": null, "tasks": own});
+    super::super::chain_proof::verify_mission_tasks_crypto(
+        &fix.store,
+        &mission,
+        Some((landed.to_vec(), moves)),
+        None,
+        Some(&fix.cas_dir),
+        Some(&fix.trust),
+        None,
+    )
+}
+
+/// Every landing on one source is one chain, whichever mission landed it:
+/// a sibling's link keeps it whole but proves no objective of this mission.
+/// Two landings whose result and next base differ are bridged only by a
+/// recorded `source.moved` run (`A -> B -> C`); an unrecorded jump keeps
+/// them in one chain, which `verify_chain` refuses (`broken_chain_link`).
+#[test]
+fn shared_source_landings_chain_across_siblings_and_recorded_moves() {
+    use spawn_postgres::SourceMovedEdge;
+
+    let fix = setup_warm_split_fixture();
+    let missions = fix.store.objective_missions().expect("objective_missions");
+    let mission = missions
+        .as_array()
+        .expect("missions")
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(fix.mission_id))
+        .expect("mission present");
+    let task = |id: i64, objective: u32| {
+        let mut task = mission["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .find(|t| t["id"].as_i64() == Some(id))
+            .expect("task")
+            .clone();
+        task["objective"] = json!(objective);
+        task
+    };
+    let (c1, c2) = (task(fix.c1, 7), task(fix.c2, 7));
+
+    // c2 is a sibling's landing, c1 this mission's: both links verify, and
+    // the sibling's objective 7 never proves this mission's objective 7.
+    let ctx = shared_source_ctx(&fix, std::slice::from_ref(&c1), &[&c2, &c1], &[]);
+    let objectives: Vec<(i64, Option<u32>)> = ctx
+        .verified_tasks
+        .iter()
+        .map(|proof| (proof.task_id, proof.objective))
+        .collect();
+    assert_eq!(objectives, [(fix.c1, Some(7)), (fix.c2, None)], "{ctx:?}");
+    assert!(ctx.rejected_tasks.is_empty(), "{ctx:?}");
+    assert!(ctx.unverified_landed_tasks.is_empty(), "{ctx:?}");
+
+    // Landed the other way round, c1's result is not c2's base: a gap.
+    let (mut late_c1, mut late_c2) = (c1.clone(), c2.clone());
+    late_c1["landed_seq"] = json!(10);
+    late_c2["landed_seq"] = json!(20);
+    let (a, c) = (
+        task_commit_of(&late_c1),
+        late_c2["base"].as_str().expect("base"),
+    );
+    assert_ne!(a, c);
+    let b = "5".repeat(40);
+    let edge = |session_seq, from: &str, to: &str| SourceMovedEdge {
+        session_seq,
+        from: from.to_string(),
+        to: to.to_string(),
+    };
+    let own = [late_c1.clone(), late_c2.clone()];
+    let landed = [&late_c1, &late_c2];
+    let recorded = [edge(11, &a, &b), edge(12, &b, c)];
+    let bridged = shared_source_ctx(&fix, &own, &landed, &recorded);
+    assert_eq!(bridged.verified_tasks.len(), 2, "{bridged:?}");
+    assert!(bridged.rejected_tasks.is_empty(), "{bridged:?}");
+
+    let x = "6".repeat(40);
+    for moves in [
+        vec![],
+        vec![edge(11, &a, &x)],
+        vec![edge(11, &a, &b), edge(12, &x, c)],
+    ] {
+        let gap = shared_source_ctx(&fix, &own, &landed, &moves);
+        let verified: Vec<i64> = gap.verified_tasks.iter().map(|p| p.task_id).collect();
+        assert_eq!(verified, [fix.c1], "{gap:?}");
+        let rejected = &gap.rejected_tasks;
+        assert_eq!(rejected.len(), 1, "{gap:?}");
+        assert_eq!(rejected[0].task_id, fix.c2);
+        assert!(rejected[0].reason.contains("broken_chain_link"), "{gap:?}");
+    }
+}
+
+fn task_commit_of(task: &Value) -> String {
+    task["candidate"].as_str().expect("candidate").to_string()
 }

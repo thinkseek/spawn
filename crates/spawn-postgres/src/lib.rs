@@ -317,6 +317,7 @@ pub use host::{
     DatabaseIdentity, HostLocality, LibpqDefaults, RemoteHost, database_identity_with_defaults,
     test_database_size_with_passfile, test_schemas_with_passfile,
 };
+pub use missions::SourceMovedEdge;
 pub use missions::{
     ActivityEvent, ControlRecordStream, LandingHold, PushRequest, ResidentToKeep, ReviewAttribution,
 };

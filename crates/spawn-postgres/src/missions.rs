@@ -1839,6 +1839,31 @@ pub(crate) const FEATURE_MISSIONS: &str = mission_rows!(
      and m.state in ('open', 'active')"
 );
 
+/// [`FEATURE_MISSIONS`] of every mission, in any state, whose first source is one of `$1`.
+pub(crate) const SOURCE_MISSIONS: &str = mission_rows!("m.sources ->> 0 = any($1)");
+
+/// Each `source.moved` edge of a source in `$1`, by source, oldest first.
+pub(crate) const SOURCE_MOVED_TRANSITIONS: &str = r"
+select coalesce(jsonb_object_agg(s, edges), '{}') from (
+  select r ->> 'source' as s, jsonb_agg(jsonb_build_object('session_seq', e.session_seq,
+           'from', r ->> 'from', 'to', r ->> 'to') order by e.session_seq) as edges
+    from spawn_events e, lateral (select e.kind -> 'detail' -> 'record' as r) x
+   where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+     and e.kind -> 'detail' -> 'record' ->> 'type' = 'source.moved'
+     and r ->> 'source' = any($1) and r ->> 'from' <> '' and r ->> 'to' <> ''
+   group by 1) g";
+
+/// One recorded `source.moved` of a source's main, `from` to `to`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct SourceMovedEdge {
+    /// The record's place in `session_control`.
+    pub session_seq: i64,
+    /// Main before the move.
+    pub from: String,
+    /// Main after the move.
+    pub to: String,
+}
+
 /// One task of an objective mission with its full brief, report, last gate
 /// log, and every gate verdict with its log, oldest first; null when there
 /// is no such task. `$1` task.
@@ -3240,6 +3265,20 @@ impl PostgresStore {
     /// [`Self::objective_missions`] reads each (`FEATURE_MISSIONS`).
     pub fn feature_missions(&self) -> Result<Value, StoreError> {
         self.query_json(FEATURE_MISSIONS, &[])
+    }
+
+    /// Every mission, in any state, whose first source is one of `sources` (`SOURCE_MISSIONS`).
+    pub fn source_missions(&self, sources: &[&str]) -> Result<Value, StoreError> {
+        self.query_json(SOURCE_MISSIONS, &[&sources])
+    }
+
+    /// Each of `sources`' recorded `source.moved` edges, oldest first.
+    pub fn source_moved_transitions(
+        &self,
+        sources: &[&str],
+    ) -> Result<BTreeMap<String, Vec<SourceMovedEdge>>, StoreError> {
+        let edges = self.query_json(SOURCE_MOVED_TRANSITIONS, &[&sources])?;
+        serde_json::from_value(edges).map_err(|error| StoreError::Corrupt(error.to_string()))
     }
 
     /// One task with its brief, report and every gate verdict with its log;
