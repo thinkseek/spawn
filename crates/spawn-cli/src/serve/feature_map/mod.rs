@@ -22,7 +22,7 @@ mod truth_target;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use answer::feature_map;
+pub(crate) use answer::{feature_map, read_map};
 pub(super) use spawn_repo::is_spawn_repo_mission_with;
 pub(super) use specs::resolve;
 pub(crate) use specs::validate_file;

@@ -4608,8 +4608,8 @@ are per-agent uids or a mount per engine.
     dispatched to `spawn-node` v1 workers from first delivery). `spawn project
     up --source <dir> [--gate <dir>] [--placement local|remote] [--root <dir>]`
     idempotently provisions one approved resident and one gated objective
-    mission per FeatureMap domain (with a planner objective `0` until `main`
-    holds backlog files for that domain).
+    mission per FeatureMap domain; a stateless `l3` frontier planner appends
+    objectives once a domain stalls (`spawn project plan --mission <N>`).
 - **The RSI page** reads the objective missions: `/api/objectives` lists each open
   objective mission with its backlog's objectives (status, landed metric
   values), its tasks with their `task.gated` verdicts, the halt reason and

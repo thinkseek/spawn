@@ -17,55 +17,38 @@
 //!   `rsi/scenarios/protected` leaves to a candidate, which `rsi/` is not),
 //!   its resident that one, and its `placement` as given (`local` unless
 //!   `--placement remote`, [`crate::supervise::Placement`]);
-//! - while main holds no backlog there, the resident's first task: the
-//!   planner objective ([`PLANNER`]), whose brief names the domain's
-//!   capabilities as a deterministic index ([`plan`]: ids in the
-//!   registry's order, `after` from the `depends_on` edges inside the
-//!   domain) and sends the planner to the registry in its checkout for
-//!   each one's title, summary and files, to write and land through the
-//!   gate as `docs/feature-map/backlog/<domain>/*.json`.
+//! - no first task: the frontier planner ([`super::frontier`]) plans the
+//!   backlog once the domain stalls, or `spawn project plan` by hand.
 //!
 //! Running it again changes nothing that is already there: a resident
 //! that exists is kept (a proposal is approved), a mission whose resident
 //! is the domain's (or an unconfigured one with the domain's text, both on
-//! this source) is kept, and a planner task in flight, or a backlog on
-//! main, queues no other. Every check that can refuse runs before the
+//! this source) is kept. Every check that can refuse runs before the
 //! first write, for every domain: the source is an absolute directory, no
 //! resident of this plan already works another source, each domain has a
-//! mission or a `--gate`, and every planner brief fits a prompt. Prints
+//! mission or a `--gate`, and its backlog at main can be read. Prints
 //! what it did as one JSON object.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
 use serde_json::{Value, json};
 use spawn_core::feature_coverage::{FeatureKind, FeatureNode, FeatureRegistry, RelationKind};
 use spawn_postgres::PostgresStore;
 
 use crate::feature_inventory::DEFAULT_REGISTRY_REL;
+use crate::sources::main_blobs;
 
 /// `spawn project`'s usage.
 pub(crate) const USAGE: &str = "usage: spawn project up --source <dir> [--gate <dir>] \
-                                [--placement local|remote] [--root <dir>]";
-
-/// The objective number of a domain's planner task: no backlog objective
-/// is numbered 0 (the planner numbers them from 1), so its landing closes
-/// nothing a backlog holds.
-pub(crate) const PLANNER: u32 = 0;
+                                [--placement local|remote] [--root <dir>]\n       \
+                                spawn project plan --mission <N> [--dry-run]";
 
 /// The longest resident name `mission_residents.name` takes.
 const NAME_MAX: usize = 31;
 
 /// Missions of the board read to find a domain's mission again.
 const BOARD_LIMIT: i64 = 1000;
-
-/// The longest planner brief that still carries its objectives one by one
-/// ([`planner_brief`]): past it the brief carries the numbering rule
-/// instead, so a domain of any size has a brief that fits a prompt
-/// ([`crate::agent_jobs::MAX_PROMPT_BYTES`], the footer and a revise note
-/// besides).
-const BRIEF_MAX: usize = 3500;
 
 /// Where a domain's resident runs (`objectives.placement`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,25 +74,6 @@ impl PlacementFlag {
     }
 }
 
-/// One objective of a domain's planned backlog.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct PlannedObjective {
-    pub(crate) id: u32,
-    /// The capability it advances.
-    pub(crate) feature: String,
-    pub(crate) title: String,
-    pub(crate) summary: String,
-    /// The objectives of this domain it comes after: its capability's
-    /// `depends_on` targets inside the domain.
-    pub(crate) after: Vec<u32>,
-    /// The paths its work may touch: its capability's files (its leases).
-    pub(crate) files: Vec<String>,
-    /// Its capability's `depends_on` targets in other domains: another
-    /// mission's work, never an `after` here (an id this backlog does not
-    /// hold would wait for ever).
-    pub(crate) depends_elsewhere: Vec<String>,
-}
-
 /// One FeatureMap domain, planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DomainPlan {
@@ -120,14 +84,25 @@ pub(crate) struct DomainPlan {
     pub(crate) resident: String,
     /// Its backlog: a directory of the source's main.
     pub(crate) backlog: String,
-    pub(crate) objectives: Vec<PlannedObjective>,
 }
 
 /// `spawn project <verb> ...`.
-pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
+pub(crate) fn command(
+    rest: &[String],
+    read_map: super::frontier::MapReader,
+) -> Result<i32, String> {
     let Some((verb, tail)) = rest.split_first() else {
         return Err(USAGE.to_string());
     };
+    if verb == "plan" {
+        let flags = crate::Flags::parse_with_switches(tail, &["dry-run"])?;
+        let mission = flags.get("mission").and_then(|text| text.parse().ok());
+        let (store, dry_run) = (crate::open_store()?, flags.switch("dry-run"));
+        let answer =
+            super::frontier::plan_mission(&store, mission.ok_or(USAGE)?, dry_run, read_map)?;
+        println!("{answer:#}");
+        return Ok(0);
+    }
     if verb != "up" {
         return Err(format!("unknown verb {verb}\n{USAGE}"));
     }
@@ -264,9 +239,7 @@ pub(crate) fn backlog_dir(domain: &str) -> Result<String, String> {
 /// Every FeatureMap domain of `registry`, in its order, planned for
 /// `project`. Refused: a registry with no domain, two domains whose
 /// residents would share a name, `depends_on` edges that no plan can
-/// order ([`check_edges`]), and planned objectives whose capability has no
-/// `verification` spec (the integrator contracts none of them: it would
-/// fail on each, every pass, and dispatch nothing), all named at once.
+/// order ([`check_edges`]).
 pub(crate) fn plan(registry: &FeatureRegistry, project: &str) -> Result<Vec<DomainPlan>, String> {
     let nodes: BTreeMap<&str, &FeatureNode> = registry
         .features
@@ -287,34 +260,15 @@ pub(crate) fn plan(registry: &FeatureRegistry, project: &str) -> Result<Vec<Doma
                 other.id, domain.id
             ));
         }
-        let inside = members(&nodes, &registry.features, domain);
         plans.push(DomainPlan {
             id: domain.id.clone(),
             title: domain.title.clone(),
             resident,
             backlog: backlog_dir(&domain.id)?,
-            objectives: objectives(domain, &inside),
         });
     }
     if plans.is_empty() {
         return Err("the feature registry names no domain".to_string());
-    }
-    let unverified: Vec<&str> = plans
-        .iter()
-        .flat_map(|plan| &plan.objectives)
-        .map(|objective| objective.feature.as_str())
-        .filter(|id| {
-            nodes
-                .get(id)
-                .is_none_or(|node| node.verification().is_none())
-        })
-        .collect();
-    if !unverified.is_empty() {
-        return Err(format!(
-            "no verification spec on the planned capabilities {}: give each a `verification` \
-             in {DEFAULT_REGISTRY_REL} before project up",
-            unverified.join(", ")
-        ));
     }
     Ok(plans)
 }
@@ -400,175 +354,14 @@ fn check_edges(nodes: &BTreeMap<&str, &FeatureNode>) -> Result<(), String> {
     Ok(())
 }
 
-/// The nodes `domain` holds, in the registry's order: its descendants by
-/// `parent` and by `contains`, at any depth, never another domain's (nor
-/// another domain itself).
-fn members<'a>(
-    nodes: &BTreeMap<&str, &'a FeatureNode>,
-    features: &'a [FeatureNode],
-    domain: &FeatureNode,
-) -> Vec<&'a FeatureNode> {
-    let mut held: BTreeSet<&str> = BTreeSet::new();
-    let mut queue: Vec<&str> = vec![domain.id.as_str()];
-    while let Some(at) = queue.pop() {
-        let contained = nodes.get(at).into_iter().flat_map(|node| {
-            node.relations
-                .iter()
-                .filter(|relation| relation.kind == RelationKind::Contains)
-                .map(|relation| relation.target.as_str())
-        });
-        let children = features
-            .iter()
-            .filter(|node| node.parent.as_deref() == Some(at))
-            .map(|node| node.id.as_str());
-        for child in contained.chain(children).collect::<Vec<_>>() {
-            let other_domain = nodes
-                .get(child)
-                .is_none_or(|node| node.kind == FeatureKind::Domain);
-            if child != domain.id && !other_domain && held.insert(child) {
-                queue.push(child);
-            }
-        }
-    }
-    features
-        .iter()
-        .filter(|node| held.contains(node.id.as_str()))
-        .collect()
-}
-
-/// A domain's planned objectives: one per member, numbered from 1 in the
-/// registry's order (the domain itself when it holds none). Every
-/// `depends_on` target the numbering does not hold is another domain's
-/// ([`check_edges`] left no unknown one).
-fn objectives(domain: &FeatureNode, members: &[&FeatureNode]) -> Vec<PlannedObjective> {
-    let planned: Vec<&FeatureNode> = if members.is_empty() {
-        vec![domain]
-    } else {
-        members.to_vec()
-    };
-    let ids: BTreeMap<&str, u32> = planned
-        .iter()
-        .zip(1..)
-        .map(|(node, id)| (node.id.as_str(), id))
-        .collect();
-    planned
-        .iter()
-        .map(|node| {
-            let mut after = Vec::new();
-            let mut elsewhere = Vec::new();
-            for relation in node
-                .relations
-                .iter()
-                .filter(|relation| relation.kind == RelationKind::DependsOn)
-            {
-                match ids.get(relation.target.as_str()) {
-                    Some(id) => after.push(*id),
-                    None => elsewhere.push(relation.target.clone()),
-                }
-            }
-            after.sort_unstable();
-            after.dedup();
-            PlannedObjective {
-                id: ids[node.id.as_str()],
-                feature: node.id.clone(),
-                title: node.title.clone(),
-                summary: node.summary.clone(),
-                after,
-                files: node.files.clone(),
-                depends_elsewhere: elsewhere,
-            }
-        })
-        .collect()
-}
-
 /// The charter of a domain's resident.
 fn charter(plan: &DomainPlan, project: &str) -> String {
     format!(
         "You are the resident of {project}'s FeatureMap domain `{}` ({}). You own its \
-         objective mission: you plan the domain's capabilities into objectives in \
-         `{}/` of the source (one JSON file each), and you land them through the gate, \
+         objective mission: you land the objectives in `{}/` of the source through the gate, \
          one task at a time, keeping each capability's work inside its files.",
         plan.id, plan.title, plan.backlog
     )
-}
-
-/// One line per planned objective: its number, the capability it
-/// advances, the objectives of this backlog it comes after and the
-/// capabilities of other domains it depends on, each part left out when it
-/// is empty.
-fn index(plan: &DomainPlan) -> String {
-    use std::fmt::Write as _;
-    let mut text = String::new();
-    for objective in &plan.objectives {
-        let _ = write!(text, "{:03} {}", objective.id, objective.feature);
-        if !objective.after.is_empty() {
-            let after: Vec<String> = objective
-                .after
-                .iter()
-                .map(|id| format!("{id:03}"))
-                .collect();
-            let _ = write!(text, " | after: {}", after.join(" "));
-        }
-        if !objective.depends_elsewhere.is_empty() {
-            let _ = write!(
-                text,
-                " | elsewhere: {}",
-                objective.depends_elsewhere.join(" ")
-            );
-        }
-        text.push('\n');
-    }
-    text
-}
-
-/// The rule the planner numbers a domain's objectives by, for a domain too
-/// large to index objective by objective ([`BRIEF_MAX`]): the same walk
-/// [`members`] and [`objectives`] make, so the backlog it writes carries
-/// the same ids.
-fn numbering(plan: &DomainPlan) -> String {
-    format!(
-        "This domain holds {count} capabilities, too many to name here. Number them from 1 in \
-         the order `{registry}` lists them, taking every node this domain reaches by `parent` \
-         or by a `contains` relation, at any depth, and never a domain nor a node another \
-         domain holds (a domain that reaches none is its own single objective, numbered 1). \
-         Each objective's `after` is its capability's `depends_on` targets that this numbering \
-         holds; a target outside this domain is another mission's work, named in the prompt \
-         instead of waited for.",
-        count = plan.objectives.len(),
-        registry = DEFAULT_REGISTRY_REL,
-    )
-}
-
-/// The planner task's brief: what to write as the domain's backlog, and
-/// the objectives to write, as an index ([`index`]) or, past
-/// [`BRIEF_MAX`], as the rule that numbers them ([`numbering`]). The
-/// capabilities themselves stay in the registry the planner has in its
-/// checkout: a brief carries no copy of them, so it fits a prompt for a
-/// domain of any size.
-pub(crate) fn planner_brief(plan: &DomainPlan) -> String {
-    let head = format!(
-        "Objective {PLANNER}: plan the backlog of FeatureMap domain `{id}` ({title})\n\n\
-         Write this domain's backlog as `{dir}/NNN.json`, one file per objective, NNN its id \
-         in three digits, and nothing else. Each file is an object with `id`, `title`, \
-         `prompt`, `feature` and `after`. Read every objective's capability in `{registry}` \
-         of this checkout, under the `feature` id: its title, its summary and its `files`. \
-         `prompt` says what is done when that capability is done, in words a worker can \
-         check, and keeps the work inside that capability's `files` (its leases). `after` \
-         holds only ids of this backlog: a capability that depends on another domain's is \
-         named in the prompt, never waited for. Add every file you write to the `files` of \
-         `{id}` in `{registry}`, each by its exact repository-relative path and never as a \
-         pattern (the feature check counts a file no feature lists as wild, and a listed \
-         path that is no file as stale), in the same commit.\n\n",
-        id = plan.id,
-        title = plan.title,
-        dir = plan.backlog,
-        registry = DEFAULT_REGISTRY_REL,
-    );
-    let indexed = format!("{head}The objectives:\n{}", index(plan));
-    if indexed.len() <= BRIEF_MAX {
-        return indexed;
-    }
-    format!("{head}{}\n", numbering(plan))
 }
 
 /// What one domain's step found or did.
@@ -577,17 +370,6 @@ enum Resident {
     Proposed,
     Approved,
     Kept,
-}
-
-/// What the planner of one domain is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Planner {
-    /// Main holds the domain's backlog already.
-    HasBacklog,
-    /// A planner task is in flight.
-    InFlight(i64),
-    /// This run queued it.
-    Queued(i64),
 }
 
 /// Whether `mission` is a board mission still taking work.
@@ -640,17 +422,6 @@ fn objectives_setting(plan: &DomainPlan, placement: PlacementFlag) -> Value {
         "workers": 1,
         "placement": placement.word(),
     })
-}
-
-/// The open planner task of a board mission, if one.
-fn planner_in_flight(mission: &Value) -> Option<i64> {
-    mission["tasks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|task| !matches!(task["state"].as_str(), Some("landed" | "cancelled")))
-        .filter(|task| task["objective"].as_u64() == Some(u64::from(PLANNER)))
-        .find_map(|task| task["id"].as_i64())
 }
 
 /// The roster's row of `plan`'s resident, if it is on the roster.
@@ -741,44 +512,10 @@ fn check(
     Ok(())
 }
 
-/// What main holds of a domain's backlog, read before any write.
-enum Backlog {
-    /// Main holds it: nothing to plan.
-    OnMain,
-    /// Main holds none: the planner brief to queue, which fits a prompt
-    /// ([`crate::agent_jobs::prompt_with`]).
-    ToPlan(String),
-}
-
-/// A domain whose reads are done, before any write. Every domain is made
-/// ready before the first one is written, so a mirror that cannot be read,
-/// or a brief too long for a prompt, refuses the whole run.
-struct Ready<'a> {
-    plan: &'a DomainPlan,
-    backlog: Backlog,
-}
-
-/// One domain, read ([`Ready`]).
-///
-/// The brief is measured against the longest footer a delivery of it can
-/// carry ([`crate::agent_jobs::Footer::Handoff`]), so a brief that fits
-/// here fits whichever footer its delivery ends up with.
-fn ready_of<'a>(at: &Up<'_>, plan: &'a DomainPlan) -> Result<Ready<'a>, String> {
-    let on_main = !crate::sources::main_blobs(at.mirror, &plan.backlog, ".json")?.is_empty();
-    let backlog = if on_main {
-        Backlog::OnMain
-    } else {
-        let brief = planner_brief(plan);
-        crate::agent_jobs::prompt_with(&brief, crate::agent_jobs::Footer::Handoff)?;
-        Backlog::ToPlan(brief)
-    };
-    Ok(Ready { plan, backlog })
-}
-
-/// Every domain's resident, mission and planner, made once: [`check`] and
-/// [`ready_of`] first, for every domain, then the writes, domain by
+/// Every domain's resident and mission, made once: [`check`] and each
+/// backlog read at main first, for every domain, then the writes, domain by
 /// domain. The report: `{project, source, placement, domains: [{domain,
-/// resident, resident_step, mission, mission_step, backlog, planner}]}`.
+/// resident, resident_step, mission, mission_step, backlog, backlog_objectives}]}`.
 fn up(store: &PostgresStore, at: &Up<'_>, plans: &[DomainPlan]) -> Result<Value, String> {
     let roster = match store.resident_roster().map_err(|error| error.to_string())? {
         Value::Array(rows) => rows,
@@ -794,8 +531,8 @@ fn up(store: &PostgresStore, at: &Up<'_>, plans: &[DomainPlan]) -> Result<Value,
     check(store, &found, at, plans)?;
     let ready = plans
         .iter()
-        .map(|plan| ready_of(at, plan))
-        .collect::<Result<Vec<Ready<'_>>, String>>()?;
+        .map(|plan| Ok((plan, main_blobs(at.mirror, &plan.backlog, ".json")?.len())))
+        .collect::<Result<Vec<_>, String>>()?;
     let domains = ready
         .iter()
         .map(|ready| domain_up(store, at, &found, ready))
@@ -808,14 +545,13 @@ fn up(store: &PostgresStore, at: &Up<'_>, plans: &[DomainPlan]) -> Result<Value,
     }))
 }
 
-/// One domain's resident, mission and planner ([`up`]).
+/// One domain's resident and mission ([`up`]), its backlog holding `held`.
 fn domain_up(
     store: &PostgresStore,
     at: &Up<'_>,
     found: &Found,
-    ready: &Ready<'_>,
+    &(plan, held): &(&DomainPlan, usize),
 ) -> Result<Value, String> {
-    let plan = ready.plan;
     let error = |error: spawn_core::port::StoreError| error.to_string();
     let resident = match resident_state(&found.roster, plan) {
         None => {
@@ -854,21 +590,6 @@ fn domain_up(
             )
             .map_err(error)?;
     }
-    let planner = match &ready.backlog {
-        Backlog::OnMain => Planner::HasBacklog,
-        Backlog::ToPlan(brief) => {
-            if let Some(task) = existing.and_then(planner_in_flight) {
-                Planner::InFlight(task)
-            } else {
-                let objective = i32::try_from(PLANNER).map_err(|error| error.to_string())?;
-                Planner::Queued(
-                    store
-                        .objective_assign(mission, objective, None, brief)
-                        .map_err(error)?,
-                )
-            }
-        }
-    };
     let resident_step = match resident {
         Resident::Proposed => "proposed_and_approved",
         Resident::Approved => "approved",
@@ -881,11 +602,6 @@ fn domain_up(
     } else {
         "configured"
     };
-    let planner = match planner {
-        Planner::HasBacklog => json!({"state": "has_backlog"}),
-        Planner::InFlight(task) => json!({"state": "in_flight", "task": task}),
-        Planner::Queued(task) => json!({"state": "queued", "task": task}),
-    };
     Ok(json!({
         "domain": plan.id,
         "resident": plan.resident,
@@ -893,16 +609,13 @@ fn domain_up(
         "mission": mission,
         "mission_step": mission_step,
         "backlog": plan.backlog,
-        "planner": planner,
+        "backlog_objectives": held,
     }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        PLANNER, PlacementFlag, Up, backlog_dir, plan, planner_brief, project_name, resident_name,
-        up,
-    };
+    use super::{PlacementFlag, Up, backlog_dir, plan, project_name, resident_name, up};
     use serde_json::{Value, json};
     use spawn_core::feature_coverage::FeatureRegistry;
 
@@ -1001,12 +714,10 @@ mod tests {
         assert!(backlog_dir("domain-../x").is_err());
     }
 
-    /// Each domain is planned in the registry's order: its members by
-    /// `parent` and `contains` at any depth, numbered from 1; `after` from
-    /// the `depends_on` edges inside the domain, the others named as
-    /// another domain's; a domain with no member is its own objective.
+    /// Each domain is planned in the registry's order, with its resident
+    /// and its backlog directory.
     #[test]
-    fn a_domain_is_planned_from_its_members_and_their_edges() {
+    fn each_domain_is_planned_with_its_resident_and_backlog() {
         let plans = plan(&registry("Acme"), "acme").expect("planned");
         let shape: Vec<(&str, &str, &str)> = plans
             .iter()
@@ -1034,54 +745,6 @@ mod tests {
                 ),
             ]
         );
-        let core: Vec<(u32, &str, Vec<u32>, Vec<String>)> = plans[0]
-            .objectives
-            .iter()
-            .map(|objective| {
-                (
-                    objective.id,
-                    objective.feature.as_str(),
-                    objective.after.clone(),
-                    objective.depends_elsewhere.clone(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            core,
-            [
-                (1, "cap-engine", vec![2], vec!["cap-page".to_string()]),
-                (2, "cap-store", vec![], vec![]),
-                (3, "slice-store-gc", vec![2], vec![]),
-            ]
-        );
-        assert_eq!(plans[0].objectives[0].files, ["src/engine.rs"]);
-        assert_eq!(plans[1].objectives.len(), 1);
-        assert_eq!(plans[1].objectives[0].feature, "cap-page");
-        assert_eq!(plans[2].objectives.len(), 1);
-        assert_eq!(plans[2].objectives[0].feature, "domain-empty");
-        let brief = planner_brief(&plans[0]);
-        assert!(
-            brief.starts_with(&format!("Objective {PLANNER}: ")),
-            "{brief}"
-        );
-        assert!(
-            brief.contains("`docs/feature-map/backlog/core-runtime/NNN.json`"),
-            "{brief}"
-        );
-        // The objectives are an index, never a copy of the registry: one
-        // line each, and the planner reads the capabilities themselves in
-        // the checkout.
-        assert!(
-            brief.ends_with(concat!(
-                "The objectives:\n",
-                "001 cap-engine | after: 002 | elsewhere: cap-page\n",
-                "002 cap-store\n",
-                "003 slice-store-gc | after: 002\n",
-            )),
-            "{brief}"
-        );
-        assert!(!brief.contains("the core"), "{brief}");
-        assert!(brief.contains("docs/feature-map/registry.json"), "{brief}");
         // Two domains whose residents would share a name are refused.
         let mut clash = registry_json("Acme");
         clash["features"].as_array_mut().expect("features").push(
@@ -1130,62 +793,22 @@ mod tests {
         );
     }
 
-    /// A planned capability with no `verification` spec is refused before
-    /// anything is written, every such one named: the integrator would
-    /// contract none of them.
+    /// A capability with no `verification` spec yet is no refusal: it is
+    /// the frontier the planner defines.
     #[test]
-    fn planned_capabilities_without_a_verification_spec_are_refused() {
+    fn unverified_capabilities_are_the_frontier_not_a_refusal() {
         let mut json = registry_json("Acme");
         for node in json["features"].as_array_mut().expect("features") {
-            if node["id"] == "cap-store" || node["id"] == "cap-page" {
-                node.as_object_mut().expect("a node").remove("verification");
-            }
+            node.as_object_mut().expect("a node").remove("verification");
         }
         let registry: FeatureRegistry = serde_json::from_value(json).expect("a registry");
-        let error = plan(&registry, "acme").expect_err("unverified capabilities");
-        assert!(
-            error.contains("no verification spec")
-                && error.contains("cap-store")
-                && error.contains("cap-page")
-                && !error.contains("cap-engine"),
-            "{error}"
-        );
-    }
-
-    /// A domain of more capabilities than a brief can name one by one
-    /// carries the rule that numbers them instead, so its brief still fits
-    /// a remote agent's prompt.
-    #[test]
-    fn a_large_domains_brief_carries_the_numbering_rule() {
-        let mut json = registry_json("Acme");
-        let features = json["features"].as_array_mut().expect("features");
-        for id in 0..400u32 {
-            features.push(json!({"id": format!("cap-wide-{id:03}"), "title": "Wide",
-                                 "kind": "capability", "parent": "domain-web",
-                                 "summary": "one of many",
-                                 "verification": {"check": {"kind": "check", "name": "clippy"}}}));
-        }
-        let registry: FeatureRegistry = serde_json::from_value(json).expect("a registry");
-        let plans = plan(&registry, "acme").expect("planned");
-        let web = plans
-            .iter()
-            .find(|plan| plan.id == "domain-web")
-            .expect("the web domain");
-        assert_eq!(web.objectives.len(), 401);
-        let brief = planner_brief(web);
-        assert!(brief.contains("401 capabilities"), "{brief}");
-        assert!(brief.contains("Number them from 1"), "{brief}");
-        assert!(!brief.contains("cap-wide-399"), "{brief}");
-        crate::agent_jobs::prompt_with(&brief, crate::agent_jobs::Footer::Handoff)
-            .expect("a prompt the brief fits");
+        assert_eq!(plan(&registry, "acme").expect("planned").len(), 3);
     }
 
     /// This project's own feature registry: every domain plans, with a
-    /// valid resident name, a backlog under `docs/feature-map/backlog/`,
-    /// at least one objective, and a planner brief that fits a remote
-    /// agent's prompt.
+    /// valid resident name and a backlog under `docs/feature-map/backlog/`.
     #[test]
-    fn this_projects_registry_plans_briefs_that_fit_a_prompt() {
+    fn this_projects_registry_plans_every_domain() {
         let text = include_str!("../../../../docs/feature-map/registry.json");
         let registry: FeatureRegistry =
             serde_json::from_str(text).expect("this project's feature registry");
@@ -1201,10 +824,6 @@ mod tests {
                 plan.id,
                 plan.backlog
             );
-            assert!(!plan.objectives.is_empty(), "{} plans nothing", plan.id);
-            let brief = planner_brief(plan);
-            crate::agent_jobs::prompt_with(&brief, crate::agent_jobs::Footer::Handoff)
-                .unwrap_or_else(|error| panic!("{}: {error}", plan.id));
         }
     }
 
@@ -1288,24 +907,9 @@ mod tests {
             .collect()
     }
 
-    /// Each domain's planner state in a report.
-    fn planners(report: &Value) -> Vec<String> {
-        report["domains"]
-            .as_array()
-            .expect("domains")
-            .iter()
-            .map(|domain| {
-                domain["planner"]["state"]
-                    .as_str()
-                    .unwrap_or("?")
-                    .to_string()
-            })
-            .collect()
-    }
-
-    /// The core domain's mission after a first run: configured as planned,
-    /// with one task, the planner `planner`, the resident's.
-    fn assert_core_mission(missions: &[Value], path: &str, gate: &str, planner: &Value) {
+    /// The core domain's mission after a run: configured as planned, with
+    /// no task (no planner objective is queued into the resident).
+    fn assert_core_mission(missions: &[Value], path: &str, gate: &str) {
         let core = missions
             .iter()
             .find(|mission| mission["objectives"]["resident"] == "acme_core_runtime")
@@ -1319,26 +923,16 @@ mod tests {
         assert_eq!(core["gate"], gate);
         assert_eq!(core["sources"], json!([path]));
         let tasks = core["tasks"].as_array().expect("tasks");
-        assert_eq!(tasks.len(), 1, "{tasks:#?}");
-        assert_eq!(tasks[0]["objective"], json!(PLANNER));
-        assert_eq!(tasks[0]["kind"], "resident");
-        assert_eq!(&tasks[0]["id"], planner);
-        assert!(
-            tasks[0]["brief"]
-                .as_str()
-                .is_some_and(|brief| brief.contains("docs/feature-map/backlog/core-runtime")),
-            "{tasks:#?}"
-        );
+        assert!(tasks.is_empty(), "{tasks:#?}");
     }
 
     /// `project up` against a real store and a real repository: one
     /// approved resident and one gated objective mission per domain, placed
-    /// as asked, its backlog the source's `rsi/backlog/<domain>`; a planner
-    /// task queued only where main holds no backlog yet. Run again, it adds
-    /// nothing: the residents and missions are kept and the planner in
-    /// flight is the one already queued.
+    /// as asked, its backlog the source's `docs/feature-map/backlog/<domain>`
+    /// counted at main, and no task queued, though the web domain's
+    /// capability has no verification. Run again, it adds nothing.
     #[test]
-    fn project_up_is_idempotent_and_queues_a_planner_only_where_no_backlog_is() {
+    fn project_up_is_idempotent_and_queues_no_planner_objective() {
         let schema = spawn_postgres::testing::TestSchema::new("project_up");
         let store = schema.store();
         let dir = std::env::temp_dir().join(format!(
@@ -1349,7 +943,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (path, mirror) = source_with_registry(&dir);
         let gate = dir.join("gate").display().to_string();
-        let plans = plan(&registry("Acme"), "acme").expect("planned");
+        let mut unverified = registry_json("Acme");
+        unverified["features"][5]
+            .as_object_mut()
+            .expect("cap-page")
+            .remove("verification");
+        let unverified: FeatureRegistry = serde_json::from_value(unverified).expect("registry");
+        let plans = plan(&unverified, "acme").expect("planned");
         let at = Up {
             source: &path,
             gate: Some(&gate),
@@ -1364,11 +964,7 @@ mod tests {
             "{first:#}"
         );
         assert_eq!(steps(&first, "mission_step"), ["added"; 3], "{first:#}");
-        assert_eq!(
-            planners(&first),
-            ["queued", "has_backlog", "queued"],
-            "{first:#}"
-        );
+        assert_eq!(steps(&first, "backlog_objectives"), ["0", "1", "0"]);
         let roster = store.resident_roster().expect("the roster");
         let approved: Vec<(&str, &str)> = roster
             .as_array()
@@ -1392,24 +988,73 @@ mod tests {
         let missions = store.objective_missions().expect("the missions");
         let missions = missions.as_array().expect("missions");
         assert_eq!(missions.len(), 3, "{missions:#?}");
-        let core_planner = first["domains"][0]["planner"]["task"].clone();
-        assert_core_mission(missions, &path, &gate, &core_planner);
+        assert_core_mission(missions, &path, &gate);
 
         // Again: nothing new.
         let second = up(&store, &at, &plans).expect("the second run");
         assert_eq!(steps(&second, "resident_step"), ["kept"; 3], "{second:#}");
         assert_eq!(steps(&second, "mission_step"), ["kept"; 3], "{second:#}");
-        assert_eq!(
-            planners(&second),
-            ["in_flight", "has_backlog", "in_flight"],
-            "{second:#}"
-        );
-        assert_eq!(second["domains"][0]["planner"]["task"], core_planner);
+        assert_eq!(steps(&second, "backlog_objectives"), ["0", "1", "0"]);
         assert_eq!(steps(&second, "mission"), steps(&first, "mission"));
         let again = store.objective_missions().expect("the missions");
         assert_eq!(again.as_array().map(Vec::len), Some(3), "{again:#}");
+        assert_core_mission(again.as_array().expect("missions"), &path, &gate);
         let roster = store.resident_roster().expect("the roster");
         assert_eq!(roster.as_array().map(Vec::len), Some(3), "{roster:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `project plan --mission N --dry-run` on a mission `project up` made:
+    /// the planner's snapshot and contract, and no task assigned.
+    #[test]
+    fn project_plan_dry_run_shows_the_snapshot_and_assigns_nothing() {
+        let schema = spawn_postgres::testing::TestSchema::new("project_plan_dry");
+        let store = schema.store();
+        let dir = scratch("project-plan-dry");
+        let (work, _) = source_with_registry(&dir);
+        let bare = dir.join("acme.git").display().to_string();
+        crate::sources::test_git(&["clone", "-q", "--bare", &work, &bare]).expect("bare");
+        let gate = dir.join("gate");
+        std::fs::create_dir_all(&gate).expect("the gate");
+        std::fs::write(gate.join("check-features.sh"), "#!/bin/sh\n").expect("the check");
+        let gate = gate.display().to_string();
+        let plans = plan(&registry("Acme"), "acme").expect("planned");
+        let at = Up {
+            source: &bare,
+            gate: Some(&gate),
+            placement: PlacementFlag::Local,
+            mirror: std::path::Path::new(&bare),
+            project: "acme",
+        };
+        let report = up(&store, &at, &plans).expect("project up");
+        let mission = report["domains"][0]["mission"]
+            .as_i64()
+            .expect("the core mission");
+        let dry = super::super::frontier::plan_mission(
+            &store,
+            mission,
+            true,
+            crate::serve::feature_map::read_map,
+        )
+        .expect("dry run");
+        assert_eq!(dry["mission"], mission, "{dry:#}");
+        assert_eq!(dry["head"].as_str().map(str::len), Some(40), "{dry:#}");
+        let brief = dry["snapshot"].as_str().expect("a snapshot");
+        assert!(brief.len() <= 3500, "{brief}");
+        assert!(brief.contains("from 1 on"), "{brief}");
+        assert!(
+            brief.contains("docs/feature-map/backlog/core-runtime"),
+            "{brief}"
+        );
+        let contract = dry["contract"].to_string();
+        assert!(
+            contract.contains("features") && contract.contains("registry.json"),
+            "{contract}"
+        );
+        let missions = store.objective_missions().expect("the missions");
+        for mission in missions.as_array().expect("missions") {
+            assert_eq!(mission["tasks"], json!([]), "{mission:#}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

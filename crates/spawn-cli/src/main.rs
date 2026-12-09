@@ -303,7 +303,7 @@ const COMMANDS: &[Command] = &[
         usage: &[integrate::USAGE],
         run: |rest| {
             long_lived();
-            integrate::integrate(rest)
+            integrate::integrate(rest, serve::feature_map::read_map)
         },
     },
     Command {
@@ -424,7 +424,7 @@ const COMMANDS: &[Command] = &[
         name: "project",
         aliases: &[],
         usage: &[objectives::project::USAGE],
-        run: objectives::project::command,
+        run: |rest| objectives::project::command(rest, serve::feature_map::read_map),
     },
     Command {
         name: "follow-up",

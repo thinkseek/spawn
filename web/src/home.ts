@@ -121,6 +121,7 @@ const ALERT_TITLES: Record<string, string> = {
   remote_queue_admission_blocked: "A queued remote agent job cannot be admitted",
   rewrite_refused: "A history rewrite was refused",
   feature_map_sync_stuck: "A mission's feature map sync is stuck",
+  frontier_planner_stuck: "A mission's frontier planner is stuck",
 };
 
 const ALERT_TITLES_ZH: Record<string, string> = {
@@ -153,6 +154,7 @@ const ALERT_TITLES_ZH: Record<string, string> = {
   remote_queue_admission_blocked: "远端代理排队受阻",
   rewrite_refused: "历史改写被拒绝",
   feature_map_sync_stuck: "任务线能力地图自动同步受阻",
+  frontier_planner_stuck: "任务线前沿规划器受阻",
 };
 
 /** A message not taken whose evidence says Spawn has read no line of the
