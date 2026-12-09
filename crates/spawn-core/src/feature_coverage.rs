@@ -372,6 +372,18 @@ pub enum FeatureCheck {
     Review {},
 }
 
+impl FeatureCheck {
+    /// The `(kind, check)` pair a baseline run executes, `None` for review.
+    pub fn run_parts(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Scenario { name } => Some(("scenario", name)),
+            Self::Check { name } => Some(("check", name)),
+            Self::Test { command } => Some(("test", command)),
+            Self::Review {} => None,
+        }
+    }
+}
+
 /// Atomic verification proposition attached to a feature node in the registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

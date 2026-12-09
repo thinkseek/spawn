@@ -1,0 +1,252 @@
+//! `spawn features verify`: the fail-closed pass rules, real runs, the
+//! registry selection, the gate's verifier digest, and the safe `--only`
+//! merge of a stored attestation.
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::json;
+use spawn_core::coord::{BaselineAttestationStatement, BaselineCheckResult, Sha256, Text};
+use spawn_core::id::CommitId;
+use spawn_node_proto::SigningKey;
+
+use crate::missions::TempDirGuard;
+
+use super::{cmd_verify, judge, merge, run, select, verifier_digest};
+
+fn scratch(tag: &str) -> TempDirGuard {
+    TempDirGuard::create(&format!("spawn-fv-{tag}")).unwrap()
+}
+
+#[test]
+fn cargo_and_node_runs_need_a_positive_test_count() {
+    let cargo = "cargo test -p a && cargo test -p b";
+    let ok = "test result: ok. 3 passed; 0 failed\ntest result: ok. 4 passed; 0 failed\n";
+    assert_eq!(judge("test", cargo, 0, ok), (true, 7));
+    let zero = "test result: ok. 0 passed; 0 failed; 0 ignored\n";
+    assert_eq!(judge("test", cargo, 0, zero), (false, 0));
+    assert_eq!(judge("test", cargo, 0, "no output"), (false, 0));
+    let node = "node --test web/test/a.test.ts";
+    assert_eq!(
+        judge("test", node, 0, "# tests 2\n# pass 2\n# fail 0\n"),
+        (true, 2)
+    );
+    assert_eq!(judge("test", node, 0, "# tests 0\n# pass 0\n"), (false, 0));
+    assert_eq!(judge("test", cargo, 101, ok), (false, 7));
+}
+
+#[test]
+fn scripts_must_exit_zero_without_a_vacuous_skip() {
+    assert_eq!(judge("scenario", "check-web", 0, "built\n"), (true, 0));
+    let skipped = "check-schema-upgrade: no base tree: nothing to check\n";
+    assert_eq!(
+        judge("scenario", "check-schema-upgrade", 0, skipped),
+        (false, 0)
+    );
+    let not_run = "the gate and its tests are the base's: not run\n";
+    assert_eq!(judge("scenario", "check-test-gate", 0, not_run), (false, 0));
+    assert_eq!(
+        judge("test", "python3 scripts/check-docs.py", 0, "ok\n"),
+        (true, 0)
+    );
+    for exit in [2, 6, 124, -1] {
+        assert_eq!(
+            judge("check", "clippy", exit, "ok\n"),
+            (false, 0),
+            "exit {exit}"
+        );
+    }
+}
+
+#[test]
+fn real_runs_report_exit_codes_and_never_inherit_a_baseline_tree() {
+    let dir = scratch("run");
+    let argv = |script: &str| vec!["-c".to_string(), script.to_string()];
+    for code in [2, 6] {
+        let (exit, output) = run(&dir.path, &argv(&format!("echo hi; exit {code}")), None).unwrap();
+        assert_eq!((exit, output.as_slice()), (code, b"hi\n".as_slice()));
+        assert!(!judge("test", "sh", exit, "hi").0);
+    }
+    let probe = argv("echo out; echo err >&2; echo \"base=${SPAWN_BASELINE_TREE-unset}\"");
+    let (exit, output) = run(&dir.path, &probe, None).unwrap();
+    assert_eq!(exit, 0);
+    assert_eq!(String::from_utf8_lossy(&output), "out\nerr\nbase=unset\n");
+    let (_, output) = run(&dir.path, &probe, Some(Path::new("/b"))).unwrap();
+    assert!(String::from_utf8_lossy(&output).ends_with("base=/b\n"));
+}
+
+fn registry() -> Vec<u8> {
+    serde_json::to_vec(&json!({"features": [
+        {"id": "cap-a", "verification": {"check": {"kind": "check", "name": "x"}}},
+        {"id": "cap-n", "verification": {"check": {"kind": "check", "name": "n"}}},
+        {"id": "cap-b", "verification": {"check": {"kind": "test", "command": "true && true"}}},
+        {"id": "cap-r", "verification": {"check": {"kind": "review"}}},
+        {"id": "cap-none"},
+    ]}))
+    .unwrap()
+}
+
+#[test]
+fn selection_takes_runnable_checks_and_refuses_unknown_only_ids() {
+    let all = select(&registry(), &[]).unwrap();
+    let ids: Vec<&str> = all.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(ids, ["cap-a", "cap-n", "cap-b"]);
+    assert_eq!(all[2].1, "test");
+    let only = select(&registry(), &["cap-b".to_string()]).unwrap();
+    assert_eq!(only.len(), 1);
+    for bad in ["cap-r", "cap-none", "cap-missing"] {
+        assert!(select(&registry(), &[bad.to_string()]).is_err(), "{bad}");
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn the_verifier_digest_is_the_gates_and_dry_runs_judge_an_exported_commit() {
+    let dir = scratch("repo");
+    let repo = dir.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    write(
+        &repo,
+        "docs/feature-map/registry.json",
+        &String::from_utf8(registry()).unwrap(),
+    );
+    write(&repo, "rsi/scenarios/check-x.sh", "echo checked\n");
+    let needy = "# needs: controller:web/node_modules/\nctl=$(cd \"$(dirname \"$0\")/../..\" && pwd)\n\
+                 [ \"$ctl\" != \"$(pwd)\" ] && [ -f \"$ctl/web/node_modules/m\" ]\n";
+    write(&repo, "rsi/scenarios/check-n.sh", needy);
+    write(&repo, "scripts/rsi/gate.sh", "#!/bin/sh\n");
+    write(&repo, "web/package.json", "{}\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "one"]);
+    write(
+        &repo,
+        "web/node_modules/m",
+        "untracked, the controller's only\n",
+    );
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+
+    let scenarios = spawn_cas::scenarios_sha256(&repo.join("rsi/scenarios")).unwrap();
+    let gate = crate::feature_landings::sha256_file_hex(&repo.join("scripts/rsi/gate.sh")).unwrap();
+    let mut preimage = b"spawn-gate-verifier-v1".to_vec();
+    for hex in [&scenarios, &gate] {
+        preimage.extend_from_slice(
+            format!("sha256:{hex}")
+                .parse::<Sha256>()
+                .unwrap()
+                .as_bytes(),
+        );
+    }
+    assert_eq!(verifier_digest(&repo).unwrap(), Sha256::of(&preimage));
+
+    let args = |extra: &[&str]| -> Vec<String> {
+        let mut args = vec![
+            "--commit",
+            &head,
+            "--repo",
+            repo.to_str().unwrap(),
+            "--dry-run",
+        ];
+        args.extend_from_slice(extra);
+        args.into_iter().map(str::to_string).collect()
+    };
+    assert_eq!(cmd_verify(&args(&[])).unwrap(), 0);
+    assert!(cmd_verify(&args(&["--only", "cap-r"])).is_err());
+    write(&repo, "rsi/scenarios/check-x.sh", "echo 'not run'\n");
+    git(&repo, &["commit", "-qam", "vacuous"]);
+    let vacuous: Vec<String> = [
+        "--commit",
+        "HEAD",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--dry-run",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(cmd_verify(&vacuous).unwrap(), 1, "a vacuous script fails");
+}
+
+fn result(id: &str, passed: bool) -> BaselineCheckResult {
+    BaselineCheckResult {
+        id: id.to_string(),
+        check_digest: Sha256::of(id.as_bytes()),
+        exit: i32::from(!passed),
+        passed,
+        tests: 1,
+        output_digest: Sha256::of(b"out"),
+    }
+}
+
+fn statement(results: Vec<BaselineCheckResult>) -> BaselineAttestationStatement {
+    BaselineAttestationStatement {
+        commit: CommitId::new("ab".repeat(20)).unwrap(),
+        registry_digest: Sha256::of(b"registry"),
+        verifier_digest: Sha256::of(b"verifier"),
+        signer: Text::new("orb-gate").unwrap(),
+        results,
+    }
+}
+
+fn row(statement: &str, signature: &str) -> serde_json::Value {
+    json!({ "statement": statement, "signature": signature })
+}
+
+fn stored(key: &SigningKey, statement: &BaselineAttestationStatement) -> (String, String) {
+    let bytes = statement.encode().unwrap();
+    let signature = key.sign_b64u(&bytes);
+    (String::from_utf8(bytes).unwrap(), signature)
+}
+
+#[test]
+fn only_runs_merge_into_a_verified_stored_attestation_and_refuse_tampering() {
+    let key = SigningKey::from_seed(&[7; 32]).unwrap();
+    let pubkey = key.public_key().0;
+    let old = statement(vec![result("cap-a", true), result("cap-c", false)]);
+    let (text, sig) = stored(&key, &old);
+    let fresh = statement(vec![result("cap-b", true), result("cap-c", true)]);
+
+    let merged = merge(&row(&text, &sig), fresh.clone(), &pubkey).unwrap();
+    let ids: Vec<(&str, bool)> = merged
+        .results
+        .iter()
+        .map(|r| (r.id.as_str(), r.passed))
+        .collect();
+    assert_eq!(ids, [("cap-a", true), ("cap-b", true), ("cap-c", true)]);
+    assert!(merged.encode().is_ok());
+    assert_eq!(
+        merge(&serde_json::Value::Null, fresh.clone(), &pubkey).unwrap(),
+        fresh
+    );
+
+    let tampered = text.replace("\"passed\":false", "\"passed\":true");
+    assert!(merge(&row(&tampered, &sig), fresh.clone(), &pubkey).is_err());
+    let other = SigningKey::from_seed(&[8; 32]).unwrap();
+    let (other_text, other_sig) = stored(&other, &old);
+    assert!(merge(&row(&other_text, &other_sig), fresh.clone(), &pubkey).is_err());
+    let mut moved = old.clone();
+    moved.registry_digest = Sha256::of(b"another registry");
+    let (moved_text, moved_sig) = stored(&key, &moved);
+    assert!(merge(&row(&moved_text, &moved_sig), fresh.clone(), &pubkey).is_err());
+    let mut resigned = old;
+    resigned.signer = Text::new("someone-else").unwrap();
+    let (re_text, re_sig) = stored(&key, &resigned);
+    assert!(merge(&row(&re_text, &re_sig), fresh, &pubkey).is_err());
+}

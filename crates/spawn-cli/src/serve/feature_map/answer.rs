@@ -122,6 +122,7 @@ pub(super) fn read_map(
                 verify_mission_tasks_crypto(
                     store,
                     m,
+                    Some(&live_anchor),
                     cas_dir.as_deref(),
                     trust.as_ref(),
                     trust_err.as_deref(),

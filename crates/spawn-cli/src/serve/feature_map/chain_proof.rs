@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use spawn_core::coord::{Sha256, TrustPolicy};
+use spawn_core::coord::{BaselineAttestationStatement, Sha256, TrustPolicy, baseline_check_digest};
 use spawn_core::feature_deps::is_test_only_path;
 
 use crate::coord_cli::TaskChainVerifyError;
@@ -92,6 +92,13 @@ pub(super) struct UnverifiedLandedTask {
     pub(super) commit: Option<String>,
 }
 
+/// A baseline statement verified under the trust policy for the target commit.
+#[derive(Debug, Clone)]
+pub(super) struct VerifiedBaseline {
+    pub(super) statement: BaselineAttestationStatement,
+    pub(super) digest: Sha256,
+}
+
 /// Per-mission cryptographic verification context computed from PG + D6 CAS + TrustPolicy.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SingleTruthContext {
@@ -102,6 +109,7 @@ pub(super) struct SingleTruthContext {
     pub(super) verified_chain_commits: BTreeSet<String>,
     pub(super) mission_baseline: Option<String>,
     pub(super) verification_error: Option<String>,
+    pub(super) baseline: Option<VerifiedBaseline>,
 }
 
 /// Canonical cache key binding a deterministic `verify_chain` outcome to its exact inputs.
@@ -826,6 +834,7 @@ fn partition_mission_tasks(tasks: &[Value]) -> PartitionedTasks<'_> {
 pub(super) fn verify_mission_tasks_crypto(
     store: &spawn_postgres::PostgresStore,
     mission: &Value,
+    live_anchor: Option<&Value>,
     cas_dir: Option<&Path>,
     trust: Option<&TrustPolicy>,
     config_error: Option<&str>,
@@ -839,6 +848,9 @@ pub(super) fn verify_mission_tasks_crypto(
             .map(str::to_string),
         ..SingleTruthContext::default()
     };
+    let anchor_head = parse_live_anchor(live_anchor).map(|(_, head)| head);
+    let target = anchor_head.or_else(|| ctx.mission_baseline.clone());
+    ctx.baseline = load_verified_baseline(store, mission, target.as_deref(), trust);
     let Some(tasks) = mission.get("tasks").and_then(Value::as_array) else {
         return ctx;
     };
@@ -890,6 +902,45 @@ pub(super) fn verify_mission_tasks_crypto(
         .collect();
     ctx.verified_tasks.sort_by_key(|p| p.task_id);
     ctx
+}
+
+/// The baseline stored at `target`, if it names it and verifies as a gate attestation.
+fn load_verified_baseline(
+    store: &spawn_postgres::PostgresStore,
+    mission: &Value,
+    target: Option<&str>,
+    trust: Option<&TrustPolicy>,
+) -> Option<VerifiedBaseline> {
+    let (mission, target) = (mission.get("id")?.as_i64()?, target?);
+    let row = store.feature_attestation_get(mission, target).ok()??;
+    let text = row.get("statement")?.as_str()?;
+    let statement = BaselineAttestationStatement::decode(text.as_bytes()).ok()?;
+    let verify = crate::coord_store::keys::verify_ed25519_raw;
+    let trusted = statement.verify_trusted(row.get("signature")?.as_str()?, trust?, verify);
+    let ok = trusted && statement.commit.as_str() == target;
+    let digest = Sha256::of(text.as_bytes());
+    ok.then_some(VerifiedBaseline { statement, digest })
+}
+
+type Own = (String, String);
+
+/// `spec`'s proof when its baseline result passed its check at `at`, with no drift.
+fn baseline_proof(spec: &Spec, ctx: &SingleTruthContext, at: Option<&str>) -> Option<Own> {
+    let baseline = ctx.baseline.as_ref()?;
+    let commit = baseline.statement.commit.as_str();
+    let (kind, check) = spec.verification.as_ref()?.check.run_parts()?;
+    let results = &baseline.statement.results;
+    let result = results.iter().find(|r| r.id == spec.id)?;
+    if !result.passed
+        || result.check_digest != baseline_check_digest(kind, check)
+        || at != Some(commit)
+        || unverified_live_drift_reason(spec, ctx, commit).is_some()
+    {
+        return None;
+    }
+    let (digest, id) = (&baseline.digest, &spec.id);
+    let leaf = format!("spawn-single-truth-baseline-leaf-v1\n{digest}\n{id}");
+    Some((commit.to_string(), Sha256::of(leaf.as_bytes()).to_string()))
 }
 
 fn spec_prod_files(spec: &Spec) -> BTreeSet<&str> {
@@ -1286,22 +1337,23 @@ pub(super) fn attach_single_truth(
 ) -> SingleTruthSummary {
     let graph = build_single_truth_graph(specs);
     let spec_by_id: BTreeMap<&str, &Spec> = specs.iter().map(|s| (s.id.as_str(), s)).collect();
+    let anchor_info = parse_live_anchor(live_anchor);
+    let anchor_head = anchor_info.as_ref().map(|(_, head)| head.as_str());
+    let target = anchor_head.or(ctx.mission_baseline.as_deref());
     let own_verified: BTreeMap<String, (String, String)> = specs
         .iter()
         .filter_map(|spec| {
             if spec.kind == "domain" || spec.verification.is_none() {
                 return None;
             }
-            match_verified_for_spec(spec, &ctx.verified_tasks).map(|proof| {
-                (
-                    spec.id.clone(),
-                    (proof.commit.clone(), proof.proof_hash.clone()),
-                )
-            })
+            let own = baseline_proof(spec, ctx, target).or_else(|| {
+                match_verified_for_spec(spec, &ctx.verified_tasks)
+                    .map(|proof| (proof.commit.clone(), proof.proof_hash.clone()))
+            })?;
+            Some((spec.id.clone(), own))
         })
         .collect();
     let proven = solve_least_fixed_point(specs, &graph, &own_verified);
-    let anchor_info = parse_live_anchor(live_anchor);
 
     let mut summary = SingleTruthSummary::default();
     let mut verified_hashes: Vec<(String, String)> = Vec::new();

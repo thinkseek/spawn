@@ -17021,6 +17021,16 @@ create table if not exists mission_feature_maps (
     updated_at_ms bigint  not null
 );
 
+-- A gate's signed baseline of a mission's registry checks (feature_verify.rs).
+create table if not exists mission_feature_attestations (
+    mission_id bigint not null,
+    commit     text   not null,
+    statement  text   not null,
+    signature  text   not null,
+    at_ms      bigint not null,
+    primary key (mission_id, commit)
+);
+
 -- `spawn serve` connects with this login. It reads every table and writes
 -- nothing, so the dashboard cannot change the log or the queue even if it is
 -- tricked into running a query. Its password is set like the supervisor's.

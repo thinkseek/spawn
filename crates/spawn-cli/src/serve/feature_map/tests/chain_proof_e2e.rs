@@ -304,7 +304,7 @@ fn live_pg_chain_proofs_roll_up_bottom_up_in_three_stages() {
     assert_stage3_complete(&stage3);
 }
 
-fn test_spec(
+pub(super) fn test_spec(
     id: &str,
     kind: &str,
     parent: Option<&str>,
@@ -1256,7 +1256,8 @@ fn eval_truth_kinds(
     cas_dir: Option<&std::path::Path>,
 ) -> (super::super::chain_proof::SingleTruthContext, Vec<String>) {
     use super::super::chain_proof::{attach_single_truth, verify_mission_tasks_crypto};
-    let ctx = verify_mission_tasks_crypto(&fix.store, mission, cas_dir, Some(&fix.trust), None);
+    let ctx =
+        verify_mission_tasks_crypto(&fix.store, mission, None, cas_dir, Some(&fix.trust), None);
     let mut rows = vec![json!({"id": "leaf-a"}), json!({"id": "leaf-b"})];
     attach_single_truth(&fix.specs, None, &ctx, &mut rows);
     let kinds = rows

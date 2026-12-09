@@ -335,6 +335,11 @@ impl TrustPolicy {
             .insert(canonical_principal(identity), pubkey);
     }
 
+    pub(super) fn trusted_gate_key(&self, identity: &str, digest: &Sha256) -> Option<&[u8; 32]> {
+        Self::lookup_key(&self.gate_keys, identity)
+            .filter(|_| self.is_trusted_verifier_digest(identity, digest))
+    }
+
     fn lookup_key<'a>(map: &'a BTreeMap<String, [u8; 32]>, identity: &str) -> Option<&'a [u8; 32]> {
         let canonical = canonical_principal(identity);
         map.get(&canonical).or_else(|| {
@@ -1981,7 +1986,7 @@ fn b64u_val(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_b64u_64(raw: &str) -> Option<[u8; 64]> {
+pub(super) fn decode_b64u_64(raw: &str) -> Option<[u8; 64]> {
     let bytes = raw.as_bytes();
     if bytes.len() != 86 {
         return None;
