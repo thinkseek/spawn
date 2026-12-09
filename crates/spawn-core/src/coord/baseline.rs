@@ -14,6 +14,18 @@ use crate::id::CommitId;
 /// The first line of every baseline attestation statement.
 pub const BASELINE_MAGIC: &[u8] = b"spawn-feature-baseline-v1\n";
 
+impl crate::feature_coverage::FeatureCheck {
+    /// The `(kind, check)` pair a baseline run executes, `None` for review.
+    pub fn run_parts(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Scenario { name } => Some(("scenario", name)),
+            Self::Check { name } => Some(("check", name)),
+            Self::Test { command } => Some(("test", command)),
+            Self::Review {} => None,
+        }
+    }
+}
+
 /// One registry node's verification run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaselineCheckResult {

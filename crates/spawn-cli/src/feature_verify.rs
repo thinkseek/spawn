@@ -2,6 +2,7 @@
 //! them fail-closed, sign the results as a gate baseline and store it in PG.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -120,15 +121,22 @@ fn merge(row: &Value, fresh: Statement, pubkey: &[u8; 32]) -> Result<Statement, 
 }
 
 /// Run checks in `<work>/tree` from a controller export whose `# needs: controller:` paths
-/// link to `repo`'s, as the gate does; only `check-schema-upgrade` sees the parent tree.
+/// link to `repo`'s, as the gate does; schema-upgrade and web checks see the parent tree.
 fn run_checks(repo: &Path, commit: &str, work: &Path, all: &Selected) -> Results {
     let (tree, base, ctl) = (work.join("tree"), work.join("base"), work.join("ctl"));
+    let abs = repo.canonicalize().map_err(err)?;
     export_tree(repo, commit, &ctl)?;
+    let nm = abs.join("web/node_modules");
+    if nm.is_dir() {
+        let _ = symlink(&nm, tree.join("web/node_modules"));
+    }
+    let needs_base = |c: &str| matches!(c, SCHEMA_UPGRADE | "check-web");
     let rev = format!("{commit}^");
     let parent = git(repo, &["rev-parse", "--verify", "-q", &rev]);
-    if let Some(parent) = parent.filter(|_| all.iter().any(|s| s.2 == SCHEMA_UPGRADE)) {
+    if let Some(parent) = parent.filter(|_| all.iter().any(|s| needs_base(&s.2))) {
         export_tree(repo, &parent, &base)?;
     }
+    let base_arg = base.exists().then_some(base.as_path()).unwrap_or(&tree);
     let mut results = Vec::new();
     for (id, kind, check) in all {
         let prefix = if *kind == "check" { "check-" } else { "" };
@@ -136,26 +144,22 @@ fn run_checks(repo: &Path, commit: &str, work: &Path, all: &Selected) -> Results
         let text = std::fs::read_to_string(tree.join(&script)).unwrap_or_default();
         for need in text.lines().filter_map(|l| l.strip_prefix(NEEDS)) {
             let need = need.trim_end_matches('/');
-            let target = repo.canonicalize().map_err(err)?.join(need);
-            let _ = std::os::unix::fs::symlink(target, ctl.join(need));
+            let _ = symlink(abs.join(need), ctl.join(need));
         }
         let mut argv = vec![ctl.join(script).display().to_string()];
         if *kind == "test" {
             argv = vec!["-c".into(), check.clone()];
         }
-        let base = (check == SCHEMA_UPGRADE && base.exists()).then_some(base.as_path());
-        let (exit, output) = run(&tree, &argv, base)?;
+        let (exit, output) = run(&tree, &argv, needs_base(check).then_some(base_arg))?;
         let (passed, tests) = judge(kind, check, exit, &String::from_utf8_lossy(&output));
         eprintln!("{id}: passed={passed} exit={exit} tests={tests}");
-        let check_digest = spawn_core::coord::baseline_check_digest(kind, check);
-        let (id, output_digest) = (id.clone(), Sha256::of(&output));
         results.push(BaselineCheckResult {
-            id,
-            check_digest,
+            id: id.clone(),
+            check_digest: spawn_core::coord::baseline_check_digest(kind, check),
             exit,
             passed,
             tests,
-            output_digest,
+            output_digest: Sha256::of(&output),
         });
     }
     results.sort_by(|a, b| a.id.cmp(&b.id));
