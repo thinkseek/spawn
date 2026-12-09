@@ -362,6 +362,14 @@ fn a_live_snapshot_is_the_mapping_only_when_it_parses() {
     assert_eq!(map["missions"][0]["features"].as_array().unwrap().len(), 5);
 
     row["feature_map_live"]["registry"] = json!(live_registry());
+    let mut default_reg = row.clone();
+    default_reg["features_file"] = json!("/srv/controllers/spawn/docs/feature-map/registry.json");
+    default_reg["backlog_error"] = json!("No such file or directory (os error 2)");
+    let map = build(&[default_reg], &json!([]), &Value::Null, &json!([]), 0);
+    assert_eq!(map["missions"][0]["mapping"]["live"], true);
+    assert_eq!(map["missions"][0]["backlog_error"], Value::Null);
+    assert_eq!(map["missions"][0]["backlog_mode"], "control_plane_registry");
+
     row["features_file"] = json!("/m/own-features.json");
     let map = build(&[row], &json!([]), &Value::Null, &json!([]), 0);
     assert_eq!(map["missions"][0]["mapping"]["live"], Value::Null);

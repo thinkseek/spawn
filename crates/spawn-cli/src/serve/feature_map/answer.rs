@@ -254,7 +254,8 @@ fn backlog_display(
     mapping: &Value,
     has_features: bool,
 ) -> (Value, &'static str, Value) {
-    let fallback_active = mapping["fallback"].as_bool() == Some(true);
+    let fallback_active =
+        mapping["fallback"].as_bool() == Some(true) || mapping["live"].as_bool() == Some(true);
     let suppress_missing_backlog = fallback_active
         && mapping["error"].is_null()
         && has_features

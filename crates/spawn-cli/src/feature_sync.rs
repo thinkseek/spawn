@@ -46,9 +46,7 @@ fn sync_all(store: &PostgresStore) -> Fallible<()> {
         return Ok(());
     }
     let (missions, blockers) = (store.feature_missions()?, store.mission_blockers()?);
-    let by_id = |list: &Value, id: i64| -> Option<Value> {
-        list.as_array()?.iter().find(|row| row["id"] == id).cloned()
-    };
+    let by_id = |l: &Value, id: i64| l.as_array()?.iter().find(|r| r["id"] == id).cloned();
     for (id, source) in due {
         let Some(mission) = by_id(&missions, id).filter(|m| m["sources"][0] == source) else {
             continue;
@@ -100,9 +98,9 @@ fn sync_mission(
     let parsed = found.as_deref().and_then(|t| serde_json::from_str(t).ok());
     let counts = coverage(source, &head, parsed.as_ref())?;
     let clean = parsed.is_some() && counts.unassociated_wild == 0 && counts.stale_references == 0;
-    let text = found.as_deref();
-    store.feature_map_upsert(id, &head, REGISTRY, text, &json!(counts), clean)?;
-    let own_map = mission.pointer("/objectives/features").is_some();
+    store.feature_map_upsert(id, &head, REGISTRY, found.as_deref(), &json!(counts), clean)?;
+    let feats = mission["objectives"]["features"].as_str();
+    let own_map = feats.is_some_and(|f| !Path::new(f).ends_with(REGISTRY));
     if clean || counts.in_scope == 0 || blocked || own_map || synced == Some(&head) || in_flight {
         return Ok(());
     }
@@ -122,10 +120,9 @@ fn sync_mission(
          {wild} wild) and no feature names a missing file (now {stale} stale): `spawn features \
          check --purity enforce --deps enforce` must pass. Change {REGISTRY} and nothing else."
     );
-    let flags = format!("--mission {id} --kind ephemeral --worker feature-map-sync --brief");
-    let mut arguments: Vec<String> = flags.split(' ').map(str::to_string).collect();
-    arguments.push(brief);
-    let flags = crate::Flags::parse(&arguments)?;
+    let spec = format!("--mission {id} --kind ephemeral --worker feature-map-sync --brief");
+    let args = [spec.split(' ').map(str::to_string).collect(), vec![brief]].concat();
+    let flags = crate::Flags::parse(&args)?;
     let answer = crate::missions::assign_with_reader(store, &flags, &mut std::io::empty())?;
     let task = answer["task"].as_i64().ok_or("task assign named no task")?;
     println!("integrate: feature sync: mission {id}: task {task} syncs {REGISTRY} at {head}");

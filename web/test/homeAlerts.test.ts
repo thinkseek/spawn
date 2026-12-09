@@ -218,6 +218,7 @@ test("remote-agent and rewrite-refused alert kinds are command-gated with explic
     "remote_agent_unreported",
     "remote_queue_admission_blocked",
     "rewrite_refused",
+    "feature_map_sync_stuck",
   ]) {
     assert.ok(ALL_KINDS.includes(kind), `${kind} is in ALL_ALERT_KINDS`);
     assert.ok(!CRITICAL_KINDS.includes(kind), `${kind} stays out of CRITICAL_ALERT_KINDS`);
