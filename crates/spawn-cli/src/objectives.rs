@@ -783,7 +783,8 @@ pub(crate) const FEATURE_BACKLOGS: &str = "docs/feature-map/backlog";
 
 /// What is wrong with the backlogs under `tree`'s [`FEATURE_BACKLOGS`]: an
 /// unreadable objective, an order no pass meets, or a feature the integrator
-/// could not contract or whose production files `tree` does not hold.
+/// could not contract or whose production files `tree` does not hold (an
+/// owner-judged objective is never contracted, so never one).
 pub(crate) fn backlog_problems(tree: &Path, registry: &FeatureRegistry) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(tree.join(FEATURE_BACKLOGS)) else {
         return Vec::new();
@@ -800,6 +801,9 @@ pub(crate) fn backlog_problems(tree: &Path, registry: &FeatureRegistry) -> Vec<S
         let order = order_problems(&backlog).into_iter();
         problems.extend(order.map(|problem| format!("{at}: {problem}")));
         for task in &backlog {
+            if task.owner_judged {
+                continue;
+            }
             let spec = task
                 .feature
                 .as_deref()
@@ -3870,8 +3874,14 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("spawn-backlog-problems-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let registry: super::FeatureRegistry =
-            serde_json::from_value(sample_feature_registry()).expect("registry");
+        let mut registry = sample_feature_registry();
+        let review = json!({"id": "cap-review", "title": "R", "kind": "capability",
+            "summary": "r", "files": [], "verification": {"check": {"kind": "review"}}});
+        registry["features"]
+            .as_array_mut()
+            .expect("features")
+            .push(review);
+        let registry: super::FeatureRegistry = serde_json::from_value(registry).expect("registry");
         assert!(
             super::backlog_problems(&dir, &registry).is_empty(),
             "no backlog"
@@ -3888,6 +3898,7 @@ mod tests {
             json!({"id": 4, "title": "t", "prompt": "p"}),
             json!({"id": 5, "title": "t", "prompt": "p", "feature": "cap-defined", "after": [6]}),
             json!({"id": 6, "title": "t", "prompt": "p", "feature": "cap-defined", "after": [5]}),
+            json!({"id": 7, "title": "t", "prompt": "p", "feature": "cap-review", "owner_judged": true}),
         ];
         for objective in &objectives {
             let file = core.join(format!("{:03}.json", objective["id"]));
@@ -3896,6 +3907,7 @@ mod tests {
         std::fs::write(dir.join(super::FEATURE_BACKLOGS).join("web/1.json"), "{").expect("bad");
         let problems = super::backlog_problems(&dir, &registry).join("\n");
         assert!(!problems.contains("objective 1:"), "{problems}");
+        assert!(!problems.contains("objective 7"), "{problems}");
         assert!(
             problems.contains("objective 2: undefined feature"),
             "{problems}"

@@ -4531,7 +4531,7 @@ impl Integrator {
         }
         if self.feature_sync {
             crate::feature_sync::sync(store);
-            crate::objectives::frontier::plan_due(store);
+            crate::objectives::frontier::plan_due(store, None);
         }
         self.poll_warm(store, steps.is_ok());
         Self::sweep_nodes(store);

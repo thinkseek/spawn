@@ -40,19 +40,38 @@ struct Planned<'a> {
     landings: Vec<Landing>,
 }
 
-/// Plan each due mission (`spawn integrate`, after the feature sync).
-pub(crate) fn plan_due(store: &PostgresStore) {
+/// Plan each due mission (`spawn integrate`, after the feature sync), and
+/// the errors it logged. A source planned this pass is busy for the rest:
+/// the board read is stale, a sibling's planner would collide on its leases.
+pub(crate) fn plan_due(store: &PostgresStore, cas: Option<&str>) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut log = |error: String| {
+        eprintln!("integrate: frontier planner: {error}");
+        errors.push(error);
+    };
     let (missions, blockers) = match board(store) {
         Ok(board) => board,
-        Err(error) => return eprintln!("integrate: frontier planner: {error}"),
+        Err(error) => {
+            log(error);
+            return errors;
+        }
     };
+    let mut busy_sources = BTreeSet::new();
     for mission in &missions {
-        if let Ok(at) = ready(store, &missions, &blockers, mission)
-            && let Err(error) = plan_stalled(store, &at, None)
-        {
-            eprintln!("integrate: frontier planner: mission {}: {error}", at.id);
+        let source = str_of(&mission["sources"][0]).to_string();
+        if !source.is_empty() && busy_sources.contains(&source) {
+            continue;
+        }
+        let Ok(at) = ready(store, &missions, &blockers, mission) else {
+            continue;
+        };
+        match plan_stalled(store, &at, cas) {
+            Ok(true) => _ = busy_sources.insert(source),
+            Ok(false) => {}
+            Err(error) => log(format!("mission {}: {error}", at.id)),
         }
     }
+    errors
 }
 
 /// `spawn project plan --mission N [--dry-run]`: a dry run writes nothing.
@@ -121,13 +140,17 @@ fn ready<'a>(
     })
 }
 
-/// Guards (5) to (7), then the planner task.
-fn plan_stalled(store: &PostgresStore, at: &Planned<'_>, cas: Option<&str>) -> Result<(), String> {
+/// Guards (5) to (7), then the planner task: whether one was assigned.
+fn plan_stalled(
+    store: &PostgresStore,
+    at: &Planned<'_>,
+    cas: Option<&str>,
+) -> Result<bool, String> {
     let (id, head) = (at.id, &at.head);
     let settled = format!("{}:{id}:{head}", str_of(&at.mission["sources"][0]));
     let mut seen = SETTLED.lock().map_err(text)?;
     if seen.contains(&settled) || at.tasks.iter().any(|task| assignable(task, &at.landings)) {
-        return Ok(());
+        return Ok(false);
     }
     let features = frontier(store, at)?;
     let (stalled, stuck) = (features.iter().any(open), stuck(at.mission));
@@ -136,7 +159,7 @@ fn plan_stalled(store: &PostgresStore, at: &Planned<'_>, cas: Option<&str>) -> R
     }
     drop(seen);
     if !stalled {
-        return Ok(());
+        return Ok(false);
     }
     let stuck = stuck.then(|| (format!("stuck at {head}"), head.clone()));
     let gate = || gate_missing(at.mission).map(|why| (why, "gate".to_string()));
@@ -146,13 +169,13 @@ fn plan_stalled(store: &PostgresStore, at: &Planned<'_>, cas: Option<&str>) -> R
             "text": format!("mission {id}: frontier planner: {why}")});
         return match store.alert_record(&alert).map_err(text) {
             Err(error) if !error.contains("was already fired") => Err(error),
-            _ => Ok(()),
+            _ => Ok(false),
         };
     }
     let brief = snapshot(at, &features, &outcomes(store, id)?);
     let task = dispatch(store, at, &brief, cas)?["task"].clone();
     println!("integrate: frontier planner: mission {id}: task {task} at {head}");
-    Ok(())
+    Ok(true)
 }
 
 /// The mission's tasks, newest first.
@@ -238,8 +261,9 @@ fn clip(text: &str, chars: usize) -> String {
     words.join(" ").chars().take(chars).collect()
 }
 
-/// The planner's brief, at most [`SNAPSHOT_MAX`] bytes: rules, truth counts,
-/// the frontier by truth and id, closed objectives and latest rejections.
+/// The planner's brief, at most [`SNAPSHOT_MAX`] bytes: the mission's intent,
+/// rules, truth counts, the frontier by truth and id, closed objectives and
+/// latest rejections.
 fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> String {
     let (id, dir, head) = (at.id, &at.backlog, &at.head);
     let landed = at.landings.iter().map(|landing| landing.objective);
@@ -250,13 +274,19 @@ fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> Strin
         *counts.entry(truth).or_insert(0) += 1;
     }
     let counts = json!(counts);
+    let intent = clip(str_of(&at.mission["text"]), 240);
+    let intent = if intent.is_empty() {
+        intent
+    } else {
+        format!("Intent: {intent}\n")
+    };
     let text = format!(
-        "Frontier planner: mission {id}, main {head}. Append this domain's next objectives as \
-         `{dir}/NNN.json` ({{id, title, prompt, feature, after}}). Rules:\n- ids are append-only, \
-         from {next} on; never change or remove an objective.\n- at most 5 new objectives.\n- \
-         never add a `domain` node to {REGISTRY}.\n- each `feature` has a `verification` and an \
-         existing production file in {REGISTRY} (you may add both).\n- `spawn features check` \
-         must pass.\nTruth now: {counts}"
+        "Frontier planner: mission {id}, main {head}.\n{intent}Append this domain's next \
+         objectives as `{dir}/NNN.json` ({{id, title, prompt, feature, after}}). Rules:\n- ids \
+         are append-only, from {next} on; never change or remove an objective.\n- at most 5 new \
+         objectives.\n- never add a `domain` node to {REGISTRY}.\n- each `feature` has a \
+         `verification` and an existing production file in {REGISTRY} (you may add both).\n- \
+         `spawn features check` must pass.\nTruth now: {counts}"
     );
     let closed = at.tasks.iter().filter(|task| !is_open(task, &at.landings));
     let closed: Vec<String> = closed.map(|task| task.id.to_string()).collect();
@@ -315,7 +345,9 @@ mod tests {
     use spawn_postgres::PostgresStore;
     use spawn_postgres::testing::TestSchema;
 
-    use super::{Planned, REGISTRY, dispatch, plan_mission, plan_stalled, ready, snapshot, stuck};
+    use super::{
+        Planned, REGISTRY, dispatch, plan_due, plan_mission, plan_stalled, ready, snapshot, stuck,
+    };
     use crate::sources::test_git;
 
     /// A bare source whose main holds a registry of domain `core` (one
@@ -435,7 +467,7 @@ mod tests {
         }
 
         /// One planner pass over the mission: the guards' refusal, if one.
-        fn pass(&self) -> Result<(), String> {
+        fn pass(&self) -> Result<bool, String> {
             let (missions, blockers) = self.missions();
             let mission = missions
                 .iter()
@@ -476,7 +508,7 @@ mod tests {
     fn a_stalled_domain_gets_one_stateless_l3_planner_per_head() {
         let fix = Fixture::new("frontier_due", &[]);
         crate::grading::init_topdown(&fix.store, false, None).expect("catalog");
-        fix.pass().expect("planned");
+        assert!(fix.pass().expect("planned"));
         let tasks = fix.tasks();
         assert_eq!(tasks.len(), 1, "{tasks:#?}");
         let task = &tasks[0];
@@ -577,6 +609,42 @@ mod tests {
         assert!(error.contains("in flight"), "{error}");
     }
 
+    /// Two stalled sibling missions on one source (`core` and `web`): one
+    /// pass plans one of them only, the other's leases would overlap.
+    #[test]
+    fn one_pass_plans_one_of_two_stalled_siblings_on_a_source() {
+        let fix = Fixture::new("frontier_siblings", &[]);
+        crate::grading::init_topdown(&fix.store, false, None).expect("catalog");
+        let bare = fix.dir.join("source.git").display().to_string();
+        let head = test_git(&["-C", &bare, "rev-parse", "main"]).expect("head");
+        let text = serde_json::to_string_pretty(&registry()).expect("registry");
+        let store = &fix.store;
+        let web = store.mission_add("Demo: Web", &json!([bare]), "human");
+        let web = web.expect("mission");
+        let objectives = json!({"backlog": "docs/feature-map/backlog/web",
+                                "resident": "core_res", "workers": 1});
+        let gate = fix.gate.display().to_string();
+        store
+            .mission_configure(web, Some(&gate), "gate", None, Some(&objectives))
+            .expect("configure");
+        store
+            .feature_map_upsert(
+                web,
+                head.trim(),
+                REGISTRY,
+                Some(&text),
+                &json!({}),
+                true,
+                None,
+            )
+            .expect("live map");
+        let errors = plan_due(&fix.store, Some(&fix.cas));
+        assert!(errors.is_empty(), "{errors:?}");
+        let (missions, _) = fix.missions();
+        let planned = missions.iter().flat_map(super::tasks);
+        assert_eq!(planned.count(), 1, "{missions:#?}");
+    }
+
     /// Guard (5): three planner tasks in a row that did not land, or a
     /// landed one that left no open objective, stop the planner.
     #[test]
@@ -608,7 +676,7 @@ mod tests {
     /// ordered by truth then id, each reason cut, the rest counted.
     #[test]
     fn the_snapshot_is_bounded_and_ordered() {
-        let mission = json!({});
+        let mission = json!({"text": format!("Ship  the\ncore {}", "y".repeat(500))});
         let planned = Planned {
             mission: &mission,
             id: 4,
@@ -628,6 +696,8 @@ mod tests {
         features.push(json!({"id": "cap-live", "single_truth": {"kind": "live"}}));
         let text = snapshot(&planned, &features, &[]);
         assert!(text.len() <= super::SNAPSHOT_MAX, "{}", text.len());
+        let intent = format!(".\nIntent: Ship the core {}\nAppend", "y".repeat(226));
+        assert!(text.contains(&intent), "{text}");
         assert!(
             text.contains("from 10 on") && text.contains("Closed objectives: 7"),
             "{text}"
