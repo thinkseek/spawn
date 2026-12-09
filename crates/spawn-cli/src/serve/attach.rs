@@ -9526,6 +9526,9 @@ mod tests {
             "the only terminal Close must be the echoed 1000, never 1009"
         );
 
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+
         // The mock core observed the channel-7 WIRE_CLOSE.
         let recorded = mock_frames.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(
@@ -9535,9 +9538,6 @@ mod tests {
             "expected channel-7 WIRE_CLOSE, recorded={recorded:?}"
         );
         drop(recorded);
-
-        drop(herdr);
-        mock.join().expect("mock herdr thread joined");
     }
 
     /// Reader that yields `partial` bytes (< the drain cap) and then fails
