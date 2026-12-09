@@ -136,7 +136,7 @@ fn run_checks(repo: &Path, commit: &str, work: &Path, all: &Selected) -> Results
     if let Some(parent) = parent.filter(|_| all.iter().any(|s| needs_base(&s.2))) {
         export_tree(repo, &parent, &base)?;
     }
-    let base_arg = base.exists().then_some(base.as_path()).unwrap_or(&tree);
+    let base_arg: &Path = if base.exists() { &base } else { &tree };
     let mut results = Vec::new();
     for (id, kind, check) in all {
         let prefix = if *kind == "check" { "check-" } else { "" };
