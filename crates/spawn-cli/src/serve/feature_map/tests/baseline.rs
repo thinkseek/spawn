@@ -4,6 +4,8 @@
 //! verifier digest, a changed check, a failed check or another commit
 //! never does.
 
+#![cfg(test)]
+
 use serde_json::{Value, json};
 use spawn_core::coord::{
     BaselineAttestationStatement, BaselineCheckResult, Sha256, Text, TrustPolicy,
