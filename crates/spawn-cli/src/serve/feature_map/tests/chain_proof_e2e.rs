@@ -1425,7 +1425,7 @@ fn shared_source_ctx(
     super::super::chain_proof::verify_mission_tasks_crypto(
         &fix.store,
         &mission,
-        Some((landed.to_vec(), moves)),
+        Some((landed.to_vec(), moves, Vec::new())),
         None,
         Some(&fix.cas_dir),
         Some(&fix.trust),
@@ -1511,6 +1511,109 @@ fn shared_source_landings_chain_across_siblings_and_recorded_moves() {
         assert_eq!(rejected[0].task_id, fix.c2);
         assert!(rejected[0].reason.contains("broken_chain_link"), "{gap:?}");
     }
+}
+
+/// A signed baseline `B` re-anchors the landed chain: what landed behind `B`
+/// (a contracted `t0`, then an uncontracted gap) no longer breaks it, the
+/// landings after `B` verify as one chain from `B` to the mission's main, and
+/// a feature none of them touched inherits `B`. A gap after `B` fails closed.
+#[test]
+fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
+    use super::super::chain_proof::{attach_single_truth, verify_mission_tasks_crypto};
+    use spawn_core::coord::{
+        BaselineAttestationStatement, BaselineCheckResult, baseline_check_digest,
+    };
+
+    let fix = setup_warm_split_fixture();
+    let missions = fix.store.objective_missions().expect("objective_missions");
+    let mut missions = missions.as_array().expect("missions").iter();
+    let mission = missions
+        .find(|m| m["id"].as_i64() == Some(fix.mission_id))
+        .expect("mission");
+    let landed = |id: i64, seq: i64| {
+        let mut tasks = mission["tasks"].as_array().expect("tasks").iter();
+        let mut task = tasks
+            .find(|t| t["id"].as_i64() == Some(id))
+            .expect("task")
+            .clone();
+        task["landed_seq"] = json!(seq);
+        task
+    };
+    let (m0, m1, m2) = ("1".repeat(40), "2".repeat(40), "4".repeat(40));
+    let result = |id: &str| BaselineCheckResult {
+        id: id.to_string(),
+        check_digest: baseline_check_digest("check", "tests"),
+        exit: 0,
+        passed: true,
+        tests: 1,
+        output_digest: Sha256::of(id.as_bytes()),
+    };
+    let statement = BaselineAttestationStatement {
+        commit: CommitId::new(&m0).expect("m0"),
+        registry_digest: Sha256::of(b"registry"),
+        verifier_digest: Sha256::of(b"gate-bin-warm-cache"),
+        signer: Text::new("gate-runner-wc").expect("signer"),
+        results: ["leaf-a", "leaf-b", "leaf-c"].map(result).to_vec(),
+    };
+    let text = String::from_utf8(statement.encode().expect("encode")).expect("utf8");
+    let signature = crate::coord_cli::test_ed25519_sign_b64u(&[33; 32], text.as_bytes());
+    let stored = fix
+        .store
+        .feature_attestation_upsert(fix.mission_id, &m0, &text, &signature);
+    stored.expect("store baseline");
+
+    let t0 = json!({"id": 9_001, "state": "landed", "landed_seq": 1,
+                    "candidate": "7".repeat(40), "chain": {"base_commit": "6".repeat(40)}});
+    let gap = |id: i64, seq: i64| json!({"id": id, "state": "landed", "landed_seq": seq});
+    let mut specs = fix.specs.clone();
+    specs.push(test_spec(
+        "leaf-c",
+        "capability",
+        None,
+        Some("src/c.rs"),
+        &[],
+        true,
+    ));
+    let eval = |tasks: Vec<Value>| {
+        let mission = json!({"id": fix.mission_id, "baseline": m2, "tasks": tasks});
+        let (cas, trust) = (Some(fix.cas_dir.as_path()), Some(&fix.trust));
+        let ctx = verify_mission_tasks_crypto(&fix.store, &mission, None, None, cas, trust, None);
+        let mut rows: Vec<Value> = ["leaf-a", "leaf-b", "leaf-c"]
+            .map(|id| json!({"id": id}))
+            .into();
+        attach_single_truth(&specs, None, &ctx, &mut rows);
+        let truth = |row: &Value| {
+            format!(
+                "{} {}",
+                row["single_truth"]["kind"], row["single_truth"]["commit"]
+            )
+        };
+        (ctx, rows.iter().map(truth).collect::<Vec<_>>())
+    };
+
+    let (c2, c1) = (landed(fix.c2, 3), landed(fix.c1, 5));
+    let (ctx, truths) = eval(vec![t0.clone(), gap(9_002, 2), c2.clone(), c1.clone()]);
+    assert!(ctx.rejected_tasks.is_empty(), "{ctx:?}");
+    assert!(ctx.unverified_landed_tasks.is_empty(), "{ctx:?}");
+    assert_eq!(ctx.verified_chain_anchor.as_deref(), Some(m0.as_str()));
+    let verified = |at: &str| format!("\"verified\" \"{at}\"");
+    assert_eq!(truths, [verified(&m2), verified(&m1), verified(&m0)]);
+
+    let (ctx, truths) = eval(vec![t0, gap(9_002, 2), c2, gap(9_003, 4), c1]);
+    assert!(ctx.baseline.is_none(), "{ctx:?}");
+    let rejected = ctx
+        .rejected_tasks
+        .iter()
+        .find(|r| r.task_id == fix.c1)
+        .expect("c1");
+    assert!(
+        rejected.reason.contains("broken horizontal continuity"),
+        "{ctx:?}"
+    );
+    assert_eq!(
+        truths,
+        ["\"unproven\" null", &verified(&m1), "\"unproven\" null"]
+    );
 }
 
 fn task_commit_of(task: &Value) -> String {

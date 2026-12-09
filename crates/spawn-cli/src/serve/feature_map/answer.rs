@@ -123,10 +123,19 @@ pub(super) fn read_map(
             let id = m["id"].as_i64()?;
             let stream = first_source(m).map(|source| {
                 let shared = siblings.as_array().into_iter().flatten();
-                let shared = shared.filter(|sibling| first_source(sibling) == Some(source));
-                let tasks = shared.flat_map(|s| s["tasks"].as_array().into_iter().flatten());
+                let shared: Vec<&Value> = shared
+                    .filter(|sibling| first_source(sibling) == Some(source))
+                    .collect();
+                let tasks = shared
+                    .iter()
+                    .flat_map(|s| s["tasks"].as_array().into_iter().flatten());
                 let landed = tasks.filter(|task| task["state"] == "landed").collect();
-                (landed, moves.get(source).map_or(&[][..], Vec::as_slice))
+                let peers = shared.iter().filter_map(|s| s["id"].as_i64()).collect();
+                (
+                    landed,
+                    moves.get(source).map_or(&[][..], Vec::as_slice),
+                    peers,
+                )
             });
             Some((
                 id,

@@ -10,6 +10,8 @@
 //! states are computed from the records every time the page reads, so the
 //! log stays the only truth.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 use spawn_core::port::StoreError;
 
@@ -180,6 +182,17 @@ impl PostgresStore {
         let sql = "select jsonb_build_object('statement', statement, 'signature', signature, \
                    'at_ms', at_ms) from mission_feature_attestations where mission_id = $1 and commit = $2";
         self.query_opt_json(sql, &[&mission, &commit])
+    }
+
+    /// The commits any of `missions` holds a baseline attestation at.
+    pub fn feature_attestation_commits(
+        &self,
+        missions: &[i64],
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let sql = "select coalesce(jsonb_agg(distinct commit), '[]') \
+                   from mission_feature_attestations where mission_id = any($1)";
+        let commits = self.query_json(sql, &[&missions])?;
+        serde_json::from_value(commits).map_err(|error| StoreError::Corrupt(error.to_string()))
     }
 
     /// Set `mission`'s sync head, pending task and attempts.

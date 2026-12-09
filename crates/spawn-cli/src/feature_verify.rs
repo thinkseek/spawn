@@ -13,8 +13,8 @@ use spawn_core::feature_coverage::FeatureCheck;
 use crate::coord_store::keys::{load_signing_key, verify_ed25519_raw};
 use crate::missions::TempDirGuard;
 
-const USAGE: &str = "usage: spawn features verify --commit <sha> [--repo <path>] [--mission <id>] [--only <id>]... [--signer <id>] [--key <path>] [--dry-run]";
-const FLAGS: &str = "--commit --repo --mission --only --signer --key";
+const USAGE: &str = "usage: spawn features verify --commit <sha> [--repo <path>] [--mission <id>] [--only <id>]... [--signer <id>] [--key <path>] [--gate <scenarios-dir>] [--dry-run]";
+const FLAGS: &str = "--commit --repo --mission --only --signer --key --gate";
 const SCHEMA_UPGRADE: &str = "check-schema-upgrade";
 const NEEDS: &str = "# needs: controller:";
 
@@ -43,11 +43,19 @@ fn export_tree(repo: &Path, commit: &str, dest: &Path) -> Result<(), String> {
 }
 
 /// The gate's `verifier_digest`, as `integrate` binds it: `sha256("spawn-gate-verifier-v1"
-/// || tree_sha256_v1(rsi/scenarios) || sha256(resolve_gate_script(scripts/rsi/gate.sh)))`.
-fn verifier_digest(tree: &Path) -> Result<Sha256, String> {
-    let scenarios = tree.join("rsi/scenarios");
-    let gate = crate::integrate::resolve_gate_script(&tree.join("scripts/rsi/gate.sh"), &scenarios);
-    let inputs = json!({ "scenarios_sha256": spawn_cas::scenarios_sha256(&scenarios) });
+/// || tree_sha256_v1(scenarios) || sha256(resolve_gate_script(scripts/rsi/gate.sh)))`, the
+/// gate script being the controller's beside `<ctl>/rsi/scenarios` when it has one.
+fn verifier_digest(tree: &Path, scenarios: &Path) -> Result<Sha256, String> {
+    let ctl = scenarios
+        .parent()
+        .filter(|rsi| rsi.ends_with("rsi"))
+        .and_then(Path::parent);
+    let ctl_gate = ctl
+        .map(|ctl| ctl.join("scripts/rsi/gate.sh"))
+        .filter(|g| g.is_file());
+    let default_gate = ctl_gate.unwrap_or_else(|| tree.join("scripts/rsi/gate.sh"));
+    let gate = crate::integrate::resolve_gate_script(&default_gate, scenarios);
+    let inputs = json!({ "scenarios_sha256": spawn_cas::scenarios_sha256(scenarios) });
     let env = json!({ "gate_script_sha256": crate::feature_landings::sha256_file_hex(&gate)? });
     crate::integrate::resolve_gate_verifier_digest(&inputs, &env)
 }
@@ -124,51 +132,71 @@ fn merge(row: &Value, fresh: Statement, pubkey: &[u8; 32]) -> Result<Statement, 
     Ok(Statement { results, ..fresh })
 }
 
-/// Run checks in `<work>/tree` from a controller export whose `# needs: controller:` paths
-/// link to `repo`'s, as the gate does; schema-upgrade and web checks see the parent tree.
-fn run_checks(repo: &Path, commit: &str, work: &Path, all: &Selected) -> Results {
+/// Run checks in `<work>/tree`: an external `gate`'s scripts in place, else from a
+/// controller export whose `# needs: controller:` paths link to `repo`'s, as the gate does.
+/// Schema-upgrade and web checks, and scripts reading `SPAWN_BASELINE_TREE`, see the parent.
+fn run_checks(
+    repo: &Path,
+    commit: &str,
+    work: &Path,
+    gate: Option<&Path>,
+    all: &Selected,
+) -> Results {
     let (tree, base, ctl) = (work.join("tree"), work.join("base"), work.join("ctl"));
     let abs = repo.canonicalize().map_err(err)?;
-    export_tree(repo, commit, &ctl)?;
+    if gate.is_none() {
+        export_tree(repo, commit, &ctl)?;
+    }
     let nm = abs.join("web/node_modules");
     if nm.is_dir() {
         let _ = symlink(&nm, tree.join("web/node_modules"));
     }
-    let needs_base = |c: &str| matches!(c, SCHEMA_UPGRADE | "check-web");
+    let scenarios = gate.map_or_else(|| ctl.join("rsi/scenarios"), Path::to_path_buf);
+    let script = |kind: &str, check: &str| {
+        let prefix = if kind == "check" { "check-" } else { "" };
+        format!("{prefix}{check}.sh")
+    };
+    let text = |kind: &str, check: &str| {
+        std::fs::read_to_string(scenarios.join(script(kind, check))).unwrap_or_default()
+    };
+    let needs_base = |kind: &str, check: &str| {
+        matches!(check, SCHEMA_UPGRADE | "check-web")
+            || text(kind, check).contains("SPAWN_BASELINE_TREE")
+    };
     let rev = format!("{commit}^");
     let parent = git(repo, &["rev-parse", "--verify", "-q", &rev]);
-    if let Some(parent) = parent.filter(|_| all.iter().any(|s| needs_base(&s.2))) {
+    if let Some(parent) = parent.filter(|_| all.iter().any(|s| needs_base(s.1, &s.2))) {
         export_tree(repo, &parent, &base)?;
     }
     let base_arg: &Path = if base.exists() { &base } else { &tree };
     let mut results = Vec::new();
     for (id, kind, check) in all {
-        let prefix = if *kind == "check" { "check-" } else { "" };
-        let script = format!("rsi/scenarios/{prefix}{check}.sh");
-        let text = std::fs::read_to_string(tree.join(&script)).unwrap_or_default();
-        for need in text.lines().filter_map(|l| l.strip_prefix(NEEDS)) {
+        let needs = text(kind, check);
+        let needs = needs.lines().filter_map(|l| l.strip_prefix(NEEDS));
+        for need in needs.filter(|_| gate.is_none()) {
             let need = need.trim_end_matches('/');
             let _ = symlink(abs.join(need), ctl.join(need));
         }
+        let script = scenarios.join(script(kind, check));
         let staged = match check
             .strip_prefix("nightly/")
-            .filter(|_| *kind == "scenario")
+            .filter(|_| *kind == "scenario" && gate.is_none())
         {
             Some(rest) => {
-                let top = format!(
-                    "rsi/scenarios/check-nightly-{}-run.sh",
-                    rest.replace('/', "-")
-                );
-                std::fs::copy(ctl.join(&script), ctl.join(&top)).map_err(err)?;
-                top
+                let top = format!("check-nightly-{}-run.sh", rest.replace('/', "-"));
+                std::fs::copy(&script, scenarios.join(&top)).map_err(err)?;
+                scenarios.join(top)
             }
             None => script,
         };
-        let mut argv = vec![ctl.join(staged).display().to_string()];
+        if gate.is_some() && *kind != "test" && !staged.is_file() {
+            return Err(format!("{id}: no scenario at {}", staged.display()));
+        }
+        let mut argv = vec![staged.display().to_string()];
         if *kind == "test" {
             argv = vec!["-c".into(), check.clone()];
         }
-        let (exit, output) = run(&tree, &argv, needs_base(check).then_some(base_arg))?;
+        let (exit, output) = run(&tree, &argv, needs_base(kind, check).then_some(base_arg))?;
         let (passed, tests) = judge(kind, check, exit, &String::from_utf8_lossy(&output));
         eprintln!("{id}: passed={passed} exit={exit} tests={tests}");
         results.push(BaselineCheckResult {
@@ -209,24 +237,45 @@ pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
         (false, Some(m), Some(_), Some(k)) => Some((m, load_signing_key(Path::new(&k))?)),
         _ => return Err(format!("--mission, --signer and --key sign\n{USAGE}")),
     };
+    // A dry run reads the mission's gate when it can; signing needs the store.
+    let store = match (mission, dry_run) {
+        (Some(_), false) => Some(crate::config::open_store()?),
+        (Some(_), true) => crate::config::open_store().ok(),
+        (None, _) => None,
+    };
+    let mission_gate = || {
+        let row = store.as_ref()?.mission_by_id(mission?).ok()??;
+        Some(PathBuf::from(row["gate"].as_str()?)).filter(|gate| gate.is_dir())
+    };
+    let gate = match flag("--gate") {
+        Some(dir) => Some(std::fs::canonicalize(&dir).map_err(|e| format!("--gate {dir}: {e}"))?),
+        None => mission_gate(),
+    };
     let work = TempDirGuard::create("spawn-baseline")?;
     let tree = work.path.join("tree");
     export_tree(&repo, &commit, &tree)?;
+    let scenarios = gate.clone().unwrap_or_else(|| tree.join("rsi/scenarios"));
     let registry = std::fs::read(tree.join("docs/feature-map/registry.json")).map_err(err)?;
     let signer = spawn_core::coord::Text::new(signer.unwrap_or("dry-run".into()));
     let statement = Statement {
         commit: spawn_core::id::CommitId::new(commit.clone()).map_err(err)?,
         registry_digest: Sha256::of(&registry),
-        verifier_digest: verifier_digest(&tree)?,
+        verifier_digest: verifier_digest(&tree, &scenarios)?,
         signer: signer.map_err(err)?,
-        results: run_checks(&repo, &commit, &work.path, &select(&registry, &only)?)?,
+        results: run_checks(
+            &repo,
+            &commit,
+            &work.path,
+            gate.as_deref(),
+            &select(&registry, &only)?,
+        )?,
     };
     let code = i32::from(statement.results.iter().any(|r| !r.passed));
     let Some((mission, key)) = signing else {
         println!("{}", serde_json::to_string(&statement).map_err(err)?);
         return Ok(code);
     };
-    let store = crate::config::open_store()?;
+    let store = store.ok_or(USAGE)?;
     let row = store.feature_attestation_get(mission, &commit);
     let row = row.map_err(err)?.filter(|_| !only.is_empty());
     let statement = merge(&row.unwrap_or_default(), statement, &key.public_key().0)?;
