@@ -509,7 +509,7 @@ use crate::commit_now::{CommitNow, commit_now};
 use crate::config::{loop_interval, workspace_root};
 use crate::gate::{self, GateFailure, RoomFailure};
 use crate::{Flags, env_or, open_store};
-use crate::{main_merge, objectives, sources};
+use crate::{main_merge, objectives, objectives::frontier::MapReader, sources};
 
 mod host;
 mod inputs;
@@ -2572,7 +2572,7 @@ impl RunMode {
 /// `spawn integrate [--once]`: pass after pass, or one. `spawn integrate
 /// --drain`: ask the integrator running with the same root to drain
 /// ([`request_drain`]).
-pub(crate) fn integrate(rest: &[String]) -> Result<i32, String> {
+pub(crate) fn integrate(rest: &[String], read_map: MapReader) -> Result<i32, String> {
     let (mode, valued) = RunMode::parse(rest)?;
     let flags = Flags::parse(&valued).map_err(|error| format!("{error}\n{USAGE}"))?;
     let root = workspace_root(&flags)
@@ -2634,8 +2634,8 @@ pub(crate) fn integrate(rest: &[String]) -> Result<i32, String> {
         .with_cpu(cpu)
         .with_units(units)
         .with_lock(lock);
-    integrator.feature_sync =
-        crate::config::env_value("SPAWN_FEATURE_SYNC").as_deref() != Some("0");
+    let feature_sync = crate::config::env_value("SPAWN_FEATURE_SYNC").as_deref() != Some("0");
+    integrator.feature_sync = feature_sync.then_some(read_map);
     // Primary remote gate dispatch on spawn-node v1 (remote.rs), first: it
     // decides whether anything of a gate runs on this host at all.
     integrator = integrator.with_nodes_from_env();
@@ -3184,7 +3184,7 @@ struct Integrator {
     /// repeat before that record exists.
     silent_repeats: Arc<SilentRepeatTracker>,
     /// Each pass syncs the feature map unless `SPAWN_FEATURE_SYNC=0` (tests: off).
-    feature_sync: bool,
+    feature_sync: Option<MapReader>,
 }
 
 /// A drain: no gate, owner judging or base warm starts any more; the
@@ -3602,7 +3602,7 @@ impl Integrator {
             remote_reclaimed: std::cell::Cell::new(false),
             redispatch: RefCell::new(crate::remote_redispatch::RedispatchState::default()),
             silent_repeats: SilentRepeatTracker::new(),
-            feature_sync: false,
+            feature_sync: None,
         }
     }
 
@@ -4529,9 +4529,9 @@ impl Integrator {
         for line in sync_lines {
             println!("{line}");
         }
-        if self.feature_sync {
+        if let Some(read_map) = self.feature_sync {
             crate::feature_sync::sync(store);
-            crate::objectives::frontier::plan_due(store, None);
+            crate::objectives::frontier::plan_due(store, None, read_map);
         }
         self.poll_warm(store, steps.is_ok());
         Self::sweep_nodes(store);

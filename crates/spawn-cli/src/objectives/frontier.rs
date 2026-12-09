@@ -26,6 +26,10 @@ const GATE_CHECK: &str = "check-features.sh";
 
 type Answer = Result<Value, String>;
 
+/// The feature map read (`serve::feature_map::read_map`), injected by the
+/// entrypoint so mission dispatch does not depend on the HTTP API.
+pub(crate) type MapReader = fn(&PostgresStore, Option<i64>, usize) -> Answer;
+
 /// `source:mission:head`s settled (an empty frontier, or stuck): not read
 /// again until main moves, `read_map` being no per-pass read.
 static SETTLED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -43,7 +47,11 @@ struct Planned<'a> {
 /// Plan each due mission (`spawn integrate`, after the feature sync), and
 /// the errors it logged. A source planned this pass is busy for the rest:
 /// the board read is stale, a sibling's planner would collide on its leases.
-pub(crate) fn plan_due(store: &PostgresStore, cas: Option<&str>) -> Vec<String> {
+pub(crate) fn plan_due(
+    store: &PostgresStore,
+    cas: Option<&str>,
+    read_map: MapReader,
+) -> Vec<String> {
     let mut errors = Vec::new();
     let mut log = |error: String| {
         eprintln!("integrate: frontier planner: {error}");
@@ -65,7 +73,7 @@ pub(crate) fn plan_due(store: &PostgresStore, cas: Option<&str>) -> Vec<String> 
         let Ok(at) = ready(store, &missions, &blockers, mission) else {
             continue;
         };
-        match plan_stalled(store, &at, cas) {
+        match plan_stalled(store, &at, cas, read_map) {
             Ok(true) => _ = busy_sources.insert(source),
             Ok(false) => {}
             Err(error) => log(format!("mission {}: {error}", at.id)),
@@ -75,13 +83,18 @@ pub(crate) fn plan_due(store: &PostgresStore, cas: Option<&str>) -> Vec<String> 
 }
 
 /// `spawn project plan --mission N [--dry-run]`: a dry run writes nothing.
-pub(crate) fn plan_mission(store: &PostgresStore, id: i64, dry_run: bool) -> Answer {
+pub(crate) fn plan_mission(
+    store: &PostgresStore,
+    id: i64,
+    dry_run: bool,
+    read_map: MapReader,
+) -> Answer {
     let (missions, blockers) = board(store)?;
     let mission = missions.iter().find(|mission| mission["id"] == id);
     let mission = mission.ok_or("no such open mission")?;
     let at = ready(store, &missions, &blockers, mission)?;
     gate_missing(at.mission).map_or(Ok(()), Err)?;
-    let brief = snapshot(&at, &frontier(store, &at)?, &outcomes(store, id)?);
+    let brief = snapshot(&at, &frontier(store, &at, read_map)?, &outcomes(store, id)?);
     if dry_run {
         let (head, contract) = (&at.head, contract(&at));
         return Ok(json!({"mission": id, "head": head, "snapshot": brief, "contract": contract}));
@@ -145,6 +158,7 @@ fn plan_stalled(
     store: &PostgresStore,
     at: &Planned<'_>,
     cas: Option<&str>,
+    read_map: MapReader,
 ) -> Result<bool, String> {
     let (id, head) = (at.id, &at.head);
     let settled = format!("{}:{id}:{head}", str_of(&at.mission["sources"][0]));
@@ -152,7 +166,7 @@ fn plan_stalled(
     if seen.contains(&settled) || at.tasks.iter().any(|task| assignable(task, &at.landings)) {
         return Ok(false);
     }
-    let features = frontier(store, at)?;
+    let features = frontier(store, at, read_map)?;
     let (stalled, stuck) = (features.iter().any(open), stuck(at.mission));
     if !stalled || stuck {
         seen.insert(settled);
@@ -220,8 +234,12 @@ fn outcomes(store: &PostgresStore, id: i64) -> Result<Vec<Outcome>, String> {
 
 /// The domain's capabilities (by `parent` or `contains`, never through
 /// another domain), with the single truth `/api/features` derives.
-fn frontier(store: &PostgresStore, at: &Planned<'_>) -> Result<Vec<Value>, String> {
-    let map = crate::serve::feature_map::read_map(store, Some(at.id), 1)?;
+fn frontier(
+    store: &PostgresStore,
+    at: &Planned<'_>,
+    read_map: MapReader,
+) -> Result<Vec<Value>, String> {
+    let map = read_map(store, Some(at.id), 1)?;
     let nodes = map["missions"][0]["features"].as_array().cloned();
     let nodes = nodes.unwrap_or_default();
     let ours = |id: &&str| super::project::backlog_dir(id).is_ok_and(|dir| dir == at.backlog);
@@ -474,7 +492,12 @@ mod tests {
                 .find(|m| m["id"] == self.mission)
                 .expect("it");
             let planned = ready(&self.store, &missions, &blockers, mission)?;
-            plan_stalled(&self.store, &planned, Some(&self.cas))
+            plan_stalled(
+                &self.store,
+                &planned,
+                Some(&self.cas),
+                crate::serve::feature_map::read_map,
+            )
         }
 
         fn tasks(&self) -> Vec<Value> {
@@ -575,7 +598,13 @@ mod tests {
         fix.pass().expect("alerted again");
         assert_eq!(fix.alerts(), 1);
         assert!(fix.tasks().is_empty());
-        let error = plan_mission(&fix.store, fix.mission, true).expect_err("no check");
+        let error = plan_mission(
+            &fix.store,
+            fix.mission,
+            true,
+            crate::serve::feature_map::read_map,
+        )
+        .expect_err("no check");
         assert!(error.contains("check-features.sh"), "{error}");
     }
 
@@ -638,7 +667,11 @@ mod tests {
                 None,
             )
             .expect("live map");
-        let errors = plan_due(&fix.store, Some(&fix.cas));
+        let errors = plan_due(
+            &fix.store,
+            Some(&fix.cas),
+            crate::serve::feature_map::read_map,
+        );
         assert!(errors.is_empty(), "{errors:?}");
         let (missions, _) = fix.missions();
         let planned = missions.iter().flat_map(super::tasks);

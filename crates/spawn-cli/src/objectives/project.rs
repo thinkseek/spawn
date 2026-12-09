@@ -87,7 +87,10 @@ pub(crate) struct DomainPlan {
 }
 
 /// `spawn project <verb> ...`.
-pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
+pub(crate) fn command(
+    rest: &[String],
+    read_map: super::frontier::MapReader,
+) -> Result<i32, String> {
     let Some((verb, tail)) = rest.split_first() else {
         return Err(USAGE.to_string());
     };
@@ -95,7 +98,8 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         let flags = crate::Flags::parse_with_switches(tail, &["dry-run"])?;
         let mission = flags.get("mission").and_then(|text| text.parse().ok());
         let (store, dry_run) = (crate::open_store()?, flags.switch("dry-run"));
-        let answer = super::frontier::plan_mission(&store, mission.ok_or(USAGE)?, dry_run)?;
+        let answer =
+            super::frontier::plan_mission(&store, mission.ok_or(USAGE)?, dry_run, read_map)?;
         println!("{answer:#}");
         return Ok(0);
     }
@@ -1026,7 +1030,13 @@ mod tests {
         let mission = report["domains"][0]["mission"]
             .as_i64()
             .expect("the core mission");
-        let dry = super::super::frontier::plan_mission(&store, mission, true).expect("dry run");
+        let dry = super::super::frontier::plan_mission(
+            &store,
+            mission,
+            true,
+            crate::serve::feature_map::read_map,
+        )
+        .expect("dry run");
         assert_eq!(dry["mission"], mission, "{dry:#}");
         assert_eq!(dry["head"].as_str().map(str::len), Some(40), "{dry:#}");
         let brief = dry["snapshot"].as_str().expect("a snapshot");
