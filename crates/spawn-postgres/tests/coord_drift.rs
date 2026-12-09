@@ -16,6 +16,8 @@
 //! - its keys (`drift-<task>-main-<to>`, `drift-<task>-sib-<event>`) make
 //!   the same drift one record, on another connection too (a restart);
 //! - pending drifts answer to a merge of main and to a new revision;
+//! - a drift target's head is its session's latest checkpoint since the
+//!   task was assigned, never a resident's earlier task's;
 //! - the replay resumed from a checkpoint and its tail equals the full
 //!   replay, and a missing or damaged checkpoint, or one whose cursor
 //!   record the log no longer holds (restored or recreated), falls back to
@@ -708,6 +710,60 @@ fn drift_targets_handoffs_and_holders_read_back() {
         .expect("read");
     assert_eq!(handoffs, std::slice::from_ref(&packet));
     assert_eq!(totals.facts, packet.facts.len());
+}
+
+/// A resident's session outlives its tasks: a checkpoint its earlier task
+/// made is none of its next task's, so that task has no head (and no
+/// spurious lease extension from the earlier task's changes) until it
+/// checkpoints itself.
+#[test]
+fn a_residents_earlier_task_checkpoint_is_not_its_next_tasks_head() {
+    let (store, schema) = store("drift_resident_head");
+    let m = mission(&store, SOURCE);
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let first = store
+        .task_assign(m, "resident", "core", "first", "default")
+        .expect("a task");
+    store
+        .task_contract(&contract(
+            first,
+            m,
+            SOURCE,
+            1,
+            &[lease("src/a/", Exclusive)],
+        ))
+        .expect("contracted");
+    checkpoint(
+        &store,
+        &ids(&schema, first),
+        'a',
+        CheckpointReason::TurnStopped,
+    );
+    store.task_cancel(first).expect("cancelled");
+    let next = store
+        .task_assign(m, "resident", "core", "next", "default")
+        .expect("a task");
+    assert_eq!(ids(&schema, first), ids(&schema, next), "one session");
+    store
+        .task_contract(&contract(next, m, SOURCE, 1, &[lease("src/b/", Exclusive)]))
+        .expect("contracted");
+    let targets = store.drift_targets(Some(SOURCE), None).expect("read");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].task, next);
+    assert_eq!(
+        (targets[0].head.as_deref(), targets[0].head_event),
+        (None, None)
+    );
+    let own = checkpoint(
+        &store,
+        &ids(&schema, next),
+        'b',
+        CheckpointReason::TurnStopped,
+    );
+    let targets = store.drift_targets(Some(SOURCE), None).expect("read");
+    assert_eq!(targets[0].head.as_deref(), Some(commit('b').as_str()));
+    assert_eq!(targets[0].head_event, Some(own));
 }
 
 /// A cache in memory, as the CLI's is in the context store.

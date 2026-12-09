@@ -6711,16 +6711,28 @@ fn an_owner_gate_is_told_it_is_the_owners_and_a_validator_defect_is_named() {
     let _ = std::fs::remove_dir_all(&marks);
 }
 
-/// A gated owner's push whose candidate has no scenarios directory
-/// where the mission's is cannot be judged by it: refused, verdict
-/// `no_scenarios`, the owner's to fix; nothing moves.
+/// A gated owner's push whose candidate drops the scenarios directory
+/// main holds where the mission's is cannot be judged by it: refused,
+/// verdict `no_scenarios`, the owner's to fix; nothing moves.
 #[test]
 fn a_gated_owner_push_without_the_scenarios_directory_is_refused() {
     let (base, source, scenarios, integrator) = world("owner-no-scenarios", "exit 0\n");
     let db = Db::new("owner_no_scenarios");
-    let m0 = source_main(&source);
     db.gated_mission(&source, &scenarios);
-    let commit = owner_commit_files(&base, &source, &[("E.md", "e\n")], "owner: e");
+    let clone = base.join("drops");
+    let clone_path = clone.to_string_lossy().to_string();
+    git(&["clone", "-q", &source, &clone_path]).expect("clone");
+    std::fs::create_dir_all(clone.join("scenarios")).expect("scenarios");
+    std::fs::write(clone.join("scenarios/protected"), "").expect("write");
+    super::tests::commit_in(&clone_path, "main holds the scenarios");
+    git(&["-C", &clone_path, "push", "-q", "origin", "main"]).expect("push main");
+    let m0 = source_main(&source);
+    git(&["-C", &clone_path, "rm", "-r", "-q", "scenarios"]).expect("drop them");
+    super::tests::commit_in(&clone_path, "owner: e");
+    let commit = git(&["-C", &clone_path, "rev-parse", "HEAD"]).expect("the commit");
+    let reference = super::owner::owner_ref(&commit);
+    let refspec = format!("{commit}:{reference}");
+    git(&["-C", &clone_path, "push", "-q", "origin", &refspec]).expect("owner ref");
     let request = gated_request(&db, &source, &commit, "e");
     integrator.pass_on(&db.store).expect("a pass");
     integrator.settle();
@@ -6729,6 +6741,36 @@ fn a_gated_owner_push_without_the_scenarios_directory_is_refused() {
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0]["request"], json!(request));
     assert_eq!(refused[0]["verdict"], "no_scenarios");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A mission whose gate is an external controller's (an existing
+/// directory neither main nor the candidate holds, langlogic's shape)
+/// judges a gated owner's push by that directory, as it judges a task:
+/// accepted, main moves; never `no_scenarios`.
+#[test]
+fn a_gated_owner_push_is_judged_by_an_external_controllers_gate() {
+    let (base, source, scenarios, integrator) = world("owner-external-gate", "");
+    let args = base.join("args");
+    let gate = format!(
+        "echo \"$@\" >'{args}'\nprintf '%s\\n' '{{\"verdict\":\"accepted\"}}' >\"$SPAWN_GATE_VERDICT\"\n",
+        args = args.display()
+    );
+    std::fs::write(base.join("gate.sh"), gate).expect("gate");
+    let db = Db::new("owner_external_gate");
+    db.gated_mission(&source, &scenarios);
+    let commit = owner_commit_files(&base, &source, &[("E.md", "e\n")], "owner: e");
+    gated_request(&db, &source, &commit, "e");
+    integrator.pass_on(&db.store).expect("a pass");
+    integrator.settle();
+    assert_eq!(
+        control_records(&db, "source.push_refused"),
+        Vec::<Value>::new()
+    );
+    assert_eq!(source_main(&source), commit);
+    let seen = std::fs::read_to_string(&args).expect("the gate ran");
+    let external = super::pinned(&scenarios).display().to_string();
+    assert!(seen.contains(&external), "{seen}");
     let _ = std::fs::remove_dir_all(&base);
 }
 

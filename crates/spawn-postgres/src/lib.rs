@@ -850,18 +850,9 @@ impl PostgresStore {
     }
 
     /// The schema's transaction ([`Self::migrate_once`]) on `client`, again
-    /// after a lost catalog race, boundedly.
+    /// after a lost catalog race, boundedly ([`retry_lost_race`]).
     fn migrate_schema(&self, client: &mut Client) -> Result<(), StoreError> {
-        let mut attempt: u32 = 0;
-        loop {
-            match self.migrate_once(client) {
-                Err(error) if attempt < MIGRATE_ATTEMPTS && concurrent_catalog_update(&error) => {
-                    attempt += 1;
-                    std::thread::sleep(retry_pause(attempt));
-                }
-                result => return result.map_err(|error| backend(&error)),
-            }
-        }
+        retry_lost_race(|| self.migrate_once(client)).map_err(|error| backend(&error))
     }
 
     /// One migration, in one transaction: the schema takes the append lock
@@ -1311,6 +1302,26 @@ fn concurrent_catalog_update(error: &postgres::Error) -> bool {
         // catalog's unique index.
         || (*code == SqlState::UNIQUE_VIOLATION
             && database.constraint().is_some_and(|name| name.starts_with("pg_")))
+}
+
+/// `run`, again after a lost race on the catalogs ([`concurrent_catalog_update`],
+/// a deadlock with concurrent DDL or appends among them), at most
+/// [`MIGRATE_ATTEMPTS`] more times: the schema's transaction, and each index
+/// a migration builds concurrently after it (a build cut short leaves an
+/// invalid index, which the next attempt drops and builds again).
+fn retry_lost_race<T>(
+    mut run: impl FnMut() -> Result<T, postgres::Error>,
+) -> Result<T, postgres::Error> {
+    let mut attempt: u32 = 0;
+    loop {
+        match run() {
+            Err(error) if attempt < MIGRATE_ATTEMPTS && concurrent_catalog_update(&error) => {
+                attempt += 1;
+                std::thread::sleep(retry_pause(attempt));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// A pause that grows with the attempt and differs between processes, so
@@ -2076,6 +2087,47 @@ mod tests {
             store.query(READ, &[]).expect("read in its schema")[0].len(),
             2
         );
+    }
+
+    /// A deadlock (40P01) or another lost catalog race runs again, boundedly;
+    /// any other error is the answer at once. Needs
+    /// `SPAWN_TEST_DATABASE_URL`, like the integration tests.
+    #[test]
+    fn a_deadlock_runs_again_and_another_error_does_not() {
+        let schema = crate::testing::TestSchema::new("lost_race");
+        let mut client = admin_in(&schema);
+        let raise = |client: &mut postgres::Client, code: &str| {
+            client.batch_execute(&format!(
+                "do $$ begin raise exception 'raised' using errcode = '{code}'; end $$"
+            ))
+        };
+        let mut calls = 0;
+        let ran = super::retry_lost_race(|| {
+            calls += 1;
+            if calls < 3 {
+                raise(&mut client, "40P01").map(|()| 0)
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(ran.expect("run again past two deadlocks"), 3);
+        let mut calls = 0;
+        let deadlocks = super::retry_lost_race(|| {
+            calls += 1;
+            raise(&mut client, "40P01")
+        });
+        assert!(deadlocks.is_err());
+        assert_eq!(calls, super::MIGRATE_ATTEMPTS + 1, "bounded");
+        let mut calls = 0;
+        let broken = super::retry_lost_race(|| {
+            calls += 1;
+            raise(&mut client, "42P01")
+        });
+        assert_eq!(
+            broken.expect_err("refused").code(),
+            Some(&postgres::error::SqlState::UNDEFINED_TABLE)
+        );
+        assert_eq!(calls, 1, "never run again");
     }
 
     /// An owner connection in `schema`, beside the stores a case runs.

@@ -368,7 +368,8 @@ impl PostgresStore {
                 INDEX_LOCK_WAIT.as_secs()
             )));
         }
-        let built = build_index(client, &schema, name, spec).map_err(|error| backend(&error));
+        let built = crate::retry_lost_race(|| build_index(client, &schema, name, spec))
+            .map_err(|error| backend(&error));
         let released = client
             .query_one(
                 "select pg_advisory_unlock($1, hashtext($2))",

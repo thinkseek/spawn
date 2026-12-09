@@ -86,6 +86,8 @@ fn apply_mission(mission: &mut Mission, record: &Value) {
 /// The fold's counter changes of a gating of a task of `objective`.
 fn apply_gating(mission: &mut Mission, record: &Value, objective: Option<i64>) {
     match record["verdict"].as_str().unwrap_or_default() {
+        // A recurring metric's non-improvement: no count, as the store folds it.
+        "rejected" if record["metric_only"] == json!(true) => {}
         "rejected" => {
             // The run's objective: the first rejection's task's, kept while
             // every later one is a task of the same objective.

@@ -235,13 +235,6 @@ fn the_landing_hook_writes_the_rows_the_indexer_writes_and_a_failed_hook_leaves_
     assert_eq!(index_now(&failed_store, &git_dir).imports, 1);
     let (landing, _) = land(&mut work, &a2);
 
-    // Not indexed history: the hook leaves it all to the indexer.
-    let fresh = TestSchema::new("prov_land_fresh");
-    assert_eq!(
-        record_land(&fresh.store(), Path::new(&git_dir), SOURCE, &landing),
-        Ok(Landed::NotIndexed)
-    );
-
     let recorded = record_land(&hooked_store, Path::new(&git_dir), SOURCE, &landing);
     let Ok(Landed::Recorded(summary)) = recorded else {
         panic!("the hook records: {recorded:?}");
@@ -254,6 +247,20 @@ fn the_landing_hook_writes_the_rows_the_indexer_writes_and_a_failed_hook_leaves_
     let after_hook = canonical(&mut hooked_client);
     assert_eq!(index_now(&hooked_store, &git_dir).recorded(), 0);
     assert_eq!(canonical(&mut hooked_client), after_hook);
+
+    // A domain never indexed (a new source's first landing): the hook
+    // indexes main whole, the same rows, and leaves the indexer nothing.
+    let fresh = TestSchema::new("prov_land_fresh");
+    let fresh_store = fresh.store();
+    let mut fresh_client = owner(&fresh);
+    facts(&mut fresh_client);
+    let first = record_land(&fresh_store, Path::new(&git_dir), SOURCE, &landing);
+    let Ok(Landed::Recorded(summary)) = first else {
+        panic!("the first landing indexes main: {first:?}");
+    };
+    assert_eq!((summary.imports, summary.edits, summary.lands), (1, 2, 1));
+    assert_eq!(index_now(&fresh_store, &git_dir).recorded(), 0);
+    assert_eq!(canonical(&mut fresh_client), after_hook);
 
     super::HOOK_UNREACHABLE.with(|down| down.set(true));
     let refused = record_land(&failed_store, Path::new(&git_dir), SOURCE, &landing);

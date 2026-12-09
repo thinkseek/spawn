@@ -1107,6 +1107,70 @@ fn a_no_room_with_its_check_measure_and_threshold_folds_as_before() {
     fold_stable(&mut client, "the tables are the fold of the log");
 }
 
+/// A recurring objective's measured non-improvement (`metric_only`, the
+/// integrator's word on a rejection whose only failure is its own metric
+/// scenario) sends the task back as any rejection does but moves neither
+/// `gate_rejections` nor its run: three in a row neither yield nor halt.
+/// A real rejection after them counts from where the run was.
+#[test]
+fn a_metric_only_rejection_counts_toward_no_halt() {
+    let (store, schema) = store("control_metric_only");
+    let mission = add_mission(&store, "Improve", &["/tmp/source.git"]);
+    let objectives = json!({"backlog": "/controller/rsi/backlog", "resident": "rsi"});
+    configure(
+        &store,
+        mission,
+        Some("/controller/rsi/scenarios"),
+        "gate",
+        None,
+        Some(&objectives),
+    );
+    store
+        .resident_propose("rsi", "Pursues objectives")
+        .expect("propose");
+    store.resident_approve("rsi").expect("approve");
+    let task = store
+        .objective_assign(mission, 7, None, "Objective 7: raise modern_share")
+        .expect("assign");
+    let mut client = admin(&schema);
+    let gated = |revision: i64, metric_only: bool| {
+        store.task_delivered(task, revision + 1).expect("delivered");
+        assert!(store.task_reported(task, "done").expect("reported"));
+        let mut record = json!({
+            "type": "task.gated", "id": task, "revision": revision, "verdict": "rejected",
+            "base": "m1", "scenarios": 3, "candidate": "c",
+            "reason": "scenario fails on the candidate", "log": "METRIC modern_share x=0.41",
+            "note": "no improvement"});
+        if metric_only {
+            record["metric_only"] = json!(true);
+        }
+        store.integrator_record(&record).expect("rejected");
+    };
+    for revision in 0..3 {
+        gated(revision, true);
+        let after = tables(&mut client);
+        assert_eq!(after["tasks"][0]["state"], "revise", "{after}");
+        assert_eq!(after["tasks"][0]["revisions"], revision + 1, "{after}");
+        assert_eq!(gate_counters(&mut client, mission), (0, 0), "{after}");
+        assert!(after["missions"][0]["gate_rejection_objective"].is_null());
+    }
+    gated(3, false);
+    assert_eq!(gate_counters(&mut client, mission), (0, 1));
+    let after = tables(&mut client);
+    assert_eq!(after["missions"][0]["gate_rejection_objective"], 7);
+    gated(4, true);
+    assert_eq!(
+        gate_counters(&mut client, mission),
+        (0, 1),
+        "the run is kept"
+    );
+    assert_eq!(
+        tables(&mut client)["missions"][0]["gate_rejection_objective"],
+        7
+    );
+    fold_stable(&mut client, "a metric_only rejection folds the same again");
+}
+
 /// Objective 16: `incompatible` (the head passes the gate alone and fails
 /// only merged with main) sends the task back like `conflict`: `revise`, one
 /// more revision, the note kept, `gate_rejections` where it was and

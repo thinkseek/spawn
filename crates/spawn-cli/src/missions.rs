@@ -30,15 +30,16 @@ pub(crate) const USAGE: &str = "usage:
       the database merges them under its lock, checks the result and records it whole.
       A setting is cleared only by its own switch, which takes no value: --no-gate,
       --no-budget (every field), --no-minutes, --no-tool-calls, --no-daily-usd, --no-objectives,
-      --no-workers (back to the default 1), --no-features, --no-model; a switch and a value for the
-      same setting are refused. Prints {mission, before, after}; with nothing given it
+      --no-workers (back to the default 1), --no-features, --no-model, --no-placement; a switch
+      and a value for the same setting are refused. Prints {mission, before, after}; with nothing given it
       changes nothing.
       Clearing the gate, or moving accept away from gate, waits while a task is landing.
       settings: --gate <scenarios dir> [--accept review|gate] [--minutes N] [--tool-calls N]
                 [--daily-usd <US dollars above 0>]
-                [--backlog <dir> --resident <name> [--workers N] [--features <file>] [--model default|cheap]]
+                [--backlog <dir> --resident <name> [--workers N] [--features <file>] [--model default|cheap]
+                 [--placement local|remote]]
                 (with add, all of them at once, and --backlog, --resident, --workers,
-                --features and --model need --gate: an objective lands only through a gate;
+                --features, --model and --placement need --gate: an objective lands only through a gate;
                 with configure, any of them alone, and --backlog with --resident for a
                 mission without objectives)
                 (--features: the mission's feature map, a JSON file of capabilities and
@@ -47,6 +48,8 @@ pub(crate) const USAGE: &str = "usage:
                 resident takes one, per-task workers the rest)
                 (--model: explicit model profile override for an objective mission's
                 assignments, bypassing the grading catalog)
+                (--placement: where the mission's resident and objective workers run: local, a
+                terminal on this host, or remote, dispatched to nodes; default local)
                 (--daily-usd: what the mission's model calls may cost in a UTC day; the
                 loop raises one cost_budget alert the day it is reached)
   spawn mission objectives [--mission N]
@@ -1681,6 +1684,7 @@ impl Settings {
                     .ok_or_else(|| format!("--model is default or cheap, not {text}\n{USAGE}"))
             })
             .transpose()?;
+        let placement = placement_flag(flags)?;
         let gate = directory(flags, "gate")?;
         let objectives = match (directory(flags, "backlog")?, flags.get("resident")) {
             (Some(backlog), Some(resident)) => {
@@ -1706,12 +1710,23 @@ impl Settings {
                 if let (Some(model), Some(map)) = (model, objectives.as_object_mut()) {
                     map.insert("model".to_string(), json!(model.as_str()));
                 }
+                if let (Some(placement), Some(map)) = (placement, objectives.as_object_mut()) {
+                    map.insert("placement".to_string(), json!(placement));
+                }
                 Some(objectives)
             }
-            (None, None) if workers.is_none() && features.is_none() && model.is_none() => None,
+            (None, None)
+                if workers.is_none()
+                    && features.is_none()
+                    && model.is_none()
+                    && placement.is_none() =>
+            {
+                None
+            }
             (None, None) => {
                 return Err(format!(
-                    "--workers, --features and --model go with --backlog and --resident\n{USAGE}"
+                    "--workers, --features, --model and --placement go with --backlog and \
+                     --resident\n{USAGE}"
                 ));
             }
             _ => return Err(format!("--backlog and --resident go together\n{USAGE}")),
@@ -1727,6 +1742,7 @@ impl Settings {
             "workers",
             "features",
             "model",
+            "placement",
         ]
         .iter()
         .any(|name| flags.get(name).is_some());
@@ -1772,6 +1788,16 @@ fn dollars(flags: &Flags) -> Result<Option<f64>, String> {
     }
 }
 
+/// `--placement`: `local` or `remote`, where an objective mission's workers run.
+fn placement_flag(flags: &Flags) -> Result<Option<String>, String> {
+    match flags.get("placement") {
+        Some(text) if text != "local" && text != "remote" => Err(format!(
+            "--placement is local or remote, not {text}\n{USAGE}"
+        )),
+        given => Ok(given),
+    }
+}
+
 /// A mission's feature map: an absolute path to a JSON file, resolved
 /// against the working directory and checked now, so a typo or an invalid
 /// map is refused when it is configured rather than silently ignored by the
@@ -1792,7 +1818,7 @@ fn features_file(flags: &Flags, name: &str, mission_id: i64) -> Result<Option<St
 
 /// `configure`'s clearing switches (they take no value), and the setting
 /// (and key in it) each clears.
-const CLEARING: [(&str, &str, Option<&str>); 9] = [
+const CLEARING: [(&str, &str, Option<&str>); 10] = [
     ("no-gate", "gate", None),
     ("no-budget", "budget", None),
     ("no-minutes", "budget", Some("minutes")),
@@ -1802,6 +1828,7 @@ const CLEARING: [(&str, &str, Option<&str>); 9] = [
     ("no-workers", "objectives", Some("workers")),
     ("no-features", "objectives", Some("features")),
     ("no-model", "objectives", Some("model")),
+    ("no-placement", "objectives", Some("placement")),
 ];
 
 /// The change `spawn mission configure` asks for (objective 027): only the
@@ -1811,7 +1838,7 @@ const CLEARING: [(&str, &str, Option<&str>); 9] = [
 /// cleared, or a flag configure does not know, is refused. No flag at all is
 /// an empty change, which changes and records nothing.
 fn change(flags: &Flags) -> Result<Value, String> {
-    const KNOWN: [&str; 11] = [
+    const KNOWN: [&str; 12] = [
         "id",
         "gate",
         "accept",
@@ -1823,6 +1850,7 @@ fn change(flags: &Flags) -> Result<Value, String> {
         "workers",
         "features",
         "model",
+        "placement",
     ];
     if let Some(unknown) = flags.names().find(|name| !KNOWN.contains(name)) {
         return Err(format!(
@@ -1889,6 +1917,9 @@ fn change(flags: &Flags) -> Result<Value, String> {
             .ok_or_else(|| format!("--model is default or cheap, not {text}\n{USAGE}"))?;
         part("objectives", Some("model"), json!(parsed.as_str()));
     }
+    if let Some(placement) = placement_flag(flags)? {
+        part("objectives", Some("placement"), json!(placement));
+    }
     apply_clearing_switches(flags, &mut part)?;
     Ok(Value::Object(change))
 }
@@ -1908,6 +1939,7 @@ fn apply_clearing_switches(
         ("workers", "objectives", Some("workers")),
         ("features", "objectives", Some("features")),
         ("model", "objectives", Some("model")),
+        ("placement", "objectives", Some("placement")),
     ];
     for (switch, setting, key) in CLEARING {
         if !flags.switch(switch) {
@@ -4574,6 +4606,29 @@ mod tests {
     }
 
     #[test]
+    fn configure_sets_and_clears_a_placement() {
+        assert_eq!(
+            configure(&["--id", "4", "--placement", "remote"]),
+            Ok(json!({"objectives": {"placement": "remote"}}))
+        );
+        assert_eq!(
+            configure(&["--id", "4", "--no-placement"]),
+            Ok(json!({"objectives": {"placement": null}}))
+        );
+        let refused = configure(&["--id", "4", "--placement", "cloud"]).expect_err("cloud");
+        assert!(
+            refused.contains("--placement is local or remote"),
+            "{refused}"
+        );
+        let refused =
+            configure(&["--id", "4", "--placement", "local", "--no-placement"]).expect_err("both");
+        assert!(
+            refused.contains("--no-placement and --placement"),
+            "{refused}"
+        );
+    }
+
+    #[test]
     fn configure_sets_and_clears_a_daily_budget_in_dollars() {
         assert_eq!(
             configure(&["--id", "4", "--daily-usd", "0.50"]),
@@ -4735,6 +4790,8 @@ mod tests {
             "2",
             "--features",
             &path,
+            "--placement",
+            "remote",
         ])
         .expect("all of them with a gate");
         assert!(settings.given);
@@ -4743,6 +4800,9 @@ mod tests {
         assert_eq!(objectives["resident"], "rsi");
         assert_eq!(objectives["workers"], 2);
         assert_eq!(objectives["features"], path);
+        assert_eq!(objectives["placement"], "remote");
+        let alone = settings_of(&["--placement", "remote"]).expect_err("no backlog");
+        assert!(alone.contains("--placement go with --backlog"), "{alone}");
         // No setting at all means no configure record.
         let bare = settings_of(&[]).expect("a bare add");
         assert!(!bare.given);

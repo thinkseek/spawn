@@ -70,7 +70,9 @@ pub struct PendingDrift {
 }
 
 /// The open contracted tasks on `$1` (on every source for null) but `$2`,
-/// each with its latest contract and its session's latest checkpoint.
+/// each with its latest contract and its session's latest checkpoint made
+/// since the task was assigned: a resident's session outlives its tasks,
+/// and an earlier task's checkpoint is none of this one's.
 const DRIFT_TARGETS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
          'task', k.id, 'mission', k.mission_id, 'session_id', k.session_id,
@@ -84,6 +86,11 @@ select coalesce(jsonb_agg(jsonb_build_object(
   left join lateral (select e.id, e.kind -> 'detail' -> 'artifact' ->> 'commit' as commit
                        from spawn_events e
                       where e.session_id = k.session_id and e.event_name = 'artifact.committed'
+                        and e.id > coalesce((select min(a.id) from spawn_events a
+                              where a.session_id = 'session_control'
+                                and a.event_name = 'control.recorded'
+                                and a.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+                                and a.kind -> 'detail' -> 'record' ->> 'type' = 'task.assigned'), 0)
                       order by e.id desc limit 1) h on true
  where ($1::text is null or c.source = $1) and k.id is distinct from $2::bigint
    and spawn_coord_task_open(k.id)";

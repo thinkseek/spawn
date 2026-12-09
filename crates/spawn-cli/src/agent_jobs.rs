@@ -129,13 +129,19 @@ pub(crate) const HANDOFF_FOOTER: &str = "Your task's contract is `.spawn/context
      `.spawn/context/records/`, your earlier sealed handoffs in `.spawn/context/memory.json` when \
      present. When the work is done, commit it in this workspace, then write `.spawn/handoff.json` \
      once: JSON {\"contract\": \"<that sha256>\", \"outcome\": {\"type\": \"done\"} (or \
-     {\"type\": \"blocked\", \"on\": [...]} / {\"type\": \"failed\", \"failure\": ...}), \
-     \"summary\": \"...\", \"facts\": [{\"claim\": \"...\", \"evidence\": {\"type\": \"blob\", \
-     \"path\": \"<file>\"} | {\"type\": \"test\", \"name\": \"...\", \"passed\": true} | \
-     {\"type\": \"check\", \"name\": \"...\", \"passed\": true}}], \"artifacts\": [\"<file>\"], \
-     \"open\": []}, and commit it too (`git add -f .spawn/handoff.json`): Spawn seals it from that \
-     commit before any gate. Delete any temporary or scratch files you created before committing. \
-     Never commit `.spawn/context/`.";
+     {\"type\": \"blocked\", \"on\": [<blocker>, ...]} / {\"type\": \"failed\", \"failure\": \
+     {\"type\": \"infeasible\", \"why\": \"...\"}}), \"summary\": \"...\", \"facts\": \
+     [{\"claim\": \"...\", \"evidence\": {\"type\": \"blob\", \"path\": \"<file>\"} | \
+     {\"type\": \"test\", \"name\": \"...\", \"passed\": true} | {\"type\": \"check\", \"name\": \
+     \"...\", \"passed\": true}}], \"artifacts\": [\"<file>\"], \"open\": [<blocker>, ...]}, and \
+     commit it too (`git add -f .spawn/handoff.json`): Spawn seals it from that commit before any \
+     gate, and refuses it unless: \"contract\" is the exact `digests[\"contract.json\"]` string of \
+     the manifest, `sha256:` prefix included (\"sha256:<64 hex>\"); \"summary\" is at most 2048 \
+     UTF-8 bytes; each \"claim\" at most 300 UTF-8 bytes; and every <blocker> is a tagged object, \
+     never a string: {\"type\": \"decision\", \"question\": \"...\"} / {\"type\": \
+     \"environment\", \"what\": \"...\"} / {\"type\": \"dependency\", \"task\": <id>} / \
+     {\"type\": \"lease\", \"paths\": [\"<path>\"]} (\"open\": [] when done). Delete any \
+     temporary or scratch files you created before committing. Never commit `.spawn/context/`.";
 
 /// What a remote agent's prompt adds when its context carries its
 /// resident's memory and no contract.
