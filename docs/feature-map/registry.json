@@ -5119,7 +5119,7 @@
       "verification": {
         "check": {
           "kind": "scenario",
-          "name": "nightly/066"
+          "name": "nightly/211"
         },
         "invariants": [
           "leases_respected"
