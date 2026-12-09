@@ -2677,6 +2677,14 @@ begin
 end
 $$;
 
+-- Where an ephemeral task runs when its assigner said (`task.assigned`
+-- `placement`, `spawn task assign --placement`): it wins over its mission's
+-- `objectives.placement`, and both dispatchers read the same
+-- `coalesce(k.placement, m.objectives ->> 'placement', 'local')`. Set once
+-- by the fold, never moved: the local and remote dispatchers never disagree.
+alter table mission_tasks add column if not exists placement text
+    check (placement in ('local', 'remote'));
+
 -- Agent grading: a grade or difficulty's rank from its wire name (`l1` to
 -- `l3`), or from a bare rank (`1` to `3`) as a record might hold it; null
 -- for anything else.
@@ -3318,6 +3326,9 @@ create table if not exists spawn_cost_messages (
 create index if not exists spawn_cost_messages_time on spawn_cost_messages (at_ms);
 create index if not exists spawn_cost_messages_mission on spawn_cost_messages (mission_id, at_ms);
 create index if not exists spawn_cost_messages_event on spawn_cost_messages (event_at_ms);
+-- A task's latest call (`spawn_task_models`), read per task on the board.
+create index if not exists spawn_cost_messages_task on spawn_cost_messages (task_id, at_ms)
+    where task_id is not null;
 
 -- One message's cost at `p_rates` (`{input, output, cache_write, cache_read}`,
 -- US dollars per million tokens): each count times its rate over a million,
@@ -4354,7 +4365,7 @@ begin
                                    created_by, objective, scenario, model, reissue_of,
                                    continues, reassign_of, pinned, difficulty, preset_id,
                                    first_preset_id, quality_rejections, engine, model_label,
-                                   created_at_ms, updated_at_ms)
+                                   placement, created_at_ms, updated_at_ms)
         values (v_id, (p_record ->> 'mission_id')::bigint, p_record ->> 'kind',
                 p_record ->> 'agent_id', p_record ->> 'session_id', p_record ->> 'brief',
                 p_record ->> 'created_by', (p_record ->> 'objective')::integer,
@@ -4373,6 +4384,7 @@ begin
                 coalesce((p_record ->> 'quality_rejections')::integer, 0),
                 p_record ->> 'engine',
                 p_record ->> 'model_label',
+                p_record ->> 'placement',
                 p_at, p_at);
         update mission_missions set state = 'active', updated_at_ms = p_at
          where id = (p_record ->> 'mission_id')::bigint and state = 'open';
@@ -5603,6 +5615,8 @@ drop function if exists spawn_task_assign(bigint, text, text, text, text, boolea
                                           integer, text);
 drop function if exists spawn_task_assign(bigint, text, text, text, text, boolean, boolean,
                                           integer, text, jsonb);
+drop function if exists spawn_task_assign(bigint, text, text, text, text, boolean, boolean,
+                                          integer, text, jsonb, text, text);
 -- `p_pin` (objective 239, `--pin`): the task stays with its worker, never
 -- stolen; the record names `pinned` true, and nothing otherwise.
 -- Agent grading (docs/agent-grading.md): `p_difficulty` (1 to 3, `l1` to
@@ -5619,7 +5633,10 @@ drop function if exists spawn_task_assign(bigint, text, text, text, text, boolea
 -- unflagged assignment, recorded as `classification` so the record says
 -- why it was routed where it was; and a named preset's
 -- `execution_profile`, recorded when it has one. Without either the
--- record is as before.
+-- record is as before. `p_placement` (`--placement local|remote`, the owner
+-- or the supervisor): where an ephemeral task runs, over its mission's
+-- `objectives.placement`; `remote` needs a mission with a source (a node
+-- starts from its main). Recorded as `placement` only when given.
 create or replace function spawn_task_assign(p_mission bigint, p_kind text, p_worker text,
                                              p_brief text, p_model text default 'default',
                                              p_again boolean default false,
@@ -5628,7 +5645,8 @@ create or replace function spawn_task_assign(p_mission bigint, p_kind text, p_wo
                                              p_preset text default null,
                                              p_classification jsonb default null,
                                              p_engine text default null,
-                                             p_model_label text default null)
+                                             p_model_label text default null,
+                                             p_placement text default null)
 returns bigint language plpgsql security definer as $$
 declare
     v_caller text := spawn_mission_caller();
@@ -5672,6 +5690,17 @@ begin
     end if;
     if p_model_label is not null and p_engine = 'claude' then
         raise exception 'claude takes no direct --model-label (%)', p_model_label;
+    end if;
+    if p_placement is not null and p_placement not in ('local', 'remote') then
+        raise exception 'a task''s placement is local or remote, not %', p_placement;
+    end if;
+    if p_placement is not null and p_kind is distinct from 'ephemeral' then
+        raise exception 'a resident runs where its mission places it: --placement is for an ephemeral task';
+    end if;
+    if p_placement = 'remote'
+       and (select m.sources ->> 0 from mission_missions m where m.id = p_mission) is null then
+        raise exception 'mission % has no source: a remote task starts from its source''s main',
+            p_mission;
     end if;
     if p_preset is not null then
         select * into v_preset from grading_presets where preset_id = p_preset;
@@ -5752,7 +5781,9 @@ begin
         || case when p_engine is not null or p_model_label is not null
                 then jsonb_strip_nulls(jsonb_build_object('engine', p_engine,
                                                           'model_label', nullif(trim(p_model_label), '')))
-                else '{}'::jsonb end);
+                else '{}'::jsonb end
+        || case when p_placement is not null
+                then jsonb_build_object('placement', p_placement) else '{}'::jsonb end);
     return v_id;
 end $$;
 
@@ -5910,6 +5941,8 @@ begin
        or exists (select 1 from mission_tasks k
                    where k.id = p_task and k.state = 'revise'
                      and spawn_task_is_remote_delivery(k.id))
+       -- Placed on a node by its assigner: only the integrator delivers it.
+       or exists (select 1 from mission_tasks k where k.id = p_task and k.placement = 'remote')
        or exists (select 1 from spawn_remote_return_locks l
                     join mission_tasks k on k.id = l.task_id
                    where k.agent_id = p_agent)
@@ -8250,7 +8283,7 @@ end $$;
 -- `spawn-dispatch` and `reissued_as` the new task, whose `task.assigned`
 -- names `reissue_of` and copies the old task's mission, kind, worker (a
 -- resident's; an ephemeral task gets a new worker with the same label, as
--- `spawn_task_assign` names it), brief, model, objective, scenario and
+-- `spawn_task_assign` names it), brief, model, objective, scenario, placement and
 -- `created_by`. Refused for a task that is not `assigned` at revision 0,
 -- one that is itself a re-issue, or one the closure rule holds. Returns the
 -- new task's id.
@@ -8309,7 +8342,8 @@ begin
         'difficulty', case when v_old.difficulty <> 2 then 'l' || v_old.difficulty end,
         'preset_id', v_old.preset_id,
         'first_preset_id', nullif(v_old.first_preset_id, v_old.preset_id),
-        'quality_rejections', nullif(v_old.quality_rejections, 0))));
+        'quality_rejections', nullif(v_old.quality_rejections, 0),
+        'placement', v_old.placement)));
     return v_id;
 end $$;
 
@@ -8477,7 +8511,8 @@ begin
         'difficulty', case when v_old.difficulty <> 2 then 'l' || v_old.difficulty end,
         'preset_id', v_old.preset_id,
         'first_preset_id', nullif(v_old.first_preset_id, v_old.preset_id),
-        'quality_rejections', nullif(v_old.quality_rejections, 0))));
+        'quality_rejections', nullif(v_old.quality_rejections, 0),
+        'placement', v_old.placement)));
     return jsonb_build_object('task', v_id, 'session_id', v_session, 'agent_id', v_agent);
 end $$;
 
@@ -15442,7 +15477,9 @@ $$;
 --   being due: that is the stuck agent's alert, not this one.
 -- - `typed`: whether the Bridge recorded it typed; `ended`: the session ended
 --   with it (what the alert clears on): the execution it was typed into, or
---   its own start's, ended; or, never typed or started, it finished while no
+--   its own start's, ended; or, never typed or started, it finished
+--   cancelled or failed (never typed into any execution, so a live
+--   session will not take it later), or finished succeeded while no
 --   execution that is still live ran.
 -- - `later_taken` and `later_taken_at_ms` (objective 138): for a tracked
 --   message typed and not taken, the first `message.taken` (by event id) of
@@ -15585,9 +15622,14 @@ begin
                               and x.source = 'bridge' and x.execution_id = s.execution_id)
          order by s.id desc limit 1;
         -- An unfinished one has not ended: the Bridge finishes it, and a
-        -- start or resume before it may give it an execution yet.
-        v_ended := p_state in ('finished', 'failed', 'cancelled')
-                   and (v_live_since is null or v_live_since > coalesce(p_finished, p_now));
+        -- start or resume before it may give it an execution yet. A
+        -- cancelled or failed untyped one (including human commands whose
+        -- `state` stays `'finished'` with `succeeded = false`) is never typed
+        -- into any execution: nothing is left for a long-lived session to take.
+        v_ended := p_state in ('failed', 'cancelled')
+                   or p_succeeded is false
+                   or (p_state = 'finished'
+                       and (v_live_since is null or v_live_since > coalesce(p_finished, p_now)));
     end if;
     -- Its answer (objective 046): the agent's ack, or the report of the
     -- task it delivered, recorded once (`message.acted`, keyed
@@ -16209,6 +16251,27 @@ create index if not exists spawn_events_gate_base_disagrees
 -- or a review's (`accepted`, `rejected`); `took_ms` is the time since the
 -- task's previous record (none on the first). Runs as the owner, so the
 -- supervisor's login, which may not read `spawn_events`, reads it too.
+-- What task `p_task` ran on, beside its label: `served_model`, its latest
+-- recorded call's model (`spawn_cost_messages`, a node's calls included);
+-- `launch_engine` and `launch_model`, its session's latest `execution.started`
+-- engine and `launch.model`. Runs as the owner: the supervisor's login reads
+-- neither table.
+create or replace function spawn_task_models(p_task bigint)
+returns jsonb language sql stable security definer as $$
+    select jsonb_build_object(
+        'served_model', (select c.model from spawn_cost_messages c
+                          where c.task_id = p_task order by c.at_ms desc limit 1),
+        'launch_engine', (select s.kind -> 'detail' ->> 'engine'),
+        'launch_model', (select s.kind -> 'detail' -> 'launch' ->> 'model'))
+      from (select 1) one
+      left join lateral (
+        select e.kind from mission_tasks k
+          join spawn_events e on e.session_id = k.session_id
+                             and e.event_name = 'execution.started'
+         where k.id = p_task
+         order by e.id desc limit 1) s on true
+$$;
+
 create or replace function spawn_task_stages(p_task bigint)
 returns jsonb language sql stable security definer as $$
     -- A verdict's `class`, `inputs` and `env` (objective 035) as recorded,
@@ -16851,7 +16914,7 @@ declare
 begin
     foreach v_function in array array[
         'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
-        'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text)',
+        'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text, text)',
         'spawn_task_review(bigint, boolean, text, integer, text, text, text)',
         'spawn_task_cancel(bigint)', 'spawn_task_abort_landing(bigint, text)',
         'spawn_task_reissue(bigint, jsonb)',
@@ -16902,7 +16965,7 @@ begin
         'spawn_cost_archive_record(jsonb, jsonb)',
         'spawn_cost_session_record(jsonb, jsonb, jsonb)',
         'spawn_objective_assign(bigint, integer, text, text, bigint, text, integer, text, jsonb)',
-        'spawn_task_stages(bigint)',
+        'spawn_task_stages(bigint)', 'spawn_task_models(bigint)',
         'spawn_landing_hold(bigint)', 'spawn_landing_release()',
         'spawn_source_holdable(text)', 'spawn_source_hold_lock(text)',
         'spawn_source_hold(text, text, integer, text)', 'spawn_source_release(text)',
@@ -16919,11 +16982,11 @@ begin
     end loop;
     foreach v_function in array array[
         'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
-        'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text)',
+        'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text, text)',
         'spawn_task_review(bigint, boolean, text, integer, text, text, text)',
         'spawn_task_cancel(bigint)', 'spawn_task_restart(bigint, text)',
         'spawn_task_reassign(bigint, text)', 'spawn_resident_propose(text, text, text)',
-        'spawn_resident_retire(text)', 'spawn_task_stages(bigint)',
+        'spawn_resident_retire(text)', 'spawn_task_stages(bigint)', 'spawn_task_models(bigint)',
         'spawn_objective_retire(jsonb)', 'spawn_task_reroute(bigint, text, integer, integer)',
         'spawn_task_contract(text)', 'spawn_decision_record(text)'] loop
         execute format('grant execute on function %s to %I', v_function,
@@ -16945,6 +17008,29 @@ insert into spawn_grants (principal, agent_id, scope) values
     ('spawn_supervisor', 'agent_resident_*', 'all')
 on conflict (principal, agent_id) do nothing;
 
+-- A mission's registry, coverage and sync task at main (feature_sync.rs).
+create table if not exists mission_feature_maps (
+    mission_id    bigint primary key,
+    head_commit   text   not null,
+    registry_path text   not null,
+    registry      text,
+    counts        jsonb,
+    sync_commit   text,
+    sync_task     bigint,
+    sync_attempts integer not null default 0,
+    updated_at_ms bigint  not null
+);
+
+-- A gate's signed baseline of a mission's registry checks (feature_verify.rs).
+create table if not exists mission_feature_attestations (
+    mission_id bigint not null,
+    commit     text   not null,
+    statement  text   not null,
+    signature  text   not null,
+    at_ms      bigint not null,
+    primary key (mission_id, commit)
+);
+
 -- `spawn serve` connects with this login. It reads every table and writes
 -- nothing, so the dashboard cannot change the log or the queue even if it is
 -- tricked into running a query. Its password is set like the supervisor's.
@@ -16959,6 +17045,8 @@ begin
     execute format('grant select on all tables in schema %I to %I', current_schema(),
                    spawn_login_role('spawn_reader'));
     execute format('grant execute on function spawn_task_stages(bigint) to %I',
+                   spawn_login_role('spawn_reader'));
+    execute format('grant execute on function spawn_task_models(bigint) to %I',
                    spawn_login_role('spawn_reader'));
     -- The board and the dispatcher's stall facts name the job a delivered
     -- task waits on now, which is the end of that delivery's recovery

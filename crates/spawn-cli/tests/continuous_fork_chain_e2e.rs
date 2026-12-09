@@ -955,15 +955,19 @@ impl ForkE2eEnv {
             .get_split_provenance_for_contracts(&[held.digest])
             .expect("split provenance");
         let single_bundle = ChainBundle {
-            anchor: held.contract.base,
+            anchor: multi_bundle.links[link_idx].judged_base().clone(),
             links: NonEmpty::new(vec![multi_bundle.links[link_idx].clone()]).expect("1 link"),
             parent_contracts: parents,
             splits,
             protected_paths: Vec::new(),
             protected_lists: multi_bundle.protected_lists.clone(),
         };
-        let digest_hex = Sha256::of(format!("persisted-merged-{task_id}").as_bytes()).to_string();
         let val = serde_json::to_value(&single_bundle).expect("bundle json");
+        let out = self.verify_chain_stdin(val.to_string().as_bytes());
+        let verified: Value = serde_json::from_slice(&out.stdout).expect("verify json");
+        let digest: Sha256 = serde_json::from_value(verified["receipt"]["chain_digest"].clone())
+            .unwrap_or_else(|e| panic!("merged 1-link bundle must verify: {verified} {e}"));
+        let digest_hex = digest.to_string();
         self.store
             .save_chain_bundle(task_id, &digest_hex, &val)
             .expect("save merged 1-link bundle");
@@ -1854,6 +1858,7 @@ fn run_integrate_once(env: &ForkE2eEnv, objective_json: &Value, reg_path: &Path)
         &[
             ("SPAWN_GATE", &gate_str),
             ("SPAWN_INTEGRATE_WARM", "0"),
+            ("SPAWN_FEATURE_SYNC", "0"),
             ("SPAWN_FEATURE_REGISTRY", &reg_str),
         ],
     )

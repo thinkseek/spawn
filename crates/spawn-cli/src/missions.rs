@@ -129,6 +129,10 @@ pub(crate) const USAGE: &str = "usage:
   spawn task assign --mission N --kind ephemeral|resident --worker <label|resident> (--brief <text|-> | --brief-file <path>)
                     [--model default|cheap] [--engine <claude|agy|codex|gemini>] [--model-label <label>] [--again] [--pin]
                     [--difficulty l1|l2|l3] [--preset <preset_id>] [(--contract-file <path> | --feature <id> [--registry <path>]) [--cas-dir <dir>]]
+                    [--placement local|remote]
+      (--placement: where an ephemeral task runs, over its mission's placement; the owner or the
+       supervisor. remote: no session here delivers it, the integrator dispatches it to a node
+       from the source's main (a mission with a source); refused for a resident)
       (--contract-file: the task's contract, JSON: goal, and optionally source, base
        {commit, snapshot}, non_goals, leases [{path: {file|dir: ...}, mode: exclusive|shared}],
        invariants, protected (a gate-format protected list file) and acceptance (a review when
@@ -212,7 +216,8 @@ pub(crate) const USAGE: &str = "usage:
   spawn task land <id> [--ff-only | --squash] [--dry-run] [--json]
       (lands the task's preserved ref onto refs/heads/main in the mission bare repository;
        defaults to --ff-only, --squash creates one clean commit without checkpoint history,
-       --dry-run validates without updating refs/heads/main)
+       --dry-run validates without updating refs/heads/main; a D6 ledger's main moves only on an
+       accepted gate verdict, and without one the land is refused naming the next commands)
   spawn task contract <id> [--contract-file <path>] [--cas-dir <dir>]
       (the task's latest contract {task, revision, digest, contract}, written back into the
        context namespace and pinned for the task; with --contract-file its next revision is
@@ -861,8 +866,41 @@ pub(crate) fn assign_with_options(
     )
 }
 
-/// [`assign_with_options`], the task written by `place`.
+/// [`assign_with_options`], the task written by `place`, run where
+/// `--placement` says (`local` or `remote`, over its mission's
+/// `objectives.placement`; the store refuses a resident or, for `remote`, a
+/// mission without a source). The supervisor may place its task on a node:
+/// the integrator dispatches it with the owner's credentials, and nothing of
+/// the integrator's settings is read here.
 fn assign_placed(
+    store: &spawn_postgres::PostgresStore,
+    flags: &Flags,
+    reader: &mut impl std::io::BufRead,
+    reprobe_interval_ms: i64,
+    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, spawn_core::port::StoreError>,
+) -> Result<Value, String> {
+    let placement = flags.get("placement");
+    let mut answer = assign_routed(
+        store,
+        flags,
+        reader,
+        reprobe_interval_ms,
+        &mut |assignment| {
+            place(&Assignment {
+                placement: placement.as_deref(),
+                ..*assignment
+            })
+        },
+    )?;
+    if let Some(placement) = placement {
+        answer["placement"] = json!(placement);
+    }
+    Ok(answer)
+}
+
+/// [`assign_placed`] past its placement: the task routed and written by
+/// `place`.
+fn assign_routed(
     store: &spawn_postgres::PostgresStore,
     flags: &Flags,
     reader: &mut impl std::io::BufRead,
@@ -1956,7 +1994,8 @@ fn mission_summary_line(mission: &Value) -> &str {
 }
 
 /// Human-readable `spawn mission list --table` view showing missions,
-/// tasks, grading (`difficulty`, `tier_role`, `preset_id`) and rework step-up history.
+/// tasks, the model each ran on (`served_model`, else its profile), grading
+/// (`difficulty`, `tier_role`, `preset_id`) and rework step-up history.
 fn format_mission_board_table(board: &Value) -> String {
     let missions = board["missions"].as_array().map_or(&[][..], Vec::as_slice);
     if missions.is_empty() {
@@ -1989,7 +2028,10 @@ fn format_mission_board_table(board: &Value) -> String {
                 .as_i64()
                 .map_or_else(|| "T?".to_string(), |id| format!("T{id}"));
             let t_state = task["state"].as_str().unwrap_or("-");
-            let model = task["model"].as_str().unwrap_or("-");
+            let model = task["served_model"]
+                .as_str()
+                .or_else(|| task["model"].as_str())
+                .unwrap_or("-");
             let diff = task["difficulty"].as_str().unwrap_or("-");
             let tier = task["tier_role"].as_str().unwrap_or("-");
             let preset = task["preset_id"].as_str().unwrap_or("-");
@@ -2875,12 +2917,12 @@ impl TaskRepoContext {
     }
 }
 
-struct TempDirGuard {
-    path: std::path::PathBuf,
+pub(crate) struct TempDirGuard {
+    pub(crate) path: std::path::PathBuf,
 }
 
 impl TempDirGuard {
-    fn create(prefix: &str) -> Result<Self, String> {
+    pub(crate) fn create(prefix: &str) -> Result<Self, String> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
@@ -4095,6 +4137,43 @@ fn resolve_land_target<'a>(
     Ok(LandTarget::LocalGit(git_dir))
 }
 
+/// [`resolve_land_target`], refusing a D6 target before anything lands
+/// unless an accepted gate verdict binds the task to its project
+/// (`spawn_task_landing_bound`, what `spawn_ref_land_main` requires): D6's
+/// main stays gate-only, so a reviewed (`accept=review`) task is told the two
+/// ways forward instead of each mode's low-level refusal.
+fn bound_land_target<'a>(
+    store: &spawn_postgres::PostgresStore,
+    ctx: &'a TaskRepoContext,
+    resolved: &ResolvedTaskRefs,
+) -> Result<LandTarget<'a>, String> {
+    let target = resolve_land_target(store, ctx, resolved)?;
+    let LandTarget::D6Ledger { project, .. } = &target else {
+        return Ok(target);
+    };
+    if store
+        .task_landing_bound(project, ctx.task_id)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(target);
+    }
+    let push = ctx.source.as_deref().map_or_else(String::new, |source| {
+        format!(
+            "\n  spawn mission push --source {} --commit {} --wait 60   (land the reviewed head as \
+             the owner, from a checkout holding it)",
+            shell_quote(source),
+            resolved.head_sha
+        )
+    });
+    Err(format!(
+        "cannot land task #{} in D6 ledger: no accepted gate verdict binds it to project {project} \
+         (no accepted gate candidate), and D6's main advances only through one. Next:\n  \
+         spawn mission configure --id {} --gate <scenarios dir>   (gate the mission: the \
+         integrator judges and lands its tasks){push}",
+        ctx.task_id, ctx.mission_id
+    ))
+}
+
 fn open_d6_workspace_for_land(
     store: &std::sync::Arc<spawn_postgres::PostgresStore>,
     ctx: &TaskRepoContext,
@@ -4283,7 +4362,7 @@ fn execute_task_land(
             if args.dry_run {
                 Some(head_sha.clone())
             } else {
-                match resolve_land_target(store, &ctx, &resolved)? {
+                match bound_land_target(store, &ctx, &resolved)? {
                     LandTarget::LocalGit(git_dir) => {
                         run_git_raw(
                             git_dir,
@@ -4314,7 +4393,7 @@ fn execute_task_land(
             if args.dry_run {
                 None
             } else {
-                match resolve_land_target(store, &ctx, &resolved)? {
+                match bound_land_target(store, &ctx, &resolved)? {
                     LandTarget::LocalGit(git_dir) => Some(commit_squash_and_update_main(
                         &ctx, git_dir, &base_sha, &head_sha, &commits, &work, &tree_oid,
                     )?),
@@ -5736,6 +5815,7 @@ mod tests {
                         "quality_rejections": 1,
                         "engine_label": "agy",
                         "model_label": "gemini-pro-orchestrator-neon",
+                        "served_model": "gemini-3-pro",
                         "execution_profile": "neon-mainline",
                         "rework_step_up": {
                             "quality_rejections": 1,
@@ -5772,6 +5852,8 @@ mod tests {
             "{table}"
         );
         assert!(table.contains("T101"), "{table}");
+        assert!(table.contains("revise     gemini-3-pro"), "{table}");
+        assert!(!table.contains("gemini-pro-orchestrator-neon"), "{table}");
         assert!(table.contains("mainline"), "{table}");
         assert!(table.contains("topdown-l2-neon"), "{table}");
         assert!(
@@ -6043,6 +6125,63 @@ mod database_tests {
             &["again", "pin"],
         )
         .unwrap()
+    }
+
+    /// P2: `--placement` reaches the store on every assignment path and is
+    /// answered; the store's refusal of a sourceless remote task is said.
+    #[test]
+    fn assign_placement_is_recorded_answered_and_refused_without_a_source() {
+        let schema = TestSchema::new("cli_missions_placement");
+        let store = schema.store();
+        let sourced = store
+            .mission_add("Placed", &json!(["/srv/acme"]), "human")
+            .unwrap();
+        let bare = store.mission_add("Bare", &json!([]), "human").unwrap();
+        let assign = |mission: i64, extra: &[&str]| {
+            let mission = mission.to_string();
+            let mut words = vec![
+                "--mission",
+                &mission,
+                "--kind",
+                "ephemeral",
+                "--worker",
+                "w",
+            ];
+            words.extend_from_slice(extra);
+            super::assign_with_reader(&store, &flags(&words), &mut Cursor::new(b""))
+        };
+        let routed = assign(
+            sourced,
+            &["--brief", "remote review", "--placement", "remote"],
+        );
+        let routed = routed.expect("placed on a node");
+        assert_eq!(routed["placement"], json!("remote"));
+        let direct = assign(
+            sourced,
+            &[
+                "--brief",
+                "direct",
+                "--model",
+                "cheap",
+                "--placement",
+                "local",
+            ],
+        )
+        .expect("placed here");
+        assert_eq!(direct["placement"], json!("local"));
+        let rows = store.delivery_rows().unwrap();
+        for (answer, placement) in [(&routed, "remote"), (&direct, "local")] {
+            let row = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == answer["task"])
+                .unwrap();
+            assert_eq!(row["placement"], json!(placement), "{row}");
+        }
+        let error = assign(bare, &["--brief", "nowhere", "--placement", "remote"])
+            .expect_err("a remote task needs a source");
+        assert!(error.contains("has no source"), "{error}");
     }
 
     #[test]
@@ -6696,6 +6835,19 @@ mod database_tests {
                 .expect_err("ungated live d6 task land must fail closed");
             assert!(!err.contains("spawn ship"), "{err}");
             assert!(err.contains(expected), "{err}");
+            // P1: one refusal for both modes, naming the two ways forward.
+            for next in [
+                format!(
+                    "spawn mission configure --id {} --gate <scenarios dir>",
+                    f.ctx.mission_id
+                ),
+                format!(
+                    "spawn mission push --source '{}' --commit {} --wait 60",
+                    f.project, f.resolved.head_sha
+                ),
+            ] {
+                assert!(err.contains(&next), "{next}: {err}");
+            }
         }
 
         assert_eq!(f.cas_file_count(), cas_files_before);

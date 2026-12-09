@@ -832,6 +832,7 @@ usage: spawn features scan|check [--root <dir>] [--registry <file>] [--json]
          sync [--root <dir>] [--registry <file>] [--apply] [--policy <file>] [--json]
          landings [--root <dir>] [--registry <file>] [--out <file>]   (each card's first-parent commits of HEAD, for a release)
          truth [--root <dir>] [--registry <file>] [--out <file>] [--json]  (the /api/features/truth payload plus snapshot_head and registry_sha256, for feature-truth.json)
+         verify --commit <sha> [--repo <path>] [--mission <id>] [--only <id>]... [--signer <id>] [--key <path>] [--dry-run]  (run, sign and store the registry's verification checks)
        spawn features truth [--root <dir>] [--registry <file>] [--out <path>] [--json]";
 
 /// Entrypoint for `spawn features <scan|check|associate|graph|plan-waves|generate|sync|landings|truth>`.
@@ -849,6 +850,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         "sync" => cmd_sync(rest),
         "landings" => cmd_landings(rest),
         "truth" => cmd_truth(rest),
+        "verify" => crate::feature_verify::cmd_verify(rest),
         other => Err(format!(
             "unknown features subcommand {other:?}; expected scan, check, associate, graph, plan-waves, generate, sync, landings, or truth"
         )),

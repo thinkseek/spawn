@@ -860,6 +860,7 @@ fn task_review_and_land_help_contracts_are_locked() {
     let task_out = String::from_utf8_lossy(&task_help.stdout);
     for expected in [
         "spawn task assign",
+        "[--placement local|remote]",
         "spawn task accept",
         "spawn task stages",
         "spawn task commits <id> [--json]",

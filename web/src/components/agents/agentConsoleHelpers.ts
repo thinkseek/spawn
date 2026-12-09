@@ -15,6 +15,7 @@ import {
   ATTACH_RESIZE_COLS_MIN,
   clampAttachGrid,
   terminalMachine,
+  type AttachStateKind,
 } from "../../agentAttach.ts";
 import { shortAgentId } from "../../home.ts";
 import { tr, type Locale } from "../../i18n.ts";
@@ -332,6 +333,31 @@ export function shouldUseInteractiveAttach(
   observeOnly: boolean,
 ): boolean {
   return roleCanMutate && !observeOnly;
+}
+
+/** Where the operator types to an agent: straight into its live
+ * interactive terminal, nowhere yet while that terminal connects, or the
+ * reply box when there is no terminal to type in (none, observe-only,
+ * failed, exited, or the agent closed). */
+export type TerminalInputMode = { kind: "interactive" } | { kind: "connecting" } | { kind: "fallback" };
+
+export function terminalInputMode(attach: {
+  closed: boolean;
+  liveAddress: string | null;
+  interactiveAttach: boolean;
+  attachState: AttachStateKind;
+}): TerminalInputMode {
+  if (attach.closed || attach.liveAddress === null || !attach.interactiveAttach) return { kind: "fallback" };
+  switch (attach.attachState) {
+    case "live":
+      return { kind: "interactive" };
+    case "idle":
+    case "connecting":
+    case "reconnecting":
+      return { kind: "connecting" };
+    case "fallback":
+      return { kind: "fallback" };
+  }
 }
 
 /** Human-readable badge label for the live interaction mode. */

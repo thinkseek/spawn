@@ -76,6 +76,9 @@ pub(super) fn specs_for_with_fallback(
     mission: &Value,
     cp: Option<ControlPlaneFallback<'_>>,
 ) -> (Vec<Spec>, Value) {
+    if let Some(live) = live_specs(mission) {
+        return live;
+    }
     let fallback = fallback_specs(mission);
     // A mission whose backlog is a directory of its source's main reads
     // its registry from the same mirror: a relative `features` there, or
@@ -145,6 +148,29 @@ pub(super) fn specs_for_with_fallback(
             &error,
         ),
     }
+}
+
+/// The mission's live snapshot (`feature_map_live`, its registry at its
+/// source's main as `spawn integrate` read it), fail-closed: none unless it
+/// parses for a mission using the default registry (or naming no custom file).
+fn live_specs(mission: &Value) -> Option<(Vec<Spec>, Value)> {
+    let live = &mission["feature_map_live"];
+    let reg = live["registry_path"].as_str()?;
+    let shown = format!("main:{reg}");
+    let text = live["registry"].as_str()?;
+    let feats = mission["features_file"].as_str();
+    let custom = feats.is_some_and(|f| !Path::new(f).ends_with(reg));
+    if custom || !u64::try_from(text.len()).is_ok_and(|n| n <= MAX_MAPPING_BYTES) {
+        return None;
+    }
+    let declared = Declared::of(&mission["objectives"]);
+    let id = mission["id"].as_i64().unwrap_or_default();
+    let specs = parse_mapping_text(text, &shown, id, &declared).ok()?;
+    let head = &live["head_commit"];
+    Some((
+        specs,
+        json!({"kind": "file", "path": shown, "error": null, "live": true, "head": head}),
+    ))
 }
 
 /// The capabilities of a mission whose backlog is read from `mirror`: the

@@ -205,10 +205,10 @@ function MissionsBody({
 
 type Panel = "info" | "hold";
 
-const STATE_TONE: Record<string, string> = {
-  active: "bg-success",
-  halted: "bg-warning",
-  paused: "bg-faint-foreground",
+const STATE_TONE: Record<string, { dot: string; zh: string; en: string }> = {
+  active: { dot: "bg-success", zh: "运行中", en: "running" },
+  halted: { dot: "bg-warning", zh: "已中止", en: "halted" },
+  paused: { dot: "bg-faint-foreground", zh: "已暂停", en: "paused" },
 };
 
 /** One line for the mission in focus: its name and state, and only the
@@ -218,6 +218,7 @@ function MissionBar({ mission, holds }: { mission: Mission; holds: readonly Sour
   const [panel, setPanel] = useState<Panel | null>(null);
   const hold = mission.hold !== null ? (holds.find((entry) => entry.hold === mission.hold) ?? null) : null;
   const state = mission.halted ? "halted" : mission.paused ? "paused" : (mission.state ?? "unknown");
+  const tone = STATE_TONE[state];
   const toggle = (next: Panel) => setPanel((current) => (current === next ? null : next));
   return (
     <section
@@ -231,8 +232,8 @@ function MissionBar({ mission, holds }: { mission: Mission; holds: readonly Sour
             {missionName(mission)}
           </span>
           <span className="flex shrink-0 items-center gap-1.5 text-caption font-normal text-muted-foreground">
-            <span aria-hidden="true" className={cx("size-1.5 rounded-full", STATE_TONE[state] ?? "bg-faint-foreground")} />
-            {state}
+            <span aria-hidden="true" className={cx("size-1.5 rounded-full", tone?.dot ?? "bg-faint-foreground")} />
+            {tone ? tr(locale, tone.zh, tone.en) : state}
           </span>
         </h2>
         <div className="flex flex-wrap items-center gap-1.5">

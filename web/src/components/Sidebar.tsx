@@ -37,8 +37,9 @@ import {
 import { prefetchIntent, type PrefetchTarget } from "../routePrefetch";
 import type { TransportHealth } from "../stream";
 import type { ThemeChoice } from "../theme";
-import { THEME_CHOICES, THEME_KEY, useTheme } from "../theme";
+import { THEME_CHOICES, THEME_EVENT, THEME_KEY, useTheme } from "../theme";
 import { browserStorage, readStoredText } from "../browserStorage";
+import { PaletteButton } from "./CommandPalette";
 import { useStoredChoice } from "./ViewToggle";
 import { FOCUS_RING_INSET, cx, useLocale } from "./ui";
 
@@ -362,6 +363,7 @@ export const Sidebar = memo(function Sidebar({
           <>
             <OfflineNote transport={transport} compact />
             {onOpenDevices && <DevicesButton onOpenDevices={onOpenDevices} deviceLabel={deviceLabel} compact />}
+            <PaletteButton />
             <LocaleSwitch compact />
             <ThemeSwitch compact />
             {onSignOut && <SignOutButton onSignOut={onSignOut} compact iconOnly />}
@@ -373,6 +375,7 @@ export const Sidebar = memo(function Sidebar({
             <div className="flex items-center gap-1.5">
               <LocaleSwitch />
               <div className="ml-auto flex items-center gap-1.5">
+                <PaletteButton />
                 {onSignOut && <SignOutButton onSignOut={onSignOut} compact />}
                 <ThemeSwitch />
               </div>
@@ -647,6 +650,7 @@ export const MobileNav = memo(function MobileNav({
               <div className="flex items-center gap-1.5">
                 <LocaleSwitch />
                 <div className="ml-auto flex items-center gap-1.5">
+                  <PaletteButton />
                   {onSignOut && <SignOutButton onSignOut={onSignOut} compact />}
                   <ThemeSwitch />
                 </div>
@@ -752,7 +756,6 @@ function SignOutButton({
 }
 
 const THEME_ICON = { system: Monitor, light: Sun, dark: Moon } as const;
-const THEME_EVENT = "spawn:theme-change";
 const THEME_LABELS: Record<ThemeChoice, Record<Locale, string>> = {
   system: { zh: "跟随系统", en: "system" },
   light: { zh: "浅色", en: "light" },

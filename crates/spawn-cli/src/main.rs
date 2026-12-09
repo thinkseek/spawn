@@ -88,6 +88,8 @@ mod dispatch;
 mod drift;
 mod feature_inventory;
 mod feature_landings;
+mod feature_sync;
+mod feature_verify;
 mod follow_up_cli;
 mod follow_up_files;
 mod gate;

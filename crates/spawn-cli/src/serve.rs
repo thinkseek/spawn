@@ -7703,13 +7703,35 @@ fn rsi_overview() -> Result<Value, String> {
 pub(crate) fn objective_missions(
     store: &spawn_postgres::PostgresStore,
 ) -> Result<Vec<Value>, String> {
-    let missions = store.objective_missions().map_err(err)?;
+    with_backlogs(store, store.objective_missions().map_err(err)?)
+}
+
+/// [`objective_missions`] with sources too, each with its `feature_map_live`.
+pub(crate) fn feature_missions(
+    store: &spawn_postgres::PostgresStore,
+) -> Result<Vec<Value>, String> {
+    let live = store.feature_map_rows().map_err(err)?;
+    let mut missions = with_backlogs(store, store.feature_missions().map_err(err)?)?;
+    for mission in &mut missions {
+        mission["feature_map_live"] = live[mission["id"].to_string()].clone();
+    }
+    Ok(missions)
+}
+
+/// `missions` with objectives filled in as [`objective_missions`] says.
+fn with_backlogs(
+    store: &spawn_postgres::PostgresStore,
+    missions: Value,
+) -> Result<Vec<Value>, String> {
     let Value::Array(missions) = missions else {
         return Ok(Vec::new());
     };
     missions
         .into_iter()
         .map(|mut mission| {
+            if mission["objectives"].is_null() {
+                return Ok(mission);
+            }
             if let Some(id) = mission["id"].as_i64() {
                 let outcomes = store.objective_outcomes(id).map_err(err)?;
                 if let Some(fields) = mission.as_object_mut() {

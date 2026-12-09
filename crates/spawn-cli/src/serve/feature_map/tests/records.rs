@@ -323,3 +323,94 @@ fn unmapped_emits_id_and_main_red_tracks_staleness_and_failures() {
     assert_eq!(unmapped[0]["title"], "Two");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A `schema_version: 1` registry whose one domain owns `src/lib.rs`.
+fn live_registry() -> String {
+    json!({"schema_version": 1, "initiative_id": "demo",
+           "boundary": {"project_name": "demo", "description": "all",
+                        "included_categories": [], "exclusions": []},
+           "features": [{"id": "domain-core", "title": "Core", "kind": "domain",
+                         "parent": null, "summary": "the core", "files": ["src/lib.rs"],
+                         "relations": []}]})
+    .to_string()
+}
+
+/// A live snapshot that parses is the mission's mapping, named at main with
+/// its head; an unparsable one, or a mission naming its own file, keeps the
+/// map it had without one (fail-closed).
+#[test]
+fn a_live_snapshot_is_the_mapping_only_when_it_parses() {
+    let mut row = mission();
+    let head = "c".repeat(40);
+    row["feature_map_live"] = json!({"head_commit": head, "registry": live_registry(),
+                                     "registry_path": "docs/feature-map/registry.json"});
+    let map = build(&[row.clone()], &json!([]), &Value::Null, &json!([]), 0);
+    let mapped = &map["missions"][0];
+    assert_eq!(
+        mapped["mapping"],
+        json!({"kind": "file", "path": "main:docs/feature-map/registry.json",
+               "error": null, "live": true, "head": head})
+    );
+    assert_eq!(mapped["truth_supported"], true);
+    assert_eq!(mapped["features"][0]["id"], "domain-core");
+    assert_eq!(mapped["backlog_mode"], "local");
+
+    row["feature_map_live"]["registry"] = json!("{not json");
+    let map = build(&[row.clone()], &json!([]), &Value::Null, &json!([]), 0);
+    assert_eq!(map["missions"][0]["mapping"]["kind"], "objectives");
+    assert_eq!(map["missions"][0]["mapping"]["live"], Value::Null);
+    assert_eq!(map["missions"][0]["features"].as_array().unwrap().len(), 5);
+
+    row["feature_map_live"]["registry"] = json!(live_registry());
+    let mut default_reg = row.clone();
+    default_reg["features_file"] = json!("/srv/controllers/spawn/docs/feature-map/registry.json");
+    default_reg["backlog_error"] = json!("No such file or directory (os error 2)");
+    let map = build(&[default_reg], &json!([]), &Value::Null, &json!([]), 0);
+    assert_eq!(map["missions"][0]["mapping"]["live"], true);
+    assert_eq!(map["missions"][0]["backlog_error"], Value::Null);
+    assert_eq!(map["missions"][0]["backlog_mode"], "control_plane_registry");
+
+    row["features_file"] = json!("/m/own-features.json");
+    let map = build(&[row], &json!([]), &Value::Null, &json!([]), 0);
+    assert_eq!(map["missions"][0]["mapping"]["live"], Value::Null);
+}
+
+/// Through a real store: a review mission with a source and no objectives
+/// is on the map, its backlog mode `none` and its capabilities the live
+/// snapshot's, beside the deploy's build head.
+#[test]
+fn a_review_mission_maps_its_live_snapshot_through_the_store() {
+    let schema = spawn_postgres::testing::TestSchema::new("feature_map_live");
+    let store = schema.store();
+    let review = store
+        .mission_add("Project", &json!(["/m/project.git"]), "human")
+        .expect("a review mission");
+    store
+        .deploy_record(&json!({"type": "deploy.finished", "ok": true,
+                               "head": "d".repeat(40), "by": "landing", "reason": ""}))
+        .expect("a deploy");
+    let none = read_map(&store, Some(review), 50).expect("read_map");
+    assert_eq!(none["missions"][0]["backlog_mode"], "none");
+    assert_eq!(none["missions"][0]["backlog_error"], Value::Null);
+    assert_eq!(none["missions"][0]["mapping"]["kind"], "objectives");
+    assert_eq!(none["missions"][0]["truth_supported"], false);
+    let registry = live_registry();
+    store
+        .feature_map_upsert(
+            review,
+            &"e".repeat(40),
+            "docs/feature-map/registry.json",
+            Some(&registry),
+            &json!({}),
+            true,
+        )
+        .expect("a snapshot");
+    let map = read_map(&store, Some(review), 50).expect("read_map");
+    let mapped = &map["missions"][0];
+    assert_eq!(mapped["id"], review);
+    assert_eq!(mapped["backlog_mode"], "none");
+    assert_eq!(mapped["mapping"]["live"], true);
+    assert_eq!(mapped["mapping"]["head"], "e".repeat(40));
+    assert_eq!(mapped["features"][0]["id"], "domain-core");
+    assert_eq!(map["server_build_head"], "d".repeat(40));
+}

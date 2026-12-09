@@ -130,13 +130,15 @@ pub(crate) struct TaskRow {
     /// replacement waits for none ([`reassign_held`](super::orders::reassign_held)).
     #[serde(default)]
     pub(crate) reassign_from_job: Option<String>,
-    /// Where its mission places its work ([`TaskPlacement`], Phase 3).
+    /// Where its work runs ([`TaskPlacement`]): its own placement, else its
+    /// mission's (Phase 3).
     #[serde(default)]
     pub(crate) placement: TaskPlacement,
 }
 
-/// Where a task's mission places its work (`objectives.placement`, Phase
-/// 3; `DELIVERY_TASKS` gives it as `placement`). `Remote` says its
+/// Where a task's work runs (its `spawn task assign --placement`, else its
+/// mission's `objectives.placement`, Phase 3; `DELIVERY_TASKS` gives it as
+/// `placement`). `Remote` says its
 /// **first** delivery is a node's, unlike [`TaskRow::remote_job`], which
 /// says a delivery already went to one ([`TaskRow::is_a_nodes_work`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]

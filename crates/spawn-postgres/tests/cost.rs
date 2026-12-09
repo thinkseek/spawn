@@ -2082,3 +2082,91 @@ fn counts_past_a_bigint_together_and_times_at_its_ends_read_cleanly() {
     open.commit().expect("commit");
     assert_eq!((again, xid), (0, None));
 }
+
+/// P4: the board says what a task ran on beside its label: its latest
+/// recorded call's model (`served_model`), and the engine and launch model
+/// its session's start names; the supervisor's login, which reads neither
+/// table, reads it too (`spawn_task_models`), and the per-task lookup is an
+/// index scan.
+#[test]
+fn the_board_names_a_tasks_served_and_launch_models_for_every_login() {
+    let (store, schema) = store("cost_served_model");
+    let (mission, task, worker) = one_task(&store);
+    let models = |store: &PostgresStore| {
+        let mission = store
+            .mission_by_id(mission)
+            .expect("read")
+            .expect("mission");
+        let task = &mission["tasks"][0];
+        (
+            task["served_model"].clone(),
+            task["launch_engine"].clone(),
+            task["launch_model"].clone(),
+        )
+    };
+    assert_eq!(models(&store), (Value::Null, Value::Null, Value::Null));
+    append(
+        &store,
+        &worker,
+        1,
+        "start-1",
+        EventKind::ExecutionStarted {
+            engine: "agy".to_string(),
+            workspace: WorkspaceId::new("1:/workspaces/1").expect("valid"),
+            command_id: CommandId(1),
+            fork: None,
+            model: ModelProfile::Default,
+            transcript_from: None,
+            launch: Some(spawn_core::event::LaunchSummary {
+                model: Some("gemini-pro".to_string()),
+                ..Default::default()
+            }),
+        },
+    );
+    let now = store.database_now_ms().expect("now");
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_a", "gemini-flash", now),
+        [1, 1, 0, 0],
+    );
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_b", "gemini-3-pro", now + 5),
+        [1, 1, 0, 0],
+    );
+    store.cost_record(&prices(3.0)).expect("the cost fold");
+    let expected = (json!("gemini-3-pro"), json!("agy"), json!("gemini-pro"));
+    assert_eq!(models(&store), expected);
+
+    let url = spawn_postgres::role_url_with_passfile(
+        &common::schema_url(&schema),
+        "spawn_supervisor",
+        None,
+    )
+    .expect("the login's URL");
+    let supervisor =
+        PostgresStore::connect_with_options(&url, &spawn_postgres::ConnectOptions::default())
+            .expect("the supervisor connects");
+    assert_eq!(models(&supervisor), expected, "the supervisor reads it");
+
+    let mut client = admin(&schema);
+    client
+        .batch_execute("analyze spawn_cost_messages; set enable_seqscan = off")
+        .expect("prefer an index");
+    let plan: Value = client
+        .query_one(
+            "explain (format json) select c.model from spawn_cost_messages c
+              where c.task_id = $1 order by c.at_ms desc limit 1",
+            &[&task],
+        )
+        .expect("the plan")
+        .get(0);
+    assert!(
+        plan.to_string().contains("spawn_cost_messages_task"),
+        "the latest call per task is read through its index: {plan}"
+    );
+}

@@ -690,6 +690,8 @@ rm -f "$scratch/alerts"
 # (spawn-ops-patrol.service) is a oneshot using EnvironmentFile=spawn.env
 # with RestartPreventExitStatus=78 243 and adds 1 pending_migration (21 -> 22),
 # bringing the tree to 31 = 3 keep_managed + 6 no_secrets + 22 pending_migration.
+# Removing the unused spawn-agent-presence{,-upload}.service pair takes
+# no_secrets 6 -> 4: 29 = 3 keep_managed + 4 no_secrets + 22 pending_migration.
 real_audit_json=$(CH_DEPLOY_SYSTEMD_DIR="" CH_UNIT_DIR="" CH_FAKE_ALERTS="$scratch/alerts" \
   SPAWN_DATABASE_URL="" bash "$check" --audit-keep-migration --json)
 st=$?
@@ -699,13 +701,12 @@ st=$?
   (.go_units_pg_isolation.violations | length == 0) and
   (.counts.total == .counts.keep_managed + .counts.no_secrets + .counts.pending_migration) and
   (.counts.keep_managed == 3) and
-  (.counts.no_secrets == 6) and
+  (.counts.no_secrets == 4) and
   (.counts.pending_migration == 22) and
   (.units | map(select(.unit == "spawn-hc.service" and .status == "no_secrets" and .unit_type == "simple" and (.load_credentials | length == 0) and (.env_files | length == 0) and (.suggested_keep_ids | length == 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-jev-relay-reload.service" and .status == "no_secrets" and .unit_type == "oneshot" and (.load_credentials | length == 0) and (.env_files | length == 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-jev-relay.service" and .status == "keep_managed" and (.load_credentials | index("typesafe.api-key")) != null)) | length == 1) and
   (.units | map(select(.unit == "spawn-node-out.service" and .status == "keep_managed" and (.load_credentials | index("typesafe.api-key")) != null)) | length == 1) and
-  (.units | map(select(.unit == "spawn-agent-presence.service" and .status == "no_secrets")) | length == 1) and
   (.units | map(select(.unit == "spawn-node-gw.service" and .status == "no_secrets" and (.suggested_keep_ids | length == 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-node-edge.service" and .status == "pending_migration" and (.suggested_keep_ids | index("spawn-serve.token")) != null)) | length == 1) and
   (.units | map(select(.unit == "spawn-model-relay.service" and .status == "keep_managed" and (.load_credentials | index("deepseek.api-key")) != null and (.env_files | length == 0))) | length == 1) and

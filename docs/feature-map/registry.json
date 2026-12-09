@@ -338,9 +338,7 @@
           "crates/spawn-jev/tests/api.rs"
         ],
         "deploys": [],
-        "artifacts": [
-          "docs/observe3-agent-presence.md"
-        ],
+        "artifacts": [],
         "discussions": []
       }
     },
@@ -1440,7 +1438,6 @@
         "crates/spawn-host/tests/identity.rs",
         "crates/spawn-host/tests/runtime_files.rs",
         "crates/spawn-postgres/tests/sources.rs",
-        "docs/storage-benchmark.md",
         "docs/storage.md",
         "rsi/backlog/003.json",
         "rsi/backlog/004.json",
@@ -1459,9 +1456,7 @@
         "rsi/scenarios/nightly/173.sh",
         "rsi/scenarios/nightly/178.sh",
         "rsi/scenarios/nightly/194.sh",
-        "rsi/scenarios/nightly/205.sh",
-        "scripts/storage-benchmark-compare.py",
-        "scripts/storage-cluster-benchmark.py"
+        "rsi/scenarios/nightly/205.sh"
       ],
       "relations": [
         {
@@ -1497,7 +1492,6 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/storage-benchmark.md",
           "docs/storage.md"
         ],
         "discussions": []
@@ -1971,10 +1965,10 @@
     },
     {
       "id": "cap-jev-judge-relay",
-      "title": "Jev Judge Client, Model Relay & Agent Presence",
+      "title": "Jev Judge Client & Model Relay",
       "kind": "capability",
       "parent": "domain-observer-jev",
-      "summary": "Zero-dependency HTTP/1.1 Jev judge client (`spawn-jev`), credential-isolated model/Jev relays, judge health watch, and observe3 presence tools.",
+      "summary": "Zero-dependency HTTP/1.1 Jev judge client (`spawn-jev`), credential-isolated model/Jev relays, and judge health watch.",
       "files": [
         "crates/spawn-cli/src/context.rs",
         "crates/spawn-cli/src/judge_watch.rs",
@@ -1984,31 +1978,19 @@
         "crates/spawn-jev/tests/api.rs",
         "crates/spawn-jev/tests/out_sock.rs",
         "crates/spawn-jev/tests/relay.rs",
-        "deploy/systemd/spawn-agent-presence-upload.service",
-        "deploy/systemd/spawn-agent-presence-upload.timer",
-        "deploy/systemd/spawn-agent-presence.service",
-        "deploy/systemd/spawn-agent-presence.timer",
         "deploy/systemd/spawn-jev-relay.path",
         "deploy/systemd/spawn-jev-relay-reload.service",
         "deploy/systemd/spawn-jev-relay.service",
         "deploy/systemd/spawn-model-relay.path",
         "deploy/systemd/spawn-model-relay.service",
-        "docs/observe3-agent-presence.md",
-        "docs/observe3-presence-upload.md",
         "rsi/backlog/039.json",
-        "rsi/scenarios/check-agent-presence.sh",
         "rsi/scenarios/check-model-relay.sh",
-        "rsi/scenarios/check-presence-upload.sh",
         "rsi/scenarios/nightly/039.sh",
         "rsi/scenarios/nightly/201.sh",
         "scripts/jev-relay-test.py",
         "scripts/jev-relay.py",
         "scripts/model-relay-test.py",
-        "scripts/model-relay.py",
-        "scripts/observe3/agent_presence.py",
-        "scripts/observe3/presence_upload.py",
-        "scripts/observe3/test_agent_presence.py",
-        "scripts/observe3/test_presence_upload.py"
+        "scripts/model-relay.py"
       ],
       "relations": [
         {
@@ -2040,10 +2022,7 @@
           "crates/spawn-cli/tests/model_relay.rs"
         ],
         "deploys": [],
-        "artifacts": [
-          "docs/observe3-agent-presence.md",
-          "docs/observe3-presence-upload.md"
-        ],
+        "artifacts": [],
         "discussions": []
       },
       "verification": {
@@ -2284,6 +2263,7 @@
         "crates/spawn-core/src/control/validate.rs",
         "crates/spawn-core/src/control/vocab.rs",
         "crates/spawn-core/src/control/wire.rs",
+        "crates/spawn-core/src/coord/baseline.rs",
         "crates/spawn-core/src/coord/bundle.rs",
         "crates/spawn-core/src/coord/chain.rs",
         "crates/spawn-core/src/coord/classify.rs",
@@ -2312,6 +2292,7 @@
         "crates/spawn-core/src/coord/mod.rs",
         "crates/spawn-core/src/coord/path.rs",
         "crates/spawn-core/src/coord/protected.rs",
+        "crates/spawn-core/src/coord/tests/baseline.rs",
         "crates/spawn-core/src/coord/tests/chain.rs",
         "crates/spawn-core/src/coord/tests/classify.rs",
         "crates/spawn-core/src/coord/tests/extend.rs",
@@ -2505,6 +2486,8 @@
         ".github/workflows/docs-check.yml",
         ".github/workflows/lint.yml",
         "crates/spawn-cli/src/feature_landings.rs",
+        "crates/spawn-cli/src/feature_sync.rs",
+        "crates/spawn-cli/src/feature_sync/tests.rs",
         "crates/spawn-cli/src/gate/bounded.rs",
         "crates/spawn-cli/src/gate/control.rs",
         "crates/spawn-cli/src/gate/cpu.rs",
@@ -2649,11 +2632,6 @@
         "scripts/rsi/gate-fetch.sh",
         "scripts/rsi/gate-pg.sh",
         "scripts/rsi/gate.sh",
-        "scripts/rsi/layer2-e2e/README.md",
-        "scripts/rsi/layer2-e2e/init-3domain-fixture.sh",
-        "scripts/rsi/layer2-e2e/run-layer2-e2e.sh",
-        "scripts/rsi/layer2-e2e/test-layer2-e2e.sh",
-        "scripts/rsi/layer2-e2e/verify_invariants.py",
         "scripts/rsi/nightly.sh",
         "scripts/rsi/test-check-credential-prints.sh",
         "scripts/rsi/test-check-tests-sharding.sh",
@@ -3716,10 +3694,6 @@
         "deploy/sync-units.sh",
         "deploy/systemd/README.md",
         "deploy/systemd/host-local",
-        "deploy/systemd/spawn-agent-presence-upload.service",
-        "deploy/systemd/spawn-agent-presence-upload.timer",
-        "deploy/systemd/spawn-agent-presence.service",
-        "deploy/systemd/spawn-agent-presence.timer",
         "deploy/systemd/spawn-backup-bundle.service",
         "deploy/systemd/spawn-backup-bundle.timer",
         "deploy/systemd/spawn-backup-restore-drill-controllers.service",
@@ -4334,6 +4308,8 @@
       "summary": "Evidence-derived four-state capability map (planned, implemented, verified, live) with provenance, gaps, blockers, and deploy anchor (PR #82); its Coverage tab (`#/features/coverage`) holds file coverage and dependency checks.",
       "files": [
         "crates/spawn-cli/src/feature_landings.rs",
+        "crates/spawn-cli/src/feature_verify.rs",
+        "crates/spawn-cli/src/feature_verify/tests.rs",
         "crates/spawn-cli/src/serve/feature_map/answer.rs",
         "crates/spawn-cli/src/serve/feature_map/chain_proof.rs",
         "crates/spawn-cli/src/serve/feature_map/fields.rs",
@@ -4345,6 +4321,7 @@
         "crates/spawn-cli/src/serve/feature_map/sources.rs",
         "crates/spawn-cli/src/serve/feature_map/spawn_repo.rs",
         "crates/spawn-cli/src/serve/feature_map/specs.rs",
+        "crates/spawn-cli/src/serve/feature_map/tests/baseline.rs",
         "crates/spawn-cli/src/serve/feature_map/tests/chain_proof_e2e.rs",
         "crates/spawn-cli/src/serve/feature_map/tests/contract.rs",
         "crates/spawn-cli/src/serve/feature_map/tests/control_plane.rs",
@@ -4573,7 +4550,14 @@
         "web/test/primitiveStyleLint.test.ts",
         "web/src/versionSkew.ts",
         "web/test/versionSkew.test.ts",
-        "web/test/browserStorage.test.ts"
+        "web/test/browserStorage.test.ts",
+        "web/src/commandPalette.ts",
+        "web/src/components/CommandPalette.tsx",
+        "web/src/shiftGuard.ts",
+        "web/src/attentionAlerts.ts",
+        "web/test/commandPalette.test.ts",
+        "web/test/shiftGuard.test.ts",
+        "web/test/attentionAlerts.test.ts"
       ],
       "relations": [],
       "provenance": {
@@ -4596,7 +4580,10 @@
           "web/test/useStableCallback.test.ts",
           "web/test/primitiveStyleLint.test.ts",
           "web/test/versionSkew.test.ts",
-          "web/test/browserStorage.test.ts"
+          "web/test/browserStorage.test.ts",
+          "web/test/commandPalette.test.ts",
+          "web/test/shiftGuard.test.ts",
+          "web/test/attentionAlerts.test.ts"
         ],
         "deploys": [],
         "artifacts": [

@@ -10886,6 +10886,112 @@ fn remote_placement_assigned_waiting_takes_the_first_delivery_of_a_placed_task()
     );
 }
 
+/// P2: a task's own `placement` (`spawn task assign --placement`, which the
+/// supervisor's login may give) wins over its mission's in both
+/// dispatchers' reads: the integrator's first deliveries and the local
+/// dispatcher's rows. The local delivery fence refuses a task placed on a
+/// node, a reassign keeps its placement, and a resident, an unknown value
+/// and `remote` on a mission without a source are refused.
+#[test]
+fn a_tasks_own_placement_wins_over_its_missions_in_both_dispatchers() {
+    let (store, schema) = store("rj_task_placement");
+    let mut client = admin(&schema);
+    let (here, local_task, _) = placed_mission(&store, &mut client, "local", None);
+    let (there, _, _) = placed_mission(&store, &mut client, "remote", Some("remote"));
+    let mut supervisor = common::as_login(&schema, "spawn_supervisor");
+    let assign = |client: &mut Client, mission: i64, kind: &str, placement: &str| {
+        client
+            .query_one(
+                "select spawn_task_assign($1, $2, 'w', $3, 'default', false, false, 2, null,
+                                          null, null, null, $4)",
+                &[
+                    &mission,
+                    &kind,
+                    &format!("{placement} {kind} {mission}"),
+                    &placement,
+                ],
+            )
+            .map(|row| row.get::<_, i64>(0))
+    };
+    let up = assign(&mut supervisor, here, "ephemeral", "remote").expect("placed on a node");
+    let down = assign(&mut supervisor, there, "ephemeral", "local").expect("placed here");
+
+    let waiting: Vec<i64> = store
+        .remote_placement_assigned_waiting()
+        .expect("the waiting rows")
+        .iter()
+        .map(|row| row.task_id)
+        .collect();
+    assert!(waiting.contains(&up), "{waiting:?}");
+    assert!(
+        !waiting.contains(&down) && !waiting.contains(&local_task),
+        "{waiting:?}"
+    );
+    let rows = store.delivery_rows().expect("the dispatcher's rows");
+    let placed = |task: i64| {
+        rows.as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"] == json!(task))
+            .map(|row| row["placement"].clone())
+    };
+    assert_eq!(placed(up), Some(json!("remote")));
+    assert_eq!(placed(down), Some(json!("local")));
+    assert_eq!(placed(local_task), Some(json!("local")));
+
+    // Only the integrator delivers it: the local fence submits nothing.
+    let submit = |client: &mut Client, task: i64| -> Option<i64> {
+        client
+            .query_one(
+                "select spawn_task_delivery_submit(k.id, 'spawn-dispatch',
+                            'deliver-' || k.id || '-0', k.agent_id, k.session_id,
+                            '{\"type\": \"input\", \"text\": \"go\"}'::jsonb)
+                   from mission_tasks k where k.id = $1",
+                &[&task],
+            )
+            .expect("the fenced submit")
+            .get(0)
+    };
+    assert_eq!(submit(&mut client, up), None);
+    assert!(submit(&mut client, down).is_some());
+
+    // A reassign carries it.
+    client
+        .execute(
+            "update mission_tasks set state = 'delivered' where id = $1",
+            &[&up],
+        )
+        .expect("delivered");
+    let moved = store
+        .task_reassign(up, Some("stalled"))
+        .expect("reassigned");
+    let placement: Option<String> = sql_scalar(
+        &mut client,
+        "the reassigned task's placement",
+        "select placement from mission_tasks where id = $1",
+        &[&moved["task"].as_i64().expect("its id")],
+    );
+    assert_eq!(placement.as_deref(), Some("remote"));
+
+    for (mission, kind, placement, refusal) in [
+        (
+            here,
+            "resident",
+            "remote",
+            "--placement is for an ephemeral task",
+        ),
+        (here, "ephemeral", "node", "placement is local or remote"),
+    ] {
+        let error = assign(&mut supervisor, mission, kind, placement).expect_err("refused");
+        assert!(format!("{error:?}").contains(refusal), "{error:?}");
+    }
+    let sourceless = store
+        .mission_add("no source", &json!([]), "human")
+        .expect("a mission without a source");
+    let error = assign(&mut supervisor, sourceless, "ephemeral", "remote").expect_err("refused");
+    assert!(format!("{error:?}").contains("has no source"), "{error:?}");
+}
+
 /// CR R2: a contracted task its mission places on a node is among the
 /// first deliveries, never stranded. Both `spawn task assign
 /// --contract-file` and `spawn task contract` bind a contract while a task

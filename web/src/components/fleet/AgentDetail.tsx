@@ -12,7 +12,7 @@ import {
   Sparkles,
   SquareTerminal,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 
 import { fetchSessionTail, getServeToken, postKey, postTaskMove } from "../../api";
@@ -33,6 +33,8 @@ import {
   DARK_TOOLBAR_HEIGHT,
   isObserveOnlyTerminal,
   shouldUseInteractiveAttach,
+  terminalInputMode,
+  type TerminalInputMode,
 } from "../agents/agentConsoleHelpers";
 import { AgentObserveViewport } from "../agents/AgentObserveViewport";
 import { QuickKeyBar } from "../agents/QuickKeyBar";
@@ -153,6 +155,9 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
   const closed = closedReason(agent.watched, agent.status, locale);
   // It waits on its owner (a fact of its records): the reply bar says why.
   const waiting = agent.status?.kind === "needs_owner";
+  // Terminal first: with a live interactive terminal the operator types in
+  // it; the reply box is the fallback when there is none to type in.
+  const [inputMode, setInputMode] = useState<TerminalInputMode>({ kind: "fallback" });
   // Opened to reply ("Open agent" on a Home item asking for one): consume the
   // one-shot focus request on commit (not in a render-phase initializer that
   // React Suspense can discard and retry), then scroll to and focus the box.
@@ -240,39 +245,6 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
     >
       <div className="min-h-0 flex-1 overflow-y-auto bg-app-shell">
         <AgentSummary agent={agent} held={held} commands={commands.data} />
-        {/* Reply first: what it waits on (when it waits on you) and the box,
-            above the fold, before the tools and the screen. */}
-        <section
-          ref={replyRef}
-          data-agent-reply="true"
-          aria-label={tr(locale, "回复 / 给 Agent 发指令", "Reply / message the agent")}
-          className={cx(
-            "mx-3 mt-3 rounded-card bg-surface px-3 py-2.5 shadow-card sm:mx-4",
-            waiting && "ring-2 ring-warning/40",
-          )}
-        >
-          {waiting ? (
-            <div className="mb-2 flex min-w-0 items-start gap-2">
-              <span className="mt-1.5 inline-block size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
-              <p className="min-w-0 break-words text-label text-foreground">
-                <span className="font-semibold">{tr(locale, "需要你处理：", "Needs you: ")}</span>
-                {words.reason}
-                <span className="text-muted-foreground"> · {words.action}</span>
-              </p>
-            </div>
-          ) : (
-            <h3 className="mb-1.5 text-caption font-medium text-muted-foreground">
-              {tr(locale, "回复 / 给 Agent 发指令", "Reply / message the agent")}
-            </h3>
-          )}
-          <InputBox
-            sessionId={sessionId}
-            to={shownName}
-            closed={closed}
-            commands={commands.data}
-            autoFocus={focusReply}
-          />
-        </section>
         {agent.role === "worker" && (
           <WorkerMoves
             sessionId={sessionId}
@@ -284,23 +256,56 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
         )}
         <div className="grid gap-3 p-3 sm:p-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
           <div className="flex min-w-0 flex-col gap-3">
+            {/* Reply first, above the fold: the box when there is no live
+                terminal to type in; else what it waits on, if it waits. */}
+            {inputMode.kind === "fallback" ? (
+              <section
+                ref={replyRef}
+                data-agent-reply="true"
+                aria-label={tr(locale, "回复 / 给 Agent 发指令", "Reply / message the agent")}
+                className={cx("rounded-card bg-surface px-3 py-2.5 shadow-card", waiting && "ring-2 ring-warning/40")}
+              >
+                {waiting ? (
+                  <WaitingLine words={words} className="mb-2" />
+                ) : (
+                  <h3 className="mb-1.5 text-caption font-medium text-muted-foreground">
+                    {tr(locale, "回复 / 给 Agent 发指令", "Reply / message the agent")}
+                  </h3>
+                )}
+                <InputBox
+                  sessionId={sessionId}
+                  to={shownName}
+                  closed={closed}
+                  commands={commands.data}
+                  autoFocus={focusReply}
+                />
+              </section>
+            ) : (
+              waiting && (
+                <section ref={replyRef} role="status" className="rounded-card bg-surface px-3 py-2.5 shadow-card ring-2 ring-warning/40">
+                  <WaitingLine words={words} />
+                  <p className="mt-1 pl-3.5 text-caption text-muted-foreground">
+                    {tr(locale, "请直接在下方实时终端输入回复", "Type your reply in the live terminal below")}
+                  </p>
+                </section>
+              )
+            )}
+            <AgentScreen
+              sessionId={sessionId}
+              agent={agent}
+              keysTo={closed === null ? shownName : null}
+              view={screenView}
+              onView={setScreenView}
+              judged={{
+                text: shown.judgement?.evidence?.screen_tail ?? null,
+                judged: shown.judgement !== null,
+                seq: shown.seq,
+                at: shown.at,
+              }}
+              focusTerminal={focusReply}
+              onInputMode={setInputMode}
+            />
             <RecentTools session={tail.data} error={tail.error} />
-            {/* Read and type in one place: the screen, then the input. */}
-            <div className="flex min-w-0 flex-col gap-2">
-              <AgentScreen
-                sessionId={sessionId}
-                agent={agent}
-                keysTo={closed === null ? shownName : null}
-                view={screenView}
-                onView={setScreenView}
-                judged={{
-                  text: shown.judgement?.evidence?.screen_tail ?? null,
-                  judged: shown.judgement !== null,
-                  seq: shown.seq,
-                  at: shown.at,
-                }}
-              />
-            </div>
           </div>
           {/* The record, folded: one line each until opened. */}
           <div className="flex min-w-0 flex-col gap-3">
@@ -326,6 +331,21 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
         </div>
       </div>
     </Drawer>
+  );
+}
+
+/** What a waiting agent waits on, and the next move, in one line. */
+function WaitingLine({ words, className }: { words: { reason: string; action: string }; className?: string }) {
+  const { locale } = useLocale();
+  return (
+    <div className={cx("flex min-w-0 items-start gap-2", className)}>
+      <span className="mt-1.5 inline-block size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+      <p className="min-w-0 break-words text-label text-foreground">
+        <span className="font-semibold">{tr(locale, "需要你处理：", "Needs you: ")}</span>
+        {words.reason}
+        <span className="text-muted-foreground"> · {words.action}</span>
+      </p>
+    </div>
   );
 }
 
@@ -405,6 +425,9 @@ function WorkerMoves({
       }
     });
   };
+  // Nothing to offer and nothing to report: no strip (the status pill
+  // already says it is idle or working).
+  if (moves.offered.length === 0 && last === null) return null;
   return (
     <div className="flex flex-col gap-2 border-b border-surface-border bg-page-canvas px-4 py-2 sm:px-5">
       <div className="flex flex-wrap items-center gap-2 text-caption">
@@ -1024,6 +1047,8 @@ function AgentScreen({
   view,
   onView,
   judged,
+  focusTerminal,
+  onInputMode,
 }: {
   sessionId: string;
   /** The full fleet row, used for the session/execution/workspace terminal
@@ -1034,6 +1059,9 @@ function AgentScreen({
   view: ScreenView;
   onView: (view: ScreenView) => void;
   judged: { text: string | null; judged: boolean; seq: number | null; at: number | null };
+  /** Opened to reply: focus the terminal once it takes keystrokes. */
+  focusTerminal: boolean;
+  onInputMode: (mode: TerminalInputMode) => void;
 }) {
   const { locale } = useLocale();
   // The embedded viewport registers its live attach controller on this ref;
@@ -1137,6 +1165,18 @@ function AgentScreen({
     attachState.kind === "reconnecting";
   const mountObserveLayer = streamRequested && streamMountPhase;
   const streamLive = mountObserveLayer && attachState.kind === "live";
+
+  // keysTo is null once the agent is closed.
+  const inputMode = terminalInputMode({ closed: keysTo === null, liveAddress, interactiveAttach, attachState: attachState.kind });
+  useLayoutEffect(() => onInputMode(inputMode), [inputMode.kind, onInputMode]);
+  // The attach controller carries bytes, not focus: focus xterm's input, once.
+  const layerRef = useRef<HTMLDivElement | null>(null);
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    if (!focusTerminal || focusedRef.current || inputMode.kind !== "interactive") return;
+    focusedRef.current = true;
+    layerRef.current?.querySelector<HTMLElement>("textarea")?.focus();
+  }, [focusTerminal, inputMode.kind]);
 
   const nextInterval = streamLive ? 30_000 : paneIntervalMs(data, keysTo !== null);
   if (nextInterval !== intervalMs) setIntervalMs(nextInterval);
@@ -1266,6 +1306,7 @@ function AgentScreen({
       liveLayer={
         mountObserveLayer && liveAddress !== null ? (
           <div
+            ref={layerRef}
             className="agent-observe-layer"
             data-observe-layer={attachState.kind}
             data-attach-state={attachState.kind}

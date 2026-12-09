@@ -178,12 +178,12 @@ from (
          m.gate is not null as gated,
          m.state as mission_state,
          m.halted is not null as mission_halted,
-         -- Where its mission places its work (`objectives.placement`,
-         -- Phase 3): `remote` means nothing on this host delivers it,
-         -- restarts it, resumes it, reports it or retires a worker for it,
-         -- from its first delivery to its report.
-         case when m.objectives ->> 'placement' = 'remote' then 'remote' else 'local' end
-           as placement,
+         -- Where its work runs: its own `placement` (`spawn task assign
+         -- --placement`), else its mission's (`objectives.placement`, Phase
+         -- 3): `remote` means nothing on this host delivers it, restarts it,
+         -- resumes it, reports it or retires a worker for it, from its first
+         -- delivery to its report.
+         coalesce(k.placement, m.objectives ->> 'placement', 'local') as placement,
          r.charter, r.name as resident
     from mission_tasks k
     join mission_missions m on m.id = k.mission_id
@@ -769,7 +769,9 @@ macro_rules! active_holds {
 /// ([`PostgresStore::task_stages`]), park status, and native grading
 /// projection (`difficulty`, `routed_difficulty`, `preset_id`,
 /// `first_preset_id`, `quality_rejections`, `tier_role`, `engine_label`,
-/// `model_label`, `execution_profile`, and `rework_step_up`).
+/// `model_label`, `execution_profile`, and `rework_step_up`), and what it
+/// ran on (`spawn_task_models`: `served_model`, `launch_engine`,
+/// `launch_model`).
 macro_rules! mission_tasks_json {
     () => {
         r"coalesce((select jsonb_agg(jsonb_build_object(
@@ -806,7 +808,7 @@ macro_rules! mission_tasks_json {
                          'first_preset_id', k.first_preset_id,
                          'preset_id', k.preset_id) end,
                  'created_by', k.created_by, 'created_at_ms', k.created_at_ms,
-                 'updated_at_ms', k.updated_at_ms) order by k.id)
+                 'updated_at_ms', k.updated_at_ms) || spawn_task_models(k.id) order by k.id)
                from mission_tasks k
                left join grading_presets gp on gp.preset_id = k.preset_id
                cross join lateral (
@@ -1696,7 +1698,10 @@ pub(crate) const OBJECTIVE_BACKLOGS: &str = objective_backlogs_body!();
 /// `retired`, the objectives retired by hand (objective 210, `[{objective,
 /// by, reason, caller, at_ms}]`, oldest first), as [`MISSION_BOARD`] gives
 /// them.
-pub(crate) const OBJECTIVE_MISSIONS: &str = r"
+macro_rules! mission_rows {
+    ($missions:literal) => {
+        concat!(
+            r"
 select coalesce(jsonb_agg(row_to_json(x) order by x.id), '[]'::jsonb)
 from (
   select m.id, m.text, m.state, m.sources, m.gate, m.accept, m.budget, m.baseline, m.halted,
@@ -1817,8 +1822,22 @@ from (
                      order by k.id desc)
                    from mission_tasks k where k.mission_id = m.id), '[]'::jsonb) as tasks
     from mission_missions m
-   where m.objectives is not null and m.state in ('open', 'active')
-) x";
+   where ",
+            $missions,
+            "\n) x"
+        )
+    };
+}
+
+/// The open objective missions, as above.
+pub(crate) const OBJECTIVE_MISSIONS: &str =
+    mission_rows!("m.objectives is not null and m.state in ('open', 'active')");
+
+/// [`OBJECTIVE_MISSIONS`] of every open mission with objectives or a source.
+pub(crate) const FEATURE_MISSIONS: &str = mission_rows!(
+    "(m.objectives is not null or jsonb_array_length(m.sources) > 0) \
+     and m.state in ('open', 'active')"
+);
 
 /// One task of an objective mission with its full brief, report, last gate
 /// log, and every gate verdict with its log, oldest first; null when there
@@ -3215,6 +3234,12 @@ impl PostgresStore {
     /// verdicts: the RSI page.
     pub fn objective_missions(&self) -> Result<Value, StoreError> {
         self.query_json(OBJECTIVE_MISSIONS, &[])
+    }
+
+    /// Every open mission with objectives or a source, as
+    /// [`Self::objective_missions`] reads each (`FEATURE_MISSIONS`).
+    pub fn feature_missions(&self) -> Result<Value, StoreError> {
+        self.query_json(FEATURE_MISSIONS, &[])
     }
 
     /// One task with its brief, report and every gate verdict with its log;

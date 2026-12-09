@@ -9,6 +9,7 @@ import { subjectWords } from "../../homeModel";
 import { requestReplyFocus } from "../../replyFocus";
 import { newKey } from "../../input";
 import { useDelayedStatus } from "../../delayedStatus";
+import { useShiftGuard } from "../../shiftGuard";
 import { HomeCard } from "../aui/HomeCard";
 import { Button } from "../aui/kit";
 import { PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
@@ -336,6 +337,8 @@ export function ActionRequired({
   // The keyboard-first triage layer owns the act queue only; it must be
   // installed before the empty-queue early return so hook order is stable.
   const triage = useTriage(acts);
+  // A poll that reorders the queue never turns a press into the wrong row's.
+  useShiftGuard(triage.listRef, [...acts, ...sent].map((item) => item.key).join("\n"));
   // Drag-to-settle runs over the rows in their shown order.
   const dragOrder = [...acts, ...(knowOpen ? knows : [])].map((item) => item.key);
   attention.setDragKeys(dragOrder);

@@ -406,7 +406,7 @@ fn pyproject_src_layout_monorepo_units_scripts_and_entry_files() {
 #[test]
 fn standalone_sibling_scripts_resolve_without_shadowing_stdlib_in_packages() {
     let graph = build_from_table(&[
-        // Non-package standalone script folder (Spawn's scripts/observe3 pattern).
+        // Non-package standalone script folder.
         (
             "scripts/agent_presence.py",
             "def read_presence():\n    return {}\n",
@@ -609,7 +609,7 @@ fn spawns_own_python_sources_make_a_byte_identical_graph() {
     }
 
     assert!(
-        sources.contains_key("scripts/observe3/presence_upload.py"),
+        sources.contains_key("scripts/model-relay.py"),
         "expected Spawn's Python scripts"
     );
     let first = build(&inventory, &sources);
@@ -631,20 +631,6 @@ fn spawns_own_python_sources_make_a_byte_identical_graph() {
         }),
         "{:?}",
         first.diagnostics
-    );
-    assert!(
-        edges_from(&first, "scripts/observe3/presence_upload.py")
-            .iter()
-            .any(|(to, kind, _)| *to == "scripts/observe3/agent_presence.py" && *kind == PyImport),
-        "{:?}",
-        first.edges
-    );
-    assert!(
-        edges_from(&first, "scripts/observe3/test_presence_upload.py")
-            .iter()
-            .any(|(to, _, _)| *to == "scripts/observe3/presence_upload.py"),
-        "{:?}",
-        first.edges
     );
 }
 

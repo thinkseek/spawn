@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use crate::serve::{BAD_REQUEST, now_ms, objective_missions, open_store, parameter};
+use crate::serve::{BAD_REQUEST, feature_missions, now_ms, open_store, parameter};
 
 use super::ControlPlaneFallback;
 use super::chain_proof::{
@@ -53,7 +53,7 @@ fn truth_rank(kind: &Value) -> u8 {
     }
 }
 
-/// `GET /api/features`: the feature map of every open objective mission, or
+/// `GET /api/features`: the feature map of every open Git mission, or
 /// of `?mission=<id>`, at most `?limit=<n>` missions (default 10, most 50).
 pub(crate) fn feature_map(query: &str) -> Result<Value, String> {
     let mission = parameter(query, "mission")
@@ -84,7 +84,7 @@ pub(super) fn read_map(
     mission: Option<i64>,
     limit: usize,
 ) -> Result<Value, String> {
-    let mut missions = objective_missions(store)?;
+    let mut missions = feature_missions(store)?;
     if let Some(wanted) = mission {
         missions.retain(|mission| mission["id"].as_i64() == Some(wanted));
     }
@@ -122,6 +122,7 @@ pub(super) fn read_map(
                 verify_mission_tasks_crypto(
                     store,
                     m,
+                    Some(&live_anchor),
                     cas_dir.as_deref(),
                     trust.as_ref(),
                     trust_err.as_deref(),
@@ -254,7 +255,8 @@ fn backlog_display(
     mapping: &Value,
     has_features: bool,
 ) -> (Value, &'static str, Value) {
-    let fallback_active = mapping["fallback"].as_bool() == Some(true);
+    let fallback_active =
+        mapping["fallback"].as_bool() == Some(true) || mapping["live"].as_bool() == Some(true);
     let suppress_missing_backlog = fallback_active
         && mapping["error"].is_null()
         && has_features
@@ -264,7 +266,9 @@ fn backlog_display(
     } else {
         mission["backlog_error"].clone()
     };
-    let backlog_mode = if suppress_missing_backlog {
+    let backlog_mode = if mission["objectives"].is_null() {
+        "none"
+    } else if suppress_missing_backlog {
         "control_plane_registry"
     } else if !backlog_error.is_null() {
         "error"

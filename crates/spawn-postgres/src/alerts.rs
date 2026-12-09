@@ -128,8 +128,8 @@ macro_rules! read_since_typed {
 /// needs when the log moved, a scan or two when nothing is new (objective
 /// 023): the commands after `$2`; the pending messages `$3` that fell due;
 /// and the open alerts' `$4` whose session recorded a `message.taken`, an
-/// `execution.ended` or a transcript event (source `claude`) at or after `$5`
-/// (what clears one).
+/// `execution.ended`, a `command.finished` (a cancel or failure) or a transcript event
+/// (source `claude`) at or after `$5` (what clears one).
 pub(crate) const MESSAGES_SINCE: &str = concat!(
     r#"
 with fresh as (select k.* from spawn_commands k where k.id > $2),
@@ -146,7 +146,7 @@ candidates as (
    where cardinality($4::bigint[]) > 0 and k.id = any($4)
      and (exists (select 1 from spawn_events e
                    where e.session_id = k.session_id
-                     and e.event_name in ('message.taken', 'execution.ended')
+                     and e.event_name in ('message.taken', 'execution.ended', 'command.finished')
                      and e.recorded_at_ms >= $5)
           or exists (select 1 from spawn_events e
                       where e.session_id = k.session_id and e.source = 'claude'

@@ -397,3 +397,138 @@ fn same_millisecond_transcript_events_use_event_id_order_and_the_partial_index()
 
     assert_claude_plan(&mut client, sent, at);
 }
+
+/// P5: an input the Bridge cancelled untyped (a `continue` nudge superseded
+/// by the worker's progress, say) is tracked (`succeeded` is null), yet it
+/// is never typed: on a long-lived session whose execution never ends it
+/// reads `ended`, so its alert never fires, and an open one is read again by
+/// the incremental step (its `command.finished`) and clears. An untyped
+/// input still waiting is not ended, and a typed one keeps its execution's.
+#[test]
+fn a_cancelled_untyped_input_on_a_live_session_has_ended() {
+    let (store, schema): (PostgresStore, _) = store("due_cancelled_untyped");
+    let mut client = admin(&schema);
+    event(
+        &mut client,
+        "bridge",
+        Some("exec_1:started"),
+        "execution.started",
+        &json!({"engine": "claude", "workspace": "ws_1", "command_id": 1}),
+        s(0),
+    );
+    marker_seen(&mut client, s(1));
+    let waiting = input(&mut client, "bb-waiting", s(20), None);
+    let cancelled = input(&mut client, "bb-cancelled", s(20), None);
+    let typed_one = input(&mut client, "bb-typed", s(20), Some(s(21)));
+    typed(&mut client, typed_one, s(21));
+    let done: String = client
+        .query_one(
+            "select spawn_cancel($1, null, 'superseded by worker progress')",
+            &[&cancelled],
+        )
+        .expect("the cancel")
+        .get(0);
+    assert_eq!(done, "done");
+    let at = s(500);
+    let read = message(&mut client, cancelled, at);
+    assert_eq!(
+        (
+            &read["tracked"],
+            &read["typed"],
+            &read["ended"],
+            &read["not_taken"]
+        ),
+        (&json!(true), &json!(false), &json!(true), &json!(true)),
+        "{read}"
+    );
+    assert_eq!(message(&mut client, waiting, at)["ended"], false);
+    assert_eq!(message(&mut client, typed_one, at)["ended"], false);
+
+    let now = store.now_ms().expect("the clock");
+    let reading = store
+        .alert_messages_since(BOUND, i64::MAX, &[], &[cancelled], now - 60_000)
+        .expect("the incremental reading");
+    let row = reading["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["command_id"] == json!(cancelled))
+        .unwrap_or_else(|| panic!("its open alert is read again: {reading}"));
+    assert_eq!(row["ended"], true, "{row}");
+}
+
+/// P5 (live `#254`): a message failed untyped (e.g. "pane state Drafted does
+/// not accept input") has `ended = true` even while a session's execution is
+/// still live, both for non-human `state = 'failed'` and human `state =
+/// 'finished', succeeded = false`. Any open alert clears on incremental read.
+#[test]
+fn a_failed_untyped_input_on_a_live_session_has_ended() {
+    let (store, schema): (PostgresStore, _) = store("due_failed_untyped");
+    let mut client = admin(&schema);
+    event(
+        &mut client,
+        "bridge",
+        Some("exec_1:started"),
+        "execution.started",
+        &json!({"engine": "claude", "workspace": "ws_1", "command_id": 1}),
+        s(0),
+    );
+    marker_seen(&mut client, s(1));
+    let failed_nonhuman: i64 = client
+        .query_one(
+            "insert into spawn_commands (principal, idempotency_key, agent_id, session_id, action,
+                                         state, succeeded, error, created_at_ms, finished_at_ms)
+             values ('spawn-dispatch', 'bb-failed-nh', $1, $2,
+                     '{\"type\": \"input\", \"text\": \"please\"}',
+                     'failed', false, 'pane state Drafted does not accept input', $3, $4)
+             returning id",
+            &[&AGENT, &SESSION, &s(20), &s(25)],
+        )
+        .expect("non-human failed input")
+        .get(0);
+    let failed_human: i64 = client
+        .query_one(
+            "insert into spawn_commands (principal, idempotency_key, agent_id, session_id, action,
+                                         state, succeeded, error, created_at_ms, finished_at_ms)
+             values ('human', 'bb-failed-human', $1, $2,
+                     '{\"type\": \"input\", \"text\": \"please\"}',
+                     'finished', false, 'pane refused', $3, $4)
+             returning id",
+            &[&AGENT, &SESSION, &s(20), &s(25)],
+        )
+        .expect("human failed input")
+        .get(0);
+    let now = store.now_ms().expect("the clock");
+    event(
+        &mut client,
+        "gateway",
+        Some(format!("cmd_{failed_nonhuman}:finished").as_str()),
+        "command.finished",
+        &json!({"command_id": failed_nonhuman, "succeeded": false, "error": "pane refused"}),
+        now,
+    );
+
+    let read = message(&mut client, failed_nonhuman, s(500));
+    assert_eq!(
+        (
+            &read["tracked"],
+            &read["typed"],
+            &read["ended"],
+            &read["not_taken"]
+        ),
+        (&json!(false), &json!(false), &json!(true), &json!(false)),
+        "{read}"
+    );
+    assert_eq!(message(&mut client, failed_human, s(500))["ended"], true);
+
+    let reading = store
+        .alert_messages_since(BOUND, i64::MAX, &[], &[failed_nonhuman], now - 60_000)
+        .expect("the incremental reading");
+    let row = reading["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["command_id"] == json!(failed_nonhuman))
+        .unwrap_or_else(|| panic!("its open alert is read again: {reading}"));
+    assert_eq!(row["ended"], true, "{row}");
+}
