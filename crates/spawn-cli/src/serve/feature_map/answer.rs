@@ -248,6 +248,8 @@ fn is_missing_backlog_error(error: Option<&str>) -> bool {
     msg.contains("No such file or directory")
         || msg.contains("os error 2")
         || msg.contains("not found")
+        // No mirror on this host, and no snapshot of the backlog yet.
+        || msg.contains("not a mirror of its own")
 }
 
 fn backlog_display(

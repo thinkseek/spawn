@@ -17018,8 +17018,12 @@ create table if not exists mission_feature_maps (
     sync_commit   text,
     sync_task     bigint,
     sync_attempts integer not null default 0,
-    updated_at_ms bigint  not null
+    updated_at_ms bigint  not null,
+    backlog       jsonb
 );
+-- A relative backlog's files at head_commit ({path, files: [{path, text}]}),
+-- so a control plane with no mirror reads it from here (serve.rs).
+alter table mission_feature_maps add column if not exists backlog jsonb;
 
 -- A gate's signed baseline of a mission's registry checks (feature_verify.rs).
 create table if not exists mission_feature_attestations (

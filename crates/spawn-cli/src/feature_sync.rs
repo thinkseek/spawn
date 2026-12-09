@@ -1,10 +1,13 @@
 //! The feature map's live snapshot (`mission_feature_maps`): each open Git
-//! mission's registry and coverage at its local main, and a sync task when
-//! main has none or one leaving files wild or stale. Run under `spawn
-//! integrate`'s lock (I7). A head syncs once (I1), never beside a task in
-//! flight (I2); clean resets the attempts (I3), [`MAX_ATTEMPTS`] alert and
-//! stop (I4); nothing in scope (I5) or a halted, paused mission (I6) waits.
+//! mission's registry, coverage and relative backlog at its local main, and a
+//! sync task when main has none or one leaving files wild or stale. Run under
+//! `spawn integrate`'s lock (I7). Missions sharing a source share one sync
+//! owner, a gated one when any of them is gated (I8). A head syncs once (I1),
+//! never beside a task in flight on its source (I2); clean resets the attempts
+//! (I3), [`MAX_ATTEMPTS`] alert and stop (I4); nothing in scope (I5) or a
+//! halted, paused mission (I6) waits.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -21,7 +24,7 @@ type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 /// Unclean syncs in a row after which no sync task is dispatched (I4).
 const MAX_ATTEMPTS: i32 = 3;
 
-/// Sync each watched mission whose main moved or sync task is pending.
+/// Sync each watched source's missions: land, snapshot and dispatch.
 pub(crate) fn sync(store: &PostgresStore) {
     if let Err(error) = sync_all(store) {
         eprintln!("integrate: feature sync: {error}");
@@ -29,84 +32,196 @@ pub(crate) fn sync(store: &PostgresStore) {
 }
 
 fn sync_all(store: &PostgresStore) -> Fallible<()> {
-    let rows = store.feature_map_rows()?;
-    let mut due = Vec::new();
-    for (source, missions) in watched_local_sources(store)? {
-        let Ok(Some(head)) = read_local_main(&source) else {
-            continue;
-        };
-        for id in missions {
-            let row = &rows[id.to_string()];
-            if row["head_commit"].as_str() != Some(head.as_str()) || row["sync_task"].is_i64() {
-                due.push((id, source.clone()));
-            }
-        }
-    }
-    if due.is_empty() {
+    let watched = watched_local_sources(store)?;
+    if watched.is_empty() {
         return Ok(());
     }
+    let rows = store.feature_map_rows()?;
     let (missions, blockers) = (store.feature_missions()?, store.mission_blockers()?);
-    let by_id = |l: &Value, id: i64| l.as_array()?.iter().find(|r| r["id"] == id).cloned();
-    for (id, source) in due {
-        let Some(mission) = by_id(&missions, id).filter(|m| m["sources"][0] == source) else {
+    let mut by_source: BTreeMap<&str, Vec<(Value, Value, bool)>> = BTreeMap::new();
+    for mission in missions.as_array().into_iter().flatten() {
+        let Some(source) = mission["sources"][0]
+            .as_str()
+            .filter(|s| watched.contains_key(*s))
+        else {
             continue;
         };
-        let blocked =
-            by_id(&blockers, id).is_some_and(|b| b["halt"].is_object() || b["paused"].is_object());
-        if let Err(error) = sync_mission(store, &mission, &source, &rows[id.to_string()], blocked) {
-            eprintln!("integrate: feature sync: mission {id}: {error}");
+        let id = &mission["id"];
+        let blocked = blockers
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| b["id"] == *id)
+            .is_some_and(|b| b["halt"].is_object() || b["paused"].is_object());
+        let row = rows[id.to_string()].clone();
+        by_source
+            .entry(source)
+            .or_default()
+            .push((mission.clone(), row, blocked));
+    }
+    for (source, members) in by_source {
+        if let Err(error) = sync_source(store, source, &members) {
+            eprintln!("integrate: feature sync: {source}: {error}");
         }
     }
     Ok(())
 }
 
-/// Land a mission's accepted sync task when it has no gate (a gated one
-/// lands through its gate), snapshot a new main, and dispatch when due.
-fn sync_mission(
-    store: &PostgresStore,
-    mission: &Value,
-    source: &str,
-    row: &Value,
+/// One mission on a source: its row, snapshot row, pending sync task and
+/// whether that is in flight.
+struct Member<'a> {
+    id: i64,
+    mission: &'a Value,
+    row: &'a Value,
     blocked: bool,
+    gated: bool,
+    pending: Option<&'a Value>,
+    in_flight: bool,
+}
+
+/// Sync the `members` (mission, snapshot row, blocked) whose source is
+/// `source`: settle each one's pending task (landing an accepted one only
+/// when no mission on the source is gated: a gated one lands through its
+/// gate), snapshot a new main, and dispatch for the one sync owner when due.
+fn sync_source(
+    store: &PostgresStore,
+    source: &str,
+    members: &[(Value, Value, bool)],
 ) -> Fallible<()> {
-    let id = mission["id"].as_i64().unwrap_or_default();
-    let gated = !mission["gate"].is_null();
-    let attempts = i32::try_from(row["sync_attempts"].as_i64().unwrap_or(0))?;
-    let synced = row["sync_commit"].as_str();
-    let tasks = mission["tasks"].as_array().map_or(&[][..], Vec::as_slice);
-    let pending = tasks.iter().find(|t| t["id"] == row["sync_task"]);
-    // In flight until landed or cancelled; accepted work waits only for a gate.
-    let status = pending.map(|t| t["state"].as_str().unwrap_or("cancelled"));
-    let in_flight = !matches!(status, None | Some("landed" | "cancelled" | "accepted"))
-        || gated && status == Some("accepted");
-    if let Some(task) = pending.filter(|_| !blocked) {
-        if !gated && task["state"] == "accepted" {
-            let said = land(source, task).unwrap_or_else(|why| format!("not landed: {why}"));
+    let members: Vec<Member> = members
+        .iter()
+        .map(|(mission, row, blocked)| member(mission, row, *blocked))
+        .collect();
+    let source_has_gated = members.iter().any(|m| m.gated);
+    for m in members.iter().filter(|m| !m.blocked) {
+        let Some(task) = m.pending else {
+            continue;
+        };
+        let synced = m.row["sync_commit"].as_str();
+        if !m.gated && task["state"] == "accepted" {
+            let said = if source_has_gated {
+                "not landed: a gated mission shares the source".to_string()
+            } else {
+                land(store, source, task, synced).unwrap_or_else(|why| format!("not landed: {why}"))
+            };
             println!("integrate: feature sync: task {}: {said}", task["id"]);
         }
-        if !in_flight {
-            store.feature_map_sync_mark(id, synced, None, attempts)?;
+        if !m.in_flight {
+            store.feature_map_sync_mark(m.id, synced, None, attempts(m.row)?)?;
         }
     }
     let Some(head) = read_local_main(source)? else {
         return Ok(());
     };
-    if row["head_commit"].as_str() == Some(head.as_str()) {
+    let due: Vec<(&Member, Option<String>)> = members
+        .iter()
+        .map(|m| (m, relative_backlog(m.mission)))
+        .filter(|(m, dir)| {
+            m.row["head_commit"].as_str() != Some(&head)
+                || dir.is_some() && m.row["backlog"].is_null()
+        })
+        .collect();
+    if due.is_empty() {
         return Ok(());
     }
     let found = crate::sources::main_blob(Path::new(source), REGISTRY)?;
     let parsed = found.as_deref().and_then(|t| serde_json::from_str(t).ok());
     let counts = coverage(source, &head, parsed.as_ref())?;
     let clean = parsed.is_some() && counts.unassociated_wild == 0 && counts.stale_references == 0;
-    store.feature_map_upsert(id, &head, REGISTRY, found.as_deref(), &json!(counts), clean)?;
-    let feats = mission["objectives"]["features"].as_str();
-    let own_map = feats.is_some_and(|f| !Path::new(f).ends_with(REGISTRY));
-    if clean || counts.in_scope == 0 || blocked || own_map || synced == Some(&head) || in_flight {
+    for (m, dir) in due {
+        let backlog = dir
+            .as_deref()
+            .map(|dir| backlog_snapshot(source, dir))
+            .transpose()?;
+        store.feature_map_upsert(
+            m.id,
+            &head,
+            REGISTRY,
+            found.as_deref(),
+            &json!(counts),
+            clean,
+            backlog.as_ref(),
+        )?;
+    }
+    let source_in_flight = members.iter().any(|m| m.in_flight);
+    let source_synced_head = members
+        .iter()
+        .any(|m| m.row["sync_commit"].as_str() == Some(&head));
+    // One owner per source, gated whenever any mission on it is (I8).
+    let owner = members
+        .iter()
+        .find(|m| !m.blocked && !own_map(m.mission) && (m.gated || !source_has_gated));
+    let Some(owner) = owner else {
+        return Ok(());
+    };
+    if clean || counts.in_scope == 0 || source_in_flight || source_synced_head {
         return Ok(());
     }
+    dispatch(store, owner, &head, &counts)
+}
+
+fn member<'a>(mission: &'a Value, row: &'a Value, blocked: bool) -> Member<'a> {
+    let gated = !mission["gate"].is_null();
+    let tasks = mission["tasks"].as_array().map_or(&[][..], Vec::as_slice);
+    let pending = tasks.iter().find(|t| t["id"] == row["sync_task"]);
+    // In flight until landed or cancelled; accepted work waits only for a gate.
+    let status = pending.map(|t| t["state"].as_str().unwrap_or("cancelled"));
+    let in_flight = !matches!(status, None | Some("landed" | "cancelled" | "accepted"))
+        || gated && status == Some("accepted");
+    let id = mission["id"].as_i64().unwrap_or_default();
+    Member {
+        id,
+        mission,
+        row,
+        blocked,
+        gated,
+        pending,
+        in_flight,
+    }
+}
+
+fn attempts(row: &Value) -> Fallible<i32> {
+    Ok(i32::try_from(row["sync_attempts"].as_i64().unwrap_or(0))?)
+}
+
+/// Whether `mission` names a registry of its own, which no sync writes.
+fn own_map(mission: &Value) -> bool {
+    let feats = mission["objectives"]["features"].as_str();
+    feats.is_some_and(|f| !Path::new(f).ends_with(REGISTRY))
+}
+
+/// `mission`'s backlog when it is a directory of its source's main.
+fn relative_backlog(mission: &Value) -> Option<String> {
+    let backlog = mission["objectives"]["backlog"].as_str()?;
+    if Path::new(backlog).is_absolute() {
+        return None;
+    }
+    crate::objectives::mirror_directory(backlog).ok()
+}
+
+/// The backlog directory `dir` as main holds it: `{path, files: [{path, text}]}`.
+fn backlog_snapshot(source: &str, dir: &str) -> Fallible<Value> {
+    let blobs = crate::sources::main_blobs(Path::new(source), dir, ".json")?;
+    let files: Vec<Value> = blobs
+        .into_iter()
+        .map(|(path, text)| json!({"path": path, "text": text}))
+        .collect();
+    Ok(json!({"path": dir, "files": files}))
+}
+
+/// Dispatch a sync task for `owner` at `head`, or alert past the cap (I4).
+fn dispatch(
+    store: &PostgresStore,
+    owner: &Member,
+    head: &str,
+    counts: &ScanCounts,
+) -> Fallible<()> {
+    let id = owner.id;
+    let attempts = attempts(owner.row)?;
+    let synced = owner.row["sync_commit"].as_str();
     if attempts >= MAX_ATTEMPTS {
         let alert = json!({"type": "alert.fired", "kind": "feature_map_sync_stuck",
-            "key": format!("feature_map_sync:{id}:{}", synced.unwrap_or(&head)),
+            "key": format!("feature_map_sync:{id}:{}", synced.unwrap_or(head)),
             "subject": format!("mission #{id}"), "text": format!("mission {id}: {REGISTRY} is \
                 still not clean at {head} after {attempts} sync tasks; none is dispatched")});
         return match store.alert_record(&alert) {
@@ -126,7 +241,7 @@ fn sync_mission(
     let answer = crate::missions::assign_with_reader(store, &flags, &mut std::io::empty())?;
     let task = answer["task"].as_i64().ok_or("task assign named no task")?;
     println!("integrate: feature sync: mission {id}: task {task} syncs {REGISTRY} at {head}");
-    store.feature_map_sync_mark(id, Some(&head), Some(task), attempts + 1)?;
+    store.feature_map_sync_mark(id, Some(head), Some(task), attempts + 1)?;
     Ok(())
 }
 
@@ -157,8 +272,16 @@ fn coverage(source: &str, head: &str, registry: Option<&FeatureRegistry>) -> Fal
 }
 
 /// Land an ungated mission's accepted sync `task`, fail-closed: only a branch
-/// changing the registry alone to one clean at it, merged onto main by CAS.
-fn land(source: &str, task: &Value) -> Fallible<String> {
+/// changing the registry alone to one clean at it, merged by CAS onto the
+/// main it was dispatched at (`expected_base`) and recorded as the source's
+/// move, so no mission's baseline is left behind. A main already clean is
+/// left as it is.
+fn land(
+    store: &PostgresStore,
+    source: &str,
+    task: &Value,
+    expected_base: Option<&str>,
+) -> Fallible<String> {
     let agent = task["agent_id"].as_str().ok_or("the task names no agent")?;
     let _hold = crate::sources::hold_safe_mirror(Path::new(source))?;
     let git = |arguments: &[&str]| {
@@ -166,8 +289,29 @@ fn land(source: &str, task: &Value) -> Fallible<String> {
             .map(|out| out.trim().to_string())
     };
     let main = git(&["rev-parse", "--verify", "refs/heads/main^{commit}"])?;
+    // Read under this hold: `sources::main_blob` would take the mirror's lock again.
+    let at_main = format!("{main}:{REGISTRY}");
+    let main_registry: Option<FeatureRegistry> = git(&["cat-file", "-e", &at_main])
+        .ok()
+        .and_then(|_| git(&["cat-file", "blob", &at_main]).ok())
+        .and_then(|text| serde_json::from_str(&text).ok());
+    if main_registry.is_some() {
+        let counts = coverage(source, &main, main_registry.as_ref())?;
+        if counts.unassociated_wild + counts.stale_references + counts.invalid_relations == 0 {
+            return Ok("skipped: main is already clean".into());
+        }
+    }
     let branch = format!("refs/heads/spawn/{agent}^{{commit}}");
     let commit = git(&["rev-parse", "--verify", &branch])?;
+    if expected_base.is_some_and(|base| base != main)
+        || git(&["merge-base", "--is-ancestor", &main, &commit]).is_err()
+    {
+        let was = expected_base.unwrap_or("?");
+        return Err(format!(
+            "stale: main moved from {was} to {main}; refusing to overwrite newer main"
+        )
+        .into());
+    }
     let changed = git(&["diff", "--name-only", &main, &commit, "--"])?;
     if changed != REGISTRY {
         return Err(format!("main differs in [{changed}], not {REGISTRY} alone").into());
@@ -184,6 +328,7 @@ fn land(source: &str, task: &Value) -> Fallible<String> {
     let arguments = [&*tree, "-p", &main, "-p", &commit, "-m", &message];
     let landed = crate::integrate::commit_landing(source, &arguments)?;
     git(&["update-ref", "refs/heads/main", &landed, &main])?;
+    store.source_moved(source, &main, &landed)?;
     Ok(format!("landed {REGISTRY} as {landed}"))
 }
 

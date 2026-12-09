@@ -7703,22 +7703,25 @@ fn rsi_overview() -> Result<Value, String> {
 pub(crate) fn objective_missions(
     store: &spawn_postgres::PostgresStore,
 ) -> Result<Vec<Value>, String> {
-    with_backlogs(store, store.objective_missions().map_err(err)?)
+    let mut missions = with_backlogs(store, store.objective_missions().map_err(err)?)?;
+    for mission in &mut missions {
+        if let Some(fields) = mission.as_object_mut() {
+            fields.remove("feature_map_live");
+        }
+    }
+    Ok(missions)
 }
 
 /// [`objective_missions`] with sources too, each with its `feature_map_live`.
 pub(crate) fn feature_missions(
     store: &spawn_postgres::PostgresStore,
 ) -> Result<Vec<Value>, String> {
-    let live = store.feature_map_rows().map_err(err)?;
-    let mut missions = with_backlogs(store, store.feature_missions().map_err(err)?)?;
-    for mission in &mut missions {
-        mission["feature_map_live"] = live[mission["id"].to_string()].clone();
-    }
-    Ok(missions)
+    with_backlogs(store, store.feature_missions().map_err(err)?)
 }
 
-/// `missions` with objectives filled in as [`objective_missions`] says.
+/// `missions` with objectives filled in as [`objective_missions`] says, each
+/// with its `feature_map_live` first: a relative backlog is read from its
+/// snapshot where this host has no mirror ([`load_mission_backlog`]).
 fn with_backlogs(
     store: &spawn_postgres::PostgresStore,
     missions: Value,
@@ -7726,9 +7729,11 @@ fn with_backlogs(
     let Value::Array(missions) = missions else {
         return Ok(Vec::new());
     };
+    let live = store.feature_map_rows().map_err(err)?;
     missions
         .into_iter()
         .map(|mut mission| {
+            mission["feature_map_live"] = live[mission["id"].to_string()].clone();
             if mission["objectives"].is_null() {
                 return Ok(mission);
             }
@@ -7780,9 +7785,11 @@ fn resolve_mission_backlog(
     Option<String>,
 ) {
     // A relative backlog is a directory of the source's main, read from
-    // its mirror (`spawn project up`): no host directory to fall back to.
+    // its mirror (`spawn project up`) or its snapshot: no host directory to
+    // fall back to.
     if !Path::new(path).is_absolute() {
-        return match BacklogAt::of(path, mission_source(mission), None).and_then(|at| at.load()) {
+        let snapshot = &mission["feature_map_live"]["backlog"];
+        return match load_mission_backlog(mission, snapshot, path, None) {
             Ok(objectives) => (objectives, Some(path.to_string()), None, false, None),
             Err(error) => (Vec::new(), Some(path.to_string()), Some(error), false, None),
         };
@@ -7827,6 +7834,33 @@ fn resolve_mission_backlog_with(
             (Vec::new(), Some(path.to_string()), Some(error), false, None)
         }
     }
+}
+
+/// A mission row's backlog at `path`. A relative one is read from the
+/// source's mirror under `root` (`SPAWN_WORKSPACE_ROOT` when none is given),
+/// or from the integrator's `snapshot` of it
+/// ([`crate::objectives::tasks_from_snapshot`]) where this host has no mirror
+/// (a thin control plane: nothing under the workspace is touched, no lock
+/// file made) or the mirror cannot be read.
+fn load_mission_backlog(
+    mission: &Value,
+    snapshot: &Value,
+    path: &str,
+    root: Option<&Path>,
+) -> Result<Vec<Task>, String> {
+    let from_snapshot = || crate::objectives::tasks_from_snapshot(snapshot, path);
+    let at = BacklogAt::of(path, mission_source(mission), root);
+    if let Ok(BacklogAt::Mirror { mirror, .. }) = &at
+        && !mirror.join("HEAD").is_file()
+        && let Some(tasks) = from_snapshot()
+    {
+        return tasks;
+    }
+    at.and_then(|at| at.load())
+        .or_else(|error| match from_snapshot() {
+            Some(Ok(tasks)) => Ok(tasks),
+            _ => Err(error),
+        })
 }
 
 /// The first source a mission row names (`sources`), if any.
@@ -8188,12 +8222,19 @@ fn rsi_objective(rest: &str) -> Result<Value, String> {
     let objective: u32 = objective.parse().map_err(|_| bad())?;
     let store = open_store()?;
     let missions = store.objective_missions().map_err(err)?;
-    objective_prompt(&missions, mission, objective)
+    let live = store.feature_map_rows().map_err(err)?;
+    objective_prompt(&missions, &live, mission, objective)
 }
 
 /// Objective `objective` of mission `mission` among the open objective
-/// `missions`, with its whole prompt, from the mission's backlog.
-fn objective_prompt(missions: &Value, mission: i64, objective: u32) -> Result<Value, String> {
+/// `missions`, with its whole prompt, from the mission's backlog (its
+/// snapshot in `live`, the feature map rows, where no mirror is here).
+fn objective_prompt(
+    missions: &Value,
+    live: &Value,
+    mission: i64,
+    objective: u32,
+) -> Result<Value, String> {
     let row = missions
         .as_array()
         .into_iter()
@@ -8204,8 +8245,8 @@ fn objective_prompt(missions: &Value, mission: i64, objective: u32) -> Result<Va
         .pointer("/objectives/backlog")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("mission {mission} names no backlog"))?;
-    let found = BacklogAt::of(backlog, mission_source(row), None)?
-        .load()?
+    let snapshot = &live[mission.to_string()]["backlog"];
+    let found = load_mission_backlog(row, snapshot, backlog, None)?
         .into_iter()
         .find(|task| task.id == objective)
         .ok_or_else(|| format!("objective {objective} is not in mission {mission}'s backlog"))?;
@@ -9157,11 +9198,12 @@ mod tests {
         MAX_INPUT_BODY, MAX_INPUT_TEXT, MAX_LIMIT, Mutex, PoisonError, ProcSocket, Shared, Slots,
         access_token, backups, content_type, coverage_projects, coverage_registry_checked,
         feature_associate_at, feature_paths, handle, is_json, is_loopback, keep_listening,
-        listen_again_pause, local_exemption, log_window, mission_feature_paths, mission_query,
-        objective_json, objective_prompt, open_network_request, open_networks, owner_uid, peer_uid,
-        proc_sockets, public_nodes, rsi_objective, rsi_summary, same_origin, serve_requests,
-        server_hosts, stream, tokenless_request, typed_text, with_activity, with_last_gates,
-        with_objectives, with_task_liveness,
+        listen_again_pause, load_mission_backlog, local_exemption, log_window,
+        mission_feature_paths, mission_query, objective_json, objective_prompt,
+        open_network_request, open_networks, owner_uid, peer_uid, proc_sockets, public_nodes,
+        rsi_objective, rsi_summary, same_origin, serve_requests, server_hosts, stream,
+        tokenless_request, typed_text, with_activity, with_last_gates, with_objectives,
+        with_task_liveness,
     };
     use crate::objectives::Task;
     use std::net::SocketAddr;
@@ -9270,17 +9312,17 @@ mod tests {
             {"id": 7, "objectives": {"backlog": dir.to_str()}},
         ]);
 
-        let answer = objective_prompt(&missions, 7, 4).expect("the objective");
+        let answer = objective_prompt(&missions, &json!({}), 7, 4).expect("the objective");
         assert_eq!(answer["prompt"], json!(prompt), "the whole prompt");
         assert_eq!(answer["prompt_bytes"], json!(prompt.len()));
         assert_eq!(answer["title"], "Faster gate");
         assert_eq!(answer["mission"], 7);
         assert!(
-            objective_prompt(&missions, 7, 5).is_err(),
+            objective_prompt(&missions, &json!({}), 7, 5).is_err(),
             "not in the backlog"
         );
         assert!(
-            objective_prompt(&missions, 8, 4).is_err(),
+            objective_prompt(&missions, &json!({}), 8, 4).is_err(),
             "no such open mission"
         );
         // A malformed path is refused before the store is opened.
@@ -11326,6 +11368,54 @@ mod tests {
         assert_eq!(rows[1]["status"], "open");
         assert_eq!(rows[1]["owner_judged"], json!(false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A control plane with no mirror of the source (`gcp-edge`) reads a
+    /// relative backlog from the integrator's snapshot
+    /// (`feature_map_live.backlog`): on the board, in an objective's prompt,
+    /// and with no lock file made beside the absent mirror.
+    #[test]
+    fn a_relative_backlog_without_a_mirror_is_read_from_its_snapshot() {
+        let root = std::env::temp_dir().join(format!(
+            "spawn-board-snapshot-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("a workspace root without mirrors");
+        let snapshot = json!({"path": "rsi/backlog", "files": [
+            {"path": "rsi/backlog/002.json", "text": r#"{"id": 2, "title": "Two", "prompt": "b"}"#},
+            {"path": "rsi/backlog/001.json", "text": r#"{"id": 1, "title": "One", "prompt": "a"}"#},
+        ]});
+        let mission = json!({"id": 7, "sources": ["/srv/acme.git"], "tasks": [],
+                             "objectives": {"backlog": "rsi/backlog/"},
+                             "feature_map_live": {"backlog": snapshot}});
+
+        let tasks = load_mission_backlog(&mission, &snapshot, "rsi/backlog/", Some(&root))
+            .expect("read from the snapshot");
+        let ids: Vec<u32> = tasks.iter().map(|task| task.id).collect();
+        assert_eq!(ids, [1, 2], "by id");
+        let made: Vec<_> = std::fs::read_dir(&root).expect("the root").collect();
+        assert!(
+            made.is_empty(),
+            "no .sources-*.lock or mirror made: {made:?}"
+        );
+        // A snapshot of another directory is none: the mirror is read.
+        let other = json!({"path": "rsi/other", "files": []});
+        assert!(load_mission_backlog(&mission, &other, "rsi/backlog", Some(&root)).is_err());
+
+        let board = with_objectives(mission.clone());
+        assert_eq!(board["backlog_error"], json!(null), "{board}");
+        assert_eq!(board["objectives"][0]["title"], "One");
+        assert_eq!(board["objectives"][1]["title"], "Two");
+        let live = json!({"7": {"backlog": snapshot}});
+        let answer = objective_prompt(&json!([mission]), &live, 7, 2).expect("the objective");
+        assert_eq!(
+            (answer["title"].as_str(), answer["prompt"].as_str()),
+            (Some("Two"), Some("b"))
+        );
+        assert!(objective_prompt(&json!([]), &live, 7, 2).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A backlog directory that has been moved or deleted is named, not
