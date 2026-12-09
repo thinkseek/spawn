@@ -2912,6 +2912,7 @@ fn node_required_queues_an_owners_landing_gate_on_a_node_and_never_here() {
         main: &world.base,
         candidate: &world.candidate,
         scenarios: &world.scenarios,
+        own: true,
         gate_env: &[],
         test_database: false,
     };

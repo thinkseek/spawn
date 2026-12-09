@@ -198,6 +198,13 @@
 //!    gate run happens only when C is rejected and is a real merge, and
 //!    doubles that pass's gate time; nothing else changes;
 //!
+//!    **A recurring metric that did not improve is no failed work.** A
+//!    rejection of a recurring objective's task whose only failure is its
+//!    own scenario, which printed its metric ([`metric_only`]), is recorded
+//!    `rejected` with `metric_only`: the task goes back as on any rejection,
+//!    but `gate_rejections` and its run stay, so exploration never yields
+//!    the objective nor halts the mission;
+//!
 //!    **Stale pushes do not land.** The pushed head must be the commit of
 //!    the agent's latest `artifact.committed` event (its last checkpoint or
 //!    merge of main) or a descendant of it. A push that lags (behind,
@@ -1685,6 +1692,14 @@ fn parse_gated_missions(value: Value) -> Result<Vec<Mission>, String> {
             .map_err(|error| format!("gated missions: mission {}: {error}", mission.id))?;
     }
     Ok(missions)
+}
+
+/// Whether a rejection is only a measured non-improvement: the task's own
+/// scenario printed its metric and failed, naming no failing test (gate.sh's
+/// reason for it, as `gate::decide` leaves it). Of a recurring objective,
+/// it is recorded `metric_only` and counts toward no yield or halt.
+fn metric_only(verdict: &gate::Verdict) -> bool {
+    verdict.metric.is_some() && verdict.reason.trim() == "scenario fails on the candidate"
 }
 
 /// The halt rule that fires before anything is judged, if one does.
@@ -7706,7 +7721,21 @@ impl Judge {
             // broken it (`incompatible`, never counted).
             Ok(verdict) => {
                 match rejection(&mirror_path, main, &candidate, &branch, &verdict, &run_gate)? {
-                    Rejection::Record(verdict, extra) => gated(verdict, extra),
+                    Rejection::Record(said, mut extra) => {
+                        if said == "rejected"
+                            && metric_only(&verdict)
+                            && task.objective.is_some_and(|objective| {
+                                crate::objectives::recurring(
+                                    Some(self.root.as_path()),
+                                    mission,
+                                    objective,
+                                )
+                            })
+                        {
+                            extra["metric_only"] = json!(true);
+                        }
+                        gated(said, extra)
+                    }
                     Rejection::HeadNoRoom { short, log, head } => {
                         let mut extra =
                             no_room(mission, task.id, &short, &log, database_now(store)?);
@@ -10569,6 +10598,42 @@ mod remote_primary_tests;
 #[cfg(test)]
 mod adt_tests {
     use super::*;
+
+    /// Only the task scenario's own measured failure, naming no failing test,
+    /// is a metric non-improvement; a regression, an unstable scenario, a
+    /// failing test or a scenario that printed no metric never is.
+    #[test]
+    fn only_a_measured_task_scenario_failure_is_metric_only() {
+        let verdict = |reason: &str, metric: Option<&str>| gate::Verdict {
+            accepted: false,
+            reason: reason.to_string(),
+            metric: metric.map(str::to_string),
+            flakes: Vec::new(),
+            main_red_scenarios: Vec::new(),
+            validator_defects: Vec::new(),
+            quarantined: Vec::new(),
+            passed: Vec::new(),
+            reused: Vec::new(),
+            verified_tests: Vec::new(),
+            output: String::new(),
+        };
+        let measured = Some("METRIC modern_share x=0.41");
+        assert!(metric_only(&verdict(
+            "scenario fails on the candidate",
+            measured
+        )));
+        assert!(!metric_only(&verdict(
+            "scenario fails on the candidate",
+            None
+        )));
+        for reason in [
+            "regression: 012.sh fails on the candidate",
+            "scenario fails on the candidate (failing tests: a::b)",
+            "scenario is unstable on the candidate (1 of 3): it must pass 3 of 3 runs",
+        ] {
+            assert!(!metric_only(&verdict(reason, measured)), "{reason}");
+        }
+    }
 
     fn base_mission_json() -> Value {
         json!({

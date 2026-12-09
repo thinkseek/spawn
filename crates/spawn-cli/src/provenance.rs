@@ -619,10 +619,11 @@ pub(crate) enum Landed {
     Recorded(index::Summary),
     /// The landing was recorded already.
     Already,
-    /// The landing's first parent is in no Change of the domain: main's
-    /// history is not indexed yet, and `spawn prov index` records it whole,
-    /// in order (a hook that recorded the landing alone could give its
-    /// Changes other revisions than the walk would).
+    /// The landing's first parent is in no Change of a domain that holds
+    /// some: main's history has a gap, and `spawn prov index` records it
+    /// whole, in order (a hook that recorded the landing alone could give
+    /// its Changes other revisions than the walk would). A domain that holds
+    /// none (a new source's first landing) is indexed whole by the hook.
     NotIndexed,
 }
 
@@ -653,8 +654,12 @@ pub(crate) fn record_land(
     }
     let mut repo = index::Repo::open(&mirror_path)?;
     let commit = repo.commit(candidate)?;
+    let fresh = || store.prov_head(&domain).map(|head| head.is_none());
     match commit.parents.first() {
         Some(first) if change_for_commit(store, &domain, first)?.is_some() => {}
+        // Never indexed: the walk below records main whole, in order, as
+        // `spawn prov index` would.
+        _ if fresh().map_err(|error| error.to_string())? => {}
         _ => return Ok(Landed::NotIndexed),
     }
     drop(repo);

@@ -1338,13 +1338,15 @@ fn controller_of(gate: &std::path::Path, inside: &str) -> std::path::PathBuf {
 pub(super) type OwnerEnd = Result<Judged, Result<serde_json::Value, String>>;
 
 /// What an owner's landing gate judges, wherever it runs: the candidate
-/// on main in the mirror, its scenarios (the candidate's own), the gate's
-/// environment for an owner's push, and whether it runs on a test database.
+/// on main in the mirror, its scenarios (the candidate's own, or an external
+/// controller's, `own` false), the gate's environment for an owner's push,
+/// and whether it runs on a test database.
 pub(super) struct OwnerGate<'a> {
     pub(super) mirror: &'a std::path::Path,
     pub(super) main: &'a str,
     pub(super) candidate: &'a str,
     pub(super) scenarios: &'a std::path::Path,
+    pub(super) own: bool,
     pub(super) gate_env: &'a [(String, String)],
     pub(super) test_database: bool,
 }
@@ -1482,11 +1484,16 @@ impl super::Judge {
     ) -> OwnerEnd {
         let mirror_path = mirror.to_string_lossy().to_string();
         // A candidate without the mission's scenarios directory cannot be
-        // judged by it: refused, the owner's to fix. Writing its tree out is
-        // the host's: a failure there is no verdict.
-        let Some(inside) =
-            scenarios_in(&mirror_path, candidate, std::path::Path::new(&mission.gate))
-        else {
+        // judged by it: refused, the owner's to fix. Unless the gate is an
+        // external controller's (an existing directory no tree of main's
+        // holds either): the candidate is judged by it, as a task is.
+        // Writing its tree out is the host's: a failure there is no verdict.
+        let mission_gate = std::path::Path::new(&mission.gate);
+        let inside = scenarios_in(&mirror_path, candidate, mission_gate);
+        let external = inside.is_none()
+            && mission_gate.is_dir()
+            && scenarios_in(&mirror_path, main, mission_gate).is_none();
+        if inside.is_none() && !external {
             return Ok(refuse_owner(
                 store,
                 request,
@@ -1497,10 +1504,13 @@ impl super::Judge {
                 ),
                 &json!({"verdict": "no_scenarios"}),
             ));
-        };
-        let scenarios = match candidate_scenarios(&mirror_path, candidate, &inside, work) {
-            Ok(scenarios) => scenarios,
-            Err(error) => return Err(Err(error)),
+        }
+        let scenarios = match &inside {
+            None => super::pinned(mission_gate),
+            Some(inside) => match candidate_scenarios(&mirror_path, candidate, inside, work) {
+                Ok(scenarios) => scenarios,
+                Err(error) => return Err(Err(error)),
+            },
         };
         let test_database = super::needs_test_database(&scenarios);
         let gate_env = self.owner_gate_env(&scenarios, jobs);
@@ -1509,6 +1519,7 @@ impl super::Judge {
             main,
             candidate,
             scenarios: &scenarios,
+            own: inside.is_some(),
             gate_env: &gate_env,
             test_database,
         };
@@ -1522,7 +1533,10 @@ impl super::Judge {
                 return Ok(Judged::NoVerdict(why));
             }
             None => {
-                let controller = controller_of(std::path::Path::new(&mission.gate), &inside);
+                let controller = inside.as_deref().map_or_else(
+                    || scenarios.clone(),
+                    |inside| controller_of(mission_gate, inside),
+                );
                 match self.owner_gate_here(store, request, &controller, work, &gate) {
                     Ok(judged) => (judged, true),
                     Err(early) => return early,
@@ -1605,8 +1619,10 @@ impl super::Judge {
         };
         // The candidate's tree is its own controller: a node names the
         // commit it judged by it, the candidate's id, never what the tree
-        // brought. Unnamed, nothing is queued.
-        if let Some(controller) = super::inputs::controller_of(gate.scenarios)
+        // brought. Unnamed, nothing is queued. An external controller names
+        // its own commit, as for a task.
+        if gate.own
+            && let Some(controller) = super::inputs::controller_of(gate.scenarios)
             && let Err(error) = name_controller(&controller, gate.candidate)
         {
             return Some(Err(format!(

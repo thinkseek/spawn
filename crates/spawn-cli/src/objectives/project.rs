@@ -263,8 +263,10 @@ pub(crate) fn backlog_dir(domain: &str) -> Result<String, String> {
 
 /// Every FeatureMap domain of `registry`, in its order, planned for
 /// `project`. Refused: a registry with no domain, two domains whose
-/// residents would share a name, and `depends_on` edges that no plan can
-/// order ([`check_edges`]).
+/// residents would share a name, `depends_on` edges that no plan can
+/// order ([`check_edges`]), and planned objectives whose capability has no
+/// `verification` spec (the integrator contracts none of them: it would
+/// fail on each, every pass, and dispatch nothing), all named at once.
 pub(crate) fn plan(registry: &FeatureRegistry, project: &str) -> Result<Vec<DomainPlan>, String> {
     let nodes: BTreeMap<&str, &FeatureNode> = registry
         .features
@@ -296,6 +298,23 @@ pub(crate) fn plan(registry: &FeatureRegistry, project: &str) -> Result<Vec<Doma
     }
     if plans.is_empty() {
         return Err("the feature registry names no domain".to_string());
+    }
+    let unverified: Vec<&str> = plans
+        .iter()
+        .flat_map(|plan| &plan.objectives)
+        .map(|objective| objective.feature.as_str())
+        .filter(|id| {
+            nodes
+                .get(id)
+                .is_none_or(|node| node.verification().is_none())
+        })
+        .collect();
+    if !unverified.is_empty() {
+        return Err(format!(
+            "no verification spec on the planned capabilities {}: give each a `verification` \
+             in {DEFAULT_REGISTRY_REL} before project up",
+            unverified.join(", ")
+        ));
     }
     Ok(plans)
 }
@@ -898,6 +917,7 @@ mod tests {
     }
 
     fn registry_json(project: &str) -> Value {
+        let verified = json!({"check": {"kind": "check", "name": "clippy"}});
         json!({
             "schema_version": 1,
             "initiative_id": "acme",
@@ -908,18 +928,21 @@ mod tests {
                  "summary": "the core",
                  "relations": [{"kind": "contains", "target": "cap-engine"}]},
                 {"id": "cap-engine", "title": "Engine", "kind": "capability",
-                 "summary": "runs", "files": ["src/engine.rs"],
+                 "summary": "runs", "files": ["src/engine.rs"], "verification": verified,
                  "relations": [{"kind": "depends_on", "target": "cap-store"},
                                {"kind": "depends_on", "target": "cap-page"}]},
                 {"id": "cap-store", "title": "Store", "kind": "capability",
-                 "parent": "domain-core-runtime", "summary": "keeps", "files": ["src/store.rs"]},
+                 "parent": "domain-core-runtime", "summary": "keeps", "files": ["src/store.rs"],
+                 "verification": verified},
                 {"id": "slice-store-gc", "title": "Store GC", "kind": "slice",
-                 "parent": "cap-store", "summary": "sweeps",
+                 "parent": "cap-store", "summary": "sweeps", "verification": verified,
                  "relations": [{"kind": "depends_on", "target": "cap-store"}]},
                 {"id": "domain-web", "title": "Web", "kind": "domain", "summary": "pages"},
                 {"id": "cap-page", "title": "Page", "kind": "capability",
-                 "parent": "domain-web", "summary": "draws", "files": ["web/page.ts"]},
-                {"id": "domain-empty", "title": "Empty", "kind": "domain", "summary": "nothing yet"}
+                 "parent": "domain-web", "summary": "draws", "files": ["web/page.ts"],
+                 "verification": verified},
+                {"id": "domain-empty", "title": "Empty", "kind": "domain", "summary": "nothing yet",
+                 "verification": verified}
             ]
         })
     }
@@ -1107,6 +1130,28 @@ mod tests {
         );
     }
 
+    /// A planned capability with no `verification` spec is refused before
+    /// anything is written, every such one named: the integrator would
+    /// contract none of them.
+    #[test]
+    fn planned_capabilities_without_a_verification_spec_are_refused() {
+        let mut json = registry_json("Acme");
+        for node in json["features"].as_array_mut().expect("features") {
+            if node["id"] == "cap-store" || node["id"] == "cap-page" {
+                node.as_object_mut().expect("a node").remove("verification");
+            }
+        }
+        let registry: FeatureRegistry = serde_json::from_value(json).expect("a registry");
+        let error = plan(&registry, "acme").expect_err("unverified capabilities");
+        assert!(
+            error.contains("no verification spec")
+                && error.contains("cap-store")
+                && error.contains("cap-page")
+                && !error.contains("cap-engine"),
+            "{error}"
+        );
+    }
+
     /// A domain of more capabilities than a brief can name one by one
     /// carries the rule that numbers them instead, so its brief still fits
     /// a remote agent's prompt.
@@ -1117,7 +1162,8 @@ mod tests {
         for id in 0..400u32 {
             features.push(json!({"id": format!("cap-wide-{id:03}"), "title": "Wide",
                                  "kind": "capability", "parent": "domain-web",
-                                 "summary": "one of many"}));
+                                 "summary": "one of many",
+                                 "verification": {"check": {"kind": "check", "name": "clippy"}}}));
         }
         let registry: FeatureRegistry = serde_json::from_value(json).expect("a registry");
         let plans = plan(&registry, "acme").expect("planned");

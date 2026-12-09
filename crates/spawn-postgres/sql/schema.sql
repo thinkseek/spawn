@@ -4740,12 +4740,21 @@ begin
         end if;
         update mission_missions
            set baseline = coalesce(baseline, p_record ->> 'base'),
-               gate_rejections = case v_verdict when 'rejected' then gate_rejections + 1
-                                                when 'accepted' then 0 else gate_rejections end,
+               -- A recurring objective's own scenario that measured the
+               -- candidate and found no improvement (`metric_only`, the
+               -- integrator's word) is exploration, not failed work: neither
+               -- count nor run moves, so it never yields or halts.
+               gate_rejections = case when v_verdict = 'rejected'
+                                           and p_record -> 'metric_only' = 'true'::jsonb
+                                          then gate_rejections
+                                      when v_verdict = 'rejected' then gate_rejections + 1
+                                      when v_verdict = 'accepted' then 0 else gate_rejections end,
                -- The run's objective: the first rejection's task's, kept
                -- while every later one is a task of the same objective, null
                -- once one is not (null stays null for the run).
                gate_rejection_objective = case
+                   when v_verdict = 'rejected' and p_record -> 'metric_only' = 'true'::jsonb
+                       then gate_rejection_objective
                    when v_verdict = 'rejected' and gate_rejections = 0
                        then (select k.objective from mission_tasks k where k.id = v_id)
                    when v_verdict = 'rejected'

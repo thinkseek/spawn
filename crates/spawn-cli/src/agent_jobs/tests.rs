@@ -5675,6 +5675,16 @@ fn handoff_footer_documents_exact_evidence_schema_parseable_as_draft() {
         "\"type\": \"check\"",
         "\"artifacts\": [\"<file>\"]",
         "\"open\": []",
+        "`digests[\"contract.json\"]`",
+        "`sha256:` prefix included (\"sha256:<64 hex>\")",
+        "\"summary\" is at most 2048 UTF-8 bytes",
+        "each \"claim\" at most 300 UTF-8 bytes",
+        "never a string",
+        "{\"type\": \"decision\", \"question\": \"...\"}",
+        "{\"type\": \"environment\", \"what\": \"...\"}",
+        "{\"type\": \"dependency\", \"task\": <id>}",
+        "{\"type\": \"lease\", \"paths\": [\"<path>\"]}",
+        "{\"type\": \"infeasible\", \"why\": \"...\"}",
     ] {
         assert!(
             HANDOFF_FOOTER.contains(expected),
@@ -5720,6 +5730,16 @@ fn handoff_footer_documents_exact_evidence_schema_parseable_as_draft() {
     }))
     .expect("parse failed outcome");
     assert!(matches!(failed, Outcome::Failed { .. }));
+    // The caps the footer states are the draft's: one byte over is refused.
+    let mut over = serde_json::from_str::<serde_json::Value>(&sample).expect("json");
+    over["summary"] = json!("s".repeat(2049));
+    assert!(serde_json::from_value::<HandoffDraft>(over.clone()).is_err());
+    over["summary"] = json!("ok");
+    over["facts"][0]["claim"] = json!("c".repeat(301));
+    assert!(serde_json::from_value::<HandoffDraft>(over.clone()).is_err());
+    over["facts"][0]["claim"] = json!("ok");
+    over["open"] = json!(["a plain string"]);
+    assert!(serde_json::from_value::<HandoffDraft>(over).is_err());
 }
 
 #[test]
