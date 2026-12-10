@@ -72,7 +72,14 @@ fn objective_mission(store: &PostgresStore, name: &str) -> i64 {
     store.resident_approve(name).expect("approve");
     let objectives = json!({"backlog": "/controller/rsi/backlog", "resident": name});
     store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, Some(&objectives))
+        .mission_configure(
+            mission,
+            Some("/scenarios"),
+            "gate",
+            None,
+            Some(&objectives),
+            &[],
+        )
         .expect("configure");
     mission
 }

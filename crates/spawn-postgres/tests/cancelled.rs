@@ -113,6 +113,7 @@ fn delivered_remote(store: &PostgresStore, mission: i64, brief: &str, job: &str)
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: None,
+        required_labels: Vec::new(),
     };
     let fence = spawn_postgres::DeliveryFence {
         revisions: 0,

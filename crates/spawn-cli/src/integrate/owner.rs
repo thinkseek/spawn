@@ -1349,6 +1349,8 @@ pub(super) struct OwnerGate<'a> {
     pub(super) own: bool,
     pub(super) gate_env: &'a [(String, String)],
     pub(super) test_database: bool,
+    /// The mission's `node_labels`, which a node must advertise.
+    pub(super) required_labels: &'a [String],
 }
 
 impl super::Judge {
@@ -1507,10 +1509,9 @@ impl super::Judge {
         }
         let scenarios = match &inside {
             None => super::pinned(mission_gate),
-            Some(inside) => match candidate_scenarios(&mirror_path, candidate, inside, work) {
-                Ok(scenarios) => scenarios,
-                Err(error) => return Err(Err(error)),
-            },
+            Some(inside) => {
+                candidate_scenarios(&mirror_path, candidate, inside, work).map_err(Err)?
+            }
         };
         let test_database = super::needs_test_database(&scenarios);
         let gate_env = self.owner_gate_env(&scenarios, jobs);
@@ -1522,6 +1523,7 @@ impl super::Judge {
             own: inside.is_some(),
             gate_env: &gate_env,
             test_database,
+            required_labels: &mission.node_labels,
         };
         let started = super::now_ms();
         // A node first (AR-5C §3.1 item 2): this host builds and measures
@@ -1644,6 +1646,7 @@ impl super::Judge {
             scenario: None,
             gate_env: gate.gate_env,
             test_database: gate.test_database,
+            required_labels: gate.required_labels,
             d6_border: None,
         };
         let stopped = || self.stop.as_ref().is_some_and(|stop| stop.by().is_some());

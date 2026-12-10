@@ -685,6 +685,7 @@ mod tests {
                     "gate",
                     None,
                     Some(&objectives),
+                    &[],
                 )
                 .expect("configure");
             store
@@ -1041,7 +1042,7 @@ mod tests {
                                 "resident": "core_res", "workers": 1});
         let gate = fix.gate.display().to_string();
         store
-            .mission_configure(web, Some(&gate), "gate", None, Some(&objectives))
+            .mission_configure(web, Some(&gate), "gate", None, Some(&objectives), &[])
             .expect("configure");
         store
             .feature_map_upsert(

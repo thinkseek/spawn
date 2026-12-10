@@ -539,6 +539,7 @@ fn deliver_remote_restart_task(
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: None,
+        required_labels: Vec::new(),
     };
     assert!(
         store

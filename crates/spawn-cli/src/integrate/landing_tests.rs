@@ -336,6 +336,7 @@ fn contracted_land_enforces_verify_chain_before_advancing_main() {
             "gate",
             None,
             None,
+            &[],
         )
         .expect("configure");
 

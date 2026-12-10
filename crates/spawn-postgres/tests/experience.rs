@@ -904,11 +904,18 @@ fn a_partial_reconfigure_keeps_a_missions_owner_work_as_its_fold_has_it() {
     let backlog = json!({"backlog": "/ctl/backlog", "resident": "res", "workers": 1});
     for id in [1, 2, 3, 5] {
         store
-            .mission_configure(id, Some("/ctl/scenarios"), "gate", None, Some(&backlog))
+            .mission_configure(
+                id,
+                Some("/ctl/scenarios"),
+                "gate",
+                None,
+                Some(&backlog),
+                &[],
+            )
             .expect("a backlog mission");
     }
     store
-        .mission_configure(4, Some("/ctl/scenarios"), "gate", None, None)
+        .mission_configure(4, Some("/ctl/scenarios"), "gate", None, None, &[])
         .expect("a gated mission with no backlog");
     for (id, change) in [
         (1, json!({"accept": "review"})),

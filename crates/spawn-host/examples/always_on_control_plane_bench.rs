@@ -1890,7 +1890,7 @@ fn run_attribution_bridge_tasks(
         )
         .map_err(|e| format!("mission_add: {e}"))?;
     store
-        .mission_configure(mission, Some("/bench/gate"), "gate", None, None)
+        .mission_configure(mission, Some("/bench/gate"), "gate", None, None, &[])
         .map_err(|e| format!("mission_configure: {e}"))?;
 
     let pg_bridge = Arc::new(

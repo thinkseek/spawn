@@ -42,6 +42,10 @@ pub struct MissionConfiguredRecord {
     /// Optional structured objectives JSON specification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objectives: Option<Value>,
+    /// Labels a node must advertise to run the mission's agent and gate
+    /// jobs (canonical: sorted, distinct). Absent on records before them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_labels: Vec<String>,
     /// Forward-compatible extra JSON fields.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,

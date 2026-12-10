@@ -404,6 +404,7 @@ impl Fixture {
             gate_env: &[],
             test_database: self.test_database,
             d6_border: None,
+            required_labels: &[],
         }
     }
 
@@ -1636,6 +1637,7 @@ impl World {
                 "gate",
                 None,
                 None,
+                &[],
             )
             .expect("configure");
         let task = store
@@ -2915,6 +2917,7 @@ fn node_required_queues_an_owners_landing_gate_on_a_node_and_never_here() {
         own: true,
         gate_env: &[],
         test_database: false,
+        required_labels: &[],
     };
     let integrator = |tag: &str| {
         Integrator::new(
@@ -3746,6 +3749,7 @@ fn the_bridge_sweep_removes_settled_agent_results_and_retries_a_refused_delete()
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: Some("mac24".to_string()),
+        required_labels: Vec::new(),
     };
     ledger.store.remote_job_enqueue(&spec).expect("queued");
     // Its result at epoch 1 was judged and the job moved on to epoch 2,
@@ -3868,6 +3872,7 @@ fn the_bridge_sweep_removes_settled_results_named_past_the_first_page() {
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: Some("mac24".to_string()),
+        required_labels: Vec::new(),
     };
     ledger.store.remote_job_enqueue(&spec).expect("queued");
     ledger
@@ -3928,6 +3933,7 @@ fn attended_agent_job(job: &str) -> spawn_postgres::RemoteJobSpec {
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: Some("mac24".to_string()),
+        required_labels: Vec::new(),
     }
 }
 

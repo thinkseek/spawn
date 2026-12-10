@@ -30,12 +30,12 @@ pub(crate) const USAGE: &str = "usage:
       the database merges them under its lock, checks the result and records it whole.
       A setting is cleared only by its own switch, which takes no value: --no-gate,
       --no-budget (every field), --no-minutes, --no-tool-calls, --no-daily-usd, --no-objectives,
-      --no-workers (back to the default 1), --no-features, --no-model, --no-placement; a switch
-      and a value for the same setting are refused. Prints {mission, before, after}; with nothing given it
-      changes nothing.
+      --no-workers (back to the default 1), --no-features, --no-model, --no-placement,
+      --no-node-labels; a switch and a value for the same setting are refused. Prints
+      {mission, before, after}; with nothing given it changes nothing.
       Clearing the gate, or moving accept away from gate, waits while a task is landing.
       settings: --gate <scenarios dir> [--accept review|gate] [--minutes N] [--tool-calls N]
-                [--daily-usd <US dollars above 0>]
+                [--daily-usd <US dollars above 0>] [--node-labels <label[,label,...]>]
                 [--backlog <dir> --resident <name> [--workers N] [--features <file>] [--model default|cheap]
                  [--placement local|remote]]
                 (with add, all of them at once, and --backlog, --resident, --workers,
@@ -52,6 +52,8 @@ pub(crate) const USAGE: &str = "usage:
                 terminal on this host, or remote, dispatched to nodes; default local)
                 (--daily-usd: what the mission's model calls may cost in a UTC day; the
                 loop raises one cost_budget alert the day it is reached)
+                (--node-labels: the labels a node must advertise to run the mission's agent
+                and gate jobs, at most 16, each ^[a-z0-9][a-z0-9._:-]{0,63}$; none: any node)
   spawn mission objectives [--mission N]
       the backlog of every objective mission (--mission: that one): the fleet's open
       objectives and separately the owner-judged ones (the backlog field `owner_judged`:
@@ -1649,6 +1651,7 @@ struct Settings {
     accept: String,
     budget: Option<Value>,
     objectives: Option<Value>,
+    node_labels: Vec<String>,
     /// Whether any setting flag was given: `mission add` applies the
     /// settings it is given, and records nothing when it is given none.
     given: bool,
@@ -1743,6 +1746,7 @@ impl Settings {
             "features",
             "model",
             "placement",
+            "node-labels",
         ]
         .iter()
         .any(|name| flags.get(name).is_some());
@@ -1751,6 +1755,7 @@ impl Settings {
             accept: flags.get("accept").unwrap_or_else(|| "review".to_string()),
             budget: (!budget.is_empty()).then_some(Value::Object(budget)),
             objectives,
+            node_labels: node_labels(flags)?.unwrap_or_default(),
             given,
         })
     }
@@ -1763,9 +1768,42 @@ impl Settings {
                 &self.accept,
                 self.budget.as_ref(),
                 self.objectives.as_ref(),
+                &self.node_labels,
             )
             .map_err(|error| error.to_string())
     }
+}
+
+/// `--node-labels`: the comma-separated labels a node must advertise to run
+/// the mission's jobs, canonical (sorted, distinct), checked as
+/// `spawn_valid_node_labels` checks them.
+fn node_labels(flags: &Flags) -> Result<Option<Vec<String>>, String> {
+    let Some(text) = flags.get("node-labels") else {
+        return Ok(None);
+    };
+    let mut labels = std::collections::BTreeSet::new();
+    for label in text.split(',').map(str::trim) {
+        let valid = label.len() <= 64
+            && label.bytes().enumerate().all(|(at, byte)| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || (at > 0 && matches!(byte, b'.' | b'_' | b':' | b'-'))
+            });
+        if label.is_empty() || !valid {
+            return Err(format!(
+                "--node-labels: {label:?} is not a node label \
+                 (^[a-z0-9][a-z0-9._:-]{{0,63}}$)\n{USAGE}"
+            ));
+        }
+        labels.insert(label.to_string());
+    }
+    if labels.len() > 16 {
+        return Err(format!(
+            "--node-labels: at most 16 labels, not {}\n{USAGE}",
+            labels.len()
+        ));
+    }
+    Ok(Some(labels.into_iter().collect()))
 }
 
 /// `--daily-usd`: an amount of US dollars above zero, a plain decimal
@@ -1818,7 +1856,7 @@ fn features_file(flags: &Flags, name: &str, mission_id: i64) -> Result<Option<St
 
 /// `configure`'s clearing switches (they take no value), and the setting
 /// (and key in it) each clears.
-const CLEARING: [(&str, &str, Option<&str>); 10] = [
+const CLEARING: [(&str, &str, Option<&str>); 11] = [
     ("no-gate", "gate", None),
     ("no-budget", "budget", None),
     ("no-minutes", "budget", Some("minutes")),
@@ -1829,6 +1867,7 @@ const CLEARING: [(&str, &str, Option<&str>); 10] = [
     ("no-features", "objectives", Some("features")),
     ("no-model", "objectives", Some("model")),
     ("no-placement", "objectives", Some("placement")),
+    ("no-node-labels", "node_labels", None),
 ];
 
 /// The change `spawn mission configure` asks for (objective 027): only the
@@ -1838,7 +1877,7 @@ const CLEARING: [(&str, &str, Option<&str>); 10] = [
 /// cleared, or a flag configure does not know, is refused. No flag at all is
 /// an empty change, which changes and records nothing.
 fn change(flags: &Flags) -> Result<Value, String> {
-    const KNOWN: [&str; 12] = [
+    const KNOWN: [&str; 13] = [
         "id",
         "gate",
         "accept",
@@ -1851,6 +1890,7 @@ fn change(flags: &Flags) -> Result<Value, String> {
         "features",
         "model",
         "placement",
+        "node-labels",
     ];
     if let Some(unknown) = flags.names().find(|name| !KNOWN.contains(name)) {
         return Err(format!(
@@ -1920,6 +1960,9 @@ fn change(flags: &Flags) -> Result<Value, String> {
     if let Some(placement) = placement_flag(flags)? {
         part("objectives", Some("placement"), json!(placement));
     }
+    if let Some(labels) = node_labels(flags)? {
+        part("node_labels", None, json!(labels));
+    }
     apply_clearing_switches(flags, &mut part)?;
     Ok(Value::Object(change))
 }
@@ -1940,6 +1983,7 @@ fn apply_clearing_switches(
         ("features", "objectives", Some("features")),
         ("model", "objectives", Some("model")),
         ("placement", "objectives", Some("placement")),
+        ("node-labels", "node_labels", None),
     ];
     for (switch, setting, key) in CLEARING {
         if !flags.switch(switch) {
@@ -4603,6 +4647,50 @@ mod tests {
             .collect();
         let (_, flags) = split_mission(&words)?;
         change(&flags)
+    }
+
+    /// `--node-labels` on configure replaces the mission's labels, canonical
+    /// (sorted, distinct); `--no-node-labels` clears them; a label outside
+    /// the grammar, an empty item and a 17th label are refused, as is a
+    /// switch beside the value.
+    #[test]
+    fn configure_sets_clears_and_checks_node_labels() {
+        assert_eq!(
+            configure(&["--id", "4", "--node-labels", " linux,data:langlogic,linux "]),
+            Ok(json!({"node_labels": ["data:langlogic", "linux"]}))
+        );
+        assert_eq!(
+            configure(&["--id", "4", "--no-node-labels"]),
+            Ok(json!({"node_labels": null}))
+        );
+        let seventeen = (0..17)
+            .map(|n| format!("l{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        for bad in [
+            "",
+            "a,,b",
+            "Linux",
+            "-linux",
+            "a b",
+            &"x".repeat(65),
+            &seventeen,
+        ] {
+            let refused = configure(&["--id", "4", "--node-labels", bad]).expect_err(bad);
+            assert!(refused.contains("--node-labels"), "{bad}: {refused}");
+        }
+        let conflict =
+            configure(&["--id", "4", "--node-labels", "linux", "--no-node-labels"]).unwrap_err();
+        assert!(conflict.contains("same setting"), "{conflict}");
+        // `mission add` carries them with or without a gate.
+        let words: Vec<String> = ["add", "--text", "t", "--node-labels", "x86_64,linux"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let (_, flags) = split_mission(&words).expect("flags");
+        let settings = super::Settings::from(&flags).expect("labels alone");
+        assert!(settings.given);
+        assert_eq!(settings.node_labels, ["linux", "x86_64"]);
     }
 
     #[test]
@@ -7442,7 +7530,7 @@ mod database_tests {
             .mission_add(text, &json!([project]), "human")
             .expect("mission add");
         store
-            .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+            .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
             .expect("a gate");
         mission
     }

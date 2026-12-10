@@ -862,6 +862,7 @@ impl BareObjectiveHydrationFixture {
                     "resident": "rsi",
                     "workers": 4
                 })),
+                &[],
             )
             .expect("configure");
 

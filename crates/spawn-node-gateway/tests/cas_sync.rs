@@ -924,6 +924,7 @@ fn grant_agent_job(
         attended_on: None,
         max_attempts: Some(2),
         queue_wait_ms: Some(60_000),
+        required_labels: Vec::new(),
     };
     owner.remote_job_enqueue(&spec).expect("enqueue agent");
 
@@ -1649,6 +1650,7 @@ fn grant_r2_job_with_spec_extra(
         attended_on: None,
         max_attempts: Some(2),
         queue_wait_ms: Some(60_000),
+        required_labels: Vec::new(),
     };
     owner.remote_job_enqueue(&spec).expect("enqueue agent");
 
@@ -4626,6 +4628,7 @@ fn grant_pinned_agent_job(
         attended_on: None,
         max_attempts: Some(2),
         queue_wait_ms: Some(60_000),
+        required_labels: Vec::new(),
     };
     owner
         .remote_job_enqueue(&spec)
