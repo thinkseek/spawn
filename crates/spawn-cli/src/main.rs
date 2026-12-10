@@ -51,7 +51,7 @@
 //! - `decide` records a decision of the supervisor or the owner; `context`
 //!   shows a coordination record by its digest (the shared context plane,
 //!   `spawn_core::coord`).
-//! - `version` prints `spawn <crate version>`.
+//! - `version` prints `spawn <version>` (plus `(<build sha>)` when stamped).
 //!
 //! The nouns are as in docs/glossary.md.
 //!
@@ -518,6 +518,7 @@ fn main() {
     // boundary calls `capture_http`/`capture_panic`; the resolved path is the
     // shared `SPAWN_SERVER_ERRORS_LOG` or the per-user spawn-rsi state file.
     spawn_core::server_error::register_compiled_build_sha(option_env!("SPAWN_BUILD_SHA"));
+    spawn_core::server_error::register_compiled_build_version(option_env!("SPAWN_BUILD_VERSION"));
     spawn_core::server_error::install_default();
     let code = match dispatch() {
         Ok(code) => code,
@@ -554,8 +555,20 @@ fn version(rest: &[String]) -> Result<i32, String> {
     if let Some(word) = rest.first() {
         return Err(format!("unexpected argument {word}"));
     }
-    println!("spawn {}", env!("CARGO_PKG_VERSION"));
+    let ver = spawn_core::server_error::compiled_build_version_or(env!("CARGO_PKG_VERSION"));
+    println!(
+        "{}",
+        format_version(ver, spawn_core::server_error::compiled_build_sha())
+    );
     Ok(0)
+}
+
+/// `spawn <ver>`, plus ` (<sha>)` when a non-blank build SHA was stamped.
+fn format_version(ver: &str, sha: Option<&str>) -> String {
+    match sha.map(str::trim).filter(|sha| !sha.is_empty()) {
+        Some(sha) => format!("spawn {ver} ({sha})"),
+        None => format!("spawn {ver}"),
+    }
 }
 
 /// The row a word names, by its name or an alias.
@@ -822,7 +835,8 @@ pub(crate) fn dispatch() -> Result<i32, String> {
 mod tests {
     use super::{
         COMMANDS, Command, HELP_HINT, MORE_USAGE, USAGE, command_of, contract_commands, entries,
-        find, full_usage, help, help_requested, missions, own_entries, own_verbs, verbs,
+        find, format_version, full_usage, help, help_requested, missions, own_entries, own_verbs,
+        verbs,
     };
 
     fn words(text: &str) -> Vec<String> {
@@ -1276,5 +1290,15 @@ mod tests {
             assert_eq!(find(word).map(|command| command.name), Some("version"));
         }
         assert!(!help_requested("--version", &[]));
+    }
+
+    #[test]
+    fn version_line_appends_trimmed_build_sha() {
+        assert_eq!(format_version("0.1.0", None), "spawn 0.1.0");
+        assert_eq!(
+            format_version("0.1.1458", Some("  a1b2c3d4e5f6  ")),
+            "spawn 0.1.1458 (a1b2c3d4e5f6)"
+        );
+        assert_eq!(format_version("0.1.1458", Some("   ")), "spawn 0.1.1458");
     }
 }

@@ -385,7 +385,14 @@ function NodeCard({
           {node.gpu ?? DASH}
         </SpecRow>
         <SpecRow label={tr(locale, "电源", "Power")}>{power ?? DASH}</SpecRow>
-        <SpecRow label={tr(locale, "版本", "Build")} title={node.build_sha ?? undefined}>
+        <SpecRow
+          label={tr(locale, "版本", "Build")}
+          title={
+            node.kind === "control-plane" && version && sha
+              ? `${version}-${sha}${node.build_sha ? ` (${node.build_sha})` : ""}`
+              : (node.build_sha ?? undefined)
+          }
+        >
           {version || sha ? (
             <span className="inline-flex min-w-0 items-baseline gap-1.5">
               {version && <span className="font-mono text-micro">{version}</span>}
