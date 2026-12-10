@@ -84,6 +84,9 @@ export interface AgentComposerPanelProps {
   onInterrupt: () => void;
   /** The waiting queue, rendered at the foot of the workbench. */
   queue: ReactNode;
+  /** The live interactive terminal is the input (or is connecting): keep
+   * the outcome banners and the queue, drop the draft box and its buttons. */
+  terminalFirst: boolean;
 }
 
 const PRIMARY_BUTTON =
@@ -126,12 +129,16 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
   return (
     <section
       aria-label={tr(locale, "发送指令", "Send to the agent")}
-      className="min-w-0 overflow-hidden rounded-card bg-surface shadow-card"
+      className={cx(
+        "min-w-0 overflow-hidden rounded-card bg-surface shadow-card",
+        // No draft box above it: the queue strip opens the card, unruled.
+        props.terminalFirst && "[&>:first-child]:border-t-0",
+      )}
       data-bound-guard={boundGuard}
       data-queue-key={props.queueKey}
     >
       <Banners {...props} />
-      <ComposerBody {...props} />
+      {props.terminalFirst ? null : <ComposerBody {...props} />}
       {props.queue}
     </section>
   );

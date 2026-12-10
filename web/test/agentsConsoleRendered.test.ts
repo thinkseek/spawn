@@ -625,6 +625,43 @@ interface MountedConsole {
 interface ConsoleContext {
   fleet?: FleetRead;
   onOpenAgent?: (sessionId: string) => void;
+  /** How the selected terminal's live screen fares. `unavailable` (the
+   * default): the xterm boot fails — node cannot load its stylesheet — so the
+   * panel falls back and the console's guarded composer is the input, which
+   * is what most tests here drive. `connecting`: MiniDom lacks the browser
+   * capabilities the boot needs, so the interactive terminal stays
+   * connecting and stays the input (no composer). */
+  liveTerminal?: "unavailable" | "connecting";
+}
+
+/** The browser capabilities `AgentObserveViewport` gates its xterm boot on
+ * that MiniDom does not provide by itself. */
+const BOOT_CAPABILITIES = {
+  ResizeObserver: class {
+    observe(): void {}
+    disconnect(): void {}
+  },
+  requestAnimationFrame: (callback: () => void) => setTimeout(callback, 0),
+};
+
+function setBootCapabilities(present: boolean): void {
+  for (const [name, value] of Object.entries(BOOT_CAPABILITIES)) {
+    if (present) {
+      Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+    } else {
+      delete (globalThis as Record<string, unknown>)[name];
+    }
+  }
+}
+
+/** Wait until a failed live-screen boot has reached the panel: no live
+ * layer is left mounted (none mounts at all for an exited terminal). */
+async function liveScreenSettled(container: MiniElement): Promise<void> {
+  for (let turn = 0; turn < 200; turn += 1) {
+    if (container.findAll((element) => element.hasAttribute("data-observe-layer")).length === 0) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("the live screen never fell back");
 }
 
 /** Render the console for `address` and wait for its first screen. */
@@ -634,6 +671,8 @@ async function mountConsole(
   context: ConsoleContext = {},
 ): Promise<MountedConsole> {
   Object.defineProperty(globalThis, "fetch", { value: host.fetch, configurable: true, writable: true });
+  const liveTerminal = context.liveTerminal ?? "unavailable";
+  setBootCapabilities(liveTerminal === "unavailable");
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container as unknown as Element);
 
@@ -665,12 +704,14 @@ async function mountConsole(
           role: { kind: "operator" },
           selectedAddress: selected,
           onSelectAddress: setSelected,
-          ...context,
+          fleet: context.fleet,
+          onOpenAgent: context.onOpenAgent,
         });
   }
 
   root.render(React.createElement(Shell));
   await settle();
+  if (liveTerminal === "unavailable" && address !== null) await liveScreenSettled(container);
 
   const mounted: MountedConsole = {
     container,
@@ -718,6 +759,7 @@ async function mountConsole(
       await settle();
       document.body.removeChild(container);
       document.removeEventListener = removeListener;
+      setBootCapabilities(false);
     },
   };
   return mounted;
@@ -745,7 +787,9 @@ const interrupts = (host: TerminalHost) =>
 /** What the console says in its regions of one ARIA role, in document order:
  * `alert` is a failed composer action, `status` a dispatch/action result. */
 const said = (view: MountedConsole, role: "alert" | "status") =>
-  view.container.findAll((element) => element.getAttribute("role") === role).map((element) => element.textContent);
+  view.container
+    .findAll((element) => element.getAttribute("role") === role && !element.hasAttribute("data-attach-notice"))
+    .map((element) => element.textContent);
 /** The guard the workbench's guarded controls are bound to right now, or
  * null while it withholds one. */
 const boundGuard = (view: MountedConsole): string | null => {
@@ -1580,6 +1624,7 @@ test("the same words dispatched to another terminal are another request: a key o
   host.holdingActions = true;
   await view.click(view.button(SEND_BUTTON));
   await view.click(view.terminal("t2"));
+  await liveScreenSettled(view.container);
   assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "the draft goes along to the next terminal");
   await view.click(view.button(SEND_BUTTON));
 
@@ -2621,7 +2666,7 @@ test("toolbar polish: conditional Retry, snapshot-only age, unified split pill, 
   //    < md mobile detail, back bar omits duplicate address, snapshot mode shows
   //    age & unified split pill without Retry, and fallback live mode reveals Retry.
   const detailHost = terminalHost(["t1"]);
-  const detailView = await mountConsole(detailHost, "t1", { fleet: fleetRead });
+  const detailView = await mountConsole(detailHost, "t1", { fleet: fleetRead, liveTerminal: "connecting" });
   const detailStrip = detailView.container.find(
     "summary strip on detail view",
     (el) => el.getAttribute("data-testid") === "agents-summary-strip",
@@ -2783,5 +2828,109 @@ test("Agents sidebar declutters multi-host terminals: omits 外部/未知/80×24
   assert.ok(extRows[5].textContent.includes("仅观察"));
 
   assert.ok(view.container.textContent.includes("其他终端 (6)"));
+  await view.unmount();
+});
+
+// ---------------------------------------------------------------------------
+// Terminal first: the live interactive terminal is the input
+// ---------------------------------------------------------------------------
+
+/** The screen section and the input mode it reports to the console. */
+const screenInputMode = (view: MountedConsole) =>
+  view.container
+    .find("terminal screen section", (el) => el.nodeName === "SECTION" && el.hasAttribute("data-input-mode"))
+    .getAttribute("data-input-mode");
+const draftFields = (view: MountedConsole) =>
+  view.container.findAll((el) => el.getAttribute("aria-label") === DRAFT_LABEL);
+
+test("terminal first: a connecting interactive terminal is the input, with no composer box beside it", async () => {
+  const host = terminalHost(["t1"]);
+  host.listed = [{ ...discoveredTerminal("t1"), labels: {} }];
+  const view = await mountConsole(host, "t1", { liveTerminal: "connecting" });
+
+  assert.equal(screenInputMode(view), "connecting");
+  assert.equal(draftFields(view).length, 0, "no outer draft box");
+  assert.equal(view.container.findAll((el) => el.hasAttribute("data-composer-send")).length, 0, "no Send");
+  assert.equal(stopButtons(view).length, 0, "no composer Stop");
+  assert.equal(view.container.findAll((el) => el.hasAttribute("data-quick-key-bar")).length, 1, "quick keys under the terminal");
+  assert.ok(view.container.textContent.includes("等待队列"), "the queue strip stays");
+  assert.equal(boundGuard(view), guardOfTurn(0), "the queue card still carries the screen guard");
+  const section = view.container.find("screen", (el) => el.hasAttribute("data-input-mode"));
+  assert.match(section.getAttribute("class") ?? "", /min-h-\[max\(320px,60dvh\)\]/, "the terminal takes the room");
+  await view.unmount();
+});
+
+test("terminal first: the composer is the fallback for an attach that failed, an observe-only carrier and an exited terminal", async () => {
+  // The live screen failed to come up.
+  const failedHost = terminalHost(["t1"]);
+  failedHost.listed = [{ ...discoveredTerminal("t1"), labels: {} }];
+  const failed = await mountConsole(failedHost, "t1");
+  assert.equal(screenInputMode(failed), "fallback");
+  assert.equal(draftFields(failed).length, 1, "failed attach: the composer is back");
+  const section = failed.container.find("screen", (el) => el.hasAttribute("data-input-mode"));
+  assert.match(section.getAttribute("class") ?? "", /min-h-\[260px\] md:min-h-\[320px\]/);
+  await failed.unmount();
+
+  // Observe-only carrier: its terminal takes no keys even while connecting,
+  // so the composer card (read-only for such a carrier) says why.
+  const observeHost = terminalHost(["t1"]);
+  observeHost.listed = [{ ...discoveredTerminal("t1"), labels: { "spawn.control": "observe_only" } }];
+  const observe = await mountConsole(observeHost, "t1", { liveTerminal: "connecting" });
+  assert.equal(screenInputMode(observe), "fallback");
+  assert.equal(observe.container.findAll((el) => el.hasAttribute("data-quick-key-bar")).length, 0);
+  assert.ok(observe.container.textContent.includes("等待队列"), "observe-only: the composer card is shown");
+  await observe.unmount();
+
+  // Exited terminal: messages queue through the composer.
+  const exitedHost = terminalHost(["t1"]);
+  exitedHost.snapshotFor = (address, turn) => ({
+    ...snapshotOf(address, turn),
+    live_state: { state: "exited", cause: { kind: "code", code: 0 } },
+  });
+  const exited = await mountConsole(exitedHost, "t1", { liveTerminal: "connecting" });
+  assert.equal(screenInputMode(exited), "fallback");
+  assert.equal(draftFields(exited).length, 1, "exited: the composer is the input");
+  await exited.unmount();
+});
+
+test("the snapshot screen stays on its bottom rows (the agent's prompt) unless the operator scrolled up", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+  const screen = view.viewport();
+  const geometry = screen as unknown as { scrollHeight: number; clientHeight: number; scrollTop: number };
+  geometry.clientHeight = 200;
+  geometry.scrollHeight = 2400;
+  const refresh = async () => {
+    host.actElsewhere("t1");
+    await view.click(view.button(REFRESH));
+    await settle();
+  };
+
+  await refresh();
+  assert.equal(geometry.scrollTop, 2400, "an updated screen lands on its bottom rows");
+
+  // The operator scrolls up to read: updates leave the view where it is.
+  geometry.scrollTop = 600;
+  fire(screen, "scroll");
+  geometry.scrollHeight = 2600;
+  await refresh();
+  assert.equal(geometry.scrollTop, 600, "a manual scroll-up is respected");
+
+  // Back near the bottom (within the slack), the screen follows again.
+  geometry.scrollTop = 2600 - 200 - 20;
+  fire(screen, "scroll");
+  await refresh();
+  assert.equal(geometry.scrollTop, 2600, "near the bottom it follows new output");
+
+  // Scrolled up, then another terminal is selected: it opens on its bottom.
+  geometry.scrollTop = 0;
+  fire(screen, "scroll");
+  await view.click(view.terminal("t2"));
+  await settle();
+  assert.equal(view.viewport(), screen, "the same screen element shows the new terminal");
+  assert.equal(geometry.scrollTop, 2600, "a newly selected terminal opens on its bottom rows");
+
+  const panelSource = readFileSync(new URL("../src/components/agents/AgentScreenPanel.tsx", import.meta.url), "utf8");
+  assert.ok(!panelSource.includes("scroll-smooth"), "a smooth scroll would unpin itself mid-animation");
   await view.unmount();
 });

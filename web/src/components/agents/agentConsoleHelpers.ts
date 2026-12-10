@@ -360,6 +360,19 @@ export function terminalInputMode(attach: {
   }
 }
 
+/** Within this many px of the bottom a terminal scroller counts as pinned
+ * there: new output or a resize keeps the bottom rows (the agent's prompt)
+ * in view. Scrolled further up, the operator is reading back; leave it. */
+const PINNED_BOTTOM_SLACK_PX = 32;
+
+export function isScrolledNearBottom(node: {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+}): boolean {
+  return node.scrollHeight - node.scrollTop - node.clientHeight <= PINNED_BOTTOM_SLACK_PX;
+}
+
 /** Human-readable badge label for the live interaction mode. */
 export function attachModeBadgeLabel(
   interactive: boolean,

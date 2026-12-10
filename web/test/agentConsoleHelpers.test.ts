@@ -37,6 +37,7 @@ const {
   terminalCarrierLabel,
   terminalSidebarRow,
   terminalInputMode,
+  isScrolledNearBottom,
 } = await import("../src/components/agents/agentConsoleHelpers.ts");
 
 // ---------------------------------------------------------------------------
@@ -690,4 +691,11 @@ test("terminalInputMode: the reply box only when there is no live interactive te
   assert.deepEqual(terminalInputMode({ ...live, liveAddress: null }), fallback, "no terminal");
   assert.deepEqual(terminalInputMode({ ...live, interactiveAttach: false }), fallback, "observe-only");
   assert.deepEqual(terminalInputMode({ ...live, closed: true }), fallback, "closed");
+});
+
+test("isScrolledNearBottom: within 32px of the bottom a terminal scroller follows new output", () => {
+  assert.equal(isScrolledNearBottom({ scrollHeight: 1000, clientHeight: 200, scrollTop: 800 }), true, "at the bottom");
+  assert.equal(isScrolledNearBottom({ scrollHeight: 1000, clientHeight: 200, scrollTop: 768 }), true, "inside the slack");
+  assert.equal(isScrolledNearBottom({ scrollHeight: 1000, clientHeight: 200, scrollTop: 767 }), false, "scrolled up");
+  assert.equal(isScrolledNearBottom({ scrollHeight: 100, clientHeight: 200, scrollTop: 0 }), true, "nothing to scroll");
 });
