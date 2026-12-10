@@ -43,6 +43,7 @@ import {
   type AttachWebSocketLike,
 } from "../../agentAttach.ts";
 import { peekGlobalAgents, postGlobalAgentAttachTicket } from "../../agentRuntimeApi.ts";
+import { copyText } from "../../clipboard.ts";
 import { getServeToken } from "../../api.ts";
 import { classifyTokenRole } from "../../token.ts";
 import {
@@ -445,11 +446,11 @@ export function AgentObserveViewport({
               const action = interactiveKeyAction(event, term.hasSelection());
               if (action === "copy-selection") {
                 const selected = term.getSelection();
-                if (selected && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                if (selected) {
                   // Best-effort mirror; the native copy event remains the
                   // authoritative path and xterm's selection copy listener
                   // exports the selection.
-                  navigator.clipboard.writeText(selected).catch(() => undefined);
+                  void copyText(selected);
                 }
                 // Suppress xterm's key mapping so Ctrl+C with a selection
                 // never sends \x03 to the foreground process.
@@ -461,9 +462,7 @@ export function AgentObserveViewport({
             }
             if (observePassiveKey(event, term.hasSelection())) {
               const selected = term.getSelection();
-              if (selected && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                navigator.clipboard.writeText(selected).catch(() => undefined);
-              }
+              if (selected) void copyText(selected);
             }
             return false;
           });

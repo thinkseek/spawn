@@ -244,3 +244,38 @@ export function latestRecallableQueueItem(
   }
   return best;
 }
+
+/** After Stop turns back into Send, Send ignores clicks this long, so a
+ * double-tap on Stop cannot submit the draft. */
+export const STOP_SEND_GUARD_MS = 500;
+
+/** What the primary button is, and since when it has been Send after Stop. */
+export interface PrimaryActionTrack {
+  readonly role: "stop" | "send";
+  readonly sendAfterStopMs: number;
+}
+
+export const INITIAL_PRIMARY_TRACK: PrimaryActionTrack = { role: "send", sendAfterStopMs: -Infinity };
+
+/** Only an interrupt landing (the agent no longer `working`) arms the
+ * guard; Stop giving way to Send because a draft was typed does not. */
+export function trackPrimaryAction(
+  prev: PrimaryActionTrack,
+  role: "stop" | "send",
+  working: boolean,
+  nowMs: number,
+): PrimaryActionTrack {
+  if (prev.role === role) return prev;
+  const interrupted = role === "send" && !working;
+  return { role, sendAfterStopMs: interrupted ? nowMs : prev.sendAfterStopMs };
+}
+
+/** Editing the draft is deliberate: it ends the guard early. */
+export function releaseSendGuard(track: PrimaryActionTrack): PrimaryActionTrack {
+  return { ...track, sendAfterStopMs: -Infinity };
+}
+
+/** Whether a Send click at `nowMs` lands inside the Stop → Send guard. */
+export function sendClickGuarded(track: PrimaryActionTrack, nowMs: number): boolean {
+  return track.role === "send" && nowMs - track.sendAfterStopMs < STOP_SEND_GUARD_MS;
+}

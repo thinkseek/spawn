@@ -31,6 +31,7 @@ import {
   type DeviceRole,
   type DeviceTokenRecord,
 } from "../api";
+import { copyText } from "../clipboard";
 import {
   buildDevicePairingUrl,
   shouldClearBearerAfterAutoBind,
@@ -144,14 +145,13 @@ export function DeviceAuthModal({
     void loadDevices();
   }, [loadDevices]);
 
-  const copyText = async (text: string, field: "url" | "token") => {
-    try {
-      await navigator.clipboard.writeText(text);
+  const copyField = async (text: string, field: "url" | "token") => {
+    if (await copyText(text)) {
       setCopiedField(field);
       window.setTimeout(() => {
         setCopiedField((cur) => (cur === field ? null : cur));
       }, 2_000);
-    } catch {
+    } else {
       setActionError(
         tr(locale, "无法访问剪贴板，请手动选择并复制。", "Clipboard unavailable; select and copy it manually."),
       );
@@ -555,7 +555,7 @@ export function DeviceAuthModal({
                     </code>
                     <button
                       type="button"
-                      onClick={() => void copyText(pairingUrl, "url")}
+                      onClick={() => void copyField(pairingUrl, "url")}
                       className={cx(
                         "inline-flex h-7 shrink-0 items-center gap-1 rounded-chip bg-primary px-2 text-micro font-semibold text-primary-foreground",
                         FOCUS_RING,
@@ -575,7 +575,7 @@ export function DeviceAuthModal({
                   </code>
                   <button
                     type="button"
-                    onClick={() => void copyText(minted.token!, "token")}
+                    onClick={() => void copyField(minted.token!, "token")}
                     className={cx(
                       "inline-flex h-7 shrink-0 items-center gap-1 rounded-chip bg-inset px-2 text-micro font-medium text-foreground shadow-hairline hover:bg-surface-hover",
                       FOCUS_RING,

@@ -102,7 +102,7 @@ test("TaskPanel offers the Review & land CLI only for unlanded reviewable work, 
   assert.ok(panel.includes("isReviewable(task) ? taskReviewCommands(task.id, locale) : []"));
   assert.ok(panel.includes("TaskReviewCliPanel"));
   assert.ok(panel.includes('"Review & land CLI"'));
-  assert.ok(panel.includes("navigator.clipboard"));
+  assert.ok(panel.includes("copyText(command)"));
   // The panel itself fetches nothing; its gate checks are read by TaskGate,
   // and only once the reader opens them. Wave 5 / #472 moves that read onto
   // the shared ResourceStore (`useTaskGateDetail` -> appStore), mounted only

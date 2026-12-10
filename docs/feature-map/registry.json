@@ -4564,7 +4564,13 @@
         "web/test/shiftGuard.test.ts",
         "web/test/attentionAlerts.test.ts",
         "web/src/hooks/usePasteToFocusComposer.ts",
-        "web/test/usePasteToFocusComposer.test.ts"
+        "web/test/usePasteToFocusComposer.test.ts",
+        "web/src/clipboard.ts",
+        "web/src/composerTypingGuard.ts",
+        "web/src/hooks/useOrderWhileOpen.ts",
+        "web/test/clipboard.test.ts",
+        "web/test/composerTypingGuard.test.ts",
+        "web/test/useOrderWhileOpen.test.ts"
       ],
       "relations": [],
       "provenance": {
@@ -4591,7 +4597,10 @@
           "web/test/commandPalette.test.ts",
           "web/test/shiftGuard.test.ts",
           "web/test/attentionAlerts.test.ts",
-          "web/test/usePasteToFocusComposer.test.ts"
+          "web/test/usePasteToFocusComposer.test.ts",
+          "web/test/clipboard.test.ts",
+          "web/test/composerTypingGuard.test.ts",
+          "web/test/useOrderWhileOpen.test.ts"
         ],
         "deploys": [],
         "artifacts": [

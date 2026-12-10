@@ -10,18 +10,23 @@ import { test } from "node:test";
 
 import type { AgentQueueItem } from "../src/agent-runtime/types.ts";
 import {
+  INITIAL_PRIMARY_TRACK,
   PASTE_FOLD_BYTES,
   PROMPT_STASH_LIMIT,
+  STOP_SEND_GUARD_MS,
   classifyPaste,
   draftBlocks,
   latestRecallableQueueItem,
   parseStash,
   pushStash,
+  releaseSendGuard,
   removeStash,
   resolveComposerKey,
   routeQueueMode,
+  sendClickGuarded,
   serializeBlocks,
   splitBlocks,
+  trackPrimaryAction,
   type KeyChord,
   type PromptStashEntry,
 } from "../src/composerErgonomics.ts";
@@ -194,4 +199,23 @@ test("Alt+Up recall picks the newest queued item and never replaces an edit in p
   assert.equal(latestRecallableQueueItem([item(7, "queued", 1), item(8, "queued", 1)], null)?.id, 8);
   assert.equal(latestRecallableQueueItem(items, 1), null);
   assert.equal(latestRecallableQueueItem([item(2, "delivering", 1)], null), null);
+});
+
+test("Send ignores clicks for 500 ms after Stop turns back into Send", () => {
+  assert.equal(STOP_SEND_GUARD_MS, 500);
+  // A first Send (never Stop before) is not guarded.
+  assert.equal(sendClickGuarded(INITIAL_PRIMARY_TRACK, 0), false);
+  const stop = trackPrimaryAction(INITIAL_PRIMARY_TRACK, "stop", true, 1_000);
+  assert.equal(sendClickGuarded(stop, 1_100), false);
+  // Typing a draft while the agent works swaps Stop for Send: no guard.
+  assert.equal(sendClickGuarded(trackPrimaryAction(stop, "send", true, 1_500), 1_500), false);
+  // The interrupt lands: the agent stops working and Stop turns into Send.
+  const send = trackPrimaryAction(stop, "send", false, 2_000);
+  assert.equal(sendClickGuarded(send, 2_000), true);
+  assert.equal(sendClickGuarded(send, 2_499), true);
+  assert.equal(sendClickGuarded(send, 2_500), false);
+  // Editing the draft releases it early.
+  assert.equal(sendClickGuarded(releaseSendGuard(send), 2_100), false);
+  // The same role again keeps the moment it flipped.
+  assert.equal(trackPrimaryAction(send, "send", false, 2_400), send);
 });
