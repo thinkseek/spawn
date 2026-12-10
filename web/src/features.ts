@@ -299,10 +299,36 @@ export interface FeatureEvidence {
   newest_landing_at_ms: number | null;
 }
 
+/** An objective's key algebraic-data-type details: a summary, the types it
+ * introduces and the invariants the work must preserve. */
+export interface ObjectiveAdtContract {
+  summary: string;
+  types: string[];
+  invariants: string[];
+}
+
+/** A server's `adt_contract`, or null when it is absent or malformed: a
+ * contract without a summary is no contract, so it fails closed. */
+export function normalizeAdtContract(value: unknown): ObjectiveAdtContract | null {
+  if (!isRecord(value)) return null;
+  const summary = optionalText(value.summary)?.trim();
+  if (!summary) return null;
+  const entries = (items: unknown) =>
+    strings(items)
+      .map((item) => item.trim())
+      .filter((item) => item !== "");
+  return {
+    summary,
+    types: entries(value.types),
+    invariants: entries(value.invariants),
+  };
+}
+
 export interface FeatureObjective {
   id: number | null;
   title: string | null;
   status: string | null;
+  adt_contract: ObjectiveAdtContract | null;
 }
 
 export const BACKLOG_MODES = [
@@ -706,6 +732,7 @@ function normalizeObjective(value: unknown): FeatureObjective {
     id: optionalNumber(raw.id) ?? optionalNumber(raw.objective),
     title: optionalText(raw.title),
     status: optionalText(raw.status),
+    adt_contract: normalizeAdtContract(raw.adt_contract),
   };
 }
 

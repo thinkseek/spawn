@@ -8250,6 +8250,7 @@ fn objective_json(objective: &Task, tasks: &[Value], solved: Option<&Value>) -> 
         "direction": objective.kind.direction().map_or("lower", Direction::word),
         "target": objective.kind.target(),
         "feature": objective.feature,
+        "adt_contract": objective.adt_contract,
         "owner_judged": objective.owner_judged,
         "status": status,
         "current": current,
@@ -9322,7 +9323,7 @@ mod tests {
         tokenless_request, typed_text, with_activity, with_last_gates, with_objectives,
         with_task_liveness,
     };
-    use crate::objectives::Task;
+    use crate::objectives::{AdtContract, Task};
     use std::net::SocketAddr;
     use std::path::PathBuf;
 
@@ -11431,6 +11432,19 @@ mod tests {
         let untouched = objective_json(&objective(3, false), &tasks, None);
         assert_eq!(untouched["status"], "open");
         assert_eq!(untouched["landings"], json!([]));
+        assert!(untouched["adt_contract"].is_null());
+        let mut contracted = objective(4, false);
+        contracted.adt_contract = Some(AdtContract {
+            summary: "one closed enum".to_string(),
+            types: vec!["enum Kind".to_string()],
+            invariants: vec!["no duplicate rows".to_string()],
+        });
+        let row = objective_json(&contracted, &tasks, None);
+        assert_eq!(
+            row["adt_contract"],
+            json!({"summary": "one closed enum", "types": ["enum Kind"],
+                   "invariants": ["no duplicate rows"]})
+        );
     }
 
     /// An owner-judged objective is shown as the owner's, and is never what

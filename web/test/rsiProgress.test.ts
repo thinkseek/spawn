@@ -31,6 +31,7 @@ function objective(id: number, fields: Partial<RsiObjective> = {}): RsiObjective
     tasks: [],
     landings: [],
     solved_on_base: null,
+    adt_contract: null,
     ...fields,
   };
 }

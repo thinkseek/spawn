@@ -5,6 +5,8 @@
 // omits one renders an empty value instead of crashing the page.
 
 import { peekApi, readApi } from "./api";
+import { normalizeAdtContract } from "./features.ts";
+import type { ObjectiveAdtContract } from "./features.ts";
 import { isCut } from "./validated";
 import type { Labels } from "./label.ts";
 import { labels } from "./label.ts";
@@ -105,6 +107,8 @@ export interface RsiObjective {
   landings: RsiLanding[];
   /** Set when the integrator recorded it solved on the base; null otherwise. */
   solved_on_base: RsiSolvedOnBase | null;
+  /** Its key ADT details; null when the objective names none. */
+  adt_contract: ObjectiveAdtContract | null;
 }
 
 export interface RsiResident extends Labels {
@@ -278,6 +282,7 @@ function normalizeObjective(value: unknown): RsiObjective {
       .map(normalizeLanding)
       .sort((left, right) => left.at_ms - right.at_ms || left.task - right.task),
     solved_on_base: normalizeSolvedOnBase(raw.solved_on_base),
+    adt_contract: normalizeAdtContract(raw.adt_contract),
   };
 }
 

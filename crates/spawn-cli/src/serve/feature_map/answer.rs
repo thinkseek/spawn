@@ -483,6 +483,35 @@ fn sources_json(spec: &Spec, mission: &Value, deployments: &[Value]) -> Vec<Valu
     out
 }
 
+/// A capability's `objective_rows`: each objective it names, bound to the
+/// mission's row for it when the backlog holds one, and a row of nulls when
+/// it does not (a stale id or a backlog this host cannot read).
+fn objective_rows(spec: &Spec, mission: &Value) -> Vec<Value> {
+    let by_id: BTreeMap<u64, &Value> = mission["objectives"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["id"].as_u64().map(|id| (id, row)))
+        .collect();
+    spec.objectives
+        .iter()
+        .map(|id| {
+            let row = by_id.get(&u64::from(*id));
+            let field = |name: &str| {
+                row.and_then(|row| row.get(name))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
+            json!({
+                "id": id,
+                "title": field("title"),
+                "status": field("status"),
+                "adt_contract": field("adt_contract"),
+            })
+        })
+        .collect()
+}
+
 fn spec_row(spec: &Spec, mission: &Value, deployments: &[Value]) -> Value {
     json!({
         "id": spec.id,
@@ -498,6 +527,7 @@ fn spec_row(spec: &Spec, mission: &Value, deployments: &[Value]) -> Value {
             "label": rel.label,
         })).collect::<Vec<_>>(),
         "objectives": spec.objectives,
+        "objective_rows": objective_rows(spec, mission),
         "sources": sources_json(spec, mission, deployments),
         "verification": spec.verification,
         "derives_from": spec.derives_from,
@@ -558,6 +588,7 @@ fn mission_row(
                     "objective": number,
                     "title": objective["title"],
                     "status": objective["status"],
+                    "adt_contract": objective.get("adt_contract").cloned().unwrap_or(Value::Null),
                 })
             })
         })

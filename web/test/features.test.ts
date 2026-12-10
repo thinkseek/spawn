@@ -25,6 +25,7 @@ import {
   iterationLabel,
   landingLabel,
   missionText,
+  normalizeAdtContract,
   normalizeFeatureMap,
   objectiveName,
   ownerText,
@@ -1286,5 +1287,55 @@ test("featuresForIntent and intentClauseSummary select clauses and count verdict
     total: 0,
     verified: 0,
     live: 0,
+  });
+});
+
+test("an objective's adt_contract normalizes fail-closed and defaults to null", () => {
+  const map = normalizeFeatureMap({
+    generated_at_ms: 1,
+    missions: [
+      {
+        id: 1,
+        text: "M",
+        features: [
+          feature({
+            id: "cap",
+            objective_rows: [
+              {
+                id: 1,
+                title: "Rich",
+                status: "open",
+                adt_contract: {
+                  summary: "  one closed enum  ",
+                  types: [" enum Kind ", "", "struct Row"],
+                  invariants: [" no duplicate rows "],
+                },
+              },
+              { id: 2, title: "Legacy", status: "open" },
+              { id: 3, title: "Blank", status: "open", adt_contract: { summary: "   " } },
+              { id: 4, title: "Wrong", status: "open", adt_contract: { summary: 7 } },
+            ],
+          }),
+        ],
+        unmapped: [],
+      },
+    ],
+  });
+  const rows = map.missions[0].features[0].objective_rows;
+  assert.deepEqual(rows[0].adt_contract, {
+    summary: "one closed enum",
+    types: ["enum Kind", "struct Row"],
+    invariants: ["no duplicate rows"],
+  });
+  assert.equal(rows[1].adt_contract, null, "a legacy row without the field is null");
+  assert.equal(rows[2].adt_contract, null, "a blank summary fails closed");
+  assert.equal(rows[3].adt_contract, null, "a non-string summary fails closed");
+  assert.equal(normalizeAdtContract(null), null);
+  assert.equal(normalizeAdtContract("adt"), null);
+  assert.equal(normalizeAdtContract({ summary: "" }), null);
+  assert.deepEqual(normalizeAdtContract({ summary: "s" }), {
+    summary: "s",
+    types: [],
+    invariants: [],
   });
 });

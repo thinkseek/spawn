@@ -61,7 +61,7 @@ import {
   isHierarchyRedundantRelation,
   mindMapNodeTitle,
 } from "../../featuresGraph";
-import { FOCUS_RING, StartTruncatedPath, cx, tr, useLocale } from "../ui";
+import { AdtContractCard, FOCUS_RING, StartTruncatedPath, cx, tr, useLocale } from "../ui";
 
 export interface FeatureInspectorProps {
   mission: FeatureMission;
@@ -470,18 +470,21 @@ function FeatureDetailBody({
         >
           <ul className="flex flex-col gap-1">
             {feature.objective_rows.map((objective) => (
-              <li key={objective.id ?? objective.title ?? "obj"} className="flex min-w-0 items-baseline gap-2 text-caption">
-                <span className="shrink-0 font-mono text-micro text-faint-foreground">
-                  {objectiveName(mission.id, objective.id)}
-                </span>
-                <span className="min-w-0 flex-1 text-foreground">
-                  {objective.title ?? tr(locale, "未命名目标", "Untitled objective")}
-                </span>
-                {objective.status && (
-                  <span className="shrink-0 rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground">
-                    {objective.status}
+              <li key={objective.id ?? objective.title ?? "obj"} className="min-w-0 text-caption">
+                <div className="flex min-w-0 items-baseline gap-2">
+                  <span className="shrink-0 font-mono text-micro text-faint-foreground">
+                    {objectiveName(mission.id, objective.id)}
                   </span>
-                )}
+                  <span className="min-w-0 flex-1 text-foreground">
+                    {objective.title ?? tr(locale, "未命名目标", "Untitled objective")}
+                  </span>
+                  {objective.status && (
+                    <span className="shrink-0 rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground">
+                      {objective.status}
+                    </span>
+                  )}
+                </div>
+                <AdtContractCard contract={objective.adt_contract} />
               </li>
             ))}
           </ul>

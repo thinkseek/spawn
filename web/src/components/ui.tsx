@@ -534,3 +534,47 @@ export function StartTruncatedPath({ path, className }: { path: string; classNam
     </span>
   );
 }
+
+/** An objective's ADT contract: its summary, the types it introduces and the
+ * invariants the work must preserve. Nothing renders without a contract. */
+export function AdtContractCard({
+  contract,
+}: {
+  contract: { summary: string; types: string[]; invariants: string[] } | null;
+}) {
+  const { locale } = useLocale();
+  if (!contract) return null;
+  return (
+    <section className="mt-1 rounded-card border border-surface-border bg-page-canvas px-2 py-1.5">
+      <div className="text-micro font-medium text-muted-foreground">
+        {tr(locale, "ADT 关键细节", "ADT contract")}
+      </div>
+      <p className="mt-0.5 whitespace-pre-wrap break-words text-caption text-foreground">{contract.summary}</p>
+      {contract.types.length > 0 && (
+        <div className="mt-1">
+          <div className="text-micro text-muted-foreground">{tr(locale, "类型", "Types")}</div>
+          <ul className="mt-0.5 flex flex-wrap gap-1">
+            {contract.types.map((item, index) => (
+              <li
+                key={`${index}:${item}`}
+                className="rounded-chip bg-surface px-1.5 py-px font-mono text-micro text-foreground"
+              >
+                {item}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {contract.invariants.length > 0 && (
+        <div className="mt-1">
+          <div className="text-micro text-muted-foreground">{tr(locale, "不变量", "Invariants")}</div>
+          <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-caption text-foreground">
+            {contract.invariants.map((item, index) => (
+              <li key={`${index}:${item}`}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
