@@ -126,3 +126,30 @@ pub enum Acceptance {
     /// A reviewer accepts it.
     Review {},
 }
+
+impl Acceptance {
+    /// The gate script file names that can give this acceptance's evidence,
+    /// the canonical one first: `<name>.sh` for a scenario, `check-<name>.sh`
+    /// (or `<name>.sh`) for a check, `check-tests.sh` for a test; none for a
+    /// review, which no gate script gives.
+    #[must_use]
+    pub fn gate_scripts(&self) -> Vec<String> {
+        let stem = |name: &Text<200>| {
+            let name = name.as_str().trim();
+            name.strip_suffix(".sh").unwrap_or(name).to_string()
+        };
+        match self {
+            Self::Scenario { name } => vec![format!("{}.sh", stem(name))],
+            Self::Check { name } => {
+                let stem = stem(name);
+                if stem.starts_with("check-") {
+                    vec![format!("{stem}.sh")]
+                } else {
+                    vec![format!("check-{stem}.sh"), format!("{stem}.sh")]
+                }
+            }
+            Self::Test { .. } => vec!["check-tests.sh".to_string()],
+            Self::Review {} => Vec::new(),
+        }
+    }
+}

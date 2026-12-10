@@ -91,6 +91,8 @@
 //! mission's backlog ([`order_problems`]) and tells the supervisor once per
 //! content of the problems (`missions objective-order-<mission>-<digest>`).
 //!
+//! An objective whose check its gate lacks is held ([`gaps`]).
+//!
 //! The mission's resident takes a task
 //! whenever it has none open in the mission; every other task goes to a new
 //! per-task worker (`agent_worker_objective_<task>`, ephemeral: no approval,
@@ -130,13 +132,13 @@ use spawn_core::event::ModelProfile;
 use spawn_core::feature_coverage::{FeatureCheck, FeatureRegistry, FeatureVerificationSpec};
 use spawn_core::grading::{DifficultyClassification, RoutingDecision, TaskDifficulty};
 use spawn_core::id::CommitId;
-use spawn_core::mission::TaskState;
 use spawn_core::path_role::classify_path;
 
 use crate::coord_store::cas::ContextCas;
 use crate::integrate::Mission;
 
 pub(crate) mod frontier;
+pub(crate) mod gaps;
 pub(crate) mod project;
 
 /// Gate verdicts quoted in an objective task's brief.
@@ -783,9 +785,13 @@ pub(crate) const FEATURE_BACKLOGS: &str = "docs/feature-map/backlog";
 
 /// What is wrong with the backlogs under `tree`'s [`FEATURE_BACKLOGS`]: an
 /// unreadable objective, an order no pass meets, or a feature the integrator
-/// could not contract or whose production files `tree` does not hold (an
-/// owner-judged objective is never contracted, so never one).
-pub(crate) fn backlog_problems(tree: &Path, registry: &FeatureRegistry) -> Vec<String> {
+/// could not contract, whose production files `tree` does not hold or whose
+/// check `gate` lacks ([`gaps::problem`]; owner-judged objectives: none).
+pub(crate) fn backlog_problems(
+    tree: &Path,
+    registry: &FeatureRegistry,
+    gate: Option<&Path>,
+) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(tree.join(FEATURE_BACKLOGS)) else {
         return Vec::new();
     };
@@ -814,8 +820,13 @@ pub(crate) fn backlog_problems(tree: &Path, registry: &FeatureRegistry) -> Vec<S
                 roots.any(|path| tree.join(path).is_file())
             };
             let problem = match spec {
-                Ok(spec) if held(&spec) => continue,
-                Ok(_) => "its feature has no production file in the tree".to_string(),
+                Ok(spec) if !held(&spec) => {
+                    "its feature has no production file in the tree".to_string()
+                }
+                Ok(_) => match gaps::problem(task, registry, gate) {
+                    Some(problem) => problem,
+                    None => continue,
+                },
                 Err(error) => error,
             };
             problems.push(format!("{at}: objective {}: {problem}", task.id));
@@ -1092,11 +1103,17 @@ pub(crate) struct Yield {
     /// `gate_rejection_objective`): the objective yields instead of the
     /// mission halting. None when the yield is the failed attempts' alone.
     pub(crate) rejections: Option<u32>,
+    /// The gate script the objective's check needs and its gate lacks
+    /// ([`gate_gap`]): the yield is that, not the attempts.
+    pub(crate) gate_missing: Option<String>,
 }
 
 impl Yield {
     /// The one line the record and the supervisor get.
     pub(crate) fn reason(&self) -> String {
+        if let Some(script) = &self.gate_missing {
+            return gaps::reason(self.objective, self.task, script);
+        }
         if let Some(rejections) = self.rejections {
             return format!(
                 "{rejections} gate rejections in a row, all objective {}'s tasks: task #{} \
@@ -1138,12 +1155,7 @@ pub(crate) fn yields(
     mission
         .tasks
         .iter()
-        .filter(|task| {
-            matches!(
-                task.state,
-                TaskState::Assigned | TaskState::Delivered | TaskState::Revise
-            ) && !settled.contains(&task.id)
-        })
+        .filter(|task| gaps::worked(task, settled))
         .filter_map(|task| {
             let objective = task.objective?;
             let failures = attempts
@@ -1158,6 +1170,7 @@ pub(crate) fn yields(
                 objective,
                 failures,
                 rejections,
+                gate_missing: None,
             })
         })
         .collect()
@@ -1370,8 +1383,14 @@ pub(crate) fn assign_next(
     let mut attempts = attempts(&outcomes);
     let overruns = overruns(&outcomes);
     let limit = attempt_limit(crate::config::env_value("SPAWN_OBJECTIVE_ATTEMPTS").as_deref());
+    let backlog = backlog_of(mission, root)
+        .ok_or_else(|| "objectives have no backlog".to_string())
+        .and_then(|at| at?.load());
+    let gaps = gaps::of(mission, root, backlog.as_deref().unwrap_or_default());
+    let by_attempts = yields(mission, &attempts, limit, settled);
+    let slots = gaps::yields(mission, &gaps, settled, by_attempts);
     let mut yielded = BTreeSet::new();
-    for slot in yields(mission, &attempts, limit, settled) {
+    for slot in slots {
         let Some(task) = mission.tasks.iter().find(|task| task.id == slot.task) else {
             continue;
         };
@@ -1383,7 +1402,8 @@ pub(crate) fn assign_next(
             store,
             &json!({"type": "task.cancelled", "id": slot.task, "yielded": true,
                     "objective": slot.objective, "failures": slot.failures.len(),
-                    "limit": limit, "rejections": slot.rejections, "reason": reason}),
+                    "limit": limit, "rejections": slot.rejections,
+                    "gate_missing": slot.gate_missing, "reason": reason}),
         )?;
         println!("integrate: mission {}: {reason}", mission.id);
         yielded.insert(slot.task);
@@ -1400,9 +1420,7 @@ pub(crate) fn assign_next(
     if free == 0 {
         return Ok(Vec::new());
     }
-    let objectives = backlog_of(mission, root)
-        .ok_or_else(|| "objectives have no backlog".to_string())??
-        .load()?;
+    let objectives = backlog?;
     let landings: Vec<Landing> = serde_json::from_value(
         store
             .objective_landings(mission.id)
@@ -1414,7 +1432,7 @@ pub(crate) fn assign_next(
     // configure holds its objective: no task is issued for it, and the
     // freed slot goes to the next open objective (the dispatcher tells the
     // supervisor once; this only reads the records).
-    let held: BTreeSet<u32> = overruns
+    let mut held: BTreeSet<u32> = overruns
         .iter()
         .filter(|(_, overrun)| holds(overrun, mission.configured_ms))
         .map(|(objective, _)| *objective)
@@ -1427,6 +1445,7 @@ pub(crate) fn assign_next(
             held.iter().collect::<Vec<_>>()
         );
     }
+    gaps::hold(mission, &gaps, &objectives, &landings, &mut held);
     let (mut assigned, mut first, all) = (Vec::new(), None, usize::MAX);
     for task in choose(&objectives, &landings, &in_flight, &attempts, &held, all) {
         if assigned.len() == free {
@@ -3556,14 +3575,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    struct ObjectiveFixture {
-        store: super::PostgresStore,
-        schema: spawn_postgres::testing::TestSchema,
-        dir: std::path::PathBuf,
+    pub(super) struct ObjectiveFixture {
+        pub(super) store: super::PostgresStore,
+        pub(super) schema: spawn_postgres::testing::TestSchema,
+        pub(super) dir: std::path::PathBuf,
         repo: std::path::PathBuf,
-        ws_root: std::path::PathBuf,
+        pub(super) ws_root: std::path::PathBuf,
         cas_dir: std::path::PathBuf,
-        mission_id: i64,
+        pub(super) mission_id: i64,
         main_oid: String,
         snap_id: String,
     }
@@ -3575,7 +3594,7 @@ mod tests {
     }
 
     impl ObjectiveFixture {
-        fn new(case: &str, registry: &serde_json::Value) -> Self {
+        pub(super) fn new(case: &str, registry: &serde_json::Value) -> Self {
             use crate::sources::test_git;
             use spawn_core::coord::Sha256;
 
@@ -3594,6 +3613,9 @@ mod tests {
             std::fs::create_dir_all(&backlog).expect("backlog dir");
             std::fs::create_dir_all(&reg_dir).expect("reg dir");
             std::fs::create_dir_all(&gate).expect("gate dir");
+            for check in ["check-clippy.sh", "check-tests.sh"] {
+                std::fs::write(gate.join(check), "#!/bin/sh\n").expect("gate check");
+            }
             std::fs::create_dir_all(&ws_root).expect("ws root");
             let _ = spawn_cas::Store::open(&cas_dir).expect("cas store");
 
@@ -3659,7 +3681,7 @@ mod tests {
             }
         }
 
-        fn write_objective(&self, file: &str, body: &serde_json::Value) {
+        pub(super) fn write_objective(&self, file: &str, body: &serde_json::Value) {
             std::fs::write(
                 self.repo.join("rsi/backlog").join(file),
                 serde_json::to_vec_pretty(body).expect("obj json"),
@@ -3667,7 +3689,7 @@ mod tests {
             .expect("write objective");
         }
 
-        fn mission_snapshot(&self) -> super::Mission {
+        pub(super) fn mission_snapshot(&self) -> super::Mission {
             let missions: Vec<super::Mission> =
                 serde_json::from_value(self.store.gated_missions().expect("gated"))
                     .expect("missions");
@@ -3677,7 +3699,7 @@ mod tests {
                 .expect("mission snapshot")
         }
 
-        fn task_count(&self) -> i64 {
+        pub(super) fn task_count(&self) -> i64 {
             let mut client = postgres::Client::connect(self.schema.url(), postgres::NoTls)
                 .expect("admin connect");
             client
@@ -3883,7 +3905,7 @@ mod tests {
             .push(review);
         let registry: super::FeatureRegistry = serde_json::from_value(registry).expect("registry");
         assert!(
-            super::backlog_problems(&dir, &registry).is_empty(),
+            super::backlog_problems(&dir, &registry, None).is_empty(),
             "no backlog"
         );
         let core = dir.join(super::FEATURE_BACKLOGS).join("core");
@@ -3905,7 +3927,7 @@ mod tests {
             std::fs::write(file, objective.to_string()).expect("objective");
         }
         std::fs::write(dir.join(super::FEATURE_BACKLOGS).join("web/1.json"), "{").expect("bad");
-        let problems = super::backlog_problems(&dir, &registry).join("\n");
+        let problems = super::backlog_problems(&dir, &registry, None).join("\n");
         assert!(!problems.contains("objective 1:"), "{problems}");
         assert!(!problems.contains("objective 7"), "{problems}");
         assert!(

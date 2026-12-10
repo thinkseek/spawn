@@ -1831,6 +1831,11 @@ fn run_integrate_once(env: &ForkE2eEnv, objective_json: &Value, reg_path: &Path)
     env.store.resident_approve("rsi").expect("approve rsi");
     let scenarios_dir = env.base_dir.join("scenarios");
     fs::create_dir_all(&scenarios_dir).expect("scenarios dir");
+    // The gate holds the check each objective's feature names, or the
+    // dispatcher holds the objective (objectives::gaps).
+    for check in ["check-clippy.sh", "check-tests.sh"] {
+        fs::write(scenarios_dir.join(check), "#!/bin/sh\n").expect("gate check");
+    }
     let backlog_dir = env.base_dir.join("backlog");
     fs::write(
         backlog_dir.join("001.json"),

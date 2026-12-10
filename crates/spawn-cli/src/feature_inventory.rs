@@ -823,7 +823,7 @@ fn build_api_payload_struct(
 pub(crate) const USAGE: &str = "\
 usage: spawn features scan|check [--root <dir>] [--registry <file>] [--json]
        scan options: [--snapshot] [--out <file>]
-       check options: [--deps report|enforce] [--purity report|enforce] [--policy <file>]
+       check options: [--deps report|enforce] [--purity report|enforce] [--policy <file>] [--gate <dir>]
        spawn features associate --path <file> --feature <id> [--feature <id>]... [--root <dir>] [--registry <file>] [--json]
        spawn features graph [--root <dir>] [--registry <file>] [--level file|unit|feature] [--from <id|path>] [--to <id|path>] [--feature <id>] [--json]
        spawn features plan-waves [--root <dir>] [--registry <file>] [--json]
@@ -1084,11 +1084,14 @@ struct CheckOpts {
     deps: GateMode,
     purity: GateMode,
     policy: Option<PathBuf>,
+    /// The gate directory (`--gate`, else `SPAWN_GATE_SCENARIOS`) whose
+    /// scripts every backlog objective's check must name.
+    gate: Option<PathBuf>,
     json: bool,
 }
 
 fn parse_check_opts(args: &[String]) -> Result<CheckOpts, String> {
-    const CHECK_FLAGS: [&str; 5] = ["root", "registry", "deps", "purity", "policy"];
+    const CHECK_FLAGS: [&str; 6] = ["root", "registry", "deps", "purity", "policy", "gate"];
     let flags = crate::Flags::parse_with_switches(args, &["json"])?;
     if let Some(unknown) = flags.names().find(|name| !CHECK_FLAGS.contains(name)) {
         return Err(format!("unexpected flag --{unknown}"));
@@ -1100,12 +1103,19 @@ fn parse_check_opts(args: &[String]) -> Result<CheckOpts, String> {
     let deps = parse_gate_mode("deps", flags.get("deps").as_deref())?;
     let purity = parse_gate_mode("purity", flags.get("purity").as_deref())?;
     let policy = flags.get("policy").map(PathBuf::from);
+    let gate = flags.get("gate");
+    let gate = gate.or_else(|| crate::config::env_value("SPAWN_GATE_SCENARIOS"));
+    let gate = gate.map(PathBuf::from);
+    if let Some(gate) = gate.as_deref().filter(|gate| !gate.is_dir()) {
+        return Err(format!("gate {} is not a directory", gate.display()));
+    }
     Ok(CheckOpts {
         root,
         registry,
         deps,
         purity,
         policy,
+        gate,
         json: flags.switch("json"),
     })
 }
@@ -1172,8 +1182,9 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     let registry = load_registry(&opts.registry)?;
     let inventory = collect_inventory(&opts.root, &registry.boundary)?;
     let report = scan_coverage(&registry, &inventory, now_ms());
-    // A planned backlog the integrator could not contract fails the check.
-    let backlog = crate::objectives::backlog_problems(&opts.root, &registry);
+    // A planned backlog the integrator could not contract, or whose checks
+    // the gate (when given) cannot run, fails the check.
+    let backlog = crate::objectives::backlog_problems(&opts.root, &registry, opts.gate.as_deref());
     for problem in &backlog {
         eprintln!("backlog: {problem}");
     }

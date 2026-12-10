@@ -7314,6 +7314,22 @@ impl Judge {
         if let Err(error) = gate::validate_revision("base", main) {
             return gated("aborted", aborted(&GateFailure::Parameter(error)));
         }
+        // A contract whose evidence no script of the gate can give is not
+        // judged: its attestation would fail on every run, each a host fault
+        // until the aborts halt the mission. It goes back, counted nowhere
+        // (`conflict`), and the dispatcher yields it while its objective
+        // waits for the frontier planner's repair.
+        if let Some(script) = crate::objectives::gaps::contract_gap(store, task.id, scenarios)? {
+            let note = format!(
+                "gate {} lacks {script}, which this task's contract accepts on: no gate run \
+                 can accept it until the objective's check is repaired",
+                mission.gate
+            );
+            return gated(
+                "conflict",
+                json!({"note": note, "reason": note, "gate_missing": script}),
+            );
+        }
         let mirror_path = mirror.to_string_lossy().to_string();
         let Some(branch) = branch.map(str::to_string) else {
             return rejected("the worker has no branch to land", "");

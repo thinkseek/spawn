@@ -801,6 +801,9 @@ impl BareObjectiveHydrationFixture {
         std::fs::create_dir_all(seed.join("crates/demo/src")).expect("src dir");
         std::fs::create_dir_all(&backlog).expect("backlog dir");
         std::fs::create_dir_all(&gate).expect("gate dir");
+        for check in ["check-clippy.sh", "check-tests.sh"] {
+            std::fs::write(gate.join(check), "#!/bin/sh\n").expect("gate check");
+        }
         std::fs::create_dir_all(&cas_dir).expect("cas dir");
 
         std::fs::write(seed.join("crates/demo/src/a.rs"), "pub fn a() {}\n").expect("a.rs");

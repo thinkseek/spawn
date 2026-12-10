@@ -372,7 +372,9 @@
 # under $HOME, bound read-only at the same path.
 #
 # Scenarios run inside the tree with SPAWN_BIN (the tree's `spawn`, when the
-# build made one) and SPAWN_BASELINE_TREE set. Their output is printed with a
+# build made one), SPAWN_BASELINE_TREE and SPAWN_GATE_SCENARIOS (this
+# <scenarios-dir>, bound read-only: check-features.sh fails a backlog
+# objective whose check names a script it lacks) set. Their output is printed with a
 # `| ` prefix. The verdict is one JSON line, last, on stdout; when the
 # candidate's task run printed exactly one `METRIC` line on its stdout, the
 # verdict carries it as "metric" (the controller reads the metric from the
@@ -2609,7 +2611,7 @@ job_run() {
         {
             run_status=0
             sandbox "$3" env SPAWN_BIN="$(spawn_bin "$3")" SPAWN_BASELINE_TREE="$work/baseline" \
-                CARGO_TARGET_DIR="$3/target" sh "$4" 6>&- 8>&- &
+                SPAWN_GATE_SCENARIOS="$scenarios" CARGO_TARGET_DIR="$3/target" sh "$4" 6>&- 8>&- &
             printf '%s\n' "$!" >"$1/pid"
             wait "$!" || run_status=$?
             rm -f "$1/pid"

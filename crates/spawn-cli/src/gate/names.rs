@@ -99,6 +99,21 @@ pub(crate) fn scenario_names(directory: &Path) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+/// The gate script `acceptance` needs that the gate directory `gate` does
+/// not hold (its canonical name): a contract whose evidence no script of
+/// its gate can give. None when one is held, when a review needs none, or
+/// when `gate` is no directory (no gate judges there at all).
+pub(crate) fn missing_script(
+    gate: &Path,
+    acceptance: &spawn_core::coord::Acceptance,
+) -> Option<String> {
+    let scripts = acceptance.gate_scripts();
+    if !gate.is_dir() || scripts.iter().any(|script| gate.join(script).is_file()) {
+        return None;
+    }
+    scripts.into_iter().next()
+}
+
 fn is_valid_test_token(token: &str) -> bool {
     !token.is_empty()
         && token.len() <= 240

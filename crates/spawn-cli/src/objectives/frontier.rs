@@ -1,12 +1,15 @@
 //! The continuous frontier planner. A domain mission whose backlog holds no
-//! open objective while a capability of its domain is `undefined` or
-//! `unproven` gets one stateless `planner` task: ephemeral, strictly `l3`,
-//! no objective (no forked or prior work), briefed with a bounded
-//! [`snapshot`]. Guards, in [`ready`] and [`plan_stalled`]: (1) a backlog
-//! under [`FEATURE_BACKLOGS`]; (2) not halted or paused; (3) nothing in
-//! flight on the source; (4) no planner task at main's head yet; (5) not
-//! [`stuck`]; (6) that stall; (7) a gate holding `check-features.sh`. (5)
-//! and (7) alert once; `spawn project plan` ([`plan_mission`]) skips (5, 6).
+//! executable open objective ([`executable`]: none, or each one's check
+//! missing from the gate, [`super::gaps`]) while a capability of its
+//! domain is `undefined` or `unproven` gets one stateless `planner` task:
+//! ephemeral, strictly `l3`, no objective (no forked or prior work),
+//! briefed with a bounded [`snapshot`], which names the broken objectives
+//! for it to repair. Guards, in [`ready`] and [`plan_stalled`]: (1) a
+//! backlog under [`FEATURE_BACKLOGS`]; (2) not halted or paused; (3)
+//! nothing in flight on the source; (4) no planner task at main's head yet;
+//! (5) not [`stuck`]; (6) that stall; (7) a gate holding
+//! `check-features.sh`. (5) and (7) alert once; `spawn project plan`
+//! ([`plan_mission`]) skips (5, 6).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -17,6 +20,7 @@ use serde_json::{Value, json};
 use spawn_core::feature_coverage::{FeatureRegistry, IntentClause};
 use spawn_postgres::PostgresStore;
 
+use super::gaps::gate_gap;
 use super::{FEATURE_BACKLOGS, Landing, Outcome, Task, assignable, is_open, task_of};
 use crate::feature_inventory::DEFAULT_REGISTRY_REL as REGISTRY;
 
@@ -46,6 +50,9 @@ struct Planned<'a> {
     landings: Vec<Landing>,
     /// The registry's root intent clauses at main (Rule ①), if declared.
     intent: Vec<IntentClause>,
+    /// The open objectives the fleet may be given whose check the gate
+    /// lacks, each with the missing script ([`gate_gap`]).
+    gaps: BTreeMap<u32, String>,
 }
 
 /// Plan each due mission (`spawn integrate`, after the feature sync), and
@@ -146,17 +153,24 @@ fn ready<'a>(
     }
     let blobs = crate::sources::main_blobs(Path::new(source), &backlog, ".json")?;
     let tasks = blobs.iter().map(|(path, text)| task_of(text, path));
+    let tasks: Vec<Task> = tasks.collect::<Result<_, _>>()?;
     let landings = store.objective_landings(id).map_err(text)?;
+    let landings: Vec<Landing> = serde_json::from_value(landings).map_err(text)?;
     let registry = crate::sources::main_blob(Path::new(source), REGISTRY)?;
     let registry = registry.and_then(|text| serde_json::from_str::<FeatureRegistry>(&text).ok());
+    let gate = Path::new(str_of(&mission["gate"]));
+    let gap = |task: &Task| Some((task.id, gate_gap(task, registry.as_ref()?, gate)?));
+    let open = tasks.iter().filter(|task| assignable(task, &landings));
+    let gaps = open.filter_map(gap).collect();
     Ok(Planned {
         mission,
         id,
         head,
         backlog,
-        tasks: tasks.collect::<Result<_, _>>()?,
-        landings: serde_json::from_value(landings).map_err(text)?,
+        tasks,
+        landings,
         intent: registry.map(|registry| registry.intent).unwrap_or_default(),
+        gaps,
     })
 }
 
@@ -170,7 +184,7 @@ fn plan_stalled(
     let (id, head) = (at.id, &at.head);
     let settled = format!("{}:{id}:{head}", str_of(&at.mission["sources"][0]));
     let mut seen = SETTLED.lock().map_err(text)?;
-    if seen.contains(&settled) || at.tasks.iter().any(|task| assignable(task, &at.landings)) {
+    if seen.contains(&settled) || executable(at) {
         return Ok(false);
     }
     let features = frontier(store, at, read_map)?;
@@ -195,8 +209,27 @@ fn plan_stalled(
     }
     let brief = snapshot(at, &features, &outcomes(store, id)?);
     let task = dispatch(store, at, &brief, cas)?["task"].clone();
-    println!("integrate: frontier planner: mission {id}: task {task} at {head}");
+    let repair = if at.gaps.is_empty() { "" } else { " (repair)" };
+    println!("integrate: frontier planner{repair}: mission {id}: task {task} at {head}");
     Ok(true)
+}
+
+/// Guard (6)'s open work: an objective the dispatcher can assign, its check
+/// held by the gate and not after one whose check is missing (however far
+/// down the `after` chain): one the fleet could land.
+fn executable(at: &Planned<'_>) -> bool {
+    let mut blocked: BTreeSet<u32> = at.gaps.keys().copied().collect();
+    loop {
+        let waits = |task: &&Task| task.after.iter().any(|before| blocked.contains(before));
+        let more: Vec<u32> = at.tasks.iter().filter(waits).map(|task| task.id).collect();
+        let before = blocked.len();
+        blocked.extend(more);
+        if blocked.len() == before {
+            break;
+        }
+    }
+    let free = |task: &&Task| assignable(task, &at.landings) && !blocked.contains(&task.id);
+    at.tasks.iter().any(|task| free(&task))
 }
 
 /// The mission's tasks, newest first.
@@ -251,6 +284,28 @@ fn gate_checks(mission: &Value) -> String {
     }
     let line = if line.is_empty() { " none" } else { &line };
     format!("Gate checks/scenarios:{line}\n")
+}
+
+/// The `Broken objectives:` line (each id and the gate script its check
+/// needs and the gate lacks) and the repair rule, both empty with none.
+fn repair(gaps: &BTreeMap<u32, String>) -> (String, String) {
+    if gaps.is_empty() {
+        return (String::new(), String::new());
+    }
+    let broken: Vec<String> = gaps
+        .iter()
+        .map(|(id, script)| format!("{id} ({script})"))
+        .collect();
+    let line = format!(
+        "Broken objectives (check missing from the gate): {}\n",
+        clip(&broken.join(" "), 300)
+    );
+    let rule = format!(
+        "- repair first: rebind each broken objective's feature `verification.check` in \
+         {REGISTRY} to a gate check listed above (you may also edit that unlanded objective's \
+         prompt); never touch a landed objective or a `domain`.\n"
+    );
+    (line, rule)
 }
 
 fn outcomes(store: &PostgresStore, id: i64) -> Result<Vec<Outcome>, String> {
@@ -325,14 +380,17 @@ fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> Strin
     };
     let (anchor, derives) = root_intent(&at.intent);
     let gate = gate_checks(at.mission);
+    let (broken, fix) = repair(&at.gaps);
+    let kind = if at.gaps.is_empty() { "" } else { " (repair)" };
     let text = format!(
-        "Frontier planner: mission {id}, main {head}.\n{intent}{anchor}{gate}Append this domain's next \
-         objectives as `{dir}/NNN.json` ({{id, title, prompt, feature, after}}). Rules:\n- ids \
-         are append-only, from {next} on; never change or remove an objective.\n- at most 5 new \
+        "Frontier planner{kind}: mission {id}, main {head}.\n{intent}{anchor}{gate}{broken}Append this domain's next \
+         objectives as `{dir}/NNN.json` ({{id, title, prompt, feature, after}}). Rules:\n{fix}- ids \
+         are append-only, from {next} on; never remove an objective or change one not broken.\n- at most 5 new \
          objectives.\n- never add a `domain` node to {REGISTRY}.\n- each `feature` has a \
          `verification` and an existing production file in {REGISTRY} (you may add both).\n- \
-         each `verification.check` names a gate check/scenario listed above (or a test when \
-         `check-tests` is listed); never invent a missing scenario name.\n{derives}- `spawn features check` must pass.\nTruth now: {counts}"
+         each `verification.check` names a gate check/scenario listed above (or \
+         `{{\"kind\":\"test\",\"command\":\"<test>\"}}` when `check-tests` is listed, proven by its \
+         `VERIFIED_TESTS <test>` line); never invent a missing scenario name.\n{derives}- `spawn features check` must pass.\nTruth now: {counts}"
     );
     let closed = at.tasks.iter().filter(|task| !is_open(task, &at.landings));
     let closed: Vec<String> = closed.map(|task| task.id.to_string()).collect();
@@ -649,6 +707,7 @@ mod tests {
     fn open_work_and_a_gate_without_the_features_check_plan_nothing() {
         let objective = json!({"id": 1, "title": "Done", "prompt": "p", "feature": "cap-done"});
         let fix = Fixture::new("frontier_open", &[("001.json", objective)]);
+        std::fs::write(fix.gate.join("check-clippy.sh"), "#!/bin/sh\n").expect("its check");
         fix.pass().expect("not stalled");
         assert!(fix.tasks().is_empty());
         let fix = Fixture::new("frontier_gate", &[]);
@@ -665,6 +724,57 @@ mod tests {
         )
         .expect_err("no check");
         assert!(error.contains("check-features.sh"), "{error}");
+    }
+
+    /// Open objectives whose check the gate lacks (`cap-done`'s clippy), or
+    /// that come after one (objective 2, however its own check), are no
+    /// open work: one stateless repair planner is dispatched per head,
+    /// briefed with the broken objectives and the repair rule.
+    #[test]
+    fn objectives_whose_check_the_gate_lacks_get_one_repair_planner() {
+        let broken = json!({"id": 1, "title": "Done", "prompt": "p", "feature": "cap-done"});
+        let after = json!({"id": 2, "title": "Open", "prompt": "p", "feature": "cap-open",
+                           "after": [1]});
+        let fix = Fixture::new(
+            "frontier_repair",
+            &[("001.json", broken), ("002.json", after)],
+        );
+        crate::grading::init_topdown(&fix.store, false, None).expect("catalog");
+        let read_map = crate::serve::feature_map::read_map;
+        let dry = plan_mission(&fix.store, fix.mission, true, read_map).expect("dry run");
+        let brief = dry["snapshot"].as_str().unwrap_or_default();
+        assert!(brief.len() <= super::SNAPSHOT_MAX, "{}", brief.len());
+        assert!(
+            brief.starts_with("Frontier planner (repair): mission"),
+            "{brief}"
+        );
+        assert!(
+            brief.contains(
+                "Gate checks/scenarios: check-features\nBroken objectives (check missing from \
+                 the gate): 1 (check-clippy.sh)\nAppend"
+            ),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("Rules:\n- repair first: rebind each broken objective's"),
+            "{brief}"
+        );
+        assert!(
+            brief.contains(r#"`{"kind":"test","command":"<test>"}` when `check-tests`"#),
+            "{brief}"
+        );
+        assert!(fix.pass().expect("repair planned"));
+        let tasks = fix.tasks();
+        assert_eq!(tasks.len(), 1, "{tasks:#?}");
+        let id = tasks[0]["id"].as_i64().expect("id");
+        assert!(
+            tasks[0]["brief"]
+                .as_str()
+                .is_some_and(|b| b.starts_with("Frontier planner (repair)"))
+        );
+        fix.store.task_cancel(id).expect("cancel");
+        let error = fix.pass().expect_err("one repair per head");
+        assert!(error.contains("already"), "{error}");
     }
 
     /// Guards (1) to (3) read the board alone.
@@ -778,6 +888,7 @@ mod tests {
             landings: serde_json::from_value(json!([{"objective": 7}, {"objective": 9}]))
                 .expect("landings"),
             intent: Vec::new(),
+            gaps: std::collections::BTreeMap::new(),
         };
         let mut features: Vec<Value> = (0..300)
             .map(|n| {
@@ -833,6 +944,7 @@ mod tests {
             tasks: Vec::new(),
             landings: Vec::new(),
             intent: Vec::new(),
+            gaps: std::collections::BTreeMap::new(),
         };
         let features: Vec<Value> = (0..300)
             .map(|n| json!({"id": format!("cap-{n:03}"), "single_truth": {"kind": "undefined"}}))
@@ -878,6 +990,7 @@ mod tests {
             tasks: Vec::new(),
             landings: Vec::new(),
             intent: (0..20).map(|n| clause(&format!("i{n}"))).collect(),
+            gaps: std::collections::BTreeMap::new(),
         };
         let features: Vec<Value> = (0..300)
             .map(|n| json!({"id": format!("cap-{n:03}"), "single_truth": {"kind": "undefined"}}))

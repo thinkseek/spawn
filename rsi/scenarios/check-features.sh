@@ -16,6 +16,11 @@
 # boundary (target/, node_modules/, web/dist/, .spawn/, logs), so other
 # checks running beside this one leave no wild file. About 0.1 s.
 #
+# With SPAWN_GATE_SCENARIOS (the gate's scenarios directory, gate.sh sets
+# it) the command is given `--gate` too: a planned backlog objective whose
+# feature's check names a script the gate lacks fails here, before it can
+# land and be assigned to a worker no gate run could ever accept.
+#
 # Exit status: 0 every count is 0; 1 a count is not, or the command failed
 # on the tree (the report says which file); 2 a harness fault (no SPAWN_BIN,
 # not run from a tree with a registry).
@@ -31,8 +36,10 @@ registry=$tree/docs/feature-map/registry.json
     echo "check-features: no docs/feature-map/registry.json in the tree under test"
     exit 1
 }
+set --
+[ -z "${SPAWN_GATE_SCENARIOS-}" ] || set -- --gate "$SPAWN_GATE_SCENARIOS"
 status=0
-report=$(env -i PATH="$PATH" "$SPAWN_BIN" features check --root "$tree" --registry "$registry" 2>&1) || status=$?
+report=$(env -i PATH="$PATH" "$SPAWN_BIN" features check --root "$tree" --registry "$registry" "$@" 2>&1) || status=$?
 printf "%s\n" "$report"
 summary=$(printf "%s\n" "$report" | grep "^feature coverage " | head -n 1) || true
 [ -n "$summary" ] || {
