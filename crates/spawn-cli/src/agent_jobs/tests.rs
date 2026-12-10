@@ -19,6 +19,9 @@ use spawn_postgres::{FaultOutcome, NodeEnroll, RemoteJobState};
 
 use super::*;
 
+#[path = "handoff_refusals.rs"]
+mod handoff_refusals;
+
 const BASE: &str = "1111111111111111111111111111111111111111";
 const JOB: &str = "agent-111111111111-k3x9q2ma";
 const SPEC_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -2154,12 +2157,22 @@ fn a_contracted_task_goes_with_its_context_pack_and_reports_its_sealed_handoff()
 /// as prose: for an unattended task under the auto-revision cap, collection
 /// bounces the task to `revise` (with the refusal note) for automatic
 /// re-dispatch without firing `remote_agent_unreported`, keeping the work on
-/// the agent's branch.
+/// the agent's branch. Its work kept its contract, so only its draft is at
+/// fault: the bounce counts a revision but no quality rejection, and the
+/// re-dispatch asks for the handoff alone.
 #[test]
 fn a_contracted_return_without_a_handoff_is_raised_never_taken_as_prose() {
     let world = World::new("contracted_unsealed", "Fix the parser.");
     world.contract(&[dir_lease("src")], true);
-    let (job, epoch, head) = world.complete_delivery();
+    world.dispatch().expect("delivered with its context");
+    let (job, epoch, _) = world.lease();
+    let (base, head, bundle) = world.work_with(&[("src/fix.rs", "pub fn fixed() {}\n")]);
+    let (meta, log) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
+    world.finish(&meta, &log, &bundle);
     let collected = world.collect();
     let [(id, Collected::Unclaimed(why))] = collected.as_slice() else {
         panic!("unclaimed: {collected:?}");
@@ -2180,6 +2193,7 @@ fn a_contracted_return_without_a_handoff_is_raised_never_taken_as_prose() {
     let facts = world.facts();
     assert_eq!(facts.state, "revise");
     assert_eq!(facts.revisions, 1);
+    assert!(facts.draft_only, "sent back for its draft alone");
     assert!(
         facts
             .review_note
@@ -2188,6 +2202,11 @@ fn a_contracted_return_without_a_handoff_is_raised_never_taken_as_prose() {
         "{:?}",
         facts.review_note
     );
+    let reviewed = world.records("task.reviewed");
+    assert_eq!(reviewed.last().expect("the bounce")["quality"], false);
+    let routed = world.store.routed_task(world.task).expect("ledger");
+    let routed = routed.expect("the task");
+    assert_eq!((routed.revisions, routed.quality_rejections), (1, 0));
     let waiting = world
         .store
         .remote_agent_revisions_waiting()
@@ -2205,6 +2224,16 @@ fn a_contracted_return_without_a_handoff_is_raised_never_taken_as_prose() {
             .is_some(),
         "refused return's commit is still hydrated into D6"
     );
+    // Re-dispatched on its returned work: the handoff alone is asked for.
+    let said = world.dispatch_auto().expect("re-dispatched");
+    assert_eq!(said["base"], head.as_str(), "{said}");
+    let row = world.job(said["remote_job"].as_str().expect("a job"));
+    let prompt = row.spec["inputs"]["initial_prompt"]
+        .as_str()
+        .expect("a prompt");
+    assert!(prompt.starts_with("Task #"), "{prompt}");
+    assert!(prompt.contains("Do NOT redo the work"), "{prompt}");
+    assert!(prompt.ends_with(HANDOFF_FOOTER), "{prompt}");
 }
 
 /// `files` (path and text) committed on the source's main, as a person's
@@ -2305,7 +2334,7 @@ fn a_return_on_its_base_or_with_no_base_known_is_never_sealed() {
     world.contract(&[dir_lease("src")], true);
     let on_base = report(Some(main.as_str()));
     assert!(
-        matches!(&on_base, Ok(RemoteReport::Refused(why)) if why.contains("its delivery's base")),
+        matches!(&on_base, Ok(RemoteReport::Refused(RemoteRefusal::WorkInvalid { detail })) if detail.contains("its delivery's base")),
         "{on_base:?}"
     );
     let unknown = report(None);
@@ -2378,14 +2407,14 @@ fn a_return_behind_its_delivery_base_is_refused_and_never_sealed() {
     };
     let behind = report(&merge, &tip);
     assert!(
-        matches!(&behind, Ok(RemoteReport::Refused(why)) if why.contains("does not descend")),
+        matches!(&behind, Ok(RemoteReport::Refused(RemoteRefusal::WorkInvalid { detail })) if detail.contains("does not descend")),
         "{behind:?}"
     );
     assert!(world.records("task.reported").is_empty(), "never sealed");
     // Not vacuous: the same two commits the right way round are read on.
     let ahead = report(&tip, &merge);
     assert!(
-        !matches!(&ahead, Ok(RemoteReport::Refused(why)) if why.contains("does not descend")),
+        !matches!(&ahead, Ok(RemoteReport::Refused(why)) if why.detail().contains("does not descend")),
         "{ahead:?}"
     );
 }
@@ -2461,7 +2490,7 @@ fn a_registry_that_is_no_readable_file_refuses_the_return() {
             deadline,
         );
         assert!(
-            matches!(&report, Ok(RemoteReport::Refused(why)) if why.contains("feature registry")),
+            matches!(&report, Ok(RemoteReport::Refused(RemoteRefusal::WorkInvalid { detail })) if detail.contains("feature registry")),
             "{link}: {report:?}"
         );
         assert!(world.records("task.reported").is_empty(), "never sealed");
@@ -2530,7 +2559,7 @@ fn a_context_store_that_cannot_be_opened_leaves_the_return_for_a_later_pass() {
     // The store is open and holds no such list: the worker is told.
     let told = report();
     assert!(
-        matches!(&told, Ok(RemoteReport::Refused(why)) if why.contains("protected list")),
+        matches!(&told, Ok(RemoteReport::Refused(RemoteRefusal::WorkInvalid { detail })) if detail.contains("protected list")),
         "{told:?}"
     );
     // Every way the host can lose its store: none of them is an answer
@@ -4193,6 +4222,7 @@ fn a_revisions_prompt_carries_its_review_within_the_bound() {
         state: "revise".to_string(),
         revisions: 1,
         review_note: note.map(str::to_string),
+        draft_only: false,
         brief: brief.to_string(),
         agent_id: "agent_worker_w_7".to_string(),
         session_id: "session_worker_w_7".to_string(),
@@ -4235,6 +4265,7 @@ fn a_long_review_is_cut_in_its_middle_to_the_prompts_bound() {
         state: "revise".to_string(),
         revisions: 1,
         review_note: Some(note.to_string()),
+        draft_only: false,
         brief: brief.to_string(),
         agent_id: "agent_worker_w_7".to_string(),
         session_id: "session_worker_w_7".to_string(),
@@ -4278,6 +4309,7 @@ fn a_revisions_prompt_with_a_sync_block_stays_within_the_bound() {
         state: "revise".to_string(),
         revisions: 2,
         review_note: Some(note.to_string()),
+        draft_only: false,
         brief: brief.to_string(),
         agent_id: "agent_worker_w_7".to_string(),
         session_id: "session_worker_w_7".to_string(),
@@ -4331,6 +4363,7 @@ fn a_near_cap_brief_with_a_huge_sync_block_still_fits_the_bound() {
         state: "revise".to_string(),
         revisions: 2,
         review_note: Some(note.to_string()),
+        draft_only: false,
         brief: brief.to_string(),
         agent_id: "agent_worker_w_7".to_string(),
         session_id: "session_worker_w_7".to_string(),
@@ -4950,7 +4983,16 @@ fn a_publication_whose_push_landed_before_a_crash_is_recorded_on_the_next_pass()
     );
     expire_publication(&world);
     let published = publish_now();
-    assert!(matches!(published, Ok(Some(Ok(true)))), "{published:?}");
+    assert!(
+        matches!(
+            published,
+            Ok(Some(Reported {
+                taken: Ok(true),
+                ..
+            }))
+        ),
+        "{published:?}"
+    );
     assert_eq!(world.records("task.reported").len(), 1);
     assert_eq!(world.checkpoints().len(), 1);
     assert_eq!(world.agent_branch().as_deref(), Some(head.as_str()));
@@ -6028,7 +6070,13 @@ fn refused_report_attended_cap_and_terminal_paths_and_reconcile() {
     term.store.task_cancel(term.task).expect("cancel");
     let outcome = term
         .store
-        .task_remote_report_refused(term.task, "agent-none", "late", MAX_AUTO_REMOTE_REVISIONS)
+        .task_remote_report_refused(
+            term.task,
+            "agent-none",
+            "late",
+            MAX_AUTO_REMOTE_REVISIONS,
+            true,
+        )
         .expect("outcome");
     assert_eq!(
         outcome,

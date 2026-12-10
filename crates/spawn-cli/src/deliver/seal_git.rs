@@ -1257,20 +1257,59 @@ pub(crate) enum RemoteReport {
     Sealed(HandoffPacket),
     /// The task's contract, and no handoff seals from the returned commit:
     /// why, which a person is told (the agent is gone).
-    Refused(String),
+    Refused(RemoteRefusal),
+}
+
+/// Why a contracted return's handoff was refused for good: its draft
+/// alone, or the work it hands back. Never the host's trouble (a store, a
+/// mirror, git), which is an error a later pass tries again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemoteRefusal {
+    /// Only `.spawn/handoff.json` is at fault (missing, malformed, citing
+    /// what the commit does not hold as a file, over its bounds, or holding
+    /// credential-shaped text), and only once the returned commit was proven
+    /// new work on its base that keeps every invariant of a contract it
+    /// still names: the work stands and only the draft is rewritten.
+    DraftOnly { detail: String },
+    /// The work itself: no new commit on its base, more changes than may be
+    /// read, a broken invariant, a contract revised since, or a forged blob.
+    WorkInvalid { detail: String },
+}
+
+impl RemoteRefusal {
+    /// What a person and the agent are told.
+    pub(crate) fn detail(&self) -> &str {
+        match self {
+            Self::DraftOnly { detail } | Self::WorkInvalid { detail } => detail,
+        }
+    }
+}
+
+/// [`RemoteRefusal::WorkInvalid`] for `detail`.
+fn work_invalid(detail: String) -> RemoteReport {
+    RemoteReport::Refused(RemoteRefusal::WorkInvalid { detail })
+}
+
+/// [`RemoteRefusal::DraftOnly`] for `detail`.
+fn draft_only(detail: String) -> RemoteReport {
+    RemoteReport::Refused(RemoteRefusal::DraftOnly { detail })
 }
 
 /// What the return of task `task`'s remote agent at `head` (in the source's
 /// `mirror`, fetched), delivered on `base`, reports: prose when the task
 /// has no contract; otherwise its `.spawn/handoff.json` in `head`, written
 /// for this delivery (`fresh_draft`: never the one `base` held), sealed
-/// under the task's latest contract against `head`'s tree, checked against
-/// the contract's path-only invariants and for credential-shaped text, or
-/// why not. Only then are the sealed packet and the blobs it cites kept in
+/// under the task's latest contract against `head`'s tree, checked for
+/// credential-shaped text, or why not. The work is judged before its draft:
+/// a head that is no new work on `base`, or whose changes break the
+/// contract's path-only invariants, is [`RemoteRefusal::WorkInvalid`]
+/// whatever its draft holds, so a draft refusal
+/// ([`RemoteRefusal::DraftOnly`]) always stands on work that kept its
+/// contract. Only then are the sealed packet and the blobs it cites kept in
 /// the context store of the host whose workspaces are under `root`, pinned
 /// under `task`, when there is one. An error (the ledger, a base not known,
-/// the mirror's hold until `deadline`, git) is the host's: the collection
-/// tries again on a later pass.
+/// the mirror's hold until `deadline`, git, a store) is the host's: the
+/// collection tries again on a later pass.
 pub(crate) fn remote_report(
     store: &PostgresStore,
     root: &Path,
@@ -1292,7 +1331,7 @@ pub(crate) fn remote_report(
         ));
     };
     if head == base {
-        return Ok(RemoteReport::Refused(format!(
+        return Ok(work_invalid(format!(
             "the returned commit {head} is its delivery's base: a contracted task commits a new \
              `{HANDOFF}` with its work for each delivery"
         )));
@@ -1318,21 +1357,38 @@ pub(crate) fn remote_report(
     // returned the merge unchanged, and that parent's `.spawn/handoff.json`
     // is an earlier turn's however its blob differs from the merge's.
     if !is_ancestor(mirror, base, head, deadline)? {
-        return Ok(RemoteReport::Refused(format!(
+        return Ok(work_invalid(format!(
             "the returned commit {head} does not descend from its delivery's base {base}: \
              an unchanged conflicted return commits no resolution"
         )));
     }
     let turn = GitTree::new(mirror, head, cas, deadline);
-    let delivered = GitTree::new(mirror, base, ContextAccess::Absent, deadline);
-    let draft = match fresh_draft(&turn, &delivered)? {
-        Ok(draft) => draft,
-        Err(why) => return Ok(RemoteReport::Refused(why)),
-    };
     let contract_base = contracted.contract.base.commit.as_str();
     let changed = match changes(mirror, contract_base, &turn, cas, deadline)? {
         Ok(changed) => changed,
-        Err(why) => return Ok(RemoteReport::Refused(why)),
+        Err(why) => return Ok(work_invalid(why)),
+    };
+    // The work answers to its contract before its draft is read: a return
+    // that breaks an invariant is refused as work, never as a draft.
+    let violations = invariants::check(
+        &contracted.contract,
+        &changed.touched,
+        &changed.added,
+        &turn,
+    )?;
+    if !violations.is_empty() {
+        return Ok(work_invalid(
+            violations
+                .iter()
+                .map(Violation::describe)
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
+    }
+    let delivered = GitTree::new(mirror, base, ContextAccess::Absent, deadline);
+    let draft = match fresh_draft(&turn, &delivered)? {
+        Ok(draft) => draft,
+        Err(why) => return Ok(draft_only(why)),
     };
     let sealing = Sealing {
         task,
@@ -1343,22 +1399,22 @@ pub(crate) fn remote_report(
     let (packet, _) = match seal(draft, sealing, &turn) {
         Ok(sealed) => sealed,
         Err(SealRefusal::Store(error)) => return Err(error),
-        Err(refusal) => return Ok(RemoteReport::Refused(refusal.describe())),
+        // Work under a contract revised since, or a blob the store does not
+        // hold intact, is no draft a rewrite mends.
+        Err(refusal @ (SealRefusal::StaleContract { .. } | SealRefusal::Forged { .. })) => {
+            return Ok(work_invalid(refusal.describe()));
+        }
+        Err(
+            refusal @ (SealRefusal::Draft(_)
+            | SealRefusal::Missing(_)
+            | SealRefusal::NotBlob { .. }
+            | SealRefusal::TooLarge { .. }
+            | SealRefusal::Packet(_)),
+        ) => return Ok(draft_only(refusal.describe())),
     };
-    let violations =
-        invariants::check(&contracted.contract, &packet.touched, &changed.added, &turn)?;
-    if !violations.is_empty() {
-        return Ok(RemoteReport::Refused(
-            violations
-                .iter()
-                .map(Violation::describe)
-                .collect::<Vec<_>>()
-                .join("; "),
-        ));
-    }
     // Refused before anything is kept: the store never holds such text.
     if let Err(error) = spawn_postgres::credential_free("handoff", &packet) {
-        return Ok(RemoteReport::Refused(error.to_string()));
+        return Ok(draft_only(error.to_string()));
     }
     if let ContextAccess::Open(cas) = cas
         && let Err(error) = keep_sealed(cas, task, &packet, &turn)

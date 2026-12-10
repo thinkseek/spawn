@@ -2047,6 +2047,7 @@
       "summary": "Mission/task/resident CLI & PG views, charter & digest dispatch, delivery retry/reissue, stall detection, work-stealing, supervisor, and `spawn verify` (fleet nodes: cap-node-registry) (node-label affinity: cap-mission-node-labels).",
       "files": [
         "crates/spawn-cli/src/agent_jobs.rs",
+        "crates/spawn-cli/src/agent_jobs/handoff_refusals.rs",
         "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
         "crates/spawn-cli/src/coord_cli/contracted.rs",
         "crates/spawn-cli/src/coord_cli/dag_cmd.rs",

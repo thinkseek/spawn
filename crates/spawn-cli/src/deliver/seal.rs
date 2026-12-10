@@ -16,12 +16,19 @@
 //! - `touched` is the Merkle diff the caller computed between the task's
 //!   effective base and the commit, never a list the worker gave.
 //! - The packet must have canonical bytes within [`RECORD_CAP`].
+//!
+//! A worker checks its draft before committing it (`spawn handoff check`,
+//! [`preflight`]): the very parse a seal makes, each field it refuses named,
+//! and the contract the draft names.
 
 use std::collections::BTreeSet;
+use std::io::Read as _;
 
+use serde::Serialize;
+use serde_json::{Map, Value};
 use spawn_core::coord::{
     Artifact, Canonical, DraftFact, Evidence, EvidenceRef, Fact, HandoffDraft, HandoffPacket,
-    MAGIC, RECORD_CAP, RepoPath, Sha256,
+    MAGIC, Outcome, RECORD_CAP, RepoPath, Sha256, Text,
 };
 use spawn_core::id::CommitId;
 
@@ -173,6 +180,188 @@ pub(crate) fn parse_draft(bytes: &[u8]) -> Result<HandoffDraft, SealRefusal> {
     } else {
         serde_json::from_slice(bytes).map_err(|error| SealRefusal::Draft(error.to_string()))
     }
+}
+
+/// `spawn handoff check`'s usage.
+pub(crate) const HANDOFF_USAGE: &str =
+    "usage: spawn handoff check <path> [--contract <sha256>] [--json]
+      (checks a handoff draft, `.spawn/handoff.json`, before it is committed, as a seal parses
+       it: a regular file of at most 65536 bytes, every field within its type's bounds (each
+       named), no unknown field, and, given --contract (`sha256:<64 hex>` or the bare hex), the
+       contract it names. Reads no database. Exits 0 when valid, 1 with each violation)";
+
+/// What `spawn handoff check` finds of a draft: one a seal parses, under
+/// the contract it was given, or every way it is not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum HandoffPreflight {
+    Valid {},
+    Invalid { violations: Vec<String> },
+}
+
+/// The draft `bytes` checked as a seal parses it ([`parse_draft`]) and, when
+/// `held` is given, against that contract. Refused, each field the parse
+/// refuses is named ([`field_violations`]), else the parse's own refusal.
+pub(crate) fn preflight(bytes: &[u8], held: Option<Sha256>) -> HandoffPreflight {
+    let violations = match parse_draft(bytes) {
+        Ok(draft) => held
+            .filter(|held| *held != draft.contract)
+            .map(|held| {
+                SealRefusal::StaleContract {
+                    draft: draft.contract,
+                    held,
+                }
+                .describe()
+            })
+            .into_iter()
+            .collect(),
+        Err(refusal) => {
+            let fields = if bytes.len() > RECORD_CAP {
+                Vec::new()
+            } else {
+                field_violations(bytes)
+            };
+            if fields.is_empty() {
+                vec![refusal.describe()]
+            } else {
+                fields
+            }
+        }
+    };
+    if violations.is_empty() {
+        HandoffPreflight::Valid {}
+    } else {
+        HandoffPreflight::Invalid { violations }
+    }
+}
+
+/// Each field of the draft JSON `bytes` that a seal refuses, named
+/// (`facts[1]` for an item of a list): each judged alone by the very parse
+/// a seal makes ([`HandoffDraft`]'s), in a draft otherwise valid. None when
+/// they hold no JSON object; a field missing is the parse's to say.
+fn field_violations(bytes: &[u8]) -> Vec<String> {
+    let json = bytes.strip_prefix(MAGIC).unwrap_or(bytes);
+    let (Ok(Value::Object(fields)), Some(valid)) = (serde_json::from_slice(json), valid_draft())
+    else {
+        return Vec::new();
+    };
+    let mut violations = Vec::new();
+    for (name, value) in fields {
+        let tried = match value {
+            Value::Array(items) if valid.get(&name).is_some_and(Value::is_array) => items
+                .into_iter()
+                .enumerate()
+                .map(|(at, item)| (format!("{name}[{at}]"), Value::Array(vec![item])))
+                .collect(),
+            value => vec![(name.clone(), value)],
+        };
+        for (at, value) in tried {
+            let mut probe = valid.clone();
+            probe.insert(name.clone(), value);
+            if let Err(error) = serde_json::from_value::<HandoffDraft>(Value::Object(probe)) {
+                violations.push(format!("`{at}`: {error}"));
+            }
+        }
+    }
+    violations
+}
+
+/// A valid draft's fields, each of which [`field_violations`] replaces in
+/// turn.
+fn valid_draft() -> Option<Map<String, Value>> {
+    let draft = HandoffDraft {
+        contract: Sha256::of(&[]),
+        outcome: Outcome::Done {},
+        summary: Text::new("-").ok()?,
+        facts: Vec::new(),
+        artifacts: Vec::new(),
+        open: Vec::new(),
+    };
+    match serde_json::to_value(draft).ok()? {
+        Value::Object(fields) => Some(fields),
+        _ => None,
+    }
+}
+
+/// The draft file at `path` checked ([`preflight`]): a regular file (never
+/// a symlink, which a seal refuses too) of at most [`RECORD_CAP`] bytes,
+/// read no further. Only a file that cannot be read is an error.
+pub(crate) fn preflight_file(
+    path: &std::path::Path,
+    held: Option<Sha256>,
+) -> Result<HandoffPreflight, String> {
+    let shown = path.display();
+    let invalid = |why: String| {
+        Ok(HandoffPreflight::Invalid {
+            violations: vec![why],
+        })
+    };
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return invalid(format!("there is no `{shown}`"));
+        }
+        Err(error) => return Err(format!("{shown}: {error}")),
+    };
+    if !meta.is_file() {
+        return invalid(format!("`{shown}` is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(u64::try_from(RECORD_CAP + 1).unwrap_or(u64::MAX))
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| format!("{shown}: {error}"))?;
+    Ok(preflight(&bytes, held))
+}
+
+/// `spawn handoff check <path> [--contract <sha256>] [--json]`: 0 when the
+/// draft is valid, 1 with each violation.
+pub(crate) fn handoff_command(rest: &[String]) -> Result<i32, String> {
+    let [verb, path, flags @ ..] = rest else {
+        return Err(HANDOFF_USAGE.to_string());
+    };
+    if verb != "check" || path.starts_with("--") {
+        return Err(HANDOFF_USAGE.to_string());
+    }
+    let flags = crate::Flags::parse_with_switches(flags, &["json"])?;
+    if let Some(unknown) = flags
+        .names()
+        .find(|name| !matches!(*name, "contract" | "json"))
+    {
+        return Err(format!("unknown flag --{unknown}\n{HANDOFF_USAGE}"));
+    }
+    let held = flags
+        .get("contract")
+        .map(|text| {
+            let text = if text.starts_with("sha256:") {
+                text
+            } else {
+                format!("sha256:{text}")
+            };
+            text.parse::<Sha256>()
+                .map_err(|error| format!("--contract: {error}"))
+        })
+        .transpose()?;
+    let checked = preflight_file(std::path::Path::new(path), held)?;
+    if flags.switch("json") {
+        println!(
+            "{}",
+            serde_json::to_string(&checked).map_err(|error| error.to_string())?
+        );
+    } else {
+        match &checked {
+            HandoffPreflight::Valid {} => println!("{path}: valid"),
+            HandoffPreflight::Invalid { violations } => {
+                println!("{path}: invalid");
+                for violation in violations {
+                    println!("  - {violation}");
+                }
+            }
+        }
+    }
+    Ok(i32::from(checked != HandoffPreflight::Valid {}))
 }
 
 /// The blob digest of the file `path` in `view`, verified.

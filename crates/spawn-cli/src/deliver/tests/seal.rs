@@ -12,7 +12,10 @@ use spawn_core::coord::{
 };
 use spawn_core::id::CommitId;
 
-use super::super::seal::{CommitView, Entry, SealRefusal, Sealing, parse_draft, seal};
+use super::super::seal::{
+    CommitView, Entry, HandoffPreflight, SealRefusal, Sealing, parse_draft, preflight,
+    preflight_file, seal,
+};
 
 const DRAFT: &[u8] = include_bytes!("../../../../spawn-core/testdata/context-v1/handoff-draft.ctx");
 
@@ -187,4 +190,110 @@ fn a_packet_over_its_cap_is_refused() {
         seal(draft(), sealing(&touched), &tree),
         Err(SealRefusal::Packet(_))
     ));
+}
+
+/// The golden draft as plain JSON, `edit`ed.
+fn edited(edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+    let mut value: serde_json::Value = serde_json::from_slice(&DRAFT[MAGIC.len()..]).expect("JSON");
+    edit(&mut value);
+    serde_json::to_vec(&value).expect("JSON")
+}
+
+/// The violations `preflight` finds, none when valid.
+fn violations(bytes: &[u8], held: Option<Sha256>) -> Vec<String> {
+    match preflight(bytes, held) {
+        HandoffPreflight::Valid {} => Vec::new(),
+        HandoffPreflight::Invalid { violations } => violations,
+    }
+}
+
+#[test]
+fn a_preflight_takes_what_a_seal_parses_and_names_each_field_it_refuses() {
+    let held = draft().contract;
+    for valid in [DRAFT, &DRAFT[MAGIC.len()..]] {
+        assert_eq!(preflight(valid, Some(held)), HandoffPreflight::Valid {});
+        assert_eq!(preflight(valid, None), HandoffPreflight::Valid {});
+    }
+    let long_summary = edited(|draft| draft["summary"] = "s".repeat(2049).into());
+    let long_claim = edited(|draft| draft["facts"][1]["claim"] = "c".repeat(301).into());
+    let absolute = edited(|draft| draft["artifacts"] = serde_json::json!(["/etc/passwd"]));
+    let prose_blocker = edited(|draft| draft["open"] = serde_json::json!(["ask the owner"]));
+    for (bytes, field) in [
+        (&long_summary, "`summary`"),
+        (&long_claim, "`facts[1]`"),
+        (&absolute, "`artifacts[0]`"),
+        (&prose_blocker, "`open[0]`"),
+    ] {
+        let found = violations(bytes, Some(held));
+        assert!(
+            parse_draft(bytes).is_err(),
+            "{field}: a seal refuses it too"
+        );
+        assert_eq!(found.len(), 1, "{field}: {found:?}");
+        assert!(found[0].starts_with(field), "{field}: {found:?}");
+    }
+    // Several at once are each named.
+    let both = edited(|draft| {
+        draft["summary"] = "s".repeat(2049).into();
+        draft["open"] = serde_json::json!(["ask the owner"]);
+        draft["extra"] = true.into();
+    });
+    let found = violations(&both, None);
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert!(
+        found
+            .iter()
+            .any(|v| v.starts_with("`extra`: unknown field")),
+        "{found:?}"
+    );
+    // A contract the task no longer holds is stale, as a seal says.
+    let stale = Sha256::of(b"a later revision");
+    let found = violations(DRAFT, Some(stale));
+    assert_eq!(
+        found,
+        [SealRefusal::StaleContract {
+            draft: held,
+            held: stale
+        }
+        .describe()]
+    );
+    // What no one field shows is the parse's own refusal.
+    for bytes in [
+        &edited(|draft| {
+            draft.as_object_mut().expect("an object").remove("summary");
+        })[..],
+        b"{not json",
+        &vec![b' '; spawn_core::coord::RECORD_CAP + 1],
+    ] {
+        let found = violations(bytes, None);
+        let Err(refusal) = parse_draft(bytes) else {
+            panic!("a seal refuses it");
+        };
+        assert_eq!(found, [refusal.describe()]);
+    }
+}
+
+#[test]
+fn a_preflight_reads_only_a_regular_file() {
+    let dir = std::env::temp_dir().join(format!("spawn-handoff-check-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let file = dir.join("handoff.json");
+    std::fs::write(&file, &DRAFT[MAGIC.len()..]).expect("write");
+    assert_eq!(preflight_file(&file, None), Ok(HandoffPreflight::Valid {}));
+    let link = dir.join("link.json");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&file, &link).expect("a symlink");
+    for (path, why) in [
+        (&link, "not a regular file"),
+        (&dir, "not a regular file"),
+        (&dir.join("missing.json"), "there is no"),
+    ] {
+        let Ok(HandoffPreflight::Invalid { violations }) = preflight_file(path, None) else {
+            panic!("{}: invalid", path.display());
+        };
+        assert!(violations[0].contains(why), "{violations:?}");
+    }
+    std::fs::remove_file(&link).expect("cleanup");
+    std::fs::remove_file(&file).expect("cleanup");
+    std::fs::remove_dir(&dir).expect("cleanup");
 }
