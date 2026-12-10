@@ -2700,6 +2700,14 @@ exec bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent --unshare-pid
     spawn run -- agy <args>
 ```
 
+An agent whose subject is the host is never started on an engine that
+runs in this view: it would see a `/proc` of its own and could neither
+find nor stop a host process. On 2026-12-10 the `ops` resident, on `agy`,
+saw 3 processes where the host had 96. The self-heal agent runs on the
+host instead (owner decision 2026-12-10,
+[ar-5b-remote-agent-contract.md](./ar-5b-remote-agent-contract.md) §1.1).
+That is not built: `ops` still starts on `agy`.
+
 `<TMPDIR>` is the engine's own, `<engine home>/.spawn-tmp` (0700): never
 the loop's shared `TMPDIR` (`/var/tmp/spawn` on a fleet host, where other
 host jobs keep scratch), which is masked whole. It is writable through
