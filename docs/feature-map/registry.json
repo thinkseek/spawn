@@ -4355,6 +4355,7 @@
         "web/src/components/features/FeatureInspector.tsx",
         "web/src/components/features/FeatureMapView.tsx",
         "web/src/components/features/FeatureMindMap.tsx",
+        "web/src/featureStatusVisual.ts",
         "web/src/features.ts",
         "web/src/featuresApi.ts",
         "web/src/featuresGraph.ts",
@@ -4368,6 +4369,7 @@
         "web/test/features.test.ts",
         "web/test/architectureModel.test.ts",
         "web/test/featureContract.test.ts",
+        "web/test/featureStatusVisual.test.ts",
         "web/test/featuresGraph.test.ts",
         "web/test/fixtures/feature-contract.json"
       ],

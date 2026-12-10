@@ -18,7 +18,7 @@ import {
 import type { ReactNode } from "react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { FeatureLocale, FeatureMission, RelationKind, SingleTruthCounts } from "../../features";
+import type { FeatureLocale, FeatureMission, FeatureTruthKind, RelationKind, SingleTruthCounts } from "../../features";
 import {
   FEATURE_TRUTH_KINDS,
   RELATION_KINDS,
@@ -143,6 +143,7 @@ export function FeatureMindMap({
   // Cross-cutting arcs: only the focused node's, unless all are asked for.
   const [showAllRelations, setShowAllRelations] = useState(false);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [truthHighlight, setTruthHighlight] = useState<FeatureTruthKind | null>(null);
   // The viewport renders from state; event handlers compute from the ref,
   // which `setViewport` keeps equal to the latest value set.
   const [transform, setTransform] = useState<MindMapViewport>({ x: 24, y: 24, scale: 1 });
@@ -175,6 +176,7 @@ export function FeatureMindMap({
       userTransformedRef.current = false;
       setExpandedIds(defaultExpandedIds(tree));
       setSearchQuery("");
+      setTruthHighlight(null);
       setFitRequest((n) => n + 1);
       return;
     }
@@ -865,11 +867,47 @@ export function FeatureMindMap({
             relationIndex={relationIndex}
             locale={locale}
             missionHeading={missionText(mission, locale)}
+            truthHighlight={truthHighlight}
             onSelectNode={onSelectNode}
             onToggleExpand={toggleExpand}
             onHoverNode={setHoveredNodeId}
           />
         </div>
+
+        {mission.features.length > 0 && (
+          <div
+            data-mindmap-truth-legend="true"
+            role="group"
+            aria-label={tr(locale, "状态图例筛选", "Truth status highlight")}
+            className="absolute bottom-3 left-3 z-10 flex max-w-[calc(100%-4.5rem)] flex-wrap items-center gap-1 rounded-card border border-surface-border bg-surface/95 px-2 py-1 shadow-card"
+          >
+            {FEATURE_TRUTH_KINDS.map((kind) => {
+              const count = mission.graph.single_truth_counts[kind];
+              if (count === 0) return null;
+              const active = truthHighlight === kind;
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setTruthHighlight((prev) => (prev === kind ? null : kind))}
+                  title={tr(locale, `仅高亮「${featureTruthLabel(kind, locale)}」节点`, `Highlight ${featureTruthLabel(kind, locale)} nodes`)}
+                  className={cx(
+                    "tnum inline-flex items-center gap-1 rounded-chip px-1.5 py-px text-micro transition-colors",
+                    active
+                      ? "bg-surface-selected font-semibold text-foreground ring-1 ring-info"
+                      : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                    FOCUS_RING,
+                  )}
+                >
+                  <span className={cx("size-2 rounded-full", TRUTH_INFO[kind].dot)} />
+                  <span>{featureTruthLabel(kind, locale)}</span>
+                  <span className="text-faint-foreground">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {(narrowed || focusSummary) && (
           <div className="pointer-events-none absolute top-3 left-3 z-10 flex max-w-[calc(100%-1.5rem)] flex-col items-start gap-1.5 sm:max-w-[calc(100%-26rem)]">
@@ -970,6 +1008,7 @@ const MindMapScene = memo(function MindMapScene({
   relationIndex,
   locale,
   missionHeading,
+  truthHighlight,
   onSelectNode,
   onToggleExpand,
   onHoverNode,
@@ -983,6 +1022,7 @@ const MindMapScene = memo(function MindMapScene({
   relationIndex: RelationIndex;
   locale: FeatureLocale;
   missionHeading: string;
+  truthHighlight: FeatureTruthKind | null;
   onSelectNode: (nodeId: string) => void;
   onToggleExpand: (nodeId: string) => void;
   onHoverNode: (nodeId: string | null) => void;
@@ -1058,6 +1098,7 @@ const MindMapScene = memo(function MindMapScene({
           selected={selectedNodeId === positioned.id}
           connected={activeFocusId !== null && connectedNodeIds.has(positioned.id)}
           hasFocus={activeFocusId !== null}
+          truthHighlight={truthHighlight}
           relationIndex={relationIndex}
           locale={locale}
           missionHeading={missionHeading}
@@ -1182,6 +1223,7 @@ function MindMapNodeCard({
   selected,
   connected,
   hasFocus,
+  truthHighlight,
   relationIndex,
   locale,
   missionHeading,
@@ -1194,6 +1236,7 @@ function MindMapNodeCard({
   selected: boolean;
   connected: boolean;
   hasFocus: boolean;
+  truthHighlight: FeatureTruthKind | null;
   relationIndex: RelationIndex;
   locale: FeatureLocale;
   missionHeading: string;
@@ -1225,7 +1268,13 @@ function MindMapNodeCard({
           : null
       : null;
 
-  const dimmed = positioned.isDimmed || (hasFocus && !connected && !selected);
+  const matchesTruthHighlight =
+    truthHighlight === null ||
+    (feature ? feature.single_truth.kind === truthHighlight : node.truthCounts[truthHighlight] > 0);
+  const dimmed =
+    positioned.isDimmed ||
+    (hasFocus && !connected && !selected) ||
+    (!matchesTruthHighlight && !selected);
   const displayTitle = mindMapNodeTitle(node, locale, missionHeading);
   const hoverTitle =
     feature && displayTitle !== feature.title
@@ -1481,7 +1530,7 @@ function MindMapNodeCard({
         <span
           aria-hidden="true"
           className={cx(
-            "pointer-events-none absolute inset-y-2 left-0 w-[3px] rounded-r-full",
+            "pointer-events-none absolute inset-y-2 left-0 w-1 rounded-r-full",
             TRUTH_INFO[feature.single_truth.kind].dot,
           )}
         />
