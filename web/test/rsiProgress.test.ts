@@ -31,6 +31,7 @@ function objective(id: number, fields: Partial<RsiObjective> = {}): RsiObjective
     tasks: [],
     landings: [],
     solved_on_base: null,
+    adt_contract: null,
     ...fields,
   };
 }
@@ -152,3 +153,4 @@ test("the card's last line names the latest point's objective, task and age", ()
   ]);
   assert.equal(latestProgressLine(settledProgress(landed), NOW), "Latest: objective 7 landed, task #12, 1m ago");
 });
+

@@ -113,7 +113,9 @@ fn contract_features_answer(code_registry: &Path) -> Value {
             "features_file": code_registry.display().to_string(),
             "backlog": null,
             "objectives": [
-                {"id": 1, "title": "Code objective", "status": "open", "landings": [], "solved_on_base": null}
+                {"id": 1, "title": "Code objective", "status": "open", "landings": [], "solved_on_base": null,
+                 "adt_contract": {"summary": "One closed enum", "types": ["enum Kind"],
+                                  "invariants": ["No duplicate rows"]}}
             ],
             "tasks": []
         }),
@@ -186,6 +188,23 @@ fn features_payload_carries_server_build_head_and_closed_truth_supported() {
     for feature in code_features {
         assert_eq!(feature["derives_from"], json!(["intent-contract"]));
     }
+    // A capability's objectives stay the id list, and `objective_rows` binds
+    // each id to the mission's row for it, ADT contract included.
+    let contract_code = code_features
+        .iter()
+        .find(|feature| feature["id"] == "cap-contract-code")
+        .expect("cap-contract-code");
+    assert_eq!(contract_code["objectives"], json!([1]));
+    assert_eq!(
+        contract_code["objective_rows"],
+        json!([{
+            "id": 1,
+            "title": "Code objective",
+            "status": "open",
+            "adt_contract": {"summary": "One closed enum", "types": ["enum Kind"],
+                             "invariants": ["No duplicate rows"]},
+        }])
+    );
 
     let media = mission(&answer, 2);
     assert_eq!(media["truth_supported"], json!(false));
@@ -226,6 +245,11 @@ fn checked_in_fixture_locks_the_contract() {
         .find(|feature| feature["id"] == "cap-contract-code")
         .expect("cap-contract-code");
     assert_eq!(contract_code["derives_from"], json!(["intent-contract"]));
+    assert_eq!(contract_code["objective_rows"][0]["id"], json!(1));
+    assert_eq!(
+        contract_code["objective_rows"][0]["adt_contract"]["summary"],
+        json!("One closed enum")
+    );
     assert_eq!(media["truth_supported"], json!(false));
     assert_eq!(media["mapping"]["kind"], json!("objectives"));
     assert_eq!(media["intent"], json!([]));

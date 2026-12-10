@@ -1254,6 +1254,85 @@ fn an_objective_kind_reads_old_and_new_backlog_files_alike() {
     assert!(task_of(r#"{"id": 2, "prompt": "p", "feature": 7}"#, "t.json").is_err());
 }
 
+/// The optional `adt_contract` is a closed object trimmed and checked (a
+/// blank summary or entry is refused), old backlogs without it still parse,
+/// and the brief renders it between the prompt and the standing rules.
+#[test]
+fn an_objective_adt_contract_is_parsed_validated_and_briefed() {
+    use super::{AdtContract, brief, task_of};
+    let parsed = task_of(
+        r#"{"id": 7, "prompt": "p", "adt_contract": {
+              "summary": "  one closed enum  ",
+              "types": [" enum Kind ", "struct Row"],
+              "invariants": [" no two Rows share an id "]}}"#,
+        "t.json",
+    )
+    .expect("a task");
+    let contract = AdtContract {
+        summary: "one closed enum".to_string(),
+        types: vec!["enum Kind".to_string(), "struct Row".to_string()],
+        invariants: vec!["no two Rows share an id".to_string()],
+    };
+    assert_eq!(parsed.adt_contract, Some(contract.clone()));
+
+    let summary_only = task_of(
+        r#"{"id": 8, "prompt": "p", "adt_contract": {"summary": "s"}}"#,
+        "t.json",
+    )
+    .expect("a task");
+    assert_eq!(
+        summary_only.adt_contract,
+        Some(AdtContract {
+            summary: "s".to_string(),
+            types: Vec::new(),
+            invariants: Vec::new(),
+        })
+    );
+
+    for old in [
+        r#"{"id": 9, "prompt": "p"}"#,
+        r#"{"id": 9, "prompt": "p", "adt_contract": null}"#,
+    ] {
+        assert_eq!(
+            task_of(old, "t.json").expect("a task").adt_contract,
+            None,
+            "{old}"
+        );
+    }
+
+    for bad in [
+        r#"{"id": 1, "prompt": "p", "adt_contract": {"summary": "s", "extra": 1}}"#,
+        r#"{"id": 1, "prompt": "p", "adt_contract": {"summary": "   "}}"#,
+        r#"{"id": 1, "prompt": "p", "adt_contract": {"types": []}}"#,
+        r#"{"id": 1, "prompt": "p", "adt_contract": {"summary": "s", "types": [""]}}"#,
+        r#"{"id": 1, "prompt": "p", "adt_contract": {"summary": "s", "types": ["  "]}}"#,
+        r#"{"id": 1, "prompt": "p", "adt_contract": {"summary": "s", "invariants": [""]}}"#,
+    ] {
+        let error = task_of(bad, "t.json").expect_err(bad);
+        assert!(error.starts_with("t.json"), "{error}");
+    }
+
+    let mut task = objective(7, false);
+    let plain = brief(&task, None, &[], &[], None);
+    assert!(!plain.contains("ADT contract"), "{plain}");
+    task.adt_contract = Some(contract);
+    let with = brief(&task, None, &[], &[], None);
+    assert!(with.contains("ADT contract: one closed enum"), "{with}");
+    assert!(with.contains("- enum Kind") && with.contains("- struct Row"));
+    assert!(with.contains("- no two Rows share an id"));
+    let section = with.find("ADT contract").expect("section");
+    let rules = with
+        .find("Work only inside this workspace")
+        .expect("standing rules");
+    assert!(section < rules, "the contract comes before the rules");
+
+    let mut only = objective(8, false);
+    only.adt_contract = summary_only.adt_contract;
+    let text = brief(&only, None, &[], &[], None);
+    assert!(text.contains("ADT contract: s"));
+    assert!(!text.contains("Types:") && !text.contains("Invariants:"));
+}
+
 /// Phase 3: an absolute backlog is a directory on this host; a relative
 /// one is a directory of the source's main in its mirror under the
 /// root, and needs a source and a sound path.

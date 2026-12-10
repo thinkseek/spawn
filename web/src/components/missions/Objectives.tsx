@@ -12,7 +12,7 @@ import type { RsiMission, RsiObjective } from "../../rsi";
 import { fetchWholePrompt, focusObjective, metricPoints, promptTitle, solvedOnBaseNote } from "../../rsi";
 import { MetricChart } from "../rsi/MetricChart";
 import { formatMetric } from "../rsi/Phase";
-import { FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
+import { AdtContractCard, FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
 
 const STATUS: Record<RsiObjective["status"], { zh: string; en: string; tone: string }> = {
   open: { zh: "进行中", en: "open", tone: "bg-info-tint text-info ring-info/25" },
@@ -178,6 +178,7 @@ function ObjectiveDetail({ mission, objective }: { mission: number; objective: R
         {objective.recurring && <span>{tr(locale, "周期性目标", "Recurring")}</span>}
         {solved && <span title={`objective.solved #${objective.solved_on_base?.event ?? ""}`}>{solved}</span>}
       </div>
+      <AdtContractCard contract={objective.adt_contract} />
       {objective.metric && points.length > 0 && (
         <div className="rounded-md bg-surface px-1 pt-2 shadow-hairline">
           <div className="px-2 text-micro font-medium text-muted-foreground">{objective.metric}</div>

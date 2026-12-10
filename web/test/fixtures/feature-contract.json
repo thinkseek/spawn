@@ -12608,6 +12608,22 @@
             ],
             "id": "cap-contract-code",
             "kind": "capability",
+            "objective_rows": [
+              {
+                "adt_contract": {
+                  "invariants": [
+                    "No duplicate rows"
+                  ],
+                  "summary": "One closed enum",
+                  "types": [
+                    "enum Kind"
+                  ]
+                },
+                "id": 1,
+                "status": "open",
+                "title": "Code objective"
+              }
+            ],
             "objectives": [
               1
             ],
@@ -12646,6 +12662,7 @@
             "files": [],
             "id": "cap-contract-kernel",
             "kind": "capability",
+            "objective_rows": [],
             "objectives": [],
             "parent": null,
             "relations": [],
@@ -12730,6 +12747,14 @@
             "files": [],
             "id": "objective-001",
             "kind": "capability",
+            "objective_rows": [
+              {
+                "adt_contract": null,
+                "id": 1,
+                "status": "open",
+                "title": "Media asset catalog"
+              }
+            ],
             "objectives": [
               1
             ],

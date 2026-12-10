@@ -4950,6 +4950,10 @@
         {
           "kind": "depends_on",
           "target": "cap-agent-grading"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-feature-map-status"
         }
       ],
       "provenance": {
@@ -5301,6 +5305,10 @@
         {
           "kind": "depends_on",
           "target": "cap-web-home-core-lines"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-feature-map-status"
         }
       ],
       "provenance": {

@@ -1014,6 +1014,18 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
             kind: "capability",
             derives_from: ["intent-live"],
             single_truth: { kind: "live", commit: commitA, proof_hash: proofA, deploy_event: 77 },
+            objective_rows: [
+              {
+                id: 12,
+                title: "Live objective",
+                status: "open",
+                adt_contract: {
+                  summary: "One closed enum",
+                  types: ["enum Kind"],
+                  invariants: ["No duplicate rows"],
+                },
+              },
+            ],
           },
           {
             id: "cap-drift",
@@ -1098,6 +1110,10 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
   assert.ok(liveHtml.includes("Root intent (Rule ①)"));
   assert.ok(liveHtml.includes("intent-live"));
   assert.ok(liveHtml.includes("Claims of live state derive from objective proof."));
+  assert.ok(liveHtml.includes("ADT contract"));
+  assert.ok(liveHtml.includes("One closed enum"));
+  assert.ok(liveHtml.includes("enum Kind"));
+  assert.ok(liveHtml.includes("No duplicate rows"));
 
   const { RootIntentBar } = await import("../src/components/features/RootIntentBar.tsx");
   const barHtml = render(

@@ -120,7 +120,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use spawn_postgres::PostgresStore;
 
 use serde_json::json;
@@ -265,6 +265,53 @@ impl ObjectiveKind {
     }
 }
 
+/// The key algebraic-data-type details of an objective (`"adt_contract"`):
+/// the types it introduces and the invariants the work must preserve. The
+/// owner reviews it on the board and the worker reads it in its brief; it
+/// describes the shape of the work, never grades it ([`grading_text`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdtContract {
+    pub(crate) summary: String,
+    #[serde(default)]
+    pub(crate) types: Vec<String>,
+    #[serde(default)]
+    pub(crate) invariants: Vec<String>,
+}
+
+impl AdtContract {
+    /// The contract of a backlog's optional `"adt_contract"` field, trimmed
+    /// and checked: a summary that is not blank, and no blank type or
+    /// invariant (a blank entry is a broken contract, not a detail to skip).
+    fn parse(value: &serde_json::Value, at: &str) -> Result<Option<Self>, String> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        let mut contract: Self = serde_json::from_value(value.clone())
+            .map_err(|error| format!("{at}: malformed `adt_contract`: {error}"))?;
+        contract.summary = contract.summary.trim().to_string();
+        if contract.summary.is_empty() {
+            return Err(format!("{at}: `adt_contract.summary` is empty"));
+        }
+        let trim = |items: &mut Vec<String>| {
+            for item in items.iter_mut() {
+                *item = item.trim().to_string();
+            }
+        };
+        trim(&mut contract.types);
+        trim(&mut contract.invariants);
+        if contract.types.iter().any(String::is_empty) {
+            return Err(format!("{at}: `adt_contract.types` has an empty entry"));
+        }
+        if contract.invariants.iter().any(String::is_empty) {
+            return Err(format!(
+                "{at}: `adt_contract.invariants` has an empty entry"
+            ));
+        }
+        Ok(Some(contract))
+    }
+}
+
 /// One backlog task.
 ///
 /// A recurring task is an objective: landing once does not solve it. It stays
@@ -296,6 +343,9 @@ pub(crate) struct Task {
     /// backlog was planned from the project's feature registry
     /// (`spawn project up`): none for a backlog written by hand.
     pub(crate) feature: Option<String>,
+    /// The key ADT details the work must hold (`"adt_contract": {..}`):
+    /// none when the objective names none.
+    pub(crate) adt_contract: Option<AdtContract>,
 }
 
 impl Task {
@@ -332,6 +382,7 @@ impl Task {
             owner_judged: false,
             model: None,
             feature: None,
+            adt_contract: None,
         }
     }
 }
@@ -585,6 +636,10 @@ fn task_of(text: &str, at: &str) -> Result<Task, String> {
                     .ok_or_else(|| format!("{at}: `feature` is a feature id"))?
                     .to_string(),
             ),
+        },
+        adt_contract: match value.get("adt_contract") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(contract) => AdtContract::parse(contract, at)?,
         },
     })
 }
@@ -1269,6 +1324,21 @@ pub(crate) fn brief(
     continues: Option<&Overrun>,
 ) -> String {
     let mut brief = format!("Objective {}: {}\n\n{}\n", task.id, task.title, task.prompt);
+    if let Some(contract) = &task.adt_contract {
+        let _ = writeln!(brief, "\nADT contract: {}", contract.summary);
+        if !contract.types.is_empty() {
+            brief.push_str("Types:\n");
+            for item in &contract.types {
+                let _ = writeln!(brief, "- {item}");
+            }
+        }
+        if !contract.invariants.is_empty() {
+            brief.push_str("Invariants:\n");
+            for item in &contract.invariants {
+                let _ = writeln!(brief, "- {item}");
+            }
+        }
+    }
     brief.push_str(STANDING_RULES);
     if let ObjectiveKind::Recurring {
         metric,

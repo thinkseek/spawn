@@ -488,9 +488,12 @@ fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> Strin
     let kind = if at.gaps.is_empty() { "" } else { " (repair)" };
     let text = format!(
         "Frontier planner{kind}: mission {id}, main {head}.\n{intent}{anchor}{gate}{broken}Append this domain's next \
-         objectives as `{dir}/NNN.json` ({{id, title, prompt, feature, after}}). Rules:\n{fix}- ids \
+         objectives as `{dir}/NNN.json` ({{id, title, prompt, feature, after, adt_contract}}). Rules:\n{fix}- ids \
          are append-only, from {next} on; never remove an objective or change one not broken.\n- at most 5 new \
-         objectives.\n- never add a `domain` node to {REGISTRY}.\n- each `feature` has a \
+         objectives.\n- plan each objective in order: (1) bind it to a `feature`; (2) define the minimal \
+         verifiable scope and its `verification.check` first; (3) state the key ADT details in \
+         `adt_contract` (`{{summary, types, invariants}}`) for Owner review and worker execution.\n- \
+         never add a `domain` node to {REGISTRY}.\n- each `feature` has a \
          `verification` and an existing production file in {REGISTRY} (you may add both).\n- \
          each `verification.check` names a gate check/scenario listed above (or \
          `{{\"kind\":\"test\",\"command\":\"<test>\"}}` when `check-tests` is listed, proven by its \
@@ -980,6 +983,15 @@ mod tests {
         );
         assert!(
             brief.contains(r#"`{"kind":"test","command":"<test>"}` when `check-tests`"#),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("{id, title, prompt, feature, after, adt_contract}"),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("plan each objective in order")
+                && brief.contains("{summary, types, invariants}"),
             "{brief}"
         );
         assert!(fix.pass().expect("repair planned"));
