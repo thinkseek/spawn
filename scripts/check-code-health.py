@@ -12,6 +12,15 @@ TRAP_RE = re.compile(r"(?:^|[;&|(\s])trap\s+")
 RUST_TOK = re.compile(r'//[^\n]*|/\*|(?<!\w)b?r(#*)"|(?<!\w)b?"(?:\\.|[^"\\])*"|(?<!\w)b?\'(?:\\.|[^\\\'\n])\'', re.S)
 RUST_ATTR = re.compile(r"#!?\[\s*(?:allow|expect)\s*\(([^\]]*)\)\s*\]")
 RUST_SIGNALS = {"dead_or_unused": ("dead_code", "unused"), "too_many_lines": ("too_many_lines",), "too_many_arguments": ("too_many_arguments",)}
+# ADT hygiene ratchets (CORE.md Rule #4): counted definitions, not #[allow] suppressions, so no needles.
+ADT_SIGNALS = ("tagged_unit_variant", "bool_cartesian_struct")
+RUST_SIGNALS.update(dict.fromkeys(ADT_SIGNALS, ()))
+SERDE_TAG = re.compile(r"#\[\s*serde\s*\([^\]]*\btag\s*=[^\]]*\]")
+CFG_TEST = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")  # outer only; INNER_CFG_TEST covers `#![cfg(test)]`
+INNER_CFG_TEST = re.compile(r"\s*#!\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+ITEM_HEAD = re.compile(r"\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:(?:unsafe|async|const|extern)\s+)*(mod|struct|enum|fn|impl|trait|const|static|type|use|union)\b")
+BOOL_FIELD = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?[A-Za-z_]\w*\s*:\s*(?:bool|Option\s*<\s*bool\s*>)\s*")
+BARE_VARIANT = re.compile(r"[A-Za-z_]\w*(?:\s*=[^=].*)?")
 STALE_SHRINK = 200
 PRUNE_DIRS = {".git", "target", "node_modules", "dist", ".venv", "__pycache__", ".cache"}
 SHELL_RULES = (
@@ -57,12 +66,72 @@ def rust_mask(src: str) -> str:
     return "".join(out) + src[i:]
 
 
-def rust_suppressions(src: str) -> dict[str, int]:
-    """Count #[allow|expect(..)] / #![..] attributes per bloat signal outside comments and strings."""
+def rust_suppressions(masked: str) -> dict[str, int]:
+    """Count #[allow|expect(..)] / #![..] attributes per bloat signal in already-masked Rust source."""
     counts = dict.fromkeys(RUST_SIGNALS, 0)
-    for m in RUST_ATTR.finditer(rust_mask(src)):
+    for m in RUST_ATTR.finditer(masked):
         for sig, needles in RUST_SIGNALS.items(): counts[sig] += any(n in m.group(1) for n in needles)
     return counts
+
+
+def _brace_end(src: str, i: int) -> int:
+    """Index of the `}` matching the `{` at src[i] (len(src) if unbalanced)."""
+    depth = 0
+    for j in range(i, len(src)):
+        depth += (src[j] == "{") - (src[j] == "}")
+        if depth == 0: return j
+    return len(src)
+
+
+def _split_top(body: str) -> list[str]:
+    """Split on commas at bracket depth 0 (fields/variants may nest braces, parens, brackets)."""
+    out, cur, depth = [], [], 0
+    for c in body:
+        depth += (c in "{[(") - (c in "}])")
+        if c == "," and depth == 0: out.append("".join(cur)); cur = []
+        else: cur.append(c)
+    out.append("".join(cur))
+    return out
+
+
+def is_test_path(p: str) -> bool:
+    """Rust test targets (integration `tests/` dirs, `tests.rs`, `*_tests.rs`) are not shipped code."""
+    name = p.rsplit("/", 1)[-1]
+    return "/tests/" in p or name == "tests.rs" or name.endswith("_tests.rs")
+
+
+def rust_prod_mask(masked: str) -> str:
+    """Blank each #[cfg(test)] module/item in already-masked source so test-only fixtures never count."""
+    s, end_pos = masked, 0
+    for m in CFG_TEST.finditer(s):
+        # A nested cfg(test) sits inside an already-blanked block: ITEM_HEAD's leading \s*
+        # would skip past the blanked braces into the next real item, so ignore it outright.
+        if m.start() < end_pos: continue
+        h = ITEM_HEAD.match(s, m.end())
+        if not h: continue
+        brace, semi = s.find("{", h.end()), s.find(";", h.end())
+        if brace < 0: stop = semi + 1 if semi >= 0 else m.end()
+        elif 0 <= semi < brace: stop = semi + 1
+        else: stop = _brace_end(s, brace) + 1
+        s = s[:m.start()] + re.sub(r"[^\n]", " ", s[m.start():stop]) + s[stop:]
+        end_pos = max(end_pos, stop)
+    return s
+
+
+def rust_adt(masked: str) -> dict[str, int]:
+    """Count bare unit variants in serde(tag=..) enums and structs with >=3 bool/Option<bool> fields."""
+    s, out = rust_prod_mask(masked), dict.fromkeys(ADT_SIGNALS, 0)
+    bare = lambda item: bool(BARE_VARIANT.fullmatch(re.sub(r"#\[[^\]]*\]", "", item).strip()))
+    for m in SERDE_TAG.finditer(s):
+        h, b = ITEM_HEAD.match(s, m.end()), -1
+        if h and h.group(1) == "enum": b = s.find("{", h.end())
+        if b >= 0: out["tagged_unit_variant"] += sum(map(bare, _split_top(s[b + 1:_brace_end(s, b)])))
+    for m in re.finditer(r"\bstruct\s+[A-Za-z_]\w*", s):
+        b = s.find("{", m.end())
+        if b < 0 or 0 <= s.find(";", m.end()) < b: continue  # unit/tuple struct
+        fields = [re.sub(r"#\[[^\]]*\]", "", f).strip() for f in _split_top(s[b + 1:_brace_end(s, b)])]
+        out["bool_cartesian_struct"] += sum(bool(BOOL_FIELD.fullmatch(f)) for f in fields) >= 3
+    return out
 
 
 def _list_files(root: Path) -> list[str]:
@@ -90,6 +159,17 @@ def analyze(root: Path) -> dict:
         raise ValueError("invalid schema in code-health-watch.json")
     shell_libs = set(libs)
     tracked = _list_files(root)
+    test_only = {p for p in tracked if p.endswith(".rs") and is_test_path(p)}
+    for p in tracked:
+        fp = root / p
+        if not (p.endswith(".rs") and fp.is_file()) or p in test_only: continue
+        raw = fp.read_text("utf-8", "replace")
+        if "cfg(test)" not in raw: continue
+        src = rust_mask(raw)
+        if INNER_CFG_TEST.match(src): test_only.add(p); continue
+        base = p.rsplit("/", 1)[0] + "/" if p.rsplit("/", 1)[-1] in ("mod.rs", "lib.rs", "main.rs") else p[:-3] + "/"
+        for name in re.findall(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*mod\s+(\w+)\s*;", src):
+            test_only.update({base + name + ".rs", base + name + "/mod.rs"})
     tset, seen_watch, rows, blocking, fired, sh_active, ack, sh_n, py_n = set(tracked), set(), [], [], {}, {}, 0, 0, 0
     rust = dict.fromkeys(RUST_SIGNALS, 0)
 
@@ -112,7 +192,10 @@ def analyze(root: Path) -> dict:
                 if base - n >= STALE_SHRINK: flag(p, 0, "watch-baseline-stale", f"{n} is {base - n} below baseline {base}; lower it", False)
             elif n >= 2000: flag(p, 0, "large-file-unwatched", f"{n} >= 2000", False)
         if p.startswith("crates/") and p.endswith(".rs"):
-            for sig, c in rust_suppressions(fp.read_text("utf-8", "replace")).items(): rust[sig] += c
+            masked = rust_mask(fp.read_text("utf-8", "replace"))
+            for sig, c in rust_suppressions(masked).items(): rust[sig] += c
+            if p not in test_only:
+                for sig, c in rust_adt(masked).items(): rust[sig] += c
         if not p.startswith(("scripts/", "deploy/")): continue
         if p.endswith(".sh"):
             sh_n += 1

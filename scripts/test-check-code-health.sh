@@ -98,4 +98,36 @@ chk "$D" 0
 D="$WORK/exported"; mkdir -p "$D" && git -C "$FX" archive "$(git -C "$FX" write-tree)" | tar -x -C "$D"
 mkdir -p "$D/web" && ln -s "$WORK" "$D/web/node_modules" && chk "$D" 0
 printf '#!/bin/sh\nset -eu\neval true\n' > "$D/scripts/bad.sh" && chk "$D" 1 shell-eval
+# 10. ADT ratchet: a bare unit variant in a serde-tagged enum fails; `Foo {}`, untagged enums and cfg(test) fixtures pass
+ADT_CFG='{"headroom_lines":5,"large_files":{"crates/demo/src/big.rs":2000},"shell_libs":[],"allowlist":{},"rust_ratchets":{"tagged_unit_variant":0,"bool_cartesian_struct":0}}'
+D="$WORK/adt_variant"; cp -a "$FX" "$D"
+printf '%s\n' "$ADT_CFG" > "$D/scripts/code-health-watch.json"
+printf '#[derive(Serialize)]\n#[serde(tag = "kind", rename_all = "snake_case")]\npub enum Bad {\n    Foo,\n    Unit { pattern: String },\n    Tuple(u8),\n}\n' > "$D/crates/demo/src/lib.rs"
+git -C "$D" add crates/demo/src/lib.rs && chk "$D" 1 tagged_unit_variant
+printf '#[serde(tag = "kind", rename_all = "snake_case")]\npub enum Good {\n    #[serde(rename = "foo")]\n    Foo {},\n    Tuple(u8),\n}\npub enum Plain { A, B, C }\n' > "$D/crates/demo/src/lib.rs"
+chk "$D" 0
+printf '#[cfg(test)]\nmod tests {\n    #[serde(tag = "kind")]\n    pub enum Fix { Foo, Bar }\n}\n#[cfg(test)]\nmod fixtures;\n' > "$D/crates/demo/src/lib.rs"
+printf '#[serde(tag = "kind")]\npub enum Ext { Foo, Bar }\n' > "$D/crates/demo/src/fixtures.rs"
+git -C "$D" add crates/demo/src/lib.rs crates/demo/src/fixtures.rs && chk "$D" 0
+# 11. bool_cartesian_struct: >=3 bool/Option<bool> production fields fail; a closed enum or a cfg(test) fixture passes
+D="$WORK/adt_bool"; cp -a "$FX" "$D"
+printf '%s\n' "$ADT_CFG" > "$D/scripts/code-health-watch.json"
+printf 'pub struct Flags {\n    pub a: bool,\n    pub b: Option<bool>,\n    c: bool,\n}\n' > "$D/crates/demo/src/lib.rs"
+git -C "$D" add crates/demo/src/lib.rs && chk "$D" 1 bool_cartesian_struct
+printf 'pub enum Flags { A, B, C }\npub struct Two { a: bool, b: Option<bool> }\n' > "$D/crates/demo/src/lib.rs"
+chk "$D" 0
+printf '#[cfg(test)]\nmod tests {\n    struct Flags { a: bool, b: bool, c: Option<bool> }\n}\n' > "$D/crates/demo/src/lib.rs"
+chk "$D" 0
+# A nested cfg(test) must not let the surrounding blanking overshoot into production items below it
+printf '#[cfg(test)]\nmod tests {\n    #[cfg(test)]\n    fn helper() {}\n}\npub struct RealProd { a: bool, b: bool, c: bool }\n' > "$D/crates/demo/src/lib.rs"
+chk "$D" 1 bool_cartesian_struct
+# 12. --ratchet-down lowers ADT caps when actuals fall below them
+D="$WORK/adt_down"; cp -a "$FX" "$D"
+printf '%s\n' '{"headroom_lines":5,"large_files":{"crates/demo/src/big.rs":2000},"shell_libs":[],"allowlist":{},"rust_ratchets":{"tagged_unit_variant":5,"bool_cartesian_struct":4}}' > "$D/scripts/code-health-watch.json"
+printf 'pub struct S { a: bool, b: bool }\n' > "$D/crates/demo/src/lib.rs"
+git -C "$D" add crates/demo/src/lib.rs
+python3 -I "$CHK" --root "$D" --ratchet-down --enforce >/dev/null 2>&1 || fail "--ratchet-down did not lower ADT caps"
+grep -q '"tagged_unit_variant":0' "$D/scripts/code-health-watch.json" || fail "tagged_unit_variant cap not lowered"
+grep -q '"bool_cartesian_struct":0' "$D/scripts/code-health-watch.json" || fail "bool_cartesian_struct cap not lowered"
+chk "$D" 0
 echo "test-check-code-health: $pass assertions passed"
