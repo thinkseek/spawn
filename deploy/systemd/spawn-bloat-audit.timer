@@ -1,0 +1,12 @@
+[Unit]
+Description=Spawn: once a night, the Seed semantic bloat patrol of the deployed tree
+
+[Timer]
+# 03:30 local, after the nightly (02:30) and before the backup bundle (04:00);
+# a night missed while the host was off runs at boot.
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

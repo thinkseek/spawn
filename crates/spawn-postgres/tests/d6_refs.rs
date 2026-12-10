@@ -33,7 +33,7 @@ fn setup_accepted_task(
         .mission_add("D6 landing test", &json!([source]), "human")
         .expect("add mission");
     store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+        .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
         .expect("configure mission");
     let task = store
         .task_assign(mission, "ephemeral", "w_d6", "land work", "default")
@@ -626,7 +626,7 @@ fn land_main_ref_refuses_another_missions_accepted_task_on_the_same_rows() {
         )
         .expect("add mission A");
     store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+        .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
         .expect("configure mission A");
     let task = store
         .task_assign(mission, "ephemeral", "w_a", "land A's work", "default")

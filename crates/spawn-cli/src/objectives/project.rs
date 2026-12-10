@@ -587,6 +587,7 @@ fn domain_up(
                 "gate",
                 None,
                 Some(&objectives_setting(plan, at.placement)),
+                &[],
             )
             .map_err(error)?;
     }
@@ -1172,7 +1173,14 @@ mod tests {
             if let Some(placement) = placement {
                 objectives["placement"] = json!(placement);
             }
-            store.mission_configure(mission, Some("/srv/gate"), "gate", None, Some(&objectives))
+            store.mission_configure(
+                mission,
+                Some("/srv/gate"),
+                "gate",
+                None,
+                Some(&objectives),
+                &[],
+            )
         };
         for backlog in ["rsi/backlog/core", "rsi/backlog/core/", "backlog"] {
             assert!(

@@ -90,6 +90,7 @@ fn queued_grant(job: &spawn_postgres::RemoteJob) -> Grant {
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: None,
+        required_labels: Vec::new(),
     })
 }
 
@@ -240,6 +241,7 @@ fn a_brief_past_six_kib_of_prompt_is_refused() {
 #[test]
 fn an_unattended_agent_takes_l0_and_an_attended_one_only_its_engine_slot() {
     let artifacts = [baseline()];
+    let labels = ["data:langlogic".to_string()];
     let job = |remote: &Remote| -> RemoteJobSpec {
         job_spec(&Job {
             id: JOB,
@@ -250,6 +252,7 @@ fn an_unattended_agent_takes_l0_and_an_attended_one_only_its_engine_slot() {
             prompt: "Fix the parser.",
             remote,
             artifacts: &artifacts,
+            required_labels: &labels,
         })
     };
     let unattended = job(&remote(None, Some(CHEAP)));
@@ -263,6 +266,7 @@ fn an_unattended_agent_takes_l0_and_an_attended_one_only_its_engine_slot() {
     assert_eq!(value["mission_id"], 3);
     assert_eq!(value["base_commit"], BASE);
     assert_eq!(value["attended_on"], Value::Null);
+    assert_eq!(value["required_labels"], json!(["data:langlogic"]));
     let inputs = &value["spec"]["inputs"];
     assert_eq!(inputs["prompt_mode"], "oneshot");
     assert_eq!(inputs["terminal"], JOB);
@@ -2033,6 +2037,7 @@ fn a_contracted_task_missing_its_records_is_refused_with_nothing_published_or_qu
         prompt: "Fix the parser.",
         remote: &world.remote(),
         artifacts: &artifacts,
+        required_labels: &[],
     });
     let facts = world.facts();
     let refused = world
@@ -3025,6 +3030,7 @@ fn the_prompt_and_the_job_name_the_context_by_what_it_carries() {
             prompt: "Fix it.",
             remote: &remote,
             artifacts,
+            required_labels: &[],
         })
     };
     let spec = job(&artifacts);
@@ -4144,6 +4150,7 @@ fn a_remote_delivery_read_before_the_task_moved_on_is_never_queued() {
         prompt: "Fix the parser.",
         remote: &remote,
         artifacts: &artifacts,
+        required_labels: &[],
     });
     let own = facts.fence();
     let stale = [
@@ -4192,6 +4199,7 @@ fn a_revisions_prompt_carries_its_review_within_the_bound() {
         source: None,
         remote_job: None,
         contracted: false,
+        node_labels: Vec::new(),
     };
     let revised =
         task_prompt(7, &facts("Fix the parser.", Some("tabs still fail")), None).expect("a prompt");
@@ -4233,6 +4241,7 @@ fn a_long_review_is_cut_in_its_middle_to_the_prompts_bound() {
         source: None,
         remote_job: None,
         contracted: false,
+        node_labels: Vec::new(),
     };
     let brief = "b".repeat(2500);
     let note = format!(
@@ -4275,6 +4284,7 @@ fn a_revisions_prompt_with_a_sync_block_stays_within_the_bound() {
         source: None,
         remote_job: None,
         contracted: false,
+        node_labels: Vec::new(),
     };
     let sync = crate::remote_main_sync::MainSync::Conflicted {
         main: "0123456789abcdef0123456789abcdef01234567".to_string(),
@@ -4327,6 +4337,7 @@ fn a_near_cap_brief_with_a_huge_sync_block_still_fits_the_bound() {
         source: None,
         remote_job: None,
         contracted: false,
+        node_labels: Vec::new(),
     };
 
     // Brief 5300: the empty-note/no-sync skeleton is 5625 bytes, leaving
@@ -5134,6 +5145,12 @@ fn queue_admission_blocker_tagged_serde_round_trips_every_closed_variant() {
                 resource: "agent_claude".to_string(),
             },
         ),
+        (
+            json!({"kind": "missing_label", "label": "data:langlogic"}),
+            QueueAdmissionBlocker::MissingLabel {
+                label: "data:langlogic".to_string(),
+            },
+        ),
     ];
     for (value, expected) in cases {
         let parsed = QueueAdmissionBlocker::from_report_value(&value)
@@ -5177,6 +5194,11 @@ fn queue_admission_blocker_reason_line_names_the_exact_gap() {
         .reason_line()
         .contains("tmpfs_mb")
     );
+    let label = QueueAdmissionBlocker::MissingLabel {
+        label: "data:langlogic".to_string(),
+    };
+    assert!(label.reason_line().contains("data:langlogic"));
+    assert_eq!(label.key_discriminator(), "missing_label:data:langlogic");
     // The alert key discriminator keeps distinct blockers apart.
     let key_ctx = context.key_discriminator();
     let key_runtime = QueueAdmissionBlocker::MissingVersionCapability {
@@ -5271,6 +5293,7 @@ fn queue_admission_watch_fires_one_deduped_context_pack_alert() {
         max_attempts: None,
         queue_wait_ms: Some(1),
         attended_on: None,
+        required_labels: Vec::new(),
     };
     store
         .remote_job_enqueue(&job)
@@ -6073,6 +6096,7 @@ fn queue_admission_blocked_alert_reconciles_when_blocker_resolves() {
         max_attempts: None,
         queue_wait_ms: Some(1),
         attended_on: None,
+        required_labels: Vec::new(),
     };
     store.remote_job_enqueue(&job).expect("enqueue");
     assert_eq!(reconcile_dead_letter_alerts(&store), 0);

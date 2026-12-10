@@ -48,9 +48,3 @@ export async function loadXterm(): Promise<{ Terminal: XtermTerminalConstructor 
   const [Terminal] = await Promise.all([loadXtermTerminal(), loadXtermCss()]);
   return { Terminal };
 }
-
-/** Test/reset hook: drop cached module promises (unit tests only). */
-export function resetXtermLoaderCache(): void {
-  terminalPromise = null;
-  cssPromise = null;
-}

@@ -269,6 +269,20 @@ test("the ported drill and server-error titles pin the ADR-003 contract", () => 
   );
 });
 
+test("the code_bloat patrol alert (scripts/bloat-audit-patrol.sh) has EN and ZH titles", () => {
+  // Raised by a script through spawn_alert_record, not by a Rust raiser, so it
+  // stays out of ALL_ALERT_KINDS; Home renders it fail-open with this title.
+  assert.ok(!ALL_KINDS.includes("code_bloat"), "code_bloat is a script alert, not a Rust raiser's kind");
+  assert.equal(
+    alertTitle({ kind: "code_bloat", subject: "spawn" }, null, "en"),
+    "Code bloat semantic audit flagged · spawn",
+  );
+  assert.equal(
+    alertTitle({ kind: "code_bloat", subject: "spawn" }, null, "zh"),
+    "代码肥语义巡检发现问题 · spawn",
+  );
+});
+
 test("a kind the title maps do not know humanizes instead of dropping the alert", () => {
   assert.equal(
     alertTitle({ kind: "some_future_kind", subject: "host" }, null, "en"),

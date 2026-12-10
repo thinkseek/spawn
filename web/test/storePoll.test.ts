@@ -17,425 +17,26 @@
 //      resume() re-read.
 //
 // The storePoll -> appStore -> api graph uses explicit `.ts` specifiers
-// (homeApi.ts pins "./api.ts"), so the hook-layer tests need no
-// registerHooks prelude. The R3 R2-5 regression additionally mounts the
-// REAL TSX ScorecardView (and its .tsx dependency graph), so a
-// registerHooks resolve/load prelude (same proven shape as
-// agentsConsoleRendered.test.ts) is installed below before that import.
+// (homeApi.ts pins "./api.ts"). The R3 R2-5 regression additionally mounts
+// the REAL TSX ScorecardView (and its .tsx dependency graph), which
+// harness/tsxLoader.ts makes loadable.
 // Production React is selected by setting NODE_ENV before the dynamic
 // react/storePoll imports below.
 
-import { registerHooks } from "node:module";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import type { PollResult, StorePollOptions } from "../src/storePoll.ts";
 
+import { installMiniDom, miniFire, miniSettle as settleMicrotasks, type MiniElement } from "./harness/miniDom.ts";
+import "./harness/tsxLoader.ts";
+
 process.env.NODE_ENV = "production";
 
-// ---------------------------------------------------------------------------
-// MiniDom harness (copied from frameworkW5Hardening.test.ts: the small tree
-// sufficient for react-dom's createRoot commit path).
-// ---------------------------------------------------------------------------
-
-type MiniListener = (event: MiniEvent) => void;
-
-interface MiniEvent {
-  type: string;
-  target: MiniElement;
-  bubbles: boolean;
-  cancelable: boolean;
-  defaultPrevented: boolean;
-  timeStamp: number;
-  preventDefault(): void;
-  stopPropagation(): void;
-  [field: string]: unknown;
-}
-
-class MiniEventTarget {
-  #listeners = new Map<string, Set<MiniListener>>();
-
-  addEventListener(type: string, listener: MiniListener, options?: boolean | { capture?: boolean }): void {
-    const key = `${type}:${typeof options === "boolean" ? options : Boolean(options?.capture)}`;
-    const set = this.#listeners.get(key) ?? new Set<MiniListener>();
-    set.add(listener);
-    this.#listeners.set(key, set);
-  }
-
-  removeEventListener(type: string, listener: MiniListener, options?: boolean | { capture?: boolean }): void {
-    const key = `${type}:${typeof options === "boolean" ? options : Boolean(options?.capture)}`;
-    this.#listeners.get(key)?.delete(listener);
-  }
-
-  deliver(event: MiniEvent, capture: boolean): void {
-    for (const listener of [...(this.#listeners.get(`${event.type}:${capture}`) ?? [])]) {
-      listener(event);
-    }
-  }
-}
-
-class MiniNode extends MiniEventTarget {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: MiniDocument | null;
-  parentNode: MiniNode | null = null;
-  childNodes: MiniNode[] = [];
-
-  constructor(nodeType: number, nodeName: string, ownerDocument: MiniDocument | null) {
-    super();
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = ownerDocument;
-  }
-
-  get isConnected(): boolean {
-    let node: MiniNode = this;
-    while (node.parentNode) node = node.parentNode;
-    return node.nodeType === 9;
-  }
-
-  appendChild<T extends MiniNode>(child: T): T {
-    return this.insertBefore(child, null);
-  }
-
-  insertBefore<T extends MiniNode>(child: T, before: MiniNode | null): T {
-    child.parentNode?.removeChild(child);
-    const at = before === null ? this.childNodes.length : this.childNodes.indexOf(before);
-    if (at < 0) throw new Error("insertBefore: the reference node is not a child");
-    this.childNodes.splice(at, 0, child);
-    child.parentNode = this;
-    return child;
-  }
-
-  removeChild<T extends MiniNode>(child: T): T {
-    const at = this.childNodes.indexOf(child);
-    if (at < 0) throw new Error("removeChild: not a child");
-    this.childNodes.splice(at, 1);
-    child.parentNode = null;
-    return child;
-  }
-
-  get textContent(): string {
-    return this.childNodes.map((child) => child.textContent).join("");
-  }
-
-  set textContent(text: string) {
-    for (const child of [...this.childNodes]) this.removeChild(child);
-    if (text && this.ownerDocument) this.appendChild(this.ownerDocument.createTextNode(text));
-  }
-}
-
-class MiniText extends MiniNode {
-  nodeValue: string;
-
-  constructor(text: string, ownerDocument: MiniDocument) {
-    super(3, "#text", ownerDocument);
-    this.nodeValue = text;
-  }
-
-  override get textContent(): string {
-    return this.nodeValue;
-  }
-
-  override set textContent(text: string) {
-    this.nodeValue = text;
-  }
-}
-
-class MiniComment extends MiniNode {
-  nodeValue: string;
-
-  constructor(text: string, ownerDocument: MiniDocument) {
-    super(8, "#comment", ownerDocument);
-    this.nodeValue = text;
-  }
-
-  override get textContent(): string {
-    return this.nodeValue;
-  }
-
-  override set textContent(text: string) {
-    this.nodeValue = text;
-  }
-}
-
-const MINI_HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
-
-function miniMatchesSelector(element: MiniElement, selector: string): boolean {
-  return selector.split(",").some((rawAlternative) => {
-    const alternative = rawAlternative.trim();
-    const shape = /^([a-zA-Z0-9-]+)?((?:\[[^\]]+\])*)$/.exec(alternative);
-    if (!shape) throw new Error(`miniDom: unsupported selector ${selector}`);
-    const tag = shape[1];
-    if (tag && element.nodeName !== tag.toUpperCase()) return false;
-    const predicates = [...shape[2].matchAll(
-      /\[([a-zA-Z-]+)(?:([~^$*|]?=)(?:"([^"]*)"|'([^']*)'|([^\]'"]+)))?\]/g,
-    )];
-    for (const predicate of predicates) {
-      const name = predicate[1];
-      const operator = predicate[2] ?? "";
-      const wanted = predicate[3] ?? predicate[4] ?? predicate[5] ?? "";
-      const value = element.getAttribute(name);
-      if (value === null) return false;
-      if (operator === "") continue;
-      if (operator === "=") {
-        if (value !== wanted) return false;
-      } else if (operator === "~=") {
-        if (!value.split(/\s+/).includes(wanted)) return false;
-      } else {
-        throw new Error(`miniDom: unsupported selector operator ${operator} in ${selector}`);
-      }
-    }
-    return true;
-  });
-}
-
-class MiniElement extends MiniNode {
-  tagName: string;
-  namespaceURI: string;
-  style: Record<string, unknown> = {};
-  #attributes = new Map<string, string>();
-  onclick: unknown = null;
-  value?: string;
-  isContentEditable = false;
-
-  // MiniDom has no native <option> selectedness / single-select deselection.
-  // react-dom's select commit (`updateOptions`) only marks the matching
-  // <option> `selected = true` and relies on the browser to clear its
-  // siblings; emulate that invariant here so a select's effective value
-  // (resolved from the selected option by `miniSelectValue`) matches a real
-  // browser across controlled value changes and option removal.
-  #selected = false;
-  get selected(): boolean {
-    return this.#selected;
-  }
-  set selected(next: boolean) {
-    this.#selected = Boolean(next);
-    if (next && this.nodeName === "OPTION") {
-      const parent = this.parentNode;
-      if (
-        parent instanceof MiniElement &&
-        parent.nodeName === "SELECT" &&
-        !(parent as unknown as { multiple?: boolean }).multiple
-      ) {
-        for (const sibling of parent.findAll((element) => element.nodeName === "OPTION")) {
-          if (sibling !== this) sibling.selected = false;
-        }
-      }
-    }
-  }
-
-  constructor(tag: string, namespaceURI: string, ownerDocument: MiniDocument) {
-    super(1, namespaceURI === MINI_HTML_NAMESPACE ? tag.toUpperCase() : tag, ownerDocument);
-    this.tagName = this.nodeName;
-    this.namespaceURI = namespaceURI;
-    if (tag === "OPTION" || tag === "SELECT" || tag === "INPUT" || tag === "TEXTAREA") {
-      this.value = "";
-    }
-  }
-
-  setAttribute(name: string, value: unknown): void {
-    this.#attributes.set(name, String(value));
-    // An <option>'s value is its attribute; react-dom's select updateOptions
-    // reads the `value` property of each option.
-    if (name === "value" && this.nodeName === "OPTION") this.value = String(value);
-  }
-
-  setAttributeNS(_namespace: string | null, name: string, value: unknown): void {
-    this.setAttribute(name, value);
-  }
-
-  getAttribute(name: string): string | null {
-    return this.#attributes.get(name) ?? null;
-  }
-
-  hasAttribute(name: string): boolean {
-    return this.#attributes.has(name);
-  }
-
-  removeAttribute(name: string): void {
-    this.#attributes.delete(name);
-  }
-
-  get dataset(): Record<string, string> {
-    const data: Record<string, string> = {};
-    for (const [name, value] of this.#attributes) {
-      if (!name.startsWith("data-")) continue;
-      data[name.slice(5).replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase())] = value;
-    }
-    return data;
-  }
-
-  focus(): void {
-    if (this.ownerDocument) this.ownerDocument.activeElement = this;
-  }
-
-  blur(): void {
-    if (this.ownerDocument?.activeElement === this) {
-      this.ownerDocument.activeElement = this.ownerDocument.body;
-    }
-  }
-
-  closest(selector: string): MiniElement | null {
-    for (let node: MiniNode | null = this; node instanceof MiniElement; node = node.parentNode) {
-      if (miniMatchesSelector(node, selector)) return node;
-    }
-    return null;
-  }
-
-  findAll(accept: (element: MiniElement) => boolean): MiniElement[] {
-    const found: MiniElement[] = [];
-    const walk = (node: MiniNode) => {
-      for (const child of node.childNodes) {
-        if (child instanceof MiniElement) {
-          if (accept(child)) found.push(child);
-          walk(child);
-        }
-      }
-    };
-    walk(this);
-    return found;
-  }
-
-  /** What a <select> offers react-dom's updateOptions: its <option>
-   *  descendants in document order. */
-  get options(): MiniElement[] {
-    return this.findAll((element) => element.nodeName === "OPTION");
-  }
-}
-
-function descendantElements(root: MiniNode): MiniElement[] {
-  const found: MiniElement[] = [];
-  const walk = (node: MiniNode) => {
-    for (const child of node.childNodes) {
-      if (child instanceof MiniElement) {
-        found.push(child);
-        walk(child);
-      }
-    }
-  };
-  walk(root);
-  return found;
-}
-
-function selectorMatcher(selector: string): (element: MiniElement) => boolean {
-  const alternatives = selector.split(",").map((part) => {
-    const shape = /^([a-z]+)((?:\[[a-z-]+(?:~?="[^"]*")?\])*)$/.exec(part.trim());
-    if (!shape) throw new Error(`miniDom: unsupported selector ${selector}`);
-    const tests = [...shape[2].matchAll(/\[([a-z-]+)(?:(~?=)"([^"]*)")?\]/g)].map(
-      ([, name, operator, wanted]) =>
-        (element: MiniElement) => {
-          const value = element.getAttribute(name);
-          if (value === null) return false;
-          if (operator === undefined) return true;
-          return operator === "=" ? value === wanted : value.split(/\s+/).includes(wanted);
-        },
-    );
-    return (element: MiniElement) =>
-      element.nodeName === shape[1].toUpperCase() && tests.every((test) => test(element));
-  });
-  return (element) => alternatives.some((matches) => matches(element));
-}
-
-class MiniDocument extends MiniNode {
-  documentElement: MiniElement;
-  head: MiniElement;
-  body: MiniElement;
-  activeElement: MiniElement;
-  defaultView: MiniWindow | null = null;
-  visibilityState = "visible";
-  hidden = false;
-  oninput: unknown = null;
-
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = this.appendChild(this.createElement("html"));
-    this.head = this.documentElement.appendChild(this.createElement("head"));
-    this.body = this.documentElement.appendChild(this.createElement("body"));
-    this.activeElement = this.body;
-  }
-
-  createElement(tag: string): MiniElement {
-    return new MiniElement(tag, MINI_HTML_NAMESPACE, this);
-  }
-
-  createElementNS(namespaceURI: string, tag: string): MiniElement {
-    return new MiniElement(tag, namespaceURI, this);
-  }
-
-  createTextNode(text: string): MiniText {
-    return new MiniText(text, this);
-  }
-
-  createComment(text: string): MiniComment {
-    return new MiniComment(text, this);
-  }
-
-  querySelectorAll(selector: string): MiniElement[] {
-    return descendantElements(this).filter(selectorMatcher(selector));
-  }
-
-  querySelector(selector: string): MiniElement | null {
-    return this.querySelectorAll(selector)[0] ?? null;
-  }
-}
-
-class MiniStorage {
-  #items = new Map<string, string>();
-  getItem(key: string): string | null {
-    return this.#items.get(key) ?? null;
-  }
-  setItem(key: string, value: string): void {
-    this.#items.set(key, String(value));
-  }
-  removeItem(key: string): void {
-    this.#items.delete(key);
-  }
-}
-
-class MiniWindow extends MiniEventTarget {
-  document: MiniDocument;
-  event: MiniEvent | undefined = undefined;
-  HTMLIFrameElement = class HTMLIFrameElement {};
-  CompositionEvent = class CompositionEvent {};
-  location = { href: "http://w6s2.test/", search: "", hash: "" };
-  history = { replaceState() {} };
-  localStorage = new MiniStorage();
-  sessionStorage = new MiniStorage();
-  setTimeout = (handler: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
-    setTimeout(handler, ms, ...args).unref();
-  setInterval = (handler: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
-    setInterval(handler, ms, ...args).unref();
-  clearTimeout = clearTimeout;
-  clearInterval = clearInterval;
-
-  constructor(document: MiniDocument) {
-    super();
-    this.document = document;
-    document.defaultView = this;
-  }
-}
-
-function installMiniDom(): MiniWindow {
-  const win = new MiniWindow(new MiniDocument());
-  for (const [name, value] of Object.entries({
-    window: win,
-    document: win.document,
-    localStorage: win.localStorage,
-    sessionStorage: win.sessionStorage,
-  })) {
-    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
-  }
-  return win;
-}
-
-/** Let React's scheduler and every queued microtask reach a standstill. */
+/** The shared settle, then one timer turn. */
 async function miniSettle(): Promise<void> {
-  for (let turn = 0; turn < 8; turn += 1) {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
+  await settleMicrotasks();
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
@@ -459,44 +60,6 @@ const {
   LIVE_MIN_GAP_MS,
   CHECKED_AT_INTERVAL_MS,
 } = storePoll;
-
-// ---------------------------------------------------------------------------
-// TSX loading prelude for the real ScorecardView mount (R3 R2-5). Node strips
-// types from `.ts` itself but knows no JSX; extensionless relative specifiers
-// resolve the way the bundler does (`.ts` then `.tsx`). The transpile emits
-// the automatic jsx-runtime, so no global React is required by TSX modules.
-// ---------------------------------------------------------------------------
-
-const tsModule = (await import("typescript")).default;
-const SRC_URL = new URL("../src/", import.meta.url).href;
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.startsWith(".") &&
-      context.parentURL?.startsWith(SRC_URL) &&
-      !/\.[cm]?[jt]sx?$/.test(specifier)
-    ) {
-      for (const suffix of [".ts", ".tsx"]) {
-        const url = new URL(specifier + suffix, context.parentURL);
-        if (existsSync(url)) return { url: url.href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (!url.startsWith(SRC_URL) || !url.endsWith(".tsx")) return nextLoad(url, context);
-    const { outputText } = tsModule.transpileModule(readFileSync(new URL(url), "utf8"), {
-      fileName: fileURLToPath(url),
-      compilerOptions: {
-        jsx: tsModule.JsxEmit.ReactJSX,
-        module: tsModule.ModuleKind.ESNext,
-        target: tsModule.ScriptTarget.ES2022,
-      },
-    });
-    return { format: "module", source: outputText, shortCircuit: true };
-  },
-});
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -850,6 +413,36 @@ test("useStorePoll initial thunk paints the seed on first render, runs once, and
     await unmountProbe(mounted);
     // Leave the singleton in the active ADT state for later tests.
     appStore.resume();
+  }
+});
+
+test("useStorePoll with enabled:false paints its seed and never reads until enabled", async () => {
+  const key = uniqueKey("disabled");
+  const loader = scriptedLoader<{ v: string }>();
+  const state: ProbeState<{ v: string }> = { renders: 0, last: null };
+  const config: ProbeConfig<{ v: string }> = {
+    key,
+    load: loader.load,
+    options: { initial: () => ({ v: "seed" }), enabled: false },
+  };
+  const Probe = createProbe(config, state);
+  const mounted = await mountProbe(Probe);
+  try {
+    await miniSettle();
+    assert.equal(loader.calls.length, 0, "a disabled poll sends no read");
+    assert.equal(appStore.has(pollStoreKey(key)), false, "and registers no entry (no timer)");
+    assert.deepEqual(state.last?.data, { v: "seed" }, "it paints its seed");
+
+    // Enabled (the view it serves is shown), it registers and reads.
+    config.options = { initial: () => ({ v: "seed" }), enabled: true };
+    mounted.root.render(React.createElement(Probe));
+    await miniSettle();
+    assert.equal(loader.calls.length, 1, "enabled, it reads once");
+    loader.resolveNext({ v: "server" });
+    await miniSettle();
+    assert.deepEqual(state.last?.data, { v: "server" });
+  } finally {
+    await unmountProbe(mounted);
   }
 });
 
@@ -2043,43 +1636,10 @@ test("R3 R2-5: real ScorecardView drops the prior epoch's card and mission 42 ch
 // ---------------------------------------------------------------------------
 
 /** Dispatch a bubbling `change` event at a MiniDom <select> the way a browser
- *  does (capture down the ancestor chain, then bubble back up through React's
- *  root listener). The select's own `value` property must already hold the
- *  wanted value: React's Select onChange wrapper reads `event.target.value`.
- *  Mirrors the proven `fire` helper in agentsConsoleRendered.test.ts. */
+ *  does. The select's own `value` property must already hold the wanted
+ *  value: React's Select onChange wrapper reads `event.target.value`. */
 function fireSelectChange(target: MiniElement): void {
-  const win = target.ownerDocument?.defaultView;
-  if (!win) throw new Error("fireSelectChange: the target has no window");
-  if (!target.isConnected) throw new Error("fireSelectChange: the select is not in the document");
-  let stopped = false;
-  const event: MiniEvent = {
-    type: "change",
-    target,
-    bubbles: true,
-    cancelable: true,
-    defaultPrevented: false,
-    timeStamp: performance.now(),
-    preventDefault() {
-      event.defaultPrevented = true;
-    },
-    stopPropagation() {
-      stopped = true;
-    },
-  };
-  const path: MiniEventTarget[] = [];
-  for (let node: MiniNode | null = target; node; node = node.parentNode) path.push(node);
-  path.push(win);
-  win.event = event;
-  try {
-    for (const node of [...path].reverse()) {
-      if (!stopped) node.deliver(event, true);
-    }
-    for (const node of path) {
-      if (!stopped) node.deliver(event, false);
-    }
-  } finally {
-    win.event = undefined;
-  }
+  miniFire(target, "change");
 }
 
 test("R4 R3-3: real ScorecardView clears mission 42 on the FIRST post-reset commit (epoch state) and logs no mission=42 refetch after reset", async () => {

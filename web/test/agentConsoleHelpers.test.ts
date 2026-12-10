@@ -4,47 +4,14 @@
 //
 // Run: `node --test web/test/agentConsoleHelpers.test.ts` (Node 22 type
 // stripping). agentConsoleHelpers.ts imports the JSX `../ui` module, so the
-// same resolve/load hooks as agentsConsoleRendered.test.ts make `.tsx`
-// loadable without adding anything to web/package.json.
+// resolve/load hooks of harness/tsxLoader.ts make `.tsx` loadable without
+// adding anything to web/package.json.
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 
-const ts = (await import("typescript")).default;
-const SRC = new URL("../src/", import.meta.url).href;
-
-registerHooks({
-  // Bundler-style extensionless relative imports under src.
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.startsWith(".") &&
-      context.parentURL?.startsWith(SRC) &&
-      !/\.[cm]?[jt]sx?$/.test(specifier)
-    ) {
-      for (const suffix of [".ts", ".tsx"]) {
-        const url = new URL(specifier + suffix, context.parentURL);
-        if (existsSync(url)) return { url: url.href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  // Node strips types but knows no JSX.
-  load(url, context, nextLoad) {
-    if (!url.startsWith(SRC) || !url.endsWith(".tsx")) return nextLoad(url, context);
-    const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
-      fileName: fileURLToPath(url),
-      compilerOptions: {
-        jsx: ts.JsxEmit.ReactJSX,
-        module: ts.ModuleKind.ESNext,
-        target: ts.ScriptTarget.ES2022,
-      },
-    });
-    return { format: "module", source: outputText, shortCircuit: true };
-  },
-});
+import "./harness/tsxLoader.ts";
 
 const {
   FIT_FONT_MAX_PX,
@@ -70,6 +37,7 @@ const {
   terminalCarrierLabel,
   terminalSidebarRow,
   terminalInputMode,
+  isScrolledNearBottom,
 } = await import("../src/components/agents/agentConsoleHelpers.ts");
 
 // ---------------------------------------------------------------------------
@@ -723,4 +691,11 @@ test("terminalInputMode: the reply box only when there is no live interactive te
   assert.deepEqual(terminalInputMode({ ...live, liveAddress: null }), fallback, "no terminal");
   assert.deepEqual(terminalInputMode({ ...live, interactiveAttach: false }), fallback, "observe-only");
   assert.deepEqual(terminalInputMode({ ...live, closed: true }), fallback, "closed");
+});
+
+test("isScrolledNearBottom: within 32px of the bottom a terminal scroller follows new output", () => {
+  assert.equal(isScrolledNearBottom({ scrollHeight: 1000, clientHeight: 200, scrollTop: 800 }), true, "at the bottom");
+  assert.equal(isScrolledNearBottom({ scrollHeight: 1000, clientHeight: 200, scrollTop: 768 }), true, "inside the slack");
+  assert.equal(isScrolledNearBottom({ scrollHeight: 1000, clientHeight: 200, scrollTop: 767 }), false, "scrolled up");
+  assert.equal(isScrolledNearBottom({ scrollHeight: 100, clientHeight: 200, scrollTop: 0 }), true, "nothing to scroll");
 });

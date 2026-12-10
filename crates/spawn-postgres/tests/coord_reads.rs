@@ -436,7 +436,7 @@ fn chain_evidences_read_in_repeatable_read_and_resolve_d6_merge_candidate() {
         .mission_add("gated chain", &json!([SOURCE]), "human")
         .expect("mission");
     store
-        .mission_configure(m, Some("/bin/true"), "gate", None, None)
+        .mission_configure(m, Some("/bin/true"), "gate", None, None, &[])
         .expect("gate mode");
     let t = task(&store, m, "gate-worker");
     let mut c1 = contract(t, m, SOURCE, 1, &[lease("src/a/", Exclusive)]);
@@ -727,7 +727,7 @@ fn task_chain_evidences_links_multi_wave_advanced_gate_base() {
     let (store, _schema) = store("coord_reads_multi_wave");
     let m = mission(&store);
     store
-        .mission_configure(m, Some("/bin/true"), "gate", None, None)
+        .mission_configure(m, Some("/bin/true"), "gate", None, None, &[])
         .expect("gate mode");
     let fx = record_multi_wave_snapshots(&store);
     let m0_ref = spawn_core::coord::BaseRef {
@@ -800,7 +800,7 @@ fn chain_evidences_combines_gate_and_review_and_checks_signed_handoff_review() {
         .mission_add("gated review chain", &json!([SOURCE]), "human")
         .expect("mission");
     store
-        .mission_configure(m, Some("/bin/true"), "review", None, None)
+        .mission_configure(m, Some("/bin/true"), "review", None, None, &[])
         .expect("review mode with gate");
     let t = task(&store, m, "mixed-worker");
     let mut c = contract(t, m, SOURCE, 1, &[lease("src/mix.rs", Exclusive)]);
@@ -900,7 +900,7 @@ fn contracted_task_refuses_unsigned_gate_record_and_landing_bound() {
         .mission_add("strict gate", &json!([SOURCE]), "human")
         .expect("mission");
     store
-        .mission_configure(m, Some("/bin/true"), "gate", None, None)
+        .mission_configure(m, Some("/bin/true"), "gate", None, None, &[])
         .expect("gate mode");
     let t = setup_reported_review_task(&store, m, "unsigned-gate", 1);
 

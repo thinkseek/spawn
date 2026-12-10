@@ -19,8 +19,8 @@ use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use spawn_core::feature_coverage::FeatureRegistry;
+pub(crate) use spawn_core::node_proto::codec::sha256_hex;
 
 /// The format this build writes and reads.
 pub(crate) const LANDINGS_SCHEMA_VERSION: u32 = 1;
@@ -125,17 +125,6 @@ pub(crate) fn normalized_deliverables(files: &[String]) -> Vec<String> {
         .map(str::to_string)
         .collect();
     canonical.into_iter().collect()
-}
-
-/// Lowercase 64-hex SHA-256 of exact file bytes.
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 /// SHA-256 of the exact bytes at `path`.

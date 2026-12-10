@@ -1,6 +1,5 @@
 import type { NavView } from "./navigation.ts";
 
-export type LazyNavView = Exclude<NavView, "fleet">;
 export type ModuleLoader = () => Promise<unknown>;
 /** What can be warmed: a view's chunk, or one of the two overlays any view
  * opens (the devices drawer and the Master drawer). */

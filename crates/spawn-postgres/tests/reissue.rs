@@ -255,7 +255,14 @@ fn an_objective_tasks_reissue_keeps_its_objective_in_flight() {
     store.resident_approve("rsi").expect("approve");
     let objectives = json!({"backlog": "/controller/rsi/backlog", "resident": "rsi"});
     store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, Some(&objectives))
+        .mission_configure(
+            mission,
+            Some("/scenarios"),
+            "gate",
+            None,
+            Some(&objectives),
+            &[],
+        )
         .expect("configure");
     let old = store
         .objective_assign(mission, 19, Some("/scenarios/019.sh"), "Objective 19")

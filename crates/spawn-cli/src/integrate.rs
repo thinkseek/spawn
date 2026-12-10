@@ -1113,6 +1113,9 @@ pub(crate) struct Mission {
     /// carries `alert`, and every other one does not.
     pub(crate) gate_base_disagrees: u32,
     pub(crate) objectives: Option<Value>,
+    /// The labels a node must advertise to run the mission's agent and
+    /// gate jobs (none: any node).
+    pub(crate) node_labels: Vec<String>,
     /// When the mission was last configured (`mission.configured`), on the
     /// database's clock: an overrun chain's hold ends with a configure newer
     /// than its escalated record ([`crate::objectives`]).
@@ -1186,6 +1189,8 @@ struct RawMission {
     #[serde(default)]
     objectives: Option<Value>,
     #[serde(default)]
+    node_labels: Vec<String>,
+    #[serde(default)]
     configured_ms: Option<i64>,
     #[serde(default)]
     source: Option<String>,
@@ -1228,6 +1233,7 @@ impl From<RawMission> for Mission {
             gate_host_due_ms: raw.gate_host_due_ms,
             gate_base_disagrees: raw.gate_base_disagrees,
             objectives: raw.objectives,
+            node_labels: raw.node_labels,
             configured_ms: raw.configured_ms,
             source: raw.source,
             hold: raw.hold,
@@ -7532,6 +7538,7 @@ impl Judge {
                         scenario: scenario.as_deref(),
                         gate_env: &head_env,
                         test_database,
+                        required_labels: &mission.node_labels,
                     },
                 );
                 return match on_node {
@@ -7600,6 +7607,7 @@ impl Judge {
             &gate_env,
             task,
             test_database,
+            &mission.node_labels,
             d6_border,
         );
         let (judged, base_check) = if let Some(mut remote) = remote {
@@ -7977,6 +7985,7 @@ impl Judge {
         gate_env: &[(String, String)],
         task: &Task,
         test_database: bool,
+        required_labels: &[String],
         d6_border: Option<(
             Arc<spawn_host::CasMerkleStore>,
             spawn_host::workspace::DynRefLedger,
@@ -8040,6 +8049,7 @@ impl Judge {
             scenario,
             gate_env,
             test_database,
+            required_labels,
             d6_border,
         };
         let stopped = || self.stop.as_ref().is_some_and(|stop| stop.by().is_some());
@@ -8142,6 +8152,7 @@ impl Judge {
             scenario: head.scenario,
             gate_env: head.gate_env,
             test_database: head.test_database,
+            required_labels: head.required_labels,
             d6_border: None,
         };
         let stopped = || self.stop.as_ref().is_some_and(|stop| stop.by().is_some());

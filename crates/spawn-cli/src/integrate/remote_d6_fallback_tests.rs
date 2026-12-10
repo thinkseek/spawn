@@ -126,6 +126,7 @@ fn publish(
         gate_env: &[],
         test_database: false,
         d6_border: Some((cas, ledger)),
+        required_labels: &[],
     };
     primary.publish_bundles(&request, &|| false)
 }

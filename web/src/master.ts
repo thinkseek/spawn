@@ -13,8 +13,6 @@ export type MasterMode = "auto" | "steer" | "queue" | "restart";
 
 export const MASTER_MODES: readonly MasterMode[] = ["auto", "steer", "queue", "restart"];
 export const MASTER_URL = "/api/master/message";
-/** `spawn_postgres::MAX_MASTER_KEY_BYTES`. */
-export const MAX_MASTER_KEY_BYTES = 240;
 
 /** What each mode does, in a line. */
 /** Each mode's button label and one-line hint, in the page's two locales:

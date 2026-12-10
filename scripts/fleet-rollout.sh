@@ -4,9 +4,9 @@
 #
 #   scripts/fleet-rollout.sh <tag> [options]
 #
-# <tag> must be a release tag of the form v0.1.0-<8 lowercase hex>, e.g.
-# v0.1.0-fd507d05 (the 8-hex prefix is the spawn commit the release was built
-# from). The script orchestrates the already-verified workflow over SSH and is
+# <tag> must be a release tag of the form v<major>.<minor>.<rev>-<8 lowercase
+# hex>, e.g. v0.1.1458-fd507d05 or legacy v0.1.0-fd507d05 (the 8-hex suffix is
+# the spawn commit the release was built from). The script orchestrates the already-verified workflow over SSH and is
 # deliberately a thin, fail-closed conductor: every host action is performed
 # by the repository's own deploy/ scripts and by small, reviewed git/curl
 # snippets. It never runs a host mutation after an earlier phase failed.
@@ -177,8 +177,8 @@ done
 [ -n "$controller_git_dir" ] || controller_git_dir="$repo_dir"
 
 # --- validation -------------------------------------------------------------
-[[ "$tag" =~ ^v0\.1\.0-[0-9a-f]{8}$ ]] ||
-  die_usage "tag must look like v0.1.0-<8 lowercase hex> (e.g. v0.1.0-fd507d05), got '$tag'"
+[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}$ ]] ||
+  die_usage "tag must look like v<major>.<minor>.<rev>-<8 lowercase hex> (e.g. v0.1.1458-fd507d05), got '$tag'"
 [[ "$anchor" =~ ^[0-9a-f]{4,40}$ ]] || die_usage "--anchor must be a hex git SHA prefix, got '$anchor'"
 for n in "$nodes_expected" "$worker_settle_secs" "$probe_retries" "$probe_interval"; do
   [[ "$n" =~ ^[0-9]+$ ]] || die_usage "numeric option must be a whole number, got '$n'"

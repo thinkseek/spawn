@@ -124,6 +124,7 @@ import {
   primaryAgentStatus,
   terminalCarrierLabel,
   type OriginFilter,
+  type TerminalInputMode,
 } from "./agentConsoleHelpers";
 import { AgentDiscoverySidebar } from "./AgentDiscoverySidebar";
 import {
@@ -262,6 +263,9 @@ export function AgentsConsoleView({
   // R2 P1-3/P1-7: the panel reports the EFFECTIVE live gate (scope matches
   // and visible); it drives the 5s vs 2s snapshot poll.
   const [attachLive, setAttachLive] = useState(false);
+  // Terminal first (as the Fleet drawer): the composer below the screen is
+  // only the fallback for when there is no live interactive terminal.
+  const [inputMode, setInputMode] = useState<TerminalInputMode>({ kind: "fallback" });
   const observeVisible =
     isDesktopViewport || (mobileDetailOpen && selectedAddress !== null);
 
@@ -2033,6 +2037,7 @@ export function AgentsConsoleView({
                 observeVisible={observeVisible}
                 onAttachLiveChange={setAttachLive}
                 onAttachTerminalExited={handleAttachTerminalExited}
+                onInputModeChange={setInputMode}
                 locale={locale}
               />
 
@@ -2066,6 +2071,7 @@ export function AgentsConsoleView({
                   editDraft.set(item.text);
                 }}
                 onInterrupt={() => void handleInterrupt()}
+                terminalFirst={inputMode.kind !== "fallback"}
                 queue={
                   <AgentQueueList
                     locale={locale}

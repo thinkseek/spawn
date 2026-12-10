@@ -41,15 +41,6 @@ export function formatDuration(ms: number | null | undefined): string {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
-/** Format a byte count for the patch size. */
-export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes == null || !Number.isFinite(bytes)) return "—";
-  if (bytes < 1_024) return `${bytes} B`;
-  const kilobytes = bytes / 1_024;
-  if (kilobytes < 1_024) return `${kilobytes.toFixed(1)} KB`;
-  return `${(kilobytes / 1_024).toFixed(1)} MB`;
-}
-
 /** Format the time a stage took, as "+8m 16s": seconds below ten minutes,
  * whole minutes below an hour, then hours and minutes. */
 export function stageDuration(ms: number | null | undefined): string {

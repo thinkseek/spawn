@@ -355,6 +355,7 @@ fn drive_gated_and_ops_mission(store: &PostgresStore) -> (i64, i64, i64) {
             "gate",
             Some(&json!({"tool_calls": 5})),
             Some(&json!({"backlog": "/tmp/backlog", "resident": "alpha", "workers": 2})),
+            &[],
         )
         .expect("configure m2");
     store

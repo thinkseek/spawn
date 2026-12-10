@@ -343,6 +343,7 @@ fn a_daily_budget_is_an_amount_above_zero_read_with_the_days_spend() {
             "review",
             Some(&json!({"daily_usd": usd})),
             None,
+            &[],
         )
     };
     assert!(budget(json!(0)).is_err(), "a budget of $0 is refused");
@@ -684,7 +685,14 @@ fn a_window_says_what_a_landing_cost_for_the_fleet_and_each_mission() {
         .mission_add("Gated", &json!(["/tmp/source.git"]), "human")
         .expect("add");
     store
-        .mission_configure(b, Some("/controller/rsi/scenarios"), "review", None, None)
+        .mission_configure(
+            b,
+            Some("/controller/rsi/scenarios"),
+            "review",
+            None,
+            None,
+            &[],
+        )
         .expect("configure");
     let (t4, _) = spending_task(&store, b, ("w4", 4), (50_000, since + 1));
     reviewed(&store, t4, 4, true);

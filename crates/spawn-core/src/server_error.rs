@@ -73,6 +73,12 @@ pub const ENV_LOG_PATH: &str = "SPAWN_SERVER_ERRORS_LOG";
 /// a runtime override of the compiled-in value by [`build_sha`].
 pub const ENV_BUILD_SHA: &str = "SPAWN_BUILD_SHA";
 
+/// Environment variable carrying the release build version (for example
+/// `0.1.1458`). Read only at compile time via `option_env!` in the leaf
+/// binaries and registered once at startup via
+/// [`register_compiled_build_version`].
+pub const ENV_BUILD_VERSION: &str = "SPAWN_BUILD_VERSION";
+
 /// File name of the spool inside the default per-user state directory.
 pub const DEFAULT_FILE_NAME: &str = "server-errors.jsonl";
 
@@ -239,6 +245,46 @@ pub fn register_compiled_build_sha(sha: Option<&'static str>) {
 #[must_use]
 pub fn compiled_build_sha() -> Option<&'static str> {
     COMPILED_BUILD_SHA.get().copied()
+}
+
+static COMPILED_BUILD_VERSION: OnceLock<&'static str> = OnceLock::new();
+
+fn register_compiled_build_version_in(
+    cell: &OnceLock<&'static str>,
+    version: Option<&'static str>,
+) {
+    if let Some(value) = version {
+        let _ = cell.set(value);
+    }
+}
+
+fn compiled_build_version_in(cell: &OnceLock<&'static str>) -> Option<&'static str> {
+    cell.get().copied()
+}
+
+fn compiled_build_version_or_in<'a>(cell: &OnceLock<&'static str>, fallback: &'a str) -> &'a str {
+    compiled_build_version_in(cell)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(fallback)
+}
+
+/// Register the leaf binary's compile-time `SPAWN_BUILD_VERSION` once at
+/// process startup; only the first `Some` registration takes effect.
+pub fn register_compiled_build_version(version: Option<&'static str>) {
+    register_compiled_build_version_in(&COMPILED_BUILD_VERSION, version);
+}
+
+/// The raw compile-time `SPAWN_BUILD_VERSION` registered at startup.
+#[must_use]
+pub fn compiled_build_version() -> Option<&'static str> {
+    compiled_build_version_in(&COMPILED_BUILD_VERSION)
+}
+
+/// The trimmed registered build version, or `fallback` when none was stamped.
+#[must_use]
+pub fn compiled_build_version_or(fallback: &str) -> &str {
+    compiled_build_version_or_in(&COMPILED_BUILD_VERSION, fallback)
 }
 
 /// The build SHA attributed to captured errors.
@@ -2277,6 +2323,21 @@ mod tests {
         let long = "x".repeat(MAX_BUILD_SHA_CHARS * 2);
         let resolved = resolve_build_sha(Some(&long), None).expect("a value resolves");
         assert_eq!(resolved.chars().count(), MAX_BUILD_SHA_CHARS);
+    }
+
+    #[test]
+    fn register_compiled_build_version_trims_or_falls_back() {
+        let cell = OnceLock::new();
+        register_compiled_build_version_in(&cell, None);
+        assert_eq!(compiled_build_version_in(&cell), None);
+        assert_eq!(compiled_build_version_or_in(&cell, "0.1.0"), "0.1.0");
+        let blank = OnceLock::new();
+        register_compiled_build_version_in(&blank, Some("   "));
+        assert_eq!(compiled_build_version_or_in(&blank, "0.1.0"), "0.1.0");
+        register_compiled_build_version_in(&cell, Some("  0.1.1458  "));
+        register_compiled_build_version_in(&cell, Some("0.1.9999"));
+        assert_eq!(compiled_build_version_in(&cell), Some("  0.1.1458  "));
+        assert_eq!(compiled_build_version_or_in(&cell, "0.1.0"), "0.1.1458");
     }
 
     #[test]

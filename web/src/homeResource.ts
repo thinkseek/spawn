@@ -21,7 +21,7 @@ import type { Home } from "./homeModel.ts";
  * applies to every live-topic poll via `LIVE_STRETCH`. Live frames of
  * Home's six topics wake an immediate fresh read through the store bridge.
  *
- * `checkedAt` stays `null` for the sessionStorage-seeded snapshot (revision
+ * `checkedAt` stays `null` for the localStorage-seeded snapshot (revision
  * 0) until the store publishes its first read, preserving FleetView's
  * "hydrated copy counts as fresh, label uses the server generated_at"
  * branch. Afterwards it is the published snapshot's update time (the last

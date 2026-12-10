@@ -81,11 +81,7 @@ pub(in crate::serve) fn feature_truth_answer(query: &str) -> answers::Answer {
     let source = match resolve_truth_source(query) {
         Ok(source) => source,
         Err((status, body)) => {
-            return answers::Answer {
-                status,
-                body: body.to_string(),
-                etag: None,
-            };
+            return answers::Answer::new(status, body.to_string(), None);
         }
     };
     match source {
@@ -142,15 +138,15 @@ const MAX_SNAPSHOT_REGISTRY_BYTES: u64 = 16 * 1024 * 1024;
 fn snapshot_truth_answer(snapshot_path: &Path) -> answers::Answer {
     match load_snapshot_truth(snapshot_path) {
         Ok(payload) => answers::answer("/api/features/truth", Ok(payload), BAD_REQUEST),
-        Err(error) => answers::Answer {
-            status: 503,
-            body: json!({
+        Err(error) => answers::Answer::new(
+            503,
+            json!({
                 "error": error,
                 "code": "snapshot_truth_unavailable",
             })
             .to_string(),
-            etag: None,
-        },
+            None,
+        ),
     }
 }
 

@@ -122,6 +122,7 @@ const ALERT_TITLES: Record<string, string> = {
   rewrite_refused: "A history rewrite was refused",
   feature_map_sync_stuck: "A mission's feature map sync is stuck",
   frontier_planner_stuck: "A mission's frontier planner is stuck",
+  code_bloat: "Code bloat semantic audit flagged",
 };
 
 const ALERT_TITLES_ZH: Record<string, string> = {
@@ -155,6 +156,7 @@ const ALERT_TITLES_ZH: Record<string, string> = {
   rewrite_refused: "历史改写被拒绝",
   feature_map_sync_stuck: "任务线能力地图自动同步受阻",
   frontier_planner_stuck: "任务线前沿规划器受阻",
+  code_bloat: "代码肥语义巡检发现问题",
 };
 
 /** A message not taken whose evidence says Spawn has read no line of the

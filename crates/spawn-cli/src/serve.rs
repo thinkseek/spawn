@@ -203,6 +203,7 @@ use spawn_core::command::NamedKey;
 use spawn_core::event::{GlobalPosition, SessionSeq};
 use spawn_core::id::{IdempotencyKey, SessionId};
 use spawn_core::server_error::{self, Service as ServerErrorService};
+use spawn_postgres::ServeWatermark;
 use tiny_http::{Header, Method, Request, Response};
 
 use spawn_core::id::{TerminalName, WorkspaceId};
@@ -411,6 +412,7 @@ fn serve(flags: &Flags) -> Result<i32, String> {
     let streams = Slots::with_per_peer(limits.slots, Some(limits.per_peer));
     let warm_pools = settings.pools.as_ref().ok().and_then(Clone::clone);
     hardware::start_sampler(warm_pools.as_ref().map(|pools| Arc::clone(&pools.reader)));
+    warm_boards(warm_pools.clone());
     warm_core_lines(warm_pools);
     let drain = on_signals(&settings, &streams, limits, &bound)?;
     serve_until_drained(server, &settings, &listen, &streams, &drain, &bound)
@@ -3381,25 +3383,133 @@ fn log_alias(legacy: &'static str) {
 
 fn with_shared_reader<T>(
     shared: &Shared,
+    f: impl FnMut() -> T,
+    is_backend_failure: impl Fn(&T) -> bool,
+    busy_fallback: impl FnOnce(ipc::PoolError) -> T,
+) -> T {
+    with_reader(reader_pool(shared), f, is_backend_failure, busy_fallback)
+}
+
+/// The server's reader pool, when it has one.
+fn reader_pool(shared: &Shared) -> Option<&Arc<ipc::RoleConnPool>> {
+    shared
+        .pools
+        .as_ref()
+        .ok()?
+        .as_ref()
+        .map(|pools| &pools.reader)
+}
+
+/// `f` with its reads through `pool` (leased at the first, not up front)
+/// when there is one, else through the ambient store.
+fn with_reader<T>(
+    pool: Option<&Arc<ipc::RoleConnPool>>,
     mut f: impl FnMut() -> T,
     is_backend_failure: impl Fn(&T) -> bool,
     busy_fallback: impl FnOnce(ipc::PoolError) -> T,
 ) -> T {
-    match &shared.pools {
-        Ok(Some(pools)) => {
-            run_with_reader_pool_status(&pools.reader, false, f, is_backend_failure, busy_fallback)
+    match pool {
+        Some(pool) => {
+            run_with_reader_pool_status(pool, false, f, is_backend_failure, busy_fallback)
         }
-        _ => f(),
+        None => f(),
     }
 }
 
 fn busy_answer(err: ipc::PoolError) -> answers::Answer {
     let (status, msg) = err.status_and_message();
-    answers::Answer {
-        status,
-        body: json!({ "error": msg }).to_string(),
-        etag: None,
+    answers::Answer::new(status, json!({ "error": msg }).to_string(), None)
+}
+
+/// How long one read of the store's [`ServeWatermark`] serves every stamp.
+const WATERMARK_TTL: Duration = Duration::from_millis(150);
+
+/// The store's watermark, read at most once per [`WATERMARK_TTL`] (its
+/// readers in the meantime wait for and share that read); `None` when it
+/// cannot be read.
+fn serve_watermark(pool: Option<&Arc<ipc::RoleConnPool>>) -> Option<ServeWatermark> {
+    static KEPT: Mutex<Option<(Instant, ServeWatermark)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, mark)) = *kept
+        && at.elapsed() < WATERMARK_TTL
+    {
+        return Some(mark);
     }
+    let read = || open_store().and_then(|store| store.serve_watermark());
+    let mark = with_reader(pool, read, |_| false, |err| Err(err.to_string())).ok()?;
+    *kept = Some((Instant::now(), mark));
+    Some(mark)
+}
+
+/// When the trust anchors file was last written, in nanoseconds (0 for
+/// none): `/api/features`' chain proofs follow it.
+fn trust_anchors_mtime_ns() -> i64 {
+    crate::config::env_value("SPAWN_TRUST_ANCHORS_FILE")
+        .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| {
+            i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
+        })
+}
+
+/// A shared board's answer ([`answers::shared`]) at `path` with `query`:
+/// kept, revalidated by its stamp ([`answers::valid_for`]), or computed
+/// with its reads through `pool`. A watermark that cannot be read leaves
+/// the answer unstamped (shared [`answers::SHARE_FOR`] alone).
+pub(in crate::serve) fn shared_answer(
+    path: &str,
+    query: &str,
+    accepted: Duration,
+    pool: Option<&Arc<ipc::RoleConnPool>>,
+    gateway_bridge: Option<&attach::GatewayBridgeClient>,
+) -> Arc<answers::Answer> {
+    let freshness = Freshness::of(accepted);
+    let stamp = || {
+        let mark = serve_watermark(pool)?;
+        let anchors = if path == "/api/features" {
+            trust_anchors_mtime_ns()
+        } else {
+            0
+        };
+        Some(answers::stamp(path, &mark, now_ms(), anchors))
+    };
+    let compute = || {
+        with_reader(
+            pool,
+            || match reader_with_bridge(path, query, freshness, gateway_bridge) {
+                Some(read) => answers::answer(path, read(), BAD_REQUEST),
+                None => {
+                    answers::Answer::new(404, json!({ "error": "not found" }).to_string(), None)
+                }
+            },
+            |a| a.status == 500,
+            busy_answer,
+        )
+    };
+    answers::ANSWERS.get_validated(
+        &answers::key(path, query),
+        accepted,
+        answers::valid_for(path),
+        stamp,
+        compute,
+    )
+}
+
+/// Compute the boards a page opens on, on a thread of their own, so the
+/// first read after a start finds them kept.
+fn warm_boards(pools: Option<Arc<ipc::ServePools>>) {
+    std::thread::spawn(move || {
+        let pool = pools.as_ref().map(|pools| &pools.reader);
+        for (path, query) in [
+            ("/api/home", ""),
+            ("/api/missions", "summary=1"),
+            ("/api/features", ""),
+            ("/api/objectives", ""),
+        ] {
+            let status = shared_answer(path, query, Duration::ZERO, pool, None).status;
+            println!("serve: {path} warmed ({status})");
+        }
+    });
 }
 
 /// `GET /api/stream`, its principal resolved against the store itself. Every
@@ -3531,12 +3641,12 @@ fn handle_api_request(
         }
         let accepted =
             answers::accepted_age(header_list(guarded.request(), "Cache-Control").as_deref());
-        let freshness = Freshness::of(accepted);
-        let answer = with_shared_reader(
-            shared,
-            || home::home_answer(freshness),
-            |a| a.status == 500,
-            |err| Arc::new(busy_answer(err)),
+        let answer = shared_answer(
+            path,
+            query,
+            accepted,
+            reader_pool(shared),
+            shared.gateway_bridge.as_ref(),
         );
         let if_none_match = header(guarded.request(), "If-None-Match").map(str::to_string);
         return guarded
@@ -3758,7 +3868,13 @@ fn handle_guarded(guarded: GuardedRequest, shared: &Shared) -> Result<(), String
             )
         };
         let answer = if answers::shared(path) {
-            answers::ANSWERS.get(&answers::key(path, query), accepted, compute)
+            shared_answer(
+                path,
+                query,
+                accepted,
+                reader_pool(shared),
+                shared.gateway_bridge.as_ref(),
+            )
         } else {
             Arc::new(compute())
         };
@@ -7466,15 +7582,15 @@ pub(in crate::serve) fn storage_snapshot_answer(raw_id: &str) -> answers::Answer
     })();
     match read {
         Ok((_, Some(value))) => answers::answer("/api/storage/snapshot/*", Ok(value), BAD_REQUEST),
-        Ok((lookup, None)) => answers::Answer {
-            status: 404,
-            body: json!({
+        Ok((lookup, None)) => answers::Answer::new(
+            404,
+            json!({
                 "error": format!("snapshot not found: {}", lookup.as_str()),
                 "code": "snapshot_not_found",
             })
             .to_string(),
-            etag: None,
-        },
+            None,
+        ),
         Err(error) => answers::answer("/api/storage/snapshot/*", Err(error), BAD_REQUEST),
     }
 }
@@ -10880,6 +10996,7 @@ mod tests {
                     "review",
                     Some(&json!({"daily_usd": 2.5})),
                     None,
+                    &[],
                 )
                 .expect("a daily budget");
             let (agent, session) = started_worker(store, mission);
@@ -18277,7 +18394,7 @@ mod tests {
             .mission_add("D6 serve test", &json!(["/tmp/proj-alpha.git"]), "human")
             .expect("add mission");
         store
-            .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+            .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
             .expect("configure mission");
         let task = store
             .task_assign(mission, "ephemeral", "w_serve", "land d6", "default")
@@ -21139,7 +21256,14 @@ mod tests {
                 "features": mission_reg.display().to_string(),
             });
             store
-                .mission_configure(mission_id, Some("/scenarios"), "review", None, Some(&obj))
+                .mission_configure(
+                    mission_id,
+                    Some("/scenarios"),
+                    "review",
+                    None,
+                    Some(&obj),
+                    &[],
+                )
                 .expect("mission_configure");
 
             let config = super::ipc::PoolConfig {
@@ -21937,14 +22061,14 @@ mod tests {
         // 2. `answers::respond` sends a 500 board Answer through the real
         // tiny_http path and captures its `error` body on the server thread
         // (where the route TLS is unset, so the request URL is used).
-        let answer = super::answers::Answer {
-            status: 500,
-            body: json!({
+        let answer = super::answers::Answer::new(
+            500,
+            json!({
                 "error": "board read failed for session 123e4567-e89b-12d3-a456-426614174000"
             })
             .to_string(),
-            etag: None,
-        };
+            None,
+        );
         let server = tiny_http::Server::http("127.0.0.1:0").expect("bind test server");
         let port = server.server_addr().to_ip().expect("ip").port();
         let server_thread = std::thread::spawn(move || {

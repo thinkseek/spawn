@@ -6,7 +6,6 @@ import {
   formatTaskGrading,
   normalizeMissions,
   taskDifficultyTone,
-  tierRoleForDifficulty,
 } from "../src/missions.ts";
 import { foldIdle, foldIdleSteady, sameFoldMap } from "../src/timeFold.ts";
 import { todayWindow } from "../src/timeWindow.ts";
@@ -68,7 +67,7 @@ test("the missions fold's band width holds while an open bar grows", () => {
   assert.equal(foldIdleSteady(at(T0 + DAY + H), { keep: 1234 }).keep, 1234);
 });
 
-test("formatDifficultyLabel, taskDifficultyTone, and tierRoleForDifficulty cover L1/L2/L3 and null", () => {
+test("formatDifficultyLabel and taskDifficultyTone cover L1/L2/L3 and null", () => {
   assert.equal(formatDifficultyLabel("l1"), "L1");
   assert.equal(formatDifficultyLabel("l2"), "L2");
   assert.equal(formatDifficultyLabel("l3"), "L3");
@@ -78,11 +77,6 @@ test("formatDifficultyLabel, taskDifficultyTone, and tierRoleForDifficulty cover
   assert.equal(taskDifficultyTone("l2"), "info");
   assert.equal(taskDifficultyTone("l3"), "purple");
   assert.equal(taskDifficultyTone(null), "neutral");
-
-  assert.equal(tierRoleForDifficulty("l1"), "mechanical-offload");
-  assert.equal(tierRoleForDifficulty("l2"), "mainline");
-  assert.equal(tierRoleForDifficulty("l3"), "top-decision");
-  assert.equal(tierRoleForDifficulty(null), null);
 });
 
 test("formatTaskGrading hides ungraded and legacy unrouted default l2 rows gracefully", () => {

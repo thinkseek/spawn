@@ -586,6 +586,7 @@ fn configure_objective_mission(store: &PostgresStore) -> i64 {
             "gate",
             None,
             Some(&json!({"backlog": "/tmp/backlog", "resident": "rsi", "workers": 4})),
+            &[],
         )
         .expect("configure");
     m
