@@ -3581,6 +3581,7 @@
         "rsi/backlog/224.json",
         "rsi/backlog/231.json",
         "rsi/scenarios/186.sh",
+        "rsi/scenarios/lib/backup-common.sh",
         "rsi/scenarios/nightly/082.sh",
         "rsi/scenarios/nightly/087.sh",
         "rsi/scenarios/nightly/093.sh",
