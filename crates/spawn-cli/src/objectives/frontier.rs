@@ -8,13 +8,14 @@
 //! backlog under [`FEATURE_BACKLOGS`]; (2) not halted or paused; (3)
 //! nothing in flight on the source; (4) no planner task at main's head yet;
 //! (5) not [`stuck`]; (6) that stall; (7) a gate holding
-//! `check-features.sh`. (5) and (7) alert once; `spawn project plan`
+//! `check-features.sh`. (5) and (7) alert once, cleared ([`clear_resolved`])
+//! when resolved or the mission closes; `spawn project plan`
 //! ([`plan_mission`]) skips (5, 6).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Value, json};
 use spawn_core::feature_coverage::{FeatureRegistry, IntentClause};
@@ -29,6 +30,7 @@ const SNAPSHOT_MAX: usize = 3500;
 const ROOT_INTENT_MAX: usize = 900;
 const STUCK_AFTER: usize = 3;
 const GATE_CHECK: &str = "check-features.sh";
+const ALERT_KIND: &str = "frontier_planner_stuck";
 
 type Answer = Result<Value, String>;
 
@@ -75,6 +77,7 @@ pub(crate) fn plan_due(
             return errors;
         }
     };
+    clear_resolved(store, &missions, &mut log);
     let mut busy_sources = BTreeSet::new();
     for mission in &missions {
         let source = str_of(&mission["sources"][0]).to_string();
@@ -198,20 +201,121 @@ fn plan_stalled(
     }
     let stuck = stuck.then(|| (format!("stuck at {head}"), head.clone()));
     let gate = || gate_missing(at.mission).map(|why| (why, "gate".to_string()));
-    if let Some((why, key)) = stuck.or_else(gate) {
-        let alert = json!({"type": "alert.fired", "kind": "frontier_planner_stuck",
-            "key": format!("frontier_planner:{id}:{key}"), "subject": format!("mission #{id}"),
-            "text": format!("mission {id}: frontier planner: {why}")});
-        return match store.alert_record(&alert).map_err(text) {
-            Err(error) if !error.contains("was already fired") => Err(error),
-            _ => Ok(false),
-        };
+    if let Some((why, tag)) = stuck.or_else(gate) {
+        return fire_alert(store, id, &tag, &why).map(|_| false);
     }
     let brief = snapshot(at, &features, &outcomes(store, id)?);
     let task = dispatch(store, at, &brief, cas)?["task"].clone();
     let repair = if at.gaps.is_empty() { "" } else { " (repair)" };
     println!("integrate: frontier planner{repair}: mission {id}: task {task} at {head}");
     Ok(true)
+}
+
+/// Fire mission `id`'s alert `tag` unless one is open: a cleared key never
+/// fires again, so a recurrence is `<key>:<n>`. Whether it fired.
+fn fire_alert(store: &PostgresStore, id: i64, tag: &str, why: &str) -> Result<bool, String> {
+    let prefix = format!("frontier_planner:{id}:{tag}");
+    let rows = store.alert_rows_of(&[ALERT_KIND]).map_err(text)?;
+    let ours = |row: &&Value| {
+        let rest = str_of(&row["key"]).strip_prefix(&prefix);
+        rest.is_some_and(|n| n.is_empty() || n.starts_with(':'))
+    };
+    let ours: Vec<&Value> = rows.iter().filter(ours).collect();
+    if ours.iter().any(|row| row["state"] == "open") {
+        return Ok(false);
+    }
+    let key = match ours.len() {
+        0 => prefix,
+        prior => format!("{prefix}:{}", prior + 1),
+    };
+    let alert = json!({"type": "alert.fired", "kind": ALERT_KIND, "key": key,
+        "subject": format!("mission #{id}"), "text": format!("mission {id}: frontier planner: {why}")});
+    match store.alert_record(&alert).map_err(text) {
+        Ok(_) => Ok(true),
+        Err(error) if error.contains("was already fired") => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// What a `frontier_planner_stuck` alert is about: the gate, or main's head.
+#[derive(Clone, Copy)]
+enum StuckAlert<'a> {
+    Gate,
+    Head(&'a str),
+}
+
+/// `frontier_planner:<id>:<gate|head>[:<n>]`'s mission and subject.
+fn parse_alert_key(key: &str) -> Option<(i64, StuckAlert<'_>)> {
+    let mut parts = key.strip_prefix("frontier_planner:")?.split(':');
+    let id = parts.next()?.parse().ok()?;
+    let tag = parts.next().filter(|tag| !tag.is_empty())?;
+    let nth = parts.next().is_none_or(|n| n.parse::<u32>().is_ok()) && parts.next().is_none();
+    let kind = match tag {
+        "gate" => StuckAlert::Gate,
+        head => StuckAlert::Head(head),
+    };
+    nth.then_some((id, kind))
+}
+
+/// Guard (1) alone, as [`ready`] reads it.
+fn is_domain_backlog(mission: &Value) -> bool {
+    let backlog = super::mirror_directory(str_of(&mission["objectives"]["backlog"]));
+    backlog.is_ok_and(|b| Path::new(&b).parent() == Some(Path::new(FEATURE_BACKLOGS)))
+}
+
+/// Why mission `id`'s open alert is resolved (`mission` being `None` once
+/// closed), and its evidence; `None` while its cause holds.
+fn clear_reason(
+    id: i64,
+    kind: StuckAlert<'_>,
+    mission: Option<&Value>,
+) -> Option<(&'static str, Value)> {
+    let Some(mission) = mission else {
+        return Some(("mission closed", json!({"mission": id})));
+    };
+    if !is_domain_backlog(mission) {
+        return Some(("not a domain backlog", json!({})));
+    }
+    let StuckAlert::Head(alert_head) = kind else {
+        let (held, gate) = (gate_missing(mission).is_none(), &mission["gate"]);
+        return held.then_some(("gate check present", json!({"gate": gate})));
+    };
+    let source = str_of(&mission["sources"][0]);
+    let cur = crate::dispatch::digest::read_local_main(source).unwrap_or_default();
+    if cur.as_deref().is_some_and(|head| head != alert_head) {
+        return Some(("main moved", json!({"head": cur})));
+    }
+    if stuck(mission) {
+        return None;
+    }
+    let mut seen = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
+    seen.remove(&format!("{source}:{id}:{alert_head}"));
+    Some(("no longer stuck", json!({})))
+}
+
+/// Clear each open alert whose cause is gone, before any mission is planned.
+fn clear_resolved(store: &PostgresStore, missions: &[Value], log: &mut impl FnMut(String)) {
+    let rows = match store.open_alert_rows_of(&[ALERT_KIND]) {
+        Ok(rows) => rows,
+        Err(error) => return log(format!("open alerts: {error}")),
+    };
+    let mission = |id: i64| missions.iter().find(|mission| mission["id"] == id);
+    for row in &rows {
+        let (key, subject) = (str_of(&row["key"]), str_of(&row["subject"]));
+        let resolved =
+            parse_alert_key(key).and_then(|(id, kind)| clear_reason(id, kind, mission(id)));
+        let Some((reason, mut evidence)) = resolved else {
+            continue;
+        };
+        evidence["reason"] = json!(reason);
+        let record = json!({"type": "alert.cleared", "key": key, "kind": ALERT_KIND,
+            "subject": subject, "evidence": evidence});
+        match store.alert_record(&record) {
+            Ok(_) => println!("integrate: frontier planner: cleared {key} ({reason})"),
+            Err(error) if error.to_string().contains("is not open") => {}
+            Err(error) => log(format!("clear {key}: {error}")),
+        }
+    }
 }
 
 /// Guard (6)'s open work: an objective the dispatcher can assign, its check
@@ -481,7 +585,8 @@ mod tests {
     use spawn_postgres::testing::TestSchema;
 
     use super::{
-        Planned, REGISTRY, dispatch, plan_due, plan_mission, plan_stalled, ready, snapshot, stuck,
+        ALERT_KIND, Planned, REGISTRY, dispatch, fire_alert, plan_due, plan_mission, plan_stalled,
+        ready, snapshot, stuck,
     };
     use crate::sources::test_git;
 
@@ -637,6 +742,119 @@ mod tests {
         fn alerts(&self) -> i64 {
             self.count("select count(*) from spawn_alerts where kind = 'frontier_planner_stuck'")
         }
+
+        /// One `plan_due` pass: the errors it logged.
+        fn due(&self) -> Vec<String> {
+            plan_due(
+                &self.store,
+                Some(&self.cas),
+                crate::serve::feature_map::read_map,
+            )
+        }
+
+        /// Each frontier alert's key and state, the reason it was cleared.
+        fn alert_states(&self) -> Vec<(String, String, Value)> {
+            let rows = self.store.alert_rows_of(&[ALERT_KIND]).expect("alerts");
+            rows.iter()
+                .map(|row| {
+                    let key = row["key"].as_str().unwrap_or_default().to_string();
+                    let state = row["state"].as_str().unwrap_or_default().to_string();
+                    (key, state, row["cleared_evidence"]["reason"].clone())
+                })
+                .collect()
+        }
+
+        /// Break (`false`) or restore the gate's `check-features.sh`.
+        fn gate_check(&self, held: bool) {
+            let check = self.gate.join("check-features.sh");
+            if held {
+                std::fs::write(check, "#!/bin/sh\n").expect("check");
+            } else {
+                std::fs::remove_file(check).expect("no check");
+            }
+        }
+    }
+
+    /// An open gate alert clears once the gate holds `check-features.sh`,
+    /// even while the mission is paused, which still dispatches nothing.
+    #[test]
+    fn a_gate_alert_clears_once_the_check_is_back_even_paused() {
+        let fix = Fixture::new("frontier_clear_gate", &[]);
+        let key = format!("frontier_planner:{}:gate", fix.mission);
+        fix.gate_check(false);
+        assert!(fix.due().is_empty());
+        assert_eq!(
+            fix.alert_states(),
+            [(key.clone(), "open".into(), Value::Null)]
+        );
+        fix.store
+            .mission_pause(fix.mission, Some("owner"))
+            .expect("pause");
+        fix.gate_check(true);
+        assert!(fix.due().is_empty());
+        let cleared = (key, "cleared".into(), json!("gate check present"));
+        assert_eq!(fix.alert_states(), [cleared]);
+        assert!(fix.tasks().is_empty());
+    }
+
+    /// A gate broken again after its alert cleared fires a second alert,
+    /// `<key>:2`, which clears in turn once the check is back.
+    #[test]
+    fn a_gate_broken_again_fires_a_second_alert_that_clears() {
+        let fix = Fixture::new("frontier_refire_gate", &[]);
+        let key = format!("frontier_planner:{}:gate", fix.mission);
+        for round in [key.clone(), format!("{key}:2")] {
+            fix.gate_check(false);
+            assert!(fix.due().is_empty());
+            let states = fix.alert_states();
+            assert_eq!(
+                states.last().map(|s| (&s.0, s.1.as_str())),
+                Some((&round, "open"))
+            );
+            fix.store.mission_pause(fix.mission, None).expect("pause");
+            fix.gate_check(true);
+            assert!(fix.due().is_empty());
+            assert!(fix.alert_states().iter().all(|s| s.1 == "cleared"));
+            fix.store.mission_resume(fix.mission).expect("resume");
+        }
+        assert_eq!(fix.alerts(), 2);
+    }
+
+    /// A dropped mission's open alert clears, its cause gone with it.
+    #[test]
+    fn a_dropped_missions_alert_clears() {
+        let fix = Fixture::new("frontier_clear_closed", &[]);
+        fix.gate_check(false);
+        assert!(fix.due().is_empty());
+        fix.store
+            .mission_close(fix.mission, "dropped", "gone")
+            .expect("drop");
+        assert!(fix.due().is_empty());
+        let key = format!("frontier_planner:{}:gate", fix.mission);
+        let cleared = (key, "cleared".into(), json!("mission closed"));
+        assert_eq!(fix.alert_states(), [cleared]);
+    }
+
+    /// An alert stuck at main's head clears once main moves on.
+    #[test]
+    fn a_stuck_alert_clears_once_main_moves() {
+        let fix = Fixture::new("frontier_clear_head", &[]);
+        let bare = fix.dir.join("source.git").display().to_string();
+        let seed = fix.dir.join("seed").display().to_string();
+        let head = test_git(&["-C", &bare, "rev-parse", "main"]).expect("head");
+        let head = head.trim();
+        let fire = || fire_alert(&fix.store, fix.mission, head, "stuck");
+        assert_eq!(fire(), Ok(true));
+        assert_eq!(fire(), Ok(false), "open already");
+        fix.store.mission_pause(fix.mission, None).expect("pause");
+        std::fs::write(fix.dir.join("seed/src/d.rs"), "pub fn d() {}\n").expect("file");
+        test_git(&["-C", &seed, "add", "-A"]).expect("add");
+        test_git(&["-C", &seed, "commit", "-q", "-m", "v2"]).expect("commit");
+        test_git(&["-C", &seed, "push", "-q", &bare, "main"]).expect("push");
+        assert!(fix.due().is_empty());
+        let key = format!("frontier_planner:{}:{head}", fix.mission);
+        let cleared = (key, "cleared".into(), json!("main moved"));
+        assert_eq!(fix.alert_states(), [cleared]);
     }
 
     /// A stalled domain (no open objective, an undefined and an unproven
