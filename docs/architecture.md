@@ -236,6 +236,8 @@ spawn fleet
 | `SPAWN_GATE_HOST_FAULT_BACKOFF_SECS` | `300` | 连续第一次主机故障后，任务等多久再判；每多一次连续主机故障加倍，至多一小时 |
 | `SPAWN_ALERT_TASK_REVISE_STALL_SECS` | `3600` | 任务进入 `revise` 后超过这么多秒仍没有新的 `task.delivered`（工人未交回返工），告警步骤发 `task_revise_stalled`；每个 revise 片段按进入时间键控、只发一次，重新进入按新时间键控，再次交付或任务被暂停/关闭时清除；重启后从控制事件流重建进入时间。`0` 关闭。看门狗 1204 实测 8 个任务 296,034 s 中 53.4%（158,105 s）是“非接受判定→下一次交付”的交接停滞，中位 23,692 s |
 | `SPAWN_ALERT_TASK_GATE_WAIT_STALL_SECS` | `7800` | 仅对配置了门禁目录的 mission（`mission_missions.gate` 非空，由 `mission_configure(..., Some(gate), "gate", ...)` 写入；`mission_add` 留下 gate NULL、accept 默认 `review`，不看本种）：任务进入 `reported` 后超过这么多秒仍没有任何门禁判定（无 `task.gated`，即门禁未开始或未移出 reported），发 `task_gate_wait_stalled`。默认 7800 s = 130 分钟，高于集成器 `SPAWN_GATE_WALL_CLOCK_MINUTES`（默认 120 分钟）的门禁墙钟加余量，门禁仍在自身预算内时不误报；连续 `host_fault` 记录不改变状态、不重置该片段计时（任务 19 的 279 次主机故障循环正是此形，该循环另由静默重复上限转为 `aborted`）；重启后同样重建进入时间。`0` 关闭。实测 gate_wait 占 108,108 s（36.5%），而门禁自身工作仅 353 s/157 次 |
+| `SPAWN_ALERT_LOAD_HIGH_PERMILLE` | `900` | 巡回主机（loop 所在主机）的 15 分钟负载超过核数的千分之几时，告警步骤发 `load_high`（`1000` 即每个核都忙）；取 `0` 则不读负载
+| `SPAWN_ALERT_LOAD_OK_PERMILLE` | `750` | 15 分钟负载降到核数的千分之几以下时，`load_high` 清除；与触发值留出余量，避免在阈值附近反复触发
 | `SPAWN_SOURCE_HOLD_SECS` | `10800` | `spawn mission hold` 的上限（整秒，1 到 86400；其他值拒绝并报出变量名，不换成默认值）：暂停记录的 `expires_ms` 是它自己的时间加这么多，之后集成器记 `source.hold_expired` 结束它。3 小时长于最慢的所有者门禁（80 分钟）加一次部署，也长于门禁默认的墙钟（120 分钟） |
 
 ## 8. 验证

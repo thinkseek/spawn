@@ -44,6 +44,10 @@ pub(crate) struct Settings {
     /// MemAvailable under this, and the margin it clears at.
     pub(crate) memory_low_mb: u64,
     pub(crate) memory_ok_mb: u64,
+    /// The 15-minute load at or over this share of the host's cores, in
+    /// per-mille (`load_high`; 0 reads no load), and the share it clears under.
+    pub(crate) load_high_permille: u64,
+    pub(crate) load_ok_permille: u64,
     /// The filesystem watched, over this, and the margin it clears under.
     pub(crate) tmpfs_path: PathBuf,
     pub(crate) tmpfs_high_mb: u64,
@@ -200,6 +204,8 @@ impl Settings {
             ),
             memory_low_mb: number("SPAWN_ALERT_MEMORY_LOW_MB", 4096, &mut warnings),
             memory_ok_mb: number("SPAWN_ALERT_MEMORY_OK_MB", 8192, &mut warnings),
+            load_high_permille: number("SPAWN_ALERT_LOAD_HIGH_PERMILLE", 900, &mut warnings),
+            load_ok_permille: number("SPAWN_ALERT_LOAD_OK_PERMILLE", 750, &mut warnings),
             tmpfs_path: env_value("SPAWN_ALERT_TMPFS_PATH")
                 .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from),
             tmpfs_high_mb: number("SPAWN_ALERT_TMPFS_HIGH_MB", 8000, &mut warnings),

@@ -1,4 +1,5 @@
-//! The host's readings: MemAvailable (`memory_low`), the tmpfs's used space
+//! The host's readings: MemAvailable (`memory_low`), the 15-minute load
+//! (`load_high`), the tmpfs's used space
 //! (`tmpfs_high`) and the workspace root's free space (`disk_low`), each
 //! crossing in and out past a margin.
 
@@ -88,6 +89,80 @@ fn available_mb() -> Result<u64, String> {
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| format!("/proc/meminfo: cannot read {line:?}"))?;
     Ok(kb / 1024)
+}
+
+/// The host's 15-minute load as a share of one of its cores, in per-mille:
+/// 1000 is every core busy. `/proc/loadavg`'s third number, over the cores
+/// the host has, so the same thresholds read alike on a laptop and on a
+/// 32-core server. The 15-minute load, not the 1-minute one: a build fills
+/// the cores for minutes and is no alert, where the 2026-12-10 host sat at
+/// 96% for 23 hours behind eight orphaned test engines.
+fn load_permille() -> Result<u64, String> {
+    let text = std::fs::read_to_string("/proc/loadavg")
+        .map_err(|error| format!("/proc/loadavg: {error}"))?;
+    let load_milli: u64 = text
+        .split_whitespace()
+        .nth(2)
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| format!("/proc/loadavg: cannot read {text:?}"))?;
+    let cores = u64::try_from(
+        std::thread::available_parallelism()
+            .map_err(|error| format!("the host's cores: {error}"))?
+            .get(),
+    )
+    .unwrap_or(1);
+    Ok(load_milli / cores.max(1))
+}
+
+impl Monitor {
+    /// `load_high`: the host's 15-minute load over
+    /// `SPAWN_ALERT_LOAD_HIGH_PERMILLE` of its cores (0: not read); clears
+    /// under `SPAWN_ALERT_LOAD_OK_PERMILLE`.
+    pub(super) fn read_load(&mut self, now: i64, out: &mut Vec<Event>, lines: &mut Vec<String>) {
+        if self.settings.load_high_permille == 0 {
+            return;
+        }
+        match load_permille() {
+            Ok(measured) => self.load_reading(measured, now, out),
+            Err(error) => lines.push(format!("alerts: {error}")),
+        }
+    }
+
+    /// What one reading of the load does, as [`Self::read_memory`] does for
+    /// the memory: the crossing in over the high share, the crossing out
+    /// under the ok share, nothing between them.
+    pub(super) fn load_reading(&mut self, measured: u64, now: i64, out: &mut Vec<Event>) {
+        let open = self.open_keys("load_high", "host");
+        let (high, ok) = (
+            self.settings.load_high_permille,
+            self.settings.load_ok_permille,
+        );
+        match crossing(!open.is_empty(), measured, high, ok, false) {
+            Crossing::Fire => out.push(Event::Fire {
+                key: format!("load_high:{now}"),
+                kind: "load_high",
+                subject: "host".to_string(),
+                evidence: json!({
+                    "measured_permille": measured, "threshold_permille": high, "reading_ms": now,
+                }),
+                text: format!(
+                    "the 15-minute load is at {measured} per-mille of the host's cores, over {high}"
+                ),
+                notice: false,
+            }),
+            Crossing::Clear => {
+                for key in open {
+                    out.push(Event::Clear {
+                        key,
+                        evidence: json!({
+                            "measured_permille": measured, "threshold_permille": ok, "reading_ms": now,
+                        }),
+                    });
+                }
+            }
+            Crossing::Nothing => {}
+        }
+    }
 }
 
 /// The used MiB of the filesystem that holds `path`, as `df -Pk` reports it.

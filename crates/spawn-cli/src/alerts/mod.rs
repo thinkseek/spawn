@@ -245,6 +245,14 @@
 //!   under `SPAWN_ALERT_MEMORY_LOW_MB` (default 4096); clears at or above
 //!   `SPAWN_ALERT_MEMORY_OK_MB` (default 8192), the margin that keeps a host
 //!   hovering at the threshold from flapping.
+//! - `load_high`, `host`, key `load_high:<reading ms>`: the 15-minute load
+//!   of the host the loop runs on, as a share of its cores (per-mille of
+//!   one core) over `SPAWN_ALERT_LOAD_HIGH_PERMILLE` (default 900);
+//!   clears under `SPAWN_ALERT_LOAD_OK_PERMILLE` (default 750). The
+//!   15-minute load: a build fills the cores for minutes and is no alert.
+//!   On 2026-12-10 this host sat at 96% for 23 hours behind eight orphaned
+//!   test engines and nothing said so. It is this host alone: another
+//!   node's load rides on its heartbeats and raises nothing.
 //! - `tmpfs_high`, `host`, key `tmpfs_high:<reading ms>`: the used space of
 //!   the filesystem holding `SPAWN_ALERT_TMPFS_PATH` (default `/tmp`) over
 //!   `SPAWN_ALERT_TMPFS_HIGH_MB` (default 8000); clears under

@@ -1765,7 +1765,12 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
   while the local JSONL spool keeps capturing with the least-privilege
   roles and when PostgreSQL is unavailable), `memory_low`
   (MemAvailable under `SPAWN_ALERT_MEMORY_LOW_MB`, default 4096; clears at
-  `SPAWN_ALERT_MEMORY_OK_MB`, default 8192), `tmpfs_high` (the used space of
+  `SPAWN_ALERT_MEMORY_OK_MB`, default 8192), `load_high` (the 15-minute
+  load of the host the loop runs on, as a share of its cores, over
+  `SPAWN_ALERT_LOAD_HIGH_PERMILLE`, default 900; clears under
+  `SPAWN_ALERT_LOAD_OK_PERMILLE`, default 750; the ops patrol wakes its
+  resident on the alert, and its snapshot names the processes that hold a
+  core), `tmpfs_high` (the used space of
   the filesystem holding `SPAWN_ALERT_TMPFS_PATH`, default `/tmp`, over
   `SPAWN_ALERT_TMPFS_HIGH_MB`, default 8000; clears under
   `SPAWN_ALERT_TMPFS_OK_MB`, default 6000; only a tmpfs is read, objective

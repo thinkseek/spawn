@@ -59,7 +59,7 @@ pub(in crate::serve) const HOLD_SOON_MS: i64 = 30 * 60_000;
 /// once per mission run at the fixed threshold 5. Neither names a command
 /// that clears itself; only an owner (fix the red main / move it green, or
 /// investigate the host fault) ends the stall.
-pub(in crate::serve) const CRITICAL_ALERT_KINDS: [&str; 17] = [
+pub(in crate::serve) const CRITICAL_ALERT_KINDS: [&str; 18] = [
     "owner_request_waiting",
     "deploy_failed",
     "integrator_down",
@@ -87,6 +87,10 @@ pub(in crate::serve) const CRITICAL_ALERT_KINDS: [&str; 17] = [
     // fixed threshold (default 5): the uncounted main_red path that hid the
     // 19-verdict / 69.5 h stall. One alert per mission run.
     "host_fault_streak",
+    // The loop host's 15-minute load over its share of the cores: on
+    // 2026-12-10 it sat at 96% for 23 hours and nothing on Home said so.
+    // The ops resident is woken on the alert; this is the owner's own view.
+    "load_high",
 ];
 
 /// Low-signal alert kinds kept to the alerts log, never on Home.
@@ -105,7 +109,7 @@ pub(in crate::serve) const NOISY_ALERT_KINDS: [&str; 7] = [
 /// side of `web/test/homeAlerts.test.ts`'s drift contract: a kind added to
 /// the alert step must be placed here (always-action, noisy, or
 /// command-gated in [`alerts`]) and titled in `web/src/home.ts`.
-pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 46] = [
+pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 47] = [
     "admission_wait",
     "agent_stuck",
     "archive_failed",
@@ -126,6 +130,7 @@ pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 46] = [
     "host_fault_streak",
     "integrator_down",
     "judge_down",
+    "load_high",
     "memory_low",
     "message_not_taken",
     "mission_halted",

@@ -1136,6 +1136,8 @@ mod r4_edge_tests {
             bundle_max_age_ms: 93_600_000,
             memory_low_mb: 4096,
             memory_ok_mb: 8192,
+            load_high_permille: 900,
+            load_ok_permille: 750,
             tmpfs_path: PathBuf::from("/tmp"),
             tmpfs_high_mb: 8000,
             tmpfs_ok_mb: 6000,

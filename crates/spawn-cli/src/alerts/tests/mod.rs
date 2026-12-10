@@ -24,6 +24,8 @@ fn settings() -> Settings {
         bundle_max_age_ms: 93_600_000,
         memory_low_mb: 4096,
         memory_ok_mb: 8192,
+        load_high_permille: 900,
+        load_ok_permille: 750,
         tmpfs_path: PathBuf::from("/tmp"),
         tmpfs_high_mb: 8000,
         tmpfs_ok_mb: 6000,
@@ -2717,6 +2719,60 @@ fn tmpfs_high_reads_a_tmpfs_alone_and_clears_on_a_path_that_is_not_one() {
     assert_ne!(super::fs_type(Path::new("/proc")), Ok(super::TMPFS_MAGIC));
     let missing = super::fs_type(Path::new("/no/such/path/215"));
     assert!(missing.is_err_and(|error| error.contains("statfs /no/such/path/215")));
+}
+
+/// The 15-minute load over its share of the host's cores fires one
+/// `load_high` with its evidence and text; a higher reading fires no
+/// second; one between the share and the margin holds it; one under the
+/// margin clears it, that reading its evidence; a threshold of 0 reads
+/// nothing.
+#[test]
+fn load_over_its_share_of_the_cores_alerts_once_and_clears_at_its_margin() {
+    let mut monitor = Monitor::with(settings());
+    let step = |monitor: &mut Monitor, now: i64, measured: u64| {
+        let mut out = Vec::new();
+        monitor.load_reading(measured, now, &mut out);
+        let events = decided(monitor, out);
+        commit(monitor, &events);
+        events
+    };
+    assert_eq!(step(&mut monitor, 1, 899), [], "under the share: nothing");
+    let fired = step(&mut monitor, 2, 1_170);
+    assert_eq!(
+        fired,
+        [Event::Fire {
+            key: "load_high:2".to_string(),
+            kind: "load_high",
+            subject: "host".to_string(),
+            evidence: json!({
+                "measured_permille": 1_170, "threshold_permille": 900, "reading_ms": 2,
+            }),
+            text: "the 15-minute load is at 1170 per-mille of the host's cores, over 900"
+                .to_string(),
+            notice: false,
+        }]
+    );
+    assert_eq!(step(&mut monitor, 3, 1_500), [], "no second while open");
+    assert_eq!(step(&mut monitor, 4, 800), [], "held between the two");
+    assert_eq!(
+        step(&mut monitor, 5, 749),
+        [Event::Clear {
+            key: "load_high:2".to_string(),
+            evidence: json!({
+                "measured_permille": 749, "threshold_permille": 750, "reading_ms": 5,
+            }),
+        }]
+    );
+    assert_eq!(step(&mut monitor, 6, 500), [], "cleared stays cleared");
+
+    // A threshold of 0 reads nothing.
+    let mut off = Monitor::with(Settings {
+        load_high_permille: 0,
+        ..settings()
+    });
+    let (mut out, mut lines) = (Vec::new(), Vec::new());
+    off.read_load(7, &mut out, &mut lines);
+    assert_eq!((out.len(), lines.len()), (0, 0));
 }
 
 /// Objective 204: free disk under its threshold fires one `disk_low`

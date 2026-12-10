@@ -94,6 +94,7 @@ export function haltWords(
 const ALERT_TITLES: Record<string, string> = {
   agent_stuck: "An agent looks stuck",
   judge_down: "The model judge answers no call",
+  load_high: "This host is overloaded",
   integrator_down: "The integrator is down",
   controller_behind: "A landing waits for its deploy",
   deploy_failed: "A deploy failed",
@@ -126,6 +127,7 @@ const ALERT_TITLES: Record<string, string> = {
 
 const ALERT_TITLES_ZH: Record<string, string> = {
   agent_stuck: "Agent 疑似卡住",
+  load_high: "本机负载过高",
   judge_down: "模型评审无响应",
   integrator_down: "集成器离线",
   controller_behind: "合入等待部署同步",

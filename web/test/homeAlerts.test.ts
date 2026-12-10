@@ -195,7 +195,7 @@ test("the Rust placement universe covers every kind the alert steps raise", () =
 });
 
 test("the Home placement lists are a disjoint partition of the universe", () => {
-  assert.equal(CRITICAL_KINDS.length, 17);
+  assert.equal(CRITICAL_KINDS.length, 18);
   assert.equal(NOISY_KINDS.length, 7);
   const all = new Set(ALL_KINDS);
   for (const kind of CRITICAL_KINDS) {
@@ -208,7 +208,7 @@ test("the Home placement lists are a disjoint partition of the universe", () => 
   }
   // Every remaining universe kind is command-gated in the Rust filter.
   const placed = new Set([...CRITICAL_KINDS, ...NOISY_KINDS]);
-  assert.equal(ALL_KINDS.length, 46);
+  assert.equal(ALL_KINDS.length, 47);
   assert.equal(ALL_KINDS.filter((kind) => !placed.has(kind)).length, 22);
 });
 

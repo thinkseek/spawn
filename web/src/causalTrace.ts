@@ -235,6 +235,7 @@ const GATE_VERDICT_ALERT_KINDS = new Set([
 ]);
 const TRANSIENT_ALERT_KINDS = new Set([
   "disk_low",
+  "load_high",
   "memory_low",
   "tmpfs_high",
   "database_size",

@@ -526,7 +526,7 @@ test("actionDestination routes session-named alerts to the agent and infra kinds
     en: "Open agent",
   });
 
-  for (const kind of ["node_lost", "disk_low", "memory_low", "tmpfs_high"]) {
+  for (const kind of ["node_lost", "disk_low", "load_high", "memory_low", "tmpfs_high"]) {
     const item = actionItem({
       subject: { kind: "alert", alert_key: `${kind}:1`, alert_kind: kind, subject: kind, text: "" },
     });

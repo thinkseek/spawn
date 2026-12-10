@@ -14,11 +14,10 @@ ops_session = env("OPS_SESSION") or env("SPAWN_OPS_SESSION") or "session_residen
 state_dir = env("STATE_DIR") or env("SPAWN_OPS_STATE_DIR") or os.path.expanduser("~/.local/state/spawn")
 cooldown = int(env("ANOMALY_COOLDOWN_SECS") or env("SPAWN_OPS_ANOMALY_COOLDOWN_SECS") or "1200")
 periodic = int(env("PERIODIC_INTERVAL_SECS") or env("SPAWN_OPS_PERIODIC_INTERVAL_SECS") or "1800")
-# The host is overloaded while its 5-minute load reaches this share of its
-# cores (a build's minute of full cores is not an anomaly; 5 minutes of it
-# is the resident's to look at). A process that has held a core (90% of a
-# CPU, over a life of half an hour or more) is listed as doing so.
-busy = float(env("LOAD_BUSY") or env("SPAWN_OPS_LOAD_BUSY") or "0.9")
+# A process that has held a core (90% of a CPU, over a life of half an hour
+# or more) is listed as doing so. Whether the host is overloaded is the
+# loop's `load_high` alert's to say: that alert, open, is what wakes the
+# resident, as any open alert does.
 RUNAWAY_PCT, RUNAWAY_SECS = 90, 1800
 SQL = (
     "select j.job_id, j.kind, j.state, j.attempts, j.lease_epoch, coalesce(n.name, left(j.node_id, 12), '-'),"
@@ -40,10 +39,10 @@ def run(cmd, timeout=15, err_stderr=True):
 def host_load(proc):
     # This host's load against its cores, and the processes that hold a core
     # (at or over RUNAWAY_PCT of a CPU over a life of RUNAWAY_SECS or more):
-    # what the ops resident needs to find what overloads the host. The
-    # 2026-12-10 patrol saw none of a host at 96% for 23 hours: eight
-    # orphaned test engines each held a core, and a snapshot of services,
-    # disk and alerts could not say so. `proc` is this host's /proc; a host
+    # what the ops resident needs to find what overloads the host: on
+    # 2026-12-10 eight orphaned test engines each held a core of this host
+    # for 23 hours, and a snapshot of services, disk and alerts could not
+    # say which they were. `proc` is this host's /proc; a host
     # without one reads no load (and a test gives a made-up one).
     try:
         with open(f"{proc}/loadavg") as fh: load = [float(v) for v in fh.read().split()[:3]]
@@ -75,7 +74,7 @@ def host_load(proc):
         flags = ",".join(f for f, on in (("orphan", int(fields[1]) == 1), ("cwd-deleted", gone)) if on)
         suspects.append((pct, alive, int(pid), int(fields[1]), flags, comm))
     suspects.sort(reverse=True)
-    return {"load": load, "cores": cores, "busy": load[1] >= busy * cores, "mem": mem, "suspects": suspects[:8]}
+    return {"load": load, "cores": cores, "mem": mem, "suspects": suspects[:8]}
 
 def duration(secs):
     mins = int(secs) // 60
@@ -126,21 +125,18 @@ elif rc != 0:
     alert_lines.append(f"spawn alerts {al_err}" if rc is None else f"spawn alerts rc={rc}" + (f": {al_err}" if al_err else ""))
 
 load = host_load(env("PROC_ROOT") or "/proc")
-overloaded, holding = bool(load and load["busy"]), (load["suspects"] if load else [])
+holding = load["suspects"] if load else []
 if load is None: load_text = "load not read (no /proc on this host)"
 else:
     l1, l5, l15 = load["load"]
     mem = load["mem"]
     load_text = "\n".join([
-        f"load1 {l1:.2f}  load5 {l5:.2f}  load15 {l15:.2f}  on {load['cores']} cores "
-        f"(overloaded while load5 is at or over {busy * load['cores']:.1f}): "
-        + ("OVERLOADED" if load["busy"] else "normal"),
+        f"load1 {l1:.2f}  load5 {l5:.2f}  load15 {l15:.2f}  on {load['cores']} cores",
         f"memory available {mem.get('MemAvailable', 0):.1f} GiB; swap used "
         f"{mem.get('SwapTotal', 0) - mem.get('SwapFree', 0):.1f} of {mem.get('SwapTotal', 0):.1f} GiB",
         f"processes holding a core (at or over {RUNAWAY_PCT}% CPU for at least {duration(RUNAWAY_SECS)}):",
     ] + ([f"{pct:.0f}%  for {duration(alive)}  pid {pid}  parent {ppid}  {flags or '-'}  {comm}"
           for pct, alive, pid, ppid, flags, comm in holding] or ["(no process holds a core)"]))
-runaways = ", ".join(f"{comm} at {pct:.0f}% for {duration(alive)} ({flags})" for pct, alive, pid, ppid, flags, comm in holding)
 
 snap_path = os.path.join(state_dir, "ops-health-snapshot.txt")
 atomic_write(snap_path, "\n\n".join([
@@ -161,7 +157,7 @@ ops_row = next((r for r in rows if isinstance(r, dict) and r.get("session_id") =
 if not ops_row or not ops_row.get("live") or ops_row.get("state") == "WORKING": sys.exit(0)
 
 keys = sorted(set(open_keys))
-fp, state_path = json.dumps([keys, overloaded]), os.path.join(state_dir, "ops-patrol.state.json")
+fp, state_path = json.dumps(keys), os.path.join(state_dir, "ops-patrol.state.json")
 last_wake, last_fp = 0, ""
 if os.path.isfile(state_path):
     try:
@@ -171,17 +167,16 @@ if os.path.isfile(state_path):
             last_fp = str(prev.get("last_fp") or prev.get("last_fingerprint") or "")
     except (OSError, ValueError, TypeError): last_wake, last_fp = 0, ""
 if self_not_taken and now_s - last_wake < periodic: sys.exit(0)
-if (keys or overloaded) and (fp != last_fp or now_s - last_wake >= cooldown): reason = "anomaly"
+if keys and (fp != last_fp or now_s - last_wake >= cooldown): reason = "anomaly"
 elif now_s - last_wake >= periodic: reason = "periodic"
 else: sys.exit(0)
 preview = ", ".join(keys[:3]) + (f" (+{len(keys) - 3} more)" if len(keys) > 3 else "") if keys else "none"
 wake_text = f"[ops-patrol] trigger={reason} open_alerts={len(keys)} ({preview})."
-if overloaded:
-    wake_text += (f" This host is OVERLOADED: load5 {load['load'][1]:.2f} on {load['cores']} cores."
-                  + (f" Holding a core: {runaways}." if runaways else " No one process holds a core.")
-                  + " Find what overloads it and stop what is runaway (its work is over: its parent is gone,"
-                    " its directory deleted, its task cancelled); a build or a task still at work is not.")
-wake_text += f" Host load is the first section of the snapshot: {snap_path}"
+if any(key.startswith("load_high:") for key in keys):
+    wake_text += (" The host is overloaded: stop what is runaway (its work is over: its parent is gone,"
+                  " its directory deleted, its task cancelled); a build or a task still at work is not.")
+wake_text += f" Snapshot: {snap_path}"
+
 rc, _, sub_err = run([spawn_bin, "submit", "--agent", ops_agent, "--session", ops_session, "--principal", "spawn-ops-patrol", "--key", f"ops-patrol-{now_s}", "--action", json.dumps({"type": "input", "text": wake_text})])
 if rc != 0: print(f"ops-patrol: submit failed (rc={rc}): {sub_err}", file=sys.stderr); sys.exit(1)
 atomic_write(state_path, json.dumps({"last_wake": now_s, "last_fp": fp, "last_reason": reason}, indent=2, sort_keys=True) + "\n")
