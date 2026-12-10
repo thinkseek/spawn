@@ -121,7 +121,7 @@ pub(crate) use facts::{
 #[cfg(test)]
 pub(crate) use failure::SandboxTree;
 pub(crate) use failure::{GateFailure, Verdict};
-pub(crate) use names::{is_check_name, scenario_names};
+pub(crate) use names::{is_check_name, missing_script, scenario_names};
 pub(crate) use room::Room;
 pub(crate) use shortfall::{RoomFailure, Shortfall, spoken_ms};
 pub(crate) use unit::{ABANDONED, UnitRun, stop_unit, units_available};

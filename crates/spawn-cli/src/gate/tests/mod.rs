@@ -31,6 +31,7 @@ mod load;
 mod no_room;
 mod room;
 mod runner;
+mod scripts;
 mod verdicts;
 
 /// A stand-in gate: `body` runs as the gate script, with the usual
