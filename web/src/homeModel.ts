@@ -1423,6 +1423,7 @@ export function actionDestination(item: HomeActionItem): ActionDestination | nul
         kind.startsWith("node_") ||
         kind.startsWith("disk_") ||
         kind.startsWith("memory_") ||
+        kind.startsWith("load_") ||
         kind.startsWith("tmpfs_")
       ) {
         return { kind: "hash", href: "#/hardware", zh: "查看硬件", en: "Open hardware" };

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Tests of scripts/ops-patrol.sh's host load reading: the snapshot says
-# whether the host is overloaded and which processes hold a core, and an
-# overloaded host wakes the ops resident with both, once per change. The
-# patrol runs as it does under its timer, against fake spawn and systemctl
-# binaries and a made-up /proc (the patrol's PROC_ROOT), in a temporary
-# directory; nothing on the host is read or changed.
+# Tests of scripts/ops-patrol.sh's host load reading: the snapshot names
+# the processes that hold a core of this host, and an open `load_high`
+# alert (the loop's, the one that says the host is overloaded) wakes the
+# ops resident to deal with them, once per change. The patrol runs as it
+# does under its timer, against fake spawn and systemctl binaries and a
+# made-up /proc (the patrol's PROC_ROOT), in a temporary directory; nothing
+# on the host is read or changed.
 #
 #   bash scripts/test-ops-patrol.sh
 
@@ -81,54 +82,54 @@ patrol_run() {
     STATE_DIR="$state" ALERTS="$alerts" PROC_ROOT="$proc" "${@:4}" bash "$patrol"
 }
 
-# The 2026-12-10 host: eight orphaned test engines, each a core for 23 hours.
+# The 2026-12-10 host: eight orphaned test engines, each a core for 23
+# hours, and the loop's alert on it.
 state=$root/state-overloaded
 snapshot_of "$state"
+echo '[{"state":"open","kind":"load_high","subject":"host","key":"load_high:1700000000000","text":"the 15-minute load is at 1170 per-mille of the host'"'"'s cores, over 900"}]' >"$root/load-high.json"
 fake_proc "$root/proc-overloaded" 1.15 3987169:1:82800:97:bash 3983057:1:84600:96:bash 42:9:400:99:rustc
-patrol_run "$state" "$root/proc-overloaded"
-check "the snapshot says the host is overloaded, against its cores" \
-  grep -q "load5 .* on $cores cores .*OVERLOADED" "$snapshot"
+patrol_run "$state" "$root/proc-overloaded" "$root/load-high.json"
+check "the snapshot gives the load against the host's cores" \
+  grep -q "load5 .* on $cores cores" "$snapshot"
 check "the snapshot names a process that has held a core for hours, with its flags" \
   grep -q "97%  for 23h00m  pid 3987169  parent 1  orphan,cwd-deleted  bash" "$snapshot"
 check_not "a short-lived full core (a build) is not listed" grep -q rustc "$snapshot"
 check "the snapshot gives memory and swap" \
   grep -q "memory available 11.4 GiB; swap used 1.9 of 17.2 GiB" "$snapshot"
-check "an overloaded host with no open alert wakes the ops resident" \
+check "the alert wakes the ops resident" \
   grep -q '^submit --agent agent_resident_ops --session session_resident_ops .*--key ops-patrol-' "$root/log"
-check "the wake says what is overloaded and by what" \
-  grep -q 'trigger=anomaly open_alerts=0 (none). This host is OVERLOADED: load5 .* Holding a core: bash at 97% for 23h00m (orphan,cwd-deleted), bash at 96% for 23h30m (orphan).' "$root/log"
-check "the wake asks for what is runaway, and only that" \
-  grep -q 'stop what is runaway .*a build or a task still at work is not.' "$root/log"
+check "the wake names the alert and asks for what is runaway, and only that" \
+  grep -q 'The host is overloaded: stop what is runaway .*a build or a task still at work is not. An engine started in the sandbox cannot see the host.s processes: it reports the snapshot.s host load section to the owner instead. Snapshot: ' "$root/log"
 
-patrol_run "$state" "$root/proc-overloaded"
-check "the same overload wakes the resident once, not at every patrol" test "$(wakes)" = 0
+patrol_run "$state" "$root/proc-overloaded" "$root/load-high.json"
+check "the same open alert wakes the resident once, not at every patrol" test "$(wakes)" = 0
 
 : >"$root/log"
-patrol_run "$state" "$root/proc-overloaded" "$root/no-alerts.json" ANOMALY_COOLDOWN_SECS=0
-check "an overload that stays is raised again once the cooldown is over" test "$(wakes)" = 1
+patrol_run "$state" "$root/proc-overloaded" "$root/load-high.json" ANOMALY_COOLDOWN_SECS=0
+check "an alert that stays open is raised again once the cooldown is over" test "$(wakes)" = 1
 
 # A quiet host, after the resident's last wake (a first patrol on a new state
-# is always the periodic one).
+# is always the periodic one): no alert, no wake.
 snapshot_of "$state"
 fake_proc "$root/proc-normal" 0.2 3987169:1:82800:3:bash
 patrol_run "$state" "$root/proc-normal"
-check "a quiet host reads normal" grep -q '): normal' "$snapshot"
 check "a quiet host has no process holding a core" grep -q '(no process holds a core)' "$snapshot"
 check "a quiet host with no open alert wakes nobody" test "$(wakes)" = 0
 
-# Overloaded by many small processes: the wake says no one process holds a core.
-state=$root/state-spread
+# A high load with no alert is not the patrol's to raise: a build can be
+# one, and the alert (the 15-minute load) says when it is not.
 snapshot_of "$state"
-fake_proc "$root/proc-spread" 1.0 7:1:82800:40:python3
-patrol_run "$state" "$root/proc-spread"
-check "an overload with no single process holding a core says so" grep -q 'No one process holds a core.' "$root/log"
+fake_proc "$root/proc-build" 1.0 42:9:400:99:rustc
+patrol_run "$state" "$root/proc-build"
+check "a high load the loop has not alerted on wakes nobody" test "$(wakes)" = 0
+check "the snapshot still gives the load" grep -q "load1 .* on $cores cores" "$snapshot"
 
 # A host without /proc (the patrol's own tests on another system).
-state=$root/state-overloaded
+state=$root/state-no-proc
 snapshot_of "$state"
 patrol_run "$state" -
 check "a host without /proc says its load is not read" grep -q 'load not read' "$snapshot"
-check "a host without /proc wakes nobody for its load" test "$(wakes)" = 0
+check "a host without /proc is woken only as any new state is (the periodic wake)" test "$(wakes)" = 1
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

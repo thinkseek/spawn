@@ -866,8 +866,8 @@ fn the_alert_placement_lists_are_consistent() {
             "{critical} cannot be both always-action and noisy"
         );
     }
-    assert_eq!(super::actions::ALL_ALERT_KINDS.len(), 46);
-    assert_eq!(super::actions::CRITICAL_ALERT_KINDS.len(), 17);
+    assert_eq!(super::actions::ALL_ALERT_KINDS.len(), 47);
+    assert_eq!(super::actions::CRITICAL_ALERT_KINDS.len(), 18);
     assert_eq!(super::actions::NOISY_ALERT_KINDS.len(), 7);
     for kind in [
         "remote_agent_dead_letter",

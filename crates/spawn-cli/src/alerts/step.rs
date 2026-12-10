@@ -376,6 +376,7 @@ impl Monitor {
     /// The host and the logs, read every `SPAWN_ALERT_CHECK_SECS`.
     fn read_host(&mut self, now: i64, out: &mut Vec<Event>, lines: &mut Vec<String>) {
         self.read_memory(now, out, lines);
+        self.read_load(now, out, lines);
         self.read_tmpfs(now, out, lines);
         self.read_disk(now, out, lines);
         for index in 0..self.logs.len() {
