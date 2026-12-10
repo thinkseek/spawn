@@ -239,7 +239,7 @@ fn configure(
     objectives: Option<&Value>,
 ) {
     store
-        .mission_configure(mission, gate, accept, budget, objectives)
+        .mission_configure(mission, gate, accept, budget, objectives, &[])
         .expect("configure the mission");
 }
 
@@ -681,7 +681,7 @@ fn settings(client: &mut Client, mission: i64) -> (Value, Value) {
     let row = client
         .query_one(
             "select jsonb_build_object('gate', gate, 'accept', accept, 'budget', budget,
-                                       'objectives', objectives)
+                                       'objectives', objectives, 'node_labels', node_labels)
                from mission_missions where id = $1",
             &[&mission],
         )
@@ -700,7 +700,8 @@ fn settings(client: &mut Client, mission: i64) -> (Value, Value) {
         .expect("its latest mission.configured")
         .get(0);
     let record = json!({"gate": record["gate"], "accept": record["accept"],
-                        "budget": record["budget"], "objectives": record["objectives"]});
+                        "budget": record["budget"], "objectives": record["objectives"],
+                        "node_labels": record["node_labels"]});
     (row, record)
 }
 
@@ -898,7 +899,7 @@ fn gate_verdicts_landings_and_halts_fold_into_the_mission() {
     );
     assert!(
         store
-            .mission_configure(mission, Some("relative/path"), "review", None, None)
+            .mission_configure(mission, Some("relative/path"), "review", None, None, &[])
             .is_err(),
         "a gate is an absolute path"
     );
@@ -1289,7 +1290,7 @@ fn objective_tasks_go_to_the_missions_resident_and_keep_their_history() {
     let objectives = json!({"backlog": "/controller/rsi/backlog", "resident": "rsi"});
     assert!(
         store
-            .mission_configure(mission, None, "gate", None, Some(&objectives))
+            .mission_configure(mission, None, "gate", None, Some(&objectives), &[])
             .is_err(),
         "objectives need a gate"
     );
@@ -1455,6 +1456,7 @@ fn a_mission_is_configured_with_one_to_sixteen_workers() {
             "gate",
             None,
             Some(&with(refused.clone())),
+            &[],
         ));
         assert!(error.contains("from 1 to 128"), "{refused}: {error}");
     }
@@ -1466,6 +1468,7 @@ fn a_mission_is_configured_with_one_to_sixteen_workers() {
                 "gate",
                 None,
                 Some(&with(json!(accepted))),
+                &[],
             )
             .expect("in range");
     }
@@ -2660,14 +2663,15 @@ fn a_gate_needs_a_source_that_receives_branches() {
                     Some("/controller/rsi/scenarios"),
                     "gate",
                     None,
-                    None
+                    None,
+                    &[]
                 )
                 .is_err(),
             "no gate on {source}"
         );
         assert!(
             store
-                .mission_configure(mission, None, "review", None, None)
+                .mission_configure(mission, None, "review", None, None, &[])
                 .is_ok(),
             "settings without a gate are fine on {source}"
         );
@@ -3478,7 +3482,7 @@ fn a_partial_configure_keeps_the_other_settings_and_only_a_null_clears() {
         Some(&objectives),
     );
     let full = json!({"gate": "/controller/scenarios", "accept": "gate",
-                      "budget": {"minutes": 90}, "objectives": objectives});
+                      "budget": {"minutes": 90}, "objectives": objectives, "node_labels": []});
     assert_eq!(settings(&mut client, mission), (full.clone(), full.clone()));
 
     let after = store
@@ -3565,10 +3569,108 @@ fn a_partial_configure_keeps_the_other_settings_and_only_a_null_clears() {
             &json!({"gate": null, "objectives": null, "budget": {"tool_calls": null}}),
         )
         .expect("clear the gate, the objectives and the last budget key");
-    let cleared = json!({"gate": null, "accept": "review", "budget": null, "objectives": null});
+    let cleared = json!({"gate": null, "accept": "review", "budget": null, "objectives": null,
+                         "node_labels": []});
     assert_eq!(settings(&mut client, mission), (cleared.clone(), cleared));
 
     fold_stable(&mut client, "the tables are the fold of the log");
+}
+
+/// A mission's `node_labels` (the labels a node must advertise to run its
+/// jobs) are set by configure and reconfigure on a mission with or without
+/// a gate, kept canonical (sorted, distinct), refused when not node labels,
+/// cleared by a null, and folded from `mission.configured`: a record from
+/// before them folds to none.
+#[test]
+fn a_missions_node_labels_are_canonical_checked_cleared_and_folded() {
+    let (store, schema) = store("control_node_labels");
+    let mut client = admin(&schema);
+    let mission = add_mission(&store, "Placed", &["/tmp/source.git"]);
+    let labels = |client: &mut Client| -> Value {
+        client
+            .query_one(
+                "select to_jsonb(node_labels) from mission_missions where id = $1",
+                &[&mission],
+            )
+            .expect("the mission")
+            .get(0)
+    };
+    let owned = |labels: &[&str]| labels.iter().map(ToString::to_string).collect::<Vec<_>>();
+    store
+        .mission_configure(
+            mission,
+            None,
+            "review",
+            None,
+            None,
+            &owned(&["linux", "data:langlogic", "linux"]),
+        )
+        .expect("labels on an ungated mission");
+    assert_eq!(labels(&mut client), json!(["data:langlogic", "linux"]));
+    assert_eq!(
+        settings(&mut client, mission).1["node_labels"],
+        json!(["data:langlogic", "linux"])
+    );
+
+    let after = store
+        .mission_reconfigure(
+            mission,
+            &json!({"node_labels": ["tier:tmpfs-bwrap", "x86_64"]}),
+        )
+        .expect("labels replaced");
+    assert_eq!(
+        after["before"]["node_labels"],
+        json!(["data:langlogic", "linux"])
+    );
+    assert_eq!(
+        after["after"]["node_labels"],
+        json!(["tier:tmpfs-bwrap", "x86_64"])
+    );
+    store
+        .mission_reconfigure(mission, &json!({"gate": "/controller/scenarios"}))
+        .expect("a gate keeps the labels");
+    assert_eq!(labels(&mut client), json!(["tier:tmpfs-bwrap", "x86_64"]));
+
+    let before = control_types(&mut client).len();
+    let seventeen: Vec<String> = (0..17).map(|n| format!("l{n}")).collect();
+    for (change, says) in [
+        (json!({"node_labels": ["Linux"]}), "node label"),
+        (json!({"node_labels": ["-linux"]}), "node label"),
+        (json!({"node_labels": [""]}), "node label"),
+        (json!({"node_labels": "linux"}), "JSON array of strings"),
+        (json!({"node_labels": [1]}), "JSON array of strings"),
+        (json!({"node_labels": seventeen}), "at most 16"),
+    ] {
+        let refused = refusal(store.mission_reconfigure(mission, &change));
+        assert!(refused.contains(says), "{change}: {refused}");
+    }
+    assert!(
+        refusal(store.mission_configure(mission, None, "review", None, None, &owned(&["a b"])))
+            .contains("node label")
+    );
+    assert_eq!(control_types(&mut client).len(), before, "nothing recorded");
+
+    let cleared = store
+        .mission_reconfigure(mission, &json!({"node_labels": null}))
+        .expect("a null clears");
+    assert_eq!(cleared["after"]["node_labels"], json!([]));
+    assert_eq!(labels(&mut client), json!([]));
+
+    store
+        .mission_reconfigure(mission, &json!({"node_labels": ["linux"]}))
+        .expect("labels again");
+    // A `mission.configured` from before node labels names none: it folds
+    // to none, and the refold replays every record to the same tables.
+    client
+        .execute(
+            "select spawn_control_record(jsonb_build_object(
+                 'type', 'mission.configured', 'id', $1::bigint, 'gate', null,
+                 'accept', 'review', 'budget', null, 'objectives', null))",
+            &[&mission],
+        )
+        .expect("a legacy record");
+    assert_eq!(labels(&mut client), json!([]));
+    fold_stable(&mut client, "node_labels are the fold of the log");
 }
 
 /// GitHub issue #9 (objective 027): clearing a gated mission's gate, or moving
@@ -3597,7 +3699,8 @@ fn a_gate_is_not_cleared_while_a_task_of_its_mission_is_landing() {
         );
     }
     assert!(
-        refusal(store.mission_configure(mission, None, "gate", None, None)).contains("is landing"),
+        refusal(store.mission_configure(mission, None, "gate", None, None, &[]))
+            .contains("is landing"),
         "the full configure refuses it too"
     );
     assert_eq!(control_types(&mut client).len(), before, "nothing recorded");

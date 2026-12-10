@@ -456,6 +456,7 @@ impl ForkE2eEnv {
                     "resident": "rsi",
                     "features": reg.to_string_lossy(),
                 })),
+                &[],
             )
             .expect("mission_configure");
         let (anchors_path, gate_key, verifier, verifier_digest) = write_trust_anchors(&base_dir);
@@ -1842,17 +1843,16 @@ fn run_integrate_once(env: &ForkE2eEnv, objective_json: &Value, reg_path: &Path)
         serde_json::to_vec_pretty(objective_json).expect("obj json"),
     )
     .expect("write objective 001.json");
+    let objectives =
+        json!({"backlog": backlog_dir.to_string_lossy(), "resident": "rsi", "workers": 4});
     env.store
         .mission_configure(
             env.mission_id,
             Some(&scenarios_dir.to_string_lossy()),
             "gate",
             None,
-            Some(&json!({
-                "backlog": backlog_dir.to_string_lossy(),
-                "resident": "rsi",
-                "workers": 4,
-            })),
+            Some(&objectives),
+            &[],
         )
         .expect("configure integrate mission");
 

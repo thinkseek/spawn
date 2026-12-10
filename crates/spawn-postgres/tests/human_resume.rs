@@ -69,6 +69,7 @@ fn gated_mission(store: &PostgresStore) -> (i64, i64) {
             "gate",
             None,
             None,
+            &[],
         )
         .expect("configure");
     let task = store

@@ -503,7 +503,7 @@ fn a_cancellation_names_who_cancelled() {
         .mission_add("Gated", &json!(["/tmp/source.git"]), "human")
         .expect("add");
     store
-        .mission_configure(gated, Some("/gate"), "gate", None, None)
+        .mission_configure(gated, Some("/gate"), "gate", None, None, &[])
         .expect("configure");
     let by_integrator = store
         .task_assign(gated, "ephemeral", "d", "fourth", "default")

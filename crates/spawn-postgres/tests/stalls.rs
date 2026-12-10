@@ -218,6 +218,7 @@ fn a_gated_missions_verdicts_and_its_halt_are_read_from_their_records() {
             "review",
             None,
             None,
+            &[],
         )
         .expect("configure");
     let task_id = store

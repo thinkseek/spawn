@@ -1064,7 +1064,7 @@ fn a_task_a_closed_gated_mission_keeps_may_be_restarted_never_reassigned() {
     let (store, schema) = store("board_gated");
     let mission = store.mission_add("Work", &json!([]), "human").expect("add");
     store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+        .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
         .expect("a gate");
     let task = store
         .task_assign(

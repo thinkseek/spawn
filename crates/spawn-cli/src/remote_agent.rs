@@ -212,6 +212,7 @@ pub(crate) fn enqueue_remote_agent_job(
         max_attempts: spec.max_attempts,
         queue_wait_ms: spec.queue_wait_ms,
         attended_on: spec.attended_on.clone(),
+        required_labels: Vec::new(),
     };
     store
         .remote_job_enqueue(&remote_spec)
@@ -2115,6 +2116,7 @@ mod tests {
             max_attempts: None,
             queue_wait_ms: None,
             attended_on: attended_on.map(str::to_string),
+            required_labels: Vec::new(),
         }
     }
 

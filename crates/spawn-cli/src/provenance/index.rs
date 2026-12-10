@@ -2560,7 +2560,7 @@ mod commit_v2_tests {
             .mission_add("D6 V2 index_with E2E", &json!([source]), "human")
             .expect("mission_add");
         store
-            .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+            .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
             .expect("mission_configure");
 
         // Publish base CommitV2 on main.

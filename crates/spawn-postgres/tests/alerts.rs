@@ -654,7 +654,7 @@ fn the_controller_reading_lists_the_gated_missions_with_reported_work() {
             .expect("add");
         if gated {
             store
-                .mission_configure(id, Some(gate), "gate", None, None)
+                .mission_configure(id, Some(gate), "gate", None, None, &[])
                 .expect("configure");
         }
         let state = if reported { "reported" } else { "delivered" };
@@ -1191,6 +1191,7 @@ fn seed_gated_red_source(
             "gate",
             None,
             None,
+            &[],
         )
         .expect("configure gate");
     let task = store

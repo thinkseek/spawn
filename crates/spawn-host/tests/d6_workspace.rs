@@ -305,7 +305,7 @@ fn setup_accepted_task(
         .mission_add("D6 step5 gate", &json!([source]), "human")
         .expect("mission_add");
     store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+        .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
         .expect("mission_configure");
     let task = store
         .task_assign(
@@ -2858,6 +2858,7 @@ fn pr399_r2_pg_remote_checkpoint_graph_survives_two_gc_sweeps() {
         max_attempts: Some(1),
         queue_wait_ms: None,
         attended_on: None,
+        required_labels: Vec::new(),
     })
     .expect("enqueue checkpoint job");
 
@@ -3295,6 +3296,7 @@ fn pr399_r3_two_turn_unlinked_snap_survives_two_gc_sweeps() {
         max_attempts: Some(1),
         queue_wait_ms: None,
         attended_on: None,
+        required_labels: Vec::new(),
     })
     .expect("enqueue two-turn job");
 
@@ -3751,6 +3753,7 @@ fn pr399_r5_canonical_git_oid_dr_replay_restores_remote_ckpt() {
         max_attempts: Some(1),
         queue_wait_ms: None,
         attended_on: None,
+        required_labels: Vec::new(),
     })
     .expect("enqueue dr job");
 

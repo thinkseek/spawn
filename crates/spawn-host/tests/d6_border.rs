@@ -308,7 +308,7 @@ fn setup_mission_task(store: &PostgresStore, source: &str) -> (i64, String) {
         .mission_add("D6 border landing", &json!([source]), "human")
         .expect("mission_add");
     store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+        .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
         .expect("mission_configure");
     let task = store
         .task_assign(

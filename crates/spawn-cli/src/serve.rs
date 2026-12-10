@@ -10996,6 +10996,7 @@ mod tests {
                     "review",
                     Some(&json!({"daily_usd": 2.5})),
                     None,
+                    &[],
                 )
                 .expect("a daily budget");
             let (agent, session) = started_worker(store, mission);
@@ -18393,7 +18394,7 @@ mod tests {
             .mission_add("D6 serve test", &json!(["/tmp/proj-alpha.git"]), "human")
             .expect("add mission");
         store
-            .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+            .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
             .expect("configure mission");
         let task = store
             .task_assign(mission, "ephemeral", "w_serve", "land d6", "default")
@@ -21255,7 +21256,14 @@ mod tests {
                 "features": mission_reg.display().to_string(),
             });
             store
-                .mission_configure(mission_id, Some("/scenarios"), "review", None, Some(&obj))
+                .mission_configure(
+                    mission_id,
+                    Some("/scenarios"),
+                    "review",
+                    None,
+                    Some(&obj),
+                    &[],
+                )
                 .expect("mission_configure");
 
             let config = super::ipc::PoolConfig {

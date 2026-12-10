@@ -4742,6 +4742,8 @@ pub(super) struct GateJob {
     pub(super) artifacts: Vec<ArtifactUrl>,
     /// What a node must hold (`registry`, `web_lock`, `toolchain`, `pg`).
     pub(super) requires: BTreeMap<String, String>,
+    /// The labels a node must advertise: the mission's `node_labels`.
+    pub(super) required_labels: Vec<String>,
 }
 
 impl GateJob {
@@ -4784,6 +4786,7 @@ impl GateJob {
             max_attempts: None,
             queue_wait_ms: None,
             attended_on: None,
+            required_labels: self.required_labels.clone(),
         }
     }
 }
@@ -5847,6 +5850,9 @@ pub(super) struct PrimaryRequest<'a> {
     /// a rejection naming only its connection or database errors is no
     /// verdict on the work ([`names_no_work_failure`]).
     pub(super) test_database: bool,
+    /// The labels a node must advertise to be leased the gate: the
+    /// mission's `node_labels`.
+    pub(super) required_labels: &'a [String],
     /// Optional D6 store + ledger handles so primary remote gate bundles export
     /// natively via [`GitBorderAdapter`] without a bare mirror on disk.
     pub(super) d6_border: Option<(Arc<CasMerkleStore>, DynRefLedger)>,
@@ -5864,6 +5870,7 @@ pub(super) struct HeadRequest<'a> {
     pub(super) scenario: Option<&'a Path>,
     pub(super) gate_env: &'a [(String, String)],
     pub(super) test_database: bool,
+    pub(super) required_labels: &'a [String],
 }
 
 /// What the primary path came to.
@@ -6577,6 +6584,7 @@ impl Primary {
                 ])
                 .collect(),
             requires,
+            required_labels: request.required_labels.to_vec(),
         })
     }
 
@@ -7425,6 +7433,7 @@ pub(super) mod tests {
                 .url(ArtifactRole::DeltaBundle),
             ],
             requires: BTreeMap::from([("pg".to_string(), "16".to_string())]),
+            required_labels: vec!["data:langlogic".to_string()],
         };
         assert!(job.job_id.starts_with("gs-222222222222-"), "{}", job.job_id);
         assert!(is_job_id(&job.job_id));
@@ -7436,6 +7445,7 @@ pub(super) mod tests {
         assert!(!value.to_string().contains("\"judging\""));
         assert_eq!(value["kind"], "gate_shadow");
         assert_eq!(value["base_commit"], BASE);
+        assert_eq!(value["required_labels"], json!(["data:langlogic"]));
         assert_eq!(
             value["cost"],
             json!({"gate_sandbox": 1, "tmpfs_mb": GATE_TMPFS_MB})
@@ -8970,6 +8980,7 @@ pub(super) mod tests {
             env: grant_env(&[]),
             artifacts: Vec::new(),
             requires: BTreeMap::from([("pg".to_string(), "16".to_string())]),
+            required_labels: Vec::new(),
         }
     }
 
@@ -9985,6 +9996,7 @@ pub(super) mod tests {
             gate_env: &[],
             test_database: false,
             d6_border: None,
+            required_labels: &[],
         };
         let never = || false;
         match primary(Fallback::RemoteRequired).judge(&ledger.store, &request, &never) {

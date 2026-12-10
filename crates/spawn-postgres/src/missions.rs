@@ -848,7 +848,7 @@ select jsonb_build_object(
     r",
   'missions', coalesce((select jsonb_agg(row_to_json(x) order by x.id desc) from (
       select m.id, m.text, m.origin, m.sources, m.state, m.summary,
-             m.gate, m.accept, m.budget, m.baseline, m.halted, m.objectives,
+             m.gate, m.accept, m.budget, m.baseline, m.halted, m.objectives, m.node_labels,
              case when m.halted is not null then jsonb_build_object(
                  'event', m.halt_event, 'reason', m.halted, 'at_ms', m.halt_at_ms,
                  'gone', m.halt_gone) end as halt,
@@ -882,7 +882,7 @@ pub(crate) const MISSION_BY_ID: &str = concat!(
     r"
 select row_to_json(x) from (
       select m.id, m.text, m.origin, m.sources, m.state, m.summary,
-             m.gate, m.accept, m.budget, m.baseline, m.halted, m.objectives,
+             m.gate, m.accept, m.budget, m.baseline, m.halted, m.objectives, m.node_labels,
              case when m.halted is not null then jsonb_build_object(
                  'event', m.halt_event, 'reason', m.halted, 'at_ms', m.halt_at_ms,
                  'gone', m.halt_gone) end as halt,
@@ -1377,7 +1377,7 @@ from (
          m.gate_room_last_ms,
          m.gate_room_waits, m.gate_room_escalated, m.gate_host_faults, m.gate_host_task,
          m.gate_host_due_ms, m.gate_base_disagrees, m.gate_rejection_objective,
-         m.objectives, m.sources ->> 0 as source,
+         m.objectives, m.node_labels, m.sources ->> 0 as source,
          (select h.hold from mission_source_holds h where h.source = m.sources ->> 0) as hold,
          (select jsonb_build_object('main', coalesce(rm.now, pick.main),
                                     'scenario', pick.scenario,
@@ -2367,7 +2367,9 @@ impl PostgresStore {
     }
 
     /// Give a mission a gate (or take it away) and say how its tasks are
-    /// accepted: `review` or `gate`. A human's decision: owner only.
+    /// accepted: `review` or `gate`; `node_labels`, the labels a node must
+    /// advertise to run its agent and gate jobs (none: any node). A human's
+    /// decision: owner only.
     pub fn mission_configure(
         &self,
         mission: i64,
@@ -2375,17 +2377,18 @@ impl PostgresStore {
         accept: &str,
         budget: Option<&Value>,
         objectives: Option<&Value>,
+        node_labels: &[String],
     ) -> Result<(), StoreError> {
         self.execute(
-            "select spawn_mission_configure($1, $2, $3, $4, $5)",
-            &[&mission, &gate, &accept, &budget, &objectives],
+            "select spawn_mission_configure($1, $2, $3, $4, $5, $6)",
+            &[&mission, &gate, &accept, &budget, &objectives, &node_labels],
         )?;
         Ok(())
     }
 
     /// Change only the settings `change` names and keep the rest of the
     /// mission's (owner only; `spawn_mission_reconfigure`, objective 027):
-    /// `gate` and `accept` replace theirs, `budget` and `objectives` merge
+    /// `gate`, `accept` and `node_labels` replace theirs, `budget` and `objectives` merge
     /// key by key, a null clears. Returns `{mission, before, after}`; a
     /// change that leaves the settings as they were records nothing.
     pub fn mission_reconfigure(&self, mission: i64, change: &Value) -> Result<Value, StoreError> {

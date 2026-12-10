@@ -2566,6 +2566,10 @@ alter table mission_missions add column if not exists pause_at_ms bigint;
 alter table mission_missions add column if not exists pause_reason text;
 alter table mission_missions add column if not exists unpause_event bigint;
 alter table mission_missions add column if not exists unpause_at_ms bigint;
+-- The labels every node that runs the mission's agent and gate jobs must
+-- advertise in its `spec.labels` (canonical: sorted, distinct;
+-- spawn_valid_node_labels). Empty: any node.
+alter table mission_missions add column if not exists node_labels text[] not null default '{}';
 -- A mission halted before its halt was folded: its latest `mission.halted`.
 update mission_missions m
    set halt_event = h.id, halt_at_ms = h.recorded_at_ms,
@@ -4395,7 +4399,13 @@ begin
         select m.gate into v_old_gate from mission_missions m where m.id = v_id;
         update mission_missions set gate = p_record ->> 'gate', accept = p_record ->> 'accept',
                                     budget = p_record -> 'budget',
-                                    objectives = p_record -> 'objectives', updated_at_ms = p_at
+                                    objectives = p_record -> 'objectives',
+                                    -- A record from before node labels carries none.
+                                    node_labels = case when jsonb_typeof(p_record -> 'node_labels') = 'array'
+                                                       then array(select jsonb_array_elements_text(
+                                                                      p_record -> 'node_labels'))
+                                                       else '{}' end,
+                                    updated_at_ms = p_at
          where id = v_id;
         -- A gate removed closes the mission's accepted tasks (nothing will
         -- land them): their leases go. A gate restored opens them again:
@@ -8897,12 +8907,15 @@ begin
 end $$;
 
 -- Landing settings and halts are a human's (§10.3): the owner's login only.
--- The first version took no objectives.
+-- The first version took no objectives, the second no node labels.
 drop function if exists spawn_mission_configure(bigint, text, text, jsonb);
+drop function if exists spawn_mission_configure(bigint, text, text, jsonb, jsonb);
 create or replace function spawn_mission_configure(p_mission bigint, p_gate text, p_accept text,
-                                                   p_budget jsonb, p_objectives jsonb)
+                                                   p_budget jsonb, p_objectives jsonb,
+                                                   p_node_labels text[] default '{}')
 returns void language plpgsql security definer as $$
 declare
+    v_node_labels text[];
     v_landing bigint;
     v_gate text;
     v_lock_key integer;
@@ -8913,6 +8926,7 @@ begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only a human sets a mission''s gate' using errcode = '42501';
     end if;
+    v_node_labels := spawn_valid_node_labels(p_node_labels);
     if p_gate is not null and left(p_gate, 1) <> '/' then
         raise exception 'a gate is an absolute path, not %', p_gate;
     end if;
@@ -9044,13 +9058,14 @@ begin
     end if;
     perform spawn_control_record(jsonb_build_object(
         'type', 'mission.configured', 'id', p_mission, 'gate', p_gate,
-        'accept', coalesce(p_accept, 'review'), 'budget', p_budget, 'objectives', p_objectives));
+        'accept', coalesce(p_accept, 'review'), 'budget', p_budget, 'objectives', p_objectives,
+        'node_labels', to_jsonb(v_node_labels)));
 end $$;
 
 -- Change some of a mission's settings and keep the rest (owner only;
 -- `spawn mission configure`, objective 027). `p_change` names only what
--- changes: `gate` and `accept` replace theirs when present (a JSON null
--- gate clears it); `budget` and `objectives` merge key by key into the
+-- changes: `gate`, `accept` and `node_labels` replace theirs when present
+-- (a JSON null clears one); `budget` and `objectives` merge key by key into the
 -- current ones (a key set to null is removed, so `workers` falls back to
 -- its default 1; the whole setting set to null is cleared; one left empty
 -- is cleared). The result is computed from the mission's row read under
@@ -9059,7 +9074,7 @@ end $$;
 -- checks it and records it whole: `mission.configured` always carries every
 -- setting. A change that leaves the settings as they were records nothing.
 -- Returns `{mission, before, after}`, each `{gate, accept, budget,
--- objectives}`.
+-- objectives, node_labels}`.
 create or replace function spawn_mission_reconfigure(p_mission bigint, p_change jsonb)
 returns jsonb language plpgsql security definer as $$
 declare
@@ -9067,6 +9082,7 @@ declare
     v_accept text;
     v_budget jsonb;
     v_objectives jsonb;
+    v_node_labels text[];
     v_before jsonb;
     v_after jsonb;
     v_key text;
@@ -9080,11 +9096,12 @@ begin
         raise exception 'a mission''s change is a JSON object, not %', p_change;
     end if;
     for v_key in select jsonb_object_keys(p_change) loop
-        if v_key not in ('gate', 'accept', 'budget', 'objectives') then
+        if v_key not in ('gate', 'accept', 'budget', 'objectives', 'node_labels') then
             raise exception 'a mission has no setting %', v_key;
         end if;
     end loop;
-    select gate, accept, budget, objectives into v_gate, v_accept, v_budget, v_objectives
+    select gate, accept, budget, objectives, node_labels
+      into v_gate, v_accept, v_budget, v_objectives, v_node_labels
       from mission_missions where id = p_mission and state in ('open', 'active');
     if not found then
         raise exception 'mission % is not open', p_mission;
@@ -9093,19 +9110,34 @@ begin
     v_budget := nullif(v_budget, 'null'::jsonb);
     v_objectives := nullif(v_objectives, 'null'::jsonb);
     v_before := jsonb_build_object('gate', v_gate, 'accept', v_accept, 'budget', v_budget,
-                                   'objectives', v_objectives);
+                                   'objectives', v_objectives, 'node_labels', to_jsonb(v_node_labels));
     if p_change ? 'gate' then
         v_gate := p_change ->> 'gate';
     end if;
     if p_change ? 'accept' then
         v_accept := p_change ->> 'accept';
     end if;
+    if p_change ? 'node_labels' then
+        if jsonb_typeof(p_change -> 'node_labels') = 'null' then
+            v_node_labels := '{}';
+        elsif jsonb_typeof(p_change -> 'node_labels') = 'array'
+              and not exists (select 1 from jsonb_array_elements(p_change -> 'node_labels') e
+                               where jsonb_typeof(e) <> 'string') then
+            v_node_labels := spawn_valid_node_labels(
+                array(select jsonb_array_elements_text(p_change -> 'node_labels')));
+        else
+            raise exception 'a mission''s node_labels is a JSON array of strings, not %',
+                p_change -> 'node_labels' using errcode = '22023';
+        end if;
+    end if;
     v_budget := spawn_settings_merge(v_budget, p_change, 'budget');
     v_objectives := spawn_settings_merge(v_objectives, p_change, 'objectives');
     v_after := jsonb_build_object('gate', v_gate, 'accept', coalesce(v_accept, 'review'),
-                                  'budget', v_budget, 'objectives', v_objectives);
+                                  'budget', v_budget, 'objectives', v_objectives,
+                                  'node_labels', to_jsonb(v_node_labels));
     if v_after is distinct from v_before then
-        perform spawn_mission_configure(p_mission, v_gate, v_accept, v_budget, v_objectives);
+        perform spawn_mission_configure(p_mission, v_gate, v_accept, v_budget, v_objectives,
+                                        v_node_labels);
     end if;
     return jsonb_build_object('mission', p_mission, 'before', v_before, 'after', v_after);
 end $$;
@@ -9134,6 +9166,27 @@ begin
       from jsonb_each(coalesce(p_current, '{}'::jsonb) || v_change)
      where jsonb_typeof(value) <> 'null';
     return case when v_merged = '{}'::jsonb then null else v_merged end;
+end $$;
+
+-- Node labels a mission or a remote job requires (matched against a node's
+-- `spec.labels` by spawn_node_admits), canonical: sorted and distinct, each
+-- `^[a-z0-9][a-z0-9._:-]{0,63}$`, at most 16. Null: none.
+create or replace function spawn_valid_node_labels(p_labels text[])
+returns text[] language plpgsql immutable as $$
+declare
+    v_labels text[];
+begin
+    if exists (select 1 from unnest(p_labels) l
+                where l is null or l !~ '^[a-z0-9][a-z0-9._:-]{0,63}$') then
+        raise exception 'a node label matches ^[a-z0-9][a-z0-9._:-]{0,63}$; % has one that does not',
+            p_labels using errcode = '22023';
+    end if;
+    v_labels := array(select distinct l from unnest(p_labels) l order by l);
+    if cardinality(v_labels) > 16 then
+        raise exception 'at most 16 node labels, not %', cardinality(v_labels)
+            using errcode = '22023';
+    end if;
+    return v_labels;
 end $$;
 
 -- The integrator assigns one of an objective mission's open objectives
@@ -11329,6 +11382,9 @@ alter table spawn_remote_jobs add column if not exists drain_refunds integer not
 -- lease clears its node's counter. This follows `drain_refunds` in fresh and
 -- migrated databases alike.
 alter table spawn_remote_jobs add column if not exists grant_lost_counts jsonb not null default '{}'::jsonb;
+-- The labels a node's `spec.labels` must hold to run the job (its mission's
+-- `node_labels`; spawn_node_admits). Empty: any node.
+alter table spawn_remote_jobs add column if not exists required_labels text[] not null default '{}';
 do $$ begin
     if not exists (select 1 from pg_constraint where conrelid = 'spawn_remote_jobs'::regclass
                       and conname = 'spawn_remote_jobs_grant_lost_counts_check') then
@@ -12060,6 +12116,10 @@ returns boolean language sql immutable as $$
        and (not (p_job.requires ? 'arch')
             or (spawn_node_effective_holds(p_spec) ->> 'arch')
                is not distinct from (p_job.requires ->> 'arch'))
+       -- Every job kind: a node advertises each of the job's required labels.
+       and (cardinality(p_job.required_labels) = 0
+            or (jsonb_typeof(p_spec -> 'labels') = 'array'
+                and (p_spec -> 'labels') ?& p_job.required_labels))
 $$;
 
 create or replace function spawn_node_place(
@@ -13712,6 +13772,7 @@ declare
     v_detail text;
     v_key text;
     v_want text;
+    v_label text;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner reads queue admission blockers; % may not', session_user
@@ -13861,6 +13922,36 @@ begin
                     exit;
                 end if;
             end loop;
+        end if;
+
+        -- The job's required labels (its mission's `node_labels`): one no
+        -- runnable node advertises, or, when each is on some node, all of
+        -- them since no single node holds every one.
+        if v_blocker is null and cardinality(v_job.required_labels) > 0
+           and not exists (select 1 from spawn_node_state n
+                            where n.node_id is not null and n.status = 'active'
+                              and coalesce(n.cell_id, 'c0') = v_cell
+                              and not n.drained and not n.degraded and not n.lost_recorded
+                              and jsonb_typeof(n.spec -> 'labels') = 'array'
+                              and (n.spec -> 'labels') ?& v_job.required_labels) then
+            select l into v_label
+              from unnest(v_job.required_labels) with ordinality as r(l, i)
+             where not exists (select 1 from spawn_node_state n
+                                where n.node_id is not null and n.status = 'active'
+                                  and coalesce(n.cell_id, 'c0') = v_cell
+                                  and not n.drained and not n.degraded and not n.lost_recorded
+                                  and jsonb_typeof(n.spec -> 'labels') = 'array'
+                                  and (n.spec -> 'labels') ? r.l)
+             order by i limit 1;
+            if v_label is not null then
+                v_blocker := jsonb_build_object('kind', 'missing_label', 'label', v_label);
+                v_detail := format('no runnable node advertises required label %s', v_label);
+            else
+                v_blocker := jsonb_build_object('kind', 'missing_label',
+                                               'label', array_to_string(v_job.required_labels, ','));
+                v_detail := format('no runnable node advertises every required label %s',
+                                   array_to_string(v_job.required_labels, ', '));
+            end if;
         end if;
 
         -- Every static gate passes but no node can place the job from its
@@ -14350,6 +14441,7 @@ language plpgsql security definer as $$
 declare
     v_now bigint := spawn_now_ms();
     v_problem text;
+    v_required_labels text[] := '{}';
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner queues a remote job; % may not', session_user
@@ -14361,6 +14453,16 @@ begin
             raise exception 'agent job %: its % is not runtime 2''s', p_job ->> 'job_id', v_problem
                 using errcode = '22023';
         end if;
+    end if;
+    if p_job ? 'required_labels' and jsonb_typeof(p_job -> 'required_labels') <> 'null' then
+        if jsonb_typeof(p_job -> 'required_labels') <> 'array'
+           or exists (select 1 from jsonb_array_elements(p_job -> 'required_labels') e
+                       where jsonb_typeof(e) <> 'string') then
+            raise exception 'remote job %: required_labels is a JSON array of strings, not %',
+                p_job ->> 'job_id', p_job -> 'required_labels' using errcode = '22023';
+        end if;
+        v_required_labels := spawn_valid_node_labels(
+            array(select jsonb_array_elements_text(p_job -> 'required_labels')));
     end if;
     perform spawn_lock_migrate_shared();
     -- An attended job for a revoked node would never run: refused. The
@@ -14379,7 +14481,7 @@ begin
     end if;
     insert into spawn_remote_jobs (job_id, kind, cell_id, priority, judging_id, mission_id, task_id,
                                    spec, requires, cost, base_commit, max_attempts,
-                                   enqueued_at_ms, queue_deadline_ms, attended_on)
+                                   enqueued_at_ms, queue_deadline_ms, attended_on, required_labels)
     values (p_job ->> 'job_id', p_job ->> 'kind', coalesce(p_job ->> 'cell_id', 'c0'),
             coalesce((p_job ->> 'priority')::integer, 0), p_job ->> 'judging_id',
             (p_job ->> 'mission_id')::bigint, (p_job ->> 'task_id')::bigint,
@@ -14387,7 +14489,7 @@ begin
             coalesce(p_job -> 'cost', '{}'::jsonb), p_job ->> 'base_commit',
             coalesce((p_job ->> 'max_attempts')::integer, 2), v_now,
             v_now + coalesce((p_job ->> 'queue_wait_ms')::bigint, 30000),
-            p_job ->> 'attended_on');
+            p_job ->> 'attended_on', v_required_labels);
     return p_job ->> 'job_id';
 end $$;
 
@@ -15143,14 +15245,15 @@ begin
     end if;
 
     -- The synthetic successor row handed to the owner-5A admission
-    -- predicate: new id/spec, the old cost/requires/attendance binding and
-    -- the freshly computed exclusion set.
+    -- predicate: new id/spec, the old cost/requires/required labels/attendance
+    -- binding and the freshly computed exclusion set.
     v_cand := v_old;
     v_cand.job_id := p_new_job_id;
     v_cand.kind := 'agent';
     v_cand.spec := v_spec;
     v_cand.requires := coalesce(v_old.requires, '{}'::jsonb);
     v_cand.cost := coalesce(v_old.cost, '{}'::jsonb);
+    v_cand.required_labels := coalesce(v_old.required_labels, '{}'::text[]);
     v_cand.excluded_nodes := v_excluded;
 
     -- R3-2/R4-4: pre-write eligibility via PLAIN node reads (no `for update`),
@@ -15226,11 +15329,12 @@ begin
     insert into spawn_remote_jobs (
         job_id, kind, cell_id, priority, judging_id, mission_id, task_id,
         spec, requires, cost, base_commit, excluded_nodes, max_attempts,
-        enqueued_at_ms, queue_deadline_ms, attended_on
+        enqueued_at_ms, queue_deadline_ms, attended_on, required_labels
     ) values (
         p_new_job_id, 'agent', v_old.cell_id, v_old.priority, null, v_old.mission_id, v_old.task_id,
         v_spec, coalesce(v_old.requires, '{}'::jsonb), coalesce(v_old.cost, '{}'::jsonb),
-        v_old.base_commit, v_excluded, v_old.max_attempts, v_now, v_now + 60000, v_old.attended_on
+        v_old.base_commit, v_excluded, v_old.max_attempts, v_now, v_now + 60000, v_old.attended_on,
+        coalesce(v_old.required_labels, '{}'::text[])
     );
 
     v_facts := v_facts || jsonb_build_array(jsonb_build_object(
@@ -16961,8 +17065,9 @@ begin
         'spawn_task_fork_failed(bigint, bigint, text, text)',
         'spawn_control_apply(jsonb, bigint, bigint)', 'spawn_control_record(jsonb)',
         'spawn_control_record_keyed(jsonb, text)',
-        'spawn_control_refold()', 'spawn_mission_configure(bigint, text, text, jsonb, jsonb)',
+        'spawn_control_refold()', 'spawn_mission_configure(bigint, text, text, jsonb, jsonb, text[])',
         'spawn_mission_reconfigure(bigint, jsonb)', 'spawn_settings_merge(jsonb, jsonb, text)',
+        'spawn_valid_node_labels(text[])',
         'spawn_mission_resume(bigint)', 'spawn_mission_pause(bigint, text)',
         'spawn_integrator_record(jsonb)',
         'spawn_source_moved(text, text, text)', 'spawn_host_record(jsonb)',

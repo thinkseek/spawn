@@ -2010,6 +2010,7 @@ fn revise_and_reported_tasks_raise_stall_alerts_through_the_step_and_survive_res
                 "gate",
                 None,
                 None,
+                &[],
             )
             .expect("mission configured with a gate");
 

@@ -1183,7 +1183,7 @@ mod tests {
             )
             .expect("add landing mission");
         store
-            .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+            .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
             .expect("configure landing mission");
         let task = store
             .task_assign(
@@ -1680,6 +1680,7 @@ mod tests {
                 None,
                 Some(&serde_json::json!({"backlog": "/nowhere", "resident": "rf",
                                           "workers": 3})),
+                &[],
             )
             .expect("configure");
         let task = |objective: i32| {
@@ -2000,6 +2001,7 @@ mod tests {
                 None,
                 Some(&serde_json::json!({"backlog": "/nowhere", "resident": "rr",
                                           "workers": 3})),
+                &[],
             )
             .expect("configure");
         // The resident's task for objective 7 works, then yields; its work
