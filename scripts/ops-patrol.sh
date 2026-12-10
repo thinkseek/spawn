@@ -180,7 +180,9 @@ if overloaded:
     wake_text += (f" This host is OVERLOADED: load5 {load['load'][1]:.2f} on {load['cores']} cores."
                   + (f" Holding a core: {runaways}." if runaways else " No one process holds a core.")
                   + " Find what overloads it and stop what is runaway (its work is over: its parent is gone,"
-                    " its directory deleted, its task cancelled); a build or a task still at work is not.")
+                    " its directory deleted, its task cancelled); a build or a task still at work is not."
+                    " An engine started in the sandbox cannot see the host's processes: it reports"
+                    " the snapshot's host load section to the owner instead.")
 wake_text += f" Host load is the first section of the snapshot: {snap_path}"
 rc, _, sub_err = run([spawn_bin, "submit", "--agent", ops_agent, "--session", ops_session, "--principal", "spawn-ops-patrol", "--key", f"ops-patrol-{now_s}", "--action", json.dumps({"type": "input", "text": wake_text})])
 if rc != 0: print(f"ops-patrol: submit failed (rc={rc}): {sub_err}", file=sys.stderr); sys.exit(1)
