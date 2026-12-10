@@ -1,9 +1,11 @@
 //! The serve watermark (`PostgresStore::serve_watermark`): zero on an empty
 //! store, and each part follows its own table, so `spawn serve` can tell a
-//! kept board answer still holds.
+//! kept board answer still holds. A worker's heartbeat and usage events
+//! move no part.
 //!
 //! A real database is required (`SPAWN_TEST_DATABASE_URL`).
 
+use postgres::Client;
 use spawn_core::event::{ArtifactRef, CheckpointReason, EventKind, NewEvent, Source};
 use spawn_core::id::{AgentId, BranchName, CommitId, SessionId};
 use spawn_core::port::EventLog;
@@ -39,7 +41,8 @@ fn each_part_follows_its_own_table() {
         })
         .expect("append");
     let events = store.serve_watermark().expect("read");
-    assert!(events.events_max_id > 0);
+    assert!(events.session_events_max_id > 0);
+    assert_eq!(events.control_seq, 0);
     assert_eq!(events.triage_max_ms, 0);
 
     let mut owner = admin(&schema);
@@ -57,7 +60,8 @@ fn each_part_follows_its_own_table() {
     assert_eq!(
         store.serve_watermark().expect("read"),
         ServeWatermark {
-            events_max_id: events.events_max_id,
+            control_seq: 0,
+            session_events_max_id: events.session_events_max_id,
             triage_max_ms: 11,
             feature_maps_max_ms: 22,
             attestations_max_ms: 33,
@@ -68,4 +72,71 @@ fn each_part_follows_its_own_table() {
         .batch_execute("update spawn_node_state set degraded_at_ms = 55 where name = 'n2'")
         .expect("degrade");
     assert_eq!(store.serve_watermark().expect("read").node_state_max_ms, 55);
+}
+
+/// Append one event named `name` to `session`, next in its sequence.
+fn event(owner: &mut Client, session: &str, name: &str) {
+    owner
+        .execute(
+            "insert into spawn_events (agent_id, session_id, execution_id, source,
+                                       source_event_id, kind, session_seq, recorded_at_ms)
+             values ('agent_' || $1, $1, null, 'bridge', null,
+                     jsonb_build_object('name', $2::text, 'detail', '{}'::jsonb),
+                     (select coalesce(max(session_seq), 0) + 1 from spawn_events
+                       where session_id = $1), 1000)",
+            &[&session, &name],
+        )
+        .expect("append");
+}
+
+#[test]
+fn heartbeat_and_usage_events_move_no_part() {
+    let (store, schema) = store("serve_watermark_rate");
+    let mut owner = admin(&schema);
+    event(&mut owner, "session_worker", "turn.stopped");
+    let before = store.serve_watermark().expect("read");
+    assert!(before.session_events_max_id > 0);
+    for name in [
+        "agent.observed",
+        "model.usage",
+        "tool.started",
+        "tool.completed",
+    ] {
+        event(&mut owner, "session_worker", name);
+        assert_eq!(store.serve_watermark().expect("read"), before, "{name}");
+    }
+}
+
+#[test]
+fn session_events_move_only_the_session_part() {
+    let (store, schema) = store("serve_watermark_session");
+    let mut owner = admin(&schema);
+    for name in ["observation.recorded", "screen.observed", "turn.stopped"] {
+        let before = store.serve_watermark().expect("read");
+        event(&mut owner, "session_worker", name);
+        let after = store.serve_watermark().expect("read");
+        assert!(
+            after.session_events_max_id > before.session_events_max_id,
+            "{name}"
+        );
+        assert_eq!(after.control_seq, before.control_seq, "{name}");
+        assert_eq!(after.control_seq, 0, "{name}");
+    }
+}
+
+#[test]
+fn control_events_move_both_parts() {
+    let (store, schema) = store("serve_watermark_control");
+    let mut owner = admin(&schema);
+    event(&mut owner, "session_worker", "turn.stopped");
+    let before = store.serve_watermark().expect("read");
+    event(&mut owner, "session_control", "node.recorded");
+    let after = store.serve_watermark().expect("read");
+    assert_eq!(after.control_seq, before.control_seq + 1);
+    assert!(after.session_events_max_id > before.session_events_max_id);
+    event(&mut owner, "session_control", "node.recorded");
+    assert_eq!(
+        store.serve_watermark().expect("read").control_seq,
+        after.control_seq + 1
+    );
 }
