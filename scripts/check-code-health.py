@@ -13,6 +13,7 @@ RUST_TOK = re.compile(r'//[^\n]*|/\*|(?<!\w)b?r(#*)"|(?<!\w)b?"(?:\\.|[^"\\])*"|
 RUST_ATTR = re.compile(r"#!?\[\s*(?:allow|expect)\s*\(([^\]]*)\)\s*\]")
 RUST_SIGNALS = {"dead_or_unused": ("dead_code", "unused"), "too_many_lines": ("too_many_lines",), "too_many_arguments": ("too_many_arguments",)}
 STALE_SHRINK = 200
+PRUNE_DIRS = {".git", "target", "node_modules", "dist", ".venv", "__pycache__", ".cache"}
 SHELL_RULES = (
     ("shell-rm-rf-unsafe", re.compile(r"\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-r\s+-f|-f\s+-r)\b")),
     ("shell-eval", re.compile(r"(?:^|[;&|(\s])eval\s+")),
@@ -64,6 +65,17 @@ def rust_suppressions(src: str) -> dict[str, int]:
     return counts
 
 
+def _list_files(root: Path) -> list[str]:
+    """git ls-files in a worktree; otherwise (a `git archive` export) a sorted walk skipping symlinks and generated dirs."""
+    if (root / ".git").exists():
+        return [p for p in subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"]).decode("utf-8", "replace").split("\0") if p]
+    out = []
+    for d, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(x for x in dirs if x not in PRUNE_DIRS and not os.path.islink(os.path.join(d, x)))
+        out += [Path(d, f).relative_to(root).as_posix() for f in sorted(files) if not os.path.islink(os.path.join(d, f))]
+    return out
+
+
 def analyze(root: Path) -> dict:
     """Run #380 large-file watch and #386 script risk checks under root."""
     cfg = json.loads((root / "scripts" / "code-health-watch.json").read_text(encoding="utf-8"))
@@ -77,7 +89,7 @@ def analyze(root: Path) -> dict:
             or any(not isinstance(k, str) or not isinstance(v, list) or any(not isinstance(r, str) for r in v) for k, v in allow.items())):
         raise ValueError("invalid schema in code-health-watch.json")
     shell_libs = set(libs)
-    tracked = [p for p in subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"]).decode("utf-8", "replace").split("\0") if p]
+    tracked = _list_files(root)
     tset, seen_watch, rows, blocking, fired, sh_active, ack, sh_n, py_n = set(tracked), set(), [], [], {}, {}, 0, 0, 0
     rust = dict.fromkeys(RUST_SIGNALS, 0)
 

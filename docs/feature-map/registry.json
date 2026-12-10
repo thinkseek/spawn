@@ -6231,7 +6231,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "cargo test -p spawn-postgres --test control a_missions_node_labels && cargo test -p spawn-postgres --test remote_jobs required_labels && cargo test -p spawn-postgres --test remote_jobs queue_blocker_names_a_missing_node_label && cargo test -p spawn-cli --bin spawn -- configure_sets_clears_and_checks_node_labels"
+          "command": "cargo test -p spawn-postgres --test control --test remote_jobs -- node_label required_labels && cargo test -p spawn-cli --bin spawn -- node_labels"
         },
         "invariants": [
           "leases_respected",
