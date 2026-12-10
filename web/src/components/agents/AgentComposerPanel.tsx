@@ -41,6 +41,7 @@ import {
   type PromptStashEntry,
 } from "../../composerErgonomics.ts";
 import { browserStorage, readStoredText, writeStoredJson } from "../../browserStorage";
+import { usePasteToFocusComposer } from "../../hooks/usePasteToFocusComposer.ts";
 import type { Locale } from "../../i18n.ts";
 import { Card, FOCUS_RING, cx, tr } from "../ui";
 import {
@@ -345,6 +346,8 @@ function ComposerBody(props: AgentComposerPanelProps) {
   const [stashOpen, setStashOpen] = useState(false);
   const [expandedFold, setExpandedFold] = useState<string | null>(null);
   const forceInlineAtRef = useRef(-Infinity);
+  const draftRef = useRef<HTMLTextAreaElement>(null);
+  usePasteToFocusComposer(draftRef, !isReadOnly);
   const showByteCount = bytes >= MAX_QUEUE_TEXT_BYTES * 0.75 || overBytes;
 
   const sendDisabled = queueSubmitting || isReadOnly || emptyDraft || overBytes;
@@ -470,6 +473,7 @@ function ComposerBody(props: AgentComposerPanelProps) {
     <div className="space-y-2 px-3.5 py-3">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
         <textarea
+          ref={draftRef}
           rows={2}
           value={textDraft}
           onChange={(e) => onTextDraftChange(e.target.value)}

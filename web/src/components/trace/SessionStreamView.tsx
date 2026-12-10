@@ -15,13 +15,15 @@ import {
   Search,
   Terminal,
   Wrench,
+  X,
 } from "lucide-react";
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
 import { VirtualViewport } from "../../framework/VirtualViewport.tsx";
 import { VirtualLayout } from "../../framework/virtualList.ts";
 import { useKeyScrollAnchor } from "../../framework/useKeyScrollAnchor.ts";
+import { keyOwnedBy } from "../../hooks/usePasteToFocusComposer.ts";
 import type { TimelineEvent } from "../../api";
 import { pairs } from "../../eventFormat";
 import { clockTime, formatDuration } from "../../format";
@@ -38,6 +40,8 @@ import { SIDE_CHAT_CLOSED, sideChatContext, sideChatStep, type SideChatAction } 
 import { TOOL_NOISE_MODES, noiseRows, type ToolNoiseMode, type ToolNoiseModeKind } from "../../timelineNoise";
 import type { KnownCommand, KnownExecution } from "../../trace";
 import { useStoredChoice } from "../ViewToggle";
+import { centeredScrollTop, findInStream, minimapMarks, promptFindKey, stepMatch } from "../../streamFind.ts";
+import { SelectionToolbar } from "./SelectionToolbar";
 import { SideChatPanel } from "./SideChatPanel";
 import { EmptyState, FOCUS_RING_INSET, cx, tr, useLocale, type Locale } from "../ui";
 import { useNowWhile } from "../timeaxis/useTimeWindow";
@@ -126,7 +130,7 @@ function StepRow({
   const vis = stepVisual(step.kind, locale);
 
   return (
-    <li className="group border-b border-surface-border/70 last:border-b-0">
+    <li data-find-key={step.id} className="group border-b border-surface-border/70 last:border-b-0">
       <button
         type="button"
         onClick={onToggle}
@@ -319,7 +323,7 @@ function TurnSection({
   const hasMore = visible.length > STEP_WINDOW_DEFAULT;
 
   return (
-    <section className="overflow-hidden rounded-card border border-surface-border bg-surface shadow-card">
+    <section data-turn-id={turn.id} className="overflow-hidden rounded-card border border-surface-border bg-surface shadow-card">
       <header className="flex flex-wrap items-center gap-2 border-b border-surface-border bg-inset/40 px-3 py-2 sm:px-4">
         <span className="tnum rounded-chip bg-surface px-2 py-px text-micro font-semibold text-foreground shadow-hairline">
           {tr(locale, `第 ${turn.turnNumber} 轮`, `Turn ${turn.turnNumber}`)}
@@ -378,7 +382,10 @@ function TurnSection({
       </header>
 
       {turn.prompt && (
-        <div className="border-b border-surface-border/70 bg-inset/25 px-3 py-2 text-caption text-muted-foreground sm:px-4">
+        <div
+          data-find-key={promptFindKey(turn.id)}
+          className="border-b border-surface-border/70 bg-inset/25 px-3 py-2 text-caption text-muted-foreground sm:px-4"
+        >
           <span className="mr-1.5 font-medium text-foreground">
             {tr(locale, "输入指令：", "Prompt:")}
           </span>
@@ -488,6 +495,7 @@ function TurnCardSlot({
   showAllSteps,
   onToggleShowAll,
   onMeasure,
+  findActive,
 }: {
   turn: StreamTurn;
   top: number;
@@ -500,6 +508,8 @@ function TurnCardSlot({
   showAllSteps: boolean;
   onToggleShowAll: (turnId: string) => void;
   onMeasure: (id: string, height: number) => void;
+  /** The active find match is in this turn. */
+  findActive: boolean;
 }) {
   const slotRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
@@ -514,7 +524,7 @@ function TurnCardSlot({
   }, [turn.id, onMeasure]);
 
   return (
-    <div ref={slotRef} className="absolute inset-x-0" style={{ top }}>
+    <div ref={slotRef} className={cx("absolute inset-x-0 rounded-card", findActive && "ring-2 ring-warning/30")} style={{ top }}>
       <TurnSection
         turn={turn}
         filter={filter}
@@ -631,6 +641,77 @@ export function SessionStreamView({
   useLayoutEffect(() => {
     keyAnchor.restore(scrollRef.current, turnKeys, layout);
   }, [keyAnchor, turnKeys, layout]);
+
+  // In-stream find (Cmd/Ctrl+F): matches span every turn, mounted or not.
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findActive, setFindActive] = useState(-1);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const priorFocus = useRef<HTMLElement | null>(null);
+  const matches = useMemo(() => findInStream(model.turns, findQuery, filter), [model.turns, findQuery, filter]);
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+  const minimap = useMemo(() => minimapMarks(model.turns, layout.offsets, layout.totalHeight), [model.turns, layout]);
+  const settleFrame = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(settleFrame.current), []);
+
+  // Scroll a turn (or one element in it) into view, re-reading the measured
+  // layout each frame until the position holds, for at most 15 frames.
+  // Without a key the turn's top is aligned to the viewport's top.
+  const settle = useCallback((turnIndex: number, key: string | null, query = "") => {
+    cancelAnimationFrame(settleFrame.current);
+    let frames = 0;
+    const tick = () => {
+      const scroller = scrollRef.current;
+      const content = scroller?.firstElementChild;
+      if (!scroller || !content) return;
+      // Tops in scroll-content coordinates; an unmounted turn uses the layout.
+      const base = scroller.getBoundingClientRect().top - scroller.scrollTop;
+      const element = key ? scroller.querySelector(`[data-find-key="${CSS.escape(key)}"]`) : null;
+      const rect = element?.getBoundingClientRect();
+      const top = (rect?.top ?? content.getBoundingClientRect().top + layoutRef.current.offsetAt(turnIndex)) - base;
+      const next = centeredScrollTop(top, rect?.height ?? scroller.clientHeight, scroller.clientHeight, scroller.scrollHeight);
+      frames += 1;
+      if ((Math.abs(next - scroller.scrollTop) >= 1 || (key && !element)) && frames < 15) {
+        scroller.scrollTop = next;
+        settleFrame.current = requestAnimationFrame(tick);
+      } else if (element) {
+        paintFind(element, query);
+      }
+    };
+    settleFrame.current = requestAnimationFrame(tick);
+  }, []);
+
+  const goToMatch = (index: number) => {
+    const match = matches[index];
+    setFindActive(index);
+    if (!match) return;
+    if (match.stepId && !revealed.has(match.stepId)) reveal([match.stepId]);
+    if (match.needsShowAll && !showAllTurns.has(match.turnId)) toggleShowAll(match.turnId);
+    settle(match.turnIndex, match.key, findQuery);
+  };
+  const closeFind = () => {
+    setFindOpen(false);
+    paintFind(null, "");
+    // Back to where focus was before Cmd/Ctrl+F (a detached node ignores it).
+    priorFocus.current?.focus();
+  };
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f") return;
+      const active = document.activeElement;
+      const inFind = active !== null && active === findInputRef.current;
+      if (!inFind && keyOwnedBy(active)) return;
+      event.preventDefault();
+      // Remember where focus was BEFORE the bar takes it; Escape returns it.
+      if (!inFind) priorFocus.current = active instanceof HTMLElement ? active : null;
+      setFindOpen(true);
+      findInputRef.current?.select();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -765,6 +846,45 @@ export function SessionStreamView({
       </div>
 
       <div className="relative flex min-h-0 flex-1">
+      {findOpen && (
+        <div
+          role="search"
+          data-stream-find=""
+          className="absolute right-5 top-2 z-30 flex items-center gap-1 rounded-control border border-surface-border bg-surface px-1.5 py-1 shadow-card"
+        >
+          <Search size={12} aria-hidden="true" className="text-muted-foreground" />
+          <input
+            ref={findInputRef}
+            autoFocus
+            value={findQuery}
+            onChange={(event) => {
+              setFindQuery(event.target.value);
+              setFindActive(-1);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") closeFind();
+              if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              goToMatch(stepMatch(findActive, matches.length, event.shiftKey ? -1 : 1));
+            }}
+            aria-label={tr(locale, "在会话流中查找", "Find in stream")}
+            placeholder={tr(locale, "查找全部轮次", "Find in all turns")}
+            className="w-36 bg-transparent text-caption text-foreground outline-none placeholder:text-faint-foreground"
+          />
+          {/* "3/12"; "0/12" before the first Enter. */}
+          <span className="tnum min-w-10 text-right font-mono text-micro text-muted-foreground" aria-live="polite">
+            {`${findActive + 1}/${matches.length}`}
+          </span>
+          <button
+            type="button"
+            aria-label={tr(locale, "关闭查找", "Close find")}
+            onClick={closeFind}
+            className={cx("rounded p-0.5 text-muted-foreground hover:bg-surface-hover", FOCUS_RING_INSET)}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
       <VirtualViewport
         layout={layout}
         scrollRef={scrollRef}
@@ -794,9 +914,44 @@ export function SessionStreamView({
               showAllSteps={showAllTurns.has(turn.id)}
               onToggleShowAll={toggleShowAll}
               onMeasure={measureTurn}
+              findActive={findOpen && matches[findActive]?.turnId === turn.id}
             />
           );
         }}
+      />
+      {/* A 6px strip of turns sized by their layout height; failed ones red. */}
+      {minimap.length > 1 && (
+        <nav aria-label={tr(locale, "轮次缩略图", "Turn minimap")} className="relative w-1.5 shrink-0 bg-inset">
+          {minimap.map((mark, index) => {
+            const turn = model.turns[index];
+            const title = [
+              tr(locale, `第 ${turn.turnNumber} 轮 · ${turn.steps.length} 步`, `Turn ${turn.turnNumber} · ${turn.steps.length} steps`),
+              mark.failed && tr(locale, `异常（${mark.failedSteps} 步失败）`, `failed (${mark.failedSteps} failed steps)`),
+              turn.prompt?.slice(0, 80),
+            ].filter(Boolean).join(" · ");
+            return (
+              <button
+                key={turn.id}
+                type="button"
+                title={title}
+                aria-label={title}
+                data-minimap-failed={mark.failed || undefined}
+                onClick={() => settle(index, null)}
+                className={cx(
+                  "absolute inset-x-0 border-b border-surface",
+                  mark.failed ? "bg-destructive" : "bg-surface-border hover:bg-info",
+                  FOCUS_RING_INSET,
+                )}
+                style={{ top: `${mark.topPct}%`, height: `max(2px, ${mark.heightPct}%)` }}
+              />
+            );
+          })}
+        </nav>
+      )}
+      <SelectionToolbar
+        scope={scrollRef}
+        sessionId={sessionId}
+        onAsk={(excerpt) => sideChatDo({ kind: "open", quotedExcerpt: excerpt })}
       />
       {sideChat.kind !== "discarded" && (
         <SideChatPanel
@@ -810,6 +965,24 @@ export function SessionStreamView({
       </div>
     </div>
   );
+}
+
+/** Paint `query`'s occurrences inside the active match (CSS Custom
+ * Highlight API: ranges only, no DOM change); null clears. */
+function paintFind(element: Element | null, query: string): void {
+  if (typeof CSS === "undefined" || !CSS.highlights) return;
+  CSS.highlights.delete("multica-find-active");
+  const needle = query.trim().toLowerCase();
+  if (!element || needle === "") return;
+  const ranges: StaticRange[] = [];
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = node.textContent?.toLowerCase() ?? "";
+    for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length)) {
+      ranges.push(new StaticRange({ startContainer: node, startOffset: at, endContainer: node, endOffset: at + needle.length }));
+    }
+  }
+  CSS.highlights.set("multica-find-active", new Highlight(...ranges));
 }
 
 function noiseLabel(kind: ToolNoiseModeKind, locale: Locale): string {

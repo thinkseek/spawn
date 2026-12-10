@@ -4562,7 +4562,9 @@
         "web/src/attentionAlerts.ts",
         "web/test/commandPalette.test.ts",
         "web/test/shiftGuard.test.ts",
-        "web/test/attentionAlerts.test.ts"
+        "web/test/attentionAlerts.test.ts",
+        "web/src/hooks/usePasteToFocusComposer.ts",
+        "web/test/usePasteToFocusComposer.test.ts"
       ],
       "relations": [],
       "provenance": {
@@ -4588,7 +4590,8 @@
           "web/test/browserStorage.test.ts",
           "web/test/commandPalette.test.ts",
           "web/test/shiftGuard.test.ts",
-          "web/test/attentionAlerts.test.ts"
+          "web/test/attentionAlerts.test.ts",
+          "web/test/usePasteToFocusComposer.test.ts"
         ],
         "deploys": [],
         "artifacts": [
@@ -5240,7 +5243,11 @@
         "web/test/timelineNoise.test.ts",
         "web/src/sideChat.ts",
         "web/test/sideChat.test.ts",
-        "web/src/components/trace/SideChatPanel.tsx"
+        "web/src/components/trace/SideChatPanel.tsx",
+        "web/src/streamFind.ts",
+        "web/test/streamFind.test.ts",
+        "web/src/components/trace/SelectionToolbar.tsx",
+        "web/test/selectionToolbar.test.ts"
       ],
       "relations": [
         {
@@ -5259,7 +5266,9 @@
         "commits": [],
         "tests": [
           "web/test/timelineNoise.test.ts",
-          "web/test/sideChat.test.ts"
+          "web/test/sideChat.test.ts",
+          "web/test/streamFind.test.ts",
+          "web/test/selectionToolbar.test.ts"
         ],
         "deploys": [],
         "artifacts": [],
@@ -5268,7 +5277,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "node --test web/test/sessionStream.test.ts web/test/trace.test.ts web/test/timelineNoise.test.ts web/test/sideChat.test.ts"
+          "command": "node --test web/test/sessionStream.test.ts web/test/trace.test.ts web/test/timelineNoise.test.ts web/test/sideChat.test.ts web/test/streamFind.test.ts web/test/selectionToolbar.test.ts"
         },
         "invariants": [
           "leases_respected"
