@@ -64,7 +64,7 @@ async function journey(name, viewport, scenario, hash, run, { locale = "zh", pre
   prepare?.(server.state);
   const page = await browser.newPage(viewport);
   try {
-    await page.beforeLoad(`try { localStorage.setItem("spawn.locale", ${JSON.stringify(locale)}); } catch {}`);
+    await page.beforeLoad(`try { if (!sessionStorage.getItem("__e2e_init")) { localStorage.clear(); sessionStorage.setItem("__e2e_init", "1"); } localStorage.setItem("spawn.locale", ${JSON.stringify(locale)}); } catch {}`);
     await page.goto(`${server.origin}/${hash}`);
     await page.waitFor(() => document.querySelector("main, [role=dialog]") !== null, { what: "the dashboard shell" });
     await run(page);

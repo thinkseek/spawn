@@ -73,7 +73,7 @@ test("memory soak: Home -> Missions -> Agents -> Features returns to its baselin
   server.setScenario("remote-operator");
   const page = await browser.newPage(VIEWPORTS.desktop);
   try {
-    await page.beforeLoad(`try { localStorage.setItem("spawn.locale", "zh"); } catch {}`);
+    await page.beforeLoad(`try { if (!sessionStorage.getItem("__e2e_init")) { localStorage.clear(); sessionStorage.setItem("__e2e_init", "1"); } localStorage.setItem("spawn.locale", "zh"); } catch {}`);
     await page.send("HeapProfiler.enable");
     await page.send("Performance.enable");
     await page.goto(`${server.origin}/#/fleet`);
