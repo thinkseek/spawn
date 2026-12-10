@@ -13,8 +13,8 @@ use postgres::Client;
 use serde_json::{Value, json};
 use spawn_core::event::{EventKind, GlobalPosition, ModelProfile};
 use spawn_core::grading::{
-    CalibrationDecision, PresetState, SkillGrade, TaskDifficulty, TaskOutcomeSample,
-    calibrate_preset,
+    AgentTaskVerdict, CalibrationDecision, PresetState, SkillGrade, TaskDifficulty,
+    TaskOutcomeSample, calibrate_preset,
 };
 use spawn_core::port::EventLog;
 use spawn_postgres::PostgresStore;
@@ -955,7 +955,13 @@ fn calibrations_window_counts_quality_rejections_alone() {
         .expect("window");
     let sample = |task_id, first_pass| TaskOutcomeSample {
         task_id,
-        first_pass,
+        verdict: if first_pass {
+            AgentTaskVerdict::FirstPass {}
+        } else {
+            AgentTaskVerdict::Reworked {
+                quality_rejections: 1,
+            }
+        },
     };
     assert_eq!(
         window,
@@ -1043,6 +1049,119 @@ fn calibrations_window_counts_quality_rejections_alone() {
         plan.iter()
             .any(|line| line.contains("mission_tasks_first_preset")),
         "{plan:?}"
+    );
+}
+
+/// Objective 680: the system's book is read from the record alone and kept
+/// apart from the agent's — a gate's host fault and a handoff refused for
+/// its draft alone are frictions, a gate's quality rejection is not, and
+/// the tax counts only the tasks the record judged.
+#[test]
+fn the_system_friction_book_splits_from_the_agents_book() {
+    let (store, schema) = store("grading_friction");
+    let mission = store
+        .mission_add("Friction", &json!([]), "human")
+        .expect("add");
+    register(&store, "small", "cheap", 0);
+    onboard(&store, "small", "unexamined", "l1");
+    let mut client = admin(&schema);
+    let mut command = 0_i64;
+    let mut next = || {
+        command += 1;
+        command
+    };
+    let task = |command: i64, brief: &str| {
+        reported(
+            &store,
+            mission,
+            brief,
+            "cheap",
+            TaskDifficulty::L1,
+            "small",
+            command,
+        )
+    };
+    let record = |client: &mut Client, record: Value| {
+        client
+            .execute("select spawn_control_record($1)", &[&record])
+            .expect("a control record");
+    };
+    // (a) A host fault that wasted 30 s, then a landing: a friction and a
+    // first pass.
+    let faulted = task(next(), "host fault");
+    record(
+        &mut client,
+        json!({"type": "task.gated", "id": faulted, "verdict": "host_fault",
+               "gate_ms": 30_000, "revision": 0}),
+    );
+    record(&mut client, json!({"type": "task.landed", "id": faulted}));
+    // (b) A handoff refused for its draft alone, then a landing: a friction
+    // with nothing to measure it by.
+    let draft = task(next(), "draft alone");
+    record(
+        &mut client,
+        json!({"type": "task.reviewed", "id": draft, "accepted": false,
+               "quality": false, "note": "the draft", "revision": 0}),
+    );
+    // The refusal sent it back; it reports again and lands, still first pass.
+    store
+        .task_delivered(draft, next())
+        .expect("delivered again");
+    assert!(store.task_reported(draft, "done").expect("reported again"));
+    store.task_review(draft, true, "", None).expect("accepted");
+    // (c) A quality rejection: the agent's book, so no friction row; and
+    // (d) a cancel with nothing judged, which is no sample at all.
+    let rejected = task(next(), "quality");
+    record(
+        &mut client,
+        json!({"type": "task.gated", "id": rejected, "verdict": "rejected",
+               "gate_ms": 10_000, "revision": 0}),
+    );
+    store.task_cancel(rejected).expect("cancel");
+    store.task_cancel(task(next(), "unjudged")).expect("cancel");
+
+    let frictions = store.grading_frictions(0).expect("the friction book");
+    let rows: Vec<(i64, &str, u64, bool)> = frictions
+        .iter()
+        .map(|row| {
+            (
+                row.task_id,
+                row.incident.bucket.as_str(),
+                row.incident.wasted_secs,
+                row.judged,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (faulted, "controller_host_fault", 30, true),
+            (draft, "handoff_schema_reject", 0, true),
+        ],
+        "the quality rejection and the unjudged cancel name no friction"
+    );
+    // Two of the three judged tasks met friction; the unjudged cancel is in
+    // no denominator.
+    assert_eq!(store.grading_judged_tasks().expect("judged"), 3);
+    let summary = spawn_core::grading::FrictionSummary::from_incidents(
+        frictions
+            .iter()
+            .map(|row| (row.task_id, row.incident, row.judged)),
+        store.grading_judged_tasks().expect("judged"),
+        spawn_core::grading::FRICTION_TOP_N,
+    );
+    assert_eq!(summary.tax_milli(), Some(667));
+    assert_eq!(summary.wasted_secs, 30);
+    // The window start bounds the read: a later one holds nothing.
+    let later = client
+        .query_one("select max(recorded_at_ms) from spawn_events", &[])
+        .expect("the log's end")
+        .get::<_, i64>(0);
+    assert!(
+        store
+            .grading_frictions(later + 1)
+            .expect("the late book")
+            .is_empty()
     );
 }
 
@@ -1899,7 +2018,7 @@ fn a_carried_continuation_replaces_its_overrun_in_calibration() {
             .grading_outcomes("small", TaskDifficulty::L1, 0)
             .expect("the window")
             .iter()
-            .map(|sample| (sample.task_id, sample.first_pass))
+            .map(|sample| (sample.task_id, sample.verdict.first_pass()))
             .collect()
     };
 

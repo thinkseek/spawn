@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
+use spawn_core::grading::{FRICTION_TOP_N, FrictionSummary, TaskDualLedger};
 
 use super::history::{History, Kind};
 use super::time::HOUR_MS;
@@ -89,6 +90,10 @@ pub(crate) struct Counts {
     /// Whether the queue is named (objective 158): autonomy counts and says
     /// the owner's two kinds too.
     pub(crate) queue: bool,
+    /// The dual ledgers of the tasks the window closed in this scope
+    /// (objective 680): what each proved on its work, and every system
+    /// friction it met. Two books, never one.
+    pub(crate) ledger: Vec<TaskDualLedger>,
 }
 
 impl Counts {
@@ -144,6 +149,7 @@ pub(crate) fn counts(history: &History, scope: Scope, window: Window) -> Counts 
         live_measured_from: history.live_from.map(|from| from.max(window.since)),
         live_covered: history.live_from.is_some_and(|from| from <= window.since),
         queue: history.queue,
+        ledger: dual_ledger(history, scope, window),
         ..Counts::default()
     };
     // A landing before the live record began is neither live nor not live.
@@ -192,6 +198,58 @@ pub(crate) fn counts(history: &History, scope: Scope, window: Window) -> Counts 
     }
     counts.gate_runs.sort_unstable();
     counts
+}
+
+/// The dual ledgers of the tasks `scope` closed over `window`: a task is
+/// judged when it landed or was accepted, or when its work was sent back
+/// for quality; a task the record cancelled for other reasons is
+/// [`spawn_core::grading::AgentTaskVerdict::Unjudged`] and is no sample.
+pub(crate) fn dual_ledger(history: &History, scope: Scope, window: Window) -> Vec<TaskDualLedger> {
+    let mut ledger: Vec<TaskDualLedger> = history
+        .tasks
+        .values()
+        .filter(|task| scope.holds(Some(task.mission)))
+        .filter(|task| task.closed_at.is_some_and(|closed| window.holds(closed)))
+        .map(|task| {
+            TaskDualLedger::classify(
+                task.id,
+                task.quality_rejections,
+                task.frictions.clone(),
+                task.landed || task.quality_rejections > 0,
+            )
+        })
+        .collect();
+    ledger.sort_unstable_by_key(|ledger| ledger.task_id);
+    ledger
+}
+
+/// The system friction book of a scope's ledger (objective 680): the tax
+/// over judged tasks, the tasks it hit, the time it wasted, and its Top-N
+/// buckets. Additive beside the nine dimensions, which keep their own
+/// meaning.
+pub(crate) fn system_friction(counts: &Counts) -> Value {
+    let summary = FrictionSummary::from_ledgers(&counts.ledger, FRICTION_TOP_N);
+    let top: Vec<Value> = summary
+        .top
+        .iter()
+        .map(|total| {
+            json!({
+                "bucket": total.bucket.as_str(),
+                "incidents": total.incidents,
+                "affected_tasks": total.affected_tasks,
+                "wasted_secs": total.wasted_secs,
+            })
+        })
+        .collect();
+    json!({
+        "incidents": summary.incidents,
+        "affected_tasks": summary.affected_tasks,
+        "judged_affected_tasks": summary.judged_affected_tasks,
+        "wasted_secs": summary.wasted_secs,
+        "judged_tasks": summary.judged_tasks,
+        "tax": number(summary.tax_milli().map(Number::Milli)),
+        "top": top,
+    })
 }
 
 /// Whether `scope` has anything counted over `window`: a task open in it,

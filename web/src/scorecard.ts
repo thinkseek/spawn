@@ -8,7 +8,8 @@ import { readApi } from "./api";
 import { compactCount } from "./format.ts";
 import { tr } from "./i18n.ts";
 import type { Locale } from "./i18n.ts";
-import { formatCost, formatDecimal, modelCostText, modelCostTitle } from "./scorecardFormat.ts";
+import { formatCost, formatDecimal, modelCostText, modelCostTitle, normalizeSystemFriction } from "./scorecardFormat.ts";
+import type { SystemFriction } from "./scorecardFormat.ts";
 import { tokenReachOf } from "./tokenReach.ts";
 import {
   readObject as object,
@@ -141,6 +142,10 @@ export interface ScorecardScope {
   scope: "fleet" | "mission";
   mission: number | null;
   dimensions: Dimensions;
+  /** The system's own book (objective 680): the friction tax, the tasks it
+   * hit, the time it wasted and its Top-N buckets. Strictly separate from
+   * `dimensions`, which keep the agents' meaning. */
+  systemFriction: SystemFriction;
   days: ScorecardDay[];
 }
 
@@ -306,6 +311,7 @@ export function normalizeScorecard(value: unknown): Scorecard {
         scope: scope.scope === "mission" ? "mission" : "fleet",
         mission: optionalNumber(scope.mission),
         dimensions: normalizeDimensions(scope.dimensions),
+        systemFriction: normalizeSystemFriction(scope.system_friction),
         days: list(scope.days).map((day) => {
           const rawDay = object(day);
           return {

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::history::{Command, Facts, History, Kind, Record, stall_of};
 use super::measure::{
     Better, Counts, MIN_N, Number, Scope, Window, counts, dimensions, nearest_rank, ratio_milli,
-    trend, union_ms,
+    system_friction, trend, union_ms,
 };
 use super::time::{DAY_MS, HOUR_MS, day_of, days, format_rfc3339, parse_rfc3339, parse_span};
 use super::transcripts::{Message, Parsed, Reach, read_archive, read_archive_parsed};
@@ -90,6 +90,15 @@ impl Story {
         self.rec(
             when,
             json!({"type": "task.reviewed", "id": id, "accepted": accepted}),
+        )
+    }
+
+    /// A review that refused the work for its handoff draft alone
+    /// (`quality: false`): the system's book, not the agent's.
+    fn reviewed_handoff(&mut self, when: i64, id: i64) -> &mut Self {
+        self.rec(
+            when,
+            json!({"type": "task.reviewed", "id": id, "accepted": false, "quality": false}),
         )
     }
 
@@ -215,6 +224,178 @@ fn three_landings(story: &mut Story, first: i64) {
             .task(id, "task.delivered", at(start))
             .task(id, "task.landed", at(start + 2));
     }
+}
+
+// --- the two books (objective 680) ---------------------------------------------
+
+/// A window's dual ledger, by task: the agent's verdict and the friction
+/// buckets it met, in the order the report ranks them.
+fn ledger_of(history: &History) -> Vec<(i64, String, Vec<String>)> {
+    counts(history, Scope::Fleet, window_hours(0, 24))
+        .ledger
+        .iter()
+        .map(|ledger| {
+            (
+                ledger.task_id,
+                match ledger.agent {
+                    spawn_core::grading::AgentTaskVerdict::FirstPass {} => "first_pass".to_string(),
+                    spawn_core::grading::AgentTaskVerdict::Reworked { quality_rejections } => {
+                        format!("reworked:{quality_rejections}")
+                    }
+                    spawn_core::grading::AgentTaskVerdict::Unjudged {} => "unjudged".to_string(),
+                },
+                ledger
+                    .frictions
+                    .iter()
+                    .map(|incident| incident.bucket.as_str().to_string())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn system_friction_then_a_landing_keeps_the_first_pass_and_the_friction() {
+    let mut story = Story::default();
+    story.mission(1, true);
+    // (a) A gate conflict, then a landing: the patch cap is the system's,
+    // the first pass is the agent's.
+    story
+        .assign(at(0), 1, 1, None, "spawn_supervisor")
+        .gated(at(1), 1, "conflict", Some(60_000))
+        .task(1, "task.landed", at(2));
+    // (b) A host fault, then a landing: same split, the controller's bucket.
+    story
+        .assign(at(0), 2, 1, None, "spawn_supervisor")
+        .gated(at(1), 2, "host_fault", Some(30_000))
+        .task(2, "task.landed", at(2));
+    // (c) A real quality rejection: the agent's book only.
+    story
+        .assign(at(0), 3, 1, None, "spawn_supervisor")
+        .gated(at(1), 3, "rejected", Some(10_000))
+        .task(3, "task.landed", at(2));
+    // (d) A handoff refused for its draft alone, then a landing.
+    story
+        .assign(at(0), 4, 1, None, "spawn_supervisor")
+        .reviewed_handoff(at(1), 4)
+        .task(4, "task.landed", at(2));
+    // (e) Cancelled with nothing judged on it.
+    story
+        .assign(at(0), 5, 1, None, "spawn_supervisor")
+        .cancelled(at(1), 5, Some("human"));
+    let history = story.history();
+
+    assert_eq!(
+        ledger_of(&history),
+        vec![
+            (
+                1,
+                "first_pass".to_string(),
+                vec!["lease_or_patch_cap".to_string()]
+            ),
+            (
+                2,
+                "first_pass".to_string(),
+                vec!["controller_host_fault".to_string()]
+            ),
+            (3, "reworked:1".to_string(), vec![]),
+            (
+                4,
+                "first_pass".to_string(),
+                vec!["handoff_schema_reject".to_string()]
+            ),
+            (5, "unjudged".to_string(), vec![]),
+        ]
+    );
+    // An unjudged task's friction (none here) never dilutes the tax: the
+    // denominator is the four judged tasks, and two of them met friction.
+    let friction = system_friction(&counts(&history, Scope::Fleet, window_hours(0, 24)));
+    assert_eq!(friction["judged_tasks"], json!(4));
+    assert_eq!(friction["affected_tasks"], json!(3));
+    assert_eq!(friction["judged_affected_tasks"], json!(3));
+    assert_eq!(friction["incidents"], json!(3));
+    assert_eq!(friction["wasted_secs"], json!(90));
+    assert_eq!(friction["tax"], json!(0.75));
+    let top: Vec<&str> = friction["top"]
+        .as_array()
+        .expect("top")
+        .iter()
+        .map(|total| total["bucket"].as_str().expect("a bucket"))
+        .collect();
+    assert_eq!(
+        top,
+        vec![
+            "handoff_schema_reject",
+            "lease_or_patch_cap",
+            "controller_host_fault"
+        ],
+        "one each, so the bucket order breaks the tie"
+    );
+    // The nine dimensions keep their own meaning: the conflict and the host
+    // fault are still send-backs and reliability events there.
+    let card = dimensions(&counts(&history, Scope::Fleet, window_hours(0, 24)), None);
+    assert_eq!(card["rework"]["by_verdict"]["conflict"], json!(1));
+    assert_eq!(
+        card["reliability"]["by_kind"]["gate_infrastructure"],
+        json!(1)
+    );
+}
+
+#[test]
+fn an_unjudged_cancellation_is_no_sample_of_the_book() {
+    let mut story = Story::default();
+    story.mission(1, false);
+    // Cancelled after a system friction only: nothing judged the work.
+    story
+        .assign(at(0), 1, 1, None, "spawn_supervisor")
+        .reviewed_handoff(at(1), 1)
+        .cancelled(at(2), 1, None);
+    // Cancelled after a quality rejection: the record judged it.
+    story
+        .assign(at(0), 2, 1, None, "spawn_supervisor")
+        .reviewed(at(1), 2, false)
+        .cancelled(at(2), 2, None);
+    let history = story.history();
+    assert_eq!(
+        ledger_of(&history),
+        vec![
+            (
+                1,
+                "unjudged".to_string(),
+                vec!["handoff_schema_reject".to_string()]
+            ),
+            (2, "reworked:1".to_string(), vec![]),
+        ]
+    );
+    let friction = system_friction(&counts(&history, Scope::Fleet, window_hours(0, 24)));
+    assert_eq!(friction["judged_tasks"], json!(1));
+    assert_eq!(friction["affected_tasks"], json!(1));
+    assert_eq!(
+        friction["judged_affected_tasks"],
+        json!(0),
+        "the friction hit only a task nobody judged"
+    );
+    assert_eq!(friction["tax"], json!(0.0));
+}
+
+#[test]
+fn the_ledger_covers_only_the_tasks_the_window_closed() {
+    let mut story = Story::default();
+    story.mission(1, true);
+    story
+        .assign(at(0), 1, 1, None, "spawn_supervisor")
+        .task(1, "task.landed", at(2));
+    // Closed before this window: not in it.
+    story
+        .assign(at(-48), 2, 1, None, "spawn_supervisor")
+        .task(2, "task.landed", at(-46));
+    let history = story.history();
+    assert_eq!(ledger_of(&history).len(), 1);
+    let later = counts(&history, Scope::Fleet, window_hours(10, 24));
+    assert!(later.ledger.is_empty(), "nothing closed in that window");
+    // A scope that does not hold the task does not count it either.
+    let other = counts(&history, Scope::Mission(9), window_hours(0, 24));
+    assert!(other.ledger.is_empty());
 }
 
 // --- times ---------------------------------------------------------------------

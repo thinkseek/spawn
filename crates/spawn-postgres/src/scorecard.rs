@@ -83,6 +83,9 @@ select jsonb_build_object(
              'brief', to_jsonb(md5(coalesce(x.r ->> 'brief', x.r -> 'row' ->> 'brief'))),
              'verdict', x.r -> 'verdict',
              'accepted', x.r -> 'accepted',
+             -- A send-back's own quality flag: false only for a remote
+             -- handoff refused for its draft alone (objective 680).
+             'quality', x.r -> 'quality',
              'ok', x.r -> 'ok',
              'by', x.r -> 'by',
              'gate', coalesce(x.r -> 'gate', x.r -> 'row' -> 'gate'),

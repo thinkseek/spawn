@@ -3,12 +3,19 @@ import { test } from "node:test";
 
 import { localDateTime } from "../src/format.ts";
 import {
+  emptySystemFriction,
   formatCost,
   formatDecimal,
+  formatSeconds,
+  frictionBucketLabel,
+  frictionBucketText,
+  hasSystemFriction,
   modelCostText,
+  normalizeSystemFriction,
   ownerRunsNote,
   ownerRunsTileNote,
   reportToLiveText,
+  systemFrictionText,
   tileNote,
   undecidedText,
 } from "../src/scorecardFormat.ts";
@@ -163,4 +170,84 @@ test("tile and window notes speak Chinese on a zh page, English by default", asy
   assert.match(settlingNote({ settling: true }, "zh") ?? "", /^仍在结算/);
   assert.match(settlingNote({ settling: true }) ?? "", /^Still settling/);
   assert.match(tokenReachNote({ tokens_short: "window", tokens_from_ms: null }, "zh") ?? "", /^未计入 token/);
+});
+
+// Objective 680: the system friction book, decoded and said in words. It is
+// the system's own book: a friction never costs the agent its first pass.
+test("a system friction book decodes strictly and never guesses a rate", () => {
+  assert.deepEqual(normalizeSystemFriction(undefined), emptySystemFriction());
+  assert.deepEqual(normalizeSystemFriction("nope"), emptySystemFriction());
+  // Counts are whole numbers from zero; an unknown bucket still renders.
+  const book = normalizeSystemFriction({
+    incidents: 3,
+    affected_tasks: 2,
+    judged_affected_tasks: 2,
+    wasted_secs: 90,
+    judged_tasks: 4,
+    tax: 0.5,
+    top: [
+      { bucket: "controller_host_fault", incidents: 2, affected_tasks: 1, wasted_secs: 60 },
+      { bucket: "a_bucket_this_build_never_heard_of", incidents: 1, affected_tasks: 1, wasted_secs: 30 },
+      null,
+      "junk",
+    ],
+  });
+  assert.equal(book.tax, 0.5);
+  assert.equal(book.judged_tasks, 4);
+  assert.deepEqual(
+    book.top.map((total) => total.bucket),
+    ["controller_host_fault", "unknown"],
+    "a bucket outside this build's vocabulary is kept, labelled unknown",
+  );
+  assert.equal(book.top[1]?.wasted_secs, 30);
+
+  // No judged task, no rate: null, never a fake 0 %.
+  const unjudged = normalizeSystemFriction({ incidents: 1, affected_tasks: 1, judged_tasks: 0, tax: 0.9 });
+  assert.equal(unjudged.tax, null, "a rate without a denominator is null");
+  // A server's rate is clamped to the unit interval; junk reads as none.
+  assert.equal(normalizeSystemFriction({ judged_tasks: 2, tax: 3 }).tax, 1);
+  assert.equal(normalizeSystemFriction({ judged_tasks: 2, tax: -1 }).tax, 0);
+  assert.equal(normalizeSystemFriction({ judged_tasks: 2, tax: "0.5" }).tax, null);
+  assert.equal(normalizeSystemFriction({ incidents: -4, affected_tasks: 1.8 }).incidents, 0);
+  assert.equal(normalizeSystemFriction({ affected_tasks: 1.8 }).affected_tasks, 1);
+  assert.deepEqual(normalizeSystemFriction({ top: "not a list" }).top, []);
+
+  assert.equal(hasSystemFriction(emptySystemFriction()), false);
+  assert.equal(hasSystemFriction(normalizeSystemFriction({ judged_tasks: 1 })), true);
+  assert.equal(hasSystemFriction(book), true);
+});
+
+test("the friction book's words follow the page's language", () => {
+  const book = normalizeSystemFriction({
+    incidents: 3,
+    affected_tasks: 2,
+    judged_affected_tasks: 2,
+    wasted_secs: 90,
+    judged_tasks: 4,
+    tax: 0.5,
+    top: [{ bucket: "controller_host_fault", incidents: 2, affected_tasks: 1, wasted_secs: 60 }],
+  });
+  assert.equal(
+    systemFrictionText(book),
+    "50% of judged tasks met system friction (2 affected, 1m30s wasted)",
+  );
+  assert.equal(systemFrictionText(book, "zh"), "判定任务中 50% 遇到系统摩擦（2 个受影响，浪费 1m30s）");
+  assert.equal(systemFrictionText(emptySystemFriction(), "zh"), null, "no judged task, no rate");
+  assert.equal(
+    frictionBucketText(book.top[0]!),
+    "2× · 1 task · 1m00s",
+  );
+  assert.equal(frictionBucketText(book.top[0]!, "zh"), "2 次 · 1 个任务 · 浪费 1m00s");
+  assert.equal(frictionBucketText({ bucket: "unknown", incidents: 1, affected_tasks: 2, wasted_secs: 0 }), "1× · 2 tasks · 0s");
+  assert.equal(frictionBucketLabel("controller_host_fault"), "Controller host fault");
+  assert.equal(frictionBucketLabel("controller_host_fault", "zh"), "控制器主机故障");
+  assert.equal(frictionBucketLabel("unknown"), "Other friction");
+  assert.equal(frictionBucketLabel("unknown", "zh"), "其他摩擦");
+  // Spans are the scorecard's own shape: "40s", "12m30s", "5h00m".
+  assert.equal(formatSeconds(40), "40s");
+  assert.equal(formatSeconds(59.6), "1m00s");
+  assert.equal(formatSeconds(750), "12m30s");
+  assert.equal(formatSeconds(18_000), "5h00m");
+  assert.equal(formatSeconds(-3), "0s");
+  assert.equal(formatSeconds(Number.NaN), "0s");
 });

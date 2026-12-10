@@ -127,12 +127,20 @@ routine tasks to weak models and waiting for failures:
 - **Onboarding** (`evaluate_onboarding`): the highest grade G such that
   every grade up to G has at least one case and every case at or below G
   passed. No `l1` means no grade and state `disabled`.
-- **Calibration** (`calibrate_preset`): over the newest 10 outcomes, a
-  preset with a locked grade or not routable holds; with `total >= 5` and
-  `first_pass * 100 < total * 60` it is demoted one grade (`disabled` at
-  `l1`); below its onboarded grade with `total >= 8` and
+- **Calibration** (`calibrate_preset`): over the newest 10 *judged*
+  outcomes, a preset with a locked grade or not routable holds; with
+  `total >= 5` and `first_pass * 100 < total * 60` it is demoted one grade
+  (`disabled` at `l1`); below its onboarded grade with `total >= 8` and
   `first_pass * 100 >= total * 90` it is restored one grade (back to
-  `active` at its onboarded grade). Between 60 % and 90 % it holds.
+  `active` at its onboarded grade). Between 60 % and 90 % it holds. An
+  `Unjudged` outcome (see below) is not a sample: it enters neither the
+  count nor the denominator.
+- **Two orthogonal books** (objective 680): `TaskDualLedger` carries an
+  `AgentTaskVerdict` and 0..N `FrictionIncident`s side by side. A task that
+  met system friction and then passed first time is
+  `AgentTaskVerdict::FirstPass {}` *and* keeps its incidents; a task the
+  record cancelled without judging its work is `Unjudged {}` and is no
+  calibration sample at all.
 
 ## Assigning (`spawn task assign`)
 
@@ -426,6 +434,30 @@ the API now tell apart as many profiles as presets name.
   per_preset: [{preset_id, difficulty, tier_role, total, first_pass}]}}`,
   read-only, rendered by the web UI's `#/grading` view (`GradingView`) and matched
   verbatim by `spawn grade status --json`.
+
+### The system friction book (objective 680)
+
+`spawn grade status [--json]` and `GET /api/grading` also expose the strictly
+additive `system_friction` object, the system's own book, never folded into a
+preset's grade or the calibration window above. Every incident is classified
+deterministically from the record by `spawn_core::grading`:
+
+| Record | Book | Bucket |
+| --- | --- | --- |
+| `task.gated` `rejected` | agent's | — (a quality rejection) |
+| `task.reviewed` `accepted: false`, `quality` absent or `true` | agent's | — (a quality rejection) |
+| `task.gated` `host_fault`, `no_room`, `aborted` | system's | `controller_host_fault` |
+| `task.gated` `conflict`, `incompatible` | system's | `lease_or_patch_cap` |
+| `task.reviewed` `quality: false` (a handoff refused for its draft alone) | system's | `handoff_schema_reject` |
+| `task.gated` `accepted`, `stale` | neither | — |
+
+`data_affinity_miss`, `prompt_safety_trip` and `infra_retry_jitter` are the
+remaining closed buckets; `data_affinity_miss` is kept for history (issue #678
+closed the miss itself). The object carries `tax` (the share of judged tasks
+that met at least one friction, in thousandths, null with no judged task),
+`incidents`, `affected_tasks`, `judged_affected_tasks`, `wasted_secs` and
+`top` (at most `FRICTION_TOP_N` buckets, most incidents first). `GET
+/api/scorecard` carries the same shape per scope, beside its nine dimensions.
 
 ### PV5 28-day calibration window observability
 

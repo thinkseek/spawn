@@ -23,6 +23,8 @@ import type { Locale } from "../../i18n.ts";
 import { hashFor } from "../../navigation.ts";
 import { Badge } from "../ui/badge";
 import { Card, CardHeader, EmptyState, LiveStatus, PageHeader, tr, useLocale } from "../ui";
+import { SystemFrictionPanel } from "../scorecard/SystemFriction";
+import { hasSystemFriction } from "../../scorecardFormat.ts";
 
 const POLL_MS = 10_000;
 /** Episodes shown before "show all". */
@@ -122,6 +124,15 @@ export function GradingView() {
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex max-w-[1400px] flex-col gap-4 p-3 sm:p-4">
+            {/* The system's own book (objective 680): what the system cost,
+                kept out of every preset's grade and calibration window. */}
+            {hasSystemFriction(data.systemFriction) && (
+              <Card>
+                <div className="px-4 py-3">
+                  <SystemFrictionPanel friction={data.systemFriction} />
+                </div>
+              </Card>
+            )}
             <TierHierarchy catalog={data} episodes={episodes.data} />
             <EpisodesTimelineSection data={episodes.data} error={episodes.error} />
           </div>

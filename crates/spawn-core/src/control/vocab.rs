@@ -68,6 +68,22 @@ pub enum GateVerdict {
 }
 
 impl GateVerdict {
+    /// The verdict a wire value names, or `None` for a name outside the
+    /// vocabulary.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "accepted" => Some(Self::Accepted),
+            "rejected" => Some(Self::Rejected),
+            "conflict" => Some(Self::Conflict),
+            "incompatible" => Some(Self::Incompatible),
+            "aborted" => Some(Self::Aborted),
+            "stale" => Some(Self::Stale),
+            "no_room" => Some(Self::NoRoom),
+            "host_fault" => Some(Self::HostFault),
+            _ => None,
+        }
+    }
+
     /// SQL wire value.
     pub const fn as_str(self) -> &'static str {
         match self {

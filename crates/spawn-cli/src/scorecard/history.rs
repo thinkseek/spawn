@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Deserialize;
 use serde_json::Value;
+use spawn_core::grading::{AttemptFailureKind, FrictionIncident};
 
 use super::transcripts::Message;
 use crate::deliver::{delivery_of, delivery_spent};
@@ -135,6 +136,14 @@ pub(crate) struct Task {
     pub(crate) sent_back: bool,
     /// Its latest `task.reported`.
     pub(crate) reported_at: Option<i64>,
+    /// Sends-back that judged the work's quality (a review without
+    /// `quality: false`, a gate's `rejected`): the agent's book.
+    pub(crate) quality_rejections: u32,
+    /// Every system friction it met: the system's book, kept beside the
+    /// agent's and never inside it (objective 680).
+    pub(crate) frictions: Vec<FrictionIncident>,
+    /// Whether it landed or was accepted: the record judged its work.
+    pub(crate) landed: bool,
 }
 
 impl Task {
@@ -195,6 +204,10 @@ pub(crate) struct Record {
     pub(crate) verdict: Value,
     #[serde(default)]
     pub(crate) accepted: Value,
+    /// A review's own `quality`: `false` only for a remote handoff refused
+    /// for its draft alone (`task.reviewed`).
+    #[serde(default)]
+    pub(crate) quality: Value,
     /// A deploy's `ok` (`deploy.finished`).
     #[serde(default)]
     pub(crate) ok: Value,
@@ -428,26 +441,7 @@ impl Fold {
                 }
             }
             "task.gated" => self.gated(record, id),
-            "task.reviewed" => {
-                let Some(task) = id else { return };
-                match boolean(&record.accepted) {
-                    Some(false) => {
-                        let mission = self.task_mission(Some(task));
-                        self.mark(record.at, mission, Kind::Reviewed);
-                        if let Some(task) = self.history.tasks.get_mut(&task) {
-                            task.sent_back = true;
-                        }
-                    }
-                    Some(true) => {
-                        if let Some(mission) = self.task_mission(Some(task))
-                            && !self.mission(mission).gated
-                        {
-                            self.landed(task, record.at);
-                        }
-                    }
-                    None => {}
-                }
-            }
+            "task.reviewed" => self.reviewed(record, id),
             "task.landed" => {
                 if let Some(task) = id {
                     self.landed(task, record.at);
@@ -494,6 +488,9 @@ impl Fold {
             cancelled_at: None,
             sent_back: false,
             reported_at: None,
+            quality_rejections: 0,
+            frictions: Vec::new(),
+            landed: false,
         };
         if record.kind == "task.assigned" {
             if text(&record.created_by) == Some("human") && self.mission(mission).review {
@@ -567,9 +564,47 @@ impl Fold {
         }
     }
 
+    /// A review: an acceptance lands a task on a mission without a gate; a
+    /// send-back counts as rework and goes to the book the record's own
+    /// `quality` flag names — never guessed (spawn_core, objective 680).
+    fn reviewed(&mut self, record: &Record, id: Option<i64>) {
+        let Some(task) = id else { return };
+        match boolean(&record.accepted) {
+            Some(false) => {
+                let mission = self.task_mission(Some(task));
+                self.mark(record.at, mission, Kind::Reviewed);
+                let failure = AttemptFailureKind::of_review(false, boolean(&record.quality));
+                if let Some(task) = self.history.tasks.get_mut(&task) {
+                    task.sent_back = true;
+                    match failure {
+                        Some(AttemptFailureKind::AgentQuality {}) => {
+                            task.quality_rejections = task.quality_rejections.saturating_add(1);
+                        }
+                        Some(AttemptFailureKind::SystemFriction { bucket }) => {
+                            task.frictions.push(FrictionIncident {
+                                bucket,
+                                wasted_secs: 0,
+                            });
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Some(true) => {
+                if let Some(mission) = self.task_mission(Some(task))
+                    && !self.mission(mission).gated
+                {
+                    self.landed(task, record.at);
+                }
+            }
+            None => {}
+        }
+    }
+
     fn gated(&mut self, record: &Record, id: Option<i64>) {
         let mission = self.task_mission(id);
-        let kind = match text(&record.verdict).unwrap_or_default() {
+        let verdict = text(&record.verdict).unwrap_or_default();
+        let kind = match verdict {
             "rejected" => Some(Kind::Rejected),
             "conflict" => Some(Kind::Conflict),
             "incompatible" => Some(Kind::Incompatible),
@@ -585,14 +620,33 @@ impl Fold {
             }
         }
         // The gate's wall clock: `gate_ms`, else the log's last stage line.
-        if let Some(ms) = int(&record.gate_ms).or_else(|| int(&record.stage_ms)) {
+        let gate_ms = int(&record.gate_ms).or_else(|| int(&record.stage_ms));
+        if let Some(ms) = gate_ms {
             self.history.gate_runs.push(GateRun {
                 at: record.at,
                 mission,
                 ms,
                 owner: false,
-                undecided: UNDECIDED.contains(&text(&record.verdict).unwrap_or_default()),
+                undecided: UNDECIDED.contains(&verdict),
             });
+        }
+        // The verdict's own attribution: the work's, the system's, or
+        // neither (spawn_core, objective 680).
+        let failure = AttemptFailureKind::of_gate_verdict_name(verdict);
+        if let Some(task) = id.and_then(|id| self.history.tasks.get_mut(&id)) {
+            match failure {
+                Some(AttemptFailureKind::AgentQuality {}) => {
+                    task.quality_rejections = task.quality_rejections.saturating_add(1);
+                }
+                Some(AttemptFailureKind::SystemFriction { bucket }) => {
+                    task.frictions.push(FrictionIncident {
+                        bucket,
+                        wasted_secs: u64::try_from(gate_ms.unwrap_or(0).div_euclid(1000))
+                            .unwrap_or(0),
+                    });
+                }
+                None => {}
+            }
         }
     }
 
@@ -623,6 +677,7 @@ impl Fold {
         }
         if let Some(task) = self.history.tasks.get_mut(&id) {
             task.closed_at = Some(at);
+            task.landed = true;
         }
         self.history.landings.push(landing);
     }

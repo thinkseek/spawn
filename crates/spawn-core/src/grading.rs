@@ -23,11 +23,13 @@
 //! (the catalog, a task's quality rejections, a preset's recent outcomes
 //! from `mission_tasks`) and records what these functions decide.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::control::GateVerdict;
 use crate::event::ModelProfile;
 
 /// The rolling window of a preset's outcomes calibration reads: its
@@ -811,14 +813,329 @@ pub fn evaluate_onboarding(results: &[ExamCaseResult]) -> OnboardingVerdict {
     }
 }
 
-/// One closed task of a preset, as calibration reads it: whether it
-/// passed first time (landed or accepted, never sent back for quality).
+/// A closed class of system friction: what stood in the way of an attempt
+/// when the work was not at fault. Every bucket names one recorded
+/// condition; none is a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "bucket", rename_all = "snake_case")]
+pub enum FrictionBucket {
+    /// A remote handoff refused for its draft alone (a `task.reviewed`
+    /// send-back with `quality: false`), or a prompt refused before it
+    /// reached the agent.
+    HandoffSchemaReject {},
+    /// A queued remote job no node could admit for the data it names (a
+    /// `missing_label` blocker). Issue #678 closed the miss; the bucket
+    /// stays for the record it was measured over.
+    DataAffinityMiss {},
+    /// The landing lease or the patch cap, not the work: a gate's
+    /// `conflict` or `incompatible` against a base another patch holds.
+    LeaseOrPatchCap {},
+    /// A prompt a safety check refused before it reached the agent.
+    PromptSafetyTrip {},
+    /// The controller's own host: a gate's `host_fault`, `no_room` or
+    /// `aborted`, which never judged the work.
+    ControllerHostFault {},
+    /// An infrastructure retry or jitter: a delivery, resume or retry spent
+    /// on the system's own timing, not on a judgment of the work.
+    InfraRetryJitter {},
+}
+
+impl FrictionBucket {
+    /// Every bucket, in the order the reports list them: the tie-break of
+    /// a Top-N list whose counts are equal.
+    pub const ALL: [Self; 6] = [
+        Self::HandoffSchemaReject {},
+        Self::DataAffinityMiss {},
+        Self::LeaseOrPatchCap {},
+        Self::PromptSafetyTrip {},
+        Self::ControllerHostFault {},
+        Self::InfraRetryJitter {},
+    ];
+
+    /// The bucket's wire name (`handoff_schema_reject`, ...): the string
+    /// its serde tag carries.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HandoffSchemaReject {} => "handoff_schema_reject",
+            Self::DataAffinityMiss {} => "data_affinity_miss",
+            Self::LeaseOrPatchCap {} => "lease_or_patch_cap",
+            Self::PromptSafetyTrip {} => "prompt_safety_trip",
+            Self::ControllerHostFault {} => "controller_host_fault",
+            Self::InfraRetryJitter {} => "infra_retry_jitter",
+        }
+    }
+}
+
+/// Why one attempt failed, by responsibility: the agent's work, or the
+/// system around it. Exactly one of the two, never both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AttemptFailureKind {
+    /// The work was judged and sent back for its quality.
+    AgentQuality {},
+    /// The attempt met a recorded system friction.
+    SystemFriction {
+        /// The friction's closed class.
+        bucket: FrictionBucket,
+    },
+}
+
+impl AttemptFailureKind {
+    /// What a `task.gated` verdict attributes the run to, or `None` when it
+    /// attributes nothing: `accepted` judged nothing, and `stale` is main
+    /// moving under the run, which is neither the work's nor the system's.
+    pub fn of_gate_verdict(verdict: GateVerdict) -> Option<Self> {
+        let friction = |bucket| Some(Self::SystemFriction { bucket });
+        match verdict {
+            GateVerdict::Accepted | GateVerdict::Stale => None,
+            GateVerdict::Rejected => Some(Self::AgentQuality {}),
+            GateVerdict::Conflict | GateVerdict::Incompatible => {
+                friction(FrictionBucket::LeaseOrPatchCap {})
+            }
+            GateVerdict::Aborted | GateVerdict::NoRoom | GateVerdict::HostFault => {
+                friction(FrictionBucket::ControllerHostFault {})
+            }
+        }
+    }
+
+    /// [`Self::of_gate_verdict`] for a verdict's wire name; `None` for a
+    /// name the vocabulary does not hold, so an unreadable record
+    /// attributes nothing rather than guessing.
+    pub fn of_gate_verdict_name(name: &str) -> Option<Self> {
+        GateVerdict::parse(name).and_then(Self::of_gate_verdict)
+    }
+
+    /// What a `task.reviewed` send-back attributes. `quality: false` says
+    /// the record itself refused the work for its handoff draft alone, so
+    /// the system's book takes it; a judged send-back (absent, which every
+    /// other record is, or `true`) is the work's. An acceptance attributes
+    /// nothing.
+    pub fn of_review(accepted: bool, quality: Option<bool>) -> Option<Self> {
+        match (accepted, quality) {
+            (true, _) => None,
+            (false, Some(false)) => Some(Self::SystemFriction {
+                bucket: FrictionBucket::HandoffSchemaReject {},
+            }),
+            (false, _) => Some(Self::AgentQuality {}),
+        }
+    }
+}
+
+/// What a task proved on its work alone: the agent's book, immune to every
+/// system friction the task met along the way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum AgentTaskVerdict {
+    /// No quality rejection, though the task may have met frictions.
+    FirstPass {},
+    /// At least one quality rejection.
+    Reworked {
+        /// How many the record counted.
+        quality_rejections: u32,
+    },
+    /// Cancelled by the system or a person, never judged on its work: no
+    /// sample for calibration.
+    Unjudged {},
+}
+
+impl AgentTaskVerdict {
+    /// Whether the record judged the work at all. Only these are samples
+    /// ([`calibrate_preset`]); an [`Self::Unjudged`] task never enters its
+    /// denominator.
+    pub fn is_judged(self) -> bool {
+        !matches!(self, Self::Unjudged {})
+    }
+
+    /// Whether it passed first time: 0 quality rejections.
+    pub fn first_pass(self) -> bool {
+        matches!(self, Self::FirstPass {})
+    }
+}
+
+/// One system friction a task met: its class and what it wasted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrictionIncident {
+    /// The friction's closed class.
+    pub bucket: FrictionBucket,
+    /// What it cost, in seconds.
+    pub wasted_secs: u64,
+}
+
+/// One task's two orthogonal ledgers: what its work proved, and every
+/// system friction it met. Neither ever stands in for the other, so a task
+/// that hit the system and then passed still counts as a first pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDualLedger {
+    /// Task identifier.
+    pub task_id: i64,
+    /// The agent's book.
+    pub agent: AgentTaskVerdict,
+    /// The system's book: 0..N incidents, kept beside the agent's verdict.
+    pub frictions: Vec<FrictionIncident>,
+}
+
+impl TaskDualLedger {
+    /// A task's two ledgers from what its records say: a quality rejection
+    /// is the agent's, a system friction is kept beside it, and a task the
+    /// record never judged (`reached_judgment` false, no quality rejection)
+    /// is [`AgentTaskVerdict::Unjudged`].
+    ///
+    /// A task judged on its work and charged a friction is
+    /// [`AgentTaskVerdict::FirstPass`] *and* carries its incidents: the
+    /// orthogonality this type exists for.
+    pub fn classify(
+        task_id: i64,
+        quality_rejections: u32,
+        frictions: Vec<FrictionIncident>,
+        reached_judgment: bool,
+    ) -> Self {
+        let agent = if quality_rejections > 0 {
+            AgentTaskVerdict::Reworked { quality_rejections }
+        } else if reached_judgment {
+            AgentTaskVerdict::FirstPass {}
+        } else {
+            AgentTaskVerdict::Unjudged {}
+        };
+        Self {
+            task_id,
+            agent,
+            frictions,
+        }
+    }
+}
+
+/// How many buckets a friction Top-N list names.
+pub const FRICTION_TOP_N: usize = 5;
+
+/// One bucket's share of the system's book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrictionBucketTotal {
+    /// The bucket these counts are of.
+    pub bucket: FrictionBucket,
+    /// How many incidents of it.
+    pub incidents: u64,
+    /// How many tasks met at least one of it.
+    pub affected_tasks: u64,
+    /// The incidents' wasted time, summed.
+    pub wasted_secs: u64,
+}
+
+/// The system's book, aggregated over a set of tasks: what it cost and
+/// where it came from. It never mixes in what the agents' book says.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrictionSummary {
+    /// Every friction incident counted.
+    pub incidents: u64,
+    /// Tasks that met at least one incident.
+    pub affected_tasks: u64,
+    /// Of those, the tasks the record judged: the tax's numerator, so a
+    /// task nobody judged neither dilutes the tax nor inflates it.
+    pub judged_affected_tasks: u64,
+    /// The incidents' wasted time, summed.
+    pub wasted_secs: u64,
+    /// Tasks the record judged ([`AgentTaskVerdict::is_judged`]): the tax's
+    /// denominator.
+    pub judged_tasks: u64,
+    /// The buckets, most incidents first, at most [`FRICTION_TOP_N`] of
+    /// them (fewer when fewer met any friction).
+    pub top: Vec<FrictionBucketTotal>,
+}
+
+impl FrictionSummary {
+    /// The ledgers' friction book, aggregated; `top_n` buckets are listed.
+    pub fn from_ledgers(ledgers: &[TaskDualLedger], top_n: usize) -> Self {
+        let incidents = ledgers.iter().flat_map(|ledger| {
+            ledger
+                .frictions
+                .iter()
+                .map(|incident| (ledger.task_id, *incident, ledger.agent.is_judged()))
+        });
+        let judged_tasks = ledgers
+            .iter()
+            .filter(|ledger| ledger.agent.is_judged())
+            .count();
+        Self::from_incidents(
+            incidents,
+            u64::try_from(judged_tasks).unwrap_or(u64::MAX),
+            top_n,
+        )
+    }
+
+    /// The book over incidents that each name the task they hit and whether
+    /// that task was judged, with `judged_tasks` given separately: a reader
+    /// that counts a whole record's judged tasks itself (some met no
+    /// friction, so they name no incident) passes its own total here.
+    pub fn from_incidents(
+        incidents: impl IntoIterator<Item = (i64, FrictionIncident, bool)>,
+        judged_tasks: u64,
+        top_n: usize,
+    ) -> Self {
+        let mut summary = Self {
+            judged_tasks,
+            ..Self::default()
+        };
+        let mut totals: BTreeMap<FrictionBucket, (u64, BTreeSet<i64>, u64)> = BTreeMap::new();
+        let mut affected: BTreeSet<i64> = BTreeSet::new();
+        let mut judged_affected: BTreeSet<i64> = BTreeSet::new();
+        for (task_id, incident, judged) in incidents {
+            summary.incidents = summary.incidents.saturating_add(1);
+            summary.wasted_secs = summary.wasted_secs.saturating_add(incident.wasted_secs);
+            affected.insert(task_id);
+            if judged {
+                judged_affected.insert(task_id);
+            }
+            let total = totals.entry(incident.bucket).or_default();
+            total.0 = total.0.saturating_add(1);
+            total.1.insert(task_id);
+            total.2 = total.2.saturating_add(incident.wasted_secs);
+        }
+        let count = |tasks: &BTreeSet<i64>| u64::try_from(tasks.len()).unwrap_or(u64::MAX);
+        summary.affected_tasks = count(&affected);
+        summary.judged_affected_tasks = count(&judged_affected);
+        let mut top: Vec<FrictionBucketTotal> = totals
+            .into_iter()
+            .map(
+                |(bucket, (incidents, tasks, wasted_secs))| FrictionBucketTotal {
+                    bucket,
+                    incidents,
+                    affected_tasks: count(&tasks),
+                    wasted_secs,
+                },
+            )
+            .collect();
+        top.sort_by(|left, right| {
+            right
+                .incidents
+                .cmp(&left.incidents)
+                .then(left.bucket.cmp(&right.bucket))
+        });
+        top.truncate(top_n);
+        summary.top = top;
+        summary
+    }
+
+    /// The share of judged tasks that met at least one friction, in
+    /// thousandths, rounded half away from zero; `None` with no judged
+    /// task. Integer only, like every rule here.
+    pub fn tax_milli(&self) -> Option<i64> {
+        let judged = i64::try_from(self.judged_tasks).ok()?;
+        if judged == 0 {
+            return None;
+        }
+        let affected = i64::try_from(self.judged_affected_tasks).ok()?;
+        Some((affected * 2000 + judged) / (2 * judged))
+    }
+}
+
+/// One closed task of a preset, as calibration reads it: what its work
+/// proved, on the agent's book alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOutcomeSample {
     /// Task identifier included in the calibration window.
     pub task_id: i64,
-    /// Whether the task succeeded without quality rejections.
-    pub first_pass: bool,
+    /// The task's verdict on its work: a system friction it met on the way
+    /// leaves this [`AgentTaskVerdict::FirstPass`].
+    pub verdict: AgentTaskVerdict,
 }
 
 /// What calibration decides for one preset ([`calibrate_preset`]).
@@ -884,7 +1201,13 @@ impl CalibrationDecision {
 }
 
 /// Move a preset's calibrated grade on its recent outcomes (newest first;
-/// only the first [`CALIBRATION_WINDOW`] count). Integer arithmetic only:
+/// only the first [`CALIBRATION_WINDOW`] judged ones): integer arithmetic
+/// only.
+///
+/// An [`AgentTaskVerdict::Unjudged`] outcome is no sample at all: a task
+/// the record cancelled for the system's or a person's reasons never judged
+/// the preset's work, so it enters neither the count nor the denominator,
+/// and a preset whose window is all frictions holds.
 ///
 /// - a preset with a locked grade, an unrouted one, or one with no
 ///   calibrated grade holds;
@@ -911,11 +1234,20 @@ pub fn calibrate_preset(
     let Some(calibrated) = preset.calibrated_grade else {
         return hold("ungraded");
     };
-    let window = &recent_outcomes[..recent_outcomes.len().min(CALIBRATION_WINDOW)];
+    let window: Vec<&TaskOutcomeSample> = recent_outcomes
+        .iter()
+        .filter(|sample| sample.verdict.is_judged())
+        .take(CALIBRATION_WINDOW)
+        .collect();
     // The window is at most CALIBRATION_WINDOW long: both counts fit.
     let total = u32::try_from(window.len()).unwrap_or(u32::MAX);
-    let first_pass =
-        u32::try_from(window.iter().filter(|sample| sample.first_pass).count()).unwrap_or(u32::MAX);
+    let first_pass = u32::try_from(
+        window
+            .iter()
+            .filter(|sample| sample.verdict.first_pass())
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
     if total >= DEMOTE_MIN_TOTAL && first_pass * 100 < total * DEMOTE_BELOW_PERCENT {
         return match calibrated.demote() {
             Some(to_grade) => CalibrationDecision::Demote {
@@ -1920,7 +2252,13 @@ mod tests {
         (0..total)
             .map(|i| TaskOutcomeSample {
                 task_id: i64::try_from(i).unwrap(),
-                first_pass: i < first_pass,
+                verdict: if i < first_pass {
+                    AgentTaskVerdict::FirstPass {}
+                } else {
+                    AgentTaskVerdict::Reworked {
+                        quality_rejections: 1,
+                    }
+                },
             })
             .collect()
     }
@@ -1931,6 +2269,278 @@ mod tests {
             grade,
             passed,
         }
+    }
+
+    fn friction(bucket: FrictionBucket, wasted_secs: u64) -> FrictionIncident {
+        FrictionIncident {
+            bucket,
+            wasted_secs,
+        }
+    }
+
+    #[test]
+    fn every_unit_variant_serializes_as_a_bare_tagged_object() {
+        // The ADT-first `Variant {}` shape: no payload leaks into a unit
+        // variant's JSON, so the wire form is the tag alone.
+        assert_eq!(
+            serde_json::to_value(AgentTaskVerdict::FirstPass {}).unwrap(),
+            serde_json::json!({"verdict": "first_pass"})
+        );
+        assert_eq!(
+            serde_json::to_value(AgentTaskVerdict::Unjudged {}).unwrap(),
+            serde_json::json!({"verdict": "unjudged"})
+        );
+        assert_eq!(
+            serde_json::to_value(FrictionBucket::ControllerHostFault {}).unwrap(),
+            serde_json::json!({"bucket": "controller_host_fault"})
+        );
+        for bucket in FrictionBucket::ALL {
+            assert_eq!(
+                serde_json::to_value(bucket).unwrap(),
+                serde_json::json!({"bucket": bucket.as_str()}),
+                "{}",
+                bucket.as_str()
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(AgentTaskVerdict::Reworked {
+                quality_rejections: 2
+            })
+            .unwrap(),
+            serde_json::json!({"verdict": "reworked", "quality_rejections": 2})
+        );
+        assert_eq!(
+            serde_json::to_value(AttemptFailureKind::SystemFriction {
+                bucket: FrictionBucket::PromptSafetyTrip {}
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "system_friction",
+                               "bucket": {"bucket": "prompt_safety_trip"}})
+        );
+    }
+
+    #[test]
+    fn a_gate_verdict_or_review_attributes_to_exactly_one_book() {
+        // The agent's book: a gate's rejection, and a review that judged the
+        // work (its `quality` absent or true).
+        assert_eq!(
+            AttemptFailureKind::of_gate_verdict(GateVerdict::Rejected),
+            Some(AttemptFailureKind::AgentQuality {})
+        );
+        assert_eq!(
+            AttemptFailureKind::of_review(false, None),
+            Some(AttemptFailureKind::AgentQuality {})
+        );
+        assert_eq!(
+            AttemptFailureKind::of_review(false, Some(true)),
+            Some(AttemptFailureKind::AgentQuality {})
+        );
+        // The system's: the host's own faults, the lease or patch cap, the
+        // handoff refused for its draft alone.
+        for (verdict, bucket) in [
+            (GateVerdict::Aborted, FrictionBucket::ControllerHostFault {}),
+            (GateVerdict::NoRoom, FrictionBucket::ControllerHostFault {}),
+            (
+                GateVerdict::HostFault,
+                FrictionBucket::ControllerHostFault {},
+            ),
+            (GateVerdict::Conflict, FrictionBucket::LeaseOrPatchCap {}),
+            (
+                GateVerdict::Incompatible,
+                FrictionBucket::LeaseOrPatchCap {},
+            ),
+        ] {
+            assert_eq!(
+                AttemptFailureKind::of_gate_verdict(verdict),
+                Some(AttemptFailureKind::SystemFriction { bucket }),
+                "{verdict:?}"
+            );
+        }
+        assert_eq!(
+            AttemptFailureKind::of_review(false, Some(false)),
+            Some(AttemptFailureKind::SystemFriction {
+                bucket: FrictionBucket::HandoffSchemaReject {}
+            })
+        );
+        // Neither: an acceptance judged nothing, main moving under a run is
+        // no one's, and an unknown name is never guessed at.
+        assert_eq!(AttemptFailureKind::of_review(true, Some(false)), None);
+        assert_eq!(
+            AttemptFailureKind::of_gate_verdict(GateVerdict::Accepted),
+            None
+        );
+        assert_eq!(
+            AttemptFailureKind::of_gate_verdict(GateVerdict::Stale),
+            None
+        );
+        assert_eq!(
+            AttemptFailureKind::of_gate_verdict_name("not_a_verdict"),
+            None
+        );
+        assert_eq!(
+            AttemptFailureKind::of_gate_verdict_name("host_fault"),
+            Some(AttemptFailureKind::SystemFriction {
+                bucket: FrictionBucket::ControllerHostFault {}
+            })
+        );
+    }
+
+    #[test]
+    fn a_friction_then_a_first_pass_keeps_both_books() {
+        // The invariant this type exists for: the system's cost never costs
+        // the agent its first pass.
+        let ledger = TaskDualLedger::classify(
+            7,
+            0,
+            vec![friction(FrictionBucket::ControllerHostFault {}, 90)],
+            true,
+        );
+        assert_eq!(ledger.agent, AgentTaskVerdict::FirstPass {});
+        assert_eq!(
+            ledger.frictions,
+            vec![friction(FrictionBucket::ControllerHostFault {}, 90)]
+        );
+        // And a reworked task keeps its frictions too.
+        let reworked = TaskDualLedger::classify(
+            8,
+            2,
+            vec![friction(FrictionBucket::HandoffSchemaReject {}, 0)],
+            true,
+        );
+        assert_eq!(
+            reworked.agent,
+            AgentTaskVerdict::Reworked {
+                quality_rejections: 2
+            }
+        );
+        assert_eq!(reworked.frictions.len(), 1);
+    }
+
+    #[test]
+    fn an_unjudged_cancellation_is_no_sample_and_never_demotes() {
+        let p = preset("p", SkillGrade::L3, 0);
+        // Four judged pass, then every further outcome is an
+        // infrastructure-only cancellation: they add nothing to the window,
+        // so a preset that would be demoted by counting them as failures
+        // holds.
+        let mut window = samples(4, 4);
+        window.extend((0..10).map(|i| TaskOutcomeSample {
+            task_id: 100 + i,
+            verdict: AgentTaskVerdict::Unjudged {},
+        }));
+        let decision = calibrate_preset(&p, &window);
+        assert_eq!(
+            decision,
+            CalibrationDecision::Hold {
+                reason: "too few outcomes".to_string()
+            },
+            "four judged outcomes are the whole denominator"
+        );
+        // A window of nothing but frictions has no denominator at all.
+        let nothing: Vec<TaskOutcomeSample> = (0..6)
+            .map(|i| TaskOutcomeSample {
+                task_id: i,
+                verdict: AgentTaskVerdict::Unjudged {},
+            })
+            .collect();
+        assert_eq!(
+            calibrate_preset(&p, &nothing),
+            CalibrationDecision::Hold {
+                reason: "too few outcomes".to_string()
+            }
+        );
+        // The same six tasks, judged and failing, do demote: the difference
+        // is the judgment, not the count.
+        assert!(matches!(
+            calibrate_preset(&p, &samples(0, 6)),
+            CalibrationDecision::Demote { .. }
+        ));
+    }
+
+    #[test]
+    fn unjudged_samples_do_not_shift_an_already_failing_window() {
+        let p = preset("p", SkillGrade::L3, 0);
+        // Five judged outcomes, one of five first pass: demoted at 20 %.
+        let mut window = samples(1, 5);
+        window.insert(
+            0,
+            TaskOutcomeSample {
+                task_id: 99,
+                verdict: AgentTaskVerdict::Unjudged {},
+            },
+        );
+        assert_eq!(
+            calibrate_preset(&p, &window),
+            CalibrationDecision::Demote {
+                from_grade: SkillGrade::L3,
+                to_grade: SkillGrade::L2,
+                first_pass: 1,
+                total: 5,
+            },
+            "the unjudged task is not counted as a failure"
+        );
+    }
+
+    #[test]
+    fn the_friction_book_ranks_buckets_and_keeps_its_tax_among_judged_tasks() {
+        let ledgers = vec![
+            TaskDualLedger::classify(
+                1,
+                0,
+                vec![
+                    friction(FrictionBucket::ControllerHostFault {}, 30),
+                    friction(FrictionBucket::ControllerHostFault {}, 30),
+                ],
+                true,
+            ),
+            TaskDualLedger::classify(
+                2,
+                1,
+                vec![friction(FrictionBucket::DataAffinityMiss {}, 5)],
+                true,
+            ),
+            TaskDualLedger::classify(
+                3,
+                0,
+                vec![friction(FrictionBucket::ControllerHostFault {}, 0)],
+                false,
+            ),
+        ];
+        let summary = FrictionSummary::from_ledgers(&ledgers, FRICTION_TOP_N);
+        assert_eq!(summary.incidents, 4);
+        assert_eq!(summary.affected_tasks, 3);
+        assert_eq!(summary.judged_affected_tasks, 2, "task 3 was never judged");
+        assert_eq!(summary.judged_tasks, 2);
+        assert_eq!(summary.wasted_secs, 65);
+        // The tax is two judged tasks of two: the unjudged one neither
+        // dilutes nor inflates it.
+        assert_eq!(summary.tax_milli(), Some(1000));
+        assert_eq!(
+            summary.top,
+            vec![
+                FrictionBucketTotal {
+                    bucket: FrictionBucket::ControllerHostFault {},
+                    incidents: 3,
+                    affected_tasks: 2,
+                    wasted_secs: 60,
+                },
+                FrictionBucketTotal {
+                    bucket: FrictionBucket::DataAffinityMiss {},
+                    incidents: 1,
+                    affected_tasks: 1,
+                    wasted_secs: 5,
+                },
+            ]
+        );
+        // No judged task, no tax; and the round-half rule is integer.
+        assert_eq!(FrictionSummary::default().tax_milli(), None);
+        let third = FrictionSummary::from_incidents(
+            [(1, friction(FrictionBucket::PromptSafetyTrip {}, 0), true)],
+            3,
+            0,
+        );
+        assert_eq!(third.tax_milli(), Some(333));
+        assert!(third.top.is_empty(), "no bucket fits a Top-0 list");
     }
 
     #[test]
