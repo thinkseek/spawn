@@ -310,6 +310,7 @@ fn leases_pass_from_a_task_over_budget_to_its_continuation_and_go_when_it_ends()
             "gate",
             Some(&json!({"tool_calls": 5})),
             Some(&json!({"backlog": "/tmp/backlog", "resident": "alpha", "workers": 2})),
+            &[],
         )
         .expect("configure");
     let over = store
@@ -370,6 +371,7 @@ fn agent_job(task: i64, mission: i64) -> RemoteJobSpec {
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: Some("mac24".to_string()),
+        required_labels: Vec::new(),
     }
 }
 
@@ -530,7 +532,7 @@ fn aborting_a_held_landing_task_respects_landing_lock_clears_held_by_and_release
     let (store, schema) = store("coord_abort_landing");
     let m = mission(&store, "abort landing");
     store
-        .mission_configure(m, Some("/scenarios"), "gate", None, None)
+        .mission_configure(m, Some("/scenarios"), "gate", None, None, &[])
         .expect("configure");
     let [task_a, task_b] = ["landing-a", "landing-b"].map(|brief| task(&store, m, brief));
     let hold_id = setup_held_landing_task(&store, m, task_a, "src/landing/");

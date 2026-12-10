@@ -93,6 +93,7 @@ fn job(id: &str, requires: &[(&str, &str)], cost: &[(&str, i64)]) -> RemoteJobSp
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: None,
+        required_labels: Vec::new(),
     }
 }
 
@@ -2367,6 +2368,7 @@ fn mttr_job(job_id: &str) -> RemoteJobSpec {
         max_attempts: Some(1),
         queue_wait_ms: None,
         attended_on: None,
+        required_labels: Vec::new(),
     }
 }
 
@@ -2657,6 +2659,7 @@ fn agent_job(id: &str, attended_on: Option<&str>) -> RemoteJobSpec {
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: attended_on.map(str::to_string),
+        required_labels: Vec::new(),
     }
 }
 
@@ -10717,7 +10720,14 @@ fn placed_mission(
         objectives["placement"] = json!(placement);
     }
     store
-        .mission_configure(mission, Some("/srv/gate"), "gate", None, Some(&objectives))
+        .mission_configure(
+            mission,
+            Some("/srv/gate"),
+            "gate",
+            None,
+            Some(&objectives),
+            &[],
+        )
         .expect("an objective mission");
     let task = store
         .task_assign(
@@ -11489,7 +11499,7 @@ fn rc3_abort_backoff_due_signals_and_auto_resume_guard() {
         .mission_add("RC3 backoff", &json!([]), "human")
         .expect("mission");
     store
-        .mission_configure(back_mission, Some("/scenarios"), "gate", None, None)
+        .mission_configure(back_mission, Some("/scenarios"), "gate", None, None, &[])
         .expect("configure the mission's gate");
     let back_task = store
         .task_assign(
@@ -12603,5 +12613,154 @@ fn queue_blockers_skip_fresh_and_attempted_jobs() {
     assert!(
         rows.is_empty(),
         "only expired attempts=0 queued agent jobs are reported: {rows:?}"
+    );
+}
+
+/// `labels` as a job's `required_labels`.
+fn labels_of(labels: &[&str]) -> Vec<String> {
+    labels.iter().map(ToString::to_string).collect()
+}
+
+/// A mission's `node_labels`, a gate job's `required_labels`, bind in
+/// `spawn_node_admits` before the beat's `limit 32` cut: a node missing one
+/// is never leased the job nor asked to sync its holds; a node with all of
+/// them leases it; a job without labels goes to any node. The enqueue keeps
+/// them canonical and refuses what is not a node label.
+#[test]
+fn required_labels_place_gate_jobs_only_on_nodes_advertising_every_label() {
+    let (store, schema) = store("rj_required_labels_gate");
+    let mut client = admin(&schema);
+    let gated = "gate-labels-0001";
+    let mut labelled = job(gated, &[("registry", "r1")], &[("gate_sandbox", 1)]);
+    labelled.required_labels = labels_of(&["linux", "data:langlogic", "linux"]);
+    store.remote_job_enqueue(&labelled).expect("a labelled job");
+    let stored: Value = sql_scalar(
+        &mut client,
+        "its labels",
+        "select to_jsonb(required_labels) from spawn_remote_jobs where job_id = $1",
+        &[&gated],
+    );
+    assert_eq!(stored, json!(["data:langlogic", "linux"]), "canonical");
+    let mut bad = job("gate-labels-bad1", &[], &[("gate_sandbox", 1)]);
+    bad.required_labels = labels_of(&["Data"]);
+    assert!(store.remote_job_enqueue(&bad).is_err(), "not a node label");
+
+    let body = beat(&[], &[], 4, 262_144);
+    let holds = json!({"registry": "r1"});
+    let plain = enroll_label_worker(&store, "plain", 51, &json!(["linux", "x86_64"]), &holds);
+    let partial = enroll_label_worker(&store, "partial", 52, &json!(["linux"]), &json!({}));
+    for node in [&plain, &partial] {
+        let answer = beat_once(&store, node, &boot(1), 1, &body);
+        assert_eq!(grants(&answer), [], "{node} lacks a label: {answer}");
+        assert_eq!(answer["need_sync"], json!({}), "{node}: {answer}");
+    }
+    // A job without labels is any node's.
+    let anywhere = "gate-labels-any1";
+    store
+        .remote_job_enqueue(&job(anywhere, &[], &[("gate_sandbox", 1)]))
+        .expect("an unlabelled job");
+    let answer = beat_once(&store, &plain, &boot(1), 2, &body);
+    assert_eq!(grants(&answer), [(anywhere.to_string(), 1)], "{answer}");
+
+    let full = enroll_label_worker(
+        &store,
+        "full",
+        53,
+        &json!(["data:langlogic", "linux", "x86_64"]),
+        &holds,
+    );
+    let answer = beat_once(&store, &full, &boot(1), 1, &body);
+    assert_eq!(grants(&answer), [(gated.to_string(), 1)], "{answer}");
+}
+
+/// The same clause binds agent jobs, and a recovery keeps the old job's
+/// labels: a pin onto a node without them is `ineligible_target`, and the
+/// successor still requires them.
+#[test]
+fn required_labels_place_agent_jobs_and_survive_recovery() {
+    let (store, schema) = store("rj_required_labels_agent");
+    let mut client = admin(&schema);
+    let plain = enroll_with(&store, "plain", 54, &agent_spec("plain"));
+    let mut spec = agent_spec("lab");
+    spec["labels"] = json!(["data:langlogic", "sandbox:namespace"]);
+    let lab = enroll_with(&store, "lab", 55, &spec);
+    let first = "agent-labels-0001";
+    let mut agent = agent_job(first, None);
+    agent.required_labels = labels_of(&["data:langlogic"]);
+    store
+        .remote_job_enqueue(&agent)
+        .expect("a labelled agent job");
+
+    let answer = idle_beat(&store, &plain, 1);
+    assert_eq!(granted_costs(&answer), [], "{answer}");
+    assert_eq!(answer["need_sync"], json!({}), "{answer}");
+    assert_eq!(
+        grants(&idle_beat(&store, &lab, 1)),
+        [(first.to_string(), 1)]
+    );
+    r2_checkpoint(&store, &lab, first, 1, 1, "labels");
+
+    let next = "agent-labels-0002";
+    let refused = store
+        .remote_job_recover(first, next, Some(&plain), &json!({}))
+        .expect("a recovery answer");
+    assert_eq!(refused["error"], "ineligible_target", "{refused}");
+    assert!(store.remote_job(next).expect("read").is_none());
+    let recovered = store
+        .remote_job_recover(first, next, None, &json!({}))
+        .expect("a recovery answer");
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(
+        r2_job_json(&mut client, next)["required_labels"],
+        json!(["data:langlogic"])
+    );
+    assert_eq!(grants(&idle_beat(&store, &plain, 2)), [], "still labelled");
+}
+
+/// An expired agent job no runnable node can take for its labels is
+/// blocked on the first label no node advertises, or, when each is on some
+/// node and none holds all, on all of them.
+#[test]
+fn queue_blocker_names_a_missing_node_label() {
+    let expired = |store: &PostgresStore, schema: &str, id: &str, labels: &[&str]| {
+        let mut agent = agent_job(id, None);
+        agent.required_labels = labels_of(labels);
+        store.remote_job_enqueue(&agent).expect("enqueue");
+        admin(schema)
+            .execute(
+                "update spawn_remote_jobs set queue_deadline_ms = spawn_now_ms() - 1
+                  where job_id = $1",
+                &[&id],
+            )
+            .expect("expire");
+        blocker_report(store, id)
+    };
+    let (one, schema) = store("rj_block_label");
+    enroll_with(&one, "blk", 56, &agent_spec("blk"));
+    let report = expired(
+        &one,
+        &schema,
+        "a4-label-job-01",
+        &["sandbox:namespace", "data:langlogic"],
+    );
+    assert_eq!(
+        report["blocker"],
+        json!({"kind": "missing_label", "label": "data:langlogic"})
+    );
+    assert_eq!(
+        report["detail"],
+        "no runnable node advertises required label data:langlogic"
+    );
+
+    let (two, schema_two) = store("rj_block_labels");
+    for (name, seed, label) in [("blka", 57, "data:a"), ("blkb", 58, "data:b")] {
+        let mut spec = agent_spec(name);
+        spec["labels"] = json!([label, "sandbox:namespace"]);
+        enroll_with(&two, name, seed, &spec);
+    }
+    let report = expired(&two, &schema_two, "a4-label-job-02", &["data:b", "data:a"]);
+    assert_eq!(
+        report["blocker"],
+        json!({"kind": "missing_label", "label": "data:a,data:b"})
     );
 }

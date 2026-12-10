@@ -465,6 +465,7 @@ impl TruthE2eEnv {
                     "resident": "rsi",
                     "features": reg.to_string_lossy(),
                 })),
+                &[],
             )
             .expect("mission_configure");
 

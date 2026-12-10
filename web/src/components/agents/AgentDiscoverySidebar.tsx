@@ -16,7 +16,7 @@ import { currentToolText, shortAgentId } from "../../home.ts";
 import type { Locale } from "../../i18n.ts";
 import { hashFor } from "../../navigation.ts";
 import type { SessionRole } from "../../token.ts";
-import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, chip, cx, tr } from "../ui";
+import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, StartTruncatedPath, chip, cx, tr } from "../ui";
 import { Badge, type BadgeTone } from "../ui/badge";
 import { Skeleton } from "../ui/skeleton";
 import {
@@ -495,11 +495,12 @@ export function AgentDiscoverySidebar({
                           {row.meta.length > 0 && (
                             <div
                               className={cx(
-                                "min-w-0 truncate font-mono text-micro text-faint-foreground",
+                                "min-w-0 font-mono text-micro text-faint-foreground",
                                 !terminal.telemetry && "group-hover:pr-6 group-focus-within:pr-6 pointer-coarse:pr-7",
                               )}
                             >
-                              {row.meta.join(" · ")}
+                              {/* The cwd comes last: keep its tail in view. */}
+                              <StartTruncatedPath path={row.meta.join(" · ")} />
                             </div>
                           )}
                           {terminal.telemetry && (

@@ -1022,7 +1022,10 @@ fn card_from_local_host(host: &LocalHostSnapshot) -> NodeHardwareCard {
         gpu: Value::Null,
         power: Value::Null,
         build_sha: spawn_core::server_error::compiled_build_sha().map(str::to_string),
-        node_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        node_version: Some(
+            spawn_core::server_error::compiled_build_version_or(env!("CARGO_PKG_VERSION"))
+                .to_string(),
+        ),
         last_seen_ms: Some(host.at_ms),
         rollout: Value::Null,
     }

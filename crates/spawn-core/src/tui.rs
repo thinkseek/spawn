@@ -2072,7 +2072,10 @@ fn parse_tui_choices_from_lines(lines: &[String]) -> Vec<TuiChoice> {
                     line_index,
                 });
             }
-        } else if prefix.dedicated_glyph && !prefix.rest.is_empty() {
+        } else if prefix.dedicated_glyph
+            && !prefix.rest.is_empty()
+            && !prefix.rest.ends_with("(ctrl+o to expand)")
+        {
             choices.push(TuiChoice {
                 index: None,
                 label: prefix.rest.to_string(),
@@ -2080,6 +2083,17 @@ fn parse_tui_choices_from_lines(lines: &[String]) -> Vec<TuiChoice> {
                 line_index,
             });
         }
+    }
+    // An unnumbered menu marks exactly one line, its cursor. Several marked
+    // lines are a transcript's expander glyphs (agy's collapsed `❯ Ran 2
+    // commands`), not a dialog.
+    if choices
+        .iter()
+        .filter(|choice| choice.index.is_none())
+        .count()
+        > 1
+    {
+        choices.retain(|choice| choice.index.is_some());
     }
     choices
 }
@@ -2733,6 +2747,35 @@ mod tests {
         assert_eq!(choices.len(), 2);
         assert!(!choices[0].selected);
         assert!(!choices[1].selected);
+    }
+
+    #[test]
+    fn agy_collapsed_transcript_expanders_are_no_choices() {
+        let entries = [
+            "Explored 1 file (ops-health-snapshot.txt)",
+            "Ran 2 commands (python3 - <<'PY' imp... · cat /home/ckl/.local...)",
+            "Used ExitPlanMode (Plan mode is off.)",
+            "Edited 1 file (ops-log.md)",
+            "Ran (/home/ckl/.local/share/spawn-rsi/bin/spawn ack 601 done && wc -l /home/ckl/.local/share/spawn-rsi/ws/age...) (ctrl+o to expand)",
+            "Explored 1 file (ops-health-snapshot.txt)",
+            "Ran 4 commands (+3 · /home/ckl/.local/share/spawn-rsi/bin/spawn mission objectives --mission 5 2>&1 || true)",
+        ];
+        let plain: String = entries
+            .iter()
+            .map(|entry| ["❯ ", entry, "\n"].concat())
+            .collect();
+        let boxed: String = entries
+            .iter()
+            .map(|entry| ["│ ❯ ", entry, " │\n"].concat())
+            .collect();
+        for screen in [plain, boxed] {
+            assert!(parse_tui_choices(&screen).is_empty(), "{screen}");
+        }
+        assert!(parse_tui_choices("❯ Ran 1 command (ls) (ctrl+o to expand)\n").is_empty());
+
+        let menu = parse_tui_choices("Pick a model\n❯ Opus\n  Sonnet\n");
+        assert_eq!(menu.len(), 1);
+        assert!(menu[0].selected && menu[0].index.is_none());
     }
 
     #[test]

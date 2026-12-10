@@ -1,12 +1,14 @@
-// Safe browser sessionStorage persistence for read-only dashboard snapshots
-// and their ETags (never stored in Service Worker Cache Storage, never stores
-// raw serve tokens). Pure apart from the injected Storage interface so Node
-// tests exercise every quota, expiration, and token-scope guard directly.
+// Safe browser localStorage persistence (sessionStorage where there is none)
+// for read-only dashboard snapshots and their ETags, so a revisit paints every
+// main view at once (never stored in Service Worker Cache Storage, never
+// stores raw serve tokens). Pure apart from the injected Storage interface so
+// Node tests exercise every quota, expiration, and token-scope guard directly.
 
 export const SNAPSHOT_PREFIX = "spawn.snap.v1:";
 
-/** Read-only endpoints safe to hydrate across reloads within the same session. */
+/** Read-only endpoints safe to hydrate across reloads and revisits. */
 export const SNAPSHOT_PATHS: ReadonlyArray<string> = [
+  "/api/home",
   "/api/overview",
   "/api/fleet",
   "/api/hardware?window=24h",
@@ -18,13 +20,21 @@ export const SNAPSHOT_PATHS: ReadonlyArray<string> = [
   "/api/alerts",
   "/api/alerts?active=1",
   "/api/approvals",
+  "/api/features",
+  "/api/objectives",
+  "/api/cost?window=24h",
+  "/api/cost?window=7d",
+  "/api/scorecard?since=7d",
+  "/api/core-lines",
+  "/api/grading",
 ];
 
 /** Skip individual entries larger than ~900 KB to stay comfortably inside quota. */
 export const MAX_ENTRY_CHARS = 900_000;
 
-/** Discard snapshots older than 10 minutes instead of hydrating stale state. */
-export const MAX_SNAPSHOT_AGE_MS = 10 * 60_000;
+/** Discard snapshots older than a day instead of hydrating stale state (a
+ * hydrated copy is revalidated by its ETag at once). */
+export const MAX_SNAPSHOT_AGE_MS = 24 * 60 * 60_000;
 
 export interface SnapshotEntry {
   url: string;
@@ -42,6 +52,21 @@ export interface SnapshotStorageLike {
 }
 
 const SNAPSHOT_ALLOWED = new Set<string>(SNAPSHOT_PATHS);
+
+/** Where snapshots persist: `localStorage`, else `sessionStorage` (a
+ * browser that refuses the first), else nowhere. */
+export function snapshotStorage(): SnapshotStorageLike | null {
+  if (typeof window === "undefined") return null;
+  for (const pick of [() => window.localStorage, () => window.sessionStorage]) {
+    try {
+      const storage = pick();
+      if (storage) return storage;
+    } catch {
+      // Refused (privacy mode, sandboxed frame): try the next.
+    }
+  }
+  return null;
+}
 
 export function isSnapshotAllowed(url: string): boolean {
   return SNAPSHOT_ALLOWED.has(url);

@@ -6,6 +6,7 @@ import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent }
 import { desktopAlertsOptedIn, toggleDesktopAlerts } from "../attentionAlerts";
 import { browserStorage, writeStoredText } from "../browserStorage";
 import { filterPaletteItems, isPaletteShortcut, nextActiveIndex, type PaletteCategory, type PaletteItem } from "../commandPalette";
+import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { navLabel } from "../i18n";
 import { NAV_ENTRIES, hashFor } from "../navigation";
 import { THEME_EVENT, THEME_KEY } from "../theme";
@@ -89,6 +90,8 @@ function paletteEntries(data: PaletteData, locale: Locale, setLocale: (next: Loc
   ];
 }
 
+const paletteItemKey = (item: PaletteItem) => item.id;
+
 export function CommandPalette({ data }: { data: PaletteData }) {
   const { locale, setLocale } = useLocale();
   const [open, setOpen] = useState(false);
@@ -124,8 +127,16 @@ export function CommandPalette({ data }: { data: PaletteData }) {
     };
   }, [open]);
 
+  // A live poll can reorder the agents and missions under the cursor; while
+  // open, rows already shown keep their place and new ones append. A new
+  // query ranks afresh.
+  const shown = useOrderWhileOpen(
+    open ? filterPaletteItems(paletteEntries(data, locale, setLocale).map(toItem), query) : [],
+    paletteItemKey,
+    open,
+    query,
+  );
   if (!open) return null;
-  const shown = filterPaletteItems(paletteEntries(data, locale, setLocale).map(toItem), query);
 
   const choose = (item: PaletteItem | undefined) => {
     closePalette(false);

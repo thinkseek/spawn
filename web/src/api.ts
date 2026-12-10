@@ -48,14 +48,13 @@ import {
   loadSnapshots,
   removeSnapshot,
   saveSnapshot,
+  snapshotStorage,
   tokenScope,
-  type SnapshotStorageLike,
 } from "./snapshotCache.ts";
 import { SHARED_FOR, Validated } from "./validated.ts";
 import { readTail } from "./sessionWindow.ts";
 import { CHANNEL_NAME, LiveStream } from "./stream.ts";
-import type { Approvals } from "./approvals.ts";
-import { actUrl, normalizeApprovals } from "./approvals.ts";
+import { actUrl } from "./approvals.ts";
 import { MASTER_TIMEOUT_MS, MASTER_URL } from "./master.ts";
 import type { EventWindow, PageReader } from "./sessionWindow.ts";
 import {
@@ -298,37 +297,6 @@ export function normalizeOverview(value: unknown): Overview {
     }),
     rsi: normalizeRsi(raw.rsi),
   };
-}
-
-function alertState(value: unknown): Alert["state"] {
-  const key = typeof value === "string" ? value.toLowerCase() : "";
-  if (key === "open" || key === "notice" || key === "cleared") return key;
-  return "open";
-}
-
-export function normalizeAlerts(value: unknown): Alert[] {
-  return list(value).map((entry) => {
-    const alert = object(entry);
-    return {
-      key: text(alert.key),
-      kind: text(alert.kind, "alert"),
-      subject: text(alert.subject),
-      state: alertState(alert.state),
-      fired_event_id: number(alert.fired_event_id),
-      fired_at_ms: number(alert.fired_at_ms),
-      evidence: alert.evidence ?? null,
-      cleared_event_id: optionalNumber(alert.cleared_event_id),
-      cleared_at_ms: optionalNumber(alert.cleared_at_ms),
-      cleared_evidence: alert.cleared_evidence ?? null,
-      text: text(alert.text),
-      outcome: optionalText(alert.outcome),
-      superseded_by: optionalText(alert.superseded_by),
-      // Issue #484 item 4: carry the owner's verdict through the wire
-      // normalization so homeLegacy's `needsYou` (and the triage judgeable
-      // predicate) suppresses the judge gesture for already-judged alerts.
-      verdict: optionalText(alert.verdict),
-    };
-  });
 }
 
 /** A reassign's `{task, session_id}`, or null for anything else. */
@@ -656,7 +624,7 @@ export async function probeAuth(signal?: AbortSignal): Promise<AuthProbeResult> 
       }
       reads.seed("/api/overview", etag, payload, 1_500);
       if (etag) {
-        saveSnapshot(browserSessionStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
+        saveSnapshot(snapshotStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
       }
     },
   );
@@ -712,7 +680,7 @@ export async function verifyAndApplyToken(
         if (!isAppliedStillCurrent()) return;
         reads.seed("/api/overview", etag, payload, 1_500);
         if (etag) {
-          saveSnapshot(browserSessionStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
+          saveSnapshot(snapshotStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
         }
       },
     );
@@ -830,32 +798,24 @@ export function apiHeaders(): Record<string, string> {
   return headers;
 }
 
-function browserSessionStorage(): SnapshotStorageLike | null {
-  try {
-    return typeof window !== "undefined" ? window.sessionStorage : null;
-  } catch {
-    return null;
-  }
-}
-
 /** The page's last answer at each URL, with its tag (validated.ts), backed by
  * safe same-session storage for allowlisted dashboard boards. Exported so the
  * shared ResourceStore singleton (appStore.ts, #472) reads through the same
  * ETag/persistence instance as every `readApi` poll. */
 export const reads = new Validated(sameOriginFetch, {
   onPersist: (url, etag, raw) => {
-    saveSnapshot(browserSessionStorage(), tokenScope(serveToken), url, etag, raw);
+    saveSnapshot(snapshotStorage(), tokenScope(serveToken), url, etag, raw);
   },
   onEvict: (url) => {
-    removeSnapshot(browserSessionStorage(), tokenScope(serveToken), url);
+    removeSnapshot(snapshotStorage(), tokenScope(serveToken), url);
   },
   onClear: () => {
-    clearSnapshots(browserSessionStorage());
+    clearSnapshots(snapshotStorage());
   },
 });
 
 {
-  const storage = browserSessionStorage();
+  const storage = snapshotStorage();
   if (storage) {
     for (const entry of loadSnapshots(storage, tokenScope(serveToken))) {
       reads.seed(entry.url, entry.etag, entry.raw);
@@ -1050,11 +1010,6 @@ function keyHeader(body: Record<string, unknown>): Record<string, string> {
   return typeof body.key === "string" ? { "Idempotency-Key": body.key } : {};
 }
 
-/** `GET /api/approvals` (approvals.ts). */
-export async function fetchApprovals(signal: AbortSignal): Promise<Approvals> {
-  return readApi("/api/approvals", signal, normalizeApprovals);
-}
-
 /** `POST /api/approvals/<session_id>/act` with `body` (an answer with its
  * `approval_id` and key, or `{"probe": true}`). */
 export async function postApprovalAct(
@@ -1120,18 +1075,6 @@ export const live = new LiveStream({
   document: typeof document !== "undefined" ? document : null,
   online: typeof window !== "undefined" ? window : null,
 });
-
-export async function fetchActiveAlerts(signal: AbortSignal): Promise<Alert[]> {
-  return readApi("/api/alerts?active=1", signal, normalizeAlerts);
-}
-
-export async function fetchSession(
-  id: string,
-  signal: AbortSignal,
-): Promise<SessionDetail> {
-  const url = `/api/sessions/${encodeURIComponent(id)}?after=0&limit=300`;
-  return readApi(url, signal, normalizeSession);
-}
 
 /** A session's state and its newest events as a window (sessionWindow.ts):
  * one read for the session's latest sequence number (an `after` past any

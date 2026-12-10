@@ -670,6 +670,8 @@ function DashboardShell({
   useEffect(() => {
     return scheduleIdlePrefetch(currentRoute().view);
   }, []);
+  // Warm the agents and hardware once boot's own reads (Home, the session,
+  // the live stream) have gone out, not beside them.
   useEffect(() => {
     if (shouldSkipIdlePrefetch()) return;
     const timer = window.setTimeout(() => {
@@ -677,7 +679,7 @@ function DashboardShell({
       void loadHardwareView()
         .then((module) => module.warmHardware())
         .catch(() => undefined);
-    }, 150);
+    }, 1_500);
     return () => window.clearTimeout(timer);
   }, []);
   const [route, setRoute] = useState<Route>(currentRoute);
@@ -696,28 +698,31 @@ function DashboardShell({
     {
       live: ["overview"],
       initial: peekOverview,
+      enabled: view === "sessions",
     },
   );
   // Home's one read model (`GET /api/home`): Home draws it, and the
   // sidebar's badge is its `act_count`, so the two never disagree. It is
   // adopted onto the shared ResourceStore singleton (#472): ETag/304 and
-  // sessionStorage seed go through api.ts's `reads`, the six Home topics
+  // localStorage seed go through api.ts's `reads`, the six Home topics
   // wake it from the live stream, and the cadence switches fast (Overview)
   // vs slow (every other view). The returned PollResult shape is unchanged.
   const home = useHomePoll(view === "fleet" ? 5_000 : 15_000);
   // The board and the dispatcher's view (which agents are escalated) are
-  // read fast only where they are shown: the Agents and Show views, and
-  // Home's agent drawer. Elsewhere they keep the names and marks true, 5x
-  // slower.
+  // read only where they are shown: the Agents and Show views, and Home's
+  // agent drawer (the Scorecard reads the board's health too). Elsewhere
+  // the names and marks are the last ones read.
   const boardShown = view === "agents" || view === "show" || (view === "fleet" && route.detail !== null);
   const fleetPoll = useStorePoll("fleet", fetchFleet, boardShown ? 3_000 : 15_000, {
     live: ["fleet"],
     checked: true,
     initial: peekFleet,
+    enabled: boardShown || view === "scorecard",
   });
-  const attention = useStorePoll("attention", fetchAttention, boardShown ? 3_000 : 15_000, {
+  const attention = useStorePoll("attention", fetchAttention, 3_000, {
     live: ["attention"],
     initial: peekAttention,
+    enabled: boardShown,
   });
   const needs = useMemo(
     () => (attention.data ? needsHuman(attention.data, fleetPoll.data?.agents ?? null) : null),
@@ -869,7 +874,8 @@ function DashboardShell({
       ),
     [],
   );
-  // Polled in every view too: summary board outside `/missions` avoids multi-hundred-KB polling.
+  // Read where missions are shown or counted: the whole board on Missions,
+  // the summary on the Scorecard, Cost and the agent board's names.
   const missionsKey = view === "missions" ? "missions" : "missions:summary";
   const fetchMissionsForView = view === "missions" ? fetchMissions : fetchMissionsSummary;
   const missionsInitial = useCallback(
@@ -883,7 +889,12 @@ function DashboardShell({
     missionsKey,
     fetchMissionsForView,
     view === "missions" ? 5_000 : 15_000,
-    { live: ["missions"], checked: true, initial: missionsInitial },
+    {
+      live: ["missions"],
+      checked: true,
+      initial: missionsInitial,
+      enabled: view === "missions" || view === "scorecard" || view === "cost" || boardShown,
+    },
   );
   const context = useMemo(() => fleetContext(missions.data), [missions.data]);
   // One name per agent (design §4.5), unique across the board.

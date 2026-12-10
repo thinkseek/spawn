@@ -7,6 +7,7 @@ import { Copy, Play } from "lucide-react";
 import { useState } from "react";
 
 import { postResume } from "../../api";
+import { copyText } from "../../clipboard";
 import { newKey } from "../../input";
 import { Button } from "../aui/kit";
 import { tr, useLocale } from "../ui";
@@ -76,13 +77,10 @@ export function CopyCommand({ command }: { command: string }) {
         variant="ghost"
         size="sm"
         onClick={() => {
-          void navigator.clipboard?.writeText(command).then(
-            () => {
-              setCopied(true);
-              window.setTimeout(() => setCopied(false), 1_500);
-            },
-            () => setCopied(false),
-          );
+          void copyText(command).then((ok) => {
+            setCopied(ok);
+            if (ok) window.setTimeout(() => setCopied(false), 1_500);
+          });
         }}
         title={tr(locale, "复制命令", "Copy command")}
         icon={<Copy size={11} aria-hidden="true" />}

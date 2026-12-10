@@ -25,6 +25,7 @@ import {
   dimensionParts,
   fetchScorecard,
   formatValue,
+  normalizeScorecard,
   nUnit,
   rawTitle,
   say,
@@ -125,6 +126,12 @@ export function ScorecardView({
     scorecardKey,
     async (signal) => ({ card: await fetchScorecard(query, signal), at_ms: Date.now() }),
     POLL_MS,
+    {
+      initial: () => {
+        const card = peekApi(`/api/scorecard${scorecardQuery(query)}`, normalizeScorecard);
+        return card && { card, at_ms: card.until_ms ?? Date.now() };
+      },
+    },
   );
   // PR #506 R3 R2-5: the store reset epoch invalidates every component-local
   // cache that could repaint the previous auth/reset epoch's card or mission

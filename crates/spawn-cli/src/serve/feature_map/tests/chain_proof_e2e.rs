@@ -275,6 +275,7 @@ fn live_pg_chain_proofs_roll_up_bottom_up_in_three_stages() {
                 "resident": "rsi",
                 "features": features_path.display().to_string(),
             })),
+            &[],
         )
         .expect("configure mission");
 
@@ -1194,6 +1195,7 @@ fn setup_warm_split_fixture(tag: &str, seed_byte: u8) -> WarmSplitFixture {
             "gate",
             None,
             Some(&json!({"backlog": backlog.display().to_string(), "resident": "rsi"})),
+            &[],
         )
         .expect("mission_configure");
 

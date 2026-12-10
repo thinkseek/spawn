@@ -144,6 +144,10 @@ export interface StorePollOptions<T> {
    * seed is a paint value, not reconciled server truth, and is cleared by
    * `resetData`. */
   initial?: () => T | null;
+  /** Read at all (default `true`). A disabled poll registers nothing, so it
+   * starts no timer and sends no read: it shows what the store already
+   * holds for its key, else its `initial` paint. */
+  enabled?: boolean;
 }
 
 /** Pure cadence decision: the interval the kernel's poll timer uses while
@@ -390,6 +394,7 @@ export function useStorePoll<T>(
   const storeKey = pollStoreKey(key);
   const checked = options.checked === true;
   const keepInterval = options.keepInterval === true;
+  const enabled = options.enabled !== false;
   const liveTopics = options.live;
   // Content key for the topic array: callers may pass inline array literals
   // with a fresh identity every render; only the joined content re-runs the
@@ -473,6 +478,7 @@ export function useStorePoll<T>(
   // (register + retain) lives here; nothing in the render body registers
   // or mutates a loader ref.
   useEffect(() => {
+    if (!enabled) return undefined;
     // R3 R2-1: on commit of this key, drop every other key's per-instance
     // projection/seed cache. An uncommitted Suspense render of a sibling key
     // may have populated the Maps; the committed key is the only one this
@@ -517,10 +523,10 @@ export function useStorePoll<T>(
       }
       release();
     };
-    // Only the namespaced key owns this effect's lifecycle; loader/cadence
-    // freshness is propagated by effect 2.
+    // Only the namespaced key (and whether it reads) owns this effect's
+    // lifecycle; loader/cadence freshness is propagated by effect 2.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storeKey]);
+  }, [storeKey, enabled]);
 
   // Effect 2: propagate the newest loader closure and reconcile topic
   // tags / cadence. The holder delegate means the registered entry's read
@@ -538,7 +544,7 @@ export function useStorePoll<T>(
       liveIntervalMs: sseIntervalMs,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storeKey, load, intervalMs, sseIntervalMs, liveTopicsKey]);
+  }, [storeKey, load, intervalMs, sseIntervalMs, liveTopicsKey, enabled]);
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

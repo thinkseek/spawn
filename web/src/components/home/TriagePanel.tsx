@@ -7,6 +7,8 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import type { RefObject } from "react";
 
+import { copyText } from "../../clipboard.ts";
+import { useTypingHold } from "../../composerTypingGuard.ts";
 import { focusOf } from "../../keys.ts";
 import type { HomeActionItem } from "../../homeModel.ts";
 import {
@@ -154,6 +156,9 @@ export function useTriage(acts: readonly HomeActionItem[]): TriageController {
   actsRef.current = acts;
   const stateRef = useRef(state);
   stateRef.current = state;
+  // Items that arrived while the owner was typing take no r/w verdict until
+  // the typing goes idle (or the form is submitted).
+  const heldKeys = useTypingHold(acts.map((item) => item.key));
 
   const keysSignature = acts.map((item) => item.key).join("\u0000");
   // Cards whose alert is still unjudged. When a verdict lands on the server
@@ -185,20 +190,20 @@ export function useTriage(acts: readonly HomeActionItem[]): TriageController {
     const onKeyDown = createTriageKeyDownHandler({
       state: () => stateRef.current,
       queue: () => actsRef.current,
-      isJudgeable: isAlertJudgeable,
+      isJudgeable: (item) => !heldKeys().has(item.key) && isAlertJudgeable(item),
       focus: () => focusOf(document.activeElement, document),
       dispatch,
       onNavigate: () => requestAnimationFrame(() => scrollActiveIntoView(listRef.current)),
       onConfirm: (item, verdict) => {
         if (item.subject.kind !== "alert") return;
         const command = judgeCommand(item.subject.alert_key, verdict);
-        void navigator.clipboard?.writeText(command).catch(() => undefined);
+        void copyText(command);
         dispatch({ type: "markCopied", itemKey: item.key });
       },
     });
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [enabled]);
+  }, [enabled, heldKeys]);
 
   const toggle = useCallback((itemKey: string) => dispatch({ type: "toggle", itemKey }), []);
   const setActive = useCallback((index: number) => dispatch({ type: "setActive", index }), []);

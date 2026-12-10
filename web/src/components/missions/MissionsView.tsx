@@ -11,7 +11,7 @@ import type { Mission, Missions, Resident } from "../../missions";
 import { approveCommand } from "../../missions";
 import { missionTargetFromHash, type MissionTarget } from "../../navigation";
 import { effectiveSnapshotFreshness, missionClass, missionName } from "../../ordering";
-import { fetchDashboard } from "../../rsi";
+import { fetchDashboard, peekDashboard } from "../../rsi";
 import { freshAt } from "../../validated";
 import { Ago, Drawer, EmptyState, FOCUS_RING, LiveStatus, PageHeader, cx, tr, useLocale, useNow } from "../ui";
 import { Markdown } from "./Markdown";
@@ -136,7 +136,10 @@ function MissionsBody({
 }) {
   const { locale } = useLocale();
   const [picked, setPicked] = useState<number | null>(null);
-  const objectives = useStorePoll("objectives", fetchDashboard, 15_000, { live: ["missions"] });
+  const objectives = useStorePoll("objectives", fetchDashboard, 15_000, {
+    live: ["missions"],
+    initial: peekDashboard,
+  });
   // The mission in focus: the one picked, or the only one still open.
   const open = data.missions.filter((mission) => missionClass(mission) !== "closed");
   const taskOwnerMissionId = useMemo(() => {

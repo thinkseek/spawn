@@ -14,7 +14,7 @@ fn sample_control_payloads() -> Vec<Value> {
     let sha_b = "b".repeat(40);
     vec![
         json!({"type": "mission.added", "id": 1, "text": "ship", "origin": "human", "sources": ["/tmp/repo"]}),
-        json!({"type": "mission.configured", "id": 1, "gate": "/tmp/gate.sh", "accept": "gate", "budget": {"tool_calls": 5}, "objectives": null}),
+        json!({"type": "mission.configured", "id": 1, "gate": "/tmp/gate.sh", "accept": "gate", "budget": {"tool_calls": 5}, "objectives": null, "node_labels": ["data:langlogic", "linux"]}),
         json!({"type": "mission.closed", "id": 1, "state": "done", "summary": "ok"}),
         json!({"type": "mission.halted", "id": 1, "reason": "main moved", "cause": "main_moved", "source": "/tmp/repo", "from": sha_a, "to": sha_b}),
         json!({"type": "mission.resumed", "id": 1, "by": "human", "halt": 42, "key": "res-1"}),

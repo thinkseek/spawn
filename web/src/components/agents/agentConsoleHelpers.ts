@@ -190,7 +190,7 @@ export interface ObserveKeyLike {
  * stdin and never runs its `cancel(event, true)` preventDefault path. This
  * predicate names the one chord the surface actively preserves: a copy
  * shortcut (Ctrl/Cmd+C or Ctrl+Insert) while a text selection exists. The
- * component uses it for a best-effort `navigator.clipboard.writeText`; the
+ * component uses it for a best-effort `copyText` (clipboard.ts); the
  * authoritative copy is the browser's native copy event, which xterm's own
  * copy listener exports from the selection.
  *
@@ -358,6 +358,19 @@ export function terminalInputMode(attach: {
     case "fallback":
       return { kind: "fallback" };
   }
+}
+
+/** Within this many px of the bottom a terminal scroller counts as pinned
+ * there: new output or a resize keeps the bottom rows (the agent's prompt)
+ * in view. Scrolled further up, the operator is reading back; leave it. */
+const PINNED_BOTTOM_SLACK_PX = 32;
+
+export function isScrolledNearBottom(node: {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+}): boolean {
+  return node.scrollHeight - node.scrollTop - node.clientHeight <= PINNED_BOTTOM_SLACK_PX;
 }
 
 /** Human-readable badge label for the live interaction mode. */

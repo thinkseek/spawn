@@ -21,9 +21,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// The default reporting deadline for a controller effect.
-pub(crate) const DEFAULT_EFFECT_DEADLINE: Duration = Duration::from_mins(1);
-
 /// Maximum wait in [`EffectPool::drop`] for running workers before detaching
 /// any stalled worker instead of blocking controller shutdown forever.
 const DEFAULT_DROP_TIMEOUT: Duration = Duration::from_millis(500);
@@ -298,18 +295,6 @@ impl EffectPool {
         lock(&self.shared.in_flight).contains(key)
     }
 
-    /// Try to submit an effect with the default reporting deadline without
-    /// waiting for queue space.
-    #[allow(dead_code)] // Phase 3A's simpler fire-and-forget effects use this seam.
-    pub(crate) fn try_submit_default<K, F, R>(&self, key: K, effect: F) -> Result<(), SubmitError>
-    where
-        K: Into<EffectKey>,
-        F: FnOnce() -> R + Send + 'static,
-        R: IntoEffectResult + 'static,
-    {
-        self.try_submit(key, DEFAULT_EFFECT_DEADLINE, effect)
-    }
-
     /// Try to submit an effect, returning immediately on duplication or a
     /// full queue. `deadline` starts when a worker begins running the effect.
     pub(crate) fn try_submit<K, F, R>(
@@ -358,16 +343,6 @@ impl EffectPool {
     pub(crate) fn drain_completed(&self) -> Vec<EffectOutcome> {
         let receiver = lock(&self.outcomes);
         receiver.try_iter().collect()
-    }
-
-    /// Drain at most `limit` currently available outcomes without blocking.
-    #[allow(dead_code)] // Bounded log/reconcile batches in Phase 3A use this cap.
-    pub(crate) fn drain_completed_up_to(&self, limit: usize) -> Vec<EffectOutcome> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        let receiver = lock(&self.outcomes);
-        receiver.try_iter().take(limit).collect()
     }
 }
 

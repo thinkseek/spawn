@@ -16,6 +16,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 
 import { fetchSessionTail, getServeToken, postKey, postTaskMove } from "../../api";
+import { copyText } from "../../clipboard";
 import { useStorePoll } from "../../storePoll";
 import type { SessionDetail } from "../../api";
 import { IDLE_ATTACH_STATE, type AgentAttachController, type AttachConnectionState } from "../../agentAttach";
@@ -1867,12 +1868,9 @@ function CopyIds({ agentId, sessionId }: { agentId: string; sessionId: string })
             setCopied(state);
             window.setTimeout(() => setCopied(null), 1_500);
           };
-          // The clipboard API needs a secure context (https or localhost);
-          // over plain http the older copy command is tried, and a failure
-          // says so.
-          if (navigator.clipboard) {
-            void navigator.clipboard.writeText(ids).then(() => show("copied"), () => show("failed"));
-          } else show(copyByCommand(ids) ? "copied" : "failed");
+          // Over plain http copyText falls back to the copy command; a
+          // failure says so.
+          void copyText(ids).then((ok) => show(ok ? "copied" : "failed"));
         }}
         title={copied === "failed" ? tr(locale, `复制失败，请手动选择：${ids}`, `Could not copy; select them: ${ids}`) : tr(locale, `复制 ID：${ids}`, `Copy the ids: ${ids}`)}
         aria-label={tr(locale, "复制 Agent 与会话 ID", "Copy the agent and session ids")}
@@ -1886,24 +1884,4 @@ function CopyIds({ agentId, sessionId }: { agentId: string; sessionId: string })
       </button>
     </span>
   );
-}
-
-/** Copy text without the clipboard API (plain http): a hidden textarea and
- * the copy command. Whether it worked. */
-function copyByCommand(text: string): boolean {
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.style.position = "fixed";
-  area.style.opacity = "0";
-  document.body.appendChild(area);
-  area.select();
-  let done = false;
-  try {
-    done = document.execCommand("copy");
-  } catch {
-    done = false;
-  }
-  area.remove();
-  return done;
 }

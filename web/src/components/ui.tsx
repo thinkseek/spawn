@@ -102,21 +102,6 @@ export function CardHeader({
   );
 }
 
-/** Small caption above a value. */
-export function Eyebrow({
-  children,
-  className,
-}: {
-  children: ReactNode;
-  className?: string;
-}) {
-  return (
-    <div className={cx("text-caption text-muted-foreground", className)}>
-      {children}
-    </div>
-  );
-}
-
 export function PageHeader({
   title,
   repeatsNav = false,
@@ -490,49 +475,6 @@ export function PageFrame({ title }: { title: ReactNode }) {
   );
 }
 
-export function Tabs<T extends string>({
-  tabs,
-  active,
-  onChange,
-}: {
-  tabs: Array<{ id: T; label: ReactNode; count?: ReactNode }>;
-  active: T;
-  onChange: (id: T) => void;
-}) {
-  return (
-    <div
-      role="tablist"
-      className="flex shrink-0 items-center gap-1 border-b border-surface-border px-3 sm:px-4"
-    >
-      {tabs.map((tab) => {
-        const selected = tab.id === active;
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            aria-selected={selected}
-            onClick={() => onChange(tab.id)}
-            className={cx(
-              "relative -mb-px inline-flex h-10 items-center gap-1.5 border-b-2 px-2.5 text-label font-medium transition-colors",
-              selected
-                ? "border-foreground text-foreground"
-                : "border-transparent text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {tab.label}
-            {tab.count != null && (
-              <span className="tnum rounded bg-muted px-1.5 py-px text-micro text-muted-foreground">
-                {tab.count}
-              </span>
-            )}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 /** A filter chip: a pill with a hairline, the chosen one on the neutral
  * selected fill. One style for every row of filters (missions, the
  * scorecard's window, the RSI mission, the Show's speed): content is the
@@ -581,3 +523,14 @@ export function Ago({
 }
 
 export { sinceText };
+
+/** A path that truncates at its start, so the trailing filename stays in
+ * view: the box runs right-to-left to put the ellipsis on the left, and the
+ * `<bdi>` keeps the path itself reading left-to-right. */
+export function StartTruncatedPath({ path, className }: { path: string; className?: string }) {
+  return (
+    <span dir="rtl" className={cx("block min-w-0 truncate text-left", className)} title={path}>
+      <bdi>{path}</bdi>
+    </span>
+  );
+}

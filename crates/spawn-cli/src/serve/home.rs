@@ -50,8 +50,8 @@
 //!   stale or frozen, and the reads that failed (`incomplete`): a failed
 //!   read leaves its part empty and says so, it never fails the answer.
 //!
-//! The answer is kept for [`CACHE_TTL`] and shared by every reader, so many
-//! tabs cost one computation.
+//! The answer is shared by every reader and revalidated by the store's
+//! watermark (`answers.rs`), so many tabs cost one computation.
 
 mod actions;
 mod fleet;
@@ -61,9 +61,6 @@ mod test_fixtures;
 #[cfg(test)]
 mod tests;
 mod upgrade;
-
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -82,9 +79,6 @@ pub(super) const STALE_AFTER_MS: i64 = 3 * 60_000;
 /// A copy of the answer older than this is frozen: nothing it says can be
 /// acted on before it is read again.
 pub(super) const FROZEN_AFTER_MS: i64 = 10 * 60_000;
-
-/// How long one computed answer serves every reader.
-const CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// Most characters of a failed read's error kept in `incomplete`.
 const ERROR_CHARS: usize = 200;
@@ -304,137 +298,18 @@ pub(super) struct HomeSystemStatus {
     pub(super) host_resources: HostResources,
 }
 
-struct HomeFlightReset;
-impl Drop for HomeFlightReset {
-    fn drop(&mut self) {
-        *HOME_FLIGHT.0.lock().unwrap_or_else(PoisonError::into_inner) = false;
-        HOME_FLIGHT.1.notify_all();
-    }
-}
-
-static HOME_FLIGHT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
-
 /// `GET /api/home` ([module docs](self)).
 pub(super) fn home(freshness: super::Freshness) -> Result<Value, String> {
-    if cfg!(test) {
-        return compute(freshness);
-    }
-    if let Some(answer) = CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(Instant::now())
-    {
-        return Ok(answer);
-    }
-    // Singleflight misses without holding a lock across DB reads so concurrent
-    // tabs wait on the leader instead of stampeding /api/home.
-    {
-        let mut active = HOME_FLIGHT.0.lock().unwrap_or_else(PoisonError::into_inner);
-        while *active {
-            active = HOME_FLIGHT
-                .1
-                .wait(active)
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(answer) = CACHE
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(Instant::now())
-            {
-                return Ok(answer);
-            }
-        }
-        *active = true;
-    }
-    let _guard = HomeFlightReset;
-    let answer = compute(freshness)?;
-    CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .put(Instant::now(), answer.clone());
-    Ok(answer)
-}
-
-/// Forget the kept answer, so the next read sees a write just made (the
-/// owner's triage, #620) instead of one up to [`CACHE_TTL`] old.
-pub(super) fn forget() {
-    CACHE.lock().unwrap_or_else(PoisonError::into_inner).kept = None;
-    *ANSWER_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
-}
-
-fn cached_answer() -> Option<Arc<super::answers::Answer>> {
-    let guard = ANSWER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    guard
-        .as_ref()
-        .filter(|(at, _)| at.elapsed() < CACHE_TTL)
-        .map(|(_, answer)| Arc::clone(answer))
-}
-
-/// `GET /api/home` as a shared, pre-serialized and pre-ETagged HTTP answer.
-pub(super) fn home_answer(freshness: super::Freshness) -> Arc<super::answers::Answer> {
-    if cfg!(test) {
-        return Arc::new(super::answers::answer(
-            "/api/home",
-            compute(freshness),
-            super::BAD_REQUEST,
-        ));
-    }
-    if let Some(answer) = cached_answer() {
-        return answer;
-    }
-    {
-        let mut active = HOME_FLIGHT.0.lock().unwrap_or_else(PoisonError::into_inner);
-        while *active {
-            active = HOME_FLIGHT
-                .1
-                .wait(active)
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(answer) = cached_answer() {
-                return answer;
-            }
-        }
-        *active = true;
-    }
-    let _guard = HomeFlightReset;
-    let built = super::answers::answer("/api/home", compute(freshness), super::BAD_REQUEST);
-    let answer = Arc::new(built);
-    if answer.status == 200 {
-        *ANSWER_CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((Instant::now(), Arc::clone(&answer)));
-    }
-    answer
-}
-
-fn compute(freshness: super::Freshness) -> Result<Value, String> {
     let inputs = read(freshness)?;
     serde_json::to_value(build(&inputs)).map_err(super::err)
 }
 
-/// One computed answer and when.
-pub(super) struct TtlCache {
-    ttl: Duration,
-    kept: Option<(Instant, Value)>,
+/// Forget the kept answer, so the next read sees a write just made (the
+/// owner's triage, #620) instead of one revalidated by a stamp that write
+/// did not move.
+pub(super) fn forget() {
+    super::answers::ANSWERS.forget("/api/home");
 }
-
-impl TtlCache {
-    pub(super) const fn new(ttl: Duration) -> Self {
-        Self { ttl, kept: None }
-    }
-
-    /// The kept answer while it is younger than the TTL at `now`.
-    pub(super) fn get(&self, now: Instant) -> Option<Value> {
-        self.kept
-            .as_ref()
-            .filter(|(at, _)| now.saturating_duration_since(*at) < self.ttl)
-            .map(|(_, answer)| answer.clone())
-    }
-
-    pub(super) fn put(&mut self, now: Instant, answer: Value) {
-        self.kept = Some((now, answer));
-    }
-}
-
-static CACHE: Mutex<TtlCache> = Mutex::new(TtlCache::new(CACHE_TTL));
-static ANSWER_CACHE: Mutex<Option<(Instant, Arc<super::answers::Answer>)>> = Mutex::new(None);
 
 /// Every read, in turn: each opens the reader's one connection again (the
 /// pooled slot is parked between them), so no two are held at once.

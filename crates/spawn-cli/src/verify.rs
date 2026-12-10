@@ -11,6 +11,7 @@
 //! `<mission>/<objective>`, printed `<mission>/<NNN>`.
 
 use serde_json::{Value, json};
+pub(crate) use spawn_core::server_error::now_ms;
 
 use crate::Flags;
 
@@ -193,14 +194,6 @@ pub(crate) fn list(facts: &Value, now_ms: i64) -> Value {
         "listed_since_ms": LISTED_SINCE_MS,
         "deploy": deploy,
     })
-}
-
-pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |time| {
-            i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
-        })
 }
 
 #[cfg(test)]

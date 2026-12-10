@@ -44,16 +44,15 @@ test("no page source names a legacy API path", () => {
 
 test("each renamed read and write is fetched at its canonical path", () => {
   const expected: [string, string][] = [
-    ["api.ts", "`/api/sessions/${encodeURIComponent(id)}?after=0&limit=300`"],
+    ["api.ts", "`/api/sessions/${encodeURIComponent(id)}?after=${after}&limit=${limit}`"],
     ["api.ts", "`/api/sessions/${encodeURIComponent(sessionId)}/${path}`"],
     ["api.ts", "`/api/missions/${encodeURIComponent(String(mission))}/resume`"],
     ["fleet.ts", "`/api/sessions/${sessionPath(sessionId)}/judgements?limit=${limit}`"],
     ["fleet.ts", "`/api/sessions/${sessionPath(sessionId)}/commands?limit=${limit}`"],
     ["fleet.ts", "`/api/sessions/${sessionPath(sessionId)}/pane`"],
     ["missions.ts", "`/api/tasks/${task}`"],
-    ["rsi.ts", "`/api/tasks/${task}/gate`"],
+    ["taskGateResource.ts", "`/api/tasks/${encodeURIComponent(String(task))}/gate`"],
     ["rsi.ts", 'readApi("/api/objectives",'],
-    ["rsi.ts", "`/api/objectives/pane${query}`"],
     ["rsi.ts", "`/api/objectives/${mission}/${objective}`"],
   ];
   for (const [file, path] of expected) {

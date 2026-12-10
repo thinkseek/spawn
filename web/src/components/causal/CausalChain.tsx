@@ -19,6 +19,7 @@ import {
   type CausalStatus,
   type CausalTone,
 } from "../../causalTrace.ts";
+import { copyText } from "../../clipboard.ts";
 import { relativeTime } from "../../format.ts";
 import { hashFor } from "../../navigation.ts";
 import { cx, tr, useLocale } from "../ui";
@@ -84,13 +85,10 @@ function CopyValueButton({ value, label }: { value: string; label: string }) {
       aria-label={label}
       title={tr(locale, "复制", "Copy")}
       onClick={() => {
-        void navigator.clipboard?.writeText(value).then(
-          () => {
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 1_500);
-          },
-          () => setCopied(false),
-        );
+        void copyText(value).then((ok) => {
+          setCopied(ok);
+          if (ok) window.setTimeout(() => setCopied(false), 1_500);
+        });
       }}
       className="inline-flex h-6 shrink-0 items-center gap-1 rounded-chip px-1.5 text-micro font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >

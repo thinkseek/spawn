@@ -66,4 +66,32 @@ chk "$D" 0
 D="$WORK/stale"; cp -a "$FX" "$D"
 printf '{"headroom_lines":5,"large_files":{"crates/demo/src/missing.rs":2000,"crates/demo/src/big.rs":2000},"shell_libs":[],"allowlist":{"scripts/ok.py":["python-bare-except"]}}\n' > "$D/scripts/code-health-watch.json"
 chk "$D" 1 watch-entry-missing allowlist-stale
+# 7. Rust suppression ratchets: allow/expect over cap fail; comments and raw strings are masked
+RC_CFG='{"headroom_lines":5,"large_files":{"crates/demo/src/big.rs":2000},"shell_libs":[],"allowlist":{},"rust_ratchets":{"dead_or_unused":0,"too_many_lines":0,"too_many_arguments":0}}'
+for attr in '#[allow(dead_code)]' '#[expect(dead_code)]' '#![allow(clippy::too_many_lines)]'; do
+  D=$(mktemp -d "$WORK/ratchet.XXXXXX"); cp -a "$FX/." "$D"
+  printf '%s\n' "$RC_CFG" > "$D/scripts/code-health-watch.json"
+  printf '%s\nfn f() {}\n' "$attr" > "$D/crates/demo/src/lib.rs"
+  git -C "$D" add crates/demo/src/lib.rs && chk "$D" 1 rust-ratchet-exceeded
+done
+D="$WORK/ratchet_masked"; cp -a "$FX" "$D"
+printf '%s\n' "$RC_CFG" > "$D/scripts/code-health-watch.json"
+cat > "$D/crates/demo/src/lib.rs" <<'EOF'
+// #[allow(dead_code)]
+/* outer /* #[allow(dead_code)] */ #[expect(too_many_arguments)] */
+const A: &str = r#"#[allow(dead_code)] "quoted" "#;
+const B: &str = "#[allow(clippy::too_many_lines)]";
+const C: char = '"';
+fn f<'a>(x: &'a str) -> &'a str { x }
+EOF
+git -C "$D" add crates/demo/src/lib.rs && chk "$D" 0
+python3 -I "$CHK" --root "$D" --json | python3 -c 'import json,sys; d=json.load(sys.stdin)["rust_ratchets"]; assert all(v["actual"]==0 for v in d.values()), d' || fail "masked rust counted"
+pass=$((pass + 1))
+# 8. A watched file >=200 lines under its baseline is stale until --ratchet-down lowers it
+D="$WORK/shrunk"; cp -a "$FX" "$D"
+python3 -c 'import sys; open(sys.argv[1],"w").write("// x\n"*1800)' "$D/crates/demo/src/big.rs"
+chk "$D" 1 watch-baseline-stale
+python3 -I "$CHK" --root "$D" --ratchet-down --enforce >/dev/null 2>&1 || fail "--ratchet-down did not clear stale baseline"
+grep -q '"crates/demo/src/big.rs":1800' "$D/scripts/code-health-watch.json" || fail "baseline not lowered"
+chk "$D" 0
 echo "test-check-code-health: $pass assertions passed"

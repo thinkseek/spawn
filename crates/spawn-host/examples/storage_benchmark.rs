@@ -811,7 +811,7 @@ fn setup_accepted_task(
         .mission_add("D6 benchmark gate", &json!([source]), "human")
         .map_err(|e| format!("mission_add: {e}"))?;
     store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+        .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
         .map_err(|e| format!("mission_configure: {e}"))?;
     create_accepted_landing_task(store, mission, "w_bench", project, base_oid, candidate_oid)
 }
@@ -2333,7 +2333,7 @@ impl D6Driver {
             .map_err(|e| format!("land mission_add: {e}"))?;
         self.coord_ledger
             .pg
-            .mission_configure(land_mission, Some("/scenarios"), "gate", None, None)
+            .mission_configure(land_mission, Some("/scenarios"), "gate", None, None, &[])
             .map_err(|e| format!("land mission_configure: {e}"))?;
         let mut task_ids = Vec::with_capacity(workers.len());
 

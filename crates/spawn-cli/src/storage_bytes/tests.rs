@@ -1,7 +1,7 @@
 use super::{
-    BOUND_SECS, Cancel, DAY_MS, Flight, GATHERING, Plan, RETRY_MS, Sampler, Source, WHY_MAX_CHARS,
-    World, build_cache_roots, live_database, quiet_hold, run_script, script_input, script_sources,
-    session_backups, source_hold, sources, test_databases,
+    BOUND_SECS, Cancel, DAY_MS, Flight, GATHERING, Plan, RETRY_MS, SCRIPT, Sampler, Source,
+    WHY_MAX_CHARS, World, build_cache_roots, live_database, quiet_hold, run_script, script_beside,
+    script_input, script_sources, session_backups, source_hold, sources, test_databases,
 };
 use crate::core_lines_sample::Reading;
 use crate::serve::core_lines::StorageBytesSettings;
@@ -486,6 +486,30 @@ fn the_test_databases_count_each_database_once() {
         "{why}"
     );
     assert!(!why.contains("secret"), "never its URL: {why}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_script_beside_the_started_symlink_is_found_when_the_release_has_none() {
+    let dir = Scratch(scratch("extents-beside"));
+    let release = dir.join("releases/7/bin");
+    let live = dir.join("live/bin");
+    std::fs::create_dir_all(&release).expect("release dir");
+    std::fs::create_dir_all(&live).expect("live dir");
+    std::fs::write(release.join("spawn"), "").expect("binary");
+    std::os::unix::fs::symlink(release.join("spawn"), live.join("spawn")).expect("symlink");
+    let (binary, started) = (release.join("spawn"), live.join("spawn"));
+    let (exe, argv0) = (Some(binary.as_path()), Some(started.as_path()));
+    // The release has no script: the one beside the started symlink.
+    std::fs::write(live.join(SCRIPT), "").expect("live script");
+    assert_eq!(script_beside(exe, argv0), live.join(SCRIPT));
+    // The release's own script wins once there.
+    std::fs::write(release.join(SCRIPT), "").expect("release script");
+    assert_eq!(script_beside(exe, argv0), release.join(SCRIPT));
+    // Neither: the resolved binary's sibling path, as before.
+    std::fs::remove_file(release.join(SCRIPT)).expect("unlink");
+    std::fs::remove_file(live.join(SCRIPT)).expect("unlink");
+    assert_eq!(script_beside(exe, argv0), release.join(SCRIPT));
 }
 
 /// A fake extents script under `dir` with `body`.

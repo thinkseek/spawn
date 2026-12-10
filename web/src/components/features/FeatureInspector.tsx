@@ -60,7 +60,7 @@ import {
   isHierarchyRedundantRelation,
   mindMapNodeTitle,
 } from "../../featuresGraph";
-import { FOCUS_RING, cx, tr, useLocale } from "../ui";
+import { FOCUS_RING, StartTruncatedPath, cx, tr, useLocale } from "../ui";
 
 export interface FeatureInspectorProps {
   mission: FeatureMission;
@@ -464,9 +464,7 @@ function FeatureDetailBody({
                     isShared ? "border-info/30 bg-info-tint/35" : "border-surface-border bg-page-canvas",
                   )}
                 >
-                  <p className="truncate font-mono text-micro text-foreground" title={filePath}>
-                    {filePath}
-                  </p>
+                  <StartTruncatedPath path={filePath} className="font-mono text-micro text-foreground" />
                   {isShared && (
                     <div className="mt-1.5 flex flex-wrap items-center gap-1">
                       <span className="text-micro text-faint-foreground">{tr(locale, "同时属于：", "Also in:")}</span>

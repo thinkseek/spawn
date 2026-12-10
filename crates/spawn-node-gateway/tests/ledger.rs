@@ -111,6 +111,7 @@ fn job(id: &str) -> RemoteJobSpec {
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: None,
+        required_labels: Vec::new(),
     }
 }
 

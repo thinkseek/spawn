@@ -8,6 +8,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  useLayoutEffect,
   useState,
   useRef,
   type ClipboardEvent,
@@ -26,21 +27,26 @@ import {
   type TuiSnapshot,
 } from "../../agentRuntime.ts";
 import {
+  INITIAL_PRIMARY_TRACK,
   PROMPT_STASH_STORAGE_KEY,
   classifyPaste,
   draftBlocks,
   formatBytes,
   parseStash,
   pushStash,
+  releaseSendGuard,
   removeStash,
   resolveComposerKey,
+  sendClickGuarded,
   serializeBlocks,
   splitBlocks,
+  trackPrimaryAction,
   type FollowUpRoute,
   type FoldedPaste,
   type PromptStashEntry,
 } from "../../composerErgonomics.ts";
 import { browserStorage, readStoredText, writeStoredJson } from "../../browserStorage";
+import { usePasteToFocusComposer } from "../../hooks/usePasteToFocusComposer.ts";
 import type { Locale } from "../../i18n.ts";
 import { Card, FOCUS_RING, cx, tr } from "../ui";
 import {
@@ -78,6 +84,9 @@ export interface AgentComposerPanelProps {
   onInterrupt: () => void;
   /** The waiting queue, rendered at the foot of the workbench. */
   queue: ReactNode;
+  /** The live interactive terminal is the input (or is connecting): keep
+   * the outcome banners and the queue, drop the draft box and its buttons. */
+  terminalFirst: boolean;
 }
 
 const PRIMARY_BUTTON =
@@ -120,12 +129,16 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
   return (
     <section
       aria-label={tr(locale, "发送指令", "Send to the agent")}
-      className="min-w-0 overflow-hidden rounded-card bg-surface shadow-card"
+      className={cx(
+        "min-w-0 overflow-hidden rounded-card bg-surface shadow-card",
+        // No draft box above it: the queue strip opens the card, unruled.
+        props.terminalFirst && "[&>:first-child]:border-t-0",
+      )}
       data-bound-guard={boundGuard}
       data-queue-key={props.queueKey}
     >
       <Banners {...props} />
-      <ComposerBody {...props} />
+      {props.terminalFirst ? null : <ComposerBody {...props} />}
       {props.queue}
     </section>
   );
@@ -345,9 +358,22 @@ function ComposerBody(props: AgentComposerPanelProps) {
   const [stashOpen, setStashOpen] = useState(false);
   const [expandedFold, setExpandedFold] = useState<string | null>(null);
   const forceInlineAtRef = useRef(-Infinity);
+  const draftRef = useRef<HTMLTextAreaElement>(null);
+  usePasteToFocusComposer(draftRef, !isReadOnly);
   const showByteCount = bytes >= MAX_QUEUE_TEXT_BYTES * 0.75 || overBytes;
 
   const sendDisabled = queueSubmitting || isReadOnly || emptyDraft || overBytes;
+  // The primary button flips Stop → Send when an interrupt lands; Send
+  // ignores clicks for a moment after, so a double-tap on Stop never sends.
+  const showStop = isWorking && emptyDraft && capabilities.canMutate;
+  const primaryTrack = useRef(INITIAL_PRIMARY_TRACK);
+  useLayoutEffect(() => {
+    primaryTrack.current = releaseSendGuard(primaryTrack.current);
+  }, [outgoing]);
+  useLayoutEffect(() => {
+    const role = showStop ? "stop" : "send";
+    primaryTrack.current = trackPrimaryAction(primaryTrack.current, role, isWorking, performance.now());
+  }, [showStop, isWorking]);
   const sendTitle = overBytes
     ? tr(locale, "指令超过字节上限", "Message exceeds the byte limit")
     : undefined;
@@ -470,6 +496,7 @@ function ComposerBody(props: AgentComposerPanelProps) {
     <div className="space-y-2 px-3.5 py-3">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
         <textarea
+          ref={draftRef}
           rows={2}
           value={textDraft}
           onChange={(e) => onTextDraftChange(e.target.value)}
@@ -482,7 +509,7 @@ function ComposerBody(props: AgentComposerPanelProps) {
           aria-label={tr(locale, "给代理的指令", "Message for the agent")}
           className={cx(TEXTAREA, FOCUS_RING)}
         />
-        {isWorking && emptyDraft && capabilities.canMutate ? (
+        {showStop ? (
           <button
             type="button"
             data-composer-stop="true"
@@ -502,7 +529,11 @@ function ComposerBody(props: AgentComposerPanelProps) {
               type="button"
               data-composer-send="true"
               disabled={sendDisabled}
-              onClick={() => onQueueDispatch({ kind: "default_auto" })}
+              onClick={() => {
+                if (!sendClickGuarded(primaryTrack.current, performance.now())) {
+                  onQueueDispatch({ kind: "default_auto" });
+                }
+              }}
               title={sendTitle}
               className={cx(PRIMARY_BUTTON, FOCUS_RING)}
             >

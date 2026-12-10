@@ -9,53 +9,19 @@
 //
 // Run: `node --test test/webRenderSmoke.test.ts` (or the bare `node --test`
 // gate). The file itself contains no JSX (Node strips types but knows no
-// JSX): components are built with React.createElement, and the same
-// registerHooks prelude as agentsConsoleRendered.test.ts makes the src
-// `.tsx` graph loadable. Zero new dependencies: react-dom/server ships with
+// JSX): components are built with React.createElement, and
+// harness/tsxLoader.ts makes the src `.tsx` graph loadable. Zero new dependencies: react-dom/server ships with
 // the existing react-dom.
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+
+import "./harness/tsxLoader.ts";
 
 // The production React build before any react import (the dynamic imports
 // below are the first ones).
 process.env.NODE_ENV = "production";
-
-const ts = (await import("typescript")).default;
-const SRC = new URL("../src/", import.meta.url).href;
-
-registerHooks({
-  // Bundler-style extensionless relative imports under src.
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.startsWith(".") &&
-      context.parentURL?.startsWith(SRC) &&
-      !/\.[cm]?[jt]sx?$/.test(specifier)
-    ) {
-      for (const suffix of [".ts", ".tsx"]) {
-        const url = new URL(specifier + suffix, context.parentURL);
-        if (existsSync(url)) return { url: url.href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  // Node strips types but knows no JSX.
-  load(url, context, nextLoad) {
-    if (!url.startsWith(SRC) || !url.endsWith(".tsx")) return nextLoad(url, context);
-    const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
-      fileName: fileURLToPath(url),
-      compilerOptions: {
-        jsx: ts.JsxEmit.ReactJSX,
-        module: ts.ModuleKind.ESNext,
-        target: ts.ScriptTarget.ES2022,
-      },
-    });
-    return { format: "module", source: outputText, shortCircuit: true };
-  },
-});
 
 // ---------------------------------------------------------------------------
 // Minimal browser globals. renderToStaticMarkup never runs effects/layout
