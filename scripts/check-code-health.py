@@ -16,7 +16,7 @@ RUST_SIGNALS = {"dead_or_unused": ("dead_code", "unused"), "too_many_lines": ("t
 ADT_SIGNALS = ("tagged_unit_variant", "bool_cartesian_struct")
 RUST_SIGNALS.update(dict.fromkeys(ADT_SIGNALS, ()))
 SERDE_TAG = re.compile(r"#\[\s*serde\s*\([^\]]*\btag\s*=[^\]]*\]")
-CFG_TEST = re.compile(r"#!?\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+CFG_TEST = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")  # outer only; INNER_CFG_TEST covers `#![cfg(test)]`
 INNER_CFG_TEST = re.compile(r"\s*#!\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 ITEM_HEAD = re.compile(r"\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:(?:unsafe|async|const|extern)\s+)*(mod|struct|enum|fn|impl|trait|const|static|type|use|union)\b")
 BOOL_FIELD = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?[A-Za-z_]\w*\s*:\s*(?:bool|Option\s*<\s*bool\s*>)\s*")
@@ -102,8 +102,11 @@ def is_test_path(p: str) -> bool:
 
 def rust_prod_mask(masked: str) -> str:
     """Blank each #[cfg(test)] module/item in already-masked source so test-only fixtures never count."""
-    s = masked
+    s, end_pos = masked, 0
     for m in CFG_TEST.finditer(s):
+        # A nested cfg(test) sits inside an already-blanked block: ITEM_HEAD's leading \s*
+        # would skip past the blanked braces into the next real item, so ignore it outright.
+        if m.start() < end_pos: continue
         h = ITEM_HEAD.match(s, m.end())
         if not h: continue
         brace, semi = s.find("{", h.end()), s.find(";", h.end())
@@ -111,6 +114,7 @@ def rust_prod_mask(masked: str) -> str:
         elif 0 <= semi < brace: stop = semi + 1
         else: stop = _brace_end(s, brace) + 1
         s = s[:m.start()] + re.sub(r"[^\n]", " ", s[m.start():stop]) + s[stop:]
+        end_pos = max(end_pos, stop)
     return s
 
 

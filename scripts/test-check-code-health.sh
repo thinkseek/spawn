@@ -118,6 +118,9 @@ printf 'pub enum Flags { A, B, C }\npub struct Two { a: bool, b: Option<bool> }\
 chk "$D" 0
 printf '#[cfg(test)]\nmod tests {\n    struct Flags { a: bool, b: bool, c: Option<bool> }\n}\n' > "$D/crates/demo/src/lib.rs"
 chk "$D" 0
+# A nested cfg(test) must not let the surrounding blanking overshoot into production items below it
+printf '#[cfg(test)]\nmod tests {\n    #[cfg(test)]\n    fn helper() {}\n}\npub struct RealProd { a: bool, b: bool, c: bool }\n' > "$D/crates/demo/src/lib.rs"
+chk "$D" 1 bool_cartesian_struct
 # 12. --ratchet-down lowers ADT caps when actuals fall below them
 D="$WORK/adt_down"; cp -a "$FX" "$D"
 printf '%s\n' '{"headroom_lines":5,"large_files":{"crates/demo/src/big.rs":2000},"shell_libs":[],"allowlist":{},"rust_ratchets":{"tagged_unit_variant":5,"bool_cartesian_struct":4}}' > "$D/scripts/code-health-watch.json"
