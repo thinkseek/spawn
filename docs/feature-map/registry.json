@@ -428,6 +428,10 @@
         {
           "kind": "contains",
           "target": "cap-dual-arch-release-pipeline"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-code-health-gates"
         }
       ],
       "provenance": {
@@ -3771,10 +3775,7 @@
         "rsi/scenarios/check-sync-units.sh",
         "rsi/scenarios/nightly/149.sh",
         "rsi/scenarios/nightly/238.sh",
-        "scripts/bloat-audit-seed.py",
-        "scripts/check-code-health.py",
         "scripts/check-docs.py",
-        "scripts/code-health-watch.json",
         "scripts/fleet-build-manifest.sh",
         "scripts/fleet-rollout.sh",
         "scripts/fleet-sync-node.sh",
@@ -3783,8 +3784,6 @@
         "scripts/release-spawn.sh",
         "scripts/sandbox.sh",
         "scripts/stage.sh",
-        "scripts/test-bloat-audit-seed.sh",
-        "scripts/test-check-code-health.sh",
         "scripts/test-check-docs.sh",
         "scripts/test-fleet-build-manifest.sh",
         "scripts/test-fleet-rollout.sh",
@@ -3810,7 +3809,6 @@
           "deploy/test-on-landing.sh",
           "deploy/test-self-upgrade.sh",
           "scripts/test-web-install.sh",
-          "scripts/test-bloat-audit-seed.sh",
           "deploy/test-sync-units.sh",
           "rsi/scenarios/check-sync-units.sh",
           "scripts/test-fleet-sync-node.sh",
@@ -4559,8 +4557,6 @@
         "web/test/useStableCallback.test.ts",
         "web/scripts/primitiveStyleLint.ts",
         "web/test/primitiveStyleLint.test.ts",
-        "web/scripts/checkDeadExports.mjs",
-        "web/test/checkDeadExports.test.ts",
         "web/src/versionSkew.ts",
         "web/test/versionSkew.test.ts",
         "web/test/browserStorage.test.ts",
@@ -4600,7 +4596,6 @@
           "web/test/delayedStatus.test.ts",
           "web/test/useStableCallback.test.ts",
           "web/test/primitiveStyleLint.test.ts",
-          "web/test/checkDeadExports.test.ts",
           "web/test/versionSkew.test.ts",
           "web/test/browserStorage.test.ts",
           "web/test/commandPalette.test.ts",
@@ -6223,6 +6218,68 @@
         "check": {
           "kind": "test",
           "command": "bash scripts/test-release-spawn.sh && bash scripts/test-fleet-build-manifest.sh"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
+      }
+    },
+    {
+      "id": "cap-code-health-gates",
+      "title": "Code Health, Anti-Bloat Ratchets & Seed Semantic Audit",
+      "kind": "capability",
+      "parent": "domain-observability-ops",
+      "summary": "Deterministic CI and RSI gate ratchets (file caps, Rust allow/expect ceilings, Web dead-export/orphan graph) plus scheduled Seed semantic bloat patrol and owner alert lifecycle.",
+      "files": [
+        "deploy/systemd/spawn-bloat-audit.service",
+        "deploy/systemd/spawn-bloat-audit.timer",
+        "rsi/scenarios/check-code-health.sh",
+        "scripts/bloat-audit-patrol.sh",
+        "scripts/bloat-audit-seed.py",
+        "scripts/check-code-health.py",
+        "scripts/code-health-watch.json",
+        "scripts/test-bloat-audit-seed.sh",
+        "scripts/test-check-code-health.sh",
+        "web/scripts/checkDeadExports.mjs",
+        "web/test/checkDeadExports.test.ts"
+      ],
+      "relations": [
+        {
+          "kind": "verifies",
+          "target": "cap-rsi-integration-gate"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-web-shell-design-system"
+        },
+        {
+          "kind": "relates_to",
+          "target": "cap-alerts-and-acks"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [
+          "d232f5126"
+        ],
+        "tests": [
+          "scripts/test-check-code-health.sh",
+          "scripts/test-bloat-audit-seed.sh",
+          "web/test/checkDeadExports.test.ts"
+        ],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": [
+          "https://github.com/thinkseek/spawn/pull/674"
+        ]
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-code-health"
         },
         "invariants": [
           "leases_respected",
