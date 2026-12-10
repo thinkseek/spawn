@@ -352,6 +352,8 @@ export interface FeatureMission {
   gate: string | null;
   accept: string;
   resident: { name: string | null; session_id: string | null; state: string | null } | null;
+  gate_rejections: number;
+  gate_aborts: number;
   backlog: string | null;
   backlog_mode: BacklogMode | null;
   backlog_configured_path: string | null;
@@ -816,6 +818,8 @@ function normalizeMission(value: unknown): FeatureMission {
       session_id: optionalText(resident.session_id),
       state: optionalText(resident.state),
     },
+    gate_rejections: number(raw.gate_rejections),
+    gate_aborts: number(raw.gate_aborts),
     backlog: optionalText(raw.backlog),
     backlog_mode: backlogModeOf(raw.backlog_mode),
     backlog_configured_path: optionalText(raw.backlog_configured_path),

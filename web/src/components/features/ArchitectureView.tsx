@@ -20,6 +20,7 @@ import type {
 import { entityRelationRole } from "../../architectureModel";
 import type { FeatureLocale } from "../../features";
 import { TRUTH_INFO, featureSummary, featureTitle, featureTruthDetail, featureTruthLabel } from "../../features";
+import { TRUTH_BAR_TONE, truthSegmentWidths } from "../../featureStatusVisual";
 import { Card, FOCUS_RING, cx, tr, useLocale } from "../ui";
 
 export interface ArchitectureViewProps {
@@ -55,6 +56,28 @@ export function ArchitectureView({
     () => model.layers.reduce((sum, layer) => sum + layer.entities.length, 0),
     [model.layers],
   );
+  const flowLayers = useMemo(() => {
+    const runtime = model.layers.filter((layer) => layer.id !== "foundation");
+    return runtime.map((layer) => {
+      const counts = { undefined: 0, unproven: 0, verified: 0, live: 0, unverified_live_drift: 0 };
+      let total = 0;
+      for (const entity of layer.entities) {
+        total += entity.totalFeatures;
+        counts.undefined += entity.truthCounts.undefined;
+        counts.unproven += entity.truthCounts.unproven;
+        counts.verified += entity.truthCounts.verified;
+        counts.live += entity.truthCounts.live;
+        counts.unverified_live_drift += entity.truthCounts.unverified_live_drift;
+      }
+      return {
+        id: layer.id,
+        title: locale === "zh" ? layer.titleZh : layer.titleEn,
+        counts,
+        total,
+        segments: truthSegmentWidths(counts),
+      };
+    });
+  }, [model.layers, locale]);
 
   const toggleExpandCard = (entityId: string) => {
     setExpandedCards((prev) => {
@@ -132,6 +155,51 @@ export function ArchitectureView({
             )}
           </span>
         </div>
+
+        {flowLayers.length > 1 && (
+          <div
+            data-architecture-flow-strip="true"
+            className="mt-2.5 flex min-w-0 flex-wrap items-center gap-1.5 border-t border-surface-border pt-2"
+          >
+            {flowLayers.map((layer, index) => (
+              <Fragment key={layer.id}>
+                {index > 0 && (
+                  <ArrowRight size={11} className="shrink-0 text-faint-foreground" aria-hidden="true" />
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    document
+                      .querySelector(`[data-architecture-layer="${layer.id}"]`)
+                      ?.scrollIntoView({ behavior: "smooth", block: "start" })
+                  }
+                  className={cx(
+                    "flex min-w-0 items-center gap-2 rounded-control border border-surface-border bg-page-canvas/70 px-2 py-1 text-left text-micro hover:border-line-strong hover:bg-surface-hover",
+                    FOCUS_RING,
+                  )}
+                >
+                  <span className="truncate font-medium text-foreground">{layer.title}</span>
+                  <span className="flex h-1.5 w-10 shrink-0 overflow-hidden rounded-full bg-inset">
+                    {layer.segments.map((seg) => (
+                      <span
+                        key={seg.kind}
+                        style={{ width: `${seg.pct}%` }}
+                        className={cx("h-full min-w-[2px]", TRUTH_BAR_TONE[seg.kind])}
+                      />
+                    ))}
+                  </span>
+                  <span className="tnum shrink-0 text-faint-foreground">
+                    {layer.counts.live > 0
+                      ? `${layer.counts.live}/${layer.total}`
+                      : layer.counts.verified > 0
+                        ? `${layer.counts.verified}/${layer.total}`
+                        : layer.total}
+                  </span>
+                </button>
+              </Fragment>
+            ))}
+          </div>
+        )}
 
         {focusedEntity && (
           <div
@@ -341,9 +409,6 @@ function EntityCard({
       : entity.features.slice(0, SUB_CAP_PREVIEW_LIMIT);
   const hiddenCount = entity.features.length - shownFeatures.length;
 
-  const total = Math.max(entity.totalFeatures, 1);
-  const pct = (n: number) => `${Math.round((n / total) * 1000) / 10}%`;
-
   const dimmed = hasFocus && role === "neutral";
 
   return (
@@ -440,21 +505,9 @@ function EntityCard({
           aria-hidden="true"
           className="flex h-1.5 w-full overflow-hidden rounded-full bg-inset"
         >
-          {entity.truthCounts.live > 0 && (
-            <div style={{ width: pct(entity.truthCounts.live) }} className="bg-ok-mark" />
-          )}
-          {entity.truthCounts.verified > 0 && (
-            <div style={{ width: pct(entity.truthCounts.verified) }} className="bg-info" />
-          )}
-          {entity.truthCounts.unproven > 0 && (
-            <div style={{ width: pct(entity.truthCounts.unproven) }} className="bg-wait-mark" />
-          )}
-          {entity.truthCounts.unverified_live_drift > 0 && (
-            <div style={{ width: pct(entity.truthCounts.unverified_live_drift) }} className="bg-fail-mark" />
-          )}
-          {entity.truthCounts.undefined > 0 && (
-            <div style={{ width: pct(entity.truthCounts.undefined) }} className="bg-line-strong" />
-          )}
+          {truthSegmentWidths(entity.truthCounts).map((seg) => (
+            <div key={seg.kind} style={{ width: `${seg.pct}%` }} className={TRUTH_BAR_TONE[seg.kind]} />
+          ))}
         </div>
       </button>
 

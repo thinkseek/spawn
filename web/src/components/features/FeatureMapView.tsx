@@ -22,6 +22,12 @@ import { relativeTime } from "../../format";
 import { freshAt } from "../../validated";
 import type { Feature, FeatureMission, FeatureTruthKind, SingleTruthCounts } from "../../features";
 import {
+  TRUTH_BAR_TONE,
+  deriveMissionStatusSummary,
+  humanizeTruthReason,
+  type MissionStatusVerdictKind,
+} from "../../featureStatusVisual";
+import {
   FEATURE_TRUTH_KINDS,
   TRUTH_INFO,
   backlogExplanation,
@@ -461,12 +467,21 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
           data-spine-scroll-shell="true"
           className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3 sm:px-5 xl:overflow-y-hidden"
         >
-          <MissionHeaderStack mission={mission} graphIssues={graphIssues} onOpenCoverage={onOpenCoverage} />
+          <MissionHeaderStack
+            mission={mission}
+            graphIssues={graphIssues}
+            onOpenCoverage={onOpenCoverage}
+            truthFilter={truthFilter}
+            onSelectTruthFilter={setTruthFilter}
+          />
           <div className="flex shrink-0 flex-col gap-3 xl:min-h-0 xl:flex-1 xl:shrink xl:flex-row">
             <ActiveSpineView
               mission={mission}
               model={activeSpine}
               selectedNodeId={selectedNodeId}
+              relationIndex={relationIndex}
+              truthFilter={truthFilter}
+              onSelectTruthFilter={setTruthFilter}
               onSelectFeature={handleJumpToNode}
               onResetFocus={() => setSelectedNodeId(null)}
               onOpenSession={onOpenSession}
@@ -580,7 +595,13 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex max-w-[1600px] flex-col gap-3 px-4 py-4 sm:px-5">
-            <MissionHeaderStack mission={mission} graphIssues={graphIssues} onOpenCoverage={onOpenCoverage} />
+            <MissionHeaderStack
+              mission={mission}
+              graphIssues={graphIssues}
+              onOpenCoverage={onOpenCoverage}
+              truthFilter={truthFilter}
+              onSelectTruthFilter={setTruthFilter}
+            />
             <TruthFilter
               features={mission.features}
               counts={mission.graph.single_truth_counts}
@@ -716,22 +737,32 @@ function TruthFilter({
 }
 
 /** Above every view: the mission's real problems (only when there are any),
- * then its one-line head. */
+ * then its visual executive status head. */
 function MissionHeaderStack({
   mission,
   graphIssues,
   onOpenCoverage,
+  truthFilter = null,
+  onSelectTruthFilter,
 }: {
   mission: FeatureMission;
   graphIssues: GraphValidationIssue[];
   onOpenCoverage: () => void;
+  truthFilter?: FeatureTruthKind | null;
+  onSelectTruthFilter?: (next: FeatureTruthKind | null) => void;
 }) {
   return (
     <>
       {mission.blocker && <MissionBlocker mission={mission} />}
       {mission.backlog_error && <BacklogError mission={mission} />}
       {mission.mapping.error && <MappingError mission={mission} />}
-      <MissionHead mission={mission} graphIssues={graphIssues} onOpenCoverage={onOpenCoverage} />
+      <MissionHead
+        mission={mission}
+        graphIssues={graphIssues}
+        onOpenCoverage={onOpenCoverage}
+        truthFilter={truthFilter}
+        onSelectTruthFilter={onSelectTruthFilter}
+      />
     </>
   );
 }
@@ -905,16 +936,37 @@ function MappingError({ mission }: { mission: FeatureMission }) {
   );
 }
 
-/** The mission in one line: its text (full on hover), how much is live,
- * and a chip only for what needs a look (blocked, unowned, broken links). */
+function verdictTone(verdict: MissionStatusVerdictKind): string {
+  switch (verdict) {
+    case "all_live":
+      return "bg-ok-tint text-success";
+    case "partial_live":
+      return "bg-info-tint text-info";
+    case "baseline_pending":
+      return "bg-wait-tint text-warning";
+    case "drift":
+    case "blocked":
+      return "bg-fail-tint text-destructive";
+    case "undefined_only":
+    case "empty":
+      return "bg-muted text-muted-foreground";
+  }
+}
+
+/** The mission's scannable status strip: verdict, interactive 5-state bar,
+ * plain-language diagnosis, and alerts only when active. */
 function MissionHead({
   mission,
   graphIssues,
   onOpenCoverage,
+  truthFilter,
+  onSelectTruthFilter,
 }: {
   mission: FeatureMission;
   graphIssues: GraphValidationIssue[];
   onOpenCoverage: () => void;
+  truthFilter: FeatureTruthKind | null;
+  onSelectTruthFilter?: (next: FeatureTruthKind | null) => void;
 }) {
   const { locale } = useLocale();
   const counts = mission.counts;
@@ -922,107 +974,235 @@ function MissionHead({
   const rootProof = mission.graph.single_truth_root_proof_hash;
   const name = missionText(mission, locale);
   const issues = graphIssues.length;
+  const summary = useMemo(() => deriveMissionStatusSummary(mission), [mission]);
+
+  const toggleTruth = (kind: FeatureTruthKind) => {
+    if (!onSelectTruthFilter) return;
+    onSelectTruthFilter(truthFilter === kind ? null : kind);
+  };
+
+  const countPill = (
+    kind: FeatureTruthKind,
+    text: string,
+    baseClass: string,
+    extraData?: Record<string, string>,
+  ) => {
+    const active = truthFilter === kind;
+    const interactive = Boolean(onSelectTruthFilter);
+    const sharedClass = cx(
+      "tnum inline-flex items-center gap-1 rounded-chip px-1.5 py-px transition-colors",
+      baseClass,
+      interactive && "cursor-pointer hover:opacity-90",
+      active && "ring-2 ring-ring font-semibold",
+      interactive && FOCUS_RING,
+    );
+    if (interactive) {
+      return (
+        <button
+          key={kind}
+          type="button"
+          onClick={() => toggleTruth(kind)}
+          aria-pressed={active}
+          data-truth-count={kind}
+          title={`${featureTruthBlurb(kind, locale)}${tr(locale, "\n点击筛选/取消筛选", "\nClick to filter")}`}
+          className={sharedClass}
+          {...extraData}
+        >
+          {kind === "unverified_live_drift" && <ShieldAlert size={11} aria-hidden="true" />}
+          {text}
+        </button>
+      );
+    }
+    return (
+      <span
+        key={kind}
+        data-truth-count={kind}
+        title={featureTruthBlurb(kind, locale)}
+        className={sharedClass}
+        {...extraData}
+      >
+        {kind === "unverified_live_drift" && <ShieldAlert size={11} aria-hidden="true" />}
+        {text}
+      </span>
+    );
+  };
+
   return (
     <Card className="shrink-0 px-3 py-2">
-      <div data-mission-head="true" className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
-        <p
-          className="min-w-0 flex-1 basis-[220px] truncate text-label font-medium text-foreground"
-          title={name === mission.text ? name : `${name}\n${mission.text}`}
-        >
-          <span className="tnum mr-1.5 text-faint-foreground">#{mission.id}</span>
-          {name}
-        </p>
-        <div data-single-truth-summary="true" className="flex shrink-0 flex-wrap items-center gap-1.5 text-caption">
-          <span
-            data-truth-count="live"
-            className="tnum rounded-chip bg-ok-tint px-1.5 py-px text-success"
-            title={featureTruthBlurb("live", locale)}
+      <div className="flex flex-col gap-1.5">
+        <div data-mission-head="true" className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1.5">
+          <p
+            className="min-w-0 flex-1 basis-[220px] truncate text-label font-medium text-foreground"
+            title={name === mission.text ? name : `${name}\n${mission.text}`}
           >
-            {tr(locale, `已上线 ${truthCounts.live}/${counts.features}`, `Live ${truthCounts.live}/${counts.features}`)}
+            <span className="tnum mr-1.5 text-faint-foreground">#{mission.id}</span>
+            {name}
+          </p>
+          <span
+            data-mission-verdict={summary.verdict}
+            className={cx(
+              "tnum inline-flex shrink-0 items-center rounded-chip px-2 py-0.5 text-micro font-semibold",
+              verdictTone(summary.verdict),
+            )}
+          >
+            {locale === "zh" ? summary.badgeZh : summary.badgeEn}
           </span>
-          {truthCounts.verified > 0 && (
-            <span
-              data-truth-count="verified"
-              className="tnum rounded-chip bg-info-tint px-1.5 py-px text-info"
-              title={featureTruthBlurb("verified", locale)}
-            >
-              {tr(locale, `已验证 ${truthCounts.verified}`, `Verified ${truthCounts.verified}`)}
-            </span>
-          )}
-          {truthCounts.unproven > 0 && (
-            <span
-              data-truth-count="unproven"
-              className="tnum rounded-chip bg-wait-tint px-1.5 py-px text-warning"
-              title={featureTruthBlurb("unproven", locale)}
-            >
-              {tr(locale, `待证明 ${truthCounts.unproven}`, `Unproven ${truthCounts.unproven}`)}
-            </span>
-          )}
-          {truthCounts.undefined > 0 && (
-            <span
-              data-truth-count="undefined"
-              className="tnum rounded-chip bg-idle-tint px-1.5 py-px text-muted-foreground"
-              title={featureTruthBlurb("undefined", locale)}
-            >
-              {tr(locale, `未定义 ${truthCounts.undefined}`, `Undefined ${truthCounts.undefined}`)}
-            </span>
-          )}
-          {truthCounts.unverified_live_drift > 0 && (
-            <span
-              data-truth-count="unverified_live_drift"
-              data-drift-warning="true"
-              className="tnum inline-flex items-center gap-1 rounded-chip bg-fail-tint px-1.5 py-px font-medium text-destructive"
-              title={featureTruthBlurb("unverified_live_drift", locale)}
-            >
-              <ShieldAlert size={11} aria-hidden="true" />
-              {tr(
-                locale,
-                `${truthCounts.unverified_live_drift} 处未验漂移`,
-                `${truthCounts.unverified_live_drift} unverified drift`,
+          <div data-single-truth-summary="true" className="flex shrink-0 flex-wrap items-center gap-1.5 text-caption">
+            {countPill(
+              "live",
+              tr(locale, `已上线 ${truthCounts.live}/${counts.features}`, `Live ${truthCounts.live}/${counts.features}`),
+              truthCounts.live > 0 ? "bg-ok-tint text-success" : "bg-muted text-muted-foreground",
+            )}
+            {truthCounts.verified > 0 &&
+              countPill(
+                "verified",
+                tr(locale, `已验证 ${truthCounts.verified}`, `Verified ${truthCounts.verified}`),
+                "bg-info-tint text-info",
               )}
-            </span>
-          )}
-          {rootProof && (
-            <span
-              data-single-truth-root-proof="true"
-              title={rootProof}
-              className="inline-flex items-center gap-1 rounded-chip bg-ok-tint px-1.5 py-px font-mono text-micro text-success"
-            >
-              <ShieldCheck size={11} aria-hidden="true" />
-              {tr(locale, `根证明 ${rootProof.slice(0, 15)}…`, `Root ${rootProof.slice(0, 15)}…`)}
-            </span>
-          )}
-          {mission.mapping.live && mission.mapping.head && (
-            <span data-mapping-live="true" title={`${mission.mapping.path} @ ${mission.mapping.head}`}
-              className="rounded-chip bg-info-tint px-1.5 py-px font-mono text-micro text-info">
-              main {mission.mapping.head.slice(0, 12)}
-            </span>
-          )}
-          {counts.blocked > 0 && (
-            <span className="tnum rounded-chip bg-fail-tint px-1.5 py-px text-destructive">
-              {tr(locale, `${counts.blocked} 个阻塞`, `${counts.blocked} blocked`)}
-            </span>
-          )}
-          {counts.unowned > 0 && (
-            <span className="tnum rounded-chip bg-wait-tint px-1.5 py-px text-warning">
-              {tr(locale, `${counts.unowned} 个待认领`, `${counts.unowned} unowned`)}
-            </span>
-          )}
-          {issues > 0 && (
-            <button
-              type="button"
-              onClick={onOpenCoverage}
-              title={graphIssues[0].message}
-              className={cx(
-                "tnum inline-flex items-center gap-1 rounded-chip bg-wait-tint px-1.5 py-px text-warning hover:underline",
-                FOCUS_RING,
+            {truthCounts.unproven > 0 &&
+              countPill(
+                "unproven",
+                tr(locale, `待证明 ${truthCounts.unproven}`, `Unproven ${truthCounts.unproven}`),
+                "bg-wait-tint text-warning",
               )}
-            >
-              <OctagonAlert size={11} aria-hidden="true" />
-              {tr(locale, `${issues} 个依赖问题`, `${issues} link issue${issues === 1 ? "" : "s"}`)}
-            </button>
-          )}
+            {truthCounts.undefined > 0 &&
+              countPill(
+                "undefined",
+                tr(locale, `未定义 ${truthCounts.undefined}`, `Undefined ${truthCounts.undefined}`),
+                "bg-idle-tint text-muted-foreground",
+              )}
+            {truthCounts.unverified_live_drift > 0 &&
+              countPill(
+                "unverified_live_drift",
+                tr(
+                  locale,
+                  `${truthCounts.unverified_live_drift} 处未验漂移`,
+                  `${truthCounts.unverified_live_drift} unverified drift`,
+                ),
+                "bg-fail-tint font-medium text-destructive",
+                { "data-drift-warning": "true" },
+              )}
+            {mission.gate_rejections > 0 && (
+              <span
+                className="tnum rounded-chip bg-wait-tint px-1.5 py-px text-warning"
+                title={tr(locale, "近期门禁驳回累计次数", "Recent gate rejection count")}
+              >
+                {tr(locale, `门禁驳回 ${mission.gate_rejections} 次`, `${mission.gate_rejections} gate reject`)}
+              </span>
+            )}
+            {rootProof && (
+              <span
+                data-single-truth-root-proof="true"
+                title={rootProof}
+                className="inline-flex items-center gap-1 rounded-chip bg-ok-tint px-1.5 py-px font-mono text-micro text-success"
+              >
+                <ShieldCheck size={11} aria-hidden="true" />
+                {tr(locale, `根证明 ${rootProof.slice(0, 15)}…`, `Root ${rootProof.slice(0, 15)}…`)}
+              </span>
+            )}
+            {mission.mapping.live && mission.mapping.head && (
+              <span data-mapping-live="true" title={`${mission.mapping.path} @ ${mission.mapping.head}`}
+                className="rounded-chip bg-info-tint px-1.5 py-px font-mono text-micro text-info">
+                main {mission.mapping.head.slice(0, 12)}
+              </span>
+            )}
+            {counts.blocked > 0 && (
+              <span className="tnum rounded-chip bg-fail-tint px-1.5 py-px text-destructive">
+                {tr(locale, `${counts.blocked} 个阻塞`, `${counts.blocked} blocked`)}
+              </span>
+            )}
+            {counts.unowned > 0 && (
+              <span className="tnum rounded-chip bg-wait-tint px-1.5 py-px text-warning">
+                {tr(locale, `${counts.unowned} 个待认领`, `${counts.unowned} unowned`)}
+              </span>
+            )}
+            {issues > 0 && (
+              <button
+                type="button"
+                onClick={onOpenCoverage}
+                title={graphIssues[0].message}
+                className={cx(
+                  "tnum inline-flex items-center gap-1 rounded-chip bg-wait-tint px-1.5 py-px text-warning hover:underline",
+                  FOCUS_RING,
+                )}
+              >
+                <OctagonAlert size={11} aria-hidden="true" />
+                {tr(locale, `${issues} 个依赖问题`, `${issues} link issue${issues === 1 ? "" : "s"}`)}
+              </button>
+            )}
+          </div>
         </div>
+
+        {summary.total > 0 && (
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center gap-2.5">
+              <div
+                data-mission-progress-bar="true"
+                className="flex h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-inset"
+                role={onSelectTruthFilter ? "group" : undefined}
+                aria-label={tr(locale, "能力状态分布条", "Capability status breakdown")}
+              >
+                {summary.segments.map((segment) => {
+                  const active = truthFilter === segment.kind;
+                  const segTitle = `${featureTruthLabel(segment.kind, locale)}: ${segment.count}/${summary.total} (${segment.pct}%)`;
+                  const segClass = cx(
+                    "h-full min-w-[6px] transition-opacity",
+                    TRUTH_BAR_TONE[segment.kind],
+                    truthFilter !== null && !active && "opacity-35",
+                  );
+                  if (onSelectTruthFilter) {
+                    return (
+                      <button
+                        key={segment.kind}
+                        type="button"
+                        onClick={() => toggleTruth(segment.kind)}
+                        style={{ width: `${segment.pct}%` }}
+                        title={segTitle}
+                        aria-label={segTitle}
+                        aria-pressed={active}
+                        className={cx(segClass, "cursor-pointer hover:opacity-85", FOCUS_RING)}
+                      />
+                    );
+                  }
+                  return (
+                    <div
+                      key={segment.kind}
+                      style={{ width: `${segment.pct}%` }}
+                      title={segTitle}
+                      className={segClass}
+                    />
+                  );
+                })}
+              </div>
+              <span className="tnum shrink-0 text-micro font-medium text-muted-foreground">
+                {truthCounts.live > 0
+                  ? `${summary.livePct}% ${tr(locale, "已上线", "Live")}`
+                  : truthCounts.verified > 0
+                    ? `${summary.verifiedPlusLivePct}% ${tr(locale, "已验", "Verified")}`
+                    : `0% ${tr(locale, "已上线", "Live")}`}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-micro text-muted-foreground">
+              <p className="min-w-0 flex-1 truncate" title={locale === "zh" ? summary.headlineZh : summary.headlineEn}>
+                {locale === "zh" ? summary.headlineZh : summary.headlineEn}
+              </p>
+              {truthFilter !== null && onSelectTruthFilter && (
+                <button
+                  type="button"
+                  onClick={() => onSelectTruthFilter(null)}
+                  className={cx(
+                    "inline-flex shrink-0 items-center gap-1 rounded-chip bg-surface-selected px-1.5 py-px text-micro font-medium text-foreground hover:bg-surface-hover",
+                    FOCUS_RING,
+                  )}
+                >
+                  {tr(locale, `已筛：${featureTruthLabel(truthFilter, locale)} · 显示全部`, `Filtered: ${featureTruthLabel(truthFilter, locale)} · Reset`)}
+                  <X size={10} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </Card>
   );
@@ -1142,7 +1322,7 @@ function FeatureTruthCardMeta({
           <ShieldAlert size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
           <span className="min-w-0 line-clamp-2">
             {st.deploy_event > 0 ? `#${st.deploy_event} · ` : ""}
-            {st.reason}
+            {humanizeTruthReason(st.reason, locale)}
           </span>
         </p>
       );
@@ -1152,7 +1332,7 @@ function FeatureTruthCardMeta({
       return (
         <div className="flex flex-col gap-0.5 text-micro text-muted-foreground">
           <p className="line-clamp-2" title={st.reason}>
-            {st.reason}
+            {humanizeTruthReason(st.reason, locale)}
           </p>
           {(missingCount > 0 || depsCount > 0) && (
             <p className="tnum text-warning">

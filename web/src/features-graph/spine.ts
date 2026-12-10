@@ -209,14 +209,20 @@ function deriveSpineWorkSignal(feature: Feature): SpineWorkSignal {
   return { kind: "idle" };
 }
 
+function isLiveFeature(feature: Pick<Feature, "state" | "single_truth">): boolean {
+  if (feature.single_truth.kind === "unverified_live_drift") return false;
+  return feature.state === "live" || feature.single_truth.kind === "live";
+}
+
 function spinePriorityRank(feature: Feature, signal: SpineWorkSignal): number {
   if (signal.kind === "blocked") return 0;
-  if (signal.kind === "active_owner") return 1;
-  if (signal.kind === "active_tasks") return 2;
-  if (feature.state === "verified") return 3;
-  if (feature.state === "implemented") return 4;
-  if (feature.state === "planned") return 5;
-  return 6;
+  if (feature.single_truth.kind === "unverified_live_drift") return 1;
+  if (signal.kind === "active_owner") return 2;
+  if (signal.kind === "active_tasks") return 3;
+  if (feature.state === "verified" || feature.single_truth.kind === "verified") return 4;
+  if (feature.state === "implemented") return 5;
+  if (feature.state === "planned") return 6;
+  return 7;
 }
 
 function isInFlightFeature(feature: Feature, signal: SpineWorkSignal): boolean {
@@ -224,6 +230,8 @@ function isInFlightFeature(feature: Feature, signal: SpineWorkSignal): boolean {
     feature.blocked !== null ||
     feature.owner !== null ||
     signal.kind === "active_tasks" ||
+    feature.single_truth.kind === "unverified_live_drift" ||
+    feature.single_truth.kind === "verified" ||
     feature.state === "implemented" ||
     feature.state === "verified"
   );
@@ -451,7 +459,7 @@ export function buildActiveSpineModel(
 ): ActiveSpineModel {
   const byId = new Map<string, Feature>(mission.features.map((f) => [f.id, f]));
   const totalFeatures = mission.features.length;
-  const liveCount = mission.features.filter((f) => f.state === "live").length;
+  const liveCount = mission.features.filter(isLiveFeature).length;
   const nonLiveCount = totalFeatures - liveCount;
 
   if (totalFeatures === 0) {
@@ -491,7 +499,7 @@ export function buildActiveSpineModel(
     role = "focused";
     seedFeatures = [focusedFeature];
   } else {
-    const nonLive = mission.features.filter((f) => f.state !== "live");
+    const nonLive = mission.features.filter((f) => !isLiveFeature(f));
     if (nonLive.length === 0) {
       kind = "all_live";
       role = "live_reference";
