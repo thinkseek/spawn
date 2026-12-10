@@ -2,6 +2,7 @@ import { Clock, ExternalLink, RefreshCw, SquareTerminal } from "lucide-react";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -35,12 +36,15 @@ import {
   DARK_TOOLBAR_HEIGHT,
   fitScreenFontSize,
   isObserveOnlyTerminal,
+  isScrolledNearBottom,
   measureCharAdvanceRatio,
   measureContentWidthPx,
   MONO_CHAR_ADVANCE_RATIO,
   shouldUseInteractiveAttach,
   spanClassName,
+  terminalInputMode,
   type AgentStatusPill,
+  type TerminalInputMode,
 } from "./agentConsoleHelpers";
 import { AgentObserveViewport } from "./AgentObserveViewport";
 import { QuickKeyBar } from "./QuickKeyBar";
@@ -134,6 +138,9 @@ export interface AgentScreenPanelProps {
   onAttachLiveChange?: (live: boolean) => void;
   /** The WS reported a 1000 terminal-exited close: refresh the snapshot. */
   onAttachTerminalExited?: () => void;
+  /** Where the operator types: the live interactive terminal, nowhere yet
+   *  while it connects, or the console's fallback composer. */
+  onInputModeChange?: (mode: TerminalInputMode) => void;
   locale: Locale;
 }
 
@@ -151,6 +158,7 @@ export function AgentScreenPanel({
   observeVisible,
   onAttachLiveChange,
   onAttachTerminalExited,
+  onInputModeChange,
   locale,
 }: AgentScreenPanelProps) {
   const machine = terminalMachine(selectedAddress);
@@ -228,10 +236,32 @@ export function AgentScreenPanel({
   const interactiveAttach =
     !capabilities.terminalExited && shouldUseInteractiveAttach(!isReadOnly, observeOnlyCarrier);
 
+  // Terminal first, as in the Fleet drawer: while the interactive terminal
+  // is live or connecting the operator types in it and the console drops its
+  // composer. A session the server downgraded to observe takes no keys, so
+  // it falls back to the composer like a failed attach.
+  const inputMode = terminalInputMode({
+    closed: capabilities.terminalExited,
+    liveAddress: attachGateOpen ? selectedAddress : null,
+    interactiveAttach,
+    attachState:
+      effectiveAttach.kind === "live" && effectiveAttach.mode === "observe" ? "fallback" : effectiveAttach.kind,
+  });
+  useLayoutEffect(() => {
+    onInputModeChange?.(inputMode);
+  }, [inputMode.kind, onInputModeChange]);
+
   const [viewportContentWidthPx, setViewportContentWidthPx] = useState<number | null>(
     null,
   );
   const charAdvanceRatioRef = useRef<number>(MONO_CHAR_ADVANCE_RATIO);
+  // The agent's prompt lives on the bottom rows: the snapshot keeps them in
+  // view on load, update and resize, unless the operator scrolled up to read.
+  const pinnedToBottomRef = useRef(true);
+  const stickToBottom = useCallback(() => {
+    const node = viewportNodeRef.current;
+    if (node && pinnedToBottomRef.current) node.scrollTop = node.scrollHeight;
+  }, []);
 
   useEffect(() => {
     const node = viewportNodeRef.current;
@@ -242,6 +272,7 @@ export function AgentScreenPanel({
         setViewportContentWidthPx(nextWidth);
       }
       charAdvanceRatioRef.current = measureCharAdvanceRatio();
+      stickToBottom();
     };
     measure();
     if (typeof ResizeObserver !== "undefined") {
@@ -251,7 +282,7 @@ export function AgentScreenPanel({
     }
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, []);
+  }, [stickToBottom]);
 
   const fitFontSize =
     viewportContentWidthPx !== null && activeSnapshot
@@ -261,6 +292,11 @@ export function AgentScreenPanel({
           charAdvanceRatioRef.current,
         )
       : 12;
+
+  useLayoutEffect(() => {
+    pinnedToBottomRef.current = true;
+  }, [selectedAddress]);
+  useLayoutEffect(stickToBottom, [stickToBottom, selectedAddress, activeSnapshot, parsedStyledLines, fitFontSize]);
 
   return (
     <>
@@ -332,7 +368,13 @@ export function AgentScreenPanel({
       <section
         data-theme="dark"
         aria-label={tr(locale, "终端实时屏幕", "Live terminal screen")}
-        className="flex min-h-[260px] flex-1 flex-col overflow-hidden rounded-card md:min-h-[320px] border border-surface-border bg-terminal shadow-card"
+        data-input-mode={inputMode.kind}
+        className={cx(
+          "flex flex-1 flex-col overflow-hidden rounded-card border border-surface-border bg-terminal shadow-card",
+          // With no composer below, the terminal is the input: give it most
+          // of the viewport on desktop and phone alike.
+          inputMode.kind === "fallback" ? "min-h-[260px] md:min-h-[320px]" : "min-h-[max(320px,60dvh)]",
+        )}
       >
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-white/[0.08] bg-white/[0.02] px-3 py-2 text-[11px]">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
@@ -530,7 +572,10 @@ export function AgentScreenPanel({
             data-screen-snapshot=""
             role="group"
             aria-label={tr(locale, "终端屏幕", "Terminal screen")}
-            className="absolute inset-0 overflow-auto scroll-smooth px-3.5 py-3 font-mono text-[12px] leading-5 text-terminal-foreground outline-none"
+            onScroll={(event) => {
+              pinnedToBottomRef.current = isScrolledNearBottom(event.currentTarget);
+            }}
+            className="absolute inset-0 overflow-auto px-3.5 py-3 font-mono text-[12px] leading-5 text-terminal-foreground outline-none"
           >
             {activeSnapshot === null ? (
               <div className="grid h-36 place-items-center text-caption text-faint-foreground">

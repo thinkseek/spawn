@@ -191,6 +191,16 @@ export class MiniElement extends MiniNode {
   // tracker, so a test that assigns `value` and fires `input` reaches
   // `onChange` exactly as typing does.
   value?: string;
+  #defaultValue = "";
+  // react-dom mounts a controlled <textarea>'s text through `defaultValue`;
+  // as in a browser, an unedited control shows its default as its value.
+  get defaultValue(): string {
+    return this.#defaultValue;
+  }
+  set defaultValue(next: string) {
+    this.#defaultValue = next;
+    if (this.value === "") this.value = next;
+  }
   isContentEditable = false;
 
   constructor(tag: string, namespaceURI: string, ownerDocument: MiniDocument) {
