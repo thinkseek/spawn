@@ -3,7 +3,6 @@
 //! merge of a stored attestation.
 
 use std::path::Path;
-use std::process::Command;
 
 use serde_json::json;
 use spawn_core::coord::{BaselineAttestationStatement, BaselineCheckResult, Sha256, Text};
@@ -106,11 +105,13 @@ fn selection_takes_runnable_checks_and_refuses_unknown_only_ids() {
     }
 }
 
+/// The test's own git: [`spawn_host::test_git_command`], which no setting
+/// of the host's git configuration reaches (a host that signs every commit
+/// cannot hang it) and which supplies the committer identity.
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = spawn_host::test_git_command()
         .arg("-C")
         .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(args)
         .output()
         .unwrap();

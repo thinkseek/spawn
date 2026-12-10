@@ -39,7 +39,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use spawn_postgres::{PostgresStore, RemoteAgentRevision, RemotePlacementTask};
@@ -49,17 +48,9 @@ use crate::agent_jobs::{self, MAX_REVISIONS_ENV, Remote, max_auto_remote_revisio
 pub(crate) use crate::agent_jobs::{MAX_AUTO_REMOTE_REVISIONS, max_auto_remote_revisions_from};
 use crate::integrate::AgentResults;
 
-#[path = "integrate/effect_pool.rs"]
-#[allow(dead_code)] // Phase 3A's controller pass consumes the full effect API.
-pub(crate) mod effect_pool;
-#[path = "integrate/judge_t1.rs"]
-#[allow(dead_code)] // Phase 3A will call the bounded T1 batch seam from judging.
-pub(crate) mod judge_t1;
 #[path = "integrate/watchdog.rs"]
 #[allow(dead_code)] // Phase 3A adds lease/task recovery beyond the idle alert seam.
 pub(crate) mod watchdog;
-
-use effect_pool::{EffectKey, EffectOutcome, EffectPool, SubmitError};
 
 /// The revision round of a task's first delivery: a task sent back is at
 /// revision 1 or more, so a first delivery's key never meets a revision's
@@ -69,141 +60,6 @@ pub(crate) const FIRST_DELIVERY: i32 = 0;
 /// Kill-switch environment variable: a falsy value disables automatic
 /// re-dispatch.
 const KILL_SWITCH_ENV: &str = "SPAWN_REMOTE_AGENT_AUTO_REDISPATCH";
-
-/// Reporting deadline for one background remote dispatch. The underlying
-/// source and merge operations have their own shorter bounds.
-const DISPATCH_EFFECT_DEADLINE: Duration = Duration::from_mins(3);
-
-/// Deadline for one background mirror refresh.
-const MIRROR_EFFECT_DEADLINE: Duration = Duration::from_mins(1);
-
-/// Default background effect workers and queue slots for the controller.
-const BRIDGE_WORKERS: usize = 2;
-const BRIDGE_QUEUE_CAPACITY: usize = 64;
-
-/// Non-blocking Phase-3A seam for remote dispatches and mirror refreshes.
-///
-/// The integrator can submit work and continue its pass, then call
-/// [`Self::drain_completed`] at a tick boundary. Duplicate `(task, revision)`
-/// dispatches and duplicate mirror refreshes are rejected while in flight.
-#[allow(dead_code)] // The five-line integrate.rs hookup lands with Phase 3A.
-pub(crate) struct AsyncDispatchBridge {
-    effects: EffectPool,
-}
-
-#[allow(dead_code)] // See the struct's Phase-3A hookup note.
-impl AsyncDispatchBridge {
-    /// Create a bridge with the controller's default bounded pool.
-    pub(crate) fn new() -> Self {
-        Self::with_capacity(BRIDGE_WORKERS, BRIDGE_QUEUE_CAPACITY)
-    }
-
-    /// Create a bridge with explicit worker and queue bounds.
-    pub(crate) fn with_capacity(workers: usize, queue_capacity: usize) -> Self {
-        Self {
-            effects: EffectPool::new(workers, queue_capacity),
-        }
-    }
-
-    /// Submit one preserved remote revision dispatch without waiting. The
-    /// store and root are owned by the worker; the caller keeps its `Arc`.
-    pub(crate) fn try_submit_dispatch(
-        &self,
-        store: &Arc<PostgresStore>,
-        root: &Path,
-        row: &RemoteAgentRevision,
-    ) -> Result<EffectKey, SubmitError> {
-        let key = EffectKey::redispatch(row.task_id, row.revisions);
-        let store = Arc::clone(store);
-        let root = root.to_path_buf();
-        let row = row.clone();
-        self.effects
-            .try_submit(key.clone(), DISPATCH_EFFECT_DEADLINE, move || {
-                dispatch_remote_row(&store, &root, &row)
-            })?;
-        Ok(key)
-    }
-
-    /// Submit a bounded `main` mirror refresh without waiting.
-    pub(crate) fn try_submit_mirror(
-        &self,
-        mirror: &Path,
-        source: &str,
-    ) -> Result<EffectKey, SubmitError> {
-        self.try_submit_mirror_within(mirror, source, MIRROR_EFFECT_DEADLINE)
-    }
-
-    /// Submit a `main` mirror refresh with an explicit bounded timeout.
-    pub(crate) fn try_submit_mirror_within(
-        &self,
-        mirror: &Path,
-        source: &str,
-        timeout: Duration,
-    ) -> Result<EffectKey, SubmitError> {
-        let key = EffectKey::mirror(mirror);
-        let mirror = mirror.to_path_buf();
-        let source = source.to_string();
-        self.effects.try_submit(key.clone(), timeout, move || {
-            refresh_mirror_bounded(&mirror, &source, timeout)
-        })?;
-        Ok(key)
-    }
-
-    /// Drain all currently finished dispatch/mirror outcomes without waiting.
-    pub(crate) fn drain_completed(&self) -> Vec<EffectOutcome> {
-        self.effects.drain_completed()
-    }
-
-    /// Whether `key` is queued or running.
-    pub(crate) fn is_in_flight(&self, key: &EffectKey) -> bool {
-        self.effects.is_in_flight(key)
-    }
-}
-
-impl Default for AsyncDispatchBridge {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Refresh a source mirror with both the shared mirror lock wait and the git
-/// fetch bounded inside `timeout`.
-#[allow(dead_code)] // Called by the Phase-3A bridge and useful to the tick directly.
-pub(crate) fn refresh_mirror_bounded(
-    mirror: &Path,
-    source: &str,
-    timeout: Duration,
-) -> Result<(), String> {
-    let path = mirror.to_string_lossy();
-    crate::sources::MissionSource::parse(source)
-        .map_err(|error| format!("not refreshing {path}: {error}"))?;
-    if timeout.is_zero() {
-        return Err(format!("not refreshing {path}: timeout elapsed"));
-    }
-    let deadline = Instant::now() + timeout;
-    let _hold = crate::sources::hold_safe_mirror_within(mirror, deadline)
-        .map_err(|error| format!("not refreshing {path}: {error}"))?;
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(format!(
-            "not refreshing {path}: mirror lock wait consumed the timeout"
-        ));
-    }
-    crate::push::git_bounded(
-        &[
-            "--git-dir",
-            &path,
-            "fetch",
-            "--quiet",
-            "--",
-            source,
-            "+refs/heads/main:refs/heads/main",
-        ],
-        remaining,
-    )
-    .map(|_| ())
-    .map_err(|error| format!("could not refresh {path} from {source}: {error}"))
-}
 
 /// Dispatch one waiting remote revision through the one remote delivery
 /// ([`agent_jobs::dispatch_revision`]: its context pack and contract fence
@@ -986,98 +842,5 @@ mod tests {
             wrong_mission.contains("changed from submitted mission 3"),
             "{wrong_mission}"
         );
-    }
-
-    #[test]
-    fn stalled_mirror_lock_times_out_without_exhausting_bridge() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "spawn-redispatch-mirror-lock-{}-{seq}",
-            std::process::id()
-        ));
-        let sources_dir = root.join(".sources");
-        let seed = root.join("seed");
-        let mirror_a = sources_dir.join("mirror-a.git");
-        let mirror_b = sources_dir.join("mirror-b.git");
-        std::fs::create_dir_all(&seed).unwrap();
-        std::fs::create_dir_all(&sources_dir).unwrap();
-        let tgit = |args: &[&str]| crate::sources::test_git(args).unwrap();
-        tgit(&["-C", seed.to_str().unwrap(), "init", "-b", "main"]);
-        std::fs::write(seed.join("f.txt"), "hi\n").unwrap();
-        tgit(&["-C", seed.to_str().unwrap(), "add", "f.txt"]);
-        tgit(&[
-            "-C",
-            seed.to_str().unwrap(),
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "--no-gpg-sign",
-            "-qm",
-            "init",
-        ]);
-        for mirror in [&mirror_a, &mirror_b] {
-            tgit(&[
-                "clone",
-                "--bare",
-                "--",
-                seed.to_str().unwrap(),
-                mirror.to_str().unwrap(),
-            ]);
-        }
-
-        let lock_a_path = crate::sources::mirror_lock_for(&mirror_a).unwrap();
-        let lock_b_path = crate::sources::mirror_lock_for(&mirror_b).unwrap();
-        let lock_a = spawn_host::open_lock_nofollow(&lock_a_path).unwrap();
-        let lock_b = spawn_host::open_lock_nofollow(&lock_b_path).unwrap();
-        lock_a.lock().unwrap();
-        lock_b.lock().unwrap();
-
-        let bridge = AsyncDispatchBridge::with_capacity(2, 4);
-        let source = seed.to_string_lossy().to_string();
-        let key_a = bridge
-            .try_submit_mirror_within(&mirror_a, &source, Duration::from_millis(40))
-            .unwrap();
-        let key_b = bridge
-            .try_submit_mirror_within(&mirror_b, &source, Duration::from_millis(40))
-            .unwrap();
-
-        let started = Instant::now();
-        let mut outcomes = Vec::new();
-        while outcomes.len() < 2 && started.elapsed() < Duration::from_secs(2) {
-            outcomes.extend(bridge.drain_completed());
-            if outcomes.len() < 2 {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        assert_eq!(outcomes.len(), 2, "missing outcomes: {outcomes:?}");
-        assert!(outcomes.iter().all(|outcome| !outcome.succeeded()));
-        assert!(!bridge.is_in_flight(&key_a));
-        assert!(!bridge.is_in_flight(&key_b));
-
-        drop(lock_a);
-        drop(lock_b);
-        bridge
-            .try_submit_mirror_within(&mirror_a, &source, Duration::from_secs(2))
-            .unwrap();
-        let mut recovered = Vec::new();
-        let wait_recover = Instant::now();
-        while recovered.is_empty() && wait_recover.elapsed() < Duration::from_secs(3) {
-            recovered.extend(bridge.drain_completed());
-            if recovered.is_empty() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        assert_eq!(recovered.len(), 1);
-        assert!(
-            recovered[0].succeeded(),
-            "unexpected failure: {recovered:?}"
-        );
-        drop(bridge);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

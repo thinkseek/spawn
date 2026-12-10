@@ -25,20 +25,37 @@ fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+/// The controller's git in `repo` ([`crate::sources::controller_git`], the
+/// one place it is built): its stdout, trimmed, when it succeeds.
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
-    let mut git = Command::new("git");
+    let mut git = crate::sources::controller_git();
     let out = git.arg("-C").arg(repo).args(args).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     out.status.success().then_some(text)
 }
 
+/// `commit`'s tree written out under `dest`: the controller's `git archive`
+/// to `<dest>.tar`, then `tar` extracts it.
 fn export_tree(repo: &Path, commit: &str, dest: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dest).map_err(err)?;
-    let script = r#"git -C "$2" archive -o "$3.tar" "$1" && tar -xf "$3.tar" -C "$3""#;
-    let mut sh = Command::new("sh");
-    sh.args(["-c", script, "sh", commit]);
-    let status = sh.arg(repo).arg(dest).status();
-    let ok = status.is_ok_and(|status| status.success());
+    let mut tar = dest.as_os_str().to_owned();
+    tar.push(".tar");
+    let mut archive = crate::sources::controller_git();
+    archive
+        .arg("-C")
+        .arg(repo)
+        .arg("archive")
+        .arg("-o")
+        .arg(&tar);
+    let archived = archive.arg(commit).status();
+    let ok = archived.is_ok_and(|status| status.success())
+        && Command::new("tar")
+            .arg("-xf")
+            .arg(&tar)
+            .arg("-C")
+            .arg(dest)
+            .status()
+            .is_ok_and(|status| status.success());
     ok.then_some(()).ok_or(format!("export of {commit} failed"))
 }
 
