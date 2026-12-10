@@ -293,6 +293,32 @@ fn assert_degraded_window(reply: &HttpReply, case: &str) -> serde_json::Value {
         .iter()
         .find(|scope| scope["scope"].as_str() == Some("fleet"))
         .unwrap_or_else(|| panic!("{case}: no fleet scope: {}", reply.body));
+    // Objective 680: the system friction book is strictly additive beside
+    // the nine dimensions; an empty record has no incident and no tax.
+    let friction = &fleet["system_friction"];
+    assert_eq!(
+        friction["incidents"].as_i64(),
+        Some(0),
+        "{case}: fleet system_friction incidents must be 0: {}",
+        reply.body
+    );
+    assert_eq!(
+        friction["judged_tasks"].as_i64(),
+        Some(0),
+        "{case}: fleet system_friction judged_tasks must be 0: {}",
+        reply.body
+    );
+    assert!(
+        friction["tax"].is_null(),
+        "{case}: fleet system_friction tax must be null with no judged task: {}",
+        reply.body
+    );
+    assert_eq!(
+        friction["top"].as_array().map(Vec::len),
+        Some(0),
+        "{case}: fleet system_friction top must be empty: {}",
+        reply.body
+    );
     let cost = &fleet["dimensions"]["cost"];
     assert_eq!(
         cost["tokens"].as_i64(),

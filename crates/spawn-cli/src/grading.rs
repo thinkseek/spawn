@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spawn_core::grading::{
-    CalibrationDecision, DifficultyClassification, ExamCaseResult, GradedPreset, PresetActivity,
-    PresetState, Pv5SampleSummary, RoutingDecision, SkillGrade, TaskDifficulty, calibrate_preset,
-    catalog_covers, evaluate_onboarding, evaluate_pv5_window, is_preset_id, is_quality_rejection,
-    registered_profile, reprobe_plan, tier_role, topdown_default_stack,
+    CalibrationDecision, DifficultyClassification, ExamCaseResult, FRICTION_TOP_N, FrictionSummary,
+    GradedPreset, PresetActivity, PresetState, Pv5SampleSummary, RoutingDecision, SkillGrade,
+    TaskDifficulty, calibrate_preset, catalog_covers, evaluate_onboarding, evaluate_pv5_window,
+    is_preset_id, is_quality_rejection, registered_profile, reprobe_plan, tier_role,
+    topdown_default_stack,
 };
 use spawn_postgres::PostgresStore;
 
@@ -250,12 +251,46 @@ pub(crate) fn status(
     let samples = store
         .grading_pv5_samples()
         .map_err(|error| error.to_string())?;
+    let friction = system_friction(store, &catalog)?;
     Ok(api_catalog_with_samples(
         &catalog,
         &activity,
         &samples,
+        &friction,
         now_ms,
         interval_ms,
+    ))
+}
+
+/// The fleet's system friction book (objective 680), read from the record
+/// at or after the catalog's earliest calibration window start: what the
+/// system cost, beside what the agents' own book says and never mixed into
+/// it. A catalog with no routable preset names no window, so nothing is
+/// read and the book is empty.
+pub(crate) fn system_friction(
+    store: &PostgresStore,
+    catalog: &[GradedPreset],
+) -> Result<FrictionSummary, String> {
+    let Some(since) = catalog
+        .iter()
+        .filter(|preset| preset.is_routable())
+        .map(|preset| preset.window_start_ms)
+        .min()
+    else {
+        return Ok(FrictionSummary::default());
+    };
+    let frictions = store
+        .grading_frictions(since)
+        .map_err(|error| error.to_string())?;
+    let judged = store
+        .grading_judged_tasks(since)
+        .map_err(|error| error.to_string())?;
+    Ok(FrictionSummary::from_incidents(
+        frictions
+            .iter()
+            .map(|row| (row.task_id, row.incident, row.judged)),
+        judged,
+        FRICTION_TOP_N,
     ))
 }
 
@@ -924,15 +959,23 @@ pub(crate) fn api_catalog(
     now_ms: i64,
     interval_ms: i64,
 ) -> Value {
-    api_catalog_with_samples(catalog, activity, &[], now_ms, interval_ms)
+    api_catalog_with_samples(
+        catalog,
+        activity,
+        &[],
+        &FrictionSummary::default(),
+        now_ms,
+        interval_ms,
+    )
 }
 
 /// [`api_catalog`] populated with persisted PV5 window outcome summaries from
-/// `mission_tasks`.
+/// `mission_tasks` and the fleet's system friction book (objective 680).
 pub(crate) fn api_catalog_with_samples(
     catalog: &[GradedPreset],
     activity: &[PresetActivity],
     samples: &[Pv5SampleSummary],
+    friction: &FrictionSummary,
     now_ms: i64,
     interval_ms: i64,
 ) -> Value {
@@ -962,7 +1005,79 @@ pub(crate) fn api_catalog_with_samples(
         "presets": presets,
         "profiles": profiles,
         "calibration_window": calibration_window,
+        // Objective 680: the system's own book, strictly additive and never
+        // folded into a preset's grade or calibration window.
+        "system_friction": friction_json(friction),
     })
+}
+
+/// A [`FrictionSummary`] as `/api/grading` and `spawn grade status --json`
+/// publish it: the tax (affected judged tasks over judged tasks, in
+/// thousandths as a ratio), what it cost, and its Top-N buckets.
+fn friction_json(friction: &FrictionSummary) -> Value {
+    let top: Vec<Value> = friction
+        .top
+        .iter()
+        .map(|total| {
+            json!({
+                "bucket": total.bucket.as_str(),
+                "incidents": total.incidents,
+                "affected_tasks": total.affected_tasks,
+                "wasted_secs": total.wasted_secs,
+            })
+        })
+        .collect();
+    json!({
+        "incidents": friction.incidents,
+        "affected_tasks": friction.affected_tasks,
+        "judged_affected_tasks": friction.judged_affected_tasks,
+        "wasted_secs": friction.wasted_secs,
+        "judged_tasks": friction.judged_tasks,
+        "tax": friction
+            .tax_milli()
+            .map_or(Value::Null, |milli| json!(f64::from(i32::try_from(milli).unwrap_or(0)) / 1000.0)),
+        "top": top,
+    })
+}
+
+/// The system friction book in words, the same numbers `--json` carries:
+/// "system friction: tax 33.3% of 3 judged tasks; 2 incident(s) hit 1
+/// task(s), 40 s wasted; top: controller host fault 2".
+fn friction_text(friction: &Value) -> String {
+    let count = |key: &str| friction[key].as_u64().unwrap_or(0);
+    let tax = friction["tax"].as_f64().map_or_else(
+        || "no judged task".to_string(),
+        |tax| {
+            format!(
+                "{:.1}% of {} judged tasks",
+                tax * 100.0,
+                count("judged_tasks")
+            )
+        },
+    );
+    let top: Vec<String> = friction["top"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|total| {
+            format!(
+                "{} {}",
+                total["bucket"].as_str().unwrap_or("?").replace('_', " "),
+                total["incidents"].as_u64().unwrap_or(0)
+            )
+        })
+        .collect();
+    format!(
+        "system friction: tax {tax}; {} incident(s) hit {} task(s), {} s wasted{}",
+        count("incidents"),
+        count("affected_tasks"),
+        count("wasted_secs"),
+        if top.is_empty() {
+            String::new()
+        } else {
+            format!("; top: {}", top.join(", "))
+        }
+    )
 }
 
 /// Human-readable formatting of `spawn grade status`.
@@ -1001,6 +1116,7 @@ fn status_text(report: &Value) -> String {
             "pv5 calibration window: {ready} ({days}/{min_days} days elapsed, \
              {samples}/{min_samples} samples collected; tiers: l1={l1} l2={l2} l3={l3})"
         ),
+        friction_text(&report["system_friction"]),
     ];
     for entry in window["per_preset"].as_array().into_iter().flatten() {
         lines.push(format!(
@@ -1389,6 +1505,60 @@ mod tests {
     }
 
     #[test]
+    fn the_api_publishes_the_system_friction_book_beside_the_calibration_window() {
+        // Two incidents on two judged tasks, one bucket: the book is a
+        // strict sibling of the calibration window, never folded into it.
+        let friction = FrictionSummary::from_incidents(
+            [
+                (
+                    1,
+                    spawn_core::grading::FrictionIncident {
+                        bucket: spawn_core::grading::FrictionBucket::ControllerHostFault {},
+                        wasted_secs: 30,
+                    },
+                    true,
+                ),
+                (
+                    2,
+                    spawn_core::grading::FrictionIncident {
+                        bucket: spawn_core::grading::FrictionBucket::ControllerHostFault {},
+                        wasted_secs: 0,
+                    },
+                    true,
+                ),
+            ],
+            4,
+            FRICTION_TOP_N,
+        );
+        let catalog = vec![graded_preset(PresetState::Active, Some(SkillGrade::L2))];
+        let api = api_catalog_with_samples(&catalog, &[], &[], &friction, 0, i64::MAX);
+        let book = &api["system_friction"];
+        assert_eq!(book["incidents"], json!(2));
+        assert_eq!(book["affected_tasks"], json!(2));
+        assert_eq!(book["judged_affected_tasks"], json!(2));
+        assert_eq!(book["judged_tasks"], json!(4));
+        assert_eq!(book["wasted_secs"], json!(30));
+        assert_eq!(book["tax"], json!(0.5));
+        assert_eq!(
+            book["top"],
+            json!([{"bucket": "controller_host_fault", "incidents": 2,
+                    "affected_tasks": 2, "wasted_secs": 30}])
+        );
+        // The text form says the same in words.
+        let said = status_text(&api);
+        assert!(
+            said.contains(
+                "system friction: tax 50.0% of 4 judged tasks; 2 incident(s) hit 2 task(s), \
+                 30 s wasted; top: controller host fault 2"
+            ),
+            "{said}"
+        );
+        // An empty book is null tax, not zero: nothing judged means no rate.
+        let empty = api_catalog(&catalog, &[], 0, i64::MAX);
+        assert!(empty["system_friction"]["tax"].is_null());
+    }
+
+    #[test]
     fn a_classification_record_carries_its_rationale_and_where_it_ran() {
         let classified = spawn_core::grading::classify_difficulty("Fix the authentication bypass");
         let catalog = vec![graded_preset(PresetState::Active, Some(SkillGrade::L2))];
@@ -1748,6 +1918,7 @@ mod tests {
             &[l2],
             &[],
             &samples,
+            &FrictionSummary::default(),
             29 * spawn_core::grading::PV5_DAY_MS,
             i64::MAX,
         );
@@ -2677,7 +2848,7 @@ mod database_tests {
             )
             .unwrap();
         assert_eq!(window.len(), 8);
-        assert!(window.iter().all(|sample| sample.first_pass));
+        assert!(window.iter().all(|sample| sample.verdict.first_pass()));
         // Not starved any more.
         let fed = super::upkeep(&store, false, super::now_ms(), interval).unwrap();
         assert_eq!(fed["reprobe_due"], json!([]));

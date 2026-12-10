@@ -35,6 +35,7 @@ import {
   showValue,
   trendMark,
 } from "../../scorecard";
+import { hasSystemFriction } from "../../systemFriction";
 import { ownerRunsTileNote, tileNote } from "../../scorecardFormat";
 import type { GateSpending } from "../../scorecardFormat";
 import { SectionLabel } from "../fleet/bits";
@@ -47,6 +48,7 @@ import { settlingNote } from "../../settling.ts";
 import { tokenReachNote } from "../../tokenReach.ts";
 import { CoreLinesSection } from "./CoreLines";
 import { FleetDecisions } from "./FleetDecisions";
+import { SystemFrictionPanel } from "./SystemFriction";
 
 const POLL_MS = 60_000;
 
@@ -506,6 +508,15 @@ function ScopeCard({
           />
         ))}
       </div>
+
+      {/* The system's own book (objective 680), beside the grid and never
+          mixed into it: a friction that cost time without costing the
+          agent its first pass shows here alone. */}
+      {hasSystemFriction(scope.systemFriction) && (
+        <div className="border-t border-surface-border px-4 py-3">
+          <SystemFrictionPanel friction={scope.systemFriction} />
+        </div>
+      )}
 
       <div className="border-t border-surface-border px-4 py-3">
         {scope.days.length === 0 ? (

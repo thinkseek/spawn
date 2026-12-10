@@ -13,8 +13,9 @@ use serde::Serialize;
 use serde_json::Value;
 use spawn_core::event::ModelProfile;
 use spawn_core::grading::{
-    CALIBRATION_WINDOW, ExecutionProfile, GradedPreset, PresetActivity, PresetState,
-    Pv5SampleSummary, SkillGrade, TaskDifficulty, TaskOutcomeSample,
+    AgentTaskVerdict, AttemptFailureKind, CALIBRATION_WINDOW, ExecutionProfile, FrictionIncident,
+    GradedPreset, PresetActivity, PresetState, Pv5SampleSummary, SkillGrade, TaskDifficulty,
+    TaskOutcomeSample,
 };
 use spawn_core::port::StoreError;
 
@@ -87,7 +88,8 @@ select k.first_preset_id,
 /// with no quality rejection; a gate's `conflict` or `incompatible` is no
 /// quality rejection.
 const OUTCOMES: &str = r"
-select k.id, (k.state in ('landed', 'accepted') and k.quality_rejections = 0) as first_pass
+select k.id, (k.state in ('landed', 'accepted') and k.quality_rejections = 0) as first_pass,
+       k.quality_rejections
   from mission_tasks k
  where k.first_preset_id = $1
    and k.difficulty = $2
@@ -100,6 +102,75 @@ select k.id, (k.state in ('landed', 'accepted') and k.quality_rejections = 0) as
                                     and s.first_preset_id = k.first_preset_id))))
  order by k.updated_at_ms desc, k.id desc
  limit $4";
+
+/// The system friction the record holds (`FRICTIONS`): every recorded
+/// `task.gated` verdict and every review that refused a handoff before
+/// judging the work (`quality: false`, its `refusal_kind` naming the draft
+/// alone or a safety classifier's trip). Which of them is a friction, and of
+/// what bucket, is [`AttemptFailureKind`]'s rule, not this read's. Each
+/// row's `judged` is [`JUDGED_TASKS`]'s own predicate over the same `$1`
+/// window, so an unjudged task can never count toward the tax.
+const FRICTIONS: &str = r"
+select (x.r ->> 'id')::bigint as task,
+       x.r ->> 'type' as source,
+       x.r ->> 'verdict' as verdict,
+       (x.r ->> 'quality')::boolean as quality,
+       x.r ->> 'refusal_kind' as refusal_kind,
+       case when jsonb_typeof(x.r -> 'gate_ms') = 'number'
+            then (x.r ->> 'gate_ms')::bigint else 0 end as wasted_ms,
+       coalesce(k.created_at_ms >= $1
+                and (k.state in ('landed', 'accepted')
+                     or (k.state = 'cancelled' and k.quality_rejections > 0)),
+                false) as judged
+  from spawn_events e
+ cross join lateral (select e.kind -> 'detail' -> 'record' as r offset 0) x
+  left join mission_tasks k
+         on k.id = (case when (x.r ->> 'id') ~ '^[0-9]+$'
+                         then (x.r ->> 'id')::bigint end)
+ where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+   and e.recorded_at_ms >= $1
+   and x.r ->> 'type' in ('task.gated', 'task.reviewed')
+   and (x.r ->> 'id') ~ '^[0-9]+$'
+   and (x.r ->> 'type' = 'task.gated' or x.r -> 'quality' = 'false'::jsonb)
+ order by e.session_seq";
+
+/// How many tasks the record judged at or after `$1`: closed landed or
+/// accepted, or cancelled after at least one quality rejection, created in
+/// the window. The system-friction tax is measured against this set, so an
+/// infrastructure-only cancellation never dilutes it, and the denominator is
+/// the same window [`FRICTIONS`] marks `judged` by (`OUTCOMES` reads a
+/// preset's window by the same rule, plus its preset and difficulty).
+const JUDGED_TASKS: &str = "
+select count(*)::bigint
+  from mission_tasks
+ where created_at_ms >= $1
+   and (state in ('landed', 'accepted')
+        or (state = 'cancelled' and quality_rejections > 0))";
+
+/// One task's system friction, as [`FRICTIONS`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskFriction {
+    /// The task it hit.
+    pub task_id: i64,
+    /// The friction, with what it wasted.
+    pub incident: FrictionIncident,
+    /// Whether the record judged that task's work (`JUDGED_TASKS`'s rule):
+    /// an unjudged task never counts toward the tax.
+    pub judged: bool,
+}
+
+/// A task's verdict on its work from what its own row says.
+fn agent_verdict(first_pass: bool, rejections: i32) -> AgentTaskVerdict {
+    if rejections > 0 {
+        AgentTaskVerdict::Reworked {
+            quality_rejections: u32::try_from(rejections).unwrap_or(u32::MAX),
+        }
+    } else if first_pass {
+        AgentTaskVerdict::FirstPass {}
+    } else {
+        AgentTaskVerdict::Unjudged {}
+    }
+}
 
 /// What a rework reroute reads of a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -189,7 +260,8 @@ impl PostgresStore {
     }
 
     /// `preset`'s calibration window (`OUTCOMES`): its closed tasks at
-    /// `difficulty` assigned at or after `since_ms`, newest first.
+    /// `difficulty` assigned at or after `since_ms`, newest first, each
+    /// with the verdict its own quality rejections say.
     pub fn grading_outcomes(
         &self,
         preset: &str,
@@ -200,11 +272,67 @@ impl PostgresStore {
         Ok(self
             .query(OUTCOMES, &[&preset, &difficulty.rank(), &since_ms, &window])?
             .iter()
-            .map(|row| TaskOutcomeSample {
-                task_id: row.get(0),
-                first_pass: row.get(1),
+            .map(|row| {
+                let first_pass: bool = row.get(1);
+                let rejections: i32 = row.get(2);
+                TaskOutcomeSample {
+                    task_id: row.get(0),
+                    verdict: agent_verdict(first_pass, rejections),
+                }
             })
             .collect())
+    }
+
+    /// The system friction the record holds at or after `since_ms`
+    /// (`FRICTIONS`): every incident, with the task it hit and what it
+    /// wasted. Classified by `spawn_core::grading`, so the two books are
+    /// split by one rule wherever they are read.
+    pub fn grading_frictions(&self, since_ms: i64) -> Result<Vec<TaskFriction>, StoreError> {
+        Ok(self
+            .query(FRICTIONS, &[&since_ms])?
+            .iter()
+            .filter_map(|row| {
+                let source: String = row.get("source");
+                let verdict: Option<String> = row.get("verdict");
+                let quality: Option<bool> = row.get("quality");
+                let refusal_kind: Option<String> = row.get("refusal_kind");
+                let failure = match source.as_str() {
+                    "task.gated" => verdict
+                        .as_deref()
+                        .and_then(AttemptFailureKind::of_gate_verdict_name),
+                    "task.reviewed" => quality.and_then(|quality| {
+                        AttemptFailureKind::of_review(false, Some(quality), refusal_kind.as_deref())
+                    }),
+                    _ => None,
+                };
+                match failure {
+                    Some(AttemptFailureKind::SystemFriction { bucket }) => {
+                        let wasted_ms: i64 = row.get("wasted_ms");
+                        Some(TaskFriction {
+                            task_id: row.get("task"),
+                            incident: FrictionIncident {
+                                bucket,
+                                wasted_secs: u64::try_from(wasted_ms.div_euclid(1000)).unwrap_or(0),
+                            },
+                            judged: row.get("judged"),
+                        })
+                    }
+                    // A quality rejection is the agent's book, not this
+                    // read's; a verdict that attributes nothing has none.
+                    Some(AttemptFailureKind::AgentQuality {}) | None => None,
+                }
+            })
+            .collect())
+    }
+
+    /// How many tasks the record judged at or after `since_ms`
+    /// (`JUDGED_TASKS`): closed landed or accepted, or cancelled after a
+    /// quality rejection, created in that window. The system-friction tax's
+    /// denominator, the same window [`Self::grading_frictions`] marks
+    /// `judged` by, so no friction can count against a task this set omits.
+    pub fn grading_judged_tasks(&self, since_ms: i64) -> Result<u64, StoreError> {
+        let judged: i64 = self.query_one(JUDGED_TASKS, &[&since_ms])?.get(0);
+        Ok(u64::try_from(judged).unwrap_or(u64::MAX))
     }
 
     /// What a rework reroute reads of `task`, or none for no such task.

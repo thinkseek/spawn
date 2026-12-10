@@ -6422,10 +6422,12 @@ fn grading() -> Result<Value, String> {
     let catalog = store.grading_catalog().map_err(err)?;
     let activity = store.grading_activity().map_err(err)?;
     let samples = store.grading_pv5_samples().map_err(err)?;
+    let friction = crate::grading::system_friction(&store, &catalog).map_err(err)?;
     Ok(crate::grading::api_catalog_with_samples(
         &catalog,
         &activity,
         &samples,
+        &friction,
         now_ms(),
         crate::grading::reprobe_interval_ms(),
     ))

@@ -38,7 +38,7 @@ use spawn_core::port::TranscriptArchive as _;
 use spawn_postgres::PostgresStore;
 
 use history::{Facts, History};
-use measure::{MIN_N, Scope, Window, active, counts, dimensions};
+use measure::{MIN_N, Scope, Window, active, counts, dimensions, system_friction};
 use time::{DAY_MS, format_rfc3339, parse_rfc3339, parse_span};
 
 /// The window when `--since` is not given: the last seven days.
@@ -378,13 +378,14 @@ fn card(history: &History, window: Window, mission: Option<i64>) -> Result<Value
                 Scope::Fleet => ("fleet", None),
                 Scope::Mission(id) => ("mission", Some(id)),
             };
+            let now = counts(history, scope, window);
             json!({
                 "scope": kind,
                 "mission": id,
-                "dimensions": dimensions(
-                    &counts(history, scope, window),
-                    Some(&counts(history, scope, previous)),
-                ),
+                "dimensions": dimensions(&now, Some(&counts(history, scope, previous))),
+                // Objective 680: the system's own book, beside the nine
+                // dimensions and never mixed into them.
+                "system_friction": system_friction(&now),
                 "days": days,
             })
         })
@@ -672,6 +673,49 @@ fn days_table(days: &[Value]) -> String {
     out
 }
 
+/// The system friction book of a scope, in words: the tax over judged
+/// tasks, the incidents, the tasks they hit and the time they wasted, then
+/// its Top-N buckets (objective 680).
+fn friction_line(friction: &Value) -> String {
+    let at = |key: &str| friction.get(key).cloned().unwrap_or(Value::Null);
+    let judged = show(&at("judged_tasks"));
+    let affected = show(&at("affected_tasks"));
+    let incidents = show(&at("incidents"));
+    let tax = match at("tax").as_f64() {
+        Some(tax) => format!("{:.1}% of {} judged tasks", tax * 100.0, judged),
+        None => "no judged task".to_string(),
+    };
+    let top = friction
+        .get("top")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|total| {
+            format!(
+                "{} {} ({} s)",
+                total
+                    .get("bucket")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .replace('_', " "),
+                show(&total.get("incidents").cloned().unwrap_or(Value::Null)),
+                show(&total.get("wasted_secs").cloned().unwrap_or(Value::Null))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let top = if top.is_empty() {
+        String::new()
+    } else {
+        format!("; top: {top}")
+    };
+    format!(
+        "  system       tax {tax}; {incidents} friction(s) hit {affected} task(s), \
+         {} s wasted{top}\n",
+        show(&at("wasted_secs"))
+    )
+}
+
 /// The text form of a scorecard: the same numbers as its JSON, one line per
 /// dimension, then the days.
 pub(crate) fn text(card: &Value) -> String {
@@ -732,6 +776,9 @@ pub(crate) fn text(card: &Value) -> String {
             if let Some(dimension) = scope.pointer(&format!("/dimensions/{name}")) {
                 out.push_str(&line(name, dimension, &min_n));
             }
+        }
+        if let Some(friction) = scope.get("system_friction") {
+            out.push_str(&friction_line(friction));
         }
         if let Some(days) = scope.get("days").and_then(Value::as_array) {
             out.push_str(&days_table(days));

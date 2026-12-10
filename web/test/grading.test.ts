@@ -9,6 +9,7 @@ import {
   taskGradingSummary,
   tierRoleForGrade,
 } from "../src/grading.ts";
+import { emptySystemFriction } from "../src/systemFriction.ts";
 
 test("tierRoleForGrade maps top-down tiers cleanly and handles null", () => {
   assert.equal(tierRoleForGrade("l3"), "top-decision");
@@ -18,10 +19,15 @@ test("tierRoleForGrade maps top-down tiers cleanly and handles null", () => {
 });
 
 test("normalizeGrading handles empty, malformed, and top-down catalog payloads", () => {
-  assert.deepEqual(normalizeGrading(null), { presets: [], profiles: [] });
+  assert.deepEqual(normalizeGrading(null), {
+    presets: [],
+    profiles: [],
+    systemFriction: emptySystemFriction(),
+  });
   assert.deepEqual(normalizeGrading({ presets: [null, { engine_label: "agy" }] }), {
     presets: [],
     profiles: [],
+    systemFriction: emptySystemFriction(),
   });
 
   const catalog = normalizeGrading({

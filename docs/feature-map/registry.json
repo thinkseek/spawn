@@ -2852,6 +2852,7 @@
         "evals/onboarding/l3-toposort/reference/toposort.sh",
         "evals/onboarding/l3-toposort/spec.md",
         "web/src/components/grading/GradingView.tsx",
+        "web/src/components/scorecard/SystemFriction.tsx",
         "web/src/grading.ts",
         "web/src/gradingApi.ts",
         "web/test/grading.test.ts"
@@ -3214,6 +3215,10 @@
         {
           "kind": "depends_on",
           "target": "cap-mission-dispatch"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-agent-grading"
         }
       ],
       "provenance": {
@@ -4607,6 +4612,7 @@
         "web/src/styles/base.css",
         "web/src/styles/spawn.css",
         "web/src/styles/tokens.css",
+        "web/src/systemFriction.ts",
         "web/src/theme.ts",
         "web/src/token.ts",
         "web/src/validated.ts",
@@ -5066,6 +5072,7 @@
         "web/src/components/cost/CostView.tsx",
         "web/src/components/scorecard/FleetDecisions.tsx",
         "web/src/components/scorecard/ScorecardView.tsx",
+        "web/src/components/scorecard/SystemFriction.tsx",
         "web/src/cost.ts",
         "web/src/fleetDecisions.ts",
         "web/src/scorecard.ts",
