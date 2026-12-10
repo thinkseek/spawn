@@ -118,6 +118,13 @@
 # .controller-slots is refused, and a markerless pre-#534 generation keeps
 # the historical verify behavior and output.
 #
+# Issue #677 (baseline smoke): build, update and activate refuse a tree
+# whose rsi/scenarios is missing or empty, and one whose check-features.sh
+# fails against its registry (a script it names is missing, no spawn to run
+# it, a SPAWN_CONTROLLER_SMOKE_TARGET without a registry), leaving both
+# links as they were; a matching tree passes all three, and switch's
+# rollback is not re-judged.
+#
 # TEST_CONTROLLER_SCRIPT=<path> runs that script instead of the checkout's.
 set -euo pipefail
 
@@ -1039,6 +1046,9 @@ holders+=("$r5p3")
 r5p1_base=r5pin1-$R5A-$r5g08
 r5p1_g2=$r5p1_base.g2
 mkdir -p "$dir/$r5p1_base/bin" "$dir/$r5p1_g2/bin"
+# activate's baseline smoke (issue #677) wants a non-empty rsi/scenarios.
+mkdir -p "$dir/$r5p1_base/rsi/scenarios"
+echo R5A >"$dir/$r5p1_base/rsi/scenarios/which"
 printf '%s\n' "$R5A" >"$dir/$r5p1_base/.controller"
 printf '%s\n' "$R5A" >"$dir/$r5p1_g2/.controller"
 cp -- "$r5g0" "$dir/$r5p1_base/bin/spawn-gate"
@@ -2228,6 +2238,119 @@ check "R10.10 refusal names .controller-slots" \
   grep -q "already supplies .controller-slots in the archive" "$scratch/r10-marker-build.err"
 check "R10.10 the refused build prints no generation path" \
   [ ! -s "$scratch/r10-marker-build.out" ]
+
+echo "== #677 baseline smoke: build, update and activate refuse a controller tree that cannot gate"
+# The controller's own check-features.sh, run with a stand-in spawn whose
+# `features check --gate` fails a registry "check" naming a script the gate
+# directory lacks, and fails when it is shown build's .controller-slots (the
+# smoke must check the commit's files, not what build adds to them).
+s677=$scratch/s677
+fake_spawn=$scratch/fake-spawn
+cat >"$fake_spawn" <<'SH'
+#!/bin/sh
+[ "$1 $2" = "features check" ] || exit 64
+shift 2
+while [ $# -gt 1 ]; do
+  case $1 in --root) root=$2 ;; --registry) reg=$2 ;; --gate) gate=$2 ;; esac
+  shift 2
+done
+[ -n "${gate-}" ] || { echo "no --gate"; exit 1; }
+[ ! -e "$root/.controller-slots" ] || { echo "checked build's .controller-slots"; exit 1; }
+bad=0
+for s in $(sed -n 's/.*"check": *"\([^"]*\)".*/\1/p' "$reg"); do
+  [ -f "$gate/$s" ] || { echo "the gate lacks $s"; bad=1; }
+done
+echo "feature coverage (fake) - in_scope=1 covered=1 wild=0 stale=0 multi_feature=0 excluded=0 orphans=0 invalid_relations=$bad"
+exit "$bad"
+SH
+chmod +x "$fake_spawn"
+git init -q "$s677"
+commit677() { # commit677 <message> <script the registry names>|none|noscenarios
+  rm -rf "$s677/rsi" "$s677/docs"
+  if [ "$2" != noscenarios ]; then
+    mkdir -p "$s677/rsi/scenarios"
+    printf '#!/bin/sh\necho ok\n' >"$s677/rsi/scenarios/010.sh"
+  fi
+  if [ "$2" != none ] && [ "$2" != noscenarios ]; then
+    cp "$repo/rsi/scenarios/check-features.sh" "$s677/rsi/scenarios/check-features.sh"
+    mkdir -p "$s677/docs/feature-map"
+    printf '{"features":[{"id":"f","check":"%s"}]}\n' "$2" >"$s677/docs/feature-map/registry.json"
+  fi
+  echo "$1" >"$s677/README"
+  git -C "$s677" add -A
+  git -C "$s677" -c user.name=t -c user.email=t@t commit -q -m "$1"
+  git -C "$s677" rev-parse HEAD
+}
+G1=$(commit677 G1 010.sh)
+G2=$(commit677 G2 010.sh)
+BAD=$(commit677 BAD 011.sh)
+NOSC=$(commit677 NOSC noscenarios)
+links677() { printf '%s %s' "$(readlink "$dir/t677" 2>/dev/null)" "$(readlink "$dir/t677.prev" 2>/dev/null)"; }
+run677() { # run677 <tag> <controller.sh args...>: status in $st677
+  local tag=$1
+  shift
+  set +e
+  SPAWN_BIN=${SPAWN_BIN677-$fake_spawn} ctl "$@" >"$scratch/677-$tag.out" 2>"$scratch/677-$tag.err"
+  st677=$?
+  set -e
+}
+
+# 3. A matching check-features.sh + registry.json passes all three verbs.
+run677 build-ok build t677 "$s677/.git" "$G1"
+check "#677 build of a tree whose registry's scripts are all there rc0" [ "$st677" -eq 0 ]
+check "#677 it prints the generation" [ "$(cat "$scratch/677-build-ok.out")" = "$dir/t677-$G1" ]
+check "#677 it says the smoke passed" grep -q "baseline smoke passed" "$scratch/677-build-ok.err"
+run677 activate-ok activate t677 "$dir/t677-$G1"
+check "#677 activate of it rc0" [ "$st677" -eq 0 ]
+check "#677 activate smoked it before the swap" grep -q "baseline smoke passed" "$scratch/677-activate-ok.err"
+run677 update-ok update t677 "$s677/.git" "$G2"
+check "#677 update to the next good commit rc0" [ "$st677" -eq 0 ]
+check "#677 t677 is G2 with G1 before it" [ "$(links677)" = "t677-$G2 t677-$G1" ]
+
+# 1. A missing or empty rsi/scenarios refuses all three verbs.
+run677 build-nosc build t677 "$s677/.git" "$NOSC"
+check "#677 build of a tree without rsi/scenarios fails" [ "$st677" -ne 0 ]
+check "#677 it says MissingScenariosDir" grep -q "MissingScenariosDir" "$scratch/677-build-nosc.err"
+check "#677 it publishes and prints nothing" \
+  bash -c '[ ! -s "$1" ] && [ ! -e "$2" ]' _ "$scratch/677-build-nosc.out" "$dir/t677-$NOSC"
+run677 update-nosc update t677 "$s677/.git" "$NOSC"
+check "#677 update to it fails" [ "$st677" -ne 0 ]
+check "#677 update says MissingScenariosDir" grep -q "MissingScenariosDir" "$scratch/677-update-nosc.err"
+empty677=t677-$(printf '%040d' 677)
+mkdir -p "$dir/$empty677/rsi/scenarios"
+printf '%040d\n' 677 >"$dir/$empty677/.controller"
+run677 activate-empty activate t677 "$empty677"
+check "#677 activate of a generation with an empty rsi/scenarios fails" [ "$st677" -ne 0 ]
+check "#677 activate says MissingScenariosDir" grep -q "MissingScenariosDir" "$scratch/677-activate-empty.err"
+check "#677 the links are still G2 and G1" [ "$(links677)" = "t677-$G2 t677-$G1" ]
+
+# 2. A registry naming a scenario the controller lacks refuses all three.
+run677 build-bad build t677 "$s677/.git" "$BAD"
+check "#677 build of a tree whose registry names a missing script fails" [ "$st677" -ne 0 ]
+check "#677 it says BaselineCheckFailed" grep -q "BaselineCheckFailed" "$scratch/677-build-bad.err"
+check "#677 it names the missing script" grep -q "the gate lacks 011.sh" "$scratch/677-build-bad.err"
+check "#677 it publishes and prints nothing" \
+  bash -c '[ ! -s "$1" ] && [ ! -e "$2" ]' _ "$scratch/677-build-bad.out" "$dir/t677-$BAD"
+run677 update-bad update t677 "$s677/.git" "$BAD"
+check "#677 update to it fails with BaselineCheckFailed" \
+  bash -c '[ "$1" -ne 0 ] && grep -q BaselineCheckFailed "$2"' _ "$st677" "$scratch/677-update-bad.err"
+cp -a "$dir/t677-$G2" "$dir/t677-$BAD"
+chmod -R u+w "$dir/t677-$BAD"
+printf '%s\n' "$BAD" >"$dir/t677-$BAD/.controller"
+printf '{"features":[{"id":"f","check":"011.sh"}]}\n' >"$dir/t677-$BAD/docs/feature-map/registry.json"
+run677 activate-bad activate t677 "t677-$BAD"
+check "#677 activate of a generation built elsewhere with that registry fails" \
+  bash -c '[ "$1" -ne 0 ] && grep -q BaselineCheckFailed "$2"' _ "$st677" "$scratch/677-activate-bad.err"
+SPAWN_BIN677=$scratch/no-such-spawn run677 activate-nobin activate t677 "t677-$G1"
+check "#677 activate with no spawn to run the check fails closed (exit 2)" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "check-features.sh exited 2" "$2"' _ "$st677" "$scratch/677-activate-nobin.err"
+SPAWN_CONTROLLER_SMOKE_TARGET=$scratch run677 activate-notarget activate t677 "t677-$G1"
+check "#677 a SPAWN_CONTROLLER_SMOKE_TARGET without a registry fails closed" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "SPAWN_CONTROLLER_SMOKE_TARGET .* holds no" "$2"' _ "$st677" "$scratch/677-activate-notarget.err"
+check "#677 the links are still G2 and G1" [ "$(links677)" = "t677-$G2 t677-$G1" ]
+SPAWN_BIN677=$scratch/no-such-spawn run677 switch-back switch t677 "$G1"
+check "#677 switch (rollback) to G1 is not re-judged, even with no spawn" \
+  bash -c '[ "$1" -eq 0 ] && [ "$(readlink "$2")" = "t677-$3" ]' _ "$st677" "$dir/t677" "$G1"
 
 echo
 if [ "$failures" -eq 0 ]; then echo "test-controller: all passed"; else

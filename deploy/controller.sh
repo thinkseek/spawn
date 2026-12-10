@@ -104,6 +104,13 @@
 # the current link matching it, then the newest surviving
 # <name>-<commit>-* generation (Codex R4 P1 #2b); update builds and activates
 # the printed directory.
+# build (before the rename) and activate (before the swap; switch's rollback
+# excepted) run baseline_smoke_check: rsi/scenarios must be a non-empty
+# directory, and a tree carrying rsi/scenarios/check-features.sh and
+# docs/feature-map/registry.json (or SPAWN_CONTROLLER_SMOKE_TARGET, a project
+# tree with one) must pass check-features.sh --gate against its own
+# scenarios, with SPAWN_BIN (else `spawn` on PATH), or nothing is published
+# or switched (issue #677).
 # list enumerates a name's generations with their role and gate hashes (the
 # legacy bin/spawn-gate SHA-16 plus, when present, the two
 # bin/spawn-gate-linux-<arch> slot hashes); verify checks the active
@@ -1054,6 +1061,53 @@ newest_commit_generation() {
   find_surviving_generation "$1" "$2" "" "" ""
 }
 
+# baseline_smoke_check <tree>: the read-only smoke a controller tree passes
+# before build publishes it and before activate points <name> at it (issue
+# #677: a controller lacking rsi/scenarios, or a script its feature map
+# names, turned every gate run red). Fail-closed; three verdicts:
+#   Pass                 rsi/scenarios is a non-empty directory, and when the
+#                        tree has rsi/scenarios/check-features.sh and a
+#                        feature map to check, check-features.sh exits 0;
+#   MissingScenariosDir  rsi/scenarios is missing or empty;
+#   BaselineCheckFailed  check-features.sh exits non-zero, 2 (no spawn to run
+#                        it) included: nothing is skipped silently.
+# The project checked is SPAWN_CONTROLLER_SMOKE_TARGET when set (it must then
+# hold docs/feature-map/registry.json), else the tree itself, read through a
+# private copy without what build adds (markers, gate slots,
+# web/node_modules): those are not the commit's files and the feature map
+# would count them wild. The tree's own scenarios are the --gate directory.
+# SPAWN_BIN is the caller's, else `spawn` on PATH; never bin/spawn-gate, which
+# has no `features check`. All output goes to stderr: update reads build's
+# stdout.
+baseline_smoke_check() {
+  local tree=$1 scenarios=$1/rsi/scenarios target=${SPAWN_CONTROLLER_SMOKE_TARGET-} bin status=0
+  [ -d "$scenarios" ] && [ -n "$(ls -A -- "$scenarios" 2>/dev/null)" ] ||
+    die "MissingScenariosDir: $scenarios is missing or empty; the active controller was not changed"
+  [ -f "$scenarios/check-features.sh" ] || return 0
+  if [ -n "$target" ]; then
+    [ -f "$target/docs/feature-map/registry.json" ] ||
+      die "BaselineCheckFailed: SPAWN_CONTROLLER_SMOKE_TARGET $target holds no docs/feature-map/registry.json; the active controller was not changed"
+  elif [ ! -f "$tree/docs/feature-map/registry.json" ]; then
+    return 0
+  fi
+  bin=${SPAWN_BIN:-$(command -v spawn || true)}
+  (
+    if [ -z "$target" ]; then
+      target=$(mktemp -d) || exit 1
+      # shellcheck disable=SC2064
+      trap "rm -rf '$target'" EXIT
+      tar -C "$tree" --anchored --mode=u+w \
+        --exclude=./.controller --exclude=./.controller-slots --exclude=./.deps \
+        --exclude="./$SLOT_REL_LEGACY" --exclude="./$SLOT_REL_X86_64" --exclude="./$SLOT_REL_AARCH64" \
+        --exclude=./web/node_modules -cf - . | tar -C "$target" -xf - || exit 1
+    fi
+    cd "$target" && SPAWN_BIN=$bin SPAWN_GATE_SCENARIOS=$scenarios sh "$scenarios/check-features.sh"
+  ) >&2 || status=$?
+  [ "$status" -eq 0 ] ||
+    die "BaselineCheckFailed: $scenarios/check-features.sh exited $status; the active controller was not changed"
+  say "baseline smoke passed: $scenarios/check-features.sh"
+}
+
 # build <name> <git-dir> <commit> [<web-node-modules>] [<legacy-gate-bin>]
 # (plus OPT_GATE_X86_64 / OPT_GATE_AARCH64 globals set by parse_build_args):
 # prints the published generation directory.
@@ -1290,6 +1344,7 @@ build() {
   # generation name from generation_target); no live directory is ever
   # renamed or removed here, so a killed build leaves only the EXIT-trapped
   # stage and the generations readers are already using.
+  baseline_smoke_check "$tmp"
   mv -T -- "$tmp" "$target" ||
     die "failed to publish $target from staging $tmp; the active controller was not changed"
   trap - EXIT
@@ -1307,6 +1362,9 @@ build() {
 # one atomic symlink rename (the new link is made beside the old and
 # `mv -T` renamed over it; `ln -sfn` alone is unlink + symlink and would
 # leave a dangling window); the generation it replaces becomes <name>.prev.
+# A new target passes baseline_smoke_check first (a generation built
+# elsewhere or before it was checked too); a failure leaves both links as
+# they were.
 # Then the generation-aware cleanup and the deps pointer/prune run.
 activate() {
   local name=$1 built=$2 target
@@ -1331,6 +1389,9 @@ activate() {
   if [ "$current" = "$target" ]; then
     say "$name is already $target"
   else
+    # switch's rollback to an already built generation is not re-judged: a
+    # rollback must never wait on the smoke's spawn binary.
+    [ "${3-}" = rollback ] || baseline_smoke_check "$dir/$target"
     if [ -n "$current" ]; then
       ln -sfn "$current" "$dir/.$name.prev.new"
       mv -T "$dir/.$name.prev.new" "$dir/$name.prev"
@@ -1380,7 +1441,7 @@ switch() {
   fi
   [ -n "$target" ] ||
     die "no built generation of $name for commit $commit (build it with deploy/controller.sh build $name <git-dir> $commit)"
-  activate "$name" "$target"
+  activate "$name" "$target" rollback
 }
 
 cleanup() {
