@@ -291,10 +291,10 @@ done
 # Verify lock FD 9 was NOT leaked into cargo subprocess.
 fd9_open="no"
 if [ -e /proc/self/fd/9 ]; then fd9_open="yes"; fi
-printf 'cargo target=%s jobs=%s incr=%s lto=%s cgu=%s strip=%s sha=%s gh_token=%s cargo_proxy=%s https_proxy=%s reg_idx=%s cookie_idx=%s cargo_apikey=%s xdg_privkey=%s fd9=%s rustflags=%s cc_arm=%s\n' \
+printf 'cargo target=%s jobs=%s incr=%s lto=%s cgu=%s strip=%s sha=%s ver=%s gh_token=%s cargo_proxy=%s https_proxy=%s reg_idx=%s cookie_idx=%s cargo_apikey=%s xdg_privkey=%s fd9=%s rustflags=%s cc_arm=%s\n' \
   "\${target:-missing}" "\${CARGO_BUILD_JOBS:-}" "\${CARGO_INCREMENTAL:-}" \
   "\${CARGO_PROFILE_RELEASE_LTO:-}" "\${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-}" \
-  "\${CARGO_PROFILE_RELEASE_STRIP:-}" "\${SPAWN_BUILD_SHA:-}" "\${GH_TOKEN:-}" \
+  "\${CARGO_PROFILE_RELEASE_STRIP:-}" "\${SPAWN_BUILD_SHA:-}" "\${SPAWN_BUILD_VERSION:-}" "\${GH_TOKEN:-}" \
   "\${CARGO_HTTP_PROXY:-}" "\${HTTPS_PROXY:-}" "\${CARGO_REGISTRIES_CORP_INDEX:-}" \
   "\${CARGO_REGISTRIES_COOKIE_INDEX:-}" "\${CARGO_API_KEY:-}" "\${XDG_PRIVATE_KEY:-}" \
   "\$fd9_open" "\${RUSTFLAGS:-}" "\${CC_aarch64_unknown_linux_gnu:-}" >> "$log_file"
@@ -484,8 +484,8 @@ check "refuses --cache-dir inside --source-repo" '[ "$rc" -eq 1 ]'
 rel_src=$(python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], os.getcwd()))' "$src_repo")
 run_rel --dry-run --source-repo "$rel_src" --cache-dir "$cache_dir" --out-dir "$tmp/dry-out" --targets "$host_target"
 check "dry-run exits 0 with relative --source-repo" '[ "$rc" -eq 0 ]'
-check "dry-run resolves exact commit and version from commit Cargo.toml" \
-  'printf "%s" "$out" | grep -q "sha=$fixture_sha tag=v0.1.0-$fixture_short8"'
+check "dry-run resolves exact commit and first-parent build version from commit Cargo.toml" \
+  'printf "%s" "$out" | grep -q "sha=$fixture_sha tag=v0.1.1-$fixture_short8 version=0.1.1 "'
 check "dry-run does not invoke cargo" '[ ! -s "$log_file" ]'
 
 # Missing remote/local ref must fail closed (never silently build default branch).
@@ -519,7 +519,9 @@ rc=$?
 set -e
 check "fast build exits 0 (including non-executable 0644 web-install.sh and historical commit without manifest script)" '[ "$rc" -eq 0 ]'
 check "fast build passes explicit --target, incremental=1, lto=off, cgu=64, strip=symbols, build_sha" \
-  'grep -q "target=$host_triple jobs=.* incr=1 lto=off cgu=64 strip=symbols sha=$fixture_short12" "$log_file"'
+  'grep -q "target=$host_triple jobs=.* incr=1 lto=off cgu=64 strip=symbols sha=$fixture_short12 ver=0.1.1 " "$log_file"'
+check "fast build reports the derived tag and build version" \
+  'printf "%s" "$out" | grep -q "done: tag=v0.1.1-$fixture_short8 version=0.1.1 "'
 check "fast build strips secrets/credentialed proxies/userinfo RUSTFLAGS while preserving clean COOKIE registry with query @" \
   'grep -q "gh_token= cargo_proxy= https_proxy= reg_idx= cookie_idx=https://registry.example/index?contact=ops@example.com cargo_apikey= xdg_privkey= fd9=no" "$log_file" && grep -q "spawn_exec gh_token= aws_profile= test_db= " "$log_file" && ! grep -q "ghp_should_not_leak\|prod-secret\|httpssecret\|cargoproxysecret\|regsecret\|apikeysecret\|privkeysecret\|rustflagsecret" "$log_file"'
 check "web build runs through web-install.sh with pnpm-workspace.yaml" \
@@ -582,7 +584,10 @@ check "warm run exits 0 and reports web_hit=1" '[ "$rc" -eq 0 ] && printf "%s" "
 check "warm run preserves clean inherited RUSTFLAGS alongside bundled lld" \
   'grep -q "rustflags=-C debuginfo=0 -C link-arg=-fuse-ld=lld" "$log_file"'
 check "warm run resolves advancing HEAD commit instead of stale cache HEAD" \
-  'grep -q "sha=$fixture_short12_2" "$log_file"'
+  'grep -q "sha=$fixture_short12_2 ver=0.1.2 " "$log_file"'
+run_rel --dry-run --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$tmp/dry-out-2" --targets "$host_target"
+check "next first-parent commit increments the build version monotonically" \
+  '[ "$rc" -eq 0 ] && printf "%s" "$out" | grep -q "sha=$fixture_sha2 tag=v0.1.2-${fixture_sha2:0:8} version=0.1.2 "'
 check "warm run skips pnpm on cached web tree" '! grep -q "^pnpm " "$log_file"'
 check "warm run still executes liveTopics contract test" 'grep -q "^node gh_token= args=--test test/liveTopics.test.ts" "$log_file"'
 
@@ -616,6 +621,7 @@ out=$(HTTP_PROXY="http://127.0.0.1:18118" PATH="$fake_bin:$PATH" "$release_sh" \
 rc=$?
 set -e
 check "publish exits 0" '[ "$rc" -eq 0 ]'
+check "explicit --tag passes its version to cargo" 'grep -q "^cargo .* ver=0.1.0 " "$log_file"'
 check "--no-proxy clears HTTP_PROXY and reserves tag atomically before draft create + final publish" \
   'grep -q "^gh proxy= args=api -X POST repos/thinkseek/spawn/git/refs" "$log_file" && grep -q "^gh proxy= args=release create v0.1.0-testpub --draft --verify-tag" "$log_file" && grep -q "^gh proxy= args=release edit v0.1.0-testpub --repo thinkseek/spawn --draft=false" "$log_file" && [ "$(cat "$gh_state/releases/v0.1.0-testpub/draft.state")" = "false" ]'
 check "publish uploads canonical 8 x86_64 assets" \

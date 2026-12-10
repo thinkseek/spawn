@@ -6,7 +6,9 @@
 #
 # Options:
 #   --sha <ref|40-hex>         Commit to build (default: HEAD of --source-repo)
-#   --tag <tag>                Release tag (default: v<workspace-version>-<8-hex>)
+#   --tag <tag>                Release tag (default: v<major>.<minor>.<rev>-<8-hex>, where
+#                              <rev> is `git rev-list --first-parent --count <sha>` when
+#                              the Cargo.toml workspace version has patch `.0`)
 #   --source-repo <path|url>   Source repository or bare mirror (default: this repo)
 #   --cache-dir <dir>          Flock-isolated warm release cache
 #                              (default: $SPAWN_RELEASE_CACHE_DIR or ~/.cache/spawn/release-cache)
@@ -516,7 +518,7 @@ if not cmd:
 
 exact_allow = {
     "PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TZ",
-    "SPAWN_BUILD_SHA", "SPAWN_PNPM", "PNPM_HOME", "COREPACK_HOME", "RUSTFLAGS",
+    "SPAWN_BUILD_SHA", "SPAWN_BUILD_VERSION", "SPAWN_PNPM", "PNPM_HOME", "COREPACK_HOME", "RUSTFLAGS",
     "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "LD_LIBRARY_PATH",
     "NO_PROXY", "no_proxy",
@@ -686,6 +688,32 @@ print(m.group(1) if m else "0.1.0")
 '
 }
 
+# <major>.<minor>.<first-parent commit count> for a `<major>.<minor>.0`
+# workspace version, so every main commit maps to one monotonic version.
+build_version_from_commit() {
+  local repo=$1 commit=$2 ws_ver rev_count
+  ws_ver=$(workspace_version_from_commit "$repo" "$commit")
+  rev_count=$(run_unlocked git -C "$repo" rev-list --first-parent --count "$commit") ||
+    die "could not count first-parent commits at $commit"
+  [[ "$rev_count" =~ ^[0-9]+$ ]] && [ "$rev_count" -ge 1 ] ||
+    die "invalid first-parent commit count '$rev_count' at $commit"
+  if [[ "$ws_ver" =~ ^([0-9]+)\.([0-9]+)\.0$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${rev_count}"
+  else
+    printf '%s\n' "$ws_ver"
+  fi
+}
+
+# The build version an explicit tag names: `v0.1.0-x` -> `0.1.0`.
+build_version_from_tag() {
+  local t=$1
+  if [[ "$t" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)-.+ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  else
+    printf '%s\n' "${t#v}"
+  fi
+}
+
 infer_gh_repo() {
   local repo=$1 url
   url=$(run_unlocked git -C "$repo" remote get-url origin 2>/dev/null || true)
@@ -814,8 +842,10 @@ fi
 t_sync_ms=$(($(now_ms) - t_sync_start))
 
 if [ -z "$tag" ]; then
-  ws_ver=$(workspace_version_from_commit "$repo_dir" "$full_sha")
-  tag="v${ws_ver}-${tag_sha}"
+  build_ver=$(build_version_from_commit "$repo_dir" "$full_sha")
+  tag="v${build_ver}-${tag_sha}"
+else
+  build_ver=$(build_version_from_tag "$tag")
 fi
 
 if [ -z "$out_dir" ]; then
@@ -849,7 +879,7 @@ if web_cache_valid "$web_cache_slot"; then
 fi
 
 if [ "$dry_run" -eq 1 ]; then
-  say "dry-run ok: sha=$full_sha tag=$tag mode=$mode targets=${targets[*]} jobs=$jobs ($jobs_per_target/target) web_cache_hit=$web_cache_hit cache_dir=$cache_dir out_dir=$out_dir publish=$publish"
+  say "dry-run ok: sha=$full_sha tag=$tag version=$build_ver mode=$mode targets=${targets[*]} jobs=$jobs ($jobs_per_target/target) web_cache_hit=$web_cache_hit cache_dir=$cache_dir out_dir=$out_dir publish=$publish"
   exit 0
 fi
 
@@ -893,6 +923,7 @@ build_rust_target() {
     "CARGO_TARGET_DIR=$tgt_dir"
     "CARGO_BUILD_JOBS=$jobs_per_target"
     "SPAWN_BUILD_SHA=$short_sha"
+    "SPAWN_BUILD_VERSION=$build_ver"
   )
 
   if [ "$mode" = "fast" ]; then
@@ -1275,5 +1306,5 @@ for t in "${targets[@]}"; do
   cargo_summary="${cargo_summary:+$cargo_summary }cargo_${slug}=${ms}ms"
 done
 
-say "done: tag=$tag sha=$short_sha mode=$mode targets=${targets[*]} out=$out_dir"
+say "done: tag=$tag version=$build_ver sha=$short_sha mode=$mode targets=${targets[*]} out=$out_dir"
 say "timings: sync=${t_sync_ms}ms build=${t_build_ms}ms (${cargo_summary} web=${web_ms}ms web_hit=${web_cache_hit}) stage=${t_stage_ms}ms publish=${t_publish_ms}ms total=${t_total_ms}ms"

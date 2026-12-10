@@ -625,7 +625,7 @@ fn handle_hello(state: &IpcState) -> IpcResponse {
         200,
         &json!({
             "proto": "spawn-ipc-v1",
-            "build": env!("CARGO_PKG_VERSION"),
+            "build": spawn_core::server_error::compiled_build_version_or(env!("CARGO_PKG_VERSION")),
             "schema": 1,
             "epoch": state.epoch,
             "latest_id": latest_id,
