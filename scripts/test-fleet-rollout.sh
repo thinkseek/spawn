@@ -475,6 +475,8 @@ check "(B) dry-run prints commit-tree anchor procedure" \
   bash -c 'grep -q "git commit-tree" "$1" && grep -q "08838425" "$1" && grep -q "merge-base --is-ancestor" "$1"' _ "$scratch/b-dry.all"
 check "(B) dry-run prints controller update/verify and mission moved" \
   bash -c 'grep -q "controller.sh\" update" "$1" && grep -q "controller.sh\" verify" "$1" && grep -q "mission moved" "$1"' _ "$scratch/b-dry.all"
+check "(B) dry-run passes the installed spawn as SPAWN_BIN to controller.sh update" \
+  bash -c 'grep -q "SPAWN_BIN=\"[^\"]*/bin/spawn\" bash \"[^\"]*/deploy/controller.sh\" update" "$1"' _ "$scratch/b-dry.all"
 check "(B) dry-run orders phases gcp control-plane before orb before missions" \
   bash -c '
     g=$(grep -n "phase 1/4: gcp-edge" "$1" | head -1 | cut -d: -f1)

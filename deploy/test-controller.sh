@@ -2344,6 +2344,11 @@ check "#677 activate of a generation built elsewhere with that registry fails" \
 SPAWN_BIN677=$scratch/no-such-spawn run677 activate-nobin activate t677 "t677-$G1"
 check "#677 activate with no spawn to run the check fails closed (exit 2)" \
   bash -c '[ "$1" -ne 0 ] && grep -q "check-features.sh exited 2" "$2"' _ "$st677" "$scratch/677-activate-nobin.err"
+mkdir -p "$scratch/path677"
+ln -sf "$fake_spawn" "$scratch/path677/spawn"
+PATH=$scratch/path677:$PATH SPAWN_BIN677='' run677 activate-emptybin activate t677 "t677-$G1"
+check "#677 an explicitly empty SPAWN_BIN fails closed even with a spawn on PATH" \
+  bash -c '[ "$1" -ne 0 ] && grep -q BaselineCheckFailed "$2"' _ "$st677" "$scratch/677-activate-emptybin.err"
 SPAWN_CONTROLLER_SMOKE_TARGET=$scratch run677 activate-notarget activate t677 "t677-$G1"
 check "#677 a SPAWN_CONTROLLER_SMOKE_TARGET without a registry fails closed" \
   bash -c '[ "$1" -ne 0 ] && grep -q "SPAWN_CONTROLLER_SMOKE_TARGET .* holds no" "$2"' _ "$st677" "$scratch/677-activate-notarget.err"

@@ -1090,12 +1090,16 @@ baseline_smoke_check() {
   elif [ ! -f "$tree/docs/feature-map/registry.json" ]; then
     return 0
   fi
-  bin=${SPAWN_BIN:-$(command -v spawn || true)}
+  # An explicitly empty SPAWN_BIN fails closed; only an unset one falls back to PATH.
+  if [ "${SPAWN_BIN+x}" = x ]; then
+    bin=$SPAWN_BIN
+  else
+    bin=$(command -v spawn || true)
+  fi
   (
     if [ -z "$target" ]; then
       target=$(mktemp -d) || exit 1
-      # shellcheck disable=SC2064
-      trap "rm -rf '$target'" EXIT
+      trap 'remove_tree "$target"' EXIT
       tar -C "$tree" --anchored --mode=u+w \
         --exclude=./.controller --exclude=./.controller-slots --exclude=./.deps \
         --exclude="./$SLOT_REL_LEGACY" --exclude="./$SLOT_REL_X86_64" --exclude="./$SLOT_REL_AARCH64" \
