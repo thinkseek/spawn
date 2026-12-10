@@ -54,8 +54,7 @@ import {
 import { SHARED_FOR, Validated } from "./validated.ts";
 import { readTail } from "./sessionWindow.ts";
 import { CHANNEL_NAME, LiveStream } from "./stream.ts";
-import type { Approvals } from "./approvals.ts";
-import { actUrl, normalizeApprovals } from "./approvals.ts";
+import { actUrl } from "./approvals.ts";
 import { MASTER_TIMEOUT_MS, MASTER_URL } from "./master.ts";
 import type { EventWindow, PageReader } from "./sessionWindow.ts";
 import {
@@ -1050,11 +1049,6 @@ function keyHeader(body: Record<string, unknown>): Record<string, string> {
   return typeof body.key === "string" ? { "Idempotency-Key": body.key } : {};
 }
 
-/** `GET /api/approvals` (approvals.ts). */
-export async function fetchApprovals(signal: AbortSignal): Promise<Approvals> {
-  return readApi("/api/approvals", signal, normalizeApprovals);
-}
-
 /** `POST /api/approvals/<session_id>/act` with `body` (an answer with its
  * `approval_id` and key, or `{"probe": true}`). */
 export async function postApprovalAct(
@@ -1120,18 +1114,6 @@ export const live = new LiveStream({
   document: typeof document !== "undefined" ? document : null,
   online: typeof window !== "undefined" ? window : null,
 });
-
-export async function fetchActiveAlerts(signal: AbortSignal): Promise<Alert[]> {
-  return readApi("/api/alerts?active=1", signal, normalizeAlerts);
-}
-
-export async function fetchSession(
-  id: string,
-  signal: AbortSignal,
-): Promise<SessionDetail> {
-  const url = `/api/sessions/${encodeURIComponent(id)}?after=0&limit=300`;
-  return readApi(url, signal, normalizeSession);
-}
 
 /** A session's state and its newest events as a window (sessionWindow.ts):
  * one read for the session's latest sequence number (an `after` past any

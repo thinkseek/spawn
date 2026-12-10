@@ -1,8 +1,8 @@
 // Read model of the RSI page: the open objective missions
-// (docs/fleet-architecture.md §10.4) from `/api/objectives`, one task from
-// `/api/tasks/<n>/gate` and the resident's pane from `/api/objectives/pane`. Every
-// field is normalized, so a server that omits one renders an empty value
-// instead of crashing the page.
+// (docs/fleet-architecture.md §10.4) from `/api/objectives`, and the
+// normalizers for one task's `/api/tasks/<n>/gate` (taskGateResource.ts) and
+// a session's pane (fleet.ts). Every field is normalized, so a server that
+// omits one renders an empty value instead of crashing the page.
 
 import { readApi } from "./api";
 import { isCut } from "./validated";
@@ -32,16 +32,6 @@ export interface GateVerdict {
   metric: string | null;
   candidate: string | null;
   at_ms: number;
-}
-
-/** A gate verdict with the task it judged, for the page's verdict list. */
-export interface TaskVerdict extends GateVerdict {
-  task: number;
-  objective: number | null;
-  /** Position of this verdict among the task's verdicts, from 1. */
-  round: number;
-  /** The task's label (serve/labels.rs), null from an older server. */
-  label: string | null;
 }
 
 export interface RsiTask extends Labels {
@@ -416,21 +406,6 @@ export async function fetchDashboard(
   signal: AbortSignal,
 ): Promise<RsiDashboard> {
   return readApi("/api/objectives", signal, normalizeDashboard);
-}
-
-export async function fetchTask(
-  task: number,
-  signal: AbortSignal,
-): Promise<RsiTaskDetail> {
-  return readApi(`/api/tasks/${task}/gate`, signal, normalizeTaskDetail);
-}
-
-export async function fetchPane(
-  mission: number | null,
-  signal: AbortSignal,
-): Promise<RsiPane> {
-  const query = mission === null ? "" : `?mission=${mission}`;
-  return readApi(`/api/objectives/pane${query}`, signal, normalizePane);
 }
 
 /** An objective's prompt as a pointer's title shows it until the whole

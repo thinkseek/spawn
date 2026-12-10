@@ -25,6 +25,7 @@ use spawn_core::feature_deps::{
     self, CodeGraph, Diagnostic, DiagnosticCode, FeatureEdge, FeatureIndex, FileEdge, Finding,
     PurityReport, Scope, TruthCounts, TruthPolicy, TruthReport,
 };
+use spawn_core::server_error::now_ms;
 
 /// Default registry path relative to the project root.
 pub const DEFAULT_REGISTRY_REL: &str = "docs/feature-map/registry.json";
@@ -124,13 +125,6 @@ pub fn project_root_for_registry(registry: &Path) -> PathBuf {
         .find(|dir| dir.join(".git").exists())
         .unwrap_or(parent)
         .to_path_buf()
-}
-
-/// Current epoch timestamp in milliseconds.
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// Load and parse a [`FeatureRegistry`] JSON file.

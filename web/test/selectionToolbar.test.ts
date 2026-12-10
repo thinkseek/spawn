@@ -1,36 +1,11 @@
 // The Side Chat selection pill's placement (SelectionToolbar.tsx). node
 // strips types by itself but knows no JSX, so the `.tsx` is transpiled by the
-// TypeScript web/ already depends on, as in agentsConsoleRendered.test.ts.
+// TypeScript web/ already depends on (harness/tsxLoader.ts).
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 
-import ts from "typescript";
-
-const SRC = new URL("../src/", import.meta.url).href;
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier.startsWith(".") && context.parentURL?.startsWith(SRC) && !/\.[cm]?[jt]sx?$/.test(specifier)) {
-      for (const suffix of [".ts", ".tsx"]) {
-        const url = new URL(specifier + suffix, context.parentURL);
-        if (existsSync(url)) return { url: url.href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (!url.startsWith(SRC) || !url.endsWith(".tsx")) return nextLoad(url, context);
-    const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
-      fileName: fileURLToPath(url),
-      compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-    });
-    return { format: "module", source: outputText, shortCircuit: true };
-  },
-});
+import "./harness/tsxLoader.ts";
 
 const { selectionPillAt, SelectionToolbar } = await import("../src/components/trace/SelectionToolbar.tsx");
 

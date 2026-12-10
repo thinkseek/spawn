@@ -29,7 +29,7 @@
     "crates/spawn-cli/src/main_merge.rs": 3241,
     "crates/spawn-cli/src/missions.rs": 7547,
     "crates/spawn-cli/src/nodes/release.rs": 2101,
-    "crates/spawn-cli/src/objectives.rs": 3082,
+    "crates/spawn-cli/src/objectives.rs": 2207,
     "crates/spawn-cli/src/provenance/index.rs": 3323,
     "crates/spawn-cli/src/remote_agent.rs": 6545,
     "crates/spawn-cli/src/remote_main_sync.rs": 2176,

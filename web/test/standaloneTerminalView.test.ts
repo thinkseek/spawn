@@ -14,48 +14,17 @@
 // footer + data-attach-mode="observe".
 //
 // The file itself contains no JSX (Node strips types but knows no JSX):
-// components are built with React.createElement and the same registerHooks
-// prelude as webRenderSmoke.test.ts makes the src `.tsx` graph loadable.
+// components are built with React.createElement and harness/tsxLoader.ts
+// makes the src `.tsx` graph loadable.
 // Run: `node --test test/standaloneTerminalView.test.ts` or `pnpm test`.
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+
+import "./harness/tsxLoader.ts";
 
 process.env.NODE_ENV = "production";
-
-const ts = (await import("typescript")).default;
-const SRC = new URL("../src/", import.meta.url).href;
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.startsWith(".") &&
-      context.parentURL?.startsWith(SRC) &&
-      !/\.[cm]?[jt]sx?$/.test(specifier)
-    ) {
-      for (const suffix of [".ts", ".tsx"]) {
-        const url = new URL(specifier + suffix, context.parentURL);
-        if (existsSync(url)) return { url: url.href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (!url.startsWith(SRC) || !url.endsWith(".tsx")) return nextLoad(url, context);
-    const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
-      fileName: fileURLToPath(url),
-      compilerOptions: {
-        jsx: ts.JsxEmit.ReactJSX,
-        module: ts.ModuleKind.ESNext,
-        target: ts.ScriptTarget.ES2022,
-      },
-    });
-    return { format: "module", source: outputText, shortCircuit: true };
-  },
-});
 
 // Minimal browser globals for render-phase initializers (storage shim +
 // location). renderToStaticMarkup never runs effects, so no DOM/ResizeObserver
