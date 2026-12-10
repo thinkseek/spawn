@@ -21,7 +21,7 @@ table says what each one is, and what it is deliberately not.
 | `PresetState` | `state`: `unexamined`, `active`, `demoted`, `disabled` | where a preset stands; only `active` and `demoted` are routed. `state`, as on `mission_missions`, `mission_residents`, `mission_tasks` | a resident's `proposed/approved/retired`, an admission |
 | lock / unlock a grade | `spawn grade lock-grade`, `locked_grade`, `preset.grade_locked` | a person's grade for a preset; calibration leaves it alone | **pin** (`spawn task assign --pin`, `mission_tasks.pinned`): a task kept with its worker |
 | rework step-up / reroute | `TaskDifficulty::for_rework`, `ReworkReroute`, `RoutingDecision::stepped_up()`, `task.rerouted` | rework routed at a harder difficulty after quality rejections | **escalation** (`spawn_escalations`, the dispatcher's stop escalations) |
-| `quality_rejections` | `mission_tasks` | sends-back for quality: a review's `revise`, a gate's `rejected` | `revisions`, which also counts a gate's `conflict` and `incompatible` |
+| `quality_rejections` | `mission_tasks` | sends-back for quality: a review's `revise`, a gate's `rejected` | `revisions`, which also counts a gate's `conflict` and `incompatible` and a remote handoff refused for its draft alone (`task.reviewed` `quality: false`) |
 | `window_start_ms` | `grading_presets` | where a preset's calibration window starts | when it was "graded" |
 | onboarding exam | `evals/onboarding/`, `spawn grade exam` | the offline cases a preset passes before it is routed | the RSI gate's scenarios |
 | calibration | `spawn grade calibrate`, `preset.regraded` | grade moves from recent outcomes | the scorecard; the Observer's calibrated probabilities |
@@ -216,7 +216,8 @@ phase 1 only a review did.
   migrated one's, which `check-schema-upgrade.sh` refuses).
   `first_preset_id` is set once by `task.assigned` and never moved by a
   reroute; `quality_rejections` moves on a review's `revise` and a gate's
-  `rejected` only. A re-issue or reassign carries the difficulty, both
+  `rejected` only (never a `task.reviewed` with `quality: false`, a remote
+  handoff refused for its draft alone). A re-issue or reassign carries the difficulty, both
   presets and the rejections to the new task.
 - `spawn_task_assign` takes two more parameters, both defaulted
   (`p_difficulty integer default 2`, `p_preset text default null`), so

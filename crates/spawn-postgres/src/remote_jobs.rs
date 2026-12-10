@@ -2555,18 +2555,23 @@ impl PostgresStore {
 
     /// Auto-bounce an unattended `delivered` remote task whose report was
     /// refused for good (`spawn_task_remote_report_refused`) back to `revise`
-    /// when `revisions < max_revisions`, returning the closed outcome.
+    /// when `revisions < max_revisions`, returning the closed outcome. With
+    /// `quality` false (refused for its handoff draft alone, the work having
+    /// kept its contract) the bounce counts a revision but no quality
+    /// rejection, and the task's facts say `draft_only` while it stays at
+    /// that revision ([`Self::task_remote_facts`]).
     pub fn task_remote_report_refused(
         &self,
         task: i64,
         job_id: &str,
         reason: &str,
         max_revisions: i32,
+        quality: bool,
     ) -> Result<RemoteReportRefusedOutcome, StoreError> {
         let masked = crate::missions::masked(reason);
         decode(self.query_json(
-            "select spawn_task_remote_report_refused($1, $2, $3, $4)",
-            &[&task, &job_id, &masked, &max_revisions],
+            "select spawn_task_remote_report_refused($1, $2, $3, $4, $5)",
+            &[&task, &job_id, &masked, &max_revisions, &quality],
         )?)
     }
 
@@ -2715,11 +2720,14 @@ impl PostgresStore {
     /// What a remote delivery of `task` and the collection of its agent's
     /// return read (owner only, AR-5C): `{id, mission_id, state,
     /// revisions, review_note, brief, agent_id, session_id, source,
-    /// node_labels, remote_job, contracted}` (`source` the
+    /// node_labels, remote_job, contracted, draft_only}` (`source` the
     /// mission's first, or null; `node_labels` the mission's; `remote_job` the job its latest
     /// `task.delivered` names, or null; `contracted` whether it has a
     /// contract, whose handoff the collection seals from the returned
-    /// commit), or `None` when there is no such task.
+    /// commit; `draft_only` whether it is `revise` because the
+    /// `task.reviewed` that made its current revision refused its handoff
+    /// draft alone, `quality: false`: every send-back moves `revisions`, so
+    /// any later one leaves it false), or `None` when there is no such task.
     pub fn task_remote_facts(&self, task: i64) -> Result<Option<Value>, StoreError> {
         Ok(self
             .query_one(
@@ -2731,7 +2739,17 @@ impl PostgresStore {
                             'node_labels', to_jsonb(m.node_labels),
                             'remote_job', spawn_task_remote_job(k.id),
                             'contracted', exists (select 1 from coord_contracts c
-                                                   where c.task = k.id))
+                                                   where c.task = k.id),
+                            'draft_only', case when k.state = 'revise' then exists (
+                                select 1 from spawn_events e
+                                 where e.session_id = 'session_control'
+                                   and e.event_name = 'control.recorded'
+                                   and e.kind #>> '{detail,record,type}' = 'task.reviewed'
+                                   and e.kind #>> '{detail,record,id}' = k.id::text
+                                   and e.kind #>> '{detail,record,quality}' = 'false'
+                                   and e.kind #>> '{detail,record,revision}'
+                                       = (k.revisions - 1)::text)
+                            else false end)
                            from mission_tasks k
                            join mission_missions m on m.id = k.mission_id
                           where k.id = $1)",

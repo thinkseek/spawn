@@ -83,7 +83,9 @@ impl ReplayState {
             ep.state = TaskState::Revise;
             ep.review_note.clone_from(&r.note);
             ep.rework += 1;
-            ep.quality_rejections += 1;
+            if r.quality != Some(false) {
+                ep.quality_rejections += 1;
+            }
         }
     }
 

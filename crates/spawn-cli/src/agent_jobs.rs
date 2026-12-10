@@ -68,7 +68,7 @@ use spawn_postgres::{
 };
 
 use crate::Flags;
-use crate::deliver::{ContextPack, RemoteReport};
+use crate::deliver::{ContextPack, RemoteRefusal, RemoteReport};
 use crate::integrate::{AgentResultUnread, AgentResults};
 use crate::push::{Pushed, TimedOut};
 
@@ -134,8 +134,10 @@ pub(crate) const HANDOFF_FOOTER: &str = "Your task's contract is `.spawn/context
      [{\"claim\": \"...\", \"evidence\": {\"type\": \"blob\", \"path\": \"<file>\"} | \
      {\"type\": \"test\", \"name\": \"...\", \"passed\": true} | {\"type\": \"check\", \"name\": \
      \"...\", \"passed\": true}}], \"artifacts\": [\"<file>\"], \"open\": [<blocker>, ...]}, and \
-     commit it too (`git add -f .spawn/handoff.json`): Spawn seals it from that commit before any \
-     gate, and refuses it unless: \"contract\" is the exact `digests[\"contract.json\"]` string of \
+     check it with `spawn handoff check .spawn/handoff.json --contract <that sha256>` when \
+     `spawn` is on your PATH, and commit it too (`git add -f .spawn/handoff.json`): Spawn seals \
+     it from that commit before any gate, and refuses it unless: \"contract\" is the exact \
+     `digests[\"contract.json\"]` string of \
      the manifest, `sha256:` prefix included (\"sha256:<64 hex>\"); \"summary\" is at most 2048 \
      UTF-8 bytes; each \"claim\" at most 300 UTF-8 bytes; and every <blocker> is a tagged object, \
      never a string: {\"type\": \"decision\", \"question\": \"...\"} / {\"type\": \
@@ -470,6 +472,11 @@ struct TaskFacts {
     /// The review that sent it back, when it was.
     #[serde(default)]
     review_note: Option<String>,
+    /// Whether it was sent back, at its current revision, for its handoff
+    /// draft alone: its returned work kept its contract
+    /// ([`RemoteRefusal::DraftOnly`]).
+    #[serde(default)]
+    draft_only: bool,
     #[serde(default)]
     brief: String,
     agent_id: String,
@@ -498,6 +505,14 @@ impl TaskFacts {
         serde_json::from_value(value).map_err(|error| format!("task {task}: {error}"))
     }
 
+    /// Whether its revision only rewrites its handoff ([`seal_only_text`]): sent
+    /// back for its draft alone, onto a base that is its returned work as
+    /// it was judged (no main merged in since, which would want building
+    /// and testing again).
+    fn seal_only(&self, sync: Option<&crate::remote_main_sync::MainSync>) -> bool {
+        self.draft_only && matches!(sync, Some(crate::remote_main_sync::MainSync::UpToDate))
+    }
+
     /// The task as read: a delivery is recorded only while it still is.
     fn fence(&self) -> DeliveryFence<'_> {
         DeliveryFence {
@@ -506,6 +521,19 @@ impl TaskFacts {
             session_id: &self.session_id,
         }
     }
+}
+
+/// What a task sent back for its handoff draft alone is told in place of
+/// its brief ([`TaskFacts::seal_only`]), with the task's id and the
+/// refusal's note: its work stands, only the draft is rewritten.
+fn seal_only_text(task: i64, note: &str) -> String {
+    format!(
+        "Task #{task}: your work is already committed at HEAD of your branch, where this \
+         session starts, and it kept every invariant of your contract; only its handoff was \
+         refused: {note}\nDo NOT redo the work: change no code and run no builds, tests or \
+         experiments. Only rewrite `.spawn/handoff.json` for that work, `git add -f \
+         .spawn/handoff.json`, commit it, then stop and wait."
+    )
 }
 
 /// What stands for the middle of a review note cut to the prompt's bound
@@ -557,6 +585,11 @@ fn task_prompt_with(
         .map(str::trim)
         .filter(|note| !note.is_empty())
         .unwrap_or("see the review");
+    if facts.seal_only(sync) {
+        let skeleton = prompt_with(&seal_only_text(task, ""), footer)?;
+        let room = MAX_PROMPT_BYTES.saturating_sub(skeleton.len());
+        return prompt_with(&seal_only_text(task, &bounded_note(note, room)), footer);
+    }
     let compose = |note: &str, sync_block: &str| {
         let mut text = format!(
             "{}\n\nTask #{task} was sent back by the supervisor: {note}\nFix it: your earlier \
@@ -613,6 +646,9 @@ fn task_prompt_full(
         .map(str::trim)
         .filter(|note| !note.is_empty())
         .unwrap_or("see the review");
+    if facts.seal_only(sync) {
+        return prompt_text(&seal_only_text(task, note), footer);
+    }
     let sync_block = crate::remote_main_sync::prompt_block_budgeted(
         sync,
         crate::remote_main_sync::SYNC_BLOCK_MAX_BYTES,
@@ -1464,7 +1500,16 @@ fn collect_one(
 #[derive(Debug)]
 struct DeliveredWork {
     head: String,
-    reported: Result<bool, StoreError>,
+    reported: Reported,
+}
+
+/// What the task made of a recorded return's report ([`record`]): taken
+/// or not (`Ok`), or refused (`Err`); and, refused for its handoff, whether
+/// for its draft alone ([`RemoteRefusal::DraftOnly`]).
+#[derive(Debug)]
+struct Reported {
+    taken: Result<bool, StoreError>,
+    draft_only: bool,
 }
 
 /// A publication of `job`'s return that an earlier pass reserved and left
@@ -1643,9 +1688,9 @@ fn report(
     job: &RemoteAgentCompleted,
     task: i64,
     head: String,
-    reported: Result<bool, StoreError>,
+    reported: Reported,
 ) -> Collected {
-    match reported {
+    match reported.taken {
         Ok(true) => valid(store, results, job, Collected::Reported { task, head }),
         Ok(false) => {
             let why = format!(
@@ -1667,12 +1712,20 @@ fn report(
                  {head}"
             );
             let max_revisions = max_auto_remote_revisions();
-            match store.task_remote_report_refused(task, &job.job_id, &why, max_revisions) {
+            // A draft refused alone is no judgement of the work's quality.
+            let quality = !reported.draft_only;
+            match store.task_remote_report_refused(task, &job.job_id, &why, max_revisions, quality)
+            {
                 Ok(RemoteReportRefusedOutcome::Bounced { revisions }) => {
                     println!(
                         "spawn: task #{task}: remote agent job {} report refused ({error}); \
-                         auto-bounced to revise (revision {revisions}/{max_revisions})",
-                        job.job_id
+                         auto-bounced to revise (revision {revisions}/{max_revisions}{})",
+                        job.job_id,
+                        if quality {
+                            ""
+                        } else {
+                            ", its handoff draft alone"
+                        }
                     );
                     valid(store, results, job, Collected::Unclaimed(why))
                 }
@@ -1971,7 +2024,7 @@ fn publish(
     facts: &TaskFacts,
     returned: &AgentReturn,
     scratch: Option<&str>,
-) -> Result<Option<Result<bool, StoreError>>, Stop> {
+) -> Result<Option<Reported>, Stop> {
     let Collecting { store, mirror, .. } = at;
     let agent = facts.agent_id.as_str();
     let (task, job_id, epoch) = (facts.id, job.job_id.as_str(), job.lease_epoch);
@@ -2145,7 +2198,7 @@ fn record(
     base: Option<&str>,
     head: &str,
     report: &str,
-) -> Result<Option<Result<bool, StoreError>>, Stop> {
+) -> Result<Option<Reported>, Stop> {
     let Collecting {
         store,
         root,
@@ -2173,7 +2226,7 @@ fn record(
     let (handoff, unsealed) = match &reported_as {
         RemoteReport::Prose => (None, None),
         RemoteReport::Sealed(packet) => (Some(packet), None),
-        RemoteReport::Refused(why) => (None, Some(why.as_str())),
+        RemoteReport::Refused(refusal) => (None, Some(refusal)),
     };
     let artifact = ArtifactRef {
         project: crate::integrate::mirror_repo(mirror),
@@ -2201,12 +2254,19 @@ fn record(
     match committed {
         Publication::Stale => Ok(None),
         Publication::Busy => Err(busy(facts.id)),
-        Publication::Recorded(reported) => Ok(Some(match (reported, unsealed) {
+        Publication::Recorded(taken) => Ok(Some(match (taken, unsealed) {
             // Prose for a contracted task, refused: why no handoff sealed.
-            (Err(error), Some(why)) if refused_for_good(&error) => Err(StoreError::Rejected(
-                format!("its handoff was not sealed: {why}"),
-            )),
-            (reported, _) => reported,
+            (Err(error), Some(refusal)) if refused_for_good(&error) => Reported {
+                taken: Err(StoreError::Rejected(format!(
+                    "its handoff was not sealed: {}",
+                    refusal.detail()
+                ))),
+                draft_only: matches!(refusal, RemoteRefusal::DraftOnly { .. }),
+            },
+            (taken, _) => Reported {
+                taken,
+                draft_only: false,
+            },
         })),
     }
 }

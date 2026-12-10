@@ -223,8 +223,9 @@ pub(crate) use orders::{next_due, next_up, orders};
 pub(crate) use prompts::{one_line, resident_role, task_prompt_with};
 pub(crate) use reports::{collect_reports, mark_delivery, report_status};
 pub(crate) use rows::{Reissue, Resident, TaskRow};
+pub(crate) use seal::{HANDOFF_USAGE, handoff_command};
 pub(crate) use seal_d6::D6Tree;
-pub(crate) use seal_git::{RemoteReport, feature_slice_at, remote_report};
+pub(crate) use seal_git::{RemoteRefusal, RemoteReport, feature_slice_at, remote_report};
 pub(crate) use start_hook::context_start_hook;
 pub(crate) use status::delivery_status;
 pub(crate) use waits::{

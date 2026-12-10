@@ -131,6 +131,11 @@ pub struct TaskReviewedRecord {
     /// Optional report revision targeted by this review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u32>,
+    /// Whether a send-back judges the work's quality: `false` only for a
+    /// remote handoff refused for its draft alone, which counts no quality
+    /// rejection; absent (every other record) is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<bool>,
     /// Forward-compatible extra JSON fields.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,

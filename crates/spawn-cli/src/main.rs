@@ -178,6 +178,7 @@ const MORE_USAGE: &str = concat!(
      spawn context plan-waves <file|->\n       \
      spawn context verify-dag <file|->\n       \
      spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>]\n       \
+     spawn handoff check <path> [--contract <sha256>] [--json]\n       \
      spawn objective retire --mission <m> --objective <n> --kind on-main|renumbered|obsolete --by <name> --reason <text>\n       \
      spawn project up --source <dir> [--gate <dir>] [--placement local|remote] [--root <dir>]\n       \
      spawn project plan --mission <N> [--dry-run]\n       \
@@ -414,6 +415,12 @@ const COMMANDS: &[Command] = &[
         aliases: &[],
         usage: &[coord_cli::CONTEXT_USAGE],
         run: coord_cli::context_command,
+    },
+    Command {
+        name: "handoff",
+        aliases: &[],
+        usage: &[deliver::HANDOFF_USAGE],
+        run: deliver::handoff_command,
     },
     Command {
         name: "objective",
@@ -815,7 +822,10 @@ pub(crate) fn dispatch() -> Result<i32, String> {
                 }
             });
             if let Some(config_path) = effective_config
-                && !matches!(row.name, "version" | "run" | "ack" | "mask" | "mask-hook")
+                && !matches!(
+                    row.name,
+                    "version" | "run" | "ack" | "mask" | "mask-hook" | "handoff"
+                )
                 && env_value(CONFIG_APPLIED_ENV).as_deref() != Some(config_path.as_str())
             {
                 return config_file::exec_with_config(
@@ -1094,7 +1104,7 @@ mod tests {
                 "{removed} stays an unknown command"
             );
         }
-        assert_eq!(COMMANDS.len(), 43, "the commands: {words:?}");
+        assert_eq!(COMMANDS.len(), 44, "the commands: {words:?}");
     }
 
     #[test]
