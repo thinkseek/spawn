@@ -3789,6 +3789,7 @@
         "scripts/test-fleet-rollout.sh",
         "scripts/test-fleet-sync-node.sh",
         "scripts/test-maintenance.sh",
+        "scripts/test-ops-patrol.sh",
         "scripts/test-release-spawn.sh"
       ],
       "relations": [],
