@@ -153,4 +153,3 @@ test("the card's last line names the latest point's objective, task and age", ()
   ]);
   assert.equal(latestProgressLine(settledProgress(landed), NOW), "Latest: objective 7 landed, task #12, 1m ago");
 });
-
