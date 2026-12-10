@@ -20,7 +20,13 @@ import { useStorePoll } from "../../storePoll";
 import { buildArchitectureModel } from "../../architectureModel";
 import { relativeTime } from "../../format";
 import { freshAt } from "../../validated";
-import type { Feature, FeatureMission, FeatureTruthKind, SingleTruthCounts } from "../../features";
+import type {
+  Feature,
+  FeatureMission,
+  FeatureTruthKind,
+  IntentFilter,
+  SingleTruthCounts,
+} from "../../features";
 import {
   TRUTH_BAR_TONE,
   deriveMissionStatusSummary,
@@ -32,10 +38,12 @@ import {
   TRUTH_INFO,
   backlogExplanation,
   blockerText,
+  countSingleTruth,
   featureSummary,
   featureTitle,
   featureTruthBlurb,
   featureTruthLabel,
+  featuresForIntent,
   gapText,
   groupByTruth,
   missionText,
@@ -80,6 +88,7 @@ import { ActiveSpineView } from "./ActiveSpineView";
 import { ArchitectureView } from "./ArchitectureView";
 import { FeatureInspector } from "./FeatureInspector";
 import { FeatureMindMap } from "./FeatureMindMap";
+import { RootIntentBar } from "./RootIntentBar";
 
 // Coverage reads its own APIs and is the less visited tab: its own chunk.
 const CoveragePage = retryableLazy(() =>
@@ -133,6 +142,8 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   const [mindMapFullscreen, setMindMapFullscreen] = useState(false);
   // The columns view filter: all, or one of the 5 closed FeatureTruth states.
   const [truthFilter, setTruthFilter] = useState<FeatureTruthKind | null>(null);
+  // Root intent (Rule ①): all capabilities, or the ones one clause derives.
+  const [intentFilter, setIntentFilter] = useState<IntentFilter>({ kind: "all" });
   const onOpenCoverage = useCallback(() => onCoverageChange(true), [onCoverageChange]);
   const showMap = useCallback(
     (mode: ViewMode) => {
@@ -145,10 +156,22 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   const data = poll.data;
   const mission =
     data?.missions.find((entry) => entry.id === chosen) ?? data?.missions[0] ?? null;
+  // The columns view's root-intent slice and its own single-truth counts: a
+  // filtered column header must never show the whole mission's totals, while
+  // the unfiltered view keeps the server's own counts.
+  const intentFeatures = mission ? featuresForIntent(mission.features, intentFilter) : [];
+  const intentTruthCounts =
+    mission && intentFilter.kind === "all"
+      ? mission.graph.single_truth_counts
+      : countSingleTruth(intentFeatures);
 
   // Non-blocking read-only enrichment from `/api/features/truth`: the map
   // renders without it, and the header says when it is missing or vacuous.
   const missionId = mission?.id ?? null;
+  // A clause selected on one mission never filters another mission's map.
+  useEffect(() => {
+    setIntentFilter((prev) => (prev.kind === "all" ? prev : { kind: "all" }));
+  }, [missionId]);
   // Closed contract flag: false only for non-code objectives missions
   // (Mission #2 Media). Legacy payloads omit the field and normalize to true.
   const truthSupported = mission?.truth_supported !== false;
@@ -410,6 +433,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
               setChosen(Number(event.target.value));
               setSelectedNodeId(null);
               setTruthFilter(null);
+              setIntentFilter({ kind: "all" });
             }}
             className={cx(
               "h-7 max-w-[14rem] min-w-0 truncate rounded-control bg-surface px-2 text-caption text-foreground shadow-hairline",
@@ -439,6 +463,18 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
         />
         )}
       </PageHeader>
+
+      {!coverage && mission && mission.intent.length > 0 && (
+        <div className="shrink-0 px-4 pt-3 sm:px-5">
+          <RootIntentBar
+            intent={mission.intent}
+            features={mission.features}
+            selected={intentFilter}
+            onSelect={setIntentFilter}
+            onFocusCapability={handleJumpToNode}
+          />
+        </div>
+      )}
 
       {coverage ? (
         <RouteErrorBoundary resetKey="features-coverage" compact>
@@ -603,8 +639,8 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
               onSelectTruthFilter={setTruthFilter}
             />
             <TruthFilter
-              features={mission.features}
-              counts={mission.graph.single_truth_counts}
+              features={intentFeatures}
+              counts={intentTruthCounts}
               selected={truthFilter}
               onSelect={setTruthFilter}
             />
@@ -615,7 +651,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
                   truthFilter === null && "md:grid-cols-2 xl:grid-cols-5",
                 )}
               >
-                {groupByTruth(mission.features)
+                {groupByTruth(intentFeatures)
                   .filter((column) => truthFilter === null || column.kind === truthFilter)
                   .map((column) => (
                     <section

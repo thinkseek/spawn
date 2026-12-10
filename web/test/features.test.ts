@@ -16,8 +16,10 @@ import {
   featureTruthBlurb,
   featureTruthDetail,
   featureTruthLabel,
+  featuresForIntent,
   gapText,
   groupByIteration,
+  intentClauseSummary,
   groupByState,
   groupByTruth,
   iterationLabel,
@@ -1181,4 +1183,108 @@ test("a review mission's live main mapping and backlog_mode none normalize", () 
   assert.equal(backlogModeLabel("none", "zh"), "无 backlog");
   assert.equal(old.mapping.live, false);
   assert.equal(old.mapping.head, null);
+});
+
+test("root intent clauses and derives_from normalize, and malformed clauses are dropped", () => {
+  const map = normalizeFeatureMap({
+    generated_at_ms: 1,
+    missions: [
+      {
+        id: 4,
+        intent: [
+          { id: "intent-a", statement: "Ship it.", examples: ["e1"], counterexamples: ["c1"] },
+          { id: "intent-b", statement: "Trace it." },
+          { id: "", statement: "no id" },
+          { id: "intent-c", statement: "" },
+          "not a clause",
+        ],
+        features: [
+          { id: "cap-a", title: "A", derives_from: ["intent-a", 7, ""] },
+          { id: "cap-b", title: "B" },
+        ],
+      },
+    ],
+  });
+  const mission = map.missions[0];
+  assert.deepEqual(mission.intent.map((clause) => clause.id), ["intent-a", "intent-b"]);
+  assert.deepEqual(mission.intent[0], {
+    id: "intent-a",
+    statement: "Ship it.",
+    examples: ["e1"],
+    counterexamples: ["c1"],
+  });
+  assert.deepEqual(mission.intent[1].examples, []);
+  assert.deepEqual(mission.intent[1].counterexamples, []);
+  assert.deepEqual(mission.features[0].derives_from, ["intent-a"]);
+  assert.deepEqual(mission.features[1].derives_from, []);
+
+  // Legacy payloads omit both fields: a mission has no clauses, a feature no link.
+  const legacy = normalizeFeatureMap({
+    generated_at_ms: 1,
+    missions: [{ id: 7, features: [{ id: "cap-old", title: "Old" }] }],
+  }).missions[0];
+  assert.deepEqual(legacy.intent, []);
+  assert.deepEqual(legacy.features[0].derives_from, []);
+});
+
+test("featuresForIntent and intentClauseSummary select clauses and count verdicts", () => {
+  const mission = normalizeFeatureMap({
+    generated_at_ms: 1,
+    missions: [
+      {
+        id: 4,
+        features: [
+          {
+            id: "cap-a",
+            title: "A",
+            derives_from: ["intent-a"],
+            single_truth: { kind: "verified", commit: "a".repeat(7), proof_hash: "sha256:a" },
+          },
+          {
+            id: "cap-b",
+            title: "B",
+            derives_from: ["intent-b"],
+            single_truth: { kind: "undefined" },
+          },
+          {
+            id: "cap-c",
+            title: "C",
+            derives_from: ["intent-a"],
+            single_truth: {
+              kind: "live",
+              commit: "b".repeat(7),
+              proof_hash: "sha256:b",
+              deploy_event: 5,
+            },
+          },
+        ],
+      },
+    ],
+  }).missions[0];
+
+  assert.deepEqual(
+    featuresForIntent(mission.features, { kind: "all" }).map((feature) => feature.id),
+    ["cap-a", "cap-b", "cap-c"],
+  );
+  assert.deepEqual(
+    featuresForIntent(mission.features, { kind: "clause", clause_id: "intent-a" }).map(
+      (feature) => feature.id,
+    ),
+    ["cap-a", "cap-c"],
+  );
+  assert.deepEqual(intentClauseSummary(mission.features, "intent-a"), {
+    total: 2,
+    verified: 1,
+    live: 1,
+  });
+  assert.deepEqual(intentClauseSummary(mission.features, "intent-b"), {
+    total: 1,
+    verified: 0,
+    live: 0,
+  });
+  assert.deepEqual(intentClauseSummary(mission.features, "intent-missing"), {
+    total: 0,
+    verified: 0,
+    live: 0,
+  });
 });

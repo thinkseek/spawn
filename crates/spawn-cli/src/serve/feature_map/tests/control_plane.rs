@@ -123,7 +123,7 @@ fn control_plane_missing_paths_fallback_safely_only_for_spawn_missions() {
     let mut unset_file = spawn_mission.clone();
     unset_file["features_file"] = Value::Null;
     unset_file["backlog"] = Value::Null;
-    let (specs_unset, mapping_unset) = super::specs_for_with_fallback(&unset_file, Some(cp));
+    let (specs_unset, _, mapping_unset) = super::specs_for_with_fallback(&unset_file, Some(cp));
     assert_eq!(specs_unset.len(), 2);
     assert_eq!(mapping_unset["kind"], "file");
     assert_eq!(mapping_unset["fallback"], true);
@@ -138,7 +138,8 @@ fn control_plane_missing_paths_fallback_safely_only_for_spawn_missions() {
     ] {
         let mut remote_mission = spawn_mission.clone();
         remote_mission["sources"] = json!([accepted_source]);
-        let (specs_remote, map_remote) = super::specs_for_with_fallback(&remote_mission, Some(cp));
+        let (specs_remote, _, map_remote) =
+            super::specs_for_with_fallback(&remote_mission, Some(cp));
         assert_eq!(specs_remote.len(), 2, "accepted source: {accepted_source}");
         assert_eq!(map_remote["fallback"], true, "{accepted_source}");
         assert_eq!(map_remote["error"], Value::Null, "{accepted_source}");
@@ -202,7 +203,7 @@ fn control_plane_fallback_refuses_external_missions_and_corrupt_files() {
             "objectives": [],
             "shipped_by_deploy": shipped_flag
         });
-        let (ext_specs, ext_map) = super::specs_for_with_fallback(&external_mission, Some(cp));
+        let (ext_specs, _, ext_map) = super::specs_for_with_fallback(&external_mission, Some(cp));
         assert!(ext_specs.is_empty(), "must refuse {source}");
         assert_eq!(ext_map["kind"], "objectives", "{source}");
         assert!(ext_map["error"].as_str().is_some(), "{source}");
@@ -217,7 +218,7 @@ fn control_plane_fallback_refuses_external_missions_and_corrupt_files() {
         "objectives": [],
         "shipped_by_deploy": true
     });
-    let (corrupt_specs, corrupt_map) = super::specs_for_with_fallback(&spawn_corrupt, Some(cp));
+    let (corrupt_specs, _, corrupt_map) = super::specs_for_with_fallback(&spawn_corrupt, Some(cp));
     assert!(corrupt_specs.is_empty());
     assert_eq!(corrupt_map["kind"], "objectives");
     assert!(corrupt_map["error"].as_str().unwrap().contains("parse "));
@@ -235,7 +236,8 @@ fn control_plane_fallback_refuses_external_missions_and_corrupt_files() {
         "objectives": [],
         "shipped_by_deploy": true
     });
-    let (miss_specs, miss_map) = super::specs_for_with_fallback(&spawn_missing, Some(missing_cp));
+    let (miss_specs, _, miss_map) =
+        super::specs_for_with_fallback(&spawn_missing, Some(missing_cp));
     assert!(miss_specs.is_empty());
     assert_eq!(miss_map["kind"], "objectives");
     let err_msg = miss_map["error"].as_str().expect("error");
@@ -246,11 +248,11 @@ fn control_plane_fallback_refuses_external_missions_and_corrupt_files() {
         registry: &reg_path,
         canonical_spawn_repo: None,
     };
-    let (nolocal_specs, _) = super::specs_for_with_fallback(&spawn_missing, Some(no_local_cp));
+    let (nolocal_specs, _, _) = super::specs_for_with_fallback(&spawn_missing, Some(no_local_cp));
     assert!(nolocal_specs.is_empty());
     let mut github_missing = spawn_missing.clone();
     github_missing["sources"] = json!(["https://github.com:443/thinkseek/spawn.git"]);
-    let (gh_specs, gh_map) = super::specs_for_with_fallback(&github_missing, Some(no_local_cp));
+    let (gh_specs, _, gh_map) = super::specs_for_with_fallback(&github_missing, Some(no_local_cp));
     assert_eq!(gh_specs.len(), 1);
     assert_eq!(gh_map["fallback"], true);
 
@@ -323,7 +325,7 @@ fn a_mirror_backed_mission_reads_its_registry_at_main() {
         "features_file": null,
         "objectives": [{"id": 1, "title": "One"}],
     });
-    let (specs, mapping) = super::specs_for_with_fallback(&mission, Some(cp));
+    let (specs, _, mapping) = super::specs_for_with_fallback(&mission, Some(cp));
     assert_eq!(specs.len(), 2, "{mapping}");
     assert_eq!(mapping["kind"], "file");
     assert_eq!(mapping["path"], "main:docs/feature-map/registry.json");
@@ -332,7 +334,7 @@ fn a_mirror_backed_mission_reads_its_registry_at_main() {
 
     let mut named = mission.clone();
     named["features_file"] = json!("docs/missing.json");
-    let (specs, mapping) = super::specs_for_with_fallback(&named, Some(cp));
+    let (specs, _, mapping) = super::specs_for_with_fallback(&named, Some(cp));
     assert_eq!(specs.len(), 1, "the objective is its own capability");
     assert_eq!(mapping["kind"], "objectives");
     assert_eq!(
@@ -351,7 +353,7 @@ fn a_mirror_backed_mission_reads_its_registry_at_main() {
         &dir.join("empty.git").display().to_string(),
     ])
     .expect("an empty mirror");
-    let (specs, mapping) = super::specs_for_with_fallback(&bare, Some(cp));
+    let (specs, _, mapping) = super::specs_for_with_fallback(&bare, Some(cp));
     assert_eq!(specs.len(), 1);
     assert_eq!(mapping["kind"], "objectives");
     assert!(mapping["error"].is_string(), "main is unborn: {mapping}");
@@ -375,7 +377,7 @@ fn a_mirror_without_head_is_refused_without_locking() {
         "features_file": null,
         "objectives": [{"id": 1, "title": "One"}],
     });
-    let (specs, mapping) = super::specs_for_with_fallback(&mission, None);
+    let (specs, _, mapping) = super::specs_for_with_fallback(&mission, None);
     assert_eq!(specs.len(), 1);
     assert_eq!(mapping["kind"], "objectives");
     let error = mapping["error"].as_str().expect("an error");

@@ -4,9 +4,10 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use spawn_core::feature_coverage::IntentClause;
 
 use super::ControlPlaneFallback;
-use super::mapping::parse_mapping_declared;
+use super::mapping::parse_mapping_parts_declared;
 use super::model::{Native, Source, Spec};
 use super::provenance::Declared;
 use super::spawn_repo::is_spawn_repo_mission_with;
@@ -20,7 +21,7 @@ const MAX_MAPPING_BYTES: u64 = 1 << 20;
 /// `NotFound` is eligible for control-plane `SPAWN_FEATURE_REGISTRY` fallback;
 /// corrupt or invalid local files never fall back silently.
 enum MappingRead {
-    Loaded(Vec<Spec>),
+    Loaded(Vec<Spec>, Vec<IntentClause>),
     NotFound(String),
     Invalid(String),
 }
@@ -31,15 +32,16 @@ fn try_spawn_registry_fallback(
     fallback: Vec<Spec>,
     configured_path: Option<String>,
     original_error: &str,
-) -> (Vec<Spec>, Value) {
+) -> (Vec<Spec>, Vec<IntentClause>, Value) {
     let mission_id = mission["id"].as_i64().unwrap_or_default();
     let declared = Declared::of(&mission["objectives"]);
     if let Some(cp) = cp
         && is_spawn_repo_mission_with(mission, cp.canonical_spawn_repo)
     {
-        return match read_mapping_declared(cp.registry, mission_id, &declared) {
-            Ok(specs) => (
+        return match read_mapping_parts_declared(cp.registry, mission_id, &declared) {
+            Ok((specs, intent)) => (
                 specs,
+                intent,
                 json!({
                     "kind": "file",
                     "path": cp.registry.display().to_string(),
@@ -50,6 +52,7 @@ fn try_spawn_registry_fallback(
             ),
             Err(fb_err) => (
                 fallback,
+                Vec::new(),
                 json!({
                     "kind": "objectives",
                     "path": configured_path.unwrap_or_else(|| cp.registry.display().to_string()),
@@ -60,22 +63,23 @@ fn try_spawn_registry_fallback(
     }
     (
         fallback,
+        Vec::new(),
         json!({"kind": "objectives", "path": configured_path, "error": original_error}),
     )
 }
 
-/// The mission's capabilities: a readable mapping file, read-only Spawn
-/// control-plane registry fallback when local paths are absent, or one
-/// capability per backlog objective.
+/// The mission's capabilities and root intent clauses: a readable mapping
+/// file, read-only Spawn control-plane registry fallback when local paths
+/// are absent, or one capability per backlog objective.
 #[cfg(test)]
-pub(super) fn specs_for(mission: &Value) -> (Vec<Spec>, Value) {
+pub(super) fn specs_for(mission: &Value) -> (Vec<Spec>, Vec<IntentClause>, Value) {
     specs_for_with_fallback(mission, None)
 }
 
 pub(super) fn specs_for_with_fallback(
     mission: &Value,
     cp: Option<ControlPlaneFallback<'_>>,
-) -> (Vec<Spec>, Value) {
+) -> (Vec<Spec>, Vec<IntentClause>, Value) {
     if let Some(live) = live_specs(mission) {
         return live;
     }
@@ -113,6 +117,7 @@ pub(super) fn specs_for_with_fallback(
         }
         return (
             fallback,
+            Vec::new(),
             json!({"kind": "objectives", "path": null, "error": null}),
         );
     };
@@ -131,12 +136,14 @@ pub(super) fn specs_for_with_fallback(
     let mission_id = mission["id"].as_i64().unwrap_or_default();
     let declared = Declared::of(&mission["objectives"]);
     match read_mapping_classified(&path, mission_id, &declared) {
-        MappingRead::Loaded(specs) => (
+        MappingRead::Loaded(specs, intent) => (
             specs,
+            intent,
             json!({"kind": "file", "path": path.display().to_string(), "error": null}),
         ),
         MappingRead::Invalid(error) => (
             fallback,
+            Vec::new(),
             json!({"kind": "objectives", "path": path.display().to_string(),
                    "error": error}),
         ),
@@ -153,7 +160,7 @@ pub(super) fn specs_for_with_fallback(
 /// The mission's live snapshot (`feature_map_live`, its registry at its
 /// source's main as `spawn integrate` read it), fail-closed: none unless it
 /// parses for a mission using the default registry (or naming no custom file).
-fn live_specs(mission: &Value) -> Option<(Vec<Spec>, Value)> {
+fn live_specs(mission: &Value) -> Option<(Vec<Spec>, Vec<IntentClause>, Value)> {
     let live = &mission["feature_map_live"];
     let reg = live["registry_path"].as_str()?;
     let shown = format!("main:{reg}");
@@ -165,10 +172,11 @@ fn live_specs(mission: &Value) -> Option<(Vec<Spec>, Value)> {
     }
     let declared = Declared::of(&mission["objectives"]);
     let id = mission["id"].as_i64().unwrap_or_default();
-    let specs = parse_mapping_text(text, &shown, id, &declared).ok()?;
+    let (specs, intent) = parse_mapping_text(text, &shown, id, &declared).ok()?;
     let head = &live["head_commit"];
     Some((
         specs,
+        intent,
         json!({"kind": "file", "path": shown, "error": null, "live": true, "head": head}),
     ))
 }
@@ -182,7 +190,7 @@ fn mirror_specs(
     mirror: &Path,
     given: Option<&str>,
     fallback: Vec<Spec>,
-) -> (Vec<Spec>, Value) {
+) -> (Vec<Spec>, Vec<IntentClause>, Value) {
     let mission_id = mission["id"].as_i64().unwrap_or_default();
     let path = given.unwrap_or(DEFAULT_REGISTRY_REL);
     let shown = format!("main:{path}");
@@ -193,6 +201,7 @@ fn mirror_specs(
         );
         return (
             fallback,
+            Vec::new(),
             json!({"kind": "objectives", "path": shown, "error": error}),
         );
     }
@@ -203,12 +212,14 @@ fn mirror_specs(
         Ok(None) if given.is_none() => {
             return (
                 fallback,
+                Vec::new(),
                 json!({"kind": "objectives", "path": null, "error": null}),
             );
         }
         Ok(None) => {
             return (
                 fallback,
+                Vec::new(),
                 json!({"kind": "objectives", "path": shown,
                        "error": format!("{shown} is not in the source's main")}),
             );
@@ -216,6 +227,7 @@ fn mirror_specs(
         Err(error) => {
             return (
                 fallback,
+                Vec::new(),
                 json!({"kind": "objectives", "path": shown, "error": error}),
             );
         }
@@ -227,6 +239,7 @@ fn mirror_specs(
         );
         return (
             fallback,
+            Vec::new(),
             json!({"kind": "objectives", "path": shown, "error": error}),
         );
     }
@@ -236,12 +249,14 @@ fn mirror_specs(
         mission_id,
         &Declared::of(&mission["objectives"]),
     ) {
-        Ok(specs) => (
+        Ok((specs, intent)) => (
             specs,
+            intent,
             json!({"kind": "file", "path": shown, "error": null, "mirror": true}),
         ),
         Err(error) => (
             fallback,
+            Vec::new(),
             json!({"kind": "objectives", "path": shown, "error": error}),
         ),
     }
@@ -254,10 +269,10 @@ fn parse_mapping_text(
     at: &str,
     mission_id: i64,
     declared: &Declared,
-) -> Result<Vec<Spec>, String> {
+) -> Result<(Vec<Spec>, Vec<IntentClause>), String> {
     let value: Value =
         serde_json::from_str(text).map_err(|error| format!("parse {at}: {error}"))?;
-    parse_mapping_declared(&value, mission_id, declared)
+    parse_mapping_parts_declared(&value, mission_id, declared)
 }
 
 /// `given` against the mission's backlog: an absolute path as it is, a
@@ -286,18 +301,18 @@ pub(crate) fn validate_file(path: &Path, mission_id: i64) -> Result<(), String> 
 /// mission the file belongs to: an objective source may leave its mission
 /// out, and may not name another.
 pub(super) fn read_mapping(path: &Path, mission_id: i64) -> Result<Vec<Spec>, String> {
-    read_mapping_declared(path, mission_id, &Declared::none())
+    read_mapping_parts_declared(path, mission_id, &Declared::none()).map(|(specs, _)| specs)
 }
 
 /// As [`read_mapping`], with what the mission's objectives declare of the
-/// mapping ([`Declared`]).
-fn read_mapping_declared(
+/// mapping ([`Declared`]), and its registry's root intent clauses.
+fn read_mapping_parts_declared(
     path: &Path,
     mission_id: i64,
     declared: &Declared,
-) -> Result<Vec<Spec>, String> {
+) -> Result<(Vec<Spec>, Vec<IntentClause>), String> {
     match read_mapping_classified(path, mission_id, declared) {
-        MappingRead::Loaded(specs) => Ok(specs),
+        MappingRead::Loaded(specs, intent) => Ok((specs, intent)),
         MappingRead::NotFound(err) | MappingRead::Invalid(err) => Err(err),
     }
 }
@@ -329,7 +344,7 @@ fn read_mapping_classified(path: &Path, mission_id: i64, declared: &Declared) ->
         }
     };
     match parse_mapping_text(&text, &path.display().to_string(), mission_id, declared) {
-        Ok(specs) => MappingRead::Loaded(specs),
+        Ok((specs, intent)) => MappingRead::Loaded(specs, intent),
         Err(error) => MappingRead::Invalid(error),
     }
 }
@@ -369,6 +384,7 @@ pub(super) fn fallback_specs(mission: &Value) -> Vec<Spec> {
                     }),
                 }],
                 verification: None,
+                derives_from: Vec::new(),
             })
         })
         .collect()

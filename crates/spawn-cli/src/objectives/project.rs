@@ -236,11 +236,29 @@ pub(crate) fn backlog_dir(domain: &str) -> Result<String, String> {
     super::mirror_directory(&format!("docs/feature-map/backlog/{short}"))
 }
 
+/// Rule ① of the feature map, before anything is planned or written: the
+/// registry's root intent clauses and its features' `derives_from` links
+/// must be continuous in both directions (mirrors `spawn features check`).
+/// A registry that cannot state which intent a capability serves would
+/// create residents and missions for a plan nobody can trace, so `project
+/// up` refuses it before its first write.
+fn check_intent(registry: &FeatureRegistry) -> Result<(), String> {
+    let problems = spawn_core::feature_coverage::intent_problems(registry);
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the feature registry's root intent is discontinuous:\n  {}",
+        problems.join("\n  ")
+    ))
+}
+
 /// Every FeatureMap domain of `registry`, in its order, planned for
-/// `project`. Refused: a registry with no domain, two domains whose
-/// residents would share a name, `depends_on` edges that no plan can
-/// order ([`check_edges`]).
+/// `project`. Refused: broken root-intent continuity ([`check_intent`]), a
+/// registry with no domain, two domains whose residents would share a
+/// name, `depends_on` edges that no plan can order ([`check_edges`]).
 pub(crate) fn plan(registry: &FeatureRegistry, project: &str) -> Result<Vec<DomainPlan>, String> {
+    check_intent(registry)?;
     let nodes: BTreeMap<&str, &FeatureNode> = registry
         .features
         .iter()
@@ -775,6 +793,83 @@ mod tests {
         serde_json::from_value(json).expect("a registry")
     }
 
+    /// `registry_json` with one root intent clause every non-root feature
+    /// derives from.
+    fn intent_registry_json() -> Value {
+        let mut json = registry_json("Acme");
+        json["intent"] = json!([{
+            "id": "intent-x",
+            "statement": "Ship the product.",
+            "examples": ["a capability with a live proof"],
+            "counterexamples": ["an unowned internal shell"]
+        }]);
+        for node in json["features"].as_array_mut().expect("features") {
+            if !matches!(
+                node["kind"].as_str(),
+                Some("domain" | "initiative" | "research-initiative")
+            ) {
+                node["derives_from"] = json!(["intent-x"]);
+            }
+        }
+        json
+    }
+
+    /// Rule ① is a preflight: a registry whose root intent and
+    /// `derives_from` links are discontinuous in either direction is
+    /// refused before `project up` plans or writes anything.
+    #[test]
+    fn broken_root_intent_continuity_is_refused() {
+        let valid: FeatureRegistry =
+            serde_json::from_value(intent_registry_json()).expect("a registry");
+        assert_eq!(plan(&valid, "acme").expect("planned").len(), 3);
+
+        let mut orphan = intent_registry_json();
+        orphan["features"]
+            .as_array_mut()
+            .expect("features")
+            .iter_mut()
+            .find(|node| node["id"] == "cap-engine")
+            .expect("cap-engine")
+            .as_object_mut()
+            .expect("a node")
+            .remove("derives_from");
+        let orphan: FeatureRegistry = serde_json::from_value(orphan).expect("a registry");
+        let error = plan(&orphan, "acme").expect_err("an orphaned capability");
+        assert!(
+            error.contains("root intent is discontinuous")
+                && error.contains("orphaned")
+                && error.contains("cap-engine"),
+            "{error}"
+        );
+
+        let mut undeclared = intent_registry_json();
+        let engine = undeclared["features"]
+            .as_array_mut()
+            .expect("features")
+            .iter_mut()
+            .find(|node| node["id"] == "cap-engine")
+            .expect("cap-engine");
+        engine["derives_from"] = json!(["intent-ghost"]);
+        let undeclared: FeatureRegistry = serde_json::from_value(undeclared).expect("a registry");
+        let error = plan(&undeclared, "acme").expect_err("an undeclared intent");
+        assert!(
+            error.contains("undeclared intent `intent-ghost`"),
+            "{error}"
+        );
+
+        let mut unused = intent_registry_json();
+        unused["intent"]
+            .as_array_mut()
+            .expect("intent")
+            .push(json!({"id": "intent-unused", "statement": "never derived"}));
+        let unused: FeatureRegistry = serde_json::from_value(unused).expect("a registry");
+        let error = plan(&unused, "acme").expect_err("an unused intent clause");
+        assert!(
+            error.contains("intent-unused") && error.contains("not derived"),
+            "{error}"
+        );
+    }
+
     /// A `depends_on` edge no backlog can order is refused before anything
     /// is planned: a target the registry does not hold, a node that
     /// depends on itself, and a cycle (named in the error).
@@ -813,6 +908,11 @@ mod tests {
         let text = include_str!("../../../../docs/feature-map/registry.json");
         let registry: FeatureRegistry =
             serde_json::from_str(text).expect("this project's feature registry");
+        assert_eq!(
+            spawn_core::feature_coverage::intent_problems(&registry),
+            Vec::<String>::new(),
+            "this project's root intent is continuous in both directions"
+        );
         let project = project_name(&registry, "/srv/spawn");
         assert_eq!(project, "Spawn");
         let plans = plan(&registry, &project).expect("this project planned");

@@ -26,6 +26,8 @@ pub(super) struct Spec {
     pub(super) sources: Vec<Source>,
     /// Optional atomic verification specification declared on a registry node.
     pub(super) verification: Option<FeatureVerificationSpec>,
+    /// Root intent clause ids this capability derives from (Rule ①).
+    pub(super) derives_from: Vec<String>,
 }
 
 /// One typed link from a capability to another capability in the same mission.

@@ -500,6 +500,7 @@ fn spec_row(spec: &Spec, mission: &Value, deployments: &[Value]) -> Value {
         "objectives": spec.objectives,
         "sources": sources_json(spec, mission, deployments),
         "verification": spec.verification,
+        "derives_from": spec.derives_from,
     })
 }
 
@@ -513,7 +514,7 @@ fn mission_row(
     single_truth_by_mission: &BTreeMap<i64, SingleTruthContext>,
 ) -> Value {
     let id = mission["id"].as_i64().unwrap_or_default();
-    let (specs, mapping) = specs_for_with_fallback(mission, fallback);
+    let (specs, intent, mapping) = specs_for_with_fallback(mission, fallback);
     let truth_supported = mapping.get("kind").and_then(Value::as_str) == Some("file");
     let mut features: Vec<Value> = specs
         .iter()
@@ -593,6 +594,7 @@ fn mission_row(
             "linked": true,
         },
         "mapping": mapping,
+        "intent": intent,
         "truth_supported": truth_supported,
         "blocker": blocker,
         "graph": merge_single_truth_into_graph(graph_summary(&specs), &single_truth_summary),

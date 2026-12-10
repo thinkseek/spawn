@@ -53,6 +53,12 @@ fn write_code_registry(dir: &Path) -> PathBuf {
             "included_categories": ["tracked-source"],
             "exclusions": []
         },
+        "intent": [{
+            "id": "intent-contract",
+            "statement": "Contract capabilities trace back to a root intent.",
+            "examples": ["a capability with a derived_from link"],
+            "counterexamples": ["an unlinked internal shell"]
+        }],
         "features": [
             {
                 "id": "cap-contract-code",
@@ -62,6 +68,7 @@ fn write_code_registry(dir: &Path) -> PathBuf {
                 "summary": "A code-mapped feature for the contract fixture.",
                 "files": ["crates/contract/src/lib.rs"],
                 "relations": [{"kind": "depends_on", "target": "cap-contract-kernel"}],
+                "derives_from": ["intent-contract"],
                 "provenance": {
                     "objectives": ["1/001"], "tasks": [], "agents": [], "commits": [],
                     "tests": [], "deploys": [], "artifacts": [], "discussions": []
@@ -75,6 +82,7 @@ fn write_code_registry(dir: &Path) -> PathBuf {
                 "summary": "Shared kernel.",
                 "files": [],
                 "relations": [],
+                "derives_from": ["intent-contract"],
                 "provenance": {
                     "objectives": [], "tasks": [], "agents": [], "commits": [],
                     "tests": [], "deploys": [], "artifacts": [], "discussions": []
@@ -173,11 +181,20 @@ fn features_payload_carries_server_build_head_and_closed_truth_supported() {
     assert_eq!(code["truth_supported"], json!(true));
     assert_eq!(code["mapping"]["kind"], json!("file"));
     assert!(code["mapping"]["error"].is_null());
+    assert_eq!(code["intent"][0]["id"], json!("intent-contract"));
+    let code_features = code["features"].as_array().expect("features");
+    for feature in code_features {
+        assert_eq!(feature["derives_from"], json!(["intent-contract"]));
+    }
 
     let media = mission(&answer, 2);
     assert_eq!(media["truth_supported"], json!(false));
     assert_eq!(media["mapping"]["kind"], json!("objectives"));
     assert!(media["mapping"]["path"].is_null());
+    // A mission without a registry declares no clauses, but the field is
+    // present so the web's closed normalizer never guesses.
+    assert_eq!(media["intent"], json!([]));
+    assert_eq!(media["features"][0]["derives_from"], json!([]));
 
     // The contract fields are plain booleans/strings the TS normalizer reads.
     assert!(code["truth_supported"].is_boolean());
@@ -201,8 +218,17 @@ fn checked_in_fixture_locks_the_contract() {
     let media = mission(features, 2);
     assert_eq!(code["truth_supported"], json!(true));
     assert_eq!(code["mapping"]["kind"], json!("file"));
+    assert_eq!(code["intent"][0]["id"], json!("intent-contract"));
+    let contract_code = code["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .find(|feature| feature["id"] == "cap-contract-code")
+        .expect("cap-contract-code");
+    assert_eq!(contract_code["derives_from"], json!(["intent-contract"]));
     assert_eq!(media["truth_supported"], json!(false));
     assert_eq!(media["mapping"]["kind"], json!("objectives"));
+    assert_eq!(media["intent"], json!([]));
 
     // The truth section is the exact `/api/features/truth` payload for the
     // closed registry: zero enforced violations (Scenario 1 closure).

@@ -47,7 +47,14 @@ Checks
 7. Fast structural validation of ``docs/feature-map/registry.json``:
    valid JSON, unique feature IDs, no ``*``/``?`` globs in file lists,
    no absolute/``..`` paths, and every listed file (and provenance
-   test/artifact path) exists on disk.
+   test/artifact path) exists on disk. A declared top-level ``intent``
+   array is checked as the exact mirror of
+   ``spawn_core::feature_coverage::intent_problems``: clause ids and
+   statements must be non-empty and unique, every non-root feature must
+   name at least one declared clause in ``derives_from``, every named
+   clause must exist, and every declared clause must be derived by at
+   least one feature. Without an ``intent`` array, no feature may set
+   ``derives_from``.
 8. Fail-closed wild-file audit against the registry's own
    ``boundary.exclusions`` glob rules (a Python port of the
    ``feature_coverage.rs`` spawn-boundary matcher: ``*``/``?`` within a
@@ -609,6 +616,87 @@ def check_checksums(root: Path, report: Report) -> None:
 # Registry structural validation
 # ---------------------------------------------------------------------------
 
+# Only these kinds may sit at the top of the map without a `derives_from`
+# clause (mirrors `FeatureKind::may_be_root` in feature_coverage.rs).
+ROOT_FEATURE_KINDS = frozenset({"domain", "initiative", "research-initiative"})
+
+
+def _derives_from(feature: dict) -> list[str] | None:
+    """A feature's `derives_from` ids, or None when it is not a string array."""
+    raw = feature.get("derives_from", [])
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or any(not isinstance(entry, str) for entry in raw):
+        return None
+    return raw
+
+
+def registry_intent_problems(data: dict) -> list[str]:
+    """Python mirror of `spawn_core::feature_coverage::intent_problems`.
+
+    Rule ① root-intent continuity: with no declared `intent`, only stray
+    `derives_from` is reported; otherwise clauses must be non-empty and
+    unique, every `derives_from` id declared, every non-root feature
+    derived, and every clause covered by at least one feature.
+    """
+    features = data.get("features")
+    features = [feature for feature in features if isinstance(feature, dict)] \
+        if isinstance(features, list) else []
+    raw_intent = data.get("intent")
+    if raw_intent is not None and not isinstance(raw_intent, list):
+        return ["registry 'intent' must be a JSON array"]
+    clauses = raw_intent or []
+    named: dict[str, list[str]] = {}
+    malformed: list[str] = []
+    for feature in features:
+        derives = _derives_from(feature)
+        if derives is None:
+            malformed.append(
+                f"feature `{feature.get('id')}`: 'derives_from' must be an array of strings"
+            )
+        elif derives:
+            named[str(feature.get("id"))] = derives
+    if not clauses:
+        return malformed + [
+            f"feature `{fid}` sets `derives_from` but registry declares no `intent`"
+            for fid in named
+        ]
+
+    problems = list(malformed)
+    declared: set[str] = set()
+    for index, clause in enumerate(clauses):
+        if not isinstance(clause, dict):
+            problems.append(f"intent[{index}] must be a JSON object")
+            continue
+        cid = clause.get("id")
+        statement = clause.get("statement")
+        if not isinstance(cid, str) or not cid.strip() or not isinstance(statement, str) \
+                or not statement.strip():
+            problems.append(f"intent clause `{cid}` needs a non-empty id and statement")
+        # The Rust pass inserts every string id, even one it just reported:
+        # features deriving it are then "covered", not "undeclared".
+        if isinstance(cid, str):
+            if cid in declared:
+                problems.append(f"intent clause `{cid}` is declared more than once")
+            declared.add(cid)
+    covered: set[str] = set()
+    for feature in features:
+        fid = str(feature.get("id"))
+        derives = _derives_from(feature) or []
+        if not derives and feature.get("kind") not in ROOT_FEATURE_KINDS:
+            problems.append(f"feature `{fid}` is orphaned: no `derives_from` intent")
+        for intent_id in derives:
+            if intent_id in declared:
+                covered.add(intent_id)
+            else:
+                problems.append(
+                    f"feature `{fid}` derives from undeclared intent `{intent_id}`"
+                )
+    for intent_id in sorted(declared - covered):
+        problems.append(f"intent clause `{intent_id}` is not derived by any feature")
+    return problems
+
+
 def check_registry(root: Path, report: Report) -> None:
     registry_path = root / "docs" / "feature-map" / "registry.json"
     rel_registry = "docs/feature-map/registry.json"
@@ -713,6 +801,8 @@ def check_registry(root: Path, report: Report) -> None:
                             f"provenance.{key} path does not exist on disk: {entry}",
                         )
 
+    for problem in registry_intent_problems(data):
+        report.fail(rel_registry, 1, problem)
     check_wild_files(root, data, report, tracked)
 
 
