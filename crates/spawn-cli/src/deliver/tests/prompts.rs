@@ -66,3 +66,66 @@ fn an_ephemeral_prompt_has_no_charter() {
     one.charter = None;
     assert!(task_prompt(&one).contains("started for one task"));
 }
+
+/// The five static prompt sources — the texts a worker, a recovered worker,
+/// a remote agent and the frontier planner are given — carry no destructive
+/// shell command literal: one in a prompt invites the upstream safety
+/// classifier to stop the run before it commits anything (#679). Scanned
+/// at the source, so a literal added to a constant or a format string in
+/// any of them fails here.
+#[test]
+fn static_prompt_sources_carry_no_destructive_command_literal() {
+    let sources = [
+        ("deliver/prompts.rs", include_str!("../prompts.rs")),
+        (
+            "recover/prompts.rs",
+            include_str!("../../recover/prompts.rs"),
+        ),
+        (
+            "bridge/prompting.rs",
+            include_str!("../../../../spawn-core/src/bridge/prompting.rs"),
+        ),
+        (
+            "objectives/frontier.rs",
+            include_str!("../../objectives/frontier.rs"),
+        ),
+        ("agent_jobs.rs", include_str!("../../agent_jobs.rs")),
+    ];
+    for (name, source) in sources {
+        let lower = source.to_lowercase();
+        for literal in [
+            "rm -rf",
+            "git reset --hard",
+            "git push --force",
+            "git push -f",
+            "drop table",
+        ] {
+            assert!(
+                !lower.contains(literal),
+                "{name} holds the destructive command literal {literal:?}: a prompt must never \
+                 name one"
+            );
+        }
+        assert!(
+            !downloads_into_a_shell(&lower),
+            "{name} pipes a download into a shell: a prompt must never name one"
+        );
+    }
+}
+
+/// Whether `source` holds a `curl`/`wget` line whose pipe feeds a shell
+/// (`sh`, `bash`, `sudo sh`): the other destructive literal no prompt may
+/// name.
+fn downloads_into_a_shell(source: &str) -> bool {
+    source.lines().any(|line| {
+        let download = line
+            .split(|c: char| c.is_whitespace() || c == '|' || c == ';' || c == '&')
+            .any(|word| word == "curl" || word == "wget");
+        let shell = line
+            .rsplit('|')
+            .next()
+            .and_then(|tail| tail.split_whitespace().next())
+            .is_some_and(|word| matches!(word, "sh" | "bash" | "sudo" | "dash" | "zsh"));
+        download && shell
+    })
+}
