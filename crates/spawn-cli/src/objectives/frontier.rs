@@ -228,7 +228,7 @@ fn fire_alert(store: &PostgresStore, id: i64, tag: &str, why: &str) -> Result<bo
         0 => prefix,
         prior => format!("{prefix}:{}", prior + 1),
     };
-    let alert = json!({"type": "alert.fired", "kind": ALERT_KIND, "key": key,
+    let alert = json!({"type": "alert.fired", "kind": "frontier_planner_stuck", "key": key,
         "subject": format!("mission #{id}"), "text": format!("mission {id}: frontier planner: {why}")});
     match store.alert_record(&alert).map_err(text) {
         Ok(_) => Ok(true),
