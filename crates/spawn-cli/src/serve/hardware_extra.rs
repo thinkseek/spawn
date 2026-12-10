@@ -79,6 +79,9 @@ fn sanitize_traffic(mut t: NodeTraffic) -> Option<NodeTraffic> {
         return None;
     }
     t.cap_bytes = t.cap_bytes.filter(|c| *c > 0);
+    if t.cap_bytes.is_none() {
+        t.cap_kind = None;
+    }
     t.est_usd = t.est_usd.filter(|u| u.is_finite() && *u >= 0.0);
     t.tier = t
         .tier
@@ -384,7 +387,12 @@ mod tests {
             (kept.cap_bytes, kept.est_usd, kept.tier),
             (None, None, None)
         );
-        assert_eq!(kept.cap_kind, Some(TrafficCapKind::Free));
+        assert_eq!(kept.cap_kind, None);
+        let capped = t(json!({"month": "2026-12", "tx_bytes": 1, "cap_bytes": 100,
+                              "cap_kind": "free"}))
+        .unwrap();
+        assert_eq!(capped.cap_bytes, Some(100));
+        assert_eq!(capped.cap_kind, Some(TrafficCapKind::Free));
         let long = t(json!({"month": "2026-12", "tx_bytes": 1, "tier": "t".repeat(40)})).unwrap();
         assert_eq!(long.tier.unwrap().len(), 32);
         assert!(
