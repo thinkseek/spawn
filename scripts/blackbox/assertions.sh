@@ -205,6 +205,12 @@ supervisor_turn_dump() { # <what the scenario waited for>
 # and a turn does not end mid-paste (objective 078's engine did the same);
 # the rest of the line joins it. A part held 10 s with no end of line is
 # returned as the line, so a line that never ends cannot stall the engine.
+#
+# The end of input is no line either, once: a turn the engine still owes
+# runs on it. At the next call nothing more can come, and the engine ends
+# there. It used to ask again and again, with nothing to wait on: on
+# 2026-12-10 eight engines whose run had gone (their writer closed, their
+# parent gone) each held a core of the host for 23 hours.
 bb_engine() {
     IFS= read -r bb_engine_first || fail "bb_engine: no engine on standard input"
     case $bb_engine_first in
@@ -215,15 +221,20 @@ bb_engine() {
     cat <<'READ'
 # bb_read_line VAR: scripts/blackbox/assertions.sh's (bb_engine).
 bb_rl_held=
+bb_rl_ended=
 bb_read_line() {
+  [ -z "$bb_rl_ended" ] || exit 0
   local bb_rl_part bb_rl_status bb_rl_waits=0
   while :; do
     bb_rl_part='' bb_rl_status=0
     IFS= read -r -t 1 bb_rl_part || bb_rl_status=$?
     bb_rl_held=$bb_rl_held$bb_rl_part
-    if [ "$bb_rl_status" != 0 ]; then
+    if [ "$bb_rl_status" != 0 ] && { [ "$bb_rl_status" -le 128 ] || [ -z "$bb_rl_held" ]; }; then
       # Quiet (or the end of input) with no part held: no line.
-      [ "$bb_rl_status" -gt 128 ] && [ -n "$bb_rl_held" ] || return "$bb_rl_status"
+      [ "$bb_rl_status" != 1 ] || bb_rl_ended=1
+      return "$bb_rl_status"
+    fi
+    if [ "$bb_rl_status" != 0 ]; then
       bb_rl_waits=$((bb_rl_waits + 1))
       [ "$bb_rl_waits" -ge 10 ] || continue
     fi
