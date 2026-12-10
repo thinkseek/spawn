@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Code-health watch (#380) and script risk observability (#386) checker."""
+"""Code-health watch (#380), script risk observability (#386) and Rust suppression ratchet checker."""
 import argparse, ast, json, os, re, subprocess, sys
 from pathlib import Path
 
@@ -8,6 +8,11 @@ WATCH_EXT = (".rs", ".sql", ".sh", ".py", ".ts", ".tsx")
 HEREDOC_RE = re.compile(r"(?<!<)<<(-?)\s*\\?([\"']?)([A-Za-z_][A-Za-z0-9_-]*)\2(?=\s|$|[;&|)])")
 STRICT_RE = re.compile(r"(?:^|[;&|(\s])set\s+(?:-[a-zA-Z]*[eu][a-zA-Z]*|-o\s+(?:errexit|nounset))\b")
 TRAP_RE = re.compile(r"(?:^|[;&|(\s])trap\s+")
+# Rust lexer tokens to blank out: line/block comments, raw/byte/plain strings and char literals.
+RUST_TOK = re.compile(r'//[^\n]*|/\*|(?<!\w)b?r(#*)"|(?<!\w)b?"(?:\\.|[^"\\])*"|(?<!\w)b?\'(?:\\.|[^\\\'\n])\'', re.S)
+RUST_ATTR = re.compile(r"#!?\[\s*(?:allow|expect)\s*\(([^\]]*)\)\s*\]")
+RUST_SIGNALS = {"dead_or_unused": ("dead_code", "unused"), "too_many_lines": ("too_many_lines",), "too_many_arguments": ("too_many_arguments",)}
+STALE_SHRINK = 200
 SHELL_RULES = (
     ("shell-rm-rf-unsafe", re.compile(r"\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-r\s+-f|-f\s+-r)\b")),
     ("shell-eval", re.compile(r"(?:^|[;&|(\s])eval\s+")),
@@ -32,11 +37,41 @@ def shell_lines(src: str) -> list[tuple[int, str, str]]:
     return out
 
 
+def rust_mask(src: str) -> str:
+    """Blank comments (nested /* */ too), strings and raw strings, keeping newlines."""
+    out, i = [], 0
+    while (m := RUST_TOK.search(src, i)):
+        out.append(src[i:m.start()])
+        if m.group(0) == "/*":
+            depth, end = 1, m.end()
+            while depth and end < len(src):
+                two = src[end:end + 2]
+                if two in ("/*", "*/"): depth, end = depth + (1 if two == "/*" else -1), end + 2
+                else: end += 1
+        elif m.group(1) is not None:
+            k = src.find('"' + m.group(1), m.end())
+            end = len(src) if k < 0 else k + 1 + len(m.group(1))
+        else: end = m.end()
+        out.append(re.sub(r"[^\n]", " ", src[m.start():end])); i = end
+    return "".join(out) + src[i:]
+
+
+def rust_suppressions(src: str) -> dict[str, int]:
+    """Count #[allow|expect(..)] / #![..] attributes per bloat signal outside comments and strings."""
+    counts = dict.fromkeys(RUST_SIGNALS, 0)
+    for m in RUST_ATTR.finditer(rust_mask(src)):
+        for sig, needles in RUST_SIGNALS.items(): counts[sig] += any(n in m.group(1) for n in needles)
+    return counts
+
+
 def analyze(root: Path) -> dict:
     """Run #380 large-file watch and #386 script risk checks under root."""
     cfg = json.loads((root / "scripts" / "code-health-watch.json").read_text(encoding="utf-8"))
     if not isinstance(cfg, dict): raise ValueError("config must be a JSON object")
     headroom, watch, libs, allow = cfg.get("headroom_lines", 1000), cfg.get("large_files", {}), cfg.get("shell_libs", []), cfg.get("allowlist", {})
+    caps = cfg.get("rust_ratchets", {})
+    if not isinstance(caps, dict) or any(k not in RUST_SIGNALS or type(v) is not int or v < 0 for k, v in caps.items()):
+        raise ValueError("invalid rust_ratchets in code-health-watch.json")
     if (type(headroom) is not int or headroom < 0 or not isinstance(watch, dict) or not isinstance(libs, list) or not isinstance(allow, dict)
             or any(not isinstance(k, str) or type(v) is not int or v < 0 for k, v in watch.items()) or any(not isinstance(x, str) for x in libs)
             or any(not isinstance(k, str) or not isinstance(v, list) or any(not isinstance(r, str) for r in v) for k, v in allow.items())):
@@ -44,6 +79,7 @@ def analyze(root: Path) -> dict:
     shell_libs = set(libs)
     tracked = [p for p in subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"]).decode("utf-8", "replace").split("\0") if p]
     tset, seen_watch, rows, blocking, fired, sh_active, ack, sh_n, py_n = set(tracked), set(), [], [], {}, {}, 0, 0, 0
+    rust = dict.fromkeys(RUST_SIGNALS, 0)
 
     def flag(p: str, ln: int, r: str, d: str, allow_ok: bool = True) -> None:
         nonlocal ack
@@ -61,7 +97,10 @@ def analyze(root: Path) -> dict:
                 base, limit = watch[p], watch[p] + headroom
                 rows.append({"path": p, "lines": n, "baseline": base, "delta": n - base, "remaining": limit - n})
                 if n > limit: flag(p, 0, "watch-max-exceeded", f"{n} > {limit}", False)
+                if base - n >= STALE_SHRINK: flag(p, 0, "watch-baseline-stale", f"{n} is {base - n} below baseline {base}; lower it", False)
             elif n >= 2000: flag(p, 0, "large-file-unwatched", f"{n} >= 2000", False)
+        if p.startswith("crates/") and p.endswith(".rs"):
+            for sig, c in rust_suppressions(fp.read_text("utf-8", "replace")).items(): rust[sig] += c
         if not p.startswith(("scripts/", "deploy/")): continue
         if p.endswith(".sh"):
             sh_n += 1
@@ -96,24 +135,44 @@ def analyze(root: Path) -> dict:
         for r in rs:
             if r not in fired.get(p, ()): flag(p, 0, "allowlist-stale", f"unused rule {r}", False)
     for p in sorted(shell_libs - tset): flag(p, 0, "config-stale", "missing shell_lib", False)
+    for sig, cap in sorted(caps.items()):
+        if rust[sig] > cap: flag("crates/", 0, "rust-ratchet-exceeded", f"{sig}: {rust[sig]} > cap {cap}", False)
     rows.sort(key=lambda r: (-r["lines"], r["path"]))
-    return {"ok": not blocking, "headroom_lines": headroom, "large_files_watched": len(watch), "large_files": rows, "scripts_scanned": {"sh": sh_n, "py": py_n}, "acknowledged": ack, "findings": blocking}
+    return {"ok": not blocking, "headroom_lines": headroom, "large_files_watched": len(watch), "large_files": rows, "scripts_scanned": {"sh": sh_n, "py": py_n}, "acknowledged": ack,
+            "rust_ratchets": {s: {"actual": rust[s], "cap": caps.get(s)} for s in RUST_SIGNALS}, "findings": blocking}
+
+
+def ratchet_down(root: Path, res: dict) -> int:
+    """Tighten large_files baselines and rust_ratchets caps in place to current actuals."""
+    path = root / "scripts" / "code-health-watch.json"
+    text, n = path.read_text(encoding="utf-8"), 0
+    lowered = [(r["path"], r["lines"]) for r in res["large_files"] if r["delta"] < 0]
+    lowered += [(s, v["actual"]) for s, v in res["rust_ratchets"].items() if v["cap"] is not None and v["actual"] < v["cap"]]
+    for key, val in lowered:
+        text, k = re.subn(rf'("{re.escape(key)}"\s*:\s*)\d+', rf"\g<1>{val}", text, count=1)
+        n += k
+    path.write_text(text, encoding="utf-8")
+    return n
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for code-health watch and script risk checks."""
     ap = argparse.ArgumentParser(description="Code-health watch and script risk checker")
-    for opt in ("--report", "--json", "--enforce"): ap.add_argument(opt, action="store_true")
+    for opt in ("--report", "--json", "--enforce", "--ratchet-down"): ap.add_argument(opt, action="store_true")
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = ap.parse_args(argv)
     try: res = analyze(args.root.resolve())
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"code-health config/git error: {exc}", file=sys.stderr); return 2
+    if args.ratchet_down:
+        print(f"code-health: ratcheted down {ratchet_down(args.root.resolve(), res)} baseline(s)/cap(s)", file=sys.stderr)
+        res = analyze(args.root.resolve())
     if args.json: print(json.dumps(res, indent=2))
     else:
         print(f"code-health: watched={res['large_files_watched']} headroom=+{res['headroom_lines']} sh={res['scripts_scanned']['sh']} py={res['scripts_scanned']['py']} ack={res['acknowledged']} blocking={len(res['findings'])}")
         for tag, items in (("top", res["large_files"][:5]), ("grow", [x for x in res["large_files"] if x["delta"] > 0][:5])):
             for r in items: print(f"  {tag:4s} {r['path']}: {r['lines']} ({r['delta']:+d}, rem {r['remaining']})")
+        print("  rust " + " ".join(f"{s}={v['actual']}/{v['cap']}" for s, v in res["rust_ratchets"].items()))
         for f in res["findings"]: print(f"  FAIL {f['path']}:{f['line']} [{f['rule']}] {f['detail']}")
     return 1 if (args.enforce and not res["ok"]) else 0
 

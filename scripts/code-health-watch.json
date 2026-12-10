@@ -98,6 +98,11 @@
     "scripts/rsi/test-gate.sh": 5819,
     "web/src/components/agents/AgentsConsoleView.tsx": 2080
   },
+  "rust_ratchets": {
+    "dead_or_unused": 22,
+    "too_many_lines": 315,
+    "too_many_arguments": 63
+  },
   "shell_libs": [
     "deploy/backup/lib.sh",
     "deploy/detach.sh",
