@@ -15,7 +15,9 @@
 #    about 10 s, with no quiet before it;
 # 5. the end of input is read's status 1;
 # 6. the engine's own variables (part, held, status) are untouched;
-# 7. bb_engine refuses an engine that is not bash, and no engine.
+# 7. bb_engine refuses an engine that is not bash, and no engine;
+# 8. an engine that keeps asking after the end of input ends at its next
+#    call, after the turn it owed: it does not spin on a closed input.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 PROG=test-engine-read
@@ -51,6 +53,7 @@ ENGINE
 chmod 700 "$scratch/engine"
 feed() { "$scratch/engine" >"$scratch/out"; }
 has() { grep -qxE "$1" "$scratch/out"; }
+not() { ! "$@"; }
 lines() { grep -c "$1" "$scratch/out" || true; }
 
 echo "== 1-3, 5, 6: a whole line, a cut line, quiet, the end of input"
@@ -85,6 +88,33 @@ status=$?
 set -e
 check "no engine: refused (status $status)" [ "$status" -ne 0 ]
 check "says there is no engine" grep -q "no engine on standard input" "$scratch/err"
+
+echo "== 8: the end of input ends an engine that asks again"
+# An engine like a scenario's: a line makes a turn, the quiet after it ends
+# the turn, and it never stops asking. Its writer gives one line and closes.
+sh -c '. "$1/assertions.sh"; bb_engine' sh "$here" >"$scratch/engine" <<'ENGINE'
+#!/usr/bin/env bash
+pending=0
+while :; do
+  if bb_read_line typed; then
+    echo "you: $typed"
+    pending=1
+  elif [ "$pending" = 1 ]; then
+    echo "turn"
+    pending=0
+  fi
+done
+echo "asked again"
+ENGINE
+chmod 700 "$scratch/engine"
+set +e
+printf 'one\n' | "$scratch/engine" >"$scratch/out"
+status=$?
+set -e
+sed 's/^/  | /' "$scratch/out"
+check "8. the turn it owed ran" has 'turn'
+check "8. it ended without asking again" not has 'asked again'
+check "8. it ended cleanly (status $status)" [ "$status" = 0 ]
 
 if [ "$failures" -gt 0 ]; then
   echo "$PROG: $failures check(s) failed"
