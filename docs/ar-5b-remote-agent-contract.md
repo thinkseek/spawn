@@ -15,7 +15,7 @@ and self-healing drain/brief/recovery fixes (`#559`) have landed on `main`.
 | --- | --- | --- |
 | Control plane (Vultr 1C/1G, `spawn-loop`, `spawn serve`, gateway) | ledger, PostgreSQL, grants, judging, UI | `cargo`, gates, agent sessions |
 | `spawn-node v1`, Linux + namespace sandbox (N252 first) | gates, **unattended** agent sessions | database access or DB credentials (it is DB-blind) |
-| `spawn-node v1` without the sandbox (Mac24) | **attended** agent sessions only (an operator watches) | unattended agents, gates |
+| `spawn-node v1` without the sandbox (Mac24) | **attended** agent sessions only (an operator watches); and, once built, the node's own self-heal agent (§1.1) | other unattended agents, gates |
 
 The capability gate is `spawn_core::node_proto::agent::eligible(spec,
 engine, attendance)`; the ledger's `spawn_node_place` makes the same choice
@@ -41,6 +41,34 @@ one answer). It reads only the spec the node posts:
 
 Inside the jail `/` is read-only; the session writes only its own tmpfs
 (L0), `<job>/out` and its engine's home (both on a data disk, L1).
+
+### 1.1 A node's self-heal agent runs on the host (owner decision 2026-12-10; not built)
+
+The sandbox is for an agent that does a mission's work. A node's own
+self-heal agent has the host for its subject: its work is to find what
+overloads the node and to stop what is runaway, and in the jail it can do
+neither. `--proc /proc --unshare-pid` gives a jailed engine a `/proc` of
+its own. On 2026-12-10 the loop host's `ops` resident, started on `agy`
+and so inside the engine view (fleet-architecture.md §3.9), saw 3
+processes where the host had 96, eight of them test engines that each
+held a core for 23 hours.
+
+**Decision (owner, 2026-12-10):** the self-heal agent is not started in
+the sandbox. It runs on the host. It is the one class of agent session
+allowed outside the jail unattended, and it keeps the `ops` charter's
+bounds: it stops only what is verified runaway, and it never reads
+credentials, deploys, deletes data or writes the database.
+
+**Not built.** Nothing starts such a session today. `eligible` and
+`spawn_node_place` still refuse every unattended run on a node without
+`sandbox:namespace`, and the loop host's `ops` resident still starts on
+`agy`, in the view. Until it is built an overload is seen and reported
+(`load_high`, `scripts/ops-patrol.sh`) and not ended by an agent. A plan,
+not a contract: the node starts the session outside the jail when its
+operator labels it for self-heal (a node without the label starts none);
+the ledger's eligibility admits that one run without
+`Isolation::Namespace`; the node's load, on its heartbeats, wakes that
+node's agent.
 
 ## 2. `RemoteRequired`: no local fallback on a thin control plane
 
