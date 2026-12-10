@@ -1142,12 +1142,12 @@ fn the_system_friction_book_splits_from_the_agents_book() {
     );
     // Two of the three judged tasks met friction; the unjudged cancel is in
     // no denominator.
-    assert_eq!(store.grading_judged_tasks().expect("judged"), 3);
+    assert_eq!(store.grading_judged_tasks(0).expect("judged"), 3);
     let summary = spawn_core::grading::FrictionSummary::from_incidents(
         frictions
             .iter()
             .map(|row| (row.task_id, row.incident, row.judged)),
-        store.grading_judged_tasks().expect("judged"),
+        store.grading_judged_tasks(0).expect("judged"),
         spawn_core::grading::FRICTION_TOP_N,
     );
     assert_eq!(summary.tax_milli(), Some(667));
@@ -1162,6 +1162,127 @@ fn the_system_friction_book_splits_from_the_agents_book() {
             .grading_frictions(later + 1)
             .expect("the late book")
             .is_empty()
+    );
+}
+
+/// Objective 680's denominator is the window's judgeable work, not its
+/// friction: an in-flight task that already carries a quality rejection and
+/// the friction's mark is in no denominator, so it can never push the tax's
+/// numerator above it.
+#[test]
+fn an_in_flight_task_never_counts_as_judged_however_much_friction_it_meets() {
+    let (store, schema) = store("grading_friction_in_flight");
+    let mission = store
+        .mission_add("In flight", &json!([]), "human")
+        .expect("add");
+    register(&store, "small", "cheap", 0);
+    register(&store, "mid", "default", 1);
+    onboard(&store, "small", "unexamined", "l1");
+    onboard(&store, "mid", "unexamined", "l2");
+    let mut client = admin(&schema);
+    // A quality rejection keeps the task in flight (`revise`) with one
+    // rejection on its row, and a host fault then meets it: the friction is
+    // real, but the work was never judged.
+    let task = reported(
+        &store,
+        mission,
+        "in flight",
+        "cheap",
+        TaskDifficulty::L1,
+        "small",
+        1,
+    );
+    store
+        .task_reject_rerouted(task, "again", None, "mid", 1, TaskDifficulty::L2)
+        .expect("reject and reroute");
+    client
+        .execute(
+            "select spawn_control_record($1)",
+            &[
+                &json!({"type": "task.gated", "id": task, "verdict": "host_fault",
+                      "gate_ms": 15_000, "revision": 1}),
+            ],
+        )
+        .expect("a control record");
+
+    let frictions = store.grading_frictions(0).expect("the friction book");
+    let row = frictions
+        .iter()
+        .find(|row| row.task_id == task)
+        .expect("the friction");
+    assert_eq!(row.incident.bucket.as_str(), "controller_host_fault");
+    assert!(!row.judged, "an in-flight task is never judged");
+    let judged = store.grading_judged_tasks(0).expect("judged");
+    assert_eq!(judged, 0, "an in-flight task is in no denominator");
+    let summary = spawn_core::grading::FrictionSummary::from_incidents(
+        frictions
+            .iter()
+            .map(|row| (row.task_id, row.incident, row.judged)),
+        judged,
+        spawn_core::grading::FRICTION_TOP_N,
+    );
+    assert_eq!(summary.judged_affected_tasks, 0);
+    assert!(
+        summary.judged_affected_tasks <= summary.judged_tasks,
+        "no friction may count against a task the denominator omits"
+    );
+    assert_eq!(summary.tax_milli(), None);
+}
+
+/// The window's denominator holds only tasks created in it: a judged task
+/// from before the window is neither counted nor marked `judged`, so its
+/// friction cannot dilute the window's tax.
+#[test]
+fn a_pre_window_judged_task_is_outside_the_windows_denominator() {
+    let (store, schema) = store("grading_friction_window");
+    let mission = store
+        .mission_add("Window", &json!([]), "human")
+        .expect("add");
+    register(&store, "small", "cheap", 0);
+    onboard(&store, "small", "unexamined", "l1");
+    let mut client = admin(&schema);
+    let before = reported(
+        &store,
+        mission,
+        "before the window",
+        "cheap",
+        TaskDifficulty::L1,
+        "small",
+        1,
+    );
+    client
+        .execute(
+            "select spawn_control_record($1)",
+            &[
+                &json!({"type": "task.gated", "id": before, "verdict": "host_fault",
+                      "gate_ms": 20_000, "revision": 0}),
+            ],
+        )
+        .expect("a control record");
+    store.task_review(before, true, "", None).expect("accepted");
+    client
+        .execute(
+            "update mission_tasks set created_at_ms = 1000 where id = $1",
+            &[&before],
+        )
+        .expect("an old task");
+
+    // Inside its window it is a judged task; the window that starts after
+    // its creation holds none of it, and its friction stops counting too.
+    assert_eq!(store.grading_judged_tasks(1000).expect("judged"), 1);
+    assert_eq!(
+        store.grading_judged_tasks(1001).expect("judged"),
+        0,
+        "a task created before the window is outside its denominator"
+    );
+    let frictions = store.grading_frictions(1001).expect("the friction book");
+    let row = frictions
+        .iter()
+        .find(|row| row.task_id == before)
+        .expect("the friction");
+    assert!(
+        !row.judged,
+        "a pre-window task is not judged in this window"
     );
 }
 

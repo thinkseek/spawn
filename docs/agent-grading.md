@@ -225,7 +225,8 @@ phase 1 only a review did.
   `first_preset_id` is set once by `task.assigned` and never moved by a
   reroute; `quality_rejections` moves on a review's `revise` and a gate's
   `rejected` only (never a `task.reviewed` with `quality: false`, a remote
-  handoff refused for its draft alone). A re-issue or reassign carries the difficulty, both
+  handoff refused before the work was judged — for its draft alone or by a
+  safety classifier). A re-issue or reassign carries the difficulty, both
   presets and the rejections to the new task.
 - `spawn_task_assign` takes two more parameters, both defaulted
   (`p_difficulty integer default 2`, `p_preset text default null`), so
@@ -448,16 +449,24 @@ deterministically from the record by `spawn_core::grading`:
 | `task.reviewed` `accepted: false`, `quality` absent or `true` | agent's | — (a quality rejection) |
 | `task.gated` `host_fault`, `no_room`, `aborted` | system's | `controller_host_fault` |
 | `task.gated` `conflict`, `incompatible` | system's | `lease_or_patch_cap` |
-| `task.reviewed` `quality: false` (a handoff refused for its draft alone) | system's | `handoff_schema_reject` |
+| `task.reviewed` `quality: false`, `refusal_kind: "draft_only"` or absent (a handoff refused for its draft alone) | system's | `handoff_schema_reject` |
+| `task.reviewed` `quality: false`, `refusal_kind: "classifier_trip"` (a safety classifier stopped the prompt) | system's | `prompt_safety_trip` |
 | `task.gated` `accepted`, `stale` | neither | — |
 
-`data_affinity_miss`, `prompt_safety_trip` and `infra_retry_jitter` are the
-remaining closed buckets; `data_affinity_miss` is kept for history (issue #678
-closed the miss itself). The object carries `tax` (the share of judged tasks
-that met at least one friction, in thousandths, null with no judged task),
-`incidents`, `affected_tasks`, `judged_affected_tasks`, `wasted_secs` and
-`top` (at most `FRICTION_TOP_N` buckets, most incidents first). `GET
-/api/scorecard` carries the same shape per scope, beside its nine dimensions.
+`data_affinity_miss` and `infra_retry_jitter` are the remaining closed
+buckets; `data_affinity_miss` is kept for history (issue #678 closed the
+miss itself). The object carries `tax` (the share of judged tasks that met at
+least one friction, in thousandths, null with no judged task), `incidents`,
+`affected_tasks`, `judged_affected_tasks`, `wasted_secs` and `top` (at most
+`FRICTION_TOP_N` buckets, most incidents first). `GET /api/scorecard`
+carries the same shape per scope, beside its nine dimensions.
+
+The denominator and every incident's `judged` flag are one predicate over the
+same window (`since_ms`, the catalog's earliest calibration window start): a
+task created at or after it and closed `landed`/`accepted`, or `cancelled`
+after at least one quality rejection. An in-flight task is never judged —
+whatever frictions it met — and a task created before the window is outside
+it, so `0 <= judged_affected_tasks <= judged_tasks` holds for every read.
 
 ### PV5 28-day calibration window observability
 

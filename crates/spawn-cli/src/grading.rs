@@ -283,7 +283,7 @@ pub(crate) fn system_friction(
         .grading_frictions(since)
         .map_err(|error| error.to_string())?;
     let judged = store
-        .grading_judged_tasks()
+        .grading_judged_tasks(since)
         .map_err(|error| error.to_string())?;
     Ok(FrictionSummary::from_incidents(
         frictions

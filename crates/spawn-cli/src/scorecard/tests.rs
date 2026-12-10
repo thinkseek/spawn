@@ -94,11 +94,22 @@ impl Story {
     }
 
     /// A review that refused the work for its handoff draft alone
-    /// (`quality: false`): the system's book, not the agent's.
+    /// (`quality: false`, no `refusal_kind` named): the system's book, not
+    /// the agent's.
     fn reviewed_handoff(&mut self, when: i64, id: i64) -> &mut Self {
         self.rec(
             when,
             json!({"type": "task.reviewed", "id": id, "accepted": false, "quality": false}),
+        )
+    }
+
+    /// A review that named its refusal's kind with `quality: false`: the
+    /// system's book, the bucket the kind picks.
+    fn reviewed_refusal(&mut self, when: i64, id: i64, refusal_kind: &str) -> &mut Self {
+        self.rec(
+            when,
+            json!({"type": "task.reviewed", "id": id, "accepted": false, "quality": false,
+                   "refusal_kind": refusal_kind}),
         )
     }
 
@@ -338,6 +349,66 @@ fn system_friction_then_a_landing_keeps_the_first_pass_and_the_friction() {
     assert_eq!(
         card["reliability"]["by_kind"]["gate_infrastructure"],
         json!(1)
+    );
+}
+
+#[test]
+fn a_refusals_kind_picks_the_systems_bucket() {
+    let mut story = Story::default();
+    story.mission(1, true);
+    // (a) A safety classifier stopped the prompt: the safety book.
+    story
+        .assign(at(0), 1, 1, None, "spawn_supervisor")
+        .reviewed_refusal(at(1), 1, "classifier_trip")
+        .task(1, "task.landed", at(2));
+    // (b) A draft-only refusal: the handoff schema's book.
+    story
+        .assign(at(0), 2, 1, None, "spawn_supervisor")
+        .reviewed_refusal(at(1), 2, "draft_only")
+        .task(2, "task.landed", at(2));
+    // (c) A record that names no kind: never guessed at, the draft's book.
+    story
+        .assign(at(0), 3, 1, None, "spawn_supervisor")
+        .reviewed_handoff(at(1), 3)
+        .task(3, "task.landed", at(2));
+    let history = story.history();
+    assert_eq!(
+        ledger_of(&history),
+        vec![
+            (
+                1,
+                "first_pass".to_string(),
+                vec!["prompt_safety_trip".to_string()]
+            ),
+            (
+                2,
+                "first_pass".to_string(),
+                vec!["handoff_schema_reject".to_string()]
+            ),
+            (
+                3,
+                "first_pass".to_string(),
+                vec!["handoff_schema_reject".to_string()]
+            ),
+        ]
+    );
+    let friction = system_friction(&counts(&history, Scope::Fleet, window_hours(0, 24)));
+    assert_eq!(friction["judged_tasks"], json!(3));
+    assert_eq!(friction["judged_affected_tasks"], json!(3));
+    let top: Vec<(&str, i64)> = friction["top"]
+        .as_array()
+        .expect("top")
+        .iter()
+        .map(|total| {
+            (
+                total["bucket"].as_str().expect("a bucket"),
+                total["incidents"].as_i64().expect("a count"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        top,
+        vec![("handoff_schema_reject", 2), ("prompt_safety_trip", 1)]
     );
 }
 

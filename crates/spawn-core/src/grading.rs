@@ -820,8 +820,8 @@ pub fn evaluate_onboarding(results: &[ExamCaseResult]) -> OnboardingVerdict {
 #[serde(tag = "bucket", rename_all = "snake_case")]
 pub enum FrictionBucket {
     /// A remote handoff refused for its draft alone (a `task.reviewed`
-    /// send-back with `quality: false`), or a prompt refused before it
-    /// reached the agent.
+    /// send-back with `quality: false` and no `refusal_kind: "classifier_trip"`),
+    /// or one whose `refusal_kind` the record does not name.
     HandoffSchemaReject {},
     /// A queued remote job no node could admit for the data it names (a
     /// `missing_label` blocker). Issue #678 closed the miss; the bucket
@@ -830,7 +830,9 @@ pub enum FrictionBucket {
     /// The landing lease or the patch cap, not the work: a gate's
     /// `conflict` or `incompatible` against a base another patch holds.
     LeaseOrPatchCap {},
-    /// A prompt a safety check refused before it reached the agent.
+    /// A prompt a safety classifier stopped before it reached the agent (a
+    /// `task.reviewed` send-back with `quality: false` and
+    /// `refusal_kind: "classifier_trip"`).
     PromptSafetyTrip {},
     /// The controller's own host: a gate's `host_fault`, `no_room` or
     /// `aborted`, which never judged the work.
@@ -906,15 +908,26 @@ impl AttemptFailureKind {
     }
 
     /// What a `task.reviewed` send-back attributes. `quality: false` says
-    /// the record itself refused the work for its handoff draft alone, so
-    /// the system's book takes it; a judged send-back (absent, which every
-    /// other record is, or `true`) is the work's. An acceptance attributes
-    /// nothing.
-    pub fn of_review(accepted: bool, quality: Option<bool>) -> Option<Self> {
+    /// the record itself refused the work before judging it, so the
+    /// system's book takes it: `refusal_kind: "classifier_trip"` names a
+    /// safety classifier's trip ([`FrictionBucket::PromptSafetyTrip`]), and
+    /// `"draft_only"` or an absent kind names the handoff draft alone
+    /// ([`FrictionBucket::HandoffSchemaReject`]). A judged send-back
+    /// (absent, which every other record is, or `true`) is the work's. An
+    /// acceptance attributes nothing.
+    pub fn of_review(
+        accepted: bool,
+        quality: Option<bool>,
+        refusal_kind: Option<&str>,
+    ) -> Option<Self> {
         match (accepted, quality) {
             (true, _) => None,
             (false, Some(false)) => Some(Self::SystemFriction {
-                bucket: FrictionBucket::HandoffSchemaReject {},
+                bucket: if refusal_kind == Some("classifier_trip") {
+                    FrictionBucket::PromptSafetyTrip {}
+                } else {
+                    FrictionBucket::HandoffSchemaReject {}
+                },
             }),
             (false, _) => Some(Self::AgentQuality {}),
         }
@@ -2328,11 +2341,11 @@ mod tests {
             Some(AttemptFailureKind::AgentQuality {})
         );
         assert_eq!(
-            AttemptFailureKind::of_review(false, None),
+            AttemptFailureKind::of_review(false, None, None),
             Some(AttemptFailureKind::AgentQuality {})
         );
         assert_eq!(
-            AttemptFailureKind::of_review(false, Some(true)),
+            AttemptFailureKind::of_review(false, Some(true), None),
             Some(AttemptFailureKind::AgentQuality {})
         );
         // The system's: the host's own faults, the lease or patch cap, the
@@ -2357,14 +2370,29 @@ mod tests {
             );
         }
         assert_eq!(
-            AttemptFailureKind::of_review(false, Some(false)),
+            AttemptFailureKind::of_review(false, Some(false), Some("draft_only")),
             Some(AttemptFailureKind::SystemFriction {
                 bucket: FrictionBucket::HandoffSchemaReject {}
             })
         );
+        assert_eq!(
+            AttemptFailureKind::of_review(false, Some(false), None),
+            Some(AttemptFailureKind::SystemFriction {
+                bucket: FrictionBucket::HandoffSchemaReject {}
+            })
+        );
+        assert_eq!(
+            AttemptFailureKind::of_review(false, Some(false), Some("classifier_trip")),
+            Some(AttemptFailureKind::SystemFriction {
+                bucket: FrictionBucket::PromptSafetyTrip {}
+            })
+        );
         // Neither: an acceptance judged nothing, main moving under a run is
         // no one's, and an unknown name is never guessed at.
-        assert_eq!(AttemptFailureKind::of_review(true, Some(false)), None);
+        assert_eq!(
+            AttemptFailureKind::of_review(true, Some(false), Some("classifier_trip")),
+            None
+        );
         assert_eq!(
             AttemptFailureKind::of_gate_verdict(GateVerdict::Accepted),
             None

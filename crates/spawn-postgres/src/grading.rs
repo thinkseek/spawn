@@ -104,17 +104,24 @@ select k.id, (k.state in ('landed', 'accepted') and k.quality_rejections = 0) as
  limit $4";
 
 /// The system friction the record holds (`FRICTIONS`): every recorded
-/// `task.gated` verdict and every review that refused a handoff for its
-/// draft alone. Which of them is a friction, and of what bucket, is
-/// [`AttemptFailureKind`]'s rule, not this read's.
+/// `task.gated` verdict and every review that refused a handoff before
+/// judging the work (`quality: false`, its `refusal_kind` naming the draft
+/// alone or a safety classifier's trip). Which of them is a friction, and of
+/// what bucket, is [`AttemptFailureKind`]'s rule, not this read's. Each
+/// row's `judged` is [`JUDGED_TASKS`]'s own predicate over the same `$1`
+/// window, so an unjudged task can never count toward the tax.
 const FRICTIONS: &str = r"
 select (x.r ->> 'id')::bigint as task,
        x.r ->> 'type' as source,
        x.r ->> 'verdict' as verdict,
        (x.r ->> 'quality')::boolean as quality,
+       x.r ->> 'refusal_kind' as refusal_kind,
        case when jsonb_typeof(x.r -> 'gate_ms') = 'number'
             then (x.r ->> 'gate_ms')::bigint else 0 end as wasted_ms,
-       coalesce(k.state in ('landed', 'accepted') or k.quality_rejections > 0, false) as judged
+       coalesce(k.created_at_ms >= $1
+                and (k.state in ('landed', 'accepted')
+                     or (k.state = 'cancelled' and k.quality_rejections > 0)),
+                false) as judged
   from spawn_events e
  cross join lateral (select e.kind -> 'detail' -> 'record' as r offset 0) x
   left join mission_tasks k
@@ -127,16 +134,18 @@ select (x.r ->> 'id')::bigint as task,
    and (x.r ->> 'type' = 'task.gated' or x.r -> 'quality' = 'false'::jsonb)
  order by e.session_seq";
 
-/// How many tasks the record judged: closed landed or accepted, or
-/// cancelled after at least one quality rejection. The system-friction tax
-/// is measured against this set, so an infrastructure-only cancellation
-/// never dilutes it (`OUTCOMES` reads a preset's window by the same rule,
-/// plus its preset and difficulty).
+/// How many tasks the record judged at or after `$1`: closed landed or
+/// accepted, or cancelled after at least one quality rejection, created in
+/// the window. The system-friction tax is measured against this set, so an
+/// infrastructure-only cancellation never dilutes it, and the denominator is
+/// the same window [`FRICTIONS`] marks `judged` by (`OUTCOMES` reads a
+/// preset's window by the same rule, plus its preset and difficulty).
 const JUDGED_TASKS: &str = "
 select count(*)::bigint
   from mission_tasks
- where state in ('landed', 'accepted')
-    or (state = 'cancelled' and quality_rejections > 0)";
+ where created_at_ms >= $1
+   and (state in ('landed', 'accepted')
+        or (state = 'cancelled' and quality_rejections > 0))";
 
 /// One task's system friction, as [`FRICTIONS`] gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,12 +295,14 @@ impl PostgresStore {
                 let source: String = row.get("source");
                 let verdict: Option<String> = row.get("verdict");
                 let quality: Option<bool> = row.get("quality");
+                let refusal_kind: Option<String> = row.get("refusal_kind");
                 let failure = match source.as_str() {
                     "task.gated" => verdict
                         .as_deref()
                         .and_then(AttemptFailureKind::of_gate_verdict_name),
-                    "task.reviewed" => quality
-                        .and_then(|quality| AttemptFailureKind::of_review(false, Some(quality))),
+                    "task.reviewed" => quality.and_then(|quality| {
+                        AttemptFailureKind::of_review(false, Some(quality), refusal_kind.as_deref())
+                    }),
                     _ => None,
                 };
                 match failure {
@@ -314,12 +325,13 @@ impl PostgresStore {
             .collect())
     }
 
-    /// How many tasks the record judged over the whole log (`JUDGED_TASKS`):
-    /// closed landed or accepted, or cancelled after a quality rejection.
-    /// The system-friction tax's denominator, exactly calibration's own
-    /// notion of a judged task.
-    pub fn grading_judged_tasks(&self) -> Result<u64, StoreError> {
-        let judged: i64 = self.query_one(JUDGED_TASKS, &[])?.get(0);
+    /// How many tasks the record judged at or after `since_ms`
+    /// (`JUDGED_TASKS`): closed landed or accepted, or cancelled after a
+    /// quality rejection, created in that window. The system-friction tax's
+    /// denominator, the same window [`Self::grading_frictions`] marks
+    /// `judged` by, so no friction can count against a task this set omits.
+    pub fn grading_judged_tasks(&self, since_ms: i64) -> Result<u64, StoreError> {
+        let judged: i64 = self.query_one(JUDGED_TASKS, &[&since_ms])?.get(0);
         Ok(u64::try_from(judged).unwrap_or(u64::MAX))
     }
 

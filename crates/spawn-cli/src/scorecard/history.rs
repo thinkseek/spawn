@@ -205,9 +205,13 @@ pub(crate) struct Record {
     #[serde(default)]
     pub(crate) accepted: Value,
     /// A review's own `quality`: `false` only for a remote handoff refused
-    /// for its draft alone (`task.reviewed`).
+    /// before the work was judged (`task.reviewed`).
     #[serde(default)]
     pub(crate) quality: Value,
+    /// That review's `refusal_kind`: `"draft_only"` or `"classifier_trip"`,
+    /// or absent when the record names none.
+    #[serde(default)]
+    pub(crate) refusal_kind: Value,
     /// A deploy's `ok` (`deploy.finished`).
     #[serde(default)]
     pub(crate) ok: Value,
@@ -573,7 +577,11 @@ impl Fold {
             Some(false) => {
                 let mission = self.task_mission(Some(task));
                 self.mark(record.at, mission, Kind::Reviewed);
-                let failure = AttemptFailureKind::of_review(false, boolean(&record.quality));
+                let failure = AttemptFailureKind::of_review(
+                    false,
+                    boolean(&record.quality),
+                    text(&record.refusal_kind),
+                );
                 if let Some(task) = self.history.tasks.get_mut(&task) {
                     task.sent_back = true;
                     match failure {

@@ -84,8 +84,10 @@ select jsonb_build_object(
              'verdict', x.r -> 'verdict',
              'accepted', x.r -> 'accepted',
              -- A send-back's own quality flag: false only for a remote
-             -- handoff refused for its draft alone (objective 680).
+             -- handoff refused before the work was judged (objective 680),
+             -- and `refusal_kind` says why (`draft_only`, `classifier_trip`).
              'quality', x.r -> 'quality',
+             'refusal_kind', x.r -> 'refusal_kind',
              'ok', x.r -> 'ok',
              'by', x.r -> 'by',
              'gate', coalesce(x.r -> 'gate', x.r -> 'row' -> 'gate'),
