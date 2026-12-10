@@ -101,7 +101,9 @@
   "rust_ratchets": {
     "dead_or_unused": 16,
     "too_many_lines": 315,
-    "too_many_arguments": 63
+    "too_many_arguments": 63,
+    "tagged_unit_variant": 53,
+    "bool_cartesian_struct": 41
   },
   "shell_libs": [
     "deploy/backup/lib.sh",
