@@ -299,37 +299,6 @@ export function normalizeOverview(value: unknown): Overview {
   };
 }
 
-function alertState(value: unknown): Alert["state"] {
-  const key = typeof value === "string" ? value.toLowerCase() : "";
-  if (key === "open" || key === "notice" || key === "cleared") return key;
-  return "open";
-}
-
-export function normalizeAlerts(value: unknown): Alert[] {
-  return list(value).map((entry) => {
-    const alert = object(entry);
-    return {
-      key: text(alert.key),
-      kind: text(alert.kind, "alert"),
-      subject: text(alert.subject),
-      state: alertState(alert.state),
-      fired_event_id: number(alert.fired_event_id),
-      fired_at_ms: number(alert.fired_at_ms),
-      evidence: alert.evidence ?? null,
-      cleared_event_id: optionalNumber(alert.cleared_event_id),
-      cleared_at_ms: optionalNumber(alert.cleared_at_ms),
-      cleared_evidence: alert.cleared_evidence ?? null,
-      text: text(alert.text),
-      outcome: optionalText(alert.outcome),
-      superseded_by: optionalText(alert.superseded_by),
-      // Issue #484 item 4: carry the owner's verdict through the wire
-      // normalization so homeLegacy's `needsYou` (and the triage judgeable
-      // predicate) suppresses the judge gesture for already-judged alerts.
-      verdict: optionalText(alert.verdict),
-    };
-  });
-}
-
 /** A reassign's `{task, session_id}`, or null for anything else. */
 function taskLink(value: unknown): TaskLink | null {
   const link = object(value);

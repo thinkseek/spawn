@@ -141,6 +141,9 @@ jobs:
       - name: Run code-health checker fixture suite (#380/#386)
         run: bash scripts/test-check-code-health.sh
 
+      - name: Run Seed bloat-audit fixture suite
+        run: bash scripts/test-bloat-audit-seed.sh
+
       - name: ShellCheck error-level sweep over scripts/ and deploy/
         run: |
           set -euo pipefail
@@ -199,6 +202,9 @@ jobs:
 
       - name: Theme WCAG contrast audit
         run: node web/scripts/contrast.mjs
+
+      - name: Web dead-export and orphan-file check
+        run: node web/scripts/checkDeadExports.mjs --enforce
 
       - name: Production web build
         run: pnpm --dir web run build
