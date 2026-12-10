@@ -3890,6 +3890,7 @@
         "crates/spawn-cli/src/serve/feature_map/truth_target.rs",
         "crates/spawn-cli/src/serve/gzip.rs",
         "crates/spawn-cli/src/serve/hardware.rs",
+        "crates/spawn-cli/src/serve/hardware_extra.rs",
         "crates/spawn-cli/src/serve/home.rs",
         "crates/spawn-cli/src/serve/home/actions.rs",
         "crates/spawn-cli/src/serve/home/fleet.rs",

@@ -14,7 +14,10 @@ import {
   pctAxisScale,
   physicalDisks,
   telemetryCoverage,
+  trafficTone,
+  trafficUsedPct,
   usedOfTotalText,
+  type HardwareNodeTraffic,
   type HardwareSeriesPoint,
 } from "../src/hardware.ts";
 import { rolloutText } from "../src/nodes.ts";
@@ -377,4 +380,83 @@ test("pctAxisScale keeps 0..100 by default and expands in 50% steps above 100%",
   assert.deepEqual(pctAxisScale([mkPt(148, 3.1)], { cpu: false, mem: true }), {
     max: 100, ticks: [0, 25, 50, 75, 100], over100: false,
   });
+});
+
+test("normalizeHardware parses relay cards and their monthly traffic, rejecting bad traffic", () => {
+  const parsed = normalizeHardware({
+    nodes: [
+      {
+        name: "hk-relay",
+        kind: "relay",
+        schedulable: false,
+        traffic: {
+          month: " 2026-12 ",
+          tx_bytes: 5 * GIB,
+          rx_bytes: 2 * GIB,
+          cap_bytes: 10 * GIB,
+          cap_kind: "hard",
+          est_usd: 0.42,
+          tier: "premium",
+          tripped: false,
+        },
+      },
+      { name: "cp", kind: "control-plane", traffic: { month: "2026-12", tx_bytes: 7, cap_bytes: 0, cap_kind: "soft", est_usd: -1, rx_bytes: -3 } },
+      { name: "no-month", kind: "relay", traffic: { month: " ", tx_bytes: 1 } },
+      { name: "neg-tx", kind: "relay", traffic: { month: "2026-12", tx_bytes: -1 } },
+      { name: "junk", kind: "relay", traffic: "lots" },
+      { name: "old", kind: "node-v1" },
+    ],
+    series: [],
+  });
+  const byName = new Map(parsed.nodes.map((n) => [n.name, n]));
+  const relay = byName.get("hk-relay")!;
+  assert.equal(relay.kind, "relay");
+  assert.equal(relay.schedulable, false);
+  assert.deepEqual(relay.traffic, {
+    month: "2026-12",
+    tx_bytes: 5 * GIB,
+    rx_bytes: 2 * GIB,
+    cap_bytes: 10 * GIB,
+    cap_kind: "hard",
+    est_usd: 0.42,
+    tier: "premium",
+    tripped: false,
+  });
+  assert.deepEqual(byName.get("cp")!.traffic, {
+    month: "2026-12",
+    tx_bytes: 7,
+    rx_bytes: null,
+    cap_bytes: null,
+    cap_kind: null,
+    est_usd: null,
+    tier: null,
+    tripped: false,
+  });
+  for (const name of ["no-month", "neg-tx", "junk", "old"]) assert.equal(byName.get(name)!.traffic, null, name);
+  assert.equal(normalizeHardware({ nodes: [{ name: "x", kind: "bogus" }], series: [] }).nodes[0]!.kind, "node-v1");
+});
+
+test("trafficUsedPct and trafficTone: a hard cap warns at 80% and fails at 95%, a free tier only warns past it", () => {
+  const t = (over: Partial<HardwareNodeTraffic>): HardwareNodeTraffic => ({
+    month: "2026-12",
+    tx_bytes: 0,
+    rx_bytes: null,
+    cap_bytes: 100,
+    cap_kind: "hard",
+    est_usd: null,
+    tier: null,
+    tripped: false,
+    ...over,
+  });
+  assert.equal(trafficUsedPct(t({ tx_bytes: 25 })), 25);
+  assert.equal(trafficUsedPct(t({ cap_bytes: null })), null);
+  assert.equal(trafficTone(t({ tx_bytes: 79 })), "ok");
+  assert.equal(trafficTone(t({ tx_bytes: 80 })), "warn");
+  assert.equal(trafficTone(t({ tx_bytes: 95 })), "bad");
+  assert.equal(trafficTone(t({ cap_kind: "free", tx_bytes: 99 })), "ok");
+  assert.equal(trafficTone(t({ cap_kind: "free", tx_bytes: 150 })), "warn");
+  assert.equal(trafficTone(t({ cap_kind: null, tx_bytes: 150 })), "ok");
+  assert.equal(trafficTone(t({ cap_bytes: null })), "ok");
+  assert.equal(trafficTone(t({ cap_bytes: null, tripped: true })), "bad");
+  assert.equal(trafficTone(t({ cap_kind: "free", tx_bytes: 1, tripped: true })), "bad");
 });

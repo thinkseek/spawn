@@ -16,9 +16,12 @@ import {
   hardwareUrl,
   normalizeHardware,
   physicalDisks,
+  trafficTone,
+  trafficUsedPct,
   usedOfTotalText,
   type DiskSpace,
   type HardwareNode,
+  type HardwareNodeTraffic,
   type HardwareResponse,
   type HardwareWindow,
 } from "../../hardware";
@@ -78,13 +81,15 @@ function stateTone(state: string): { text: string; dot: string } {
   return { text: "text-muted-foreground", dot: "bg-idle-mark" };
 }
 
-/** A thin 0–100 % meter in a series colour; an optional tick marks the peak. */
-function Meter({ pct, tone, peak = null }: { pct: number | null; tone: "cpu" | "mem"; peak?: number | null }) {
+const METER_FILL = { cpu: "bg-hw-cpu", mem: "bg-hw-mem", ok: "bg-info", warn: "bg-wait-mark", bad: "bg-fail-mark" } as const;
+
+/** A thin 0–100 % meter in a series or status colour; an optional tick marks the peak. */
+function Meter({ pct, tone, peak = null }: { pct: number | null; tone: keyof typeof METER_FILL; peak?: number | null }) {
   const width = pct === null ? 0 : Math.max(0, Math.min(100, pct));
   return (
     <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-inset shadow-hairline" aria-hidden="true">
       <div
-        className={cx("h-full rounded-full transition-[width] duration-500", tone === "cpu" ? "bg-hw-cpu" : "bg-hw-mem")}
+        className={cx("h-full rounded-full transition-[width] duration-500", METER_FILL[tone])}
         style={{ width: `${width}%` }}
       />
       {peak !== null && (
@@ -250,6 +255,40 @@ function spaceText(space: DiskSpace, locale: Locale): ReactNode {
   return tr(locale, `${formatMemBytes(space.free_bytes)} 可用${of}`, `${formatMemBytes(space.free_bytes)} free${of}`);
 }
 
+/** This month's sent traffic against its cap, with received bytes, tier and cap kind. */
+function TrafficBlock({ t, locale }: { t: HardwareNodeTraffic; locale: Locale }) {
+  const pct = trafficUsedPct(t);
+  const notes: ReactNode[] = [];
+  if (t.rx_bytes !== null) notes.push(`↓ ${formatMemBytes(t.rx_bytes)}`);
+  if (t.tier) notes.push(t.tier);
+  if (t.tripped) notes.push(<span className="font-medium text-destructive">{tr(locale, "已熔断", "tripped")}</span>);
+  if (t.cap_kind === "hard") notes.push(tr(locale, "硬上限", "hard cap"));
+  if (t.cap_kind === "free") notes.push(tr(locale, "免费额度", "free tier"));
+  return (
+    <>
+      <div className="mt-1 flex min-w-0 items-baseline justify-between gap-2">
+        <span className="text-faint-foreground">{tr(locale, `月流量 (${t.month})`, `Traffic (${t.month})`)}</span>
+        <span className="tnum truncate text-muted-foreground">
+          {`↑ ${formatMemBytes(t.tx_bytes)}`}
+          {t.cap_bytes !== null && ` / ${formatMemBytes(t.cap_bytes)}`}
+          {t.est_usd !== null && (t.cap_kind === "hard" || t.est_usd > 0) && ` · $${t.est_usd.toFixed(2)}`}
+        </span>
+      </div>
+      {pct !== null && <Meter pct={pct} tone={trafficTone(t)} />}
+      {notes.length > 0 && (
+        <div className="flex min-w-0 flex-wrap gap-x-1.5 text-micro text-faint-foreground">
+          {notes.map((n, i) => (
+            <span key={i}>
+              {i > 0 && "· "}
+              {n}
+            </span>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
 function NodeCard({
   node,
   selected,
@@ -277,6 +316,8 @@ function NodeCard({
   const sha = shortBuildSha(node.build_sha);
   const power = powerText(node);
   const archOs = [node.arch, node.os].filter(Boolean).join(" · ");
+  // A relay runs no spawn-node: omit its empty node-only rows.
+  const relay = node.kind === "relay";
   return (
     <button
       type="button"
@@ -346,6 +387,7 @@ function NodeCard({
           </span>
         </div>
         <Meter pct={node.mem_used_pct} tone="mem" />
+        {node.traffic !== null && <TrafficBlock t={node.traffic} locale={locale} />}
       </div>
 
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border-t border-surface-border pt-3">
@@ -371,41 +413,47 @@ function NodeCard({
             </ul>
           )}
         </dd>
-        <SpecRow
-          label={tr(locale, "沙箱内存盘", "Sandbox tmpfs")}
-          title={tr(
-            locale,
-            "节点配置的 Tier-0 tmpfs 沙箱配额（用于 bwrap/命名空间工作区，非宿主机总内存或 Docker）",
-            "Configured Tier-0 tmpfs sandbox quota (RAM-backed workspace budget, not host RAM or Docker)",
-          )}
-        >
-          {spaceText(tmpfs, locale)}
-        </SpecRow>
-        <SpecRow label="GPU" title={node.gpu ?? undefined}>
-          {node.gpu ?? DASH}
-        </SpecRow>
-        <SpecRow label={tr(locale, "电源", "Power")}>{power ?? DASH}</SpecRow>
-        <SpecRow
-          label={tr(locale, "版本", "Build")}
-          title={
-            node.kind === "control-plane" && version && sha
-              ? `${version}-${sha}${node.build_sha ? ` (${node.build_sha})` : ""}`
-              : (node.build_sha ?? undefined)
-          }
-        >
-          {version || sha ? (
-            <span className="inline-flex min-w-0 items-baseline gap-1.5">
-              {version && <span className="font-mono text-micro">{version}</span>}
-              {sha && (
-                <span className="rounded-chip bg-inset px-1 font-mono text-micro text-muted-foreground shadow-hairline">
-                  {sha}
-                </span>
-              )}
-            </span>
-          ) : (
-            DASH
-          )}
-        </SpecRow>
+        {!(relay && tmpfs === null) && (
+          <SpecRow
+            label={tr(locale, "沙箱内存盘", "Sandbox tmpfs")}
+            title={tr(
+              locale,
+              "节点配置的 Tier-0 tmpfs 沙箱配额（用于 bwrap/命名空间工作区，非宿主机总内存或 Docker）",
+              "Configured Tier-0 tmpfs sandbox quota (RAM-backed workspace budget, not host RAM or Docker)",
+            )}
+          >
+            {spaceText(tmpfs, locale)}
+          </SpecRow>
+        )}
+        {!(relay && node.gpu === null) && (
+          <SpecRow label="GPU" title={node.gpu ?? undefined}>
+            {node.gpu ?? DASH}
+          </SpecRow>
+        )}
+        {!(relay && power === null) && <SpecRow label={tr(locale, "电源", "Power")}>{power ?? DASH}</SpecRow>}
+        {!(relay && !version && !sha) && (
+          <SpecRow
+            label={tr(locale, "版本", "Build")}
+            title={
+              node.kind === "control-plane" && version && sha
+                ? `${version}-${sha}${node.build_sha ? ` (${node.build_sha})` : ""}`
+                : (node.build_sha ?? undefined)
+            }
+          >
+            {version || sha ? (
+              <span className="inline-flex min-w-0 items-baseline gap-1.5">
+                {version && <span className="font-mono text-micro">{version}</span>}
+                {sha && (
+                  <span className="rounded-chip bg-inset px-1 font-mono text-micro text-muted-foreground shadow-hairline">
+                    {sha}
+                  </span>
+                )}
+              </span>
+            ) : (
+              DASH
+            )}
+          </SpecRow>
+        )}
         {node.rollout && (
           <SpecRow label={tr(locale, "升级", "Rollout")}>
             <RolloutChip rollout={node.rollout} />

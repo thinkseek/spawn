@@ -12,7 +12,21 @@ import { readObjectOrNull as obj, readOptionalNumber as num } from "./wire.ts";
 export const HARDWARE_WINDOWS = ["1h", "6h", "24h", "7d"] as const;
 export type HardwareWindow = (typeof HARDWARE_WINDOWS)[number];
 
-export type HardwareNodeKind = "node-v1" | "node-p1" | "control-plane";
+export type HardwareNodeKind = "node-v1" | "node-p1" | "control-plane" | "relay";
+
+export type HardwareTrafficCapKind = "hard" | "free";
+
+/** A host's network traffic this calendar month, from a periodic snapshot. */
+export interface HardwareNodeTraffic {
+  month: string;
+  tx_bytes: number;
+  rx_bytes: number | null;
+  cap_bytes: number | null;
+  cap_kind: HardwareTrafficCapKind | null;
+  est_usd: number | null;
+  tier: string | null;
+  tripped: boolean;
+}
 
 export type HardwareDiskRole = "root" | "data" | "memory" | "other";
 
@@ -67,6 +81,8 @@ export interface HardwareNode {
   /** Issue #621: the severe pressure kinds of a live node, each with its
    * episode's start; empty when none (or from an older server). */
   pressure: HostPressure[];
+  /** Monthly traffic; null when no snapshot reports it. */
+  traffic: HardwareNodeTraffic | null;
   last_seen_ms: number | null;
   samples_count: number;
 }
@@ -152,6 +168,44 @@ function powerOf(raw: unknown): HardwareNodePower | null {
 }
 
 const DISK_ROLES = new Set<HardwareDiskRole>(["root", "data", "memory", "other"]);
+
+function trafficOf(raw: unknown): HardwareNodeTraffic | null {
+  const t = obj(raw);
+  const month = txt(t?.month);
+  const tx = num(t?.tx_bytes);
+  if (!t || !month || tx === null || tx < 0) return null;
+  const nonNeg = (v: unknown): number | null => {
+    const n = num(v);
+    return n !== null && n >= 0 ? n : null;
+  };
+  const cap = nonNeg(t.cap_bytes);
+  return {
+    month,
+    tx_bytes: tx,
+    rx_bytes: nonNeg(t.rx_bytes),
+    cap_bytes: cap !== null && cap > 0 ? cap : null,
+    cap_kind: t.cap_kind === "hard" || t.cap_kind === "free" ? t.cap_kind : null,
+    est_usd: nonNeg(t.est_usd),
+    tier: txt(t.tier),
+    tripped: t.tripped === true,
+  };
+}
+
+/** Share of the monthly cap sent so far, or null without a cap. */
+export function trafficUsedPct(t: HardwareNodeTraffic): number | null {
+  if (t.cap_bytes === null || t.cap_bytes <= 0) return null;
+  return (t.tx_bytes / t.cap_bytes) * 100;
+}
+
+/** Tone of a traffic meter: a hard cap warns early; a free tier only past it. */
+export function trafficTone(t: HardwareNodeTraffic): "ok" | "warn" | "bad" {
+  if (t.tripped) return "bad";
+  const pct = trafficUsedPct(t);
+  if (pct === null) return "ok";
+  if (t.cap_kind === "hard") return pct >= 95 ? "bad" : pct >= 80 ? "warn" : "ok";
+  if (t.cap_kind === "free" && pct >= 100) return "warn";
+  return "ok";
+}
 
 function parseDisks(raw: unknown): HardwareDisk[] {
   if (!Array.isArray(raw)) return [];
@@ -242,7 +296,9 @@ export function normalizeHardware(raw: unknown): HardwareResponse {
     }
     const rawKind = txt(n.kind);
     const kind: HardwareNodeKind =
-      rawKind === "node-p1" || rawKind === "control-plane" ? rawKind : "node-v1";
+      rawKind === "node-p1" || rawKind === "control-plane" || rawKind === "relay"
+        ? rawKind
+        : "node-v1";
     const labels = Array.isArray(n.labels)
       ? n.labels.filter((l): l is string => typeof l === "string" && l.trim() !== "")
       : [];
@@ -274,6 +330,7 @@ export function normalizeHardware(raw: unknown): HardwareResponse {
       node_version: txt(n.node_version),
       rollout: rolloutOf(n.rollout),
       pressure: pressureOf(n.pressure),
+      traffic: trafficOf(n.traffic),
       last_seen_ms: num(n.last_seen_ms),
       samples_count: Math.max(0, Math.round(nonNegNum(n.samples_count))),
     });

@@ -174,6 +174,7 @@ mod drain;
 pub(crate) mod feature_map;
 mod gzip;
 mod hardware;
+mod hardware_extra;
 mod home;
 mod host_pressure;
 mod input_cache;

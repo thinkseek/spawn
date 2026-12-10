@@ -120,7 +120,7 @@ fn round_1dp(value: f64) -> f64 {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn compute_cpu_pct(load1: Option<f64>, cores: Option<u64>) -> Option<f64> {
+pub(super) fn compute_cpu_pct(load1: Option<f64>, cores: Option<u64>) -> Option<f64> {
     let l = load1?;
     let c = cores.filter(|c| *c > 0)?;
     if !l.is_finite() || l < 0.0 {
@@ -130,7 +130,7 @@ fn compute_cpu_pct(load1: Option<f64>, cores: Option<u64>) -> Option<f64> {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn compute_mem_usage(
+pub(super) fn compute_mem_usage(
     total_bytes: Option<u64>,
     available_bytes: Option<u64>,
 ) -> (Option<u64>, Option<f64>) {
@@ -796,6 +796,7 @@ fn sampler_tick(reader_pool: Option<&Arc<RoleConnPool>>) {
     if !cards.iter().any(|c| c.name == LOCAL_CONTROL_PLANE_NAME) {
         cards.push(card_from_local_host(&host));
     }
+    super::hardware_extra::apply_extra_hosts_from_env(&mut cards, now);
     hw_store.record_samples(&live_ring_samples(&cards, now), now);
     hw_store.advance_episodes(&cards, now);
     hw_store.flush_due(now);
@@ -826,10 +827,15 @@ fn live_ring_samples(cards: &[NodeHardwareCard], now_ms: i64) -> Vec<(&str, Tele
 }
 
 /// A card seen live within the last two minutes.
-fn card_is_live(c: &NodeHardwareCard, now_ms: i64) -> bool {
+pub(super) fn card_is_live(c: &NodeHardwareCard, now_ms: i64) -> bool {
     (matches!(c.state.as_str(), "live" | "active" | "drained" | "degraded")
         || c.kind == "control-plane")
-        && now_ms.saturating_sub(c.last_seen_ms.unwrap_or(now_ms)) <= 120_000
+        && now_ms.saturating_sub(c.last_seen_ms.unwrap_or(now_ms))
+            <= if c.kind == super::hardware_extra::RELAY_KIND {
+                super::hardware_extra::RELAY_STALE_MS
+            } else {
+                120_000
+            }
 }
 
 fn card_severe_kinds(c: &NodeHardwareCard) -> BTreeSet<PressureKind> {
@@ -847,38 +853,40 @@ fn epoch_now_ms() -> i64 {
 }
 
 #[derive(Debug, Clone)]
-struct NodeHardwareCard {
-    name: String,
-    kind: &'static str,
-    state: String,
-    schedulable: Option<bool>,
+pub(super) struct NodeHardwareCard {
+    pub(super) name: String,
+    pub(super) kind: &'static str,
+    pub(super) state: String,
+    pub(super) schedulable: Option<bool>,
     /// Issue #622: whether its loss is an outage
     /// ([`crate::nodes::availability`]).
-    availability: NodeAvailability,
-    arch: Option<String>,
-    os: Option<String>,
-    labels: Vec<String>,
-    cores: Option<u64>,
-    load1: Option<f64>,
-    cpu_pct: Option<f64>,
-    mem_total_bytes: Option<u64>,
-    mem_available_bytes: Option<u64>,
-    mem_used_bytes: Option<u64>,
-    mem_used_pct: Option<f64>,
-    disk_total_bytes: Option<u64>,
-    disk_free_bytes: Option<u64>,
-    disks: Vec<NodeDisk>,
-    tmpfs_free_mb: Option<u64>,
-    tmpfs_total_mb: Option<u64>,
-    ephemeral_ram_budget_bytes: Option<u64>,
-    gpu: Value,
-    power: Value,
-    build_sha: Option<String>,
-    node_version: Option<String>,
-    last_seen_ms: Option<i64>,
+    pub(super) availability: NodeAvailability,
+    pub(super) arch: Option<String>,
+    pub(super) os: Option<String>,
+    pub(super) labels: Vec<String>,
+    pub(super) cores: Option<u64>,
+    pub(super) load1: Option<f64>,
+    pub(super) cpu_pct: Option<f64>,
+    pub(super) mem_total_bytes: Option<u64>,
+    pub(super) mem_available_bytes: Option<u64>,
+    pub(super) mem_used_bytes: Option<u64>,
+    pub(super) mem_used_pct: Option<f64>,
+    pub(super) disk_total_bytes: Option<u64>,
+    pub(super) disk_free_bytes: Option<u64>,
+    pub(super) disks: Vec<NodeDisk>,
+    pub(super) tmpfs_free_mb: Option<u64>,
+    pub(super) tmpfs_total_mb: Option<u64>,
+    pub(super) ephemeral_ram_budget_bytes: Option<u64>,
+    pub(super) gpu: Value,
+    pub(super) power: Value,
+    pub(super) build_sha: Option<String>,
+    pub(super) node_version: Option<String>,
+    pub(super) last_seen_ms: Option<i64>,
     /// Issue #350 rollout verdict for v1 nodes against the active release;
     /// `Value::Null` for P1/control-plane cards and without a release row.
-    rollout: Value,
+    pub(super) rollout: Value,
+    /// Monthly network traffic from a `SPAWN_HARDWARE_EXTRA_DIR` snapshot.
+    pub(super) traffic: Option<super::hardware_extra::NodeTraffic>,
 }
 
 fn card_from_v1(
@@ -942,6 +950,7 @@ fn card_from_v1(
         node_version: node.node_version.clone(),
         last_seen_ms: node.last_beat_ms,
         rollout: rollout_json(rollout_for(node, release).as_ref()),
+        traffic: None,
     }
 }
 
@@ -989,6 +998,7 @@ fn card_from_p1(node: &Value) -> Option<NodeHardwareCard> {
         node_version: node["node_version"].as_str().map(str::to_string),
         last_seen_ms: beat["at_ms"].as_i64(),
         rollout: Value::Null,
+        traffic: None,
     })
 }
 
@@ -1028,6 +1038,7 @@ fn card_from_local_host(host: &LocalHostSnapshot) -> NodeHardwareCard {
         ),
         last_seen_ms: Some(host.at_ms),
         rollout: Value::Null,
+        traffic: None,
     }
 }
 
@@ -1421,6 +1432,7 @@ fn card_to_json(
         "node_version": card.node_version,
         "last_seen_ms": card.last_seen_ms,
         "rollout": card.rollout,
+        "traffic": card.traffic,
         "pressure": pressure,
         "samples_count": samples_count,
     })
@@ -1452,6 +1464,7 @@ fn build_hardware_payload(
             .unwrap_or_else(|| sample_local_host(None, now_ms));
         cards.push(card_from_local_host(&host));
     }
+    super::hardware_extra::apply_extra_hosts_from_env(&mut cards, now_ms);
     cards.sort_by(|a, b| a.name.cmp(&b.name));
 
     let cards_by_name: BTreeMap<String, NodeHardwareCard> =
@@ -1833,6 +1846,7 @@ mod tests {
             node_version: None,
             last_seen_ms: Some(last_seen_ms),
             rollout: Value::Null,
+            traffic: None,
         }
     }
 
