@@ -407,7 +407,7 @@ pub(super) fn shared(path: &str) -> bool {
 /// [`ServeWatermark`] its route reads ([`stamp`]). While a later read finds
 /// the same stamp, the kept answer still holds and is sent again uncomputed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct AnswerStamp([i64; 4]);
+pub(super) struct AnswerStamp([i64; 5]);
 
 /// How long a kept answer of `path` may go on being revalidated by its
 /// [`stamp`] instead of computed again; zero for none (the live panes, whose
@@ -435,34 +435,49 @@ pub(super) fn valid_for(path: &str) -> Duration {
 
 /// The stamp of an answer of `path` read at `now_ms` against `mark`, with
 /// the trust anchors file's mtime (`anchors_ns`, `/api/features` only).
-/// Boards of the database alone follow its writes, never a node's beat;
-/// those that show nodes follow their beats coarsely, and the windowed
-/// counts (cost, scorecard, core lines) their clock every half minute.
+/// Every board follows the control stream (`control_seq`); only the boards
+/// that show live sessions (overview, approvals, attention, fleet, home)
+/// follow their events too (`session_events_max_id`), and neither moves
+/// with a worker's heartbeat or usage. Boards of the database alone never
+/// follow a node's beat; those that show nodes follow their beats coarsely,
+/// and the windowed counts (cost, scorecard, core lines) their clock every
+/// half minute.
 pub(super) fn stamp(
     path: &str,
     mark: &ServeWatermark,
     now_ms: i64,
     anchors_ns: i64,
 ) -> AnswerStamp {
-    let events = mark.events_max_id;
+    let control = mark.control_seq;
+    let sessions = mark.session_events_max_id;
     AnswerStamp(match path {
         "/api/features" => [
-            events,
+            control,
             mark.feature_maps_max_ms,
             mark.attestations_max_ms,
             anchors_ns,
+            0,
         ],
-        "/api/objectives" => [events, mark.feature_maps_max_ms, 0, 0],
-        "/api/attention" => [events, mark.triage_max_ms, 0, 0],
+        "/api/objectives" => [control, mark.feature_maps_max_ms, 0, 0, 0],
+        "/api/cost" | "/api/scorecard" | "/api/core-lines" => [control, now_ms / 30_000, 0, 0, 0],
+        "/api/nodes" => [control, mark.node_state_max_ms / 5_000, 0, 0, 0],
+        "/api/overview" | "/api/approvals" => [control, sessions, 0, 0, 0],
+        "/api/attention" => [control, sessions, mark.triage_max_ms, 0, 0],
+        "/api/fleet" => [
+            control,
+            sessions,
+            mark.node_state_max_ms / 5_000,
+            now_ms / 5_000,
+            0,
+        ],
         "/api/home" => [
-            events,
+            control,
+            sessions,
             mark.triage_max_ms,
             mark.feature_maps_max_ms,
             mark.node_state_max_ms / 10_000,
         ],
-        "/api/fleet" | "/api/nodes" => [events, mark.node_state_max_ms / 5_000, 0, 0],
-        "/api/cost" | "/api/scorecard" | "/api/core-lines" => [events, now_ms / 30_000, 0, 0],
-        _ => [events, 0, 0, 0],
+        _ => [control, 0, 0, 0, 0],
     })
 }
 
@@ -1632,7 +1647,7 @@ mod tests {
     fn a_kept_answer_whose_stamp_holds_is_sent_again_uncomputed() {
         let answers = Answers::default();
         let count = AtomicUsize::new(0);
-        let mark = std::sync::Mutex::new(AnswerStamp([1, 0, 0, 0]));
+        let mark = std::sync::Mutex::new(AnswerStamp([1, 0, 0, 0, 0]));
         let reads = AtomicUsize::new(0);
         let stamp = || {
             reads.fetch_add(1, Ordering::SeqCst);
@@ -1656,7 +1671,7 @@ mod tests {
         assert_eq!(get("two", SHARE_FOR), "one");
         assert_eq!(reads.load(Ordering::SeqCst), 2);
         // A write moves the stamp: computed again.
-        *mark.lock().expect("mark") = AnswerStamp([2, 0, 0, 0]);
+        *mark.lock().expect("mark") = AnswerStamp([2, 0, 0, 0, 0]);
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(get("three", tick), "three");
         // `no-cache` always computes, and publishes with its own stamp.
@@ -1681,13 +1696,13 @@ mod tests {
     fn the_stamp_is_read_before_the_computation_so_a_write_during_it_is_seen() {
         let answers = Answers::default();
         let count = AtomicUsize::new(0);
-        let mark = std::sync::Mutex::new(AnswerStamp([1, 0, 0, 0]));
+        let mark = std::sync::Mutex::new(AnswerStamp([1, 0, 0, 0, 0]));
         let stamp = || Some(*mark.lock().expect("mark"));
         let tick = Duration::from_millis(1);
         let valid = Duration::from_mins(1);
         let first = answers.get_validated("race", tick, valid, stamp, || {
             // A write lands while the board is computed.
-            *mark.lock().expect("mark") = AnswerStamp([2, 0, 0, 0]);
+            *mark.lock().expect("mark") = AnswerStamp([2, 0, 0, 0, 0]);
             computed(&count, "before")
         });
         assert_eq!(first.body, "before");
@@ -1703,7 +1718,7 @@ mod tests {
     fn forgetting_a_key_drops_its_answer_and_whatever_is_computing() {
         let answers = Answers::default();
         let count = AtomicUsize::new(0);
-        let stamp = || Some(AnswerStamp([1, 0, 0, 0]));
+        let stamp = || Some(AnswerStamp([1, 0, 0, 0, 0]));
         let valid = Duration::from_mins(1);
         let _ = answers.get_validated("/api/home", SHARE_FOR, valid, stamp, || {
             computed(&count, "old")
@@ -1724,7 +1739,8 @@ mod tests {
     #[test]
     fn database_boards_ignore_node_beats_and_node_boards_follow_them_coarsely() {
         let mark = ServeWatermark {
-            events_max_id: 9,
+            control_seq: 9,
+            session_events_max_id: 21,
             triage_max_ms: 2,
             feature_maps_max_ms: 3,
             attestations_max_ms: 4,
@@ -1761,7 +1777,7 @@ mod tests {
         );
         assert_eq!(
             stamp("/api/features", &mark, 0, 7),
-            AnswerStamp([9, 3, 4, 7])
+            AnswerStamp([9, 3, 4, 7, 0])
         );
         assert_eq!(
             stamp("/api/cost", &mark, 29_999, 0),
@@ -1776,6 +1792,83 @@ mod tests {
         assert_eq!(valid_for("/api/sessions/s/pane"), Duration::ZERO);
         assert_eq!(valid_for("/api/objectives/pane"), Duration::ZERO);
         assert!(shared("/api/home"));
+    }
+
+    #[test]
+    fn control_boards_ignore_session_events_and_live_boards_follow_them() {
+        let mark = ServeWatermark {
+            control_seq: 9,
+            session_events_max_id: 21,
+            triage_max_ms: 2,
+            feature_maps_max_ms: 3,
+            attestations_max_ms: 4,
+            node_state_max_ms: 12_345,
+        };
+        let session = ServeWatermark {
+            session_events_max_id: 22,
+            ..mark
+        };
+        let control = ServeWatermark {
+            control_seq: 10,
+            session_events_max_id: 22,
+            ..mark
+        };
+        for path in [
+            "/api/features",
+            "/api/objectives",
+            "/api/cost",
+            "/api/scorecard",
+            "/api/core-lines",
+            "/api/nodes",
+            "/api/missions",
+            "/api/alerts",
+            "/api/grading",
+            "/api/interventions",
+            "/api/verifications",
+            "/api/capabilities",
+            "/api/context/digest",
+        ] {
+            assert_eq!(
+                stamp(path, &mark, 0, 7),
+                stamp(path, &session, 0, 7),
+                "{path} ignores session events"
+            );
+            assert_ne!(
+                stamp(path, &mark, 0, 7),
+                stamp(path, &control, 0, 7),
+                "{path} follows the control stream"
+            );
+        }
+        for path in [
+            "/api/overview",
+            "/api/approvals",
+            "/api/attention",
+            "/api/fleet",
+            "/api/home",
+        ] {
+            assert_ne!(
+                stamp(path, &mark, 0, 7),
+                stamp(path, &session, 0, 7),
+                "{path} follows session events"
+            );
+            assert_ne!(
+                stamp(path, &mark, 0, 7),
+                stamp(path, &control, 0, 7),
+                "{path} follows the control stream"
+            );
+        }
+        assert_eq!(
+            stamp("/api/home", &mark, 0, 0),
+            AnswerStamp([9, 21, 2, 3, 1])
+        );
+        assert_eq!(
+            stamp("/api/fleet", &mark, 10_000, 0),
+            AnswerStamp([9, 21, 2, 2, 0])
+        );
+        assert_eq!(
+            stamp("/api/missions", &mark, 0, 0),
+            AnswerStamp([9, 0, 0, 0, 0])
+        );
     }
 
     #[test]
