@@ -27,8 +27,8 @@ import {
   loadSnapshots,
   removeSnapshot,
   saveSnapshot,
+  snapshotStorage,
   tokenScope,
-  type SnapshotStorageLike,
 } from "./snapshotCache.ts";
 import { isAbortError } from "./token.ts";
 import {
@@ -101,16 +101,8 @@ let warmAgentsPromise: Promise<void> | null = null;
 let warmAgentsController: AbortController | null = null;
 let cacheGeneration = 0;
 
-function browserSessionStorage(): SnapshotStorageLike | null {
-  try {
-    return typeof window !== "undefined" ? window.sessionStorage : null;
-  } catch {
-    return null;
-  }
-}
-
 /** Retain only first-paint safe fields when persisting `/api/agents` into
- * `sessionStorage` so unredacted `argv`, `labels`, `cwd`, `title`,
+ * browser storage so unredacted `argv`, `labels`, `cwd`, `title`,
  * `session`, and `telemetry` secrets never remain in browser storage. */
 export function sanitizeAgentsListForCache(data: AgentsListResponse): AgentsListResponse {
   const agents = data.agents.map((item) => ({
@@ -148,7 +140,7 @@ function clearAgentRuntimeCaches(): void {
   eventsEtagCache.clear();
   queueListEtagCache.clear();
   queueItemEtagCache.clear();
-  const storage = browserSessionStorage();
+  const storage = snapshotStorage();
   const currentScope = tokenScope(getServeToken());
   removeSnapshot(storage, currentScope, "/api/agents");
   if (hydratedAgentsScope && hydratedAgentsScope !== currentScope) {
@@ -199,7 +191,7 @@ export function peekGlobalAgents(): AgentsListResponse | null {
   if (hydratedAgentsScope !== scope) {
     latestGlobalAgents = null;
     hydratedAgentsScope = scope;
-    const storage = browserSessionStorage();
+    const storage = snapshotStorage();
     const entries = loadSnapshots(storage, scope);
     const match = entries.find((entry) => entry.url === "/api/agents");
     if (match) {
@@ -285,7 +277,7 @@ export async function fetchGlobalAgents(
         hydratedAgentsScope = requestScope;
         const etag = listEtagCache.get("/api/agents")?.etag ?? "live";
         saveSnapshot(
-          browserSessionStorage(),
+          snapshotStorage(),
           requestScope,
           "/api/agents",
           etag,

@@ -2,8 +2,6 @@
 //! states and the invariants the module docs name. The database-backed
 //! route test is serve.rs's `the_fleet_and_home_carry_the_enrolled_nodes`.
 
-use std::time::{Duration, Instant};
-
 use serde_json::{Value, json};
 
 use super::actions::{ActionCapability, ActionSubject, ActionTone};
@@ -16,7 +14,7 @@ use super::test_fixtures::{
     NOW, board, fleet_rows, healthy_supervisor, idle, inputs, queue_with_alerts, remote_board,
     rich_inputs, row, supervisor_with, v1_node, working,
 };
-use super::{HealthReason, HomeSource, SupervisorDownCause, SystemHealthTone, TtlCache, build};
+use super::{HealthReason, HomeSource, SupervisorDownCause, SystemHealthTone, build};
 
 // ---------------------------------------------------------------------------
 // Cluster
@@ -670,19 +668,6 @@ fn every_tone_but_healthy_says_why_worst_first() {
         }]
     );
     assert_eq!(home.cluster.topology, ClusterTopology::Unknown);
-}
-
-#[test]
-fn the_cache_serves_one_answer_until_its_ttl() {
-    let mut cache = TtlCache::new(Duration::from_secs(2));
-    let start = Instant::now();
-    assert_eq!(cache.get(start), None);
-    cache.put(start, json!({"n": 1}));
-    assert_eq!(
-        cache.get(start + Duration::from_millis(1_999)),
-        Some(json!({"n": 1}))
-    );
-    assert_eq!(cache.get(start + Duration::from_secs(2)), None);
 }
 
 // ---------------------------------------------------------------------------

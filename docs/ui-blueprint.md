@@ -242,7 +242,7 @@ The snapshot keeps `data` (server data plus pending optimistic overlays) distinc
 
 The two registration forms seed differently by design:
 
-- A URL spec's `initial` (the pinned Home singleton passes `peekHome()` from [homeApi.ts](../web/src/homeApi.ts), the sessionStorage kept copy) is reconciled server truth: `hasServer = true`, status `ready`, `updatedAt` set.
+- A URL spec's `initial` (the pinned Home singleton passes `peekHome()` from [homeApi.ts](../web/src/homeApi.ts), the localStorage kept copy) is reconciled server truth: `hasServer = true`, status `ready`, `updatedAt` set.
 - A load spec's `initial` is a synchronous thunk `() => T | null`, evaluated only at first registration, only while the store is not suspended and the entry is idle. Its result paints immediately but is held as a paint seed with `hasServer = false`; the first real fold becomes server truth and counts as the first settled answer. `resetData({ revalidate: false })` (a real sign-out) wipes every entry including paint seeds; the thunk is not re-invoked for the same key.
 
 ### 8.3 Strict union, protected sweep and terminal release

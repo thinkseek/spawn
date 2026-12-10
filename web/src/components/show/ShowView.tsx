@@ -8,7 +8,7 @@ import { useState } from "react";
 import { useStorePoll, type PollResult } from "../../storePoll";
 import type { Fleet } from "../../fleet";
 import { clockTime } from "../../format";
-import { focusObjective, fetchDashboard } from "../../rsi";
+import { focusObjective, fetchDashboard, peekDashboard } from "../../rsi";
 import type { RsiMission } from "../../rsi";
 import { REPLAY_HOURS, REPLAY_SPEEDS, missionLastLanding } from "../../show";
 import type { Mode, Tone } from "../../show";
@@ -27,7 +27,7 @@ export function ShowView({ fleet, present }: { fleet: PollResult<Fleet>; present
   const [hours, setHours] = useState<number>(3);
   const reduced = useReducedMotion() ?? false;
   const feed = useShowFeed({ mode, speed, hours, fleetAgents: fleet.data?.agents ?? null });
-  const missions = useStorePoll("show-missions", fetchDashboard, 15_000);
+  const missions = useStorePoll("show-missions", fetchDashboard, 15_000, { initial: peekDashboard });
 
   return (
     <MotionConfig reducedMotion="user">

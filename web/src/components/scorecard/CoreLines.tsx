@@ -1,7 +1,7 @@
 import { Activity, ChevronRight } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { readApi } from "../../api";
+import { peekApi, readApi } from "../../api";
 import { useStorePoll } from "../../storePoll";
 import type { CoreFigure, CoreLinesAnswer, CoreMark } from "../../coreLines.ts";
 import { coreLinesView, trendView } from "../../coreLines.ts";
@@ -18,8 +18,10 @@ const TONE: Record<CoreMark["tone"], string> = {
   muted: "text-faint-foreground",
 };
 
+const coreLinesAnswer = (raw: unknown) => raw as CoreLinesAnswer;
+
 export function fetchCoreLines(signal: AbortSignal): Promise<CoreLinesAnswer> {
-  return readApi("/api/core-lines", signal, (raw) => raw as CoreLinesAnswer);
+  return readApi("/api/core-lines", signal, coreLinesAnswer);
 }
 
 const TREND_WIDTH = 56;
@@ -251,6 +253,7 @@ function CoreLinesLive() {
   const lines = useStorePoll("core-lines", fetchCoreLines, CORE_LINES_POLL_MS, {
     live: ["core_lines"],
     keepInterval: true,
+    initial: () => peekApi("/api/core-lines", coreLinesAnswer),
   });
   return <CoreLinesBody answer={lines.data} error={lines.data ? null : lines.error} now={now} />;
 }
