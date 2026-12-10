@@ -581,3 +581,14 @@ export function Ago({
 }
 
 export { sinceText };
+
+/** A path that truncates at its start, so the trailing filename stays in
+ * view: the box runs right-to-left to put the ellipsis on the left, and the
+ * `<bdi>` keeps the path itself reading left-to-right. */
+export function StartTruncatedPath({ path, className }: { path: string; className?: string }) {
+  return (
+    <span dir="rtl" className={cx("block min-w-0 truncate text-left", className)} title={path}>
+      <bdi>{path}</bdi>
+    </span>
+  );
+}

@@ -8,6 +8,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  useLayoutEffect,
   useState,
   useRef,
   type ClipboardEvent,
@@ -26,16 +27,20 @@ import {
   type TuiSnapshot,
 } from "../../agentRuntime.ts";
 import {
+  INITIAL_PRIMARY_TRACK,
   PROMPT_STASH_STORAGE_KEY,
   classifyPaste,
   draftBlocks,
   formatBytes,
   parseStash,
   pushStash,
+  releaseSendGuard,
   removeStash,
   resolveComposerKey,
+  sendClickGuarded,
   serializeBlocks,
   splitBlocks,
+  trackPrimaryAction,
   type FollowUpRoute,
   type FoldedPaste,
   type PromptStashEntry,
@@ -351,6 +356,17 @@ function ComposerBody(props: AgentComposerPanelProps) {
   const showByteCount = bytes >= MAX_QUEUE_TEXT_BYTES * 0.75 || overBytes;
 
   const sendDisabled = queueSubmitting || isReadOnly || emptyDraft || overBytes;
+  // The primary button flips Stop → Send when an interrupt lands; Send
+  // ignores clicks for a moment after, so a double-tap on Stop never sends.
+  const showStop = isWorking && emptyDraft && capabilities.canMutate;
+  const primaryTrack = useRef(INITIAL_PRIMARY_TRACK);
+  useLayoutEffect(() => {
+    primaryTrack.current = releaseSendGuard(primaryTrack.current);
+  }, [outgoing]);
+  useLayoutEffect(() => {
+    const role = showStop ? "stop" : "send";
+    primaryTrack.current = trackPrimaryAction(primaryTrack.current, role, isWorking, performance.now());
+  }, [showStop, isWorking]);
   const sendTitle = overBytes
     ? tr(locale, "指令超过字节上限", "Message exceeds the byte limit")
     : undefined;
@@ -486,7 +502,7 @@ function ComposerBody(props: AgentComposerPanelProps) {
           aria-label={tr(locale, "给代理的指令", "Message for the agent")}
           className={cx(TEXTAREA, FOCUS_RING)}
         />
-        {isWorking && emptyDraft && capabilities.canMutate ? (
+        {showStop ? (
           <button
             type="button"
             data-composer-stop="true"
@@ -506,7 +522,11 @@ function ComposerBody(props: AgentComposerPanelProps) {
               type="button"
               data-composer-send="true"
               disabled={sendDisabled}
-              onClick={() => onQueueDispatch({ kind: "default_auto" })}
+              onClick={() => {
+                if (!sendClickGuarded(primaryTrack.current, performance.now())) {
+                  onQueueDispatch({ kind: "default_auto" });
+                }
+              }}
               title={sendTitle}
               className={cx(PRIMARY_BUTTON, FOCUS_RING)}
             >

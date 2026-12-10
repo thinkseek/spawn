@@ -202,7 +202,7 @@ test("AgentObserveViewport wires mode-aware stdin, key handling and onData forwa
   // xterm never maps Ctrl+C-with-selection to \x03.
   const copyBranch = source.match(/if \(action === "copy-selection"\) \{([\s\S]*?)\n\s*\}\n\s*\/\/ Passthrough/);
   assert.ok(copyBranch, "copy-selection branch exists");
-  assert.ok(/navigator\.clipboard\.writeText\(selected\)/.test(copyBranch[1]), "copy branch mirrors the selection to the clipboard");
+  assert.ok(/copyText\(selected\)/.test(copyBranch[1]), "copy branch mirrors the selection to the clipboard");
   assert.ok(/return false;/.test(copyBranch[1]), "copy branch suppresses xterm key mapping");
 
   // The passthrough arm returns true (native xterm mapping -> onData), and

@@ -2,6 +2,7 @@ import { Check, Copy, Crosshair, RotateCcw, X } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { copyText } from "../../clipboard";
 import { clockTime, formatDuration, relativeTime, stageDuration } from "../../format";
 import { PHASE_LABEL } from "../../missionTimeline";
 import type { Lane, TaskBar } from "../../missionTimeline";
@@ -339,14 +340,7 @@ function TaskReviewCliPanel({ commands, locale }: { commands: readonly TaskRevie
         timerRef.current = null;
       }, 1_500);
     };
-    if (navigator.clipboard) {
-      void navigator.clipboard.writeText(command).then(
-        () => show("copied"),
-        () => show(copyCommandText(command) ? "copied" : "failed"),
-      );
-    } else {
-      show(copyCommandText(command) ? "copied" : "failed");
-    }
+    void copyText(command).then((ok) => show(ok ? "copied" : "failed"));
   };
 
   return (
@@ -395,25 +389,6 @@ function TaskReviewCliPanel({ commands, locale }: { commands: readonly TaskRevie
       </ul>
     </Collapsible>
   );
-}
-
-/** Plain-HTTP clipboard fallback for environments where `navigator.clipboard` is unavailable. */
-function copyCommandText(text: string): boolean {
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.style.position = "fixed";
-  area.style.opacity = "0";
-  document.body.appendChild(area);
-  area.select();
-  let copied = false;
-  try {
-    copied = document.execCommand("copy");
-  } catch {
-    copied = false;
-  }
-  document.body.removeChild(area);
-  return copied;
 }
 
 function Label({ children }: { children: ReactNode }) {

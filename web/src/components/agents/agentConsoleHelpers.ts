@@ -190,7 +190,7 @@ export interface ObserveKeyLike {
  * stdin and never runs its `cancel(event, true)` preventDefault path. This
  * predicate names the one chord the surface actively preserves: a copy
  * shortcut (Ctrl/Cmd+C or Ctrl+Insert) while a text selection exists. The
- * component uses it for a best-effort `navigator.clipboard.writeText`; the
+ * component uses it for a best-effort `copyText` (clipboard.ts); the
  * authoritative copy is the browser's native copy event, which xterm's own
  * copy listener exports from the selection.
  *

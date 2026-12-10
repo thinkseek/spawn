@@ -14,7 +14,7 @@ import {
   type FeatureCoverageResponse,
   type WildFileFinding,
 } from "../../featureCoverage";
-import { Card, CardHeader, FOCUS_RING, cx, tr, useLocale } from "../ui";
+import { Card, CardHeader, FOCUS_RING, StartTruncatedPath, cx, tr, useLocale } from "../ui";
 
 interface WildFileScanPanelProps {
   data: FeatureCoverageResponse;
@@ -114,7 +114,7 @@ export function WildFileScanPanel({ data, actionError, actionNotice, onAssociate
           <ul className="divide-y divide-surface-border">
             {report.stale_references.map((stale) => (
               <li key={stale.path} className="space-y-1 px-4 py-2.5">
-                <div className="break-all font-mono text-label font-medium text-destructive">{stale.path}</div>
+                <StartTruncatedPath path={stale.path} className="font-mono text-label font-medium text-destructive" />
                 <p className="text-micro text-muted-foreground">
                   {tr(locale, "引用方：", "Named by: ")}
                   <span className="font-mono text-foreground">{stale.referencing_features.join(", ")}</span>
@@ -169,7 +169,7 @@ export function WildFileScanPanel({ data, actionError, actionNotice, onAssociate
           <ul className="space-y-1">
             {report.excluded_files.map((item) => (
               <li key={`${item.rule_id}:${item.path}`} className="flex flex-wrap items-baseline gap-x-2 text-micro">
-                <span className="break-all font-mono text-foreground">{item.path}</span>
+                <StartTruncatedPath path={item.path} className="max-w-full font-mono text-foreground" />
                 <span className="text-faint-foreground">{item.reason}</span>
               </li>
             ))}
@@ -250,7 +250,7 @@ function WildFileRow({
   return (
     <div className="space-y-2 px-4 py-3">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="break-all font-mono text-label font-semibold text-foreground">{finding.path}</span>
+        <StartTruncatedPath path={finding.path} className="max-w-full font-mono text-label font-semibold text-foreground" />
         <span className="rounded-chip bg-wait-tint px-1.5 py-px text-micro text-warning">
           {finding.tracked ? "git-tracked" : "untracked"}
         </span>
