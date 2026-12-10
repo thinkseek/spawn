@@ -660,7 +660,7 @@ fn the_repository_registry_has_complete_verification_and_zero_undefined_single_t
     let mut row_mission = mission();
     row_mission["features_file"] = json!(reg_path.display().to_string());
 
-    let (specs, mapping) = specs_for_with_fallback(&row_mission, None);
+    let (specs, _, mapping) = specs_for_with_fallback(&row_mission, None);
     assert_eq!(mapping["kind"], "file", "{mapping}");
     assert!(mapping["error"].is_null(), "{mapping}");
     assert!(

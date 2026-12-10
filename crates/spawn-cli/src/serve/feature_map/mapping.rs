@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
-use spawn_core::feature_coverage::{FeatureKind, FeatureVerificationSpec};
+use spawn_core::feature_coverage::{FeatureKind, FeatureVerificationSpec, IntentClause};
 
 use super::fields::{
     files_of, optional_text, relations_of, required_text, tags_of, validate_feature_id,
@@ -42,6 +42,7 @@ const REGISTRY_FEATURE_FIELDS: &[&str] = &[
     "provenance",
     "status_note",
     "verification",
+    "derives_from",
 ];
 
 fn parse_feature_kind(object: &Map<String, Value>, at: &str) -> Result<String, String> {
@@ -69,6 +70,42 @@ fn parse_verification(
     serde_json::from_value::<FeatureVerificationSpec>(raw.clone())
         .map(Some)
         .map_err(|error| format!("{at}.verification: {error}"))
+}
+
+/// The root intent clause ids a registry node derives from.
+fn derives_from_of(object: &Map<String, Value>, at: &str) -> Result<Vec<String>, String> {
+    let Some(raw) = object.get("derives_from") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let list = raw
+        .as_array()
+        .ok_or_else(|| format!("{at}.derives_from is an array"))?;
+    let mut ids = Vec::with_capacity(list.len());
+    for (index, entry) in list.iter().enumerate() {
+        let id = entry
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| format!("{at}.derives_from[{index}] is a non-empty string"))?;
+        ids.push(id.to_string());
+    }
+    Ok(ids)
+}
+
+/// A registry's root intent clauses (`"intent": [...]`), checked by serde's
+/// closed `IntentClause` shape.
+fn intent_of(root: &Map<String, Value>) -> Result<Vec<IntentClause>, String> {
+    let Some(raw) = root.get("intent") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_value::<Vec<IntentClause>>(raw.clone())
+        .map_err(|error| format!("intent: {error}"))
 }
 
 /// How a registry's numeric `provenance.objectives` entries bind for
@@ -165,11 +202,23 @@ fn declared_objectives(
     objectives
 }
 
-/// As [`parse_mapping_declared`], with nothing declared: the mapping alone
-/// decides which objectives a capability names.
+/// As [`parse_mapping_parts_declared`], with nothing declared and the
+/// registry's intent dropped: the mapping alone decides which objectives a
+/// capability names.
 #[cfg(test)]
 pub(super) fn parse_mapping(value: &Value, mission_id: i64) -> Result<Vec<Spec>, String> {
     parse_mapping_declared(value, mission_id, &Declared::none())
+}
+
+/// The capabilities of a feature map, for callers that need nothing of its
+/// root intent.
+#[cfg(test)]
+pub(super) fn parse_mapping_declared(
+    value: &Value,
+    mission_id: i64,
+    declared: &Declared,
+) -> Result<Vec<Spec>, String> {
+    parse_mapping_parts_declared(value, mission_id, declared).map(|(specs, _)| specs)
 }
 
 /// Check a feature map file for `mission_id`, a mission's own: the
@@ -182,20 +231,27 @@ pub(super) fn parse_mapping(value: &Value, mission_id: i64) -> Result<Vec<Spec>,
 /// `FeatureRegistry` (`docs/feature-map/registry.json`): its nodes carry
 /// `provenance` instead of `sources` (see `provenance_of`), and one
 /// objective may sit on a parent and its children, since the hierarchy
-/// shows the same work at two depths rather than claiming it twice.
+/// shows the same work at two depths rather than claiming it twice. Its
+/// root `intent` clauses are returned beside the capabilities, and each
+/// node's `derives_from` ids with them.
 ///
 /// `declared` is what the mission's own objectives say of the registry
 /// (Phase 3, [`Declared`]): an objective that names its capability binds
 /// to that one and no other, whatever the registry's `provenance` claims.
-pub(super) fn parse_mapping_declared(
+pub(super) fn parse_mapping_parts_declared(
     value: &Value,
     mission_id: i64,
     declared: &Declared,
-) -> Result<Vec<Spec>, String> {
+) -> Result<(Vec<Spec>, Vec<IntentClause>), String> {
     let root = value
         .as_object()
         .ok_or("a feature map is a JSON object with a `features` array")?;
     let registry = registry_format(root)?;
+    let intent = if registry {
+        intent_of(root)?
+    } else {
+        Vec::new()
+    };
     let features = root
         .get("features")
         .and_then(Value::as_array)
@@ -244,11 +300,14 @@ pub(super) fn parse_mapping_declared(
         let tags = tags_of(object, &at)?;
         let files = files_of(object, &at)?;
         let relations = relations_of(object, &at)?;
-        let verification = if registry {
+        let (verification, derives_from) = if registry {
             optional_text(object, "status_note", &at)?;
-            parse_verification(object, &at)?
+            (
+                parse_verification(object, &at)?,
+                derives_from_of(object, &at)?,
+            )
         } else {
-            None
+            (None, Vec::new())
         };
         let mut sources = if let Some(binding) = objective_binding {
             provenance_of(object, &at, binding)?
@@ -268,10 +327,11 @@ pub(super) fn parse_mapping_declared(
             objectives,
             sources,
             verification,
+            derives_from,
         });
     }
     validate_graph(&specs, &ids)?;
-    Ok(specs)
+    Ok((specs, intent))
 }
 
 /// Whether `root` is a `schema_version: 1` feature registry (else a plain
@@ -290,12 +350,12 @@ fn registry_format(root: &Map<String, Value>) -> Result<bool, String> {
         if let Some(key) = root.keys().find(|key| {
             !matches!(
                 key.as_str(),
-                "schema_version" | "initiative_id" | "boundary" | "features"
+                "schema_version" | "initiative_id" | "boundary" | "features" | "intent"
             )
         }) {
             return Err(format!(
                 "a feature registry has only `schema_version`, `initiative_id`, \
-                 `boundary` and `features`, not `{key}`"
+                 `boundary`, `features` and `intent`, not `{key}`"
             ));
         }
     } else if let Some(key) = root.keys().find(|key| key.as_str() != "features") {

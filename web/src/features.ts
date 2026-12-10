@@ -89,6 +89,28 @@ export interface FeatureRelation {
   label: string | null;
 }
 
+/** One closed root intent clause anchoring a mission's feature map
+ * (`serve::feature_coverage::IntentClause`). A capability names the
+ * clauses it serves in `derives_from`. */
+export interface IntentClause {
+  id: string;
+  statement: string;
+  examples: string[];
+  counterexamples: string[];
+}
+
+/** The feature map's root-intent selection: every capability, or the ones
+ * deriving from one clause. */
+export type IntentFilter = { kind: "all" } | { kind: "clause"; clause_id: string };
+
+/** What one root intent clause currently covers: the capabilities derived
+ * from it and how far their single-truth verdicts got. */
+export interface IntentClauseSummary {
+  total: number;
+  verified: number;
+  live: number;
+}
+
 export interface FeatureMissionGraph {
   relations_total: number;
   files_indexed: number;
@@ -312,6 +334,8 @@ export interface Feature {
   tags: string[];
   files: string[];
   relations: FeatureRelation[];
+  /** Root intent clause ids this capability derives from (Rule ①). */
+  derives_from: string[];
   state: FeatureState;
   /** Where the work sits, apart from `state`: iterating, stable, or pending. */
   iteration: FeatureIteration;
@@ -361,6 +385,9 @@ export interface FeatureMission {
   backlog_error: string | null;
   source: FeatureSource | null;
   mapping: FeatureMapping;
+  /** Root intent clauses of the mission's registry (Rule ①); empty for a
+   * plain mapping, the objectives fallback, or a legacy server. */
+  intent: IntentClause[];
   /** Whether this mission maps a readable code feature registry and therefore
    *  has a `/api/features/truth?mission=<id>` target. `false` for non-code
    *  objectives-only missions (e.g. Mission #2 Media). Older servers omit the
@@ -460,6 +487,21 @@ function normalizeRelation(value: unknown): FeatureRelation | null {
     kind: kind as RelationKind,
     target,
     label: optionalText(raw.label),
+  };
+}
+
+/** A root intent clause, or null when it names no id or statement: a
+ * malformed clause is dropped rather than rendered as an empty row. */
+function normalizeIntentClause(value: unknown): IntentClause | null {
+  const raw = object(value);
+  const id = optionalText(raw.id);
+  const statement = optionalText(raw.statement);
+  if (id === null || statement === null) return null;
+  return {
+    id,
+    statement,
+    examples: strings(raw.examples),
+    counterexamples: strings(raw.counterexamples),
   };
 }
 
@@ -769,6 +811,7 @@ function normalizeFeature(value: unknown): Feature {
     relations: list(raw.relations)
       .map(normalizeRelation)
       .filter((rel): rel is FeatureRelation => rel !== null),
+    derives_from: strings(raw.derives_from),
     state,
     iteration: iterationOf(raw.iteration),
     // The server's booleans, not the state's: live does not imply verified.
@@ -825,6 +868,9 @@ function normalizeMission(value: unknown): FeatureMission {
     backlog_configured_path: optionalText(raw.backlog_configured_path),
     backlog_error: optionalText(raw.backlog_error),
     source: raw.source === null || raw.source === undefined ? null : normalizeSource(raw.source),
+    intent: list(raw.intent)
+      .map(normalizeIntentClause)
+      .filter((clause): clause is IntentClause => clause !== null),
     mapping: {
       kind: mapping.kind === "file" ? "file" : "objectives",
       path: optionalText(mapping.path),
@@ -1064,6 +1110,25 @@ export function groupByTruth(features: Feature[]): Array<{
     info: TRUTH_INFO[kind],
     features: features.filter((feature) => feature.single_truth.kind === kind),
   }));
+}
+
+/** The capabilities a root-intent filter selects: every one, or those that
+ * name `clause_id` among their `derives_from`. */
+export function featuresForIntent(features: Feature[], filter: IntentFilter): Feature[] {
+  return filter.kind === "all"
+    ? features
+    : features.filter((feature) => feature.derives_from.includes(filter.clause_id));
+}
+
+/** What one root intent clause covers: its derived capabilities and how
+ * many reached a verified or live single-truth verdict. */
+export function intentClauseSummary(features: Feature[], clauseId: string): IntentClauseSummary {
+  const derived = featuresForIntent(features, { kind: "clause", clause_id: clauseId });
+  return {
+    total: derived.length,
+    verified: derived.filter((feature) => feature.single_truth.kind === "verified").length,
+    live: derived.filter((feature) => feature.single_truth.kind === "live").length,
+  };
 }
 
 /** `4/003`: an objective's name in the mission. */

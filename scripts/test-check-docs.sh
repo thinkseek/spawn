@@ -671,6 +671,85 @@ if [ "$(id -u)" -ne 0 ]; then
   expect_contains "T31 reports wild-file-walk error" "wild-file-walk"
 fi
 
+# --- T32: valid root intent and derives_from pass ------------------------
+FIX=$(new_fixture)
+"$PYTHON" -I - "$FIX/docs/feature-map/registry.json" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    registry = json.load(handle)
+registry["intent"] = [
+    {"id": "intent-x", "statement": "Fixture intent.", "examples": [], "counterexamples": []}
+]
+registry["features"][0]["derives_from"] = ["intent-x"]
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(registry, indent=2) + "\n")
+PY
+run_check "$FIX"
+expect_rc0 "T32 valid intent and derives_from pass"
+
+# --- T33: a non-root feature with no derives_from is orphaned ------------
+FIX=$(new_fixture)
+"$PYTHON" -I - "$FIX/docs/feature-map/registry.json" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    registry = json.load(handle)
+registry["intent"] = [
+    {"id": "intent-x", "statement": "Fixture intent.", "examples": [], "counterexamples": []}
+]
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(registry, indent=2) + "\n")
+PY
+run_check "$FIX"
+expect_rc1 "T33 missing derives_from fails"
+expect_contains "T33 reports the orphaned feature" "orphaned: no \`derives_from\` intent"
+
+# --- T34: derives_from naming an undeclared intent fails ------------------
+FIX=$(new_fixture)
+"$PYTHON" -I - "$FIX/docs/feature-map/registry.json" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    registry = json.load(handle)
+registry["intent"] = [
+    {"id": "intent-x", "statement": "Fixture intent.", "examples": [], "counterexamples": []}
+]
+registry["features"][0]["derives_from"] = ["intent-ghost"]
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(registry, indent=2) + "\n")
+PY
+run_check "$FIX"
+expect_rc1 "T34 undeclared intent id fails"
+expect_contains "T34 reports the undeclared intent" "derives from undeclared intent \`intent-ghost\`"
+
+# --- T35: a declared clause no feature derives from fails -----------------
+FIX=$(new_fixture)
+"$PYTHON" -I - "$FIX/docs/feature-map/registry.json" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    registry = json.load(handle)
+registry["intent"] = [
+    {"id": "intent-x", "statement": "Fixture intent.", "examples": [], "counterexamples": []},
+    {"id": "intent-unused", "statement": "Never derived.", "examples": [], "counterexamples": []}
+]
+registry["features"][0]["derives_from"] = ["intent-x"]
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(registry, indent=2) + "\n")
+PY
+run_check "$FIX"
+expect_rc1 "T35 unused intent clause fails"
+expect_contains "T35 reports the unused clause" "intent clause \`intent-unused\` is not derived by any feature"
+
 printf '\ncheck-docs-test: %d passed, %d failed\n' "$OK_COUNT" "$BAD_COUNT"
 if [ "$BAD_COUNT" -ne 0 ]; then
   exit 1

@@ -339,6 +339,7 @@ pub(super) fn test_spec(
             },
             invariants: vec!["leases_respected".to_string()],
         }),
+        derives_from: Vec::new(),
     }
 }
 

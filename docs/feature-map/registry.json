@@ -608,7 +608,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-closed-contracts"
+      ]
     },
     {
       "id": "cap-project-documentation",
@@ -652,7 +655,10 @@
         "invariants": [
           "leases_respected"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "cap-bridge-events",
@@ -887,7 +893,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution",
+        "intent-closed-contracts"
+      ]
     },
     {
       "id": "cap-cli-entrypoint",
@@ -1018,7 +1028,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-closed-contracts"
+      ]
     },
     {
       "id": "cap-postgres-event-log",
@@ -1125,7 +1138,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution",
+        "intent-objective-truth"
+      ]
     },
     {
       "id": "cap-storage-lifecycle",
@@ -1382,7 +1399,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution"
+      ]
     },
     {
       "id": "cap-git-workspaces",
@@ -1508,7 +1528,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution",
+        "intent-fail-closed-safety"
+      ]
     },
     {
       "id": "cap-herdr-runner",
@@ -1623,7 +1647,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution",
+        "intent-fail-closed-safety"
+      ]
     },
     {
       "id": "cap-transcript-archive",
@@ -1691,7 +1719,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution"
+      ]
     },
     {
       "id": "cap-resource-envelopes",
@@ -1737,7 +1768,10 @@
         "invariants": [
           "leases_respected"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-fail-closed-safety"
+      ]
     },
     {
       "id": "cap-cow-cas-workspaces",
@@ -1837,7 +1871,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution"
+      ]
     },
     {
       "id": "cap-workspace-storage",
@@ -1907,7 +1944,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution"
+      ]
     },
     {
       "id": "cap-semantic-observer",
@@ -1964,7 +2004,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-objective-truth"
+      ]
     },
     {
       "id": "cap-jev-judge-relay",
@@ -2037,7 +2080,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-objective-truth"
+      ]
     },
     {
       "id": "cap-mission-dispatch",
@@ -2481,7 +2527,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-product-effect",
+        "intent-objective-truth"
+      ]
     },
     {
       "id": "cap-rsi-integration-gate",
@@ -2747,7 +2797,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-fail-closed-safety",
+        "intent-objective-truth"
+      ]
     },
     {
       "id": "cap-agent-grading",
@@ -2849,7 +2903,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-product-effect",
+        "intent-objective-truth"
+      ]
     },
     {
       "id": "cap-node-registry",
@@ -3049,7 +3107,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution"
+      ]
     },
     {
       "id": "cap-scorecard-and-cost",
@@ -3203,7 +3264,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-objective-truth",
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "cap-alerts-and-acks",
@@ -3398,7 +3463,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-fail-closed-safety",
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "cap-secrets-and-masking",
@@ -3500,7 +3569,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-fail-closed-safety"
+      ]
     },
     {
       "id": "cap-backup-and-drills",
@@ -3679,7 +3751,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution",
+        "intent-fail-closed-safety"
+      ]
     },
     {
       "id": "cap-deploy-and-systemd",
@@ -3829,7 +3905,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-fail-closed-safety"
+      ]
     },
     {
       "id": "cap-serve-http-api",
@@ -4098,7 +4177,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-closed-contracts",
+        "intent-fail-closed-safety"
+      ]
     },
     {
       "id": "cap-web-dashboard",
@@ -4306,7 +4389,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-product-effect",
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "cap-feature-map-status",
@@ -4355,6 +4442,7 @@
         "web/src/components/features/FeatureInspector.tsx",
         "web/src/components/features/FeatureMapView.tsx",
         "web/src/components/features/FeatureMindMap.tsx",
+        "web/src/components/features/RootIntentBar.tsx",
         "web/src/featureStatusVisual.ts",
         "web/src/features.ts",
         "web/src/featuresApi.ts",
@@ -4437,7 +4525,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-human-clarity",
+        "intent-objective-truth"
+      ]
     },
     {
       "id": "cap-web-shell-design-system",
@@ -4623,7 +4715,11 @@
         "invariants": [
           "leases_respected"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-closed-contracts",
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "cap-web-home-core-lines",
@@ -4787,7 +4883,11 @@
         "invariants": [
           "leases_respected"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-product-effect",
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "cap-web-fleet-board",
@@ -4878,7 +4978,10 @@
         "invariants": [
           "leases_respected"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "cap-web-alerts-view",
@@ -4925,7 +5028,10 @@
         "invariants": [
           "leases_respected"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "cap-web-scorecard-cost",
@@ -5017,7 +5123,10 @@
         "invariants": [
           "leases_respected"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "cap-web-show-view",
@@ -5069,7 +5178,10 @@
         "invariants": [
           "leases_respected"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-product-effect"
+      ]
     },
     {
       "id": "cap-web-missions-view",
@@ -5147,7 +5259,10 @@
         "invariants": [
           "leases_respected"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "cap-web-rsi-view",
@@ -5208,7 +5323,10 @@
         "invariants": [
           "leases_respected"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "cap-web-session-trace-views",
@@ -5297,7 +5415,10 @@
         "invariants": [
           "leases_respected"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "cap-web-e2e-journeys",
@@ -5380,7 +5501,10 @@
         "invariants": [
           "leases_respected"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-closed-contracts"
+      ]
     },
     {
       "id": "t559u-feature-map-initiative",
@@ -5565,7 +5689,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-human-clarity"
+      ]
     },
     {
       "id": "t559u-slice-b-coverage",
@@ -5714,7 +5841,11 @@
           "registry_covers_files",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-human-clarity",
+        "intent-closed-contracts"
+      ]
     },
     {
       "id": "t565u-wild-file-scan",
@@ -5776,7 +5907,10 @@
           "registry_covers_files",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-closed-contracts"
+      ]
     },
     {
       "id": "cap-feature-dependency-truth",
@@ -5862,7 +5996,11 @@
           "registry_covers_files",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-objective-truth",
+        "intent-closed-contracts"
+      ]
     },
     {
       "id": "t559u-slice-c-storage-keys",
@@ -5924,7 +6062,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-closed-contracts",
+        "intent-durable-execution"
+      ]
     },
     {
       "id": "t567u-multi-machine-distributed",
@@ -6048,7 +6190,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution"
+      ]
     },
     {
       "id": "cap-fleet-self-healing",
@@ -6108,7 +6253,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution",
+        "intent-fail-closed-safety"
+      ]
     },
     {
       "id": "cap-verifiable-chain-kernel",
@@ -6173,7 +6322,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-objective-truth",
+        "intent-durable-execution"
+      ]
     },
     {
       "id": "cap-mission-node-labels",
@@ -6239,7 +6392,11 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-durable-execution",
+        "intent-closed-contracts"
+      ]
     },
     {
       "id": "cap-dual-arch-release-pipeline",
@@ -6291,7 +6448,10 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-fail-closed-safety"
+      ]
     },
     {
       "id": "cap-code-health-gates",
@@ -6353,7 +6513,84 @@
           "leases_respected",
           "no_build_time_code"
         ]
-      }
+      },
+      "derives_from": [
+        "intent-closed-contracts"
+      ]
+    }
+  ],
+  "intent": [
+    {
+      "id": "intent-product-effect",
+      "statement": "Product outcomes define goals; we never build detached internal engineering shells.",
+      "examples": [
+        "Each mission objective names the user-visible outcome it delivers",
+        "A new subsystem ships behind a capability with a live proof"
+      ],
+      "counterexamples": [
+        "A refactor with no product-visible outcome and no capability link",
+        "An internal tool nobody can observe or verify"
+      ]
+    },
+    {
+      "id": "intent-objective-truth",
+      "statement": "Claims of verification, truth, and live state derive solely from unforgeable objective evidence and single-truth proofs.",
+      "examples": [
+        "A live badge backed by a cryptographic chain proof and deploy anchor",
+        "A verified verdict recomputed from landed tasks and gate records"
+      ],
+      "counterexamples": [
+        "Marking a capability done because a pull request merged",
+        "Trusting an operator note as proof of deployment"
+      ]
+    },
+    {
+      "id": "intent-closed-contracts",
+      "statement": "Core state machines and module boundaries use closed ADTs, explicit contracts, zero wild files, and zero silent drift.",
+      "examples": [
+        "A route parses its payload through a closed enum that denies unknown fields",
+        "Every in-scope file is registered to a feature so the wild-file audit is empty"
+      ],
+      "counterexamples": [
+        "An untyped JSON blob passed across a module boundary",
+        "A new source file that no feature owns"
+      ]
+    },
+    {
+      "id": "intent-durable-execution",
+      "statement": "Cross-host and cross-session agent execution, recovery, and artifact or context storage remain durable, resumable, and replayable.",
+      "examples": [
+        "A remote agent session resumes from its archived transcript",
+        "A content-addressed artifact survives a host restart and replays identically"
+      ],
+      "counterexamples": [
+        "In-memory-only session state lost on reconnect",
+        "A retry that cannot prove which commit it resumed from"
+      ]
+    },
+    {
+      "id": "intent-fail-closed-safety",
+      "statement": "Credentials, sandbox isolation, gates, and rollouts fail closed before cutover.",
+      "examples": [
+        "A missing secret refuses startup instead of running unauthenticated",
+        "A red gate blocks the landing before the deploy anchor moves"
+      ],
+      "counterexamples": [
+        "Falling back to a permissive default when auth config is absent",
+        "Deploying a candidate whose gate never passed"
+      ]
+    },
+    {
+      "id": "intent-human-clarity",
+      "statement": "Human operators see the unbroken chain from root intent to capabilities, tasks, and live proof at the right altitude.",
+      "examples": [
+        "The feature map shows each capability's intent clause, owner, and live proof",
+        "An alert names the operator action it needs in one line"
+      ],
+      "counterexamples": [
+        "A dashboard that shows status without the evidence behind it",
+        "A report that hides which root intent a capability serves"
+      ]
     }
   ]
 }

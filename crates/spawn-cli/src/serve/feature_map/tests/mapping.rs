@@ -120,12 +120,12 @@ fn the_fallback_and_the_relative_mapping_file() {
     let mut row = mission();
     row["backlog"] = json!(dir.join("backlog").display().to_string());
     row["features_file"] = json!("map.json");
-    let (specs, mapping) = super::specs_for(&row);
+    let (specs, _, mapping) = super::specs_for(&row);
     assert_eq!(specs.len(), 1);
     assert_eq!(mapping["kind"], "file");
     assert_eq!(mapping["error"], Value::Null);
     row["features_file"] = json!("missing.json");
-    let (specs, mapping) = super::specs_for(&row);
+    let (specs, _, mapping) = super::specs_for(&row);
     assert_eq!(specs.len(), 5, "the fallback keeps the page useful");
     assert!(mapping["error"].as_str().unwrap().contains("missing.json"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -166,6 +166,62 @@ fn legacy_mapping_defaults_remain_backward_compatible() {
     assert_eq!(row["tags"], json!([]));
     assert_eq!(row["files"], json!([]));
     assert_eq!(row["relations"], json!([]));
+}
+
+/// Rule ① reaches the map through the same reads: a registry's root intent
+/// clauses and each node's `derives_from` are parsed, and the payload
+/// carries them on the mission and on every capability. A plain mapping and
+/// the objectives fallback carry none (an empty array for legacy readers).
+#[test]
+fn registry_intent_and_derives_from_reach_the_payload() {
+    let registry = json!({
+        "schema_version": 1,
+        "boundary": {"project_name": "Acme", "exclusions": []},
+        "intent": [{
+            "id": "intent-a",
+            "statement": "Ship the product.",
+            "examples": ["a live proof"],
+            "counterexamples": ["an internal shell"]
+        }],
+        "features": [
+            {"id": "domain-a", "title": "Domain", "kind": "domain", "summary": "a domain"},
+            {"id": "cap-a", "title": "Cap", "kind": "capability", "parent": "domain-a",
+             "summary": "a capability", "derives_from": ["intent-a"]}
+        ]
+    });
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-feature-map-intent-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("registry.json");
+    std::fs::write(&path, registry.to_string()).expect("write registry");
+
+    let mut row = mission();
+    row["features_file"] = json!(path.display().to_string());
+    let answer = build(&[row], &json!([]), &Value::Null, &json!([]), 0);
+    let payload = &answer["missions"][0];
+    assert_eq!(payload["intent"][0]["id"], "intent-a");
+    assert_eq!(payload["intent"][0]["statement"], "Ship the product.");
+    assert_eq!(payload["intent"][0]["examples"], json!(["a live proof"]));
+    let features = payload["features"].as_array().expect("features");
+    let cap = features
+        .iter()
+        .find(|feature| feature["id"] == "cap-a")
+        .expect("cap-a");
+    assert_eq!(cap["derives_from"], json!(["intent-a"]));
+
+    // The objectives fallback (no registry) keeps both fields present but empty.
+    let fallback = build(&[mission()], &json!([]), &Value::Null, &json!([]), 0);
+    assert_eq!(fallback["missions"][0]["intent"], json!([]));
+    assert_eq!(
+        fallback["missions"][0]["features"][0]["derives_from"],
+        json!([])
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -3,6 +3,7 @@ import {
   ArrowRight,
   ArrowUpRight,
   ChevronRight,
+  Crosshair,
   ExternalLink,
   FileCode,
   GitBranch,
@@ -228,6 +229,7 @@ function FeatureDetailBody({
     node?.feature ? featureTitle(node.feature, locale) : (node?.title ?? fallback);
   const verifiedAt = newestVerification(feature)?.at_ms ?? null;
   const truthCount = truthSummary ? truthSummary.truthFindings.length + truthSummary.purityFindings.length : 0;
+  const intentById = new Map(mission.intent.map((clause) => [clause.id, clause]));
 
   return (
     <div className="flex flex-col gap-4">
@@ -305,6 +307,46 @@ function FeatureDetailBody({
       </InspectorSection>
 
       <SingleTruthPanel feature={feature} mission={mission} locale={locale} onSelectNode={onSelectNode} />
+
+      {feature.derives_from.length > 0 && (
+        <InspectorSection
+          title={tr(locale, "根意图（Rule ①）", "Root intent (Rule ①)")}
+          icon={<Crosshair size={12} />}
+        >
+          <ul className="flex flex-col gap-1">
+            {feature.derives_from.map((clauseId) => {
+              const clause = intentById.get(clauseId);
+              const detail = clause
+                ? [
+                    clause.examples.length > 0
+                      ? `${tr(locale, "示例", "Examples")}: ${clause.examples.join("; ")}`
+                      : "",
+                    clause.counterexamples.length > 0
+                      ? `${tr(locale, "反例", "Counterexamples")}: ${clause.counterexamples.join("; ")}`
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join("\n")
+                : undefined;
+              return (
+                <li
+                  key={clauseId}
+                  title={detail || undefined}
+                  className="flex min-w-0 items-baseline gap-2 rounded-control border border-surface-border bg-page-canvas px-2.5 py-1.5"
+                >
+                  <span className="shrink-0 rounded-chip bg-muted px-1.5 py-px font-mono text-micro text-muted-foreground">
+                    {clauseId}
+                  </span>
+                  <span className="min-w-0 flex-1 text-caption text-foreground">
+                    {clause?.statement ??
+                      tr(locale, "未在注册表中声明此意图", "this intent is not declared in the registry")}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </InspectorSection>
+      )}
 
       {feature.gaps.length > 0 && (
         <InspectorSection title={tr(locale, `待补缺口（${feature.gaps.length}）`, `Gaps (${feature.gaps.length})`)}>

@@ -971,6 +971,14 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
       {
         id: 9,
         text: "Single Truth Smoke",
+        intent: [
+          {
+            id: "intent-live",
+            statement: "Claims of live state derive from objective proof.",
+            examples: ["a chain proof and deploy anchor"],
+            counterexamples: [],
+          },
+        ],
         graph: {
           single_truth_counts: {
             undefined: 1,
@@ -1004,6 +1012,7 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
             id: "cap-live",
             title: "Live Cap",
             kind: "capability",
+            derives_from: ["intent-live"],
             single_truth: { kind: "live", commit: commitA, proof_hash: proofA, deploy_event: 77 },
           },
           {
@@ -1085,6 +1094,26 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
   assert.ok(liveHtml.includes(proofA));
   assert.ok(liveHtml.includes("deploy #77"));
   assert.ok(liveHtml.includes(rootProof));
+  // Rule ①: the capability's root intent is rendered beside its proof.
+  assert.ok(liveHtml.includes("Root intent (Rule ①)"));
+  assert.ok(liveHtml.includes("intent-live"));
+  assert.ok(liveHtml.includes("Claims of live state derive from objective proof."));
+
+  const { RootIntentBar } = await import("../src/components/features/RootIntentBar.tsx");
+  const barHtml = render(
+    h(RootIntentBar, {
+      intent: mission.intent,
+      features: mission.features,
+      selected: { kind: "clause", clause_id: "intent-live" },
+      onSelect: noop,
+      onFocusCapability: noop,
+    }),
+  );
+  assert.ok(barHtml.includes('data-root-intent="true"'));
+  assert.ok(barHtml.includes('data-root-intent-clause="intent-live"'));
+  assert.ok(barHtml.includes("Claims of live state derive from objective proof."));
+  assert.ok(barHtml.includes("1 capability · 0 verified · 1 live"));
+  assert.ok(barHtml.includes('aria-pressed="true"'));
 
   const driftHtml = render(
     h(FeatureInspector, {

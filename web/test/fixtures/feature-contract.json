@@ -12600,6 +12600,9 @@
         "blocker": null,
         "features": [
           {
+            "derives_from": [
+              "intent-contract"
+            ],
             "files": [
               "crates/contract/src/lib.rs"
             ],
@@ -12637,6 +12640,9 @@
             "verification": null
           },
           {
+            "derives_from": [
+              "intent-contract"
+            ],
             "files": [],
             "id": "cap-contract-kernel",
             "kind": "capability",
@@ -12677,6 +12683,18 @@
         },
         "halted": null,
         "id": 1,
+        "intent": [
+          {
+            "counterexamples": [
+              "an unlinked internal shell"
+            ],
+            "examples": [
+              "a capability with a derived_from link"
+            ],
+            "id": "intent-contract",
+            "statement": "Contract capabilities trace back to a root intent."
+          }
+        ],
         "mapping": {
           "error": null,
           "kind": "file",
@@ -12708,6 +12726,7 @@
         "blocker": null,
         "features": [
           {
+            "derives_from": [],
             "files": [],
             "id": "objective-001",
             "kind": "capability",
@@ -12758,6 +12777,7 @@
         },
         "halted": null,
         "id": 2,
+        "intent": [],
         "mapping": {
           "error": null,
           "kind": "objectives",
