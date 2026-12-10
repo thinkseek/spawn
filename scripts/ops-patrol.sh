@@ -174,7 +174,9 @@ preview = ", ".join(keys[:3]) + (f" (+{len(keys) - 3} more)" if len(keys) > 3 el
 wake_text = f"[ops-patrol] trigger={reason} open_alerts={len(keys)} ({preview})."
 if any(key.startswith("load_high:") for key in keys):
     wake_text += (" The host is overloaded: stop what is runaway (its work is over: its parent is gone,"
-                  " its directory deleted, its task cancelled); a build or a task still at work is not.")
+                  " its directory deleted, its task cancelled); a build or a task still at work is not."
+                  " An engine started in the sandbox cannot see the host's processes: it reports"
+                  " the snapshot's host load section to the owner instead.")
 wake_text += f" Snapshot: {snap_path}"
 
 rc, _, sub_err = run([spawn_bin, "submit", "--agent", ops_agent, "--session", ops_session, "--principal", "spawn-ops-patrol", "--key", f"ops-patrol-{now_s}", "--action", json.dumps({"type": "input", "text": wake_text})])

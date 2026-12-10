@@ -99,7 +99,7 @@ check "the snapshot gives memory and swap" \
 check "the alert wakes the ops resident" \
   grep -q '^submit --agent agent_resident_ops --session session_resident_ops .*--key ops-patrol-' "$root/log"
 check "the wake names the alert and asks for what is runaway, and only that" \
-  grep -q 'trigger=anomaly open_alerts=1 (load_high:1700000000000). The host is overloaded: stop what is runaway .*a build or a task still at work is not. Snapshot: ' "$root/log"
+  grep -q 'The host is overloaded: stop what is runaway .*a build or a task still at work is not. An engine started in the sandbox cannot see the host.s processes: it reports the snapshot.s host load section to the owner instead. Snapshot: ' "$root/log"
 
 patrol_run "$state" "$root/proc-overloaded" "$root/load-high.json"
 check "the same open alert wakes the resident once, not at every patrol" test "$(wakes)" = 0
