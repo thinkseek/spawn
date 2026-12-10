@@ -3,8 +3,8 @@ import {
   readOptionalText as optionalText,
   readOptionalNumber as optionalNumber,
 } from "./wire.ts";
-import { emptySystemFriction, normalizeSystemFriction } from "./scorecardFormat.ts";
-import type { SystemFriction } from "./scorecardFormat.ts";
+import { emptySystemFriction, normalizeSystemFriction } from "./systemFriction.ts";
+import type { SystemFriction } from "./systemFriction.ts";
 // Read model for `/api/grading`: normalizes the grading catalog and groups
 // presets by the top-down 3-tier model stack (`T3 top-decision`, `T2 mainline`,
 // `T1 mechanical-offload`), degrading gracefully when fields are absent.

@@ -24,7 +24,7 @@ import { hashFor } from "../../navigation.ts";
 import { Badge } from "../ui/badge";
 import { Card, CardHeader, EmptyState, LiveStatus, PageHeader, tr, useLocale } from "../ui";
 import { SystemFrictionPanel } from "../scorecard/SystemFriction";
-import { hasSystemFriction } from "../../scorecardFormat.ts";
+import { hasSystemFriction } from "../../systemFriction.ts";
 
 const POLL_MS = 10_000;
 /** Episodes shown before "show all". */

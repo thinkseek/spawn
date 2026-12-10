@@ -8,8 +8,9 @@ import { readApi } from "./api";
 import { compactCount } from "./format.ts";
 import { tr } from "./i18n.ts";
 import type { Locale } from "./i18n.ts";
-import { formatCost, formatDecimal, modelCostText, modelCostTitle, normalizeSystemFriction } from "./scorecardFormat.ts";
-import type { SystemFriction } from "./scorecardFormat.ts";
+import { formatCost, formatDecimal, modelCostText, modelCostTitle } from "./scorecardFormat.ts";
+import { normalizeSystemFriction } from "./systemFriction.ts";
+import type { SystemFriction } from "./systemFriction.ts";
 import { tokenReachOf } from "./tokenReach.ts";
 import {
   readObject as object,

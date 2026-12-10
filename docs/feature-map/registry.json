@@ -3215,6 +3215,10 @@
         {
           "kind": "depends_on",
           "target": "cap-mission-dispatch"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-agent-grading"
         }
       ],
       "provenance": {
@@ -4608,6 +4612,7 @@
         "web/src/styles/base.css",
         "web/src/styles/spawn.css",
         "web/src/styles/tokens.css",
+        "web/src/systemFriction.ts",
         "web/src/theme.ts",
         "web/src/token.ts",
         "web/src/validated.ts",

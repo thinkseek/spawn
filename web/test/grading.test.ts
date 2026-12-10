@@ -9,7 +9,7 @@ import {
   taskGradingSummary,
   tierRoleForGrade,
 } from "../src/grading.ts";
-import { emptySystemFriction } from "../src/scorecardFormat.ts";
+import { emptySystemFriction } from "../src/systemFriction.ts";
 
 test("tierRoleForGrade maps top-down tiers cleanly and handles null", () => {
   assert.equal(tierRoleForGrade("l3"), "top-decision");

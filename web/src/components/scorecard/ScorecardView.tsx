@@ -35,7 +35,8 @@ import {
   showValue,
   trendMark,
 } from "../../scorecard";
-import { hasSystemFriction, ownerRunsTileNote, tileNote } from "../../scorecardFormat";
+import { hasSystemFriction } from "../../systemFriction";
+import { ownerRunsTileNote, tileNote } from "../../scorecardFormat";
 import type { GateSpending } from "../../scorecardFormat";
 import { SectionLabel } from "../fleet/bits";
 import { Collapsible } from "../missions/parts";

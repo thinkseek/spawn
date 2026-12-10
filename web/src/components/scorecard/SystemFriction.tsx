@@ -13,8 +13,8 @@ import {
   frictionBucketText,
   hasSystemFriction,
   systemFrictionText,
-} from "../../scorecardFormat.ts";
-import type { SystemFriction } from "../../scorecardFormat.ts";
+} from "../../systemFriction.ts";
+import type { SystemFriction } from "../../systemFriction.ts";
 
 /** 「系统摩擦 Top N」: the tax over judged tasks, then each bucket's
  * incidents, tasks and wasted time, longest bar to the busiest bucket.

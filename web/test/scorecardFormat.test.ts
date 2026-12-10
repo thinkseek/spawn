@@ -3,22 +3,24 @@ import { test } from "node:test";
 
 import { localDateTime } from "../src/format.ts";
 import {
-  emptySystemFriction,
   formatCost,
   formatDecimal,
+  modelCostText,
+  ownerRunsNote,
+  ownerRunsTileNote,
+  reportToLiveText,
+  tileNote,
+  undecidedText,
+} from "../src/scorecardFormat.ts";
+import {
+  emptySystemFriction,
   formatSeconds,
   frictionBucketLabel,
   frictionBucketText,
   hasSystemFriction,
-  modelCostText,
   normalizeSystemFriction,
-  ownerRunsNote,
-  ownerRunsTileNote,
-  reportToLiveText,
   systemFrictionText,
-  tileNote,
-  undecidedText,
-} from "../src/scorecardFormat.ts";
+} from "../src/systemFriction.ts";
 
 // GitHub #16 item 3: tokens per landing were shown with no decimals, so a
 // positive cost below half a token read "0".
