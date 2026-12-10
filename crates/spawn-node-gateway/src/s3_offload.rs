@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ring::hmac;
 use rustix::fs::OFlags;
-use sha2::{Digest as _, Sha256};
 use spawn_cas::Digest;
+use spawn_core::node_proto::codec::sha256_hex;
 use zeroize::Zeroizing;
 
 use crate::artifacts;
@@ -988,11 +988,6 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut out = [0_u8; 32];
     out.copy_from_slice(tag.as_ref());
     out
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    let digest: [u8; 32] = Sha256::digest(data).into();
-    hex_lower(&digest)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

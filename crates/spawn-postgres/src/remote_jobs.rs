@@ -152,6 +152,10 @@ pub struct RemoteJobSpec {
     /// node it runs on; none for an unattended job, which needs the jail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attended_on: Option<String>,
+    /// The labels a node's `spec.labels` must hold to be leased it (its
+    /// mission's `node_labels`); none: any node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_labels: Vec<String>,
 }
 
 /// The task a remote delivery read (AR-5C `spawn task remote`): its
@@ -2711,8 +2715,8 @@ impl PostgresStore {
     /// What a remote delivery of `task` and the collection of its agent's
     /// return read (owner only, AR-5C): `{id, mission_id, state,
     /// revisions, review_note, brief, agent_id, session_id, source,
-    /// remote_job, contracted}` (`source` the
-    /// mission's first, or null; `remote_job` the job its latest
+    /// node_labels, remote_job, contracted}` (`source` the
+    /// mission's first, or null; `node_labels` the mission's; `remote_job` the job its latest
     /// `task.delivered` names, or null; `contracted` whether it has a
     /// contract, whose handoff the collection seals from the returned
     /// commit), or `None` when there is no such task.
@@ -2724,6 +2728,7 @@ impl PostgresStore {
                             'revisions', k.revisions, 'review_note', k.review_note,
                             'brief', k.brief, 'agent_id', k.agent_id,
                             'session_id', k.session_id, 'source', m.sources ->> 0,
+                            'node_labels', to_jsonb(m.node_labels),
                             'remote_job', spawn_task_remote_job(k.id),
                             'contracted', exists (select 1 from coord_contracts c
                                                    where c.task = k.id))

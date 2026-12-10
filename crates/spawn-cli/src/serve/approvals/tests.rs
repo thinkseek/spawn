@@ -135,6 +135,32 @@ fn ordinary_output_and_lone_numbers_are_no_prompt() {
     }
 }
 
+/// agy draws each collapsed transcript entry with a `❯` expander, bare or
+/// framed: an idle pane full of them is no prompt.
+#[test]
+fn agy_collapsed_transcript_expanders_are_no_prompt() {
+    let entries = [
+        "Explored 1 file (ops-health-snapshot.txt)",
+        "Ran 2 commands (python3 - <<'PY' imp... · cat /home/ckl/.local...)",
+        "Used ExitPlanMode (Plan mode is off.)",
+        "Edited 1 file (ops-log.md)",
+        "Ran (/home/ckl/.local/share/spawn-rsi/bin/spawn ack 601 done && wc -l /home/ckl/.local/share/spawn-rsi/ws/age...) (ctrl+o to expand)",
+        "Explored 1 file (ops-health-snapshot.txt)",
+        "Ran 4 commands (+3 · /home/ckl/.local/share/spawn-rsi/bin/spawn mission objectives --mission 5 2>&1 || true)",
+    ];
+    let plain: String = entries
+        .iter()
+        .map(|entry| ["❯ ", entry, "\n"].concat())
+        .collect();
+    let boxed: String = entries
+        .iter()
+        .map(|entry| ["│ ❯ ", entry, " │\n"].concat())
+        .collect();
+    for screen in [plain, boxed] {
+        assert_eq!(detect(&screen), None, "{screen}");
+    }
+}
+
 /// Review M1: a numbered list an agent wrote in its reply, left on an idle
 /// pane, is no prompt (no cursor mark, no frame, no key footer); the same
 /// choices drawn as a dialog are.

@@ -62,4 +62,7 @@ cd web
 # a run with no argument discovers web/test/*.test.ts itself (node_modules
 # is not searched).
 node --test
+# No dead export and no orphan module in web/src (PR #674's gate; its root
+# is this tree, from the script's own path, whatever the cwd).
+node scripts/checkDeadExports.mjs --enforce
 npm run build -- --configLoader runner

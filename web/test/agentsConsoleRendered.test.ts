@@ -7,430 +7,26 @@
 //
 // Nothing is added to web/package.json for it (the dependency set check-web
 // guards): `react`, `react-dom` and `typescript` are in web/node_modules
-// already, the DOM is the stand-in below, and two module hooks let node load
-// the view's `.tsx` files. One file, because node runs every `.ts` under
-// test/ as a test file of its own.
+// already, the DOM is the stand-in in harness/miniDom.ts, and
+// harness/tsxLoader.ts lets node load the view's `.tsx` files.
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 
 import type { TuiAction, TuiChoice, TuiSnapshot } from "../src/agentRuntime.ts";
 import type { AgentStatus } from "../src/agentStatus.ts";
 import type { FleetRead } from "../src/agentRoster.ts";
 import type { FleetAgent } from "../src/fleet.ts";
 
-// ---------------------------------------------------------------------------
-// A DOM small enough to read, and just large enough for react-dom to render
-// the console into: a tree of nodes, attributes, listeners, and events that
-// travel capture-then-bubble. No layout, no CSS, no parser.
-// ---------------------------------------------------------------------------
-
-type Listener = (event: MiniEvent) => void;
-
-interface MiniEvent {
-  type: string;
-  target: MiniElement;
-  bubbles: boolean;
-  cancelable: boolean;
-  defaultPrevented: boolean;
-  timeStamp: number;
-  preventDefault(): void;
-  stopPropagation(): void;
-  [field: string]: unknown;
-}
-
-class MiniEventTarget {
-  #listeners = new Map<string, Set<Listener>>();
-
-  addEventListener(type: string, listener: Listener, options?: boolean | { capture?: boolean }): void {
-    const key = listenerKey(type, options);
-    const set = this.#listeners.get(key) ?? new Set<Listener>();
-    set.add(listener);
-    this.#listeners.set(key, set);
-  }
-
-  removeEventListener(type: string, listener: Listener, options?: boolean | { capture?: boolean }): void {
-    this.#listeners.get(listenerKey(type, options))?.delete(listener);
-  }
-
-  /** Call the listeners of one phase. */
-  deliver(event: MiniEvent, capture: boolean): void {
-    for (const listener of [...(this.#listeners.get(`${event.type}:${capture}`) ?? [])]) {
-      listener(event);
-    }
-  }
-}
-
-function listenerKey(type: string, options?: boolean | { capture?: boolean }): string {
-  const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
-  return `${type}:${capture}`;
-}
-
-class MiniNode extends MiniEventTarget {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: MiniDocument | null;
-  parentNode: MiniNode | null = null;
-  childNodes: MiniNode[] = [];
-
-  constructor(nodeType: number, nodeName: string, ownerDocument: MiniDocument | null) {
-    super();
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = ownerDocument;
-  }
-
-  get firstChild(): MiniNode | null {
-    return this.childNodes[0] ?? null;
-  }
-
-  get lastChild(): MiniNode | null {
-    return this.childNodes[this.childNodes.length - 1] ?? null;
-  }
-
-  get nextSibling(): MiniNode | null {
-    const siblings = this.parentNode?.childNodes ?? [];
-    return siblings[siblings.indexOf(this) + 1] ?? null;
-  }
-
-  /** True while this node hangs off the document, as in a browser. */
-  get isConnected(): boolean {
-    let node: MiniNode = this;
-    while (node.parentNode) node = node.parentNode;
-    return node.nodeType === 9;
-  }
-
-  contains(other: MiniNode | null): boolean {
-    for (let node = other; node; node = node.parentNode) {
-      if (node === this) return true;
-    }
-    return false;
-  }
-
-  appendChild<T extends MiniNode>(child: T): T {
-    return this.insertBefore(child, null);
-  }
-
-  insertBefore<T extends MiniNode>(child: T, before: MiniNode | null): T {
-    child.parentNode?.removeChild(child);
-    const at = before === null ? this.childNodes.length : this.childNodes.indexOf(before);
-    if (at < 0) throw new Error("insertBefore: the reference node is not a child");
-    this.childNodes.splice(at, 0, child);
-    child.parentNode = this;
-    return child;
-  }
-
-  removeChild<T extends MiniNode>(child: T): T {
-    const at = this.childNodes.indexOf(child);
-    if (at < 0) throw new Error("removeChild: not a child");
-    this.childNodes.splice(at, 1);
-    child.parentNode = null;
-    return child;
-  }
-
-  get textContent(): string {
-    return this.childNodes.map((child) => child.textContent).join("");
-  }
-
-  set textContent(text: string) {
-    for (const child of [...this.childNodes]) this.removeChild(child);
-    if (text && this.ownerDocument) this.appendChild(this.ownerDocument.createTextNode(text));
-  }
-}
-
-class MiniText extends MiniNode {
-  nodeValue: string;
-
-  constructor(text: string, ownerDocument: MiniDocument) {
-    super(3, "#text", ownerDocument);
-    this.nodeValue = text;
-  }
-
-  override get textContent(): string {
-    return this.nodeValue;
-  }
-
-  override set textContent(text: string) {
-    this.nodeValue = text;
-  }
-}
-
-const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
-/** Elements whose `value` react-dom reads and writes as a property. */
-const VALUE_TAGS = new Set(["input", "textarea", "select", "option"]);
-
-class MiniElement extends MiniNode {
-  tagName: string;
-  namespaceURI: string;
-  style: Record<string, unknown> = {
-    setProperty(this: Record<string, unknown>, name: string, value: string) {
-      this[name] = value;
-    },
-  };
-  #attributes = new Map<string, string>();
-  // Declared for react-dom's `parentNode.onclick === null` check.
-  onclick: unknown = null;
-  // An own data property on purpose: react-dom then installs no value
-  // tracker, so a test that assigns `value` and fires `input` reaches
-  // `onChange` exactly as typing does.
-  value?: string;
-
-  constructor(tag: string, namespaceURI: string, ownerDocument: MiniDocument) {
-    super(1, namespaceURI === HTML_NAMESPACE ? tag.toUpperCase() : tag, ownerDocument);
-    this.tagName = this.nodeName;
-    this.namespaceURI = namespaceURI;
-    if (VALUE_TAGS.has(tag)) this.value = "";
-  }
-
-  setAttribute(name: string, value: unknown): void {
-    this.#attributes.set(name, String(value));
-    // An <option>'s value is its attribute; <select> reads it as a property.
-    if (name === "value" && this.nodeName === "OPTION") this.value = String(value);
-  }
-
-  setAttributeNS(_namespace: string | null, name: string, value: unknown): void {
-    this.setAttribute(name, value);
-  }
-
-  getAttribute(name: string): string | null {
-    return this.#attributes.get(name) ?? null;
-  }
-
-  hasAttribute(name: string): boolean {
-    return this.#attributes.has(name);
-  }
-
-  removeAttribute(name: string): void {
-    this.#attributes.delete(name);
-  }
-
-  removeAttributeNS(_namespace: string | null, name: string): void {
-    this.removeAttribute(name);
-  }
-
-  /** The `data-*` attributes by their camelCase names, as in a browser. */
-  get dataset(): Record<string, string> {
-    const data: Record<string, string> = {};
-    for (const [name, value] of this.#attributes) {
-      if (!name.startsWith("data-")) continue;
-      data[name.slice(5).replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase())] = value;
-    }
-    return data;
-  }
-
-  /** What a <select> offers react-dom: its <option> descendants, in order. */
-  get options(): MiniElement[] {
-    return this.findAll((element) => element.nodeName === "OPTION");
-  }
-
-  focus(): void {
-    if (this.ownerDocument) this.ownerDocument.activeElement = this;
-  }
-
-  blur(): void {
-    if (this.ownerDocument?.activeElement === this) {
-      this.ownerDocument.activeElement = this.ownerDocument.body;
-    }
-  }
-
-  /** Every descendant element `accept` takes, in document order. */
-  findAll(accept: (element: MiniElement) => boolean): MiniElement[] {
-    return descendantElements(this).filter(accept);
-  }
-
-  /** The one descendant element `accept` takes; throws on none or several. */
-  find(what: string, accept: (element: MiniElement) => boolean): MiniElement {
-    const found = this.findAll(accept);
-    if (found.length !== 1) throw new Error(`expected one ${what}, found ${found.length}`);
-    return found[0];
-  }
-}
-
-function descendantElements(root: MiniNode): MiniElement[] {
-  const found: MiniElement[] = [];
-  const walk = (node: MiniNode) => {
-    for (const child of node.childNodes) {
-      if (child instanceof MiniElement) {
-        found.push(child);
-        walk(child);
-      }
-    }
-  };
-  walk(root);
-  return found;
-}
-
-/** The selectors react-dom looks its hoisted `<style>` elements up with, and
- * no others: `tag[name]`, `tag[name="value"]`, `tag[name~="value"]`, joined by
- * commas. Anything else throws instead of matching wrongly. */
-function selectorMatcher(selector: string): (element: MiniElement) => boolean {
-  const alternatives = selector.split(",").map((part) => {
-    const shape = /^([a-z]+)((?:\[[a-z-]+(?:~?="[^"]*")?\])*)$/.exec(part.trim());
-    if (!shape) throw new Error(`miniDom: unsupported selector ${selector}`);
-    const tests = [...shape[2].matchAll(/\[([a-z-]+)(?:(~?=)"([^"]*)")?\]/g)].map(
-      ([, name, operator, wanted]) =>
-        (element: MiniElement) => {
-          const value = element.getAttribute(name);
-          if (value === null) return false;
-          if (operator === undefined) return true;
-          return operator === "=" ? value === wanted : value.split(/\s+/).includes(wanted);
-        },
-    );
-    return (element: MiniElement) =>
-      element.nodeName === shape[1].toUpperCase() && tests.every((test) => test(element));
-  });
-  return (element) => alternatives.some((matches) => matches(element));
-}
-
-class MiniDocument extends MiniNode {
-  documentElement: MiniElement;
-  head: MiniElement;
-  body: MiniElement;
-  activeElement: MiniElement;
-  defaultView: MiniWindow | null = null;
-  visibilityState = "visible";
-  hidden = false;
-  // react-dom probes `"oninput" in document` to choose the native input event.
-  oninput: unknown = null;
-
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = this.appendChild(this.createElement("html"));
-    this.head = this.documentElement.appendChild(this.createElement("head"));
-    this.body = this.documentElement.appendChild(this.createElement("body"));
-    this.activeElement = this.body;
-  }
-
-  createElement(tag: string): MiniElement {
-    return new MiniElement(tag, HTML_NAMESPACE, this);
-  }
-
-  createElementNS(namespaceURI: string, tag: string): MiniElement {
-    return new MiniElement(tag, namespaceURI, this);
-  }
-
-  createTextNode(text: string): MiniText {
-    return new MiniText(text, this);
-  }
-
-  querySelectorAll(selector: string): MiniElement[] {
-    return descendantElements(this).filter(selectorMatcher(selector));
-  }
-
-  querySelector(selector: string): MiniElement | null {
-    return this.querySelectorAll(selector)[0] ?? null;
-  }
-}
-
-class MiniStorage {
-  #items = new Map<string, string>();
-
-  getItem(key: string): string | null {
-    return this.#items.get(key) ?? null;
-  }
-
-  setItem(key: string, value: string): void {
-    this.#items.set(key, String(value));
-  }
-
-  removeItem(key: string): void {
-    this.#items.delete(key);
-  }
-}
-
-/** Timers that never keep the test process alive: the console polls on
- * intervals, and a test that ends must not wait for them. */
-function unrefTimer<A extends unknown[]>(start: (...args: A) => NodeJS.Timeout) {
-  return (...args: A) => start(...args).unref();
-}
-
-class MiniWindow extends MiniEventTarget {
-  document: MiniDocument;
-  /** The event being dispatched; react-dom reads its type to rank the update. */
-  event: MiniEvent | undefined = undefined;
-  // react-dom walks into iframes with `instanceof win.HTMLIFrameElement`.
-  HTMLIFrameElement = class HTMLIFrameElement {};
-  // react-dom gates its native composition plugin on
-  // `canUseCompositionEvent = canUseDOM && "CompositionEvent" in window`;
-  // without the constructor it never dispatches onCompositionStart/End and
-  // the draft's 50 ms post-composition commit window could not be exercised.
-  // The plain event objects `fire` builds carry every field the handlers read.
-  CompositionEvent = class CompositionEvent {};
-  location = { href: "http://console.test/", search: "", hash: "" };
-  history = { replaceState() {} };
-  localStorage = new MiniStorage();
-  sessionStorage = new MiniStorage();
-  setTimeout = unrefTimer(setTimeout);
-  setInterval = unrefTimer(setInterval);
-  clearTimeout = clearTimeout;
-  clearInterval = clearInterval;
-
-  constructor(document: MiniDocument) {
-    super();
-    this.document = document;
-    document.defaultView = this;
-  }
-
-  getSelection(): { toString(): string } {
-    return { toString: () => "" };
-  }
-}
-
-/** Put a fresh window and document where browser code looks for them. */
-function installMiniDom(): MiniWindow {
-  const window = new MiniWindow(new MiniDocument());
-  for (const [name, value] of Object.entries({
-    window,
-    document: window.document,
-    localStorage: window.localStorage,
-    sessionStorage: window.sessionStorage,
-  })) {
-    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
-  }
-  return window;
-}
-
-/** Dispatch `type` at `target` the way a browser does: down the ancestors
- * (capture), then back up (bubble), with `window.event` set meanwhile. */
-function fire(target: MiniElement, type: string, init: Record<string, unknown> = {}): MiniEvent {
-  const window = target.ownerDocument?.defaultView;
-  if (!window) throw new Error("fire: the target has no window");
-  if (!target.isConnected) throw new Error(`fire: the ${type} target is not in the document`);
-  let stopped = false;
-  const event: MiniEvent = {
-    type,
-    target,
-    bubbles: true,
-    cancelable: true,
-    defaultPrevented: false,
-    timeStamp: performance.now(),
-    preventDefault() {
-      event.defaultPrevented = true;
-    },
-    stopPropagation() {
-      stopped = true;
-    },
-    ...init,
-  };
-  const path: MiniEventTarget[] = [];
-  for (let node: MiniNode | null = target; node; node = node.parentNode) path.push(node);
-  path.push(window);
-  window.event = event;
-  try {
-    for (const node of [...path].reverse()) {
-      if (!stopped) node.deliver(event, true);
-    }
-    for (const node of path) {
-      if (!stopped) node.deliver(event, false);
-    }
-  } finally {
-    window.event = undefined;
-  }
-  return event;
-}
+import {
+  installMiniDom,
+  miniFire as fire,
+  miniSettle as settle,
+  type MiniElement,
+  type MiniEvent,
+} from "./harness/miniDom.ts";
+import "./harness/tsxLoader.ts";
 
 // ---------------------------------------------------------------------------
 // Loading the view: its `.tsx` files, and react's shipped build
@@ -438,39 +34,6 @@ function fire(target: MiniElement, type: string, init: Record<string, unknown> =
 
 // The build that ships. Set before react is first imported, below.
 process.env.NODE_ENV = "production";
-
-const ts = (await import("typescript")).default;
-const SRC = new URL("../src/", import.meta.url).href;
-
-registerHooks({
-  // The bundler's rule for `import "./x"`: the file may be x.ts or x.tsx.
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.startsWith(".") &&
-      context.parentURL?.startsWith(SRC) &&
-      !/\.[cm]?[jt]sx?$/.test(specifier)
-    ) {
-      for (const suffix of [".ts", ".tsx"]) {
-        const url = new URL(specifier + suffix, context.parentURL);
-        if (existsSync(url)) return { url: url.href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  // node strips types by itself, but knows no JSX.
-  load(url, context, nextLoad) {
-    if (!url.startsWith(SRC) || !url.endsWith(".tsx")) return nextLoad(url, context);
-    const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
-      fileName: fileURLToPath(url),
-      compilerOptions: {
-        jsx: ts.JsxEmit.ReactJSX,
-        module: ts.ModuleKind.ESNext,
-        target: ts.ScriptTarget.ES2022,
-      },
-    });
-    return { format: "module", source: outputText, shortCircuit: true };
-  },
-});
 
 const window = installMiniDom();
 const document = window.document;
@@ -1023,14 +586,6 @@ const { createRoot } = await import("react-dom/client");
 const { AgentsConsoleView } = await import("../src/components/agents/AgentsConsoleView.tsx");
 const consoleHelpers = await import("../src/components/agents/agentConsoleHelpers.ts");
 
-/** Let React and every answered request run to a standstill. React's
- * scheduler works in `setImmediate` turns here; promises settle in between. */
-async function settle(): Promise<void> {
-  for (let turn = 0; turn < 8; turn += 1) {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-}
-
 /** React's scheduler gives one task 5 ms before it hands the thread back. */
 const SCHEDULER_FRAME_MS = 5;
 
@@ -1070,6 +625,43 @@ interface MountedConsole {
 interface ConsoleContext {
   fleet?: FleetRead;
   onOpenAgent?: (sessionId: string) => void;
+  /** How the selected terminal's live screen fares. `unavailable` (the
+   * default): the xterm boot fails — node cannot load its stylesheet — so the
+   * panel falls back and the console's guarded composer is the input, which
+   * is what most tests here drive. `connecting`: MiniDom lacks the browser
+   * capabilities the boot needs, so the interactive terminal stays
+   * connecting and stays the input (no composer). */
+  liveTerminal?: "unavailable" | "connecting";
+}
+
+/** The browser capabilities `AgentObserveViewport` gates its xterm boot on
+ * that MiniDom does not provide by itself. */
+const BOOT_CAPABILITIES = {
+  ResizeObserver: class {
+    observe(): void {}
+    disconnect(): void {}
+  },
+  requestAnimationFrame: (callback: () => void) => setTimeout(callback, 0),
+};
+
+function setBootCapabilities(present: boolean): void {
+  for (const [name, value] of Object.entries(BOOT_CAPABILITIES)) {
+    if (present) {
+      Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+    } else {
+      delete (globalThis as Record<string, unknown>)[name];
+    }
+  }
+}
+
+/** Wait until a failed live-screen boot has reached the panel: no live
+ * layer is left mounted (none mounts at all for an exited terminal). */
+async function liveScreenSettled(container: MiniElement): Promise<void> {
+  for (let turn = 0; turn < 200; turn += 1) {
+    if (container.findAll((element) => element.hasAttribute("data-observe-layer")).length === 0) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("the live screen never fell back");
 }
 
 /** Render the console for `address` and wait for its first screen. */
@@ -1079,6 +671,8 @@ async function mountConsole(
   context: ConsoleContext = {},
 ): Promise<MountedConsole> {
   Object.defineProperty(globalThis, "fetch", { value: host.fetch, configurable: true, writable: true });
+  const liveTerminal = context.liveTerminal ?? "unavailable";
+  setBootCapabilities(liveTerminal === "unavailable");
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container as unknown as Element);
 
@@ -1110,12 +704,14 @@ async function mountConsole(
           role: { kind: "operator" },
           selectedAddress: selected,
           onSelectAddress: setSelected,
-          ...context,
+          fleet: context.fleet,
+          onOpenAgent: context.onOpenAgent,
         });
   }
 
   root.render(React.createElement(Shell));
   await settle();
+  if (liveTerminal === "unavailable" && address !== null) await liveScreenSettled(container);
 
   const mounted: MountedConsole = {
     container,
@@ -1163,6 +759,7 @@ async function mountConsole(
       await settle();
       document.body.removeChild(container);
       document.removeEventListener = removeListener;
+      setBootCapabilities(false);
     },
   };
   return mounted;
@@ -1190,7 +787,9 @@ const interrupts = (host: TerminalHost) =>
 /** What the console says in its regions of one ARIA role, in document order:
  * `alert` is a failed composer action, `status` a dispatch/action result. */
 const said = (view: MountedConsole, role: "alert" | "status") =>
-  view.container.findAll((element) => element.getAttribute("role") === role).map((element) => element.textContent);
+  view.container
+    .findAll((element) => element.getAttribute("role") === role && !element.hasAttribute("data-attach-notice"))
+    .map((element) => element.textContent);
 /** The guard the workbench's guarded controls are bound to right now, or
  * null while it withholds one. */
 const boundGuard = (view: MountedConsole): string | null => {
@@ -2025,6 +1624,7 @@ test("the same words dispatched to another terminal are another request: a key o
   host.holdingActions = true;
   await view.click(view.button(SEND_BUTTON));
   await view.click(view.terminal("t2"));
+  await liveScreenSettled(view.container);
   assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "the draft goes along to the next terminal");
   await view.click(view.button(SEND_BUTTON));
 
@@ -3066,7 +2666,7 @@ test("toolbar polish: conditional Retry, snapshot-only age, unified split pill, 
   //    < md mobile detail, back bar omits duplicate address, snapshot mode shows
   //    age & unified split pill without Retry, and fallback live mode reveals Retry.
   const detailHost = terminalHost(["t1"]);
-  const detailView = await mountConsole(detailHost, "t1", { fleet: fleetRead });
+  const detailView = await mountConsole(detailHost, "t1", { fleet: fleetRead, liveTerminal: "connecting" });
   const detailStrip = detailView.container.find(
     "summary strip on detail view",
     (el) => el.getAttribute("data-testid") === "agents-summary-strip",
@@ -3228,5 +2828,109 @@ test("Agents sidebar declutters multi-host terminals: omits 外部/未知/80×24
   assert.ok(extRows[5].textContent.includes("仅观察"));
 
   assert.ok(view.container.textContent.includes("其他终端 (6)"));
+  await view.unmount();
+});
+
+// ---------------------------------------------------------------------------
+// Terminal first: the live interactive terminal is the input
+// ---------------------------------------------------------------------------
+
+/** The screen section and the input mode it reports to the console. */
+const screenInputMode = (view: MountedConsole) =>
+  view.container
+    .find("terminal screen section", (el) => el.nodeName === "SECTION" && el.hasAttribute("data-input-mode"))
+    .getAttribute("data-input-mode");
+const draftFields = (view: MountedConsole) =>
+  view.container.findAll((el) => el.getAttribute("aria-label") === DRAFT_LABEL);
+
+test("terminal first: a connecting interactive terminal is the input, with no composer box beside it", async () => {
+  const host = terminalHost(["t1"]);
+  host.listed = [{ ...discoveredTerminal("t1"), labels: {} }];
+  const view = await mountConsole(host, "t1", { liveTerminal: "connecting" });
+
+  assert.equal(screenInputMode(view), "connecting");
+  assert.equal(draftFields(view).length, 0, "no outer draft box");
+  assert.equal(view.container.findAll((el) => el.hasAttribute("data-composer-send")).length, 0, "no Send");
+  assert.equal(stopButtons(view).length, 0, "no composer Stop");
+  assert.equal(view.container.findAll((el) => el.hasAttribute("data-quick-key-bar")).length, 1, "quick keys under the terminal");
+  assert.ok(view.container.textContent.includes("等待队列"), "the queue strip stays");
+  assert.equal(boundGuard(view), guardOfTurn(0), "the queue card still carries the screen guard");
+  const section = view.container.find("screen", (el) => el.hasAttribute("data-input-mode"));
+  assert.match(section.getAttribute("class") ?? "", /min-h-\[max\(320px,60dvh\)\]/, "the terminal takes the room");
+  await view.unmount();
+});
+
+test("terminal first: the composer is the fallback for an attach that failed, an observe-only carrier and an exited terminal", async () => {
+  // The live screen failed to come up.
+  const failedHost = terminalHost(["t1"]);
+  failedHost.listed = [{ ...discoveredTerminal("t1"), labels: {} }];
+  const failed = await mountConsole(failedHost, "t1");
+  assert.equal(screenInputMode(failed), "fallback");
+  assert.equal(draftFields(failed).length, 1, "failed attach: the composer is back");
+  const section = failed.container.find("screen", (el) => el.hasAttribute("data-input-mode"));
+  assert.match(section.getAttribute("class") ?? "", /min-h-\[260px\] md:min-h-\[320px\]/);
+  await failed.unmount();
+
+  // Observe-only carrier: its terminal takes no keys even while connecting,
+  // so the composer card (read-only for such a carrier) says why.
+  const observeHost = terminalHost(["t1"]);
+  observeHost.listed = [{ ...discoveredTerminal("t1"), labels: { "spawn.control": "observe_only" } }];
+  const observe = await mountConsole(observeHost, "t1", { liveTerminal: "connecting" });
+  assert.equal(screenInputMode(observe), "fallback");
+  assert.equal(observe.container.findAll((el) => el.hasAttribute("data-quick-key-bar")).length, 0);
+  assert.ok(observe.container.textContent.includes("等待队列"), "observe-only: the composer card is shown");
+  await observe.unmount();
+
+  // Exited terminal: messages queue through the composer.
+  const exitedHost = terminalHost(["t1"]);
+  exitedHost.snapshotFor = (address, turn) => ({
+    ...snapshotOf(address, turn),
+    live_state: { state: "exited", cause: { kind: "code", code: 0 } },
+  });
+  const exited = await mountConsole(exitedHost, "t1", { liveTerminal: "connecting" });
+  assert.equal(screenInputMode(exited), "fallback");
+  assert.equal(draftFields(exited).length, 1, "exited: the composer is the input");
+  await exited.unmount();
+});
+
+test("the snapshot screen stays on its bottom rows (the agent's prompt) unless the operator scrolled up", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+  const screen = view.viewport();
+  const geometry = screen as unknown as { scrollHeight: number; clientHeight: number; scrollTop: number };
+  geometry.clientHeight = 200;
+  geometry.scrollHeight = 2400;
+  const refresh = async () => {
+    host.actElsewhere("t1");
+    await view.click(view.button(REFRESH));
+    await settle();
+  };
+
+  await refresh();
+  assert.equal(geometry.scrollTop, 2400, "an updated screen lands on its bottom rows");
+
+  // The operator scrolls up to read: updates leave the view where it is.
+  geometry.scrollTop = 600;
+  fire(screen, "scroll");
+  geometry.scrollHeight = 2600;
+  await refresh();
+  assert.equal(geometry.scrollTop, 600, "a manual scroll-up is respected");
+
+  // Back near the bottom (within the slack), the screen follows again.
+  geometry.scrollTop = 2600 - 200 - 20;
+  fire(screen, "scroll");
+  await refresh();
+  assert.equal(geometry.scrollTop, 2600, "near the bottom it follows new output");
+
+  // Scrolled up, then another terminal is selected: it opens on its bottom.
+  geometry.scrollTop = 0;
+  fire(screen, "scroll");
+  await view.click(view.terminal("t2"));
+  await settle();
+  assert.equal(view.viewport(), screen, "the same screen element shows the new terminal");
+  assert.equal(geometry.scrollTop, 2600, "a newly selected terminal opens on its bottom rows");
+
+  const panelSource = readFileSync(new URL("../src/components/agents/AgentScreenPanel.tsx", import.meta.url), "utf8");
+  assert.ok(!panelSource.includes("scroll-smooth"), "a smooth scroll would unpin itself mid-animation");
   await view.unmount();
 });

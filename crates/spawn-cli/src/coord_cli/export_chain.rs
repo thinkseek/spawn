@@ -1711,7 +1711,7 @@ mod tests {
             .mission_add("mission chain", &serde_json::json!([source]), "human")
             .expect("mission");
         store
-            .mission_configure(mission, Some("/bin/true"), "gate", None, None)
+            .mission_configure(mission, Some("/bin/true"), "gate", None, None, &[])
             .expect("gate");
         let gate_key = test_signing_key(21);
         let vd = Sha256::of(b"gate-bin-mission-chain");

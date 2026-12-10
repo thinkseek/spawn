@@ -61,7 +61,7 @@ mkdir -p "$mock_bin"
 
 TARGET_FULL=$(git -C "$repo" rev-parse HEAD)
 ANCHOR_FULL=$(git -C "$repo" rev-parse 08838425)
-TAG="v0.1.0-${TARGET_FULL:0:8}"
+TAG="v0.1.1458-${TARGET_FULL:0:8}"
 H_V1=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 FLEET_DSN_CANARY='postgres://fleetowner:CANARY_FLEET_DSN_PW@db.fleet.internal:5432/spawn'
 FLEET_TOKEN_CANARY='CANARY_FLEET_GCP_TOKEN_9f8e7d6c'
@@ -440,7 +440,7 @@ rc=0
 bash "$fleet_sh" >"$scratch/a-noargs.out" 2>"$scratch/a-noargs.err" || rc=$?
 check "(A) no tag exits 2 (got $rc)" [ "$rc" -eq 2 ]
 
-for bad in "v1.0.0-abcdef01" "v0.1.0-xyz" "v0.1.0-45ef9ea" "not-a-tag"; do
+for bad in "1.0.0-abcdef01" "v0.1-abcdef01" "v0.1.0-xyz" "v0.1.0-45ef9ea" "not-a-tag"; do
   rc=0
   bash "$fleet_sh" "$bad" >"$scratch/a-bad.out" 2>"$scratch/a-bad.err" || rc=$?
   check "(A) bad tag '$bad' exits 2 (got $rc)" [ "$rc" -eq 2 ]
@@ -482,6 +482,10 @@ check "(B) dry-run orders phases gcp control-plane before orb before missions" \
     m=$(grep -n "phase 3/4: gcp-edge missions" "$1" | head -1 | cut -d: -f1)
     [ -n "$g" ] && [ -n "$o" ] && [ -n "$m" ] && [ "$g" -lt "$o" ] && [ "$o" -lt "$m" ]' _ "$scratch/b-dry.all"
 check "(B) dry-run never invokes the mock ssh (no ssh.log)" [ ! -e "$dry_root/ssh.log" ]
+rc=0
+bash "$fleet_sh" "v0.1.0-deadbeef" --dry-run --ssh "$mock_bin/ssh" \
+  --artifact-dir "$dry_root/legacy-artifacts" >"$scratch/b-legacy.all" 2>&1 || rc=$?
+check "(B) legacy v0.1.0-<8-hex> rollback tag still dry-runs (got $rc)" [ "$rc" -eq 0 ]
 
 # -----------------------------------------------------------------------------
 # C. Full happy hermetic rollout

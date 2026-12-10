@@ -201,6 +201,7 @@ fn hazard_job(job_id: &str, task: i64, mission: i64) -> RemoteJobSpec {
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: None,
+        required_labels: Vec::new(),
     }
 }
 

@@ -42,10 +42,6 @@ const TONE: Record<
   },
 };
 
-export function stateLabel(state: SessionState, locale: Locale = "en"): string {
-  return TONE[state].label[locale];
-}
-
 export function StateDot({
   state,
   size = "md",

@@ -1352,6 +1352,7 @@ fn objective_mission(store: &PostgresStore, name: &str, workers: u32) -> i64 {
             None,
             Some(&json!({"backlog": "/controller/backlog", "resident": name,
                          "workers": workers})),
+            &[],
         )
         .expect("configure");
     mission

@@ -48,6 +48,7 @@ fn alpha_mission(store: &PostgresStore) -> i64 {
             "gate",
             None,
             Some(&json!({"backlog": "/tmp/backlog", "resident": "alpha", "workers": 2})),
+            &[],
         )
         .expect("configure");
     m

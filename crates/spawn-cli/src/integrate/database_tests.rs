@@ -57,6 +57,7 @@ impl Db {
                 "gate",
                 None,
                 None,
+                &[],
             )
             .expect("configure");
         mission
@@ -509,6 +510,7 @@ fn objective_mission(
                 &json!({"backlog": backlog.to_string_lossy(), "resident": name,
                          "workers": workers}),
             ),
+            &[],
         )
         .expect("configure");
     mission
@@ -684,6 +686,7 @@ fn the_budget_pass_aborts_an_overrun_and_not_a_stop() {
             "gate",
             Some(&json!({"minutes": 60})),
             None,
+            &[],
         )
         .expect("configure");
     let gated = || -> super::Mission {
@@ -804,6 +807,7 @@ fn backlog_mission(
                 &json!({"backlog": backlog.to_string_lossy(), "resident": name,
                          "workers": workers}),
             ),
+            &[],
         )
         .expect("configure");
     mission
@@ -14214,6 +14218,7 @@ fn a_shared_source_check_present_in_another_live_mission_is_not_retired() {
             "gate",
             None,
             None,
+            &[],
         )
         .expect("configure A");
     let mission_b = db
@@ -14227,6 +14232,7 @@ fn a_shared_source_check_present_in_another_live_mission_is_not_retired() {
             "gate",
             None,
             None,
+            &[],
         )
         .expect("configure B");
     let task_a = db
@@ -14492,6 +14498,7 @@ fn peer_controller_freshness_blocks(unknown: bool) {
             "gate",
             None,
             None,
+            &[],
         )
         .expect("configure B");
     db.store

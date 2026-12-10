@@ -12,11 +12,9 @@ spawn-cas.workspace = true
 spawn-core.workspace = true
 # Ed25519 sign/verify (ring is already linked by the node mesh).
 ring.workspace = true
-sha2.workspace = true
 base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 
 [lints]
 workspace = true

@@ -428,6 +428,10 @@
         {
           "kind": "contains",
           "target": "cap-dual-arch-release-pipeline"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-code-health-gates"
         }
       ],
       "provenance": {
@@ -1281,7 +1285,6 @@
         "rsi/scenarios/nightly/228.sh",
         "rsi/scenarios/nightly/232.sh",
         "rsi/scenarios/nightly/236.sh",
-        "scripts/check-test-schemas.sh",
         "scripts/disk.sh",
         "scripts/storage-extents.py",
         "scripts/sweep-test-schemas.sh",
@@ -2041,7 +2044,7 @@
       "title": "Missions, Task Dispatch, Supervision & Verifications",
       "kind": "capability",
       "parent": "domain-missions-fleet",
-      "summary": "Mission/task/resident CLI & PG views, charter & digest dispatch, delivery retry/reissue, stall detection, work-stealing, supervisor, and `spawn verify` (fleet nodes: cap-node-registry).",
+      "summary": "Mission/task/resident CLI & PG views, charter & digest dispatch, delivery retry/reissue, stall detection, work-stealing, supervisor, and `spawn verify` (fleet nodes: cap-node-registry) (node-label affinity: cap-mission-node-labels).",
       "files": [
         "crates/spawn-cli/src/agent_jobs.rs",
         "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
@@ -2180,6 +2183,7 @@
         "crates/spawn-cli/src/main_merge.rs",
         "crates/spawn-cli/src/missions.rs",
         "crates/spawn-cli/src/objectives.rs",
+        "crates/spawn-cli/src/objectives_tests.rs",
         "crates/spawn-cli/src/objectives/frontier.rs",
         "crates/spawn-cli/src/objectives/gaps.rs",
         "crates/spawn-cli/src/objectives/project.rs",
@@ -3771,10 +3775,7 @@
         "rsi/scenarios/check-sync-units.sh",
         "rsi/scenarios/nightly/149.sh",
         "rsi/scenarios/nightly/238.sh",
-        "scripts/check-code-health.py",
         "scripts/check-docs.py",
-        "scripts/check-runtime-dir.sh",
-        "scripts/code-health-watch.json",
         "scripts/fleet-build-manifest.sh",
         "scripts/fleet-rollout.sh",
         "scripts/fleet-sync-node.sh",
@@ -3783,12 +3784,12 @@
         "scripts/release-spawn.sh",
         "scripts/sandbox.sh",
         "scripts/stage.sh",
-        "scripts/test-check-code-health.sh",
         "scripts/test-check-docs.sh",
         "scripts/test-fleet-build-manifest.sh",
         "scripts/test-fleet-rollout.sh",
         "scripts/test-fleet-sync-node.sh",
         "scripts/test-maintenance.sh",
+        "scripts/test-ops-patrol.sh",
         "scripts/test-release-spawn.sh"
       ],
       "relations": [],
@@ -3988,7 +3989,9 @@
         "crates/spawn-cli/src/serve/attention_triage.rs",
         "crates/spawn-postgres/src/attention_triage.rs",
         "crates/spawn-postgres/tests/attention_triage.rs",
-        "crates/spawn-cli/src/serve/host_pressure.rs"
+        "crates/spawn-cli/src/serve/host_pressure.rs",
+        "crates/spawn-postgres/src/watermark.rs",
+        "crates/spawn-postgres/tests/serve_watermark.rs"
       ],
       "relations": [
         {
@@ -4547,6 +4550,8 @@
         "web/test/frameworkW5Hardening.test.ts",
         "web/test/webRenderSmoke.test.ts",
         "web/test/storePoll.test.ts",
+        "web/test/harness/miniDom.ts",
+        "web/test/harness/tsxLoader.ts",
         "web/src/delayedStatus.ts",
         "web/test/delayedStatus.test.ts",
         "web/src/hooks/useStableCallback.ts",
@@ -6170,6 +6175,72 @@
       }
     },
     {
+      "id": "cap-mission-node-labels",
+      "title": "Mission Node-Label Affinity Placement",
+      "kind": "capability",
+      "parent": "domain-missions-fleet",
+      "summary": "Per-mission scheduling label affinity (mission_missions.node_labels -> spawn_remote_jobs.required_labels -> spawn_node_admits): spawn mission add|configure --node-labels <csv> and --no-node-labels pin a mission's agent jobs, checkpoint recoveries, and task/head/owner-push gate jobs exclusively to nodes advertising every required label in spec.labels, with zero spawn-node binary changes, missing_label queue-blocker diagnostics, and unchanged fleet-wide placement when unset (PR #683).",
+      "files": [
+        "crates/spawn-core/src/control/mission_records.rs",
+        "crates/spawn-postgres/sql/schema.sql",
+        "crates/spawn-postgres/src/missions.rs",
+        "crates/spawn-postgres/src/remote_jobs.rs",
+        "crates/spawn-cli/src/missions.rs",
+        "crates/spawn-cli/src/agent_jobs.rs",
+        "crates/spawn-cli/src/integrate.rs",
+        "crates/spawn-cli/src/integrate/remote.rs",
+        "crates/spawn-cli/src/integrate/owner.rs"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-mission-dispatch"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-node-registry"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-rsi-integration-gate"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-postgres-event-log"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [
+          "ac5cdafcb"
+        ],
+        "tests": [
+          "crates/spawn-postgres/tests/control.rs",
+          "crates/spawn-postgres/tests/remote_jobs.rs",
+          "crates/spawn-cli/src/missions.rs",
+          "crates/spawn-cli/src/agent_jobs/tests.rs",
+          "crates/spawn-cli/src/integrate/remote.rs"
+        ],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": [
+          "https://github.com/thinkseek/spawn/pull/683"
+        ]
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-postgres --test control a_missions_node_labels && cargo test -p spawn-postgres --test remote_jobs required_labels && cargo test -p spawn-postgres --test remote_jobs queue_blocker_names_a_missing_node_label && cargo test -p spawn-cli --bin spawn -- configure_sets_clears_and_checks_node_labels"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
+      }
+    },
+    {
       "id": "cap-dual-arch-release-pipeline",
       "title": "Dual-Architecture Fast Release Pipeline",
       "kind": "capability",
@@ -6214,6 +6285,68 @@
         "check": {
           "kind": "test",
           "command": "bash scripts/test-release-spawn.sh && bash scripts/test-fleet-build-manifest.sh"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
+      }
+    },
+    {
+      "id": "cap-code-health-gates",
+      "title": "Code Health, Anti-Bloat Ratchets & Seed Semantic Audit",
+      "kind": "capability",
+      "parent": "domain-observability-ops",
+      "summary": "Deterministic CI and RSI gate ratchets (file caps, Rust allow/expect ceilings, Web dead-export/orphan graph) plus scheduled Seed semantic bloat patrol and owner alert lifecycle.",
+      "files": [
+        "deploy/systemd/spawn-bloat-audit.service",
+        "deploy/systemd/spawn-bloat-audit.timer",
+        "rsi/scenarios/check-code-health.sh",
+        "scripts/bloat-audit-patrol.sh",
+        "scripts/bloat-audit-seed.py",
+        "scripts/check-code-health.py",
+        "scripts/code-health-watch.json",
+        "scripts/test-bloat-audit-seed.sh",
+        "scripts/test-check-code-health.sh",
+        "web/scripts/checkDeadExports.mjs",
+        "web/test/checkDeadExports.test.ts"
+      ],
+      "relations": [
+        {
+          "kind": "verifies",
+          "target": "cap-rsi-integration-gate"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-web-shell-design-system"
+        },
+        {
+          "kind": "relates_to",
+          "target": "cap-alerts-and-acks"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [
+          "d232f5126"
+        ],
+        "tests": [
+          "scripts/test-check-code-health.sh",
+          "scripts/test-bloat-audit-seed.sh",
+          "web/test/checkDeadExports.test.ts"
+        ],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": [
+          "https://github.com/thinkseek/spawn/pull/674"
+        ]
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-code-health"
         },
         "invariants": [
           "leases_respected",

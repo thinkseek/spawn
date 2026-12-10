@@ -279,6 +279,7 @@ mod sessions;
 pub mod testing;
 mod verifications;
 mod wake;
+mod watermark;
 
 pub use acks::{AckRecord, ReportAnswer};
 pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMatch};
@@ -349,6 +350,7 @@ pub use wake::{
     COST_CHANNEL, CommittedWatermark, HEAR_BATCH_MAX, Hear, Listener, LoopWatermarks,
     WatermarkStatus,
 };
+pub use watermark::ServeWatermark;
 
 /// Schema installed by [`PostgresStore::migrate`].
 const SCHEMA: &str = include_str!("../sql/schema.sql");

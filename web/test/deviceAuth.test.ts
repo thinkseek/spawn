@@ -245,6 +245,20 @@ test("deviceAuth propagates server error messages cleanly", async () => {
   });
 });
 
+/** A `localStorage` stand-in over `store`, so a test can read what was kept. */
+function memoryStorage(store: Map<string, string>) {
+  return {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => [...store.keys()][i] ?? null,
+    removeItem: (k: string) => void store.delete(k),
+    setItem: (k: string, v: string) => void store.set(k, v),
+  };
+}
+
 // S3: what a browser does with the cookie decides whether a saved token may
 // be cleared. `cookies` is the browser's choice: "kept" sends the cookie the
 // server set on the next request, "blocked" drops it.
@@ -553,16 +567,7 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
   const prevFetch = globalThis.fetch;
   const prevStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const store = new Map<string, string>();
-  const mockLocalStorage = {
-    get length() {
-      return store.size;
-    },
-    clear: () => store.clear(),
-    getItem: (k: string) => store.get(k) ?? null,
-    key: (i: number) => [...store.keys()][i] ?? null,
-    removeItem: (k: string) => void store.delete(k),
-    setItem: (k: string, v: string) => void store.set(k, v),
-  };
+  const mockLocalStorage = memoryStorage(store);
 
   try {
     Object.defineProperty(globalThis, "localStorage", {
@@ -1186,16 +1191,7 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
   const prevFetch = globalThis.fetch;
   const prevStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const store = new Map<string, string>();
-  const mockLocalStorage = {
-    get length() {
-      return store.size;
-    },
-    clear: () => store.clear(),
-    getItem: (k: string) => store.get(k) ?? null,
-    key: (i: number) => [...store.keys()][i] ?? null,
-    removeItem: (k: string) => void store.delete(k),
-    setItem: (k: string, v: string) => void store.set(k, v),
-  };
+  const mockLocalStorage = memoryStorage(store);
 
   try {
     Object.defineProperty(globalThis, "localStorage", {
@@ -1826,16 +1822,7 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
 test("superseded signed_out epoch and unauthorized sync stop before reaching later subscribers or suspending appStore", async () => {
   const prevStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const store = new Map<string, string>();
-  const mockLocalStorage = {
-    get length() {
-      return store.size;
-    },
-    clear: () => store.clear(),
-    getItem: (k: string) => store.get(k) ?? null,
-    key: (i: number) => [...store.keys()][i] ?? null,
-    removeItem: (k: string) => void store.delete(k),
-    setItem: (k: string, v: string) => void store.set(k, v),
-  };
+  const mockLocalStorage = memoryStorage(store);
 
   let unsubEarlyEpoch: (() => void) | null = null;
   let unsubLateEpoch: (() => void) | null = null;

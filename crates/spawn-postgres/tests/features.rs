@@ -158,7 +158,7 @@ fn the_feature_map_path_is_a_mission_setting_an_absolute_file_path() {
     let good = json!({"backlog": "/m/backlog", "resident": "rsi",
                       "features": "/m/rsi/features.json"});
     store
-        .mission_configure(mission, Some("/m/gate"), "gate", None, Some(&good))
+        .mission_configure(mission, Some("/m/gate"), "gate", None, Some(&good), &[])
         .expect("an absolute features path");
     let read = store.objective_missions().expect("the mission");
     assert_eq!(read[0]["objectives"]["features"], "/m/rsi/features.json");
@@ -167,7 +167,7 @@ fn the_feature_map_path_is_a_mission_setting_an_absolute_file_path() {
     let relative = json!({"backlog": "/m/backlog", "resident": "rsi",
                           "features": "features.json"});
     let refused = store
-        .mission_configure(mission, Some("/m/gate"), "gate", None, Some(&relative))
+        .mission_configure(mission, Some("/m/gate"), "gate", None, Some(&relative), &[])
         .expect_err("a relative path");
     assert!(refused.to_string().contains("absolute path"), "{refused}");
 
@@ -196,6 +196,7 @@ fn feature_missions_add_review_missions_with_sources_to_objective_missions() {
             "gate",
             None,
             Some(&json!({"backlog": "/m/backlog", "resident": "rsi"})),
+            &[],
         )
         .unwrap();
     let review = store

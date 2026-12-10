@@ -381,6 +381,9 @@ pub(crate) struct Job<'a> {
     pub(crate) prompt: &'a str,
     pub(crate) remote: &'a Remote,
     pub(crate) artifacts: &'a [ArtifactUrl],
+    /// The labels a node must advertise to be leased it: its mission's
+    /// `node_labels`.
+    pub(crate) required_labels: &'a [String],
 }
 
 /// The job as `spawn_task_delivered_remote` queues it: an engine slot, and
@@ -439,6 +442,7 @@ pub(crate) fn job_spec(job: &Job<'_>) -> RemoteJobSpec {
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: remote.attended_on.clone(),
+        required_labels: job.required_labels.to_vec(),
     }
 }
 
@@ -479,6 +483,10 @@ struct TaskFacts {
     /// under it, from the commit its remote agent returns (Phase 2A).
     #[serde(default)]
     contracted: bool,
+    /// Its mission's `node_labels`, read at each delivery: a restart is
+    /// placed by the mission's labels as they are then.
+    #[serde(default)]
+    node_labels: Vec<String>,
 }
 
 impl TaskFacts {
@@ -938,6 +946,7 @@ fn deliver_remote(
         prompt: &prompt,
         remote,
         artifacts: &artifacts,
+        required_labels: &facts.node_labels,
     });
     check_inputs(&spec)?;
     // Auto re-dispatch only: re-check the mission is still live immediately
@@ -3306,6 +3315,10 @@ pub(crate) enum QueueAdmissionBlocker {
     /// All active candidates are drained, degraded or recorded lost, or an
     /// attended job's pinned node is absent/unrunnable.
     HostFaultOrDrained {},
+    /// No runnable node advertises the required node `label` (its mission's
+    /// `node_labels`); comma-joined when each is on some node but no single
+    /// node holds them all.
+    MissingLabel { label: String },
 }
 
 impl QueueAdmissionBlocker {
@@ -3330,6 +3343,7 @@ impl QueueAdmissionBlocker {
                 format!("missing_version_capability:{capability}={required}")
             }
             Self::MissingHold { key, required } => format!("missing_hold:{key}={required}"),
+            Self::MissingLabel { label } => format!("missing_label:{label}"),
             Self::InsufficientCapacity { resource } => {
                 format!("insufficient_capacity:{resource}")
             }
@@ -3362,6 +3376,9 @@ impl QueueAdmissionBlocker {
             }
             Self::MissingHold { key, required } => {
                 format!("no active node holds {key}={required}")
+            }
+            Self::MissingLabel { label } => {
+                format!("no runnable node advertises the required node label(s) {label}")
             }
             Self::InsufficientCapacity { resource } => {
                 format!("no eligible node has the required capacity pool/free {resource}")

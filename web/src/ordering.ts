@@ -724,12 +724,3 @@ export function effectiveSnapshotFreshness(
   }
   return snapshotFreshness(freshnessAt, now, latestNodeBeatMs, locale);
 }
-
-/** Liveness of the always-on agents, as the health strip's first cell reads it. */
-export interface Liveness {
-  /** Always-on agents (the supervisor and the residents) and how many run. */
-  total: number;
-  up: number;
-  /** The live always-on agent whose execution started last, and how long ago. */
-  shortest: { name: string; ms: number; since: number } | null;
-}

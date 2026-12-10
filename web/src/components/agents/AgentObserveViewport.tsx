@@ -54,6 +54,7 @@ import {
   fitScreenFontSize,
   interactiveKeyAction,
   isObserveOnlyTerminal,
+  isScrolledNearBottom,
   measureCharAdvanceRatio,
   observePassiveKey,
   type InteractiveGrid,
@@ -400,6 +401,27 @@ export function AgentObserveViewport({
     };
     host.addEventListener("click", focusActiveTerm);
 
+    // The agent's prompt sits on the bottom rows. A ready/size resize (applied
+    // after the queued writes) and an observe-font refit land the view back
+    // on them, unless the operator scrolled up — in xterm's scrollback or in
+    // the host's overflow of a grid taller than the pane.
+    let hostPinned = true;
+    const trackHostScroll = (): void => {
+      hostPinned = isScrolledNearBottom(host);
+    };
+    host.addEventListener("scroll", trackHostScroll);
+    const pinHostToBottom = (): void => {
+      if (hostPinned) host.scrollTop = host.scrollHeight;
+    };
+    const resizeKeepingBottom = (session: ViewSession, cols: number, rows: number): void => {
+      if (activeSession !== session || disposed) return;
+      const buffer = session.term.buffer.active;
+      const following = buffer.viewportY >= buffer.baseY;
+      session.term.resize(cols, rows);
+      if (following) session.term.scrollToBottom();
+      pinHostToBottom();
+    };
+
     void (async () => {
       try {
         const { Terminal: TerminalCtor } = await loadXterm();
@@ -556,9 +578,9 @@ export function AgentObserveViewport({
                 // Clear boot artifacts, then apply the real grid AFTER any
                 // queued output via the FIFO (ready is the first frame).
                 session.term.reset();
-                session.writer.enqueueSize(message.cols, message.rows, (c, r) => {
-                  if (activeSession === session && !disposed) session.term.resize(c, r);
-                });
+                session.writer.enqueueSize(message.cols, message.rows, (c, r) =>
+                  resizeKeepingBottom(session, c, r),
+                );
               }
             } else {
               // Reconnect ready: isolate WriteBuffer/credit state with a
@@ -592,6 +614,7 @@ export function AgentObserveViewport({
             }
             host.dataset.xtermLive = "1";
             applyCurrentFont();
+            pinHostToBottom();
             publishBufferHook();
           },
           onSize: (message: AttachSizeMessage) => {
@@ -604,10 +627,11 @@ export function AgentObserveViewport({
             if (!session) return;
             // Wire order: the size frame follows the output bytes the server
             // already sent; the FIFO applies the resize after those writes.
-            session.writer.enqueueSize(message.cols, message.rows, (c, r) => {
-              if (activeSession === session && !disposed) session.term.resize(c, r);
-            });
+            session.writer.enqueueSize(message.cols, message.rows, (c, r) =>
+              resizeKeepingBottom(session, c, r),
+            );
             applyCurrentFont();
+            pinHostToBottom();
             publishBufferHook();
           },
           onBinary: (bytes: ArrayBuffer, ctx) => {
@@ -688,6 +712,7 @@ export function AgentObserveViewport({
       clearBufferHookTimer();
       clearGridDebounce();
       host.removeEventListener("click", focusActiveTerm);
+      host.removeEventListener("scroll", trackHostScroll);
       resizeObserver?.disconnect();
       // Stop first: its canceled emission is suppressed by `disposed`.
       controller?.stop();

@@ -97,7 +97,7 @@ fn landing_task(store: &PostgresStore, source: &str) -> (i64, i64) {
         .mission_add("held work", &json!([source]), "human")
         .expect("add");
     store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+        .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
         .expect("configure");
     let task = store
         .task_assign(mission, "ephemeral", "w", "brief", "default")

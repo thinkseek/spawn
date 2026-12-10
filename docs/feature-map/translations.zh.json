@@ -133,10 +133,10 @@
       "summary_zh": "通过纯同步 HTTP/1.1 Jev 裁判客户端与凭据隔离的模型/裁判中继代理执行健康探针检测。",
       "source": "seed"
     },
-    "f26d0ccc7db1ca87": {
+    "83464f3020a91d24": {
       "id": "cap-mission-dispatch",
       "title_zh": "任务派发、监管升级与成果核验",
-      "summary_zh": "调度任务目标与常驻智能体，自动检测卡顿与重试，执行跨机工作窃取与独立验证记录。",
+      "summary_zh": "调度任务目标与常驻智能体，自动检测卡顿与重试，执行跨机工作窃取与独立验证记录（节点标签亲和调度见 cap-mission-node-labels）。",
       "source": "seed"
     },
     "47494eb3cf149f8d": {
@@ -325,6 +325,12 @@
       "summary_zh": "统一的可验证链与 DAG 编排内核：签名链导出、内容寻址键与 bundle 的 DAG 存储、CLI dag/verify-chain 命令、快速预检，以及 integrate 与 missions 的运行时接线，由 A01–A13 链矩阵门禁（PR #535）。",
       "source": "seed"
     },
+    "c06edbe1f8a322dd": {
+      "id": "cap-mission-node-labels",
+      "title_zh": "任务线按节点标签亲和调度",
+      "summary_zh": "按任务线声明节点标签亲和（node_labels -> required_labels -> spawn_node_admits）：通过 spawn mission add|configure --node-labels 与 --no-node-labels 将代理作业、检查点恢复及各类门禁作业固定派往持有全部所需标签的节点，无需改动 spawn-node 二进制，配套 missing_label 阻塞诊断，未设置时保持全机群默认调度（PR #683）。",
+      "source": "seed"
+    },
     "ad55f072836ca11e": {
       "id": "cap-dual-arch-release-pipeline",
       "title_zh": "双架构极速发版流水线",
@@ -341,6 +347,12 @@
       "id": "cap-project-documentation",
       "title_zh": "项目总览与跨模块架构文档",
       "summary_zh": "维护仓库中英文总览及控制流、存储、安全、升级与视图层等核心架构规范文档；本卡只收文档文件，文档检查 CI 工作流归 cap-workspace-toolchain，check-docs 脚本与其夹具套件归 cap-deploy-and-systemd。",
+      "source": "seed"
+    },
+    "f722ecf6472744d1": {
+      "id": "cap-code-health-gates",
+      "title_zh": "代码健康、防膨胀棘轮与 Seed 语义巡检",
+      "summary_zh": "确定性的 CI 与 RSI 门禁棘轮（文件行数上限、Rust allow/expect 上限、Web 死导出/孤儿文件图），以及定时 Seed 语义防膨胀巡检与 Owner 告警生命周期。",
       "source": "seed"
     }
   }

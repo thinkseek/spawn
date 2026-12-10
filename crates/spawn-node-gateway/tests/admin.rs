@@ -828,6 +828,7 @@ fn the_bridge_round_trip_over_the_ledger() {
             max_attempts: None,
             queue_wait_ms: None,
             attended_on: None,
+            required_labels: Vec::new(),
         })
         .unwrap();
     let granted = harness.post(&node, "/node/v1/heartbeat", 2, v("beat_body").as_bytes());

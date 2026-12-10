@@ -26,7 +26,7 @@ fn accepted_task(store: &PostgresStore, source: &str) -> i64 {
         .mission_add("deployed work", &json!([source]), "human")
         .expect("add");
     store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+        .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
         .expect("configure");
     let task = store
         .task_assign(mission, "ephemeral", "w", "brief", "default")
@@ -359,7 +359,7 @@ fn judging_counts_the_sources_tasks_between_report_and_landing() {
         .mission_add("deployed work", &json!([SOURCE]), "human")
         .expect("add");
     store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+        .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
         .expect("configure");
     let task = store
         .task_assign(mission, "ephemeral", "w", "brief", "default")
@@ -407,7 +407,7 @@ fn judging_counts_the_sources_tasks_between_report_and_landing() {
         .mission_add("reviewed, then gated", &json!([SOURCE]), "human")
         .expect("add");
     store
-        .mission_configure(both, Some("/scenarios"), "review", None, None)
+        .mission_configure(both, Some("/scenarios"), "review", None, None, &[])
         .expect("configure");
     let task = store
         .task_assign(both, "ephemeral", "w", "brief", "default")

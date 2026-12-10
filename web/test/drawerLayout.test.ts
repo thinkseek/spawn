@@ -6,7 +6,7 @@ test("Drawer isolates header overflow, expands height dynamically, enforces Clos
   const ui = readFileSync(new URL("../src/components/ui.tsx", import.meta.url), "utf8");
   const drawerIdx = ui.indexOf("export function Drawer(");
   assert.ok(drawerIdx >= 0, "Drawer component exported from ui.tsx");
-  const drawerSlice = ui.slice(drawerIdx, ui.indexOf("export function Tabs<"));
+  const drawerSlice = ui.slice(drawerIdx, ui.indexOf("export function chip("));
 
   assert.ok(drawerSlice.includes("min-h-14 shrink-0"), "Drawer header uses min-h-14 instead of rigid h-14");
   assert.ok(drawerSlice.includes("env(safe-area-inset-top)"), "Drawer header pads for tablet/notch safe-area");
@@ -20,7 +20,7 @@ test("Drawer isolates header overflow, expands height dynamically, enforces Clos
 
 test("Drawer header bar never clips the Close button's focus ring", () => {
   const ui = readFileSync(new URL("../src/components/ui.tsx", import.meta.url), "utf8");
-  const drawer = ui.slice(ui.indexOf("export function Drawer("), ui.indexOf("export function Tabs<"));
+  const drawer = ui.slice(ui.indexOf("export function Drawer("), ui.indexOf("export function chip("));
 
   const headerBar = /<header className="([^"]*)"/.exec(drawer);
   assert.ok(headerBar, "Drawer header bar located");
@@ -53,7 +53,7 @@ test("CardHeader expands height with flex-wrap instead of rigid h-10 so long tit
   const card = ui.slice(ui.indexOf("export function Card("), ui.indexOf("export function CardHeader("));
   assert.ok(card.includes("min-w-0"), "Card keeps min-w-0 inside flex containers");
 
-  const headerSlice = ui.slice(ui.indexOf("export function CardHeader("), ui.indexOf("export function Eyebrow("));
+  const headerSlice = ui.slice(ui.indexOf("export function CardHeader("), ui.indexOf("export function PageHeader("));
   assert.ok(headerSlice.includes("min-h-10"), "CardHeader uses min-h-10 instead of fixed h-10");
   assert.ok(!/"[^"]*\bflex h-10\b/.test(headerSlice), "CardHeader must not hardcode single-line flex h-10");
   assert.ok(headerSlice.includes("flex-wrap"), "CardHeader wraps title and meta onto secondary rows");
@@ -62,7 +62,7 @@ test("CardHeader expands height with flex-wrap instead of rigid h-10 so long tit
 
 test("Drawer puts actions, esc and Close in one control row of the title row's height", () => {
   const ui = readFileSync(new URL("../src/components/ui.tsx", import.meta.url), "utf8");
-  const drawer = ui.slice(ui.indexOf("export const DRAWER_ROW"), ui.indexOf("export function Tabs<"));
+  const drawer = ui.slice(ui.indexOf("export const DRAWER_ROW"), ui.indexOf("export function chip("));
   const row = /export const DRAWER_ROW = "([^"]*)"/.exec(drawer);
   assert.ok(row, "DRAWER_ROW exported");
   assert.ok(row[1].includes("min-h-8") && row[1].includes("items-center"), "the row is 32px and centres its items");

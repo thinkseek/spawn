@@ -102,21 +102,6 @@ export function CardHeader({
   );
 }
 
-/** Small caption above a value. */
-export function Eyebrow({
-  children,
-  className,
-}: {
-  children: ReactNode;
-  className?: string;
-}) {
-  return (
-    <div className={cx("text-caption text-muted-foreground", className)}>
-      {children}
-    </div>
-  );
-}
-
 export function PageHeader({
   title,
   repeatsNav = false,
@@ -486,49 +471,6 @@ export function PageFrame({ title }: { title: ReactNode }) {
         <Skeleton height={112} radius={12} className="hidden xl:block" />
         <Skeleton height={260} radius={12} className="sm:col-span-2 xl:col-span-3" />
       </div>
-    </div>
-  );
-}
-
-export function Tabs<T extends string>({
-  tabs,
-  active,
-  onChange,
-}: {
-  tabs: Array<{ id: T; label: ReactNode; count?: ReactNode }>;
-  active: T;
-  onChange: (id: T) => void;
-}) {
-  return (
-    <div
-      role="tablist"
-      className="flex shrink-0 items-center gap-1 border-b border-surface-border px-3 sm:px-4"
-    >
-      {tabs.map((tab) => {
-        const selected = tab.id === active;
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            aria-selected={selected}
-            onClick={() => onChange(tab.id)}
-            className={cx(
-              "relative -mb-px inline-flex h-10 items-center gap-1.5 border-b-2 px-2.5 text-label font-medium transition-colors",
-              selected
-                ? "border-foreground text-foreground"
-                : "border-transparent text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {tab.label}
-            {tab.count != null && (
-              <span className="tnum rounded bg-muted px-1.5 py-px text-micro text-muted-foreground">
-                {tab.count}
-              </span>
-            )}
-          </button>
-        );
-      })}
     </div>
   );
 }

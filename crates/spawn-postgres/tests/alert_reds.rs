@@ -139,6 +139,7 @@ fn source_reds_read_the_ledger_bounded_names_and_stable_episode() {
             "gate",
             None,
             None,
+            &[],
         )
         .expect("configure the red-flow mission's gate");
 
@@ -401,6 +402,7 @@ fn two_scenarios_on_one_source_keep_both_rows_and_ordered_names() {
             "gate",
             None,
             None,
+            &[],
         )
         .expect("configure the cardinality mission's gate");
     let task_b = store
@@ -523,6 +525,7 @@ fn a_green_for_one_scenario_deletes_only_that_row_and_reaps_probes_last() {
             "gate",
             None,
             None,
+            &[],
         )
         .expect("configure the green-card mission's gate");
     let task_b = store
@@ -1012,14 +1015,9 @@ fn closing_the_last_live_mission_on_a_source_reaps_reds_probes_and_survives_refo
     let (mission, task) = add_red_mission(&store, source);
     // Issue #541: the ledger this test reaps is the gated red flow's, so the
     // sole mission carries a gate while it is live.
+    let gate = format!("{source}/scenarios");
     store
-        .mission_configure(
-            mission,
-            Some(&format!("{source}/scenarios")),
-            "gate",
-            None,
-            None,
-        )
+        .mission_configure(mission, Some(&gate), "gate", None, None, &[])
         .expect("configure the close-last mission's gate");
 
     record_main_red(
@@ -1137,7 +1135,14 @@ fn closing_one_of_two_live_missions_sharing_a_source_preserves_the_red() {
         .expect("add m2");
     // m2 is the mission that keeps the source gating after m1 closes.
     store
-        .mission_configure(m2, Some(&format!("{source}/scenarios")), "gate", None, None)
+        .mission_configure(
+            m2,
+            Some(&format!("{source}/scenarios")),
+            "gate",
+            None,
+            None,
+            &[],
+        )
         .expect("configure the surviving m2 gate");
     let t1 = store
         .task_assign(m1, "ephemeral", "worker-shared-a", "probe brief", "default")
@@ -1388,6 +1393,7 @@ fn a_closed_mission_with_a_continuing_reported_task_keeps_red_until_task_lands()
             "gate",
             None,
             None,
+            &[],
         )
         .expect("configure the mission gate");
     let task = reported_task(&store, mission, "worker-continuing");
@@ -1576,6 +1582,7 @@ fn closing_the_gated_shared_mission_reaps_ledger_while_ungated_active_mission_re
             "gate",
             None,
             None,
+            &[],
         )
         .expect("configure the gated mission's gate");
     let task_gated = store
@@ -1737,6 +1744,7 @@ fn clearing_the_gate_via_mission_configured_reaps_ledger_while_ungated_mission_s
             "gate",
             None,
             None,
+            &[],
         )
         .expect("set the gate");
     let task_gated = store
@@ -1776,7 +1784,7 @@ fn clearing_the_gate_via_mission_configured_reaps_ledger_while_ungated_mission_s
     // `spawn_mission_reconfigure` writes for a partial gate change). The
     // fold sees the previous gate non-null and the new one null.
     store
-        .mission_configure(gated, None, "review", None, None)
+        .mission_configure(gated, None, "review", None, None, &[])
         .expect("clear the gated mission's gate");
 
     assert!(
