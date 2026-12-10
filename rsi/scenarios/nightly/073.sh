@@ -12,15 +12,18 @@
 # own verdicts only: a third conflict round on one objective reads as the
 # first.
 #
-# Required (read through `GET /api/missions` and web/src/home.ts's
-# missionsToday under node over it):
-#   (1) every in-flight row carries `earlierConflicts`: the `conflict` gate
-#       verdicts of the mission's other tasks for the same objective that
-#       were assigned before it (0 for a task with no objective; another
-#       mission's objective of the same number is not the same objective).
-#       `conflictText` counts them with the task's own `conflicts`: from two
-#       in all, "sent back <n> times as a conflict", followed by ", <e> on
-#       earlier attempts" when <e> is above zero; null under two.
+# Required (the stages read through `GET /api/missions`; Home's row read
+# through `GET /api/home`, as web/src/homeModel.ts normalizeHome reads it,
+# and worded by web/src/home.ts conflictText, as Home.tsx words it, under
+# node):
+#   (1) every `missions.items[].in_flight[]` task carries
+#       `earlier_conflicts`: the `conflict` gate verdicts of the mission's
+#       other tasks for the same objective that were assigned before it (0
+#       for a task with no objective; another mission's objective of the
+#       same number is not the same objective). Its words (conflictText)
+#       count them with the task's own `conflicts`: from two in all, "sent
+#       back <n> times as a conflict", followed by ", <e> on earlier
+#       attempts" when <e> is above zero; null under two.
 #
 # Records are written as the integrator writes them (control records,
 # folded by spawn_control_refold()); `spawn serve` answers. Missions 1 and 2
@@ -257,6 +260,8 @@ code=$(curl -s --noproxy '*' -o "$WORK/api.json" -w '%{http_code}' "http://127.0
 gated=$(jq -c '[.missions[] | .tasks[] | [.id, .objective, ([.stages[] | select(.stage == "gated" and .verdict == "conflict")] | length)]] | sort' "$WORK/api.json")
 [ "$gated" = '[[1,1,1],[2,1,1],[3,1,1],[4,2,2],[5,2,0],[6,3,2],[7,4,0],[8,4,1],[9,3,2],[10,null,2],[11,null,0]]' ] ||
     harness "the answer's tasks are not as seeded: $gated"
+code=$(curl -s --noproxy '*' -o "$WORK/home.json" -w '%{http_code}' "http://127.0.0.1:$port/api/home" 2>/dev/null) || code=000
+[ "$code" = 200 ] || harness "GET /api/home answered $code"
 
 # --- (1) the in-flight rows ----------------------------------------------------------------
 
@@ -267,16 +272,16 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 const env = process.env;
-const { missionsToday } = await import(pathToFileURL(`${env.BB_TREE}/web/src/home.ts`).href);
-const answer = JSON.parse(readFileSync(`${env.BB_WORK}/api.json`, "utf8"));
-const today = missionsToday(answer, Date.now());
+const { normalizeHome } = await import(pathToFileURL(`${env.BB_TREE}/web/src/homeModel.ts`).href);
+const { conflictText } = await import(pathToFileURL(`${env.BB_TREE}/web/src/home.ts`).href);
+const home = normalizeHome(JSON.parse(readFileSync(`${env.BB_WORK}/home.json`, "utf8")));
 
 test("(1) a task's conflicts count its objective's earlier attempts", () => {
-  const row = today.rows.find((entry) => entry.id === 1);
-  assert.ok(row, "mission 1 has a row");
+  const row = home.missions.items.find((entry) => entry.id === 1);
+  assert.ok(row, "mission 1 has a row in /api/home missions.items");
   assert.deepEqual(
-    row.inFlight.map(({ task_id, conflicts, earlierConflicts, conflictText }) => ({
-      task_id, conflicts, earlierConflicts, conflictText,
+    row.in_flight.map(({ task_id, conflicts, earlier_conflicts }) => ({
+      task_id, conflicts, earlierConflicts: earlier_conflicts, conflictText: conflictText(conflicts, earlier_conflicts),
     })),
     [
       { task_id: 3, conflicts: 1, earlierConflicts: 2, conflictText: "sent back 3 times as a conflict, 2 on earlier attempts" },
@@ -289,7 +294,7 @@ test("(1) a task's conflicts count its objective's earlier attempts", () => {
 });
 TEST
 if ! BB_TREE=$tree BB_WORK=$WORK node --test "$WORK/chain.test.mjs" >"$WORK/chain.out" 2>&1; then
-    check_failed "(1) web/src/home.ts missionsToday over the answer: $(grep -E '^not ok|AssertionError|expected|actual|Error|conflict' "$WORK/chain.out" | head -n 20 | tr '\n' ' ' | head -c 1400)"
+    check_failed "(1) /api/home in_flight and web/src/home.ts conflictText: $(grep -E '^not ok|AssertionError|expected|actual|Error|conflict' "$WORK/chain.out" | head -n 20 | tr '\n' ' ' | head -c 1400)"
 fi
 note "(1) checked: the in-flight rows"
 

@@ -124,8 +124,8 @@
 //! cancelled); false otherwise. A line with any other ask (a deploy, an
 //! init-db, a decision) is never settled, whatever became of its tasks:
 //! hiding a live ask is the worse failure. Home's card leaves a settled
-//! line out (web/src/home.ts `latestNotes`); the supervisor's full list
-//! still shows it, marked settled.
+//! line out (`GET /api/home` `supervisor.latest_notes`, serve/home/fleet.rs);
+//! the supervisor's full list (`all_notes`) still shows it, marked settled.
 //!
 //! `current` is true for the lines of the supervisor's newest turn that has
 //! a `For the owner:` line (inline or a heading's items), false for every

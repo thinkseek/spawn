@@ -13,19 +13,24 @@
 # each row of the Alerts page. Only Home goes through web/src/home.ts
 # `alertWords(alert, now)` (objective 071).
 #
-# Required (read through `GET /api/alerts`, and web/src/home.ts under node
-# over it):
-#   (1) home.ts exports `openAlertsLine(alerts, now)`: null for no alert;
-#       else {count, text, fired_at_ms}: how many alerts there are, and
-#       the newest one's (by fired_at_ms) words as of `now` (alertWords)
-#       and the time it fired.
-#   (2) a `mission_idle` alert's words count on ("31 h", then "3 d"); an
-#       alert of any other kind keeps its own text.
-# The banner (open alerts only) renders from openAlertsLine, and the Alerts
-# page's open rows say alertWords(alert, now); a cleared or notice row keeps
-# its stored text (its mission is no longer without work, so its time must
-# not count on). Both are read off a screenshot (no check here reads the
-# page's source).
+# The banner and the Alerts page are retired (#327; `#/alerts` opens
+# Home). What every page says of open alerts now is Home's one answer
+# (`GET /api/home`, crates/spawn-cli/src/serve/home.rs): the sidebar's
+# badge and the tab's title count its `action_required.act_count` (App.tsx,
+# attentionAlerts.ts), and its Needs you words an alert item by
+# web/src/homeModel.ts subjectWords. A `mission_idle` alert, with its
+# words of the moment it fired, is kept to the alerts log
+# (actions.rs NOISY_ALERT_KINDS).
+#
+# Required (read through `GET /api/alerts`, and Home through `GET /api/home`,
+# as web/src/homeModel.ts normalizeHome reads it, under node):
+#   (1) the count every page shows: /api/home, worked out after the alert
+#       fired with its alerts read, counts no item for it (`act_count`
+#       and `know_count` count its active items, none of them the
+#       alert's), so no page says its time as it fired.
+#   (2) the words: nothing in /api/home says the alert's words of 15 min,
+#       31 h on; an alert item of a kind Home shows keeps its own text
+#       (subjectWords: its detail is the alert's text).
 #
 # The history is seeded as the store holds it (071's way: control records
 # folded by spawn_control_refold(); the alert as the loop's alert step
@@ -220,7 +225,7 @@ while [ "$i" -lt 100 ]; do
     sleep 0.1
 done
 [ -n "$port" ] || harness "serve did not start: $(head -c 400 "$WORK/serve.log")"
-for path in alerts missions; do
+for path in alerts missions home; do
     code=$(curl -s --noproxy '*' -o "$WORK/$path.json" -w '%{http_code}' "http://127.0.0.1:$port/api/$path" 2>/dev/null) || code=000
     [ "$code" = 200 ] || harness "GET /api/$path answered $code"
 done
@@ -237,40 +242,50 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 const env = process.env;
-const home = await import(pathToFileURL(`${env.BB_TREE}/web/src/home.ts`).href);
-const alerts = JSON.parse(readFileSync(`${env.BB_WORK}/alerts.json`, "utf8")).filter((alert) => alert.state === "open");
-const since = Number(env.BB_SINCE_MS);
-const idle = alerts.find((alert) => alert.kind === "mission_idle");
-const words = (how) =>
-  `mission #1 has had no task in work for ${how} since its last task ended: its objective backlog has nothing open to assign`;
+const { normalizeHome, subjectWords } = await import(pathToFileURL(`${env.BB_TREE}/web/src/homeModel.ts`).href);
+const alerts = JSON.parse(readFileSync(`${env.BB_WORK}/alerts.json`, "utf8"));
+const home = normalizeHome(JSON.parse(readFileSync(`${env.BB_WORK}/home.json`, "utf8")));
+const idle = alerts.find((alert) => alert.kind === "mission_idle" && alert.state === "open");
+const fired = `mission #1 has had no task in work for 15 min since its last task ended: its objective backlog has nothing open to assign`;
+// /api/home was worked out after the alert fired, with its alerts and missions read.
+const readAfter = () => {
+  assert.ok(idle, "the seeded mission_idle alert is open");
+  assert.equal(idle.text, fired, "the alert's words, as it fired");
+  assert.ok(home.generated_at_ms >= idle.fired_at_ms, `/api/home was worked out at ${home.generated_at_ms}, before the alert fired at ${idle.fired_at_ms}`);
+  assert.deepEqual(home.freshness.incomplete.filter((read) => read.source === "alerts" || read.source === "missions"), [],
+    "/api/home read the alerts and the missions");
+};
+const idleItems = () => home.action_required.items.filter((item) => item.subject.kind === "alert" && item.subject.alert_kind === "mission_idle");
 
-test("(1) openAlertsLine: how many, and the newest one's words as of now", () => {
-  assert.equal(typeof home.openAlertsLine, "function", "web/src/home.ts exports openAlertsLine");
-  assert.deepEqual(home.openAlertsLine(alerts, since + 31 * 3_600_000),
-    { count: 1, text: words("31 h"), fired_at_ms: idle.fired_at_ms });
-  assert.equal(home.openAlertsLine([], since), null, "no alert, no line");
+test("(1) the count every page shows has no item for the alert", () => {
+  readAfter();
+  assert.deepEqual(idleItems().map((item) => item.key), [], "Needs you keeps mission_idle to the alerts log");
+  const active = (tone) => home.action_required.items.filter((item) => item.tone === tone && item.attention.kind === "active").length;
+  assert.equal(home.action_required.act_count, active("act"), "act_count: the active items to act on");
+  assert.equal(home.action_required.know_count, active("know"), "know_count: the active items to know");
+  assert.ok(!home.action_required.items.some((item) => item.key.includes(idle.key)), "no item is the alert's");
 });
 
-test("(2) the mission's time counts on; another kind keeps its own words", () => {
-  assert.equal(home.openAlertsLine(alerts, since + 72 * 3_600_000).text, words("3 d"));
-  const other = { ...idle, key: "other:1", kind: "host_disk", subject: "host",
-    text: "the disk has 3 GB free", evidence: { since_ms: since }, fired_at_ms: idle.fired_at_ms + 60_000 };
-  assert.deepEqual(home.openAlertsLine([idle, other], since + 31 * 3_600_000),
-    { count: 2, text: "the disk has 3 GB free", fired_at_ms: other.fired_at_ms }, "a newer alert of another kind: its own text");
-  const older = { ...other, fired_at_ms: idle.fired_at_ms - 60_000 };
-  assert.deepEqual(home.openAlertsLine([older, idle], since + 31 * 3_600_000),
-    { count: 2, text: words("31 h"), fired_at_ms: idle.fired_at_ms }, "the mission_idle alert, newest of two");
+test("(2) no time frozen at the alert's firing; another kind keeps its own words", () => {
+  assert.ok(!JSON.stringify(home).includes("for 15 min since"), "no word of /api/home says the alert's time as it fired");
+  const other = {
+    key: "alert:deploy_failed:1", tone: "act", since_ms: idle.fired_at_ms + 60_000, session_id: null, agent_id: null,
+    subject: { kind: "alert", alert_key: "deploy_failed:1", alert_kind: "deploy_failed", subject: "host", text: "the deploy of main failed" },
+    capability: { kind: "info_only" },
+  };
+  assert.deepEqual(subjectWords(other, "en", idle.fired_at_ms + 31 * 3_600_000),
+    { title: "A deploy failed · host", detail: "the deploy of main failed", full: null }, "an alert of a kind Home shows: its own text");
 });
 TEST
 if ! BB_TREE=$tree BB_WORK=$WORK BB_SINCE_MS=$since_ms node --test "$WORK/banner.test.mjs" >"$WORK/banner.out" 2>&1; then
-    check_failed "(1)/(2) web/src/home.ts openAlertsLine over the answer: $(grep -E '^not ok|AssertionError|expected|actual|Error' "$WORK/banner.out" | head -n 12 | tr '\n' ' ' | head -c 1200)"
+    check_failed "(1)/(2) /api/alerts and /api/home under web/src/homeModel.ts: $(grep -E '^not ok|AssertionError|expected|actual|Error' "$WORK/banner.out" | head -n 12 | tr '\n' ' ' | head -c 1200)"
 fi
-note "(1), (2) checked: the banner's line"
+note "(1), (2) checked: what every page says of open alerts"
 
 if [ -s "$WORK/failures" ]; then
     asserted=1
     echo "080: $(wc -l <"$WORK/failures") check(s) failed" >&2
     exit 1
 fi
-echo "080: the open-alerts banner says a mission's time without work as of now, from its alert's since_ms"
+echo "080: what every page says of open alerts (Home's one answer) never says a mission's time without work as its alert fired with"
 exit 0

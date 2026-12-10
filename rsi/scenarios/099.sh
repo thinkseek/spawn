@@ -40,11 +40,14 @@
 #         window's end is never flagged `idle`;
 #       - `/api/missions` gives it `paused` {at_ms, event_id, reason}
 #         (null when not paused), and its state stays as it was;
-#       - web/src: missionTimeline.ts laneState says "paused"; home.ts
-#         missionsToday marks it `paused: true` (a row with work in flight,
-#         or a quiet one with idle_ms null), quietText names it
-#         "#<id> <name> (paused)", and noWorkText leaves it out of
-#         "none for".
+#       - web/src: missionTimeline.ts laneState says "paused"; Home's one
+#         answer (`GET /api/home`, as web/src/homeModel.ts normalizeHome
+#         reads it) gives its row the status `paused` with the pause's
+#         reason (a row with work in flight keeps it in `in_flight`), which
+#         Home says "Paused" (homeModel.ts MISSION_BADGE) or "#<id> <name>
+#         (paused)" on its Idle line, and counts it in `missions.paused`,
+#         never in `missions.idle` (a paused mission is not one without
+#         work).
 #   - `spawn mission resume --id N` on a paused mission records
 #     `mission.unpaused` {id, pause_event}: assignment and delivery go on,
 #     and the resident is resumed in its own native session on its
@@ -82,9 +85,10 @@
 #       mission_idle alert (the barrier: a reading after the bound ran),
 #       mission 3 has none. The Scorecard (24 h) flags mission 2 idle, and
 #       not mission 3, whose row has paused_hours > 0 and idle_hours plus
-#       paused_hours no more than its hours. Under node over /api/missions,
-#       web/src says paused as required above (missions 1 and 3), and not
-#       for mission 2. Then mission 2 is paused, and its alert clears within
+#       paused_hours no more than its hours. Under node over /api/missions
+#       and /api/home, web/src says paused as required above (missions 1
+#       and 3), and not for mission 2, which /api/home says idle. Then
+#       mission 2 is paused, and its alert clears within
 #       10 s, its cleared evidence naming the pause's record.
 #   (5) the resume: `spawn mission resume --id 1` exits 0, and one
 #       `mission.unpaused` names mission 1 and its pause's event.
@@ -597,11 +601,12 @@ import { pathToFileURL } from "node:url";
 
 const env = process.env;
 const { laneState } = await import(pathToFileURL(`${env.BB_TREE}/web/src/missionTimeline.ts`).href);
-const { missionsToday, quietText, noWorkText } = await import(pathToFileURL(`${env.BB_TREE}/web/src/home.ts`).href);
+const { normalizeHome, MISSION_BADGE } = await import(pathToFileURL(`${env.BB_TREE}/web/src/homeModel.ts`).href);
 // The answer as the page's adapter passes it on (missions.ts keeps `paused`;
 // it imports the API client, which node alone does not load).
 const missions = JSON.parse(readFileSync(env.BB_MISSIONS, "utf8"));
 const byId = (id) => missions.missions.find((mission) => mission.id === id);
+const home = normalizeHome(JSON.parse(readFileSync(env.BB_HOME, "utf8")));
 
 test("the Missions page's lanes", () => {
   assert.equal(laneState(byId(1)), "paused", "mission 1");
@@ -610,26 +615,31 @@ test("the Missions page's lanes", () => {
 });
 
 test("Home's missions card", () => {
-  const model = missionsToday(missions, Date.now());
-  const row = model.rows.find((one) => one.id === 1);
-  assert.ok(row, `mission 1 (a task in flight) is a row: ${JSON.stringify(model)}`);
-  assert.equal(row.paused, true, "mission 1's row is paused");
-  const three = model.quiet.find((one) => one.id === 3);
-  assert.ok(three, `mission 3 is quiet: ${JSON.stringify(model.quiet)}`);
-  assert.equal(three.paused, true, "mission 3 is paused");
-  assert.equal(three.idle_ms, null, "a paused mission has no idle time");
-  const two = model.quiet.find((one) => one.id === 2);
-  assert.ok(two && two.paused !== true && typeof two.idle_ms === "number", `mission 2 is idle, not paused: ${JSON.stringify(two)}`);
-  const quietLine = quietText(model.quiet);
-  assert.ok(quietLine.includes(`#3 ${three.name} (paused)`), `quietText: ${quietLine}`);
-  const none = noWorkText(model);
-  assert.match(none, /#2 /, none);
-  assert.doesNotMatch(none, /#3 /, none);
+  const rows = home.missions.items;
+  const row = (id) => rows.find((one) => one.id === id);
+  const one = row(1);
+  assert.ok(one, `mission 1 is a row: ${JSON.stringify(rows.map((r) => [r.id, r.status]))}`);
+  assert.deepEqual(one.status, { kind: "paused", reason: "099: the owner holds mission 1" }, "mission 1's row is paused");
+  assert.ok(one.in_flight.length > 0, `mission 1 keeps its task in flight: ${JSON.stringify(one.in_flight)}`);
+  const three = row(3);
+  assert.ok(three, `mission 3 is a row: ${JSON.stringify(rows.map((r) => [r.id, r.status]))}`);
+  assert.equal(three.status.kind, "paused", "mission 3 is paused");
+  assert.deepEqual(three.in_flight, [], "mission 3 has no work in flight");
+  assert.equal(MISSION_BADGE[one.status.kind].en, "Paused", "a paused row says Paused");
+  const two = row(2);
+  assert.equal(two?.status.kind, "idle", `mission 2 is idle, not paused: ${JSON.stringify(two)}`);
+  const paused = rows.filter((r) => r.status.kind === "paused").map((r) => r.id).sort();
+  const idle = rows.filter((r) => r.status.kind === "idle").map((r) => r.id);
+  assert.deepEqual(paused, [1, 3], "the paused rows");
+  assert.equal(home.missions.paused, 2, "missions.paused counts missions 1 and 3");
+  assert.ok(idle.includes(2) && !idle.includes(3), `idle rows ${JSON.stringify(idle)}: mission 2, never paused mission 3`);
+  assert.equal(home.missions.idle, idle.length, "missions.idle counts the idle rows alone");
 });
 EOF
     get /api/missions "$WORK/missions.json"
-    if ! BB_TREE=$tree BB_MISSIONS=$WORK/missions.json node --test "$WORK/page.test.mjs" >"$WORK/page.out" 2>&1; then
-        check_failed "(4) web/src over /api/missions: $(grep -E 'not ok|AssertionError|Error|expected|actual' "$WORK/page.out" | head -n 10 | tr '\n' ' ' | head -c 900)"
+    get /api/home "$WORK/home.json"
+    if ! BB_TREE=$tree BB_MISSIONS=$WORK/missions.json BB_HOME=$WORK/home.json node --test "$WORK/page.test.mjs" >"$WORK/page.out" 2>&1; then
+        check_failed "(4) web/src over /api/missions and /api/home: $(grep -E 'not ok|AssertionError|Error|expected|actual' "$WORK/page.out" | head -n 10 | tr '\n' ' ' | head -c 900)"
     fi
     capture "$SPAWN_BIN" mission pause --id 2 --reason "099: the owner holds mission 2"
     [ "$status" -eq 0 ] || check_failed "(4) spawn mission pause --id 2 exited $status: $(err | head -c 300)"

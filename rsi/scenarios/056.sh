@@ -17,15 +17,21 @@
 # candidate and passed) and `reused` (not run: solved on the base, from the
 # cache), and the integrator carries both onto the records it writes.
 #
-# Required (read through `GET /api/alerts`, `GET /api/missions` and
-# web/src/home.ts's needsYou under node, over those answers):
+# Required (read through `GET /api/alerts`, and Home's Needs you through
+# `GET /api/home` `action_required`, as web/src/homeModel.ts normalizeHome
+# reads it, under node). Home's one answer keeps a validator defect to the
+# alerts log: `validator_defect` is one of its low-signal kinds
+# (crates/spawn-cli/src/serve/home/actions.rs NOISY_ALERT_KINDS), never an
+# item in Needs you, so the six never come back there one per mission:
 #   (1) one owner landing (`source.moved`) accepted with a validator defect,
 #       moving missions 1 and 2 (open) and 3 (closed), fires ONE open
 #       `validator_defect` alert for its source and scenario: its evidence
 #       names the `source`, the `scenario`, and `missions` [1, 2], the open
 #       ones only.
-#   (2) Needs you shows it as one item, its title and detail naming
-#       missions #1 and #2 and not #3.
+#   (2) the alerts log says it once, its words (web/src/home.ts alertTitle
+#       and its text) naming missions #1 and #2 and not #3; and /api/home,
+#       worked out after it fired with its alerts read, holds no
+#       `validator_defect` item in Needs you.
 #   (3) a landing that moves only closed missions fires none.
 #   (4) a later gating of a mission it names (`task.gated`) clears it when
 #       the gating lists the scenario in `passed` or in `reused`
@@ -36,7 +42,8 @@
 #   (5) once every mission it names is closed, it clears (`cause`
 #       "closed", `event_id` the last `mission.closed`); one closed of two
 #       leaves it open.
-#   (6) after all that, Needs you holds no validator item.
+#   (6) after all that, no validator alert is open, and /api/home, worked
+#       out after the last one cleared, holds no validator item.
 #
 # A real `spawn loop` runs (its alert step reads every 2 s) and `spawn serve`
 # answers the API. The records are written as the integrator writes them,
@@ -376,9 +383,13 @@ cleared_by() { # <scenario>: the cleared evidence of its alert(s), or "open" / "
 }
 
 # Needs you under node, over the API's answers: a check script per call.
-needs() { # <name> <test body>: runs it with the alerts and missions read now
+# `validator`: the open validator_defect alerts of /api/alerts; `homeValidator`:
+# /api/home's Needs-you items for one; `homeAfter(ms)`: /api/home was worked
+# out at or after <ms> (the database's clock, as the alerts' times) with its
+# alerts read, so what it leaves out it left out knowing of them.
+needs() { # <name> <test body>: runs it with the alerts and Home's answer read now
     alerts_json
-    get "/api/missions" "$WORK/missions.json"
+    get "/api/home" "$WORK/home.json"
     cat >"$WORK/$1.test.mjs" <<EOF
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -386,15 +397,21 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 const env = process.env;
-const { needsYou } = await import(pathToFileURL(\`\${env.BB_TREE}/web/src/home.ts\`).href);
+const { normalizeHome } = await import(pathToFileURL(\`\${env.BB_TREE}/web/src/homeModel.ts\`).href);
+const { alertTitle } = await import(pathToFileURL(\`\${env.BB_TREE}/web/src/home.ts\`).href);
 const alerts = JSON.parse(readFileSync(env.BB_ALERTS, "utf8"));
-const missions = JSON.parse(readFileSync(env.BB_MISSIONS, "utf8"));
-const items = needsYou({ attention: null, missions, alerts, agents: [], health: null, missingAlwaysOn: 0, now: Date.now() });
-const validator = items.filter((item) => String(item.key).startsWith("alert:validator_defect"));
-const words = (item) => \`\${item.title ?? ""} \${item.detail ?? ""}\`;
+const home = normalizeHome(JSON.parse(readFileSync(env.BB_HOME, "utf8")));
+const validator = alerts.filter((alert) => alert.kind === "validator_defect" && alert.state === "open");
+const homeValidator = home.action_required.items.filter((item) =>
+  item.subject.kind === "alert" && item.subject.alert_kind === "validator_defect");
+const homeAfter = (ms) => {
+  assert.ok(home.generated_at_ms >= ms, \`/api/home was worked out at \${home.generated_at_ms}, before \${ms}\`);
+  assert.deepEqual(home.freshness.incomplete.filter((read) => read.source === "alerts"), [], "/api/home read the alerts");
+};
+const words = (alert) => \`\${alertTitle(alert)} \${alert.text ?? ""}\`;
 $2
 EOF
-    BB_TREE=$tree BB_ALERTS=$WORK/alerts.json BB_MISSIONS=$WORK/missions.json BB_V1=$V1 \
+    BB_TREE=$tree BB_ALERTS=$WORK/alerts.json BB_HOME=$WORK/home.json BB_V1=$V1 \
         node --test "$WORK/$1.test.mjs" >"$WORK/$1.out" 2>&1
 }
 needs_failure() { grep -E 'not ok|AssertionError|Error|expected|actual' "$WORK/$1.out" | head -n 8 | tr '\n' ' ' | head -c 700; }
@@ -431,19 +448,21 @@ expect_eq "$(printf '%s' "$got" | jq -c '[.[] | .evidence.source]')" "[\"$SOURCE
     "(1) the alert's evidence.source (the source the landing moved)"
 note "(1) checked: one alert for one landing's defect, its open missions"
 
-# --- (2) Needs you: one item, missions #1 and #2 -------------------------------------
+# --- (2) said once, missions #1 and #2; not in Home's Needs you -----------------------
 
-if ! needs one 'test("one validator item naming the open missions", () => {
-  const mine = validator.filter((item) => words(item).includes(env.BB_V1));
-  assert.equal(mine.length, 1, `Needs you items for ${env.BB_V1}: ${JSON.stringify(mine.map((i) => i.title))}`);
+if ! needs one 'test("one validator alert naming the open missions, none in Needs you", () => {
+  const mine = validator.filter((alert) => words(alert).includes(env.BB_V1));
+  assert.equal(mine.length, 1, `open alerts for ${env.BB_V1}: ${JSON.stringify(mine.map((alert) => words(alert)))}`);
   const text = words(mine[0]);
-  assert.match(text, /#1\b/, `item names mission #1: ${text}`);
-  assert.match(text, /#2\b/, `item names mission #2: ${text}`);
-  assert.doesNotMatch(text, /#3\b/, `item names closed mission #3: ${text}`);
+  assert.match(text, /#1\b/, `alert names mission #1: ${text}`);
+  assert.match(text, /#2\b/, `alert names mission #2: ${text}`);
+  assert.doesNotMatch(text, /#3\b/, `alert names closed mission #3: ${text}`);
+  homeAfter(mine[0].fired_at_ms);
+  assert.deepEqual(homeValidator.map((item) => item.key), [], "Needs you keeps validator defects to the alerts log");
 });'; then
-    check_failed "(2) web/src/home.ts needsYou over /api/alerts and /api/missions: $(needs_failure one)"
+    check_failed "(2) /api/alerts and /api/home's Needs you under web/src/homeModel.ts: $(needs_failure one)"
 fi
-note "(2) checked: Needs you shows the defect once"
+note "(2) checked: the defect is said once, and not in Home's Needs you"
 
 # --- (3) a landing that moves only closed missions -----------------------------------
 
@@ -485,14 +504,16 @@ expect_eq "$(cleared_by "$V5")" "[{\"cause\":\"closed\",\"event_id\":$c2}]" \
     "(5) $V5's alert once both of its missions are closed"
 note "(5) checked: closing every mission it names clears it"
 
-# --- (6) Needs you is clear of validators ---------------------------------------------
+# --- (6) no validator is left open, nor in Home's Needs you ---------------------------
 
 if ! needs none 'test("no validator item is left", () => {
-  assert.deepEqual(validator.map((item) => words(item)), []);
+  assert.deepEqual(validator.map((alert) => words(alert)), []);
+  homeAfter(Math.max(...alerts.filter((alert) => alert.kind === "validator_defect").map((alert) => alert.cleared_at_ms ?? 0)));
+  assert.deepEqual(homeValidator.map((item) => item.key), []);
 });'; then
-    check_failed "(6) web/src/home.ts needsYou after every defect cleared: $(needs_failure none)"
+    check_failed "(6) /api/alerts and /api/home's Needs you after every defect cleared: $(needs_failure none)"
 fi
-note "(6) checked: Needs you holds no validator item"
+note "(6) checked: no validator alert is open, nor an item in Home's Needs you"
 
 if [ -s "$WORK/failures" ]; then
     asserted=1

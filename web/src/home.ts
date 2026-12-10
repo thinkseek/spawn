@@ -342,16 +342,3 @@ export function doingWords(agent: FleetAgent, task: TaskRef | null, locale: Loca
   }
   return statusWords(agent.status, locale).label;
 }
-
-// The owner-protected gate scenarios (rsi/scenarios 056, 099 and nightly
-// ones) still import Home's old client aggregation from this module; the
-// page does not (it reads `GET /api/home`). See homeLegacy.ts.
-export {
-  allNotes,
-  latestNotes,
-  missionsToday,
-  needsYou,
-  noWorkText,
-  openAlertsLine,
-  quietText,
-} from "./homeLegacy.ts";

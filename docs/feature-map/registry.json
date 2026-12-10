@@ -4708,7 +4708,6 @@
         "web/test/keptAnswer.test.ts",
         "web/test/resources.test.ts",
         "web/src/homeApi.ts",
-        "web/src/homeLegacy.ts",
         "web/src/homeModel.ts",
         "web/test/homeModel.test.ts",
         "web/test/fixtures/home-answer.json",
