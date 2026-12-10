@@ -24,21 +24,6 @@ export function peekFeatureTruth(mission: number | null): FeatureTruthResponse |
   return peekApi(truthUrl({ mission }), parseFeatureTruthResponse);
 }
 
-/** GET /api/features/truth (optional read-only enrichment for `#/features`):
- * returns `null` if the endpoint is unavailable or unsupported so existing
- * feature map views keep rendering without interruption. */
-export async function fetchOptionalFeatureTruth(
-  signal: AbortSignal,
-  mission: number | null = null,
-): Promise<FeatureTruthResponse | null> {
-  try {
-    return await readApi(truthUrl({ mission }), signal, parseFeatureTruthResponse);
-  } catch (cause) {
-    if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
-    return null;
-  }
-}
-
 /** The map's read of `/api/features/truth`: the report, or why there is
  * none. An unavailable report is said on the page, never dropped.
  * `unsupported` means the active mission is a non-code objectives mission

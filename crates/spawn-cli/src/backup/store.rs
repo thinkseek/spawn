@@ -94,6 +94,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use spawn_core::server_error::now_ms;
 
 use super::{Key, Lock, Scratch, Settings, Stamp, hex, random_hex};
 use crate::Flags;
@@ -1660,14 +1661,6 @@ fn get_verb(store: &Store<'_, Settings>, flags: &Flags, area: &str) -> Result<i3
         entry.sha256
     );
     Ok(0)
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        })
 }
 
 fn host_name() -> String {

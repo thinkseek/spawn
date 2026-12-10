@@ -13,7 +13,6 @@ import {
   normalizeTaskReworkStepUp,
   normalizeTierRole,
   taskGradingSummary,
-  tierRoleForGrade,
 } from "./grading.ts";
 import type {
   BadgeTone,
@@ -589,11 +588,6 @@ export function formatDifficultyLabel(
 /** Badge tone for a skill difficulty level (`l3` purple, `l2` info, `l1` neutral). */
 export function taskDifficultyTone(grade: SkillGrade | null | undefined): BadgeTone {
   return gradeTone(grade ?? null);
-}
-
-/** Map a canonical difficulty grade to its top-down stack tier role. */
-export function tierRoleForDifficulty(grade: SkillGrade | null | undefined): TierRole | null {
-  return tierRoleForGrade(grade ?? null);
 }
 
 /** Normalize and format a task's native grading, preset, and rework step-up history.

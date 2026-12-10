@@ -647,7 +647,6 @@ fn encode_unmerged_paths(files: &[Vec<u8>]) -> String {
 
 /// Lossless raw byte paths persisted by [`conflicted_message`]. UTF-8 paths
 /// are encoded as JSON strings; non-UTF-8 paths use `{"b64": "..."}`.
-#[allow(dead_code)] // Phase 3A's resolution guard consumes the lossless raw path bytes.
 pub(crate) fn conflict_unmerged_path_bytes(message: &str) -> Vec<Vec<u8>> {
     let Some(raw) = message
         .lines()
@@ -675,17 +674,6 @@ pub(crate) fn conflict_unmerged_path_bytes(message: &str) -> Vec<Vec<u8>> {
         }
     }
     paths
-}
-
-/// Read the structured unmerged paths persisted by [`conflicted_message`].
-/// Valid UTF-8 paths are returned verbatim; non-UTF-8 bytes stay distinct via
-/// `\xHH` escapes.
-#[allow(dead_code)] // Phase 3A's resolution guard consumes this parser.
-pub(crate) fn conflict_unmerged_paths(message: &str) -> Vec<String> {
-    conflict_unmerged_path_bytes(message)
-        .into_iter()
-        .map(|bytes| display_git_path(&bytes))
-        .collect()
 }
 
 /// Commit the staged merge in `work` with the controller identity and no
@@ -1139,6 +1127,16 @@ impl Drop for EphemeralMerge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read the structured unmerged paths persisted by [`conflicted_message`].
+    /// Valid UTF-8 paths are returned verbatim; non-UTF-8 bytes stay distinct
+    /// via `\xHH` escapes.
+    fn conflict_unmerged_paths(message: &str) -> Vec<String> {
+        conflict_unmerged_path_bytes(message)
+            .into_iter()
+            .map(|bytes| display_git_path(&bytes))
+            .collect()
+    }
 
     /// A temporary directory removed recursively on drop.
     struct Scratch(PathBuf);
