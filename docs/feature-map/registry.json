@@ -2044,7 +2044,7 @@
       "title": "Missions, Task Dispatch, Supervision & Verifications",
       "kind": "capability",
       "parent": "domain-missions-fleet",
-      "summary": "Mission/task/resident CLI & PG views, charter & digest dispatch, delivery retry/reissue, stall detection, work-stealing, supervisor, and `spawn verify` (fleet nodes: cap-node-registry).",
+      "summary": "Mission/task/resident CLI & PG views, charter & digest dispatch, delivery retry/reissue, stall detection, work-stealing, supervisor, and `spawn verify` (fleet nodes: cap-node-registry) (node-label affinity: cap-mission-node-labels).",
       "files": [
         "crates/spawn-cli/src/agent_jobs.rs",
         "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
@@ -6166,6 +6166,72 @@
         "check": {
           "kind": "test",
           "command": "cargo test -p spawn-cli --test verify_chain"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
+      }
+    },
+    {
+      "id": "cap-mission-node-labels",
+      "title": "Mission Node-Label Affinity Placement",
+      "kind": "capability",
+      "parent": "domain-missions-fleet",
+      "summary": "Per-mission scheduling label affinity (mission_missions.node_labels -> spawn_remote_jobs.required_labels -> spawn_node_admits): spawn mission add|configure --node-labels <csv> and --no-node-labels pin a mission's agent jobs, checkpoint recoveries, and task/head/owner-push gate jobs exclusively to nodes advertising every required label in spec.labels, with zero spawn-node binary changes, missing_label queue-blocker diagnostics, and unchanged fleet-wide placement when unset (PR #683).",
+      "files": [
+        "crates/spawn-core/src/control/mission_records.rs",
+        "crates/spawn-postgres/sql/schema.sql",
+        "crates/spawn-postgres/src/missions.rs",
+        "crates/spawn-postgres/src/remote_jobs.rs",
+        "crates/spawn-cli/src/missions.rs",
+        "crates/spawn-cli/src/agent_jobs.rs",
+        "crates/spawn-cli/src/integrate.rs",
+        "crates/spawn-cli/src/integrate/remote.rs",
+        "crates/spawn-cli/src/integrate/owner.rs"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-mission-dispatch"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-node-registry"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-rsi-integration-gate"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-postgres-event-log"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [
+          "ac5cdafcb"
+        ],
+        "tests": [
+          "crates/spawn-postgres/tests/control.rs",
+          "crates/spawn-postgres/tests/remote_jobs.rs",
+          "crates/spawn-cli/src/missions.rs",
+          "crates/spawn-cli/src/agent_jobs/tests.rs",
+          "crates/spawn-cli/src/integrate/remote.rs"
+        ],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": [
+          "https://github.com/thinkseek/spawn/pull/683"
+        ]
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-postgres --test control a_missions_node_labels && cargo test -p spawn-postgres --test remote_jobs required_labels && cargo test -p spawn-postgres --test remote_jobs queue_blocker_names_a_missing_node_label && cargo test -p spawn-cli --bin spawn -- configure_sets_clears_and_checks_node_labels"
         },
         "invariants": [
           "leases_respected",
