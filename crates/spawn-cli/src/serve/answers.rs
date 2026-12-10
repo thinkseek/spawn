@@ -22,7 +22,13 @@
 //!   older than its poll). Any other request (a script, `curl`, a test
 //!   that reads what it just wrote) is computed fresh, and what it read is
 //!   then shared. So N open pages cost one computation a second per board,
-//!   and nobody reads an answer from before their own write. A shared
+//!   and nobody reads an answer from before their own write.
+//! - Revalidation. A board's answer is kept with the [`AnswerStamp`] read
+//!   before it was computed: the parts of the store's watermark (newest
+//!   event, triage, feature map, attestation and node beat) its route reads
+//!   ([`stamp`]). A shared read past [`SHARE_FOR`] whose stamp is unchanged
+//!   takes the kept answer (its gzip already made) for up to [`valid_for`]
+//!   from its computation, instead of computing it again. A shared
 //!   read of `/api/fleet` or `/api/attention` may also take their slow
 //!   inputs (disk records, backups, labels) kept a few seconds longer; any
 //!   other reads them now (`input_cache.rs`).
@@ -36,14 +42,14 @@
 //!   advertises `Accept-Encoding: gzip` and compression shrinks the payload,
 //!   carrying `Vary: Accept-Encoding` and keeping the weak `ETag` (`W/"..."`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use spawn_postgres::ServeWatermark;
 use tiny_http::{Header, Request, Response};
 
 use super::gzip;
@@ -55,13 +61,46 @@ pub(super) const SHARE_FOR: Duration = Duration::from_secs(1);
 const SWEEP_PAST: usize = 64;
 
 /// One answer of an API read: its status, its JSON body and, when it
-/// succeeded, its validator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// succeeded, its validator; its gzip form is made once, at its first
+/// compressed send, and kept with it.
+#[derive(Debug, Clone)]
 pub(super) struct Answer {
     pub(super) status: u16,
     pub(super) body: String,
     pub(super) etag: Option<String>,
+    gzip: OnceLock<Option<Arc<[u8]>>>,
 }
+
+impl Answer {
+    pub(super) fn new(status: u16, body: String, etag: Option<String>) -> Self {
+        Self {
+            status,
+            body,
+            etag,
+            gzip: OnceLock::new(),
+        }
+    }
+
+    /// The body gzip-compressed, when it is long enough and that shrinks it.
+    fn gzip(&self) -> Option<&[u8]> {
+        self.gzip
+            .get_or_init(|| {
+                (self.body.len() >= gzip::MIN_COMPRESS_BYTES)
+                    .then(|| gzip::compress_if_smaller(self.body.as_bytes()))
+                    .flatten()
+                    .map(Arc::from)
+            })
+            .as_deref()
+    }
+}
+
+impl PartialEq for Answer {
+    fn eq(&self, other: &Self) -> bool {
+        (self.status, &self.body, &self.etag) == (other.status, &other.body, &other.etag)
+    }
+}
+
+impl Eq for Answer {}
 
 /// The answer of a read of `path`: 200 with its weak ETag, or the error's
 /// status (400 for a caller's mistake, `bad_request` prefixed, 503 when
@@ -71,11 +110,7 @@ pub(super) fn answer(path: &str, read: Result<Value, String>, bad_request: &str)
         Ok(value) => {
             let body = value.to_string();
             let etag = etag(path, &value, &body);
-            Answer {
-                status: 200,
-                body,
-                etag: Some(etag),
-            }
+            Answer::new(200, body, Some(etag))
         }
         Err(error) => {
             let status = if error.starts_with(bad_request) {
@@ -85,11 +120,11 @@ pub(super) fn answer(path: &str, read: Result<Value, String>, bad_request: &str)
             } else {
                 500
             };
-            Answer {
+            Answer::new(
                 status,
-                body: serde_json::json!({ "error": error }).to_string(),
-                etag: None,
-            }
+                serde_json::json!({ "error": error }).to_string(),
+                None,
+            )
         }
     }
 }
@@ -346,7 +381,8 @@ pub(super) fn accepted_age(cache_control: Option<&str>) -> Duration {
 pub(super) fn shared(path: &str) -> bool {
     matches!(
         path,
-        "/api/overview"
+        "/api/home"
+            | "/api/overview"
             | "/api/attention"
             | "/api/fleet"
             | "/api/missions"
@@ -367,6 +403,69 @@ pub(super) fn shared(path: &str) -> bool {
     ) || fits("/api/sessions/*/pane", path)
 }
 
+/// What a kept board answer was computed from: the parts of the store's
+/// [`ServeWatermark`] its route reads ([`stamp`]). While a later read finds
+/// the same stamp, the kept answer still holds and is sent again uncomputed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AnswerStamp([i64; 4]);
+
+/// How long a kept answer of `path` may go on being revalidated by its
+/// [`stamp`] instead of computed again; zero for none (the live panes, whose
+/// terminals change with no row written, and every unshared read).
+pub(super) fn valid_for(path: &str) -> Duration {
+    match path {
+        "/api/home" => Duration::from_secs(15),
+        "/api/fleet" | "/api/nodes" => Duration::from_secs(10),
+        "/api/cost" | "/api/scorecard" | "/api/core-lines" => Duration::from_secs(30),
+        "/api/features"
+        | "/api/objectives"
+        | "/api/missions"
+        | "/api/overview"
+        | "/api/approvals"
+        | "/api/alerts"
+        | "/api/grading"
+        | "/api/interventions"
+        | "/api/verifications"
+        | "/api/capabilities"
+        | "/api/context/digest"
+        | "/api/attention" => Duration::from_mins(5),
+        _ => Duration::ZERO,
+    }
+}
+
+/// The stamp of an answer of `path` read at `now_ms` against `mark`, with
+/// the trust anchors file's mtime (`anchors_ns`, `/api/features` only).
+/// Boards of the database alone follow its writes, never a node's beat;
+/// those that show nodes follow their beats coarsely, and the windowed
+/// counts (cost, scorecard, core lines) their clock every half minute.
+pub(super) fn stamp(
+    path: &str,
+    mark: &ServeWatermark,
+    now_ms: i64,
+    anchors_ns: i64,
+) -> AnswerStamp {
+    let events = mark.events_max_id;
+    AnswerStamp(match path {
+        "/api/features" => [
+            events,
+            mark.feature_maps_max_ms,
+            mark.attestations_max_ms,
+            anchors_ns,
+        ],
+        "/api/objectives" => [events, mark.feature_maps_max_ms, 0, 0],
+        "/api/attention" => [events, mark.triage_max_ms, 0, 0],
+        "/api/home" => [
+            events,
+            mark.triage_max_ms,
+            mark.feature_maps_max_ms,
+            mark.node_state_max_ms / 10_000,
+        ],
+        "/api/fleet" | "/api/nodes" => [events, mark.node_state_max_ms / 5_000, 0, 0],
+        "/api/cost" | "/api/scorecard" | "/api/core-lines" => [events, now_ms / 30_000, 0, 0],
+        _ => [events, 0, 0, 0],
+    })
+}
+
 /// The key a shared answer is kept under: the path and its query without
 /// the token (a page that sends it in the URL shares with one that sends a
 /// header).
@@ -382,9 +481,13 @@ pub(super) fn key(path: &str, query: &str) -> String {
     }
 }
 
-/// An answer kept for sharing, with when its reads began.
+/// An answer kept for sharing: when its reads began, when it was last
+/// known to hold (its reads, or a later read of the same [`AnswerStamp`]),
+/// and the stamp read before it was computed.
 struct Kept {
-    at: Instant,
+    computed_at: Instant,
+    validated_at: Instant,
+    stamp: Option<AnswerStamp>,
     answer: Arc<Answer>,
 }
 
@@ -501,7 +604,6 @@ enum SlotDecision {
     /// is a shared (accepted > 0) read.
     Lead {
         generation: u64,
-        at: Instant,
         flight: Option<Arc<AnswerFlight>>,
     },
 }
@@ -522,6 +624,7 @@ struct AnswerLanding {
     slot: Slot,
     generation: u64,
     at: Instant,
+    stamp: Option<AnswerStamp>,
     flight: Option<Arc<AnswerFlight>>,
     landed: bool,
 }
@@ -549,7 +652,9 @@ impl AnswerLanding {
             {
                 state.published = self.generation;
                 state.kept = Some(Kept {
-                    at: self.at,
+                    computed_at: self.at,
+                    validated_at: self.at,
+                    stamp: self.stamp,
                     answer: Arc::clone(answer),
                 });
             }
@@ -580,17 +685,35 @@ impl Drop for AnswerLanding {
 }
 
 impl Answers {
-    /// The answer for `key`: one kept from at most `accepted` ago, or the
-    /// one another request is computing (waited for), or `compute`'s.
-    /// With `accepted` zero (`no-cache`), `compute` always runs; its result
-    /// is published only in monotonic generation order, so an older
-    /// computation that finishes late can never republish stale bytes over
-    /// a newer `no-cache` answer. Every `compute` runs outside the key
-    /// mutex, and concurrent shared misses coalesce onto one flight.
+    /// [`Self::get_validated`] with no revalidation: a kept answer is
+    /// taken only while at most `accepted` old.
+    #[cfg(test)]
     pub(super) fn get(
         &self,
         key: &str,
         accepted: Duration,
+        compute: impl FnOnce() -> Answer,
+    ) -> Arc<Answer> {
+        self.get_validated(key, accepted, Duration::ZERO, || None, compute)
+    }
+
+    /// The answer for `key`: one kept from at most `accepted` ago, or one
+    /// computed at most `valid_for` ago whose [`AnswerStamp`] is still
+    /// `stamp()`'s (it is then known to hold now), or the one another
+    /// request is computing (waited for), or `compute`'s, published with
+    /// the stamp read before it began (a write during the computation
+    /// changes the next stamp, so it is never hidden). With `accepted`
+    /// zero (`no-cache`), `compute` always runs; its result is published
+    /// only in monotonic generation order, so an older computation that
+    /// finishes late can never republish stale bytes over a newer
+    /// `no-cache` answer. Every `compute` and `stamp` runs outside the key
+    /// mutex, and concurrent shared misses coalesce onto one flight.
+    pub(super) fn get_validated(
+        &self,
+        key: &str,
+        accepted: Duration,
+        valid_for: Duration,
+        stamp: impl Fn() -> Option<AnswerStamp>,
         compute: impl FnOnce() -> Answer,
     ) -> Arc<Answer> {
         // Pin the key's entry for the whole invocation. The guard is bound
@@ -604,6 +727,8 @@ impl Answers {
         let pin = self.pin_slot(key);
         let slot = &pin.slot;
         let mut compute = Some(compute);
+        // The stamp now, read at most once per call (outside the lock).
+        let mut current: Option<Option<AnswerStamp>> = None;
         loop {
             let decision = {
                 let mut state = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -615,14 +740,29 @@ impl Answers {
                     state.active_loads += 1;
                     SlotDecision::Lead {
                         generation: state.next,
-                        at: Instant::now(),
                         flight: None,
                     }
                 } else {
-                    if let Some(kept) = &state.kept
-                        && kept.at.elapsed() <= accepted
-                    {
-                        return Arc::clone(&kept.answer);
+                    let mut unread = false;
+                    if let Some(kept) = &mut state.kept {
+                        if kept.validated_at.elapsed() <= accepted {
+                            return Arc::clone(&kept.answer);
+                        }
+                        if kept.stamp.is_some() && kept.computed_at.elapsed() <= valid_for {
+                            match current {
+                                Some(now) if now == kept.stamp => {
+                                    kept.validated_at = Instant::now();
+                                    return Arc::clone(&kept.answer);
+                                }
+                                Some(_) => {}
+                                None => unread = true,
+                            }
+                        }
+                    }
+                    if unread {
+                        drop(state);
+                        current = Some(stamp());
+                        continue;
                     }
                     if let Some(flight) = &state.flight {
                         SlotDecision::Wait(Arc::clone(flight))
@@ -635,7 +775,6 @@ impl Answers {
                         state.flight = Some(Arc::clone(&flight));
                         SlotDecision::Lead {
                             generation,
-                            at: Instant::now(),
                             flight: Some(flight),
                         }
                     }
@@ -664,7 +803,7 @@ impl Answers {
                                 // published): its answer is current.
                                 Some(answer)
                             } else if let Some(kept) = &state.kept
-                                && now.saturating_duration_since(kept.at) < accepted
+                                && now.saturating_duration_since(kept.validated_at) < accepted
                             {
                                 // A newer answer exists and is still inside
                                 // this request's acceptance window: take it.
@@ -684,25 +823,44 @@ impl Answers {
                         // leads/joins a fresh load with this compute.
                     }
                 }
-                SlotDecision::Lead {
-                    generation,
-                    at,
-                    flight,
-                } => {
+                SlotDecision::Lead { generation, flight } => {
                     let compute = compute
                         .take()
                         .expect("each get leads at most once with its compute");
-                    let landing = AnswerLanding {
+                    let mut landing = AnswerLanding {
                         slot: Arc::clone(slot),
                         generation,
-                        at,
+                        at: Instant::now(),
+                        stamp: None,
                         flight,
                         landed: false,
                     };
+                    // The stamp is read before the reads begin, so a write
+                    // they miss moves the next stamp past it.
+                    if !valid_for.is_zero() {
+                        landing.stamp = current.unwrap_or_else(&stamp);
+                    }
                     let answer = Arc::new(compute());
                     return landing.publish(answer);
                 }
             }
+        }
+    }
+
+    /// Forget `key`'s kept answer and every computation in flight for it,
+    /// so the next read computes one that sees a write just made.
+    pub(super) fn forget(&self, key: &str) {
+        let slot = self
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        if let Some(slot) = slot {
+            let mut state = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.kept = None;
+            state.next += 1;
+            state.published = state.next;
         }
     }
 
@@ -730,7 +888,7 @@ impl Answers {
                         let young = state
                             .kept
                             .as_ref()
-                            .is_some_and(|kept| kept.at.elapsed() <= SHARE_FOR);
+                            .is_some_and(|kept| kept.validated_at.elapsed() <= SHARE_FOR);
                         // A slot with a lead still running (shared flight or a
                         // no-cache load that has `flight: None`) must survive:
                         // its landing publishes into this exact slot (R2-2 P2).
@@ -800,118 +958,6 @@ impl Answers {
     }
 }
 
-/// Bounded cache of gzip-compressed payloads keyed by full SHA-256 of the
-/// exact response bytes (so distinct `generated_at_ms` bodies never alias),
-/// capped by entry count, single-entry compressed size, and total compressed bytes.
-const GZIP_CACHE_MAX: usize = 24;
-const GZIP_CACHE_MAX_ENTRY_BYTES: usize = 512 * 1024;
-const GZIP_CACHE_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-
-struct GzipCache {
-    max_entries: usize,
-    max_entry_bytes: usize,
-    max_total_bytes: usize,
-    total_bytes: usize,
-    order: VecDeque<[u8; 32]>,
-    entries: HashMap<[u8; 32], Option<Arc<[u8]>>>,
-}
-
-impl GzipCache {
-    fn new(max_entries: usize, max_entry_bytes: usize, max_total_bytes: usize) -> Self {
-        Self {
-            max_entries,
-            max_entry_bytes,
-            max_total_bytes,
-            total_bytes: 0,
-            order: VecDeque::new(),
-            entries: HashMap::new(),
-        }
-    }
-
-    fn entry_len(entry: Option<&Arc<[u8]>>) -> usize {
-        entry.map_or(0, |bytes| bytes.len())
-    }
-
-    fn lookup(&self, digest: &[u8; 32]) -> GzipLookup {
-        match self.entries.get(digest) {
-            Some(entry) => GzipLookup::Hit(entry.clone()),
-            None => GzipLookup::Miss,
-        }
-    }
-
-    #[cfg(test)]
-    fn get(&self, digest: &[u8; 32]) -> Option<Arc<[u8]>> {
-        self.entries.get(digest).and_then(Clone::clone)
-    }
-
-    #[cfg(test)]
-    fn contains(&self, digest: &[u8; 32]) -> bool {
-        self.entries.contains_key(digest)
-    }
-
-    fn insert(&mut self, digest: [u8; 32], compressed: Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
-        if let Some(hit) = self.entries.get(&digest) {
-            return hit.clone();
-        }
-        let bytes_len = Self::entry_len(compressed.as_ref());
-        if bytes_len > self.max_entry_bytes || bytes_len > self.max_total_bytes {
-            return compressed;
-        }
-        while !self.order.is_empty()
-            && (self.order.len() >= self.max_entries
-                || self.total_bytes.saturating_add(bytes_len) > self.max_total_bytes)
-        {
-            if let Some(evicted) = self.order.pop_front()
-                && let Some(removed) = self.entries.remove(&evicted)
-            {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(Self::entry_len(removed.as_ref()));
-            }
-        }
-        if self.order.len() < self.max_entries
-            && self.total_bytes.saturating_add(bytes_len) <= self.max_total_bytes
-        {
-            self.total_bytes += bytes_len;
-            self.order.push_back(digest);
-            self.entries.insert(digest, compressed.clone());
-        }
-        compressed
-    }
-}
-
-enum GzipLookup {
-    Hit(Option<Arc<[u8]>>),
-    Miss,
-}
-
-static GZIP_CACHE: LazyLock<Mutex<GzipCache>> = LazyLock::new(|| {
-    Mutex::new(GzipCache::new(
-        GZIP_CACHE_MAX,
-        GZIP_CACHE_MAX_ENTRY_BYTES,
-        GZIP_CACHE_MAX_TOTAL_BYTES,
-    ))
-});
-
-fn cached_gzip(body: &[u8]) -> Option<Arc<[u8]>> {
-    if body.len() < gzip::MIN_COMPRESS_BYTES {
-        return None;
-    }
-    let digest: [u8; 32] = Sha256::digest(body).into();
-    if let GzipLookup::Hit(hit) = GZIP_CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .lookup(&digest)
-    {
-        return hit;
-    }
-    let compressed = gzip::compress_if_smaller(body).map(Arc::<[u8]>::from);
-    GZIP_CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(digest, compressed)
-}
-
 /// `Cache-Control` of every API answer: the page asks again every time
 /// (with its tag), and no cache in between keeps one.
 const API_CACHE_CONTROL: &str = "no-cache";
@@ -945,9 +991,9 @@ pub(super) fn respond(
             let kind = Header::from_bytes("Content-Type", "application/json; charset=utf-8")
                 .expect("static header");
             let mut response = if gzip::accepts_gzip(accept_encoding.as_deref())
-                && let Some(compressed) = cached_gzip(answer.body.as_bytes())
+                && let Some(compressed) = answer.gzip()
             {
-                Response::from_data(compressed.as_ref())
+                Response::from_data(compressed)
                     .with_status_code(answer.status)
                     .with_header(kind)
                     .with_header(cache)
@@ -1124,14 +1170,22 @@ fn pick_fields(value: &mut Value, allowed: &[&str]) {
 
 /// Summary view of `/api/missions` for `/api/missions?summary=1`: keeps live
 /// mission/task status, counters, halt context, and light stage summaries
-/// needed by Home (`normalizeMissions` + `digestSince`), Fleet, and Sidebar
-/// while stripping full text excerpts, bulky stage details, and closed-mission
-/// `last_gate`/`activity` payloads to keep polling payloads small.
+/// needed by Home (`normalizeMissions` + `digestSince`, and the server's own
+/// `/api/home`), Fleet, and Sidebar while stripping full text excerpts, bulky
+/// stage details, closed-mission `last_gate`/`activity` payloads, residents'
+/// charters and retired objectives' reasons (only the whole board's
+/// Missions view shows them) to keep polling payloads small.
 pub(super) fn summary_board(board: &mut Value) {
+    for resident in items_mut(board, "residents") {
+        drop_field(resident, "charter");
+    }
     let Some(missions) = board.get_mut("missions").and_then(Value::as_array_mut) else {
         return;
     };
     for mission in missions {
+        for retired in items_mut(mission, "retired") {
+            drop_field(retired, "reason");
+        }
         let folded = closed(mission);
         let Some(tasks) = mission.get_mut("tasks").and_then(Value::as_array_mut) else {
             continue;
@@ -1168,34 +1222,69 @@ pub(super) fn summary_board(board: &mut Value) {
     }
 }
 
-/// Lines of an objective's prompt `/api/objectives` sends: more than the four its
-/// card shows. Pointed at, the page reads the whole prompt
-/// (`/api/objectives/<mission>/<id>`) for its title.
+/// Lines of an objective's prompt `/api/objectives` sends: as many as its
+/// card shows. Opened, the page reads the whole prompt
+/// (`/api/objectives/<mission>/<id>`).
 const PROMPT_LINES: usize = 10;
 
 /// Bytes of an objective's prompt `/api/objectives` sends.
-const PROMPT_BYTES: usize = 1024;
+const PROMPT_BYTES: usize = 240;
+
+/// Bytes of a retirement's or a gate verdict's reason `/api/objectives`
+/// sends (a list line; the task's own read has its verdicts whole).
+const REASON_BYTES: usize = 300;
+
+/// The array `field` of `value`, each of its items (none when absent).
+fn items_mut<'a>(value: &'a mut Value, field: &str) -> impl Iterator<Item = &'a mut Value> {
+    value
+        .get_mut(field)
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+}
+
+fn drop_field(value: &mut Value, field: &str) {
+    if let Some(object) = value.as_object_mut() {
+        object.remove(field);
+    }
+}
+
+/// `value`'s `reason` cut to its first [`REASON_BYTES`].
+fn cap_reason(value: &mut Value) {
+    if let Some(Value::String(reason)) = value.get_mut("reason")
+        && reason.len() > REASON_BYTES
+    {
+        let end = excerpt(reason, usize::MAX, REASON_BYTES).len();
+        reason.truncate(end);
+    }
+}
 
 /// `/api/objectives`'s missions as the page shows them: each objective's prompt
-/// cut to its first lines (whole at `/api/objectives/<mission>/<id>`),
-/// and each task's brief and review note as their lengths alone (no list
-/// of the page shows them; the task in full is `/api/tasks/<id>/gate`).
+/// cut to its first lines (whole at `/api/objectives/<mission>/<id>`), each
+/// task's brief and review note as their lengths alone (no list of the page
+/// shows them; the task in full is `/api/tasks/<id>/gate`), and every
+/// retirement's and gate verdict's reason cut to a list line's.
 pub(super) fn slim_rsi(missions: &mut [Value]) {
     for mission in missions {
-        if let Some(objectives) = mission.get_mut("objectives").and_then(Value::as_array_mut) {
-            for objective in objectives {
-                trim_texts(objective, &["prompt"], PROMPT_LINES, PROMPT_BYTES, true);
+        for retired in items_mut(mission, "retired") {
+            cap_reason(retired);
+        }
+        for objective in items_mut(mission, "objectives") {
+            trim_texts(objective, &["prompt"], PROMPT_LINES, PROMPT_BYTES, true);
+            if let Some(retired) = objective.get_mut("retired") {
+                cap_reason(retired);
             }
         }
-        if let Some(tasks) = mission.get_mut("tasks").and_then(Value::as_array_mut) {
-            for task in tasks {
-                trim_texts(
-                    task,
-                    &["brief", "review_note"],
-                    EXCERPT_LINES,
-                    EXCERPT_BYTES,
-                    false,
-                );
+        for task in items_mut(mission, "tasks") {
+            trim_texts(
+                task,
+                &["brief", "review_note"],
+                EXCERPT_LINES,
+                EXCERPT_BYTES,
+                false,
+            );
+            for gate in items_mut(task, "gates") {
+                cap_reason(gate);
             }
         }
     }
@@ -1209,10 +1298,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Answer, Answers, GZIP_CACHE_MAX_ENTRY_BYTES, GZIP_CACHE_MAX_TOTAL_BYTES, GzipCache,
-        PoisonError, SHARE_FOR, SWEEP_PAST, accepted_age, answer, cached_gzip, excerpt,
-        file_cache_control, key, not_modified, shared, slim_board, slim_rsi, summary_board,
-        trim_texts,
+        Answer, AnswerStamp, Answers, PoisonError, SHARE_FOR, SWEEP_PAST, ServeWatermark,
+        accepted_age, answer, excerpt, file_cache_control, key, not_modified, shared, slim_board,
+        slim_rsi, stamp, summary_board, trim_texts, valid_for,
     };
 
     #[test]
@@ -1512,11 +1600,7 @@ mod tests {
 
     fn computed(count: &AtomicUsize, body: &str) -> Answer {
         count.fetch_add(1, Ordering::SeqCst);
-        Answer {
-            status: 200,
-            body: body.to_string(),
-            etag: None,
-        }
+        Answer::new(200, body.to_string(), None)
     }
 
     #[test]
@@ -1542,6 +1626,156 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         let old = answers.get("k", Duration::from_millis(10), || computed(&count, "five"));
         assert_eq!(old.body, "five");
+    }
+
+    #[test]
+    fn a_kept_answer_whose_stamp_holds_is_sent_again_uncomputed() {
+        let answers = Answers::default();
+        let count = AtomicUsize::new(0);
+        let mark = std::sync::Mutex::new(AnswerStamp([1, 0, 0, 0]));
+        let reads = AtomicUsize::new(0);
+        let stamp = || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Some(*mark.lock().expect("mark"))
+        };
+        let tick = Duration::from_millis(1);
+        let valid = Duration::from_mins(1);
+        let get = |body: &'static str, accepted| {
+            answers
+                .get_validated("v", accepted, valid, stamp, || computed(&count, body))
+                .body
+                .clone()
+        };
+        assert_eq!(get("one", tick), "one");
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "read before computing");
+        // Past `accepted`, the same stamp: the kept answer, uncomputed.
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(get("two", tick), "one");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // Revalidated now: inside `accepted` again, no stamp read at all.
+        assert_eq!(get("two", SHARE_FOR), "one");
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        // A write moves the stamp: computed again.
+        *mark.lock().expect("mark") = AnswerStamp([2, 0, 0, 0]);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(get("three", tick), "three");
+        // `no-cache` always computes, and publishes with its own stamp.
+        assert_eq!(get("four", Duration::ZERO), "four");
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(get("five", tick), "four");
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        // Past `valid_for`, the same stamp no longer vouches for it.
+        let short = answers.get_validated("w", tick, tick, stamp, || computed(&count, "w1"));
+        std::thread::sleep(Duration::from_millis(5));
+        let again = answers.get_validated("w", tick, tick, stamp, || computed(&count, "w2"));
+        assert_eq!((short.body.as_str(), again.body.as_str()), ("w1", "w2"));
+        // An unreadable stamp keeps nothing past `accepted`.
+        let none = || None;
+        let _ = answers.get_validated("u", tick, valid, none, || computed(&count, "u1"));
+        std::thread::sleep(Duration::from_millis(5));
+        let unstamped = answers.get_validated("u", tick, valid, none, || computed(&count, "u2"));
+        assert_eq!(unstamped.body, "u2");
+    }
+
+    #[test]
+    fn the_stamp_is_read_before_the_computation_so_a_write_during_it_is_seen() {
+        let answers = Answers::default();
+        let count = AtomicUsize::new(0);
+        let mark = std::sync::Mutex::new(AnswerStamp([1, 0, 0, 0]));
+        let stamp = || Some(*mark.lock().expect("mark"));
+        let tick = Duration::from_millis(1);
+        let valid = Duration::from_mins(1);
+        let first = answers.get_validated("race", tick, valid, stamp, || {
+            // A write lands while the board is computed.
+            *mark.lock().expect("mark") = AnswerStamp([2, 0, 0, 0]);
+            computed(&count, "before")
+        });
+        assert_eq!(first.body, "before");
+        std::thread::sleep(Duration::from_millis(5));
+        let next = answers.get_validated("race", tick, valid, stamp, || computed(&count, "after"));
+        assert_eq!(
+            next.body, "after",
+            "the write moved the stamp past the kept one"
+        );
+    }
+
+    #[test]
+    fn forgetting_a_key_drops_its_answer_and_whatever_is_computing() {
+        let answers = Answers::default();
+        let count = AtomicUsize::new(0);
+        let stamp = || Some(AnswerStamp([1, 0, 0, 0]));
+        let valid = Duration::from_mins(1);
+        let _ = answers.get_validated("/api/home", SHARE_FOR, valid, stamp, || {
+            computed(&count, "old")
+        });
+        // A computation that began before the write lands after it: unkept.
+        let late = answers.get_validated("/api/home", Duration::ZERO, valid, stamp, || {
+            answers.forget("/api/home");
+            computed(&count, "late")
+        });
+        assert_eq!(late.body, "late");
+        let next = answers.get_validated("/api/home", SHARE_FOR, valid, stamp, || {
+            computed(&count, "new")
+        });
+        assert_eq!(next.body, "new");
+        answers.forget("absent");
+    }
+
+    #[test]
+    fn database_boards_ignore_node_beats_and_node_boards_follow_them_coarsely() {
+        let mark = ServeWatermark {
+            events_max_id: 9,
+            triage_max_ms: 2,
+            feature_maps_max_ms: 3,
+            attestations_max_ms: 4,
+            node_state_max_ms: 12_345,
+        };
+        let beat = ServeWatermark {
+            node_state_max_ms: 14_999,
+            ..mark
+        };
+        for path in [
+            "/api/missions",
+            "/api/features",
+            "/api/objectives",
+            "/api/attention",
+        ] {
+            assert_eq!(stamp(path, &mark, 0, 7), stamp(path, &beat, 0, 7), "{path}");
+            assert_eq!(valid_for(path), Duration::from_mins(5), "{path}");
+        }
+        assert_eq!(
+            stamp("/api/fleet", &mark, 0, 0),
+            stamp("/api/fleet", &beat, 0, 0)
+        );
+        let later = ServeWatermark {
+            node_state_max_ms: 15_000,
+            ..mark
+        };
+        assert_ne!(
+            stamp("/api/fleet", &mark, 0, 0),
+            stamp("/api/fleet", &later, 0, 0)
+        );
+        assert_eq!(
+            stamp("/api/home", &mark, 0, 0),
+            stamp("/api/home", &later, 0, 0)
+        );
+        assert_eq!(
+            stamp("/api/features", &mark, 0, 7),
+            AnswerStamp([9, 3, 4, 7])
+        );
+        assert_eq!(
+            stamp("/api/cost", &mark, 29_999, 0),
+            stamp("/api/cost", &mark, 0, 0)
+        );
+        assert_ne!(
+            stamp("/api/cost", &mark, 30_000, 0),
+            stamp("/api/cost", &mark, 0, 0)
+        );
+        assert_eq!(valid_for("/api/home"), Duration::from_secs(15));
+        // The live panes are never revalidated: their terminals write no row.
+        assert_eq!(valid_for("/api/sessions/s/pane"), Duration::ZERO);
+        assert_eq!(valid_for("/api/objectives/pane"), Duration::ZERO);
+        assert!(shared("/api/home"));
     }
 
     #[test]
@@ -1610,11 +1844,7 @@ mod tests {
                 answers.get(key, SHARE_FOR, || {
                     a_started_tx.send(()).expect("A signals it is computing");
                     resume_a_rx.recv().expect("the test resumes A");
-                    Answer {
-                        status: 200,
-                        body: "A".to_string(),
-                        etag: None,
-                    }
+                    Answer::new(200, "A".to_string(), None)
                 })
             }
         });
@@ -1623,10 +1853,8 @@ mod tests {
             .expect("the paused shared computation started");
 
         // The no-cache request computes fresh B and publishes it.
-        let b = answers.get(key, Duration::ZERO, || Answer {
-            status: 200,
-            body: "B".to_string(),
-            etag: None,
+        let b = answers.get(key, Duration::ZERO, || {
+            Answer::new(200, "B".to_string(), None)
         });
         assert_eq!(b.body, "B");
         // A shared request arriving after B's publication takes B, never
@@ -1678,10 +1906,8 @@ mod tests {
         let waiter = std::thread::spawn({
             let answers = Arc::clone(&answers);
             move || {
-                let answer = answers.get("panic-key", SHARE_FOR, || Answer {
-                    status: 200,
-                    body: "recovered".to_string(),
-                    etag: None,
+                let answer = answers.get("panic-key", SHARE_FOR, || {
+                    Answer::new(200, "recovered".to_string(), None)
                 });
                 let _ = done_tx.send(answer.body.clone());
             }
@@ -1727,11 +1953,7 @@ mod tests {
                 answers.get(key, SHARE_FOR, || {
                     a_started_tx.send(()).expect("A signals it is computing");
                     resume_a_rx.recv().expect("the test resumes A");
-                    Answer {
-                        status: 200,
-                        body: "A".to_string(),
-                        etag: None,
-                    }
+                    Answer::new(200, "A".to_string(), None)
                 })
             }
         });
@@ -1740,10 +1962,8 @@ mod tests {
             .expect("the paused shared computation started");
 
         // B: a no-cache read that publishes the newer generation immediately.
-        let b = answers.get(key, Duration::ZERO, || Answer {
-            status: 200,
-            body: "B".to_string(),
-            etag: None,
+        let b = answers.get(key, Duration::ZERO, || {
+            Answer::new(200, "B".to_string(), None)
         });
         assert_eq!(b.body, "B");
 
@@ -1761,11 +1981,7 @@ mod tests {
             move || {
                 let answer = answers.get(key, SHARE_FOR, || {
                     d_count.fetch_add(1, Ordering::SeqCst);
-                    Answer {
-                        status: 200,
-                        body: "D".to_string(),
-                        etag: None,
-                    }
+                    Answer::new(200, "D".to_string(), None)
                 });
                 let _ = c_done_tx.send(answer.body.clone());
             }
@@ -1821,11 +2037,7 @@ mod tests {
                 answers.get(key, SHARE_FOR, || {
                     a_started_tx.send(()).expect("A signals it is computing");
                     resume_a_rx.recv().expect("the test resumes A");
-                    Answer {
-                        status: 200,
-                        body: "A".to_string(),
-                        etag: None,
-                    }
+                    Answer::new(200, "A".to_string(), None)
                 })
             }
         });
@@ -1841,11 +2053,7 @@ mod tests {
             move || {
                 let answer = answers.get(key, SHARE_FOR, || {
                     c_count.fetch_add(1, Ordering::SeqCst);
-                    Answer {
-                        status: 200,
-                        body: "D".to_string(),
-                        etag: None,
-                    }
+                    Answer::new(200, "D".to_string(), None)
                 });
                 let _ = c_done_tx.send(answer.body.clone());
             }
@@ -1853,10 +2061,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
 
         // B publishes while still young.
-        let b = answers.get(key, Duration::ZERO, || Answer {
-            status: 200,
-            body: "B".to_string(),
-            etag: None,
+        let b = answers.get(key, Duration::ZERO, || {
+            Answer::new(200, "B".to_string(), None)
         });
         assert_eq!(b.body, "B");
 
@@ -1901,11 +2107,7 @@ mod tests {
                     resume_nc_rx
                         .recv()
                         .expect("the test resumes the no-cache load");
-                    Answer {
-                        status: 200,
-                        body: "nc-done".to_string(),
-                        etag: None,
-                    }
+                    Answer::new(200, "nc-done".to_string(), None)
                 })
             }
         });
@@ -1992,11 +2194,7 @@ mod tests {
             });
         }
         // 2. Shared leader A publishes generation 1 for K immediately.
-        let a = answers.get(key, SHARE_FOR, || Answer {
-            status: 200,
-            body: "A".to_string(),
-            etag: None,
-        });
+        let a = answers.get(key, SHARE_FOR, || Answer::new(200, "A".to_string(), None));
         assert_eq!(a.body, "A");
         assert_eq!(answers.lead_count(key), 1);
 
@@ -2037,10 +2235,8 @@ mod tests {
         assert_eq!(answers.pin_count(key), 1);
 
         // 5. The no-cache B read publishes into K's canonical (pinned) entry.
-        let b = answers.get(key, Duration::ZERO, || Answer {
-            status: 200,
-            body: "B".to_string(),
-            etag: None,
+        let b = answers.get(key, Duration::ZERO, || {
+            Answer::new(200, "B".to_string(), None)
         });
         assert_eq!(b.body, "B");
 
@@ -2133,10 +2329,8 @@ mod tests {
 
         // The entry remains reachable and its flight was cleared, so a later
         // shared read leads a fresh successful load and shares its answer.
-        let recovered = answers.get(key, SHARE_FOR, || Answer {
-            status: 200,
-            body: "recovered".to_string(),
-            etag: None,
+        let recovered = answers.get(key, SHARE_FOR, || {
+            Answer::new(200, "recovered".to_string(), None)
         });
         assert_eq!(recovered.body, "recovered");
         assert_eq!(answers.pin_count(key), 0);
@@ -2164,11 +2358,7 @@ mod tests {
                     .get("same-query", SHARE_FOR, || {
                         count.fetch_add(1, Ordering::SeqCst);
                         std::thread::sleep(Duration::from_millis(80));
-                        Answer {
-                            status: 200,
-                            body: "same".to_string(),
-                            etag: None,
-                        }
+                        Answer::new(200, "same".to_string(), None)
                     })
                     .body
                     .clone()
@@ -2265,16 +2455,25 @@ mod tests {
     #[test]
     fn the_rsi_page_gets_its_prompts_cut_and_its_tasks_texts_as_lengths() {
         let prompt = "p".repeat(5000);
-        let mut missions = vec![json!({"objectives": [{"id": 1, "prompt": prompt}],
-                                       "tasks": [{"id": 9, "brief": "b\n".repeat(20),
-                                                  "review_note": "ok"}]})];
+        let long = "r".repeat(1000);
+        let mut missions = vec![json!({
+            "objectives": [{"id": 1, "prompt": prompt,
+                            "retired": {"objective": 1, "reason": long}}],
+            "retired": [{"objective": 1, "reason": long}],
+            "tasks": [{"id": 9, "brief": "b\n".repeat(20), "review_note": "ok",
+                       "gates": [{"verdict": "rejected", "reason": long},
+                                 {"verdict": "accepted", "reason": "ok"}]}]})];
         slim_rsi(&mut missions);
+        let mission = &missions[0];
+        let len = |value: &serde_json::Value| value.as_str().map(str::len);
+        assert_eq!(len(&mission["objectives"][0]["prompt"]), Some(240));
         assert_eq!(
-            missions[0]["objectives"][0]["prompt"]
-                .as_str()
-                .map(str::len),
-            Some(1024)
+            len(&mission["objectives"][0]["retired"]["reason"]),
+            Some(300)
         );
+        assert_eq!(len(&mission["retired"][0]["reason"]), Some(300));
+        assert_eq!(len(&mission["tasks"][0]["gates"][0]["reason"]), Some(300));
+        assert_eq!(mission["tasks"][0]["gates"][1]["reason"], "ok");
         assert_eq!(missions[0]["objectives"][0]["prompt_bytes"], 5000);
         assert_eq!(missions[0]["tasks"][0]["brief"], json!(null));
         assert_eq!(missions[0]["tasks"][0]["brief_bytes"], 40);
@@ -2373,40 +2572,17 @@ mod tests {
     }
 
     #[test]
-    fn gzip_cache_enforces_entry_and_total_byte_budgets_with_fifo_eviction() {
-        assert_eq!(GZIP_CACHE_MAX_ENTRY_BYTES, 512 * 1024);
-        assert_eq!(GZIP_CACHE_MAX_TOTAL_BYTES, 4 * 1024 * 1024);
-
-        let mut cache = GzipCache::new(4, 16, 24);
-        let d1 = [1u8; 32];
-        let d2 = [2u8; 32];
-        let d3 = [3u8; 32];
-        let d_huge = [4u8; 32];
-
-        cache.insert(d1, Some(std::sync::Arc::from(vec![b'a'; 10])));
-        cache.insert(d2, Some(std::sync::Arc::from(vec![b'b'; 10])));
-        assert_eq!(cache.total_bytes, 20);
-        assert!(cache.get(&d1).is_some());
-
-        // Oversized single entry returns payload without entering cache or evicting existing entries.
-        let bypassed = cache.insert(d_huge, Some(std::sync::Arc::from(vec![b'x'; 17])));
-        assert_eq!(bypassed.as_ref().map(|b| b.len()), Some(17));
-        assert!(!cache.contains(&d_huge));
-        assert_eq!(cache.total_bytes, 20);
-
-        // Inserting d3 (10 bytes) pushes total_bytes to 30 > 24, so d1 is FIFO-evicted.
-        cache.insert(d3, Some(std::sync::Arc::from(vec![b'c'; 10])));
-        assert!(!cache.contains(&d1));
-        assert!(cache.contains(&d2));
-        assert!(cache.contains(&d3));
-        assert!(cache.get(&d3).is_some());
-        assert_eq!(cache.total_bytes, 20);
-
-        // Repeated >512B compressible payload gets compressed via global cached_gzip.
-        let large = "hello-spawn-gzip-".repeat(60);
-        let first = cached_gzip(large.as_bytes()).expect("compressed");
-        let second = cached_gzip(large.as_bytes()).expect("cached");
-        assert_eq!(first.as_ref(), second.as_ref());
+    fn an_answers_gzip_is_made_once_and_kept_with_it() {
+        let large = Answer::new(200, "hello-spawn-gzip-".repeat(60), None);
+        let first = large.gzip().expect("compressed").as_ptr();
+        assert_eq!(large.gzip().expect("kept").as_ptr(), first);
+        // A copy carries the kept bytes and still equals an uncompressed twin.
+        assert_eq!(large.clone().gzip().expect("kept").as_ptr(), first);
+        assert_eq!(
+            large,
+            Answer::new(200, "hello-spawn-gzip-".repeat(60), None)
+        );
+        assert!(Answer::new(200, "short".to_string(), None).gzip().is_none());
     }
 
     #[test]
@@ -2462,7 +2638,17 @@ mod tests {
             ]
         });
 
+        board["residents"] = json!([{"name": "r", "state": "approved", "charter": "long"}]);
+        board["missions"][0]["retired"] = json!([{"objective": 3, "by": "o", "reason": "why"}]);
         summary_board(&mut board);
+        assert_eq!(
+            board["residents"],
+            json!([{"name": "r", "state": "approved"}])
+        );
+        assert_eq!(
+            board["missions"][0]["retired"],
+            json!([{"objective": 3, "by": "o"}])
+        );
         let open_task = &board["missions"][0]["tasks"][0];
         assert_eq!(open_task["brief"], json!(null));
         assert_eq!(open_task["brief_bytes"], 15);

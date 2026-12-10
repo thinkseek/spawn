@@ -3990,7 +3990,9 @@
         "crates/spawn-cli/src/serve/attention_triage.rs",
         "crates/spawn-postgres/src/attention_triage.rs",
         "crates/spawn-postgres/tests/attention_triage.rs",
-        "crates/spawn-cli/src/serve/host_pressure.rs"
+        "crates/spawn-cli/src/serve/host_pressure.rs",
+        "crates/spawn-postgres/src/watermark.rs",
+        "crates/spawn-postgres/tests/serve_watermark.rs"
       ],
       "relations": [
         {

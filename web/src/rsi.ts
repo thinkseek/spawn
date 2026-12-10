@@ -4,7 +4,7 @@
 // a session's pane (fleet.ts). Every field is normalized, so a server that
 // omits one renders an empty value instead of crashing the page.
 
-import { readApi } from "./api";
+import { peekApi, readApi } from "./api";
 import { isCut } from "./validated";
 import type { Labels } from "./label.ts";
 import { labels } from "./label.ts";
@@ -406,6 +406,11 @@ export async function fetchDashboard(
   signal: AbortSignal,
 ): Promise<RsiDashboard> {
   return readApi("/api/objectives", signal, normalizeDashboard);
+}
+
+/** The objectives this page read last, at once (null before the first read). */
+export function peekDashboard(): RsiDashboard | null {
+  return peekApi("/api/objectives", normalizeDashboard);
 }
 
 /** An objective's prompt as a pointer's title shows it until the whole

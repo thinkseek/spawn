@@ -6,7 +6,7 @@
 // so all 21 polls share this one kernel, bridge and lifecycle.
 //
 // The store's reader is api.ts's one `Validated` instance (`reads`), so the
-// adopted resources keep the exact ETag / 304 / sessionStorage snapshot
+// adopted resources keep the exact ETag / 304 / localStorage snapshot
 // persistence and auth-epoch clearing the old `readApi` polls used. The
 // store is bridged once to the global `live` SSE singleton: non-status
 // signals invalidate the tagged resources through `topicsOf`, and status
@@ -65,7 +65,7 @@ export const appStore = new ResourceStore<LiveSignal, LiveTopic>({
 });
 
 // Home's one read model for the Overview and the sidebar badge. The
-// sessionStorage seed (`peekHome`) paints the last answer at once; the
+// localStorage seed (`peekHome`) paints the last answer at once; the
 // store's first retained read revalidates with the ETag. Cadence is
 // refined per view by `useHomePoll` (5s on Overview, 15s elsewhere); the
 // defaults here are the fast tab values with the same 4x live stretch

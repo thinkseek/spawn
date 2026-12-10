@@ -152,16 +152,33 @@ pub(crate) fn build_cache_roots_for(
     roots
 }
 
-/// The script `SPAWN_STORAGE_EXTENTS` names, else the one beside the binary.
+/// The script `SPAWN_STORAGE_EXTENTS` names, else the one beside the binary
+/// ([`script_beside`]).
 pub(crate) fn script_path() -> PathBuf {
     crate::env_value("SPAWN_STORAGE_EXTENTS")
         .filter(|path| !path.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|binary| binary.parent().map(|dir| dir.join(SCRIPT)))
-        })
+        .map_or_else(
+            || {
+                let exe = std::env::current_exe().ok();
+                let argv0 = std::env::args_os().next().map(PathBuf::from);
+                script_beside(exe.as_deref(), argv0.as_deref())
+            },
+            PathBuf::from,
+        )
+}
+
+/// The script beside the resolved binary `exe` when there, else beside the
+/// path it was started by (`argv0`: `$live/bin/spawn`, a symlink into a
+/// release that `self-upgrade.sh` installs the script beside), else the
+/// resolved binary's sibling path (or the bare name).
+fn script_beside(exe: Option<&Path>, argv0: Option<&Path>) -> PathBuf {
+    let beside = |binary: &Path| binary.parent().map(|dir| dir.join(SCRIPT));
+    let fallback = exe.and_then(beside);
+    fallback
+        .clone()
+        .filter(|path| path.is_file())
+        .or_else(|| argv0.and_then(beside).filter(|path| path.is_file()))
+        .or(fallback)
         .unwrap_or_else(|| PathBuf::from(SCRIPT))
 }
 

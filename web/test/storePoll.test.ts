@@ -416,6 +416,36 @@ test("useStorePoll initial thunk paints the seed on first render, runs once, and
   }
 });
 
+test("useStorePoll with enabled:false paints its seed and never reads until enabled", async () => {
+  const key = uniqueKey("disabled");
+  const loader = scriptedLoader<{ v: string }>();
+  const state: ProbeState<{ v: string }> = { renders: 0, last: null };
+  const config: ProbeConfig<{ v: string }> = {
+    key,
+    load: loader.load,
+    options: { initial: () => ({ v: "seed" }), enabled: false },
+  };
+  const Probe = createProbe(config, state);
+  const mounted = await mountProbe(Probe);
+  try {
+    await miniSettle();
+    assert.equal(loader.calls.length, 0, "a disabled poll sends no read");
+    assert.equal(appStore.has(pollStoreKey(key)), false, "and registers no entry (no timer)");
+    assert.deepEqual(state.last?.data, { v: "seed" }, "it paints its seed");
+
+    // Enabled (the view it serves is shown), it registers and reads.
+    config.options = { initial: () => ({ v: "seed" }), enabled: true };
+    mounted.root.render(React.createElement(Probe));
+    await miniSettle();
+    assert.equal(loader.calls.length, 1, "enabled, it reads once");
+    loader.resolveNext({ v: "server" });
+    await miniSettle();
+    assert.deepEqual(state.last?.data, { v: "server" });
+  } finally {
+    await unmountProbe(mounted);
+  }
+});
+
 test("useStorePoll unchecked projection stays referentially stable across a confirmed-unchanged revision", async () => {
   const key = uniqueKey("stable");
   const sameValue = { n: 1 };

@@ -48,8 +48,8 @@ import {
   loadSnapshots,
   removeSnapshot,
   saveSnapshot,
+  snapshotStorage,
   tokenScope,
-  type SnapshotStorageLike,
 } from "./snapshotCache.ts";
 import { SHARED_FOR, Validated } from "./validated.ts";
 import { readTail } from "./sessionWindow.ts";
@@ -624,7 +624,7 @@ export async function probeAuth(signal?: AbortSignal): Promise<AuthProbeResult> 
       }
       reads.seed("/api/overview", etag, payload, 1_500);
       if (etag) {
-        saveSnapshot(browserSessionStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
+        saveSnapshot(snapshotStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
       }
     },
   );
@@ -680,7 +680,7 @@ export async function verifyAndApplyToken(
         if (!isAppliedStillCurrent()) return;
         reads.seed("/api/overview", etag, payload, 1_500);
         if (etag) {
-          saveSnapshot(browserSessionStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
+          saveSnapshot(snapshotStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
         }
       },
     );
@@ -798,32 +798,24 @@ export function apiHeaders(): Record<string, string> {
   return headers;
 }
 
-function browserSessionStorage(): SnapshotStorageLike | null {
-  try {
-    return typeof window !== "undefined" ? window.sessionStorage : null;
-  } catch {
-    return null;
-  }
-}
-
 /** The page's last answer at each URL, with its tag (validated.ts), backed by
  * safe same-session storage for allowlisted dashboard boards. Exported so the
  * shared ResourceStore singleton (appStore.ts, #472) reads through the same
  * ETag/persistence instance as every `readApi` poll. */
 export const reads = new Validated(sameOriginFetch, {
   onPersist: (url, etag, raw) => {
-    saveSnapshot(browserSessionStorage(), tokenScope(serveToken), url, etag, raw);
+    saveSnapshot(snapshotStorage(), tokenScope(serveToken), url, etag, raw);
   },
   onEvict: (url) => {
-    removeSnapshot(browserSessionStorage(), tokenScope(serveToken), url);
+    removeSnapshot(snapshotStorage(), tokenScope(serveToken), url);
   },
   onClear: () => {
-    clearSnapshots(browserSessionStorage());
+    clearSnapshots(snapshotStorage());
   },
 });
 
 {
-  const storage = browserSessionStorage();
+  const storage = snapshotStorage();
   if (storage) {
     for (const entry of loadSnapshots(storage, tokenScope(serveToken))) {
       reads.seed(entry.url, entry.etag, entry.raw);

@@ -202,11 +202,11 @@ fn truth_payload_etag_cache_hit_and_invalidation_on_registry_and_head() {
 #[test]
 fn truth_cache_evicts_oldest_entries_beyond_bound() {
     let mut cache = TruthCache::new(2);
-    let ans = std::sync::Arc::new(answers::Answer {
-        status: 200,
-        body: "{}".to_string(),
-        etag: Some("W/\"1\"".to_string()),
-    });
+    let ans = std::sync::Arc::new(answers::Answer::new(
+        200,
+        "{}".to_string(),
+        Some("W/\"1\"".to_string()),
+    ));
     for idx in 0..4 {
         let key = super::TruthCacheKey {
             canonical_root: PathBuf::from(format!("/repo-{idx}")),
