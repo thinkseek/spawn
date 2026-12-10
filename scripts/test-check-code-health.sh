@@ -94,4 +94,8 @@ chk "$D" 1 watch-baseline-stale
 python3 -I "$CHK" --root "$D" --ratchet-down --enforce >/dev/null 2>&1 || fail "--ratchet-down did not clear stale baseline"
 grep -q '"crates/demo/src/big.rs":1800' "$D/scripts/code-health-watch.json" || fail "baseline not lowered"
 chk "$D" 0
+# 9. A non-git `git archive` export (symlinked web/node_modules) is walked, not ls-files'd
+D="$WORK/exported"; mkdir -p "$D" && git -C "$FX" archive "$(git -C "$FX" write-tree)" | tar -x -C "$D"
+mkdir -p "$D/web" && ln -s "$WORK" "$D/web/node_modules" && chk "$D" 0
+printf '#!/bin/sh\nset -eu\neval true\n' > "$D/scripts/bad.sh" && chk "$D" 1 shell-eval
 echo "test-check-code-health: $pass assertions passed"
