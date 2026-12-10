@@ -342,6 +342,12 @@
       "title_zh": "项目总览与跨模块架构文档",
       "summary_zh": "维护仓库中英文总览及控制流、存储、安全、升级与视图层等核心架构规范文档；本卡只收文档文件，文档检查 CI 工作流归 cap-workspace-toolchain，check-docs 脚本与其夹具套件归 cap-deploy-and-systemd。",
       "source": "seed"
+    },
+    "f722ecf6472744d1": {
+      "id": "cap-code-health-gates",
+      "title_zh": "代码健康、防膨胀棘轮与 Seed 语义巡检",
+      "summary_zh": "确定性的 CI 与 RSI 门禁棘轮（文件行数上限、Rust allow/expect 上限、Web 死导出/孤儿文件图），以及定时 Seed 语义防膨胀巡检与 Owner 告警生命周期。",
+      "source": "seed"
     }
   }
 }

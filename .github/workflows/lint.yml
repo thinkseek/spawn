@@ -135,14 +135,8 @@ jobs:
       - name: Run docs checker fixture suite
         run: bash scripts/test-check-docs.sh
 
-      - name: Code-health watch and script risk enforce (#380/#386)
-        run: python3 -I scripts/check-code-health.py --enforce
-
-      - name: Run code-health checker fixture suite (#380/#386)
-        run: bash scripts/test-check-code-health.sh
-
-      - name: Run Seed bloat-audit fixture suite
-        run: bash scripts/test-bloat-audit-seed.sh
+      - name: Code-health, bloat ratchets and Seed audit checks
+        run: sh rsi/scenarios/check-code-health.sh
 
       - name: ShellCheck error-level sweep over scripts/ and deploy/
         run: |

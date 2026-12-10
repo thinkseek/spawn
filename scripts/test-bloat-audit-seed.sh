@@ -83,4 +83,38 @@ printf 'wrong-%s\n' "$SECRET" > "$WORK/token2"
 SPAWN_SEED_TOKEN_FILE="$WORK/token2" live 2 --json
 grep -q "HTTP 401" "$WORK/err" || fail "401 not reported"
 pass=$((pass + 1))
+# 5. the nightly patrol (bloat-audit-patrol.sh): atomic fact file and the owner alert lifecycle
+#    through the fake store; no database is ever reached and the token never surfaces.
+unset SPAWN_DATABASE_URL
+PAT="$ROOT/scripts/bloat-audit-patrol.sh" FACT="$WORK/facts/demo.json"
+patrol() {
+  BA_REPO_ROOT="$FX" BA_FACTS_DIR="$WORK/facts" BA_SUBJECT=demo "$@" bash "$PAT" >"$WORK/pout" 2>&1 && RC=0 || RC=$?
+  [ "$RC" = 0 ] || fail "patrol rc=$RC: $(cat "$WORK/pout")"
+  if grep -qF "$SECRET" "$WORK/pout" "$FACT" "$WORK/alerts" 2>/dev/null; then fail "dummy token leaked by the patrol"; fi
+  [ ! -e "$FACT.tmp" ] || fail "fact left half-written"
+  pass=$((pass + 1))
+}
+fact_is() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); w=json.loads(sys.argv[2]); assert all(d.get(k)==v for k,v in w.items()), d' "$FACT" "$1" || fail "fact: want $1"; }
+count() { grep -c "\"$1\"" "$WORK/alerts" || true; }
+SHA=$(git -C "$FX" rev-parse --short HEAD)
+printf 'bloat_found\n' > "$WORK/verdict"
+patrol env BA_FAKE_ALERTS="$WORK/alerts"
+fact_is "{\"v\":1,\"subject\":\"demo\",\"sha\":\"$SHA\",\"state\":\"red\",\"verdict\":\"bloat_found\",\"high_count\":1,\"finding_count\":1}"
+[ "$(count alert.fired)" = 1 ] && grep -qF "\"kind\": \"code_bloat\", \"subject\": \"demo\", \"text\"" "$WORK/alerts" &&
+  grep -qF "\"key\": \"code_bloat:demo:$SHA\"" "$WORK/alerts" && grep -qF unused_helper "$WORK/alerts" || fail "red fires one alert: $(cat "$WORK/alerts")"
+patrol env BA_FAKE_ALERTS="$WORK/alerts"
+[ "$(count alert.fired)" = 1 ] && grep -q "nothing raised" "$WORK/pout" || fail "open alert duplicated"
+printf 'pass\n' > "$WORK/verdict"
+patrol env BA_FAKE_ALERTS="$WORK/alerts"
+fact_is '{"state":"green","verdict":"pass","high_count":0}'
+[ "$(count alert.cleared)" = 1 ] && grep -qF "\"key\": \"code_bloat:demo:$SHA\"" <(grep alert.cleared "$WORK/alerts") || fail "green clears the alert"
+patrol env BA_FAKE_ALERTS="$WORK/alerts"
+[ "$(count alert.cleared)" = 1 ] || fail "green re-cleared a closed alert"
+patrol env SPAWN_SEED_TOKEN_FILE="$WORK/no-token" BA_FAKE_ALERTS="$WORK/alerts"
+fact_is '{"state":"skipped","reason":"seed_token_missing","subject":"demo"}'
+[ "$(count alert.fired)" = 1 ] && [ "$(count alert.cleared)" = 1 ] || fail "skip touched the alerts"
+printf 'bloat_found\n' > "$WORK/verdict"
+patrol env -u BA_FAKE_ALERTS
+fact_is '{"state":"red"}'
+grep -q "no SPAWN_DATABASE_URL" "$WORK/pout" && [ "$(count alert.fired)" = 1 ] || fail "DB-blind host raised an alert"
 echo "test-bloat-audit-seed: $pass assertions passed"
