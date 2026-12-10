@@ -2556,10 +2556,14 @@ impl PostgresStore {
     /// Auto-bounce an unattended `delivered` remote task whose report was
     /// refused for good (`spawn_task_remote_report_refused`) back to `revise`
     /// when `revisions < max_revisions`, returning the closed outcome. With
-    /// `quality` false (refused for its handoff draft alone, the work having
-    /// kept its contract) the bounce counts a revision but no quality
-    /// rejection, and the task's facts say `draft_only` while it stays at
-    /// that revision ([`Self::task_remote_facts`]).
+    /// `quality` false the bounce counts a revision but no quality
+    /// rejection, and `refusal_kind` says why no work was judged:
+    /// `"draft_only"` (refused for its handoff draft alone, the work having
+    /// kept its contract) makes the task's facts say `draft_only` while it
+    /// stays at that revision, so its re-dispatch asks for the handoff
+    /// alone; `"classifier_trip"` (a safety classifier stopped the run
+    /// before it committed) keeps that false, so it is re-dispatched with
+    /// the whole brief ([`Self::task_remote_facts`]).
     pub fn task_remote_report_refused(
         &self,
         task: i64,
@@ -2567,11 +2571,19 @@ impl PostgresStore {
         reason: &str,
         max_revisions: i32,
         quality: bool,
+        refusal_kind: &str,
     ) -> Result<RemoteReportRefusedOutcome, StoreError> {
         let masked = crate::missions::masked(reason);
         decode(self.query_json(
-            "select spawn_task_remote_report_refused($1, $2, $3, $4, $5)",
-            &[&task, &job_id, &masked, &max_revisions, &quality],
+            "select spawn_task_remote_report_refused($1, $2, $3, $4, $5, $6)",
+            &[
+                &task,
+                &job_id,
+                &masked,
+                &max_revisions,
+                &quality,
+                &refusal_kind,
+            ],
         )?)
     }
 
@@ -2726,8 +2738,11 @@ impl PostgresStore {
     /// contract, whose handoff the collection seals from the returned
     /// commit; `draft_only` whether it is `revise` because the
     /// `task.reviewed` that made its current revision refused its handoff
-    /// draft alone, `quality: false`: every send-back moves `revisions`, so
-    /// any later one leaves it false), or `None` when there is no such task.
+    /// draft alone, `quality: false` and `refusal_kind: "draft_only"` (a
+    /// safety classifier's stop is `quality: false` too but
+    /// `refusal_kind: "classifier_trip"`, an empty exit with no work to
+    /// rewrite; every send-back moves `revisions`, so any later one leaves
+    /// it false), or `None` when there is no such task.
     pub fn task_remote_facts(&self, task: i64) -> Result<Option<Value>, StoreError> {
         Ok(self
             .query_one(
@@ -2747,6 +2762,8 @@ impl PostgresStore {
                                    and e.kind #>> '{detail,record,type}' = 'task.reviewed'
                                    and e.kind #>> '{detail,record,id}' = k.id::text
                                    and e.kind #>> '{detail,record,quality}' = 'false'
+                                   and coalesce(e.kind #>> '{detail,record,refusal_kind}',
+                                                'draft_only') = 'draft_only'
                                    and e.kind #>> '{detail,record,revision}'
                                        = (k.revisions - 1)::text)
                             else false end)

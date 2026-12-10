@@ -2625,8 +2625,10 @@ alter table mission_tasks add column if not exists stolen_at_ms bigint;
 -- preset calibration counts the task for. `quality_rejections`: how many
 -- times the task was sent back for its quality, a review's `revise` or a
 -- gate's `rejected` (never a gate's `conflict` or `incompatible`, nor a
--- remote handoff refused for its draft alone, `quality: false`, which
--- `revisions` also counts); a re-issue or reassign carries it. Rework
+-- remote send-back that judged no work, `quality: false`: a handoff
+-- refused for its draft alone, or a safety classifier's stop on an empty
+-- exit, both of which `revisions` counts); a re-issue or reassign carries
+-- it. Rework
 -- steps up and calibration scores first pass on it. Added here only, after
 -- every other column, so a migrated table keeps a fresh one's column order.
 alter table mission_tasks add column if not exists difficulty smallint not null default 2
@@ -4972,7 +4974,8 @@ begin
         v_accepted := (p_record ->> 'accepted')::boolean;
         -- A review names the revision of the report it judged; one on another
         -- revision moves nothing (a record from before it named none applies).
-        -- `quality: false` (a remote handoff refused for its draft alone)
+        -- `quality: false` (a remote handoff refused for its draft alone, or
+        -- a run a safety classifier stopped before it committed anything)
         -- sends back without judging the work: no quality rejection.
         update mission_tasks
            set state = case when v_accepted then 'accepted' else 'revise' end,
@@ -6762,18 +6765,27 @@ end $$;
 -- refused for good (`22023` or `42501`): moves `delivered -> revise` via a
 -- standard `task.reviewed` record (`accepted: false`) so `remote_redispatch`
 -- retries with the refusal note, without firing `remote_agent_unreported`.
--- With `p_quality` false (refused for its handoff draft alone, the returned
--- work having kept its contract) the record says `quality: false`, and the
--- fold counts the revision but no quality rejection.
+-- With `p_quality` false the record says `quality: false`, and the fold
+-- counts the revision but no quality rejection: the work is not judged.
+-- `p_refusal_kind` says why it was sent back without judgement, and only
+-- `'draft_only'` (refused for its handoff draft alone, the returned work
+-- having kept its contract) makes the task's facts say `draft_only`, whose
+-- re-dispatch asks for the handoff alone on the returned commit; a
+-- `'classifier_trip'` (a safety classifier stopped the run before it
+-- committed anything, so the return is its base) keeps that false and is
+-- re-dispatched with the whole brief, never "your work is already
+-- committed" on an unchanged commit.
 -- Terminal/non-current tasks, attended jobs, cap-exhausted tasks, and
 -- closed missions return a closed outcome without mutating state.
 drop function if exists spawn_task_remote_report_refused(bigint, text, text, integer);
+drop function if exists spawn_task_remote_report_refused(bigint, text, text, integer, boolean);
 create or replace function spawn_task_remote_report_refused(
     p_task bigint,
     p_job text,
     p_reason text,
     p_max_revisions integer,
-    p_quality boolean default true
+    p_quality boolean default true,
+    p_refusal_kind text default 'draft_only'
 ) returns jsonb language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
@@ -6786,6 +6798,10 @@ begin
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record remote report refusals', session_user using errcode = '42501';
+    end if;
+    if p_refusal_kind not in ('draft_only', 'classifier_trip') then
+        raise exception 'refusal kind % is not draft_only or classifier_trip', p_refusal_kind
+            using errcode = '22023';
     end if;
     select * into v_task from mission_tasks where id = p_task;
     if v_task.id is null then
@@ -6820,7 +6836,8 @@ begin
         'revision', v_task.revisions,
         'by', 'remote-report-refused',
         'remote_job', p_job
-    ) || case when p_quality is false then jsonb_build_object('quality', false)
+    ) || case when p_quality is false
+              then jsonb_build_object('quality', false, 'refusal_kind', p_refusal_kind)
               else '{}'::jsonb end);
     return jsonb_build_object('outcome', 'bounced', 'revisions', v_task.revisions + 1);
 end $$;
@@ -17058,7 +17075,7 @@ begin
         'spawn_session_local_submit(text, text, text, text, jsonb)',
         'spawn_remote_job_dead_unalerted(text, text, text, bigint)',
         'spawn_task_reported_remote(bigint, text, text, text, jsonb, text)',
-        'spawn_task_remote_report_refused(bigint, text, text, integer, boolean)',
+        'spawn_task_remote_report_refused(bigint, text, text, integer, boolean, text)',
         'spawn_task_report_lock(bigint)',
         'spawn_task_remote_return_current(bigint, text, bigint)',
         'spawn_task_remote_return_reserve(bigint, text, bigint, text, text, text, bigint)',

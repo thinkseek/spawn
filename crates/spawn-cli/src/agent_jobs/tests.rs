@@ -4974,7 +4974,7 @@ fn a_publication_whose_push_landed_before_a_crash_is_recorded_on_the_next_pass()
             root: &root,
             mirror: &empty,
         };
-        publish(at, &world.source, &completed, &facts, &returned, None)
+        publish(at, &world.source, &completed, &facts, &returned, None, None)
     };
     let waiting = publish_now();
     assert!(
@@ -5033,7 +5033,10 @@ fn a_task_cancelled_or_reassigned_before_its_publication_publishes_nothing() {
             &completed,
             &facts,
             &source,
-            &returned,
+            Returned {
+                work: &returned,
+                empty_exit: None,
+            },
             Some(staged.path()),
         );
         assert!(matches!(published, Ok(None)), "{case}: {published:?}");
@@ -6076,6 +6079,7 @@ fn refused_report_attended_cap_and_terminal_paths_and_reconcile() {
             "late",
             MAX_AUTO_REMOTE_REVISIONS,
             true,
+            "draft_only",
         )
         .expect("outcome");
     assert_eq!(

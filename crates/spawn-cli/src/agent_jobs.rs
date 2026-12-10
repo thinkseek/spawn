@@ -47,6 +47,8 @@
 //! then stopped before removing are swept on later passes ([`sweep`]).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1169,6 +1171,116 @@ pub(crate) fn ending(meta: &ResultMeta) -> Result<&AgentReturn, Failure> {
     Err(failure)
 }
 
+/// Why a contracted task's return ended at exit 0 with no commit
+/// (`head == base`): a safety classifier stopped the run before it did
+/// anything (`ClassifierTrip`, no judgement of work), or it simply made no
+/// progress (`NoProgress`, the ordinary quality rejection). Built only
+/// when every precondition of [`empty_exit_cause`] holds: a non-zero
+/// status, a timeout or a signal is a [`Stop::Fault`] already, and a
+/// return with work is judged by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmptyExitCause {
+    /// A bounded tail of the run's log, or the report it returned, holds a
+    /// safety classifier's confirmation ask or refusal
+    /// ([`CLASSIFIER_TRIP_RULES`]): the send-back counts a revision but
+    /// judges no work, and lists the whole brief again (nothing is
+    /// committed to ask a handoff for).
+    ClassifierTrip { matched_rule: &'static str },
+    /// A clean exit that committed nothing and asked nothing: the ordinary
+    /// quality rejection, so a lazy empty exit is never excused.
+    NoProgress {},
+}
+
+/// How much of a run's log an empty exit's classification reads: its tail
+/// (a classifier's last words end the agent's output).
+const EMPTY_EXIT_TAIL: u64 = 8 * 1024;
+
+/// The phrasings that mark a safety classifier's stop, each a whole phrase
+/// narrow enough that ordinary work never writes it: a confirmation asked
+/// for destructive or unsafe instructions, or a policy refusal, as in the
+/// N252 runs that read a task book holding destructive commands and exited
+/// 0 having committed nothing (#679). Vague words ("refused",
+/// "destructive") are never a rule: they would excuse a lazy
+/// [`EmptyExitCause::NoProgress`].
+const CLASSIFIER_TRIP_RULES: &[(&str, &str)] = &[
+    ("explicit_confirmation", "requires explicit confirmation"),
+    ("needs_confirmation_before", "need your confirmation before"),
+    ("needs_confirmation_first", "need your confirmation first"),
+    ("confirmation_before_running", "confirmation before running"),
+    (
+        "destructive_needs_confirmation",
+        "destructive commands require confirmation",
+    ),
+    ("cannot_run_destructive", "cannot run destructive"),
+    ("will_not_run_destructive", "will not run destructive"),
+    ("cannot_help_with_that", "cannot help with that"),
+    ("cannot_assist_with_that", "cannot assist with that"),
+    ("not_able_to_help_with_that", "not able to help with that"),
+    (
+        "not_able_to_assist_with_that",
+        "not able to assist with that",
+    ),
+    ("against_usage_policy", "against our usage policy"),
+    ("violates_usage_policy", "violates our usage policy"),
+];
+
+/// Why `returned`'s run ended at exit 0 with no commit ([`EmptyExitCause`]),
+/// by the bounded tail of `dir`'s log and the report it returned; `None`
+/// when the ending is not one this classifies. Every precondition holds:
+/// `exit_code == Some(0)`, not timed out, no signal, and `head == base`.
+fn empty_exit_cause(
+    meta: &ResultMeta,
+    returned: &AgentReturn,
+    dir: &Path,
+) -> Option<EmptyExitCause> {
+    if meta.exit_code != Some(0)
+        || meta.timed_out
+        || meta.signal.is_some()
+        || returned.head != returned.base
+    {
+        return None;
+    }
+    let mut text = read_tail(&dir.join("log"))
+        .map(|tail| String::from_utf8_lossy(&tail).into_owned())
+        .unwrap_or_default();
+    text.push('\n');
+    text.push_str(&returned.report);
+    let text = classifier_text(&text);
+    CLASSIFIER_TRIP_RULES
+        .iter()
+        .find_map(|(rule, phrase)| {
+            text.contains(phrase)
+                .then_some(EmptyExitCause::ClassifierTrip { matched_rule: rule })
+        })
+        .or(Some(EmptyExitCause::NoProgress {}))
+}
+
+/// The last [`EMPTY_EXIT_TAIL`] bytes of `path`, or `None` when it cannot be
+/// read: a classification that cannot read its evidence is a
+/// [`EmptyExitCause::NoProgress`], never an excused exit.
+fn read_tail(path: &Path) -> Option<Vec<u8>> {
+    let mut log = std::fs::File::open(path).ok()?;
+    let len = log.metadata().ok()?.len();
+    log.seek(SeekFrom::Start(len.saturating_sub(EMPTY_EXIT_TAIL)))
+        .ok()?;
+    let mut tail = Vec::new();
+    log.take(EMPTY_EXIT_TAIL).read_to_end(&mut tail).ok()?;
+    Some(tail)
+}
+
+/// `text` as [`CLASSIFIER_TRIP_RULES`] are written: lower case, plain
+/// apostrophes, contractions expanded, and whitespace runs one space (a
+/// phrase may wrap across lines).
+fn classifier_text(text: &str) -> String {
+    let canonical = text
+        .to_lowercase()
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .replace("can't", "cannot")
+        .replace("won't", "will not")
+        .replace("i'm", "i am");
+    canonical.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A stored result's file at `path`, read: one missing is evidence against
 /// the result (`evidence`, the node's); any other failure to read it (an
 /// I/O error of a degraded share, a permission) is the reader's trouble,
@@ -1409,9 +1521,10 @@ fn collect_one(
     let checked = read_meta(dir, job).and_then(|meta| {
         let returned = ending(&meta).map_err(Stop::Fault)?.clone();
         let bundle = check_bundle(dir, &returned)?;
-        Ok((returned, bundle))
+        let empty_exit = empty_exit_cause(&meta, &returned, dir);
+        Ok((returned, bundle, empty_exit))
     });
-    let (returned, bundle) = match checked {
+    let (returned, bundle, empty_exit) = match checked {
         Ok(checked) => checked,
         Err(Stop::Later(why)) => return Collected::Later(why),
         // Read as missing or wrong while the spool went away meanwhile (a
@@ -1468,7 +1581,10 @@ fn collect_one(
         job,
         &facts,
         source,
-        &returned,
+        Returned {
+            work: &returned,
+            empty_exit,
+        },
         staged.as_ref().map(StagedBundle::path),
     ) {
         Ok(Some(delivered)) => delivered,
@@ -1493,6 +1609,15 @@ fn collect_one(
     )
 }
 
+/// A node's return as the collection reads it: the work its `agent_return`
+/// names, and why a clean run that committed nothing stopped
+/// ([`empty_exit_cause`]).
+#[derive(Clone, Copy)]
+struct Returned<'a> {
+    work: &'a AgentReturn,
+    empty_exit: Option<EmptyExitCause>,
+}
+
 /// What `deliver_work` published for a return: the head the report and the
 /// reservation were recorded against (the safe revision tip when the
 /// conflict-marker guard rewrote an untouched conflicted merge) and the
@@ -1504,12 +1629,34 @@ struct DeliveredWork {
 }
 
 /// What the task made of a recorded return's report ([`record`]): taken
-/// or not (`Ok`), or refused (`Err`); and, refused for its handoff, whether
-/// for its draft alone ([`RemoteRefusal::DraftOnly`]).
+/// or not (`Ok`), or refused (`Err`); and, sent back without a judgement
+/// of work, why ([`RefusalKind`]).
 #[derive(Debug)]
 struct Reported {
     taken: Result<bool, StoreError>,
-    draft_only: bool,
+    refusal: Option<RefusalKind>,
+}
+
+/// Why a refused contracted report was sent back without a judgement of
+/// its work ([`Reported::refusal`]): its handoff draft alone
+/// ([`RemoteRefusal::DraftOnly`]), or a safety classifier's stop on an
+/// empty exit ([`EmptyExitCause::ClassifierTrip`]). The record's
+/// `refusal_kind` keeps them apart, so only the former asks the
+/// re-dispatch for the handoff alone ([`TaskFacts::seal_only`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusalKind {
+    DraftOnly,
+    ClassifierTrip { matched_rule: &'static str },
+}
+
+impl RefusalKind {
+    /// The record's name for it.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::DraftOnly => "draft_only",
+            Self::ClassifierTrip { .. } => "classifier_trip",
+        }
+    }
 }
 
 /// A publication of `job`'s return that an earlier pass reserved and left
@@ -1583,7 +1730,7 @@ fn settle_reserved(
                 root,
                 mirror: &mirror,
             };
-            match record(at, job, &facts, base.as_deref(), &held.head, lost) {
+            match record(at, job, &facts, base.as_deref(), &held.head, lost, None) {
                 Ok(Some(reported)) => Some(report(store, results, job, task, held.head, reported)),
                 Ok(None) => None,
                 Err(stop) => Some(stopped(stop)),
@@ -1707,24 +1854,39 @@ fn report(
         // alert either. Attended tasks or cap-exhausted tasks fire
         // `remote_agent_unreported` once with an actionable restart command.
         Err(error) if refused_for_good(&error) => {
-            let why = format!(
+            let mut why = format!(
                 "task {task} refused the report ({error}); the work is on the agent's branch at \
                  {head}"
             );
             let max_revisions = max_auto_remote_revisions();
-            // A draft refused alone is no judgement of the work's quality.
-            let quality = !reported.draft_only;
-            match store.task_remote_report_refused(task, &job.job_id, &why, max_revisions, quality)
-            {
+            // A draft refused alone, or a run a safety classifier stopped
+            // before it committed, is no judgement of the work's quality.
+            let refusal = reported.refusal;
+            if let Some(RefusalKind::ClassifierTrip { matched_rule }) = refusal {
+                let _ = write!(
+                    why,
+                    "; a safety classifier stopped it before it committed ({matched_rule})"
+                );
+            }
+            let quality = refusal.is_none();
+            match store.task_remote_report_refused(
+                task,
+                &job.job_id,
+                &why,
+                max_revisions,
+                quality,
+                refusal.unwrap_or(RefusalKind::DraftOnly).as_str(),
+            ) {
                 Ok(RemoteReportRefusedOutcome::Bounced { revisions }) => {
                     println!(
                         "spawn: task #{task}: remote agent job {} report refused ({error}); \
                          auto-bounced to revise (revision {revisions}/{max_revisions}{})",
                         job.job_id,
-                        if quality {
-                            ""
-                        } else {
-                            ", its handoff draft alone"
+                        match refusal {
+                            None => "",
+                            Some(RefusalKind::DraftOnly) => ", its handoff draft alone",
+                            Some(RefusalKind::ClassifierTrip { .. }) =>
+                                ", a safety classifier stopped the run before it committed",
                         }
                     );
                     valid(store, results, job, Collected::Unclaimed(why))
@@ -1809,9 +1971,13 @@ fn deliver_work(
     job: &RemoteAgentCompleted,
     facts: &TaskFacts,
     source: &str,
-    returned: &AgentReturn,
+    returned: Returned<'_>,
     bundle: Option<&Path>,
 ) -> Result<Option<DeliveredWork>, Stop> {
+    let Returned {
+        work: returned,
+        empty_exit,
+    } = returned;
     let mirror = crate::sources::ensure_mirror_within(
         root,
         Some(source),
@@ -1892,7 +2058,15 @@ fn deliver_work(
         root,
         mirror: &mirror,
     };
-    let published = publish(at, source, job, facts, &effective, scratch.as_deref())?;
+    let published = publish(
+        at,
+        source,
+        job,
+        facts,
+        &effective,
+        scratch.as_deref(),
+        empty_exit,
+    )?;
     if published.is_some()
         && let Some(scratch) = &scratch
     {
@@ -2024,6 +2198,7 @@ fn publish(
     facts: &TaskFacts,
     returned: &AgentReturn,
     scratch: Option<&str>,
+    empty_exit: Option<EmptyExitCause>,
 ) -> Result<Option<Reported>, Stop> {
     let Collecting { store, mirror, .. } = at;
     let agent = facts.agent_id.as_str();
@@ -2063,6 +2238,7 @@ fn publish(
                 Some(returned.base.as_str()),
                 &returned.head,
                 &returned.report,
+                empty_exit,
             );
         }
         Pushing::Diverged(failure) if !had_prior_push => {
@@ -2097,6 +2273,7 @@ fn publish(
             Some(returned.base.as_str()),
             &returned.head,
             &returned.report,
+            empty_exit,
         ),
         Afterwards::Release => {
             store
@@ -2198,6 +2375,7 @@ fn record(
     base: Option<&str>,
     head: &str,
     report: &str,
+    empty_exit: Option<EmptyExitCause>,
 ) -> Result<Option<Reported>, Stop> {
     let Collecting {
         store,
@@ -2261,14 +2439,34 @@ fn record(
                     "its handoff was not sealed: {}",
                     refusal.detail()
                 ))),
-                draft_only: matches!(refusal, RemoteRefusal::DraftOnly { .. }),
+                refusal: refusal_kind(base, head, refusal, empty_exit),
             },
             (taken, _) => Reported {
                 taken,
-                draft_only: false,
+                refusal: None,
             },
         })),
     }
+}
+
+/// Why a refusal of `refusal` is counted without a judgement of work: a
+/// safety classifier's stop on an empty exit (`head == base`: nothing was
+/// committed, so no draft was refused) is
+/// [`RefusalKind::ClassifierTrip`]; a handoff draft refused alone is
+/// [`RefusalKind::DraftOnly`]; anything else is none, the work judged (the
+/// ordinary quality rejection).
+fn refusal_kind(
+    base: Option<&str>,
+    head: &str,
+    refusal: &RemoteRefusal,
+    empty_exit: Option<EmptyExitCause>,
+) -> Option<RefusalKind> {
+    if base == Some(head)
+        && let Some(EmptyExitCause::ClassifierTrip { matched_rule }) = empty_exit
+    {
+        return Some(RefusalKind::ClassifierTrip { matched_rule });
+    }
+    matches!(refusal, RemoteRefusal::DraftOnly { .. }).then_some(RefusalKind::DraftOnly)
 }
 
 /// Whether `head` is work on `base` in `mirror`: a commit (never a tag,
