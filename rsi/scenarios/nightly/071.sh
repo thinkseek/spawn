@@ -12,14 +12,19 @@
 # is open. The alert's evidence carries `since_ms`, when the mission's
 # last task ended.
 #
-# Required (read through `GET /api/alerts` and web/src/home.ts's needsYou
-# under node over it):
-#   (1) a `mission_idle` item's detail is "<subject> has had no task in
-#       work for <how long> since its last task ended: its objective
-#       backlog has nothing open to assign", <how long> being now less the
-#       evidence's `since_ms` in the page's words (home.ts ageText: "25
-#       min", "31 h", "3 d"). An alert whose evidence has no numeric
-#       `since_ms` keeps its text.
+# Home is now one server answer (`GET /api/home`, crates/spawn-cli/src/
+# serve/home.rs): it says a mission without work on its row (status
+# `idle`, the Missions card's "Idle: #<id> <name>" line) and keeps the
+# `mission_idle` alert, with its words of the moment it fired, to the
+# alerts log (actions.rs NOISY_ALERT_KINDS): Needs you never shows them.
+#
+# Required (read through `GET /api/alerts`, and Home through `GET /api/home`,
+# as web/src/homeModel.ts normalizeHome reads it, under node):
+#   (1) the open `mission_idle` alert keeps its `since_ms` (when the
+#       mission's last task ended) and its words as it fired; /api/home,
+#       worked out after it fired with its alerts and missions read, holds
+#       no `mission_idle` item in Needs you and nowhere says the alert's
+#       words of 15 min, 31 h on; it says mission #1 `idle` on its row.
 #
 # The history is seeded as the store holds it (control records folded by
 # spawn_control_refold(); the alert as the loop's alert step writes it,
@@ -211,7 +216,7 @@ while [ "$i" -lt 100 ]; do
     sleep 0.1
 done
 [ -n "$port" ] || harness "serve did not start: $(head -c 400 "$WORK/serve.log")"
-for path in alerts missions; do
+for path in alerts missions home; do
     code=$(curl -s --noproxy '*' -o "$WORK/$path.json" -w '%{http_code}' "http://127.0.0.1:$port/api/$path" 2>/dev/null) || code=000
     [ "$code" = 200 ] || harness "GET /api/$path answered $code"
 done
@@ -228,42 +233,40 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 const env = process.env;
-const { needsYou } = await import(pathToFileURL(`${env.BB_TREE}/web/src/home.ts`).href);
+const { normalizeHome, subjectWords } = await import(pathToFileURL(`${env.BB_TREE}/web/src/homeModel.ts`).href);
 const alerts = JSON.parse(readFileSync(`${env.BB_WORK}/alerts.json`, "utf8"));
-const missions = JSON.parse(readFileSync(`${env.BB_WORK}/missions.json`, "utf8"));
-const since = Number(env.BB_SINCE_MS);
-const words = (how) =>
-  `mission #1 has had no task in work for ${how} since its last task ended: its objective backlog has nothing open to assign`;
-const detail = (list, now) => {
-  const items = needsYou({
-    attention: null, missions, alerts: list, agents: [], health: null, missingAlwaysOn: 0, now, nameOf: () => null,
-  }).filter((item) => item.key.startsWith("alert:mission_idle:"));
-  assert.equal(items.length, 1, `one mission_idle item: ${JSON.stringify(items)}`);
-  return items[0].detail;
+const home = normalizeHome(JSON.parse(readFileSync(`${env.BB_WORK}/home.json`, "utf8")));
+const idle = alerts.find((alert) => alert.kind === "mission_idle" && alert.state === "open");
+const fired = `mission #1 has had no task in work for 15 min since its last task ended: its objective backlog has nothing open to assign`;
+// /api/home was worked out after the alert fired, with its alerts and missions read.
+const readAfter = () => {
+  assert.ok(idle, "the seeded mission_idle alert is open");
+  assert.equal(idle.text, fired, "the alert's words, as it fired");
+  assert.ok(home.generated_at_ms >= idle.fired_at_ms, `/api/home was worked out at ${home.generated_at_ms}, before the alert fired at ${idle.fired_at_ms}`);
+  assert.deepEqual(home.freshness.incomplete.filter((read) => read.source === "alerts" || read.source === "missions"), [],
+    "/api/home read the alerts and the missions");
 };
+const idleItems = () => home.action_required.items.filter((item) => item.subject.kind === "alert" && item.subject.alert_kind === "mission_idle");
 
-test("(1) how long the mission has been without work, as of now", () => {
-  assert.equal(detail(alerts, since + 31 * 3_600_000), words("31 h"));
-  assert.equal(detail(alerts, since + 72 * 3_600_000), words("3 d"));
-  assert.equal(detail(alerts, since + 25 * 60_000), words("25 min"));
-});
-
-test("(1) an alert without a numeric since_ms keeps its text", () => {
-  const without = alerts.map((alert) =>
-    alert.kind === "mission_idle" ? { ...alert, evidence: { ...alert.evidence, since_ms: null } } : alert,
-  );
-  assert.equal(detail(without, since + 31 * 3_600_000), words("15 min"));
+test("(1) Home never says the alert's time as it fired; it says the mission idle", () => {
+  readAfter();
+  assert.equal(idle.evidence.since_ms, Number(env.BB_SINCE_MS), "the alert's since_ms: when the mission's last task ended");
+  assert.deepEqual(idleItems().map((item) => item.key), [], "Needs you keeps mission_idle to the alerts log");
+  assert.ok(!JSON.stringify(home).includes("for 15 min since"), "no word of /api/home says the alert's time as it fired");
+  const row = home.missions.items.find((entry) => entry.id === 1);
+  assert.equal(row?.status.kind, "idle", "mission #1's row on Home");
+  assert.deepEqual(row.in_flight, [], "mission #1 has no task in work");
 });
 TEST
 if ! BB_TREE=$tree BB_WORK=$WORK BB_SINCE_MS=$since_ms node --test "$WORK/idle.test.mjs" >"$WORK/idle.out" 2>&1; then
-    check_failed "(1) web/src/home.ts needsYou over the answer: $(grep -E '^not ok|AssertionError|expected|actual|Error' "$WORK/idle.out" | head -n 12 | tr '\n' ' ' | head -c 1200)"
+    check_failed "(1) /api/alerts and /api/home under web/src/homeModel.ts: $(grep -E '^not ok|AssertionError|expected|actual|Error' "$WORK/idle.out" | head -n 12 | tr '\n' ' ' | head -c 1200)"
 fi
-note "(1) checked: the item's words"
+note "(1) checked: Home says the mission idle, never the alert's time as it fired"
 
 if [ -s "$WORK/failures" ]; then
     asserted=1
     echo "071: $(wc -l <"$WORK/failures") check(s) failed" >&2
     exit 1
 fi
-echo "071: Needs you says how long a mission has been without work as of now, from its alert's since_ms"
+echo "071: Home says a mission without work idle and never the time its alert fired with; the alert keeps its since_ms"
 exit 0

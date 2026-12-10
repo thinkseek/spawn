@@ -15,8 +15,9 @@
 # history 19 of 217 owner blocks are headings over lists: about 9% of its
 # owner messages never reach Home.
 #
-# Required (read through `GET /api/attention` and web/src/home.ts's
-# latestNotes under node over it):
+# Required (read through `GET /api/attention`, and Home's card through
+# `GET /api/home` `supervisor`, as web/src/homeModel.ts normalizeHome reads
+# it, under node):
 #   (1) a "For the owner:" line with no words after it (after any list
 #       marker, quote or emphasis, as today: "**For the owner:**") is a
 #       heading: each list item right after it ("- ", "* " or "<n>. "),
@@ -26,8 +27,10 @@
 #       A list under any other heading is not the owner's.
 #   (2) each such item carries `tasks` and `settled` as an inline line
 #       does (objective 064).
-#   (3) latestNotes shows and counts them as any other line (in `more`,
-#       or in objective 078's `earlier`), a settled one left out.
+#   (3) Home's card shows and counts them as any other line (in
+#       `latest_notes`, or among `all_notes` standing `current` or
+#       objective 078's `earlier`), a settled one left out (standing
+#       `settled`, not in `latest_notes`).
 #
 # A real `spawn loop` runs with the supervisor on, `spawn serve` answers, a
 # fake engine writes each turn's words to its transcript as Claude Code
@@ -409,6 +412,16 @@ turn two '**For the owner:**\\n1. Deploy main to pick up the cost page.\\n2. Mis
 turn three 'For the owner: task #5 waits for your review.' 'task #5 waits'
 wait_until 60 three_turns ||
     harness "/api/attention did not list the supervisor's inline line within 60 s: $(jq -c '.supervisor.for_owner' "$WORK/attention.json" 2>/dev/null | head -c 900)"
+home_json() {
+    code=$(curl -s --noproxy '*' -o "$WORK/home.json" -w '%{http_code}' "$base/api/home" 2>/dev/null) || code=000
+    [ "$code" = 200 ] || harness "GET /api/home answered $code: $(head -c 300 "$WORK/home.json" 2>/dev/null)"
+}
+home_notes() {
+    home_json
+    [ "$(jq '.supervisor.all_notes_count' "$WORK/home.json")" = 6 ]
+}
+wait_until 30 home_notes ||
+    check_failed "(3) /api/home's supervisor does not hold the 6 lines /api/attention lists within 30 s: $(jq -c '.supervisor | {latest_notes, all_notes_count}' "$WORK/home.json" 2>/dev/null | head -c 900)"
 for words in 'Set SPAWN_WORKSPACE on the host.' 'Mission #3 has no backlog yet.'; do
     grep -qsF "$words" "$SPAWN_CLAUDE_PROJECTS"/*/*.jsonl || harness "no transcript holds [$words]"
 done
@@ -454,22 +467,27 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 const env = process.env;
-const { latestNotes } = await import(pathToFileURL(`${env.BB_TREE}/web/src/home.ts`).href);
-const answer = JSON.parse(readFileSync(`${env.BB_WORK}/attention.json`, "utf8"));
-const now = Math.max(...answer.supervisor.for_owner.map((note) => note.at_ms ?? 0)) + 60_000;
+const { normalizeHome } = await import(pathToFileURL(`${env.BB_TREE}/web/src/homeModel.ts`).href);
+const home = normalizeHome(JSON.parse(readFileSync(`${env.BB_WORK}/home.json`, "utf8")));
+const settledText = "Reports 2, 3 and 4 are still waiting for your review.";
 
 test("(3) the list items reach the card; the settled one is neither shown nor counted", () => {
-  const { shown, more, earlier } = latestNotes(answer, now);
+  const { latest_notes: shown, all_notes: all } = home.supervisor;
   const texts = shown.map((note) => note.text);
+  assert.equal(all.length, 6, `all_notes: the six items: ${JSON.stringify(all.map((note) => note.text))}`);
   assert.equal(texts[0], "task #5 waits for your review.", "the newest line first");
-  // Shown, in more, or (objective 078: a line of an earlier turn than the
-  // newest block) counted as earlier.
-  assert.equal(texts.length + more + (earlier ?? 0), 5, `shown ${JSON.stringify(texts)}, ${more} more, ${earlier ?? 0} earlier: the five live asks`);
-  assert.ok(!texts.includes("Reports 2, 3 and 4 are still waiting for your review."), "the settled item is not shown");
+  // Shown, counted with the current lines Home's card does not show, or
+  // (objective 078: a line of an earlier turn than the newest block)
+  // counted as earlier.
+  const more = all.filter((note) => note.standing === "current").length - shown.length;
+  const earlier = all.filter((note) => note.standing === "earlier").length;
+  assert.equal(texts.length + more + earlier, 5, `shown ${JSON.stringify(texts)}, ${more} more, ${earlier} earlier: the five live asks`);
+  assert.ok(!texts.includes(settledText), "the settled item is not shown");
+  assert.deepEqual(all.filter((note) => note.standing === "settled").map((note) => note.text), [settledText], "the settled item stands settled");
 });
 TEST
 if ! BB_TREE=$tree BB_WORK=$WORK node --test "$WORK/notes.test.mjs" >"$WORK/notes.out" 2>&1; then
-    check_failed "(3) web/src/home.ts latestNotes over the answer: $(grep -E '^not ok|AssertionError|expected|actual|Error|shown' "$WORK/notes.out" | head -n 8 | tr '\n' ' ' | head -c 700)"
+    check_failed "(3) /api/home supervisor notes under web/src/homeModel.ts: $(grep -E '^not ok|AssertionError|expected|actual|Error|shown' "$WORK/notes.out" | head -n 8 | tr '\n' ' ' | head -c 700)"
 fi
 note "(3) checked: Home's card"
 

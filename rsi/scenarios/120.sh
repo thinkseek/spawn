@@ -25,8 +25,9 @@
 #       Every text the prompt keeps word for word is in the rendered text:
 #       each item's title and detail, "Should not have been raised?" with
 #       its command, the command to copy, the summary (needsSummary),
-#       "Nothing needs you.", the missions' rows and their "Nothing open:"
-#       and "<n> closed" line, noWorkText, the agents' names, the note, each
+#       "Nothing needs you.", the missions' rows and their "Idle:" and
+#       "<n> closed" line, Home's line for no mission with tasks (as
+#       components/home/Home.tsx words both), the agents' names, the note, each
 #       interventions figure and count as interventionsView words them,
 #       "Could not read the interventions: <reason>", and each core line's
 #       north star value, name and range, each guardrail's value and each
@@ -109,7 +110,7 @@ import { HomeView } from "../src/components/home/HomeView";
 import type { HomeData } from "../src/components/home/HomeView";
 import { coreLinesView } from "../src/coreLines.ts";
 import type { CoreLinesAnswer } from "../src/coreLines.ts";
-import { needsSummary, noWorkText, quietText } from "../src/home";
+import { needsSummary } from "../src/home";
 import type { MissionsToday, NeedItem } from "../src/home";
 import { figureState } from "../src/interventions.ts";
 import type { InterventionsAnswer } from "../src/interventions.ts";
@@ -207,13 +208,13 @@ const expectFull = [
   ...needs.flatMap((need) => [need.title, need.detail ?? "", need.command ?? "", need.judge ?? ""]),
   "Should not have been raised?",
   needsSummary(needs),
-  "Made-up mission", "made-up task title", `Nothing open: ${quietText(missions.quiet)}`, "3 closed",
+  "Made-up mission", "made-up task title", `Idle: ${missions.quiet.map((row) => `#${row.id} ${row.name}${row.paused ? " (paused)" : ""}`).join(", ")}`, "3 closed",
   "worker-alpha", "worker-beta", "made-up supervisor note",
   ...words(day), ...words(week),
   ...view.rows.flatMap((row) => [row.north_star.name, row.north_star.value, row.north_star.range, ...row.guardrails.map((g) => g.value)]),
   ...view.drills.map((drill) => drill.text),
 ].filter((text) => text !== "");
-const expectEmpty = ["Nothing needs you.", noWorkText(emptyMissions), "Could not read the interventions: made-up failure 500"];
+const expectEmpty = ["Nothing needs you.", "No active missions with tasks right now.", "Could not read the interventions: made-up failure 500"];
 const charts = view.rows.map((row) => `${row.north_star.name} chart`);
 
 const render = (data: HomeData, theme: string) => renderToString(<div data-theme={theme}><HomeView {...data} /></div>);

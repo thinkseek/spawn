@@ -22,21 +22,22 @@
 # hides only a review ask whose tasks have all ended, on purpose, since
 # hiding a live ask is the worse failure.
 #
-# Required (read through `GET /api/attention` and web/src/home.ts under
-# node over it):
+# Required (read through `GET /api/attention`, and Home's card and full
+# list through `GET /api/home` `supervisor`, as web/src/homeModel.ts
+# normalizeHome reads it, under node):
 #   (1) every `for_owner` item carries `current`: true for the items of the
 #       supervisor's newest turn that has a For-the-owner line (inline or a
 #       heading's list items), false for the items of every earlier turn. A
 #       later turn without a For-the-owner line changes nothing.
-#   (2) latestNotes (Home's card) shows only current lines that are not
-#       settled; `more` counts the other current ones; `earlier` counts the
-#       lines of earlier turns that are not settled, which are neither
-#       shown nor in `more`.
-#   (3) each row latestNotes shows carries `taskStates`, what became of
-#       the tasks it names, worded as allNotes words its `tasks` ("T3
+#   (2) Home's card (`latest_notes`) shows only current lines that are
+#       not settled; no other line of `all_notes` stands `current`; the
+#       lines of earlier turns that are not settled stand `earlier`, and
+#       are not shown.
+#   (3) each line the card shows carries its `tasks`, what became of the
+#       tasks it names, worded as Home's note line words them ("T3
 #       accepted"; "" when it names none).
-#   (4) allNotes (the full list) still lists every line, each with
-#       `current`.
+#   (4) `all_notes` (the full list) still lists every line, each with its
+#       `standing` (`current` or `earlier`).
 #
 # A real `spawn loop` runs with the supervisor on, `spawn serve` answers, a
 # fake engine writes each turn's words to its transcript as Claude Code
@@ -427,6 +428,15 @@ wait_until 60 five_items ||
     harness "/api/attention did not list the two blocks' five items within 60 s: $(jq -c '[.supervisor.for_owner[]? | .text]' "$WORK/attention.json" 2>/dev/null | head -c 900)"
 [ "$(jq -c '[.supervisor.for_owner[].at_ms] | unique | length' "$WORK/attention.json")" = 2 ] ||
     harness "the five items do not carry two turns' times: $(jq -c '[.supervisor.for_owner[] | {at_ms, text}]' "$WORK/attention.json" | head -c 600)"
+home_json() {
+    code=$(curl -s --noproxy '*' -o "$WORK/home.json" -w '%{http_code}' "$base/api/home" 2>/dev/null) || code=000
+    [ "$code" = 200 ] || harness "GET /api/home answered $code: $(head -c 300 "$WORK/home.json" 2>/dev/null)"
+}
+home_notes() {
+    home_json
+    [ "$(jq '.supervisor.all_notes_count' "$WORK/home.json")" = 5 ] &&
+        [ "$(jq '[.supervisor.all_notes[] | select(.standing == "current")] | length' "$WORK/home.json")" = 2 ]
+}
 
 item() { # <text> <fields>: the for_owner items whose text is <text>
     jq -c --arg t "$1" "[.supervisor.for_owner[] | select(.text == \$t) | $2]" "$WORK/attention.json"
@@ -446,6 +456,9 @@ note "(1) checked: current"
 
 # --- (2), (3), (4) Home's card and the full list ---------------------------------------------
 
+wait_until 30 home_notes ||
+    check_failed "(2) /api/home's supervisor does not hold the five lines, two current, within 30 s: $(jq -c '.supervisor | {latest_notes, all_notes}' "$WORK/home.json" 2>/dev/null | head -c 900)"
+
 cat >"$WORK/notes.test.mjs" <<'TEST'
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -453,36 +466,38 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 const env = process.env;
-const { latestNotes, allNotes } = await import(pathToFileURL(`${env.BB_TREE}/web/src/home.ts`).href);
-const answer = JSON.parse(readFileSync(`${env.BB_WORK}/attention.json`, "utf8"));
-const now = Math.max(...answer.supervisor.for_owner.map((note) => note.at_ms ?? 0)) + 60_000;
+const { normalizeHome } = await import(pathToFileURL(`${env.BB_TREE}/web/src/homeModel.ts`).href);
+const home = normalizeHome(JSON.parse(readFileSync(`${env.BB_WORK}/home.json`, "utf8")));
 const ws2 = env.BB_WS2;
 const gate3 = env.BB_GATE3;
+// A note's tasks as Home's note line words them (components/home/Home.tsx NoteLine).
+const taskStates = (note) => note.tasks.map((task) => `T${task.id} ${task.state}`).join(", ");
 
 test("(2) Home's card shows the newest block alone; the earlier lines are counted as earlier", () => {
-  const notes = latestNotes(answer, now);
-  assert.deepEqual(notes.shown.map((note) => note.text).sort(), [gate3, ws2].sort(), "shown: the newest block's two lines");
-  assert.equal(notes.more, 0, "more: no other current line");
-  assert.equal(notes.earlier, 3, "earlier: the three lines said only in the earlier turn");
+  const { latest_notes: shown, all_notes: all } = home.supervisor;
+  assert.deepEqual(shown.map((note) => note.text).sort(), [gate3, ws2].sort(), "shown: the newest block's two lines");
+  assert.equal(all.filter((note) => note.standing === "current").length - shown.length, 0, "more: no other current line");
+  assert.equal(all.filter((note) => note.standing === "earlier").length, 3, "earlier: the three lines said only in the earlier turn");
 });
 
 test("(3) each shown line says what became of the tasks it names", () => {
-  const shown = latestNotes(answer, now).shown;
+  const shown = home.supervisor.latest_notes;
   const by = (text) => shown.find((note) => note.text === text);
-  assert.equal(by(gate3)?.taskStates, "T3 accepted", "the line naming task 3");
-  assert.equal(by(ws2)?.taskStates, "", "the line naming no task");
+  assert.equal(by(gate3) && taskStates(by(gate3)), "T3 accepted", "the line naming task 3");
+  assert.equal(by(ws2) && taskStates(by(ws2)), "", "the line naming no task");
 });
 
 test("(4) the full list keeps every line, each saying whether it is current", () => {
-  const rows = allNotes(answer);
+  const rows = home.supervisor.all_notes;
   assert.equal(rows.length, 5, "every line");
-  const current = rows.filter((row) => row.current === true).map((row) => row.text).sort();
+  assert.equal(home.supervisor.all_notes_count, 5, "all_notes_count");
+  const current = rows.filter((row) => row.standing === "current").map((row) => row.text).sort();
   assert.deepEqual(current, [gate3, ws2].sort(), "the current rows");
-  assert.equal(rows.filter((row) => row.current === false).length, 3, "the earlier rows, marked not current");
+  assert.equal(rows.filter((row) => row.standing === "earlier").length, 3, "the earlier rows, marked not current");
 });
 TEST
 if ! BB_TREE=$tree BB_WORK=$WORK BB_WS2=$ws2 BB_GATE3=$gate3 node --test "$WORK/notes.test.mjs" >"$WORK/notes.out" 2>&1; then
-    check_failed "(2)-(4) web/src/home.ts over the answer: $(grep -E '^not ok|AssertionError|expected|actual|Error' "$WORK/notes.out" | head -n 12 | tr '\n' ' ' | head -c 900)"
+    check_failed "(2)-(4) /api/home supervisor notes under web/src/homeModel.ts: $(grep -E '^not ok|AssertionError|expected|actual|Error' "$WORK/notes.out" | head -n 12 | tr '\n' ' ' | head -c 900)"
 fi
 note "(2), (3), (4) checked: Home's card and the full list"
 

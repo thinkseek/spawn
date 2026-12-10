@@ -16,9 +16,10 @@
 # `observe`), and the page can only drop one whose session ended
 # or whose score is stale (web/src/home.ts, alertMoot / alertStale).
 #
-# Required (read through `GET /api/alerts` and web/src/home.ts's needsYou
-# under node over it); a fake model judge scores the sessions it is told to
-# as stuck 0.9, WAITING:
+# Required (read through `GET /api/alerts`, and Home's Needs you through
+# `GET /api/home` `action_required`, as web/src/homeModel.ts normalizeHome
+# reads it, under node); a fake model judge scores the sessions it is told
+# to as stuck 0.9, WAITING:
 #   (1) the supervisor with nothing to dispatch (no question to the owner,
 #       no escalation, no objective waiting to be assigned: the tasks in
 #       work are the workers'), judged stuck after a turn: no
@@ -31,8 +32,8 @@
 #   (3) a worker whose task is delivered (its own work), judged stuck after a
 #       turn: one open `agent_stuck` alert; its evidence names `task` (the
 #       task id) and `command` (the one command that acts on it: `spawn task
-#       restart --id <task>`), and Needs you's item for it carries that
-#       command.
+#       restart --id <task>`), and /api/home's Needs-you item for it (the
+#       only `agent_stuck` one) carries that command in its capability.
 #   (4) that worker's task is then reported: the alert clears, its
 #       cleared_evidence `event_id` the `task.reported` record.
 #
@@ -378,6 +379,16 @@ start_serve() {
     [ -n "$port" ] || harness "serve did not start: $(head -c 400 "$WORK/serve.log")"
     base="http://127.0.0.1:$port"
 }
+home_json() {
+    code=$(curl -s --noproxy '*' -o "$WORK/home.json" -w '%{http_code}' "$base/api/home" 2>/dev/null) || code=000
+    [ "$code" = 200 ] || harness "GET /api/home answered $code: $(head -c 300 "$WORK/home.json" 2>/dev/null)"
+}
+# home_stuck: the subjects of /api/home's agent_stuck Needs-you items.
+home_stuck() {
+    home_json
+    jq -c '[.action_required.items[]? | select(.subject.kind == "alert" and .subject.alert_kind == "agent_stuck") | .subject.subject]' "$WORK/home.json"
+}
+home_stuck_two() { [ "$(home_stuck)" = '["session_worker_objective_2"]' ]; }
 alerts_json() {
     code=$(curl -s --noproxy '*' -o "$WORK/alerts.json" -w '%{http_code}' "$base/api/alerts" 2>/dev/null) || code=000
     [ "$code" = 200 ] || harness "GET /api/alerts answered $code: $(head -c 300 "$WORK/alerts.json" 2>/dev/null)"
@@ -437,6 +448,8 @@ got=$(stuck_of session_worker_objective_2)
 expect_eq "$(printf '%s' "$got" | jq -c '[.[] | .evidence.task]')" '[2]' "(3) the alert's evidence.task"
 expect_eq "$(printf '%s' "$got" | jq -c '[.[] | .evidence.command]')" '["spawn task restart --id 2"]' \
     "(3) the alert's evidence.command (the one command that acts on it)"
+wait_until 15 home_stuck_two ||
+    check_failed "(3) /api/home's agent_stuck Needs-you items 15 s after worker 2's alert opened name $(home_stuck), not worker 2 alone"
 cat >"$WORK/needs.test.mjs" <<'EOF'
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -444,17 +457,18 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 const env = process.env;
-const { needsYou } = await import(pathToFileURL(`${env.BB_TREE}/web/src/home.ts`).href);
-const alerts = JSON.parse(readFileSync(env.BB_ALERTS, "utf8"));
-const items = needsYou({ attention: null, missions: null, alerts, agents: [], health: null, missingAlwaysOn: 0, now: Date.now() });
+const { normalizeHome } = await import(pathToFileURL(`${env.BB_TREE}/web/src/homeModel.ts`).href);
+const home = normalizeHome(JSON.parse(readFileSync(env.BB_HOME, "utf8")));
 test("the stuck worker's item carries its command; nothing for the others", () => {
-  const stuck = items.filter((item) => String(item.key).startsWith("alert:agent_stuck"));
-  assert.deepEqual(stuck.map((item) => item.command), ["spawn task restart --id 2"],
-    `agent_stuck items: ${JSON.stringify(stuck.map((item) => [item.key, item.command]))}`);
+  const stuck = home.action_required.items.filter((item) => item.subject.kind === "alert" && item.subject.alert_kind === "agent_stuck");
+  const command = (item) => (item.capability.kind === "inline_text" || item.capability.kind === "read_only" ? item.capability.command : null);
+  assert.deepEqual(stuck.map(command), ["spawn task restart --id 2"],
+    `agent_stuck items: ${JSON.stringify(stuck.map((item) => [item.key, item.capability]))}`);
+  assert.deepEqual(stuck.map((item) => [item.tone, item.subject.subject]), [["act", "session_worker_objective_2"]]);
 });
 EOF
-if ! BB_TREE=$tree BB_ALERTS=$WORK/alerts.json node --test "$WORK/needs.test.mjs" >"$WORK/needs.out" 2>&1; then
-    check_failed "(3) web/src/home.ts needsYou over /api/alerts: $(grep -E 'not ok|AssertionError|Error|expected|actual' "$WORK/needs.out" | head -n 8 | tr '\n' ' ' | head -c 700)"
+if ! BB_TREE=$tree BB_HOME=$WORK/home.json node --test "$WORK/needs.test.mjs" >"$WORK/needs.out" 2>&1; then
+    check_failed "(3) /api/home's Needs you under web/src/homeModel.ts: $(grep -E 'not ok|AssertionError|Error|expected|actual' "$WORK/needs.out" | head -n 8 | tr '\n' ' ' | head -c 700)"
 fi
 note "(3) checked: a worker stuck in its own work, its task and its command"
 

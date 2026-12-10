@@ -19,8 +19,10 @@
 #     names (the gate directory's *.sh) the directory held at the gating
 #     that set the floor and does not hold at the halt, sorted; null for any
 #     other halt.
-#   web/src/home.ts `needsYou`: a halted mission's item carries `resume`
-#     {mission, halt: the halt's event}; its detail is the reason and, when
+#   `GET /api/home` `action_required` (Home's Needs you): a halted
+#     mission's item `halted:<id>` carries the capability `resume_mission`
+#     {mission, halt: the halt's event}; its words (web/src/homeModel.ts
+#     subjectWords, as the page says them) are the reason and, when
 #     scenarios are gone, at most five of their names and "and N more" for
 #     the rest; `full` names them all.
 #   `POST /api/mission/<id>/resume` {"halt": <event>, "key": <idempotency
@@ -44,25 +46,27 @@
 # Checked:
 #   (1) /api/missions: the mission's halt names its mission.halted record,
 #       the reason, and gone ["c.sh", "d.sh", "e.sh"].
-#   (2) needsYou under node alone, over that answer: the item's resume is
-#       {mission, halt}, its detail the reason and the three names; fixed
-#       cases: twelve gone (five named, "and 7 more", all in full), a halt
-#       of another reason (its reason, gone null, still resumable), a
-#       mission not halted (no item).
+#   (2) /api/home, read by web/src/homeModel.ts normalizeHome under node:
+#       the item's capability is resume_mission {mission, halt}, the
+#       mission's row is halted on that event with the three gone, and
+#       subjectWords' detail is the reason and the three names; fixed items
+#       through subjectWords: twelve gone (five named, "and 7 more", all in
+#       full), a halt of another reason (its reason, nothing gone).
 #   (3) refused, nothing recorded, still halted: text/plain 415; another
 #       site's Origin 403; a probe 200; no key 400; no halt 400; no such
 #       mission 404; a halt that is not the mission's 409 with an error.
 #   (4) the resume: 202 with its event, a mission.resumed of the mission by
 #       human for that halt, one such record; the mission no longer halted
-#       in the store and in /api/missions (halt null); the halt's alert
-#       cleared on that record within 15 s.
+#       in the store and in /api/missions (halt null), and /api/home has no
+#       `halted:<id>` item (a mission not halted: no item) and its row is no
+#       longer halted; the halt's alert cleared on that record within 15 s.
 #   (5) the same POST again: 202, the same event, still one record; a new
 #       key: 409, "not halted", still one record.
 #   (6) task B (two.txt) lands, setting the floor to 2; b.sh is removed and
 #       the mission halts again ("the scenarios fell from 2 to 1"): halt
-#       names the new record and gone ["b.sh"]; a resume naming the first
-#       halt (a page not refreshed) is 409 and records nothing; one naming
-#       the second resumes it.
+#       names the new record and gone ["b.sh"], as /api/home's item's
+#       resume does; a resume naming the first halt (a page not refreshed)
+#       is 409 and records nothing; one naming the second resumes it.
 #
 # Exit status: 0 every check passed; 1 an assertion failed (the behaviour is
 # missing or wrong); 2 a harness or infrastructure failure. Any unexpected
@@ -418,6 +422,20 @@ resume_post() {
         --data "$2" "$base/api/mission/$1/resume"
 }
 answer() { head -c 300 "$WORK/resume.json" 2>/dev/null; }
+home_json() {
+    code=$(curl -s --noproxy '*' -o "$WORK/home.json" -w '%{http_code}' "$base/api/home" 2>/dev/null) || code=000
+    [ "$code" = 200 ] || harness "GET /api/home answered $code: $(head -c 300 "$WORK/home.json" 2>/dev/null)"
+}
+# home_resume: the capability of /api/home's Needs-you item for the
+# mission's halt ("none" without one).
+home_resume() {
+    home_json
+    jq -cS --arg key "halted:$mission" '([.action_required.items[]? | select(.key == $key)][0].capability) // "none"' "$WORK/home.json"
+}
+home_resumes() { # <halt>
+    [ "$(home_resume)" = "{\"halt\":$1,\"kind\":\"resume_mission\",\"mission\":$mission}" ]
+}
+home_unhalted() { [ "$(home_resume)" = '"none"' ]; }
 missions_json() {
     code=$(curl -s --noproxy '*' -o "$WORK/missions.json" -w '%{http_code}' "$base/api/missions" 2>/dev/null) || code=000
     [ "$code" = 200 ] || harness "GET /api/missions answered $code: $(head -c 300 "$WORK/missions.json" 2>/dev/null)"
@@ -540,7 +558,11 @@ note "(1) /api/missions names the halt $halt, its reason and the three scenarios
 
 # --- (2) Needs you: the item resumes this halt and lists what is gone ---------------------
 
-cp "$WORK/missions.json" "$WORK/missions-halted.json"
+# /api/home is read once the halt is in it (its answer is shared and
+# revalidated by the store's watermark).
+wait_until 15 home_resumes "$halt" ||
+    fail "(2) /api/home's Needs-you item halted:$mission does not resume halt $halt 15 s after it: capability $(home_resume)"
+cp "$WORK/home.json" "$WORK/home-halted.json"
 cat >"$WORK/needs.test.mjs" <<'EOF'
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -548,51 +570,52 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 const env = process.env;
-const { needsYou } = await import(pathToFileURL(`${env.BB_TREE}/web/src/home.ts`).href);
+const { normalizeHome, subjectWords } = await import(pathToFileURL(`${env.BB_TREE}/web/src/homeModel.ts`).href);
 const now = Date.now();
-const input = (missions) => ({
-  attention: null, missions, alerts: null, agents: null, health: null,
-  missingAlwaysOn: 0, now,
+const words = (item) => subjectWords(item, "en", now);
+// A Needs-you item as /api/home says a halted mission (serve/home/actions.rs).
+const haltItem = (id, event, reason, gone) => ({
+  key: `halted:${id}`, tone: "act", since_ms: now - 60000, session_id: null, agent_id: null,
+  subject: { kind: "mission_halted", mission_id: id, mission_name: `m${id}`, reason, gone },
+  capability: { kind: "resume_mission", mission: id, halt: event },
 });
-const item = (missions, id) => needsYou(input(missions)).find((i) => i.key === `halted:${id}`);
-const text = (i) => `${i.detail ?? ""}\n${i.full ?? ""}`;
 
 test("the live answer: resume names the halt, the detail names what is gone", () => {
   const mission = Number(env.BB_MISSION);
-  const got = item(JSON.parse(readFileSync(env.BB_MISSIONS, "utf8")), mission);
+  const home = normalizeHome(JSON.parse(readFileSync(env.BB_HOME, "utf8")));
+  const got = home.action_required.items.find((i) => i.key === `halted:${mission}`);
   assert.ok(got, "no Needs you item for the halted mission");
-  assert.deepEqual(got.resume, { mission, halt: Number(env.BB_HALT) });
-  for (const name of ["c.sh", "d.sh", "e.sh"]) assert.ok(got.detail.includes(name), `detail lacks ${name}: ${got.detail}`);
-  assert.ok(got.detail.includes(env.BB_REASON), `detail lacks the reason: ${got.detail}`);
+  assert.equal(got.tone, "act");
+  assert.deepEqual(got.capability, { kind: "resume_mission", mission, halt: Number(env.BB_HALT) });
+  assert.deepEqual(got.subject.gone, ["c.sh", "d.sh", "e.sh"]);
+  const row = home.missions.items.find((m) => m.id === mission);
+  assert.ok(row, "no /api/home missions row for the halted mission");
+  assert.equal(row.status.kind, "halted");
+  assert.equal(row.status.halt_event, Number(env.BB_HALT));
+  const { detail } = words(got);
+  for (const name of ["c.sh", "d.sh", "e.sh"]) assert.ok(detail.includes(name), `detail lacks ${name}: ${detail}`);
+  assert.ok(detail.includes(env.BB_REASON), `detail lacks the reason: ${detail}`);
 });
 
-const halted = (id, halt) => ({
-  id, mission_name: `m${id}`, halted: halt.reason, updated_at_ms: now - 60000, halt,
-  state: "open", tasks: [],
-});
 test("twelve gone: five named, the rest counted, all in full", () => {
   const gone = Array.from({ length: 12 }, (_, n) => `${String(n + 1).padStart(3, "0")}.sh`);
-  const got = item({ missions: [halted(7, { event: 70, reason: "the scenarios fell from 40 to 28", at_ms: now - 60000, gone })], holds: [] }, 7);
-  assert.deepEqual(got.resume, { mission: 7, halt: 70 });
+  const got = words(haltItem(7, 70, "the scenarios fell from 40 to 28", gone));
   for (const name of gone.slice(0, 5)) assert.ok(got.detail.includes(name), `detail lacks ${name}: ${got.detail}`);
   assert.ok(!got.detail.includes(gone[5]), `detail names more than five: ${got.detail}`);
   assert.ok(got.detail.includes("and 7 more"), `detail does not count the rest: ${got.detail}`);
   for (const name of gone) assert.ok((got.full ?? "").includes(name), `full lacks ${name}: ${got.full}`);
 });
-test("another halt: its reason, no list, still resumable", () => {
-  const got = item({ missions: [halted(8, { event: 80, reason: "3 gate rejections in a row", at_ms: now - 60000, gone: null })], holds: [] }, 8);
-  assert.deepEqual(got.resume, { mission: 8, halt: 80 });
+test("another halt: its reason, no list", () => {
+  const got = words(haltItem(8, 80, "3 gate rejections in a row", []));
   assert.equal(got.detail, "3 gate rejections in a row");
-});
-test("a mission that is not halted: no item", () => {
-  assert.equal(item({ missions: [{ id: 9, mission_name: "m9", halted: null, halt: null, updated_at_ms: now, state: "open", tasks: [] }], holds: [] }, 9), undefined);
+  assert.equal(got.full, null);
 });
 EOF
-if ! BB_TREE=$tree BB_MISSIONS=$WORK/missions-halted.json BB_MISSION=$mission BB_HALT=$halt BB_REASON=$reason \
+if ! BB_TREE=$tree BB_HOME=$WORK/home-halted.json BB_MISSION=$mission BB_HALT=$halt BB_REASON=$reason \
     node --test "$WORK/needs.test.mjs" >"$WORK/needs.out" 2>&1; then
-    fail "(2) web/src/home.ts's needsYou, under node alone: $(grep -E 'not ok|AssertionError|Error|expected|actual|lacks|names|count' "$WORK/needs.out" | head -n 8 | tr '\n' ' ' | head -c 900)"
+    fail "(2) /api/home's Needs-you item under web/src/homeModel.ts, under node alone: $(grep -E 'not ok|AssertionError|Error|expected|actual|lacks|names|count' "$WORK/needs.out" | head -n 8 | tr '\n' ' ' | head -c 900)"
 fi
-note "(2) Needs you's item resumes halt $halt and names c.sh, d.sh and e.sh"
+note "(2) /api/home's Needs-you item resumes halt $halt and names c.sh, d.sh and e.sh"
 
 # --- (3) refusals write nothing -------------------------------------------------------------
 
@@ -635,7 +658,13 @@ expect_eq "$(halt_of)" null "(4) /api/missions: the resumed mission's halt"
 wait_until 15 alert_is "$alert" cleared ||
     fail "(4) the halt's alert $alert reads '$(alert_state "$alert")' 15 s after the resume, not cleared"
 expect_eq "$(cleared_by "$alert")" "$event" "(4) the record the halt's alert cleared on"
-note "(4) 202: mission.resumed $event by human for halt $halt; the mission runs and its alert cleared on it"
+wait_until 15 home_unhalted ||
+    fail "(4) /api/home still has a Needs-you item for mission $mission 15 s after the resume: capability $(home_resume)"
+case "$(jq -r --argjson id "$mission" '[.missions.items[]? | select(.id == $id) | .status.kind][0] // "none"' "$WORK/home.json")" in
+active | idle) ;;
+*) fail "(4) /api/home's row of the resumed mission is not active or idle: $(jq -c --argjson id "$mission" '[.missions.items[]? | select(.id == $id) | .status]' "$WORK/home.json")" ;;
+esac
+note "(4) 202: mission.resumed $event by human for halt $halt; the mission runs, Home has no item for it, and its alert cleared on it"
 
 # --- (5) a retried POST is the same resume; a later one is refused ------------------------------
 
@@ -680,6 +709,8 @@ halt2=$(q "select max(id) from spawn_events where session_id = 'session_control'
 got=$(halt_of)
 expect_eq "$(printf '%s' "$got" | jq -c '[.event?, .gone?]' 2>/dev/null)" "[$halt2,[\"b.sh\"]]" \
     "(6) /api/missions after the second halt: [halt.event, halt.gone] (the latest halt; halt is $got)"
+wait_until 15 home_resumes "$halt2" ||
+    fail "(6) /api/home's Needs-you item does not resume the second halt $halt2: capability $(home_resume)"
 code=$(resume_post "$mission" "{\"halt\":$halt,\"key\":\"bb-051-3\"}")
 expect_eq "$code" 409 "(6) a resume naming the first halt $halt (a page not yet refreshed) while the mission is halted on $halt2: $(answer)"
 expect_eq "$(resumes)" 1 "(6) mission.resumed records after the stale resume"

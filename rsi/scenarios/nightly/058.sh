@@ -15,8 +15,14 @@
 # no backlog of its own (lead-mac, queue.md 23:45): idle is a fault only for
 # a mission that takes its work from an objective backlog.
 #
-# Required (read through `GET /api/alerts` and web/src/home.ts's needsYou
-# under node over it), with SPAWN_ALERT_MISSION_IDLE_SECS=8 (the bound):
+# Required (read through `GET /api/alerts`, and Home through `GET /api/home`,
+# as web/src/homeModel.ts normalizeHome reads it, under node), with
+# SPAWN_ALERT_MISSION_IDLE_SECS=8 (the bound). Home's one answer says a
+# mission without work on its row (status `idle`, the Missions card's
+# "Idle: #<id> <name>" line) and keeps the alert to the alerts log:
+# `mission_idle` is one of its low-signal kinds
+# (crates/spawn-cli/src/serve/home/actions.rs NOISY_ALERT_KINDS), never an
+# item in Needs you:
 #   (1) an active mission that takes its work from an objective backlog,
 #       whose last task ended (cancelled) and that has no task in work for
 #       the bound, fires ONE open `mission_idle` alert,
@@ -28,7 +34,11 @@
 #       backlog: its work comes from the owner, so no task is no fault)
 #       fires none: read once (1)'s alert is open, which a pass after the
 #       bound fired (the barrier); each was without work longer than 1.
-#   (3) Needs you shows (1)'s alert as one item naming mission #1.
+#   (3) the alerts log says (1)'s alert once, its words (web/src/home.ts
+#       alertTitle and its text) naming mission #1; /api/home, worked out
+#       after it fired with its alerts read, says mission #1 `idle` and
+#       mission #3 (its task in work) `active`, and holds no `mission_idle`
+#       item in Needs you.
 #   (4) a task assigned to the mission clears it: cleared_evidence
 #       `event_id` the `task.assigned` record.
 #
@@ -320,7 +330,7 @@ else
     check_failed "(1) mission 1 has had no task in work since its cancel (record $c1), past the 8 s bound, and has no open mission_idle alert 40 s on: $(summary "$(idle_of 1)"); (2) is not judged without it"
 fi
 
-# --- (3) Needs you: one item naming mission #1 ------------------------------------------
+# --- (3) the idle mission, said once; Home's row says it idle ----------------------------
 
 cat >"$WORK/needs.test.mjs" <<'EOF'
 import assert from "node:assert/strict";
@@ -329,21 +339,32 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 const env = process.env;
-const { needsYou } = await import(pathToFileURL(`${env.BB_TREE}/web/src/home.ts`).href);
+const { normalizeHome } = await import(pathToFileURL(`${env.BB_TREE}/web/src/homeModel.ts`).href);
+const { alertTitle } = await import(pathToFileURL(`${env.BB_TREE}/web/src/home.ts`).href);
 const alerts = JSON.parse(readFileSync(env.BB_ALERTS, "utf8"));
-const items = needsYou({ attention: null, missions: null, alerts, agents: [], health: null, missingAlwaysOn: 0, now: Date.now() });
-test("one item for the idle mission, naming it", () => {
-  const idle = items.filter((item) => String(item.key).startsWith("alert:mission_idle"));
-  assert.equal(idle.length, 1, `mission_idle items: ${JSON.stringify(idle.map((item) => item.title))}`);
-  const text = `${idle[0].title ?? ""} ${idle[0].detail ?? ""}`;
-  assert.match(text, /#1\b/, `the item names mission #1: ${text}`);
+const home = normalizeHome(JSON.parse(readFileSync(env.BB_HOME, "utf8")));
+test("one alert for the idle mission, naming it; Home's row says it idle, not in Needs you", () => {
+  const idle = alerts.filter((alert) => alert.kind === "mission_idle" && alert.state === "open");
+  assert.equal(idle.length, 1, `open mission_idle alerts: ${JSON.stringify(idle.map((alert) => alert.key))}`);
+  const text = `${alertTitle(idle[0])} ${idle[0].text ?? ""}`;
+  assert.match(text, /#1\b/, `the alert names mission #1: ${text}`);
+  assert.ok(home.generated_at_ms >= idle[0].fired_at_ms, `/api/home was worked out at ${home.generated_at_ms}, before the alert fired at ${idle[0].fired_at_ms}`);
+  assert.deepEqual(home.freshness.incomplete.filter((read) => read.source === "alerts" || read.source === "missions"), [], "/api/home read the alerts and the missions");
+  const status = (id) => home.missions.items.find((row) => row.id === id)?.status.kind ?? "none";
+  assert.equal(status(1), "idle", "mission #1's row on Home");
+  assert.equal(status(3), "active", "mission #3's row on Home (its task in work)");
+  assert.deepEqual(home.action_required.items
+    .filter((item) => item.subject.kind === "alert" && item.subject.alert_kind === "mission_idle")
+    .map((item) => item.key), [], "Needs you keeps mission_idle to the alerts log");
 });
 EOF
 alerts_json
-if ! BB_TREE=$tree BB_ALERTS=$WORK/alerts.json node --test "$WORK/needs.test.mjs" >"$WORK/needs.out" 2>&1; then
-    check_failed "(3) web/src/home.ts needsYou over /api/alerts: $(grep -E 'not ok|AssertionError|Error|expected|actual' "$WORK/needs.out" | head -n 8 | tr '\n' ' ' | head -c 700)"
+code=$(curl -s --noproxy '*' -o "$WORK/home.json" -w '%{http_code}' "$base/api/home" 2>/dev/null) || code=000
+[ "$code" = 200 ] || harness "GET /api/home answered $code: $(head -c 300 "$WORK/home.json" 2>/dev/null)"
+if ! BB_TREE=$tree BB_ALERTS=$WORK/alerts.json BB_HOME=$WORK/home.json node --test "$WORK/needs.test.mjs" >"$WORK/needs.out" 2>&1; then
+    check_failed "(3) /api/alerts and /api/home under web/src/homeModel.ts: $(grep -E 'not ok|AssertionError|Error|expected|actual' "$WORK/needs.out" | head -n 8 | tr '\n' ' ' | head -c 700)"
 fi
-note "(3) checked: Needs you shows the idle mission"
+note "(3) checked: the idle mission is said once, and Home's row says it idle"
 
 # --- (4) work again: the alert clears ---------------------------------------------------
 
@@ -360,5 +381,5 @@ if [ -s "$WORK/failures" ]; then
     echo "058: $(wc -l <"$WORK/failures") check(s) failed" >&2
     exit 1
 fi
-echo "058: an active mission with no task in work past the bound is one alert and one Needs you item naming it, none for a mission in work or a closed one, cleared by its next task"
+echo "058: an active mission with no task in work past the bound is one alert naming it and reads idle on Home, none for a mission in work or a closed one, cleared by its next task"
 exit 0
