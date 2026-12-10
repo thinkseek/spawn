@@ -400,7 +400,7 @@ phase_missions_controller() {
 
   # 3-slot controller generation (legacy + per-arch gate slots) and its verify.
   local ctrl_update ctrl_verify moved_cmd
-  ctrl_update="bash \"$repo_dir/deploy/controller.sh\" update \"$controller_name\" \"$controller_git_dir\" \"$target_head\""
+  ctrl_update="SPAWN_BIN=\"$rsi_dir/bin/spawn\" bash \"$repo_dir/deploy/controller.sh\" update \"$controller_name\" \"$controller_git_dir\" \"$target_head\""
   ctrl_verify="bash \"$repo_dir/deploy/controller.sh\" verify \"$controller_name\""
   if ! ssh_run "$gcp_host" "$ctrl_update"; then
     die "controller.sh update $controller_name @ ${target_head:0:12} failed on $gcp_host"

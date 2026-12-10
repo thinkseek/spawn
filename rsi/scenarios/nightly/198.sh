@@ -463,8 +463,9 @@ a2=$(git -C "$WORK/seed" rev-parse HEAD)
 git init -q --bare --initial-branch=main "$src_a"
 git -C "$WORK/seed" push -q "$src_a" main:main
 git init -q --initial-branch=main "$WORK/seed2"
-mkdir -p "$WORK/seed2/gate"
+mkdir -p "$WORK/seed2/gate" "$WORK/seed2/rsi/scenarios"
 printf 'flake\n' >"$WORK/seed2/gate/README.md"
+printf '#!/bin/sh\necho scenario\n' >"$WORK/seed2/rsi/scenarios/001.sh" # controller.sh builds no tree without one (issue #677)
 git -C "$WORK/seed2" add -A
 git -C "$WORK/seed2" commit -qm b1
 b1=$(git -C "$WORK/seed2" rev-parse HEAD)

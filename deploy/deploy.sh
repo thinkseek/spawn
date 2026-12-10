@@ -2228,7 +2228,9 @@ gate_arm_bin=$("$gate_fetcher" --platform linux-aarch64 --install-to spawn-gate 
 # SPAWN_CONTROLLER_PIN_PID stamps the build->activate pin markers with this
 # long-lived deploy PID: a concurrent gc keeps the published generation
 # until the activate below clears the markers (Codex R4 P1 #1).
-controller_dir=$(SPAWN_CONTROLLER_PIN_PID=$$ bash "$repo/deploy/controller.sh" build spawn \
+# SPAWN_BIN is HEAD's own spawn, which build's baseline smoke runs
+# check-features.sh with (issue #677); activate below runs it installed.
+controller_dir=$(SPAWN_BIN=$live/bin/spawn.staged SPAWN_CONTROLLER_PIN_PID=$$ bash "$repo/deploy/controller.sh" build spawn \
   "$(git rev-parse --absolute-git-dir)" "$head" "$node_modules" "$gate_bin" \
   --gate-linux-x86_64 "$gate_x86_staged" \
   --gate-linux-aarch64 "$gate_arm_staged")
@@ -2253,7 +2255,7 @@ install_build
 # also runs the generation-aware cleanup (the previous target becomes
 # spawn.prev and is retained). The same deploy PID owns the pin markers the
 # build wrote; activate clears that generation's markers after the swap.
-SPAWN_CONTROLLER_PIN_PID=$$ bash "$repo/deploy/controller.sh" activate spawn "$controller_dir"
+SPAWN_BIN=$live/bin/spawn SPAWN_CONTROLLER_PIN_PID=$$ bash "$repo/deploy/controller.sh" activate spawn "$controller_dir"
 controller_activated=1
 if [ "$old" != "$head" ]; then
   # Written before the push, removed once the missions took the new main:
