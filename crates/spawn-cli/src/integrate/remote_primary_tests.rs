@@ -3766,7 +3766,7 @@ fn the_bridge_sweep_removes_settled_agent_results_and_retries_a_refused_delete()
         std::fs::create_dir_all(fake.results.join(&name)).expect("a stored result");
     }
     fake.state.lock().unwrap().refuse_deletes = true;
-    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results, &|_| None).is_empty());
     assert!(
         fake.results.join(format!("{job}.1")).exists(),
         "refused: kept"
@@ -3779,7 +3779,7 @@ fn the_bridge_sweep_removes_settled_agent_results_and_retries_a_refused_delete()
     let delete = format!("DELETE /internal/v1/results/{job}.1");
     assert!(calls.contains(&delete), "{calls:?}");
     fake.state.lock().unwrap().refuse_deletes = false;
-    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results, &|_| None).is_empty());
     assert!(!fake.results.join(format!("{job}.1")).exists(), "swept");
     assert!(
         fake.results.join(format!("{job}.2")).exists(),
@@ -3889,7 +3889,7 @@ fn the_bridge_sweep_removes_settled_results_named_past_the_first_page() {
         std::fs::create_dir_all(fake.results.join(name)).expect("a stored result");
     }
     fake.state.lock().unwrap().page_limit = Some(1);
-    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results, &|_| None).is_empty());
     let calls = fake.take_calls();
     for epoch in 1..=3 {
         assert!(
@@ -4241,7 +4241,7 @@ fn the_bridge_sweep_removes_each_pages_settled_results_before_a_later_page_fails
         state.page_limit = Some(1);
         state.refuse_later_pages = true;
     }
-    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results, &|_| None).is_empty());
     let calls = fake.take_calls();
     assert!(
         !fake.results.join(format!("{job}.1")).exists(),
@@ -4256,7 +4256,7 @@ fn the_bridge_sweep_removes_each_pages_settled_results_before_a_later_page_fails
         );
     }
     fake.state.lock().unwrap().refuse_later_pages = false;
-    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results, &|_| None).is_empty());
     for epoch in 2..=3 {
         assert!(
             !fake.results.join(format!("{job}.{epoch}")).exists(),

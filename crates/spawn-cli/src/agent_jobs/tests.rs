@@ -816,7 +816,7 @@ impl World {
     }
 
     fn collect(&self) -> Vec<(String, Collected)> {
-        collect(&self.store, &self.root(), &self.spool())
+        collect(&self.store, &self.root(), &self.spool(), &self.lookup())
     }
 
     /// The task's revision count, as its delivery keys name it.
@@ -4809,6 +4809,7 @@ fn a_spool_gone_before_its_bundle_is_read_leaves_the_job_for_a_later_pass() {
         &world.spool(),
         &completed,
         &stored,
+        &|_| None,
     );
     assert!(matches!(collected, Collected::Later(_)), "{collected:?}");
     let row = world.job(&job);
@@ -6258,4 +6259,298 @@ fn queue_admission_blocked_alert_reconciles_when_blocker_resolves() {
         .filter(|row| row["state"] == "open")
         .count();
     assert_eq!(open, 0);
+}
+
+/// Register and onboard a preset as a person and the onboarding suite do.
+fn preset(store: &PostgresStore, id: &str, engine: &str, model: &str, rank: u32) {
+    store
+        .grading_record(&json!({
+            "type": "preset.registered", "preset_id": id, "engine_label": engine,
+            "model_label": model, "model_profile": "default", "cost_rank": rank}))
+        .expect("register");
+    store
+        .grading_record(&json!({
+            "type": "preset.onboarded", "preset_id": id, "from_state": "unexamined",
+            "to_state": "active", "to_grade": "l3", "passed": 3, "total": 3,
+            "failed_cases": [], "suite": "evals/onboarding"}))
+        .expect("onboard");
+}
+
+/// The task's routed columns as a degradation leaves them: `(preset,
+/// engine, model label, model profile, state)`.
+fn routed_row(world: &World, task: i64) -> (String, String, String, String, String) {
+    let row = world
+        .admin()
+        .query_one(
+            "select preset_id, engine, model_label, model, state
+               from mission_tasks where id = $1",
+            &[&task],
+        )
+        .expect("the task");
+    (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4))
+}
+
+/// `preset`'s cooldown end, if it is cooling.
+fn cooling(world: &World, preset: &str) -> Option<i64> {
+    world
+        .admin()
+        .query_one(
+            "select cooling_until_ms from grading_presets where preset_id = $1",
+            &[&preset],
+        )
+        .expect("the preset")
+        .get(0)
+}
+
+/// The enrolled node's host-fault strikes.
+fn strikes(world: &World) -> i32 {
+    world
+        .admin()
+        .query_one(
+            "select host_fault_strikes from spawn_node_state where node_id = $1",
+            &[&world.node],
+        )
+        .expect("the node")
+        .get(0)
+}
+
+fn alerts(world: &World) -> i64 {
+    world
+        .admin()
+        .query_one("select count(*) from spawn_alerts", &[])
+        .expect("the alerts")
+        .get(0)
+}
+
+/// A fresh mission of the world's source with one task routed at `l3` onto
+/// `preset`, dispatched remotely, then completed at epoch 1 with a
+/// `quota_exhausted` result carrying `retry_s`: `(task, job)`.
+fn quota_job(world: &World, case: &str, preset: &str, retry_s: &str) -> (i64, String) {
+    use spawn_core::grading::TaskDifficulty;
+    use spawn_core::node_proto::json::OrderedMap;
+    let mission = world
+        .store
+        .mission_add(case, &json!([world.source]), "human")
+        .expect("a mission");
+    let task = world
+        .store
+        .task_assign_routed(
+            mission,
+            "ephemeral",
+            "q",
+            "quota work",
+            "default",
+            false,
+            false,
+            TaskDifficulty::L3,
+            Some(preset),
+        )
+        .expect("a routed task");
+    let remote = Remote {
+        task,
+        engine: "agy".to_string(),
+        model: Some("gemini-pro-orchestrator-neon".to_string()),
+        attended_on: None,
+        timeout_s: 600,
+    };
+    let said = dispatch(
+        &world.store,
+        &world.root(),
+        &remote,
+        &world.lookup(),
+        DispatchMode::Manual,
+    )
+    .expect("delivered");
+    let job = said["remote_job"].as_str().expect("a job").to_string();
+    world
+        .admin()
+        .execute(
+            "update spawn_remote_jobs
+                set state = 'completed', lease_epoch = 1, node_id = $2,
+                    result = jsonb_build_object('lease_epoch', 1)
+              where job_id = $1",
+            &[&job, &world.node],
+        )
+        .expect("completed");
+    let (mut meta, log) = meta(&job, 1, None);
+    meta.exit_code = None;
+    meta.wrapper_error = Some(QUOTA_EXHAUSTED.to_string());
+    meta.env = Some(OrderedMap(vec![(
+        "quota_retry_after_s".to_string(),
+        retry_s.to_string(),
+    )]));
+    world.stage(&meta, &log, &[]);
+    (task, job)
+}
+
+#[test]
+fn a_quota_exhausted_run_never_strikes_the_node() {
+    let (mut meta, _) = meta(JOB, 1, None);
+    change(QUOTA_EXHAUSTED, &mut meta, &mut Vec::new());
+    meta.validate().expect("a result");
+    let failure = ending(&meta).expect_err(QUOTA_EXHAUSTED);
+    assert_eq!(
+        (failure.evidence.as_str(), failure.strike, failure.next),
+        (QUOTA_EXHAUSTED, false, FaultNext::DeadLetter),
+        "the account's state, not the node's"
+    );
+}
+
+#[test]
+fn the_quota_retry_hint_is_the_engines_defaulted_and_bounded() {
+    let hinted = |raw: &str| {
+        let (mut meta, _) = meta(JOB, 1, None);
+        meta.env = Some(spawn_core::node_proto::json::OrderedMap(vec![(
+            "quota_retry_after_s".to_string(),
+            raw.to_string(),
+        )]));
+        quota_retry_after_s(&meta)
+    };
+    let (defaulted, _) = meta(JOB, 1, None);
+    assert_eq!(quota_retry_after_s(&defaulted), 1800);
+    assert_eq!(hinted("600"), 600);
+    assert_eq!(hinted("10"), 300, "never less than five minutes");
+    assert_eq!(hinted("1000000"), 86_400, "never more than a day");
+    assert_eq!(hinted("soon"), 1800, "a hint that is no number");
+}
+
+/// A quota-exhausted run cools its preset and degrades the task onto the
+/// next sufficient one, in the same pass: the task moves to the fallback
+/// preset's engine and model, a fresh remote job is queued, the node is not
+/// struck and no dead-letter alert is raised.
+#[test]
+fn a_quota_exhausted_task_degrades_onto_the_next_sufficient_preset() {
+    let world = World::new("quota_degrade", "Fix the parser.");
+    preset(
+        &world.store,
+        "agy-l3-neon",
+        "agy",
+        "gemini-pro-orchestrator-neon",
+        1,
+    );
+    preset(
+        &world.store,
+        "frontier-opus-5-5",
+        "claude",
+        "claude-opus-5-5",
+        5,
+    );
+    let (task, job) = quota_job(&world, "quota fallback", "agy-l3-neon", "600");
+    let now = crate::grading::now_ms();
+    let collected = world.collect();
+    let (_, outcome) = collected
+        .iter()
+        .find(|(id, _)| id == &job)
+        .expect("the quota result is collected");
+    let Collected::Faulted { failure, next } = outcome else {
+        panic!("a fault: {outcome:?}");
+    };
+    assert_eq!(
+        (failure.evidence.as_str(), failure.strike),
+        (QUOTA_EXHAUSTED, false)
+    );
+    assert_eq!(*next, Some(FaultNext::DeadLetter), "the failed job");
+    assert!(
+        failure.reason.contains("frontier-opus-5-5"),
+        "{}",
+        failure.reason
+    );
+    // The task runs on the fallback preset, dispatched afresh.
+    assert_eq!(
+        routed_row(&world, task),
+        (
+            "frontier-opus-5-5".to_string(),
+            "claude".to_string(),
+            "claude-opus-5-5".to_string(),
+            "default".to_string(),
+            "delivered".to_string(),
+        )
+    );
+    // The failing preset is cooling for the engine's hint, and the fresh job
+    // runs on the fallback.
+    let until = cooling(&world, "agy-l3-neon").expect("cooled");
+    assert!(
+        (now + 600_000..=crate::grading::now_ms() + 600_000).contains(&until),
+        "{until}"
+    );
+    let queued = world.queued_agents();
+    let [fresh] = queued.as_slice() else {
+        panic!("one fresh job: {queued:?}");
+    };
+    assert_eq!(fresh.task_id, Some(task));
+    assert_eq!(fresh.spec["inputs"]["engine"], "claude");
+    assert_eq!(fresh.spec["inputs"]["model"], "claude-opus-5-5");
+    // The failed job is settled, the node untouched by this account state.
+    assert_eq!(
+        world
+            .store
+            .remote_job(&job)
+            .expect("the job")
+            .expect("it")
+            .state(),
+        RemoteJobState::DeadLetter
+    );
+    assert_eq!(strikes(&world), 0);
+    assert_eq!(alerts(&world), 0, "a task that moved on needs no alert");
+    // A second pass collects nothing more: no loop.
+    assert!(world.collect().is_empty());
+}
+
+/// With no other preset graded for the task, a quota-exhausted run cools
+/// the failing preset and dead-letters with the quota alert, unstruck and
+/// without looping on the same preset.
+#[test]
+fn a_quota_exhausted_task_with_no_fallback_dead_letters_once() {
+    let world = World::new("quota_dead_letter", "Fix the parser.");
+    preset(
+        &world.store,
+        "agy-l3-neon",
+        "agy",
+        "gemini-pro-orchestrator-neon",
+        1,
+    );
+    let (task, job) = quota_job(&world, "quota alone", "agy-l3-neon", "300");
+    let collected = world.collect();
+    let (_, outcome) = collected
+        .iter()
+        .find(|(id, _)| id == &job)
+        .expect("the quota result is collected");
+    let Collected::Faulted { failure, next } = outcome else {
+        panic!("a fault: {outcome:?}");
+    };
+    assert!(!failure.strike);
+    assert_eq!(*next, Some(FaultNext::DeadLetter));
+    // The task still waits, on the preset whose account ran out, which is
+    // cooling now.
+    assert_eq!(
+        world
+            .store
+            .task_remote_facts(task)
+            .expect("facts")
+            .expect("it")["state"],
+        "delivered"
+    );
+    assert!(cooling(&world, "agy-l3-neon").is_some());
+    let alert = world
+        .admin()
+        .query_one(
+            "select kind, evidence from spawn_alerts where key = $1",
+            &[&format!("remote_agent_dead:{job}")],
+        )
+        .expect("the quota alert");
+    assert_eq!(alert.get::<_, String>(0), "remote_agent_dead_letter");
+    let evidence: Value = alert.get(1);
+    assert!(
+        evidence["reason"]
+            .as_str()
+            .expect("a reason")
+            .contains("quota"),
+        "{evidence}"
+    );
+    assert!(world.queued_agents().is_empty(), "no fresh job");
+    assert_eq!(strikes(&world), 0);
+    // Again: nothing new is queued, no second alert, no loop.
+    assert!(world.collect().is_empty());
+    assert_eq!(alerts(&world), 1);
+    assert!(world.queued_agents().is_empty());
 }

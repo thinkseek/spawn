@@ -319,6 +319,10 @@ pub struct GradedPreset {
     pub updated_at_ms: i64,
     /// The `grading.recorded` event that last changed it.
     pub last_event: i64,
+    /// Until when routing skips it (a `preset.cooling` record: a
+    /// quota-exhausted engine's account): None means never cooled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooling_until_ms: Option<i64>,
 }
 
 /// The engine a preset's worker runs ([`GradedPreset::driver_id`]).
@@ -372,6 +376,12 @@ impl GradedPreset {
     /// Whether routing may give it a task: a routed state and a grade.
     pub fn is_routable(&self) -> bool {
         self.routing_grade().is_some()
+    }
+
+    /// Whether routing skips it at `now_ms` (its `cooling_until_ms` has not
+    /// passed).
+    pub fn is_cooling_at(&self, now_ms: i64) -> bool {
+        self.cooling_until_ms.is_some_and(|until| until > now_ms)
     }
 
     /// The name of the profile it runs as: its [`ExecutionProfile`], else
@@ -666,6 +676,15 @@ pub enum RoutingError {
         /// Stepped difficulty used for routing.
         routed_difficulty: TaskDifficulty,
     },
+    /// Named preset is cooling (a quota-exhausted engine's account, or a
+    /// person's hold) and routing does not give it a task before it ends.
+    #[error("preset {preset_id} is cooling until {cooling_until_ms} ms: routing skips it")]
+    Cooling {
+        /// Requested preset identifier.
+        preset_id: String,
+        /// When its cooldown ends, in Unix epoch milliseconds.
+        cooling_until_ms: i64,
+    },
     /// No routable preset in the catalog satisfies the required grade.
     #[error(
         "no routable preset is graded {required} or above (a task routed at {routed_difficulty})"
@@ -689,6 +708,20 @@ pub fn route_preset(
     quality_rejections: u32,
     explicit_preset: Option<&str>,
     catalog: &[GradedPreset],
+) -> Result<RoutingDecision, RoutingError> {
+    route_preset_at(difficulty, quality_rejections, explicit_preset, catalog, 0)
+}
+
+/// [`route_preset`] at `now_ms`: a preset cooling then
+/// ([`GradedPreset::is_cooling_at`]) is never routed, named or not, so a
+/// quota-exhausted preset's tasks fall through to the next sufficient one
+/// and recover once its cooldown ends.
+pub fn route_preset_at(
+    difficulty: TaskDifficulty,
+    quality_rejections: u32,
+    explicit_preset: Option<&str>,
+    catalog: &[GradedPreset],
+    now_ms: i64,
 ) -> Result<RoutingDecision, RoutingError> {
     let routed_difficulty = difficulty.for_rework(quality_rejections);
     let required = routed_difficulty.required_grade();
@@ -719,6 +752,12 @@ pub fn route_preset(
                 state: preset.state,
             });
         }
+        if let Some(until) = preset.cooling_until_ms.filter(|until| *until > now_ms) {
+            return Err(RoutingError::Cooling {
+                preset_id: name.to_string(),
+                cooling_until_ms: until,
+            });
+        }
         let grade = preset
             .routing_grade()
             .ok_or_else(|| RoutingError::Ungraded {
@@ -736,6 +775,7 @@ pub fn route_preset(
     }
     catalog
         .iter()
+        .filter(|preset| !preset.is_cooling_at(now_ms))
         .filter_map(|preset| Some((preset, preset.routing_grade()?)))
         .filter(|(_, grade)| *grade >= required)
         .min_by(|(a, a_grade), (b, b_grade)| {
@@ -1989,7 +2029,7 @@ pub fn route_with_reprobe(
     now_ms: i64,
     interval_ms: i64,
 ) -> Result<RoutingDecision, RoutingError> {
-    let base = route_preset(difficulty, 0, None, catalog)?;
+    let base = route_preset_at(difficulty, 0, None, catalog, now_ms)?;
     let required = difficulty.required_grade();
     let last = |preset: &GradedPreset| {
         activity
@@ -2004,6 +2044,7 @@ pub fn route_with_reprobe(
         .iter()
         .filter(|preset| {
             preset.preset_id != base.preset_id
+                && !preset.is_cooling_at(now_ms)
                 && preset.calibrated_grade == Some(required)
                 && reprobe_due(preset, activity, now_ms, interval_ms)
         })
@@ -2260,6 +2301,7 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
             last_event: 0,
+            cooling_until_ms: None,
         }
     }
 
@@ -2820,6 +2862,40 @@ mod tests {
             })
         );
         assert!(route_preset(TaskDifficulty::L1, 0, None, &[]).is_err());
+    }
+
+    #[test]
+    fn routing_skips_a_cooling_preset_until_its_cooldown_ends() {
+        let mut neon = preset("agy-l3-neon", SkillGrade::L3, 1);
+        neon.cooling_until_ms = Some(10_000);
+        let catalog = vec![neon, preset("frontier-opus-5-5", SkillGrade::L3, 2)];
+        let routed = |now_ms| {
+            route_preset_at(TaskDifficulty::L3, 0, None, &catalog, now_ms)
+                .unwrap()
+                .preset_id
+        };
+        // Cooling: the next sufficient preset takes the task.
+        assert_eq!(routed(9_999), "frontier-opus-5-5");
+        assert_eq!(routed(10_000), "agy-l3-neon");
+        assert_eq!(routed(i64::MAX), "agy-l3-neon");
+        // A named cooling preset is refused, not routed.
+        assert_eq!(
+            route_preset_at(TaskDifficulty::L3, 0, Some("agy-l3-neon"), &catalog, 9_999),
+            Err(RoutingError::Cooling {
+                preset_id: "agy-l3-neon".to_string(),
+                cooling_until_ms: 10_000,
+            })
+        );
+        // Every preset cooling leaves nothing sufficient.
+        let mut other = preset("frontier-opus-5-5", SkillGrade::L3, 2);
+        other.cooling_until_ms = Some(20_000);
+        assert_eq!(
+            route_preset_at(TaskDifficulty::L3, 0, None, &[catalog[0].clone(), other], 1),
+            Err(RoutingError::NoSufficientPreset {
+                required: SkillGrade::L3,
+                routed_difficulty: TaskDifficulty::L3,
+            })
+        );
     }
 
     #[test]

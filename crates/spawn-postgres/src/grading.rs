@@ -25,7 +25,7 @@ use crate::PostgresStore;
 const CATALOG: &str = "select preset_id, engine_label, model_label, model_profile, cost_rank,
                               state, onboarded_grade, calibrated_grade, locked_grade,
                               window_start_ms, created_at_ms, updated_at_ms, last_event,
-                              execution_profile
+                              execution_profile, cooling_until_ms
                          from grading_presets order by preset_id";
 
 /// When each preset last had a task first assigned to it, by difficulty:
@@ -230,6 +230,7 @@ fn preset(row: &postgres::Row) -> Result<GradedPreset, StoreError> {
         created_at_ms: row.get("created_at_ms"),
         updated_at_ms: row.get("updated_at_ms"),
         last_event: row.get("last_event"),
+        cooling_until_ms: row.get("cooling_until_ms"),
     })
 }
 
@@ -257,6 +258,48 @@ impl PostgresStore {
     pub fn grading_refold(&self) -> Result<(), StoreError> {
         self.execute("select spawn_grading_refold()", &[])?;
         Ok(())
+    }
+
+    /// Cool preset `preset` until `until_ms` (`None`: clear its cooldown),
+    /// recording `reason` as a `preset.cooling` event of the grading log
+    /// (`spawn_grading_cool`): the integrator's and the supervisor's quota
+    /// fallback, kept by a refold. Returns the event id.
+    pub fn grading_cool(
+        &self,
+        preset: &str,
+        until_ms: Option<i64>,
+        reason: &str,
+    ) -> Result<i64, StoreError> {
+        Ok(self
+            .query_one(
+                "select spawn_grading_cool($1, $2, $3)",
+                &[&preset, &until_ms, &crate::missions::masked(reason)],
+            )?
+            .get(0))
+    }
+
+    /// Degrade delivered task `task` from preset `from` onto `preset`
+    /// (`spawn_task_degrade`): cool `from` until `cooling_until_ms`, reroute
+    /// the task onto `preset`'s model, engine and model label, and reset it
+    /// for a fresh remote dispatch, in one transaction. Returns the record.
+    pub fn task_degrade(
+        &self,
+        task: i64,
+        preset: &str,
+        from: &str,
+        cooling_until_ms: i64,
+        reason: &str,
+    ) -> Result<Value, StoreError> {
+        self.query_json(
+            "select spawn_task_degrade($1, $2, $3, $4, $5)",
+            &[
+                &task,
+                &preset,
+                &from,
+                &cooling_until_ms,
+                &crate::missions::masked(reason),
+            ],
+        )
     }
 
     /// `preset`'s calibration window (`OUTCOMES`): its closed tasks at

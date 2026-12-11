@@ -749,12 +749,13 @@ fn relations_shown_to_the_reader(client: &mut Client) -> Vec<String> {
 }
 
 /// The functions granted to a database's supervisor login (schema.sql).
-const SUPERVISOR_FUNCTIONS: [&str; 19] = [
+const SUPERVISOR_FUNCTIONS: [&str; 21] = [
     "spawn_commit_now(text) EXECUTE",
     "spawn_commit_now_rows(text) EXECUTE",
     "spawn_decision_record(text) EXECUTE",
     "spawn_follow_up_cancel(bigint) EXECUTE",
     "spawn_follow_up_set(text,text,bigint,text) EXECUTE",
+    "spawn_grading_cool(text,bigint,text) EXECUTE",
     "spawn_mission_add(text,jsonb,text) EXECUTE",
     "spawn_mission_close(bigint,text,text) EXECUTE",
     "spawn_objective_retire(jsonb) EXECUTE",
@@ -763,6 +764,7 @@ const SUPERVISOR_FUNCTIONS: [&str; 19] = [
     "spawn_task_assign(bigint,text,text,text,text,boolean,boolean,integer,text,jsonb,text,text,text) EXECUTE",
     "spawn_task_cancel(bigint) EXECUTE",
     "spawn_task_contract(text) EXECUTE",
+    "spawn_task_degrade(bigint,text,text,bigint,text) EXECUTE",
     "spawn_task_models(bigint) EXECUTE",
     "spawn_task_reassign(bigint,text) EXECUTE",
     "spawn_task_reroute(bigint,text,integer,integer) EXECUTE",

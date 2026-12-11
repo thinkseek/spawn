@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use spawn_core::event::ModelProfile;
 use spawn_core::grading::{
     DifficultyClassification, GradedPreset, RoutingDecision, RoutingError, TaskDifficulty,
-    classify_difficulty, route_preset, route_with_reprobe,
+    classify_difficulty, route_preset_at, route_with_reprobe,
 };
 use spawn_core::mission::WorkspaceKind;
 use spawn_postgres::Assignment;
@@ -1065,11 +1065,12 @@ fn placement(
     }
     if explicit {
         let catalog = store.grading_catalog().map_err(|error| error.to_string())?;
-        return route_preset(
+        return route_preset_at(
             difficulty.unwrap_or_default(),
             0,
             preset.as_deref(),
             &catalog,
+            crate::grading::now_ms(),
         )
         .map(|decision| Placement::Routed(decision, None))
         .map_err(|error| format!("agent grading: {error}"));
@@ -1514,11 +1515,12 @@ pub(crate) fn quality_reroute(
     }
     let rejections = u32::try_from(routed.quality_rejections.saturating_add(1)).unwrap_or(1);
     let catalog = store.grading_catalog().map_err(|error| error.to_string())?;
-    if preset_holds(current, routed.difficulty, rejections, &catalog) {
+    let now_ms = crate::grading::now_ms();
+    if preset_holds(current, routed.difficulty, rejections, &catalog, now_ms) {
         return Ok(None);
     }
     Ok(Some(ReworkReroute {
-        route: route_preset(routed.difficulty, rejections, None, &catalog),
+        route: route_preset_at(routed.difficulty, rejections, None, &catalog, now_ms),
         revision: routed.revisions.saturating_add(1),
         model: routed.model,
     }))
@@ -1546,9 +1548,16 @@ pub(crate) fn continuation_route(
     };
     let rejections = u32::try_from(routed.quality_rejections).unwrap_or(0);
     let catalog = store.grading_catalog().map_err(|error| error.to_string())?;
+    let now_ms = crate::grading::now_ms();
     Ok(Some(
-        route_preset(routed.difficulty, rejections, Some(current), &catalog)
-            .or_else(|_| route_preset(routed.difficulty, rejections, None, &catalog)),
+        route_preset_at(
+            routed.difficulty,
+            rejections,
+            Some(current),
+            &catalog,
+            now_ms,
+        )
+        .or_else(|_| route_preset_at(routed.difficulty, rejections, None, &catalog, now_ms)),
     ))
 }
 
@@ -1559,10 +1568,12 @@ fn preset_holds(
     difficulty: TaskDifficulty,
     quality_rejections: u32,
     catalog: &[GradedPreset],
+    now_ms: i64,
 ) -> bool {
     let required = difficulty.for_rework(quality_rejections).required_grade();
     catalog.iter().any(|preset| {
         preset.preset_id == current
+            && !preset.is_cooling_at(now_ms)
             && preset
                 .routing_grade()
                 .is_some_and(|grade| grade >= required)

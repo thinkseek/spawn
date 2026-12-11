@@ -13393,7 +13393,8 @@ fn a_routed_objectives_gate_rejection_steps_its_rework_up() {
     assert_eq!(
         rerouted,
         json!({"type": "task.rerouted", "id": task, "preset_id": "mid", "model": "default",
-               "from_preset_id": "small", "revision": 1, "routed_difficulty": "l2"})
+               "from_preset_id": "small", "revision": 1, "routed_difficulty": "l2",
+               "engine": "claude", "model_label": "mid"})
     );
     assert_eq!(task_state(&db, mission, task), "revise");
     assert_eq!(

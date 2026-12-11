@@ -6377,6 +6377,65 @@ fn a_node_that_unpacks_no_context_pack_is_granted_no_pack_bearing_job() {
     );
 }
 
+/// Model admission: a node advertising `spec.engine_models.<engine>` (an
+/// array of model names) takes only the agent jobs whose `inputs.model` that
+/// array holds, so an incompatible gateway's model is never scheduled there;
+/// a job naming no model, a node with no array for the job's engine, and an
+/// empty array are admitted as before (backward compatible).
+#[test]
+fn a_node_admits_only_the_models_its_engine_advertises() {
+    let (store, schema) = store("rj_engine_models_admits");
+    let mut client = admin(&schema);
+    let mut advertising = agent_spec("n300");
+    advertising["engine_models"] = json!({"claude": ["claude-opus-5-5", "claude-sonnet-5-5"]});
+    let mut other_engine = agent_spec("n301");
+    other_engine["engine_models"] = json!({"agy": ["gemini-pro-orchestrator-neon"]});
+    let mut empty = agent_spec("n302");
+    empty["engine_models"] = json!({"claude": []});
+    let older = agent_spec("n303");
+    let (listed, unlisted, unnamed) = (
+        "agent-model-listed-001",
+        "agent-model-unlisted-01",
+        "agent-model-unnamed-001",
+    );
+    let mut jobs = [
+        agent_job(listed, None),
+        agent_job(unlisted, None),
+        agent_job(unnamed, None),
+    ];
+    jobs[0].spec["inputs"]["model"] = json!("claude-opus-5-5");
+    jobs[1].spec["inputs"]["model"] = json!("claude-haiku-5-5");
+    jobs[2].spec["inputs"]
+        .as_object_mut()
+        .expect("its inputs")
+        .remove("model");
+    for job in &jobs {
+        store.remote_job_enqueue(job).expect("a job");
+    }
+    let mut admits = |spec: &Value, job: &str| -> bool {
+        let name = spec["name"].as_str().expect("its name").to_string();
+        client
+            .query_one(
+                "select spawn_node_admits($1, $2, j) from spawn_remote_jobs j where j.job_id = $3",
+                &[&name, spec, &job],
+            )
+            .expect("spawn_node_admits")
+            .get(0)
+    };
+    assert!(admits(&advertising, listed), "the model it advertises");
+    assert!(
+        !admits(&advertising, unlisted),
+        "a model it does not run is never scheduled there"
+    );
+    assert!(admits(&advertising, unnamed), "a job naming no model");
+    assert!(admits(&older, unlisted), "a node advertising no models");
+    assert!(
+        admits(&other_engine, unlisted),
+        "no array for the job's engine"
+    );
+    assert!(admits(&empty, unlisted), "an empty array admits any model");
+}
+
 /// Phase 2A: a contracted task goes to a node only with its context pack
 /// named (22023 otherwise), and the publication of its return reports it
 /// by the handoff sealed from the returned commit only: prose for it is

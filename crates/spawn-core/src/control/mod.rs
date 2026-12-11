@@ -9,7 +9,7 @@
 //!   follow-up ledger records (`follow_up.set`, `follow_up.cancelled`,
 //!   `follow_up.told`, issue #417).
 //! - [`GradingRecord`] covers every `grading.recorded` `'type'` folded by
-//!   `spawn_grading_apply` / `spawn_grading_record` (`preset.*`, 5 variants).
+//!   `spawn_grading_apply` / `spawn_grading_record` (`preset.*`, 6 variants).
 //! - Spawn's restore drills are emitted under `backup.drilled.*`; there are no
 //!   separate `restore.*` event types in `schema.sql`.
 //!
@@ -73,8 +73,8 @@ pub use episode_views::{
 pub use error::ControlRecordError;
 pub use follow_up_records::{FollowUpCancelledRecord, FollowUpSetRecord, FollowUpToldRecord};
 pub use grading::{
-    GradingRecord, GradingRecordKind, PresetGradeLockedRecord, PresetOnboardedRecord,
-    PresetRegisteredRecord, PresetRegradedRecord, PresetStateChangedRecord,
+    GradingRecord, GradingRecordKind, PresetCoolingRecord, PresetGradeLockedRecord,
+    PresetOnboardedRecord, PresetRegisteredRecord, PresetRegradedRecord, PresetStateChangedRecord,
 };
 pub use host_records::{
     AlertClearedRecord, AlertFiredRecord, AlertJudgedRecord, AlertUpdatedRecord,

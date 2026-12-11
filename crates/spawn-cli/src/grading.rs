@@ -1290,6 +1290,7 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
             last_event: 0,
+            cooling_until_ms: None,
         }
     }
 
@@ -2148,7 +2149,7 @@ mod database_tests {
             first["rerouted"],
             json!({"type": "task.rerouted", "id": task, "preset_id": "mid",
                    "model": "default", "from_preset_id": "small", "revision": 1,
-                   "routed_difficulty": "l2"})
+                   "routed_difficulty": "l2", "engine": "claude", "model_label": "mid"})
         );
         assert!(first.get("same_model_profile").is_none(), "{first}");
         // The second still needs l2: mid keeps it.
@@ -2485,7 +2486,8 @@ mod database_tests {
             first["rerouted"],
             json!({"type": "task.rerouted", "id": task, "preset_id": "opus",
                    "model": "default", "from_preset_id": "qwen", "revision": 1,
-                   "routed_difficulty": "l2", "execution_profile": "opus-max"})
+                   "routed_difficulty": "l2", "execution_profile": "opus-max",
+                   "engine": "claude", "model_label": "opus"})
         );
         // The answer the web reads names every profile.
         let api = super::api_catalog(&catalog, &[], 0, i64::MAX);
@@ -2543,7 +2545,7 @@ mod database_tests {
             rerouted,
             json!({"type": "task.rerouted", "id": easy, "preset_id": "mid",
                    "model": "default", "from_preset_id": "small", "revision": 1,
-                   "routed_difficulty": "l2"})
+                   "routed_difficulty": "l2", "engine": "claude", "model_label": "mid"})
         );
         let routed = store.routed_task(easy).unwrap().unwrap();
         assert_eq!(routed.state, "revise");

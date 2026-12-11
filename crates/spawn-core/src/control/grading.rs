@@ -1,5 +1,5 @@
 //! The sibling [`GradingRecord`] ADT (`grading.recorded` `preset.*` stream,
-//! 5 variants).
+//! 6 variants).
 
 use std::collections::BTreeMap;
 
@@ -117,6 +117,23 @@ pub struct PresetStateChangedRecord {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Payload for `preset.cooling`: a runtime cooldown (the integrator's quota
+/// fallback, or a person's hold) ending at `cooling_until_ms`; null ends it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PresetCoolingRecord {
+    /// Preset identifier whose cooldown this is.
+    pub preset_id: String,
+    /// When the cooldown ends, Unix epoch milliseconds; `None` ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooling_until_ms: Option<i64>,
+    /// Why it was cooled (`quota_exhausted`, ...), when said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Forward-compatible extra JSON fields.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
 /// Discriminant for every `grading.recorded` variant in `spawn_grading_apply`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum GradingRecordKind {
@@ -130,16 +147,19 @@ pub enum GradingRecordKind {
     PresetGradeLocked,
     /// `preset.state_changed` record.
     PresetStateChanged,
+    /// `preset.cooling` record.
+    PresetCooling,
 }
 
 impl GradingRecordKind {
-    /// Every `GradingRecordKind` (5 variants).
-    pub const ALL: [Self; 5] = [
+    /// Every `GradingRecordKind` (6 variants).
+    pub const ALL: [Self; 6] = [
         Self::PresetRegistered,
         Self::PresetOnboarded,
         Self::PresetRegraded,
         Self::PresetGradeLocked,
         Self::PresetStateChanged,
+        Self::PresetCooling,
     ];
 
     /// Exact SQL `'type'` wire name.
@@ -150,6 +170,7 @@ impl GradingRecordKind {
             Self::PresetRegraded => "preset.regraded",
             Self::PresetGradeLocked => "preset.grade_locked",
             Self::PresetStateChanged => "preset.state_changed",
+            Self::PresetCooling => "preset.cooling",
         }
     }
 
@@ -179,6 +200,9 @@ pub enum GradingRecord {
     /// `preset.state_changed` grading record.
     #[serde(rename = "preset.state_changed")]
     PresetStateChanged(PresetStateChangedRecord),
+    /// `preset.cooling` grading record.
+    #[serde(rename = "preset.cooling")]
+    PresetCooling(PresetCoolingRecord),
 }
 
 impl GradingRecord {
@@ -189,6 +213,7 @@ impl GradingRecord {
         "preset.regraded",
         "preset.grade_locked",
         "preset.state_changed",
+        "preset.cooling",
     ];
 
     /// Strong kind enum for this record.
@@ -199,6 +224,7 @@ impl GradingRecord {
             Self::PresetRegraded(_) => GradingRecordKind::PresetRegraded,
             Self::PresetGradeLocked(_) => GradingRecordKind::PresetGradeLocked,
             Self::PresetStateChanged(_) => GradingRecordKind::PresetStateChanged,
+            Self::PresetCooling(_) => GradingRecordKind::PresetCooling,
         }
     }
 
@@ -228,6 +254,7 @@ impl GradingRecord {
             Self::PresetRegraded(r) => &r.extra,
             Self::PresetGradeLocked(r) => &r.extra,
             Self::PresetStateChanged(r) => &r.extra,
+            Self::PresetCooling(r) => &r.extra,
         };
         reject_extra(record.kind_str(), extra)?;
         Ok(record)
