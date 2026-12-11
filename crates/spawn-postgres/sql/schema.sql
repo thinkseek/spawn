@@ -3010,6 +3010,12 @@ alter table grading_presets add column if not exists execution_profile text
     check (execution_profile ~ '^[a-z0-9][a-z0-9_-]{0,63}$'
            and execution_profile not in ('default', 'cheap'));
 
+-- Until when routing skips the preset (`preset.cooling`): a quota-exhausted
+-- engine's account, or a person's hold. Null: never cooled. Cleared by a
+-- state change or a re-registration. Added here only, so a migrated table
+-- keeps a fresh one's column order.
+alter table grading_presets add column if not exists cooling_until_ms bigint;
+
 -- Calibration's window: the tasks first assigned to a preset, at one
 -- difficulty, newest first (spawn-postgres grading.rs `OUTCOMES`).
 create index if not exists mission_tasks_first_preset
@@ -4661,13 +4667,20 @@ begin
            and not exists (select 1 from mission_source_reds r
                             where r.source = p.source);
     when 'task.rerouted' then
-        -- Agent grading's rework step-up (docs/agent-grading.md,
-        -- `spawn_task_reroute`): a task sent back runs its next revision on
-        -- the stronger preset the record names, on that preset's model.
-        -- `first_preset_id` stays: calibration counts the task for the
-        -- preset it was first assigned to.
-        update mission_tasks set preset_id = p_record ->> 'preset_id',
-                                 model = p_record ->> 'model'
+        -- Agent grading's rework step-up and quota fallback
+        -- (docs/agent-grading.md, `spawn_task_reroute`, `spawn_task_degrade`):
+        -- a task sent back runs its next revision on the preset the record
+        -- names, on that preset's model, engine and model label (a record
+        -- from before it named the engine updates neither). `first_preset_id`
+        -- stays: calibration counts the task for the preset it was first
+        -- assigned to.
+        update mission_tasks
+           set preset_id = p_record ->> 'preset_id',
+               model = p_record ->> 'model',
+               engine = case when p_record ? 'engine'
+                             then p_record ->> 'engine' else engine end,
+               model_label = case when p_record ? 'model_label'
+                                  then p_record ->> 'model_label' else model_label end
          where id = v_id;
     when 'task.held' then
         -- A landing that pushed nothing: its source is held. It stays
@@ -7955,7 +7968,10 @@ begin
     v_record := jsonb_build_object(
         'type', 'task.rerouted', 'id', p_task, 'preset_id', p_preset,
         'model', v_preset.model_profile, 'from_preset_id', v_task.preset_id,
-        'revision', p_revision, 'routed_difficulty', 'l' || p_routed_difficulty)
+        'revision', p_revision, 'routed_difficulty', 'l' || p_routed_difficulty,
+        -- The preset's engine and model label, so the task's next delivery
+        -- starts on them rather than its old preset's.
+        'engine', v_preset.engine_label, 'model_label', v_preset.model_label)
         -- Phase 2: the preset's named execution profile, when it has one.
         || case when v_preset.execution_profile is not null
                 then jsonb_build_object('execution_profile', v_preset.execution_profile)
@@ -7980,6 +7996,8 @@ end $$;
 --   preset.grade_locked  {preset_id, from_grade, to_grade (null: unlocked), from_state,
 --                         to_state}
 --   preset.state_changed {preset_id, from_state, to_state}
+--   preset.cooling       {preset_id, cooling_until_ms (null: not cooling), reason}
+--                        (runtime quota fallback; spawn_grading_cool records it)
 create or replace function spawn_grading_apply(p_record jsonb, p_at bigint, p_event bigint)
 returns void language plpgsql as $$
 declare
@@ -8014,11 +8032,20 @@ begin
                last_event = p_event
          where preset_id = v_id;
     when 'preset.state_changed' then
-        -- A preset enabled again starts its calibration window afresh.
+        -- A preset enabled again starts its calibration window afresh, and
+        -- a state change ends any cooldown: routing reads the new state.
         update grading_presets
            set state = p_record ->> 'to_state',
+               cooling_until_ms = null,
                window_start_ms = case when p_record ->> 'to_state' = 'disabled'
                                       then window_start_ms else p_at end,
+               updated_at_ms = p_at, last_event = p_event
+         where preset_id = v_id;
+    when 'preset.cooling' then
+        -- A runtime cooldown (spawn_grading_cool): routing skips the preset
+        -- until then; a null ends it.
+        update grading_presets
+           set cooling_until_ms = (p_record ->> 'cooling_until_ms')::bigint,
                updated_at_ms = p_at, last_event = p_event
          where preset_id = v_id;
     else
@@ -8224,6 +8251,113 @@ begin
                                                    'detail', jsonb_build_object('record', p_record))) a;
     perform spawn_grading_apply(p_record, v_at, v_event);
     return v_event;
+end $$;
+
+-- Cool preset `p_preset` until `p_cooling_until_ms` (null: end its
+-- cooldown), appending the `preset.cooling` record the catalog folds: the
+-- runtime's quota fallback (`spawn-integrate`), the supervisor's, or the
+-- owner's. The checked `spawn_grading_record` is the people's alone; this
+-- one admits every mission caller, and validates only that the preset is in
+-- the catalog. Returns its event's id.
+create or replace function spawn_grading_cool(
+    p_preset text, p_cooling_until_ms bigint, p_reason text
+) returns bigint language plpgsql security definer as $$
+declare
+    v_event bigint;
+    v_at bigint;
+    v_record jsonb;
+begin
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957402, 0);
+    if spawn_mission_caller() is null then
+        raise exception '% may not cool grading presets', session_user using errcode = '42501';
+    end if;
+    if not exists (select 1 from grading_presets where preset_id = p_preset) then
+        raise exception 'preset % is not in the grading catalog', coalesce(p_preset, 'null');
+    end if;
+    v_record := jsonb_build_object(
+        'type', 'preset.cooling', 'preset_id', p_preset,
+        'cooling_until_ms', p_cooling_until_ms,
+        'reason', nullif(btrim(coalesce(p_reason, '')), ''));
+    select a.out_id, a.out_at into v_event, v_at
+      from spawn_append_trusted('agent_control', 'session_control', null, 'control', null,
+                                jsonb_build_object('name', 'grading.recorded',
+                                                   'detail', jsonb_build_object('record', v_record))) a;
+    perform spawn_grading_apply(v_record, v_at, v_event);
+    return v_event;
+end $$;
+
+-- The runtime's quota fallback for a routed task (agent_jobs' collection):
+-- cool the preset its engine ran out of quota on until
+-- `p_cooling_until_ms`, move the delivered task `p_task` onto another
+-- preset, and reset it for a fresh remote dispatch, in one transaction.
+-- Refused, recording nothing, unless the task is delivered on exactly
+-- `p_from_preset`, and `p_preset` is another routable preset graded for the
+-- task's difficulty stepped up for its quality rejections. Returns the
+-- reroute record with the reset the restart made.
+create or replace function spawn_task_degrade(
+    p_task bigint, p_preset text, p_from_preset text, p_cooling_until_ms bigint, p_reason text
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_lock_mission bigint;
+    v_task mission_tasks%rowtype;
+    v_preset grading_presets%rowtype;
+    v_needed integer;
+    v_record jsonb;
+    v_restart jsonb;
+begin
+    perform spawn_lock_migrate_shared();
+    select mission_id into v_lock_mission from mission_tasks where id = p_task;
+    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    if spawn_mission_caller() is null then
+        raise exception '% may not degrade tasks', session_user using errcode = '42501';
+    end if;
+    select * into v_task from mission_tasks where id = p_task;
+    if v_task.id is null then
+        raise exception 'task % does not exist: there is nothing to degrade', p_task;
+    end if;
+    if v_task.state <> 'delivered' then
+        raise exception 'task % is %, not delivered: only a delivered task degrades onto another preset',
+            p_task, v_task.state;
+    end if;
+    if v_task.preset_id is null or v_task.preset_id is distinct from p_from_preset then
+        raise exception 'task % runs on preset %, not %: it is not degraded', p_task,
+            coalesce(v_task.preset_id, 'none'), coalesce(p_from_preset, 'none');
+    end if;
+    if p_preset is not distinct from p_from_preset then
+        raise exception 'task % runs on preset % already: a degradation names another', p_task,
+            p_preset;
+    end if;
+    select * into v_preset from grading_presets where preset_id = p_preset;
+    if v_preset.preset_id is null then
+        raise exception 'preset % is not in the grading catalog', p_preset;
+    end if;
+    if v_preset.state not in ('active', 'demoted') then
+        raise exception 'preset % is %: only an active or demoted preset is routed',
+            p_preset, v_preset.state;
+    end if;
+    -- `TaskDifficulty::for_rework`, the same thresholds as spawn_task_reroute.
+    v_needed := case when v_task.difficulty = 1 and v_task.quality_rejections >= 3 then 3
+                     when v_task.difficulty = 1 and v_task.quality_rejections >= 1 then 2
+                     when v_task.difficulty = 2 and v_task.quality_rejections >= 2 then 3
+                     else v_task.difficulty end;
+    if coalesce(v_preset.locked_grade, v_preset.calibrated_grade, 0) < v_needed then
+        raise exception 'preset % is graded below the l% task % is routed at', p_preset,
+            v_needed, p_task;
+    end if;
+    perform spawn_grading_cool(p_from_preset, p_cooling_until_ms, p_reason);
+    v_record := jsonb_build_object(
+        'type', 'task.rerouted', 'id', p_task, 'preset_id', p_preset,
+        'model', v_preset.model_profile, 'from_preset_id', v_task.preset_id,
+        'revision', v_task.revisions, 'routed_difficulty', 'l' || v_needed,
+        'engine', v_preset.engine_label, 'model_label', v_preset.model_label,
+        'reason', nullif(btrim(coalesce(p_reason, '')), ''))
+        || case when v_preset.execution_profile is not null
+                then jsonb_build_object('execution_profile', v_preset.execution_profile)
+                else '{}'::jsonb end;
+    perform spawn_control_record(v_record);
+    v_restart := spawn_task_restart_as(p_task, p_reason, spawn_task_cancel_by());
+    return v_record || jsonb_build_object('reset', v_restart);
 end $$;
 
 -- Rebuild the grading catalog from its log. Idempotent: it starts from an
@@ -12169,6 +12303,10 @@ $$;
 -- `versions["context-pack"] = '1'` as well, so a node older than Phase 2A
 -- at agent runtime 2 receives only the jobs that carry none: a contracted
 -- task's records would never reach the workspace its agent reads there.
+-- Model admission: a node advertising `spec.engine_models.<engine>` (an
+-- array of model names) takes only an agent job whose `inputs.model` (when
+-- named) that array holds; no model, no array for that engine, or an empty
+-- array admits the job as before.
 -- R3 P1 #3: the os/arch platform clauses apply to EVERY job kind, evaluated
 -- through spawn_node_effective_holds (labels-derived for default workers),
 -- and run here BEFORE the gw_beat `limit 32` candidate cut so an
@@ -12183,6 +12321,24 @@ returns boolean language sql immutable as $$
                -- whole agent clause in outer parentheses so the os/arch
                -- effective_holds clauses below bind for EVERY job kind.
                (p_job.spec #>> '{inputs,engine}') ~ '^[a-z0-9][a-z0-9_-]{0,31}$'
+           -- Model admission: a node that advertises the models its engine
+           -- runs (`spec.engine_models.<engine>`, an array) takes only the
+           -- jobs whose `inputs.model` it lists. A job naming no model, a
+           -- node advertising no array for that engine, and an empty array
+           -- are admitted as before, so older nodes stay compatible; a job
+           -- whose model an advertising node does not run, a gateway's
+           -- incompatible model among them, is never placed there.
+           and case
+                   when coalesce(p_job.spec #>> '{inputs,model}', '') = '' then true
+                   when jsonb_typeof(p_spec -> 'engine_models'
+                                            -> (p_job.spec #>> '{inputs,engine}'))
+                        is distinct from 'array' then true
+                   else jsonb_array_length(p_spec -> 'engine_models'
+                                                  -> (p_job.spec #>> '{inputs,engine}')) = 0
+                        or (p_spec -> 'engine_models'
+                                    -> (p_job.spec #>> '{inputs,engine}'))
+                           ? (p_job.spec #>> '{inputs,model}')
+               end
            and coalesce(p_spec #>> '{versions,spawn-hc}', '') <> ''
            and coalesce(p_spec #>> '{versions,agent-runtime}', '') = '2'
            -- Phase 2A: a job carrying a task's context pack goes only to a
@@ -17203,7 +17359,9 @@ begin
         'spawn_source_push_request(text, text, text, boolean, boolean, text)',
         'spawn_source_push_hold()',
         'spawn_task_reroute(bigint, text, integer, integer)',
+        'spawn_task_degrade(bigint, text, text, bigint, text)',
         'spawn_grading_apply(jsonb, bigint, bigint)', 'spawn_grading_record(jsonb)',
+        'spawn_grading_cool(text, bigint, text)',
         'spawn_grading_refold()',
         -- N252 self-heal batch RC3: owner-only mission repair-signal read in
         -- the core mission section (outside the stripped S1 ledger block).
@@ -17219,6 +17377,8 @@ begin
         'spawn_task_reassign(bigint, text)', 'spawn_resident_propose(text, text, text)',
         'spawn_resident_retire(text)', 'spawn_task_stages(bigint)', 'spawn_task_models(bigint)',
         'spawn_objective_retire(jsonb)', 'spawn_task_reroute(bigint, text, integer, integer)',
+        'spawn_task_degrade(bigint, text, text, bigint, text)',
+        'spawn_grading_cool(text, bigint, text)',
         'spawn_task_contract(text)', 'spawn_decision_record(text)'] loop
         execute format('grant execute on function %s to %I', v_function,
                        spawn_login_role('spawn_supervisor'));

@@ -111,6 +111,7 @@ fn every_control_and_grading_variant_round_trips_and_covers_all_kinds() {
         json!({"type": "preset.regraded", "preset_id": "neon", "decision": "demote", "from_grade": "l3", "to_grade": "l2", "from_state": "active", "to_state": "demoted", "first_pass": 1, "total": 5}),
         json!({"type": "preset.grade_locked", "preset_id": "neon", "from_grade": null, "to_grade": "l2", "from_state": "active", "to_state": "active"}),
         json!({"type": "preset.state_changed", "preset_id": "neon", "from_state": "active", "to_state": "disabled"}),
+        json!({"type": "preset.cooling", "preset_id": "neon", "cooling_until_ms": 1_797_010_000_000_i64, "reason": "quota_exhausted"}),
     ];
     let mut seen_grading = BTreeSet::new();
     for payload in &grading_samples {

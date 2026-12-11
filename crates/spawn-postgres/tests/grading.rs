@@ -740,7 +740,8 @@ fn a_rejection_reroutes_the_rework_in_the_same_statement() {
     assert_eq!(
         rerouted,
         json!({"type": "task.rerouted", "id": task, "preset_id": "mid", "model": "default",
-               "from_preset_id": "small", "revision": 1, "routed_difficulty": "l2"})
+               "from_preset_id": "small", "revision": 1, "routed_difficulty": "l2",
+               "engine": "claude", "model_label": "label of mid"})
     );
     let routed = store.routed_task(task).expect("read").expect("the task");
     assert_eq!(routed.state, "revise");
@@ -1557,7 +1558,8 @@ fn a_gates_rejection_and_its_reroute_are_recorded_both_or_neither() {
     assert_eq!(
         rerouted,
         json!({"type": "task.rerouted", "id": task, "preset_id": "mid", "model": "default",
-               "from_preset_id": "small", "revision": 1, "routed_difficulty": "l2"})
+               "from_preset_id": "small", "revision": 1, "routed_difficulty": "l2",
+               "engine": "claude", "model_label": "label of mid"})
     );
     assert_eq!(gates(&mut client), 1);
     let routed = store.routed_task(task).expect("read").expect("task");
@@ -2525,7 +2527,10 @@ fn spawn_reader_and_spawn_supervisor_read_mission_board_and_mission_by_id_with_g
 #[test]
 #[allow(clippy::too_many_lines)]
 fn task_assigned_emits_consistent_tier_role_and_validates_objective_model() {
-    let (store, schema) = store("grading_tier_role_objective_model");
+    // Short case label: TestSchema builds `spawn_test_<pid>_<nanos>_<n>_<case>`
+    // and PostgreSQL caps identifiers at 63 bytes; the descriptive label
+    // exceeded it once the suite grew enough schemas for a two-hex ordinal.
+    let (store, schema) = store("grading_tier_role_model");
     let mut client = admin(&schema);
     let mission = objective_mission(&store, "tierrole", 6);
     register(&store, "small-l1", "cheap", 10);
@@ -2824,4 +2829,252 @@ fn pv5_samples_aggregate_deduplicated_outcomes_per_tier_and_allow_restricted_rea
             "{login}"
         );
     }
+}
+
+fn register_engine(store: &PostgresStore, id: &str, engine: &str, model: &str, rank: u32) {
+    store
+        .grading_record(&json!({"type": "preset.registered", "preset_id": id,
+                                "engine_label": engine, "model_label": model,
+                                "model_profile": "default", "cost_rank": rank}))
+        .expect("register");
+}
+
+/// A task routed at `l3` onto `preset`, delivered remotely as agent job
+/// `job`, and completed at epoch 1: the state `spawn_task_degrade` moves.
+fn delivered_l3(store: &PostgresStore, schema: &str, case: &str, preset: &str) -> (i64, String) {
+    use spawn_postgres::{DeliveryFence, RemoteJobKind, RemoteJobSpec};
+    let mission = store
+        .mission_add(case, &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign_routed(
+            mission,
+            "ephemeral",
+            "w",
+            "degrade it",
+            "default",
+            false,
+            false,
+            TaskDifficulty::L3,
+            Some(preset),
+        )
+        .expect("a routed task");
+    let facts = store
+        .task_remote_facts(task)
+        .expect("the facts")
+        .expect("the task");
+    let job = format!("agent-degrade-{task:04}");
+    let text = |field: &str| facts[field].as_str().expect(field).to_string();
+    let mut cost = std::collections::BTreeMap::from([("agent_claude".to_string(), 1)]);
+    cost.insert("tmpfs_mb".to_string(), 32_768);
+    let spec = RemoteJobSpec {
+        job_id: job.clone(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: Some(mission),
+        task_id: Some(task),
+        spec: json!({"timeout_s": 14_400,
+                     "inputs": {"engine": "claude", "terminal": job,
+                                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                                "prompt_mode": "oneshot"}}),
+        requires: std::collections::BTreeMap::new(),
+        cost,
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: None,
+        required_labels: Vec::new(),
+    };
+    let fence = DeliveryFence {
+        revisions: i32::try_from(facts["revisions"].as_i64().expect("revisions"))
+            .expect("a revision"),
+        agent_id: &text("agent_id"),
+        session_id: &text("session_id"),
+    };
+    assert!(
+        store
+            .task_delivered_remote(task, &fence, &spec)
+            .expect("delivered")
+    );
+    admin(schema)
+        .execute(
+            "update spawn_remote_jobs
+                set state = 'completed', lease_epoch = 1,
+                    result = jsonb_build_object('lease_epoch', 1)
+              where job_id = $1",
+            &[&job],
+        )
+        .expect("completed");
+    (task, job)
+}
+
+/// A runtime `preset.cooling` record is the catalog's fold: routing skips
+/// the preset until then and recovers after, a refold keeps it, and a state
+/// change clears it.
+#[test]
+fn a_cooled_preset_is_skipped_until_its_until_and_a_refold_keeps_it() {
+    use spawn_core::grading::route_preset_at;
+    let (store, schema) = store("grading_cooling");
+    let mut client = admin(&schema);
+    register_engine(
+        &store,
+        "agy-l3-neon",
+        "agy",
+        "gemini-pro-orchestrator-neon",
+        1,
+    );
+    onboard(&store, "agy-l3-neon", "unexamined", "l3");
+    register_engine(&store, "frontier-opus-5-5", "claude", "claude-opus-5-5", 5);
+    onboard(&store, "frontier-opus-5-5", "unexamined", "l3");
+    store
+        .grading_cool("agy-l3-neon", Some(50_000), "quota_exhausted")
+        .expect("cool");
+    let catalog = store.grading_catalog().expect("catalog");
+    let neon = catalog
+        .iter()
+        .find(|preset| preset.preset_id == "agy-l3-neon")
+        .expect("neon");
+    assert_eq!(neon.cooling_until_ms, Some(50_000));
+    let pick = |now_ms| {
+        route_preset_at(TaskDifficulty::L3, 0, None, &catalog, now_ms)
+            .expect("routed")
+            .preset_id
+    };
+    assert_eq!(pick(49_999), "frontier-opus-5-5", "cooling: never routed");
+    assert_eq!(pick(50_000), "agy-l3-neon", "recovered at its until");
+    let events = count(
+        &mut client,
+        "select count(*) from spawn_events
+          where event_name = 'grading.recorded'
+            and kind #>> '{detail,record,type}' = 'preset.cooling'
+            and kind #>> '{detail,record,reason}' = 'quota_exhausted'",
+    );
+    assert_eq!(events, 1, "the runtime's reason is in the grading log");
+
+    store.grading_refold().expect("refold");
+    let refolded = store.grading_catalog().expect("catalog");
+    assert_eq!(
+        refolded
+            .iter()
+            .find(|preset| preset.preset_id == "agy-l3-neon")
+            .expect("neon")
+            .cooling_until_ms,
+        Some(50_000),
+        "a refold replays the cooldown"
+    );
+    store
+        .grading_record(
+            &json!({"type": "preset.state_changed", "preset_id": "agy-l3-neon",
+                                "from_state": "active", "to_state": "disabled"}),
+        )
+        .expect("disable");
+    assert_eq!(
+        store
+            .grading_catalog()
+            .expect("catalog")
+            .iter()
+            .find(|preset| preset.preset_id == "agy-l3-neon")
+            .expect("neon")
+            .cooling_until_ms,
+        None,
+        "a state change ends the cooldown"
+    );
+    // A null clears it too.
+    store
+        .grading_cool("frontier-opus-5-5", Some(90_000), "quota_exhausted")
+        .expect("cool");
+    store
+        .grading_cool("frontier-opus-5-5", None, "recovered")
+        .expect("clear");
+    assert_eq!(
+        store
+            .grading_catalog()
+            .expect("catalog")
+            .iter()
+            .find(|preset| preset.preset_id == "frontier-opus-5-5")
+            .expect("frontier")
+            .cooling_until_ms,
+        None
+    );
+}
+
+/// `spawn_task_degrade` cools the failing preset and moves the delivered
+/// task onto the fallback in one transaction: its preset, model, engine and
+/// model label all follow, and it is reset for a fresh remote dispatch.
+/// Refused, recording nothing, for another task's preset or its own.
+#[test]
+fn degrading_a_quota_exhausted_task_moves_it_onto_the_fallback_preset() {
+    let (store, schema) = store("grading_degrade");
+    let mut client = admin(&schema);
+    register_engine(
+        &store,
+        "agy-l3-neon",
+        "agy",
+        "gemini-pro-orchestrator-neon",
+        1,
+    );
+    onboard(&store, "agy-l3-neon", "unexamined", "l3");
+    register_engine(&store, "frontier-opus-5-5", "claude", "claude-opus-5-5", 5);
+    onboard(&store, "frontier-opus-5-5", "unexamined", "l3");
+    let (task, _job) = delivered_l3(&store, &schema, "quota fallback", "agy-l3-neon");
+    let record = store
+        .task_degrade(
+            task,
+            "frontier-opus-5-5",
+            "agy-l3-neon",
+            1_800_000,
+            "quota_exhausted",
+        )
+        .expect("degraded");
+    assert_eq!(record["preset_id"], "frontier-opus-5-5");
+    assert_eq!(record["engine"], "claude");
+    assert_eq!(record["model_label"], "claude-opus-5-5");
+    let row = client
+        .query_one(
+            "select preset_id, model, engine, model_label, state
+               from mission_tasks where id = $1",
+            &[&task],
+        )
+        .expect("the task");
+    assert_eq!(
+        (
+            row.get::<_, String>(0),
+            row.get::<_, String>(1),
+            row.get::<_, String>(2),
+            row.get::<_, String>(3),
+            row.get::<_, String>(4),
+        ),
+        (
+            "frontier-opus-5-5".to_string(),
+            "default".to_string(),
+            "claude".to_string(),
+            "claude-opus-5-5".to_string(),
+            "assigned".to_string(),
+        ),
+        "the fallback preset and a fresh dispatch"
+    );
+    assert_eq!(
+        client
+            .query_one(
+                "select cooling_until_ms from grading_presets where preset_id = 'agy-l3-neon'",
+                &[],
+            )
+            .expect("the preset")
+            .get::<_, Option<i64>>(0),
+        Some(1_800_000)
+    );
+    // A task on another preset is not degraded, and its own preset is no
+    // degradation.
+    let error = store
+        .task_degrade(
+            task,
+            "frontier-opus-5-5",
+            "agy-l3-neon",
+            1_800_000,
+            "quota_exhausted",
+        )
+        .expect_err("the task moved already");
+    assert!(error.to_string().contains("not delivered"), "{error}");
 }

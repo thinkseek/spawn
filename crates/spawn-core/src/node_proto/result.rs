@@ -59,6 +59,12 @@ pub const TMPFS_BUDGET_EXCEEDED: &str = "tmpfs_budget_exceeded";
 /// node's disk, so the job goes to another node.
 pub const SCRATCH_BUDGET_EXCEEDED: &str = "scratch_budget_exceeded";
 
+/// The `wrapper_error` of an agent session the engine refused because its
+/// account is out of quota: the account's billing state, never the node's
+/// hardware, so the node is not struck and the task's preset is cooled
+/// (`agent_jobs`' quota fallback).
+pub const QUOTA_EXHAUSTED: &str = "quota_exhausted";
+
 /// The closed interpretation of a result's `wrapper_error` wire code. The
 /// unknown variant retains a newer node's code so callers can fail closed
 /// without discarding its diagnostic text.
@@ -96,6 +102,8 @@ pub enum WrapperErrorKind<'a> {
     SandboxFailed {},
     /// The node does not support the job kind.
     UnsupportedKind {},
+    /// The engine's account is out of quota (an external billing state).
+    QuotaExhausted {},
     /// A code this controller does not know, retained verbatim.
     Unknown {
         /// The unrecognized wire code.
@@ -123,6 +131,7 @@ impl<'a> WrapperErrorKind<'a> {
             "populate_failed" => WrapperErrorKind::PopulateFailed {},
             "sandbox_failed" => WrapperErrorKind::SandboxFailed {},
             "unsupported_kind" => WrapperErrorKind::UnsupportedKind {},
+            QUOTA_EXHAUSTED => WrapperErrorKind::QuotaExhausted {},
             unknown => WrapperErrorKind::Unknown { code: unknown },
         }
     }
@@ -685,6 +694,7 @@ mod tests {
             ("populate_failed", WrapperErrorKind::PopulateFailed {}),
             ("sandbox_failed", WrapperErrorKind::SandboxFailed {}),
             ("unsupported_kind", WrapperErrorKind::UnsupportedKind {}),
+            (QUOTA_EXHAUSTED, WrapperErrorKind::QuotaExhausted {}),
         ];
         for (code, expected) in cases {
             assert_eq!(WrapperErrorKind::classify(code), expected, "{code}");
