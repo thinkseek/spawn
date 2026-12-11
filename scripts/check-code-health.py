@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Code-health watch (#380), script risk observability (#386) and Rust suppression ratchet checker."""
-import argparse, ast, json, os, re, subprocess, sys
+"""Code-health watch (#380), script risk observability (#386), Rust ratchets and unused Cargo dep checker."""
+import argparse, ast, json, os, re, subprocess, sys, tomllib
 from pathlib import Path
 
 WATCH_PREFIX = ("crates/", "scripts/", "deploy/", "web/src/")
@@ -21,6 +21,7 @@ INNER_CFG_TEST = re.compile(r"\s*#!\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 ITEM_HEAD = re.compile(r"\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:(?:unsafe|async|const|extern)\s+)*(mod|struct|enum|fn|impl|trait|const|static|type|use|union)\b")
 BOOL_FIELD = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?[A-Za-z_]\w*\s*:\s*(?:bool|Option\s*<\s*bool\s*>)\s*")
 BARE_VARIANT = re.compile(r"[A-Za-z_]\w*(?:\s*=[^=].*)?")
+WORD_RE = re.compile(r"\w+")
 STALE_SHRINK = 200
 PRUNE_DIRS = {".git", "target", "node_modules", "dist", ".venv", "__pycache__", ".cache"}
 SHELL_RULES = (
@@ -134,6 +135,18 @@ def rust_adt(masked: str) -> dict[str, int]:
     return out
 
 
+def cargo_deps(src: str) -> list[str]:
+    """Return sorted unique [dependencies] and [target.*.dependencies] keys from Cargo.toml."""
+    data = tomllib.loads(src)
+    deps = set(data["dependencies"]) if isinstance(data.get("dependencies"), dict) else set()
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for cfg in targets.values():
+            if isinstance(cfg, dict) and isinstance(cfg.get("dependencies"), dict):
+                deps.update(cfg["dependencies"])
+    return sorted(deps)
+
+
 def _list_files(root: Path) -> list[str]:
     """git ls-files in a worktree; otherwise (a `git archive` export) a sorted walk skipping symlinks and generated dirs."""
     if (root / ".git").exists():
@@ -171,7 +184,7 @@ def analyze(root: Path) -> dict:
         for name in re.findall(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*mod\s+(\w+)\s*;", src):
             test_only.update({base + name + ".rs", base + name + "/mod.rs"})
     tset, seen_watch, rows, blocking, fired, sh_active, ack, sh_n, py_n = set(tracked), set(), [], [], {}, {}, 0, 0, 0
-    rust = dict.fromkeys(RUST_SIGNALS, 0)
+    rust, cargo_tomls, crate_idents = dict.fromkeys(RUST_SIGNALS, 0), [], {}
 
     def flag(p: str, ln: int, r: str, d: str, allow_ok: bool = True) -> None:
         nonlocal ack
@@ -196,6 +209,11 @@ def analyze(root: Path) -> dict:
             for sig, c in rust_suppressions(masked).items(): rust[sig] += c
             if p not in test_only:
                 for sig, c in rust_adt(masked).items(): rust[sig] += c
+            parts = p.split("/")
+            if len(parts) >= 4 and parts[2] == "src":
+                crate_idents.setdefault(parts[1], set()).update(WORD_RE.findall(masked))
+        elif p.startswith("crates/") and p.endswith("/Cargo.toml") and p.count("/") == 2:
+            cargo_tomls.append(p)
         if not p.startswith(("scripts/", "deploy/")): continue
         if p.endswith(".sh"):
             sh_n += 1
@@ -221,6 +239,13 @@ def analyze(root: Path) -> dict:
                 elif n.type is not None and len(n.body) == 1 and isinstance(n.body[0], ast.Pass):
                     ctx = hdr + "\n" + lines[n.body[0].lineno - 1]
                     if "# noqa" not in ctx and "# risk-audit:" not in ctx: flag(p, n.lineno, "python-except-pass", hdr.strip()[:80])
+    for cargo in sorted(cargo_tomls):
+        crate = cargo.split("/")[1]
+        idents = crate_idents.get(crate, ())
+        for dep in cargo_deps((root / cargo).read_text("utf-8", "replace")):
+            ident = dep.replace("-", "_")
+            if ident not in idents:
+                flag(cargo, 0, f"unused-cargo-dep:{dep}", f"{dep} ({ident}) not referenced in crates/{crate}/src/")
     for p, req in (("scripts/rsi/gate.sh", ("verdict", "host_fault", "main_red")), ("scripts/rsi/nightly.sh", ("verdict",))):
         if p in sh_active:
             if not TRAP_RE.search(sh_active[p]): flag(p, 1, "rsi-trap-missing", "missing trap handler")
