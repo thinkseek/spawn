@@ -104,9 +104,9 @@ export function ArchitectureView({
   }
 
   return (
-    <div data-architecture-view="true" className="flex min-w-0 flex-1 flex-col gap-3">
+    <div data-architecture-view="true" className="flex min-w-0 flex-1 flex-col gap-4">
       {/* Architecture summary & dependency focus bar */}
-      <Card className="shrink-0 px-3.5 py-2.5">
+      <Card className="shrink-0 px-4 py-3">
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
           <div className="flex min-w-0 items-center gap-2 text-label font-semibold text-foreground">
             <Layers size={14} className="shrink-0 text-info" aria-hidden="true" />
@@ -117,31 +117,31 @@ export function ArchitectureView({
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5 text-micro text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-muted-foreground">
             {model.mode === "canonical" ? (
               <>
-                <span className="tnum rounded-chip bg-muted px-2 py-0.5">
+                <span className="tnum">
                   {tr(locale, `${model.runtimeLayerCount} 个运行层`, `${model.runtimeLayerCount} layers`)}
                 </span>
-                <span className="tnum rounded-chip bg-muted px-2 py-0.5">
+                <span className="tnum">
                   {tr(locale, `${model.runtimeEntityCount} 个核心实体`, `${model.runtimeEntityCount} runtime entities`)}
                 </span>
                 {model.foundationEntityCount > 0 && (
-                  <span className="tnum rounded-chip bg-muted px-2 py-0.5">
+                  <span className="tnum">
                     {tr(locale, `另含 ${model.foundationEntityCount} 组工程底座`, `+${model.foundationEntityCount} foundation`)}
                   </span>
                 )}
               </>
             ) : (
-              <span className="tnum rounded-chip bg-muted px-2 py-0.5">
+              <span className="tnum">
                 {tr(locale, `${totalEntities} 个领域实体`, `${totalEntities} entities`)}
               </span>
             )}
-            <span className="tnum rounded-chip bg-muted px-2 py-0.5">
+            <span className="tnum">
               {tr(locale, `${model.totalMappedFeatures} 项子能力`, `${model.totalMappedFeatures} capabilities`)}
             </span>
             {model.totalFiles > 0 && (
-              <span className="tnum rounded-chip bg-muted px-2 py-0.5">
+              <span className="tnum">
                 {tr(locale, `${model.totalFiles} 个代码文件`, `${model.totalFiles} files`)}
               </span>
             )}
@@ -159,7 +159,7 @@ export function ArchitectureView({
         {flowLayers.length > 1 && (
           <div
             data-architecture-flow-strip="true"
-            className="mt-2.5 flex min-w-0 flex-wrap items-center gap-1.5 border-t border-surface-border pt-2"
+            className="mt-3 flex min-w-0 flex-wrap items-center gap-1.5 border-t border-surface-border pt-3"
           >
             {flowLayers.map((layer, index) => (
               <Fragment key={layer.id}>
@@ -204,7 +204,7 @@ export function ArchitectureView({
         {focusedEntity && (
           <div
             data-architecture-focus-bar="true"
-            className="mt-2.5 flex min-w-0 flex-wrap items-center gap-2 border-t border-surface-border pt-2 text-caption"
+            className="mt-3 flex min-w-0 flex-wrap items-center gap-2 border-t border-surface-border pt-3 text-caption"
           >
             <span className="rounded-chip bg-surface-selected px-2 py-0.5 font-semibold text-foreground">
               {entityTitle(focusedEntity, locale)}
@@ -278,7 +278,7 @@ export function ArchitectureView({
       </Card>
 
       {/* Layered swimlanes */}
-      <div className="flex flex-col gap-2">
+      <div className="flex flex-col gap-4">
         {model.layers.map((layer, index) => {
           const nextLayer = model.layers[index + 1] ?? null;
           const showHandoff =
@@ -294,7 +294,7 @@ export function ArchitectureView({
               <section
                 aria-label={locale === "zh" ? layer.titleZh : layer.titleEn}
                 data-architecture-layer={layer.id}
-                className="flex min-w-0 flex-col gap-2.5 rounded-card border border-surface-border bg-inset/70 p-3 sm:p-3.5"
+                className="flex min-w-0 flex-col gap-3 rounded-card border border-surface-border bg-inset/70 p-4"
               >
                 <header className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 px-0.5">
                   <h2 className="text-label font-semibold text-foreground">
@@ -307,7 +307,7 @@ export function ArchitectureView({
 
                 <div
                   className={cx(
-                    "grid grid-cols-1 gap-3",
+                    "grid grid-cols-1 gap-4",
                     layer.entities.length > 1 && "md:grid-cols-2",
                   )}
                 >
@@ -416,7 +416,7 @@ function EntityCard({
       data-architecture-entity={entity.id}
       data-entity-role={role}
       className={cx(
-        "flex min-w-0 flex-col gap-2.5 rounded-card border bg-surface p-3.5 shadow-card transition-[border-color,box-shadow,opacity]",
+        "flex min-w-0 flex-col gap-3 rounded-card border bg-surface p-4 shadow-card transition-[border-color,box-shadow,opacity]",
         role === "focused"
           ? "border-accent-ink ring-2 ring-accent-ink/25 shadow-raised"
           : role === "upstream"
@@ -457,7 +457,7 @@ function EntityCard({
                 </span>
               )}
             </div>
-            <p className="mt-0.5 text-micro text-muted-foreground">{carrier}</p>
+            <p className="mt-0.5 text-micro text-faint-foreground">{carrier}</p>
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-micro">
@@ -493,7 +493,7 @@ function EntityCard({
               )}
             </span>
             {entity.totalFiles > 0 && (
-              <span className="tnum rounded-chip bg-muted px-1.5 py-px text-muted-foreground">
+              <span className="tnum text-faint-foreground">
                 {tr(locale, `${entity.totalFiles} 文件`, `${entity.totalFiles} files`)}
               </span>
             )}
@@ -512,9 +512,9 @@ function EntityCard({
       </button>
 
       {/* Core Responsibility & Explicit Boundary */}
-      <div className="flex flex-col gap-1.5 rounded-control border border-surface-border bg-page-canvas/70 px-2.5 py-2">
+      <div className="flex flex-col gap-2 rounded-control bg-page-canvas/70 px-3 py-2.5">
         <div className="text-caption leading-snug text-foreground">
-          <span className="mr-1.5 inline-block rounded-chip bg-info-tint px-1.5 py-px text-micro font-medium text-info">
+          <span className="mr-1.5 text-micro font-medium text-faint-foreground">
             {tr(locale, "职责", "Role")}
           </span>
           {responsibility}
@@ -563,7 +563,7 @@ function EntityCard({
 
       {/* Bound Sub-Capabilities */}
       {entity.features.length > 0 && (
-        <div className="flex flex-col gap-1 border-t border-surface-border pt-2">
+        <div className="flex flex-col gap-1.5 border-t border-surface-border pt-3">
           <div className="flex items-center justify-between px-0.5 text-micro text-faint-foreground">
             <span>{tr(locale, "包含子能力", "Capabilities")}</span>
             <span className="tnum">

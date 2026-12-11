@@ -96,7 +96,7 @@ export function ActiveSpineView({
   }, [focused, truthFilter, model.spine, mission.features, resolvedRelations]);
 
   return (
-    <div className="flex flex-col gap-3 xl:min-h-0 xl:min-w-0 xl:flex-1">
+    <div className="flex flex-col gap-4 xl:min-h-0 xl:min-w-0 xl:flex-1">
       {landscapeGroups.length > 0 && (
         <CapabilityLandscape
           groups={landscapeGroups}
@@ -114,7 +114,7 @@ export function ActiveSpineView({
       )}
 
       {focused && (
-        <Card className="shrink-0 px-3 py-1.5">
+        <Card className="shrink-0 px-4 py-2">
           <div data-spine-focus-bar="true" className="flex min-w-0 items-center gap-2">
           <Crosshair size={13} aria-hidden="true" className="shrink-0 text-info" />
           <p className="min-w-0 flex-1 truncate text-caption text-foreground">
@@ -136,7 +136,7 @@ export function ActiveSpineView({
         </Card>
       )}
 
-      <div className="grid grid-cols-1 gap-3 xl:min-h-0 xl:flex-1 xl:grid-cols-3 xl:grid-rows-[minmax(0,1fr)]">
+      <div className="grid grid-cols-1 gap-4 xl:min-h-0 xl:flex-1 xl:grid-cols-3 xl:grid-rows-[minmax(0,1fr)]">
         <ColumnShell
           icon={<ArrowLeft size={14} className="text-info" />}
           title={tr(locale, "前置依赖", "Prerequisites")}
@@ -258,7 +258,7 @@ function ColumnShell({
       <header
         title={hint}
         className={cx(
-          "flex shrink-0 items-center gap-2 border-b border-surface-border px-3.5 py-2.5",
+          "flex shrink-0 items-center gap-2 border-b border-surface-border px-4 py-3",
           highlighted ? "bg-surface-selected" : "bg-surface",
         )}
       >
@@ -273,7 +273,7 @@ function ColumnShell({
           {count}
         </span>
       </header>
-      <div className="flex flex-col gap-2 p-2.5 xl:min-h-0 xl:flex-1 xl:overflow-y-auto">
+      <div className="flex flex-col gap-3 p-3 xl:min-h-0 xl:flex-1 xl:overflow-y-auto">
         {count === 0 ? (
           <p className="rounded-control border border-dashed border-surface-border px-3 py-5 text-center text-caption text-faint-foreground">
             {emptyMessage}
@@ -322,13 +322,16 @@ function CardTitle({
   const title = featureTitle(feature, locale);
   const summary = featureSummary(feature, locale);
   return (
-    <div className="flex w-full min-w-0 flex-col gap-0.5">
-      <h3
-        className={cx("text-body leading-snug text-foreground", weight)}
-        title={title === feature.title ? undefined : feature.title}
-      >
-        {title}
-      </h3>
+    <div className="flex w-full min-w-0 flex-col gap-1">
+      <div className="flex w-full min-w-0 items-start gap-2">
+        <h3
+          className={cx("min-w-0 flex-1 text-body leading-snug text-foreground", weight)}
+          title={title === feature.title ? undefined : feature.title}
+        >
+          {title}
+        </h3>
+        <StateBadge feature={feature} locale={locale} />
+      </div>
       {summary && (
         <p className="line-clamp-2 w-full text-caption text-muted-foreground">{summary}</p>
       )}
@@ -360,7 +363,7 @@ function SessionButton({
       type="button"
       onClick={() => onOpenSession(sessionId)}
       className={cx(
-        "inline-flex shrink-0 items-center gap-0.5 rounded-chip bg-surface-selected px-1.5 py-px text-micro text-info hover:underline",
+        "inline-flex shrink-0 items-center gap-0.5 rounded-chip text-micro text-info hover:underline",
         FOCUS_RING,
       )}
     >
@@ -388,7 +391,7 @@ function SpineCard({
   return (
     <article
       className={cx(
-        "flex w-full flex-col gap-2 rounded-control border p-3 transition-colors",
+        "flex w-full flex-col gap-3 rounded-control border p-4 transition-colors",
         selected ? "border-info bg-surface-selected" : "border-surface-border bg-surface",
       )}
     >
@@ -401,15 +404,12 @@ function SpineCard({
           FOCUS_RING,
         )}
       >
-        <div className="flex w-full flex-wrap items-center gap-1.5">
-          <StateBadge feature={feature} locale={locale} />
-          {feature.objectives.length > 0 && (
-            <span className="tnum ml-auto font-mono text-micro text-faint-foreground">
-              {objectiveName(missionId, feature.objectives[0])}
-            </span>
-          )}
-        </div>
         <CardTitle feature={feature} locale={locale} weight="font-semibold" />
+        {feature.objectives.length > 0 && (
+          <span className="tnum font-mono text-micro text-faint-foreground">
+            {objectiveName(missionId, feature.objectives[0])}
+          </span>
+        )}
       </button>
       {(item.workSignal.kind !== "idle" || item.sessionId) ? (
         <div className="flex flex-wrap items-center gap-1.5">
@@ -440,17 +440,15 @@ function SpineTruthFooter({ item, locale }: { item: ActiveSpineNode; locale: Fea
     tone = "text-muted-foreground";
   } else if (st.kind === "verified") {
     note = tr(locale, `已验基线 ${st.commit.slice(0, 8)}，待部署锚定`, `Verified ${st.commit.slice(0, 8)}, awaiting deploy anchor`);
-    tone = "text-info";
   } else if (st.kind === "live") {
     note = tr(locale, `已锚定部署 #${st.deploy_event} (${st.commit.slice(0, 8)})`, `Live deploy #${st.deploy_event} (${st.commit.slice(0, 8)})`);
-    tone = "text-success";
   }
 
   const hasLinks = item.directUpstreamCount > 0 || item.directDownstreamCount > 0;
   if (!note && !hasLinks && feature.files.length === 0) return null;
 
   return (
-    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-surface-border/60 pt-1.5 text-micro">
+    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-surface-border/60 pt-2 text-micro">
       {note && <span className={cx("min-w-0 flex-1 truncate", tone)} title={note}>{note}</span>}
       {(hasLinks || feature.files.length > 0) && (
         <span className="tnum ml-auto shrink-0 text-faint-foreground">
@@ -500,8 +498,8 @@ function CapabilityLandscape({
         )
       : tr(locale, `${groups.length} 个领域 · ${totalCaps} 项能力`, `${groups.length} domains · ${totalCaps} items`);
   return (
-    <Card className="shrink-0 px-3 py-2">
-      <div data-capability-landscape="true" className="flex flex-col gap-2">
+    <Card className="shrink-0 px-4 py-3">
+      <div data-capability-landscape="true" className="flex flex-col gap-3">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
           <div className="flex items-center gap-1.5 text-label font-semibold text-foreground">
             <LayoutGrid size={13} className="shrink-0 text-info" aria-hidden="true" />
@@ -553,7 +551,7 @@ function CapabilityLandscape({
         {open && (
           <div
             className={cx(
-              "grid grid-cols-1 gap-2 sm:grid-cols-2 xl:max-h-[42vh] xl:overflow-y-auto xl:pr-0.5",
+              "grid grid-cols-1 gap-3 sm:grid-cols-2 xl:max-h-[42vh] xl:overflow-y-auto xl:pr-0.5",
               selectedNodeId ? "xl:grid-cols-3" : "lg:grid-cols-4 xl:grid-cols-5",
             )}
           >
@@ -616,7 +614,7 @@ function LandscapeDomainTile({
     <section
       data-landscape-domain={group.id}
       aria-label={title}
-      className="flex min-w-0 flex-col gap-1.5 rounded-control border border-surface-border bg-page-canvas/70 p-2"
+      className="flex min-w-0 flex-col gap-2 rounded-control border border-surface-border bg-page-canvas/70 p-2.5"
     >
       <div className="flex min-w-0 items-center gap-1.5">
         <h3 className="min-w-0 flex-1 truncate text-caption font-semibold text-foreground" title={title}>
@@ -714,7 +712,7 @@ function DependencyCard({
   return (
     <article
       className={cx(
-        "flex w-full flex-col gap-2 rounded-control border p-2.5 transition-colors",
+        "flex w-full flex-col gap-2.5 rounded-control border p-3 transition-colors",
         selected ? "border-info bg-surface-selected" : "border-surface-border bg-surface",
       )}
     >
@@ -727,24 +725,10 @@ function DependencyCard({
           FOCUS_RING,
         )}
       >
-        <div className="flex w-full flex-wrap items-center gap-1.5">
-          <StateBadge feature={feature} locale={locale} />
-          {item.proximity !== "direct" && item.depth >= 2 && (
-            <span className="tnum rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground">
-              {tr(locale, `间接 ${item.depth} 跳`, `${item.depth} hops`)}
-            </span>
-          )}
-          {feature.objectives.length > 0 && (
-            <span className="tnum ml-auto font-mono text-micro text-faint-foreground">
-              {objectiveName(missionId, feature.objectives[0])}
-            </span>
-          )}
-        </div>
-
         <CardTitle feature={feature} locale={locale} weight="font-medium" />
 
         {item.links.length > 0 && (
-          <div className="flex w-full min-w-0 flex-wrap gap-1">
+          <div className="flex w-full min-w-0 flex-col gap-0.5">
             {item.links.slice(0, 3).map((link) => {
               const words = spineLinkText(link, featuresById, locale);
               return (
@@ -752,14 +736,25 @@ function DependencyCard({
                   key={`${link.viaFeatureId}:${link.edgeKind}`}
                   title={words.title}
                   data-spine-link="true"
-                  className="max-w-full truncate rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground"
+                  className="max-w-full truncate text-micro text-faint-foreground"
                 >
-                  <span className="font-medium text-foreground">{words.relation}</span>
+                  <span className="font-medium text-muted-foreground">{words.relation}</span>
                   {" · "}
                   {words.target}
                 </span>
               );
             })}
+          </div>
+        )}
+
+        {(feature.objectives.length > 0 || (item.proximity !== "direct" && item.depth >= 2)) && (
+          <div className="tnum flex w-full flex-wrap items-center gap-x-2 text-micro text-faint-foreground">
+            {feature.objectives.length > 0 && (
+              <span className="font-mono">{objectiveName(missionId, feature.objectives[0])}</span>
+            )}
+            {item.proximity !== "direct" && item.depth >= 2 && (
+              <span>{tr(locale, `间接 ${item.depth} 跳`, `${item.depth} hops`)}</span>
+            )}
           </div>
         )}
       </button>

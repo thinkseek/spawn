@@ -123,7 +123,7 @@ export function GradingView() {
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1400px] flex-col gap-4 p-3 sm:p-4">
+          <div className="mx-auto flex max-w-[1400px] flex-col gap-5 p-4 sm:p-6">
             {/* The system's own book (objective 680): what the system cost,
                 kept out of every preset's grade and calibration window. */}
             {hasSystemFriction(data.systemFriction) && (
@@ -204,7 +204,7 @@ function TierBlock({ group, stats }: { group: TopDownTierGroup; stats: Map<strin
 
   return (
     <section className="min-w-0">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 bg-inset/40 px-4 py-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 bg-inset/40 px-4 py-2.5">
         {group.grade && <Badge tone={gradeTone(group.grade)}>{group.grade}</Badge>}
         <h3 className="text-label font-semibold text-foreground">{copy.name}</h3>
         <span className="min-w-0 flex-1 basis-48 text-caption text-muted-foreground">{copy.role}</span>
@@ -252,8 +252,8 @@ function PresetRow({
   ].filter(Boolean);
 
   return (
-    <li className="flex min-w-0 flex-col gap-2 px-4 py-2.5 md:flex-row md:items-center md:gap-4">
-      <div className="min-w-0 flex-1 space-y-1">
+    <li className="flex min-w-0 flex-col gap-2 px-4 py-3.5 md:flex-row md:items-center md:gap-6">
+      <div className="min-w-0 flex-1 space-y-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className="min-w-0 truncate font-mono text-label font-semibold text-foreground">{preset.preset_id}</span>
           <Badge tone={presetStateTone(preset.state)}>{presetStateLabel(locale, preset.state)}</Badge>
@@ -325,7 +325,7 @@ function PresetStats({ stats, loaded }: { stats: PresetEpisodeStats | null; load
   }
   const rate = stats.closed > 0 ? `${Math.round((stats.landed / stats.closed) * 100)}%` : "—";
   return (
-    <dl className="grid shrink-0 grid-cols-4 gap-3 text-right md:w-72">
+    <dl className="grid shrink-0 grid-cols-4 gap-4 text-right md:w-80">
       <PresetStat label={tr(locale, "回放", "Episodes")} value={String(stats.total)} />
       <PresetStat label={tr(locale, "落地率", "Landed")} value={rate} />
       <PresetStat label={tr(locale, "执行中", "In flight")} value={String(stats.inFlight)} />
@@ -338,7 +338,7 @@ function PresetStat({ label, value, warn = false }: { label: string; value: stri
   return (
     <div className="min-w-0">
       <dt className="truncate text-micro text-faint-foreground">{label}</dt>
-      <dd className={warn ? "tnum text-label font-semibold text-warning" : "tnum text-label font-semibold text-foreground"}>{value}</dd>
+      <dd className={warn ? "tnum text-body font-semibold text-warning" : "tnum text-body font-semibold text-foreground"}>{value}</dd>
     </div>
   );
 }
@@ -617,7 +617,7 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
     episode.first_preset_id !== null && episode.preset_id !== null && episode.first_preset_id !== episode.preset_id;
 
   return (
-    <li className="min-w-0 space-y-1.5 py-2.5 first:pt-0 last:pb-0">
+    <li className="min-w-0 space-y-1.5 py-3 first:pt-0 last:pb-0">
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <span className="font-mono text-label font-semibold text-foreground">T{episode.task_id}</span>
         <a

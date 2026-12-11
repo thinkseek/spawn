@@ -49,7 +49,7 @@ function HomeSkeleton({
   const safeError = sanitizeLinkError(error) ?? (error ? tr(locale, "同步异常", "sync failed") : null);
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-[1360px] flex-col gap-3 p-3 sm:p-4">
+      <div className="mx-auto flex max-w-[1360px] flex-col gap-5 p-4 sm:p-6">
         {safeError && (
           <div
             role="alert"
@@ -61,7 +61,7 @@ function HomeSkeleton({
         )}
         <Loading
           label={tr(locale, "正在加载系统总览…", "Loading system overview…")}
-          className="flex flex-col gap-3"
+          className="flex flex-col gap-5"
         >
           <div className="rounded-card border border-surface-border bg-surface p-4 shadow-card sm:p-5">
             <div className="flex items-center justify-between gap-3 border-b border-surface-border pb-3">
@@ -69,7 +69,7 @@ function HomeSkeleton({
               <Skeleton width={130} height={20} radius={999} />
             </div>
             <Skeleton width="100%" height={28} className="mt-3" />
-            <div className="mt-3.5 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+            <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
               {Array.from({ length: 4 }).map((_, idx) => (
                 <Skeleton key={idx} width="100%" height={76} radius={10} />
               ))}
@@ -169,7 +169,7 @@ export function FleetView({
         <HomeSkeleton error={safeHomeError} locale={locale} />
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1360px] flex-col gap-3 p-3 sm:p-4">
+          <div className="mx-auto flex max-w-[1360px] flex-col gap-5 p-4 sm:p-6">
             {freshness?.level === "frozen" && (
               <div
                 role="status"

@@ -90,7 +90,7 @@ function Detail({ detail, full }: { detail: string | null; full: string | null }
   const [open, setOpen] = useState(false);
   if (!detail) return null;
   return (
-    <p className={cx("mt-0.5 text-caption text-muted-foreground", !open && "flex min-w-0 items-baseline")}>
+    <p className={cx("mt-1 text-caption text-muted-foreground", !open && "flex min-w-0 items-baseline")}>
       <span className={cx(!open && "min-w-0 truncate")}>{open && full ? full : detail}</span>
       {full && (
         <button
@@ -468,7 +468,7 @@ export function ActionRequired({
         data-row-expanded={expanded ? "true" : "false"}
         onClick={() => toggleRow(item, actIndex)}
         className={cx(
-          "flex min-w-0 cursor-pointer flex-wrap items-start gap-x-3 gap-y-2 rounded-md py-2.5 first:pt-0 last:pb-0",
+          "flex min-w-0 cursor-pointer flex-wrap items-start gap-x-3 gap-y-2 rounded-md py-3 first:pt-0 last:pb-0",
           triageActive && "relative z-10 bg-surface-hover/60 ring-2 ring-ring/70",
           attention.range.has(item.key) && "bg-info-tint",
           attention.dragging && "select-none",
@@ -479,7 +479,7 @@ export function ActionRequired({
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
             <span className="min-w-0 truncate text-label font-medium text-foreground">{words.title}</span>
             {prompt && APPROVAL_KINDS.includes(prompt.approval_kind as ApprovalKind) && (
-              <span className="shrink-0 rounded-chip bg-inset px-1.5 py-px text-micro font-medium text-muted-foreground">
+              <span className="shrink-0 text-micro text-faint-foreground">
                 {kindText(prompt.approval_kind as ApprovalKind, locale)}
               </span>
             )}

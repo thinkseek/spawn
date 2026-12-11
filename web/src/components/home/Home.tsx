@@ -58,7 +58,7 @@ import {
 } from "../ui";
 
 const TILE =
-  "block rounded-control border border-surface-border/70 bg-inset px-3 py-2.5 text-left transition-colors hover:bg-surface-hover";
+  "block rounded-control border border-surface-border/70 bg-inset px-4 py-3 text-left transition-colors hover:bg-surface-hover";
 
 function TileHead({ icon, label }: { icon: ReactNode; label: string }) {
   return (
@@ -186,13 +186,13 @@ export function SystemStatusHero({
       aria-label={tr(locale, "系统状态总览", "System status overview")}
       className="rounded-card border border-surface-border bg-surface p-4 shadow-card sm:p-5"
     >
-      <div className="flex flex-wrap items-center gap-2.5 border-b border-surface-border pb-3">
+      <div className="flex flex-wrap items-center gap-3 border-b border-surface-border pb-4">
         <div className="flex min-w-0 items-center gap-2">
-          <Activity size={15} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-          <h2 className="text-body font-semibold text-foreground">{tr(locale, "系统状态", "System Status")}</h2>
+          <Activity size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+          <h2 className="text-title-sm font-semibold text-foreground">{tr(locale, "系统状态", "System Status")}</h2>
           <span
             data-testid="system-tone"
-            className={cx("inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro font-semibold", toneMeta.pill)}
+            className={cx("inline-flex items-center gap-1 rounded-chip px-2.5 py-0.5 text-caption font-semibold", toneMeta.pill)}
           >
             {toneMeta.icon}
             {toneMeta.label}
@@ -217,7 +217,7 @@ export function SystemStatusHero({
       </div>
 
       {status.reasons.length > 0 && (
-        <ul aria-label={tr(locale, "原因", "Reasons")} data-testid="system-reasons" className="mt-3 flex flex-wrap gap-1.5">
+        <ul aria-label={tr(locale, "原因", "Reasons")} data-testid="system-reasons" className="mt-4 flex flex-wrap gap-1.5">
           {status.reasons.map((reason, index) => {
             const words = reasonWords(reason, locale);
             const pill = cx(
@@ -242,7 +242,7 @@ export function SystemStatusHero({
       <div
         data-testid="system-diagnostics"
         className={cx(
-          "mt-3 flex flex-wrap items-center gap-1.5 rounded-control px-3 py-1.5 text-micro",
+          "mt-4 flex flex-wrap items-center gap-1.5 rounded-control px-3 py-1.5 text-micro",
           safeReadError || linkTone === "offline"
             ? "border border-destructive/25 bg-fail-tint/60 text-destructive"
             : hasDiagnosticsIssue
@@ -342,10 +342,10 @@ export function SystemStatusHero({
         </div>
       </div>
 
-      <div className="mt-3.5 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+      <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
         <a href="#/hardware" className={cx(TILE, FOCUS_RING_INSET)} data-testid="tile-nodes">
           <TileHead icon={<Server size={12} aria-hidden="true" />} label={tr(locale, "节点", "Nodes")} />
-          <div className={cx("tnum mt-1 text-title-sm font-semibold", nodes.warn ? "text-warning" : "text-foreground")}>
+          <div className={cx("tnum mt-1.5 text-display-sm font-semibold", nodes.warn ? "text-warning" : "text-foreground")}>
             {nodes.figure}
           </div>
           <p className="mt-0.5 truncate text-micro text-muted-foreground" title={nodes.line}>
@@ -357,7 +357,7 @@ export function SystemStatusHero({
           <TileHead icon={<CheckCircle2 size={12} aria-hidden="true" />} label={tr(locale, "常驻进程", "Always-On")} />
           <div
             className={cx(
-              "tnum mt-1 text-title-sm font-semibold",
+              "tnum mt-1.5 text-display-sm font-semibold",
               alwaysOn.expected === 0 ? "text-foreground" : alwaysOnDown ? "text-warning" : "text-success",
             )}
           >
@@ -374,8 +374,8 @@ export function SystemStatusHero({
 
         <button type="button" onClick={onShowAgents} className={cx(TILE, FOCUS_RING_INSET)} data-testid="tile-agents">
           <TileHead icon={<Bot size={12} aria-hidden="true" />} label={tr(locale, "活跃 Agents", "Active Agents")} />
-          <div className="tnum mt-1 flex items-baseline gap-1.5">
-            <span className="text-title-sm font-semibold text-foreground">{agents.running}</span>
+          <div className="tnum mt-1.5 flex items-baseline gap-1.5">
+            <span className="text-display-sm font-semibold text-foreground">{agents.running}</span>
             <span className="text-caption text-muted-foreground">{tr(locale, "运行中", "working")}</span>
           </div>
           <p className="tnum mt-0.5 truncate text-micro text-muted-foreground">
@@ -395,8 +395,8 @@ export function SystemStatusHero({
 
         <button type="button" onClick={onShowMissions} className={cx(TILE, FOCUS_RING_INSET)}>
           <TileHead icon={<Target size={12} aria-hidden="true" />} label={tr(locale, "任务推进", "Tasks")} />
-          <div className="tnum mt-1 flex items-baseline gap-1.5">
-            <span className="text-title-sm font-semibold text-foreground">{missions.tasks.in_flight}</span>
+          <div className="tnum mt-1.5 flex items-baseline gap-1.5">
+            <span className="text-display-sm font-semibold text-foreground">{missions.tasks.in_flight}</span>
             <span className="text-caption text-muted-foreground">{tr(locale, "进行中", "in flight")}</span>
           </div>
           <p className="tnum mt-0.5 truncate text-micro text-muted-foreground">
@@ -463,7 +463,7 @@ export function ClusterNodesStrip({
         </div>
       }
     >
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {cluster.nodes.map((node) => {
           const tone = nodeStateTone(node);
           const hw = hwByName.get(node.name) ?? null;
@@ -487,7 +487,7 @@ export function ClusterNodesStrip({
                 <span className="min-w-0 flex-1 truncate font-mono text-label font-semibold text-foreground">
                   {node.name}
                 </span>
-                <span className="shrink-0 rounded-chip bg-surface px-1.5 py-px text-micro text-muted-foreground shadow-hairline">
+                <span className="shrink-0 text-micro text-faint-foreground">
                   {node.kind === "control_plane"
                     ? tr(locale, "控制面", "Control")
                     : nodeAvailability(node).kind === "intermittent"
@@ -747,7 +747,7 @@ export function MissionCompletionCard({ model, onShowMissions }: { model: Missio
                         const conflict = conflictText(task.conflicts, task.earlier_conflicts, locale);
                         return (
                           <li key={task.task_id ?? task.title} className="flex min-w-0 items-baseline gap-2 text-caption">
-                            <span className="tnum shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro text-muted-foreground shadow-hairline">
+                            <span className="tnum shrink-0 font-mono text-micro text-faint-foreground">
                               {task.task_id !== null ? `T${task.task_id}` : "T?"}
                             </span>
                             <span className="min-w-0 flex-1 truncate text-foreground">{task.title ?? tr(locale, "未命名任务", "untitled")}</span>

@@ -81,7 +81,7 @@ export function CardHeader({
   return (
     <header
       className={cx(
-        "flex min-h-10 shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-surface-border px-4 py-2",
+        "flex min-h-10 shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-surface-border px-4 py-2.5",
         className,
       )}
     >
@@ -89,7 +89,7 @@ export function CardHeader({
         {icon && (
           <span className="flex shrink-0 text-faint-foreground">{icon}</span>
         )}
-        <h2 className="min-w-0 break-words text-label font-medium text-foreground">
+        <h2 className="min-w-0 break-words text-label font-semibold text-foreground">
           {title}
         </h2>
       </div>
@@ -118,7 +118,7 @@ export function PageHeader({
   children?: ReactNode;
 }) {
   return (
-    <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-surface-border bg-page-canvas px-4 py-2 sm:px-5">
+    <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b border-surface-border bg-page-canvas px-4 py-2 sm:px-5">
       <div className={cx("min-w-0 items-center gap-2.5", repeatsNav ? "hidden md:flex" : "flex")}>{title}</div>
       {leading}
       <div className={cx("flex min-w-0 flex-wrap items-center gap-2", leading ? "md:ml-auto" : "ml-auto")}>
@@ -545,19 +545,19 @@ export function AdtContractCard({
   const { locale } = useLocale();
   if (!contract) return null;
   return (
-    <section className="mt-1 rounded-card border border-surface-border bg-page-canvas px-2 py-1.5">
-      <div className="text-micro font-medium text-muted-foreground">
+    <section className="mt-1 flex flex-col gap-2 rounded-card border border-surface-border bg-page-canvas p-3">
+      <div className="text-micro font-medium text-faint-foreground">
         {tr(locale, "ADT 关键细节", "ADT contract")}
       </div>
-      <p className="mt-0.5 whitespace-pre-wrap break-words text-caption text-foreground">{contract.summary}</p>
+      <p className="whitespace-pre-wrap break-words text-caption text-foreground">{contract.summary}</p>
       {contract.types.length > 0 && (
-        <div className="mt-1">
-          <div className="text-micro text-muted-foreground">{tr(locale, "类型", "Types")}</div>
-          <ul className="mt-0.5 flex flex-wrap gap-1">
+        <div className="flex flex-col gap-1">
+          <div className="text-micro text-faint-foreground">{tr(locale, "类型", "Types")}</div>
+          <ul className="flex flex-wrap gap-1">
             {contract.types.map((item, index) => (
               <li
                 key={`${index}:${item}`}
-                className="rounded-chip bg-surface px-1.5 py-px font-mono text-micro text-foreground"
+                className="rounded-chip bg-surface px-1.5 py-px font-mono text-micro text-muted-foreground"
               >
                 {item}
               </li>
@@ -566,9 +566,9 @@ export function AdtContractCard({
         </div>
       )}
       {contract.invariants.length > 0 && (
-        <div className="mt-1">
-          <div className="text-micro text-muted-foreground">{tr(locale, "不变量", "Invariants")}</div>
-          <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-caption text-foreground">
+        <div className="flex flex-col gap-1">
+          <div className="text-micro text-faint-foreground">{tr(locale, "不变量", "Invariants")}</div>
+          <ul className="list-disc space-y-1 pl-4 text-caption text-muted-foreground">
             {contract.invariants.map((item, index) => (
               <li key={`${index}:${item}`}>{item}</li>
             ))}

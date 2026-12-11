@@ -289,7 +289,7 @@ export function ScorecardView({
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1600px] flex-col gap-3 p-3 sm:p-4">
+          <div className="mx-auto flex max-w-[1600px] flex-col gap-5 p-4 sm:p-6">
             {scorecard.error && (
               <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-fail-tint px-3 py-2">
                 <OctagonAlert size={14} className="mt-0.5 shrink-0 text-destructive" />
@@ -485,7 +485,7 @@ function ScopeCard({
         <span className="flex shrink-0 text-faint-foreground">
           {scope.scope === "fleet" ? <Gauge size={14} /> : <Target size={14} />}
         </span>
-        <h2 className="text-label font-medium text-foreground">{scopeLabel(scope, locale)}</h2>
+        <h2 className="text-label font-semibold text-foreground">{scopeLabel(scope, locale)}</h2>
         {title && (
           <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground" title={title}>
             {title}
@@ -497,7 +497,7 @@ function ScopeCard({
       </header>
 
       {/* Nine dimensions, one 3×3 grid (two across on a phone). */}
-      <div data-sc-kpi-grid className="grid grid-cols-2 gap-2 p-3 sm:gap-3 sm:p-4 lg:grid-cols-3 [&>*]:min-w-0">
+      <div data-sc-kpi-grid className="grid grid-cols-2 gap-3 p-4 sm:gap-4 lg:grid-cols-3 [&>*]:min-w-0">
         {DIMENSION_KEYS.map((key) => (
           <DimensionTile
             key={key}
@@ -560,7 +560,7 @@ function DimensionTile({
   return (
     <section
       aria-label={label}
-      className="flex min-w-0 flex-col gap-1.5 rounded-md border border-surface-border bg-page-canvas/40 p-2.5 sm:p-3"
+      className="flex min-w-0 flex-col gap-2 rounded-md border border-surface-border bg-page-canvas/40 p-3 sm:p-4"
     >
       <div className="flex min-w-0 items-center gap-1.5">
         <div className="min-w-0 flex-1 truncate text-caption text-muted-foreground" title={label}>
@@ -581,7 +581,7 @@ function DimensionTile({
         )}
       </div>
       {shown.enough ? (
-        <div className="tnum truncate text-title-sm font-semibold text-foreground" title={shown.title || undefined}>
+        <div className="tnum truncate text-title-lg font-semibold text-foreground" title={shown.title || undefined}>
           {shown.text}
         </div>
       ) : (
@@ -596,7 +596,7 @@ function DimensionTile({
         </div>
       )}
 
-      <div className="mt-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-micro text-muted-foreground">
+      <div className="mt-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-micro text-faint-foreground">
         <span className="tnum" title={`${dimension.n} ${nUnit(dimKey, dimension.n, locale)}`}>
           n {dimension.n}
         </span>
@@ -604,7 +604,7 @@ function DimensionTile({
         {dimension.previous !== null && (
           <span className="tnum min-w-0 truncate">
             {tr(locale, "上一窗口", "prev")}{" "}
-            <span className="text-foreground" title={rawTitle(dimKey, dimension.previous) || undefined}>
+            <span className="text-muted-foreground" title={rawTitle(dimKey, dimension.previous) || undefined}>
               {previous}
             </span>
           </span>
