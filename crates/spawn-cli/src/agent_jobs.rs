@@ -60,7 +60,7 @@ use spawn_core::node_proto::grant::{
     AgentInputs, ArtifactRole, ArtifactUrl, TMPFS_MB, UNATTENDED_ENGINES, is_engine,
 };
 use spawn_core::node_proto::result::{
-    AgentReturn, ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED, WrapperErrorKind,
+    AgentReturn, PANE_KILLED, ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED, WrapperErrorKind,
 };
 use spawn_core::port::StoreError;
 use spawn_postgres::{
@@ -1132,6 +1132,13 @@ pub(crate) fn ending(meta: &ResultMeta) -> Result<&AgentReturn, Failure> {
             WrapperErrorKind::ScratchBudgetExceeded {} => {
                 Failure::node(SCRATCH_BUDGET_EXCEEDED, "the node ran out of its own disk")
             }
+            // An external `terminal.kill` ended the pane, not the agent's
+            // work: a struck node fault with its own evidence, distinct from
+            // a `sandbox_failed` wrapper error.
+            WrapperErrorKind::PaneKilled {} => Failure::node(
+                PANE_KILLED,
+                "the agent's pane was externally killed before hand-back",
+            ),
             WrapperErrorKind::FetchFailed {}
             | WrapperErrorKind::DigestMismatch {}
             | WrapperErrorKind::InputsMissing {}

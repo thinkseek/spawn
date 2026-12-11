@@ -42,6 +42,12 @@ pub struct ResultInputs {
 /// `result.WrapAgentDrained`).
 pub const AGENT_DRAINED: &str = "agent_drained";
 
+/// The `wrapper_error` of an agent session whose pane ended on a `killed`
+/// termination (an external `terminal.kill`) without handing work back:
+/// reported distinctly from a `sandbox_failed` ending so the ledger can
+/// tell a killed pane from a sandbox setup failure.
+pub const PANE_KILLED: &str = "pane_killed";
+
 /// The `wrapper_error` of a job the node's watchdog stopped because its
 /// L0 (the RAM tier) ran out (Go `result.WrapTmpfsBudgetExceeded`): the
 /// job's own footprint, which the ledger requeues on the same node's L1
@@ -64,6 +70,8 @@ pub enum WrapperErrorKind<'a> {
     ScratchBudgetExceeded {},
     /// A cooperative drain handed the agent session off.
     AgentDrained {},
+    /// The agent's pane was externally killed before it handed work back.
+    PaneKilled {},
     /// The wrapper could not fetch an input.
     FetchFailed {},
     /// An input digest did not match.
@@ -102,6 +110,7 @@ impl<'a> WrapperErrorKind<'a> {
             TMPFS_BUDGET_EXCEEDED => WrapperErrorKind::TmpfsBudgetExceeded {},
             SCRATCH_BUDGET_EXCEEDED => WrapperErrorKind::ScratchBudgetExceeded {},
             AGENT_DRAINED => WrapperErrorKind::AgentDrained {},
+            PANE_KILLED => WrapperErrorKind::PaneKilled {},
             "fetch_failed" => WrapperErrorKind::FetchFailed {},
             "digest_mismatch" => WrapperErrorKind::DigestMismatch {},
             "inputs_missing" => WrapperErrorKind::InputsMissing {},
@@ -660,6 +669,7 @@ mod tests {
                 WrapperErrorKind::ScratchBudgetExceeded {},
             ),
             (AGENT_DRAINED, WrapperErrorKind::AgentDrained {}),
+            (PANE_KILLED, WrapperErrorKind::PaneKilled {}),
             ("fetch_failed", WrapperErrorKind::FetchFailed {}),
             ("digest_mismatch", WrapperErrorKind::DigestMismatch {}),
             ("inputs_missing", WrapperErrorKind::InputsMissing {}),

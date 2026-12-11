@@ -13,7 +13,7 @@ use spawn_core::coord::{
 };
 use spawn_core::node_proto::codec::{EMPTY_SHA256, sha256_hex};
 use spawn_core::node_proto::grant::{ArtifactRole, Grant};
-use spawn_core::node_proto::result::{AGENT_DRAINED, Signal, TMPFS_BUDGET_EXCEEDED};
+use spawn_core::node_proto::result::{AGENT_DRAINED, PANE_KILLED, Signal, TMPFS_BUDGET_EXCEEDED};
 use spawn_postgres::testing::{TestSchema, test_connect_options};
 use spawn_postgres::{FaultOutcome, NodeEnroll, RemoteJobState};
 
@@ -406,6 +406,31 @@ fn every_ending_of_a_run_is_its_return_or_the_nodes_failure() {
     meta_partial.exit_code = None;
     meta_partial.signal = Some(Signal::Number(15));
     assert_eq!(ending(&meta_partial), Ok(&partial));
+}
+
+/// A pane ended by an external `terminal.kill` is its own ending
+/// (`pane_killed`), distinct from the generic `wrapper_error` a
+/// `sandbox_failed` result records, while still counting as the node's fault.
+#[test]
+fn a_pane_killed_ending_is_its_own_evidence_and_still_strikes() {
+    let returned = agent_return(BASE, BASE, &[], "");
+    let (mut killed, _) = meta(JOB, 1, Some(returned.clone()));
+    change(PANE_KILLED, &mut killed, &mut Vec::new());
+    killed.validate().expect("a pane-killed result");
+    let killed = ending(&killed).expect_err("the pane was killed");
+    assert_eq!(
+        (killed.evidence.as_str(), killed.strike, killed.next),
+        (PANE_KILLED, true, FaultNext::Queued)
+    );
+
+    let (mut sandbox, _) = meta(JOB, 1, Some(returned));
+    change("sandbox_failed", &mut sandbox, &mut Vec::new());
+    let sandbox = ending(&sandbox).expect_err("sandbox setup failed");
+    assert_eq!(
+        (sandbox.evidence.as_str(), sandbox.strike, sandbox.next),
+        ("wrapper_error", true, FaultNext::Queued)
+    );
+    assert_ne!(killed.evidence, sandbox.evidence);
 }
 
 #[test]
