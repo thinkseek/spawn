@@ -1,4 +1,4 @@
-import { ShieldAlert, WifiOff } from "lucide-react";
+import { ShieldAlert, WifiOff, X } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import {
@@ -52,7 +52,7 @@ import {
   type SessionRole,
 } from "./token";
 import { FleetView } from "./components/fleet/FleetView";
-import { DrawerFrame, PageFrame, tr, useLocale } from "./components/ui";
+import { DrawerFrame, PageFrame, tr, useLinkHealth, useLocale } from "./components/ui";
 import { getLocale, navLabel } from "./i18n";
 import type { Fleet } from "./fleet";
 import { fetchFleet, peekFleet } from "./fleet";
@@ -65,7 +65,7 @@ import { agentNames } from "./home";
 import { useHomePoll } from "./homeResource";
 import { registerDataWarmers, registerRouteLoaders, scheduleIdlePrefetch, shouldSkipIdlePrefetch } from "./routePrefetch";
 import { peekGlobalAgents, warmGlobalAgents } from "./agentRuntimeApi";
-import { updateSseLinkState } from "./linkHealth";
+import { dismissServerStall, recordServerStall, serverStallNotice, updateSseLinkState } from "./linkHealth";
 import { transportHealth, type LiveStatus } from "./stream";
 import { Loading, Skeleton } from "./components/ui/skeleton";
 import { useStableCallback } from "./hooks/useStableCallback";
@@ -622,6 +622,26 @@ function subscribeLiveStatus(onChange: () => void): () => void {
 
 const liveStatus = (): LiveStatus => live.status;
 
+/** A stall the server reported on reconnect, once per incident (linkHealth.ts). */
+function ServerStallBanner() {
+  const { locale } = useLocale();
+  const { serverStall } = useLinkHealth();
+  if (!serverStall) return null;
+  return (
+    <div role="status" className="flex shrink-0 items-center gap-2 bg-wait-tint px-4 py-1.5 text-caption text-warning">
+      <span className="min-w-0 flex-1 truncate">{serverStallNotice(serverStall, locale)}</span>
+      <button
+        type="button"
+        onClick={dismissServerStall}
+        aria-label={tr(locale, "关闭", "Dismiss")}
+        className="grid size-6 shrink-0 place-items-center rounded-md hover:bg-surface-hover"
+      >
+        <X size={14} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
 function DashboardShell({
   hasStoredToken,
   signingOut,
@@ -638,6 +658,7 @@ function DashboardShell({
   useEffect(() => {
     live.start();
     const unsubscribe = live.subscribe((signal) => {
+      if (signal.kind === "ready" && signal.recent_stall) recordServerStall(signal.recent_stall);
       if (signal.kind === "status") {
         const { state: sseState, error: sseError } = signal.status;
         if (sseState === "unauthorized") {
@@ -1074,6 +1095,7 @@ function DashboardShell({
       />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <ServerStallBanner />
       {view === "fleet" ? (
         <FleetView
           home={home}

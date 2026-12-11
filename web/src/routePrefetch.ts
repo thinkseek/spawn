@@ -1,3 +1,4 @@
+import { runSpeculativePreload } from "./chunkReloadGuard.ts";
 import type { NavView } from "./navigation.ts";
 
 export type ModuleLoader = () => Promise<unknown>;
@@ -124,15 +125,16 @@ export function registerDataWarmers(warmers: Partial<Record<PrefetchTarget, Modu
   sharedWarmer.register(warmers);
 }
 
-/** Preload a view's split chunk (also warms Service Worker `/assets/*` cache). */
+/** Preload a view's split chunk (also warms Service Worker `/assets/*` cache).
+ * Speculative by definition: its failure never reloads the page. */
 export function prefetchView(view: PrefetchTarget): Promise<void> {
-  return sharedPrefetcher.prefetch(view);
+  return runSpeculativePreload(() => sharedPrefetcher.prefetch(view));
 }
 
 /** The user is about to open `target` (pointer over its link, focus): load
  * its chunk and warm its first read, so the click paints at once. */
 export function prefetchIntent(target: PrefetchTarget): void {
-  void sharedPrefetcher.prefetch(target);
+  void prefetchView(target);
   sharedWarmer.warm(target);
 }
 

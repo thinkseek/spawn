@@ -1175,7 +1175,7 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
   assert.ok(archHtml.includes("1 漂移"));
 });
 
-test("issue #622: with the live stream up, a board's failed read is that board's alone; the sidebar stays online", async () => {
+test("issue #622: with the live stream up, a board's failed read is that board's alone; the sidebar stays online", async (t) => {
   const { updateSseLinkState, resetLinkHealthForTests } = await import("../src/linkHealth.ts");
   const { LiveStatus } = await import("../src/components/ui.tsx");
   const { Sidebar } = await import("../src/components/Sidebar.tsx");
@@ -1200,8 +1200,10 @@ test("issue #622: with the live stream up, a board's failed read is that board's
   assert.ok(!online.includes("Server unreachable"), "the sidebar never blames the server for one read");
   assert.ok(!sidebar({ kind: "probing" }).includes("Server unreachable"), "a probe is no outage");
 
-  // The stream itself down: now the server is out of reach, on both.
+  // The stream itself down past the grace: now the server is out of reach, on both.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   updateSseLinkState("reconnecting", "Failed to fetch");
+  t.mock.timers.tick(3_000);
   const down = render(h(LiveStatus, { error: "Failed to fetch", label: "Updated" }));
   assert.ok(down.includes("Disconnected"), down);
   const offline = sidebar({ kind: "backoff_reconnecting", attempt: 2, nextRetryAtMs: null, reason: "HTTP 503" });

@@ -11,8 +11,10 @@ import {
   type ReactNode,
 } from "react";
 
+import { reloadForStaleChunk } from "../chunkReloadGuard.ts";
 import {
   createRouteErrorState,
+  isChunkLoadError,
   retryRouteErrorState,
   routeErrorFromCaught,
   syncRouteErrorResetKey,
@@ -157,8 +159,10 @@ export class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, Route
     return next === state ? null : next;
   }
 
-  componentDidCatch(_error: unknown, _info: ErrorInfo): void {
-    // Error details are captured cleanly by getDerivedStateFromError and displayed in the fallback card.
+  componentDidCatch(error: unknown, _info: ErrorInfo): void {
+    // A stale chunk (a rollout replaced it) reloads silently, once per
+    // build; otherwise the fallback card shows what getDerivedStateFromError caught.
+    if (isChunkLoadError(error)) reloadForStaleChunk();
   }
 
   private handleRetry = (): void => {

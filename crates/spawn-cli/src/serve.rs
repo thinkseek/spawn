@@ -196,6 +196,7 @@ mod pwa;
 mod reload;
 mod side_chat;
 mod small_model;
+mod stall;
 mod storage;
 mod stream;
 mod transport;
@@ -426,6 +427,8 @@ fn serve(flags: &Flags) -> Result<i32, String> {
     hardware::start_sampler(warm_pools.as_ref().map(|pools| Arc::clone(&pools.reader)));
     warm_boards(warm_pools.clone());
     warm_core_lines(warm_pools);
+    // Stalls ride on the next stream's `ready` (stall.rs); stops with serve.
+    let _stall_watchdog = stall::StallWatchdog::start();
     let drain = on_signals(&settings, &streams, limits, &bound)?;
     serve_until_drained(server, &settings, &listen, &streams, &drain, &bound)
 }

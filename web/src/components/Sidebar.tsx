@@ -41,7 +41,8 @@ import { THEME_CHOICES, THEME_EVENT, THEME_KEY, useTheme } from "../theme";
 import { browserStorage, readStoredText } from "../browserStorage";
 import { PaletteButton } from "./CommandPalette";
 import { useStoredChoice } from "./ViewToggle";
-import { FOCUS_RING_INSET, cx, useLocale } from "./ui";
+import { sseUp } from "../linkHealth";
+import { FOCUS_RING_INSET, cx, useLinkHealth, useLocale } from "./ui";
 
 export interface HumanCount {
   count: number | null;
@@ -112,10 +113,12 @@ function NavSectionLabel({ label }: { label: string }) {
   );
 }
 
-/** Only an outage is worth a line: the live stream is down and backing off. */
+/** Only an outage is worth a line: the live stream is down and backing off,
+ * past the disconnect grace (linkHealth.ts). */
 function OfflineNote({ transport, compact = false }: { transport: TransportHealth; compact?: boolean }) {
   const { locale } = useLocale();
-  if (transport.kind !== "backoff_reconnecting") return null;
+  const { sseState } = useLinkHealth();
+  if (transport.kind !== "backoff_reconnecting" || sseUp(sseState)) return null;
   const error =
     transport.reason ?? tr(locale, `第 ${transport.attempt} 次重连`, `reconnect attempt ${transport.attempt}`);
   const label = tr(locale, "无法连接服务端", "Server unreachable");
