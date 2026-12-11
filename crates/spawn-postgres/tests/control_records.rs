@@ -166,6 +166,7 @@ fn schema_sql_control_and_grading_kinds_match_rust_adt_bidirectionally() {
         "spawn_mission_resume",
         "spawn_mission_pause",
         "spawn_human_resume",
+        "spawn_human_pause",
         "spawn_source_moved",
         "spawn_source_push_request",
         "spawn_source_hold",

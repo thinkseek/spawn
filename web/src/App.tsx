@@ -58,6 +58,7 @@ import type { Fleet } from "./fleet";
 import { fetchFleet, peekFleet } from "./fleet";
 import type { Missions } from "./missions";
 import { fetchMissions, fetchMissionsSummary, normalizeMissions } from "./missions";
+import { subscribeMasterContext, type MasterContext } from "./masterContext";
 import { hashFor, missionTargetFromHash, routeFromHash, type MissionTarget, type NavView, type Route } from "./navigation";
 import { fleetContext } from "./ordering";
 import { agentNames } from "./home";
@@ -754,8 +755,21 @@ function DashboardShell({
   } | null>(null);
   const [sessionRefreshSeq, setSessionRefreshSeq] = useState(0);
   const [masterOpen, setMasterOpen] = useState(false);
+  const [masterContext, setMasterContext] = useState<MasterContext | undefined>(undefined);
   const [devicesOpen, setDevicesOpen] = useState(false);
-  const openMaster = useCallback(() => setMasterOpen(true), []);
+  const openMaster = useCallback(() => {
+    // The sidebar's plain "Master" opens without a page anchor; a view's
+    // "Ask Master" trigger names its own.
+    setMasterContext(undefined);
+    setMasterOpen(true);
+  }, []);
+  // A view's "Ask Master" trigger: open the drawer on the anchor it names.
+  useEffect(() => {
+    return subscribeMasterContext((context) => {
+      setMasterContext(context);
+      setMasterOpen(true);
+    });
+  }, []);
   const openDevices = useCallback(() => setDevicesOpen(true), []);
   const handleSidebarSignOut = useCallback(() => {
     void onSignOut({ revokeCurrent: false });
@@ -1138,7 +1152,11 @@ function DashboardShell({
               />
             }
           >
-            <MasterDrawer onClose={() => setMasterOpen(false)} />
+            <MasterDrawer
+              onClose={() => setMasterOpen(false)}
+              context={masterContext}
+              onClearContext={() => setMasterContext(undefined)}
+            />
           </Suspense>
         </RouteErrorBoundary>
       )}

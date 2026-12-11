@@ -3931,8 +3931,8 @@ end $$;
 -- Who may call the mission functions: the owner (humans' CLI, the
 -- controller) and the supervisor's login; not the reader's, and not the web
 -- page's typing login (`human`, which may only call `spawn_human_input`,
--- `spawn_human_key`, `spawn_human_task`, `spawn_human_resume` and
--- `spawn_human_master_message`).
+-- `spawn_human_key`, `spawn_human_task`, `spawn_human_resume`,
+-- `spawn_human_pause` and `spawn_human_master_message`).
 create or replace function spawn_mission_caller() returns text
 language sql stable as $$
     select case when x.p is null or x.p in ('spawn_reader', 'human') then null
@@ -9561,8 +9561,8 @@ end $$;
 -- same mission and halt only (another is refused, SQLSTATE 23505). No such
 -- mission is SQLSTATE P0002 (404). Returns the record's event id. Only the
 -- `spawn_human` login may call it, beside `spawn_human_input`,
--- `spawn_human_key`, `spawn_human_task` and `spawn_human_master_message`:
--- it resumes and does nothing else.
+-- `spawn_human_key`, `spawn_human_task`, `spawn_human_pause` and
+-- `spawn_human_master_message`: it resumes and does nothing else.
 create or replace function spawn_human_resume(p_mission bigint, p_halt bigint, p_key text)
 returns bigint language plpgsql security definer as $$
 declare
@@ -9623,6 +9623,56 @@ begin
                    current_schema());
     execute 'revoke execute on function spawn_human_resume(bigint, bigint, text) from public';
     execute format('grant execute on function spawn_human_resume(bigint, bigint, text) to %I',
+                   spawn_login_role('spawn_human'));
+end
+$$;
+
+-- A person's pause of a mission from the web page (`spawn serve`,
+-- `POST /api/missions/<id>/pause`, objective 099): the `mission.paused` the
+-- owner's `spawn mission pause` records, through the `spawn_human` login
+-- alone. Records `mission.paused` {id, reason, by} and returns its event id.
+-- A mission that does not exist (SQLSTATE P0002, which the page answers
+-- 404), is closed or is already paused (55000, answered 409) is refused and
+-- nothing is recorded; a reason over 500 characters is 22023. A halted
+-- mission may be paused: its halt stays as it is.
+create or replace function spawn_human_pause(p_mission bigint, p_reason text)
+returns bigint language plpgsql security definer as $$
+declare
+    v_state text;
+    v_pause bigint;
+begin
+    if spawn_principal() is distinct from 'human' then
+        raise exception '% may not pause as a person (only the spawn_human login does)',
+            session_user using errcode = '42501';
+    end if;
+    if p_reason is not null and char_length(p_reason) > 500 then
+        raise exception 'a pause''s reason is at most 500 characters' using errcode = '22023';
+    end if;
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(p_mission));
+    select state, pause_event into v_state, v_pause from mission_missions where id = p_mission;
+    if not found then
+        raise exception 'mission % does not exist', p_mission using errcode = 'P0002';
+    end if;
+    if v_state not in ('open', 'active') then
+        raise exception 'mission % is closed (%): there is nothing to pause', p_mission, v_state
+            using errcode = '55000';
+    end if;
+    if v_pause is not null then
+        raise exception 'mission % is already paused (record %)', p_mission, v_pause
+            using errcode = '55000';
+    end if;
+    return spawn_control_record(jsonb_build_object('type', 'mission.paused', 'id', p_mission,
+                                                   'reason', nullif(p_reason, ''),
+                                                   'by', spawn_principal()));
+end $$;
+
+do $$
+begin
+    execute format('alter function spawn_human_pause(bigint, text) set search_path = %I, pg_temp',
+                   current_schema());
+    execute 'revoke execute on function spawn_human_pause(bigint, text) from public';
+    execute format('grant execute on function spawn_human_pause(bigint, text) to %I',
                    spawn_login_role('spawn_human'));
 end
 $$;

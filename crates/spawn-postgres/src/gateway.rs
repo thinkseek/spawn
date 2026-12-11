@@ -93,6 +93,12 @@ pub(crate) const HUMAN_TASK: &str = "select spawn_human_task($1, $2, $3, $4)";
 /// idempotency key.
 pub(crate) const HUMAN_RESUME: &str = "select spawn_human_resume($1, $2, $3)";
 
+/// A person's pause of a mission from the page, through `spawn_human_pause`:
+/// the `mission.paused` record's event id, SQLSTATE P0002 for no such
+/// mission, 55000 when the mission is closed or already paused. `$1`
+/// mission, `$2` reason (or null).
+pub(crate) const HUMAN_PAUSE: &str = "select spawn_human_pause($1, $2)";
+
 /// A person's message to the supervisor from Master Control, through
 /// `spawn_human_master_message` (issue #91): `{command_id, wake_command_id,
 /// stop_command_id, steer_command_id, session_id, mode, principal, woke,
@@ -175,6 +181,39 @@ pub enum HumanResume {
     /// The mission is not halted, or is halted on another halt, or the
     /// idempotency key is another resume's, in the store's words. Nothing
     /// was recorded.
+    Refused(String),
+}
+
+/// The store's limit on a pause's reason, in characters
+/// (`spawn_mission_pause`, which `spawn_human_pause` mirrors).
+const PAUSE_REASON_CHARS: usize = 500;
+
+/// A pause's reason, masked before SQL sees it and kept within
+/// [`PAUSE_REASON_CHARS`] characters. Masking can lengthen a short secret
+/// ("PWD=x" becomes "PWD=[redacted]"), so a reason that was within the limit
+/// is cut back to it on a char boundary; one already over it is left for
+/// the store to refuse, as `spawn_mission_pause` does.
+fn pause_reason(reason: &str) -> String {
+    let masked = spawn_core::redact::redact(reason);
+    if reason.chars().count() > PAUSE_REASON_CHARS {
+        return masked;
+    }
+    match masked.char_indices().nth(PAUSE_REASON_CHARS) {
+        Some((at, _)) => masked[..at].to_string(),
+        None => masked,
+    }
+}
+
+/// What became of a person's pause of a mission
+/// ([`PostgresStore::human_pause`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HumanPause {
+    /// Recorded: the `mission.paused` record's event id.
+    Paused(i64),
+    /// No such mission, in the store's words. Nothing was recorded.
+    NoMission(String),
+    /// The mission is closed or already paused, or the reason is refused, in
+    /// the store's words. Nothing was recorded.
     Refused(String),
 }
 
@@ -374,6 +413,40 @@ impl PostgresStore {
                 || *code == postgres::error::SqlState::UNIQUE_VIOLATION =>
             {
                 Ok(HumanResume::Refused(message))
+            }
+            _ => Err(crate::backend(&error)),
+        }
+    }
+
+    /// Pause `mission` as a person, through `spawn_human_pause`: the
+    /// `mission.paused` record, with the owner's reason masked and bounded as
+    /// `spawn_mission_pause` bounds it. Only a store connected as the
+    /// `spawn_human` login may call it. A mission that does not exist, is
+    /// closed or is already paused is refused ([`HumanPause::NoMission`],
+    /// [`HumanPause::Refused`]) and nothing is recorded.
+    pub fn human_pause(
+        &self,
+        mission: i64,
+        reason: Option<&str>,
+    ) -> Result<HumanPause, StoreError> {
+        let masked = reason.map(pause_reason);
+        let answer = self.lock().query_one(HUMAN_PAUSE, &[&mission, &masked]);
+        let error = match answer {
+            Ok(row) => return Ok(HumanPause::Paused(row.get::<_, i64>(0))),
+            Err(error) => error,
+        };
+        let Some(db) = error.as_db_error() else {
+            return Err(crate::backend(&error));
+        };
+        let message = db.message().to_string();
+        match db.code() {
+            code if *code == postgres::error::SqlState::NO_DATA_FOUND => {
+                Ok(HumanPause::NoMission(message))
+            }
+            code if *code == postgres::error::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE
+                || *code == postgres::error::SqlState::INVALID_PARAMETER_VALUE =>
+            {
+                Ok(HumanPause::Refused(message))
             }
             _ => Err(crate::backend(&error)),
         }

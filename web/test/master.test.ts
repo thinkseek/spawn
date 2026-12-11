@@ -11,6 +11,12 @@ import {
   masterBody,
   masterVerdict,
 } from "../src/master.ts";
+import type { MasterContext } from "../src/masterContext.ts";
+import {
+  formatMasterContextChip,
+  openMasterWithContext,
+  subscribeMasterContext,
+} from "../src/masterContext.ts";
 
 test("the four modes, each explained", () => {
   assert.deepEqual(MASTER_MODES, ["auto", "steer", "queue", "restart"]);
@@ -33,6 +39,79 @@ test("the four modes, each explained", () => {
   assert.ok(!isMode("STEER"));
   assert.ok(!isMode(null));
   assert.deepEqual(masterBody("hi", "queue", "k"), { text: "hi", mode: "queue", key: "k" });
+  // A page anchor goes with the message it was opened for, and only then.
+  const context: MasterContext = { kind: "mission", id: 7, title: "Wave A1" };
+  assert.deepEqual(masterBody("hi", "queue", "k", context), {
+    text: "hi",
+    mode: "queue",
+    key: "k",
+    context,
+  });
+  assert.equal("context" in masterBody("hi", "queue", "k"), false);
+});
+
+test("the page anchor is one chip, in the page's two locales", () => {
+  assert.equal(
+    formatMasterContextChip({ kind: "feature", id: "cap-web-dashboard", title: "Dashboard" }),
+    "Feature · cap-web-dashboard · Dashboard",
+  );
+  assert.equal(
+    formatMasterContextChip(
+      { kind: "feature", id: "cap-web-dashboard", title: "Dashboard" },
+      "zh",
+    ),
+    "功能 · cap-web-dashboard · Dashboard",
+  );
+  assert.equal(formatMasterContextChip({ kind: "mission", id: 7 }), "Mission #7");
+  assert.equal(
+    formatMasterContextChip({ kind: "friction", bucket: "handoff_schema_reject" }),
+    "Friction · handoff_schema_reject",
+  );
+  assert.equal(
+    formatMasterContextChip({ kind: "alert", id: "source_main_red", severity: "warning" }),
+    "Alert · source_main_red · warning",
+  );
+  assert.equal(
+    formatMasterContextChip({ kind: "mission", id: 7 }, "zh"),
+    "任务 #7",
+  );
+});
+
+test("the drawer opens on a context event and without a window it is a no-op", () => {
+  type Listener = (event: { detail?: MasterContext }) => void;
+  const listeners = new Set<Listener>();
+  const globals = globalThis as { window?: unknown };
+  const saved = globals.window;
+  const windowShim = {
+    addEventListener(_type: string, listener: Listener): void {
+      listeners.add(listener);
+    },
+    removeEventListener(_type: string, listener: Listener): void {
+      listeners.delete(listener);
+    },
+    dispatchEvent(event: { detail?: MasterContext }): boolean {
+      for (const listener of listeners) listener(event);
+      return true;
+    },
+  };
+  globals.window = windowShim;
+  try {
+    const seen: Array<MasterContext | undefined> = [];
+    const off = subscribeMasterContext((context) => seen.push(context));
+    const context: MasterContext = { kind: "alert", id: "source_main_red" };
+    openMasterWithContext(context);
+    openMasterWithContext();
+    assert.deepEqual(seen, [context, undefined]);
+    off();
+    openMasterWithContext(context);
+    assert.equal(seen.length, 2, "unsubscribed");
+  } finally {
+    if (saved === undefined) delete globals.window;
+    else globals.window = saved;
+  }
+  // No window at all: neither helper throws.
+  assert.doesNotThrow(() => openMasterWithContext({ kind: "mission", id: 1 }));
+  assert.doesNotThrow(() => subscribeMasterContext(() => undefined)());
 });
 
 test("a message's answer: sent (first time or replayed), kept for a retry, or refused for good", () => {

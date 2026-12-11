@@ -4,7 +4,8 @@ import type { ReactNode } from "react";
 
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 
-import { useStorePoll, type PollResult } from "../../storePoll";
+import { appStore } from "../../appStore";
+import { pollStoreKey, useStorePoll, type PollResult } from "../../storePoll";
 import type { SourceHold } from "../../attention";
 import { absoluteTitle, formatDuration, relativeTime } from "../../format";
 import type { Mission, Missions, Resident } from "../../missions";
@@ -15,7 +16,12 @@ import { fetchDashboard, peekDashboard } from "../../rsi";
 import { freshAt } from "../../validated";
 import { Ago, Drawer, EmptyState, FOCUS_RING, LiveStatus, PageHeader, cx, tr, useLocale, useNow } from "../ui";
 import { Markdown } from "./Markdown";
-import { CopyCommand, ResumeButton } from "./MissionActions";
+import {
+  CopyCommand,
+  MissionAskMasterButton,
+  PauseButton,
+  ResumeButton,
+} from "./MissionActions";
 import { ObjectivesPanel } from "./Objectives";
 import type { HaltGuards } from "./TaskGate";
 import { AgentLink } from "./parts";
@@ -214,6 +220,17 @@ const STATE_TONE: Record<string, { dot: string; zh: string; en: string }> = {
   paused: { dot: "bg-faint-foreground", zh: "已暂停", en: "paused" },
 };
 
+/** Read the missions board again after a write, without waiting for the
+ * next poll. The entry is registered while Missions is shown; a standalone
+ * render (tests) has none, and the next poll covers it. */
+function refreshMissions(): void {
+  try {
+    void appStore.refresh(pollStoreKey("missions"), { fresh: true }).catch(() => undefined);
+  } catch {
+    // No such entry here: nothing to read back.
+  }
+}
+
 /** One line for the mission in focus: its name and state, and only the
  * actions its state asks for. Its settings fold into Info. */
 function MissionBar({ mission, holds }: { mission: Mission; holds: readonly SourceHold[] }) {
@@ -243,6 +260,15 @@ function MissionBar({ mission, holds }: { mission: Mission; holds: readonly Sour
           {mission.halt && mission.id !== null && (
             <ResumeButton key={`${mission.id}:${mission.halt.event}`} resume={{ mission: mission.id, halt: mission.halt.event }} />
           )}
+          {mission.id !== null && (
+            <MissionAskMasterButton mission={mission.id} title={missionName(mission)} />
+          )}
+          {mission.id !== null &&
+            !mission.halted &&
+            !mission.paused &&
+            missionClass(mission) !== "closed" && (
+              <PauseButton mission={mission.id} onPaused={refreshMissions} />
+            )}
           {hold && (
             <BarButton active={panel === "hold"} onClick={() => toggle("hold")} icon={<Lock size={12} />}>
               {tr(locale, "源已锁定", "Source held")}

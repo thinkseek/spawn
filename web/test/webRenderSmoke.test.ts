@@ -117,6 +117,7 @@ const { SessionStreamView } = await import("../src/components/trace/SessionStrea
 const { GateChecks } = await import("../src/components/missions/TaskGate.tsx");
 const { TerminalPanel } = await import("../src/components/Terminal.tsx");
 const { AgentDetail } = await import("../src/components/fleet/AgentDetail.tsx");
+const { MasterDrawer } = await import("../src/components/MasterDrawer.tsx");
 const { chainFromAlertAction, chainFromTaskDetail } = await import("../src/causalTrace.ts");
 const { CAUSAL_STATUS_WORDS } = await import("../src/causalTrace.ts");
 
@@ -1206,4 +1207,33 @@ test("issue #622: with the live stream up, a board's failed read is that board's
   const offline = sidebar({ kind: "backoff_reconnecting", attempt: 2, nextRetryAtMs: null, reason: "HTTP 503" });
   assert.ok(offline.includes("Server unreachable"), offline);
   resetLinkHealthForTests(true);
+});
+
+test("the Master drawer shows its page anchor and a readable transcript state", () => {
+  const noop = (): void => {};
+  setEn();
+  const withContext = render(
+    h(MasterDrawer, {
+      onClose: noop,
+      context: { kind: "mission", id: 7, title: "Wave A1" },
+      onClearContext: noop,
+    }),
+  );
+  assert.ok(withContext.includes("Context"), withContext);
+  assert.ok(withContext.includes("Mission #7 · Wave A1"), withContext);
+  assert.ok(withContext.includes("Clear context"), withContext);
+  assert.ok(withContext.includes("Loading the conversation with Master"), withContext);
+  assert.ok(!withContext.includes("{&quot;"), "never raw JSON");
+  const plain = render(h(MasterDrawer, { onClose: noop }));
+  assert.ok(!plain.includes("Clear context"), "no anchor, no chip");
+  setZh();
+  const zh = render(
+    h(MasterDrawer, {
+      onClose: noop,
+      context: { kind: "feature", id: "cap-web-dashboard", title: "Dashboard" },
+    }),
+  );
+  assert.ok(zh.includes("上下文"), zh);
+  assert.ok(zh.includes("功能 · cap-web-dashboard · Dashboard"), zh);
+  setEn();
 });
