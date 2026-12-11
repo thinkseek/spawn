@@ -91,6 +91,19 @@ fn available_mb() -> Result<u64, String> {
     Ok(kb / 1024)
 }
 
+fn parse_load_permille(text: &str, cores: u64) -> Result<u64, String> {
+    let fifteen = text
+        .split_whitespace()
+        .nth(2)
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && (0.0..=1_000_000_000.0).contains(value))
+        .ok_or_else(|| format!("/proc/loadavg: cannot read {text:?}"))?;
+    let load_milli: u64 = format!("{:.0}", (fifteen * 1000.0).round())
+        .parse()
+        .map_err(|_| format!("/proc/loadavg: cannot read {text:?}"))?;
+    Ok(load_milli / cores.max(1))
+}
+
 /// The host's 15-minute load as a share of one of its cores, in per-mille:
 /// 1000 is every core busy. `/proc/loadavg`'s third number, over the cores
 /// the host has, so the same thresholds read alike on a laptop and on a
@@ -100,18 +113,13 @@ fn available_mb() -> Result<u64, String> {
 fn load_permille() -> Result<u64, String> {
     let text = std::fs::read_to_string("/proc/loadavg")
         .map_err(|error| format!("/proc/loadavg: {error}"))?;
-    let load_milli: u64 = text
-        .split_whitespace()
-        .nth(2)
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(|| format!("/proc/loadavg: cannot read {text:?}"))?;
     let cores = u64::try_from(
         std::thread::available_parallelism()
             .map_err(|error| format!("the host's cores: {error}"))?
             .get(),
     )
     .unwrap_or(1);
-    Ok(load_milli / cores.max(1))
+    parse_load_permille(&text, cores)
 }
 
 impl Monitor {
@@ -408,5 +416,30 @@ impl Monitor {
             }
             Crossing::Nothing => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_load_permille;
+
+    #[test]
+    fn parse_load_permille_handles_kernel_floats_and_rejects_invalid() {
+        assert_eq!(
+            parse_load_permille("0.12 0.15 0.10 1/234 5678\n", 1),
+            Ok(100)
+        );
+        assert_eq!(
+            parse_load_permille("9.60 9.60 9.60 10/500 99\n", 10),
+            Ok(960)
+        );
+        assert_eq!(parse_load_permille("0.00 0.00 0.00", 8), Ok(0));
+        assert_eq!(parse_load_permille("1.00 1.00 1.5005", 1), Ok(1501));
+        assert!(parse_load_permille("0.10 0.10 abc", 4).is_err());
+        assert!(parse_load_permille("0.10 0.10 -0.10", 4).is_err());
+        assert!(parse_load_permille("0.10 0.10 NaN", 4).is_err());
+        assert!(parse_load_permille("0.10 0.10 inf", 4).is_err());
+        assert!(parse_load_permille("0.10 0.20", 4).is_err());
+        assert!(parse_load_permille("", 4).is_err());
     }
 }
