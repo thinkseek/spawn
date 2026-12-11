@@ -150,6 +150,22 @@ atomic_write(snap_path, "\n\n".join([
 ]) + "\n")
 if mode == "snapshot": sys.exit(0)
 
+# The friction analyst (objective 680, slice C) runs here at most once per
+# FRICTION_ANALYST_INTERVAL_SECS (default 3600; 0 disables it), and never
+# breaks the patrol's own alerting and recovery: a failure is a warning and
+# the timestamp is still stamped, so a broken `gh` is not retried every pass.
+interval = int(env("FRICTION_ANALYST_INTERVAL_SECS") or "3600")
+friction_repo = (env("FRICTION_ANALYST_REPO") or "thinkseek/spawn").strip()
+stamp = os.path.join(state_dir, "friction-analyst.last_epoch")
+try:
+    with open(stamp, encoding="utf-8") as fh: friction_last = int(fh.read().strip() or 0)
+except (OSError, ValueError): friction_last = 0
+if interval > 0 and friction_repo and now_s - friction_last >= interval:
+    atomic_write(stamp, f"{now_s}\n")
+    rc, out, err = run([spawn_bin, "friction", "analyze", "--apply", "--wake-supervisor", "--repo", friction_repo], timeout=180)
+    if rc != 0:
+        print(("ops-patrol: friction analyst skipped (rc=%s): %s" % (rc, err or out))[:400], file=sys.stderr)
+
 rc, fl_out, _ = run([spawn_bin, "fleet"])
 try: rows = json.loads(fl_out) if rc == 0 and fl_out else []
 except (ValueError, TypeError): sys.exit(0)

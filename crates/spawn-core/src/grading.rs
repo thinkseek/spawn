@@ -32,6 +32,8 @@ use thiserror::Error;
 use crate::control::GateVerdict;
 use crate::event::ModelProfile;
 
+pub mod friction_analyst;
+
 /// The rolling window of a preset's outcomes calibration reads: its
 /// latest closed tasks at one difficulty, newest first.
 pub const CALIBRATION_WINDOW: usize = 10;
