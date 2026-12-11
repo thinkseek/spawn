@@ -38,6 +38,8 @@ case $* in
   "alerts --once --json") cat "$ALERTS" ;;
   "node list") ;;
   fleet) echo '[{"session_id":"session_resident_ops","live":true,"state":"WAITING"}]' ;;
+  friction\ analyze*)
+    if [ -n "${FAIL_FRICTION:-}" ]; then echo "gh: not authenticated" >&2; exit 1; fi ;;
   submit*) ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
@@ -130,6 +132,32 @@ snapshot_of "$state"
 patrol_run "$state" -
 check "a host without /proc says its load is not read" grep -q 'load not read' "$snapshot"
 check "a host without /proc is woken only as any new state is (the periodic wake)" test "$(wakes)" = 1
+
+# The friction analyst (objective 680, slice C): a low-frequency pass that
+# runs once per interval and never breaks the patrol's own duties.
+friction_runs() { grep -c '^friction analyze' "$root/log" || :; }
+state=$root/state-friction
+snapshot_of "$state"
+patrol_run "$state" "$root/proc-normal"
+check "the friction analyst runs on a new state" test "$(friction_runs)" = 1
+check "it asks for the labelled repository and wakes the supervisor" \
+  grep -q '^friction analyze --apply --wake-supervisor --repo thinkseek/spawn$' "$root/log"
+patrol_run "$state" "$root/proc-normal"
+check "it does not run again inside its interval" test "$(friction_runs)" = 0
+python3 -c 'import sys,time; open(sys.argv[1],"w").write(str(int(time.time())-7200))' \
+  "$state/friction-analyst.last_epoch"
+patrol_run "$state" "$root/proc-normal"
+check "it runs again once the interval has passed" test "$(friction_runs)" = 1
+
+# A friction analyst that fails is a warning: the patrol still writes the
+# snapshot and wakes the resident for an open alert.
+state=$root/state-friction-fail
+snapshot_of "$state"
+patrol_run "$state" "$root/proc-normal" "$root/load-high.json" FAIL_FRICTION=1
+check "a failing friction analyst does not stop the patrol's alert wake" \
+  grep -q '^submit' "$root/log"
+check "the snapshot is still written after the analyst's failure" \
+  grep -q "load5 .* on $cores cores" "$snapshot"
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

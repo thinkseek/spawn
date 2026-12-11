@@ -92,6 +92,7 @@ mod feature_sync;
 mod feature_verify;
 mod follow_up_cli;
 mod follow_up_files;
+mod friction_analyst;
 mod gate;
 mod gc;
 mod grading;
@@ -193,6 +194,7 @@ const MORE_USAGE: &str = concat!(
      spawn features plan-waves [--root <dir>] [--registry <file>] [--json]\n       \
      spawn features truth [--root <dir>] [--registry <file>] [--out <path>] [--json]\n       \
      spawn grade register|list|exam|onboard|lock-grade|unlock-grade|enable|disable|calibrate|upkeep|init-topdown|status ...   (the grading catalog: spawn grade --help for each verb's flags)\n       \
+     spawn friction analyze [--window-hours N] [--repo owner/name] [--apply] [--wake-supervisor] [--json]\n       \
      spawn prov index|who|show|blast|revert|split|compose|snapshot|refs|rollback|durability ...   (file provenance: spawn prov --help for each verb's flags)\n       \
      spawn source init|list|show|sync|export ...   (internal source and metadata store: spawn source --help for each verb's flags)\n       \
      spawn config check [--config <path>] [--json]\n       \
@@ -457,6 +459,12 @@ const COMMANDS: &[Command] = &[
         aliases: &[],
         usage: &[grading::USAGE],
         run: grading::command,
+    },
+    Command {
+        name: "friction",
+        aliases: &[],
+        usage: &[friction_analyst::USAGE],
+        run: friction_analyst::command,
     },
     Command {
         name: "prov",
@@ -1104,7 +1112,7 @@ mod tests {
                 "{removed} stays an unknown command"
             );
         }
-        assert_eq!(COMMANDS.len(), 44, "the commands: {words:?}");
+        assert_eq!(COMMANDS.len(), 45, "the commands: {words:?}");
     }
 
     #[test]
