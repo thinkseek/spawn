@@ -19,7 +19,8 @@ import { fetchSessionTail, getServeToken, postKey, postTaskMove } from "../../ap
 import { copyText } from "../../clipboard";
 import { useStorePoll } from "../../storePoll";
 import type { SessionDetail } from "../../api";
-import { IDLE_ATTACH_STATE, type AgentAttachController, type AttachConnectionState } from "../../agentAttach";
+import { IDLE_ATTACH_STATE, type AttachConnectionState } from "../../agentAttach";
+import type { TerminalInputWriter } from "../../terminalInput";
 import { matchAgentTerminal } from "../../agentRoster";
 import type { DiscoveredTerminal } from "../../agentRuntime";
 import { fetchGlobalAgents, peekGlobalAgents } from "../../agentRuntimeApi";
@@ -1068,7 +1069,7 @@ function AgentScreen({
   // The embedded viewport registers its live attach controller on this ref;
   // the mobile quick-key bar in the panel footer sends its chords through the
   // same controller/WS `input` frame as physical xterm keystrokes.
-  const terminalControllerRef = useRef<AgentAttachController | null>(null);
+  const terminalControllerRef = useRef<TerminalInputWriter | null>(null);
   // A pane this host answered it cannot read (the agent runs on another
   // host), or a stopped agent's, is read every 30 s, not every 3 s.
   const [intervalMs, setIntervalMs] = useState(3_000);

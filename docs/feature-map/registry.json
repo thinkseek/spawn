@@ -4289,7 +4289,11 @@
         "web/test/attentionTriage.test.ts",
         "web/src/hostPressureMute.ts",
         "web/src/components/hardware/HostPressureBanner.tsx",
-        "web/test/hostPressureMute.test.ts"
+        "web/test/hostPressureMute.test.ts",
+        "web/src/terminalInput.ts",
+        "web/src/terminalLinks.ts",
+        "web/test/terminalInput.test.ts",
+        "web/test/terminalLinks.test.ts"
       ],
       "relations": [
         {
@@ -4380,7 +4384,9 @@
           "web/test/validated.test.ts",
           "web/test/composerErgonomics.test.ts",
           "web/test/attentionTriage.test.ts",
-          "web/test/hostPressureMute.test.ts"
+          "web/test/hostPressureMute.test.ts",
+          "web/test/terminalInput.test.ts",
+          "web/test/terminalLinks.test.ts"
         ],
         "deploys": [],
         "artifacts": [

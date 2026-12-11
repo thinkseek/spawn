@@ -183,8 +183,8 @@ test("AgentObserveViewport wires mode-aware stdin, key handling and onData forwa
   // sessions (the controller additionally self-gates on live mode).
   assert.match(
     source,
-    /if \(opts\.interactive\) \{[\s\S]*?term\.onData\(\(data\) => \{\s*if \(!disposed\) controller\?\.sendInput\(data\);\s*\}\);/,
-    "interactive term.onData forwards raw bytes to controller.sendInput",
+    /if \(opts\.interactive\) \{[\s\S]*?term\.onData\(\(data\) => \{\s*if \(!disposed\) inputWriter\.sendInput\(data\);\s*\}\);/,
+    "interactive term.onData forwards raw bytes through the chunked input writer",
   );
 
   // Full-viewport grid plumbing: 80ms debounce, computeInteractiveGrid and
@@ -239,6 +239,18 @@ test("snapshot poll cadence is 2s default and 5s while live is visible", () => {
 // same behavior end-to-end; these scans lock the wiring against regressions.
 // ---------------------------------------------------------------------------
 
+test("jump-to-bottom pill is clickable through the observe layer and follows both scroll channels", () => {
+  const viewport = readFileSync(
+    new URL("../src/components/agents/AgentObserveViewport.tsx", import.meta.url),
+    "utf8",
+  );
+  // `.agent-observe-layer` is pointer-events:none; the pill must opt back in.
+  assert.match(viewport, /data-terminal-jump=\{follow\}[\s\S]*?className=\{cx\(\s*"pointer-events-auto /);
+  assert.match(viewport, /const atBottom = viewportY >= baseY && hostPinned;/);
+  assert.match(viewport, /hostPinned = isScrolledNearBottom\(host\);\s*syncFollowFromViewport\(activeSession, false\);/);
+  assert.match(viewport, /scrollToBottom\(\);\s*host\.scrollTop = host\.scrollHeight;/);
+});
+
 test("R3 P1: data-xterm-live is funneled strictly from controller state and the CSS hides the drop edge", () => {
   const viewportUrl = new URL("../src/components/agents/AgentObserveViewport.tsx", import.meta.url);
   const viewport = readFileSync(viewportUrl, "utf8");
@@ -246,7 +258,7 @@ test("R3 P1: data-xterm-live is funneled strictly from controller state and the 
   // forwarding the state; no other path may leave a stale "1".
   assert.match(
     viewport,
-    /const emitState = \(state: AttachConnectionState\): void => \{\s*if \(disposed\) return;\s*host\.dataset\.xtermLive = state\.kind === "live" \? "1" : "0";\s*onStateChangeRef\.current\?\.\(state\);\s*\};/,
+    /const emitState = \(state: AttachConnectionState\): void => \{\s*if \(disposed\) return;\s*host\.dataset\.xtermLive = state\.kind === "live" \? "1" : "0";\s*if \(state\.kind !== "live"\) setFollowState\("bottom"\);\s*onStateChangeRef\.current\?\.\(state\);\s*\};/,
     "emitState binds host.dataset.xtermLive to state.kind === 'live' through one funnel",
   );
 
