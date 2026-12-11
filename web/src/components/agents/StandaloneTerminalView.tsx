@@ -19,9 +19,9 @@ import {
   ATTACH_MAX_ATTEMPTS,
   diagnoseAttachFailure,
   terminalMachine,
-  type AgentAttachController,
   type AttachConnectionState,
 } from "../../agentAttach.ts";
+import type { TerminalInputWriter } from "../../terminalInput.ts";
 import {
   buildSendTextAction,
   capabilitiesOfLatestSnapshot,
@@ -235,7 +235,7 @@ export function StandaloneTerminalView({
   // Live attach controller for the mounted viewport; the mobile quick-key bar
   // calls sendInput directly so Ctrl+C/Esc/Tab/Enter go over the interactive
   // WS instead of the guarded HTTP action path.
-  const attachControllerRef = useRef<AgentAttachController | null>(null);
+  const attachControllerRef = useRef<TerminalInputWriter | null>(null);
 
   // Warm the xterm chunk while discovery runs so live attach starts without waiting on JS download.
   useEffect(() => {

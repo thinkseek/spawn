@@ -100,8 +100,8 @@ test("AgentDetail matches the loop terminal with the camelCase target, shares th
   );
   // One stable controller ref is created and handed to the embedded viewport.
   assert.ok(
-    detail.includes("useRef<AgentAttachController | null>(null)"),
-    "AgentScreen creates an AgentAttachController ref",
+    detail.includes("useRef<TerminalInputWriter | null>(null)"),
+    "AgentScreen creates a TerminalInputWriter ref",
   );
   assert.ok(
     /<AgentObserveViewport[\s\S]*?controllerRef=\{terminalControllerRef\}/.test(detail),

@@ -22,10 +22,10 @@ import {
   effectiveAttachState,
   sanitizeAttachDetail,
   terminalMachine,
-  type AgentAttachController,
   type AttachConnectionState,
   type AttachReason,
 } from "../../agentAttach.ts";
+import type { TerminalInputWriter } from "../../terminalInput.ts";
 import { hashFor } from "../../navigation.ts";
 import { relativeTime } from "../../format";
 import type { Locale } from "../../i18n.ts";
@@ -164,7 +164,7 @@ export function AgentScreenPanel({
   const machine = terminalMachine(selectedAddress);
   const standaloneHref = hashFor({ view: "terminal", detail: selectedAddress });
   const viewportNodeRef = useRef<HTMLDivElement | null>(null);
-  const attachControllerRef = useRef<AgentAttachController | null>(null);
+  const attachControllerRef = useRef<TerminalInputWriter | null>(null);
 
   // Track 2B R2 P1-3: attach state is SCOPED to {address, generation}. The
   // keyed viewport (`${attachScope.address}:${attachScope.generation}`) owns

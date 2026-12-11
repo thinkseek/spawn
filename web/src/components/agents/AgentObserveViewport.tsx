@@ -16,7 +16,8 @@
 //     write-completion callback through AckCreditTracker.
 //   * interactive (operator + controllable terminal): xterm runs with
 //     `disableStdin: false, cursorBlink: true`; `term.onData` forwards every
-//     native keystroke/paste/IME/control chord to `controller.sendInput`;
+//     native keystroke/paste/IME/control chord through TerminalInputWriter
+//     (64 KiB-safe chunks, Ctrl+C preemption) to `controller.sendInput`;
 //     the custom key handler implements the smart Ctrl/Cmd+C copy-vs-interrupt
 //     rule and passes all other keys through; a ResizeObserver debounce
 //     recomputes the real cols×rows grid from the host size at a readable
@@ -28,7 +29,7 @@
 // FIFO writer + ack tracker + conn context); reconnect recreates the Terminal
 // at the new dims; stale write callbacks are no-ops by session identity.
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Terminal as XtermTerminal } from "@xterm/xterm";
 
 import {
@@ -45,7 +46,10 @@ import {
 import { peekGlobalAgents, postGlobalAgentAttachTicket } from "../../agentRuntimeApi.ts";
 import { copyText } from "../../clipboard.ts";
 import { getServeToken } from "../../api.ts";
+import { TerminalInputWriter } from "../../terminalInput.ts";
+import { createTerminalLinkProvider, type TerminalLinkRow } from "../../terminalLinks.ts";
 import { classifyTokenRole } from "../../token.ts";
+import { FOCUS_RING, cx, tr, useLocale } from "../ui";
 import {
   FIT_FONT_MAX_PX,
   MONO_CHAR_ADVANCE_RATIO,
@@ -76,9 +80,9 @@ export interface AgentObserveViewportProps {
    *  non-observe_only => interactive). Parents that know the role pass an
    *  explicit value (the standalone route receives the SessionRole). */
   interactive?: boolean;
-  /** Optional ref receiving the live controller so parent quick-key bars
-   *  (Ctrl+C/Esc/Tab/Enter on mobile) can call sendInput directly. */
-  controllerRef?: { current: AgentAttachController | null };
+  /** Optional ref receiving the live input writer so parent quick-key bars
+   *  (Ctrl+C/Esc/Tab/Enter on mobile) share the typed-input path. */
+  controllerRef?: { current: TerminalInputWriter | null };
 }
 
 /** One live xterm session bound to one controller socket generation. */
@@ -90,6 +94,21 @@ interface ViewSession {
   readonly tracker: AckCreditTracker;
   ackTimer: number | null;
   ackCtx: AttachBinaryContext | null;
+}
+
+/** Scrollback follow state behind the jump-to-bottom pill. */
+type FollowState = "bottom" | "away" | "new";
+
+/** One buffer row as cells for the link finder (wide chars keep columns). */
+function readLinkRow(term: XtermTerminal, y: number): TerminalLinkRow | undefined {
+  const line = term.buffer.active.getLine(y);
+  if (!line) return undefined;
+  const cells: string[] = [];
+  for (let x = 0; x < line.length; x += 1) {
+    const cell = line.getCell(x);
+    cells.push(cell?.getWidth() === 0 ? "" : cell?.getChars() || " ");
+  }
+  return { cells, isWrapped: line.isWrapped };
 }
 
 /** The real browser capabilities the xterm boot needs. */
@@ -193,8 +212,11 @@ export function AgentObserveViewport({
   controllerRef,
 }: AgentObserveViewportProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const internalControllerRef = useRef<AgentAttachController | null>(null);
+  const internalControllerRef = useRef<TerminalInputWriter | null>(null);
   const controllerSink = controllerRef ?? internalControllerRef;
+  const { locale } = useLocale();
+  const [follow, setFollow] = useState<FollowState>("bottom");
+  const jumpToBottomRef = useRef<() => void>(() => {});
   // Latest server grid (ready/size); the observe font-fit only ever mutates
   // Terminal.options.fontSize — never the PTY/WS grid in observe mode.
   const colsRef = useRef<number>(INITIAL_COLS);
@@ -226,6 +248,30 @@ export function AgentObserveViewport({
     let sessionInteractive = interactive;
     // The interactive grid currently applied to the active xterm + controller.
     let appliedGrid: InteractiveGrid | null = null;
+    const inputWriter = new TerminalInputWriter((chunk) => controller?.sendInput(chunk) ?? false);
+    let followState: FollowState = "bottom";
+    const setFollowState = (next: FollowState): void => {
+      if (disposed || next === followState) return;
+      followState = next;
+      setFollow(next);
+    };
+    // Two scroll channels: xterm's scrollback and the host's overflow of a
+    // grid taller than the pane. "At bottom" requires both.
+    let hostPinned = true;
+    // `grew`: a PTY chunk just landed (lights "new output" while scrolled up).
+    const syncFollowFromViewport = (session: ViewSession | null, grew: boolean): void => {
+      if (!session || activeSession !== session) return;
+      const { viewportY, baseY } = session.term.buffer.active;
+      const atBottom = viewportY >= baseY && hostPinned;
+      setFollowState(atBottom ? "bottom" : grew || followState === "new" ? "new" : "away");
+    };
+    jumpToBottomRef.current = () => {
+      activeSession?.term.scrollToBottom();
+      host.scrollTop = host.scrollHeight;
+      hostPinned = true;
+      setFollowState("bottom");
+      activeSession?.term.focus();
+    };
 
     const clearBufferHookTimer = (): void => {
       if (bufferHookTimer !== null) {
@@ -250,6 +296,7 @@ export function AgentObserveViewport({
     const emitState = (state: AttachConnectionState): void => {
       if (disposed) return;
       host.dataset.xtermLive = state.kind === "live" ? "1" : "0";
+      if (state.kind !== "live") setFollowState("bottom");
       onStateChangeRef.current?.(state);
     };
 
@@ -274,6 +321,9 @@ export function AgentObserveViewport({
       clearBufferHookTimer();
       clearAckTimer(session);
       session.ackCtx = null;
+      // Drop queued input; an interrupted bracketed paste is closed now or
+      // before the next input on the reconnected socket.
+      inputWriter.abort();
       try {
         session.writer.dispose();
       } catch {
@@ -405,9 +455,9 @@ export function AgentObserveViewport({
     // after the queued writes) and an observe-font refit land the view back
     // on them, unless the operator scrolled up — in xterm's scrollback or in
     // the host's overflow of a grid taller than the pane.
-    let hostPinned = true;
     const trackHostScroll = (): void => {
       hostPinned = isScrolledNearBottom(host);
+      syncFollowFromViewport(activeSession, false);
     };
     host.addEventListener("scroll", trackHostScroll);
     const pinHostToBottom = (): void => {
@@ -489,14 +539,16 @@ export function AgentObserveViewport({
             return false;
           });
           if (opts.interactive) {
-            // Native typed input → controller WS input frame. The controller
-            // self-gates on the confirmed interactive mode and open socket.
+            // Native typed input → chunked writer → controller WS input frame.
+            // The controller self-gates on the confirmed interactive mode and open socket.
             term.onData((data) => {
-              if (!disposed) controller?.sendInput(data);
+              if (!disposed) inputWriter.sendInput(data);
             });
           }
+          // Disposed together with the Terminal.
+          term.registerLinkProvider(createTerminalLinkProvider((y) => readLinkRow(term, y)));
           term.open(host);
-          return {
+          const session: ViewSession = {
             id,
             term,
             writer: new OrderedTerminalWriter(),
@@ -504,6 +556,8 @@ export function AgentObserveViewport({
             ackTimer: null,
             ackCtx: null,
           };
+          term.onScroll(() => syncFollowFromViewport(session, false));
+          return session;
         };
 
         if (bootGrid) {
@@ -665,6 +719,7 @@ export function AgentObserveViewport({
                   }, ACK_COALESCE_MS);
                 }
                 scheduleBufferHook(session);
+                syncFollowFromViewport(session, true);
               },
             );
           },
@@ -673,7 +728,7 @@ export function AgentObserveViewport({
           },
         });
 
-        controllerSink.current = controller;
+        controllerSink.current = inputWriter;
         controller.start(address, interactive
           ? { mode: "interactive", cols: bootGrid?.cols ?? INITIAL_COLS, rows: bootGrid?.rows ?? INITIAL_ROWS }
           : undefined);
@@ -714,9 +769,10 @@ export function AgentObserveViewport({
       host.removeEventListener("click", focusActiveTerm);
       host.removeEventListener("scroll", trackHostScroll);
       resizeObserver?.disconnect();
+      inputWriter.dispose();
       // Stop first: its canceled emission is suppressed by `disposed`.
       controller?.stop();
-      if (controllerSink.current === controller) {
+      if (controllerSink.current === inputWriter) {
         controllerSink.current = null;
       }
       controller = null;
@@ -727,5 +783,25 @@ export function AgentObserveViewport({
     };
   }, [address, interactive]);
 
-  return <div ref={hostRef} className="agent-observe-host" data-xterm-host="" />;
+  // The pill is a sibling (the host's children are xterm-owned) anchored to
+  // the absolutely positioned observe layer.
+  return (
+    <>
+      <div ref={hostRef} className="agent-observe-host" data-xterm-host="" />
+      {follow !== "bottom" && (
+        <button
+          type="button"
+          data-terminal-jump={follow}
+          onClick={() => jumpToBottomRef.current()}
+          className={cx(
+            "pointer-events-auto absolute bottom-3 right-5 z-10 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/75 px-3 py-1 text-micro text-foreground shadow-lg transition-colors hover:border-info/60 hover:text-info",
+            FOCUS_RING,
+          )}
+        >
+          {follow === "new" && <span className="size-1.5 rounded-full bg-info" aria-hidden="true" />}
+          {follow === "new" ? tr(locale, "↓ 有新输出", "↓ New output") : tr(locale, "↓ 回到底部", "↓ Jump to bottom")}
+        </button>
+      )}
+    </>
+  );
 }

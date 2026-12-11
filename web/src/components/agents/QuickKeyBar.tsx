@@ -1,13 +1,14 @@
-import type { AgentAttachController } from "../../agentAttach.ts";
+import type { TerminalInputWriter } from "../../terminalInput.ts";
 import type { Locale } from "../../i18n.ts";
 import { FOCUS_RING, cx, tr } from "../ui";
 import { QUICK_INPUT_KEYS, quickKeyTitle } from "./agentConsoleHelpers";
 
 /**
  * Compact touch/mobile quick-key bar for a native interactive live stream.
- * Every button writes the raw chord bytes through the controller's WS
- * `input` frame — the same path as physical xterm keystrokes — and never
- * routes through the guarded HTTP action composer, so it works in real time
+ * Every button writes the raw chord bytes through the viewport's input
+ * writer into the WS `input` frame — the same path as physical xterm
+ * keystrokes — and never routes through the guarded HTTP action composer,
+ * so it works in real time
  * without switching to Snapshot mode.
  *
  * Shared by the standalone full-screen terminal (`#/terminal/<addr>`) and the
@@ -21,7 +22,7 @@ export function QuickKeyBar({
 }: {
   locale: Locale;
   live: boolean;
-  controllerRef: { current: AgentAttachController | null };
+  controllerRef: { current: TerminalInputWriter | null };
 }) {
   return (
     <div
