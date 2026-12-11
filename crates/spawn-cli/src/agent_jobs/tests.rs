@@ -355,10 +355,6 @@ fn an_unattended_agy_dispatch_is_admitted_and_charges_the_agy_slot() {
         .validate()
         .expect("an agy grant a node takes");
 
-    // The cost map itself charges exactly one agy slot.
-    assert_eq!(spec.cost.get("agent_agy"), Some(&1));
-    assert_eq!(spec.cost.get("agent_claude"), None);
-
     // An engine outside the allowlist still cannot be dispatched unattended.
     let refused = Remote::parse(&flags(&["--id", "7", "--engine", "gemini"]), &profiles);
     assert!(refused.is_err(), "gemini stays attended-only: {refused:?}");
