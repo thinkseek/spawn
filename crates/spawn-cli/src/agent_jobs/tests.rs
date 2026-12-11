@@ -301,6 +301,70 @@ fn an_unattended_agent_takes_l0_and_an_attended_one_only_its_engine_slot() {
 }
 
 #[test]
+fn an_unattended_agy_dispatch_is_admitted_and_charges_the_agy_slot() {
+    // The CLI's remote parser shares the unattended-engine allowlist with
+    // the grant and the SQL admission: `agy` runs unattended (oneshot, L0),
+    // with its Gemini orchestrator model passed through as configuration.
+    let remote = Remote::parse(
+        &flags(&[
+            "--id",
+            "7",
+            "--engine",
+            "agy",
+            "--model",
+            "gemini-pro-orchestrator-neon",
+        ]),
+        &profiles,
+    )
+    .expect("agy is an unattended engine");
+    assert!(remote.attended_on.is_none());
+    assert_eq!(remote.engine, "agy");
+    assert_eq!(
+        remote.model.as_deref(),
+        Some("gemini-pro-orchestrator-neon")
+    );
+
+    let artifacts = [baseline()];
+    let labels = ["data:langlogic".to_string()];
+    let spec = job_spec(&Job {
+        id: JOB,
+        task: 7,
+        mission: 3,
+        repo: "spawn",
+        base: BASE,
+        prompt: "Run the orchestrator task.",
+        remote: &remote,
+        artifacts: &artifacts,
+        required_labels: &labels,
+    });
+    let value = serde_json::to_value(&spec).expect("json");
+    // One `agent_agy` engine slot plus the unattended L0 tier.
+    assert_eq!(
+        value["cost"],
+        json!({"agent_agy": 1, "tmpfs_mb": UNATTENDED_TMPFS_MB})
+    );
+    assert_eq!(value["attended_on"], Value::Null);
+    let inputs = &value["spec"]["inputs"];
+    assert_eq!(inputs["engine"], "agy");
+    assert_eq!(inputs["prompt_mode"], "oneshot");
+    assert_eq!(inputs["model"], "gemini-pro-orchestrator-neon");
+    // The job is one the node accepts: inputs validate and the signed grant
+    // (with the real cost) passes the runtime-2 unattended-engine rule.
+    check_inputs(&spec).expect("agy inputs a node takes");
+    grant_of(&spec)
+        .validate()
+        .expect("an agy grant a node takes");
+
+    // The cost map itself charges exactly one agy slot.
+    assert_eq!(spec.cost.get("agent_agy"), Some(&1));
+    assert_eq!(spec.cost.get("agent_claude"), None);
+
+    // An engine outside the allowlist still cannot be dispatched unattended.
+    let refused = Remote::parse(&flags(&["--id", "7", "--engine", "gemini"]), &profiles);
+    assert!(refused.is_err(), "gemini stays attended-only: {refused:?}");
+}
+
+#[test]
 fn the_arguments_refuse_what_no_node_would_run() {
     let parsed = Remote::parse(&flags(&["--id", "7"]), &profiles).expect("parsed");
     assert_eq!(parsed, remote(None, None));

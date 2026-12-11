@@ -280,7 +280,10 @@ fn gw_beat_offer_runs_the_one_at_a_time_state_machine() {
 
     let amd = enroll_labeled(&store, "nr-amd64", 1, &["os:linux", "arch:x86_64"]);
     let arm = enroll_labeled(&store, "nr-arm64", 2, &["os:linux", "arch:aarch64"]);
-    let darwin = enroll_labeled(&store, "nr-darwin", 3, &["os:darwin", "arch:arm64"]);
+    // freebsd/amd64 is not a release platform `spawn_node_platform` maps
+    // (only linux/amd64, linux/arm64 and darwin/arm64), so the offer never
+    // matches even with an amd64 asset present.
+    let freebsd = enroll_labeled(&store, "nr-freebsd", 3, &["os:freebsd", "arch:amd64"]);
 
     let zero_sha = "0".repeat(40);
 
@@ -301,16 +304,17 @@ fn gw_beat_offer_runs_the_one_at_a_time_state_machine() {
         "matching build_sha must not be offered: {answer}"
     );
 
-    // A platform with no asset (darwin/arm64 has no entry) -> no offer.
+    // A genuinely unsupported platform (freebsd/amd64 maps to no canonical
+    // key) -> no offer, even though the release carries linux/amd64.
     let answer = beat(
         &store,
-        &darwin,
+        &freebsd,
         1,
         &beat_body(Some(zero_sha.as_str()), None),
     );
     assert!(
         answer.get("release").is_none(),
-        "platform without an asset must not be offered: {answer}"
+        "an unsupported platform must not be offered: {answer}"
     );
 
     // (c) The arm64 node reports `upgrading` for seq 1: its own beat gets
@@ -393,6 +397,81 @@ fn gw_beat_offer_runs_the_one_at_a_time_state_machine() {
     assert!(
         answer.get("release").is_none(),
         "a cleared release offers nothing: {answer}"
+    );
+}
+
+#[test]
+fn spawn_node_platform_maps_every_darwin_arm64_label_pair() {
+    let (_store, schema) = common::store("nr_platform_darwin");
+    let mut admin = common::admin(&schema);
+    let mut platform = |labels: &[&str]| -> Option<String> {
+        let value = json!(labels);
+        admin
+            .query_one("select spawn_node_platform($1)", &[&value])
+            .unwrap()
+            .get(0)
+    };
+    // Both OS markers combined with every accepted arch marker.
+    for os in ["darwin", "os:darwin"] {
+        for arch in ["arm64", "aarch64", "arch:arm64", "arch:aarch64"] {
+            assert_eq!(
+                platform(&[os, arch]).as_deref(),
+                Some("darwin/arm64"),
+                "{os} + {arch}"
+            );
+        }
+    }
+    // Order does not matter and unrelated markers may ride along.
+    assert_eq!(
+        platform(&["arch:aarch64", "x86_64", "os:darwin", "edge:timer"]).as_deref(),
+        Some("darwin/arm64")
+    );
+    // A darwin node with an x86_64 arch marker is not darwin/arm64 (and the
+    // function currently maps no darwin/amd64 key).
+    assert_eq!(platform(&["os:darwin", "arch:amd64"]).as_deref(), None);
+    // A non-array / empty label set maps to null.
+    assert_eq!(platform(&[]).as_deref(), None);
+}
+
+#[test]
+fn gw_beat_offers_darwin_arm64_when_the_release_carries_its_asset() {
+    let (store, _schema) = common::store("nr_darwin_match");
+    let mut assets = assets_amd_arm();
+    assets.insert("darwin/arm64".to_string(), digest('d'));
+    store
+        .set_node_release("v0.8.0", TARGET_SHA, &assets)
+        .expect("publish with the darwin asset");
+
+    let darwin = enroll_labeled(&store, "nr-darwin-ok", 4, &["os:darwin", "arch:arm64"]);
+    let answer = beat(
+        &store,
+        &darwin,
+        1,
+        &beat_body(Some("0".repeat(40).as_str()), None),
+    );
+    let offer = answer
+        .get("release")
+        .expect("a darwin/arm64 node is offered");
+    assert_eq!(offer["seq"], 1);
+    assert_eq!(offer["assets"]["darwin/arm64"], digest('d'));
+    assert_eq!(offer["assets"]["linux/amd64"], digest('a'));
+
+    // A release with no darwin asset does not offer the darwin node. Use a
+    // fresh schema so the one-at-a-time offer slot cannot carry over.
+    let (linux_only, _schema2) = common::store("nr_darwin_missing");
+    linux_only
+        .set_node_release("v0.8.0", TARGET_SHA, &assets_amd_arm())
+        .expect("publish linux-only");
+    let darwin2 = enroll_labeled(&linux_only, "nr-darwin-no-asset", 5, &["darwin", "aarch64"]);
+    let answer = beat(
+        &linux_only,
+        &darwin2,
+        1,
+        &beat_body(Some("0".repeat(40).as_str()), None),
+    );
+    assert!(
+        answer.get("release").is_none(),
+        "darwin/arm64 without a matching asset is not offered: {answer}"
     );
 }
 

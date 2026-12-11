@@ -1683,7 +1683,7 @@ pub struct NodeRelease {
     pub tag: String,
     /// Release build SHA: 7..=64 lowercase hex.
     pub build_sha: String,
-    /// Platform key (`linux/amd64`, `linux/arm64`) to
+    /// Platform key (`linux/amd64`, `linux/arm64`, `darwin/arm64`) to
     /// `sha256:<64 lowercase hex>` asset digest.
     pub assets: BTreeMap<String, String>,
     /// Epoch milliseconds of the last set.

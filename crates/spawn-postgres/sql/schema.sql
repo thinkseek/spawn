@@ -11685,8 +11685,9 @@ end $$;
 -- deleted on clear), so a stale `rolled_back` beat carrying an old seq can
 -- never halt a later release that reuses a small ordinal. `assets` maps the
 -- spawn-node release's GOOS/GOARCH platform keys (`linux/amd64`,
--- `linux/arm64` — see thinkseek/spawn-node scripts/build-release.sh) to the
--- content-addressed digest `sha256:<64 lowercase hex>` staged under
+-- `linux/arm64`, `darwin/arm64` — see thinkseek/spawn-node
+-- scripts/build-release.sh) to the content-addressed digest
+-- `sha256:<64 lowercase hex>` staged under
 -- `SPAWN_NODE_ARTIFACTS/sha256/<shard>/<hex>`.
 create sequence if not exists spawn_node_release_seq;
 
@@ -11869,8 +11870,9 @@ end $$;
 -- The canonical release platform for a node's spec labels. NodeSpec carries
 -- no arch field; the labels are the same markers spawn-cli's
 -- `known_os`/`known_arch` read (serve/hardware.rs), canonicalized to the
--- spawn-node release's GOOS/GOARCH keys. Null when no linux/amd64 or
--- linux/arm64 marker pair is present, so the offer never matches.
+-- spawn-node release's GOOS/GOARCH keys. Null when no linux/amd64,
+-- linux/arm64 or darwin/arm64 marker pair is present, so the offer never
+-- matches.
 create or replace function spawn_node_platform(p_labels jsonb) returns text
 language sql immutable as $$
     select case when jsonb_typeof(p_labels) = 'array' then
@@ -11885,6 +11887,11 @@ language sql immutable as $$
              and exists (select 1 from jsonb_array_elements_text(p_labels) l
                           where l in ('arm64', 'aarch64', 'arch:arm64', 'arch:aarch64'))
                 then 'linux/arm64'
+            when exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('darwin', 'os:darwin'))
+             and exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('arm64', 'aarch64', 'arch:arm64', 'arch:aarch64'))
+                then 'darwin/arm64'
         end
     end
 $$;
@@ -14348,7 +14355,7 @@ language sql immutable as $$
 -- within 8 KiB (bounded from above by the spec's text); one slot of its
 -- engine's pool; every charge (a tier's too) a positive integer below
 -- 2^53; never both tiers; unattended exactly when `oneshot`, then an engine that needs no
--- operator and one tier charged; attended, never L0 (the jail's tmpfs).
+-- operator (`claude`, `codex`, `agy`) and one tier charged; attended, never L0 (the jail's tmpfs).
 create or replace function spawn_remote_agent_job_problem(p_job jsonb) returns text
 language plpgsql immutable as $$
 declare
@@ -14506,7 +14513,7 @@ begin
     if v_unattended <> (coalesce(v_mode, '') = 'oneshot') then
         return 'prompt_mode';
     end if;
-    if v_unattended and (v_engine not in ('claude', 'codex') or not (v_l0 or v_l1)) then
+    if v_unattended and (v_engine not in ('claude', 'codex', 'agy') or not (v_l0 or v_l1)) then
         return 'unattended';
     end if;
     if not v_unattended and v_l0 then

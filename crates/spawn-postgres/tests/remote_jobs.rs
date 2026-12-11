@@ -5031,6 +5031,17 @@ fn an_agent_job_runtime_2_would_refuse_is_never_queued() {
     store
         .remote_job_enqueue(&resumed)
         .expect("an attended session resumed");
+
+    // `agy` joins the unattended allowlist: an oneshot L0 job charging
+    // `agent_agy` (with its Gemini orchestrator model as input) is admitted.
+    let mut agy = agent_job("agent-admitted-05", None);
+    agy.spec["inputs"]["engine"] = json!("agy");
+    agy.spec["inputs"]["model"] = json!("gemini-pro-orchestrator-neon");
+    agy.cost.remove("agent_claude");
+    agy.cost.insert("agent_agy".into(), 1);
+    store
+        .remote_job_enqueue(&agy)
+        .expect("an unattended agy oneshot with the agent_agy slot is admitted");
 }
 
 /// Makes `job` attended on Mac24 (no L0), started as `mode`.
