@@ -120,12 +120,30 @@ fn run(tree: &Path, argv: &[String], base: Option<&Path>) -> Result<(i32, Vec<u8
     let mut command = Command::new("sh");
     command.args(["-c", wrap, "sh"]).args(argv);
     command.current_dir(tree).stdin(Stdio::null());
-    command.env_remove("SPAWN_BASELINE_TREE");
+    scenario_env(&mut command, crate::config::env_value("SPAWN_BIN"));
     if let Some(base) = base {
         command.env("SPAWN_BASELINE_TREE", base);
     }
     let out = command.output().map_err(err)?;
     Ok((out.status.code().unwrap_or(-1), out.stdout))
+}
+
+/// A check never inherits the host's baseline tree or serve open-network
+/// vars; without a `SPAWN_BIN` it names this binary's real path, so a
+/// symlinked launcher still points at the release dir holding `spawn-hc`.
+fn scenario_env(command: &mut Command, spawn_bin: Option<String>) {
+    for leaked in [
+        "SPAWN_BASELINE_TREE",
+        "SPAWN_SERVE_LOCAL_OPEN",
+        "SPAWN_SERVE_OPEN_NETWORKS",
+    ] {
+        command.env_remove(leaked);
+    }
+    if spawn_bin.is_none_or(|bin| bin.trim().is_empty())
+        && let Ok(exe) = std::env::current_exe()
+    {
+        command.env("SPAWN_BIN", std::fs::canonicalize(&exe).unwrap_or(exe));
+    }
 }
 
 /// Merge `fresh` into `row` if it is this key's, for the same commit/registry/verifier/signer.

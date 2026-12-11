@@ -11,7 +11,7 @@ use spawn_node_proto::SigningKey;
 
 use crate::missions::TempDirGuard;
 
-use super::{cmd_verify, judge, merge, resolve_gate, run, select, verifier_digest};
+use super::{cmd_verify, judge, merge, resolve_gate, run, scenario_env, select, verifier_digest};
 
 fn scratch(tag: &str) -> TempDirGuard {
     TempDirGuard::create(&format!("spawn-fv-{tag}")).unwrap()
@@ -79,6 +79,37 @@ fn real_runs_report_exit_codes_and_never_inherit_a_baseline_tree() {
     assert_eq!(String::from_utf8_lossy(&output), "out\nerr\nbase=unset\n");
     let (_, output) = run(&dir.path, &probe, Some(Path::new("/b"))).unwrap();
     assert!(String::from_utf8_lossy(&output).ends_with("base=/b\n"));
+}
+
+#[test]
+fn scenarios_drop_host_serve_networks_and_default_spawn_bin_to_this_binary() {
+    use std::ffi::OsStr;
+    let envs = |spawn_bin: Option<&str>| {
+        let mut command = std::process::Command::new("true");
+        scenario_env(&mut command, spawn_bin.map(str::to_string));
+        let envs: Vec<_> = command.get_envs().collect();
+        envs.iter()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let exe = std::env::current_exe().unwrap();
+    let real = std::fs::canonicalize(&exe).unwrap_or(exe).into_os_string();
+    for spawn_bin in [None, Some(""), Some(" \t")] {
+        let set = envs(spawn_bin);
+        for leaked in [
+            "SPAWN_BASELINE_TREE",
+            "SPAWN_SERVE_LOCAL_OPEN",
+            "SPAWN_SERVE_OPEN_NETWORKS",
+        ] {
+            assert_eq!(set.get(OsStr::new(leaked)), Some(&None), "{leaked}");
+        }
+        assert_eq!(set.get(OsStr::new("SPAWN_BIN")), Some(&Some(real.clone())));
+    }
+    // A host `SPAWN_BIN` is inherited untouched.
+    assert_eq!(
+        envs(Some("/opt/spawn/bin/spawn")).get(OsStr::new("SPAWN_BIN")),
+        None
+    );
 }
 
 fn registry() -> Vec<u8> {
