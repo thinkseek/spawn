@@ -12764,3 +12764,224 @@ fn queue_blocker_names_a_missing_node_label() {
         json!({"kind": "missing_label", "label": "data:a,data:b"})
     );
 }
+
+/// [`agent_spec`] of a node advertising the mission label `data:langlogic`
+/// alongside the namespace-sandbox label every unattended agent node needs.
+fn labelled_agent_spec(name: &str) -> Value {
+    let mut spec = agent_spec(name);
+    spec["labels"] = json!(["data:langlogic", "sandbox:namespace"]);
+    spec
+}
+
+/// Lease the sole queued job on `node` at `seq`, complete it and fault it at
+/// that epoch with `evidence`, `strike` and `next`; returns the epoch and the
+/// judgement. The labelled-fault tests all judge one completion this way.
+fn fault_the_lease(
+    store: &PostgresStore,
+    node: &str,
+    seq: i64,
+    id: &str,
+    evidence: &str,
+    strike: bool,
+    next: FaultNext,
+) -> (i64, FaultOutcome) {
+    let answer = idle_beat(store, node, seq);
+    let granted = grants(&answer);
+    let [(granted_id, epoch)] = granted.as_slice() else {
+        panic!("one grant of {id}: {answer}");
+    };
+    assert_eq!(granted_id.as_str(), id, "{answer}");
+    complete(store, node, id, *epoch);
+    let outcome = store
+        .remote_job_fault(id, *epoch, evidence, strike, next)
+        .expect("the fault is judged");
+    (*epoch, outcome)
+}
+
+/// Queue starvation (production: an orb task stranded in `queued` with
+/// `n252` excluded): the only active node advertising a job's
+/// `required_labels` faults it, so the node is excluded and no node can ever
+/// be leased the job again. The fault must dead-letter it at once instead of
+/// stranding it in `queued` (the queue-deadline diagnostic only reads
+/// `attempts = 0` requeues, and this one keeps its attempt).
+#[test]
+fn a_labelled_job_is_dead_lettered_when_its_only_labelled_node_faults() {
+    let (store, schema) = store("rj_fault_label_dead");
+    let mut client = admin(&schema);
+    let node = enroll_with(&store, "llab", 71, &labelled_agent_spec("llab"));
+    let id = "agent-label-fault-0001";
+    let mut agent = agent_job(id, None);
+    agent.required_labels = labels_of(&["data:langlogic"]);
+    store
+        .remote_job_enqueue(&agent)
+        .expect("a labelled agent job");
+
+    let (_, outcome) = fault_the_lease(
+        &store,
+        &node,
+        1,
+        id,
+        "wrapper_error",
+        false,
+        FaultNext::Queued,
+    );
+    assert_eq!(outcome.next(), Some(FaultNext::DeadLetter), "{outcome:?}");
+    let row = state(&store, id);
+    assert_eq!(row.state(), RemoteJobState::DeadLetter);
+    assert_eq!(
+        row.attempts, 1,
+        "the first attempt does not exhaust max_attempts = 2"
+    );
+    assert_eq!(row.excluded_nodes, vec![node.clone()]);
+    let raw = r2_job_json(&mut client, id);
+    assert_eq!(raw["state"], json!("dead_letter"));
+    assert_eq!(raw["node_id"], json!(node), "the ledger keeps its node");
+}
+
+/// The same job with a second labelled node fails over: the first fault
+/// keeps it `queued` (the other node can take it) and only the second
+/// fault, which leaves no eligible labelled node, dead-letters it. The
+/// attempt budget is three, so the second fault still has an attempt left:
+/// the dead letter is the label rule's, not attempt exhaustion.
+#[test]
+fn a_labelled_job_fails_over_once_and_dead_letters_when_the_last_node_faults() {
+    let (store, schema) = store("rj_fault_label_two");
+    let mut client = admin(&schema);
+    let first = enroll_with(&store, "lfirst", 72, &labelled_agent_spec("lfirst"));
+    let second = enroll_with(&store, "lsecond", 73, &labelled_agent_spec("lsecond"));
+    let id = "agent-label-fault-0002";
+    let mut agent = agent_job(id, None);
+    agent.required_labels = labels_of(&["data:langlogic"]);
+    agent.max_attempts = Some(3);
+    store
+        .remote_job_enqueue(&agent)
+        .expect("a labelled agent job");
+
+    let (_, outcome) = fault_the_lease(
+        &store,
+        &first,
+        1,
+        id,
+        "wrapper_error",
+        false,
+        FaultNext::Queued,
+    );
+    assert_eq!(outcome.next(), Some(FaultNext::Queued), "{outcome:?}");
+    let row = state(&store, id);
+    assert_eq!(row.state(), RemoteJobState::Queued);
+    assert_eq!(row.excluded_nodes, vec![first.clone()]);
+
+    // The second labelled node still admits it, and its fault excludes the
+    // last holder of the label.
+    let (_, outcome) = fault_the_lease(
+        &store,
+        &second,
+        1,
+        id,
+        "wrapper_error",
+        false,
+        FaultNext::Queued,
+    );
+    assert_eq!(outcome.next(), Some(FaultNext::DeadLetter), "{outcome:?}");
+    let row = state(&store, id);
+    assert_eq!(row.state(), RemoteJobState::DeadLetter);
+    assert_eq!(row.attempts, 2, "max_attempts = 3 was not exhausted");
+    let mut excluded = row.excluded_nodes.clone();
+    excluded.sort();
+    let mut expected = vec![first.clone(), second.clone()];
+    expected.sort();
+    assert_eq!(excluded, expected);
+    assert_eq!(r2_job_json(&mut client, id)["state"], json!("dead_letter"));
+}
+
+/// A gate job carries `required_labels` too (`spawn_node_admits` applies
+/// them to every kind): with its only labelled node excluded it goes
+/// `fallback_local`, never stranded in `queued`.
+#[test]
+fn a_labelled_gate_job_falls_back_locally_when_its_only_labelled_node_faults() {
+    let (store, schema) = store("rj_fault_label_gate");
+    let mut client = admin(&schema);
+    let node = enroll_label_worker(
+        &store,
+        "glab",
+        74,
+        &json!(["data:langlogic", "linux", "x86_64"]),
+        &json!({}),
+    );
+    let id = "gate-label-fault-0001";
+    let mut gate = job(id, &[], &[("gate_sandbox", 1)]);
+    gate.required_labels = labels_of(&["data:langlogic"]);
+    store
+        .remote_job_enqueue(&gate)
+        .expect("a labelled gate job");
+
+    let answer = gate_min_beat(&store, &node, 1);
+    let granted = grants(&answer);
+    let [(granted_id, epoch)] = granted.as_slice() else {
+        panic!("one gate grant: {answer}");
+    };
+    assert_eq!(granted_id.as_str(), id);
+    complete(&store, &node, id, *epoch);
+    let outcome = store
+        .remote_job_fault(id, *epoch, "hook_failed", false, FaultNext::Queued)
+        .expect("the fault is judged");
+    assert_eq!(
+        outcome.next(),
+        Some(FaultNext::FallbackLocal),
+        "{outcome:?}"
+    );
+    let row = state(&store, id);
+    assert_eq!(row.state(), RemoteJobState::FallbackLocal);
+    assert_eq!(row.excluded_nodes, vec![node.clone()]);
+    assert_eq!(
+        r2_job_json(&mut client, id)["node_id"],
+        json!(node),
+        "fallback_local keeps the finishing node"
+    );
+}
+
+/// A graceful cooperative drain is not an exclusion: the draining node
+/// returns after its upgrade, so the labelled job stays `queued` with the
+/// node still eligible (`excluded_nodes` empty) and its attempt refunded.
+#[test]
+fn a_labelled_job_requeued_by_a_graceful_drain_keeps_its_node() {
+    let (store, schema) = store("rj_fault_label_drain");
+    let mut client = admin(&schema);
+    let node = enroll_with(&store, "ldrain", 75, &labelled_agent_spec("ldrain"));
+    let id = "agent-label-fault-0003";
+    let mut agent = agent_job(id, None);
+    agent.required_labels = labels_of(&["data:langlogic"]);
+    store
+        .remote_job_enqueue(&agent)
+        .expect("a labelled agent job");
+
+    let (_, outcome) = fault_the_lease(
+        &store,
+        &node,
+        1,
+        id,
+        "agent_drained",
+        false,
+        FaultNext::Queued,
+    );
+    assert_eq!(outcome.next(), Some(FaultNext::Queued), "{outcome:?}");
+    let row = state(&store, id);
+    assert_eq!(row.state(), RemoteJobState::Queued);
+    assert_eq!(
+        row.excluded_nodes,
+        Vec::<String>::new(),
+        "a drain never excludes the draining node"
+    );
+    assert_eq!(row.attempts, 0, "the claim's attempt is refunded");
+    let raw = r2_job_json(&mut client, id);
+    assert_eq!(raw["node_id"], Value::Null);
+    assert_eq!(raw["drain_refunds"], json!(1));
+
+    // The node returns active and takes the job again at the next epoch.
+    let answer = idle_beat(&store, &node, 2);
+    let granted = grants(&answer);
+    let [(granted_id, _)] = granted.as_slice() else {
+        panic!("the undrained node re-grants the job: {answer}");
+    };
+    assert_eq!(granted_id.as_str(), id);
+}

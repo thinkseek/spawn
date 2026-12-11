@@ -14733,6 +14733,37 @@ begin
             or (v_j.spec ->> 'target_node_id') = v_j.node_id) then
         v_next := 'dead_letter';
     end if;
+    -- A labelled job (its mission's `node_labels`; `spawn_node_admits`
+    -- applies them to every kind) is leased only by a node advertising every
+    -- required label. A non-spill fault appends the faulting node to
+    -- `excluded_nodes` below, so when that node was the LAST active node in
+    -- the cell carrying the labels, no node can ever be leased the job and a
+    -- requeue strands it in `queued` forever: the queue-deadline diagnostic
+    -- (`spawn_remote_queue_blockers`) only reads jobs at `attempts = 0`, and
+    -- this requeue keeps its attempts. Dead-letter it at once (a gate goes
+    -- local, a shadow gate keeps its verdict), as the attended/pinned
+    -- shortcut above does. Only `status = 'active'` nodes that are not
+    -- excluded count: a drained or degraded node is still active and may
+    -- undrain, so it can take the job later, whereas a revoked (or removed)
+    -- one never can. The read is plain, no `for update`: it changes nothing
+    -- and preserves this function's node-then-job lock order against
+    -- `spawn_node_gw_beat`. A spill keeps the faulting node eligible, and a
+    -- graceful drain keeps it too (it returns after its upgrade), so neither
+    -- may fire the shortcut.
+    if v_next = 'queued' and not v_spill and not v_drain
+       and cardinality(v_j.required_labels) > 0
+       and not exists (
+           select 1 from spawn_node_state n
+            where n.node_id is not null
+              and n.status = 'active'
+              and coalesce(n.cell_id, 'c0') = v_j.cell_id
+              and not (n.node_id = any(array_append(v_j.excluded_nodes, v_j.node_id)))
+              and jsonb_typeof(n.spec -> 'labels') = 'array'
+              and (n.spec -> 'labels') ?& v_j.required_labels) then
+        v_next := case when v_j.kind = 'gate' then 'fallback_local'
+                       when v_j.kind = 'gate_shadow' then 'keep'
+                       else 'dead_letter' end;
+    end if;
     -- A spill is a requeue on L1, the node not excluded: the row is queued
     -- as if never run (no completion fields; `holders` keeps the node for
     -- its late usage), its own cost on L1, one attempt more.
