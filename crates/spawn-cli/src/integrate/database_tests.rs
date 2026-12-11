@@ -11586,6 +11586,68 @@ fn an_owner_landing_whose_record_was_lost_is_recorded_from_where_it_began() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A commit pushed to main by hand (no record) halts the mission behind it
+/// (`main_moved`); the owner's request for that same commit must not record
+/// a move from main to main, which would leave the mission stranded and
+/// halted: it is refused, naming the mission and the `spawn mission moved`
+/// that records the move main took. No `source.moved` is emitted.
+#[test]
+fn an_owner_landing_main_holds_already_is_refused_while_a_mission_is_behind() {
+    let (base, source, scenarios, integrator) = world("owner-pushed-first", "exit 1\n");
+    let db = Db::new("owner_pushed_first");
+    let b0 = source_main(&source);
+    let mission = mission_at_baseline(&db, &source, &scenarios, &b0);
+    let commit = owner_commit(&base, &source, "CONTRACT.md", "v1\n", "owner: the contract");
+    // The push went out by hand: main moves with no record, and the pass
+    // halts the mission behind it.
+    git(&[
+        "--git-dir",
+        &source,
+        "update-ref",
+        "refs/heads/main",
+        &commit,
+        &b0,
+    ])
+    .expect("moved");
+    integrator.pass_on(&db.store).expect("a pass");
+    let halt = halted(&db, mission);
+    assert!(
+        halt.as_str()
+            .is_some_and(|reason| reason.contains("but the last landing left")),
+        "{halt}"
+    );
+    let halt_record = control_records(&db, "mission.halted")
+        .pop()
+        .expect("the halt's record");
+    assert_eq!(halt_record["cause"], json!("main_moved"), "{halt_record}");
+
+    // The owner asks for the commit main holds already.
+    let request = owner_request(&db, &source, &commit);
+    integrator.pass_on(&db.store).expect("another pass");
+    let refused = control_records(&db, "source.push_refused");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["request"], json!(request));
+    let reason = refused[0]["reason"].as_str().expect("a reason");
+    assert!(reason.contains(&format!("mission {mission}")), "{reason}");
+    assert!(
+        reason.contains(&format!(
+            "spawn mission moved --source {source} --from {b0} --to {commit}"
+        )),
+        "{reason}"
+    );
+    assert!(
+        control_records(&db, "source.moved").is_empty(),
+        "{:?}",
+        control_records(&db, "source.moved")
+    );
+    assert!(
+        halted(&db, mission).is_string(),
+        "the halt stays: {}",
+        halted(&db, mission)
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// The types of the integrator's records after `after` (an event id),
 /// in log order, with the task each names (its `id`).
 fn record_types_after(db: &Db, after: i64) -> Vec<(String, Option<i64>)> {
