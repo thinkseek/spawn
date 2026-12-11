@@ -4,7 +4,9 @@ import { test } from "node:test";
 import {
   CHUNK_RELOAD_KEY,
   installChunkReloadGuard,
+  reloadForStaleChunk,
   reloadOnceForChunkLoadError,
+  resolveBuildReloadKey,
   runSpeculativePreload,
   type ReloadStorage,
 } from "../src/chunkReloadGuard.ts";
@@ -92,4 +94,60 @@ test("a rejected warm-up leaves the speculative window and rethrows to its calle
   let ran = false;
   await runSpeculativePreload(async () => void (ran = true));
   assert.equal(ran, true);
+});
+
+test("empty CLIENT_BUILD_HEAD falls back to entry script src across deploys", () => {
+  const storage = memoryStorage();
+  let reloads = 0;
+  let entrySrc = "/assets/index-AAA.js";
+  const prevWindow = Reflect.get(globalThis, "window");
+  const prevDocument = Reflect.get(globalThis, "document");
+  Reflect.set(globalThis, "window", {
+    sessionStorage: storage,
+    location: { reload: () => void (reloads += 1) },
+  });
+  Reflect.set(globalThis, "document", {
+    querySelector: (selector: string) =>
+      selector === 'script[type="module"][src]' ? { getAttribute: (name: string) => (name === "src" ? entrySrc : null) } : null,
+  });
+  try {
+    assert.equal(reloadForStaleChunk(), true, "first failure on deploy A reloads");
+    assert.equal(storage.data.get(CHUNK_RELOAD_KEY), "/assets/index-AAA.js");
+    assert.equal(reloadForStaleChunk(), false, "second failure on deploy A does not loop");
+    assert.equal(reloads, 1);
+
+    entrySrc = "/assets/index-BBB.js";
+    assert.equal(reloadForStaleChunk(), true, "next deploy in same tab reloads once");
+    assert.equal(storage.data.get(CHUNK_RELOAD_KEY), "/assets/index-BBB.js");
+    assert.equal(reloadForStaleChunk(), false, "second failure on deploy B does not loop");
+    assert.equal(reloads, 2);
+  } finally {
+    Reflect.set(globalThis, "window", prevWindow);
+    Reflect.set(globalThis, "document", prevDocument);
+  }
+});
+
+test("resolveBuildReloadKey prefers non-empty buildHead and degrades safely without DOM", () => {
+  const prevDocument = Reflect.get(globalThis, "document");
+  try {
+    Reflect.set(globalThis, "document", {
+      querySelector: () => ({ getAttribute: () => "/assets/index-AAA.js" }),
+    });
+    assert.equal(resolveBuildReloadKey("deadbeef", "/assets/index-AAA.js"), "deadbeef");
+    assert.equal(resolveBuildReloadKey("  deadbeef  "), "deadbeef");
+    assert.equal(resolveBuildReloadKey("", "  /assets/index-BBB.js  "), "/assets/index-BBB.js");
+    assert.equal(resolveBuildReloadKey("   "), "/assets/index-AAA.js");
+
+    Reflect.set(globalThis, "document", undefined);
+    assert.equal(resolveBuildReloadKey(""), "");
+
+    Reflect.set(globalThis, "document", {
+      querySelector: () => {
+        throw new Error("SecurityError");
+      },
+    });
+    assert.equal(resolveBuildReloadKey(""), "");
+  } finally {
+    Reflect.set(globalThis, "document", prevDocument);
+  }
 });

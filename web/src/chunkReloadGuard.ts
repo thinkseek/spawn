@@ -4,7 +4,7 @@
  * then fails to fetch a chunk (`vite:preloadError`, or a rejected dynamic
  * import) and would stop on the error card. Reloading on every failure
  * would loop (a chunk truly gone, the network down), so a tab reloads at
- * most once per build head, kept in `sessionStorage`. A prefetch's failure
+ * most once per build key, kept in `sessionStorage`. A prefetch's failure
  * is a failed warm-up, never a reason to take the page away: see
  * [`runSpeculativePreload`].
  */
@@ -35,6 +35,25 @@ export function reloadOnceForChunkLoadError(
   return true;
 }
 
+function readEntryScriptSrc(): string {
+  try {
+    const entry = document.querySelector<HTMLScriptElement>('script[type="module"][src]');
+    return entry?.getAttribute("src")?.trim() ?? "";
+  } catch {
+    return ""; // No DOM (Node tests) or a throwing document.
+  }
+}
+
+/** The build this page runs: `CLIENT_BUILD_HEAD`, or, when the release
+ * bundle was built without `.git` (head ""), the hashed entry script `src`,
+ * which changes on every frontend rebuild. "" when neither is known. */
+export function resolveBuildReloadKey(
+  buildHead: string = CLIENT_BUILD_HEAD,
+  entrySrc: string = readEntryScriptSrc(),
+): string {
+  return buildHead.trim() || entrySrc.trim();
+}
+
 let speculative = 0;
 
 /** Run `fn` as a background warm-up (idle or hover prefetch): while it is
@@ -56,7 +75,7 @@ export function reloadForStaleChunk(): boolean {
   } catch {
     // Denied (private mode, sandboxed frame): never reload, never loop.
   }
-  return reloadOnceForChunkLoadError(CLIENT_BUILD_HEAD, storage, () => window.location.reload());
+  return reloadOnceForChunkLoadError(resolveBuildReloadKey(), storage, () => window.location.reload());
 }
 
 /** Handle `vite:preloadError` (main.tsx): the page's reloads once. Only a
