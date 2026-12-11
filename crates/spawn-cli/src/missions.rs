@@ -42,6 +42,8 @@ pub(crate) const USAGE: &str = "usage:
                 --features, --model and --placement need --gate: an objective lands only through a gate;
                 with configure, any of them alone, and --backlog with --resident for a
                 mission without objectives)
+                (--backlog: a directory of the mission's source, relative to its root
+                (docs/feature-map/backlog/langlogic), or an absolute directory on this host)
                 (--features: the mission's feature map, a JSON file of capabilities and
                 their provenance sources; identities and links only, never a status)
                 (--workers: objective tasks in flight at once, 1 to 128, default 1: the
@@ -1631,17 +1633,38 @@ fn split_task(rest: &[String]) -> Result<(&str, Flags), String> {
     Ok((verb.as_str(), Flags::parse_with_switches(rest, switches)?))
 }
 
+/// `text`, an absolute path or resolved against the working directory,
+/// checked to be a directory on this host: [`directory`]'s and
+/// [`backlog_flag`]'s check of an absolute value.
+fn absolute_directory(name: &str, text: &str) -> Result<String, String> {
+    let path = std::path::absolute(text).map_err(|error| format!("--{name}: {error}"))?;
+    if !path.is_dir() {
+        return Err(format!("--{name} {} is not a directory", path.display()));
+    }
+    Ok(path.display().to_string())
+}
+
 /// An absolute path for a directory flag, resolved against the working
 /// directory.
 fn directory(flags: &Flags, name: &str) -> Result<Option<String>, String> {
     let Some(text) = flags.get(name) else {
         return Ok(None);
     };
-    let path = std::path::absolute(&text).map_err(|error| format!("--{name}: {error}"))?;
-    if !path.is_dir() {
-        return Err(format!("--{name} {} is not a directory", path.display()));
+    absolute_directory(name, &text).map(Some)
+}
+
+/// `--backlog`: an absolute directory on this host (as [`directory`]), or a
+/// directory of the mission's source (`docs/feature-map/backlog/langlogic`),
+/// checked and normalized without a slash at either end by
+/// [`crate::objectives::mirror_directory`] and not required on this host.
+fn backlog_flag(flags: &Flags) -> Result<Option<String>, String> {
+    let Some(text) = flags.get("backlog") else {
+        return Ok(None);
+    };
+    if std::path::Path::new(&text).is_absolute() {
+        return absolute_directory("backlog", &text).map(Some);
     }
-    Ok(Some(path.display().to_string()))
+    crate::objectives::mirror_directory(&text).map(Some)
 }
 
 /// A mission's landing settings (docs/fleet-architecture.md §10.3-10.4).
@@ -1689,7 +1712,7 @@ impl Settings {
             .transpose()?;
         let placement = placement_flag(flags)?;
         let gate = directory(flags, "gate")?;
-        let objectives = match (directory(flags, "backlog")?, flags.get("resident")) {
+        let objectives = match (backlog_flag(flags)?, flags.get("resident")) {
             (Some(backlog), Some(resident)) => {
                 // `spawn_mission_configure` refuses objectives without a
                 // gate, and objectives without a gate never land: refuse it
@@ -1936,7 +1959,7 @@ fn change(flags: &Flags) -> Result<Value, String> {
     if let Some(usd) = dollars(flags)? {
         part("budget", Some("daily_usd"), json!(usd));
     }
-    if let Some(backlog) = directory(flags, "backlog")? {
+    if let Some(backlog) = backlog_flag(flags)? {
         part("objectives", Some("backlog"), json!(backlog));
     }
     if let Some(resident) = flags.get("resident") {
@@ -4647,6 +4670,57 @@ mod tests {
             .collect();
         let (_, flags) = split_mission(&words)?;
         change(&flags)
+    }
+
+    /// `--backlog` may name a directory of the mission's source
+    /// (`docs/feature-map/backlog/langlogic`), which main holds and this
+    /// host need not: configure and add both carry it, normalized; an
+    /// absolute value stays a local directory, checked as `--gate` is.
+    #[test]
+    fn backlog_accepts_a_source_relative_directory_and_checks_absolute_ones() {
+        assert_eq!(
+            configure(&[
+                "--id",
+                "4",
+                "--backlog",
+                "docs/feature-map/backlog/langlogic/",
+                "--no-features",
+            ]),
+            Ok(json!({"objectives": {
+                "backlog": "docs/feature-map/backlog/langlogic",
+                "features": null
+            }}))
+        );
+        for bad in ["../bad", "./bad", "-bad", ""] {
+            let refused = configure(&["--id", "4", "--backlog", bad]).expect_err(bad);
+            assert!(refused.contains("backlog"), "{bad:?}: {refused}");
+        }
+        let refused = configure(&["--id", "4", "--backlog", "/nonexistent/backlog/dir"])
+            .expect_err("an absolute directory this host does not have");
+        assert!(refused.contains("--backlog"), "{refused}");
+        assert!(refused.contains("is not a directory"), "{refused}");
+        // `mission add` carries one beside the gate an objective needs.
+        let gate = std::env::temp_dir().display().to_string();
+        let words: Vec<String> = [
+            "add",
+            "--text",
+            "Langlogic",
+            "--gate",
+            &gate,
+            "--backlog",
+            "docs/feature-map/backlog/langlogic",
+            "--resident",
+            "langlogic",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let (_, flags) = split_mission(&words).expect("flags");
+        let settings = super::Settings::from(&flags).expect("a source-relative backlog");
+        assert_eq!(
+            settings.objectives.expect("the objectives"),
+            json!({"backlog": "docs/feature-map/backlog/langlogic", "resident": "langlogic"})
+        );
     }
 
     /// `--node-labels` on configure replaces the mission's labels, canonical

@@ -33,7 +33,11 @@
 //! baseline are held, and the next pass applies it again. A request whose
 //! commit main already holds was applied by an integrator that stopped
 //! before its record: it is recorded now, from where its move began
-//! ([`moved_from`]).
+//! ([`moved_from`]). When main holds the commit and missions of the source
+//! still wait behind it (a push made outside the integrator), a move from
+//! main to itself would strand them: the request is refused instead, naming
+//! the `spawn mission moved` that records the move main took
+//! ([`AlreadyOnMain`]).
 //!
 //! It never moves main under a gate of its source
 //! (design-owner-push-between-gates.md, D1): a request whose source has a
@@ -66,7 +70,7 @@
 //! request's judging before it recorded is refused, not judged a third time
 //! (`Judge::no_verdict_kept`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -328,15 +332,11 @@ pub(super) fn apply(store: &PostgresStore, request: &Request) -> Result<Outcome,
         }
         if contains(source, commit, &main) {
             // Main holds the commit: this request moved it before its
-            // record was lost, or the commit was there already.
-            let baselines: HashSet<&str> = on_source
-                .iter()
-                .filter(|mission| mission.halted.is_none())
-                .filter_map(|mission| mission.baseline.as_deref())
-                .filter(|baseline| *baseline != main)
-                .collect();
-            let from = moved_from(source, &main, commit, request.id, &baselines);
-            return moved(store, request, &from, &main);
+            // record was lost, or the commit was there already (a push made
+            // outside the integrator). Where the missions of the source
+            // wait decides which: a move from `main` to itself would record
+            // nothing and leave every one of them behind it.
+            return already_landed(store, request, source, &main, commit, &on_source);
         }
         if request.gated {
             return Ok(Outcome::Judge);
@@ -610,6 +610,110 @@ fn moved_from(
     } else {
         main.to_string()
     }
+}
+
+/// A request whose `commit` the source's `main` already holds: recover the
+/// move [`moved_from`] found, record the repeat that moves nothing, or
+/// refuse because missions of the source still wait behind main
+/// ([`AlreadyOnMain`]).
+fn already_landed(
+    store: &PostgresStore,
+    request: &Request,
+    source: &str,
+    main: &str,
+    commit: &str,
+    on_source: &[&Mission],
+) -> Result<Outcome, String> {
+    let baselines: HashSet<&str> = on_source
+        .iter()
+        .filter(|mission| mission.halted.is_none())
+        .filter_map(|mission| mission.baseline.as_deref())
+        .filter(|baseline| *baseline != main)
+        .collect();
+    let from = moved_from(source, main, commit, request.id, &baselines);
+    let behind: Vec<(i64, &str)> = on_source
+        .iter()
+        .filter_map(|mission| Some((mission.id, mission.baseline.as_deref()?)))
+        .filter(|(_, baseline)| *baseline != main)
+        .collect();
+    match already_on_main(source, main, &from, &behind) {
+        AlreadyOnMain::RecoverFrom(baseline) => moved(store, request, &baseline, main),
+        AlreadyOnMain::NoOp {} => moved(store, request, main, main),
+        AlreadyOnMain::Behind(reason) => refused(store, request, reason),
+    }
+}
+
+/// What [`apply`] does for a request whose `commit` the source's `main`
+/// already holds. `recovery` is where [`moved_from`] says the request's own
+/// move began (`main` itself when the commit was there already), and
+/// `behind` every mission of the source waiting at a baseline other than
+/// `main`, halted or not, with that baseline.
+#[derive(Debug, PartialEq, Eq)]
+enum AlreadyOnMain {
+    /// This request moved main before its record was lost, and the missions
+    /// still wait at `b`: record the move from `b`.
+    RecoverFrom(String),
+    /// Nothing waits behind `main` (no mission on the source, or every one
+    /// at `main`): the commit was there already, and this is a repeat.
+    NoOp {},
+    /// Missions wait behind `main`: a move from `main` to itself records
+    /// nothing and leaves them there. Refuse, naming the move they need.
+    Behind(String),
+}
+
+/// Classify a request whose `commit` `main` already holds: recover the
+/// move [`moved_from`] found, record the repeat that moves nothing, or
+/// refuse because missions still wait behind `main`.
+fn already_on_main(
+    source: &str,
+    main: &str,
+    recovery: &str,
+    behind: &[(i64, &str)],
+) -> AlreadyOnMain {
+    if recovery != main {
+        return AlreadyOnMain::RecoverFrom(recovery.to_string());
+    }
+    if behind.is_empty() {
+        return AlreadyOnMain::NoOp {};
+    }
+    AlreadyOnMain::Behind(behind_reason(source, main, behind))
+}
+
+/// Why a request whose commit `main` holds is refused: the missions of the
+/// source that wait behind `main`, and the `spawn mission moved` that
+/// records the move main took (one per baseline when they differ).
+fn behind_reason(source: &str, main: &str, behind: &[(i64, &str)]) -> String {
+    let mut by_baseline: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+    for (id, baseline) in behind {
+        by_baseline.entry(baseline).or_default().push(*id);
+    }
+    let mut waiting = Vec::new();
+    let mut moves = Vec::new();
+    for (baseline, ids) in &mut by_baseline {
+        ids.sort_unstable();
+        let names = ids
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (mission, waits) = match ids.len() {
+            1 => ("mission", "waits"),
+            _ => ("missions", "wait"),
+        };
+        waiting.push(format!("{mission} {names} {waits} at {baseline}"));
+        moves.push(format!(
+            "`spawn mission moved --source {source} --from {baseline} --to {main}`"
+        ));
+    }
+    let move_word = match moves.len() {
+        1 => "the move main took",
+        _ => "each move main took",
+    };
+    format!(
+        "main of {source} is {main} already, but {}: record {move_word} with {}",
+        waiting.join(" and "),
+        moves.join(" and ")
+    )
 }
 
 /// The merge that lands the owner's `commit` on `main`, written in the
@@ -2115,14 +2219,87 @@ pub(super) fn name_controller(controller: &std::path::Path, commit: &str) -> std
 #[cfg(test)]
 mod tests {
     use super::{
-        Modules, controller_modules, lock_refusal, name_controller, package_refusal,
-        workspace_refusal,
+        AlreadyOnMain, Modules, already_on_main, controller_modules, lock_refusal, name_controller,
+        package_refusal, workspace_refusal,
     };
 
     /// Main's web/ files, as an owner judging reads them.
     const MAIN_WORKSPACE: &str = include_str!("../../../../web/pnpm-workspace.yaml");
     const MAIN_PACKAGE: &str = include_str!("../../../../web/package.json");
     const MAIN_LOCK: &str = include_str!("../../../../web/pnpm-lock.yaml");
+
+    /// An owner landing whose commit main already holds, where the request
+    /// itself moved main before its record was lost: recovered from the
+    /// baseline [`moved_from`] found, never from main.
+    #[test]
+    fn an_already_landed_request_recovers_its_move_from_where_it_began() {
+        assert_eq!(
+            already_on_main("/s", "main", "b0", &[(5, "b0")]),
+            AlreadyOnMain::RecoverFrom("b0".to_string())
+        );
+        // A halted mission behind does not stop the recovery of this move.
+        assert_eq!(
+            already_on_main("/s", "main", "b0", &[(5, "b0"), (7, "b1")]),
+            AlreadyOnMain::RecoverFrom("b0".to_string())
+        );
+    }
+
+    /// Main holds the commit already and no mission of the source waits
+    /// behind it (none on it, or every one at main): the repeat moves
+    /// nothing.
+    #[test]
+    fn an_already_landed_request_with_nothing_behind_main_moves_nothing() {
+        assert_eq!(
+            already_on_main("/s", "main", "main", &[]),
+            AlreadyOnMain::NoOp {}
+        );
+    }
+
+    /// A mission halted behind main (a push made outside the integrator)
+    /// is refused with the move the owner must record: a move from main to
+    /// main would leave it where it is.
+    #[test]
+    fn an_already_landed_request_refuses_a_halted_mission_behind_main() {
+        let AlreadyOnMain::Behind(reason) = already_on_main("/s", "main", "main", &[(5, "b0")])
+        else {
+            panic!("a halted mission behind main is not a no-op");
+        };
+        assert!(reason.contains("mission 5 waits at b0"), "{reason}");
+        assert!(
+            reason.contains("`spawn mission moved --source /s --from b0 --to main`"),
+            "{reason}"
+        );
+    }
+
+    /// Unhalted missions at distinct baselines behind main are refused too,
+    /// each baseline's move named, in a stable order.
+    #[test]
+    fn an_already_landed_request_refuses_missions_at_distinct_baselines() {
+        let AlreadyOnMain::Behind(reason) =
+            already_on_main("/s", "main", "main", &[(9, "b1"), (5, "b0")])
+        else {
+            panic!("missions behind main are not a no-op");
+        };
+        assert!(
+            reason.contains("mission 5 waits at b0 and mission 9 waits at b1"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("`spawn mission moved --source /s --from b0 --to main`"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("`spawn mission moved --source /s --from b1 --to main`"),
+            "{reason}"
+        );
+        // One baseline's missions are named together, sorted.
+        let AlreadyOnMain::Behind(reason) =
+            already_on_main("/s", "main", "main", &[(9, "b0"), (5, "b0")])
+        else {
+            panic!("missions behind main are not a no-op");
+        };
+        assert!(reason.contains("missions 5, 9 wait at b0"), "{reason}");
+    }
 
     #[test]
     fn a_workspace_file_holds_mains_one_key_alone() {
