@@ -422,3 +422,62 @@ fn the_claimed_folders_landings_are_read_once() {
     );
     assert_eq!(store.claimed_landed(&[]).expect("none asked"), []);
 }
+
+/// Landings on dropped missions are retired with the mission: neither
+/// `unverified_landings` alerts nor `verification_facts` (`spawn verify list`)
+/// keep surfacing them once `mission.closed` marks state `dropped`, while
+/// `active` and `done` missions keep their unverified landings.
+#[test]
+fn dropped_missions_are_excluded_from_unverified_and_facts() {
+    let (store, schema) = store("verification_dropped_excluded");
+    let mut client = admin(&schema);
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(3));
+    mission(&mut client, 1);
+    mission(&mut client, 2);
+    mission(&mut client, 3);
+    assigned(&mut client, 1, 1, 10, "Active objective.");
+    pause();
+    let active_land = landed(&mut client, 1);
+    let t1_ms = event_ms(&mut client, active_land);
+    pause();
+    assigned(&mut client, 2, 2, 20, "Done objective.");
+    pause();
+    let done_land = landed(&mut client, 2);
+    let t2_ms = event_ms(&mut client, done_land);
+    pause();
+    assigned(&mut client, 3, 3, 30, "Dropped objective.");
+    pause();
+    landed(&mut client, 3);
+    pause();
+
+    control(
+        &mut client,
+        &json!({"type": "mission.closed", "id": 2, "state": "done", "summary": "done"}),
+    );
+    control(
+        &mut client,
+        &json!({"type": "mission.closed", "id": 3, "state": "dropped", "summary": "dropped"}),
+    );
+    let newest = last_control_ms(&mut client);
+
+    assert_eq!(
+        store
+            .unverified_landings(t1_ms, newest)
+            .expect("unverified read"),
+        json!({"unverified": 2, "old": 2, "newest_old_ms": t2_ms}),
+    );
+
+    let facts = store.verification_facts().expect("facts");
+    let pairs: Vec<(i64, i64)> = facts["landings"]
+        .as_array()
+        .expect("landings array")
+        .iter()
+        .map(|row| {
+            (
+                row["mission"].as_i64().expect("mission"),
+                row["objective"].as_i64().expect("objective"),
+            )
+        })
+        .collect();
+    assert_eq!(pairs, [(1, 10), (2, 20)]);
+}

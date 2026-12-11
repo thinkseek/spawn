@@ -16,9 +16,9 @@ use spawn_core::port::StoreError;
 use crate::PostgresStore;
 
 /// What the list decides on, in one snapshot (one statement):
-/// - `landings`: per mission and objective, its newest `task.landed` (by
-///   the record's time, then its id) `{mission, objective, task,
-///   landed_ms, event, brief}`, the task's brief in full and the landing
+/// - `landings`: per non-dropped mission and objective, its newest
+///   `task.landed` (by the record's time, then its id) `{mission, objective,
+///   task, landed_ms, event, brief}`, the task's brief in full and the landing
 ///   record's event id;
 /// - `verifications`: every `objective.verified` `{mission, objective,
 ///   result, by, how, at_ms, event}`, oldest first;
@@ -39,9 +39,11 @@ select jsonb_build_object(
                    e.recorded_at_ms as at_ms, t.brief
               from spawn_events e
               join mission_tasks t on t.id = (e.kind -> 'detail' -> 'record' ->> 'id')::bigint
+              join mission_missions m on m.id = t.mission_id
              where e.session_id = 'session_control' and e.event_name = 'control.recorded'
                and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed'
                and t.objective is not null
+               and m.state <> 'dropped'
              order by t.mission_id, t.objective, e.recorded_at_ms desc, e.id desc) l), '[]'),
   'verifications', coalesce((
     select jsonb_agg(jsonb_build_object('mission', r -> 'mission', 'objective', r -> 'objective',
@@ -65,12 +67,12 @@ select jsonb_build_object(
      limit 1))";
 
 /// The alert step's polled read (objective 135, `unverified_landings`):
-/// the objectives whose newest landing (the newest `task.landed` of a task
-/// of that mission and objective, by its record's time, then its id) is at
-/// or after `$1` and whose newest `objective.verified` after that landing
-/// is not a pass (none, or a fail: `spawn verify list`'s rule), counted:
-/// `{unverified, old, newest_old_ms}`, `old` those that landed at or before
-/// `$2`, `newest_old_ms` the newest of those landings (null: none).
+/// the non-dropped objectives whose newest landing (the newest `task.landed`
+/// of a task of that mission and objective, by its record's time, then its id)
+/// is at or after `$1` and whose newest `objective.verified` after that
+/// landing is not a pass (none, or a fail: `spawn verify list`'s rule),
+/// counted: `{unverified, old, newest_old_ms}`, `old` those that landed at or
+/// before `$2`, `newest_old_ms` the newest of those landings (null: none).
 ///
 /// Each part names one record type with the window, read through
 /// `spawn_events_control_record_type` (type, time, id), never the whole
@@ -85,10 +87,12 @@ with landed as (
          t.mission_id, t.objective, e.recorded_at_ms as at_ms
     from spawn_events e
     join mission_tasks t on t.id = (e.kind -> 'detail' -> 'record' ->> 'id')::bigint
+    join mission_missions m on m.id = t.mission_id
    where e.session_id = 'session_control' and e.event_name = 'control.recorded'
      and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed'
      and e.recorded_at_ms >= $1
      and t.objective is not null
+     and m.state <> 'dropped'
    order by t.mission_id, t.objective, e.recorded_at_ms desc, e.id desc
 ), verified as materialized (
   select (e.kind -> 'detail' -> 'record' ->> 'mission')::bigint as mission_id,
