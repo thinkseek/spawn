@@ -16,6 +16,7 @@
 //! concise message to `session_supervisor` through `spawn submit`, and only
 //! when an issue was opened or updated.
 
+use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 
 use serde_json::{Value, json};
@@ -227,7 +228,7 @@ fn gh_issue_list(repo: &str) -> Result<Vec<TrackedFrictionIssue>, String> {
         "--json",
         "number,title,body,state,updatedAt",
     ];
-    let output = ProcessCommand::new("gh")
+    let output = gh_command()
         .args(args)
         .output()
         .map_err(|error| format!("could not run gh: {error}"))?;
@@ -433,7 +434,7 @@ where
 
 /// The default runner: `gh` itself, one command, its stderr on failure.
 fn run_gh(argv: &[String]) -> Result<(), String> {
-    let output = ProcessCommand::new("gh")
+    let output = gh_command()
         .args(argv)
         .output()
         .map_err(|error| format!("could not run gh: {error}"))?;
@@ -445,6 +446,47 @@ fn run_gh(argv: &[String]) -> Result<(), String> {
         argv.first().map_or("", String::as_str),
         String::from_utf8_lossy(&output.stderr).trim()
     ))
+}
+
+/// `gh`, with the Keep-issued token as `GH_TOKEN` when the caller set none.
+/// The token rides only the child's environment: never argv, a log or an error.
+fn gh_command() -> ProcessCommand {
+    let mut gh = ProcessCommand::new("gh");
+    if let Some(token) = resolve_keep_github_token() {
+        gh.env("GH_TOKEN", token);
+    }
+    gh
+}
+
+/// The Keep token this process should hand `gh`, read from its environment.
+fn resolve_keep_github_token() -> Option<String> {
+    keep_github_token(env_value, &keep_github_token_paths(env_value))
+}
+
+/// The Keep `github.token` files, in the order they are read: the systemd
+/// credential, the host's keep dir, the user's runtime keep dir, then the
+/// dev fallback.
+fn keep_github_token_paths(env: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = env("CREDENTIALS_DIRECTORY")
+        .map(|dir| PathBuf::from(dir).join("github.token"))
+        .into_iter()
+        .collect();
+    paths.push(PathBuf::from("/run/keep/github.token"));
+    paths.extend(env("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("keep/github.token")));
+    paths.push(PathBuf::from("/tmp/kt-keep/github.token"));
+    paths
+}
+
+/// The first non-blank token among `paths`, trimmed; `None` when the caller
+/// already holds `GH_TOKEN` or `GITHUB_TOKEN`, so its own token wins.
+fn keep_github_token(env: impl Fn(&str) -> Option<String>, paths: &[PathBuf]) -> Option<String> {
+    if env("GH_TOKEN").or_else(|| env("GITHUB_TOKEN")).is_some() {
+        return None;
+    }
+    paths.iter().find_map(|path| {
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(text.trim().to_string()).filter(|token| !token.is_empty())
+    })
 }
 
 /// The `spawn submit` words that wake the supervisor, or `None` when nothing
@@ -693,6 +735,60 @@ mod tests {
         assert_eq!(parse_epoch_secs("not a time"), None);
         assert_eq!(parse_epoch_secs("2026-13-01T00:00:00Z"), None);
         assert_eq!(parse_epoch_secs("2026-12-11T00:00:00+8"), None);
+    }
+
+    #[test]
+    fn keep_token_paths_run_credentials_host_runtime_then_dev() {
+        let env = |name: &str| match name {
+            "CREDENTIALS_DIRECTORY" => Some("/creds".to_string()),
+            "XDG_RUNTIME_DIR" => Some("/run/user/7".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            keep_github_token_paths(env),
+            [
+                "/creds/github.token",
+                "/run/keep/github.token",
+                "/run/user/7/keep/github.token",
+                "/tmp/kt-keep/github.token",
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(
+            keep_github_token_paths(|_| None),
+            ["/run/keep/github.token", "/tmp/kt-keep/github.token"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn keep_token_is_the_first_non_blank_file_unless_the_caller_has_one() {
+        let dir = crate::missions::TempDirGuard::create("spawn-keep-token").unwrap();
+        let (missing, blank, first, second) = (
+            dir.path.join("missing"),
+            dir.path.join("blank"),
+            dir.path.join("first"),
+            dir.path.join("second"),
+        );
+        std::fs::write(&blank, " \n\t\n").unwrap();
+        std::fs::write(&first, "  gho_first \n").unwrap();
+        std::fs::write(&second, "gho_second").unwrap();
+        let none = |_: &str| None;
+        let paths = [missing.clone(), blank.clone(), first, second.clone()];
+        assert_eq!(
+            keep_github_token(none, &paths).as_deref(),
+            Some("gho_first")
+        );
+        let tail = [blank.clone(), second];
+        assert_eq!(
+            keep_github_token(none, &tail).as_deref(),
+            Some("gho_second")
+        );
+        assert_eq!(keep_github_token(none, &[missing, blank]), None);
+        assert_eq!(keep_github_token(none, &[]), None);
+        for held in ["GH_TOKEN", "GITHUB_TOKEN"] {
+            let env = |name: &str| (name == held).then(|| "own".to_string());
+            assert_eq!(keep_github_token(env, &paths), None, "{held}");
+        }
     }
 
     #[test]
