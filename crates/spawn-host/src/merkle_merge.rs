@@ -1520,7 +1520,6 @@ fn merge_three_way_with_labels(
         store,
         output,
         attrs: &mut attrs,
-        options,
         labels,
         conflicts: Vec::new(),
         subtrees_reused: 0,
@@ -1718,8 +1717,6 @@ struct TreeMergeCtx<'a> {
     store: &'a CasMerkleStore,
     output: MergeOutput,
     attrs: &'a mut GitAttributes,
-    #[expect(dead_code)]
-    options: &'a MergeOptions,
     labels: LabelSource<'a>,
     conflicts: Vec<MergeConflict>,
     subtrees_reused: usize,
