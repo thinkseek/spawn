@@ -5290,6 +5290,7 @@ fn judge_without_a_run(meta: &ResultMeta) -> Option<Judged> {
                 "the node's watchdog stopped the job: its data mount ran low",
             ),
             WrapperErrorKind::AgentDrained {}
+            | WrapperErrorKind::PaneKilled {}
             | WrapperErrorKind::FetchFailed {}
             | WrapperErrorKind::DigestMismatch {}
             | WrapperErrorKind::InputsMissing {}
