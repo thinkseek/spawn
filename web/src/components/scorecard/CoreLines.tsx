@@ -70,7 +70,7 @@ function Guardrail({ mark, figure }: { mark: CoreMark; figure: CoreFigure | unde
   return (
     <li
       className={cx(
-        "min-w-0 rounded-md border px-2 py-1",
+        "min-w-0 rounded-md border px-3 py-2",
         mark.tone === "warning" ? "border-warning/40 bg-wait-tint" : "border-surface-border",
       )}
       title={`${mark.name}: ${mark.value} (${mark.range})`}
@@ -113,7 +113,7 @@ function CoreLinesBody({
 }) {
   const view = answer ? coreLinesView(answer, now) : null;
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-4">
       {!view ? (
         error ? (
           <p className="text-caption text-faint-foreground" role="status">
@@ -145,18 +145,18 @@ function CoreLinesBody({
                 <li
                   key={row.line}
                   className={cx(
-                    "min-w-0 py-3 first:pt-0 last:pb-0",
+                    "min-w-0 py-4 first:pt-0 last:pb-0",
                     row.north_star.tone === "warning" && "border-l-2 border-l-warning pl-3",
                   )}
                 >
-                  <div className="mb-2 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
+                  <div className="mb-3 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
                     {row.line}
                   </div>
-                  <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-[minmax(0,460px)_minmax(0,1fr)]">
+                  <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-[minmax(0,460px)_minmax(0,1fr)]">
                     <NorthStarChart mark={row.north_star} figure={line?.north_star} />
-                    <div className="min-w-0 space-y-2">
+                    <div className="min-w-0 space-y-3">
                       {(line?.line === "sustainability" || line?.line === "recoverability") && view.drills.length > 0 && (
-                        <ul className="space-y-0.5" aria-label="Restore drills">
+                        <ul className="space-y-1" aria-label="Restore drills">
                           {view.drills.map((drill, at) => (
                             <li
                               key={`${at}:${drill.name}`}
@@ -170,7 +170,7 @@ function CoreLinesBody({
                         </ul>
                       )}
                       {line?.line === "performance" && view.byMission.length > 0 && (
-                        <ul className="space-y-0.5" aria-label="Report to live by mission">
+                        <ul className="space-y-1" aria-label="Report to live by mission">
                           <li className="text-micro font-medium text-faint-foreground">Report to live by mission</li>
                           {view.byMission.map((mission, at) => (
                             <li key={`${at}:${mission.name}`} className="flex min-w-0 items-baseline gap-2 text-caption">
@@ -181,7 +181,7 @@ function CoreLinesBody({
                         </ul>
                       )}
                       {line?.line === "storage" && view.scratch.length > 0 && (
-                        <ul className="space-y-0.5" aria-label="Scratch by owner">
+                        <ul className="space-y-1" aria-label="Scratch by owner">
                           <li className="text-micro font-medium text-faint-foreground">Scratch by owner</li>
                           {view.scratch.map((folder, at) => (
                             <li
@@ -196,7 +196,7 @@ function CoreLinesBody({
                         </ul>
                       )}
                       {line?.line === "storage" && view.landedScratch.length > 0 && (
-                        <ul className="space-y-0.5" aria-label="Scratch of landed objectives">
+                        <ul className="space-y-1" aria-label="Scratch of landed objectives">
                           <li className="text-micro font-medium text-faint-foreground">Scratch of landed objectives</li>
                           {view.landedScratch.map((owned, at) => (
                             <li key={`${at}:${owned.name}`} className="flex min-w-0 items-baseline gap-2 text-caption">
@@ -207,14 +207,14 @@ function CoreLinesBody({
                         </ul>
                       )}
                       {row.guardrails.length > 0 && (
-                        <ul className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                        <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                           {row.guardrails.map((mark, at) => (
                             <Guardrail key={mark.name} mark={mark} figure={line?.guardrails?.[at]} />
                           ))}
                         </ul>
                       )}
                       {row.readings.length > 0 && (
-                        <ul className="grid grid-cols-1 gap-1.5 sm:grid-cols-2" aria-label="Readings">
+                        <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2" aria-label="Readings">
                           {row.readings.map((mark, at) => (
                             <Guardrail key={mark.name} mark={mark} figure={line?.readings?.[at]} />
                           ))}
@@ -269,7 +269,7 @@ export function CoreLinesSection() {
     >
       <summary
         className={cx(
-          "flex cursor-pointer list-none items-center gap-2 rounded-card px-4 py-3 text-label font-medium text-foreground select-none hover:bg-surface-hover [&::-webkit-details-marker]:hidden",
+          "flex cursor-pointer list-none items-center gap-2 rounded-card px-4 py-3 text-label font-semibold text-foreground select-none hover:bg-surface-hover [&::-webkit-details-marker]:hidden",
           FOCUS_RING_INSET,
         )}
       >
@@ -278,7 +278,7 @@ export function CoreLinesSection() {
         {tr(locale, "核心指标线", "Core lines")}
       </summary>
       {open && (
-        <div className="border-t border-surface-border px-4 py-3">
+        <div className="border-t border-surface-border px-4 py-4">
           <CoreLinesLive />
         </div>
       )}

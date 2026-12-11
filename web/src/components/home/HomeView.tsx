@@ -61,8 +61,8 @@ export function HomeView({
         onShowAgents={onShowAgents}
       />
       <ClusterNodesStrip cluster={home.cluster} onShowHardware={openHardware} />
-      <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-12">
-        <div className="flex min-w-0 flex-col gap-3 lg:col-span-7">
+      <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
+        <div className="flex min-w-0 flex-col gap-5 lg:col-span-7">
           <ActionRequired
             items={home.action_required.items}
             agents={home.agents.items}
@@ -72,7 +72,7 @@ export function HomeView({
           />
           <MissionCompletionCard model={home.missions} onShowMissions={onShowMissions} />
         </div>
-        <div className="flex min-w-0 flex-col gap-3 lg:col-span-5">
+        <div className="flex min-w-0 flex-col gap-5 lg:col-span-5">
           <SupervisorCard supervisor={home.supervisor} onOpenAgent={onOpenAgent} onOpenMaster={onOpenMaster} />
           <AgentsNowCard model={home.agents} onOpenAgent={onOpenAgent} />
         </div>

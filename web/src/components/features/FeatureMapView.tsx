@@ -501,7 +501,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
       ) : viewMode === "spine" ? (
         <div
           data-spine-scroll-shell="true"
-          className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3 sm:px-5 xl:overflow-y-hidden"
+          className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 py-4 sm:px-5 xl:overflow-y-hidden"
         >
           <MissionHeaderStack
             mission={mission}
@@ -541,9 +541,9 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
         </div>
       ) : viewMode === "architecture" && architectureModel ? (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1600px] flex-col gap-3 px-4 py-4 sm:px-5">
+          <div className="mx-auto flex max-w-[1600px] flex-col gap-4 px-4 py-4 sm:px-5">
             <MissionHeaderStack mission={mission} graphIssues={graphIssues} onOpenCoverage={onOpenCoverage} />
-            <div className="flex min-w-0 flex-col gap-3 lg:flex-row lg:items-start">
+            <div className="flex min-w-0 flex-col gap-4 lg:flex-row lg:items-start">
               <ArchitectureView
                 model={architectureModel}
                 selectedNodeId={selectedNodeId}
@@ -630,7 +630,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1600px] flex-col gap-3 px-4 py-4 sm:px-5">
+          <div className="mx-auto flex max-w-[1600px] flex-col gap-4 px-4 py-4 sm:px-5">
             <MissionHeaderStack
               mission={mission}
               graphIssues={graphIssues}
@@ -644,7 +644,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
               selected={truthFilter}
               onSelect={setTruthFilter}
             />
-            <div className="flex min-w-0 flex-col gap-3 lg:flex-row lg:items-start">
+            <div className="flex min-w-0 flex-col gap-4 lg:flex-row lg:items-start">
               <div
                 className={cx(
                   "grid min-w-0 flex-1 grid-cols-1 gap-3",
@@ -658,7 +658,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
                       key={column.kind}
                       aria-label={featureTruthLabel(column.kind, locale)}
                       data-truth-column={column.kind}
-                      className="flex min-w-0 flex-col gap-2"
+                      className="flex min-w-0 flex-col gap-3"
                     >
                       <header
                         title={featureTruthBlurb(column.kind, locale)}
@@ -1064,14 +1064,14 @@ function MissionHead({
   };
 
   return (
-    <Card className="shrink-0 px-3 py-2">
-      <div className="flex flex-col gap-1.5">
+    <Card className="shrink-0 px-4 py-3">
+      <div className="flex flex-col gap-2.5">
         <div data-mission-head="true" className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1.5">
           <p
-            className="min-w-0 flex-1 basis-[220px] truncate text-label font-medium text-foreground"
+            className="min-w-0 flex-1 basis-[220px] truncate text-body font-semibold text-foreground"
             title={name === mission.text ? name : `${name}\n${mission.text}`}
           >
-            <span className="tnum mr-1.5 text-faint-foreground">#{mission.id}</span>
+            <span className="tnum mr-1.5 font-normal text-faint-foreground">#{mission.id}</span>
             {name}
           </p>
           <span
@@ -1130,7 +1130,7 @@ function MissionHead({
               <span
                 data-single-truth-root-proof="true"
                 title={rootProof}
-                className="inline-flex items-center gap-1 rounded-chip bg-ok-tint px-1.5 py-px font-mono text-micro text-success"
+                className="inline-flex items-center gap-1 font-mono text-micro text-faint-foreground"
               >
                 <ShieldCheck size={11} aria-hidden="true" />
                 {tr(locale, `根证明 ${rootProof.slice(0, 15)}…`, `Root ${rootProof.slice(0, 15)}…`)}
@@ -1138,7 +1138,7 @@ function MissionHead({
             )}
             {mission.mapping.live && mission.mapping.head && (
               <span data-mapping-live="true" title={`${mission.mapping.path} @ ${mission.mapping.head}`}
-                className="rounded-chip bg-info-tint px-1.5 py-px font-mono text-micro text-info">
+                className="font-mono text-micro text-faint-foreground">
                 main {mission.mapping.head.slice(0, 12)}
               </span>
             )}
@@ -1265,12 +1265,12 @@ function FeatureCard({
   return (
     <Card
       className={cx(
-        "relative flex min-w-0 flex-col gap-1.5 px-3 py-2.5 transition-shadow hover:shadow-raised",
+        "relative flex min-w-0 flex-col gap-2 px-4 py-3 transition-shadow hover:shadow-raised",
         selected && "ring-2 ring-ring",
       )}
     >
       <div className="flex min-w-0 items-start gap-2">
-        <h3 className="min-w-0 flex-1 text-label font-semibold text-foreground">
+        <h3 className="min-w-0 flex-1 text-body font-semibold leading-snug text-foreground">
           <button
             type="button"
             onClick={onOpen}
@@ -1287,7 +1287,7 @@ function FeatureCard({
         {feature.unowned && (
           <span
             title={tr(locale, "没有在途任务且未上线：目前无人负责", "No task in flight and not live: nobody is working on it")}
-            className="inline-flex shrink-0 items-center gap-1 rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground"
+            className="inline-flex shrink-0 items-center gap-1 text-micro text-faint-foreground"
           >
             <UserRoundX size={10} aria-hidden="true" /> {tr(locale, "待认领", "Unowned")}
           </span>
@@ -1330,10 +1330,10 @@ function FeatureTruthCardMeta({
     case "live":
       return (
         <p
-          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-muted-foreground"
+          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-faint-foreground"
           title={`${st.commit}\n${st.proof_hash}`}
         >
-          <span className="text-success">{st.commit.slice(0, 8)}</span>
+          <span>{st.commit.slice(0, 8)}</span>
           <span className="tnum">deploy #{st.deploy_event}</span>
           <span className="truncate">{st.proof_hash.slice(0, 15)}…</span>
         </p>
@@ -1341,10 +1341,10 @@ function FeatureTruthCardMeta({
     case "verified":
       return (
         <p
-          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-muted-foreground"
+          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-faint-foreground"
           title={`${st.commit}\n${st.proof_hash}`}
         >
-          <span className="text-info">{st.commit.slice(0, 8)}</span>
+          <span>{st.commit.slice(0, 8)}</span>
           <span className="truncate">{st.proof_hash.slice(0, 15)}…</span>
         </p>
       );
@@ -1409,7 +1409,7 @@ function OwnerLine({
     (last ? `${tr(locale, "最近负责人：", "Last: ")}${ownerText(last) ?? ""}` : null);
   if (theText === null) return null;
   return (
-    <p className="flex min-w-0 items-center gap-1 text-micro text-muted-foreground">
+    <p className="flex min-w-0 items-center gap-1 text-micro text-faint-foreground">
       <span className="truncate">{theText}</span>
       {session && (
         <button

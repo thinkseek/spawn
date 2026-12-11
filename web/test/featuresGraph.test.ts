@@ -888,10 +888,10 @@ test("Blocker 2: Active Spine outer scroll, 3-column grid, and inspector align o
     mapViewSrc,
     /desktopBreakpoint === "xl"\s*\?\s*"shrink-0 xl:min-h-0 xl:max-h-none xl:shrink"/,
   );
-  assert.match(spineViewSrc, /flex flex-col gap-3 xl:min-h-0 xl:min-w-0 xl:flex-1/);
+  assert.match(spineViewSrc, /flex flex-col gap-4 xl:min-h-0 xl:min-w-0 xl:flex-1/);
   assert.match(
     spineViewSrc,
-    /grid grid-cols-1 gap-3 xl:min-h-0 xl:flex-1 xl:grid-cols-3 xl:grid-rows-\[minmax\(0,1fr\)\]/,
+    /grid grid-cols-1 gap-4 xl:min-h-0 xl:flex-1 xl:grid-cols-3 xl:grid-rows-\[minmax\(0,1fr\)\]/,
   );
   assert.match(
     spineViewSrc,
@@ -899,7 +899,7 @@ test("Blocker 2: Active Spine outer scroll, 3-column grid, and inspector align o
   );
   assert.match(
     spineViewSrc,
-    /flex flex-col gap-2 p-2\.5 xl:min-h-0 xl:flex-1 xl:overflow-y-auto/,
+    /flex flex-col gap-3 p-3 xl:min-h-0 xl:flex-1 xl:overflow-y-auto/,
   );
   assert.match(inspectorSrc, /wideAt === "xl" \? "xl:w-\[420px\] xl:shrink-0"/);
 
