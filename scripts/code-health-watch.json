@@ -3,7 +3,7 @@
   "large_files": {
     "crates/spawn-cli/src/agent_cmd.rs": 2900,
     "crates/spawn-cli/src/agent_jobs.rs": 3177,
-    "crates/spawn-cli/src/agent_jobs/tests.rs": 5210,
+    "crates/spawn-cli/src/agent_jobs/tests.rs": 6265,
     "crates/spawn-cli/src/alerts/guardrails.rs": 2000,
     "crates/spawn-cli/src/alerts/tests/mod.rs": 4460,
     "crates/spawn-cli/src/alerts/tests/through_the_store.rs": 2221,

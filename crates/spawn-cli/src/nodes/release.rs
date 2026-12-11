@@ -4,9 +4,13 @@
 //! Publishing a fleet release is a staged, last-write-ledger operation:
 //!
 //! 1. The release directory holds `SHA256SUMS` (standard `sha256sum`
-//!    lines) and the `spawn-node-linux-<arch>` binaries. Every manifest
-//!    line is parsed strictly; the Linux node binaries that are actually
-//!    present are hashed and checked against the manifest.
+//!    lines) and the `spawn-node-<os>-<arch>` binaries
+//!    (`spawn-node-linux-amd64`, `spawn-node-linux-arm64`,
+//!    `spawn-node-darwin-arm64`). Every manifest line is parsed strictly;
+//!    the node binaries that have an exact manifest entry are hashed and
+//!    checked against the manifest. An absent manifest entry skips that
+//!    platform (its file is never staged), exactly as for the Linux arm64
+//!    asset.
 //! 2. Each verified binary is staged content-addressed under
 //!    `SPAWN_NODE_ARTIFACTS/sha256/<2-hex shard>/<64-hex>` via a same-dir
 //!    temp file, `fsync`, atomic `rename` and a directory fsync; an
@@ -62,11 +66,15 @@ fn manifest_open_flags() -> i32 {
         .cast_signed()
 }
 
-/// The spawn-node Linux release binaries and their canonical platform keys
-/// (thinkseek/spawn-node `scripts/build-release.sh` asset names).
+/// The spawn-node release binaries and their canonical platform keys
+/// (thinkseek/spawn-node `scripts/build-release.sh` asset names). Only the
+/// Linux amd64 blob is ever executed here (the `version` build-SHA
+/// fallback); the arm64 and darwin blobs are staged and published as
+/// assets but never run on the Linux owner host.
 const NODE_BINARIES: &[(&str, &str)] = &[
     ("spawn-node-linux-amd64", "linux/amd64"),
     ("spawn-node-linux-arm64", "linux/arm64"),
+    ("spawn-node-darwin-arm64", "darwin/arm64"),
 ];
 
 const ARTIFACTS_ENV: &str = "SPAWN_NODE_ARTIFACTS";
@@ -692,8 +700,9 @@ pub(super) struct PreparedRelease {
 }
 
 /// Verify the release directory containment and every manifest digest, then
-/// stage all present Linux node binaries into the CAS. This runs BEFORE any
-/// `version` execution and BEFORE the ledger write, so an unverified or
+/// stage all node binaries with an exact manifest entry into the CAS
+/// (Linux amd64/arm64 and darwin arm64). This runs BEFORE any `version`
+/// execution and BEFORE the ledger write, so an unverified or
 /// path-traversing manifest can never cause a planted binary to run or an
 /// armed ledger to point at bad assets.
 pub(super) fn prepare_release(
@@ -763,8 +772,9 @@ pub(super) fn prepare_release(
     }
     if assets.is_empty() {
         return Err(format!(
-            "no present spawn-node Linux binary with an exact SHA256SUMS entry under {} \
-             (expected spawn-node-linux-amd64 and/or spawn-node-linux-arm64)",
+            "no spawn-node binary with an exact SHA256SUMS entry under {} \
+             (expected spawn-node-linux-amd64, spawn-node-linux-arm64 \
+             and/or spawn-node-darwin-arm64)",
             real_dir.display()
         ));
     }
@@ -1168,7 +1178,6 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
         fs::write(path, bytes).unwrap();
     }
 
-    /// Build a release directory with two fake Linux binaries and a
     /// Build a fake release directory. The amd64 binary and its manifest
     /// line are always present; the arm64 file and its manifest line are
     /// both written only when `with_arm64_file` is true. A platform whose
@@ -1182,12 +1191,8 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
         write_fake_source_binary(&dir.path().join("spawn-node-linux-amd64"), amd64_bytes);
         let amd64_hex = sha256_hex(amd64_bytes);
         let arm64_hex = sha256_hex(arm64_bytes);
-        // The manifest names exactly the platforms whose files are present,
-        // plus an unresolved darwin key that the Linux-only loop ignores.
-        let mut sums = format!(
-            "{amd64_hex}  spawn-node-linux-amd64\n\
-             f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-darwin-arm64\n"
-        );
+        // The manifest names exactly the platforms whose files are present.
+        let mut sums = format!("{amd64_hex}  spawn-node-linux-amd64\n");
         if with_arm64_file {
             write_fake_source_binary(&dir.path().join("spawn-node-linux-arm64"), arm64_bytes);
             let _ = writeln!(sums, "{arm64_hex}  spawn-node-linux-arm64");
@@ -1261,6 +1266,106 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
                 .join(&arm64_hex[..2])
                 .join(&arm64_hex)
                 .is_file()
+        );
+    }
+
+    #[test]
+    fn darwin_arm64_is_staged_with_the_linux_binaries_and_skipped_without_a_manifest_line() {
+        let rel = TempDir::new("rel-darwin");
+        let amd64_bytes = b"fake spawn-node linux/amd64 binary contents\n";
+        let arm64_bytes = b"fake spawn-node linux/arm64 binary contents\n";
+        let darwin_bytes = b"fake spawn-node darwin/arm64 binary contents\n";
+        write_fake_source_binary(&rel.path().join("spawn-node-linux-amd64"), amd64_bytes);
+        write_fake_source_binary(&rel.path().join("spawn-node-linux-arm64"), arm64_bytes);
+        write_fake_source_binary(&rel.path().join("spawn-node-darwin-arm64"), darwin_bytes);
+        let amd64_hex = sha256_hex(amd64_bytes);
+        let arm64_hex = sha256_hex(arm64_bytes);
+        let darwin_hex = sha256_hex(darwin_bytes);
+        fs::write(
+            rel.path().join("SHA256SUMS"),
+            format!(
+                "{amd64_hex}  spawn-node-linux-amd64\n\
+                 {arm64_hex}  spawn-node-linux-arm64\n\
+                 {darwin_hex}  spawn-node-darwin-arm64\n"
+            ),
+        )
+        .unwrap();
+        let artifacts = TempDir::new("art-darwin");
+        let sums =
+            parse_sha256sums(&fs::read_to_string(rel.path().join("SHA256SUMS")).unwrap()).unwrap();
+
+        let prepared = prepare_release(rel.path(), &sums, artifacts.path()).unwrap();
+        assert_eq!(
+            prepared.assets,
+            BTreeMap::from([
+                ("darwin/arm64".to_string(), format!("sha256:{darwin_hex}")),
+                ("linux/amd64".to_string(), format!("sha256:{amd64_hex}")),
+                ("linux/arm64".to_string(), format!("sha256:{arm64_hex}")),
+            ])
+        );
+        // The darwin blob is content-addressed and re-hashes to its digest.
+        let darwin_blob = artifacts
+            .path()
+            .join("sha256")
+            .join(&darwin_hex[..2])
+            .join(&darwin_hex);
+        assert!(
+            darwin_blob.is_file(),
+            "darwin CAS blob at {}",
+            darwin_blob.display()
+        );
+        let mut darwin_file = open_regular_no_follow(&darwin_blob).unwrap();
+        assert_eq!(hash_open_file(&mut darwin_file).unwrap(), darwin_hex);
+        let amd64_blob = artifacts
+            .path()
+            .join("sha256")
+            .join(&amd64_hex[..2])
+            .join(&amd64_hex);
+        // Only the Linux amd64 blob is the version-fallback candidate; the
+        // darwin binary is never executed on the Linux owner host, so it is
+        // not given owner-execute on top of its preserved 0o644 mode.
+        assert_eq!(prepared.amd64_staged.as_deref(), Some(amd64_blob.as_path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let darwin_mode = fs::metadata(&darwin_blob).unwrap().permissions().mode() & 0o777;
+            assert_eq!(darwin_mode, 0o644, "darwin blob mode {darwin_mode:o}");
+            let amd64_mode = fs::metadata(&amd64_blob).unwrap().permissions().mode() & 0o777;
+            assert_eq!(amd64_mode, 0o744, "amd64 blob mode {amd64_mode:o}");
+        }
+
+        // Absent from SHA256SUMS -> skipped, even though the darwin file is
+        // present on disk (the manifest, not the directory, drives staging).
+        let skip_rel = TempDir::new("rel-darwin-skip");
+        write_fake_source_binary(&skip_rel.path().join("spawn-node-linux-amd64"), amd64_bytes);
+        write_fake_source_binary(
+            &skip_rel.path().join("spawn-node-darwin-arm64"),
+            darwin_bytes,
+        );
+        fs::write(
+            skip_rel.path().join("SHA256SUMS"),
+            format!("{amd64_hex}  spawn-node-linux-amd64\n"),
+        )
+        .unwrap();
+        let skip_artifacts = TempDir::new("art-darwin-skip");
+        let skip_sums =
+            parse_sha256sums(&fs::read_to_string(skip_rel.path().join("SHA256SUMS")).unwrap())
+                .unwrap();
+        let skipped = prepare_release(skip_rel.path(), &skip_sums, skip_artifacts.path()).unwrap();
+        assert!(
+            !skipped.assets.contains_key("darwin/arm64"),
+            "a darwin binary without a SHA256SUMS entry is skipped: {:?}",
+            skipped.assets
+        );
+        assert_eq!(skipped.assets["linux/amd64"], format!("sha256:{amd64_hex}"));
+        assert!(
+            !skip_artifacts
+                .path()
+                .join("sha256")
+                .join(&darwin_hex[..2])
+                .join(&darwin_hex)
+                .exists(),
+            "an unlisted darwin binary must not be staged"
         );
     }
 

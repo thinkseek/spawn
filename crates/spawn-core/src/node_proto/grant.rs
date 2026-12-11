@@ -201,9 +201,10 @@ pub struct AgentInputs {
 /// `context_pack` artifact): 64 MiB.
 pub const CONTEXT_PACK_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The engines that run without an operator. A model is configuration
-/// (a model-relay route on the `claude` engine), never an engine id.
-pub const UNATTENDED_ENGINES: [&str; 2] = ["claude", "codex"];
+/// The engines that run without an operator: an unattended oneshot job on a
+/// jailed node. A model is configuration (a model-relay route on the
+/// engine), never an engine id.
+pub const UNATTENDED_ENGINES: [&str; 3] = ["claude", "codex", "agy"];
 
 /// An agent's L0 charge (tmpfs, MiB) in a grant's `cost`.
 pub const TMPFS_MB: &str = "tmpfs_mb";
@@ -739,5 +740,60 @@ mod tests {
         )
         .validate()
         .unwrap();
+    }
+
+    /// An unattended oneshot workspace grant carrying exactly one L0 tier
+    /// charge, for the engine named `engine`.
+    fn unattended_oneshot_grant(engine: &str) -> Grant {
+        let mut grant = agent(None, Vec::new());
+        if let Some(GrantInputs::Agent(inputs)) = grant.inputs.as_mut() {
+            inputs.engine = engine.to_string();
+            inputs.prompt_mode = Some(PromptMode::Oneshot);
+        }
+        grant.cost = Some(OrderedMap(vec![(TMPFS_MB.to_string(), 32_768u64)]));
+        grant
+    }
+
+    #[test]
+    fn every_unattended_engine_accepts_oneshot_with_one_tier() {
+        for engine in UNATTENDED_ENGINES {
+            unattended_oneshot_grant(engine)
+                .validate()
+                .unwrap_or_else(|error| panic!("{engine} must run unattended oneshot: {error:?}"));
+        }
+        // The const stays the exact closed set the node and the CLI share.
+        assert_eq!(UNATTENDED_ENGINES, ["claude", "codex", "agy"]);
+    }
+
+    #[test]
+    fn agy_oneshot_is_unattended_only_with_a_tier_charge() {
+        let agy = unattended_oneshot_grant("agy");
+        agy.validate().expect("agy oneshot with L0 is valid");
+        // L1 is the same single-tier shape the SQL placer may spill to.
+        let mut l1 = agy.clone();
+        l1.cost = Some(OrderedMap(vec![(SCRATCH_MB.to_string(), 32_768u64)]));
+        l1.validate().expect("agy oneshot with L1 is valid");
+        // No tier charge at all fails the runtime-2 rule.
+        let mut no_tier = agy.clone();
+        no_tier.cost = None;
+        assert_eq!(no_tier.validate(), Err(Error::Grant("agent unattended")));
+        // Both tiers are never charged together.
+        let mut both = agy;
+        both.cost = Some(OrderedMap(vec![
+            (TMPFS_MB.to_string(), 1u64),
+            (SCRATCH_MB.to_string(), 1u64),
+        ]));
+        assert_eq!(both.validate(), Err(Error::Grant("agent tier")));
+    }
+
+    #[test]
+    fn attended_only_and_unknown_engines_stay_out_of_unattended_oneshot() {
+        for engine in ["gemini", "opencode", "frobnicate"] {
+            assert_eq!(
+                unattended_oneshot_grant(engine).validate(),
+                Err(Error::Grant("agent unattended")),
+                "{engine} must not run an unattended oneshot"
+            );
+        }
     }
 }
