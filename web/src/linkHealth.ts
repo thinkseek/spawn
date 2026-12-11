@@ -7,6 +7,7 @@
  */
 
 import { tr, type Locale } from "./i18n.ts";
+import type { ServerStall } from "./stream.ts";
 
 /** The live stream's state as the shell shows it; `probing` is connected,
  * and being checked before any reconnect (stream.ts, issue #622). */
@@ -21,6 +22,9 @@ export const SLOW_ENTER_MS = 2_000;
 export const SLOW_EXIT_MS = 1_200;
 /** Single-read latency spike (ms) severe enough to mark the link slow immediately. */
 export const SEVERE_RTT_MS = 4_000;
+/** A drop of the live stream shorter than this (a `spawn serve` rolling
+ * restart, a Wi-Fi blip) is not shown: the shell stays live through it. */
+export const DISCONNECT_GRACE_MS = 3_000;
 
 export interface LinkHealthSnapshot {
   readonly sseState: SseLinkState;
@@ -36,6 +40,8 @@ export interface LinkHealthSnapshot {
   readonly consecutiveSlowReads: number;
   readonly slowLatched: boolean;
   readonly browserOnline: boolean;
+  /** The server's latest stall not yet dismissed (stall.rs, `event: ready`). */
+  readonly serverStall: ServerStall | null;
 }
 
 function initialBrowserOnline(): boolean {
@@ -63,12 +69,16 @@ function createInitialSnapshot(browserOnline = initialBrowserOnline()): LinkHeal
     consecutiveSlowReads: 0,
     slowLatched: false,
     browserOnline,
+    serverStall: null,
   };
 }
 
 let snapshot: LinkHealthSnapshot = createInitialSnapshot();
 const listeners = new Set<() => void>();
 let browserEventsBound = false;
+let heldSse: { sseState: SseLinkState; sseError: string | null } | null = null;
+let graceTimer: ReturnType<typeof setTimeout> | null = null;
+let lastStallAt: number | null = null;
 
 function bindBrowserOnlineEvents(): void {
   if (
@@ -233,20 +243,69 @@ export function recordReadFailure(error: string, now = Date.now()): void {
   });
 }
 
-/** Update the live SSE stream state reported by `LiveStream`. */
+/** Whether the stream going from `shown` to `next` is held for
+ * [`DISCONNECT_GRACE_MS`]: a drop from up to a (re)connect while the browser
+ * is online. Offline, or a stream that was not up, shows at once. */
+function holdsDisconnectGrace(shown: SseLinkState, next: SseLinkState, browserOnline: boolean): boolean {
+  return browserOnline && sseUp(shown) && (next === "reconnecting" || next === "connecting");
+}
+
+function commitSse(sseState: SseLinkState, sseError: string | null): void {
+  if (snapshot.sseState === sseState && snapshot.sseError === sseError) return;
+  commit({ ...snapshot, sseState, sseError });
+}
+
+/** End the grace: show the held drop, if any (the stream is still down). */
+function releaseHeldSse(show: boolean): void {
+  if (graceTimer !== null) clearTimeout(graceTimer);
+  graceTimer = null;
+  const held = heldSse;
+  heldSse = null;
+  if (show && held) commitSse(held.sseState, held.sseError);
+}
+
+/** Update the live SSE stream state reported by `LiveStream`; a short drop
+ * is held back ([`holdsDisconnectGrace`]) and shown only if it lasts. */
 export function updateSseLinkState(
   sseState: SseLinkState,
   sseError: string | null = null,
 ): void {
   const normalizedError = sanitizeLinkError(sseError);
-  if (snapshot.sseState === sseState && snapshot.sseError === normalizedError) {
+  if (holdsDisconnectGrace(snapshot.sseState, sseState, snapshot.browserOnline)) {
+    heldSse = { sseState, sseError: normalizedError };
+    graceTimer ??= setTimeout(() => releaseHeldSse(true), DISCONNECT_GRACE_MS);
     return;
   }
-  commit({
-    ...snapshot,
-    sseState,
-    sseError: normalizedError,
-  });
+  releaseHeldSse(false);
+  commitSse(sseState, normalizedError);
+}
+
+/** Keep a stall the server reported on `event: ready`; every later `ready`
+ * repeats it for minutes, so one incident (`detected_at_ms`) shows once. */
+export function recordServerStall(stall: ServerStall): void {
+  if (stall.detected_at_ms === lastStallAt) return;
+  lastStallAt = stall.detected_at_ms;
+  commit({ ...snapshot, serverStall: stall });
+}
+
+/** The operator closed the stall notice. */
+export function dismissServerStall(): void {
+  if (snapshot.serverStall) commit({ ...snapshot, serverStall: null });
+}
+
+/** The stall notice: "Server stalled for 4.2s (load 18 / 8 cores) — recovered". */
+export function serverStallNotice(stall: ServerStall, locale: Locale): string {
+  const seconds = `${(stall.duration_ms / 1_000).toFixed(1)}s`;
+  const { load_1m: load, cpu_count: cores } = stall;
+  if (load === null || cores === null) {
+    return tr(locale, `服务端刚才卡顿 ${seconds}，现已恢复`, `Server stalled for ${seconds} — recovered`);
+  }
+  const shown = Number(load.toFixed(1));
+  return tr(
+    locale,
+    `服务端刚才卡顿 ${seconds}（负载 ${shown} / ${cores} 核），现已恢复`,
+    `Server stalled for ${seconds} (load ${shown} / ${cores} cores) — recovered`,
+  );
 }
 
 /** Update browser online/offline state from navigator events. The live
@@ -258,6 +317,8 @@ export function setBrowserOnline(online: boolean): void {
     ...snapshot,
     browserOnline: online,
   });
+  // The browser says offline: a drop held in grace shows now.
+  if (!online) releaseHeldSse(true);
 }
 
 /** Current transport snapshot for synchronous reads / `useSyncExternalStore`. */
@@ -277,6 +338,8 @@ export function subscribeLinkHealth(listener: () => void): () => void {
 
 /** Reset internal state; test-only helper for deterministic assertions. */
 export function resetLinkHealthForTests(browserOnline = true): void {
+  releaseHeldSse(false);
+  lastStallAt = null;
   snapshot = createInitialSnapshot(browserOnline);
   for (const listener of listeners) {
     listener();

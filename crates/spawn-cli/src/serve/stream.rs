@@ -118,6 +118,7 @@ use spawn_postgres::PostgresStore;
 use tiny_http::{Method, Request};
 
 use super::auth_token::{AuthPrincipal, Clocks, StreamDeadline, StreamWindow, stream_window};
+use super::stall::RecentStall;
 use super::transport::TransportAbort;
 use super::{AccessDenied, BAD_REQUEST, json_response, not_allowed, parameter, refuse};
 
@@ -1310,14 +1311,19 @@ pub(crate) fn catch_up_store(
         }
     }
     let replayed = frames.iter().filter(|frame| frame.id.is_some()).count();
-    frames.insert(
-        0,
-        Arc::new(Frame::note(
-            "ready",
-            &json!({"latest_event_id": now, "replayed": replayed}),
-        )),
-    );
+    let ready = ready_payload(now, replayed, super::stall::recent());
+    frames.insert(0, Arc::new(Frame::note("ready", &ready)));
     Ok((frames, sent))
+}
+
+/// `event: ready`'s payload: a stall the server recorded recently rides on
+/// it (stall.rs); healthy, it is exactly the old two fields.
+fn ready_payload(now: i64, replayed: usize, stall: Option<RecentStall>) -> Value {
+    let mut ready = json!({"latest_event_id": now, "replayed": replayed});
+    if let Some(stall) = stall {
+        ready["recent_stall"] = json!(stall);
+    }
+    ready
 }
 
 pub(super) fn catch_up(

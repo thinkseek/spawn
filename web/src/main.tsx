@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 
 import App from "./App";
 import { CLIENT_BUILD_HEAD } from "./buildHead.ts";
+import { installChunkReloadGuard } from "./chunkReloadGuard.ts";
 import "./index.css";
 
 // Expose the baked build commit for diagnostics and for the feature map's
@@ -11,6 +12,9 @@ import "./index.css";
 if (typeof document !== "undefined") {
   document.documentElement.dataset.spawnBuildHead = CLIENT_BUILD_HEAD;
 }
+
+// A rollout replaced a hashed chunk: reload onto the new build, once.
+installChunkReloadGuard();
 
 /** The PWA shell (`/sw.js`, embedded in `spawn serve`,
  * crates/spawn-cli/src/serve/pwa.rs): registered once the page has loaded,

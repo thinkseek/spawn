@@ -2,19 +2,23 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  DISCONNECT_GRACE_MS,
   SEVERE_RTT_MS,
   SLOW_ENTER_MS,
   SLOW_EXIT_MS,
   SLOW_RTT_MS,
   deriveLinkTone,
+  dismissServerStall,
   getLinkHealth,
   linkStatusLabel,
   recordReadCancel,
   recordReadFailure,
   recordReadStart,
   recordReadSuccess,
+  recordServerStall,
   resetLinkHealthForTests,
   sanitizeLinkError,
+  serverStallNotice,
   setBrowserOnline,
   subscribeLinkHealth,
   updateSseLinkState,
@@ -104,7 +108,7 @@ test("recordReadCancel balances inFlight without polluting failure count", () =>
   assert.equal(getLinkHealth().inFlight, 0);
 });
 
-test("failures degrade from slow to offline after 3 consecutive misses and recover on success", () => {
+test("failures degrade from slow to offline after 3 consecutive misses and recover on success", (t) => {
   resetLinkHealthForTests(true);
   updateSseLinkState("connected");
 
@@ -127,8 +131,10 @@ test("failures degrade from slow to offline after 3 consecutive misses and recov
   assert.equal(getLinkHealth().lastError, "timeout");
   updateSseLinkState("probing");
   assert.equal(deriveLinkTone(getLinkHealth()), "slow");
-  // The stream down as well: now the link is offline.
+  // The stream down as well, past the grace: now the link is offline.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   updateSseLinkState("reconnecting", "EOF");
+  t.mock.timers.tick(DISCONNECT_GRACE_MS);
   assert.equal(deriveLinkTone(getLinkHealth()), "offline");
   updateSseLinkState("connected");
 
@@ -193,4 +199,54 @@ test("sanitizeLinkError strips raw bodies, paths, and tokens into closed telemet
   const h = getLinkHealth();
   assert.equal(h.sseError, "transport error");
   assert.equal(h.lastError, "HTTP 503");
+});
+
+test("a drop shorter than the grace never shows; a lasting one or an offline browser does", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  resetLinkHealthForTests(true);
+  updateSseLinkState("connected");
+  // A rolling restart: down and back within the grace, never shown.
+  updateSseLinkState("reconnecting", "EOF");
+  updateSseLinkState("connecting");
+  t.mock.timers.tick(DISCONNECT_GRACE_MS - 1);
+  assert.equal(deriveLinkTone(getLinkHealth()), "live");
+  updateSseLinkState("connected");
+  t.mock.timers.tick(DISCONNECT_GRACE_MS);
+  assert.equal(getLinkHealth().sseState, "connected");
+  // A drop that lasts shows once the grace (from its start) is out.
+  updateSseLinkState("reconnecting", "EOF");
+  t.mock.timers.tick(DISCONNECT_GRACE_MS - 1);
+  updateSseLinkState("connecting", "EOF");
+  t.mock.timers.tick(1);
+  assert.equal(getLinkHealth().sseState, "connecting");
+  assert.equal(deriveLinkTone(getLinkHealth()), "reconnecting");
+  // The browser going offline shows a held drop at once.
+  updateSseLinkState("connected");
+  updateSseLinkState("reconnecting", "Failed to fetch");
+  setBrowserOnline(false);
+  assert.equal(deriveLinkTone(getLinkHealth()), "offline");
+  // An explicit offline never waits.
+  setBrowserOnline(true);
+  updateSseLinkState("connected");
+  updateSseLinkState("offline", "HTTP 401");
+  assert.equal(deriveLinkTone(getLinkHealth()), "offline");
+});
+
+test("a server stall shows once per incident, in both languages", () => {
+  resetLinkHealthForTests(true);
+  const stall = { duration_ms: 4_200, detected_at_ms: 1_000, load_1m: 18, cpu_count: 8 };
+  recordServerStall(stall);
+  assert.deepEqual(getLinkHealth().serverStall, stall);
+  dismissServerStall();
+  // Every later `ready` repeats the incident: dismissed, it stays dismissed.
+  recordServerStall({ ...stall });
+  assert.equal(getLinkHealth().serverStall, null);
+  recordServerStall({ ...stall, detected_at_ms: 2_000 });
+  assert.equal(getLinkHealth().serverStall?.detected_at_ms, 2_000);
+
+  assert.equal(serverStallNotice(stall, "zh"), "服务端刚才卡顿 4.2s（负载 18 / 8 核），现已恢复");
+  assert.equal(serverStallNotice(stall, "en"), "Server stalled for 4.2s (load 18 / 8 cores) — recovered");
+  const bare = { ...stall, load_1m: null };
+  assert.equal(serverStallNotice(bare, "zh"), "服务端刚才卡顿 4.2s，现已恢复");
+  assert.equal(serverStallNotice(bare, "en"), "Server stalled for 4.2s — recovered");
 });

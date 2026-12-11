@@ -23,8 +23,10 @@ use super::super::transport::BoundServer;
 use super::{
     Clocks, EmitOutcome, Ended, Frame, Hub, KEEPALIVE, POLL, PollWait, REPLAY_MAX, StreamWindow,
     TimedWriter, catch_up, cost, cursor, emit_raw_bounded, emit_sse_bounded, finish_chunked,
-    listen, pump_live_frames, restart, resync, serve_stream, sse_word, stream_head, stream_window,
+    listen, pump_live_frames, ready_payload, restart, resync, serve_stream, sse_word, stream_head,
+    stream_window,
 };
+use crate::serve::stall::RecentStall;
 
 /// The front door production serves through, on a port of its own.
 fn front_door() -> BoundServer {
@@ -213,6 +215,36 @@ fn a_catch_up_replays_after_the_cursor_or_says_resync() {
     assert_eq!(resync["after_event_id"], first);
     assert!(ids(&frames).is_empty());
     assert_eq!(Some(sent), resync["latest_event_id"].as_i64());
+}
+
+#[test]
+fn ready_carries_a_recent_stall_only_when_one_is_recorded() {
+    // Healthy: the payload is exactly the old two fields.
+    assert_eq!(
+        ready_payload(7, 2, None),
+        json!({"latest_event_id": 7, "replayed": 2})
+    );
+    // A recorded stall rides on `ready`, with the host readings it got.
+    let stall = RecentStall {
+        duration_ms: 4_200,
+        detected_at_ms: 1_000,
+        load_1m: Some(18.0),
+        cpu_count: Some(8),
+    };
+    assert_eq!(
+        ready_payload(7, 0, Some(stall.clone()))["recent_stall"],
+        json!({"duration_ms": 4_200, "detected_at_ms": 1_000, "load_1m": 18.0, "cpu_count": 8})
+    );
+    // A host that says neither reports nulls, which the page leaves out.
+    let bare = RecentStall {
+        load_1m: None,
+        cpu_count: None,
+        ..stall
+    };
+    assert_eq!(
+        ready_payload(7, 0, Some(bare))["recent_stall"]["load_1m"],
+        Value::Null
+    );
 }
 
 /// Wait at most `within` for a frame with id `id` on `receive`.

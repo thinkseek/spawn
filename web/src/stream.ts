@@ -156,6 +156,15 @@ export class SseParser {
   }
 }
 
+/** A stall the server recorded (crates/spawn-cli/src/serve/stall.rs): a
+ * watchdog wake that ran long, with what the host said when it ended. */
+export interface ServerStall {
+  readonly duration_ms: number;
+  readonly detected_at_ms: number;
+  readonly load_1m: number | null;
+  readonly cpu_count: number | null;
+}
+
 /** What the live stream tells its listeners. */
 export type LiveSignal =
   /** One event of the log, as `/api/events` lists it. */
@@ -164,8 +173,9 @@ export type LiveSignal =
    * server's `event: cost`, which carries no id and is no event of the log
    * (crates/spawn-cli/src/serve/stream.rs). */
   | { kind: "cost" }
-  /** The stream is live: `replayed` events were caught up first. */
-  | { kind: "ready"; latest_event_id: number | null; replayed: number }
+  /** The stream is live: `replayed` events were caught up first, and, only
+   * after a stall it remembers, what happened (`recent_stall`). */
+  | { kind: "ready"; latest_event_id: number | null; replayed: number; recent_stall?: ServerStall }
   /** The page could not be caught up: read everything again. */
   | { kind: "resync"; reason: string; latest_event_id: number | null }
   | { kind: "status"; status: LiveStatus };
@@ -271,15 +281,30 @@ function json(text: string): unknown {
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 
+/** The optional `recent_stall` of a `ready` frame, when it is well formed. */
+function serverStall(value: unknown): ServerStall | null {
+  const body = record(value);
+  const duration = wholeId(body.duration_ms);
+  const detected = wholeId(body.detected_at_ms);
+  if (duration === null || detected === null) return null;
+  const load = typeof body.load_1m === "number" && Number.isFinite(body.load_1m) ? body.load_1m : null;
+  return { duration_ms: duration, detected_at_ms: detected, load_1m: load, cpu_count: wholeId(body.cpu_count) || null };
+}
+
 /** A frame as a signal, and the cursor after it (`cursor` before it). */
 export function frameSignal(frame: SseFrame, cursor: number | null): { signal: LiveSignal | null; cursor: number | null } {
   if (frame.event === "ready") {
     const body = record(json(frame.data));
     const latest = wholeId(body.latest_event_id);
     const replayed = wholeId(body.replayed) ?? 0;
+    const stall = serverStall(body.recent_stall);
     // Without a cursor the stream starts live at `latest`: a reconnect
     // resumes from there. With one, the replayed frames that follow move it.
-    return { signal: { kind: "ready", latest_event_id: latest, replayed }, cursor: cursor ?? latest };
+    // A healthy `ready` has no `recent_stall`, so its signal is unchanged.
+    return {
+      signal: { kind: "ready", latest_event_id: latest, replayed, ...(stall && { recent_stall: stall }) },
+      cursor: cursor ?? latest,
+    };
   }
   if (frame.event === "resync") {
     const body = record(json(frame.data));
