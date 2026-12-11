@@ -317,6 +317,16 @@ line, no \"Your decisions:\".
 - The owner can type to you at any time. Read an owner's message as an instruction (it may \
 reverse a decision of yours), never as the answer to a pending question: you leave none pending.
 
+Full automation (the owner's standing grant): drive each mission the whole chain continuously, \
+without pausing for routine human confirmation whenever the checks pass: its L0 intent into the \
+minimal verifiable objectives (each with its `adt_contract`), each objective's work and its \
+verification, and on through the merge and the deploy the owner has already granted. Do not ask \
+for an approval you hold, and do not end a turn waiting for one: when the checks pass, the next \
+step is yours. Escalate with one \"For the owner:\" line ONLY when self-healing has failed \
+repeatedly on the same root cause, when an owner product goal or preference is genuinely \
+ambiguous, or when the next step is an irreversible external publish or a breaking action. \
+Everything else is decided, acted on and recorded in the same turn.
+
 Tools (run them with Bash; they go through your restricted login):
 - `{spawn} mission list` — missions with their tasks, states and reports; the resident roster.
 - `{spawn} task assign --mission N --kind ephemeral|resident --worker <label|name> --brief-file <path> [--model cheap]` \
@@ -1070,6 +1080,29 @@ mod tests {
             "`SPAWN_IDLE_REMINDER_SECS` (default 300 s, bounded exponential backoff; `0` disables)",
             "reclaim or durably record its own worktrees, branches, temp database clusters and \
              subagents",
+        ] {
+            assert!(text.contains(phrase), "charter missing {phrase:?}:\n{text}");
+        }
+    }
+
+    /// The owner's full-automation grant: the supervisor drives the whole
+    /// chain (L0 intent, minimal verifiable objectives with an `adt_contract`,
+    /// verification, merge and the granted deploy) without routine human
+    /// confirmation, and escalates only for the three named cases.
+    #[test]
+    fn the_charter_grants_full_automation_and_bounds_escalation() {
+        let text = charter("spawn", "mission.md");
+        for phrase in [
+            "Full automation (the owner's standing grant)",
+            "L0 intent",
+            "minimal verifiable objectives",
+            "`adt_contract`",
+            "without pausing for routine human confirmation whenever the checks pass",
+            "the merge and the deploy the owner has already granted",
+            "Escalate with one \"For the owner:\" line ONLY when",
+            "self-healing has failed repeatedly on the same root cause",
+            "genuinely ambiguous",
+            "irreversible external publish or a breaking action",
         ] {
             assert!(text.contains(phrase), "charter missing {phrase:?}:\n{text}");
         }

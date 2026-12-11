@@ -8,6 +8,7 @@ import {
   FileCode,
   GitBranch,
   Link2,
+  MessageSquareText,
   OctagonAlert,
   ShieldAlert,
   ShieldCheck,
@@ -55,6 +56,7 @@ import type {
 } from "../../featuresGraph";
 import type { FeatureTruthResponse } from "../../featureCoverage";
 import { featureTruthSummaryFor, purityCodeLabel } from "../../featureCoverage";
+import { openMasterWithContext } from "../../masterContext";
 import {
   RELATION_META,
   getSharedCoOwners,
@@ -97,7 +99,8 @@ export function FeatureInspector({
   onClose,
 }: FeatureInspectorProps) {
   const { locale } = useLocale();
-  const truthSummary = node.feature ? featureTruthSummaryFor(truth, node.feature.id) : null;
+  const feature = node.feature;
+  const truthSummary = feature ? featureTruthSummaryFor(truth, feature.id) : null;
   const title = mindMapNodeTitle(node, locale, missionText(mission, locale));
   return (
     <aside
@@ -159,6 +162,30 @@ export function FeatureInspector({
             <p className="mt-0.5 text-caption text-muted-foreground">{node.feature.title}</p>
           )}
         </div>
+        {feature && (
+          <button
+            type="button"
+            onClick={() =>
+              openMasterWithContext({
+                kind: "feature",
+                id: feature.id,
+                title: feature.title,
+              })
+            }
+            title={tr(
+              locale,
+              "带着这个功能的上下文问主控",
+              "Ask Master about this feature",
+            )}
+            className={cx(
+              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+              FOCUS_RING,
+            )}
+          >
+            <MessageSquareText size={13} aria-hidden="true" />
+            {tr(locale, "问主控", "Ask Master")}
+          </button>
+        )}
         <button
           type="button"
           onClick={onClose}

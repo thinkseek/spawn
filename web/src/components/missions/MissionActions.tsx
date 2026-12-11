@@ -3,12 +3,13 @@
  * the page (`POST /api/missions/<id>/resume`), or copy the one CLI command
  * the page cannot run itself. */
 
-import { Copy, Play } from "lucide-react";
+import { Copy, MessageSquareText, PauseCircle, Play } from "lucide-react";
 import { useState } from "react";
 
-import { postResume } from "../../api";
+import { postPause, postResume } from "../../api";
 import { copyText } from "../../clipboard";
 import { newKey } from "../../input";
+import { openMasterWithContext } from "../../masterContext";
 import { Button } from "../aui/kit";
 import { tr, useLocale } from "../ui";
 
@@ -61,6 +62,92 @@ export function ResumeButton({ resume }: { resume: { mission: number; halt: numb
             : tr(locale, "恢复运行", "Resume")}
       </Button>
     </span>
+  );
+}
+
+/** What a pause from the page came to. */
+type Paused =
+  | { state: "idle" }
+  | { state: "sending" }
+  | { state: "done" }
+  | { state: "refused"; why: string };
+
+/** A pause's Pause button (`POST /api/missions/<id>/pause`, objective 099):
+ * it holds an open mission and the page reads it back. */
+export function PauseButton({
+  mission,
+  onPaused,
+}: {
+  mission: number;
+  onPaused?: () => void;
+}) {
+  const { locale } = useLocale();
+  const [paused, setPaused] = useState<Paused>({ state: "idle" });
+  const unreachable = tr(locale, "无法连接服务端", "Server not reachable");
+  const send = () => {
+    setPaused({ state: "sending" });
+    void postPause(mission).then(
+      ({ status, body }) => {
+        if (status === 202) {
+          setPaused({ state: "done" });
+          onPaused?.();
+          return;
+        }
+        const error = (body as { error?: unknown } | null)?.error;
+        setPaused({
+          state: "refused",
+          why: typeof error === "string" ? error : status === null ? unreachable : `HTTP ${status}`,
+        });
+      },
+      () => setPaused({ state: "refused", why: unreachable }),
+    );
+  };
+  return (
+    <span className="inline-flex min-w-0 items-center gap-1.5">
+      {paused.state === "refused" && (
+        <span className="max-w-64 truncate text-micro text-destructive" title={paused.why}>
+          {paused.why}
+        </span>
+      )}
+      <Button
+        variant="secondary"
+        size="sm"
+        onClick={send}
+        disabled={paused.state === "sending" || paused.state === "done"}
+        loading={paused.state === "sending"}
+        title={tr(locale, `暂停任务 #${mission}`, `Pause mission #${mission}`)}
+        icon={<PauseCircle size={12} aria-hidden="true" />}
+      >
+        {paused.state === "sending"
+          ? tr(locale, "暂停中…", "Pausing")
+          : paused.state === "done"
+            ? tr(locale, "已暂停", "Paused")
+            : tr(locale, "暂停", "Pause")}
+      </Button>
+    </span>
+  );
+}
+
+/** Ask Master about a mission, with the mission as the message's page
+ * anchor (masterContext.ts). */
+export function MissionAskMasterButton({
+  mission,
+  title,
+}: {
+  mission: number;
+  title: string;
+}) {
+  const { locale } = useLocale();
+  return (
+    <Button
+      variant="ghost"
+      size="sm"
+      onClick={() => openMasterWithContext({ kind: "mission", id: mission, title })}
+      title={tr(locale, "带着这个任务的上下文问主控", "Ask Master about this mission")}
+      icon={<MessageSquareText size={12} aria-hidden="true" />}
+    >
+      {tr(locale, "问主控", "Ask Master")}
+    </Button>
   );
 }
 

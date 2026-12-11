@@ -669,7 +669,7 @@ fn held(client: &mut Client, role: &str) -> Held {
 }
 
 /// The functions granted to a database's human login (schema.sql).
-const HUMAN_FUNCTIONS: [&str; 9] = [
+const HUMAN_FUNCTIONS: [&str; 10] = [
     "spawn_human_agent_events_ingest(text,jsonb) EXECUTE",
     "spawn_human_agent_queue(text,text,jsonb) EXECUTE",
     "spawn_human_attention_triage(jsonb) EXECUTE",
@@ -677,6 +677,7 @@ const HUMAN_FUNCTIONS: [&str; 9] = [
     "spawn_human_input(text,text,text) EXECUTE",
     "spawn_human_key(text,text,text) EXECUTE",
     "spawn_human_master_message(text,text,text) EXECUTE",
+    "spawn_human_pause(bigint,text) EXECUTE",
     "spawn_human_resume(bigint,bigint,text) EXECUTE",
     "spawn_human_task(text,text,text,text) EXECUTE",
 ];
@@ -1100,23 +1101,25 @@ fn each_login_holds_exactly_its_grants_and_no_more() {
     assert_eq!(left, 0, "the database and its logins are dropped");
 }
 
-const HUMAN_ALLOWED_SIGNATURES: [&str; 7] = [
+const HUMAN_ALLOWED_SIGNATURES: [&str; 8] = [
     "spawn_human_agent_events_ingest(text, jsonb)",
     "spawn_human_agent_queue(text, text, jsonb)",
     "spawn_human_input(text, text, text)",
     "spawn_human_key(text, text, text)",
     "spawn_human_master_message(text, text, text)",
+    "spawn_human_pause(bigint, text)",
     "spawn_human_task(text, text, text, text)",
     "spawn_human_resume(bigint, bigint, text)",
 ];
 
-const ALL_HUMAN_SIGNATURES: [&str; 8] = [
+const ALL_HUMAN_SIGNATURES: [&str; 9] = [
     "spawn_human_replay(bigint, text, text, jsonb)",
     "spawn_human_agent_events_ingest(text, jsonb)",
     "spawn_human_agent_queue(text, text, jsonb)",
     "spawn_human_input(text, text, text)",
     "spawn_human_key(text, text, text)",
     "spawn_human_master_message(text, text, text)",
+    "spawn_human_pause(bigint, text)",
     "spawn_human_task(text, text, text, text)",
     "spawn_human_resume(bigint, bigint, text)",
 ];
@@ -1217,6 +1220,10 @@ fn assert_human_live_entrypoints(human: &mut Client) {
         ),
         (
             "select spawn_human_resume(999999, 999999, 'contract-resume-1')",
+            postgres::error::SqlState::NO_DATA_FOUND,
+        ),
+        (
+            "select spawn_human_pause(999999, null)",
             postgres::error::SqlState::NO_DATA_FOUND,
         ),
         (
@@ -1321,6 +1328,7 @@ fn human_and_reader_least_privilege_contract_matrix() {
         "select spawn_human_master_message('k', 'hi', 'auto')",
         "select spawn_human_task('s', 'restart', 'r', 'k')",
         "select spawn_human_resume(1, 1, 'k')",
+        "select spawn_human_pause(1, null)",
         "select spawn_human_agent_queue('enqueue', 't1', '{}'::jsonb)",
         "select spawn_human_agent_events_ingest('t1', '{}'::jsonb)",
     ];

@@ -95,19 +95,30 @@
 //! the mission is not halted or is halted on another halt (a page not
 //! refreshed since); 404 for no such mission; 400 without a key or a halt.
 //!
+//! A person may also hold a mission (objective 099):
+//! `POST /api/missions/<id>/pause` with `{"reason": "..."}` or no body, through
+//! `spawn_human_pause`. It answers 202 `{ok: true, mission, event, reason,
+//! principal}` for the `mission.paused` record, 409 with the reason when the
+//! mission is closed or already paused (recording nothing), and 404 for no
+//! such mission.
+//!
 //! Master Control (issue #91 P1a): `POST /api/master/message` with
 //! `{"text": "...", "mode": "auto" | "steer" | "queue" | "restart", "key":
 //! "<idempotency key>"}` (the key may come in an `Idempotency-Key` header;
 //! the mode is `auto` when left out), or `{"probe": true}`, with the
 //! input's guards in its order, writes to the supervisor through
-//! `spawn_human_master_message`, the `spawn_human` login's fifth function.
+//! `spawn_human_master_message`, one of the `spawn_human` login's functions.
 //! It never answers 409 for a supervisor that runs no execution: it wakes
 //! it first (a resume when a native session is bound, else a start; none
 //! when one is already in flight) and the input follows; `steer` presses
 //! Esc into a running turn first, `restart` stops a running supervisor
 //! first. 202 `{command_id, wake_command_id, stop_command_id,
 //! steer_command_id, session_id, mode, principal, woke, replayed}`; a
-//! retried POST makes nothing; 409 only for a key another request used.
+//! retried POST makes nothing; 409 only for a key another request used. An
+//! optional `"context"` names the page anchor the message is about
+//! (`{"kind": "feature" | "mission" | "friction" | "alert", ...}`): the server
+//! prepends one deterministic `[context: ...]` line to the text, and a probe
+//! (which writes nothing) carries none.
 //!
 //! Approvals ([`approvals`]): `GET /api/approvals` lists the permission
 //! and selection prompts the live panes show, found by fixed text rules (no
@@ -3224,6 +3235,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/sessions/<id>/reassign"),
     ("POST", "/api/sessions/<id>/side-chat"),
     ("POST", "/api/missions/<id>/resume"),
+    ("POST", "/api/missions/<id>/pause"),
     ("POST", "/api/master/message"),
     ("POST", "/api/approvals/<session_id>/act"),
     ("POST", "/api/attention/triage"),
@@ -3248,6 +3260,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("/api/session/<id>/restart", "/api/sessions/<id>/restart"),
     ("/api/session/<id>/reassign", "/api/sessions/<id>/reassign"),
     ("/api/mission/<id>/resume", "/api/missions/<id>/resume"),
+    ("/api/mission/<id>/pause", "/api/missions/<id>/pause"),
     ("/api/missions/task/<n>", "/api/tasks/<n>"),
     ("/api/rsi/task/<n>", "/api/tasks/<n>/gate"),
     ("/api/rsi", "/api/objectives"),
@@ -3679,6 +3692,11 @@ fn handle_api_request(
         "/api/missions/<id>/resume" => {
             return guarded
                 .handle(|request| resume(request, id, &access, shared))
+                .map(|()| None);
+        }
+        "/api/missions/<id>/pause" => {
+            return guarded
+                .handle(|request| pause(request, id, &access, shared))
                 .map(|()| None);
         }
         "/api/sessions/<id>/restart" => {
@@ -5427,10 +5445,142 @@ fn master_message(
         .map_err(|error| error.to_string())
 }
 
+/// What a Master Control message is about: a closed set of page anchors, each
+/// naming the thing its page shows (a feature's id, a mission's id, a
+/// friction bucket, an alert's id). The server turns it into one deterministic
+/// line and prepends it to the person's text, so the supervisor reads what the
+/// page showed before the words (module doc). No free-form field: every
+/// variant is the page's own anchor.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum MasterContext {
+    Feature {
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    Mission {
+        id: i64,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    Friction {
+        bucket: String,
+        #[serde(default)]
+        remediation: Option<String>,
+    },
+    Alert {
+        id: String,
+        #[serde(default)]
+        severity: Option<String>,
+    },
+}
+
+/// Most characters one context field keeps in the prefix; a longer one is cut
+/// and says so with an ellipsis.
+const CONTEXT_FIELD_CHARS: usize = 160;
+
+impl MasterContext {
+    /// Whether the anchor names what it must, and why not when it does not.
+    /// A required id or bucket is a non-blank string; a mission's id is
+    /// positive.
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Feature { id, .. } => required_context(id, "a feature's id"),
+            Self::Mission { id, .. } => {
+                if *id > 0 {
+                    Ok(())
+                } else {
+                    Err("a mission's id is positive".to_string())
+                }
+            }
+            Self::Friction { bucket, .. } => required_context(bucket, "a friction bucket"),
+            Self::Alert { id, .. } => required_context(id, "an alert's id"),
+        }
+    }
+
+    /// The one line prepended to the message: every field on one line, the
+    /// fields in a fixed order, the same bytes for the same anchor.
+    fn prefix(&self) -> String {
+        match self {
+            Self::Feature { id, title } => {
+                format!(
+                    "[context: feature={}]\n",
+                    named(id, title.as_deref(), " | ")
+                )
+            }
+            Self::Mission { id, title } => {
+                format!(
+                    "[context: mission={}]\n",
+                    named(&id.to_string(), title.as_deref(), " | ")
+                )
+            }
+            Self::Friction {
+                bucket,
+                remediation,
+            } => format!(
+                "[context: friction={}]\n",
+                named(bucket, remediation.as_deref(), " | ")
+            ),
+            Self::Alert { id, severity } => {
+                format!(
+                    "[context: alert={}]\n",
+                    named(id, severity.as_deref(), " | ")
+                )
+            }
+        }
+    }
+}
+
+/// `id` and, when it has one, `detail` as the one-line `id<sep>detail` the
+/// context prefix uses.
+fn named(id: &str, detail: Option<&str>, separator: &str) -> String {
+    let id = context_text(id);
+    match detail.map(context_text) {
+        Some(detail) if !detail.is_empty() => format!("{id}{separator}{detail}"),
+        _ => id,
+    }
+}
+
+/// One context field as the prefix carries it: trimmed, control characters
+/// and runs of whitespace as one space, at most [`CONTEXT_FIELD_CHARS`]
+/// characters (an ellipsis past the cut). Never a newline: the prefix is one
+/// line however the page's text reads.
+fn context_text(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let text = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut characters = text.chars();
+    let kept: String = characters.by_ref().take(CONTEXT_FIELD_CHARS).collect();
+    if characters.next().is_some() {
+        format!("{kept}…")
+    } else {
+        kept
+    }
+}
+
+/// Whether a context anchor's required string is present.
+fn required_context(value: &str, what: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        Err(format!("{what} is required"))
+    } else {
+        Ok(())
+    }
+}
+
 /// The body of `POST /api/master/message`: the text, its mode (`auto`,
 /// `steer`, `queue`, `restart`; `auto` when left out) and the idempotency
 /// key, or `{"probe": true}` alone. Nothing else: no session (it is the
-/// supervisor's), no agent, no principal.
+/// supervisor's), no agent, no principal. A `context` names the page anchor
+/// the message is about (a probe carries none: it writes nothing).
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MasterBody {
@@ -5440,6 +5590,8 @@ struct MasterBody {
     mode: Option<String>,
     #[serde(default)]
     key: Option<String>,
+    #[serde(default)]
+    context: Option<MasterContext>,
     #[serde(default)]
     probe: bool,
 }
@@ -5484,11 +5636,12 @@ fn apply_master_body_checked(
         if body.text.is_some()
             || body.key.is_some()
             || body.mode.is_some()
+            || body.context.is_some()
             || (!allow_header_key_on_probe && header_key.is_some())
         {
             return Err((
                 400,
-                format!("{BAD_REQUEST}a probe carries no text, no mode and no key"),
+                format!("{BAD_REQUEST}a probe carries no text, no mode, no key and no context"),
             ));
         }
         probe_human_writer(human)?;
@@ -5515,7 +5668,24 @@ fn apply_master_body_checked(
             ),
         ));
     }
-    let text = typed_text(body.text).map_err(|error| (400, format!("{BAD_REQUEST}{error}")))?;
+    let mut text = typed_text(body.text).map_err(|error| (400, format!("{BAD_REQUEST}{error}")))?;
+    if let Some(context) = body.context.as_ref() {
+        context
+            .validate()
+            .map_err(|error| (400, format!("{BAD_REQUEST}{error}")))?;
+        let prefixed = format!("{}{text}", context.prefix());
+        if prefixed.len() > MAX_INPUT_TEXT {
+            return Err((
+                400,
+                format!(
+                    "{BAD_REQUEST}the text is {} bytes with its context; a message is at most \
+                     {MAX_INPUT_TEXT}",
+                    prefixed.len()
+                ),
+            ));
+        }
+        text = prefixed;
+    }
     match with_human_writer(human, |store| store.human_master_message(&key, &text, mode))? {
         spawn_postgres::HumanMaster::Submitted(answer) => Ok((202, answer)),
         spawn_postgres::HumanMaster::KeyUsed(why) => Err((409, why)),
@@ -5636,6 +5806,95 @@ fn apply_resume_body_checked(
         )),
         spawn_postgres::HumanResume::NoMission(why) => Err((404, why)),
         spawn_postgres::HumanResume::Refused(why) => Err((409, why)),
+    }
+}
+
+/// `POST /api/missions/<id>/pause`, past the read guard (`access`): a person
+/// holds mission `id` (objective 099), with an optional reason.
+fn pause(
+    mut request: Request,
+    id: &str,
+    access: &AuthPrincipal,
+    shared: &Shared,
+) -> Result<(), String> {
+    if *request.method() != Method::Post {
+        return request
+            .respond(not_allowed("POST"))
+            .map_err(|error| error.to_string());
+    }
+    let (status, body) = match paused(&mut request, id, access, shared) {
+        Ok(answer) => answer,
+        Err((status, error)) => (status, json!({ "error": error })),
+    };
+    request
+        .respond(json_response(status, &body))
+        .map_err(|error| error.to_string())
+}
+
+/// The body of `POST /api/missions/<id>/pause`: an optional reason. Nothing
+/// else: no principal, no key. An empty body is a pause without one.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PauseBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// The checks of a person's pause after its method, then the record:
+/// `(202, {ok, mission, event, reason, principal})`, or `(status, why)` when
+/// refused.
+fn paused(
+    request: &mut Request,
+    id: &str,
+    access: &AuthPrincipal,
+    shared: &Shared,
+) -> Result<(u16, Value), (u16, String)> {
+    let (body, _header_key) = write_body(request, access, shared, "a pause")?;
+    let pool = human_pool(shared);
+    apply_pause_body_checked(&body, id, pool.as_ref())
+}
+
+fn apply_pause_body_checked(
+    raw_body: &[u8],
+    id: &str,
+    human: Result<&Arc<ipc::RoleConnPool>, &(u16, String)>,
+) -> Result<(u16, Value), (u16, String)> {
+    let body: PauseBody = if raw_body.iter().all(u8::is_ascii_whitespace) {
+        PauseBody { reason: None }
+    } else {
+        serde_json::from_slice(raw_body).map_err(|error| {
+            (
+                400,
+                format!("{BAD_REQUEST}the body is not a pause: {error}"),
+            )
+        })?
+    };
+    let mission: i64 = id
+        .parse()
+        .ok()
+        .filter(|mission| *mission > 0)
+        .ok_or_else(|| (400, format!("{BAD_REQUEST}bad mission {id}")))?;
+    let reason = body
+        .reason
+        .map(|reason| reason.trim().to_string())
+        .filter(|reason| !reason.is_empty());
+    if reason
+        .as_deref()
+        .is_some_and(|reason| reason.chars().count() > 500)
+    {
+        return Err((
+            400,
+            format!("{BAD_REQUEST}a pause's reason is at most 500 characters"),
+        ));
+    }
+    match with_human_writer(human, |store| store.human_pause(mission, reason.as_deref()))? {
+        spawn_postgres::HumanPause::Paused(event) => Ok((
+            202,
+            json!({ "ok": true, "mission": mission, "event": event,
+                    "reason": reason, "principal": "human" }),
+        )),
+        spawn_postgres::HumanPause::NoMission(why) => Err((404, why)),
+        spawn_postgres::HumanPause::Refused(why) => Err((409, why)),
     }
 }
 
@@ -16757,6 +17016,38 @@ mod tests {
                 "a session",
             ),
             (r#"{"probe":true,"text":"hi"}"#, "a probe with a text"),
+            (
+                r#"{"probe":true,"context":{"kind":"feature","id":"cap-web-dashboard"}}"#,
+                "a probe with a context",
+            ),
+            (
+                r#"{"text":"hi","key":"k","context":{"kind":"feature","id":"  "}}"#,
+                "a blank feature id",
+            ),
+            (
+                r#"{"text":"hi","key":"k","context":{"kind":"friction","bucket":""}}"#,
+                "a blank friction bucket",
+            ),
+            (
+                r#"{"text":"hi","key":"k","context":{"kind":"alert","id":" "}}"#,
+                "a blank alert id",
+            ),
+            (
+                r#"{"text":"hi","key":"k","context":{"kind":"mission","id":0}}"#,
+                "a mission id of zero",
+            ),
+            (
+                r#"{"text":"hi","key":"k","context":{"kind":"mission","id":-3}}"#,
+                "a negative mission id",
+            ),
+            (
+                r#"{"text":"hi","key":"k","context":{"kind":"feature","id":"a","extra":1}}"#,
+                "an unknown context field",
+            ),
+            (
+                r#"{"text":"hi","key":"k","context":{"kind":"nonsense","id":"a"}}"#,
+                "an unknown context kind",
+            ),
         ] {
             let answer = post(Some("secret"), "", None, MASTER, SCRIPT, bad);
             assert_eq!(answer.status, 400, "{why}: {answer:?}");
@@ -16772,6 +17063,122 @@ mod tests {
         let reached = post(Some("secret"), "", None, MASTER, SCRIPT, body);
         assert_eq!(reached.status, 500, "{reached:?}");
         assert_eq!(reached.body["error"], "SPAWN_DATABASE_URL is not set");
+        // A valid anchor passes validation and reaches the writer (which
+        // has no database here), so the prefix is the store's to record.
+        let anchored = post(
+            Some("secret"),
+            "",
+            None,
+            MASTER,
+            SCRIPT,
+            r#"{"text":"why?","key":"m-context","context":{"kind":"feature",
+                "id":"cap-web-dashboard","title":"Dashboard"}}"#,
+        );
+        assert_eq!(anchored.status, 500, "{anchored:?}");
+        assert_eq!(anchored.body["error"], "SPAWN_DATABASE_URL is not set");
+    }
+
+    const PAUSE: &str = "/api/missions/6/pause";
+
+    /// `POST /api/missions/<id>/pause` has the input's guards, an empty body
+    /// is a pause without a reason, and anything but a reason is refused.
+    #[test]
+    fn the_missions_pause_path_takes_an_optional_reason_and_an_empty_body() {
+        let answer = exchange(
+            Some("secret"),
+            "",
+            None,
+            &format!("GET {PAUSE} HTTP/1.1\r\n{SCRIPT}Connection: close\r\n\r\n"),
+        );
+        assert_eq!(answer.status, 405, "{answer:?}");
+        let cross = "Host: 127.0.0.1:PORT\r\nOrigin: http://evil.example\r\n\
+                     Content-Type: application/json\r\n";
+        assert_eq!(post(None, "", None, PAUSE, cross, "{}").status, 403);
+        let plain = "Host: 127.0.0.1:PORT\r\nAuthorization: Bearer secret\r\n\
+                     Content-Type: text/plain\r\n";
+        assert_eq!(
+            post(Some("secret"), "", None, PAUSE, plain, "{}").status,
+            415
+        );
+        for body in [r#"{"reason":"x","key":"k"}"#, r#"{"reason":5}"#] {
+            let refused = post(Some("secret"), "", None, PAUSE, SCRIPT, body);
+            assert_eq!(refused.status, 400, "{body}: {refused:?}");
+        }
+        for body in ["", "{}", r#"{"reason":"  "}"#] {
+            let reached = post(Some("secret"), "", None, PAUSE, SCRIPT, body);
+            assert_eq!(reached.status, 500, "{body}: {reached:?}");
+            assert_eq!(reached.body["error"], "SPAWN_DATABASE_URL is not set");
+        }
+    }
+
+    /// The page anchor is a closed ADT: every kind deserializes to its own
+    /// variant, an unknown kind or field is refused, and its one-line prefix
+    /// is the same bytes for the same anchor.
+    #[test]
+    fn a_master_context_is_a_closed_anchor_with_one_deterministic_prefix() {
+        use super::MasterContext;
+        let feature: MasterContext = serde_json::from_value(json!({
+            "kind": "feature", "id": "cap-web-dashboard", "title": "Dashboard\n  panel"
+        }))
+        .expect("a feature anchor");
+        assert_eq!(
+            feature.prefix(),
+            "[context: feature=cap-web-dashboard | Dashboard panel]\n"
+        );
+        let mission: MasterContext = serde_json::from_value(json!({
+            "kind": "mission", "id": 7, "title": "Wave A1"
+        }))
+        .expect("a mission anchor");
+        assert_eq!(mission.prefix(), "[context: mission=7 | Wave A1]\n");
+        let friction: MasterContext = serde_json::from_value(json!({
+            "kind": "friction", "bucket": "handoff_schema_reject"
+        }))
+        .expect("a friction anchor");
+        assert_eq!(
+            friction.prefix(),
+            "[context: friction=handoff_schema_reject]\n"
+        );
+        let alert: MasterContext = serde_json::from_value(json!({
+            "kind": "alert", "id": "source_main_red", "severity": "warning"
+        }))
+        .expect("an alert anchor");
+        assert_eq!(
+            alert.prefix(),
+            "[context: alert=source_main_red | warning]\n"
+        );
+        assert_eq!(
+            serde_json::to_value(&feature).expect("serialized"),
+            json!({"kind": "feature", "id": "cap-web-dashboard", "title": "Dashboard\n  panel"})
+        );
+        for (body, why) in [
+            (json!({"kind": "nonsense", "id": "a"}), "an unknown kind"),
+            (json!({"kind": "feature"}), "no id"),
+            (json!({"kind": "feature", "id": "a", "extra": 1}), "a field"),
+        ] {
+            assert!(
+                serde_json::from_value::<MasterContext>(body).is_err(),
+                "{why}"
+            );
+        }
+        for (body, why) in [
+            (json!({"kind": "feature", "id": "  "}), "a blank feature id"),
+            (json!({"kind": "friction", "bucket": ""}), "a blank bucket"),
+            (json!({"kind": "alert", "id": " "}), "a blank alert id"),
+            (json!({"kind": "mission", "id": 0}), "a zero mission"),
+            (json!({"kind": "mission", "id": -1}), "a negative mission"),
+        ] {
+            let context: MasterContext =
+                serde_json::from_value(body).expect("deserializes before it is checked");
+            assert!(context.validate().is_err(), "{why}");
+        }
+        // A long field stays one bounded line.
+        let long: MasterContext = serde_json::from_value(json!({
+            "kind": "feature", "id": "x".repeat(400)
+        }))
+        .expect("a long id");
+        let prefix = long.prefix();
+        assert_eq!(prefix, format!("[context: feature={}…]\n", "x".repeat(160)));
+        assert_eq!(prefix.lines().count(), 1, "one line: {prefix}");
     }
 
     /// Issue #91, through the handler into the test database: a message to
@@ -16871,6 +17278,16 @@ mod tests {
             assert!(
                 restart_wake > restart_stop,
                 "the wake is newer than the stop"
+            );
+            // A page anchor is one deterministic line before the person's
+            // words, as the supervisor reads them.
+            let anchored = to(r#"{"text":"Why is it red?","key":"mm-anchor",
+                    "context":{"kind":"alert","id":"source_main_red","severity":"warning"}}"#);
+            assert_eq!(anchored.status, 202, "{anchored:?}");
+            let listed = commands();
+            assert_eq!(
+                listed[0]["text"],
+                "[context: alert=source_main_red | warning]\nWhy is it red?"
             );
         });
     }
@@ -17034,7 +17451,7 @@ mod tests {
         );
         let gets = super::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
         let posts = super::ROUTES.iter().filter(|(m, _)| *m == "POST").count();
-        assert_eq!((gets, posts), (34, 11));
+        assert_eq!((gets, posts), (34, 12));
         assert!(
             doc.contains(&format!(
                 "serves {gets} GET route patterns and {posts} POST routes"

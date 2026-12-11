@@ -309,8 +309,8 @@ pub use device_tokens::{
 };
 pub use follow_ups::FollowUpRow;
 pub use gateway::{
-    HumanInput, HumanKey, HumanMaster, HumanResume, HumanTask, HumanWrite, MAX_MASTER_KEY_BYTES,
-    MasterMessageMode, MoveRefusal,
+    HumanInput, HumanKey, HumanMaster, HumanPause, HumanResume, HumanTask, HumanWrite,
+    MAX_MASTER_KEY_BYTES, MasterMessageMode, MoveRefusal,
 };
 pub use gc::{ActiveRemoteJobRefs, GcNodeSweep, GcPolicy, GcSweepOutcome};
 pub use grading::RoutedTask;

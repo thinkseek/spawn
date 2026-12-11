@@ -2,8 +2,10 @@ import { CircleAlert, CircleCheck, Clock, CloudOff, LoaderCircle, SendHorizontal
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { live, postMaster, subscribeAuthEpoch } from "../../api";
+import { useStableCallback } from "../../hooks/useStableCallback";
 import { newKey, textProblem } from "../../input";
 import type { MasterMode } from "../../master";
+import type { MasterContext } from "../../masterContext";
 import { expired, isMode, masterBody, masterVerdict, modeText } from "../../master";
 import type { OutboxEntry, SendOutcome } from "../../outbox";
 import { Outbox, openOutboxStore } from "../../outbox";
@@ -12,6 +14,11 @@ import { cx, tr, useLocale, type Locale } from "../ui";
 
 export interface MasterComposerProps {
   autoFocus?: boolean;
+  /** The page anchor the message is about, when the drawer holds one. It
+   * goes with every send made while it is shown; an entry kept in the
+   * outbox and retried after a reload is sent without it (the anchor is the
+   * open page's, not the message's). */
+  context?: MasterContext;
 }
 
 /** The page's one outbox (outbox.ts): IndexedDB when it opens, else memory. */
@@ -23,13 +30,15 @@ function outbox(): Promise<Outbox> {
   return outboxOpening;
 }
 
-/** One send of an outbox entry: its own key, as body and header. */
+/** One send of an outbox entry: its own key, as body and header, and the
+ * drawer's active anchor when it has one. */
 async function sendEntry(
   entry: OutboxEntry,
   locale: Locale,
+  context?: MasterContext,
 ): Promise<SendOutcome & { detail?: string }> {
   const mode: MasterMode = isMode(entry.mode) ? entry.mode : "auto";
-  const reply = await postMaster(masterBody(entry.text, mode, entry.key));
+  const reply = await postMaster(masterBody(entry.text, mode, entry.key, context));
   const verdict = masterVerdict(reply.status, reply.body);
   if (verdict.state === "sent") {
     return verdict.woke
@@ -58,8 +67,13 @@ const RETRY_MS = 15_000;
  * visibility, stream reconnect, and auth-epoch changes. The page shows none of
  * that machinery: only "Delivered" or "Offline, will send".
  */
-export function MasterComposer({ autoFocus = false }: MasterComposerProps = {}) {
+export function MasterComposer({ autoFocus = false, context }: MasterComposerProps = {}) {
   const { locale } = useLocale();
+  // Every send reads the anchor the drawer holds now, not the one of the
+  // render that created the flush loop.
+  const sendWithContext = useStableCallback((entry: OutboxEntry) =>
+    sendEntry(entry, locale, context),
+  );
   const [text, setText] = useState("");
   const [writable, setWritable] = useState<Writable>({ state: "checking" });
   const [waiting, setWaiting] = useState<OutboxEntry[]>([]);
@@ -86,7 +100,7 @@ export function MasterComposer({ autoFocus = false }: MasterComposerProps = {}) 
       const details = new Map<string, string>();
       const result = await box.flush(
         async (entry) => {
-          const outcome = await sendEntry(entry, locale);
+          const outcome = await sendWithContext(entry);
           if (outcome.detail) details.set(entry.key, outcome.detail);
           return outcome;
         },
@@ -116,7 +130,7 @@ export function MasterComposer({ autoFocus = false }: MasterComposerProps = {}) 
         setTrouble(tr(locale, `发件箱读取失败：${failure(cause, locale)}`, `The outbox failed: ${failure(cause, locale)}`));
       }
     }
-  }, [locale, showBox]);
+  }, [locale, sendWithContext, showBox]);
 
   const probe = useCallback(async (signal: AbortSignal) => {
     try {

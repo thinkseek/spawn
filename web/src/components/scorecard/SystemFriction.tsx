@@ -6,8 +6,11 @@
 // The book is orthogonal to the agents' one: a task that met a friction and
 // still passed first time shows up here, never as a rework or a demotion.
 
+import { MessageSquareText } from "lucide-react";
+
+import { openMasterWithContext } from "../../masterContext";
 import { SectionLabel } from "../fleet/bits";
-import { tr, useLocale } from "../ui";
+import { cx, tr, useLocale } from "../ui";
 import {
   frictionBucketLabel,
   frictionBucketText,
@@ -50,6 +53,28 @@ export function SystemFrictionPanel({ friction }: { friction: SystemFriction }) 
               <span className="tnum shrink-0 text-caption text-muted-foreground">
                 {frictionBucketText(total, locale)}
               </span>
+              <button
+                type="button"
+                onClick={() =>
+                  openMasterWithContext({
+                    kind: "friction",
+                    bucket: total.bucket,
+                    remediation: frictionBucketText(total, locale),
+                  })
+                }
+                title={tr(
+                  locale,
+                  `带着这个摩擦桶的上下文问主控：${frictionBucketLabel(total.bucket, locale)}`,
+                  `Ask Master about this friction bucket: ${frictionBucketLabel(total.bucket, locale)}`,
+                )}
+                aria-label={tr(locale, "问主控", "Ask Master")}
+                className={cx(
+                  "grid size-6 shrink-0 place-items-center rounded-chip text-faint-foreground hover:bg-surface-hover hover:text-foreground",
+                  "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                )}
+              >
+                <MessageSquareText size={11} aria-hidden="true" />
+              </button>
               <span
                 aria-hidden
                 className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-muted sm:w-20"

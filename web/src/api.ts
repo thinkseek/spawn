@@ -945,6 +945,23 @@ export async function postResume(
   return postJson(`/api/missions/${encodeURIComponent(String(mission))}/resume`, body, signal);
 }
 
+/** `POST /api/missions/<id>/pause` with an optional `reason`: a person holds
+ * a mission open (objective 099), through `spawn_human_pause`. 202 with
+ * `{ok, mission, event, reason, principal}`, the `mission.paused` record;
+ * 409 with the reason when the mission is closed or already paused; 404 for
+ * no such mission. With the input's guards. */
+export async function postPause(
+  mission: number,
+  reason?: string,
+  signal?: AbortSignal,
+): Promise<{ status: number | null; body: unknown }> {
+  return postJson(
+    `/api/missions/${encodeURIComponent(String(mission))}/pause`,
+    reason === undefined ? {} : { reason },
+    signal,
+  );
+}
+
 async function postWrite(
   sessionId: string,
   path: "input" | "key" | "restart" | "reassign",

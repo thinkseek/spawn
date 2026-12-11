@@ -5,9 +5,13 @@
 // the turn, `restart` stops a running supervisor first, `auto` lets the
 // server choose. The key is the message's for good (kept in the outbox,
 // outbox.ts): sent again, the same request answers the first call's ids,
-// so a message replayed after a network drop is typed once.
+// so a message replayed after a network drop is typed once. An optional
+// `context` names the page anchor the message is about (masterContext.ts):
+// the server prepends its one `[context: ...]` line to the text.
 //
-// Pure (no imports), tested in web/test/master.test.ts.
+// Pure (one type-only import), tested in web/test/master.test.ts.
+
+import type { MasterContext } from "./masterContext";
 
 export type MasterMode = "auto" | "steer" | "queue" | "restart";
 
@@ -44,9 +48,14 @@ export function isMode(value: unknown): value is MasterMode {
   return typeof value === "string" && (MASTER_MODES as readonly string[]).includes(value);
 }
 
-/** The body of a message. */
-export function masterBody(text: string, mode: MasterMode, key: string): { text: string; mode: MasterMode; key: string } {
-  return { text, mode, key };
+/** The body of a message, with the page anchor when the drawer holds one. */
+export function masterBody(
+  text: string,
+  mode: MasterMode,
+  key: string,
+  context?: MasterContext,
+): { text: string; mode: MasterMode; key: string; context?: MasterContext } {
+  return context ? { text, mode, key, context } : { text, mode, key };
 }
 
 export type MasterVerdict =
