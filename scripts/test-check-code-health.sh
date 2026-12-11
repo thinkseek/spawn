@@ -130,4 +130,94 @@ python3 -I "$CHK" --root "$D" --ratchet-down --enforce >/dev/null 2>&1 || fail "
 grep -q '"tagged_unit_variant":0' "$D/scripts/code-health-watch.json" || fail "tagged_unit_variant cap not lowered"
 grep -q '"bool_cartesian_struct":0' "$D/scripts/code-health-watch.json" || fail "bool_cartesian_struct cap not lowered"
 chk "$D" 0
+# 13. Unused Cargo [dependencies] & [target.*.dependencies] (with package alias, hyphen->underscore, allowlist + stale)
+D="$WORK/cargo_deps"; cp -a "$FX" "$D"
+mkdir -p "$D/crates/demo/src/bin"
+cat > "$D/crates/demo/Cargo.toml" <<'EOF'
+[package]
+name = "demo"
+version = "0.1.0"
+[dependencies]
+foo-bar = "1"
+my_alias = { package = "real-crate", version = "1" }
+bin-dep = "1"
+ghost-dep = "1"
+[target.'cfg(unix)'.dependencies]
+unix-only = "1"
+[dev-dependencies]
+test-only = "1"
+[build-dependencies]
+build-only = "1"
+EOF
+cat > "$D/crates/demo/src/lib.rs" <<'EOF'
+// ghost_dep and unix_only in comments must not count
+const S: &str = "ghost_dep unix_only real_crate";
+use foo_bar::Thing;
+use my_alias::Renamed;
+EOF
+printf 'fn main() { let _ = bin_dep::run(); }\n' > "$D/crates/demo/src/bin/tool.rs"
+git -C "$D" add crates/demo/Cargo.toml crates/demo/src/lib.rs crates/demo/src/bin/tool.rs
+chk "$D" 1 unused-cargo-dep:ghost-dep unused-cargo-dep:unix-only
+# If source uses real_crate instead of my_alias, my_alias must be flagged
+printf 'use foo_bar::Thing;\nuse real_crate::Wrong;\nuse unix_only::U;\n' > "$D/crates/demo/src/lib.rs"
+chk "$D" 1 unused-cargo-dep:my_alias unused-cargo-dep:ghost-dep
+# Allowlist suppresses unused-cargo-dep, then goes stale once the dep is referenced
+printf 'use foo_bar::Thing;\nuse my_alias::Renamed;\nuse unix_only::U;\n' > "$D/crates/demo/src/lib.rs"
+printf '{"headroom_lines":5,"large_files":{"crates/demo/src/big.rs":2000},"shell_libs":[],"allowlist":{"crates/demo/Cargo.toml":["unused-cargo-dep:ghost-dep"]}}\n' > "$D/scripts/code-health-watch.json"
+chk "$D" 0
+printf 'use foo_bar::Thing;\nuse my_alias::Renamed;\nuse unix_only::U;\nuse ghost_dep::NowUsed;\n' > "$D/crates/demo/src/lib.rs"
+chk "$D" 1 allowlist-stale
+# Works on non-git `git archive` export too
+D2="$WORK/cargo_export"; mkdir -p "$D2"
+git -C "$D" -c user.name=t -c user.email=t@e commit -q -m base
+git -C "$D" archive HEAD | tar -x -C "$D2"
+printf '{"headroom_lines":5,"large_files":{"crates/demo/src/big.rs":2000},"shell_libs":[],"allowlist":{}}\n' > "$D2/scripts/code-health-watch.json"
+printf 'use foo_bar::Thing;\nuse my_alias::Renamed;\nuse unix_only::U;\n' > "$D2/crates/demo/src/lib.rs"
+chk "$D2" 1 unused-cargo-dep:ghost-dep
+# 14. scripts/check-changed.sh --dry-run routing (web-only, single-crate, script-only, added-file/feature-map)
+CHG="$ROOT/scripts/check-changed.sh"
+CF="$WORK/chg_base"; mkdir -p "$CF/crates/alpha/src" "$CF/crates/beta/src" "$CF/web/src" "$CF/scripts" "$CF/docs/feature-map"
+printf '[package]\nname = "alpha"\n' > "$CF/crates/alpha/Cargo.toml"
+printf 'pub fn a() {}\n' > "$CF/crates/alpha/src/lib.rs"
+printf '[package]\nname = "beta"\n' > "$CF/crates/beta/Cargo.toml"
+printf 'pub fn b() {}\n' > "$CF/crates/beta/src/lib.rs"
+printf 'export const x = 1;\n' > "$CF/web/src/app.ts"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho ok\n' > "$CF/scripts/ok.sh"
+printf '{}\n' > "$CF/docs/feature-map/registry.json"
+git -C "$CF" init -q && git -C "$CF" add -A && git -C "$CF" -c user.name=t -c user.email=t@e commit -q -m init
+has_line() { case "$1" in *"$2"*) pass=$((pass + 1)) ;; *) fail "check-changed missing '$2' in:\n$1" ;; esac; }
+no_line() { case "$1" in *"$2"*) fail "check-changed unexpected '$2' in:\n$1" ;; *) pass=$((pass + 1)) ;; esac; }
+# Web-only modification: runs web + code-health, NOT cargo or shellcheck
+D="$WORK/chg_web"; cp -a "$CF" "$D"
+printf 'export const x = 2;\n' > "$D/web/src/app.ts"
+OUT=$(cd "$D" && bash "$CHG" --base HEAD --dry-run)
+has_line "$OUT" "python3 -I scripts/check-code-health.py --enforce"
+has_line "$OUT" "pnpm --dir web exec tsc --noEmit"
+has_line "$OUT" "node web/scripts/checkDeadExports.mjs --enforce"
+has_line "$OUT" "npm --prefix web test"
+no_line "$OUT" "cargo "
+no_line "$OUT" "shellcheck"
+# Single-crate modification: targets only -p alpha, NOT beta or web
+D="$WORK/chg_crate"; cp -a "$CF" "$D"
+printf 'pub fn a() { let _ = 1; }\n' > "$D/crates/alpha/src/lib.rs"
+OUT=$(cd "$D" && bash "$CHG" --base HEAD --dry-run)
+has_line "$OUT" "python3 -I scripts/check-code-health.py --enforce"
+has_line "$OUT" "cargo clippy -p alpha --all-targets --locked -- -D warnings"
+has_line "$OUT" "cargo test -p alpha --lib --locked"
+no_line "$OUT" "beta"
+no_line "$OUT" "pnpm "
+no_line "$OUT" "features check"
+# Script-only modification: runs shellcheck + code-health, NOT cargo or web
+D="$WORK/chg_sh"; cp -a "$CF" "$D"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho hi\n' > "$D/scripts/ok.sh"
+OUT=$(cd "$D" && bash "$CHG" --base HEAD --dry-run)
+has_line "$OUT" "python3 -I scripts/check-code-health.py --enforce"
+has_line "$OUT" "shellcheck scripts/ok.sh"
+no_line "$OUT" "cargo "
+no_line "$OUT" "pnpm "
+# Newly added file under watched root triggers features check
+D="$WORK/chg_add"; cp -a "$CF" "$D"
+printf 'pub fn extra() {}\n' > "$D/crates/alpha/src/extra.rs"
+OUT=$(cd "$D" && bash "$CHG" --base HEAD --dry-run)
+has_line "$OUT" "cargo run --bin spawn --locked -- features check --purity enforce --deps enforce"
 echo "test-check-code-health: $pass assertions passed"
