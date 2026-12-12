@@ -140,6 +140,18 @@ impl PostgresStore {
         self.query_json(FEATURE_MAP_ROWS, &[])
     }
 
+    /// Only the fields needed to decide whether a sync is due. Registry
+    /// and backlog contents stay in PostgreSQL even on an active pass.
+    pub fn feature_sync_rows(&self) -> Result<Value, StoreError> {
+        self.query_json(
+            "select coalesce(jsonb_object_agg(mission_id::text, jsonb_build_object(
+                'head_commit', head_commit, 'sync_commit', sync_commit, 'sync_task', sync_task,
+                'sync_attempts', sync_attempts, 'has_backlog', backlog is not null)), '{}'::jsonb)
+               from mission_feature_maps",
+            &[],
+        )
+    }
+
     /// Store `mission`'s snapshot at `head` (`FEATURE_MAP_UPSERT`): its
     /// registry, coverage and, for a relative backlog, `backlog`
     /// (`{path, files: [{path, text}]}`) as main holds it.

@@ -36,7 +36,7 @@ fn sync_all(store: &PostgresStore) -> Fallible<()> {
     if watched.is_empty() {
         return Ok(());
     }
-    let rows = store.feature_map_rows()?;
+    let rows = store.feature_sync_rows()?;
     let (missions, blockers) = (store.feature_missions()?, store.mission_blockers()?);
     let mut by_source: BTreeMap<&str, Vec<(Value, Value, bool)>> = BTreeMap::new();
     for mission in missions.as_array().into_iter().flatten() {
@@ -118,7 +118,7 @@ fn sync_source(
         .map(|m| (m, relative_backlog(m.mission)))
         .filter(|(m, dir)| {
             m.row["head_commit"].as_str() != Some(&head)
-                || dir.is_some() && m.row["backlog"].is_null()
+                || dir.is_some() && m.row["has_backlog"] != true
         })
         .collect();
     if due.is_empty() {

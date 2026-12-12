@@ -702,10 +702,7 @@ struct Fleet {
     /// a step each pass, which reads and submits nothing unless the switch
     /// is `all`.
     resolver: crate::resolve::Resolver,
-    /// When the steps last ran over the store. They run at most once a pass
-    /// interval, which is the resolution the loop always had: a burst of
-    /// notifications inside one interval is one pass's work, not one run per
-    /// event.
+    /// Last step pass, to keep periodic work on schedule between changes.
     steps_at: Option<std::time::Instant>,
     /// The last pass read a watermark an open transaction held back: an
     /// event committed meanwhile (a command's acceptance) is under it as
@@ -776,11 +773,6 @@ impl Fleet {
         let mut errors: Vec<String> = Vec::new();
         let watermarks = self.prepare_pass(&mut errors);
         laps.lap("open+watermark");
-        // A time the records named runs its step now, never behind the pass
-        // interval; a change of the log may wait for that interval, so a
-        // burst of appends inside one interval is one pass's work.
-        let due =
-            self.schedule.due(now) || self.steps_at.is_none_or(|at| at.elapsed() >= self.interval);
         if let (Some(open), Some(watermarks)) = (self.store.clone(), watermarks) {
             self.bridge_work(
                 &open,
@@ -790,7 +782,15 @@ impl Fleet {
                 &mut errors,
             );
             laps.lap("bridge.work");
-            if due {
+            // A burst is one frontier read. Process a real change immediately,
+            // while heartbeat-only wakes leave periodic work on its timer.
+            if self
+                .schedule
+                .observer
+                .runs(watermarks.dispatch_watermark, now)
+                || self.schedule.due(now)
+                || self.steps_at.is_none_or(|at| at.elapsed() >= self.interval)
+            {
                 self.steps_at = Some(std::time::Instant::now());
                 self.steps(
                     &open,
@@ -1415,7 +1415,9 @@ impl Housekeeping {
     /// said, and the connection is opened again before the next pass.
     fn run_steps(&mut self, open: &Arc<PostgresStore>) -> Passed {
         let mut passed = Passed::default();
-        let watermark = match open.watermark() {
+        // Model usage and alert inputs advance the dispatch frontier.
+        // Heartbeats and read-only telemetry need neither fold.
+        let watermark = match open.dispatch_watermark() {
             Ok(watermark) => watermark,
             Err(error) => {
                 passed.lost = Some(format!("watermark: {error}"));

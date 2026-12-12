@@ -347,8 +347,8 @@ pub use sessions::{
     TimelineEntry,
 };
 pub use wake::{
-    COST_CHANNEL, CommittedWatermark, HEAR_BATCH_MAX, Hear, Listener, LoopWatermarks,
-    WatermarkStatus,
+    COST_CHANNEL, CommittedWatermark, HEAR_BATCH_MAX, Hear, IntegrateWatermark, Listener,
+    LoopWatermarks, WatermarkStatus,
 };
 pub use watermark::ServeWatermark;
 

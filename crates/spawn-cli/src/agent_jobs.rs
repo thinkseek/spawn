@@ -3753,8 +3753,8 @@ pub(crate) fn alert_dead_letter(store: &PostgresStore, job_id: &str, task: Optio
 /// ([`queue_admission_watch`]): a Queued agent job with zero attempts past
 /// its queue deadline gets a deduped `remote_queue_admission_blocked` alert
 /// naming the exact ledger-computed blocker (e.g. `context-pack=1` missing
-/// on every active node). The integrator calls this function once per pass
-/// unconditionally, so no caller change is needed.
+/// on every active node). The integrator also runs the watch on quiet passes
+/// because a deadline can expire without a log append.
 pub(crate) fn reconcile_dead_letter_alerts(store: &PostgresStore) -> usize {
     // Surface exact queue-admission blockers before the dead-letter fold;
     // the watch handles its own errors and dedup.

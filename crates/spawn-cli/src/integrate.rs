@@ -516,6 +516,7 @@ mod inputs;
 pub(crate) mod judging;
 mod landing;
 pub(crate) mod owner;
+mod reads;
 mod remote;
 mod retained;
 mod verdicts;
@@ -2957,7 +2958,17 @@ fn run_passes(
 ) -> Result<i32, String> {
     let asked = || drain_asked.load(std::sync::atomic::Ordering::SeqCst);
     let interval = loop_interval().max(Duration::from_secs(5));
+    let mut listener = None;
     loop {
+        // Subscribe before reading so commits during the pass also wake us.
+        if listener.is_none()
+            && let Some(store) = integrator.held.borrow().as_ref()
+        {
+            listener = store
+                .listen()
+                .map_err(|error| eprintln!("integrate: listen: {error}"))
+                .ok();
+        }
         if asked() && !integrator.draining() {
             integrator.begin_drain(integrator.own_store().as_deref(), drain_bound);
         }
@@ -2985,7 +2996,18 @@ fn run_passes(
             if now >= next || (asked() && !integrator.draining()) {
                 break;
             }
-            std::thread::sleep((next - now).min(Duration::from_millis(200)));
+            let wait = (next - now).min(Duration::from_millis(200));
+            if let Some(open) = &mut listener {
+                match open.hear(wait, "") {
+                    Ok(heard) if heard.event_wake => break,
+                    Ok(_) => continue,
+                    Err(error) => {
+                        eprintln!("integrate: listen: {error}");
+                        listener = None;
+                    }
+                }
+            }
+            std::thread::sleep(wait);
         }
     }
 }
@@ -3189,8 +3211,9 @@ struct Integrator {
     /// and its fold-backed backoff; this only stops the fast in-process
     /// repeat before that record exists.
     silent_repeats: Arc<SilentRepeatTracker>,
-    /// Each pass syncs the feature map unless `SPAWN_FEATURE_SYNC=0` (tests: off).
+    /// Sync the feature map unless `SPAWN_FEATURE_SYNC=0` (tests: off).
     feature_sync: Option<MapReader>,
+    reads: RefCell<reads::PassReads>,
 }
 
 /// A drain: no gate, owner judging or base warm starts any more; the
@@ -3609,6 +3632,7 @@ impl Integrator {
             redispatch: RefCell::new(crate::remote_redispatch::RedispatchState::default()),
             silent_repeats: SilentRepeatTracker::new(),
             feature_sync: None,
+            reads: RefCell::new(reads::PassReads::default()),
         }
     }
 
@@ -4531,11 +4555,12 @@ impl Integrator {
         }
         let steps = self.steps(store, &pending, &owner_moved, owner_judge);
         let mut sync_lines = Vec::new();
-        crate::dispatch::digest::sync_external_main(store, "integrate", &mut sync_lines);
+        self.reads.borrow_mut().sync_main(store, &mut sync_lines);
         for line in sync_lines {
             println!("{line}");
         }
-        if let Some(read_map) = self.feature_sync {
+        let upkeep = self.reads.borrow_mut().upkeep_due(store);
+        if upkeep && let Some(read_map) = self.feature_sync {
             crate::feature_sync::sync(store);
             crate::objectives::frontier::plan_due(store, None, read_map);
         }
@@ -4559,26 +4584,18 @@ impl Integrator {
             }
             Err(error) => eprintln!("integrate: node auto-undegrade: {error}"),
         }
-        // The remote agents' returns (AR-5C §3.5), every pass while a
-        // remote spool is configured (shared directories or the bridge).
-        crate::agent_jobs::collect_from_env(store, &self.judge.root);
-        // Unattended remote `revise` tasks the judging sent back are
-        // re-dispatched through the same delivery path as `spawn task
-        // remote`, preserving the prior engine/model/timeout; per-key
-        // backoff and the revision cap keep a broken task from spinning.
-        // This never errors the pass: every failure is logged and retried.
-        {
-            let mut redispatch_state = self.redispatch.borrow_mut();
+        if upkeep {
+            crate::agent_jobs::collect_from_env(store, &self.judge.root);
             crate::remote_redispatch::redispatch_revisions_from_env(
                 store,
                 &self.judge.root,
-                &mut redispatch_state,
+                &mut self.redispatch.borrow_mut(),
             );
+            crate::agent_jobs::reconcile_dead_letter_alerts(store);
+        } else {
+            // Queue deadlines can expire without a log append.
+            crate::agent_jobs::queue_admission_watch(store);
         }
-        // RC10: a dead-letter alert whose task was cancelled/accepted/landed
-        // or restarted onto a fresh job is auto-cleared here, every pass and
-        // independent of any remote spool being configured.
-        crate::agent_jobs::reconcile_dead_letter_alerts(store);
         steps
     }
 
@@ -4639,8 +4656,8 @@ impl Integrator {
         owner_moved: &[(String, String)],
         owner_judge: Vec<owner::Request>,
     ) -> Result<(), String> {
-        let missions =
-            parse_gated_missions(store.gated_missions().map_err(|error| error.to_string())?)?;
+        let mut cache = self.reads.borrow_mut();
+        let (missions, fresh) = cache.missions(store)?;
         // Watchdog-1204 f2/f3: prune the process-local silent-repeat ledger
         // for tasks absent from the live gated projection (landed, aborted,
         // cancelled or otherwise gone). Episodes still reset themselves on
@@ -4652,7 +4669,7 @@ impl Integrator {
         self.silent_repeats.prune(&live_tasks);
         // The judgings an earlier integrator left: their gates are taken
         // over before any mission's step, so none is judged again (D5).
-        self.adopt(store, &missions);
+        self.adopt(store, missions);
         // The owner's landings of step 0 are warmed for the scenarios of
         // the first mission on their source that is not halted.
         for (source, to) in owner_moved {
@@ -4670,7 +4687,7 @@ impl Integrator {
         // on.
         let mut moved = std::collections::HashSet::new();
         let mut ready = Vec::new();
-        for mission in &missions {
+        for mission in missions {
             let source = mission.source.clone();
             // A task to land that this pass does not land for good (not
             // visited, landed or gone stale so the source moved, or an
@@ -4682,7 +4699,7 @@ impl Integrator {
                 }
                 continue;
             }
-            match self.mission(store, &missions, mission, pending, &mut ready) {
+            match self.mission(store, missions, mission, pending, &mut ready, fresh) {
                 Ok(true) => {
                     if landing {
                         self.unlanded.set(true);
@@ -4722,7 +4739,7 @@ impl Integrator {
         }
         for request in owner_judge {
             if !moved.contains(&request.source) {
-                self.start_owner(store, &missions, request, at_once);
+                self.start_owner(store, missions, request, at_once);
             }
         }
         self.start_ready(store, ready, at_once);
@@ -5306,6 +5323,7 @@ impl Integrator {
         mission: &Mission,
         pending: &std::collections::HashMap<String, i64>,
         ready: &mut Vec<Ready>,
+        fresh: bool,
     ) -> Result<bool, String> {
         if mission.halted.is_some() {
             // A halt caused solely by the infrastructure abort streak can
@@ -5392,7 +5410,10 @@ impl Integrator {
                 .filter(|gate| gate.mission == mission.id)
                 .filter_map(|gate| gate.kind().task()),
         );
-        if mission.state != MissionState::Done
+        // Outcomes and landings change with the log. The periodic refresh
+        // also retries assignments after a local backlog or mirror repair.
+        if fresh
+            && mission.state != MissionState::Done
             && !mission.paused
             && let Err(error) =
                 objectives::assign_next(store, Some(self.judge.root.as_path()), mission, &settled)
