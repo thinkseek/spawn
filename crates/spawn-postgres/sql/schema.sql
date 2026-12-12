@@ -9793,9 +9793,10 @@ begin
         select e.id, e.kind #>> '{detail,record,reason}' into v_pause, v_reason
           from spawn_events e
          where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+           and e.kind -> 'detail' -> 'record' ->> 'id' = p_mission::text
            and e.kind #> '{detail,record}' @> jsonb_build_object(
-               'type', 'mission.paused', 'id', p_mission, 'by', 'human', 'key', p_key)
-         order by e.id limit 1;
+               'type', 'mission.paused', 'by', 'human', 'key', p_key)
+         order by e.session_seq limit 1;
         if found then
             if v_reason is distinct from nullif(p_reason, '') then
                 raise exception 'pause key reused with another reason' using errcode = '55000';
