@@ -139,7 +139,13 @@ fn base_disagrees(record: &Value) -> Option<()> {
 
 impl Monitor {
     /// The notices and the halt of one mission's record.
-    pub(super) fn mission_record(&mut self, event_id: i64, record: &Value, out: &mut Vec<Event>) {
+    pub(super) fn mission_record(
+        &mut self,
+        event_id: i64,
+        at_ms: i64,
+        record: &Value,
+        out: &mut Vec<Event>,
+    ) {
         let kind = record["type"].as_str().unwrap_or_default();
         let Some(id) = record["id"].as_i64() else {
             return;
@@ -218,6 +224,7 @@ impl Monitor {
                         evidence: json!({"event_id": event_id, "record": "mission.resumed"}),
                     });
                 }
+                self.reset_task_stall_clocks(id, at_ms);
             }
             _ => {}
         }
@@ -351,7 +358,8 @@ impl Monitor {
     /// The owner's pause or its resume (objective 099). A pause clears the
     /// mission's open `mission_idle` alert, naming its record, and none
     /// fires while it lasts; the resume (`mission.unpaused`) starts a
-    /// mission with no task in work idle again from its own record.
+    /// mission with no task in work idle again from its own record, and
+    /// restarts its waiting tasks' stall watches ([`Self::reset_task_stall_clocks`]).
     pub(super) fn pause_record(
         &mut self,
         event_id: i64,
@@ -370,9 +378,32 @@ impl Monitor {
             self.clear_idle(id, event_id, "mission.paused", out);
             return;
         }
+        let was_paused = mission.paused;
         mission.paused = false;
         if mission.idle.is_some() {
             mission.idle = Some((at_ms, event_id));
+        }
+        if was_paused {
+            self.reset_task_stall_clocks(id, at_ms);
+        }
+    }
+
+    /// Restart the two factory stall watches of a mission's waiting tasks
+    /// at the record that ends its halt or pause (`at_ms`): a task that
+    /// waited in `reported` or `revise` across the hold kept its pre-hold
+    /// state-entry time, which is not the wait the resume starts. Each gets
+    /// a fresh window from the resume's own time; an earlier open episode
+    /// then clears as a new one in the same state would.
+    fn reset_task_stall_clocks(&mut self, mission: i64, at_ms: i64) {
+        for task in self.tasks.values_mut() {
+            if task.mission != mission {
+                continue;
+            }
+            match task.state.as_deref() {
+                Some("reported") => task.reported_since_ms = Some(at_ms),
+                Some("revise") => task.revise_since_ms = Some(at_ms),
+                _ => {}
+            }
         }
     }
 

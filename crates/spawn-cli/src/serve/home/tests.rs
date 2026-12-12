@@ -490,6 +490,7 @@ fn the_action_queue_says_each_thing_once_and_counts_the_acts() {
         alerts: Some(&alerts),
         approvals: Some(&approvals),
         now: NOW,
+        active_gate_tasks: &json!([]),
     });
     let keys: Vec<&str> = summary.items.iter().map(|item| item.key.as_str()).collect();
     assert_eq!(
@@ -569,6 +570,7 @@ fn a_question_from_an_unwatched_supervisor_is_not_asked() {
         alerts: None,
         approvals: None,
         now: NOW,
+        active_gate_tasks: &json!([]),
     });
     assert!(summary.items.is_empty(), "{:?}", summary.items);
 }
@@ -1361,6 +1363,7 @@ fn mission_stall_escalation_for_an_existing_halted_row_is_folded_out() {
         alerts: None,
         approvals: None,
         now: NOW,
+        active_gate_tasks: &json!([]),
     });
     let keys: Vec<&str> = summary.items.iter().map(|item| item.key.as_str()).collect();
     assert!(
@@ -1430,6 +1433,7 @@ fn task_stall_escalation_for_terminal_task_with_gone_worker_is_folded_out() {
         alerts: None,
         approvals: None,
         now: NOW,
+        active_gate_tasks: &json!([]),
     });
     let keys: Vec<&str> = summary.items.iter().map(|item| item.key.as_str()).collect();
     assert!(
@@ -1478,6 +1482,7 @@ fn task_scoped_alert_resolves_worker_from_board_but_keeps_its_command_capability
         alerts: Some(&alerts),
         approvals: None,
         now: NOW,
+        active_gate_tasks: &json!([]),
     });
     assert_eq!(summary.items.len(), 1, "{:?}", summary.items);
     let item = &summary.items[0];
@@ -1524,6 +1529,7 @@ fn task_scoped_alert_without_evidence_task_parses_the_subject() {
         alerts: Some(&alerts),
         approvals: None,
         now: NOW,
+        active_gate_tasks: &json!([]),
     });
     assert_eq!(summary.items.len(), 1);
     assert_eq!(
@@ -1565,6 +1571,7 @@ fn task_scoped_alert_omits_ghost_agent_links_when_session_is_absent_or_ended() {
         alerts: Some(&alerts),
         approvals: None,
         now: NOW,
+        active_gate_tasks: &json!([]),
     });
     assert_eq!(summary.items.len(), 2);
     for item in &summary.items {
@@ -1622,6 +1629,7 @@ fn remote_and_terminal_task_alerts_filter_moot_and_commandless_items() {
         alerts: Some(&alerts),
         approvals: None,
         now: NOW,
+        active_gate_tasks: &json!([]),
     });
     let keys: Vec<&str> = summary.items.iter().map(|i| i.key.as_str()).collect();
     assert_eq!(keys, ["alert:remote_agent_unreported:j56"]);
@@ -1796,6 +1804,7 @@ fn stale_mission_halted_and_source_main_red_alerts_are_moot_on_home() {
         alerts: Some(&alerts),
         approvals: None,
         now: NOW,
+        active_gate_tasks: &json!([]),
     });
     let keys: Vec<&str> = summary.items.iter().map(|i| i.key.as_str()).collect();
     assert_eq!(
@@ -1936,6 +1945,7 @@ fn action_keys(rows: &[Value], alerts: &Value, attention: Option<&Value>) -> Vec
         alerts: Some(alerts),
         approvals: None,
         now: NOW,
+        active_gate_tasks: &json!([]),
     })
     .items
     .into_iter()
@@ -2246,6 +2256,7 @@ fn a_waiting_or_behind_missions_task_stalls_are_its_own_items() {
         alerts: Some(&alerts),
         approvals: None,
         now: NOW,
+        active_gate_tasks: &json!([]),
     });
     let keys: Vec<&str> = summary.items.iter().map(|item| item.key.as_str()).collect();
     for task in [22, 23, 24] {
@@ -2263,4 +2274,46 @@ fn a_waiting_or_behind_missions_task_stalls_are_its_own_items() {
         "the cause is still shown: {keys:?}"
     );
     assert!(keys.iter().any(|key| key == &"halted:4"), "{keys:?}");
+}
+
+/// A task whose remote `gate` job is leased right now waits on a running
+/// gate, not on one that never answered: its `task_gate_wait_stalled`
+/// stays off the queue, while a task with no lease and another kind about
+/// a leased-gated task both still show.
+#[test]
+fn a_leased_gate_suppresses_only_that_tasks_gate_wait_alert() {
+    let stall = |kind: &str, task: i64, at: i64| {
+        json!({"key": format!("{kind}:{task}:{at}"), "kind": kind,
+               "subject": format!("task #{task}"), "state": "open",
+               "text": "a stall", "fired_at_ms": at,
+               "evidence": {"task": task,
+                            "command": format!("spawn task restart --id {task}")}})
+    };
+    let alerts = json!([
+        stall("task_gate_wait_stalled", 31, NOW - 60_000),
+        stall("task_gate_wait_stalled", 32, NOW - 50_000),
+        stall("task_revise_stalled", 33, NOW - 40_000),
+    ]);
+    let summary = super::actions::action_required(&super::actions::Sources {
+        rows: &[],
+        attention: None,
+        board: None,
+        alerts: Some(&alerts),
+        approvals: None,
+        active_gate_tasks: &json!([31]),
+        now: NOW,
+    });
+    let keys: Vec<&str> = summary.items.iter().map(|item| item.key.as_str()).collect();
+    assert!(
+        !keys.iter().any(|key| key.contains("31:")),
+        "the leased gate's task is not stalled: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|key| key.contains("32:")),
+        "a task with no leased gate still shows: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|key| key.contains("33:")),
+        "another kind about a leased-gated task is untouched: {keys:?}"
+    );
 }

@@ -468,3 +468,145 @@ fn a_gate_configured_mission_fires_the_gate_wait_stall() {
     );
     assert!(!text.contains("silent retry loop"), "{text}");
 }
+
+/// A halted mission intentionally stops the factory: both watches are
+/// suppressed, the episodes open at the halt clear, and a far-future pass
+/// fires nothing and plans no wake.
+#[test]
+fn a_halted_mission_suppresses_its_stall_alerts_and_clears_open_ones() {
+    let mut monitor = Monitor::with(stall_settings(1, 1));
+    seed_gated_mission(&mut monitor);
+    let revise_since = revise_task(&mut monitor, 17, T0);
+    let reported_since = reported_task(&mut monitor, 18, T0);
+    let revise_key = format!("task_revise_stalled:17:{revise_since}");
+    let gate_key = format!("task_gate_wait_stalled:18:{reported_since}");
+
+    let mut due = Vec::new();
+    monitor.bounds(T0 + 3_000, &mut due);
+    let recorded = decided(&monitor, due);
+    let fired = fires(&recorded);
+    assert_eq!(fired.len(), 2, "{recorded:?}");
+    assert!(fired.contains(&revise_key.as_str()), "{recorded:?}");
+    assert!(fired.contains(&gate_key.as_str()), "{recorded:?}");
+    commit(&mut monitor, &recorded);
+
+    feed(
+        &mut monitor,
+        901,
+        T0 + 5_000_000,
+        json!({"type": "mission.halted", "id": 4, "reason": "three rejections"}),
+    );
+    let mut pass = Vec::new();
+    monitor.bounds(T0 + 5_000_001, &mut pass);
+    let cleared = decided(&monitor, pass);
+    assert!(stall_clears(&cleared, &revise_key), "{cleared:?}");
+    assert!(stall_clears(&cleared, &gate_key), "{cleared:?}");
+    commit(&mut monitor, &cleared);
+
+    // While halted, far past both bounds, no watch fires or is planned.
+    let mut later = Vec::new();
+    monitor.bounds(i64::MAX / 2, &mut later);
+    assert!(fires(&later).is_empty(), "{later:?}");
+    monitor.plan(i64::MAX / 2);
+    assert_eq!(monitor.next_bound_ms, None);
+}
+
+/// `mission.resumed` restarts both watches of the tasks that waited across
+/// the halt: their pre-halt entry times are stale, so each gets a fresh
+/// window from the resume's own time and the old episodes never fire.
+#[test]
+fn a_resume_restarts_the_stall_windows_of_tasks_held_across_the_halt() {
+    let mut monitor = Monitor::with(stall_settings(3_600_000, 900_000));
+    seed_gated_mission(&mut monitor);
+    let revise_since = revise_task(&mut monitor, 19, T0);
+    let reported_since = reported_task(&mut monitor, 20, T0);
+
+    // The halt comes long before either bound.
+    feed(
+        &mut monitor,
+        902,
+        T0 + 10_000,
+        json!({"type": "mission.halted", "id": 4, "reason": "released"}),
+    );
+    monitor.plan(T0 + 10_001);
+    assert_eq!(
+        monitor.next_bound_ms, None,
+        "a halted mission plans no stall wake"
+    );
+    let mut during = Vec::new();
+    monitor.bounds(T0 + 100_000_000, &mut during);
+    assert!(fires(&during).is_empty(), "{during:?}");
+
+    // The resume is hours later: every watch starts again at it.
+    let resume_at = T0 + 20_000_000;
+    let gate_key = format!("task_gate_wait_stalled:20:{resume_at}");
+    let revise_key = format!("task_revise_stalled:19:{resume_at}");
+    feed(
+        &mut monitor,
+        903,
+        resume_at,
+        json!({"type": "mission.resumed", "id": 4}),
+    );
+    monitor.plan(resume_at);
+    assert_eq!(monitor.next_bound_ms, Some(resume_at + 900_000));
+
+    let mut early = Vec::new();
+    monitor.bounds(resume_at + 899_999, &mut early);
+    assert!(
+        fires(&early).is_empty(),
+        "a fresh window, not the old one: {early:?}"
+    );
+    let mut due = Vec::new();
+    monitor.bounds(resume_at + 900_000, &mut due);
+    assert_eq!(fires(&due), [gate_key.as_str()]);
+    let recorded = decided(&monitor, due);
+    commit(&mut monitor, &recorded);
+
+    // The revise watch too: its own fresh window, keyed by the resume.
+    let mut revise_due = Vec::new();
+    monitor.bounds(resume_at + 3_600_000, &mut revise_due);
+    assert_eq!(fires(&revise_due), [revise_key.as_str()]);
+
+    // The pre-halt entry times would have fired long before the resume.
+    assert!(reported_since + 900_000 < resume_at);
+    assert!(revise_since + 3_600_000 < resume_at);
+}
+
+/// The owner's unpause restarts the watches the same way the halt's resume
+/// does: the waiting tasks get a fresh window from the unpause's record.
+#[test]
+fn an_unpause_restarts_the_stall_windows_of_tasks_held_across_the_pause() {
+    let mut monitor = Monitor::with(stall_settings(3_600_000, 900_000));
+    seed_gated_mission(&mut monitor);
+    revise_task(&mut monitor, 21, T0);
+    reported_task(&mut monitor, 22, T0);
+
+    feed(
+        &mut monitor,
+        904,
+        T0 + 10_000,
+        json!({"type": "mission.paused", "id": 4, "reason": "owner pause"}),
+    );
+    monitor.plan(T0 + 10_001);
+    assert_eq!(monitor.next_bound_ms, None);
+
+    let unpaused_at = T0 + 20_000_000;
+    feed(
+        &mut monitor,
+        905,
+        unpaused_at,
+        json!({"type": "mission.unpaused", "id": 4, "reason": "owner resume"}),
+    );
+    monitor.plan(unpaused_at);
+    assert_eq!(monitor.next_bound_ms, Some(unpaused_at + 900_000));
+
+    let mut early = Vec::new();
+    monitor.bounds(unpaused_at + 899_999, &mut early);
+    assert!(fires(&early).is_empty(), "{early:?}");
+    let mut due = Vec::new();
+    monitor.bounds(unpaused_at + 900_000, &mut due);
+    assert_eq!(
+        fires(&due),
+        [format!("task_gate_wait_stalled:22:{unpaused_at}")]
+    );
+}

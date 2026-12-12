@@ -456,12 +456,14 @@ impl Monitor {
         let threshold = watch.threshold;
         // Every suppression guard is decided before the subject/key work:
         // a zero threshold disables the watch; the task must still be in
-        // the watched state; a paused or closed mission intentionally stops
-        // the factory; and the gate-wait watch needs a mission that actually
-        // has a gate (a review-accept mission's `reported` waits on a human
-        // review). A missing mission row (synthetic pure folds) leaves the
-        // watch active, matching the store-backed fold where the row exists.
-        let mission_held = mission.is_some_and(|mission| mission.paused || mission.closed());
+        // the watched state; a paused, halted or closed mission intentionally
+        // stops the factory; and the gate-wait watch needs a mission that
+        // actually has a gate (a review-accept mission's `reported` waits on
+        // a human review). A missing mission row (synthetic pure folds)
+        // leaves the watch active, matching the store-backed fold where the
+        // row exists.
+        let mission_held = mission
+            .is_some_and(|mission| mission.paused || mission.halted.is_some() || mission.closed());
         let gate_missing = watch.requires_gate && mission.is_some_and(|mission| !mission.has_gate);
         let inactive =
             threshold <= 0 || task.state.as_deref() != Some(state) || mission_held || gate_missing;
