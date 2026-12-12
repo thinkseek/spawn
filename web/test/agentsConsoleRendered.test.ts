@@ -2934,3 +2934,32 @@ test("the snapshot screen stays on its bottom rows (the agent's prompt) unless t
   assert.ok(!panelSource.includes("scroll-smooth"), "a smooth scroll would unpin itself mid-animation");
   await view.unmount();
 });
+
+test("a reload restores the terminal draft and retry key without sending it", async () => {
+  const store = new Map<string, string>();
+  Object.defineProperty(window, "sessionStorage", { configurable: true, value: {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => store.set(key, value),
+  } });
+  try {
+    const host = terminalHost(["t1", "t2"]);
+    const first = await mountConsole(host, "t1");
+    await first.type(first.field(DRAFT_LABEL), "pending");
+    const key = heldKey(first);
+    await first.unmount();
+    const other = await mountConsole(host, "t2");
+    assert.equal(other.field(DRAFT_LABEL).value, "");
+    await other.unmount();
+    const restored = await mountConsole(host, "t1");
+    assert.equal(restored.field(DRAFT_LABEL).value, "pending");
+    assert.equal(heldKey(restored), key);
+    assert.deepEqual(dispatchKeys(host), []);
+    await restored.click(restored.button(SEND_BUTTON));
+    await restored.unmount();
+    const sent = await mountConsole(host, "t1");
+    assert.equal(sent.field(DRAFT_LABEL).value, "");
+    await sent.unmount();
+  } finally {
+    Reflect.deleteProperty(window, "sessionStorage");
+  }
+});
