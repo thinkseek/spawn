@@ -610,3 +610,110 @@ fn an_unpause_restarts_the_stall_windows_of_tasks_held_across_the_pause() {
         [format!("task_gate_wait_stalled:22:{unpaused_at}")]
     );
 }
+
+/// A hold record from before a task reached its state must not rewind its
+/// stall clock. At start the mirror has already timed every waiting task
+/// (`seed_task_stall_since`) and the history replay then feeds the halt and
+/// resume (or pause and unpause) of the past week, often days before those
+/// tasks existed: writing that older time fired a false stall for an entry
+/// time the task never had (the live #90/#91 regression after v0.1.1507).
+/// The reset is strictly monotonic: an older record leaves the clock, a
+/// newer one still advances it.
+#[test]
+fn an_older_resume_or_unpause_never_rewinds_a_newer_tasks_stall_clock() {
+    let mut monitor = Monitor::with(stall_settings(3_600_000, 900_000));
+    seed_gated_mission(&mut monitor);
+    let revise_since = revise_task(&mut monitor, 23, T0);
+    let reported_since = reported_task(&mut monitor, 24, T0);
+
+    // The two kinds of hold, each closed long before either task reached
+    // its state: exactly what the start's history replay feeds, in order.
+    let oldest_resume = T0 - 100_000_000;
+    let oldest_unpause = T0 - 70_000_000;
+    for (event_id, at_ms, record) in [
+        (
+            906,
+            T0 - 200_000_000,
+            json!({"type": "mission.halted", "id": 4, "reason": "released"}),
+        ),
+        (
+            907,
+            oldest_resume,
+            json!({"type": "mission.resumed", "id": 4}),
+        ),
+        (
+            908,
+            T0 - 80_000_000,
+            json!({"type": "mission.paused", "id": 4, "reason": "owner pause"}),
+        ),
+        (
+            909,
+            oldest_unpause,
+            json!({"type": "mission.unpaused", "id": 4, "reason": "owner resume"}),
+        ),
+    ] {
+        feed(&mut monitor, event_id, at_ms, record);
+    }
+    assert!(oldest_resume < reported_since && oldest_unpause < reported_since);
+
+    // Neither clock moved: the tasks did not wait across either hold.
+    assert_eq!(
+        monitor.tasks[&24].reported_since_ms,
+        Some(reported_since),
+        "an older resume/unpause must not rewind the reported entry time"
+    );
+    assert_eq!(
+        monitor.tasks[&23].revise_since_ms,
+        Some(revise_since),
+        "an older resume/unpause must not rewind the revise entry time"
+    );
+
+    // The watches keep their own bounds: past the older records' windows
+    // neither fires, and the planner still waits for the true bound.
+    let mut early = Vec::new();
+    monitor.bounds(oldest_unpause + 3_600_000, &mut early);
+    assert!(
+        fires(&early).is_empty(),
+        "a replayed older hold fires nothing: {early:?}"
+    );
+    monitor.plan(oldest_unpause + 3_600_000);
+    assert_eq!(
+        monitor.next_bound_ms,
+        Some(reported_since + 900_000),
+        "the planned wake is the task's own reported bound"
+    );
+    let mut due = Vec::new();
+    monitor.bounds(reported_since + 900_000, &mut due);
+    assert_eq!(
+        fires(&due),
+        [format!("task_gate_wait_stalled:24:{reported_since}")],
+        "the episode is keyed by the task's own entry time"
+    );
+
+    // A hold that really did span the wait still advances both clocks.
+    feed(
+        &mut monitor,
+        910,
+        T0 + 1_000_000,
+        json!({"type": "mission.halted", "id": 4, "reason": "released"}),
+    );
+    let resumed_at = T0 + 1_100_000;
+    feed(
+        &mut monitor,
+        911,
+        resumed_at,
+        json!({"type": "mission.resumed", "id": 4}),
+    );
+    assert_eq!(
+        monitor.tasks[&24].reported_since_ms,
+        Some(resumed_at),
+        "a resume after the entry time still restarts the reported watch"
+    );
+    assert_eq!(
+        monitor.tasks[&23].revise_since_ms,
+        Some(resumed_at),
+        "a resume after the entry time still restarts the revise watch"
+    );
+    monitor.plan(resumed_at);
+    assert_eq!(monitor.next_bound_ms, Some(resumed_at + 900_000));
+}
