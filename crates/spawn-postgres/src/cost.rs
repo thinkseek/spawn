@@ -289,6 +289,15 @@ impl PostgresStore {
         Ok(i64::from(count))
     }
 
+    /// Backfill rows the fleet's newer model names left unpriced
+    /// (`spawn_cost_backfill_unpriced`, owner only): only rows with neither
+    /// `usd` nor `rates` that now resolve in `prices`, across both cost
+    /// records. How many rows it backfilled.
+    pub fn cost_backfill_unpriced(&self, prices: &Value) -> Result<i64, StoreError> {
+        self.query_one("select spawn_cost_backfill_unpriced($1)", &[prices])
+            .map(|row| row.get::<_, i64>(0))
+    }
+
     /// The cost of the messages timed in `[since_ms, until_ms)` (`WINDOW`):
     /// `{total, landed, usd_per_landing, models, missions, tasks, agents,
     /// executions, counted_since_ms}`.

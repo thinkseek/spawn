@@ -3356,6 +3356,28 @@ returns numeric language sql immutable as $$
          + p_cache_read * (p_rates ->> 'cache_read')::numeric) / 1000000 end
 $$;
 
+-- The price of one model name under `p_prices` (`{<model>: rates}`), with
+-- the same fallback order the CLI's [`Prices::usd`] uses: the exact name,
+-- then the name without a trailing effort tier (`-low|medium|high|xhigh|max`),
+-- then without a 6-8 digit date stamp (`-261017`, `-20261128`), then both.
+-- The first key that is present wins; an unknown model (or no prices) is
+-- null, never a zero rate.
+create or replace function spawn_cost_price_lookup(p_prices jsonb, p_model text)
+returns jsonb language sql immutable as $$
+    with keys(ord, k) as (
+        values (1, p_model),
+               (2, regexp_replace(p_model, '-(low|medium|high|xhigh|max)$', '')),
+               (3, regexp_replace(p_model, '-[0-9]{6,8}$', '')),
+               (4, regexp_replace(
+                        regexp_replace(p_model, '-(low|medium|high|xhigh|max)$', ''),
+                        '-[0-9]{6,8}$', ''))
+    )
+    select (select p_prices -> k from keys
+             where nullif(k, '') is not null and p_prices -> k is not null
+             order by ord limit 1)
+      where p_prices is not null and nullif(p_model, '') is not null
+$$;
+
 -- The loop's cost step (owner only): fold the `model.usage` events not yet
 -- folded into `spawn_cost_messages`, pricing each new message by `p_prices`
 -- (`{<model>: {input, output, cache_write, cache_read}}`). It reads the
@@ -3504,7 +3526,7 @@ begin
                  + c.cache_write_tokens::numeric + c.cache_read_tokens::numeric
             or m.at_ms < c.at_ms
     ), placed as (
-        select m.*, t.task_id, k.mission_id, p_prices -> m.model as rates
+        select m.*, t.task_id, k.mission_id, spawn_cost_price_lookup(p_prices, m.model) as rates
           from changed m
          cross join lateral (
                select coalesce(
@@ -3706,7 +3728,7 @@ begin
                          order by s.recorded_at_ms, s.id limit 1)) u
                 order by u.rank limit 1) e
     ), tasked as (
-        select p.*, t.task_id, k.mission_id, p_prices -> p.model as rates
+        select p.*, t.task_id, k.mission_id, spawn_cost_price_lookup(p_prices, p.model) as rates
           from placed p
          cross join lateral (
                select coalesce(
@@ -3882,9 +3904,9 @@ begin
              cache_write_tokens, cache_read_tokens, usd, rates, recorded_at_ms)
         select g.message_id, g.project, g.session_id, g.model, g.at_ms,
                g.input, g.output, g.cache_write, g.cache_read,
-               spawn_cost_usd(p_prices -> g.model, g.input, g.output, g.cache_write,
-                              g.cache_read),
-               p_prices -> g.model, spawn_now_ms()
+               spawn_cost_usd(spawn_cost_price_lookup(p_prices, g.model), g.input, g.output,
+                              g.cache_write, g.cache_read),
+               spawn_cost_price_lookup(p_prices, g.model), spawn_now_ms()
           from given g
          where g.message_id not in (select message_id from engine)
            and g.message_id not in (select message_id from held)
@@ -3901,10 +3923,12 @@ begin
                cache_read_tokens = case when g.total > h.total then g.cache_read
                                         else m.cache_read_tokens end,
                usd = case when g.total > h.total
-                          then spawn_cost_usd(p_prices -> m.model, g.input, g.output,
+                          then spawn_cost_usd(spawn_cost_price_lookup(p_prices, m.model),
+                                              g.input, g.output,
                                               g.cache_write, g.cache_read)
                           else m.usd end,
-               rates = case when g.total > h.total then p_prices -> m.model else m.rates end,
+               rates = case when g.total > h.total
+                            then spawn_cost_price_lookup(p_prices, m.model) else m.rates end,
                at_ms = least(m.at_ms, g.at_ms),
                recorded_at_ms = spawn_now_ms()
           from given g join held h on h.message_id = g.message_id
@@ -3932,6 +3956,61 @@ begin
       into v_counted, v_changed, v_engine, v_invalid;
     return jsonb_build_object('counted', v_counted, 'changed', v_changed, 'engine', v_engine,
                               'invalid', v_invalid);
+end $$;
+
+-- One-time backfill of rows the fleet's newer model names left unpriced
+-- (owner only; the loop calls it once at start). It writes ONLY rows whose
+-- `usd` and `rates` are both null and whose model now resolves in `p_prices`
+-- through [`spawn_cost_price_lookup`]: a row already priced (even a $0.00
+-- internal quota price) is never rewritten, and an unknown model stays
+-- null. Returns how many rows the two cost records backfilled together.
+create or replace function spawn_cost_backfill_unpriced(p_prices jsonb)
+returns bigint language plpgsql security definer as $$
+declare
+    v_messages bigint;
+    v_sessions bigint;
+begin
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception '% may not backfill costs', session_user using errcode = '42501';
+    end if;
+    if jsonb_typeof(p_prices) is distinct from 'object' then
+        raise exception 'the prices are a JSON object, not %', p_prices;
+    end if;
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957341);
+    with picks as (
+        select c.ctid as ctid, spawn_cost_price_lookup(p_prices, c.model) as rates
+          from spawn_cost_messages c
+         where c.usd is null and c.rates is null
+    ), updated as (
+        update spawn_cost_messages c
+           set rates = p.rates,
+               usd = spawn_cost_usd(p.rates, c.input_tokens, c.output_tokens,
+                                    c.cache_write_tokens, c.cache_read_tokens)
+          from picks p
+         where c.ctid = p.ctid and p.rates is not null
+        returning 1
+    )
+    select count(*) into v_messages from updated;
+    with picks as (
+        select c.ctid as ctid, spawn_cost_price_lookup(p_prices, c.model) as rates
+          from spawn_cost_session_messages c
+         where c.usd is null and c.rates is null
+    ), updated as (
+        update spawn_cost_session_messages c
+           set rates = p.rates,
+               usd = spawn_cost_usd(p.rates, c.input_tokens, c.output_tokens,
+                                    c.cache_write_tokens, c.cache_read_tokens)
+          from picks p
+         where c.ctid = p.ctid and p.rates is not null
+        returning 1
+    )
+    select count(*) into v_sessions from updated;
+    if v_messages + v_sessions > 0 then
+        perform pg_notify('spawn_cost', (select c.relnamespace::regnamespace::text from pg_class c
+                                         where c.oid = 'spawn_cost_messages'::regclass));
+    end if;
+    return v_messages + v_sessions;
 end $$;
 
 -- Who may call the mission functions: the owner (humans' CLI, the
@@ -17370,6 +17449,8 @@ begin
         'spawn_deploy_record(jsonb)', 'spawn_verification_record(jsonb)',
         'spawn_objective_retire(jsonb)', 'spawn_cost_record(jsonb)',
         'spawn_cost_usd(jsonb, bigint, bigint, bigint, bigint)',
+        'spawn_cost_price_lookup(jsonb, text)',
+        'spawn_cost_backfill_unpriced(jsonb)',
         'spawn_cost_archive_record(jsonb, jsonb)',
         'spawn_cost_session_record(jsonb, jsonb, jsonb)',
         'spawn_objective_assign(bigint, integer, text, text, bigint, text, integer, text, jsonb)',

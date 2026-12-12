@@ -38,10 +38,14 @@ pub(crate) const SETTING: &str = "SPAWN_MODEL_PRICES";
 const RATES: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 
 /// The built-in prices, US dollars per million tokens (input, output, cache
-/// write, cache read), Anthropic's first-party list prices as of 2026-11
-/// (docs/fleet-architecture.md §3.5 names them). A model not here is
-/// unpriced until SPAWN_MODEL_PRICES prices it.
-const BUILT_IN: [(&str, [f64; 4]); 9] = [
+/// write, cache read): Anthropic's first-party list prices as of 2026-11
+/// plus the fleet's active non-Anthropic models (docs/fleet-architecture.md
+/// §3.5 names them). A model not here is unpriced until SPAWN_MODEL_PRICES
+/// prices it; a suffixed fleet name (an effort tier or a 6-8 digit date
+/// stamp) falls back to its base key, as `spawn_cost_price_lookup` does.
+/// `model_api/seed-serving-dev-test` is the internal Seed quota at $0, so it
+/// is priced `$0.00` rather than left unpriced.
+const BUILT_IN: [(&str, [f64; 4]); 20] = [
     ("claude-fable-5-2", [8.0, 40.0, 10.0, 0.2]),
     ("claude-opus-5-5", [4.0, 20.0, 5.0, 0.2]),
     ("claude-sonnet-5-5", [2.0, 10.0, 2.5, 0.1]),
@@ -51,6 +55,17 @@ const BUILT_IN: [(&str, [f64; 4]); 9] = [
     ("claude-sonnet-4-6", [3.0, 15.0, 3.75, 0.3]),
     ("claude-sonnet-4-5", [3.0, 15.0, 3.75, 0.3]),
     ("claude-haiku-4-5", [1.0, 5.0, 1.25, 0.1]),
+    ("claude-opus-5", [4.0, 20.0, 5.0, 0.2]),
+    ("deepseek-v4-1-flash", [0.27, 1.10, 0.27, 0.07]),
+    ("gemini-4-neon", [1.25, 10.0, 1.25, 0.3125]),
+    ("gemini-pro-orchestrator-neon", [1.25, 10.0, 1.25, 0.3125]),
+    ("gemini-4-hydrogen", [0.30, 2.50, 0.30, 0.075]),
+    ("grok-4.7-build", [3.0, 15.0, 3.0, 0.75]),
+    ("gpt-6.3-astra", [2.5, 15.0, 2.5, 0.625]),
+    ("gpt-6.2-astra", [2.5, 15.0, 2.5, 0.625]),
+    ("gpt-6.2-sol", [1.25, 10.0, 1.25, 0.3125]),
+    ("ark/kimi-k3.1-pro", [0.60, 2.50, 0.60, 0.15]),
+    ("model_api/seed-serving-dev-test", [0.0, 0.0, 0.0, 0.0]),
 ];
 
 /// The prices the cost step records messages at: the JSON object the store
@@ -132,10 +147,26 @@ impl Prices {
     }
 
     /// One message's cost at these prices, or `None` for a model they do
-    /// not price (what `spawn_cost_usd` computes in the store).
+    /// not price. A test oracle for `spawn_cost_usd` plus
+    /// `spawn_cost_price_lookup`: the key order is exact, effort stripped,
+    /// 6-8 digit date stripped, then both.
     #[cfg(test)]
     fn usd(&self, model: &str, counts: [u64; 4]) -> Option<f64> {
-        let rates = self.0.get(model)?;
+        fn date_base(name: &str) -> Option<&str> {
+            let dash = name.rfind('-')?;
+            let stamp = &name[dash + 1..];
+            ((6..=8).contains(&stamp.len()) && stamp.bytes().all(|byte| byte.is_ascii_digit()))
+                .then_some(&name[..dash])
+        }
+        let no_effort = ["-low", "-medium", "-high", "-xhigh", "-max"]
+            .into_iter()
+            .find_map(|suffix| model.strip_suffix(suffix))
+            .unwrap_or(model);
+        let no_date = date_base(model).unwrap_or(model);
+        let base = date_base(no_effort).unwrap_or(no_effort);
+        let rates = [model, no_effort, no_date, base]
+            .into_iter()
+            .find_map(|key| self.0.get(key))?;
         Some(
             RATES
                 .iter()
@@ -158,6 +189,24 @@ pub(crate) fn record(store: &PostgresStore, prices: &Prices) -> Result<Option<St
         .cost_record(prices.as_value())
         .map_err(|error| format!("cost: {error}"))?;
     Ok((count > 0).then(|| format!("cost: recorded {count} model call{}", plural(count))))
+}
+
+/// The one-time startup backfill of rows the fleet's newer names left
+/// unpriced (`spawn_cost_backfill_unpriced`): never rewrites a priced row.
+/// A line for the loop's log when it backfilled any row.
+pub(crate) fn backfill_unpriced(
+    store: &PostgresStore,
+    prices: &Prices,
+) -> Result<Option<String>, String> {
+    let count = store
+        .cost_backfill_unpriced(prices.as_value())
+        .map_err(|error| format!("cost backfill: {error}"))?;
+    Ok((count > 0).then(|| {
+        format!(
+            "cost: backfilled {count} unpriced model call{}",
+            plural(count)
+        )
+    }))
 }
 
 fn plural(count: i64) -> &'static str {
@@ -320,6 +369,67 @@ mod tests {
             built_in
                 .usd("claude-opus-5-5", [1_000_000, 0, 0, 0])
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn suffix_normalization_falls_back_to_the_base_price_and_exact_wins() {
+        let built_in = Prices::built_in();
+        // An effort tier and a 6-8 digit date stamp both resolve to the base.
+        assert!(
+            (built_in
+                .usd("gemini-4-neon-high", [1_000_000, 0, 0, 0])
+                .unwrap()
+                - 1.25)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (built_in
+                .usd("deepseek-v4-1-flash-261017", [1_000_000, 0, 0, 0])
+                .unwrap()
+                - 0.27)
+                .abs()
+                < 1e-12
+        );
+        // The internal Seed quota is an explicit $0: priced as 0.0, not unpriced.
+        assert_eq!(
+            built_in.usd(
+                "model_api/seed-serving-dev-test-20261128",
+                [1_000_000, 5, 0, 0]
+            ),
+            Some(0.0)
+        );
+        // An unknown model stays None even when a suffix would be stripped.
+        assert_eq!(built_in.usd("fleet-model-unknown", [1, 0, 0, 0]), None);
+        assert_eq!(
+            built_in.usd("fleet-model-unknown-261017", [1, 0, 0, 0]),
+            None
+        );
+
+        // An exact suffixed key overrides the stripped base key.
+        let override_prices = Prices::parse(
+            r#"{
+                "gemini-4-neon": {"input": 1.25, "output": 10, "cache_write": 1.25, "cache_read": 0.3125},
+                "gemini-4-neon-high": {"input": 9, "output": 90, "cache_write": 9, "cache_read": 0.9}
+            }"#,
+        )
+        .expect("valid");
+        assert!(
+            (override_prices
+                .usd("gemini-4-neon-high", [1_000_000, 0, 0, 0])
+                .unwrap()
+                - 9.0)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (override_prices
+                .usd("gemini-4-neon", [1_000_000, 0, 0, 0])
+                .unwrap()
+                - 1.25)
+                .abs()
+                < 1e-12
         );
     }
 

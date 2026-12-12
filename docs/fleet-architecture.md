@@ -2294,9 +2294,25 @@ it per execution and prices it (objective 041;
   per million): `claude-fable-5-2` 8, 40, 10, 0.20; `claude-opus-5-5` 4,
   20, 5, 0.20; `claude-sonnet-5-5` 2, 10, 2.50, 0.10; `claude-opus-4-8`,
   `-4-7`, `-4-6` 5, 25, 6.25, 0.50; `claude-sonnet-4-6`, `-4-5` 3, 15,
-  3.75, 0.30; `claude-haiku-4-5` 1, 5, 1.25, 0.10. Set, the setting replaces
-  the table whole. A value that is not such an object stops `spawn loop`
-  and `spawn serve` at start, naming the setting.
+  3.75, 0.30; `claude-haiku-4-5` 1, 5, 1.25, 0.10. It also prices the
+  active non-Anthropic fleet models — `claude-opus-5` 4, 20, 5, 0.20;
+  `deepseek-v4-1-flash` 0.27, 1.10, 0.27, 0.07; `gemini-4-neon` and
+  `gemini-pro-orchestrator-neon` 1.25, 10, 1.25, 0.3125;
+  `gemini-4-hydrogen` 0.30, 2.50, 0.30, 0.075; `grok-4.7-build` 3, 15, 3,
+  0.75; `gpt-6.3-astra` and `gpt-6.2-astra` 2.5, 15, 2.5, 0.625;
+  `gpt-6.2-sol` 1.25, 10, 1.25, 0.3125; `ark/kimi-k3.1-pro` 0.60, 2.50,
+  0.60, 0.15 — and prices `model_api/seed-serving-dev-test` at $0 (the
+  internal Seed quota), so it is `$0.00` rather than unpriced. A model
+  name with a trailing effort tier (`-low|-medium|-high|-xhigh|-max`) or a
+  6-8 digit date stamp (`-261017`, `-20261128`) resolves to its base key in
+  this order: exact name, effort stripped, date stripped, both stripped
+  (`spawn_cost_price_lookup`, mirrored by the CLI); a name no key matches
+  stays unpriced. At each `spawn loop` start the owner-only
+  `spawn_cost_backfill_unpriced` fills rows whose `usd` and `rates` are
+  both null and that now resolve, in both cost records; it never rewrites a
+  row that already has a price or rates, so earlier costs are untouched.
+  Set, the setting replaces the table whole. A value that is not such an
+  object stops `spawn loop` and `spawn serve` at start, naming the setting.
 - **Served and shown.** `GET /api/cost?window=24h|7d` (24h when absent; any
   other window 400) answers the messages timed in [now minus the window,
   now) on the database's clock: `{window, since_ms, until_ms, total, models,
