@@ -789,7 +789,7 @@ const GATEWAY_FUNCTIONS: [&str; 8] = [
 ];
 
 /// The relations a database's supervisor login selects by a grant of its own.
-const SUPERVISOR_SELECTS: [&str; 25] = [
+const SUPERVISOR_SELECTS: [&str; 28] = [
     "coord_chain_bundles",
     "coord_contracts",
     "coord_decisions",
@@ -808,12 +808,15 @@ const SUPERVISOR_SELECTS: [&str; 25] = [
     "spawn_commit_map",
     "spawn_decisions",
     "spawn_escalations",
+    "spawn_events",
     "spawn_follow_ups",
     "spawn_human_intents",
     "spawn_interventions",
+    "spawn_node_state",
     "spawn_outcomes",
     "spawn_ref_log",
     "spawn_refs",
+    "spawn_remote_jobs",
     "spawn_snapshots",
 ];
 
@@ -1471,6 +1474,53 @@ fn spawn_reader_reads_the_coordinator_view_chain_but_not_mutators() {
     drop(reader_store);
     drop(reader);
     drop(owner);
+    drop(store);
+    drop(schema);
+}
+
+/// The supervisor's login reads what `spawn verify list` and Home's remote
+/// agents decide on: the control log's records (with the tasks and missions
+/// their landings name) and the agent jobs leased to nodes (with the node's
+/// name). Before the grants this failed with `42501` for the supervisor,
+/// the harness whose terminal runs `spawn verify list`.
+#[test]
+fn the_supervisor_reads_the_verification_facts_and_the_remote_jobs() {
+    let (store, schema) = store("roles_supervisor_reads");
+    let mut supervisor = common::as_login(&schema, "spawn_supervisor");
+    supervisor
+        .query(
+            "select e.id, t.id, m.id
+               from spawn_events e
+               join mission_tasks t
+                 on t.id = (e.kind -> 'detail' -> 'record' ->> 'id')::bigint
+               join mission_missions m on m.id = t.mission_id
+              where e.session_id = 'session_control'
+                and e.event_name = 'control.recorded'
+                and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed'",
+            &[],
+        )
+        .expect("spawn verify list's read");
+    supervisor
+        .query(
+            "select j.job_id, n.name
+               from spawn_remote_jobs j
+               left join spawn_node_state n on n.node_id = j.node_id
+              where j.kind = 'agent' and j.state = 'leased'",
+            &[],
+        )
+        .expect("Home's remote agents' read");
+    // Still read-only: no write reaches either table.
+    assert_live_calls_insufficient_privilege(
+        &mut supervisor,
+        &[
+            "insert into spawn_events (agent_id, session_id, source, kind, session_seq, \
+             recorded_at_ms) values ('a', 's', 'x', '{}'::jsonb, 1, 0)",
+            "update spawn_remote_jobs set attempts = attempts where false",
+            "delete from spawn_node_state where false",
+        ],
+        "spawn_supervisor reads",
+    );
+    drop(supervisor);
     drop(store);
     drop(schema);
 }

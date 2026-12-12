@@ -28,7 +28,9 @@
 # itself (PostgreSQL 16: that needs ADMIN OPTION on them). It may run
 # pg_stat_file (the scenarios' sweep reads a database's age with it): for
 # a login that is not a superuser, only the size and times of the
-# cluster's own files.
+# cluster's own files. It holds pg_signal_backend so `spawn backup verify`'s
+# `DROP DATABASE ... WITH (FORCE)` can terminate a drill database's
+# leftover sessions; that role terminates backends and nothing else.
 #
 # Spawn's own spawn-postgres tests pass on it: 144 of 144 (2026-11-08, on a
 # fresh cluster from this script). They log in as the restricted logins
@@ -122,6 +124,11 @@ create database spawn_fleet_test owner spawn_fleet;
 -- superuser, pg_stat_file reads only files of the cluster's own
 -- directory, and only their size and times.
 grant execute on function pg_stat_file(text, boolean) to spawn_fleet;
+-- spawn backup verify drops a restored drill database with DROP DATABASE
+-- ... WITH (FORCE), which terminates the sessions still connected: that
+-- needs pg_signal_backend, the predefined role here granted to the login
+-- that owns the databases (still not a superuser).
+grant pg_signal_backend to spawn_fleet;
 EOF
 then
     stop

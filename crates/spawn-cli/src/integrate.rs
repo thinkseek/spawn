@@ -549,7 +549,9 @@ use verdicts::{
     red_as_host_fault, red_believed, rejected_fields, rejection, short_of_room,
 };
 
-/// Rejections, or aborts, in a row that halt a mission.
+/// Gate aborts in a row that halt a mission, or gate rejections of one
+/// objective in a row that yield it (`objectives::yields`). Rejections
+/// themselves halt nothing ([`halt_reason`]).
 pub(crate) const HALT_AFTER: u32 = 3;
 
 /// The wait before the first retry of a gate that had no room; it doubles
@@ -729,8 +731,42 @@ pub(crate) fn active_ms(
     Ok(total)
 }
 
-/// Guard against runaway candidates.
-const MAX_PATCH_BYTES: usize = 1 << 20;
+/// Guard against runaway candidates: `SPAWN_MAX_PATCH_BYTES`, 64 MiB by
+/// default ([`patch_bytes`]).
+const MAX_PATCH_BYTES: usize = 64 << 20;
+
+/// The least a patch bound may be: 1 MiB.
+const MIN_PATCH_BYTES: usize = 1 << 20;
+
+/// The most a patch bound may be: 256 MiB.
+const PATCH_BYTES_CEILING: usize = 256 << 20;
+
+/// [`MAX_PATCH_BYTES`] from the setting's text: a whole number of bytes,
+/// clamped to [`MIN_PATCH_BYTES`]`..=`[`PATCH_BYTES_CEILING`]; anything else
+/// is the default. A generated change may be large (a lockfile, a rebuilt
+/// table), so the bound is a setting, never the old 1 MiB constant that
+/// rejected real work.
+fn patch_bytes(text: Option<&str>) -> usize {
+    text.and_then(|text| text.trim().parse::<usize>().ok())
+        .map_or(MAX_PATCH_BYTES, |bytes| {
+            bytes.clamp(MIN_PATCH_BYTES, PATCH_BYTES_CEILING)
+        })
+}
+
+/// The patch bound now: [`patch_bytes`] of `SPAWN_MAX_PATCH_BYTES`.
+fn max_patch_bytes() -> usize {
+    patch_bytes(crate::config::env_value("SPAWN_MAX_PATCH_BYTES").as_deref())
+}
+
+/// A patch bound in words for a rejection: whole MiB when it is one, bytes
+/// otherwise.
+fn patch_bytes_words(bytes: usize) -> String {
+    if bytes.is_multiple_of(1 << 20) {
+        format!("{} MiB", bytes >> 20)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
 
 /// Characters of gate output quoted back to the worker.
 const NOTE_LOG_CHARS: usize = 4000;
@@ -1709,20 +1745,12 @@ fn metric_only(verdict: &gate::Verdict) -> bool {
 }
 
 /// The halt rule that fires before anything is judged, if one does.
+///
+/// Rejections never halt a mission: a task's rejection is its own, and a
+/// mission without objectives to yield keeps retrying its task rather than
+/// freezing every worker it runs. Only repeated gate aborts (the runner
+/// crashing, not the work failing) and the scenario floor halt.
 pub(crate) fn halt_reason(mission: &Mission, scenarios: u32) -> Option<String> {
-    // Three rejections of one objective's tasks yield that objective
-    // (`objectives::yields`); only a run spanning objectives halts, or one
-    // in a mission without objectives to yield.
-    let rejection_count = match mission.rejection_run() {
-        Ok(RejectionRun::Idle) | Err(_) => 0,
-        Ok(RejectionRun::SingleObjective { .. }) if mission.objectives.is_some() => 0,
-        Ok(
-            RejectionRun::SingleObjective { count, .. } | RejectionRun::MixedOrUnscoped { count },
-        ) => count.get(),
-    };
-    if rejection_count >= HALT_AFTER {
-        return Some(format!("{rejection_count} gate rejections in a row"));
-    }
     if mission.gate_aborts >= HALT_AFTER {
         return Some(format!("{} gate aborts in a row", mission.gate_aborts));
     }
@@ -6358,6 +6386,7 @@ impl Judge {
         d6: &spawn_host::d6_workspace::D6Workspace<L>,
         base: &str,
         candidate: &str,
+        limit: usize,
     ) -> Result<usize, String> {
         let base_snap = Self::resolve_d6_snapshot(d6, base)?;
         let cand_snap = Self::resolve_d6_snapshot(d6, candidate)?;
@@ -6394,7 +6423,7 @@ impl Judge {
                 }
                 (None, None) => {}
             }
-            if total > MAX_PATCH_BYTES {
+            if total > limit {
                 return Ok(total);
             }
         }
@@ -6406,13 +6435,14 @@ impl Judge {
         mirror_path: &str,
         base: &str,
         candidate: &str,
+        limit: usize,
     ) -> Result<usize, String> {
         match (
             Self::lookup_d6_snapshot(repo.d6_workspace(), base)?,
             Self::lookup_d6_snapshot(repo.d6_workspace(), candidate)?,
         ) {
             (D6SnapshotLookup::Found(_), _) | (_, D6SnapshotLookup::Found(_)) => {
-                return Self::d6_patch_len(repo.d6_workspace(), base, candidate);
+                return Self::d6_patch_len(repo.d6_workspace(), base, candidate, limit);
             }
             (D6SnapshotLookup::NotInD6, D6SnapshotLookup::NotInD6) => {}
         }
@@ -7406,13 +7436,22 @@ impl Judge {
             // solved there, not a failed task; a scenario that fails there is a
             // rejection like any other). Mission 4's task 182 was rejected three
             // times for "the work changes nothing on main" when the owner batch
-            // had already landed the behaviour, and the third halted the mission.
+            // had already landed the behaviour (three rejections then halted
+            // the mission; they no longer halt anything).
             if tree_of(&candidate)? == tree_of(main)? && task.objective.is_none() {
                 return rejected("the work changes nothing on main", "");
             }
-            let patch_len = Self::store_patch_len(&repo, &mirror_path, main, &candidate)?;
-            if patch_len > MAX_PATCH_BYTES {
-                return rejected("the patch is larger than 1 MiB", "");
+            let patch_limit = max_patch_bytes();
+            let patch_len =
+                Self::store_patch_len(&repo, &mirror_path, main, &candidate, patch_limit)?;
+            if patch_len > patch_limit {
+                return rejected(
+                    &format!(
+                        "the patch is larger than {}",
+                        patch_bytes_words(patch_limit)
+                    ),
+                    "",
+                );
             }
             // The host's room, measured now, before any gate starts: a gate
             // must never be how the integrator learns the host had none. A gate
@@ -10844,7 +10883,7 @@ mod adt_tests {
                 objective: 19,
             })
         );
-        assert_eq!(halt_reason(&scoped, 0), None);
+        assert_eq!(halt_reason(&scoped, 0), None, "rejections halt nothing");
 
         let mixed = parse_mission(&[
             ("gate_rejections", json!(3)),
@@ -10857,7 +10896,7 @@ mod adt_tests {
                 count: NonZeroU32::new(3).expect("nz"),
             })
         );
-        assert!(halt_reason(&mixed, 0).is_some());
+        assert_eq!(halt_reason(&mixed, 0), None, "a mixed run halts nothing");
 
         assert!(parse_mission(&[("scenario_names", json!(["a.sh"]))]).is_err());
         let floor = parse_mission(&[("scenario_floor", json!(2))]).expect("legacy floor");
@@ -10868,6 +10907,25 @@ mod adt_tests {
                 names: None,
             })
         );
+    }
+
+    /// `SPAWN_MAX_PATCH_BYTES`: a whole number of bytes clamped to
+    /// 1 MiB..=256 MiB, the 64 MiB default for anything else.
+    #[test]
+    fn the_patch_bound_is_a_clamped_setting() {
+        assert_eq!(patch_bytes(None), MAX_PATCH_BYTES);
+        assert_eq!(MAX_PATCH_BYTES, 64 << 20);
+        assert_eq!(patch_bytes(Some(" 8388608 ")), 8 << 20);
+        assert_eq!(patch_bytes(Some("1")), MIN_PATCH_BYTES, "clamped up");
+        assert_eq!(
+            patch_bytes(Some("9999999999")),
+            PATCH_BYTES_CEILING,
+            "clamped down"
+        );
+        assert_eq!(patch_bytes(Some("lots")), MAX_PATCH_BYTES);
+        assert_eq!(patch_bytes(Some("-1")), MAX_PATCH_BYTES);
+        assert_eq!(patch_bytes_words(64 << 20), "64 MiB");
+        assert_eq!(patch_bytes_words(1_500_000), "1500000 bytes");
     }
 
     #[test]

@@ -3440,5 +3440,60 @@ check "(v1) current=v5, previous=v4, v3 (top-3), and recent pre-upgrade-* kept; 
     [ ! -e "$1/releases/pre-upgrade-20261101T000000Z" ]
   ' _ "$rsi_v1"
 
+# -----------------------------------------------------------------------------
+# Scenario (w): A worker/unified upgrade syncs the missions' controller tree
+# to the missions' main, keeping the live generation's node_modules and gate
+# slot; a failing sync is a warning, never the upgrade's failure.
+# -----------------------------------------------------------------------------
+rsi_w="$scratch/rsi-w"
+seed_initial_v1 "$rsi_w" "worker-node"
+make_release "$rsi_w" "v2" "worker-node" "none"
+export MOCK_RSI_DIR="$rsi_w"
+rm -f "$MOCK_SYSCTL_STATE"/*
+: >"$MOCK_EVENTS_LOG"
+
+# The missions' bare source: main is `new`, and the controller tree sits on
+# its parent `old`, which the source holds too.
+git init -q --bare "$rsi_w/missions/spawn.git"
+ctrl_src="$scratch/controller-src"
+mkdir -p "$ctrl_src"
+git -C "$ctrl_src" init -q
+git -C "$ctrl_src" -c user.name=t -c user.email=t@t commit -q --allow-empty -m one
+old_commit=$(git -C "$ctrl_src" rev-parse HEAD)
+git -C "$ctrl_src" -c user.name=t -c user.email=t@t commit -q --allow-empty -m two
+new_commit=$(git -C "$ctrl_src" rev-parse HEAD)
+git -C "$ctrl_src" push -q "$rsi_w/missions/spawn.git" HEAD:main
+
+controller="$rsi_w/controllers/spawn"
+mkdir -p "$controller/deploy" "$controller/web/node_modules" "$controller/bin"
+printf '%s\n' "$old_commit" >"$controller/.controller"
+printf '#!/usr/bin/env bash\nprintf "controller:%%s\\n" "$*" >>"%s"\n' "$MOCK_EVENTS_LOG" \
+  >"$controller/deploy/controller.sh"
+chmod +x "$controller/deploy/controller.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$controller/bin/spawn-gate"
+chmod +x "$controller/bin/spawn-gate"
+
+rc=0
+bash "$upgrade_sh" --rsi-dir "$rsi_w" --role worker-node --version v2 \
+  --probe-retries 1 --probe-interval 0 --worker-settle-secs 1 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/w1.out" 2>&1 || rc=$?
+check "(w1) worker-node upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(w1) the controller tree is rebuilt on missions main with the live node_modules and gate slot" \
+  grep -qx "controller:update spawn $rsi_w/missions/spawn.git $new_commit $controller/web/node_modules $controller/bin/spawn-gate" "$MOCK_EVENTS_LOG"
+check "(w1) the sync is reported" grep -q "controller sync: controllers/spawn ${old_commit:0:12} -> ${new_commit:0:12}" "$scratch/w1.out"
+
+# A sync that fails is a warning: the upgrade stays successful.
+printf '%s\n' "$old_commit" >"$controller/.controller"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$controller/deploy/controller.sh"
+make_release "$rsi_w" "v3" "worker-node" "none"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+bash "$upgrade_sh" --rsi-dir "$rsi_w" --role worker-node --version v3 \
+  --probe-retries 1 --probe-interval 0 --worker-settle-secs 1 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/w2.out" 2>&1 || rc=$?
+check "(w2) a failed controller sync never fails the upgrade (got $rc)" [ "$rc" -eq 0 ]
+check "(w2) the failure is a warning naming the commit left behind" \
+  grep -q "controller sync: controller.sh update spawn failed; controllers/spawn stays on ${old_commit:0:12}" "$scratch/w2.out"
+
 echo "test-self-upgrade: $passed passed, $failures failed"
 [ "$failures" -eq 0 ]

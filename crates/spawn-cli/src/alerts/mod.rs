@@ -108,8 +108,9 @@
 //!   reader, ADR-013). The red-main path records each verdict as
 //!   `host_fault` with evidence `main_red` and increments no mission
 //!   counter: `HALT_AFTER = 3` in `integrate.rs` applies only to
-//!   consecutive `gate_rejections`/`gate_aborts` (the `mission_halted`
-//!   path), plain `gate_host_faults` "counts toward no halt"
+//!   consecutive `gate_aborts` (the `mission_halted` path; a run of
+//!   `gate_rejections` halts nothing), plain `gate_host_faults` "counts
+//!   toward no halt"
 //!   (`sql/schema.sql`) and only drives doubling backoff plus one
 //!   supervisor escalation at `HOST_FAULT_ESCALATE_AT = 2`, and a
 //!   self-disagreeing base alerts once at `BASE_DISAGREES_ALERT_AT = 3`;

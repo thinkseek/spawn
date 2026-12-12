@@ -1191,11 +1191,12 @@ fn an_owners_cancel_of_the_runs_objective_ends_the_run() {
 }
 
 /// On the store: rejections of 19, 21, 19 span two objectives, so the
-/// run names none and halts the mission as before; a yield of an
-/// objective that is not the run's leaves the run; an acceptance ends
-/// it; and a resume clears it.
+/// run names none and halts nothing (a rejection is its task's); further
+/// rejections continue it; a yield of an objective that is not the run's
+/// leaves it; an acceptance ends it; and a resume is refused, since
+/// nothing halted.
 #[test]
-fn rejections_across_objectives_still_halt() {
+fn rejections_across_objectives_halt_nothing() {
     let base = std::env::temp_dir().join(format!("spawn-db-halt-mixed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let db = Db::new("halt_mixed");
@@ -1214,31 +1215,38 @@ fn rejections_across_objectives_still_halt() {
     sent_back(&db, t19, "rejected", 1, 1);
     assert_eq!(rejection_run(&db, mission), (3, None), "none stays none");
     let row = snapshot(&db, mission);
-    assert!(
-        super::halt_reason(&row, 0).is_some_and(|r| r == "3 gate rejections in a row"),
-        "{:?}",
-        super::halt_reason(&row, 0)
+    assert_eq!(
+        super::halt_reason(&row, 0),
+        None,
+        "rejections halt nothing, not even across objectives"
     );
     let attempts = std::collections::BTreeMap::new();
     assert!(
         crate::objectives::yields(&row, &attempts, 99, &none).is_empty(),
         "a mixed run yields nothing"
     );
-    db.record(&json!({"type": "mission.halted", "id": mission,
-                      "reason": "3 gate rejections in a row"}));
-    db.store.mission_resume(mission).expect("resume");
-    assert_eq!(rejection_run(&db, mission), (0, None), "resume clears it");
+    assert_eq!(db.mission(mission)["halted"], Value::Null);
+    assert!(
+        db.store.mission_resume(mission).is_err(),
+        "a mission nothing halted cannot resume"
+    );
+    assert_eq!(
+        db.mission(mission)["halted"],
+        Value::Null,
+        "the refused resume leaves it unhalted"
+    );
 
-    // A run of 21's; 19 yields (an objective's own rule): the run stays.
+    // The refused resume cleared nothing: 21's two further rejections
+    // continue the mixed run (19, 21, 19, 21, 21), which still names none.
     sent_back(&db, t21, "rejected", 1, 2);
-    assert_eq!(rejection_run(&db, mission), (2, Some(21)));
+    assert_eq!(rejection_run(&db, mission), (5, None), "the run continues");
     db.record(
         &json!({"type": "task.cancelled", "id": t19, "yielded": true,
                       "objective": 19, "failures": 2, "limit": 3, "reason": "a test"}),
     );
     assert_eq!(
         rejection_run(&db, mission),
-        (2, Some(21)),
+        (5, None),
         "another objective's yield"
     );
     // An acceptance ends it.
@@ -1250,10 +1258,10 @@ fn rejections_across_objectives_still_halt() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// On the store: a mission without objectives (its tasks have none)
-/// halts on three rejections as before; the run names no objective.
+/// On the store: a mission without objectives (its tasks have none) keeps
+/// rejecting its own task and never halts; the run names no objective.
 #[test]
-fn three_rejections_of_a_plain_mission_halt() {
+fn three_rejections_of_a_plain_mission_halt_nothing() {
     let (base, source, scenarios, _) = world("halt-plain", "exit 1\n");
     let db = Db::new("halt_plain");
     let mission = db.gated_mission(&source, &scenarios);
@@ -1275,7 +1283,12 @@ fn three_rejections_of_a_plain_mission_halt() {
         (after.gate_rejections, after.gate_rejection_objective),
         (3, None)
     );
-    assert!(super::halt_reason(&after, 0).is_some_and(|r| r.contains("rejections")));
+    assert_eq!(
+        super::halt_reason(&after, 0),
+        None,
+        "a plain mission's rejections stay its task's"
+    );
+    assert_eq!(db.mission(mission)["halted"], Value::Null);
     let _ = std::fs::remove_dir_all(&base);
 }
 

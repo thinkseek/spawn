@@ -1969,8 +1969,9 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
     alert at `BASE_DISAGREES_ALERT_AT = 3` — but well below the incident's
     19-verdict main-red run. The halt rule is a different stream:
     `HALT_AFTER = 3` in `crates/spawn-cli/src/integrate.rs` applies only to
-    consecutive `gate_rejections`/`gate_aborts`, which raise
-    `mission_halted`; plain `gate_host_faults` "counts toward no halt"
+    consecutive `gate_aborts`, which raise `mission_halted` (a run of
+    `gate_rejections` halts nothing); plain `gate_host_faults` "counts
+    toward no halt"
     (`crates/spawn-postgres/sql/schema.sql`) and only drives doubling
     backoff plus the escalation above. The incident's
     `evidence: "main_red"` verdicts are recorded as `host_fault` with
@@ -4176,17 +4177,17 @@ are per-agent uids or a mount per engine.
   the task's work set aside and is told before anything else (§3.2, "When a
   task closes").
 - **Halt rules,** per mission and read from the log:
-  - three gate rejections in a row: `rejected` counts; `accepted` resets
-    the count; `incompatible`, `conflict`, `stale`, `aborted`, `no_room`
-    and `host_fault` leave it (three `incompatible` in a row halt nothing).
-    In an objective mission, a run whose rejections are all one
-    objective's tasks (`gate_rejection_objective`) halts nothing: that
-    objective yields its slot instead, as one out of attempts does, with
-    `rejections` on its `task.cancelled`. Any cancel of a task of the
-    run's objective ends the run, whoever cancels it (that yield, the other
-    rule's, or the owner's), so a later rejection is not mixed with a run
-    whose objective is gone. A
-    run across two objectives, or with a task of none, halts;
+  - no run of gate rejections halts a mission: `gate_rejections` still
+    counts (`rejected` counts; `accepted` resets the count;
+    `incompatible`, `conflict`, `stale`, `aborted`, `no_room` and
+    `host_fault` leave it), and in an objective mission a run whose
+    rejections are all one objective's tasks (`gate_rejection_objective`)
+    yields that objective's slot, with `rejections` on its `task.cancelled`.
+    Any cancel of a task of the run's objective ends the run, whoever
+    cancels it (that yield, the other rule's, or the owner's), so a later
+    rejection is not mixed with a run whose objective is gone. A task's
+    rejection is its own: a mission whose tasks keep failing retries them
+    without freezing the workers it runs;
   - three gate aborts in a row (`no_room` and `host_fault` are not aborts,
     and leave the count);
   - the scenario count below its floor (the most scenarios a gate run of
@@ -4526,8 +4527,8 @@ are per-agent uids or a mount per engine.
     no longer main lands as the merge by main's rules; two in-flight
     objectives on the same lines make the second a `conflict`.
   - Budgets apply per task, in active time from its delivery (§10.3); the halt rules stay per
-    mission (three rejections in a row across its objectives halt it;
-    three of one objective's tasks yield that objective instead), and
+    mission (three gate aborts in a row halt it; rejections never do: three
+    of one objective's tasks yield that objective instead), and
     a halted mission gets no new task and no judging until a human resumes
     it.
   - The brief is the objective, the working rules, the work its earlier

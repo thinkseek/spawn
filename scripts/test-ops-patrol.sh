@@ -37,7 +37,7 @@ echo "$*" >>"$LOG"
 case $* in
   "alerts --once --json") cat "$ALERTS" ;;
   "node list") ;;
-  fleet) echo '[{"session_id":"session_resident_ops","live":true,"state":"WAITING"}]' ;;
+  fleet) if [ -n "${FLEET:-}" ]; then cat "$FLEET"; else echo '[{"session_id":"session_resident_ops","live":true,"state":"WAITING"}]'; fi ;;
   friction\ analyze*)
     if [ -n "${FAIL_FRICTION:-}" ]; then echo "gh: not authenticated" >&2; exit 1; fi ;;
   submit*) ;;
@@ -158,6 +158,44 @@ check "a failing friction analyst does not stop the patrol's alert wake" \
   grep -q '^submit' "$root/log"
 check "the snapshot is still written after the analyst's failure" \
   grep -q "load5 .* on $cores cores" "$snapshot"
+
+# A WORKING resident with no event for half an hour whose judgement says it
+# is stuck (or `quiet_live`) is wedged, not at work: the patrol interrupts
+# the turn (the Bridge's Esc) and then wakes it as usual, instead of
+# skipping every pass and leaving it wedged for good.
+fleet_row() {
+python3 - "$1" "$2" "$3" <<'PY'
+import json, sys, time
+path, age_ms, wedged = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+now = int(time.time()) * 1000
+judgement = {"stuck": 0.9, "ambiguity": "quiet_live"} if wedged == "wedged" else {"stuck": 0.1, "ambiguity": "turn_stopped_idle"}
+with open(path, "w") as fh:
+    json.dump([{"session_id": "session_resident_ops", "live": True, "state": "WORKING",
+                "judgement": judgement, "activity": {"last_event_at_ms": now - age_ms}}], fh)
+PY
+}
+state=$root/state-wedged
+snapshot_of "$state"
+fleet_row "$root/fleet-wedged.json" 2400000 wedged
+patrol_run "$state" "$root/proc-normal" "" FLEET="$root/fleet-wedged.json"
+check "a wedged WORKING resident whose turn never ends is interrupted (Esc)" \
+  grep -q '"key": "escape"' "$root/log"
+check "the wedged resident is woken as any periodic patrol wakes it" \
+  bash -c '[ "$(grep -c "^submit" "$1")" -ge 2 ]' _ "$root/log"
+
+state=$root/state-working-fresh
+snapshot_of "$state"
+fleet_row "$root/fleet-fresh.json" 60000 wedged
+patrol_run "$state" "$root/proc-normal" "" FLEET="$root/fleet-fresh.json"
+check_not "a WORKING resident that wrote a minute ago is at work, not interrupted" \
+  grep -q '"key": "escape"' "$root/log"
+
+state=$root/state-working-unwedged
+snapshot_of "$state"
+fleet_row "$root/fleet-unwedged.json" 2400000 quiet
+patrol_run "$state" "$root/proc-normal" "" FLEET="$root/fleet-unwedged.json"
+check_not "a stale-looking but healthy judgement is not interrupted" \
+  grep -q '"key": "escape"' "$root/log"
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]
