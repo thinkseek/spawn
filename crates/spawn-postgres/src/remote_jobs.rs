@@ -1943,6 +1943,14 @@ select coalesce(jsonb_agg(jsonb_build_object(
   left join spawn_node_state n on n.node_id = j.node_id
  where j.kind = 'agent' and j.state = 'leased'";
 
+/// The mission tasks a remote `gate` job is leased for now
+/// ([`PostgresStore::home_active_gate_tasks`]): Home reads it to keep a
+/// `task_gate_wait_stalled` off a task whose gate is actively running.
+const HOME_ACTIVE_GATE_TASKS: &str = r"
+select coalesce(jsonb_agg(distinct j.task_id order by j.task_id), '[]'::jsonb)
+  from spawn_remote_jobs j
+ where j.kind = 'gate' and j.state = 'leased' and j.task_id is not null";
+
 impl PostgresStore {
     /// One gateway function in a transaction of its own, verify-then-commit
     /// (design §4.2 step 7): `commit` sees the answer; true commits, false
@@ -3122,6 +3130,14 @@ impl PostgresStore {
     /// grant carries, when it was leased, and the mission task it serves.
     pub fn home_remote_agents(&self) -> Result<Value, StoreError> {
         self.query_json(HOME_REMOTE_AGENTS, &[])
+    }
+
+    /// The mission tasks an actively leased remote `gate` job serves now
+    /// ([`HOME_ACTIVE_GATE_TASKS`]), as a JSON array of task ids: Home
+    /// suppresses a `task_gate_wait_stalled` about each, since the task
+    /// waits on a gate that is running, not on one that never answered.
+    pub fn home_active_gate_tasks(&self) -> Result<Value, StoreError> {
+        self.query_json(HOME_ACTIVE_GATE_TASKS, &[])
     }
 
     /// One remote job, or `None`.

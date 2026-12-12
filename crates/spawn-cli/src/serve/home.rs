@@ -97,6 +97,10 @@ pub(super) struct Inputs {
     /// The agent jobs leased on nodes now (`home_remote_agents`): workers
     /// with no local fleet row.
     pub(super) remote_agents: Value,
+    /// The mission tasks an actively leased remote `gate` job serves now
+    /// (`home_active_gate_tasks`): a `task_gate_wait_stalled` about one of
+    /// them is that running gate, not a gate that never answered.
+    pub(super) active_gate_tasks: Value,
     /// The supervisor's open reminders (`open_follow_ups`), merged into
     /// its notes; `Err` when that read failed.
     pub(super) follow_ups: Result<Vec<spawn_core::follow_up::OpenFollowUp>, String>,
@@ -328,7 +332,15 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
     let label_ctx = super::label_context(freshness)?;
     let disk_raw = super::host_disk(freshness)?;
     let disk = crate::disk::report(&disk_raw);
-    let (agents, remote_agents, follow_ups, restarts_24h, now_ms, (home_facts, triage)) = {
+    let (
+        agents,
+        remote_agents,
+        active_gate_tasks,
+        follow_ups,
+        restarts_24h,
+        now_ms,
+        (home_facts, triage),
+    ) = {
         let store = super::open_store()?;
         let mut agents = store.fleet_board().map_err(super::err)?;
         super::labels::label_fleet(&mut agents, &label_ctx);
@@ -338,6 +350,12 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
         // `agent_term_*` rows that never started.
         super::agent_status::filter_synthetic_ghosts(&mut agents);
         let remote_agents = store.home_remote_agents().map_err(super::err)?;
+        // A suppression probe only: an unreadable one (an older schema
+        // without the remote-jobs table) shows the alert fail-open instead
+        // of making the whole answer incomplete.
+        let active_gate_tasks = store
+            .home_active_gate_tasks()
+            .unwrap_or(Value::Array(Vec::new()));
         let follow_ups = store
             .open_follow_ups()
             .map(|(_, open)| open)
@@ -352,6 +370,7 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
         (
             agents,
             remote_agents,
+            active_gate_tasks,
             follow_ups,
             restarts,
             now,
@@ -366,6 +385,7 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
         supervised: crate::config::supervised(),
         agents,
         remote_agents,
+        active_gate_tasks,
         follow_ups,
         restarts_24h,
         disk,
@@ -447,6 +467,7 @@ pub(super) fn build(inputs: &Inputs) -> Home {
         board: board.as_ref(),
         alerts: alerts.as_ref(),
         approvals: approvals.as_ref(),
+        active_gate_tasks: &inputs.active_gate_tasks,
         now,
     });
     triaged(&mut action_required, &inputs.triage, &mut incomplete);

@@ -364,6 +364,9 @@ pub(in crate::serve) struct Sources<'a> {
     pub(in crate::serve) board: Option<&'a Value>,
     pub(in crate::serve) alerts: Option<&'a Value>,
     pub(in crate::serve) approvals: Option<&'a Value>,
+    /// The tasks an actively leased remote `gate` job serves now
+    /// (`home_active_gate_tasks`), as a JSON array of task ids.
+    pub(in crate::serve) active_gate_tasks: &'a Value,
     pub(in crate::serve) now: i64,
 }
 
@@ -920,9 +923,18 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
     // A halted or paused mission's task stalls are its own state's (the
     // queue already carries the resume); a mission's `controller_behind`
     // says why its gate waits, so each task's `task_gate_wait_stalled` is
-    // that alert again, not a new one.
+    // that alert again, not a new one. A task whose remote gate job is
+    // leased right now waits on that running gate: its `task_gate_wait_stalled`
+    // is already answered by the live state, so it stays off the queue.
     let waiting = waiting_missions(sources.board);
     let behind = controller_behind_missions(sources);
+    let gated_now: BTreeSet<i64> = sources
+        .active_gate_tasks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .collect();
     live_alerts_on(sources.alerts, sources.rows, sources.board)
         .filter_map(|alert| {
             let kind = text(alert, "kind")?;
@@ -935,11 +947,12 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
                 return None;
             }
             if matches!(kind, "task_revise_stalled" | "task_gate_wait_stalled") {
-                let mission = alert_task_id(alert, subject)
-                    .and_then(|task| board_task_mission(sources.board, task));
+                let task = alert_task_id(alert, subject);
+                let mission = task.and_then(|task| board_task_mission(sources.board, task));
                 let muted = mission.is_some_and(|mission| waiting.contains(&mission))
                     || (kind == "task_gate_wait_stalled"
-                        && mission.is_some_and(|mission| behind.contains(&mission)));
+                        && (mission.is_some_and(|mission| behind.contains(&mission))
+                            || task.is_some_and(|task| gated_now.contains(&task))));
                 if muted {
                     return None;
                 }

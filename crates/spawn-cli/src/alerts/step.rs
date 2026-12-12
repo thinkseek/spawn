@@ -194,7 +194,7 @@ impl Monitor {
                 }
             }
             "mission.added" | "mission.closed" | "mission.halted" | "mission.resumed"
-            | "mission.configured" => self.mission_record(event_id, record, out),
+            | "mission.configured" => self.mission_record(event_id, at_ms, record, out),
             "mission.paused" | "mission.unpaused" => {
                 self.pause_record(event_id, at_ms, record, out);
             }
@@ -476,8 +476,8 @@ impl Monitor {
 
     /// Schedule the two watchdog stall wakes for one task, mirroring the
     /// guards in [`super::tasks::Monitor::task_stall_bounds`] so the planner
-    /// never proposes a due the bounds pass would suppress: a paused/closed
-    /// mission, or a gate-wait watch on a gate-less mission.
+    /// never proposes a due the bounds pass would suppress: a paused, halted
+    /// or closed mission, or a gate-wait watch on a gate-less mission.
     fn plan_stall_bounds(
         &self,
         id: i64,
@@ -485,7 +485,9 @@ impl Monitor {
         mission: Option<&super::state::Mission>,
         next: &mut i64,
     ) {
-        if mission.is_some_and(|mission| mission.paused || mission.closed()) {
+        if mission
+            .is_some_and(|mission| mission.paused || mission.halted.is_some() || mission.closed())
+        {
             return;
         }
         if let Some(since) = task.revise_since_ms

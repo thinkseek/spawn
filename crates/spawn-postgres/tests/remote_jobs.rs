@@ -13055,3 +13055,39 @@ fn a_labelled_job_requeued_by_a_graceful_drain_keeps_its_node() {
     };
     assert_eq!(granted_id.as_str(), id);
 }
+
+/// Home's gate suppression probe reads only the gate jobs leased now: a
+/// queued or finished gate, a leased agent job and a leased gate naming no
+/// task contribute nothing, and a task named by two leases comes back once.
+#[test]
+fn home_active_gate_tasks_lists_only_leased_gate_tasks() {
+    let (store, schema) = store("rj_home_active_gate_tasks");
+    let mut client = admin(&schema);
+    let jobs = [
+        ("gate-leased-31", "gate", "leased", Some(31_i64)),
+        ("gate-leased-32", "gate", "leased", Some(32)),
+        ("gate-leased-31-again", "gate", "leased", Some(31)),
+        ("gate-queued-33", "gate", "queued", Some(33)),
+        ("gate-done-34", "gate", "completed", Some(34)),
+        ("agent-leased-35", "agent", "leased", Some(35)),
+        ("gate-leased-none", "gate", "leased", None),
+    ];
+    for (job, kind, state, task) in jobs {
+        let leased = state == "leased";
+        let node = leased.then_some("n1");
+        let lease_expires = leased.then_some(999_999_999_i64);
+        client
+            .execute(
+                "insert into spawn_remote_jobs
+                     (job_id, kind, state, task_id, spec, enqueued_at_ms,
+                      node_id, lease_expires_ms)
+                 values ($1, $2, $3, $4, '{}', 1, $5, $6)",
+                &[&job, &kind, &state, &task, &node, &lease_expires],
+            )
+            .expect("a remote job");
+    }
+    assert_eq!(
+        store.home_active_gate_tasks().expect("the probe"),
+        json!([31, 32])
+    );
+}
