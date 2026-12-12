@@ -54,6 +54,7 @@
     { "method": "POST", "pattern": "/api/sessions/<id>/reassign", "pool": "writes", "pg_role": "spawn_human", "idempotency_key": true },
     { "method": "POST", "pattern": "/api/sessions/<id>/side-chat", "pool": "writes", "pg_role": "none", "idempotency_key": true },
     { "method": "POST", "pattern": "/api/missions/<id>/resume", "pool": "writes", "pg_role": "spawn_human", "idempotency_key": true },
+    { "method": "POST", "pattern": "/api/missions/<id>/pause", "pool": "writes", "pg_role": "spawn_human", "idempotency_key": true },
     { "method": "POST", "pattern": "/api/master/message", "pool": "writes", "pg_role": "spawn_human", "idempotency_key": true },
     { "method": "POST", "pattern": "/api/approvals/<session_id>/act", "pool": "writes", "pg_role": "spawn_human", "idempotency_key": true },
     { "method": "POST", "pattern": "/api/attention/triage", "pool": "writes", "pg_role": "spawn_human", "idempotency_key": true },

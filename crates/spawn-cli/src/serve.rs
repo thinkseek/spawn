@@ -17584,10 +17584,13 @@ mod tests {
                     .map(|(_, other)| *other)
                     .collect();
                 assert_eq!(matching, vec![*pattern], "{path}");
-                // The one overlap: `/api/missions/task/resume` is the legacy
-                // `/api/missions/task/<n>` (as it always was), never mission
-                // "task" (a mission id is a number).
-                let shadowed = *pattern == "/api/missions/<id>/resume" && value == "task";
+                // The one overlap: `/api/missions/task/{resume,pause}` is the
+                // legacy `/api/missions/task/<n>` (as it always was), never
+                // mission "task" (a mission id is a number).
+                let shadowed = matches!(
+                    *pattern,
+                    "/api/missions/<id>/resume" | "/api/missions/<id>/pause"
+                ) && value == "task";
                 assert_eq!(
                     super::canonical(&path).is_some(),
                     shadowed,
@@ -17917,7 +17920,7 @@ mod tests {
             .filter(|(method, _)| *method == "POST")
             .map(|(_, pattern)| *pattern)
             .collect();
-        assert_eq!(posts.len(), 11);
+        assert_eq!(posts.len(), 12);
         for pattern in posts {
             let path = filled(pattern, "7");
             // A read method: the write's own 405, naming POST (a route
@@ -17965,7 +17968,7 @@ mod tests {
                 "duplicate route in routes.json: {method} {pattern}"
             );
         }
-        assert_eq!(super::ROUTES.len(), 45);
+        assert_eq!(super::ROUTES.len(), 46);
         for &(method, pattern) in super::ROUTES {
             let entry = by_key.get(&(method, pattern)).unwrap_or_else(|| {
                 panic!("missing canonical route in routes.json: {method} {pattern}")
