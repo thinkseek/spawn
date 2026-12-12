@@ -12835,6 +12835,169 @@ fn queue_blocker_names_a_missing_node_label() {
     );
 }
 
+/// The excluded (fault/grant_lost) node that DOES serve the requested model
+/// must be ignored, so the one eligible node's engine_models mismatch is named
+/// `missing_hold/engine_model` instead of the diagnostic emitting `null`.
+#[test]
+fn queue_blocker_excluded_nodes_and_engine_models_mismatch() {
+    let (store, schema) = store("rj_block_excl_model");
+    let mut client = admin(&schema);
+
+    // Excluded node: it serves `agy-model-x` (the trap the old query counted).
+    let mut serves = agent_spec("emgood");
+    serves["capacities_total"] = json!({"gate_sandbox": 12, "agent_claude": 8, "agent_agy": 4});
+    serves["engine_models"] = json!({"agy": ["agy-model-x"]});
+    let good = enroll_with(&store, "emgood", 61, &serves);
+
+    // Eligible node: agy capacity but an engine_models array that omits x.
+    let mut mismatches = agent_spec("embad");
+    mismatches["capacities_total"] = json!({"gate_sandbox": 12, "agent_claude": 8, "agent_agy": 4});
+    mismatches["engine_models"] = json!({"agy": ["agy-model-other"]});
+    enroll_with(&store, "embad", 62, &mismatches);
+
+    let mut job = agent_job("a4-em-job-001", None);
+    job.spec["inputs"]["engine"] = json!("agy");
+    job.spec["inputs"]["model"] = json!("agy-model-x");
+    job.cost = BTreeMap::from([
+        ("agent_agy".to_string(), 1),
+        ("tmpfs_mb".to_string(), 32_768),
+    ]);
+    store
+        .remote_job_enqueue(&job)
+        .expect("enqueue agy model job");
+
+    let jid = "a4-em-job-001";
+    client
+        .execute(
+            "update spawn_remote_jobs \
+                set queue_deadline_ms = spawn_now_ms() - 1, \
+                    excluded_nodes = array[$1::text] \
+              where job_id = $2",
+            &[&good, &jid],
+        )
+        .expect("exclude the serving node and expire the deadline");
+
+    let report = blocker_report(&store, jid);
+    assert_eq!(report["blocker"]["kind"], "missing_hold", "{report}");
+    assert_eq!(report["blocker"]["key"], "engine_model");
+    assert_eq!(report["blocker"]["required"], "agy/agy-model-x");
+}
+
+/// Every runnable node is in the job's `excluded_nodes` (or pinned away):
+/// classify host_fault_or_drained with the exclusion detail, not `null`.
+#[test]
+fn queue_blocker_all_runnable_nodes_excluded_reports_host_fault() {
+    let (store, schema) = store("rj_block_excl_all");
+    let mut client = admin(&schema);
+    let node = enroll_with(&store, "exall", 63, &agent_spec("exall"));
+    let jid = "a4-exall-job-01";
+    store
+        .remote_job_enqueue(&agent_job(jid, None))
+        .expect("enqueue");
+    client
+        .execute(
+            "update spawn_remote_jobs \
+                set queue_deadline_ms = spawn_now_ms() - 1, \
+                    excluded_nodes = array[$1::text] \
+              where job_id = $2",
+            &[&node, &jid],
+        )
+        .expect("exclude the only node and expire");
+
+    let report = blocker_report(&store, jid);
+    assert_eq!(
+        report["blocker"]["kind"], "host_fault_or_drained",
+        "{report}"
+    );
+    assert_eq!(report["active_nodes"], 1);
+    assert_eq!(report["runnable_nodes"], 1);
+    assert!(
+        report["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("excluded"),
+        "the detail names exclusion: {report}"
+    );
+}
+
+/// A queued job left behind by a `cancelled` mission task is an orphan and is
+/// hidden from the blocker report; the same job attached to an active task
+/// state (`assigned`) is still reported.
+#[test]
+fn queue_blocker_hides_job_of_terminal_mission_task() {
+    let (store, schema) = store("rj_block_terminal_task");
+    let mut client = admin(&schema);
+    enroll_with(&store, "termn", 64, &agent_spec("termn"));
+    let mission = store
+        .mission_add("term", &json!(["/srv/term.git"]), "human")
+        .expect("a mission");
+    client
+        .batch_execute(&format!(
+            "insert into mission_tasks \
+                (id, mission_id, kind, agent_id, session_id, brief, state, \
+                 created_by, created_at_ms, updated_at_ms) \
+             values (42, {mission}, 'ephemeral', 'a', 's', 'b', 'cancelled', \
+                     'human', 1, 1), \
+                    (43, {mission}, 'ephemeral', 'a', 's', 'b', 'assigned', \
+                     'human', 1, 1)"
+        ))
+        .expect("terminal and active tasks");
+
+    let cancelled = "a4-term-cancel-01";
+    store
+        .remote_job_enqueue(&agent_job(cancelled, None))
+        .expect("the orphaned cancelled-task job");
+    let mut active = agent_job("a4-term-active-01", None);
+    active.task_id = Some(43);
+    store
+        .remote_job_enqueue(&active)
+        .expect("the active-task job");
+    client
+        .batch_execute(
+            "update spawn_remote_jobs set queue_deadline_ms = spawn_now_ms() - 1 \
+              where job_id in ('a4-term-cancel-01', 'a4-term-active-01')",
+        )
+        .expect("expire both");
+
+    let rows = store.queue_admission_blockers().expect("blockers");
+    assert!(
+        rows.iter().all(|row| row["job_id"] != cancelled),
+        "the cancelled task's orphaned job is hidden: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row["job_id"] == "a4-term-active-01"),
+        "the active task's job is still reported: {rows:?}"
+    );
+}
+
+/// A fully placeable expired job reports the closed `ready` blocker object,
+/// never JSON `null` (the CLI relies on the tagged ADT).
+#[test]
+fn queue_blocker_ready_when_placeable_emits_ready_not_null() {
+    let (store, schema) = store("rj_block_ready");
+    let mut client = admin(&schema);
+    let node = enroll_with(&store, "rdyn", 65, &agent_spec("rdyn"));
+    assert_eq!(
+        idle_beat(&store, &node, 1)["ok"],
+        true,
+        "the ready node beats"
+    );
+    let jid = "a4-ready-job-01";
+    store
+        .remote_job_enqueue(&agent_job(jid, None))
+        .expect("enqueue a placeable job");
+    client
+        .execute(
+            "update spawn_remote_jobs set queue_deadline_ms = spawn_now_ms() - 1 \
+              where job_id = $1",
+            &[&jid],
+        )
+        .expect("expire the deadline");
+
+    let report = blocker_report(&store, jid);
+    assert_eq!(report["blocker"]["kind"], "ready", "{report}");
+}
+
 /// [`agent_spec`] of a node advertising the mission label `data:langlogic`
 /// alongside the namespace-sandbox label every unattended agent node needs.
 fn labelled_agent_spec(name: &str) -> Value {

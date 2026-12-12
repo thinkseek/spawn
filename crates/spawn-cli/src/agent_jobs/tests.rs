@@ -5454,6 +5454,186 @@ fn queue_admission_watch_fires_one_deduped_context_pack_alert() {
     );
 }
 
+/// Enroll an agent node with an arbitrary `spec` and return its node id.
+fn enroll_queue_node(store: &PostgresStore, name: &str, seed: u8, spec: &Value) -> String {
+    let token = [seed; 32];
+    let pubkey = [seed.wrapping_add(100); 32];
+    store
+        .node_enroll_token(name, None, &token, 600_000)
+        .expect("a token");
+    store
+        .node_gw_enroll(
+            &NodeEnroll {
+                token_sha256: &token,
+                pubkey: &pubkey,
+                boot_id: BOOT,
+                spec_sha256: SPEC_SHA,
+                spec,
+            },
+            |answer| answer["ok"] == true,
+        )
+        .expect("enroll the node")
+        .answer["node_id"]
+        .as_str()
+        .expect("a node id")
+        .to_string()
+}
+
+/// A fully placeable expired job reports `ready`; the watch must skip it and
+/// never raise a false `remote_queue_admission_blocked` alert.
+#[test]
+fn queue_admission_watch_skips_ready_blocker_without_alert() {
+    let schema = TestSchema::new("aj_a4_queue_ready");
+    let store = PostgresStore::connect_in_schema_with_options(
+        schema.url(),
+        &schema,
+        &test_connect_options(),
+    )
+    .expect("connect to the test schema");
+    let node = enroll_named(&store, "rdy", 71);
+    let beat = store
+        .node_gw_beat(&node, BOOT, 1, &agent_beat(), |_| true)
+        .expect("the idle beat");
+    assert_eq!(beat.answer["ok"], true);
+
+    let job = RemoteJobSpec {
+        job_id: "a4-ready-watch-001".to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: Some(45),
+        spec: json!({
+            "timeout_s": 14_400,
+            "inputs": {
+                "engine": "claude",
+                "terminal": "a4-ready-watch-001",
+                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                "prompt_mode": "oneshot",
+            },
+        }),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            ("agent_claude".to_string(), 1),
+            ("tmpfs_mb".to_string(), 32_768),
+        ]),
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: Some(1),
+        attended_on: None,
+        required_labels: Vec::new(),
+    };
+    store
+        .remote_job_enqueue(&job)
+        .expect("enqueue the ready job");
+
+    queue_admission_watch(&store);
+    let alerts = store
+        .alert_rows_of(&["remote_queue_admission_blocked"])
+        .expect("the blocker alert query");
+    assert!(alerts.is_empty(), "a ready job must not alert: {alerts:?}");
+}
+
+/// The excluded serving node is ignored; the eligible node's engine_models
+/// mismatch makes the watch fire exactly one `engine_model` blocker alert.
+#[test]
+fn queue_admission_watch_fires_engine_model_blocker_for_excluded_case() {
+    let schema = TestSchema::new("aj_a4_queue_model");
+    let store = PostgresStore::connect_in_schema_with_options(
+        schema.url(),
+        &schema,
+        &test_connect_options(),
+    )
+    .expect("connect to the test schema");
+
+    let serves = json!({
+        "v": 1, "name": "emgood", "cell_id": "c0",
+        "labels": ["sandbox:namespace"],
+        "resources_total": {"cores": 192, "mem_mb": 2_062_000, "disk_mb": 3_600_000},
+        "capacities_total": {"gate_sandbox": 12, "agent_claude": 8, "agent_agy": 4},
+        "tmpfs_budget_mb": 1_048_576, "holds": {},
+        "versions": {"spawn-hc": "0.4.1", "agent-runtime": "2",
+                     "agent-jail": "bwrap 0.9.0", "context-pack": "1"},
+        "engine_models": {"agy": ["agy-model-x"]}
+    });
+    let good = enroll_queue_node(&store, "emgood", 72, &serves);
+
+    let mut mismatches = serves.clone();
+    mismatches["name"] = json!("embad");
+    mismatches["engine_models"] = json!({"agy": ["agy-model-other"]});
+    enroll_queue_node(&store, "embad", 73, &mismatches);
+
+    let job = RemoteJobSpec {
+        job_id: "a4-em-watch-001".to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: Some(46),
+        spec: json!({
+            "timeout_s": 14_400,
+            "inputs": {
+                "engine": "agy",
+                "model": "agy-model-x",
+                "terminal": "a4-em-watch-001",
+                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                "prompt_mode": "oneshot",
+            },
+        }),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            ("agent_agy".to_string(), 1),
+            ("tmpfs_mb".to_string(), 32_768),
+        ]),
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: Some(1),
+        attended_on: None,
+        required_labels: Vec::new(),
+    };
+    store
+        .remote_job_enqueue(&job)
+        .expect("enqueue the agy model job");
+
+    let mut client =
+        postgres::Client::connect(schema.url(), postgres::NoTls).expect("an admin client");
+    client
+        .batch_execute(&format!("set search_path to {}", schema.name()))
+        .expect("the test schema");
+    client
+        .execute(
+            "update spawn_remote_jobs \
+                set queue_deadline_ms = spawn_now_ms() - 1, \
+                    excluded_nodes = array[$1::text] \
+              where job_id = $2",
+            &[&good, &"a4-em-watch-001"],
+        )
+        .expect("exclude the serving node and expire");
+
+    queue_admission_watch(&store);
+    let alerts = store
+        .alert_rows_of(&["remote_queue_admission_blocked"])
+        .expect("the blocker alert row");
+    assert_eq!(
+        alerts.len(),
+        1,
+        "exactly one engine-model alert: {alerts:?}"
+    );
+    let blob = serde_json::to_string(&alerts).expect("alert json");
+    assert!(blob.contains("a4-em-watch-001"), "{blob}");
+    assert!(blob.contains("engine_model"), "{blob}");
+    assert!(blob.contains("agy/agy-model-x"), "{blob}");
+
+    // A second pass is deduped and does not add a row.
+    queue_admission_watch(&store);
+    let again = store
+        .alert_rows_of(&["remote_queue_admission_blocked"])
+        .expect("alerts after re-pass");
+    assert_eq!(again.len(), 1, "the alert is deduped: {again:?}");
+}
+
 #[test]
 fn queue_blocker_report_handles_null_missing_and_present_detail() {
     let base = json!({
