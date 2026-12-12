@@ -2220,3 +2220,98 @@ fn review_mission_reported_task_raises_only_revise_stall() {
         assert_eq!(after[0]["evidence"]["task"], revise);
     });
 }
+
+/// A control record `before_ms` before the database's clock, in the shape a
+/// store writer leaves it: returns its event id and `recorded_at_ms`.
+fn old_control_record(client: &mut postgres::Client, before_ms: i64, record: &Value) -> (i64, i64) {
+    let row = client
+        .query_one(
+            "insert into spawn_events (agent_id, session_id, execution_id, source,
+                                       source_event_id, kind, session_seq, recorded_at_ms)
+             select 'agent_control', 'session_control', null, 'control', null,
+                    jsonb_build_object('name', 'control.recorded',
+                                       'detail', jsonb_build_object('record', $1::jsonb)),
+                    coalesce((select max(session_seq) from spawn_events
+                               where session_id = 'session_control'), 0) + 1,
+                    spawn_now_ms() - $2::bigint
+             returning id, recorded_at_ms",
+            &[record, &before_ms],
+        )
+        .expect("an old control record");
+    (row.get(0), row.get(1))
+}
+
+/// The start's history replay feeds every halt and resume of the past week,
+/// often hours or days before the tasks the mirror now holds even existed. A
+/// resume older than a task's own state entry must not rewind that task's
+/// stall clock: on `orb`, task #90 (reported at 11:10) was rewound to a
+/// 06:50 `mission.resumed` and fired a false `task_gate_wait_stalled` on the
+/// first pass after the deploy. The replayed hold leaves the reconstructed
+/// entry time alone, so no false episode is recorded.
+#[test]
+fn a_start_replaying_an_older_resume_keeps_a_newer_tasks_stall_clock() {
+    in_schema_with_client("alerts_stalls_old_resume", |store, client| {
+        let mission = store
+            .mission_add(
+                "alerts replay an older resume",
+                &json!(["/data00/watchdog-1204/repo-old-resume"]),
+                "human",
+            )
+            .expect("mission added");
+        store
+            .mission_configure(
+                mission,
+                Some("/data00/watchdog-1204/gate"),
+                "gate",
+                None,
+                None,
+                &[],
+            )
+            .expect("mission configured with a gate");
+
+        let reported = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "agent_w1204_old_resume",
+                "brief",
+                "default",
+            )
+            .expect("assign reported task");
+        store.task_delivered(reported, 1).expect("delivered");
+        assert!(store.task_reported(reported, "done").expect("reported"));
+        let reported_since = stall_since_of(store, reported);
+
+        // A halt and its resume closed hours before the task entered
+        // `reported`: the records the start's replay folds after the mirror
+        // has timed the task with `reported_since`.
+        let (_, halted_at) = old_control_record(
+            client,
+            5 * 3_600_000,
+            &json!({"type": "mission.halted", "id": mission, "reason": "released"}),
+        );
+        let (_, resumed_at) = old_control_record(
+            client,
+            4 * 3_600_000,
+            &json!({"type": "mission.resumed", "id": mission}),
+        );
+        assert!(halted_at < resumed_at);
+        assert!(
+            resumed_at + super::settings().reported_stall_ms < reported_since,
+            "the replayed episode would have been due before the task entered reported"
+        );
+
+        let mut restarted = Monitor::with(super::settings());
+        restarted.check(store).expect("the restarted check");
+        assert_eq!(
+            restarted.tasks[&reported].reported_since_ms,
+            Some(reported_since),
+            "the replayed older resume must not rewind the task's own entry time"
+        );
+        let rows = watchdog_stall_rows(store);
+        assert!(
+            rows.is_empty(),
+            "no false gate-wait stall for an entry the task never had: {rows:?}"
+        );
+    });
+}

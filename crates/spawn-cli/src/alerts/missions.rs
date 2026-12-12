@@ -394,14 +394,31 @@ impl Monitor {
     /// state-entry time, which is not the wait the resume starts. Each gets
     /// a fresh window from the resume's own time; an earlier open episode
     /// then clears as a new one in the same state would.
+    ///
+    /// The advance is strictly monotonic. A task that entered its state
+    /// after `at_ms` did not wait across the hold, so its own (later) entry
+    /// time stands. This matters at start: [`Self::seed_task_stall_since`]
+    /// already times the tasks the mirror folded with their real current
+    /// entry times, and the history replay then feeds every
+    /// `mission.halted` / `mission.resumed` and `mission.paused` /
+    /// `mission.unpaused` from the past week, hours or days before those
+    /// tasks existed. Writing `at_ms` blindly rewound them and fired a false
+    /// `task_gate_wait_stalled` / `task_revise_stalled` for an entry time
+    /// the task never had. An unknown entry time (`None`) stays unknown: the
+    /// resume cannot tell whether an untimed task waited across the hold, and
+    /// a guessed `at_ms` is exactly the stale episode this avoids.
     fn reset_task_stall_clocks(&mut self, mission: i64, at_ms: i64) {
         for task in self.tasks.values_mut() {
             if task.mission != mission {
                 continue;
             }
             match task.state.as_deref() {
-                Some("reported") => task.reported_since_ms = Some(at_ms),
-                Some("revise") => task.revise_since_ms = Some(at_ms),
+                Some("reported") => {
+                    task.reported_since_ms = task.reported_since_ms.map(|prev| prev.max(at_ms));
+                }
+                Some("revise") => {
+                    task.revise_since_ms = task.revise_since_ms.map(|prev| prev.max(at_ms));
+                }
                 _ => {}
             }
         }
