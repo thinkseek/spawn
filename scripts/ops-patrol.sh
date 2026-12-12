@@ -104,7 +104,7 @@ db_url = (env("SPAWN_DATABASE_URL") or "").strip()
 rc, j_out, j_err = run(["psql", db_url, "-At", "-F", "|", "-c", SQL], err_stderr=False) if db_url else (0, "", "")
 jobs_text = "(SPAWN_DATABASE_URL unset; remote jobs skipped)" if not db_url else (
     j_out if rc == 0 and j_out else (f"psql {j_err}" if rc is None else f"psql error (exit {rc})" if rc != 0 else "(no active or recent remote jobs)"))
-open_keys, alert_lines, self_not_taken = [], [], False
+open_keys, alert_lines, self_not_taken, open_alerts = [], [], False, []
 rc, al_out, al_err = run([spawn_bin, "alerts", "--once", "--json"])
 if rc == 0 and al_out:
     try:
@@ -116,6 +116,7 @@ if rc == 0 and al_out:
                 key = str(item.get("key") or f"{kind}:{subj}")
                 text = " ".join(str(item.get("text") or "").split())
                 alert_lines.append(f"[{kind}] {key} | {subj or '-'} | {text}")
+                open_alerts.append((kind, subj, key))
                 if kind == "message_not_taken" and subj in (ops_session, ops_agent): self_not_taken = True
                 else: open_keys.append(key)
         if not isinstance(data, list): alert_lines.append("alerts json: expected list")
@@ -169,7 +170,60 @@ if interval > 0 and friction_repo and now_s - friction_last >= interval:
 rc, fl_out, _ = run([spawn_bin, "fleet"])
 try: rows = json.loads(fl_out) if rc == 0 and fl_out else []
 except (ValueError, TypeError): sys.exit(0)
-ops_row = next((r for r in rows if isinstance(r, dict) and r.get("session_id") == ops_session), None) if isinstance(rows, list) else None
+
+def row_signals(row):
+    # `spawn fleet`'s row carries `stuck`, `ambiguity` and `last_event_at_ms`
+    # at its top level (the FLEET projection); a nested judgement/activity
+    # shape is read too, as this patrol's own tests give it.
+    judgement = row.get("judgement") if isinstance(row.get("judgement"), dict) else {}
+    activity = row.get("activity") if isinstance(row.get("activity"), dict) else {}
+    stuck = judgement.get("stuck", row.get("stuck"))
+    stuck = float(stuck) if isinstance(stuck, (int, float)) else 0.0
+    ambiguity = judgement.get("ambiguity", row.get("ambiguity"))
+    last_ms = activity.get("last_event_at_ms", row.get("last_event_at_ms"))
+    return stuck, ambiguity, last_ms if isinstance(last_ms, (int, float)) else None
+
+rows = rows if isinstance(rows, list) else []
+
+# The supervisor holds the fleet's judgement and its escalations, and a turn
+# that stopped idle ends nothing it was told to escalate: the 2026-12-12
+# patrol found session_supervisor WAITING (turn_stopped_idle, no progress for
+# 4502 s) with two unhandled escalations while only WORKING residents were
+# woken. Nudge it, at most once per SUPERVISOR_NUDGE_SECS, when its own
+# `agent_stuck` alert is open; best-effort, never failing the patrol.
+supervisor_session = env("SUPERVISOR_SESSION") or "session_supervisor"
+supervisor_agent = env("SUPERVISOR_AGENT") or "agent_supervisor"
+SUPERVISOR_NUDGE_SECS, SUPERVISOR_STALE_MS = 900, 900_000
+supervisor = next((r for r in rows if isinstance(r, dict) and r.get("session_id") == supervisor_session), None)
+if supervisor and supervisor.get("live") and supervisor.get("state") == "WAITING":
+    sup_stuck, sup_ambiguity, sup_last_ms = row_signals(supervisor)
+    sup_idle_ms = now_s * 1000 - sup_last_ms if sup_last_ms is not None else None
+    sup_wedged = sup_stuck >= 0.70 or (sup_ambiguity == "turn_stopped_idle"
+                                       and sup_idle_ms is not None and sup_idle_ms >= SUPERVISOR_STALE_MS)
+    sup_stuck_alert = any(kind == "agent_stuck" and subj == supervisor_session
+                          for kind, subj, _ in open_alerts)
+    if sup_wedged and sup_stuck_alert:
+        nudge_path = os.path.join(state_dir, "supervisor-nudge.state.json")
+        try:
+            with open(nudge_path, encoding="utf-8") as fh: last_nudge = int((json.load(fh) or {}).get("last_nudge") or 0)
+        except (OSError, ValueError, TypeError, AttributeError): last_nudge = 0
+        if now_s - last_nudge >= SUPERVISOR_NUDGE_SECS:
+            waited = f" for {int(sup_idle_ms // 60_000)} min" if sup_idle_ms is not None else ""
+            wake = (f"[ops-patrol] {supervisor_session} is WAITING with its turn stopped idle{waited}"
+                    f" and has open work ({len(open_keys)} open alert(s))."
+                    " Resume it: handle the unhandled escalations and the missions they name.")
+            rc, _, sup_err = run([spawn_bin, "submit", "--agent", supervisor_agent, "--session", supervisor_session,
+                                  "--principal", "spawn-ops-patrol",
+                                  "--key", f"ops-patrol-supervisor-nudge-{now_s}",
+                                  "--action", json.dumps({"type": "input", "text": wake})])
+            if rc == 0:
+                atomic_write(nudge_path, json.dumps({"last_nudge": now_s}, indent=2, sort_keys=True) + "\n")
+                print(f"ops-patrol: {supervisor_session} was idle-waiting with its agent_stuck open: nudged it",
+                      file=sys.stderr)
+            else:
+                print(f"ops-patrol: nudging {supervisor_session} failed (rc={rc}): {sup_err}", file=sys.stderr)
+
+ops_row = next((r for r in rows if isinstance(r, dict) and r.get("session_id") == ops_session), None)
 if not ops_row or not ops_row.get("live"): sys.exit(0)
 
 # A WORKING resident whose turn is wedged -- JEV says it is stuck, or the
@@ -180,18 +234,14 @@ if not ops_row or not ops_row.get("live"): sys.exit(0)
 # interrupt, sent at once in any pane state; the wake below then reaches
 # the resident as the turn ends.
 STALE_MS = 1_800_000
-judgement = ops_row.get("judgement") if isinstance(ops_row.get("judgement"), dict) else {}
-stuck = judgement.get("stuck")
-stuck = float(stuck) if isinstance(stuck, (int, float)) else 0.0
-activity = ops_row.get("activity") if isinstance(ops_row.get("activity"), dict) else {}
-last_event_at_ms = activity.get("last_event_at_ms")
+stuck, ambiguity, last_event_at_ms = row_signals(ops_row)
 if ops_row.get("state") == "WORKING":
-    stale = isinstance(last_event_at_ms, (int, float)) and now_s * 1000 - last_event_at_ms >= STALE_MS
-    wedged = stuck >= 0.75 or judgement.get("ambiguity") == "quiet_live"
+    stale = last_event_at_ms is not None and now_s * 1000 - last_event_at_ms >= STALE_MS
+    wedged = stuck >= 0.75 or ambiguity == "quiet_live"
     if not (stale and wedged): sys.exit(0)
     idle_min = int((now_s * 1000 - last_event_at_ms) // 60_000)
     print(f"ops-patrol: {ops_session} is WORKING with no event for {idle_min} min "
-          f"(stuck {stuck:.2f}, ambiguity {judgement.get('ambiguity') or '-'}): "
+          f"(stuck {stuck:.2f}, ambiguity {ambiguity or '-'}): "
           f"interrupting the wedged turn", file=sys.stderr)
     rc, _, key_err = run([spawn_bin, "submit", "--agent", ops_agent, "--session", ops_session,
                           "--principal", "spawn-ops-patrol", "--key", f"ops-patrol-escape-{now_s}",

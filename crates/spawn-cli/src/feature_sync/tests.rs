@@ -446,6 +446,57 @@ fn an_ungated_landing_records_the_source_moved() {
     assert_eq!(now.get::<_, Option<String>>(1), None, "no halt");
 }
 
+/// Only a mission whose backlog is a directory of the source reads the
+/// source's registry as its feature map (docs/feature-map.md): a mission
+/// pursuing an absolute backlog elsewhere gets the snapshot but no sync task
+/// (e2e: the objective mission was left with its objective's task and a sync
+/// task beside it), and a source-relative one owns the source's one sync.
+#[test]
+fn only_a_source_relative_backlog_mission_owns_the_registry_sync() {
+    let schema = TestSchema::new("feature_sync_objective_owner");
+    let store = schema.store();
+    let repo = Repo::new("objective-owner");
+    let head = repo.commit(&[("src/lib.rs", "pub fn a() {}\n")], "main");
+
+    let external = store
+        .mission_add("rsi", &json!([repo.bare]), "human")
+        .unwrap();
+    let mut rsi = mission(&store, external);
+    rsi["objectives"] = json!({"backlog": "/controller/backlog", "resident": "improver"});
+    sync(&store, &repo, &rsi, &Value::Null, false);
+    assert_eq!(
+        tasks(&store, external),
+        0,
+        "an absolute backlog's mission never gets the source's sync task"
+    );
+    let snapped = row(&store, external);
+    assert_eq!(
+        snapped["head_commit"], head,
+        "its snapshot still follows main"
+    );
+    assert_eq!(snapped["sync_task"], Value::Null);
+
+    // A mission whose backlog is its own directory owns the source's sync,
+    // even beside the external one.
+    let project = store
+        .mission_add("project", &json!([repo.bare]), "human")
+        .unwrap();
+    let mut core = mission(&store, project);
+    core["objectives"] = json!({"backlog": "docs/feature-map/backlog/core/", "resident": "core"});
+    let members = [
+        (rsi, row(&store, external), false),
+        (core, row(&store, project), false),
+    ];
+    sync_source(&store, &repo.bare, &members).expect("synced");
+    assert_eq!(tasks(&store, external), 0);
+    assert_eq!(
+        tasks(&store, project),
+        1,
+        "the source-relative backlog owns the sync"
+    );
+    assert!(row(&store, project)["sync_task"].is_i64());
+}
+
 /// A relative backlog is snapshotted from main on the first pass that finds
 /// none, even with the snapshot already at main's head, and not again.
 #[test]

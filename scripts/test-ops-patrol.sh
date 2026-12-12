@@ -197,5 +197,50 @@ patrol_run "$state" "$root/proc-normal" "" FLEET="$root/fleet-unwedged.json"
 check_not "a stale-looking but healthy judgement is not interrupted" \
   grep -q '"key": "escape"' "$root/log"
 
+# A WAITING supervisor whose turn stopped idle is not waiting for a turn that
+# ends: on 2026-12-12 session_supervisor sat that way for 75 min holding two
+# unhandled escalations while only WORKING residents were woken. Its own open
+# agent_stuck alert nudges it, once per 15 min, even when the ops resident is
+# not live -- and never when there is no alert to act on.
+supervisor_row() {
+python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json, sys, time
+path, age_ms, stuck, ops = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), sys.argv[4] == "live"
+now = int(time.time()) * 1000
+rows = [{"session_id": "session_supervisor", "live": True, "state": "WAITING",
+         "stuck": stuck, "ambiguity": "turn_stopped_idle", "last_event_at_ms": now - age_ms}]
+if ops:
+    rows.append({"session_id": "session_resident_ops", "live": True, "state": "WAITING",
+                 "stuck": 0.0, "ambiguity": "turn_stopped_idle", "last_event_at_ms": now - 1000})
+with open(path, "w") as fh:
+    json.dump(rows, fh)
+PY
+}
+nudges() { grep -c '^submit --agent agent_supervisor --session session_supervisor .*--key ops-patrol-supervisor-nudge-' "$root/log" || :; }
+echo '[{"state":"open","kind":"agent_stuck","subject":"session_supervisor","key":"agent_stuck:session_supervisor:77","text":"its turn stopped idle"}]' >"$root/supervisor-stuck.json"
+
+state=$root/state-supervisor
+snapshot_of "$state"
+supervisor_row "$root/fleet-supervisor.json" 4502000 0.9 no-ops
+patrol_run "$state" "$root/proc-normal" "$root/supervisor-stuck.json" FLEET="$root/fleet-supervisor.json"
+check "an idle-waiting supervisor with its agent_stuck open is nudged" test "$(nudges)" = 1
+check "the nudge is an input naming the escalations to resume" \
+  grep -q 'turn stopped idle for 75 min and has open work .*Resume it' "$root/log"
+check "the ops resident is not required for the supervisor's nudge" \
+  bash -c '[ "$(grep -c "^submit" "$1")" = 1 ]' _ "$root/log"
+patrol_run "$state" "$root/proc-normal" "$root/supervisor-stuck.json" FLEET="$root/fleet-supervisor.json"
+check "a nudge that already ran is not repeated inside its 15 min" test "$(nudges)" = 0
+
+state=$root/state-supervisor-alertless
+snapshot_of "$state"
+patrol_run "$state" "$root/proc-normal" "" FLEET="$root/fleet-supervisor.json"
+check "without an open agent_stuck alert the idle-waiting supervisor is left alone" test "$(nudges)" = 0
+
+state=$root/state-supervisor-fresh
+snapshot_of "$state"
+supervisor_row "$root/fleet-supervisor-fresh.json" 60000 0.1 live-ops
+patrol_run "$state" "$root/proc-normal" "$root/supervisor-stuck.json" FLEET="$root/fleet-supervisor-fresh.json"
+check "a supervisor whose turn just stopped is not nudged" test "$(nudges)" = 0
+
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

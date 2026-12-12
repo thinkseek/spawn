@@ -148,9 +148,12 @@ fn sync_source(
         .iter()
         .any(|m| m.row["sync_commit"].as_str() == Some(&head));
     // One owner per source, gated whenever any mission on it is (I8).
-    let owner = members
-        .iter()
-        .find(|m| !m.blocked && !own_map(m.mission) && (m.gated || !source_has_gated));
+    let owner = members.iter().find(|m| {
+        !m.blocked
+            && owns_source_map(m.mission)
+            && !own_map(m.mission)
+            && (m.gated || !source_has_gated)
+    });
     let Some(owner) = owner else {
         return Ok(());
     };
@@ -188,6 +191,24 @@ fn attempts(row: &Value) -> Fallible<i32> {
 fn own_map(mission: &Value) -> bool {
     let feats = mission["objectives"]["features"].as_str();
     feats.is_some_and(|f| !Path::new(f).ends_with(REGISTRY))
+}
+
+/// Whether the source's [`REGISTRY`] at its main is `mission`'s feature map
+/// at all (docs/feature-map.md): always, without objectives; of an objectives
+/// mission, only when its backlog is a directory of the source (as
+/// `spawn project up` provisions) or it names `REGISTRY` itself. A mission
+/// pursuing an absolute backlog elsewhere reads that controller's objectives,
+/// and a sync task beside them would take its one objective slot (e2e: the
+/// mission got its objective's task and a sync task beside it, no objective
+/// assigned again).
+fn owns_source_map(mission: &Value) -> bool {
+    let Some(backlog) = mission["objectives"]["backlog"].as_str() else {
+        return true;
+    };
+    !Path::new(backlog).is_absolute()
+        || mission["objectives"]["features"]
+            .as_str()
+            .is_some_and(|features| Path::new(features).ends_with(REGISTRY))
 }
 
 /// `mission`'s backlog when it is a directory of its source's main.
