@@ -151,6 +151,12 @@ fn loop_watermarks_matches_watermark_status_and_dispatch_watermark() {
         let combined = store.loop_watermarks().expect("loop_watermarks");
         let status = store.watermark_status().expect("watermark_status");
         let dispatch = store.dispatch_watermark().expect("dispatch_watermark");
+        let (key, now) = store
+            .integrate_watermark()
+            .expect("integrate")
+            .expect("unheld");
+        assert_eq!(key.events, dispatch, "{label}: integrator frontier");
+        assert!(now > 0);
         assert_eq!(combined.watermark, status.watermark, "{label}: watermark");
         assert_eq!(combined.held, status.held, "{label}: held");
         assert_eq!(
@@ -219,4 +225,47 @@ fn loop_watermarks_matches_watermark_status_and_dispatch_watermark() {
     let after_control = assert_matches("after control.recorded");
     assert_eq!(after_control.watermark, control_id);
     assert_eq!(after_control.dispatch_watermark, control_id);
+}
+
+#[test]
+fn map_sync_invalidates_even_without_a_timestamp_change() {
+    let (store, schema) = store("map_sync_mark");
+    let mark = || {
+        store
+            .integrate_watermark()
+            .expect("integrate")
+            .expect("unheld")
+            .0
+    };
+    let empty = mark();
+    store
+        .feature_map_upsert(
+            1,
+            "head",
+            "path",
+            Some("large"),
+            &serde_json::json!({}),
+            true,
+            Some(&serde_json::json!({"files": []})),
+        )
+        .expect("snapshot");
+    let written = mark();
+    assert_ne!(empty, written);
+    assert_eq!(written, mark());
+    store
+        .feature_map_sync_mark(1, Some("head"), None, 1)
+        .expect("sync");
+    assert_ne!(written, mark());
+    let rows = store.feature_sync_rows().expect("metadata");
+    assert_eq!(rows["1"]["has_backlog"], true);
+    assert!(rows["1"].get("registry").is_none() && rows["1"].get("backlog").is_none());
+
+    let mut client = admin(&schema);
+    let mut tx = client.transaction().expect("begin");
+    tx.batch_execute("update mission_feature_maps set sync_attempts = 2")
+        .expect("write");
+    store
+        .mission_add("later", &serde_json::json!([]), "human")
+        .expect("later commit");
+    assert!(store.integrate_watermark().expect("held mark").is_none());
 }

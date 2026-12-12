@@ -661,18 +661,13 @@ impl Bridge {
                 );
                 continue;
             }
-            let decoded = match decode_envelope(&row.payload, &row.session_id) {
-                Ok(decoded) => decoded,
-                Err(error) => {
-                    eprintln!(
-                        "spawn: fold snapshot for {} refused: {error}; folding the session \
-                         from event 0 and refreshing the snapshot",
-                        row.session_id
-                    );
-                    continue;
+            let decoded = decode_envelope(&row.payload, &row.session_id).and_then(|decoded| {
+                if decoded.last_event_id != row.last_event_id {
+                    return Err(FoldSnapshotError::BadHeader);
                 }
-            };
-            let view = match decoded.state.into_view() {
+                decoded.state.into_view()
+            });
+            let view = match decoded {
                 Ok(view) => view,
                 Err(error) => {
                     eprintln!(
@@ -680,6 +675,10 @@ impl Bridge {
                          from event 0 and refreshing the snapshot",
                         row.session_id
                     );
+                    // Replay may end at exactly the damaged row's watermark.
+                    if let Err(error) = store.discard_corrupt_fold_snapshot(&row) {
+                        eprintln!("spawn: cannot discard damaged snapshot: {error}");
+                    }
                     continue;
                 }
             };
@@ -693,9 +692,10 @@ impl Bridge {
                     continue;
                 }
             };
-            // The envelope watermark is the fold's own; the column is the
-            // store's monotonic guard. They are written together and agree.
-            let watermark = decoded.last_event_id.max(row.last_event_id);
+            // The recovery flush only needs to send sessions with a tail.
+            let watermark = row.last_event_id;
+            self.fold_flushed_watermark
+                .insert(session.clone(), watermark);
             self.sessions.insert(session.clone(), view);
             self.fold_watermarks.insert(session.clone(), watermark);
             self.session_watermark.insert(session, watermark);

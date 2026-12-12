@@ -2594,6 +2594,7 @@
         "crates/spawn-cli/src/integrate/landing_tests.rs",
         "crates/spawn-cli/src/integrate/main_red_tests.rs",
         "crates/spawn-cli/src/integrate/owner.rs",
+        "crates/spawn-cli/src/integrate/reads.rs",
         "crates/spawn-cli/src/integrate/remote.rs",
         "crates/spawn-cli/src/integrate/remote_d6_fallback_tests.rs",
         "crates/spawn-cli/src/integrate/retained.rs",

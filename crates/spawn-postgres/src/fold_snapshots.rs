@@ -16,22 +16,19 @@ const LOAD_SNAPSHOTS: &str = "
 select session_id, fold_version, last_event_id, payload
   from spawn_session_fold_snapshots";
 
-/// Upsert one snapshot. The `WHERE` on the conflict update makes a write
-/// whose watermark is not newer than the stored one a no-op: concurrent
-/// writers (two Bridges, a retry, a periodic flush racing a recovery) can
-/// never regress `last_event_id` or replace a newer fold with an older one.
-/// A repeated upsert of the same watermark updates the payload (the same
-/// deterministic fold encodes to the same body).
+/// Only a format change may replace an equal watermark.
 const UPSERT_SNAPSHOT: &str = "
 insert into spawn_session_fold_snapshots
     (session_id, fold_version, last_event_id, payload, updated_at_ms)
-values ($1, $2, $3, $4, $5)
+values ($1, $2, $3, $4, spawn_now_ms())
 on conflict (session_id) do update set
     fold_version   = excluded.fold_version,
     last_event_id  = excluded.last_event_id,
     payload        = excluded.payload,
     updated_at_ms  = excluded.updated_at_ms
-where excluded.last_event_id >= spawn_session_fold_snapshots.last_event_id";
+where excluded.last_event_id > spawn_session_fold_snapshots.last_event_id
+   or (excluded.last_event_id = spawn_session_fold_snapshots.last_event_id
+       and excluded.fold_version <> spawn_session_fold_snapshots.fold_version)";
 
 impl SessionFoldSnapshotStore for PostgresStore {
     fn load_fold_snapshots(&self) -> Result<Vec<FoldSnapshotRow>, StoreError> {
@@ -54,8 +51,22 @@ impl SessionFoldSnapshotStore for PostgresStore {
         Ok(snapshots)
     }
 
+    fn discard_corrupt_fold_snapshot(&self, row: &FoldSnapshotRow) -> Result<(), StoreError> {
+        // A concurrent repair must survive.
+        self.execute(
+            "delete from spawn_session_fold_snapshots
+              where session_id = $1 and fold_version = $2 and last_event_id = $3 and payload = $4",
+            &[
+                &row.session_id,
+                &i32::try_from(row.fold_version).unwrap_or(i32::MAX),
+                &i64::try_from(row.last_event_id).unwrap_or(i64::MAX),
+                &row.payload,
+            ],
+        )?;
+        Ok(())
+    }
+
     fn upsert_fold_snapshot(&self, row: &FoldSnapshotRow) -> Result<(), StoreError> {
-        let updated_at_ms = self.now_ms()?;
         // The values are a format version (1) and a primary-key event id, far
         // inside the signed column ranges; the fallbacks only satisfy the
         // types for an impossible out-of-range input.
@@ -63,13 +74,7 @@ impl SessionFoldSnapshotStore for PostgresStore {
         let last_event_id = i64::try_from(row.last_event_id).unwrap_or(i64::MAX);
         self.execute(
             UPSERT_SNAPSHOT,
-            &[
-                &row.session_id,
-                &fold_version,
-                &last_event_id,
-                &row.payload,
-                &updated_at_ms,
-            ],
+            &[&row.session_id, &fold_version, &last_event_id, &row.payload],
         )?;
         Ok(())
     }

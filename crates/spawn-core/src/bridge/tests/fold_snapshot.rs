@@ -27,6 +27,7 @@ use crate::time::SystemClock;
 struct MemFoldStore {
     rows: std::sync::Mutex<HashMap<String, FoldSnapshotRow>>,
     load_calls: AtomicUsize,
+    writes: AtomicUsize,
 }
 
 impl SessionFoldSnapshotStore for MemFoldStore {
@@ -36,6 +37,7 @@ impl SessionFoldSnapshotStore for MemFoldStore {
     }
 
     fn upsert_fold_snapshot(&self, row: &FoldSnapshotRow) -> Result<(), StoreError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
         let mut rows = self.rows.lock().unwrap();
         if let Some(existing) = rows.get(&row.session_id)
             && existing.last_event_id > row.last_event_id
@@ -275,6 +277,16 @@ fn prefix_with_snapshot() -> (Arc<MemoryStore>, Arc<MemFoldStore>, SessionId) {
     assert_eq!(row.last_event_id, max_event_id(&store, &session));
     drop(rows);
     (store, snapshots, session)
+}
+
+#[test]
+fn recovery_without_a_tail_sends_no_snapshots() {
+    let (store, snapshots, _) = prefix_with_snapshot();
+    let before = snapshots.writes.load(Ordering::SeqCst);
+    bridge_over(&store, Some(snapshots.clone()))
+        .recover()
+        .expect("recover");
+    assert_eq!(snapshots.writes.load(Ordering::SeqCst), before);
 }
 
 #[test]

@@ -163,10 +163,14 @@ pub trait SessionFoldSnapshotStore: Send + Sync {
     /// Every stored snapshot row, one per session, for a cold start.
     fn load_fold_snapshots(&self) -> Result<Vec<FoldSnapshotRow>, StoreError>;
 
-    /// Upsert one snapshot for `row.session_id`. A row whose
-    /// `last_event_id` is not greater than the stored watermark must not
-    /// replace the stored snapshot (idempotent and concurrent upserts are
-    /// safe).
+    /// Forget a damaged row if it is still current. Stores that overwrite
+    /// equal watermarks already heal it on replay.
+    fn discard_corrupt_fold_snapshot(&self, _row: &FoldSnapshotRow) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Never regress the watermark. A format change can replace an equal
+    /// watermark, and repeating a current snapshot is idempotent.
     fn upsert_fold_snapshot(&self, row: &FoldSnapshotRow) -> Result<(), StoreError>;
 }
 

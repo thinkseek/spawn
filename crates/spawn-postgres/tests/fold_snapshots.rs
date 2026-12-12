@@ -247,8 +247,7 @@ fn pg_snapshot_plus_tail_matches_full_replay() {
 
 #[test]
 fn pg_corrupt_snapshot_falls_back_and_heals() {
-    let (store, schema_name, _schema) = prefix_snapshot("fold_corrupt");
-    append_tail(&store);
+    let (store, schema_name, _schema) = prefix_snapshot("fold_corrupt"); // No tail: replay must heal even at the same watermark.
 
     let mut full = bridge(&store, false);
     full.recover().expect("full recovery");
@@ -321,6 +320,28 @@ fn pg_version_mismatch_falls_back_and_heals() {
     let (version, _watermark, payload) = snapshot_row(&mut client);
     assert_eq!(version, 1, "the heal flush writes the current version");
     assert!(payload.starts_with(b"spawn-session-fold-snapshot 1 "));
+}
+
+#[test]
+fn pg_only_a_format_change_can_replace_an_equal_watermark() {
+    let (store, schema) = store("fold_same_watermark");
+    let mut client = admin(&schema);
+    let write = |last_event_id, fold_version, body: &[u8]| {
+        store
+            .upsert_fold_snapshot(&spawn_core::port::FoldSnapshotRow {
+                session_id: SESSION.to_string(),
+                fold_version,
+                last_event_id,
+                payload: body.to_vec(),
+            })
+            .expect("upsert");
+    };
+    write(5, 1, b"first");
+    write(5, 1, b"duplicate");
+    write(4, 2, b"stale");
+    assert_eq!(snapshot_row(&mut client), (1, 5, b"first".to_vec()));
+    write(5, 2, b"new format");
+    assert_eq!(snapshot_row(&mut client), (2, 5, b"new format".to_vec()));
 }
 
 #[test]

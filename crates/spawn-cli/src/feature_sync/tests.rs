@@ -482,6 +482,7 @@ fn a_relative_backlog_is_snapshotted_though_the_head_did_not_move() {
     );
     assert_eq!(snapped["head_commit"], head);
     assert_eq!(tasks(&store, id), 0, "the head was synced already (I1)");
-    sync(&store, &repo, &m, &snapped, false);
+    let metadata = store.feature_sync_rows().unwrap();
+    sync(&store, &repo, &m, &metadata[id.to_string()], false);
     assert_eq!(row(&store, id)["updated_at_ms"], snapped["updated_at_ms"]);
 }

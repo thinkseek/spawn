@@ -143,6 +143,17 @@ pub(crate) const DISPATCH_WATERMARK: &str = concat!(
         ) top on true"
 );
 
+/// Cache key for the integrator. Feature maps also have direct writes
+/// (including sync state changes that leave updated_at_ms untouched).
+#[derive(Debug, PartialEq, Eq)]
+pub struct IntegrateWatermark {
+    /// The same filtered, commit-safe frontier used by dispatch.
+    pub events: i64,
+    /// Mission, task and alert writes are serialized by the control session.
+    pub control: i64,
+    maps: Option<String>,
+}
+
 /// When the earliest leased command in the queue may be claimed: the next
 /// time the Bridge has work it cannot do now. `null` when nothing is
 /// unfinished; `0` when an unfinished command holds no lease at all (a
@@ -262,6 +273,33 @@ impl PostgresStore {
     pub fn dispatch_watermark(&self) -> Result<i64, StoreError> {
         let row = self.query_one_watermark(DISPATCH_WATERMARK, &[])?;
         Ok(row.get("id"))
+    }
+
+    /// Read the integrator's key and database clock in one snapshot.
+    /// A held frontier may hide an already visible write, so return no key
+    /// until it clears. Only tuple metadata is read from the map table.
+    pub fn integrate_watermark(&self) -> Result<Option<(IntegrateWatermark, i64)>, StoreError> {
+        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+            "select w.*, spawn_now_ms() as now_ms,
+                    coalesce((select id from spawn_events where session_id = 'session_control'
+                                and event_name = 'control.recorded' order by id desc limit 1), 0) as control,
+                    (select md5(string_agg(mission_id::text || ':' || xmin::text, ',' order by mission_id))
+                       from mission_feature_maps) as maps
+               from ({DISPATCH_WATERMARK}) w"
+        )
+        });
+        let row = self.query_one_watermark(&SQL, &[])?;
+        Ok((!row.get::<_, bool>("wm_held")).then(|| {
+            (
+                IntegrateWatermark {
+                    events: row.get("id"),
+                    control: row.get("control"),
+                    maps: row.get("maps"),
+                },
+                row.get("now_ms"),
+            )
+        }))
     }
 
     /// Read both the unfiltered [`Self::watermark_status`] frontier and the
