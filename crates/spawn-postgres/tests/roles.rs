@@ -677,7 +677,7 @@ const HUMAN_FUNCTIONS: [&str; 10] = [
     "spawn_human_input(text,text,text) EXECUTE",
     "spawn_human_key(text,text,text) EXECUTE",
     "spawn_human_master_message(text,text,text) EXECUTE",
-    "spawn_human_pause(bigint,text) EXECUTE",
+    "spawn_human_pause(bigint,text,text) EXECUTE",
     "spawn_human_resume(bigint,bigint,text) EXECUTE",
     "spawn_human_task(text,text,text,text) EXECUTE",
 ];
@@ -1112,7 +1112,7 @@ const HUMAN_ALLOWED_SIGNATURES: [&str; 8] = [
     "spawn_human_input(text, text, text)",
     "spawn_human_key(text, text, text)",
     "spawn_human_master_message(text, text, text)",
-    "spawn_human_pause(bigint, text)",
+    "spawn_human_pause(bigint, text, text)",
     "spawn_human_task(text, text, text, text)",
     "spawn_human_resume(bigint, bigint, text)",
 ];
@@ -1124,7 +1124,7 @@ const ALL_HUMAN_SIGNATURES: [&str; 9] = [
     "spawn_human_input(text, text, text)",
     "spawn_human_key(text, text, text)",
     "spawn_human_master_message(text, text, text)",
-    "spawn_human_pause(bigint, text)",
+    "spawn_human_pause(bigint, text, text)",
     "spawn_human_task(text, text, text, text)",
     "spawn_human_resume(bigint, bigint, text)",
 ];

@@ -97,7 +97,7 @@ pub(crate) const HUMAN_RESUME: &str = "select spawn_human_resume($1, $2, $3)";
 /// the `mission.paused` record's event id, SQLSTATE P0002 for no such
 /// mission, 55000 when the mission is closed or already paused. `$1`
 /// mission, `$2` reason (or null).
-pub(crate) const HUMAN_PAUSE: &str = "select spawn_human_pause($1, $2)";
+pub(crate) const HUMAN_PAUSE: &str = "select spawn_human_pause($1, $2, $3)";
 
 /// A person's message to the supervisor from Master Control, through
 /// `spawn_human_master_message` (issue #91): `{command_id, wake_command_id,
@@ -428,9 +428,12 @@ impl PostgresStore {
         &self,
         mission: i64,
         reason: Option<&str>,
+        key: Option<&str>,
     ) -> Result<HumanPause, StoreError> {
         let masked = reason.map(pause_reason);
-        let answer = self.lock().query_one(HUMAN_PAUSE, &[&mission, &masked]);
+        let answer = self
+            .lock()
+            .query_one(HUMAN_PAUSE, &[&mission, &masked, &key]);
         let error = match answer {
             Ok(row) => return Ok(HumanPause::Paused(row.get::<_, i64>(0))),
             Err(error) => error,

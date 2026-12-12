@@ -267,4 +267,16 @@ fn the_page_resumes_exactly_the_halt_it_shows_once() {
         .expect_err("only the page");
     assert_eq!(error.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
     assert_eq!(resumes(&mut client).len(), 2);
+
+    let pause = |reason| {
+        page.human_pause(mission, Some(reason), Some("p1"))
+            .expect("answered")
+    };
+    let first = pause("hold");
+    assert!(matches!(first, spawn_postgres::HumanPause::Paused(_)));
+    assert_eq!(pause("hold"), first);
+    assert!(matches!(
+        pause("changed"),
+        spawn_postgres::HumanPause::Refused(_)
+    ));
 }

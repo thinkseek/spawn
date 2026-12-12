@@ -163,7 +163,7 @@ const LOCKED_FUNCTION_CONTRACTS: &[FunctionContract] = &[
     },
     FunctionContract {
         name: "spawn_human_pause",
-        identity_args: "p_mission bigint, p_reason text",
+        identity_args: "p_mission bigint, p_reason text, p_key text",
         result_type: "bigint",
         security_definer: true,
         pinned_search_path: true,
