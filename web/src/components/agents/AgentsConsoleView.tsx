@@ -33,6 +33,7 @@ import {
   pinnedGuardRefusal,
   queueAnswerTouchedTerminal,
   queueKeyLeaving,
+  queueKeyServes,
   queueListFromState,
   reduceAction,
   reduceAgentEvents,
@@ -338,8 +339,13 @@ export function AgentsConsoleView({
   const [draftSlot] = useState(() => "spawn.composer." + tokenScope(getServeToken()));
   const [saved] = useState(() => {
     const entry = parseStash(readStoredText(draftStore, draftSlot))[0];
-    return selectedAddress && entry?.sessionScope === selectedAddress
-      ? { ...splitBlocks(entry.blocks), key: entry.id } : null;
+    if (!selectedAddress || entry?.sessionScope !== selectedAddress) return null;
+    const uses = new Map<string, QueueKeyUse>();
+    if (entry.sentMode) uses.set(entry.id, {
+      kind: "sent",
+      request: { address: selectedAddress, mode: entry.sentMode, text: serializeBlocks(entry.blocks) },
+    });
+    return { ...splitBlocks(entry.blocks), key: entry.id, uses };
   });
   const [heldQueueKey, setHeldQueueKey] = useState<HeldQueueKey>(() =>
     saved ? { origin: "auto", key: saved.key } : freshQueueKey(),
@@ -347,19 +353,27 @@ export function AgentsConsoleView({
   // Every idempotency key this view has sent a queue dispatch with, and what
   // became of it. A ref, read when a dispatch leaves: the key it carries is
   // judged against what has been sent by then, not against a render.
-  const queueKeyUsesRef = useRef(new Map<string, QueueKeyUse>());
+  const queueKeyUsesRef = useRef(saved?.uses ?? new Map<string, QueueKeyUse>());
   const textDraft = useDraft(saved?.text);
   // Large pastes folded out of the composer text (#617); they leave with it.
   const [composerFolds, setComposerFolds] = useState<FoldedPaste[]>(saved?.folds ?? []);
   useEffect(() => {
     if (!selectedAddress || !draftStore) return;
-    if (!textDraft.text && !composerFolds.length &&
-        parseStash(readStoredText(draftStore, draftSlot))[0]?.sessionScope !== selectedAddress) return;
+    if (!textDraft.text && !composerFolds.length) {
+      if (parseStash(readStoredText(draftStore, draftSlot))[0]?.sessionScope === selectedAddress)
+        writeStoredJson(draftStore, draftSlot, []);
+      return;
+    }
     const blocks = draftBlocks(textDraft.text, composerFolds);
-    writeStoredJson(draftStore, draftSlot, textDraft.text || composerFolds.length
-      ? [{ id: heldQueueKey.key, sessionScope: selectedAddress, createdAtMs: Date.now(), blocks }]
-      : []);
-  }, [draftStore, draftSlot, selectedAddress, heldQueueKey, textDraft.text, composerFolds]);
+    const use = queueKeyUsesRef.current.get(heldQueueKey.key);
+    const sentMode = use?.kind === "sent" && queueKeyServes(use, {
+      address: selectedAddress, mode: use.request.mode, text: serializeBlocks(blocks),
+    }) ? use.request.mode : undefined;
+    writeStoredJson(draftStore, draftSlot, [{
+      id: use && !sentMode ? freshQueueKey().key : heldQueueKey.key,
+      sessionScope: selectedAddress, createdAtMs: Date.now(), blocks, sentMode,
+    }]);
+  }, [draftStore, draftSlot, selectedAddress, heldQueueKey, textDraft.text, composerFolds, queueMutationState.kind]);
   const composerFoldsRef = useRef(composerFolds);
   composerFoldsRef.current = composerFolds;
 

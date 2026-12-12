@@ -28,6 +28,7 @@ export interface FoldedPaste {
 export interface PromptStashEntry {
   readonly id: string;
   readonly sessionScope: string | null;
+  readonly sentMode?: AgentQueueMode;
   readonly blocks: readonly ComposerBlock[];
   readonly createdAtMs: number;
 }
@@ -215,6 +216,8 @@ export function parseStash(raw: string | null): PromptStashEntry[] {
     ) {
       out.push({
         id: r.id,
+        ...(r.sentMode === "auto" || r.sentMode === "queue" || r.sentMode === "steer"
+          ? { sentMode: r.sentMode } : {}),
         sessionScope: r.sessionScope,
         blocks: r.blocks,
         createdAtMs: r.createdAtMs,
