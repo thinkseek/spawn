@@ -5855,6 +5855,10 @@ mod tests {
 
         let tasks = shown["tasks"].as_array().expect("tasks array");
         assert_eq!(tasks.len(), 3);
+        // The supervisor reads the control log, so the gate facts are
+        // answered by the log itself rather than marked unavailable; this
+        // task never gated, so its latest gate is null. Its delivery and
+        // report facts still need more than the log's grant.
         assert_eq!(
             tasks[0]["diagnostics"]["delivery"]["unavailable"],
             "restricted login"
@@ -5865,10 +5869,14 @@ mod tests {
             "restricted login"
         );
         assert_eq!(tasks[1]["diagnostics"]["report"]["status"], "report absent");
-        assert_eq!(
-            tasks[2]["diagnostics"]["gate_details_unavailable"],
-            "restricted login"
+        assert!(
+            tasks[2]["diagnostics"]
+                .get("gate_details_unavailable")
+                .is_none(),
+            "the supervisor reads the gate facts: {}",
+            tasks[2]["diagnostics"]
         );
+        assert_eq!(tasks[2]["diagnostics"]["latest_gate"], Value::Null);
         assert!(tasks[2]["diagnostics"]["landing"].is_object());
         let printed = shown.to_string();
         for secret in [

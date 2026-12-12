@@ -1923,6 +1923,26 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, StoreError>
     serde_json::from_value(value).map_err(|error| StoreError::Backend(error.to_string()))
 }
 
+/// Every agent job leased now, with the node its lease names and the
+/// engine and model its spec's grant carries ([`PostgresStore::home_remote_agents`]).
+/// Home's board reads these sessions from nowhere else: a remote worker has
+/// no local fleet row, so without them it is invisible while it works.
+const HOME_REMOTE_AGENTS: &str = r"
+select coalesce(jsonb_agg(jsonb_build_object(
+           'job_id', j.job_id,
+           'session_id', j.spec ->> 'session_id',
+           'agent_id', j.spec ->> 'agent_id',
+           'node', n.name,
+           'engine', jsonb_extract_path_text(j.spec, 'inputs', 'engine'),
+           'model', jsonb_extract_path_text(j.spec, 'inputs', 'model'),
+           'leased_at_ms', j.leased_at_ms,
+           'mission_id', j.mission_id,
+           'task_id', j.task_id
+       ) order by j.leased_at_ms, j.job_id), '[]'::jsonb)
+  from spawn_remote_jobs j
+  left join spawn_node_state n on n.node_id = j.node_id
+ where j.kind = 'agent' and j.state = 'leased'";
+
 impl PostgresStore {
     /// One gateway function in a transaction of its own, verify-then-commit
     /// (design §4.2 step 7): `commit` sees the answer; true commits, false
@@ -3094,6 +3114,14 @@ impl PostgresStore {
         .map_err(|error| backend(&error))?;
         tx.commit().map_err(|error| backend(&error))?;
         Ok(Publication::Recorded(reported))
+    }
+
+    /// The agent jobs running now (`kind = 'agent'`, `state = 'leased'`),
+    /// for Home's agent list: each job's session and agent (when the spec
+    /// names them), the node it is leased to, the engine and model its
+    /// grant carries, when it was leased, and the mission task it serves.
+    pub fn home_remote_agents(&self) -> Result<Value, StoreError> {
+        self.query_json(HOME_REMOTE_AGENTS, &[])
     }
 
     /// One remote job, or `None`.

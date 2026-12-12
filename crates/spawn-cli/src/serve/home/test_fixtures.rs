@@ -33,6 +33,8 @@ pub(super) fn inputs(agents: Value) -> Inputs {
         now_ms: NOW,
         supervised: true,
         agents,
+        remote_agents: json!([]),
+        follow_ups: Ok(Vec::new()),
         restarts_24h: 0,
         disk: json!([{"label": "workspace", "free_bytes": 100_000_000_000_u64,
                       "total_bytes": 200_000_000_000_u64, "warn_bytes": 10_000_000_000_u64,
@@ -114,7 +116,7 @@ pub(super) fn supervisor_with(
             )
         })
         .collect();
-    super::fleet::supervisor(&rows, attention, supervised, NOW).state
+    super::fleet::supervisor(&rows, attention, supervised, NOW, &[]).state
 }
 
 pub(super) fn board() -> Value {

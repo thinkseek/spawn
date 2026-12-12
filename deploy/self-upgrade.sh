@@ -109,6 +109,13 @@
 #     `rollback <from> -> <prev>` reason, so the live anchor follows the
 #     rollback symmetrically.
 #
+#   - Controller sync (worker-node and unified, after a successful upgrade):
+#     when `$rsi_dir/controllers/spawn` and `$rsi_dir/missions/spawn.git`
+#     exist and the controller tree's commit is not main, `controller.sh
+#     update spawn` builds and activates main's generation, keeping the
+#     live generation's `web/node_modules` and `bin/spawn-gate*` slots. It
+#     is best-effort: a failure warns, and the upgrade stays successful.
+#
 # Exit codes:
 #   0  upgraded cleanly, rolled back explicitly, or --dry-run verification passed
 #   1  refused pre-switch (checksum, layout, tarball, db-blind, 0 active units, lock, backup)
@@ -2218,6 +2225,52 @@ record_control_plane_deploy_finished() {
   return 0
 }
 
+# The tree the missions run from (`$rsi_dir/controllers/spawn`, the live
+# generation deploy/controller.sh builds) comes from the missions' own
+# source (`$rsi_dir/missions/spawn.git` main), not from this release: a
+# worker or unified upgrade of the binaries leaves it on the commit it was
+# built at, and the missions keep running that tree's gate and scenarios.
+# When it lags main, build and activate a generation of main with the same
+# web/node_modules and gate slots the live generation carries. Best-effort:
+# the upgrade already succeeded, so a failure is a warning.
+sync_controller_checkout() {
+  local controller="$rsi_dir/controllers/spawn"
+  local missions="$rsi_dir/missions/spawn.git"
+  [ -d "$controller" ] && [ -f "$controller/.controller" ] || return 0
+  [ -d "$missions" ] || return 0
+  local current="" main
+  current=$(cat "$controller/.controller" 2>/dev/null) || current=""
+  [[ $current =~ ^[0-9a-f]{40}$ ]] || return 0
+  main=$(git --git-dir="$missions" rev-parse --verify --quiet main) || return 0
+  [ "$current" != "$main" ] || return 0
+  # Only a commit the missions' source holds may be built: a controller on
+  # a commit it does not hold is left for a person to look at.
+  if ! git --git-dir="$missions" cat-file -e "$current^{commit}" 2>/dev/null; then
+    warn "controller sync: $controller is on $current, which $missions does not hold; left alone"
+    return 0
+  fi
+  local script="$controller/deploy/controller.sh"
+  [ -f "$script" ] || return 0
+  local modules="$controller/web/node_modules" gate="$controller/bin/spawn-gate"
+  [ -d "$modules" ] || modules=""
+  { [ -x "$gate" ] && [ ! -L "$gate" ]; } || gate=""
+  local -a slots=()
+  local arch path
+  for arch in x86_64 aarch64; do
+    path="$controller/bin/spawn-gate-linux-$arch"
+    if [ -x "$path" ] && [ ! -L "$path" ]; then
+      slots+=("--gate-linux-$arch" "$path")
+    fi
+  done
+  if SPAWN_BIN="$rsi_dir/bin/spawn" bash "$script" update spawn "$missions" "$main" \
+    "$modules" "$gate" ${slots[@]+"${slots[@]}"} >/dev/null 2>&1; then
+    say "controller sync: controllers/spawn ${current:0:12} -> ${main:0:12}"
+  else
+    warn "controller sync: controller.sh update spawn failed; controllers/spawn stays on ${current:0:12} (update it by hand)"
+  fi
+  return 0
+}
+
 parse_self_upgrade_args() {
   local need_val
   need_val() {
@@ -2447,6 +2500,11 @@ main() {
   # and is audited above.
   record_control_plane_deploy_finished "$version" "self-upgrade $version"
   prune_old_releases "$version" "$prev_for_state" || warn "post-upgrade release prune failed"
+  # A worker or unified host also runs the missions: bring their controller
+  # tree to main when this upgrade left it behind (never fatal).
+  if [ "$role" = "worker-node" ] || [ "$role" = "unified" ]; then
+    sync_controller_checkout
+  fi
   exit 0
 }
 

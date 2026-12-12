@@ -491,6 +491,43 @@ fn board_mission(board: Option<&Value>, mission_id: i64) -> Option<&Value> {
     items(board?, "missions").find(|mission| int(mission, "id") == Some(mission_id))
 }
 
+/// The mission a board task belongs to.
+fn board_task_mission(board: Option<&Value>, task_id: i64) -> Option<i64> {
+    items(board?, "missions").find_map(|mission| {
+        items(mission, "tasks")
+            .any(|task| int(task, "id") == Some(task_id))
+            .then(|| int(mission, "id"))
+            .flatten()
+    })
+}
+
+/// The missions whose own row already says their work waits: halted (its
+/// `halted:<id>` item carries the resume) or paused (its pause item).
+fn waiting_missions(board: Option<&Value>) -> BTreeSet<i64> {
+    let mut missions = BTreeSet::new();
+    let Some(board) = board else {
+        return missions;
+    };
+    for mission in items(board, "missions").filter(|mission| is_active_mission(mission)) {
+        let waiting =
+            text(mission, "halted").is_some() || int(&mission["paused"], "event_id").is_some();
+        if let (true, Some(id)) = (waiting, int(mission, "id")) {
+            missions.insert(id);
+        }
+    }
+    missions
+}
+
+/// The missions whose open `controller_behind` alert already says their
+/// gate waits: a `task_gate_wait_stalled` about one of their tasks is that
+/// alert again, for one task.
+fn controller_behind_missions(sources: &Sources) -> BTreeSet<i64> {
+    live_alerts_on(sources.alerts, sources.rows, sources.board)
+        .filter(|alert| text(alert, "kind") == Some("controller_behind"))
+        .filter_map(|alert| alert_mission_id(alert, text(alert, "subject").unwrap_or_default()))
+        .collect()
+}
+
 /// The mission id a mission-scoped alert names: `evidence.mission`,
 /// `mission #<N>` in subject, or `mission_halted:<id>:...` in key.
 fn alert_mission_id(alert: &Value, subject: &str) -> Option<i64> {
@@ -880,6 +917,12 @@ fn supervisor_handling_alert(alert: &Value, sources: &Sources) -> bool {
 
 /// The open alerts worth acting on.
 fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActionItem> {
+    // A halted or paused mission's task stalls are its own state's (the
+    // queue already carries the resume); a mission's `controller_behind`
+    // says why its gate waits, so each task's `task_gate_wait_stalled` is
+    // that alert again, not a new one.
+    let waiting = waiting_missions(sources.board);
+    let behind = controller_behind_missions(sources);
     live_alerts_on(sources.alerts, sources.rows, sources.board)
         .filter_map(|alert| {
             let kind = text(alert, "kind")?;
@@ -890,6 +933,16 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
                 || supervisor_handling_alert(alert, sources)
             {
                 return None;
+            }
+            if matches!(kind, "task_revise_stalled" | "task_gate_wait_stalled") {
+                let mission = alert_task_id(alert, subject)
+                    .and_then(|task| board_task_mission(sources.board, task));
+                let muted = mission.is_some_and(|mission| waiting.contains(&mission))
+                    || (kind == "task_gate_wait_stalled"
+                        && mission.is_some_and(|mission| behind.contains(&mission)));
+                if muted {
+                    return None;
+                }
             }
             let evidence = &alert["evidence"];
             let command = if kind == "owner_request_waiting" {

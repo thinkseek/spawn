@@ -21,7 +21,8 @@
 //!   `live` is the capacity the cluster has.
 //! - `supervisor`: always present, one closed state (`active`, `idle`,
 //!   `needs_human`, `unreachable`, `not_started`), with its notes for the
-//!   owner.
+//!   owner: its `For the owner:` lines and its own open reminders
+//!   (`spawn_follow_ups`), each once.
 //! - `always_on`: the supervisor and the residents expected to run;
 //!   `running + missing.len() == expected`. A resident placed remotely
 //!   (`objectives.placement` `remote`) is never missing for want of a
@@ -37,7 +38,9 @@
 //!   taken for idle.
 //! - `agents`: every agent that has not ended, in exactly one bucket by its
 //!   status (serve/agent_status.rs): `running + idle + waiting_human +
-//!   unreachable == total`.
+//!   unreachable == total`. A worker leased on a node (`spawn_remote_jobs`
+//!   `kind = 'agent'`, `leased`) is running, though it has no local session
+//!   row; one a local row names is counted once.
 //! - `missions`: each open mission's progress, and the counts by status.
 //! - `action_required`: one queue, each thing once: approvals on live
 //!   panes, escalations, halted missions, held sources and the alerts worth
@@ -91,6 +94,12 @@ pub(super) struct Inputs {
     pub(super) supervised: bool,
     /// The fleet board, labelled, each row with its `status`.
     pub(super) agents: Value,
+    /// The agent jobs leased on nodes now (`home_remote_agents`): workers
+    /// with no local fleet row.
+    pub(super) remote_agents: Value,
+    /// The supervisor's open reminders (`open_follow_ups`), merged into
+    /// its notes; `Err` when that read failed.
+    pub(super) follow_ups: Result<Vec<spawn_core::follow_up::OpenFollowUp>, String>,
     /// The day's automatic restarts of always-on agents
     /// (`ladder_24h.liveness`).
     pub(super) restarts_24h: i64,
@@ -319,7 +328,7 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
     let label_ctx = super::label_context(freshness)?;
     let disk_raw = super::host_disk(freshness)?;
     let disk = crate::disk::report(&disk_raw);
-    let (agents, restarts_24h, now_ms, (home_facts, triage)) = {
+    let (agents, remote_agents, follow_ups, restarts_24h, now_ms, (home_facts, triage)) = {
         let store = super::open_store()?;
         let mut agents = store.fleet_board().map_err(super::err)?;
         super::labels::label_fleet(&mut agents, &label_ctx);
@@ -328,6 +337,11 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
         // supervisor/always-on summaries and action queue must not count
         // `agent_term_*` rows that never started.
         super::agent_status::filter_synthetic_ghosts(&mut agents);
+        let remote_agents = store.home_remote_agents().map_err(super::err)?;
+        let follow_ups = store
+            .open_follow_ups()
+            .map(|(_, open)| open)
+            .map_err(super::err);
         let health = store.fleet_health().map_err(super::err)?;
         let facts = store.home_mission_facts().map_err(super::err);
         let now = health["generated_at_ms"]
@@ -335,7 +349,14 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
             .unwrap_or_else(super::now_ms);
         let restarts = health["ladder_24h"]["liveness"].as_i64().unwrap_or(0);
         let triage = store.attention_triage().map_err(super::err);
-        (agents, restarts, now, (facts, triage))
+        (
+            agents,
+            remote_agents,
+            follow_ups,
+            restarts,
+            now,
+            (facts, triage),
+        )
     };
     let missions = super::missions("summary=1");
     let approvals = super::approvals::approvals_with(Some(&agents), missions.as_ref().ok())
@@ -344,6 +365,8 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
         now_ms,
         supervised: crate::config::supervised(),
         agents,
+        remote_agents,
+        follow_ups,
         restarts_24h,
         disk,
         memory: crate::memory::report(),
@@ -399,9 +422,22 @@ pub(super) fn build(inputs: &Inputs) -> Home {
         }
     };
     let context = fleet::Context::new_with_facts(board.as_ref(), facts);
-    let rows = inputs.agents.as_array().map_or(&[][..], Vec::as_slice);
+    let mut rows = inputs.agents.as_array().cloned().unwrap_or_default();
+    fleet::merge_remote_agents(&mut rows, &inputs.remote_agents);
+    let rows = rows.as_slice();
+    let follow_ups = match &inputs.follow_ups {
+        Ok(open) => open.as_slice(),
+        Err(error) => {
+            incomplete.push(Incomplete {
+                source: HomeSource::Attention,
+                error: error.chars().take(ERROR_CHARS).collect(),
+            });
+            &[]
+        }
+    };
     let cluster = fleet::cluster(nodes.as_ref(), now);
-    let supervisor = fleet::supervisor(rows, attention.as_ref(), inputs.supervised, now);
+    let supervisor =
+        fleet::supervisor(rows, attention.as_ref(), inputs.supervised, now, follow_ups);
     let always_on = fleet::always_on(rows, &context, inputs.supervised, inputs.restarts_24h);
     let agents = fleet::agents(rows, &context);
     let missions = missions::missions(board.as_ref(), now);

@@ -4,8 +4,8 @@
 //! `host_fault` verdict with evidence `main_red` and increments no mission
 //! counter: plain `gate_host_faults` "counts toward no halt"
 //! (`sql/schema.sql`), and `HALT_AFTER = 3` in `integrate.rs` applies only
-//! to consecutive `gate_rejections`/`gate_aborts` (the `mission_halted`
-//! path). Ordinary host faults instead drive doubling backoff and one
+//! to consecutive `gate_aborts` (the `mission_halted` path; rejections
+//! halt nothing). Ordinary host faults instead drive doubling backoff and one
 //! supervisor escalation at `HOST_FAULT_ESCALATE_AT = 2`; a base that
 //! disagrees with itself alerts once at `BASE_DISAGREES_ALERT_AT = 3`.
 //! The `main_red` path advances neither counter and escalates not at all,

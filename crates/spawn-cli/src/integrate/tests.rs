@@ -1599,18 +1599,17 @@ fn mission(rejections: u32, aborts: u32, floor: u32) -> Mission {
 }
 
 #[test]
-fn three_in_a_row_halt_and_the_scenario_floor_holds() {
+fn aborts_halt_and_rejections_never_do_and_the_scenario_floor_holds() {
     assert_eq!(halt_reason(&mission(2, 2, 7), 7), None);
-    assert!(halt_reason(&mission(3, 0, 0), 7).is_some_and(|r| r.contains("rejections")));
     assert!(halt_reason(&mission(0, 3, 0), 7).is_some_and(|r| r.contains("aborts")));
     assert!(halt_reason(&mission(0, 0, 7), 6).is_some_and(|r| r.contains("fell")));
     assert_eq!(halt_reason(&mission(0, 0, 0), 0), None, "no floor yet");
-    let mut one = mission(3, 0, 0);
+    // No run of rejections halts: not one objective's, not a mixed run's,
+    // not a plain mission's. A rejection is its task's.
+    assert_eq!(halt_reason(&mission(9, 0, 0), 7), None, "one task's");
+    let mut one = mission(9, 0, 0);
     one.gate_rejection_objective = Some(19);
-    assert!(
-        halt_reason(&one, 7).is_some_and(|r| r.contains("rejections")),
-        "no objectives to yield: it halts"
-    );
+    assert_eq!(halt_reason(&one, 7), None, "one objective's");
     one.objectives = Some(json!({"backlog": "/b", "resident": "r"}));
     assert_eq!(halt_reason(&one, 7), None, "objective 19 yields instead");
 }
@@ -1636,9 +1635,9 @@ fn a_halt_on_the_floor_names_the_scenarios_gone() {
     assert_eq!(
         floor_reason(&mission(3, 0, 5), 3),
         floor_reason(&floor, 3),
-        "the same words; halt_reason says the rejections first"
+        "the same words; rejections are not the halt's"
     );
-    assert!(halt_reason(&mission(3, 0, 5), 3).is_some_and(|r| r.contains("rejections")));
+    assert!(halt_reason(&mission(3, 0, 5), 3).is_some_and(|r| r.contains("fell")));
 }
 
 /// The scenario names are the directory's `*.sh` files, sorted; a
@@ -3441,6 +3440,7 @@ fn d6_judge_inspects_pending_merge_conflict_markers_and_patch_without_git_mirror
         &nonexistent_mirror.to_string_lossy(),
         &main_oid,
         &clean_oid,
+        super::MAX_PATCH_BYTES,
     )
     .expect("small patch");
     assert!(
@@ -3463,8 +3463,9 @@ fn d6_judge_inspects_pending_merge_conflict_markers_and_patch_without_git_mirror
         main_pub.snapshot
     );
 
-    // Oversized change exceeds MAX_PATCH_BYTES cleanly without touching git.
-    let big = "x".repeat(super::MAX_PATCH_BYTES + 2048);
+    // Oversized change exceeds the bound cleanly without touching git.
+    let limit = 2048;
+    let big = "x".repeat(limit + 2048);
     std::fs::write(std::path::Path::new(ws.path()).join("big.txt"), big).expect("write big");
     let Commit::Created(big_commit) = local.commit(&ws, "oversized").expect("commit big") else {
         panic!("expected Created");
@@ -3474,9 +3475,10 @@ fn d6_judge_inspects_pending_merge_conflict_markers_and_patch_without_git_mirror
         &nonexistent_mirror.to_string_lossy(),
         &main_oid,
         big_commit.as_str(),
+        limit,
     )
     .expect("big patch");
-    assert!(big_len > super::MAX_PATCH_BYTES, "{big_len}");
+    assert!(big_len > limit, "{big_len}");
     assert!(!nonexistent_mirror.exists());
 
     local.unmount(&ws).expect("unmount");
@@ -3579,7 +3581,14 @@ fn integrate_d6_ledger_outage_fails_closed_instead_of_falling_back_to_git() {
         super::Judge::store_tree_id(&faulty_repo, &mirror_s, &main_oid).map(|_| ()),
         super::Judge::store_conflict_markers(&faulty_repo, &mirror_s, &main_oid, &main_oid)
             .map(|_| ()),
-        super::Judge::store_patch_len(&faulty_repo, &mirror_s, &main_oid, &main_oid).map(|_| ()),
+        super::Judge::store_patch_len(
+            &faulty_repo,
+            &mirror_s,
+            &main_oid,
+            &main_oid,
+            super::MAX_PATCH_BYTES,
+        )
+        .map(|_| ()),
     ] {
         let e = res.expect_err("must propagate ledger outage instead of using mirror git");
         assert!(e.contains("injected ledger outage"), "{e}");
@@ -3665,9 +3674,14 @@ fn integrate_d6_corrupt_cas_tree_fails_closed_and_absent_oid_returns_not_in_d6()
         super::Judge::store_conflict_markers(&corrupt_repo, &mirror_s, &seeded_main_oid, &bad_hex)
             .expect_err("corrupt/missing D6 tree must fail closed in conflict_markers");
     assert!(!cm_err.is_empty());
-    let pl_err =
-        super::Judge::store_patch_len(&corrupt_repo, &mirror_s, &seeded_main_oid, &bad_hex)
-            .expect_err("corrupt/missing D6 tree must fail closed in patch_len");
+    let pl_err = super::Judge::store_patch_len(
+        &corrupt_repo,
+        &mirror_s,
+        &seeded_main_oid,
+        &bad_hex,
+        super::MAX_PATCH_BYTES,
+    )
+    .expect_err("corrupt/missing D6 tree must fail closed in patch_len");
     assert!(!pl_err.is_empty());
 
     // Absent OID cleanly returns NotInD6 and allows non-D6 fallback.
@@ -4247,8 +4261,9 @@ fn assert_worker_d6_reads(
         markers.is_empty(),
         "disjoint main/worker changes must yield no conflict markers: {markers:?}"
     );
-    let patch_len = super::Judge::store_patch_len(local, mirror_s, main, worker_hex)
-        .expect("patch length must resolve after importing the remote branch");
+    let patch_len =
+        super::Judge::store_patch_len(local, mirror_s, main, worker_hex, super::MAX_PATCH_BYTES)
+            .expect("patch length must resolve after importing the remote branch");
     assert!(patch_len > 0, "worker-only change must have a patch size");
 
     let landing_message = format!(

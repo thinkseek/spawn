@@ -17297,6 +17297,7 @@ revoke all on mission_missions, mission_residents, mission_tasks, mission_source
 do $$
 declare
     v_function text;
+    v_table text;
 begin
     foreach v_function in array array[
         'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
@@ -17383,14 +17384,25 @@ begin
         execute format('grant execute on function %s to %I', v_function,
                        spawn_login_role('spawn_supervisor'));
     end loop;
+    -- The supervisor reads the control log (its `spawn verify list` facts,
+    -- whose read names the events' type and time), the agent jobs running on
+    -- nodes, and their nodes' names; read-only, as every grant here.
     execute format('grant select on mission_missions, mission_residents, mission_tasks, '
                    'mission_source_holds, mission_source_reds, mission_source_red_probes, '
-                   'spawn_alerts, '
-                   'mission_retired_objectives, grading_presets, '
+                   'spawn_alerts, mission_retired_objectives, grading_presets, '
                    'coord_contracts, coord_chain_bundles, coord_splits, coord_leases, coord_decisions, '
                    'spawn_alert_scores, spawn_decisions, spawn_interventions, spawn_outcomes, '
                    'spawn_escalations, spawn_human_intents to %I',
                    spawn_login_role('spawn_supervisor'));
+    -- The log's own table is older than the S1 ledger; the node state and
+    -- jobs are made by that block, which an old schema lacks (its fold runs
+    -- without them), so each grant waits on its table's present name.
+    foreach v_table in array array['spawn_events', 'spawn_remote_jobs', 'spawn_node_state'] loop
+        if to_regclass(format('%I.%I', current_schema(), v_table)) is not null then
+            execute format('grant select on %I to %I', v_table,
+                           spawn_login_role('spawn_supervisor'));
+        end if;
+    end loop;
 end
 $$;
 

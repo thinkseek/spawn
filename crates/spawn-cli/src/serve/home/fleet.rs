@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
+use spawn_core::follow_up::OpenFollowUp;
 
 use super::missions::{Task, mission_name};
 use super::{CONTROL_PLANE, HealthReason, SupervisorDownCause, int, items, text};
@@ -294,6 +295,80 @@ fn remote_residents(board: &Value) -> BTreeSet<String> {
         })
         .map(str::to_string)
         .collect()
+}
+
+/// The leased remote agent jobs (`PostgresStore::home_remote_agents`) as
+/// fleet rows, appended to `rows`: a worker running on a node has no local
+/// session row, so without them Home counts no agent for it. Each row is
+/// `working` since its lease, with a label naming the node and the
+/// engine/model, and the mission task it serves when the job names one. A
+/// job whose session or agent a local row already names is that agent, and
+/// is kept once.
+pub(in crate::serve) fn merge_remote_agents(rows: &mut Vec<Value>, jobs: &Value) {
+    let mut known: BTreeSet<String> = rows
+        .iter()
+        .flat_map(|row| [text(row, "session_id"), text(row, "agent_id")])
+        .flatten()
+        .map(str::to_string)
+        .collect();
+    for job in jobs.as_array().into_iter().flatten() {
+        let Some(session) = text(job, "session_id").or_else(|| text(job, "job_id")) else {
+            continue;
+        };
+        let agent = text(job, "agent_id");
+        if known.contains(session) || agent.is_some_and(|agent| known.contains(agent)) {
+            continue;
+        }
+        let leased = int(job, "leased_at_ms");
+        let mut row = json!({
+            "session_id": session,
+            "agent_id": agent.unwrap_or_default(),
+            "role": "worker",
+            "live": true,
+            "label": remote_label(job),
+            "activity": {"last_event_at_ms": leased},
+            "status": {"kind": "working", "since_ms": leased},
+        });
+        if let (Some(mission), Some(task)) = (int(job, "mission_id"), int(job, "task_id")) {
+            row["remote_task"] = json!({"mission_id": mission, "task_id": task});
+        }
+        rows.push(row);
+        known.insert(session.to_string());
+    }
+}
+
+/// A remote agent's label: the node, then the engine and its model.
+fn remote_label(job: &Value) -> String {
+    let mut parts: Vec<String> = text(job, "node").map(str::to_string).into_iter().collect();
+    let engine = text(job, "engine");
+    let model = text(job, "model");
+    match (engine, model) {
+        (Some(engine), Some(model)) => parts.push(format!("{engine}/{model}")),
+        (Some(engine), None) => parts.push(engine.to_string()),
+        (None, Some(model)) => parts.push(model.to_string()),
+        (None, None) => {}
+    }
+    if parts.is_empty() {
+        return text(job, "job_id").unwrap_or("remote agent").to_string();
+    }
+    parts.join(" · ")
+}
+
+/// The task a remote agent's row names (`remote_task`), for a job whose
+/// mission the page's board does not hold.
+fn remote_task(row: &Value) -> Option<HomeTaskRef> {
+    let task_id = int(&row["remote_task"], "task_id")?;
+    let mission_id = int(&row["remote_task"], "mission_id");
+    Some(HomeTaskRef {
+        mission_id,
+        mission_name: mission_id
+            .map_or_else(|| "Mission".to_string(), |id| format!("Mission {id}")),
+        task_id: Some(task_id),
+        title: None,
+        state_label: "running on a node".to_string(),
+        state: "delivered".to_string(),
+        at_ms: 0,
+    })
 }
 
 /// Delivered work outranks a task still queued for delivery; then the
@@ -867,7 +942,12 @@ fn supervisor_state(
     }
 }
 
-fn notes(attention: Option<&Value>) -> Vec<SupervisorNote> {
+/// The supervisor's notes: its `For the owner:` lines (attention) and its
+/// own open reminders (`spawn_follow_ups` for `session_supervisor`), each
+/// reminder a current note naming its due instant, once (a reminder whose
+/// words its notes already say is not repeated). A supervisor tracking work
+/// across turns then reads as tracking it on Home, not as no notes.
+fn notes(attention: Option<&Value>, follow_ups: &[OpenFollowUp]) -> Vec<SupervisorNote> {
     let mut notes: Vec<SupervisorNote> = attention
         .map(|view| items(&view["supervisor"], "for_owner").collect::<Vec<_>>())
         .unwrap_or_default()
@@ -895,6 +975,21 @@ fn notes(attention: Option<&Value>) -> Vec<SupervisorNote> {
             })
         })
         .collect();
+    for follow_up in follow_ups
+        .iter()
+        .filter(|follow_up| follow_up.session_id().as_str() == SUPERVISOR_SESSION)
+    {
+        let text = follow_up.note().as_str();
+        if text.trim().is_empty() || notes.iter().any(|note| note.text == text) {
+            continue;
+        }
+        notes.push(SupervisorNote {
+            text: text.to_string(),
+            at_ms: Some(follow_up.due_at().0),
+            standing: NoteStanding::Current,
+            tasks: Vec::new(),
+        });
+    }
     notes.sort_by_key(|note| std::cmp::Reverse(note.at_ms.unwrap_or(0)));
     notes
 }
@@ -906,9 +1001,10 @@ pub(in crate::serve) fn supervisor(
     attention: Option<&Value>,
     supervised: bool,
     now: i64,
+    follow_ups: &[OpenFollowUp],
 ) -> SupervisorSummary {
     let state = supervisor_state(supervisor_row(rows), attention, supervised);
-    let all_notes = notes(attention);
+    let all_notes = notes(attention, follow_ups);
     let latest_notes = all_notes
         .iter()
         .filter(|note| note.standing == NoteStanding::Current)
@@ -1210,7 +1306,7 @@ pub(in crate::serve) fn agents(rows: &[Value], context: &Context) -> AgentsSumma
             } else {
                 AgentRole::Worker
             };
-            let task = context.held_task(row).cloned();
+            let task = context.held_task(row).cloned().or_else(|| remote_task(row));
             Some(HomeAgentSummary {
                 session_id: text(row, "session_id").unwrap_or_default().to_string(),
                 agent_id: text(row, "agent_id").unwrap_or_default().to_string(),

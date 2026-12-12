@@ -2088,11 +2088,20 @@ fn a_tasks_stages_are_its_records_in_order_with_the_time_each_took() {
             .get(0);
         assert_eq!(stages, expected, "{login}");
         if login == "spawn_supervisor" {
-            assert!(
-                as_login
-                    .query_one("select count(*) from spawn_events", &[])
-                    .is_err(),
-                "the supervisor still reads no events"
+            // The supervisor reads the log (its `spawn verify list` facts)
+            // and writes none of it.
+            let events: i64 = as_login
+                .query_one("select count(*) from spawn_events", &[])
+                .expect("the supervisor reads the events")
+                .get(0);
+            assert!(events > 0, "the supervisor reads the events: {events}");
+            let denied = as_login
+                .batch_execute("delete from spawn_events where false")
+                .expect_err("the supervisor still writes no events");
+            assert_eq!(
+                denied.code(),
+                Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+                "{denied}"
             );
         }
     }

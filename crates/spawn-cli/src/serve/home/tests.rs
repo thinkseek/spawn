@@ -114,7 +114,7 @@ fn the_supervisor_is_always_in_one_of_five_states() {
     );
     active_row["activity"]["current_tool"] = json!("Bash");
     active_row["activity"]["current_tool_summary"] = json!("cargo test");
-    let active = super::fleet::supervisor(&[active_row], None, true, NOW).state;
+    let active = super::fleet::supervisor(&[active_row], None, true, NOW, &[]).state;
     assert_eq!(
         active,
         SupervisorState::Active {
@@ -219,7 +219,7 @@ fn the_supervisor_summary_keeps_its_fresh_current_notes_and_all_of_them() {
         {"text": "review 12", "at_ms": NOW - 30_000, "current": true, "settled": true, "tasks": []},
         {"text": "said before", "at_ms": NOW - 10_000, "current": false, "settled": false, "tasks": []},
     ]}});
-    let summary = super::fleet::supervisor(&[], Some(&attention), true, NOW);
+    let summary = super::fleet::supervisor(&[], Some(&attention), true, NOW, &[]);
     assert_eq!(summary.all_notes_count, 4);
     assert_eq!(summary.all_notes[0].text, "said before", "newest first");
     assert_eq!(summary.all_notes[0].standing, NoteStanding::Earlier);
@@ -2102,4 +2102,165 @@ fn supervisor_first_routing_escalates_on_supervisor_stuck_alert_judge_down_and_c
         action_keys(&[healthy_sup], &backstop_alerts, None),
         ["alert:age_exact", "alert:streak_cap", "alert:no_fired_at"]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Remote agents and the supervisor's own reminders
+
+/// A worker leased on a node has no local fleet row: the answer counts it
+/// as a running worker (with its node and engine/model in its label, its
+/// lease as its `since_ms`, and the task it serves), keeps it once when a
+/// local row already names its session, and never as a resident.
+#[test]
+fn a_leased_remote_agent_is_a_running_worker() {
+    let mut input = inputs(json!(
+        [row("session_w1", "agent_w1", "worker", &working()),]
+    ));
+    input.missions = Ok(board());
+    input.remote_agents = json!([
+        {"job_id": "job_remote_1", "session_id": "session_remote_1", "agent_id": "agent_remote_1",
+         "node": "n252", "engine": "claude", "model": "opus-4.5",
+         "leased_at_ms": NOW - 60_000, "mission_id": 4, "task_id": 22},
+        // The same session a local row names: that agent already, not two.
+        {"job_id": "job_remote_2", "session_id": "session_w1", "agent_id": "agent_w1",
+         "node": "n199", "engine": "codex", "model": null,
+         "leased_at_ms": NOW - 30_000, "mission_id": null, "task_id": null},
+    ]);
+    let answer = serde_json::to_value(build(&input)).expect("the answer");
+    assert_eq!(
+        answer["agents"]["running"],
+        json!(2),
+        "{}",
+        answer["agents"]
+    );
+    assert_eq!(answer["agents"]["total"], json!(2));
+    let items = answer["agents"]["items"].as_array().expect("items");
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item["session_id"] == json!("session_w1"))
+            .count(),
+        1,
+        "a local row and a job of its session are one agent"
+    );
+    let remote = items
+        .iter()
+        .find(|item| item["session_id"] == json!("session_remote_1"))
+        .expect("the remote worker");
+    assert_eq!(remote["role"], json!({"kind": "worker"}));
+    assert_eq!(remote["bucket"], json!("running"));
+    assert_eq!(remote["since_ms"], json!(NOW - 60_000));
+    assert_eq!(remote["label"], json!("n252 · claude/opus-4.5"));
+    assert_eq!(remote["task"]["task_id"], json!(22));
+    assert_eq!(remote["task"]["mission_name"], json!("Mission 4"));
+}
+
+/// The supervisor's own open reminder (`spawn_follow_ups` for
+/// `session_supervisor`) is one of its notes, current and at its due
+/// instant; the words its `For the owner:` notes already say are not said
+/// twice, and another session's reminder is not the supervisor's.
+#[test]
+fn a_supervisors_open_reminder_is_one_of_its_notes() {
+    use spawn_core::follow_up::{FollowUpId, FollowUpNote, OpenFollowUp};
+    use spawn_core::id::SessionId;
+    use spawn_core::time::Timestamp;
+    let reminder = |id: i64, session: &str, note: &str, due: i64| {
+        OpenFollowUp::new(
+            FollowUpId::new(id).expect("id"),
+            SessionId::new(session).expect("session"),
+            format!("key-{id}"),
+            Timestamp(due),
+            FollowUpNote::new(note).expect("note"),
+        )
+    };
+    let attention = json!({"supervisor": {"question": null, "for_owner": [
+        {"text": "deploy ffc9fe7", "at_ms": NOW - 60_000, "current": true, "settled": false,
+         "tasks": []},
+    ]}});
+    let follow_ups = vec![
+        reminder(
+            1,
+            "session_supervisor",
+            "watch task 42's gate",
+            NOW + 3_600_000,
+        ),
+        reminder(2, "session_supervisor", "deploy ffc9fe7", NOW + 60_000),
+        reminder(3, "session_res_pa", "another session's", NOW + 60_000),
+    ];
+    let summary = super::fleet::supervisor(&[], Some(&attention), true, NOW, &follow_ups);
+    assert_eq!(summary.all_notes_count, 2, "{:?}", summary.all_notes);
+    let reminder = &summary.all_notes[0];
+    assert_eq!(reminder.text, "watch task 42's gate", "newest due first");
+    assert_eq!(reminder.standing, NoteStanding::Current);
+    assert_eq!(reminder.at_ms, Some(NOW + 3_600_000));
+    assert!(
+        summary
+            .latest_notes
+            .iter()
+            .any(|note| note.text == "watch task 42's gate")
+    );
+}
+
+/// Cascading alerts: a halted or paused mission's own row already says its
+/// work waits (its halt/pause item carries the resume), and a mission's
+/// open `controller_behind` says why its gate waits, so those missions'
+/// task stalls are that item again and are not queued twice; another
+/// mission's stall still is.
+#[test]
+fn a_waiting_or_behind_missions_task_stalls_are_its_own_items() {
+    let board = json!({
+        "missions": [
+            {"id": 4, "mission_name": "Halted", "state": "active", "halted": "3 gate aborts in a row",
+             "updated_at_ms": NOW - 9_000, "halt": {"event": 91, "at_ms": NOW - 9_000},
+             "paused": null, "tasks": [{"id": 22, "state": "reported"}]},
+            {"id": 5, "mission_name": "Paused", "state": "active", "halted": null, "halt": null,
+             "paused": {"event_id": 7, "reason": "the owner holds it"},
+             "tasks": [{"id": 23, "state": "revise"}]},
+            {"id": 6, "mission_name": "Behind", "state": "active", "halted": null, "halt": null,
+             "paused": null, "tasks": [{"id": 24, "state": "reported"}]},
+            {"id": 7, "mission_name": "Working", "state": "active", "halted": null, "halt": null,
+             "paused": null, "tasks": [{"id": 25, "state": "reported"}]},
+        ],
+        "residents": [],
+        "holds": [],
+    });
+    let stall = |kind: &str, task: i64, mission: i64, at: i64| {
+        json!({"key": format!("{kind}:{task}:{at}"), "kind": kind, "subject": format!("task #{task}"),
+               "state": "open", "text": "a stall", "fired_at_ms": at,
+               "evidence": {"task": task, "mission": mission,
+                            "command": format!("spawn task restart --id {task}")}})
+    };
+    let alerts = json!([
+        stall("task_gate_wait_stalled", 22, 4, NOW - 60_000),
+        stall("task_revise_stalled", 23, 5, NOW - 50_000),
+        stall("task_gate_wait_stalled", 24, 6, NOW - 40_000),
+        stall("task_gate_wait_stalled", 25, 7, NOW - 30_000),
+        {"key": "controller_behind:6:1", "kind": "controller_behind", "subject": "mission #6",
+         "state": "open", "text": "the controller is behind", "fired_at_ms": NOW - 20_000,
+         "evidence": {"mission": 6}},
+    ]);
+    let summary = super::actions::action_required(&super::actions::Sources {
+        rows: &[],
+        attention: None,
+        board: Some(&board),
+        alerts: Some(&alerts),
+        approvals: None,
+        now: NOW,
+    });
+    let keys: Vec<&str> = summary.items.iter().map(|item| item.key.as_str()).collect();
+    for task in [22, 23, 24] {
+        assert!(
+            !keys.iter().any(|key| key.contains(&format!("{task}:"))),
+            "task {task}'s stall is its mission's item: {keys:?}"
+        );
+    }
+    assert!(
+        keys.iter().any(|key| key.contains("25:")),
+        "a working mission's stall still shows: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|key| key.contains("controller_behind")),
+        "the cause is still shown: {keys:?}"
+    );
+    assert!(keys.iter().any(|key| key == &"halted:4"), "{keys:?}");
 }

@@ -170,7 +170,35 @@ rc, fl_out, _ = run([spawn_bin, "fleet"])
 try: rows = json.loads(fl_out) if rc == 0 and fl_out else []
 except (ValueError, TypeError): sys.exit(0)
 ops_row = next((r for r in rows if isinstance(r, dict) and r.get("session_id") == ops_session), None) if isinstance(rows, list) else None
-if not ops_row or not ops_row.get("live") or ops_row.get("state") == "WORKING": sys.exit(0)
+if not ops_row or not ops_row.get("live"): sys.exit(0)
+
+# A WORKING resident whose turn is wedged -- JEV says it is stuck, or the
+# engine is quiet while it is live -- and that has written nothing for
+# STALE_MS is not at work: skipping it left this timer waking nobody and
+# the resident wedged for good (the 2026-12-12 patrol: WORKING since a turn
+# whose engine had gone quiet, no event for hours). Esc is the Bridge's own
+# interrupt, sent at once in any pane state; the wake below then reaches
+# the resident as the turn ends.
+STALE_MS = 1_800_000
+judgement = ops_row.get("judgement") if isinstance(ops_row.get("judgement"), dict) else {}
+stuck = judgement.get("stuck")
+stuck = float(stuck) if isinstance(stuck, (int, float)) else 0.0
+activity = ops_row.get("activity") if isinstance(ops_row.get("activity"), dict) else {}
+last_event_at_ms = activity.get("last_event_at_ms")
+if ops_row.get("state") == "WORKING":
+    stale = isinstance(last_event_at_ms, (int, float)) and now_s * 1000 - last_event_at_ms >= STALE_MS
+    wedged = stuck >= 0.75 or judgement.get("ambiguity") == "quiet_live"
+    if not (stale and wedged): sys.exit(0)
+    idle_min = int((now_s * 1000 - last_event_at_ms) // 60_000)
+    print(f"ops-patrol: {ops_session} is WORKING with no event for {idle_min} min "
+          f"(stuck {stuck:.2f}, ambiguity {judgement.get('ambiguity') or '-'}): "
+          f"interrupting the wedged turn", file=sys.stderr)
+    rc, _, key_err = run([spawn_bin, "submit", "--agent", ops_agent, "--session", ops_session,
+                          "--principal", "spawn-ops-patrol", "--key", f"ops-patrol-escape-{now_s}",
+                          "--action", json.dumps({"type": "key", "key": "escape"})])
+    if rc != 0:
+        print(f"ops-patrol: interrupting {ops_session} failed (rc={rc}): {key_err}", file=sys.stderr)
+        sys.exit(1)
 
 keys = sorted(set(open_keys))
 fp, state_path = json.dumps(keys), os.path.join(state_dir, "ops-patrol.state.json")
