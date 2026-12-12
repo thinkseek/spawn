@@ -14,6 +14,8 @@ A module only (cc-astra A51): there is no command, and no entry point here write
 value. A scan loads this file and matches in its own process (secret-scan-added.py for a git
 range, secret-scan-files.py for files). A caller refuses when a source is missing (and not on
 ACCEPTED_MISSING) or cannot be read: a scan with part of the list must not be able to say clean.
+               A Keep static file (K2b, KEEP_STATIC_KV and KEEP_STATIC_WHOLE) that is absent is no
+               refusal by itself: its plaintext file's absence is, while no Keep file gave a value.
                read(home, root="/") -> (values, missing, unreadable, accepted)
                read_named(home, root="/") -> the same, with values a dict: value -> the names of where it was read
                (source file and key, never a value), for a tool that says WHICH credential a scan found.
@@ -132,6 +134,22 @@ RENAMED = {".config/spawn/backup.key": ".config/spawn/backup.key.k1"}
 # without Keep). A plaintext file that is there but gives none (empty, comments only, KEY=) is no
 # fallback: Keep's file refuses. If both are gone, both refuse.
 MOVED_TO_KEEP = {rel: KEEP_DIR + "/" + k for k, rel in KEEP.items() if rel}
+# Keep K2b (fleet static delivery): beside the LoadCredential ids above, Keep writes a host's
+# credential files as static files in KEEP_DIR, named for the host, and read in the plaintext file's
+# own shape: the .env files as KV sources (the same parser: a setting in NOT_SECRET, a bucket name
+# and a URL's password are left out or added alike), the backup keys as WHOLE sources (one value a
+# line). The plaintext file keeps its reading and is read too while it exists (a rotated-out value
+# is caught). Its absence is by acceptance only while one of its Keep files gave a value (for a
+# backup key: holds bytes, RENAMED's rule), and a Keep file that is absent is no refusal while the
+# plaintext file gave one (a host without Keep): only the plaintext file's absence with no Keep
+# value to read stays a refusal. A host writes its own file (orb.spawn.env, gcp-edge.spawn.env):
+# the one there is read, never both required.
+KEEP_STATIC_KV = {".local/share/spawn-rsi/spawn.env": [KEEP_DIR + "/orb.spawn.env",
+                                                        KEEP_DIR + "/gcp-edge.spawn.env"],
+                  ".config/spawn/r2.env": [KEEP_DIR + "/spawn.r2.env"],
+                  ".config/spawn/r2-store.env": [KEEP_DIR + "/orb.spawn.r2-store.env"]}
+KEEP_STATIC_WHOLE = {".config/spawn/backup.key": [KEEP_DIR + "/spawn.backup.key.k1",
+                                                  KEEP_DIR + "/spawn.backup.key.k2"]}
 
 # Settings that are not secrets (reviewed): a private LAN range, the tmux socket name, local listen
 # and relay addresses, the judge model name, and the workspace engine's name (a word from the fixed
@@ -710,16 +728,47 @@ def read_dead(home, root="/"):
             if all(source in retired and key in dead for source, key, _ in wheres)}
 
 
+def _gave(vals, shown):
+    """Whether the source shown by that path gave at least one value."""
+    return any(source == shown for wheres in vals.values() for source, _, _ in wheres)
+
+
+def _kv_source(vals, got, path, shown):
+    """A KEY=VALUE source's lines, as every KV source has been read: a setting in NOT_SECRET and a
+    bucket name left out, a URL's password added, each value placed at its line for locate(). One
+    parser for the home files and Keep's static copies of them, so the two cannot drift apart."""
+    for number, line in enumerate(got or []):
+        _context(path, number, line)
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        name = key.replace("export ", "").strip()
+        if name in NOT_SECRET:
+            continue
+        bare = value.strip().strip('"').strip("'")
+        if name in BUCKET_KEYS and bare and all(BUCKET.fullmatch(b.strip()) for b in bare.split(",")):
+            continue
+        _add(vals, _kv_value(value), name, shown, name)
+        _add(vals, value, name, shown, name)
+        # A URL on the left of the first "=" (a line that is not KEY=VALUE): its password is a
+        # value all the same, named by the file alone (rev-g N1).
+        _add_passwords(vals, key, shown, "")
+
+
 def _collect(home, root):
     def under_root(path):
         return os.path.join(root, path.lstrip("/"))
     vals, missing, unreadable, accepted, dead = {}, [], [], [], set()
 
-    def lines(path, shown):
+    def lines(path, shown, optional=False):
+        """A source's lines, or None. optional: a Keep static file, whose absence is no refusal by
+        itself (the plaintext file's absence is the one that refuses; see KEEP_STATIC_KV)."""
         if _TRIED is not None:
             _TRIED.add(path)
         if not os.path.lexists(path):
-            (accepted if shown in ACCEPTED_MISSING else missing).append(shown)
+            if not optional:
+                (accepted if shown in ACCEPTED_MISSING else missing).append(shown)
             return None
         try:
             with open(path, encoding="utf-8", errors="surrogateescape") as f:
@@ -735,26 +784,16 @@ def _collect(home, root):
             return None
 
     for rel in KV:
-        got = lines(os.path.join(home, rel), rel)
-        for number, line in enumerate(got or []):
-            _context(os.path.join(home, rel), number, line)
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            name = key.replace("export ", "").strip()
-            if name in NOT_SECRET:
-                continue
-            bare = value.strip().strip('"').strip("'")
-            if name in BUCKET_KEYS and bare and all(BUCKET.fullmatch(b.strip()) for b in bare.split(",")):
-                continue
-            _add(vals, _kv_value(value), name, rel, name)
-            _add(vals, value, name, rel, name)
-            # A URL on the left of the first "=" (a line that is not KEY=VALUE): its password is a
-            # value all the same, named by the file alone (rev-g N1).
-            _add_passwords(vals, key, rel, "")
+        _kv_source(vals, lines(os.path.join(home, rel), rel), os.path.join(home, rel), rel)
+    for rel, keeps in KEEP_STATIC_KV.items():
+        for keep in keeps:
+            _kv_source(vals, lines(under_root(keep), keep, optional=True), under_root(keep), keep)
     for rel, keep in MOVED_TO_KEEP.items():
         if rel in missing and os.path.isfile(under_root(keep)) and os.path.getsize(under_root(keep)) > 0:
+            missing.remove(rel)
+            accepted.append(rel)
+    for rel, keeps in KEEP_STATIC_KV.items():
+        if rel in missing and any(_gave(vals, keep) for keep in keeps):
             missing.remove(rel)
             accepted.append(rel)
     for rel, older in ([(rel, older) for rel in KV for older in _older_copies(home, rel)]
@@ -818,13 +857,21 @@ def _collect(home, root):
             for number, line in enumerate(lines(os.path.join(home, older), older) or []):
                 _context(os.path.join(home, older), number, line)
                 _add(vals, line, None, older, "")
+    for rel, keeps in KEEP_STATIC_WHOLE.items():
+        for keep in keeps:
+            for number, line in enumerate(lines(under_root(keep), keep, optional=True) or []):
+                _context(under_root(keep), number, line)
+                _add(vals, line, None, keep, "")
+        if (rel in missing and os.path.isfile(under_root(keeps[0]))
+                and os.path.getsize(under_root(keeps[0])) > 0):
+            missing.remove(rel)
+            accepted.append(rel)
     for path in WHOLE_ABSOLUTE:
         for number, line in enumerate(lines(under_root(path), path) or []):
             _context(under_root(path), number, line)
             _add(vals, line, None, path, "")
     for rel, keep in MOVED_TO_KEEP.items():
-        gave = any(source == rel for wheres in vals.values() for source, _, _ in wheres)
-        if keep in missing and gave:
+        if keep in missing and _gave(vals, rel):
             missing.remove(keep)
             accepted.append(keep)
     for rel in JSON_LEAVES:
