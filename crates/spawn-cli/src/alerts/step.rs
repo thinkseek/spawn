@@ -141,6 +141,7 @@ impl Monitor {
             self.read_integrator(store, now, &mut events, &mut lines);
             self.read_controllers(store, now, &mut events, &mut lines);
             self.read_sources(store, now, &mut events, &mut lines);
+            self.read_gates(store, now, &mut events, &mut lines);
             self.read_defect_gates(store, now, &mut events, &mut lines);
             self.read_budgets(store, now, &mut events, &mut lines);
             self.read_unverified(store, now, &mut events, &mut lines);
@@ -386,7 +387,7 @@ impl Monitor {
     }
 
     /// The earliest bound that has not fired yet, for the next due time.
-    pub(super) fn plan(&mut self, _now: i64) {
+    pub(super) fn plan(&mut self, now: i64) {
         let mut next = i64::MAX;
         // One walk over the tasks serves the assigned-undelivered bound and
         // the two watchdog stall bounds; the stall scheduling mirrors
@@ -407,7 +408,7 @@ impl Monitor {
                         .saturating_add(self.settings.undelivered_ms),
                 );
             }
-            self.plan_stall_bounds(*id, task, self.missions.get(&task.mission), &mut next);
+            self.plan_stall_bounds(*id, task, self.missions.get(&task.mission), now, &mut next);
         }
         for pending in self.admitted.values() {
             if !self
@@ -483,6 +484,7 @@ impl Monitor {
         id: i64,
         task: &super::state::Task,
         mission: Option<&super::state::Mission>,
+        now: i64,
         next: &mut i64,
     ) {
         if mission
@@ -500,15 +502,18 @@ impl Monitor {
             *next = (*next).min(since.saturating_add(self.settings.revise_stall_ms));
         }
         // A missing mission row keeps the watch active (pure folds); a known
-        // mission without a gate has no gate verdict to wait for.
+        // mission without a gate has no gate verdict to wait for. While a
+        // remote gate is judging the task (#742) no due is planned either:
+        // the next reading sees the gate run end, and the bound applies then.
         let gate_watch_active = mission.is_none_or(|mission| mission.has_gate);
         if gate_watch_active
+            && self.running_gate(id, now).is_none()
             && let Some(since) = task.reported_since_ms
             && self.settings.reported_stall_ms > 0
             && task.state.as_deref() == Some("reported")
             && !self
                 .known
-                .contains_key(&format!("task_gate_wait_stalled:{id}:{since}"))
+                .contains_key(&self.stall_key(id, since, "task_gate_wait_stalled"))
         {
             *next = (*next).min(since.saturating_add(self.settings.reported_stall_ms));
         }

@@ -717,3 +717,154 @@ fn an_older_resume_or_unpause_never_rewinds_a_newer_tasks_stall_clock() {
     monitor.plan(resumed_at);
     assert_eq!(monitor.next_bound_ms, Some(resumed_at + 900_000));
 }
+
+/// #742: a remote gate judging the task is not a stall. The ledger's lease
+/// is what says so: a `leased` gate job, its lease unexpired and inside the
+/// grant's own 7200 s timeout, keeps `task_gate_wait_stalled` from firing
+/// and from being planned at a past due; a fresh lease that is removed,
+/// expired, or past the gate's own timeout leaves the real stall to alert.
+#[test]
+fn a_live_remote_gate_holds_the_gate_wait_watch_and_a_dead_one_releases_it() {
+    let since = T0 + 2_000;
+    let due = since + 900_000;
+    let job = |state: &str, leased: bool, expires: i64, timeout: i64| {
+        json!([{
+            "task": 8, "job": "gate-0000aaaa", "state": state,
+            "enqueued_at_ms": since + 10_000,
+            "leased_at_ms": if leased { json!(since + 60_000) } else { serde_json::Value::Null },
+            "lease_expires_ms": if leased { json!(expires) } else { serde_json::Value::Null },
+            "timeout_ms": timeout,
+        }])
+    };
+    let run = |jobs: serde_json::Value, now: i64| {
+        let mut monitor = Monitor::with(stall_settings(3_600_000, 900_000));
+        seed_gated_mission(&mut monitor);
+        reported_task(&mut monitor, 8, T0);
+        let mut reading = Vec::new();
+        monitor.gates(&jobs, now, &mut reading);
+        monitor.plan(now);
+        let mut bounds = Vec::new();
+        monitor.bounds(now, &mut bounds);
+        let planned_quiet = monitor.next_bound_ms.is_none();
+        (
+            decided(&monitor, reading),
+            decided(&monitor, bounds),
+            planned_quiet,
+        )
+    };
+    // The gate is judging: no alert, no due planned at the past threshold.
+    let (cleared, fired, quiet) = run(job("leased", true, due + 600_000, 7_200_000), due);
+    assert!(
+        cleared.is_empty() && fired.is_empty(),
+        "{cleared:?} {fired:?}"
+    );
+    assert!(quiet, "a running gate's bound is not planned");
+    // Its lease removed, expired, or the run past the gate's own timeout:
+    // the same wait is a stall again. A job whose row never held a lease
+    // (removed, or never taken) names no run, so the episode is the plain
+    // one; a run that was leased and then lapsed or timed out names that run
+    // in the key, so a re-fire is not refused as a key already fired.
+    let key = |suffix: Option<&str>| match suffix {
+        Some(job) => format!("task_gate_wait_stalled:8:{since}:{job}"),
+        None => format!("task_gate_wait_stalled:8:{since}"),
+    };
+    for (what, jobs, suffix) in [
+        ("removed", job("leased", false, 0, 7_200_000), None),
+        (
+            "expired",
+            job("leased", true, due - 1, 7_200_000),
+            Some("gate-0000aaaa"),
+        ),
+        (
+            "timed out",
+            job("leased", true, due + 600_000, 60_000),
+            Some("gate-0000aaaa"),
+        ),
+        (
+            "result pending",
+            job("result_pending", true, due - 1, 7_200_000),
+            Some("gate-0000aaaa"),
+        ),
+    ] {
+        let (_, fired, quiet) = run(jobs, due);
+        assert_eq!(
+            fires(&fired),
+            [key(suffix)],
+            "{what}: the real stall alerts"
+        );
+        assert!(!quiet, "{what}: the future bound stays planned");
+    }
+}
+
+/// #742: an alert that fired before the gate started is cleared, naming the
+/// job, by the ledger's reading; when that gate ends with no verdict the
+/// wait alerts again under a key of its own (the store refuses a second
+/// `alert.fired` for a key), and a verdict then moves the task out and
+/// clears it.
+#[test]
+fn a_running_gate_clears_the_earlier_stall_and_a_dead_run_realerts() {
+    let mut monitor = Monitor::with(stall_settings(3_600_000, 900_000));
+    seed_gated_mission(&mut monitor);
+    let since = reported_task(&mut monitor, 8, T0);
+    let base = format!("task_gate_wait_stalled:8:{since}");
+    let mut due = Vec::new();
+    monitor.bounds(since + 900_000, &mut due);
+    assert_eq!(fires(&due), [base.as_str()]);
+    let recorded = decided(&monitor, due);
+    commit(&mut monitor, &recorded);
+
+    // The gate starts: the open alert clears with the job and its lease.
+    let leased = json!([{
+        "task": 8, "job": "gate-0000bbbb", "state": "leased",
+        "enqueued_at_ms": since + 1_000_000, "leased_at_ms": since + 1_100_000,
+        "lease_expires_ms": since + 1_700_000, "timeout_ms": 7_200_000,
+    }]);
+    let mut reading = Vec::new();
+    monitor.gates(&leased, since + 1_200_000, &mut reading);
+    let cleared = decided(&monitor, reading);
+    assert_eq!(cleared.len(), 1, "{cleared:?}");
+    let Event::Clear { key, evidence } = &cleared[0] else {
+        panic!("a clear");
+    };
+    assert_eq!(key, &base);
+    assert_eq!(evidence["gate_job"], "gate-0000bbbb");
+    assert_eq!(evidence["lease_expires_ms"], since + 1_700_000);
+    commit(&mut monitor, &cleared);
+
+    // The gate's lease lapses with no verdict: the wait alerts again, under
+    // the key naming the run.
+    let ended = json!([{
+        "task": 8, "job": "gate-0000bbbb", "state": "result_pending",
+        "enqueued_at_ms": since + 1_000_000, "leased_at_ms": since + 1_100_000,
+        "lease_expires_ms": since + 1_700_000, "timeout_ms": 7_200_000,
+    }]);
+    let mut reading = Vec::new();
+    monitor.gates(&ended, since + 1_800_000, &mut reading);
+    assert!(decided(&monitor, reading).is_empty());
+    let mut after = Vec::new();
+    monitor.bounds(since + 1_800_000, &mut after);
+    let again = format!("task_gate_wait_stalled:8:{since}:gate-0000bbbb");
+    assert_eq!(fires(&after), [again.as_str()]);
+    let Event::Fire { evidence, text, .. } = &after[0] else {
+        panic!("a fire");
+    };
+    assert_eq!(evidence["gate_job"], "gate-0000bbbb");
+    assert!(
+        text.contains("`gate-0000bbbb` ended with no verdict and no gate is running now"),
+        "{text}"
+    );
+    let recorded = decided(&monitor, after);
+    commit(&mut monitor, &recorded);
+
+    // A verdict moves the task out of reported: the alert clears.
+    feed(
+        &mut monitor,
+        900,
+        since + 2_000_000,
+        json!({"type": "task.gated", "id": 8, "revision": 0,
+               "verdict": "accepted", "reason": "green"}),
+    );
+    let mut out = Vec::new();
+    monitor.bounds(since + 2_000_001, &mut out);
+    assert!(stall_clears(&decided(&monitor, out), &again));
+}

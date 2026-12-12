@@ -232,6 +232,9 @@ impl Monitor {
         self.seed_task_stall_since(store)?;
         let rows = store.alert_rows().map_err(|error| error.to_string())?;
         self.seed_rows(&rows["rows"]);
+        // #742: the gate each task's stall episode belongs to, from the rows
+        // read back, so the key fired again after a gate names the same job.
+        self.seed_gate_episodes(&rows["rows"]);
         let pre_existing_halted = self.pre_existing_halted_missions();
         self.seed_stuck_ended(store)?;
         let replay = HistoryReplay {

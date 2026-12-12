@@ -2315,3 +2315,95 @@ fn a_start_replaying_an_older_resume_keeps_a_newer_tasks_stall_clock() {
         );
     });
 }
+
+/// #742 end to end through the store: a remote gate job the ledger holds as
+/// judging a reported task clears its `task_gate_wait_stalled` through a
+/// real `Monitor::check` (the same reading `/api/alerts`, `spawn alerts
+/// --once` and the home page's alert list see), and once that lease is gone
+/// the wait alerts again under a key naming the run.
+#[test]
+fn a_live_remote_gate_clears_the_gate_wait_stall_through_the_store() {
+    in_schema_with_client("alerts_gate_wait_live", |store, client| {
+        let mut live = Monitor::with(tight_stall_settings());
+        live.check(store)
+            .expect("priming check on the empty schema");
+        let mission = store
+            .mission_add(
+                "gate wait live",
+                &json!(["/data00/gate-wait/repo"]),
+                "human",
+            )
+            .expect("mission added");
+        store
+            .mission_configure(
+                mission,
+                Some("/data00/gate-wait/gate"),
+                "gate",
+                None,
+                None,
+                &[],
+            )
+            .expect("mission configured with a gate");
+        let task = store
+            .task_assign(mission, "ephemeral", "agent_gate_wait", "brief", "default")
+            .expect("assign task");
+        store.task_delivered(task, 1).expect("delivered");
+        assert!(store.task_reported(task, "done").expect("reported"));
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        live.check(store).expect("the first pass fires the stall");
+        let rows = watchdog_stall_rows(store);
+        assert_eq!(rows.len(), 1, "one stall alert: {rows:?}");
+        let base = watchdog_stall_key(&rows, "task_gate_wait_stalled", task);
+        assert_eq!(rows[0]["state"], "open");
+
+        // The integrator queues the task's gate and a node leases it: the
+        // card is in the ledger while no `task.gated` record exists.
+        let now: i64 = client
+            .query_one("select spawn_now_ms()", &[])
+            .expect("the clock")
+            .get(0);
+        client
+            .execute(
+                "insert into spawn_remote_jobs \
+                   (job_id, kind, state, task_id, spec, enqueued_at_ms, leased_at_ms, \
+                    lease_expires_ms, node_id, lease_epoch) \
+                 values ('gate-0000live', 'gate', 'leased', $1, $2, $3, $3, $4, 'node_live', 1)",
+                &[
+                    &task,
+                    &json!({"timeout_s": 7200, "inputs": {}}),
+                    &now,
+                    &(now + 3_600_000),
+                ],
+            )
+            .expect("the lease is in the ledger");
+        live.next_reading_ms = 0;
+        live.check(store)
+            .expect("the reading sees the gate judging");
+        let rows = watchdog_stall_rows(store);
+        assert_eq!(rows.len(), 1, "the episode's row: {rows:?}");
+        assert_eq!(rows[0]["state"], "cleared", "a judging gate is no stall");
+        assert_eq!(rows[0]["key"], base);
+        assert_eq!(rows[0]["cleared_evidence"]["gate_job"], "gate-0000live");
+
+        // The lease lapses with no verdict: the wait is a stall again, under
+        // the run's own key (a re-fire of the cleared key is refused).
+        client
+            .execute(
+                "update spawn_remote_jobs set state = 'result_pending' where job_id = 'gate-0000live'",
+                &[],
+            )
+            .expect("the lease lapses");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        live.next_reading_ms = 0;
+        live.check(store).expect("the reading sees the run end");
+        let rows = watchdog_stall_rows(store);
+        assert_eq!(rows.len(), 2, "the dead run's own alert: {rows:?}");
+        let again = rows
+            .iter()
+            .find(|row| row["state"] == "open")
+            .expect("the open alert");
+        assert_eq!(again["key"], format!("{base}:gate-0000live"));
+        assert_eq!(again["evidence"]["gate_job"], "gate-0000live");
+    });
+}
