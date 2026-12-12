@@ -2213,8 +2213,8 @@ impl PostgresStore {
 
     /// Repair signals for the integrator's bounded auto-resume of an
     /// abort-streak-halted mission (`spawn_mission_auto_resume_signals`):
-    /// `{source, source_moved, node_recovered}` counting only events after
-    /// `halt_at_ms`.
+    /// `{source, source_moved, node_recovered, runnable_nodes}` counting only
+    /// events after `halt_at_ms` plus current active runnable nodes.
     pub fn mission_auto_resume_signals(
         &self,
         mission_id: i64,

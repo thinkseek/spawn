@@ -9684,9 +9684,7 @@ end $$;
 -- mission's first source, e.g. new controller commit/deploy) or a node
 -- recovery/new healthy schedulable node (`node.auto_undegraded` from the
 -- self-heal poll, `node.enrolled` of a new/key-replaced node, or a manual
--- `node.undrained`). A plain unchanged healthy state is not a signal: the
--- backoff and the 10-minute cooldown/budget in the integrator are the
--- oscillation guards. Owner-only (the integrator's read).
+-- `node.undrained`) plus live `runnable_nodes` (active, not drained/degraded/lost).
 create or replace function spawn_mission_auto_resume_signals(
     p_mission bigint, p_halt_at_ms bigint
 ) returns jsonb language plpgsql security definer as $$
@@ -9703,8 +9701,7 @@ begin
     if v_source is not null and p_halt_at_ms is not null then
         select exists (
             select 1 from spawn_events e
-             where e.session_id = 'session_control'
-               and e.event_name = 'control.recorded'
+             where e.session_id = 'session_control' and e.event_name = 'control.recorded'
                and e.kind -> 'detail' -> 'record' ->> 'type' = 'source.moved'
                and e.kind -> 'detail' -> 'record' ->> 'source' = v_source
                and e.recorded_at_ms > p_halt_at_ms
@@ -9712,15 +9709,16 @@ begin
     end if;
     select exists (
         select 1 from spawn_events e
-         where e.session_id = 'session_control'
-           and e.event_name = 'node.recorded'
+         where e.session_id = 'session_control' and e.event_name = 'node.recorded'
            and e.kind -> 'detail' -> 'record' ->> 'type'
                in ('node.auto_undegraded', 'node.enrolled', 'node.undrained')
            and e.recorded_at_ms > p_halt_at_ms
     ) into v_node_recovered;
-    return jsonb_build_object('source', v_source,
-                              'source_moved', v_source_moved,
-                              'node_recovered', v_node_recovered);
+    return jsonb_build_object(
+        'source', v_source, 'source_moved', v_source_moved, 'node_recovered', v_node_recovered,
+        'runnable_nodes', (select count(*)::integer from spawn_node_state n
+            where n.node_id is not null and n.status = 'active'
+              and not n.drained and not n.degraded and not n.lost_recorded));
 end $$;
 
 -- The owner holds a mission (`spawn mission pause`, objective 099; a human

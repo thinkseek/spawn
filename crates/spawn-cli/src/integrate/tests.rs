@@ -7189,3 +7189,82 @@ fn rc3_abort_halt_streak_recognizes_only_the_three_abort_halt_reason() {
     );
     assert_eq!(super::abort_halt_streak(""), None);
 }
+
+/// An abort-streak halt a human paused or that spent its budget stays for a
+/// human, however long it has waited; one inside its cooldown does too.
+#[test]
+fn an_abort_halt_resumes_only_with_budget_and_after_the_cooldown() {
+    let cooldown = super::auto_resume_cooldown_ms();
+    let max = super::auto_resume_max();
+    let now = 1_800_000_000_000_i64;
+    let halted = |extra: serde_json::Value| -> Mission {
+        let mut mission = json!({
+            "id": 1, "gate": "/g", "accept": "gate",
+            "halted": "3 gate aborts in a row", "halt_at_ms": now - cooldown,
+        });
+        if let Some(extra) = extra.as_object() {
+            mission
+                .as_object_mut()
+                .expect("an object")
+                .extend(extra.clone());
+        }
+        serde_json::from_value(mission).expect("a mission")
+    };
+
+    // (a) Inside the cooldown with no repair signal: the wait is the halt's
+    // own, and no node reading can shorten it.
+    let fresh = halted(json!({"halt_at_ms": now - cooldown + 1}));
+    let halt_at = super::auto_resume_halt_time(&fresh, now, max, cooldown).expect("a candidate");
+    assert_eq!(
+        super::auto_resume_reason(&json!({"runnable_nodes": 4}), halt_at, now, cooldown),
+        None
+    );
+
+    // (b) Past the cooldown with a runnable node: a blip that recovered
+    // without an event still resumes, and says it was the cooldown.
+    let old = halted(json!({}));
+    let halt_at = super::auto_resume_halt_time(&old, now, max, cooldown).expect("a candidate");
+    assert_eq!(
+        super::auto_resume_reason(&json!({"runnable_nodes": 1}), halt_at, now, cooldown),
+        Some(super::AutoResume::CooldownElapsed)
+    );
+    // Without a runnable node nothing could run: the halt stays.
+    assert_eq!(
+        super::auto_resume_reason(&json!({"runnable_nodes": 0}), halt_at, now, cooldown),
+        None
+    );
+    // A repair event after the halt resumes as it did, cooldown or not.
+    assert_eq!(
+        super::auto_resume_reason(&json!({"source_moved": true}), halt_at, now, cooldown),
+        Some(super::AutoResume::SourceMoved)
+    );
+    assert_eq!(
+        super::auto_resume_reason(&json!({"node_recovered": true}), halt_at, now, cooldown),
+        Some(super::AutoResume::NodeRecovered)
+    );
+
+    // (c) A human pause is never undone by automatic recovery.
+    let paused = halted(json!({"paused": true}));
+    assert_eq!(
+        super::auto_resume_halt_time(&paused, now, max, cooldown),
+        None
+    );
+    // (d) The budget spent, the halt waits for a human.
+    let spent = halted(json!({"auto_resume_count": max}));
+    assert_eq!(
+        super::auto_resume_halt_time(&spent, now, max, cooldown),
+        None
+    );
+    // The inter-resume cooldown also holds after an earlier auto-resume.
+    let recent = halted(json!({"auto_resume_count": 1, "last_auto_resume_ms": now - 1}));
+    assert_eq!(
+        super::auto_resume_halt_time(&recent, now, max, cooldown),
+        None
+    );
+    // Only the abort-streak halt is ever a candidate.
+    let floor = halted(json!({"halted": "gate scenario floor reached"}));
+    assert_eq!(
+        super::auto_resume_halt_time(&floor, now, max, cooldown),
+        None
+    );
+}

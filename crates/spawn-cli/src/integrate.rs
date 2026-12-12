@@ -10419,6 +10419,68 @@ fn integrate_node_degraded_cooldown_ms() -> i64 {
         )
 }
 
+/// Why an abort-streak halt is auto-resumed now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoResume {
+    /// A `source.moved` landed after the halt (a new controller/main commit).
+    SourceMoved,
+    /// A node auto-undegraded, enrolled or was undrained after the halt.
+    NodeRecovered,
+    /// Neither came, the halt's cooldown has elapsed and the cluster still
+    /// runs a node that can take work: a transient gateway/engine blip that
+    /// recovered without an event of its own.
+    CooldownElapsed,
+}
+
+/// The reason an abort-streak halt may be auto-resumed now, from
+/// `spawn_mission_auto_resume_signals`'s answer, the halt's time and its
+/// cooldown: `None` when no repair signal came and the cooldown (or a
+/// runnable node) does not justify it either.
+pub(crate) fn auto_resume_reason(
+    signals: &Value,
+    halt_at: i64,
+    now: i64,
+    cooldown_ms: i64,
+) -> Option<AutoResume> {
+    let flag = |name: &str| signals.get(name).and_then(Value::as_bool).unwrap_or(false);
+    if flag("source_moved") {
+        return Some(AutoResume::SourceMoved);
+    }
+    if flag("node_recovered") {
+        return Some(AutoResume::NodeRecovered);
+    }
+    let runnable = signals
+        .get("runnable_nodes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        > 0;
+    (runnable && now.saturating_sub(halt_at) >= cooldown_ms).then_some(AutoResume::CooldownElapsed)
+}
+
+/// When an abort-streak-halted mission may be auto-resumed at all (its
+/// `halt_at`), given the auto-resume budget `max` and the inter-resume
+/// cooldown: never a mission a human paused, never one past its budget, never
+/// one resumed again inside the cooldown, and never a hand-built/old snapshot
+/// without the halt time (the repair signals cannot be ordered without it;
+/// a GATED read carries it). `None` otherwise (the halt stays for a human).
+pub(crate) fn auto_resume_halt_time(
+    mission: &Mission,
+    now: i64,
+    max: u32,
+    cooldown_ms: i64,
+) -> Option<i64> {
+    mission.halted.as_deref().and_then(abort_halt_streak)?;
+    if mission.paused || mission.auto_resume_count >= max {
+        return None;
+    }
+    if let Some(last) = mission.last_auto_resume_ms
+        && now.saturating_sub(last) < cooldown_ms
+    {
+        return None;
+    }
+    mission.halt_at_ms
+}
+
 /// Bounded automatic recovery of a mission halted ONLY by the consecutive
 /// infrastructure-abort rule (PR self-heal, production task #4: three exit 3
 /// in 63 s welded the mission for 6 h). It never lifts a human `pause` and
@@ -10429,7 +10491,10 @@ fn integrate_node_degraded_cooldown_ms() -> i64 {
 /// - the per-episode auto-resume budget and the inter-resume cooldown allow;
 /// - a repair signal landed AFTER the halt (`source.moved` on the mission's
 ///   source — a new controller/main commit/deploy — or a node
-///   auto-undegrade/enroll/undrain event).
+///   auto-undegrade/enroll/undrain event), or the halt's cooldown elapsed
+///   while a runnable node remained (a gateway/engine blip that recovered
+///   without an event: live mission #1 sat halted 3 h after one, with the
+///   worker nodes live the whole time).
 ///
 /// Returns `Ok(true)` when the resume record was written (the caller treats
 /// the source as moved and re-reads next pass). A racing human resume makes
@@ -10443,58 +10508,40 @@ fn maybe_auto_resume_abort_halt(store: &PostgresStore, mission: &Mission) -> Res
     {
         return Ok(false);
     }
-    // A human pause is independent of the halt and must never be undone by
-    // automatic recovery; the mission stays halted+paused for the owner.
-    if mission.paused {
-        return Ok(false);
-    }
     let max = auto_resume_max();
-    if mission.auto_resume_count >= max {
-        eprintln!(
-            "integrate: mission {}: abort-halt auto-resume budget ({max}) exhausted; \
-             the halt stays for a human (`spawn mission resume --id {})",
-            mission.id, mission.id
-        );
-        return Ok(false);
-    }
+    let cooldown_ms = auto_resume_cooldown_ms();
     let now = mission.now_ms.unwrap_or_else(now_ms);
-    if let Some(last) = mission.last_auto_resume_ms
-        && now.saturating_sub(last) < auto_resume_cooldown_ms()
-    {
-        return Ok(false);
-    }
-    let Some(halt_at) = mission.halt_at_ms else {
-        // A hand-built/old snapshot without the halt time cannot order the
-        // repair signals; wait for a GATED read that carries it.
+    let Some(halt_at) = auto_resume_halt_time(mission, now, max, cooldown_ms) else {
+        if !mission.paused && mission.auto_resume_count >= max {
+            eprintln!(
+                "integrate: mission {}: abort-halt auto-resume budget ({max}) exhausted; \
+                 the halt stays for a human (`spawn mission resume --id {})",
+                mission.id, mission.id
+            );
+        }
         return Ok(false);
     };
     let signals = store
         .mission_auto_resume_signals(mission.id, halt_at)
         .map_err(|error| format!("mission {}: auto-resume signals: {error}", mission.id))?;
-    let source_moved = signals
-        .get("source_moved")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let node_recovered = signals
-        .get("node_recovered")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !source_moved && !node_recovered {
+    let Some(reason) = auto_resume_reason(&signals, halt_at, now, cooldown_ms) else {
         return Ok(false);
-    }
+    };
     let resume_record = json!({
         "type": "mission.resumed",
         "id": mission.id,
         "by": "auto-recovery",
         "reason": "abort-streak-infrastructure-recovered",
-        "signals": {"source_moved": source_moved, "node_recovered": node_recovered},
+        "signals": {"source_moved": reason == AutoResume::SourceMoved,
+                    "node_recovered": reason == AutoResume::NodeRecovered,
+                    "cooldown_elapsed": reason == AutoResume::CooldownElapsed},
         "auto_resume": true,
     });
     record(store, &resume_record)?;
     println!(
         "integrate: mission {} AUTO-RESUMED after an abort-streak halt \
-         (repair signals: source_moved={source_moved}, node_recovered={node_recovered}; \
-         auto-resume {}/{} this episode); the stuck gates and tasks continue",
+         (repair signal: {reason:?}; auto-resume {}/{} this episode); \
+         the stuck gates and tasks continue",
         mission.id,
         mission.auto_resume_count + 1,
         max
