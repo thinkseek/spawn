@@ -796,7 +796,7 @@ fn handle_api_post(pattern: &str, id: &str, req: &IpcRequest, state: &IpcState) 
             serve::apply_resume_body(&req.body, id, header_key, true, human)
         }
         "/api/missions/<id>/pause" => {
-            serve::apply_pause_body_checked(&req.body, id, header_key, Ok(human))
+            serve::apply_pause_body_checked(&req.body, id, header_key.as_deref(), Ok(human))
         }
         "/api/master/message" => serve::apply_master_body(&req.body, header_key, true, human),
         "/api/approvals/<session_id>/act" => apply_approval_act(&req.body, id, header_key, state),
