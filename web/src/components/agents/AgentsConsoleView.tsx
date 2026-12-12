@@ -33,6 +33,7 @@ import {
   pinnedGuardRefusal,
   queueAnswerTouchedTerminal,
   queueKeyLeaving,
+  queueKeyServes,
   queueListFromState,
   reduceAction,
   reduceAgentEvents,
@@ -101,9 +102,14 @@ import {
   tr,
   useLocale,
 } from "../ui";
+import { getServeToken } from "../../api.ts";
+import { tokenScope } from "../../snapshotCache.ts";
+import { readStoredText, writeStoredJson } from "../../browserStorage.ts";
 import { Badge } from "../ui/badge";
 import {
   draftBlocks,
+  parseStash,
+  splitBlocks,
   latestRecallableQueueItem,
   routeQueueMode,
   serializeBlocks,
@@ -152,8 +158,8 @@ interface Draft {
   release(version: number): boolean;
 }
 
-function useDraft(): Draft {
-  const [text, setText] = useState("");
+function useDraft(initial = ""): Draft {
+  const [text, setText] = useState(initial);
   const versionRef = useRef(0);
   const set = useCallback((next: string) => {
     versionRef.current += 1;
@@ -326,16 +332,48 @@ export function AgentsConsoleView({
     null,
   );
 
-  // The idempotency key the next dispatch leaves with. The view makes every
-  // key itself; the operator never types one.
-  const [heldQueueKey, setHeldQueueKey] = useState<HeldQueueKey>(freshQueueKey);
+  // One tab-local draft. Never restore into another terminal or token scope.
+  const [draftStore] = useState(() => {
+    try { return window.sessionStorage; } catch { return null; }
+  });
+  const [draftSlot] = useState(() => "spawn.composer." + tokenScope(getServeToken()));
+  const [saved] = useState(() => {
+    const entry = parseStash(readStoredText(draftStore, draftSlot))[0];
+    if (!selectedAddress || entry?.sessionScope !== selectedAddress) return null;
+    const uses = new Map<string, QueueKeyUse>();
+    if (entry.sentMode) uses.set(entry.id, {
+      kind: "sent",
+      request: { address: selectedAddress, mode: entry.sentMode, text: serializeBlocks(entry.blocks) },
+    });
+    return { ...splitBlocks(entry.blocks), key: entry.id, uses };
+  });
+  const [heldQueueKey, setHeldQueueKey] = useState<HeldQueueKey>(() =>
+    saved ? { origin: "auto", key: saved.key } : freshQueueKey(),
+  );
   // Every idempotency key this view has sent a queue dispatch with, and what
   // became of it. A ref, read when a dispatch leaves: the key it carries is
   // judged against what has been sent by then, not against a render.
-  const queueKeyUsesRef = useRef(new Map<string, QueueKeyUse>());
-  const textDraft = useDraft();
+  const queueKeyUsesRef = useRef(saved?.uses ?? new Map<string, QueueKeyUse>());
+  const textDraft = useDraft(saved?.text);
   // Large pastes folded out of the composer text (#617); they leave with it.
-  const [composerFolds, setComposerFolds] = useState<FoldedPaste[]>([]);
+  const [composerFolds, setComposerFolds] = useState<FoldedPaste[]>(saved?.folds ?? []);
+  useEffect(() => {
+    if (!selectedAddress || !draftStore) return;
+    if (!textDraft.text && !composerFolds.length) {
+      if (parseStash(readStoredText(draftStore, draftSlot))[0]?.sessionScope === selectedAddress)
+        writeStoredJson(draftStore, draftSlot, []);
+      return;
+    }
+    const blocks = draftBlocks(textDraft.text, composerFolds);
+    const use = queueKeyUsesRef.current.get(heldQueueKey.key);
+    const sentMode = use?.kind === "sent" && queueKeyServes(use, {
+      address: selectedAddress, mode: use.request.mode, text: serializeBlocks(blocks),
+    }) ? use.request.mode : undefined;
+    writeStoredJson(draftStore, draftSlot, [{
+      id: use && !sentMode ? freshQueueKey().key : heldQueueKey.key,
+      sessionScope: selectedAddress, createdAtMs: Date.now(), blocks, sentMode,
+    }]);
+  }, [draftStore, draftSlot, selectedAddress, heldQueueKey, textDraft.text, composerFolds, queueMutationState.kind]);
   const composerFoldsRef = useRef(composerFolds);
   composerFoldsRef.current = composerFolds;
 
