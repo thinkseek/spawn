@@ -9605,9 +9605,10 @@ end $$;
 -- mission's first source, e.g. new controller commit/deploy) or a node
 -- recovery/new healthy schedulable node (`node.auto_undegraded` from the
 -- self-heal poll, `node.enrolled` of a new/key-replaced node, or a manual
--- `node.undrained`). A plain unchanged healthy state is not a signal: the
--- backoff and the 10-minute cooldown/budget in the integrator are the
--- oscillation guards. Owner-only (the integrator's read).
+-- `node.undrained`) plus the live count of runnable active nodes
+-- (`runnable_nodes`, active and not drained/degraded/lost) so the integrator
+-- can also recover after the abort-halt cooldown when a transient blip cleared
+-- without emitting a node event. Owner-only (the integrator's read).
 create or replace function spawn_mission_auto_resume_signals(
     p_mission bigint, p_halt_at_ms bigint
 ) returns jsonb language plpgsql security definer as $$
@@ -9615,6 +9616,7 @@ declare
     v_source text;
     v_source_moved boolean := false;
     v_node_recovered boolean := false;
+    v_runnable_nodes integer := 0;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner reads mission auto-resume signals; % may not',
@@ -9639,9 +9641,17 @@ begin
                in ('node.auto_undegraded', 'node.enrolled', 'node.undrained')
            and e.recorded_at_ms > p_halt_at_ms
     ) into v_node_recovered;
+    select count(*)::integer into v_runnable_nodes
+      from spawn_node_state n
+     where n.node_id is not null
+       and n.status = 'active'
+       and not n.drained
+       and not n.degraded
+       and not n.lost_recorded;
     return jsonb_build_object('source', v_source,
                               'source_moved', v_source_moved,
-                              'node_recovered', v_node_recovered);
+                              'node_recovered', v_node_recovered,
+                              'runnable_nodes', v_runnable_nodes);
 end $$;
 
 -- The owner holds a mission (`spawn mission pause`, objective 099; a human

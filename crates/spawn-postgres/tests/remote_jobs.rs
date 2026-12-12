@@ -11677,6 +11677,7 @@ fn rc3_abort_backoff_due_signals_and_auto_resume_guard() {
     assert_eq!(signals["source"], source);
     assert_eq!(signals["source_moved"], false);
     assert_eq!(signals["node_recovered"], false);
+    assert_eq!(signals["runnable_nodes"], 0);
 
     // A new controller/main commit lands after the halt through the real
     // owner-landing request -> outcome chain; the signals query reads the
@@ -11714,6 +11715,22 @@ fn rc3_abort_backoff_due_signals_and_auto_resume_guard() {
         signals["node_recovered"], true,
         "the healed node is a repair signal"
     );
+    // Active runnable nodes are counted for cooldown auto-resume; degraded ones are excluded.
+    let _runnable_id = enroll(&store, "rc3run", 41, &json!({}));
+    let signals = store
+        .mission_auto_resume_signals(mission, halt_at)
+        .expect("signals with runnable node");
+    assert_eq!(signals["runnable_nodes"], 1);
+    client
+        .execute(
+            "update spawn_node_state set degraded = true where name = 'rc3run'",
+            &[],
+        )
+        .expect("degrade rc3run");
+    let signals = store
+        .mission_auto_resume_signals(mission, halt_at)
+        .expect("signals after degrade");
+    assert_eq!(signals["runnable_nodes"], 0);
 
     // The guard: a human-form resume through the integrator channel is refused.
     let human = store

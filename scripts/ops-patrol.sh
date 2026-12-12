@@ -116,7 +116,7 @@ if rc == 0 and al_out:
                 key = str(item.get("key") or f"{kind}:{subj}")
                 text = " ".join(str(item.get("text") or "").split())
                 alert_lines.append(f"[{kind}] {key} | {subj or '-'} | {text}")
-                open_alerts.append((kind, subj, key))
+                open_alerts.append((kind, subj))
                 if kind == "message_not_taken" and subj in (ops_session, ops_agent): self_not_taken = True
                 else: open_keys.append(key)
         if not isinstance(data, list): alert_lines.append("alerts json: expected list")
@@ -201,7 +201,7 @@ if supervisor and supervisor.get("live") and supervisor.get("state") == "WAITING
     sup_wedged = sup_stuck >= 0.70 or (sup_ambiguity == "turn_stopped_idle"
                                        and sup_idle_ms is not None and sup_idle_ms >= SUPERVISOR_STALE_MS)
     sup_stuck_alert = any(kind == "agent_stuck" and subj == supervisor_session
-                          for kind, subj, _ in open_alerts)
+                          for kind, subj in open_alerts)
     if sup_wedged and sup_stuck_alert:
         nudge_path = os.path.join(state_dir, "supervisor-nudge.state.json")
         try:
