@@ -85,7 +85,7 @@ fn spawn_ipc_v1_route_table_enforces_roles_pools_and_caps() {
     assert_eq!(pools["events"], 2);
 
     let routes = table["routes"].as_array().unwrap();
-    assert_eq!(routes.len(), 54, "34 GET + 11 POST /api + 9 /ipc/v1 routes");
+    assert_eq!(routes.len(), 55, "34 GET + 12 POST /api + 9 /ipc/v1 routes");
 
     let allowed_roles = ["spawn_reader", "spawn_human", "spawn_node_gateway", "none"];
     let mut seen: BTreeMap<(String, String), (String, String, bool)> = BTreeMap::new();
@@ -136,7 +136,7 @@ fn spawn_ipc_v1_route_table_enforces_roles_pools_and_caps() {
         .filter(|(_, p)| p.starts_with("/ipc/v1/"))
         .count();
     assert_eq!(get_api, 34);
-    assert_eq!(post_api, 11);
+    assert_eq!(post_api, 12);
     assert_eq!(ipc_v1, 9);
 }
 
