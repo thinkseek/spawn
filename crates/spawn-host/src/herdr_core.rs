@@ -297,11 +297,15 @@ impl HerdrCoreHost {
         let status = self
             .call("server.status", &json!({}), CALL_LIMIT)
             .map_err(|call| call.into_error("server.status"))?;
+        let pid = status["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok());
         Ok(json!({
             "engine": "herdr-core",
             "generation": hello["generation"],
             "expected_generation": EXPECTED_GENERATION,
             "version": status["version"],
+            "build": pid.map_or_else(|| "unknown".to_string(), server_build),
             "pid": status["pid"],
             "uptime_ms": status["uptime_ms"],
             "live": status["live"],
@@ -1945,9 +1949,84 @@ fn handle_event_line(agents: &mut Agents, line: &str) -> bool {
     true
 }
 
+/// The build identifier of the executable the serving process at `pid` runs.
+///
+/// Read from `/proc/<pid>/exe`, never from the `program` path on disk: a deploy
+/// replaces that path while an older server keeps running the old inode, so
+/// both can report the same `hc` version from different builds. The identifier
+/// is the linker's GNU build-id, read the way `herdr-core` reads its own
+/// (`elf:<hex>`), and `unknown` when the running binary has none or the
+/// process cannot be read (another user, a non-Linux host).
+#[cfg(target_os = "linux")]
+fn server_build(pid: u32) -> String {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    std::fs::File::open(format!("/proc/{pid}/exe"))
+        .and_then(|file| file.take(64 << 10).read_to_end(&mut head))
+        .ok()
+        .and_then(|_| elf_build_id(&head))
+        .map_or_else(|| "unknown".to_string(), |id| format!("elf:{id}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn server_build(_: u32) -> String {
+    "unknown".to_string()
+}
+
+/// The GNU build-id note of a 64-bit little-endian ELF, from its first bytes.
+/// `None` for anything else, including a binary whose linker stamped no id.
+#[cfg(target_os = "linux")]
+fn elf_build_id(elf: &[u8]) -> Option<String> {
+    let int = |at: usize, len: usize| {
+        let bytes = elf.get(at..at.checked_add(len)?)?;
+        Some(bytes.iter().rev().fold(0usize, |n, &b| n << 8 | b as usize))
+    };
+    if elf.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let (table, size) = (int(0x20, 8)?, int(0x36, 2)?);
+    (0..int(0x38, 2)?).find_map(|i| {
+        let header = table.checked_add(i.checked_mul(size)?)?;
+        if int(header, 4)? != 4 {
+            return None; // not PT_NOTE
+        }
+        let mut at = int(header + 8, 8)?;
+        let end = at.checked_add(int(header + 0x20, 8)?)?;
+        while at.checked_add(12)? <= end {
+            let (name, desc, kind) = (int(at, 4)?, int(at + 4, 4)?, int(at + 8, 4)?);
+            let desc_at = (at + 12).checked_add(name.next_multiple_of(4))?;
+            if kind == 3 && elf.get(at + 12..at + 12 + name)? == b"GNU\0" {
+                use std::fmt::Write as _;
+                let id = elf.get(desc_at..desc_at.checked_add(desc)?)?;
+                let mut hex = String::with_capacity(desc * 2);
+                for byte in id {
+                    let _ = write!(hex, "{byte:02x}");
+                }
+                return Some(hex);
+            }
+            at = desc_at.checked_add(desc.next_multiple_of(4))?;
+        }
+        None
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_running_binary_is_named_by_the_linkers_build_id() {
+        let elf = std::fs::read("/proc/self/exe").expect("read /proc/self/exe");
+        let id = elf_build_id(&elf).expect("the linker stamps a build id");
+        assert_eq!(server_build(std::process::id()), format!("elf:{id}"));
+        assert_eq!(elf_build_id(b"#!/bin/sh\n"), None);
+    }
+
+    #[test]
+    fn an_unreadable_server_binary_is_unknown() {
+        assert_eq!(server_build(u32::MAX), "unknown");
+    }
 
     #[test]
     fn key_translation_covers_tmux_specials_modifiers_and_literals() {

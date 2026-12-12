@@ -152,8 +152,9 @@ These are not about process lifetime. They break when two versions meet.
    unset (`claude`) by default.
 
    `GET /api/capabilities` shows the active Herdr engine (`herdr-core`),
-   binary version, expected generation, `witness: "host"`, and shard count
-   (`SPAWN_HERDR_SHARDS`).
+   binary version, the running daemon's build id (distinguishing two builds
+   of one version; `unknown` when it has none), expected generation,
+   `witness: "host"`, and shard count (`SPAWN_HERDR_SHARDS`).
 10. **`model_label` on `start`** (Herdr PR 4). `CommandAction::Start` has an
     optional `model_label`, left out of the JSON when absent, so a Claude
     Code start is byte for byte what it was. A Bridge built before it
