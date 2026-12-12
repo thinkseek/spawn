@@ -28,6 +28,7 @@ use crate::{Flags, open_store};
 pub(crate) const USAGE: &str = "usage:
   spawn grade register <preset_id> --engine-label <label> --model-label <label> --cost-rank <n>
                        [--model-profile default|cheap] [--execution-profile <name>]
+                       [--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free]
       (a new graded preset, unexamined: never routed until onboarded. preset_id:
        [a-z0-9][a-z0-9_-]{0,63}; cost rank: 0 to 1000000, lower is cheaper; model profile:
        the --model switch its worker runs on, default unless named, and in phase 1 the only
@@ -147,7 +148,11 @@ fn record_command(verb: &str, rest: &[String]) -> Result<(), String> {
             "a preset id is [a-z0-9][a-z0-9_-]{{0,63}}, not '{preset_id}'"
         ));
     }
-    let flags = Flags::parse(rest)?;
+    let flags = if verb == "register" {
+        Flags::parse_with_switches(rest, &["price-free"])?
+    } else {
+        Flags::parse(rest)?
+    };
     let store = open_store()?;
     let record = if verb == "register" {
         registered(preset_id, &flags)?
@@ -182,9 +187,20 @@ fn record_command(verb: &str, rest: &[String]) -> Result<(), String> {
             }
         }
     };
-    let event = store
-        .grading_record(&record)
-        .map_err(|error| error.to_string())?;
+    let event = if verb == "register" {
+        store
+            .cost_price(
+                crate::cost::Prices::from_env()?.as_value(),
+                &flags.required("model-label")?,
+                &crate::cost::declaration(&flags)?,
+                Some(&record),
+            )
+            .map_err(|e| e.to_string())?
+            .0
+            .ok_or("missing registration event")?
+    } else {
+        store.grading_record(&record).map_err(|e| e.to_string())?
+    };
     let mut answer = record;
     if let Some(map) = answer.as_object_mut() {
         map.insert("event".to_string(), json!(event));
@@ -317,6 +333,17 @@ fn init_topdown_command(rest: &[String]) -> Result<(), String> {
     let flags = Flags::parse_with_switches(rest, &["with-l1", "json"])?;
     let (with_l1, l1_model) = validate_init_topdown_flags(rest)?;
     let store = open_store()?;
+    // Check the optional custom model before creating even the first tier.
+    if with_l1 && let Some(spec) = topdown_default_stack(true, l1_model.as_deref()).last() {
+        store
+            .cost_price(
+                crate::cost::Prices::from_env()?.as_value(),
+                &spec.model_label,
+                &spawn_postgres::ModelPrice::Lookup {},
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+    }
     let answer = init_topdown(&store, with_l1, l1_model.as_deref())?;
     if flags.switch("json") {
         print(&answer);
@@ -473,6 +500,8 @@ fn registered(preset_id: &str, flags: &Flags) -> Result<Value, String> {
     only(
         flags,
         &[
+            "price",
+            "price-like",
             "engine-label",
             "model-label",
             "cost-rank",

@@ -84,6 +84,14 @@ patrol_run() {
     STATE_DIR="$state" ALERTS="$alerts" PROC_ROOT="$proc" "${@:4}" bash "$patrol"
 }
 
+cat >"$bin/psql" <<'SH'
+#!/usr/bin/env bash
+if [[ $* == *spawn_cost_messages* ]]; then echo "new-model|3|1234"; fi
+SH
+patrol_run "$root/price" - "$root/no-alerts.json" SPAWN_DATABASE_URL=fake
+check "an unknown model wakes ops with a stable key" grep -q 'unpriced:new-model' "$root/log"
+check "the snapshot lists usage and remediation" grep -q 'calls=3 tokens=1234.*spawn cost price set new-model' "$root/price/ops-health-snapshot.txt"
+
 # The 2026-12-10 host: eight orphaned test engines, each a core for 23
 # hours, and the loop's alert on it.
 state=$root/state-overloaded

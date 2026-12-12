@@ -3356,6 +3356,24 @@ returns numeric language sql immutable as $$
          + p_cache_read * (p_rates ->> 'cache_read')::numeric) / 1000000 end
 $$;
 
+-- The loop seeds defaults. Owner registrations survive upgrades and are
+-- visible to every writer on its next batch under the existing cost lock.
+create table if not exists spawn_model_prices (
+    model text primary key check (model <> ''),
+    rates jsonb not null check (jsonb_typeof(rates) = 'object'
+        and rates ?& array['input','output','cache_write','cache_read']
+        and rates - array['input','output','cache_write','cache_read'] = '{}'
+        and not jsonb_path_exists(rates, '$.* ? (@.type() != "number" || @ < 0)')),
+    source text not null check (source in ('builtin','override','registered')),
+    updated_at_ms bigint not null default spawn_now_ms()
+);
+
+create or replace function spawn_cost_catalog(p_prices jsonb)
+returns jsonb language sql stable as $$
+    select p_prices || coalesce(jsonb_object_agg(model, rates), '{}')
+      from spawn_model_prices
+$$;
+
 -- The price of one model name under `p_prices` (`{<model>: rates}`), with
 -- the same fallback order the CLI's [`Prices::usd`] uses: the exact name,
 -- then the name without a trailing effort tier (`-low|medium|high|xhigh|max`),
@@ -3370,12 +3388,77 @@ returns jsonb language sql immutable as $$
                (3, regexp_replace(p_model, '-[0-9]{6,8}$', '')),
                (4, regexp_replace(
                         regexp_replace(p_model, '-(low|medium|high|xhigh|max)$', ''),
-                        '-[0-9]{6,8}$', ''))
+                        '-[0-9]{6,8}$', '')),
+               (5, regexp_replace(regexp_replace(p_model, '-[0-9]{6,8}$', ''),
+                                  '-(low|medium|high|xhigh|max)$', ''))
     )
     select (select p_prices -> k from keys
              where nullif(k, '') is not null and p_prices -> k is not null
              order by ord limit 1)
       where p_prices is not null and nullif(p_model, '') is not null
+$$;
+
+-- One selection for the idle check and the locked re-read after competing writers.
+create or replace function spawn_cost_changes(v_since bigint)
+returns table(message_id text, execution_id text, agent_id text, session_id text,
+              model text, at_ms bigint, i bigint, o bigint, w bigint, r bigint,
+              event_id bigint, event_at_ms bigint) language sql stable as $$
+    with raw as (
+        -- A usage line's fields: each count a whole number from 0 to the
+        -- largest bigint, its time any bigint, or null (never a cast error
+        -- on a malformed line).
+        select e.id, e.recorded_at_ms, e.agent_id, e.session_id, e.execution_id,
+               x.d ->> 'message_id' as message_id, x.d ->> 'model' as model,
+               case when x.d ->> 'at_ms' ~ '^-?[0-9]{1,19}$'
+                    then case when (x.d ->> 'at_ms')::numeric
+                                   between -9223372036854775808 and 9223372036854775807
+                              then (x.d ->> 'at_ms')::bigint end end as at_ms,
+               case when x.d ->> 'input_tokens' ~ '^[0-9]{1,19}$'
+                    then case when (x.d ->> 'input_tokens')::numeric <= 9223372036854775807
+                              then (x.d ->> 'input_tokens')::bigint end end as i,
+               case when x.d ->> 'output_tokens' ~ '^[0-9]{1,19}$'
+                    then case when (x.d ->> 'output_tokens')::numeric <= 9223372036854775807
+                              then (x.d ->> 'output_tokens')::bigint end end as o,
+               case when x.d ->> 'cache_write_tokens' ~ '^[0-9]{1,19}$'
+                    then case when (x.d ->> 'cache_write_tokens')::numeric <= 9223372036854775807
+                              then (x.d ->> 'cache_write_tokens')::bigint end end as w,
+               case when x.d ->> 'cache_read_tokens' ~ '^[0-9]{1,19}$'
+                    then case when (x.d ->> 'cache_read_tokens')::numeric <= 9223372036854775807
+                              then (x.d ->> 'cache_read_tokens')::bigint end end as r
+          from spawn_events e
+         cross join lateral (select e.kind -> 'detail' as d offset 0) x
+         where e.event_name = 'model.usage' and e.recorded_at_ms >= v_since
+           and e.execution_id is not null and nullif(x.d ->> 'message_id', '') is not null
+    ), fresh as (
+        -- A line without its model, its time or one of its four counts is no
+        -- usage.
+        select * from raw
+         where nullif(model, '') is not null and at_ms is not null and i is not null
+           and o is not null and w is not null and r is not null
+    ), messages as (
+        -- The execution whose transcript held it first, its earliest line's
+        -- time and model, its largest usage.
+        select b.message_id, f.execution_id, f.agent_id, f.session_id, t.model, t.at_ms,
+               b.i, b.o, b.w, b.r, g.event_id, g.event_at_ms
+          from (select distinct on (message_id) message_id, i, o, w, r
+                  from fresh
+                 order by message_id, i::numeric + o::numeric + w::numeric + r::numeric
+                          desc nulls last, id) b
+          join (select distinct on (message_id) message_id, execution_id, agent_id, session_id
+                  from fresh order by message_id, id) f using (message_id)
+          join (select distinct on (message_id) message_id, model, at_ms
+                  from fresh order by message_id, at_ms, id) t using (message_id)
+          join (select message_id, max(id) as event_id, max(recorded_at_ms) as event_at_ms
+                  from fresh group by message_id) g using (message_id)
+    )
+    select m.*
+          from messages m
+          left join spawn_cost_messages c on c.message_id = m.message_id
+         where c.message_id is null
+            or m.i::numeric + m.o::numeric + m.w::numeric + m.r::numeric
+               > c.input_tokens::numeric + c.output_tokens::numeric
+                 + c.cache_write_tokens::numeric + c.cache_read_tokens::numeric
+            or m.at_ms < c.at_ms
 $$;
 
 -- The loop's cost step (owner only): fold the `model.usage` events not yet
@@ -3398,136 +3481,23 @@ begin
         raise exception 'the prices are a JSON object, not %', p_prices;
     end if;
     perform spawn_lock_migrate_shared();
-    -- Nothing in the window the fold reads that it would change (`changed`,
+    -- Nothing in the window the fold reads that it would change (`spawn_cost_changes`,
     -- the very selection the fold makes below): nothing to write, no lock,
     -- no transaction id (an idle pass holds the commit watermark back for no
     -- one).
     select coalesce(max(event_at_ms), 0) - 600000 into v_since from spawn_cost_messages;
-    if not exists (
-    with raw as (
-        -- A usage line's fields: each count a whole number from 0 to the
-        -- largest bigint, its time any bigint, or null (never a cast error
-        -- on a malformed line).
-        select e.id, e.recorded_at_ms, e.agent_id, e.session_id, e.execution_id,
-               x.d ->> 'message_id' as message_id, x.d ->> 'model' as model,
-               case when x.d ->> 'at_ms' ~ '^-?[0-9]{1,19}$'
-                    then case when (x.d ->> 'at_ms')::numeric
-                                   between -9223372036854775808 and 9223372036854775807
-                              then (x.d ->> 'at_ms')::bigint end end as at_ms,
-               case when x.d ->> 'input_tokens' ~ '^[0-9]{1,19}$'
-                    then case when (x.d ->> 'input_tokens')::numeric <= 9223372036854775807
-                              then (x.d ->> 'input_tokens')::bigint end end as i,
-               case when x.d ->> 'output_tokens' ~ '^[0-9]{1,19}$'
-                    then case when (x.d ->> 'output_tokens')::numeric <= 9223372036854775807
-                              then (x.d ->> 'output_tokens')::bigint end end as o,
-               case when x.d ->> 'cache_write_tokens' ~ '^[0-9]{1,19}$'
-                    then case when (x.d ->> 'cache_write_tokens')::numeric <= 9223372036854775807
-                              then (x.d ->> 'cache_write_tokens')::bigint end end as w,
-               case when x.d ->> 'cache_read_tokens' ~ '^[0-9]{1,19}$'
-                    then case when (x.d ->> 'cache_read_tokens')::numeric <= 9223372036854775807
-                              then (x.d ->> 'cache_read_tokens')::bigint end end as r
-          from spawn_events e
-         cross join lateral (select e.kind -> 'detail' as d offset 0) x
-         where e.event_name = 'model.usage' and e.recorded_at_ms >= v_since
-           and e.execution_id is not null and nullif(x.d ->> 'message_id', '') is not null
-    ), fresh as (
-        -- A line without its model, its time or one of its four counts is no
-        -- usage.
-        select * from raw
-         where nullif(model, '') is not null and at_ms is not null and i is not null
-           and o is not null and w is not null and r is not null
-    ), messages as (
-        -- The execution whose transcript held it first, its earliest line's
-        -- time and model, its largest usage.
-        select b.message_id, f.execution_id, f.agent_id, f.session_id, t.model, t.at_ms,
-               b.i, b.o, b.w, b.r, g.event_id, g.event_at_ms
-          from (select distinct on (message_id) message_id, i, o, w, r
-                  from fresh
-                 order by message_id, i::numeric + o::numeric + w::numeric + r::numeric
-                          desc nulls last, id) b
-          join (select distinct on (message_id) message_id, execution_id, agent_id, session_id
-                  from fresh order by message_id, id) f using (message_id)
-          join (select distinct on (message_id) message_id, model, at_ms
-                  from fresh order by message_id, at_ms, id) t using (message_id)
-          join (select message_id, max(id) as event_id, max(recorded_at_ms) as event_at_ms
-                  from fresh group by message_id) g using (message_id)
-    ), changed as (
-        select m.*
-          from messages m
-          left join spawn_cost_messages c on c.message_id = m.message_id
-         where c.message_id is null
-            or m.i::numeric + m.o::numeric + m.w::numeric + m.r::numeric
-               > c.input_tokens::numeric + c.output_tokens::numeric
-                 + c.cache_write_tokens::numeric + c.cache_read_tokens::numeric
-            or m.at_ms < c.at_ms
-    )
-    select 1 from changed) then
+    if not exists (select 1 from spawn_cost_changes(v_since)) then
         return 0;
     end if;
     -- The cost record's lock (cost coverage 1b): the engine folds and the
     -- sessions' record commit one after another on every connection, so a
     -- message is never taken by both sides at once.
     perform pg_advisory_xact_lock(1399957341);
+    p_prices := spawn_cost_catalog(p_prices);
     select coalesce(max(event_at_ms), 0) - 600000 into v_since from spawn_cost_messages;
-    with raw as (
-        -- A usage line's fields: each count a whole number from 0 to the
-        -- largest bigint, its time any bigint, or null (never a cast error
-        -- on a malformed line).
-        select e.id, e.recorded_at_ms, e.agent_id, e.session_id, e.execution_id,
-               x.d ->> 'message_id' as message_id, x.d ->> 'model' as model,
-               case when x.d ->> 'at_ms' ~ '^-?[0-9]{1,19}$'
-                    then case when (x.d ->> 'at_ms')::numeric
-                                   between -9223372036854775808 and 9223372036854775807
-                              then (x.d ->> 'at_ms')::bigint end end as at_ms,
-               case when x.d ->> 'input_tokens' ~ '^[0-9]{1,19}$'
-                    then case when (x.d ->> 'input_tokens')::numeric <= 9223372036854775807
-                              then (x.d ->> 'input_tokens')::bigint end end as i,
-               case when x.d ->> 'output_tokens' ~ '^[0-9]{1,19}$'
-                    then case when (x.d ->> 'output_tokens')::numeric <= 9223372036854775807
-                              then (x.d ->> 'output_tokens')::bigint end end as o,
-               case when x.d ->> 'cache_write_tokens' ~ '^[0-9]{1,19}$'
-                    then case when (x.d ->> 'cache_write_tokens')::numeric <= 9223372036854775807
-                              then (x.d ->> 'cache_write_tokens')::bigint end end as w,
-               case when x.d ->> 'cache_read_tokens' ~ '^[0-9]{1,19}$'
-                    then case when (x.d ->> 'cache_read_tokens')::numeric <= 9223372036854775807
-                              then (x.d ->> 'cache_read_tokens')::bigint end end as r
-          from spawn_events e
-         cross join lateral (select e.kind -> 'detail' as d offset 0) x
-         where e.event_name = 'model.usage' and e.recorded_at_ms >= v_since
-           and e.execution_id is not null and nullif(x.d ->> 'message_id', '') is not null
-    ), fresh as (
-        -- A line without its model, its time or one of its four counts is no
-        -- usage.
-        select * from raw
-         where nullif(model, '') is not null and at_ms is not null and i is not null
-           and o is not null and w is not null and r is not null
-    ), messages as (
-        -- The execution whose transcript held it first, its earliest line's
-        -- time and model, its largest usage.
-        select b.message_id, f.execution_id, f.agent_id, f.session_id, t.model, t.at_ms,
-               b.i, b.o, b.w, b.r, g.event_id, g.event_at_ms
-          from (select distinct on (message_id) message_id, i, o, w, r
-                  from fresh
-                 order by message_id, i::numeric + o::numeric + w::numeric + r::numeric
-                          desc nulls last, id) b
-          join (select distinct on (message_id) message_id, execution_id, agent_id, session_id
-                  from fresh order by message_id, id) f using (message_id)
-          join (select distinct on (message_id) message_id, model, at_ms
-                  from fresh order by message_id, at_ms, id) t using (message_id)
-          join (select message_id, max(id) as event_id, max(recorded_at_ms) as event_at_ms
-                  from fresh group by message_id) g using (message_id)
-    ), changed as (
-        select m.*
-          from messages m
-          left join spawn_cost_messages c on c.message_id = m.message_id
-         where c.message_id is null
-            or m.i::numeric + m.o::numeric + m.w::numeric + m.r::numeric
-               > c.input_tokens::numeric + c.output_tokens::numeric
-                 + c.cache_write_tokens::numeric + c.cache_read_tokens::numeric
-            or m.at_ms < c.at_ms
-    ), placed as (
+    with placed as (
         select m.*, t.task_id, k.mission_id, spawn_cost_price_lookup(p_prices, m.model) as rates
-          from changed m
+          from spawn_cost_changes(v_since) m
          cross join lateral (
                select coalesce(
                    -- A remote agent job's execution is `exec_<job_id>` (AR-5C):
@@ -3696,6 +3666,7 @@ begin
     -- sessions' record commit one after another on every connection, so a
     -- message is never taken by both sides at once.
     perform pg_advisory_xact_lock(1399957341);
+    p_prices := spawn_cost_catalog(p_prices);
     with given as (
         -- A message given twice: its earliest, then its first in the array
         -- (the same tie-breaker as the count before the lock).
@@ -3859,6 +3830,7 @@ begin
     -- mark alone takes it too, before it touches a file's row: the order
     -- of the two locks is the same on every call.
     perform pg_advisory_xact_lock(1399957341);
+    p_prices := spawn_cost_catalog(p_prices);
     with lines as (
         select x.project, x.session_id, x.message_id, x.model, x.at_ms,
                coalesce(x.input, 0) as input, coalesce(x.output, 0) as output,
@@ -3978,6 +3950,7 @@ begin
     end if;
     perform spawn_lock_migrate_shared();
     perform pg_advisory_xact_lock(1399957341);
+    p_prices := spawn_cost_catalog(p_prices);
     with picks as (
         select c.ctid as ctid, spawn_cost_price_lookup(p_prices, c.model) as rates
           from spawn_cost_messages c
@@ -17496,7 +17469,7 @@ begin
         'spawn_deploy_record(jsonb)', 'spawn_verification_record(jsonb)',
         'spawn_objective_retire(jsonb)', 'spawn_cost_record(jsonb)',
         'spawn_cost_usd(jsonb, bigint, bigint, bigint, bigint)',
-        'spawn_cost_price_lookup(jsonb, text)',
+        'spawn_cost_changes(bigint)', 'spawn_cost_catalog(jsonb)', 'spawn_cost_price_lookup(jsonb, text)',
         'spawn_cost_backfill_unpriced(jsonb)',
         'spawn_cost_archive_record(jsonb, jsonb)',
         'spawn_cost_session_record(jsonb, jsonb, jsonb)',

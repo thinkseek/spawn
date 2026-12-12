@@ -18,13 +18,13 @@
 //! Prices are `SPAWN_MODEL_PRICES`: a JSON object from model name to
 //! `{"input", "output", "cache_write", "cache_read"}`, each US dollars per
 //! million tokens, a number not below zero. Unset, [`BUILT_IN`] prices the
-//! models the fleet runs; set, it replaces that table whole. A model with no
+//! models the fleet runs; set, it overrides the named entries. A model with no
 //! price counts its tokens and no cost (`usd` null: unpriced, never $0). A
 //! value that is not such an object stops `spawn loop` and `spawn serve` at
 //! start.
 
 use serde_json::{Map, Value, json};
-use spawn_postgres::PostgresStore;
+use spawn_postgres::{ModelPrice, PostgresStore};
 
 pub(crate) mod archive;
 pub(crate) mod sessions;
@@ -74,12 +74,16 @@ const BUILT_IN: [(&str, [f64; 4]); 20] = [
 pub(crate) struct Prices(Value);
 
 impl Prices {
-    /// SPAWN_MODEL_PRICES, or the built-in table when it is unset or empty.
+    /// Environment entries override only the built-in keys they name.
     pub(crate) fn from_env() -> Result<Self, String> {
-        match env_value(SETTING) {
-            Some(text) => Self::parse(&text),
-            None => Ok(Self::built_in()),
+        let mut prices = Self::built_in();
+        if let Some(text) = env_value(SETTING)
+            && let (Value::Object(models), Value::Object(entries)) =
+                (&mut prices.0, Self::parse(&text)?.0)
+        {
+            models.extend(entries);
         }
+        Ok(prices)
     }
 
     /// The built-in table ([`BUILT_IN`]).
@@ -158,13 +162,17 @@ impl Prices {
             ((6..=8).contains(&stamp.len()) && stamp.bytes().all(|byte| byte.is_ascii_digit()))
                 .then_some(&name[..dash])
         }
-        let no_effort = ["-low", "-medium", "-high", "-xhigh", "-max"]
-            .into_iter()
-            .find_map(|suffix| model.strip_suffix(suffix))
-            .unwrap_or(model);
+        fn strip_effort(name: &str) -> &str {
+            ["-low", "-medium", "-high", "-xhigh", "-max"]
+                .into_iter()
+                .find_map(|suffix| name.strip_suffix(suffix))
+                .unwrap_or(name)
+        }
+        let no_effort = strip_effort(model);
         let no_date = date_base(model).unwrap_or(model);
         let base = date_base(no_effort).unwrap_or(no_effort);
-        let rates = [model, no_effort, no_date, base]
+        let reverse = strip_effort(no_date);
+        let rates = [model, no_effort, no_date, base, reverse]
             .into_iter()
             .find_map(|key| self.0.get(key))?;
         Some(
@@ -198,6 +206,9 @@ pub(crate) fn backfill_unpriced(
     store: &PostgresStore,
     prices: &Prices,
 ) -> Result<Option<String>, String> {
+    store
+        .cost_seed(Prices::built_in().as_value(), prices.as_value())
+        .map_err(|e| e.to_string())?;
     let count = store
         .cost_backfill_unpriced(prices.as_value())
         .map_err(|error| format!("cost backfill: {error}"))?;
@@ -207,6 +218,61 @@ pub(crate) fn backfill_unpriced(
             plural(count)
         )
     }))
+}
+
+pub(crate) const USAGE: &str = "usage: spawn cost price set <model> (--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free)";
+
+pub(crate) fn command(args: &[String]) -> Result<i32, String> {
+    let [price, set, model, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    if price != "price" || set != "set" || !spawn_core::command::is_model_label(model) {
+        return Err(USAGE.into());
+    }
+    let flags = crate::Flags::parse_with_switches(rest, &["price-free"])?;
+    if flags.names().any(|f| !matches!(f, "price" | "price-like")) {
+        return Err(USAGE.into());
+    }
+    let declaration = declaration(&flags)?;
+    if matches!(declaration, ModelPrice::Lookup {}) {
+        return Err(USAGE.into());
+    }
+    let (_, count) = crate::open_store()?
+        .cost_price(Prices::from_env()?.as_value(), model, &declaration, None)
+        .map_err(|e| e.to_string())?;
+    println!("{}", json!({"model":model, "backfilled":count}));
+    Ok(0)
+}
+
+pub(crate) fn declaration(flags: &crate::Flags) -> Result<ModelPrice, String> {
+    let rates = match (
+        flags.get("price"),
+        flags.get("price-like"),
+        flags.switch("price-free"),
+    ) {
+        (None, None, false) => return Ok(ModelPrice::Lookup {}),
+        (None, Some(name), false) if spawn_core::command::is_model_label(&name) => {
+            return Ok(ModelPrice::Like(name));
+        }
+        (None, None, true) => [0.0; 4],
+        (Some(raw), None, false) => {
+            let mut values = raw.split(',');
+            let mut rates = [0.0; 4];
+            for rate in &mut rates {
+                *rate = values
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or(USAGE)?;
+            }
+            if values.next().is_some() || rates.iter().all(|&v| v == 0.0) {
+                return Err(USAGE.into());
+            }
+            rates
+        }
+        _ => return Err(USAGE.into()),
+    };
+    Ok(ModelPrice::Rates(rates))
 }
 
 fn plural(count: i64) -> &'static str {

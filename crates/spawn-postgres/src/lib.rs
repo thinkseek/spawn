@@ -296,8 +296,8 @@ pub use coord_read::{
     TaskChainEvidence, TaskMerge, TaskSigningContext, evidence_record_digest,
 };
 pub use cost::{
-    ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, SessionCounted, SessionFile,
-    SessionMessage,
+    ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, ModelPrice, SessionCounted,
+    SessionFile, SessionMessage,
 };
 pub use d6_refs::{
     DbIdentity, RefKind, RefLogRow, RefRow, SnapshotRecordRow, SnapshotRow, SnapshotState,

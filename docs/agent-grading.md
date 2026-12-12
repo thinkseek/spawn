@@ -259,6 +259,23 @@ phase 1 only a review did.
   aborted, mission closed, resident retired, a person's clean cancel).
   First pass: `landed` or `accepted` with no quality rejection.
 
+## 登记模型单价
+
+`spawn grade register` 先按完整模型名查价，再尝试去掉推理档位、日期或两者。
+新模型无法匹配时，必须随注册指定一种价格。可选的机械层模型也须先有价。
+下列示例中的四个数依次为每百万输入、输出、缓存写入、缓存读取 token 的美元单价。
+
+```sh
+spawn grade register demo --engine-label claude --model-label demo-v1 --cost-rank 1 --price 1,4,1.25,0.1
+spawn cost price set demo-alias --price-like demo-v1
+spawn cost price set internal-demo --price-free
+```
+
+`--price-like` 复制当前费率，原模型以后变价不会影响副本。
+仅对确认免费的模型使用 `--price-free`。登记的价格对整个模型名生效，优先于环境设置。
+写价后立即补齐主账和会话账中金额与费率均为空的记录，保留已有账目。
+巡检按模型汇总最近 24 小时未计价的调用数和 token 数，提醒运维核实价格。
+
 ## Commands
 
 ```
