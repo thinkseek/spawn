@@ -9769,11 +9769,13 @@ $$;
 -- 404), is closed or is already paused (55000, answered 409) is refused and
 -- nothing is recorded; a reason over 500 characters is 22023. A halted
 -- mission may be paused: its halt stays as it is.
-create or replace function spawn_human_pause(p_mission bigint, p_reason text)
+drop function if exists spawn_human_pause(bigint, text);
+create or replace function spawn_human_pause(p_mission bigint, p_reason text, p_key text default null)
 returns bigint language plpgsql security definer as $$
 declare
     v_state text;
     v_pause bigint;
+    v_reason text;
 begin
     if spawn_principal() is distinct from 'human' then
         raise exception '% may not pause as a person (only the spawn_human login does)',
@@ -9784,6 +9786,23 @@ begin
     end if;
     perform spawn_lock_migrate_shared();
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(p_mission));
+    if p_key is not null then
+        if p_key = '' or octet_length(p_key) > 256 or p_key ~ '[[:cntrl:]]' then
+            raise exception 'invalid pause key' using errcode = '22023';
+        end if;
+        select e.id, e.kind #>> '{detail,record,reason}' into v_pause, v_reason
+          from spawn_events e
+         where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+           and e.kind #> '{detail,record}' @> jsonb_build_object(
+               'type', 'mission.paused', 'id', p_mission, 'by', 'human', 'key', p_key)
+         order by e.id limit 1;
+        if found then
+            if v_reason is distinct from nullif(p_reason, '') then
+                raise exception 'pause key reused with another reason' using errcode = '55000';
+            end if;
+            return v_pause;
+        end if;
+    end if;
     select state, pause_event into v_state, v_pause from mission_missions where id = p_mission;
     if not found then
         raise exception 'mission % does not exist', p_mission using errcode = 'P0002';
@@ -9797,16 +9816,16 @@ begin
             using errcode = '55000';
     end if;
     return spawn_control_record(jsonb_build_object('type', 'mission.paused', 'id', p_mission,
-                                                   'reason', nullif(p_reason, ''),
+                                                   'reason', nullif(p_reason, ''), 'key', p_key,
                                                    'by', spawn_principal()));
 end $$;
 
 do $$
 begin
-    execute format('alter function spawn_human_pause(bigint, text) set search_path = %I, pg_temp',
+    execute format('alter function spawn_human_pause(bigint, text, text) set search_path = %I, pg_temp',
                    current_schema());
-    execute 'revoke execute on function spawn_human_pause(bigint, text) from public';
-    execute format('grant execute on function spawn_human_pause(bigint, text) to %I',
+    execute 'revoke execute on function spawn_human_pause(bigint, text, text) from public';
+    execute format('grant execute on function spawn_human_pause(bigint, text, text) to %I',
                    spawn_login_role('spawn_human'));
 end
 $$;

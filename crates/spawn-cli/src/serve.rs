@@ -5852,14 +5852,15 @@ fn paused(
     access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(u16, Value), (u16, String)> {
-    let (body, _header_key) = write_body(request, access, shared, "a pause")?;
+    let (body, header_key) = write_body(request, access, shared, "a pause")?;
     let pool = human_pool(shared);
-    apply_pause_body_checked(&body, id, pool.as_ref())
+    apply_pause_body_checked(&body, id, header_key, pool.as_ref())
 }
 
 fn apply_pause_body_checked(
     raw_body: &[u8],
     id: &str,
+    key: Option<String>,
     human: Result<&Arc<ipc::RoleConnPool>, &(u16, String)>,
 ) -> Result<(u16, Value), (u16, String)> {
     let body: PauseBody = if raw_body.iter().all(u8::is_ascii_whitespace) {
@@ -5890,7 +5891,9 @@ fn apply_pause_body_checked(
             format!("{BAD_REQUEST}a pause's reason is at most 500 characters"),
         ));
     }
-    match with_human_writer(human, |store| store.human_pause(mission, reason.as_deref()))? {
+    match with_human_writer(human, |store| {
+        store.human_pause(mission, reason.as_deref(), key.as_deref())
+    })? {
         spawn_postgres::HumanPause::Paused(event) => Ok((
             202,
             json!({ "ok": true, "mission": mission, "event": event,

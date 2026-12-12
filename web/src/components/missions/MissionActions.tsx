@@ -82,11 +82,12 @@ export function PauseButton({
   onPaused?: () => void;
 }) {
   const { locale } = useLocale();
+  const [key] = useState(() => newKey());
   const [paused, setPaused] = useState<Paused>({ state: "idle" });
   const unreachable = tr(locale, "无法连接服务端", "Server not reachable");
   const send = () => {
     setPaused({ state: "sending" });
-    void postPause(mission).then(
+    void postPause(mission, key).then(
       ({ status, body }) => {
         if (status === 202) {
           setPaused({ state: "done" });

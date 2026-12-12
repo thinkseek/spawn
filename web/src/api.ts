@@ -952,6 +952,7 @@ export async function postResume(
  * no such mission. With the input's guards. */
 export async function postPause(
   mission: number,
+  key: string,
   reason?: string,
   signal?: AbortSignal,
 ): Promise<{ status: number | null; body: unknown }> {
@@ -959,6 +960,7 @@ export async function postPause(
     `/api/missions/${encodeURIComponent(String(mission))}/pause`,
     reason === undefined ? {} : { reason },
     signal,
+    keyHeader({ key }),
   );
 }
 
