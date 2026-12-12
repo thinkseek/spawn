@@ -565,6 +565,17 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         let settings = crate::config::WorkspaceSettings::from_env(root)?;
         eprintln!("spawn loop: {}", settings.said(root));
     }
+    // Price the rows the fleet's newer model names left unpriced, once at
+    // start. Non-fatal: an unreachable database is retried by the cost
+    // step's normal fold, and a backfill error never blocks startup.
+    match open_store() {
+        Ok(store) => match cost::backfill_unpriced(&store, &prices) {
+            Ok(Some(line)) => eprintln!("spawn loop: {line}"),
+            Ok(None) => {}
+            Err(error) => eprintln!("spawn loop warning: {error}"),
+        },
+        Err(error) => eprintln!("spawn loop warning: cost backfill skipped: {error}"),
+    }
     // What only the transcript archive holds, counted beside the passes.
     cost::archive::start(root.as_deref(), &prices);
     // What this host's engines are (versions, agy's models): probed now and

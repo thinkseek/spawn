@@ -2178,3 +2178,202 @@ fn the_board_names_a_tasks_served_and_launch_models_for_every_login() {
         "the latest call per task is read through its index: {plan}"
     );
 }
+
+/// The price lookup strips an effort tier and a 6-8 digit date stamp, so a
+/// fold prices a suffixed fleet name under its base key; a model no key
+/// matches stays `usd`/`rates` null (never $0).
+#[test]
+fn cost_record_resolves_suffixed_models_and_leaves_unknown_unpriced() {
+    let (store, schema) = store("cost_suffix_lookup");
+    let (_mission, _task, worker) = one_task(&store);
+    let now = store.database_now_ms().expect("now");
+    started(&store, &worker, 1);
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_effort", "gemini-4-neon-high", now),
+        [1_000_000, 0, 0, 0],
+    );
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_date", "deepseek-v4-1-flash-261017", now),
+        [1_000_000, 0, 0, 0],
+    );
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_zero", "model_api/seed-serving-dev-test-20261128", now),
+        [10, 0, 0, 0],
+    );
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_unknown", "fleet-mystery-9", now),
+        [100, 0, 0, 0],
+    );
+    let prices = json!({
+        "gemini-4-neon": {"input": 1.25, "output": 10.0, "cache_write": 1.25, "cache_read": 0.3125},
+        "deepseek-v4-1-flash": {"input": 0.27, "output": 1.10, "cache_write": 0.27, "cache_read": 0.07},
+        "model_api/seed-serving-dev-test": {"input": 0.0, "output": 0.0, "cache_write": 0.0, "cache_read": 0.0},
+    });
+    assert_eq!(store.cost_record(&prices).expect("record"), 4);
+
+    let mut client = admin(&schema);
+    let mut row = |id: &str| -> (Option<f64>, Option<f64>) {
+        client
+            .query_one(
+                "select usd::float8, (rates->>'input')::float8
+                   from spawn_cost_messages where message_id = $1",
+                &[&id],
+            )
+            .map(|r| (r.get(0), r.get(1)))
+            .expect("the folded row")
+    };
+    let (usd, rate_input) = row("msg_effort");
+    assert!((usd.unwrap() - 1.25).abs() < 1e-9, "effort usd {usd:?}");
+    assert!(
+        (rate_input.unwrap() - 1.25).abs() < 1e-9,
+        "effort rates {rate_input:?}"
+    );
+    let (usd, rate_input) = row("msg_date");
+    assert!((usd.unwrap() - 0.27).abs() < 1e-9, "date usd {usd:?}");
+    assert!(
+        (rate_input.unwrap() - 0.27).abs() < 1e-9,
+        "date rates {rate_input:?}"
+    );
+    let (usd, rate_input) = row("msg_zero");
+    assert_eq!(usd, Some(0.0), "the explicit $0 seed price is priced");
+    assert_eq!(rate_input, Some(0.0));
+    let (usd, rates) = row("msg_unknown");
+    assert_eq!(usd, None, "unknown stays unpriced");
+    assert_eq!(rates, None);
+}
+
+fn cost_message_row(schema: &str, id: &str) -> (Option<f64>, Option<f64>, Option<String>) {
+    let mut client = admin(schema);
+    client
+        .query_one(
+            "select usd::float8, (rates->>'input')::float8, rates::text
+               from spawn_cost_messages where message_id = $1",
+            &[&id],
+        )
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .expect("the message")
+}
+
+fn cost_session_row(schema: &str, id: &str) -> (Option<f64>, Option<f64>) {
+    let mut client = admin(schema);
+    client
+        .query_one(
+            "select usd::float8, (rates->>'input')::float8
+               from spawn_cost_session_messages where message_id = $1",
+            &[&id],
+        )
+        .map(|r| (r.get(0), r.get(1)))
+        .expect("the session row")
+}
+
+/// The startup backfill fills only rows with both `usd` and `rates` null
+/// that now resolve, in both cost records; it never rewrites a priced row
+/// (even at new rates) or a row that already carries rates.
+#[test]
+fn backfill_unpriced_fills_only_both_null_rows_and_keeps_priced() {
+    let (store, schema) = store("cost_backfill");
+    let (_mission, _task, worker) = one_task(&store);
+    let now = store.database_now_ms().expect("now");
+    started(&store, &worker, 1);
+    // Old prices know only model-x: every fleet name is unpriced.
+    let lines: [(&str, &str, [u64; 4]); 5] = [
+        ("msg_x", "model-x", [100_000, 0, 0, 0]),
+        ("msg_effort", "gemini-4-neon-high", [1_000_000, 0, 0, 0]),
+        (
+            "msg_date",
+            "deepseek-v4-1-flash-261017",
+            [1_000_000, 0, 0, 0],
+        ),
+        ("msg_unknown", "mystery-model", [1000, 0, 0, 0]),
+        ("msg_rates_only", "gemini-4-neon", [1000, 0, 0, 0]),
+    ];
+    for (id, model, counts) in lines {
+        usage(&store, &worker, 1, (id, model, now), counts);
+    }
+    assert_eq!(store.cost_record(&prices(3.0)).expect("record"), 5);
+    // A sessions' unpriced row and an already-priced one.
+    let sessions = [
+        session_message("ses_neon", "gemini-4-neon", now, [1_000_000, 0, 0, 0]),
+        session_message("ses_x", "model-x", now, [100_000, 0, 0, 0]),
+    ];
+    assert_eq!(
+        store
+            .cost_session_record(&prices(3.0), &sessions, &[])
+            .expect("sessions")
+            .counted,
+        2
+    );
+    // A row carrying rates but no usd is outside the both-null rule.
+    let mut admin = admin(&schema);
+    admin
+        .execute(
+            "update spawn_cost_messages set rates = '{}'::jsonb where message_id = 'msg_rates_only'",
+            &[],
+        )
+        .expect("mark rates-only");
+
+    // New prices add the fleet bases and a much higher model-x rate.
+    let new_prices = json!({
+        "model-x": {"input": 999.0, "output": 15.0, "cache_write": 3.75, "cache_read": 0.3},
+        "gemini-4-neon": {"input": 1.25, "output": 10.0, "cache_write": 1.25, "cache_read": 0.3125},
+        "deepseek-v4-1-flash": {"input": 0.27, "output": 1.10, "cache_write": 0.27, "cache_read": 0.07},
+    });
+    // Two engine rows (effort, date) plus one sessions' row.
+    assert_eq!(
+        store.cost_backfill_unpriced(&new_prices).expect("backfill"),
+        3
+    );
+    assert_eq!(store.cost_backfill_unpriced(&new_prices).expect("again"), 0);
+
+    let (usd, rate_input, _) = cost_message_row(&schema, "msg_effort");
+    assert!((usd.unwrap() - 1.25).abs() < 1e-9);
+    assert!((rate_input.unwrap() - 1.25).abs() < 1e-9);
+    let (usd, rate_input, _) = cost_message_row(&schema, "msg_date");
+    assert!((usd.unwrap() - 0.27).abs() < 1e-9);
+    assert!((rate_input.unwrap() - 0.27).abs() < 1e-9);
+    let (usd, rates, _) = cost_message_row(&schema, "msg_unknown");
+    assert_eq!((usd, rates), (None, None));
+    let (usd, _, rates_text) = cost_message_row(&schema, "msg_rates_only");
+    assert_eq!(usd, None, "still no usd");
+    assert_eq!(rates_text.as_deref(), Some("{}"), "rates untouched");
+    // The already-priced model-x row keeps its original $3 rates and $0.30.
+    let (usd, rate_input, _) = cost_message_row(&schema, "msg_x");
+    assert!((usd.unwrap() - 0.3).abs() < 1e-9, "{usd:?}");
+    assert!((rate_input.unwrap() - 3.0).abs() < 1e-9, "old rate kept");
+
+    let (usd, rate_input) = cost_session_row(&schema, "ses_neon");
+    assert!((usd.unwrap() - 1.25).abs() < 1e-9);
+    assert!((rate_input.unwrap() - 1.25).abs() < 1e-9);
+    let (usd, rate_input) = cost_session_row(&schema, "ses_x");
+    assert!((usd.unwrap() - 0.3).abs() < 1e-9);
+    assert!(
+        (rate_input.unwrap() - 3.0).abs() < 1e-9,
+        "priced session untouched"
+    );
+}
+
+#[test]
+fn backfill_unpriced_is_owner_only() {
+    let (_store, schema) = store("cost_backfill_owner");
+    let mut reader = common::as_login(&schema, "spawn_reader");
+    let refused = reader
+        .query_one("select spawn_cost_backfill_unpriced('{}'::jsonb)", &[])
+        .expect_err("the reader may not backfill");
+    assert_eq!(
+        refused.code(),
+        Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+        "{refused}"
+    );
+}
