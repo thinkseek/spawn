@@ -3989,6 +3989,12 @@ pub(crate) fn queue_admission_watch(store: &PostgresStore) {
                 continue;
             }
         };
+        // The ledger now reports `{"kind":"ready"}` for an expired job every
+        // eligible node admits and can place. Such a job is healthy (the grant
+        // path will pick it up), so never raise a false blocked alert.
+        if matches!(blocker, QueueAdmissionBlocker::Ready {}) {
+            continue;
+        }
         let key = format!(
             "remote_queue_blocked:{}:{}",
             report.job_id,

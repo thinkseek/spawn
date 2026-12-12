@@ -14019,6 +14019,22 @@ end $$;
 -- This read-only diagnostic decomposes the SAME admission predicates into one
 -- closed blocker per expired job so the integrator/alerts name the exact
 -- missing capability (and the Rust `QueueAdmissionBlocker` ADT renders it).
+-- The exact node eligibility the grant path applies to a job: active and
+-- runnable in its cell, not fault/grant-lost-excluded, and honouring the
+-- recovery target pin. Every admission check in `spawn_remote_queue_blockers`
+-- shares this one predicate so exclusion/pin semantics cannot drift.
+create or replace function spawn_queue_blocker_eligible(
+    n spawn_node_state, j spawn_remote_jobs
+) returns boolean language sql immutable as $$
+    select n.node_id is not null
+       and n.status = 'active'
+       and coalesce(n.cell_id, 'c0') = coalesce(j.cell_id, 'c0')
+       and not n.drained and not n.degraded and not n.lost_recorded
+       and not (n.node_id = any(j.excluded_nodes))
+       and (j.spec ->> 'target_node_id' is null
+            or n.node_id = j.spec ->> 'target_node_id')
+$$;
+
 create or replace function spawn_remote_queue_blockers() returns jsonb
 language plpgsql stable security definer as $$
 declare
@@ -14028,7 +14044,9 @@ declare
     v_cell text;
     v_active integer;
     v_runnable integer;
+    v_eligible integer;
     v_engine text;
+    v_model text;
     v_has boolean;
     v_blocker jsonb;
     v_detail text;
@@ -14047,10 +14065,19 @@ begin
            and j.attempts = 0
            and j.queue_deadline_ms is not null
            and j.queue_deadline_ms < v_now
+           -- A job left behind by a task that already reached a terminal
+           -- state is an orphan: the task is cancelled/accepted/landed, so it
+           -- must never page operators as a fresh admission blocker. Active
+           -- task states (assigned/delivered/revise/reported) still block.
+           and (j.task_id is null
+                or not exists (select 1 from mission_tasks k
+                                where k.id = j.task_id
+                                  and k.state not in ('assigned', 'delivered', 'revise', 'reported')))
          order by j.enqueued_at_ms, j.job_id
     loop
         v_cell := coalesce(v_job.cell_id, 'c0');
         v_engine := coalesce(v_job.spec #>> '{inputs,engine}', 'claude');
+        v_model := coalesce(v_job.spec #>> '{inputs,model}', '');
         v_blocker := null;
         v_detail := null;
 
@@ -14063,6 +14090,11 @@ begin
          where n.node_id is not null and n.status = 'active'
            and coalesce(n.cell_id, 'c0') = v_cell
            and not n.drained and not n.degraded and not n.lost_recorded;
+        -- Nodes the grant path could actually pick for THIS job: runnable,
+        -- not fault/grant-lost-excluded, and honouring the recovery pin.
+        select count(*) into v_eligible
+          from spawn_node_state n
+         where spawn_queue_blocker_eligible(n, v_job);
 
         if v_active = 0 then
             v_blocker := jsonb_build_object('kind', 'no_active_nodes');
@@ -14086,14 +14118,21 @@ begin
                 v_job.attended_on, v_cell);
         end if;
 
+        -- Every runnable node is barred for this job: fault/grant_lost
+        -- exclusion or a recovery target pin that names no runnable node.
+        if v_blocker is null and v_eligible = 0 then
+            v_blocker := jsonb_build_object('kind', 'host_fault_or_drained');
+            v_detail := format(
+                'all %s runnable node(s) in cell %s are excluded for this job (fault, grant_lost or target pin)',
+                v_runnable, v_cell);
+        end if;
+
         -- Version capabilities, in the same precedence order as
         -- `spawn_node_admits`. A gate blocks only when NO runnable node
         -- advertises it, because placement may use any eligible node.
         if v_blocker is null then
             select exists (select 1 from spawn_node_state n
-                            where n.node_id is not null and n.status = 'active'
-                              and coalesce(n.cell_id, 'c0') = v_cell
-                              and not n.drained and not n.degraded and not n.lost_recorded
+                            where spawn_queue_blocker_eligible(n, v_job)
                               and coalesce(n.spec #>> '{versions,spawn-hc}', '') <> '')
               into v_has;
             if not v_has then
@@ -14105,9 +14144,7 @@ begin
 
         if v_blocker is null then
             select exists (select 1 from spawn_node_state n
-                            where n.node_id is not null and n.status = 'active'
-                              and coalesce(n.cell_id, 'c0') = v_cell
-                              and not n.drained and not n.degraded and not n.lost_recorded
+                            where spawn_queue_blocker_eligible(n, v_job)
                               and n.spec #>> '{versions,agent-runtime}' = '2')
               into v_has;
             if not v_has then
@@ -14119,9 +14156,7 @@ begin
 
         if v_blocker is null and v_job.spec #>> '{inputs,context_digest}' is not null then
             select exists (select 1 from spawn_node_state n
-                            where n.node_id is not null and n.status = 'active'
-                              and coalesce(n.cell_id, 'c0') = v_cell
-                              and not n.drained and not n.degraded and not n.lost_recorded
+                            where spawn_queue_blocker_eligible(n, v_job)
                               and n.spec #>> '{versions,context-pack}' = '1')
               into v_has;
             if not v_has then
@@ -14133,9 +14168,7 @@ begin
 
         if v_blocker is null and v_job.attended_on is null then
             select exists (select 1 from spawn_node_state n
-                            where n.node_id is not null and n.status = 'active'
-                              and coalesce(n.cell_id, 'c0') = v_cell
-                              and not n.drained and not n.degraded and not n.lost_recorded
+                            where spawn_queue_blocker_eligible(n, v_job)
                               and coalesce(n.spec #>> '{versions,agent-jail}', '') <> ''
                               and coalesce(n.spec -> 'labels', '[]'::jsonb) ? 'sandbox:namespace')
               into v_has;
@@ -14149,9 +14182,7 @@ begin
 
         if v_blocker is null then
             select exists (select 1 from spawn_node_state n
-                            where n.node_id is not null and n.status = 'active'
-                              and coalesce(n.cell_id, 'c0') = v_cell
-                              and not n.drained and not n.degraded and not n.lost_recorded
+                            where spawn_queue_blocker_eligible(n, v_job)
                               and coalesce((n.spec -> 'capacities_total'
                                             ->> ('agent_' || v_engine))::bigint, 0) > 0)
               into v_has;
@@ -14163,6 +14194,31 @@ begin
             end if;
         end if;
 
+        -- Engine-model admission, exactly the predicate `spawn_node_admits`
+        -- applies: a node without an `engine_models.<engine>` array (or with an
+        -- empty one) admits every model, while an advertising node must list
+        -- the job's `inputs.model`. Only eligible nodes count.
+        if v_blocker is null and v_model <> '' then
+            select exists (select 1 from spawn_node_state n
+                            where spawn_queue_blocker_eligible(n, v_job)
+                              and case
+                                      when jsonb_typeof(n.spec -> 'engine_models' -> v_engine)
+                                           is distinct from 'array' then true
+                                      else jsonb_array_length(
+                                               n.spec -> 'engine_models' -> v_engine) = 0
+                                           or (n.spec -> 'engine_models' -> v_engine) ? v_model
+                                  end)
+              into v_has;
+            if not v_has then
+                v_blocker := jsonb_build_object('kind', 'missing_hold',
+                                               'key', 'engine_model',
+                                               'required', v_engine || '/' || v_model);
+                v_detail := format(
+                    'no eligible runnable node serves %s model %s (engine_models admission)',
+                    v_engine, v_model);
+            end if;
+        end if;
+
         -- Explicit requires (os/arch and any custom holds) through the same
         -- effective-holds derivation `spawn_node_admits` uses.
         if v_blocker is null then
@@ -14170,9 +14226,7 @@ begin
                 select key, value from jsonb_each_text(coalesce(v_job.requires, '{}'::jsonb))
             loop
                 select exists (select 1 from spawn_node_state n
-                                where n.node_id is not null and n.status = 'active'
-                                  and coalesce(n.cell_id, 'c0') = v_cell
-                                  and not n.drained and not n.degraded and not n.lost_recorded
+                                where spawn_queue_blocker_eligible(n, v_job)
                                   and spawn_node_effective_holds(n.spec) ->> v_key
                                       is not distinct from v_want)
                   into v_has;
@@ -14191,17 +14245,13 @@ begin
         -- them since no single node holds every one.
         if v_blocker is null and cardinality(v_job.required_labels) > 0
            and not exists (select 1 from spawn_node_state n
-                            where n.node_id is not null and n.status = 'active'
-                              and coalesce(n.cell_id, 'c0') = v_cell
-                              and not n.drained and not n.degraded and not n.lost_recorded
+                            where spawn_queue_blocker_eligible(n, v_job)
                               and jsonb_typeof(n.spec -> 'labels') = 'array'
                               and (n.spec -> 'labels') ?& v_job.required_labels) then
             select l into v_label
               from unnest(v_job.required_labels) with ordinality as r(l, i)
              where not exists (select 1 from spawn_node_state n
-                                where n.node_id is not null and n.status = 'active'
-                                  and coalesce(n.cell_id, 'c0') = v_cell
-                                  and not n.drained and not n.degraded and not n.lost_recorded
+                                where spawn_queue_blocker_eligible(n, v_job)
                                   and jsonb_typeof(n.spec -> 'labels') = 'array'
                                   and (n.spec -> 'labels') ? r.l)
              order by i limit 1;
@@ -14231,9 +14281,7 @@ begin
                                  n.name, n.spec, spawn_node_avail(n.beat), n.warm_bases,
                                  coalesce((n.beat ->> 'load1_milli')::bigint, 0), v_job
                              ) p
-                            where n.node_id is not null and n.status = 'active'
-                              and coalesce(n.cell_id, 'c0') = v_cell
-                              and not n.drained and not n.degraded and not n.lost_recorded
+                            where spawn_queue_blocker_eligible(n, v_job)
                               and p.o_cost is not null)
               into v_has;
             if not v_has then
@@ -14255,7 +14303,7 @@ begin
             'now_ms', v_now,
             'active_nodes', v_active,
             'runnable_nodes', v_runnable,
-            'blocker', v_blocker,
+            'blocker', coalesce(v_blocker, jsonb_build_object('kind', 'ready')),
             'detail', v_detail));
     end loop;
     return v_out;
@@ -15710,6 +15758,7 @@ begin
         'spawn_node_effective_holds(jsonb)',
         'spawn_node_place(text, jsonb, jsonb, text[], bigint, spawn_remote_jobs)',
         'spawn_node_admits(text, jsonb, spawn_remote_jobs)',
+        'spawn_queue_blocker_eligible(spawn_node_state, spawn_remote_jobs)',
         'spawn_remote_agent_job_problem(jsonb)', 'spawn_node_target_ok(text)',
         'spawn_remote_job_latest_checkpoint(text)',
         'spawn_remote_job_recover(text, text, text, jsonb)',
