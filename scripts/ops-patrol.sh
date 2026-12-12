@@ -104,7 +104,7 @@ db_url = (env("SPAWN_DATABASE_URL") or "").strip()
 rc, j_out, j_err = run(["psql", db_url, "-At", "-F", "|", "-c", SQL], err_stderr=False) if db_url else (0, "", "")
 jobs_text = "(SPAWN_DATABASE_URL unset; remote jobs skipped)" if not db_url else (
     j_out if rc == 0 and j_out else (f"psql {j_err}" if rc is None else f"psql error (exit {rc})" if rc != 0 else "(no active or recent remote jobs)"))
-open_keys, alert_lines, self_not_taken, open_alerts = [], [], False, []
+open_keys, alert_lines, self_not_taken, open_alerts, self_not_taken_keys = [], [], False, [], []
 rc, al_out, al_err = run([spawn_bin, "alerts", "--once", "--json"])
 if rc == 0 and al_out:
     try:
@@ -117,7 +117,8 @@ if rc == 0 and al_out:
                 text = " ".join(str(item.get("text") or "").split())
                 alert_lines.append(f"[{kind}] {key} | {subj or '-'} | {text}")
                 open_alerts.append((kind, subj))
-                if kind == "message_not_taken" and subj in (ops_session, ops_agent): self_not_taken = True
+                if kind == "message_not_taken" and subj in (ops_session, ops_agent):
+                    self_not_taken = True; self_not_taken_keys.append(key)
                 else: open_keys.append(key)
         if not isinstance(data, list): alert_lines.append("alerts json: expected list")
     except (ValueError, TypeError) as exc:
@@ -139,7 +140,235 @@ else:
     ] + ([f"{pct:.0f}%  for {duration(alive)}  pid {pid}  parent {ppid}  {flags or '-'}  {comm}"
           for pct, alive, pid, ppid, flags, comm in holding] or ["(no process holds a core)"]))
 
+# The wake ledger (#741): a submit that returned 0 is an enqueued message,
+# not a consumed one. `last_wake` moves only once the resident's own
+# transcript records `message.taken` for the command `spawn submit` named;
+# until then the wake is pending, the same alert is not dispatched again,
+# and past `WAKE_TAKE_DEADLINE_SECS` one takeover goes to the supervisor
+# (bounded to MAX_TAKEOVER_ATTEMPTS, nothing sent when no supervisor is
+# live: the snapshot says why). A pending wake is reported in the snapshot's
+# `ops wake` section whatever the resident is doing, so a stalled wake is
+# visible even when nothing is consumed.
+state_path = os.path.join(state_dir, "ops-patrol.state.json")
 snap_path = os.path.join(state_dir, "ops-health-snapshot.txt")
+keys = sorted(set(open_keys))
+fp = json.dumps(keys)
+take_deadline = int(env("WAKE_TAKE_DEADLINE_SECS") or "900")
+max_takeovers = int(env("MAX_TAKEOVER_ATTEMPTS") or "3")
+sup_agent = env("SUPERVISOR_AGENT") or "agent_supervisor"
+sup_session = env("SUPERVISOR_SESSION") or "session_supervisor"
+state = {}
+if os.path.isfile(state_path):
+    try:
+        with open(state_path, encoding="utf-8") as fh: prev = json.load(fh)
+        if isinstance(prev, dict): state = prev
+    except (OSError, ValueError, TypeError): state = {}
+last_wake = int(state.get("last_wake") or state.get("last_wake_epoch") or 0)
+last_fp = str(state.get("last_fp") or state.get("last_fingerprint") or "")
+wake = state.get("wake") if isinstance(state.get("wake"), dict) else None
+if wake is not None and int(wake.get("command") or 0) <= 0: wake = None
+
+def iso(ts):
+    return datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def tail_taken(command):
+    """Whether the resident's transcript recorded `message.taken` for
+    `command`; None when that could not be read (never read as taken)."""
+    rc, out, _ = run([spawn_bin, "tail", "--session", ops_session, "--events", "200"], timeout=20)
+    if rc != 0 or not out: return None
+    try: events = json.loads(out).get("events") or []
+    except (ValueError, TypeError, AttributeError): return None
+    for event in events if isinstance(events, list) else []:
+        if not isinstance(event, dict) or event.get("event_name") != "message.taken": continue
+        detail = event.get("detail") if isinstance(event.get("detail"), dict) else {}
+        try: named = int(detail.get("command_id") or 0)
+        except (TypeError, ValueError): named = 0
+        if named == command: return True
+    return False
+
+def submit(agent, session, text, key):
+    return run([spawn_bin, "submit", "--agent", agent, "--session", session,
+                "--principal", "spawn-ops-patrol", "--key", key,
+                "--action", json.dumps({"type": "input", "text": text})])
+
+def command_id(out):
+    for token in out.split():
+        if token.startswith("command="):
+            try: return int(token.split("=", 1)[1])
+            except ValueError: return 0
+    return 0
+
+rc, fl_out, _ = run([spawn_bin, "fleet"])
+try: rows = json.loads(fl_out) if rc == 0 and fl_out else []
+except (ValueError, TypeError): rows = []
+rows = rows if isinstance(rows, list) else []
+
+def row_signals(row):
+    # `spawn fleet`'s row carries `stuck`, `ambiguity` and `last_event_at_ms`
+    # at its top level (the FLEET projection); a nested judgement/activity
+    # shape is read too, as this patrol's own tests give it.
+    judgement = row.get("judgement") if isinstance(row.get("judgement"), dict) else {}
+    activity = row.get("activity") if isinstance(row.get("activity"), dict) else {}
+    stuck = judgement.get("stuck", row.get("stuck"))
+    stuck = float(stuck) if isinstance(stuck, (int, float)) else 0.0
+    ambiguity = judgement.get("ambiguity", row.get("ambiguity"))
+    last_ms = activity.get("last_event_at_ms", row.get("last_event_at_ms"))
+    return stuck, ambiguity, last_ms if isinstance(last_ms, (int, float)) else None
+
+def escalate(key, why):
+    """One takeover per key, at most MAX_TAKEOVER_ATTEMPTS attempts: to the
+    supervisor when one is live, else named in the state for the snapshot."""
+    esc = state.get("escalation") if isinstance(state.get("escalation"), dict) else {}
+    if esc.get("key") != key: esc = {"key": key, "attempts": 0}
+    if esc.get("at") or int(esc.get("attempts") or 0) >= max_takeovers:
+        state["escalation"] = esc
+        return None
+    esc["attempts"] = int(esc.get("attempts") or 0) + 1
+    state["escalation"] = esc
+    if not sup_row:
+        return f"takeover {key}: no live supervisor session {sup_session} (attempt {esc['attempts']}/{max_takeovers})"
+    text = (f"[ops-patrol] takeover: {why} The snapshot is {snap_path}.")
+    rc, out, err = submit(sup_agent, sup_session, text, f"ops-patrol-takeover-{now_s}")
+    if rc != 0:
+        return f"takeover {key}: submit failed (rc={rc}): {(err or out)[:200]}"
+    esc["at"] = now_s; esc["target"] = sup_session; esc["reason"] = why
+    state["escalation"] = esc
+    return f"takeover {key}: sent to {sup_session} after {esc['attempts']} attempt(s)"
+
+ops_row = next((r for r in rows if isinstance(r, dict) and r.get("session_id") == ops_session), None)
+sup_row = next((r for r in rows if isinstance(r, dict) and r.get("agent_id") == sup_agent and r.get("live")), None)
+supervisor = next((r for r in rows if isinstance(r, dict) and r.get("session_id") == sup_session), None)
+resident_live = bool(ops_row and ops_row.get("live"))
+resident_state = ops_row.get("state") if resident_live else None
+
+# The supervisor holds the fleet's judgement and its escalations, and a turn
+# that stopped idle ends nothing it was told to escalate: the 2026-12-12
+# patrol found session_supervisor WAITING (turn_stopped_idle, no progress for
+# 4502 s) with two unhandled escalations while only WORKING residents were
+# woken. Nudge it, at most once per SUPERVISOR_NUDGE_SECS, when its own
+# `agent_stuck` alert is open; best-effort, never failing the patrol.
+SUPERVISOR_NUDGE_SECS, SUPERVISOR_STALE_MS = 900, 900_000
+if mode == "patrol" and supervisor and supervisor.get("live") and supervisor.get("state") == "WAITING":
+    sup_stuck, sup_ambiguity, sup_last_ms = row_signals(supervisor)
+    sup_idle_ms = now_s * 1000 - sup_last_ms if sup_last_ms is not None else None
+    sup_wedged = sup_stuck >= 0.70 or (sup_ambiguity == "turn_stopped_idle"
+                                       and sup_idle_ms is not None and sup_idle_ms >= SUPERVISOR_STALE_MS)
+    sup_stuck_alert = any(kind == "agent_stuck" and subj == sup_session
+                          for kind, subj in open_alerts)
+    if sup_wedged and sup_stuck_alert:
+        nudge_path = os.path.join(state_dir, "supervisor-nudge.state.json")
+        try:
+            with open(nudge_path, encoding="utf-8") as fh: last_nudge = int((json.load(fh) or {}).get("last_nudge") or 0)
+        except (OSError, ValueError, TypeError, AttributeError): last_nudge = 0
+        if now_s - last_nudge >= SUPERVISOR_NUDGE_SECS:
+            waited = f" for {int(sup_idle_ms // 60_000)} min" if sup_idle_ms is not None else ""
+            nudge_text = (f"[ops-patrol] {sup_session} is WAITING with its turn stopped idle{waited}"
+                          f" and has open work ({len(open_keys)} open alert(s))."
+                          " Resume it: handle the unhandled escalations and the missions they name.")
+            rc, _, sup_err = submit(sup_agent, sup_session, nudge_text, f"ops-patrol-supervisor-nudge-{now_s}")
+            if rc == 0:
+                atomic_write(nudge_path, json.dumps({"last_nudge": now_s}, indent=2, sort_keys=True) + "\n")
+                print(f"ops-patrol: {sup_session} was idle-waiting with its agent_stuck open: nudged it",
+                      file=sys.stderr)
+            else:
+                print(f"ops-patrol: nudging {sup_session} failed (rc={rc}): {sup_err}", file=sys.stderr)
+
+# A WORKING resident whose turn is wedged -- JEV says it is stuck, or the
+# engine is quiet while it is live -- and that has written nothing for
+# STALE_MS is not at work: skipping it left this timer waking nobody and
+# the resident wedged for good (the 2026-12-12 patrol: WORKING since a turn
+# whose engine had gone quiet, no event for hours). Esc is the Bridge's own
+# interrupt, sent at once in any pane state; the wake below then reaches
+# the resident as the turn ends.
+STALE_MS = 1_800_000
+failed, interrupted = False, False
+if mode == "patrol" and resident_state == "WORKING":
+    stuck, ambiguity, last_event_at_ms = row_signals(ops_row)
+    stale = last_event_at_ms is not None and now_s * 1000 - last_event_at_ms >= STALE_MS
+    wedged = stuck >= 0.75 or ambiguity == "quiet_live"
+    if stale and wedged:
+        idle_min = int((now_s * 1000 - last_event_at_ms) // 60_000)
+        print(f"ops-patrol: {ops_session} is WORKING with no event for {idle_min} min "
+              f"(stuck {stuck:.2f}, ambiguity {ambiguity or '-'}): "
+              f"interrupting the wedged turn", file=sys.stderr)
+        rc, _, key_err = run([spawn_bin, "submit", "--agent", ops_agent, "--session", ops_session,
+                              "--principal", "spawn-ops-patrol", "--key", f"ops-patrol-escape-{now_s}",
+                              "--action", json.dumps({"type": "key", "key": "escape"})])
+        if rc != 0:
+            print(f"ops-patrol: interrupting {ops_session} failed (rc={rc}): {key_err}", file=sys.stderr)
+            failed = True
+        interrupted = True
+resident_busy = resident_state == "WORKING" and not interrupted
+
+wake_lines = []
+if wake:
+    command = int(wake.get("command") or 0)
+    submitted = int(wake.get("submitted_at") or 0)
+    taken_now = tail_taken(command) if command > 0 else None
+    if taken_now:
+        if mode == "patrol":
+            # Consumption confirmed: from here the alert's cooldown counts.
+            last_wake, last_fp = submitted, str(wake.get("fp") or "")
+            state.pop("wake", None)
+            wake = None
+        wake_lines.append(f"wake command #{command} submitted {iso(submitted)} "
+                          f"({duration(max(0, now_s - submitted))} ago): taken by {ops_session}")
+    else:
+        age = max(0, now_s - submitted)
+        seen = "not confirmed taken (the transcript could not be read)" if taken_now is None else "not taken"
+        wake_lines.append(f"wake command #{command} submitted {iso(submitted)} ({duration(age)} ago): {seen}"
+                          f"; deadline {iso(submitted + take_deadline)}")
+        wake_lines.append(f"  resident: {'working' if resident_busy else 'live, waiting' if resident_live else 'not live'}")
+        if mode == "patrol" and age >= take_deadline:
+            line = escalate(f"wake:{command}",
+                            f"wake command #{command} sent to {ops_session} at {iso(submitted)} was not taken "
+                            f"within {duration(take_deadline)}"
+                            + (f"; open message_not_taken: {', '.join(self_not_taken_keys)}" if self_not_taken_keys else "")
+                            + (f"; resident {ops_session} is not live" if not resident_live else ""))
+            if line: wake_lines.append("  " + line)
+elif mode == "patrol" and self_not_taken:
+    # No wake of this patrol's is tracked, yet an earlier message to the
+    # resident is still untaken: the one record that says nobody consumed it.
+    line = escalate("message:" + ",".join(self_not_taken_keys),
+                    f"an earlier message to {ops_session} is still not taken "
+                    f"({', '.join(self_not_taken_keys)})")
+    if line: wake_lines.append(line)
+
+wake_reason = None
+if mode == "patrol" and wake is None and not self_not_taken:
+    if not resident_live:
+        wake_lines.append(f"not woken: no live resident session {ops_session}")
+    elif resident_busy:
+        wake_lines.append(f"not woken: {ops_session} is working")
+    elif keys and (fp != last_fp or now_s - last_wake >= cooldown): wake_reason = "anomaly"
+    elif now_s - last_wake >= periodic: wake_reason = "periodic"
+    if wake_reason:
+        preview = ", ".join(keys[:3]) + (f" (+{len(keys) - 3} more)" if len(keys) > 3 else "") if keys else "none"
+        wake_text = f"[ops-patrol] trigger={wake_reason} open_alerts={len(keys)} ({preview})."
+        if any(key.startswith("load_high:") for key in keys):
+            wake_text += (" The host is overloaded: stop what is runaway (its work is over: its parent is gone,"
+                          " its directory deleted, its task cancelled); a build or a task still at work is not."
+                          " An engine started in the sandbox cannot see the host's processes: it reports"
+                          " the snapshot's host load section to the owner instead.")
+        wake_text += f" Snapshot: {snap_path}"
+        rc, out, sub_err = submit(ops_agent, ops_session, wake_text, f"ops-patrol-{now_s}")
+        if rc != 0:
+            print(f"ops-patrol: submit failed (rc={rc}): {sub_err}", file=sys.stderr)
+            wake_lines.append(f"wake NOT sent: submit failed (rc={rc}): {(sub_err or out)[:200]}")
+            failed = True
+        else:
+            command = command_id(out)
+            if command <= 0:
+                print("ops-patrol: submit printed no command id; the wake cannot be tracked", file=sys.stderr)
+                wake_lines.append("wake submitted but no command id was read: it cannot be tracked")
+                failed = True
+            else:
+                wake = {"command": command, "fp": fp, "reason": wake_reason,
+                        "submitted_at": now_s, "text": wake_text}
+                state["wake"] = wake
+                wake_lines.append(f"woke {ops_session}: command #{command} at {iso(now_s)} "
+                                  f"({wake_reason}, {len(keys)} open alerts); awaiting message.taken")
+
 atomic_write(snap_path, "\n\n".join([
     f"timestamp_utc: {now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}\ntimestamp_shanghai: {now_sh.strftime('%Y-%m-%dT%H:%M:%S%z')}",
     f"== host load ==\n{load_text}",
@@ -148,8 +377,13 @@ atomic_write(snap_path, "\n\n".join([
     f"== nodes (spawn node list) ==\n{node_text}",
     f"== remote jobs (last 1h or active) ==\n{jobs_text}",
     "== open alerts ==\n" + "\n".join(alert_lines or ["(no open alerts)"]),
+    "== ops wake ==\n" + "\n".join(wake_lines or ["(no wake in flight)"]),
 ]) + "\n")
 if mode == "snapshot": sys.exit(0)
+state["last_wake"] = last_wake
+state["last_fp"] = last_fp
+if wake is not None: state["wake"] = wake
+atomic_write(state_path, json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 # The friction analyst (objective 680, slice C) runs here at most once per
 # FRICTION_ANALYST_INTERVAL_SECS (default 3600; 0 disables it), and never
@@ -167,113 +401,5 @@ if interval > 0 and friction_repo and now_s - friction_last >= interval:
     if rc != 0:
         print(("ops-patrol: friction analyst skipped (rc=%s): %s" % (rc, err or out))[:400], file=sys.stderr)
 
-rc, fl_out, _ = run([spawn_bin, "fleet"])
-try: rows = json.loads(fl_out) if rc == 0 and fl_out else []
-except (ValueError, TypeError): sys.exit(0)
-
-def row_signals(row):
-    # `spawn fleet`'s row carries `stuck`, `ambiguity` and `last_event_at_ms`
-    # at its top level (the FLEET projection); a nested judgement/activity
-    # shape is read too, as this patrol's own tests give it.
-    judgement = row.get("judgement") if isinstance(row.get("judgement"), dict) else {}
-    activity = row.get("activity") if isinstance(row.get("activity"), dict) else {}
-    stuck = judgement.get("stuck", row.get("stuck"))
-    stuck = float(stuck) if isinstance(stuck, (int, float)) else 0.0
-    ambiguity = judgement.get("ambiguity", row.get("ambiguity"))
-    last_ms = activity.get("last_event_at_ms", row.get("last_event_at_ms"))
-    return stuck, ambiguity, last_ms if isinstance(last_ms, (int, float)) else None
-
-rows = rows if isinstance(rows, list) else []
-
-# The supervisor holds the fleet's judgement and its escalations, and a turn
-# that stopped idle ends nothing it was told to escalate: the 2026-12-12
-# patrol found session_supervisor WAITING (turn_stopped_idle, no progress for
-# 4502 s) with two unhandled escalations while only WORKING residents were
-# woken. Nudge it, at most once per SUPERVISOR_NUDGE_SECS, when its own
-# `agent_stuck` alert is open; best-effort, never failing the patrol.
-supervisor_session = env("SUPERVISOR_SESSION") or "session_supervisor"
-supervisor_agent = env("SUPERVISOR_AGENT") or "agent_supervisor"
-SUPERVISOR_NUDGE_SECS, SUPERVISOR_STALE_MS = 900, 900_000
-supervisor = next((r for r in rows if isinstance(r, dict) and r.get("session_id") == supervisor_session), None)
-if supervisor and supervisor.get("live") and supervisor.get("state") == "WAITING":
-    sup_stuck, sup_ambiguity, sup_last_ms = row_signals(supervisor)
-    sup_idle_ms = now_s * 1000 - sup_last_ms if sup_last_ms is not None else None
-    sup_wedged = sup_stuck >= 0.70 or (sup_ambiguity == "turn_stopped_idle"
-                                       and sup_idle_ms is not None and sup_idle_ms >= SUPERVISOR_STALE_MS)
-    sup_stuck_alert = any(kind == "agent_stuck" and subj == supervisor_session
-                          for kind, subj in open_alerts)
-    if sup_wedged and sup_stuck_alert:
-        nudge_path = os.path.join(state_dir, "supervisor-nudge.state.json")
-        try:
-            with open(nudge_path, encoding="utf-8") as fh: last_nudge = int((json.load(fh) or {}).get("last_nudge") or 0)
-        except (OSError, ValueError, TypeError, AttributeError): last_nudge = 0
-        if now_s - last_nudge >= SUPERVISOR_NUDGE_SECS:
-            waited = f" for {int(sup_idle_ms // 60_000)} min" if sup_idle_ms is not None else ""
-            wake = (f"[ops-patrol] {supervisor_session} is WAITING with its turn stopped idle{waited}"
-                    f" and has open work ({len(open_keys)} open alert(s))."
-                    " Resume it: handle the unhandled escalations and the missions they name.")
-            rc, _, sup_err = run([spawn_bin, "submit", "--agent", supervisor_agent, "--session", supervisor_session,
-                                  "--principal", "spawn-ops-patrol",
-                                  "--key", f"ops-patrol-supervisor-nudge-{now_s}",
-                                  "--action", json.dumps({"type": "input", "text": wake})])
-            if rc == 0:
-                atomic_write(nudge_path, json.dumps({"last_nudge": now_s}, indent=2, sort_keys=True) + "\n")
-                print(f"ops-patrol: {supervisor_session} was idle-waiting with its agent_stuck open: nudged it",
-                      file=sys.stderr)
-            else:
-                print(f"ops-patrol: nudging {supervisor_session} failed (rc={rc}): {sup_err}", file=sys.stderr)
-
-ops_row = next((r for r in rows if isinstance(r, dict) and r.get("session_id") == ops_session), None)
-if not ops_row or not ops_row.get("live"): sys.exit(0)
-
-# A WORKING resident whose turn is wedged -- JEV says it is stuck, or the
-# engine is quiet while it is live -- and that has written nothing for
-# STALE_MS is not at work: skipping it left this timer waking nobody and
-# the resident wedged for good (the 2026-12-12 patrol: WORKING since a turn
-# whose engine had gone quiet, no event for hours). Esc is the Bridge's own
-# interrupt, sent at once in any pane state; the wake below then reaches
-# the resident as the turn ends.
-STALE_MS = 1_800_000
-stuck, ambiguity, last_event_at_ms = row_signals(ops_row)
-if ops_row.get("state") == "WORKING":
-    stale = last_event_at_ms is not None and now_s * 1000 - last_event_at_ms >= STALE_MS
-    wedged = stuck >= 0.75 or ambiguity == "quiet_live"
-    if not (stale and wedged): sys.exit(0)
-    idle_min = int((now_s * 1000 - last_event_at_ms) // 60_000)
-    print(f"ops-patrol: {ops_session} is WORKING with no event for {idle_min} min "
-          f"(stuck {stuck:.2f}, ambiguity {ambiguity or '-'}): "
-          f"interrupting the wedged turn", file=sys.stderr)
-    rc, _, key_err = run([spawn_bin, "submit", "--agent", ops_agent, "--session", ops_session,
-                          "--principal", "spawn-ops-patrol", "--key", f"ops-patrol-escape-{now_s}",
-                          "--action", json.dumps({"type": "key", "key": "escape"})])
-    if rc != 0:
-        print(f"ops-patrol: interrupting {ops_session} failed (rc={rc}): {key_err}", file=sys.stderr)
-        sys.exit(1)
-
-keys = sorted(set(open_keys))
-fp, state_path = json.dumps(keys), os.path.join(state_dir, "ops-patrol.state.json")
-last_wake, last_fp = 0, ""
-if os.path.isfile(state_path):
-    try:
-        with open(state_path, encoding="utf-8") as fh: prev = json.load(fh)
-        if isinstance(prev, dict):
-            last_wake = int(prev.get("last_wake") or prev.get("last_wake_epoch") or 0)
-            last_fp = str(prev.get("last_fp") or prev.get("last_fingerprint") or "")
-    except (OSError, ValueError, TypeError): last_wake, last_fp = 0, ""
-if self_not_taken and now_s - last_wake < periodic: sys.exit(0)
-if keys and (fp != last_fp or now_s - last_wake >= cooldown): reason = "anomaly"
-elif now_s - last_wake >= periodic: reason = "periodic"
-else: sys.exit(0)
-preview = ", ".join(keys[:3]) + (f" (+{len(keys) - 3} more)" if len(keys) > 3 else "") if keys else "none"
-wake_text = f"[ops-patrol] trigger={reason} open_alerts={len(keys)} ({preview})."
-if any(key.startswith("load_high:") for key in keys):
-    wake_text += (" The host is overloaded: stop what is runaway (its work is over: its parent is gone,"
-                  " its directory deleted, its task cancelled); a build or a task still at work is not."
-                  " An engine started in the sandbox cannot see the host's processes: it reports"
-                  " the snapshot's host load section to the owner instead.")
-wake_text += f" Snapshot: {snap_path}"
-
-rc, _, sub_err = run([spawn_bin, "submit", "--agent", ops_agent, "--session", ops_session, "--principal", "spawn-ops-patrol", "--key", f"ops-patrol-{now_s}", "--action", json.dumps({"type": "input", "text": wake_text})])
-if rc != 0: print(f"ops-patrol: submit failed (rc={rc}): {sub_err}", file=sys.stderr); sys.exit(1)
-atomic_write(state_path, json.dumps({"last_wake": now_s, "last_fp": fp, "last_reason": reason}, indent=2, sort_keys=True) + "\n")
+sys.exit(1 if failed else 0)
 PY
