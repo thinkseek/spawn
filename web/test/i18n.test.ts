@@ -12,7 +12,7 @@ import {
   subscribeLocale,
   tr,
 } from "../src/i18n.ts";
-import { DIAGNOSTIC_VIEWS, PRIMARY_VIEWS, SECONDARY_VIEWS } from "../src/navigation.ts";
+import { ALL_NAV_VIEWS, FIVE_ENTRIES } from "../src/navigation.ts";
 
 test("locale defaults to zh, normalizes variants, and preserves exact LOCALE_CHOICES", () => {
   assert.deepEqual(LOCALE_CHOICES, ["zh", "en"]);
@@ -69,8 +69,8 @@ test("setLocale persists, updates getLocale, and notifies subscribers", () => {
   }
 });
 
-test("every navigation view provides both Chinese and English labels", () => {
-  const all = [...PRIMARY_VIEWS, ...SECONDARY_VIEWS, ...DIAGNOSTIC_VIEWS, "sessions"];
+test("every five-entry id and navigation view provides both Chinese and English labels", () => {
+  const all = [...FIVE_ENTRIES.map((entry) => entry.id), ...ALL_NAV_VIEWS, "terminal", "show"];
   for (const id of all) {
     assert.ok(navLabel(id, "zh").length > 0, `zh label missing for ${id}`);
     assert.ok(navLabel(id, "en").length > 0, `en label missing for ${id}`);

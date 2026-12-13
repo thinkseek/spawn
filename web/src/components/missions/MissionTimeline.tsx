@@ -147,6 +147,9 @@ export function MissionTimeline({
   onMissionFilter,
   guards,
   highlightTaskId = null,
+  readOnly = false,
+  resolveTakeoverHash,
+  onNavigateHash,
 }: {
   missions: readonly Mission[];
   /** The owner's holds on sources: a held one shows on its mission's row. */
@@ -158,6 +161,9 @@ export function MissionTimeline({
   /** Deep-linked task (`#/missions?task=<id>`): select its row, open its
    * panel, highlight it and scroll it into view once. */
   highlightTaskId?: number | null;
+  readOnly?: boolean;
+  resolveTakeoverHash?: (sessionId: string, missionId: number | null, taskId: number | null, from: string) => string;
+  onNavigateHash?: (hash: string) => void;
 }) {
   const { locale } = useLocale();
   const reduceMotion = useReducedMotion() ?? false;
@@ -820,6 +826,9 @@ export function MissionTimeline({
                   now={now}
                   guards={selectedRow.lane.mission.id !== null ? (guards.get(selectedRow.lane.mission.id) ?? null) : null}
                   reduceMotion={reduceMotion}
+                  readOnly={readOnly}
+                  resolveTakeoverHash={resolveTakeoverHash}
+                  onNavigateHash={onNavigateHash}
                   onClose={() => setSelectedKey(null)}
                   onZoom={() => zoomToBar(selectedRow.bar)}
                 />

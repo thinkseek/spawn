@@ -86,9 +86,14 @@ export function subscribeLocale(listener: () => void): () => void {
 }
 
 const NAV_LABELS: Record<string, { zh: string; en: string }> = {
-  fleet: { zh: "总览", en: "Overview" },
-  missions: { zh: "任务进度", en: "Missions" },
-  agents: { zh: "Agents", en: "Agents" },
+  home: { zh: "首页", en: "Home" },
+  projects: { zh: "项目", en: "Projects" },
+  chat: { zh: "对话", en: "Chat" },
+  automation: { zh: "自动化", en: "Automation" },
+  settings: { zh: "设置", en: "Settings" },
+  fleet: { zh: "首页", en: "Home" },
+  missions: { zh: "项目", en: "Projects" },
+  agents: { zh: "对话", en: "Chat" },
   features: { zh: "能力地图", en: "Feature Map" },
   cost: { zh: "费用", en: "Cost" },
   hardware: { zh: "硬件监控", en: "Hardware" },

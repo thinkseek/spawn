@@ -13,10 +13,10 @@ import {
 test("prefetchPlan warms primary routes excluding the active landing view", () => {
   assert.deepEqual(prefetchPlan("fleet"), [...PRIMARY_PREFETCH_ORDER]);
   assert.deepEqual(prefetchPlan("missions"), [
-    "agents", "features", "hardware", "devices", "cost", "sessions", "grading", "scorecard", "master",
+    "agents", "features", "automation", "settings", "hardware", "devices", "cost", "sessions", "grading", "scorecard", "master",
   ]);
   assert.deepEqual(prefetchPlan("cost"), [
-    "missions", "agents", "features", "hardware", "devices", "sessions", "grading", "scorecard", "master",
+    "missions", "agents", "features", "automation", "settings", "hardware", "devices", "sessions", "grading", "scorecard", "master",
   ]);
 });
 

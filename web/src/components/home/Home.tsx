@@ -580,7 +580,7 @@ export function SupervisorCard({
 }: {
   supervisor: SupervisorSummary;
   onOpenAgent: (session: string) => void;
-  onOpenMaster: () => void;
+  onOpenMaster?: () => void;
 }) {
   const { locale } = useLocale();
   const now = useNow(60_000);
@@ -603,9 +603,11 @@ export function SupervisorCard({
               {tr(locale, "详情", "Open")}
             </Button>
           )}
-          <Button variant="secondary" size="sm" onClick={onOpenMaster} icon={<MessageSquareText size={12} aria-hidden="true" />}>
-            {tr(locale, "发消息", "Message")}
-          </Button>
+          {onOpenMaster && (
+            <Button variant="secondary" size="sm" onClick={onOpenMaster} icon={<MessageSquareText size={12} aria-hidden="true" />}>
+              {tr(locale, "发消息", "Message")}
+            </Button>
+          )}
         </div>
       }
     >
@@ -672,7 +674,15 @@ export function SupervisorCard({
  * today and tasks in flight; missions with no task fold into one line.
  * Missions have no page of their own yet, so a row opens the Missions list.
  */
-export function MissionCompletionCard({ model, onShowMissions }: { model: MissionsSummary; onShowMissions: () => void }) {
+export function MissionCompletionCard({
+  model,
+  onShowMissions,
+  onOpenMission,
+}: {
+  model: MissionsSummary;
+  onShowMissions: () => void;
+  onOpenMission?: (missionId: number) => void;
+}) {
   const { locale } = useLocale();
   const visible = model.items.filter((row) => row.status.kind === "active" || row.status.kind === "halted" || row.total_tasks > 0);
   const quiet = model.items.filter((row) => !visible.includes(row));
@@ -709,12 +719,11 @@ export function MissionCompletionCard({ model, onShowMissions }: { model: Missio
               <li key={row.id ?? row.name} className="py-3 first:pt-0 last:pb-0">
                 <button
                   type="button"
-                  onClick={onShowMissions}
-                  title={tr(locale, "在任务页查看", "Open in Missions")}
+                  onClick={() => (row.id !== null && onOpenMission ? onOpenMission(row.id) : onShowMissions())}
+                  title={tr(locale, "在项目中查看", "Open in Projects")}
                   className={cx("-mx-2 block w-[calc(100%+1rem)] rounded-control px-2 py-1.5 text-left hover:bg-surface-hover", FOCUS_RING_INSET)}
                 >
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    {row.id !== null && <span className="tnum shrink-0 text-caption text-faint-foreground">#{row.id}</span>}
                     <span className="min-w-0 truncate text-label font-semibold text-foreground">{row.name}</span>
                     <Badge tone={meta.tone}>{tr(locale, meta.zh, meta.en)}</Badge>
                     <div className="ml-auto flex shrink-0 items-baseline gap-2.5">

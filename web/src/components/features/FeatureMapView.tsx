@@ -111,6 +111,8 @@ interface FeatureMapViewProps {
   /** The Coverage tab is open (`#/features/coverage`), instead of the map. */
   coverage: boolean;
   onCoverageChange: (open: boolean) => void;
+  /** Optional active project id carried from Projects (`#/features?mission=<id>`). */
+  initialMissionId?: number | null;
 }
 
 /** The Feature map: a mission's capabilities, planned, implemented,
@@ -118,7 +120,12 @@ interface FeatureMapViewProps {
  * map (dependencies, mind map, state columns); a click on any capability
  * opens its inspector. States remain strictly server-derived from Spawn's
  * event log. */
-export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: FeatureMapViewProps) {
+export function FeatureMapView({
+  onOpenSession,
+  coverage,
+  onCoverageChange,
+  initialMissionId = null,
+}: FeatureMapViewProps) {
   const { locale } = useLocale();
   // The map paints at once from the page's last read, then reads again; a
   // landing or task change (the stream's "missions") reads it sooner.
@@ -127,7 +134,10 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
     live: ["missions"],
     initial: peekFeatureMap,
   });
-  const [chosen, setChosen] = useState<number | null>(null);
+  const [chosen, setChosen] = useState<number | null>(initialMissionId);
+  useEffect(() => {
+    if (initialMissionId !== null) setChosen(initialMissionId);
+  }, [initialMissionId]);
   const [viewMode, setViewMode] = useState<ViewMode>("spine");
   const [groupingMode, setGroupingMode] = useState<GraphGroupingMode>("auto");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -365,7 +375,6 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
         </div>
       )}
       <PageHeader
-        repeatsNav
         title={
           <h1 className="truncate text-body font-semibold text-foreground">
             {tr(locale, "能力地图", "Feature map")}

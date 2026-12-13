@@ -273,6 +273,7 @@ export function ActionRequired({
   agents = [],
   actCount,
   error,
+  readOnly = false,
   onOpenAgent,
 }: {
   items: readonly HomeActionItem[];
@@ -281,6 +282,9 @@ export function ActionRequired({
   actCount: number;
   /** Home's read failed (the list is the last one read, or none). */
   error: string | null;
+  /** Read-only viewer session: hide submit/mutating controls while keeping
+   * inspection, links, and honest read-only probe feedback. */
+  readOnly?: boolean;
   onOpenAgent: (session: string) => void;
 }) {
   const { locale } = useLocale();
@@ -523,7 +527,8 @@ export function ActionRequired({
             // also toggle the row's inline preview.
             onClick={(event) => event.stopPropagation()}
           >
-            {capability.kind === "choices" &&
+            {!readOnly &&
+              capability.kind === "choices" &&
               capability.options.map((choice) => (
                 <button
                   key={choice.id}
@@ -541,9 +546,14 @@ export function ActionRequired({
                 </button>
               ))}
             {capability.kind === "inline_text" && item.tone === "act" && (
-              <QuickReply to={words.title} probe={probe} busy={busy} onSend={(text) => reply(item.key, capability.session_id, text)} />
+              <QuickReply
+                to={words.title}
+                probe={readOnly && probe.state === "yes" ? { state: "no", reason: tr(locale, "只读访问无法提交回复", "read-only access cannot send replies") } : probe}
+                busy={busy}
+                onSend={(text) => reply(item.key, capability.session_id, text)}
+              />
             )}
-            {capability.kind === "resume_mission" && (
+            {!readOnly && capability.kind === "resume_mission" && (
               <ResumeButton key={`${capability.mission}:${capability.halt}`} resume={{ mission: capability.mission, halt: capability.halt }} />
             )}
             {capability.kind === "read_only" && <CopyCommand command={capability.command} />}
@@ -578,7 +588,9 @@ export function ActionRequired({
                 {locale === "zh" ? destination.zh : destination.en}
               </Button>
             )}
-            <TriageRowActions triage={attention} index={dragOrder.indexOf(item.key)} itemKey={item.key} />
+            {!readOnly && (
+              <TriageRowActions triage={attention} index={dragOrder.indexOf(item.key)} itemKey={item.key} />
+            )}
             {actIndex !== undefined && (
               <button
                 type="button"

@@ -1,26 +1,22 @@
 import {
-  ChevronDown,
   ChevronRight,
-  CircleDollarSign,
-  Boxes,
-  Cpu,
-  Gauge,
+  FolderKanban,
   House,
   KeyRound,
-  Layers,
+  Lock,
   LogOut,
   Menu,
+  MessageSquare,
   MessageSquareText,
   Monitor,
   Moon,
   Orbit,
   PanelLeftClose,
   PanelLeftOpen,
-  Rows3,
-  SquareTerminal,
+  Settings,
   Sun,
-  Target,
   WifiOff,
+  Workflow,
   X,
 } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
@@ -28,11 +24,10 @@ import type { ReactNode } from "react";
 
 import { LOCALE_CHOICES, navLabel, tr, type Locale } from "../i18n";
 import {
-  DIAGNOSTIC_VIEWS,
-  PRIMARY_VIEWS,
-  SECONDARY_VIEWS,
-  shouldExpandDiagnostics,
+  FIVE_ENTRIES,
+  primaryEntryOf,
   type NavView,
+  type PrimaryEntryId,
 } from "../navigation";
 import { prefetchIntent, type PrefetchTarget } from "../routePrefetch";
 import type { TransportHealth } from "../stream";
@@ -62,6 +57,7 @@ interface SidebarProps {
   onOpenMaster?: () => void;
   onOpenDevices?: () => void;
   deviceLabel?: string | null;
+  readOnly?: boolean;
   onSignOut?: () => void;
 }
 
@@ -80,37 +76,19 @@ function Brand({ compact = false }: { compact?: boolean }) {
   );
 }
 
-function navIcon(id: NavView): ReactNode {
+function entryIcon(id: PrimaryEntryId): ReactNode {
   switch (id) {
-    case "fleet":
+    case "home":
       return <House size={15} />;
-    case "missions":
-      return <Target size={15} />;
-    case "agents":
-      return <SquareTerminal size={15} />;
-    case "features":
-      return <Boxes size={15} />;
-    case "cost":
-      return <CircleDollarSign size={15} />;
-    case "hardware":
-      return <Cpu size={15} />;
-    case "scorecard":
-      return <Gauge size={15} />;
-    case "grading":
-      return <Layers size={15} />;
-    case "sessions":
-      return <Rows3 size={15} />;
-    case "show":
-      return null;
+    case "projects":
+      return <FolderKanban size={15} />;
+    case "chat":
+      return <MessageSquare size={15} />;
+    case "automation":
+      return <Workflow size={15} />;
+    case "settings":
+      return <Settings size={15} />;
   }
-}
-
-function NavSectionLabel({ label }: { label: string }) {
-  return (
-    <div className="px-2.5 pt-3 pb-1 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
-      {label}
-    </div>
-  );
 }
 
 /** Only an outage is worth a line: the live stream is down and backing off,
@@ -143,93 +121,45 @@ function SideTabList({
   compact = false,
   attention,
   onNavigate,
-  diagnosticsOpen,
-  onToggleDiagnostics,
 }: {
   view: NavView;
   locale: Locale;
   compact?: boolean;
   attention: HumanCount;
   onNavigate: (view: NavView) => void;
-  diagnosticsOpen: boolean;
-  onToggleDiagnostics: () => void;
 }) {
-  const item = (id: NavView) => (
-    <NavItem
-      key={id}
-      active={view === id}
-      onClick={() => onNavigate(id)}
-      onPrefetch={() => prefetchIntent(id)}
-      icon={navIcon(id)}
-      label={compact && id === "fleet" ? compactHomeLabel(attention, locale) : navLabel(id, locale)}
-      compact={compact}
-      trailing={!compact && id === "fleet" ? <AttentionCount {...attention} /> : undefined}
-      compactBadge={compact && id === "fleet" ? <AttentionCount {...attention} badgeOnly /> : undefined}
-    />
-  );
-  const divider = <div aria-hidden="true" className="my-2 border-t border-sidebar-border/80" />;
-
+  const activeEntry = primaryEntryOf(view);
   return (
-    <nav aria-label={tr(locale, "主导航", "Sections")} className="px-2 pt-2 pb-2">
-      {!compact && <NavSectionLabel label={tr(locale, "核心", "Core")} />}
-      <div className="space-y-px">{PRIMARY_VIEWS.map(item)}</div>
-
-      {compact ? divider : <NavSectionLabel label={tr(locale, "资源与费用", "Resources & Spend")} />}
-      <div className="space-y-px">{SECONDARY_VIEWS.map(item)}</div>
-
-      {divider}
-      <button
-        type="button"
-        onClick={onToggleDiagnostics}
-        aria-expanded={diagnosticsOpen}
-        title={compact ? tr(locale, "诊断", "Diagnostics") : undefined}
-        aria-label={compact ? tr(locale, "诊断", "Diagnostics") : undefined}
-        className={cx(
-          compact
-            ? "flex h-9 w-full items-center justify-center rounded-control text-faint-foreground hover:bg-surface-hover hover:text-foreground"
-            : "flex w-full items-center gap-1.5 rounded-control px-2.5 py-1.5 text-left text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground hover:bg-surface-hover hover:text-foreground",
-          FOCUS_RING_INSET,
-        )}
-      >
-        {diagnosticsOpen ? (
-          <ChevronDown size={compact ? 14 : 12} className="shrink-0" aria-hidden="true" />
-        ) : (
-          <ChevronRight size={compact ? 14 : 12} className="shrink-0" aria-hidden="true" />
-        )}
-        {!compact && <span className="truncate">{tr(locale, "诊断", "Diagnostics")}</span>}
-      </button>
-      {diagnosticsOpen && <div className="mt-1 space-y-px">{DIAGNOSTIC_VIEWS.map(item)}</div>}
-
-      {divider}
-      <div className="space-y-px">{item("sessions")}</div>
+    <nav aria-label={tr(locale, "主导航", "Sections")} className="px-2 pt-2.5 pb-2">
+      <div className="space-y-0.5">
+        {FIVE_ENTRIES.map((entry) => {
+          const isHome = entry.id === "home";
+          return (
+            <NavItem
+              key={entry.id}
+              active={activeEntry === entry.id}
+              onClick={() => onNavigate(entry.defaultView)}
+              onPrefetch={() => prefetchIntent(entry.defaultView)}
+              icon={entryIcon(entry.id)}
+              label={compact && isHome ? compactHomeLabel(attention, locale) : navLabel(entry.id, locale)}
+              compact={compact}
+              trailing={!compact && isHome ? <AttentionCount {...attention} /> : undefined}
+              compactBadge={compact && isHome ? <AttentionCount {...attention} badgeOnly /> : undefined}
+            />
+          );
+        })}
+      </div>
     </nav>
   );
 }
 
 function compactHomeLabel(attention: HumanCount, locale: Locale): string {
-  const base = navLabel("fleet", locale);
+  const base = navLabel("home", locale);
   if (attention.count !== null && attention.count > 0) {
     return tr(locale, `${base}（${attention.count} 项待处理）`, `${base} (${attention.count} pending)`);
   }
   if (attention.count === null && attention.error) return `${base} (/api/home: ${attention.error})`;
   return base;
-}
-
-function useDiagnosticsToggle(view: NavView) {
-  const [diagnosticsStored, setDiagnosticsStored] = useStoredChoice(
-    "spawn.sidebar.diagnostics",
-    ["open", "closed"] as const,
-    "closed",
-  );
-  const [override, setOverride] = useState<{ view: NavView; state: "open" | "closed" } | null>(null);
-  const manualOverride = override?.view === view ? override.state : null;
-  const diagnosticsOpen = shouldExpandDiagnostics(diagnosticsStored, view, manualOverride);
-  const toggleDiagnostics = () => {
-    const next = diagnosticsOpen ? "closed" : "open";
-    setDiagnosticsStored(next);
-    setOverride({ view, state: next });
-  };
-  return { diagnosticsOpen, toggleDiagnostics };
 }
 
 /** A pointer over, a press on, or focus on what opens `target` warms it:
@@ -286,6 +216,7 @@ export const Sidebar = memo(function Sidebar({
   onOpenMaster,
   onOpenDevices,
   deviceLabel = null,
+  readOnly = false,
   onSignOut,
 }: SidebarProps) {
   const { locale } = useLocale();
@@ -295,7 +226,6 @@ export const Sidebar = memo(function Sidebar({
     "expanded",
   );
   const compact = railMode === "collapsed";
-  const { diagnosticsOpen, toggleDiagnostics } = useDiagnosticsToggle(view);
 
   return (
     <aside
@@ -326,7 +256,7 @@ export const Sidebar = memo(function Sidebar({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        {onOpenMaster && (
+        {!readOnly && onOpenMaster ? (
           <div className={cx("shrink-0 px-2 pt-2.5", compact && "flex justify-center")}>
             <button
               type="button"
@@ -344,15 +274,23 @@ export const Sidebar = memo(function Sidebar({
               {!compact && <span className="truncate">{tr(locale, "发消息给主控", "Message Master")}</span>}
             </button>
           </div>
-        )}
+        ) : readOnly && !compact ? (
+          <div className="px-2 pt-2.5">
+            <div
+              data-testid="sidebar-readonly-badge"
+              className="flex items-center gap-1.5 rounded-control bg-inset px-2.5 py-1.5 text-caption font-medium text-muted-foreground shadow-hairline"
+            >
+              <Lock size={12} className="shrink-0 text-warning" aria-hidden="true" />
+              <span className="truncate">{tr(locale, "只读访问模式", "Read-only access")}</span>
+            </div>
+          </div>
+        ) : null}
         <SideTabList
           view={view}
           locale={locale}
           compact={compact}
           attention={attention}
           onNavigate={onNavigate}
-          diagnosticsOpen={diagnosticsOpen}
-          onToggleDiagnostics={toggleDiagnostics}
         />
       </div>
 
@@ -497,11 +435,11 @@ export const MobileNav = memo(function MobileNav({
   onOpenMaster,
   onOpenDevices,
   deviceLabel = null,
+  readOnly = false,
   onSignOut,
 }: SidebarProps) {
   const { locale } = useLocale();
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const { diagnosticsOpen, toggleDiagnostics } = useDiagnosticsToggle(view);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const drawerRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -576,10 +514,10 @@ export const MobileNav = memo(function MobileNav({
           </span>
         </button>
         <span className="min-w-0 flex-1 truncate text-body font-semibold text-foreground">
-          {navLabel(view, locale)}
+          {navLabel(primaryEntryOf(view) ?? view, locale)}
         </span>
         <OfflineNote transport={transport} compact />
-        {onOpenMaster && (
+        {!readOnly && onOpenMaster ? (
           <button
             type="button"
             onClick={onOpenMaster}
@@ -594,7 +532,15 @@ export const MobileNav = memo(function MobileNav({
             <MessageSquareText size={13} aria-hidden="true" />
             <span>{tr(locale, "主控", "Master")}</span>
           </button>
-        )}
+        ) : readOnly ? (
+          <span
+            data-testid="mobile-readonly-badge"
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-chip bg-inset px-2 text-micro font-medium text-muted-foreground shadow-hairline"
+          >
+            <Lock size={11} className="text-warning" aria-hidden="true" />
+            {tr(locale, "只读", "Read-only")}
+          </span>
+        ) : null}
       </header>
 
       {drawerOpen && (
@@ -634,8 +580,6 @@ export const MobileNav = memo(function MobileNav({
                 locale={locale}
                 attention={attention}
                 onNavigate={navigate}
-                diagnosticsOpen={diagnosticsOpen}
-                onToggleDiagnostics={toggleDiagnostics}
               />
             </div>
 

@@ -12,6 +12,8 @@ export const PRIMARY_PREFETCH_ORDER: ReadonlyArray<PrefetchTarget> = [
   "missions",
   "agents",
   "features",
+  "automation",
+  "settings",
   "hardware",
   "devices",
   "cost",
