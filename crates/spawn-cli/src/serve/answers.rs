@@ -2795,4 +2795,253 @@ mod tests {
             ])
         );
     }
+
+    fn assert_value_has_no_credential(path: &str, value: &serde_json::Value) {
+        const FORBIDDEN_KEYS: &[&str] = &[
+            "token",
+            "secret",
+            "password",
+            "api_key",
+            "apikey",
+            "authorization",
+            "bearer",
+            "dsn",
+            "passfile",
+            "device_token_hash",
+            "token_hash",
+        ];
+        match value {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    let lower = k.to_ascii_lowercase();
+                    assert!(
+                        !FORBIDDEN_KEYS.contains(&lower.as_str()),
+                        "{path} must not expose credential key {k:?}"
+                    );
+                    assert_value_has_no_credential(&format!("{path}.{k}"), v);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    assert_value_has_no_credential(&format!("{path}[{idx}]"), item);
+                }
+            }
+            serde_json::Value::String(text) => {
+                let redacted = spawn_core::redact::redact(text);
+                assert_eq!(
+                    redacted, *text,
+                    "{path} string matched secret redactor: {redacted}"
+                );
+                assert!(
+                    !text.contains("Bearer ") && !text.contains("postgres://"),
+                    "{path} string carries credential-shaped prefix"
+                );
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            }
+        }
+    }
+
+    fn deterministic_board_answers()
+    -> [(&'static str, serde_json::Value, &'static [&'static str]); 6] {
+        let home = serde_json::to_value(super::super::home::build(
+            &super::super::home::test_fixtures::rich_inputs(),
+        ))
+        .expect("serialize Home board");
+        let hw_store = super::super::hardware::HardwareTelemetryStore::from_path(None);
+        let hardware =
+            super::super::hardware::build_hardware_payload("", 1_700_000_000_000, &hw_store, None)
+                .expect("build Hardware board");
+
+        let mut missions = json!({
+            "generated_at_ms": 1_700_000_000_000_i64,
+            "missions": [],
+            "residents": []
+        });
+        slim_board(&mut missions);
+
+        let mut rsi_missions = vec![];
+        slim_rsi(&mut rsi_missions);
+        let objectives = json!({
+            "generated_at_ms": 1_700_000_000_000_i64,
+            "halt_after": 3,
+            "missions": rsi_missions
+        });
+
+        let features = json!({
+            "generated_at_ms": 1_700_000_000_000_i64,
+            "deploy": null,
+            "live_anchor": null,
+            "server_build_head": null,
+            "missions": []
+        });
+
+        let alerts = json!({
+            "window": "24h",
+            "active": [],
+            "recent": []
+        });
+
+        [
+            (
+                "/api/home",
+                home,
+                &[
+                    "generated_at_ms",
+                    "freshness",
+                    "system_status",
+                    "cluster",
+                    "supervisor",
+                    "always_on",
+                    "agents",
+                    "missions",
+                    "action_required",
+                    "upgrade",
+                ],
+            ),
+            (
+                "/api/missions",
+                missions,
+                &["generated_at_ms", "missions", "residents"],
+            ),
+            (
+                "/api/features",
+                features,
+                &[
+                    "generated_at_ms",
+                    "deploy",
+                    "live_anchor",
+                    "server_build_head",
+                    "missions",
+                ],
+            ),
+            (
+                "/api/objectives",
+                objectives,
+                &["generated_at_ms", "halt_after", "missions"],
+            ),
+            ("/api/alerts", alerts, &["window", "active", "recent"]),
+            (
+                "/api/hardware",
+                hardware,
+                &[
+                    "generated_at_ms",
+                    "window",
+                    "since_ms",
+                    "until_ms",
+                    "step_ms",
+                    "selected_node",
+                    "tokens_scope",
+                    "summary",
+                    "nodes",
+                    "series",
+                ],
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_six_board_endpoints_answer_their_documented_top_level_keys() {
+        for (path, payload, required_keys) in deterministic_board_answers() {
+            if path == "/api/hardware" {
+                assert!(
+                    super::super::hardware::parse_hardware_query("").is_ok(),
+                    "/api/hardware must accept an empty query"
+                );
+            } else {
+                assert!(
+                    super::super::ROUTES.contains(&("GET", path)),
+                    "{path} must be a canonical GET row in ROUTES"
+                );
+                assert!(
+                    super::super::reader(path, "", super::super::Freshness::Now).is_some(),
+                    "{path} must be dispatched by serve::reader"
+                );
+            }
+            let obj = payload
+                .as_object()
+                .unwrap_or_else(|| panic!("{path} answer must be a JSON object"));
+            for key in required_keys {
+                assert!(
+                    obj.contains_key(*key),
+                    "{path} answer missing documented top-level key {key:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_board_clock_is_stamped_only_where_the_etag_excludes_it() {
+        for (path, mut payload, _) in deterministic_board_answers() {
+            let obj = payload.as_object().expect("board object");
+            let stamps_clock = obj.contains_key("generated_at_ms");
+            let excluded = super::clocks(path).contains(&"generated_at_ms");
+            assert_eq!(
+                stamps_clock, excluded,
+                "{path}: generated_at_ms presence ({stamps_clock}) must match CLOCKS exclusion ({excluded})"
+            );
+            if stamps_clock {
+                let first_tag = super::etag(path, &payload, &payload.to_string());
+                payload["generated_at_ms"] = json!(1_700_000_999_999_i64);
+                let second_tag = super::etag(path, &payload, &payload.to_string());
+                assert_eq!(
+                    first_tag, second_tag,
+                    "{path}: changing generated_at_ms must not alter ETag"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_board_answer_carries_a_credential() {
+        for (path, payload, _) in deterministic_board_answers() {
+            assert_value_has_no_credential(path, &payload);
+        }
+    }
+
+    #[test]
+    fn an_unknown_board_query_is_refused_without_changing_a_good_answer() {
+        // /api/hardware rejects unknown window or illegal node filter with HTTP 400.
+        assert_eq!(
+            super::super::hardware::hardware_answer("window=99y").status,
+            400
+        );
+        assert_eq!(
+            super::super::hardware::hardware_answer("node=%FF").status,
+            400
+        );
+        assert_eq!(
+            super::super::hardware::hardware_answer("node=bad%00name").status,
+            400
+        );
+        let hw_store = super::super::hardware::HardwareTelemetryStore::from_path(None);
+        let hw_ok =
+            super::super::hardware::build_hardware_payload("", 1_700_000_000_000, &hw_store, None)
+                .expect("clean hardware query succeeds");
+        assert!(hw_ok.get("summary").is_some() && hw_ok.get("nodes").is_some());
+
+        // /api/features rejects non-numeric limit or mission before touching PG.
+        for bad_q in ["limit=notanumber", "mission=abc"] {
+            let ans = answer(
+                "/api/features",
+                super::super::feature_map::feature_map(bad_q),
+                super::super::BAD_REQUEST,
+            );
+            assert_eq!(ans.status, 400, "/api/features?{bad_q} must return 400");
+        }
+
+        // /api/alerts rejects conflicting since+window or invalid UTF-8 percent-encoding.
+        for bad_q in ["since=1h&window=24h", "window=%FF"] {
+            let ans = answer(
+                "/api/alerts",
+                super::super::alerts_since(bad_q).map(|_| json!({})),
+                super::super::BAD_REQUEST,
+            );
+            assert_eq!(ans.status, 400, "/api/alerts?{bad_q} must return 400");
+        }
+        assert_eq!(
+            super::super::alerts_since("").expect("empty alerts query"),
+            None
+        );
+    }
 }

@@ -62,7 +62,7 @@ mod actions;
 mod fleet;
 mod missions;
 #[cfg(test)]
-mod test_fixtures;
+pub(super) mod test_fixtures;
 #[cfg(test)]
 mod tests;
 mod upgrade;

@@ -14,7 +14,7 @@ use crate::time::Timestamp;
 
 /// The longest `archive.failed` reason, in characters: a longer one is cut
 /// on a character boundary (objective 179).
-pub const ARCHIVE_REASON_MAX: usize = 500;
+pub(crate) const ARCHIVE_REASON_MAX: usize = 500;
 
 /// Wire name of Claude Code, interactive in a terminal: the engine every
 /// execution runs, and the default driver (`crate::driver::DEFAULT`, the
@@ -182,6 +182,9 @@ pub enum CheckpointReason {
 }
 
 /// How an execution ended.
+///
+/// Closed `snake_case` wire enum: `"exited"`, `"stopped"`, `"lost"`. Any other
+/// wire string is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndCause {
@@ -1406,6 +1409,52 @@ mod tests {
             assert!(
                 !EventKind::is_known_name(unknown),
                 "is_known_name must reject unknown/invalid event {unknown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_event_kind_wire_tag_is_unique_and_dotted() {
+        let probe = serde_variant_names_from_probe();
+        assert_eq!(
+            probe.len(),
+            super::ACTIVE_EVENT_NAMES.len(),
+            "ACTIVE_EVENT_NAMES must contain no duplicate wire tags"
+        );
+        for name in &probe {
+            let Some((domain, action)) = name.split_once('.') else {
+                panic!("EventKind wire tag {name:?} must be <domain>.<action>");
+            };
+            assert!(
+                !domain.is_empty() && !action.is_empty() && !action.contains('.'),
+                "EventKind wire tag {name:?} must have exactly two dot-separated segments"
+            );
+            assert!(
+                name.bytes().all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b == b'_'
+                    || b == b'.'),
+                "EventKind wire tag {name:?} must use lowercase ASCII snake_case segments"
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_end_cause_keeps_its_wire_names() {
+        for (variant, expected) in [
+            (super::EndCause::Exited, "exited"),
+            (super::EndCause::Stopped, "stopped"),
+            (super::EndCause::Lost, "lost"),
+        ] {
+            let wire = serde_json::to_value(variant).expect("serialize EndCause");
+            assert_eq!(wire.as_str(), Some(expected));
+            let back: super::EndCause = serde_json::from_value(wire).expect("deserialize EndCause");
+            assert_eq!(back, variant);
+        }
+        for bad in ["EXITED", "Stopped", "crashed", "killed", ""] {
+            assert!(
+                serde_json::from_value::<super::EndCause>(json!(bad)).is_err(),
+                "EndCause must reject {bad:?}"
             );
         }
     }

@@ -44,6 +44,10 @@
 #                     its deploy/systemd copy (cmp; uninstalled or host-only units are not drift)
 #   go_unit_pg_isolation  active when CH_DEPLOY_SYSTEMD_DIR is set or any spawn-node-{edge,gw,out}.service
 #                     unit/drop-in is present: asserts zero spawn.env or *DATABASE_URL* references
+#   keep_k2b_static   active when any Keep K2b static file (orb.spawn.env, gcp-edge.spawn.env,
+#                     spawn.r2.env, orb.spawn.r2-store.env, spawn.backup.key.k1/.k2) exists in
+#                     CH_KEEP_DIR: asserts each present file is a regular non-symlink, non-empty,
+#                     mode 0600 file (names/stat only, zero secret bytes read)
 #
 # Test seams (scripts/keep/test-credential-health.sh): CH_MANIFEST, CH_KEEP_DIR, CH_LEGACY_FILE and
 # CH_HEALTH_URL (the first row's legacy file and health URL), CH_UNIT_DIR, CH_CREDENTIALS_ROOT (the
@@ -66,8 +70,10 @@
 #   --validate-manifest <path>     dry-run validation of a multi-row manifest (exit 2 on error)
 #
 # Exit 0 for the periodic check (faults or not) and for a clean audit; the audit exits 1 when an
-# active directive carries the dead 10801 proxy literal; 2 on invalid arguments, missing audit dir,
-# or when the manifest cannot be read/validated (zero rows checked, zero alerts emitted).
+# active directive carries the dead 10801 proxy literal, when Go unit PG isolation fails, when a
+# staged .path unit violates PathChanged/Keep rules, or when a system/ unit carries sensitive
+# EnvironmentFile/DB references; 2 on invalid arguments, missing audit dir, or when the manifest
+# cannot be read/validated (zero rows checked, zero alerts emitted).
 set -u
 kind=credential_health
 here=$(cd "$(dirname "$0")" && pwd)
@@ -269,13 +275,13 @@ append_unique_item() { # append_unique_item <array_name> <value>
   eval "${arr_name}+=(\"\$val\")"
 }
 
-is_optional_go_override_env_file() {
-  local raw=$1 base
+is_optional_go_override_env_file() { # is_optional_go_override_env_file <unit> <env_file>
+  local unit=$1 raw=$2 base
   [[ $raw == -* ]] || return 1
   raw=${raw#-}
   base=${raw##*/}
-  case $base in
-    node-out.env|node-gw.env) return 0 ;;
+  case "$unit:$base" in
+    spawn-node-out.service:node-out.env|spawn-node-gw.service:node-gw.env) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -475,7 +481,7 @@ audit_keep_migration() {
 
     has_sensitive=0
     for ef in "${env_files[@]}"; do
-      if ! is_optional_go_override_env_file "$ef"; then
+      if ! is_optional_go_override_env_file "$u" "$ef"; then
         has_sensitive=1
         break
       fi
@@ -754,7 +760,7 @@ audit_keep_migration() {
       printf '  %s\n' "$proxy_line"
     done
   fi
-  if [ "$proxy_ok" != true ]; then
+  if [ "$proxy_ok" != true ] || [ "$go_ok" != true ] || [ "$path_ok" != true ] || [ "$sys_ok" != true ]; then
     return 1
   fi
   return 0
@@ -1033,6 +1039,27 @@ if [ -n "$check_go_units" ]; then
   [ -z "$pg_leaks" ] && say "ok: Go front units (spawn-node-{edge,gw,out}) contain zero spawn.env or DATABASE_URL" ||
     fault "$host_subject" go_unit_pg_isolation "Go front units referencing spawn.env or DATABASE_URL:$pg_leaks"
   host_classes=${host_classes:+$host_classes }go_unit_pg_isolation
+fi
+
+# Keep K2b static credential files (PR #721, scripts/redact/secret-values.py):
+# when present in $keep_dir on a host, each must be a regular non-symlink,
+# non-empty, mode 0600 file. Names and stat metadata only; zero bytes read.
+k2b_static_files=(orb.spawn.env gcp-edge.spawn.env spawn.r2.env orb.spawn.r2-store.env spawn.backup.key.k1 spawn.backup.key.k2)
+k2b_present=0
+k2b_bad=""
+for kf in "${k2b_static_files[@]}"; do
+  kpath="$keep_dir/$kf"
+  if [ -e "$kpath" ] || [ -L "$kpath" ]; then
+    k2b_present=1
+    if [ -L "$kpath" ] || [ ! -f "$kpath" ] || [ ! -s "$kpath" ] || [ "$(stat -c %a "$kpath" 2>/dev/null)" != 600 ]; then
+      k2b_bad="${k2b_bad:+$k2b_bad }$kf"
+    fi
+  fi
+done
+if [ "$k2b_present" -eq 1 ]; then
+  [ -z "$k2b_bad" ] && say "ok: Keep K2b static files in $keep_dir are regular non-empty mode 0600" ||
+    fault "$host_subject" keep_k2b_static "Keep K2b static files in $keep_dir not regular/non-empty/mode 0600: $k2b_bad"
+  host_classes=${host_classes:+$host_classes }keep_k2b_static
 fi
 
 [ -z "$host_classes" ] || subjects+=("$host_subject")

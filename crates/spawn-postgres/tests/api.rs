@@ -6422,3 +6422,152 @@ fn concurrent_first_claim_with_mixed_shard_totals_rejects_cleanly_without_deadlo
         drop((client, store_a, store_b, schema));
     }
 }
+
+#[test]
+fn a_stored_event_keeps_the_columns_its_readers_parse() {
+    let _budget = ApiBudgetGuard::shared();
+    let (store, schema) = store("event_columns_contract");
+    let appended = store
+        .append(NewEvent {
+            agent_id: AgentId::new("agent_cols").expect("agent id"),
+            session_id: SessionId::new("session_cols").expect("session id"),
+            execution_id: None,
+            source: Source::Bridge,
+            source_event_id: Some("cols-1".to_string()),
+            kind: EventKind::MessageReceived,
+        })
+        .expect("append event");
+    assert!(appended.inserted);
+
+    let mut client = admin(schema.name());
+    let rows = client
+        .query(
+            "select column_name, data_type, is_nullable, is_generated
+               from information_schema.columns
+              where table_schema = current_schema()
+                and table_name = 'spawn_events'",
+            &[],
+        )
+        .expect("inspect spawn_events columns");
+    let cols: std::collections::BTreeMap<String, (String, String, String)> = rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.get::<_, String>("column_name"),
+                (
+                    row.get::<_, String>("data_type"),
+                    row.get::<_, String>("is_nullable"),
+                    row.get::<_, String>("is_generated"),
+                ),
+            )
+        })
+        .collect();
+
+    for (name, expected_type, expected_nullable, expected_generated) in [
+        ("id", "bigint", "NO", "NEVER"),
+        ("agent_id", "text", "NO", "NEVER"),
+        ("session_id", "text", "NO", "NEVER"),
+        ("execution_id", "text", "YES", "NEVER"),
+        ("source", "text", "NO", "NEVER"),
+        ("source_event_id", "text", "YES", "NEVER"),
+        ("kind", "jsonb", "NO", "NEVER"),
+        ("session_seq", "bigint", "NO", "NEVER"),
+        ("recorded_at_ms", "bigint", "NO", "NEVER"),
+        ("event_name", "text", "YES", "ALWAYS"),
+        ("commit_xid", "xid8", "NO", "NEVER"),
+    ] {
+        let got = cols
+            .get(name)
+            .unwrap_or_else(|| panic!("spawn_events missing decoder column {name}"));
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2.as_str()),
+            (expected_type, expected_nullable, expected_generated),
+            "spawn_events.{name} schema contract drifted"
+        );
+    }
+
+    let check_row = client
+        .query_one(
+            "select event_name, kind ->> 'name' as kind_name
+               from spawn_events
+              where id = $1",
+            &[&appended.record.position.0.cast_signed()],
+        )
+        .expect("read stored event_name");
+    assert_eq!(
+        check_row.get::<_, Option<String>>("event_name").as_deref(),
+        Some("message.received")
+    );
+    assert_eq!(
+        check_row.get::<_, Option<String>>("event_name"),
+        check_row.get::<_, Option<String>>("kind_name"),
+        "generated event_name must equal kind->>'name'"
+    );
+}
+
+#[test]
+fn an_append_and_its_effects_commit_together() {
+    let _budget = ApiBudgetGuard::shared();
+    let (store, schema) = store("append_rollback_atomicity");
+    let session = SessionId::new("session_atom").expect("session");
+    let agent = AgentId::new("agent_atom").expect("agent");
+
+    let first = store
+        .append(NewEvent {
+            agent_id: agent.clone(),
+            session_id: session.clone(),
+            execution_id: None,
+            source: Source::Bridge,
+            source_event_id: Some("atom-1".to_string()),
+            kind: EventKind::MessageReceived,
+        })
+        .expect("append first");
+    assert_eq!(first.record.session_seq, SessionSeq(1));
+
+    // Roll back a second append inside an explicit transaction: no row, no
+    // sequence gap, and no notification may escape the rolled-back transaction.
+    let mut client = admin(schema.name());
+    let mut tx = client.transaction().expect("begin rollback tx");
+    let rolled_seq: i64 = tx
+        .query_one(
+            "select out_seq from spawn_append($1, $2, null, 'bridge', 'atom-rolled', $3)",
+            &[
+                &agent.as_str(),
+                &session.as_str(),
+                &json!({"name": "message.received"}),
+            ],
+        )
+        .expect("append inside tx")
+        .get(0);
+    assert_eq!(rolled_seq, 2);
+    tx.rollback().expect("rollback append");
+
+    let second = store
+        .append(NewEvent {
+            agent_id: agent,
+            session_id: session,
+            execution_id: None,
+            source: Source::Bridge,
+            source_event_id: Some("atom-2".to_string()),
+            kind: EventKind::MessageReceived,
+        })
+        .expect("append second after rollback");
+    assert!(second.inserted);
+    assert_eq!(
+        second.record.session_seq,
+        SessionSeq(2),
+        "rolled-back append must leave no session_seq gap"
+    );
+
+    let read_back = store
+        .read_global(GlobalPosition(0), 10)
+        .expect("read_global");
+    assert_eq!(read_back.len(), 2);
+    assert_eq!(
+        read_back
+            .iter()
+            .map(|r| r.event.source_event_id.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some("atom-1"), Some("atom-2")]
+    );
+}

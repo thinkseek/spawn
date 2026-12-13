@@ -142,7 +142,10 @@ impl<'de> serde::Deserialize<'de> for WorkspaceBackend {
 }
 
 /// Whether `requested` may safely share a root already initialized by `existing`.
-pub const fn backends_compatible(existing: WorkspaceBackend, requested: WorkspaceBackend) -> bool {
+pub(crate) const fn backends_compatible(
+    existing: WorkspaceBackend,
+    requested: WorkspaceBackend,
+) -> bool {
     matches!(
         (existing, requested),
         (WorkspaceBackend::D6, WorkspaceBackend::D6)

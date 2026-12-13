@@ -184,7 +184,7 @@ pub(super) fn fleet_rows() -> Vec<Value> {
 /// A rich answer: a cluster with a lost worker, an active supervisor with
 /// notes, a missing resident, every bucket, a halted mission, and an action
 /// queue of every capability.
-pub(super) fn rich_inputs() -> Inputs {
+pub(in crate::serve) fn rich_inputs() -> Inputs {
     let mut rows = fleet_rows();
     rows[0]["activity"]["current_tool"] = json!("Bash");
     rows[0]["activity"]["current_tool_summary"] = json!("cargo test -p spawn-cli");

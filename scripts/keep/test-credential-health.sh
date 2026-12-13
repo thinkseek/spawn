@@ -1139,5 +1139,84 @@ else
   fail "CODE-1 proxy lint case 3 human (rc=$proxy_real_h_st): $proxy_real_human"
 fi
 
+# --- Issue #98 Pillar 3 hardening: unit-scoped optional env guard, fail-closed audit exit, K2b static check ---
+guard_dir=$scratch/guard-units
+mkdir -p "$guard_dir/system"
+cat >"$guard_dir/spawn-jev-relay.service" <<'EOF'
+[Service]
+LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key
+EnvironmentFile=-%h/.config/spawn/node-out.env
+EOF
+guard_json=$(CH_DEPLOY_SYSTEMD_DIR="$guard_dir" bash "$check" --audit-keep-migration --json)
+guard_st=$?
+if [ "$guard_st" -eq 0 ] &&
+   jq -e '.counts.keep_managed == 0 and .counts.pending_migration == 1 and (.units | map(select(.unit == "spawn-jev-relay.service" and .status == "pending_migration")) | length == 1)' <<<"$guard_json" >/dev/null; then
+  pass "non-Go unit cannot bypass Keep audit with optional node-out.env EnvironmentFile="
+else
+  fail "non-Go optional env bypass guard (rc=$guard_st): $guard_json"
+fi
+
+# Fail-closed non-zero exit on PathExists= or system/ EnvironmentFile= violations.
+cat >"$guard_dir/spawn-bad.path" <<'EOF'
+[Path]
+PathExists=/run/keep/spawn-serve.token
+Unit=spawn-node-edge.service
+EOF
+CH_DEPLOY_SYSTEMD_DIR="$guard_dir" bash "$check" --audit-keep-migration --json >/dev/null 2>&1
+guard_path_st=$?
+[ "$guard_path_st" -eq 1 ] &&
+  pass "--audit-keep-migration exits 1 on PathExists= violation" ||
+  fail "--audit-keep-migration PathExists exit ($guard_path_st)"
+rm -f "$guard_dir/spawn-bad.path"
+
+cat >"$guard_dir/system/spawn-sys-bad.service" <<'EOF'
+[Service]
+EnvironmentFile=%h/.local/share/spawn-rsi/spawn.env
+EOF
+CH_DEPLOY_SYSTEMD_DIR="$guard_dir" bash "$check" --audit-keep-migration --json >/dev/null 2>&1
+guard_sys_st=$?
+[ "$guard_sys_st" -eq 1 ] &&
+  pass "--audit-keep-migration exits 1 on system/ EnvironmentFile= violation" ||
+  fail "--audit-keep-migration system/ violation exit ($guard_sys_st)"
+
+# Keep K2b static file guard in periodic check (mode 0600, non-empty, non-symlink; zero value leak).
+k2b_keep=$scratch/k2b-keep
+k2b_alerts=$scratch/k2b-alerts
+mkdir -p "$k2b_keep"
+printf 'k1\n' >"$k2b_keep/typesafe.api-key"
+chmod 600 "$k2b_keep/typesafe.api-key"
+printf 'k2\n' >"$k2b_keep/deepseek.api-key"
+chmod 600 "$k2b_keep/deepseek.api-key"
+printf 'SYNTHETIC_K2B_SECRET=k2b-canary-value-8831\n' >"$k2b_keep/orb.spawn.env"
+chmod 644 "$k2b_keep/orb.spawn.env"
+: >"$k2b_alerts"
+k2b_out=$(PATH="$bin:$PATH" HOME="$scratch/home" \
+  CH_KEEP_DIR="$k2b_keep" CH_UNIT_DIR="$scratch/units" CH_CREDENTIALS_ROOT="$scratch/no-creds" \
+  CH_UPTIME_S=2000 CH_BOOT_GRACE_S=900 CH_FAKE_ALERTS="$k2b_alerts" \
+  FAKE_ACTIVE=active FAKE_STARTED="2020-01-01 00:00:00 UTC" FAKE_HTTP=200 \
+  bash "$check" 2>&1)
+if grep -q 'FAULT keep_k2b_static: spawn-units:.*orb.spawn.env' <<<"$k2b_out" &&
+   grep -q '"subject":"spawn-units".*"class":"keep_k2b_static"' "$k2b_alerts" &&
+   ! grep -q 'k2b-canary-value-8831' <<<"$k2b_out$(cat "$k2b_alerts")"; then
+  pass "Keep K2b static file with mode 0644 fires keep_k2b_static alert without leaking bytes"
+else
+  fail "Keep K2b static bad-mode alert ($k2b_out)"
+fi
+
+chmod 600 "$k2b_keep/orb.spawn.env"
+k2b_open_key=$(sed -n 's/^RECORD.*"key":"\([^"]*keep_k2b_static[^"]*\)".*/\1/p' "$k2b_alerts" | head -n 1)
+printf 'OPEN %s\n' "$k2b_open_key" >"$k2b_alerts"
+k2b_ok_out=$(PATH="$bin:$PATH" HOME="$scratch/home" \
+  CH_KEEP_DIR="$k2b_keep" CH_UNIT_DIR="$scratch/units" CH_CREDENTIALS_ROOT="$scratch/no-creds" \
+  CH_UPTIME_S=2000 CH_BOOT_GRACE_S=900 CH_FAKE_ALERTS="$k2b_alerts" \
+  FAKE_ACTIVE=active FAKE_STARTED="2020-01-01 00:00:00 UTC" FAKE_HTTP=200 \
+  bash "$check" 2>&1)
+if grep -q 'ok: Keep K2b static files' <<<"$k2b_ok_out" &&
+   grep -q '"type":"alert.cleared".*"class":"keep_k2b_static"' "$k2b_alerts"; then
+  pass "Keep K2b static file restored to mode 0600 clears keep_k2b_static alert"
+else
+  fail "Keep K2b static clear ($k2b_ok_out)"
+fi
+
 echo "$fails failed"
 [ "$fails" -eq 0 ]

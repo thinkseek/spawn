@@ -96,7 +96,7 @@ impl From<spawn_cas::CasError> for MergeBaseError {
 
 /// Compute all lowest common ancestors (merge-bases) of `ours` and `theirs` in
 /// the persistent `spawn-snapshot-v1` DAG stored inside `store`.
-pub fn find_merge_bases(
+pub(crate) fn find_merge_bases(
     store: &CasMerkleStore,
     ours: &Digest,
     theirs: &Digest,

@@ -180,7 +180,14 @@ impl PostgresStore {
         Ok(row.get(0))
     }
 
-    /// Lists queue entries for `terminal` (readable by owner and `spawn_reader`).
+    /// Lists queue entries for `terminal` in a read-only query snapshot
+    /// (readable by owner and `spawn_reader`), ordered `delivering` first, then
+    /// `queued` by `(position asc, id asc)`, then closed rows newest-first when
+    /// `include_closed` is `true`.
+    ///
+    /// Errors: invalid stored enum values map to [`StoreError::Corrupt`];
+    /// connectivity/privilege faults map to [`StoreError::Unreachable`] /
+    /// [`StoreError::Rejected`].
     pub fn list_agent_queue(
         &self,
         terminal: &TerminalAddress,
@@ -280,7 +287,17 @@ impl PostgresStore {
         Ok(usize::try_from(row.get::<_, i64>(0).max(0)).unwrap_or(0))
     }
 
-    /// Idempotently persists a queue message (optionally claimed as `delivering`).
+    /// Idempotently persists a queue message (optionally claimed as `delivering`)
+    /// in a single `spawn_human_agent_queue('enqueue', ...)` transaction under the
+    /// `L0 -> L3` advisory lock hierarchy.
+    ///
+    /// A repeated `(principal, idempotency_key)` returns the existing row with
+    /// `replayed = true` and writes no second row; a fresh insert commits the
+    /// queue row and its `agent.queue_updated` audit event atomically.
+    ///
+    /// Errors: validation failures map to [`AgentQueueError::InvalidInput`],
+    /// key/state conflicts to [`AgentQueueError::Conflict`], and storage/privilege
+    /// faults to [`AgentQueueError::Store`] (`Rejected` / `Unreachable` / `Corrupt`).
     pub fn agent_queue_enqueue(
         &self,
         params: &AgentQueueEnqueueParams<'_>,
@@ -310,7 +327,9 @@ impl PostgresStore {
         Ok((item, replayed))
     }
 
-    /// Updates a queued item's body text while preserving queue position and idempotency key.
+    /// Updates a `queued` item's body text in a single `spawn_human_agent_queue('edit', ...)`
+    /// transaction under `L0 -> L3` locking, preserving queue position and
+    /// idempotency key while incrementing `revision` by 1 and emitting an audit event.
     pub fn agent_queue_edit(
         &self,
         terminal: &TerminalAddress,
@@ -369,7 +388,10 @@ impl PostgresStore {
         parse_item_value(&res["item"])
     }
 
-    /// Atomically claims the lowest-position `queued` item for `terminal` (`None` if empty).
+    /// Atomically claims the lowest-position `queued` item for `terminal`
+    /// (`None` if empty) in one `spawn_human_agent_queue('claim_head', ...)`
+    /// transaction under `L0 -> L3` locking, transitioning it to `delivering`
+    /// with a bounded `lease_ms` lease.
     pub fn agent_queue_claim_head(
         &self,
         terminal: &TerminalAddress,
@@ -401,7 +423,10 @@ impl PostgresStore {
         parse_item_value(&res["item"])
     }
 
-    /// Completes a claimed `delivering` item as `delivered` or `failed` with redacted error.
+    /// Completes a claimed `delivering` item as terminal `delivered` or `failed`
+    /// with a redacted error in one `spawn_human_agent_queue('complete', ...)`
+    /// transaction under `L0 -> L3` locking; terminal `delivered` and `cancelled`
+    /// rows never return to `queued`.
     pub fn agent_queue_complete(
         &self,
         terminal: &TerminalAddress,
@@ -430,7 +455,9 @@ impl PostgresStore {
         parse_item_value(&res["item"])
     }
 
-    /// Cancels a still-`queued` item before delivery.
+    /// Cancels a still-`queued` item before delivery in one
+    /// `spawn_human_agent_queue('cancel', ...)` transaction under `L0 -> L3`
+    /// locking; `cancelled` is terminal and never returns to `queued`.
     pub fn agent_queue_cancel(
         &self,
         terminal: &TerminalAddress,

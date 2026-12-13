@@ -27,7 +27,7 @@ use spawn_core::agent_events::{
     SessionDiscoveryStatus, SessionFileFormat, SniffedSessionMeta, sniff_session_metadata,
 };
 
-use crate::herdr_witness::{ProcSnapshot, collect_process_tree};
+use crate::herdr_witness::ProcSnapshot;
 
 /// Hard cap on directory traversal depth below any candidate session root.
 const MAX_SCAN_DEPTH: usize = 8;
@@ -123,28 +123,13 @@ fn session_cache() -> &'static Mutex<BTreeMap<(u32, u64), CachedDiscoveryEntry>>
     SESSION_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// Cached variant of [`discover_session_with_diagnostic`] keyed by `(leader_pid, starttime_ticks)`.
+/// Cached session discovery keyed by `(leader_pid, starttime_ticks)`, reusing a
+/// pre-captured [`ProcSnapshot`].
 ///
 /// Positive attachments stay cached up to 15s (always verifying file presence/size/mtime
 /// via a cheap `symlink_metadata` check); negative misses stay cached up to 5s only when
 /// `allow_negative_cache` is true (used by `/api/agents` list polling).
 #[must_use]
-pub fn discover_session_cached(
-    leader_pid: u32,
-    engine_hint: Option<&AgentEngine>,
-    explicit_roots: &[PathBuf],
-    allow_negative_cache: bool,
-) -> SessionDiscoveryOutcome {
-    discover_session_cached_in(
-        &ProcSnapshot::capture(),
-        leader_pid,
-        engine_hint,
-        explicit_roots,
-        allow_negative_cache,
-    )
-}
-
-/// Same as [`discover_session_cached`], reusing a pre-captured [`ProcSnapshot`].
 pub(crate) fn discover_session_cached_in(
     snapshot: &ProcSnapshot,
     leader_pid: u32,
@@ -253,18 +238,6 @@ fn store_cached_discovery(
             outcome: outcome.clone(),
         },
     );
-}
-
-/// Discover a native session/transcript log for a live terminal rooted at `leader_pid`,
-/// returning structured attachment plus explicit discovery diagnostics and file stat metadata.
-#[must_use]
-pub fn discover_session_with_diagnostic(
-    leader_pid: u32,
-    engine_hint: Option<&AgentEngine>,
-    explicit_roots: &[PathBuf],
-) -> SessionDiscoveryOutcome {
-    let pids = collect_process_tree(leader_pid);
-    discover_session_in_pids(&pids, engine_hint, explicit_roots)
 }
 
 fn discover_session_in_pids(
@@ -1011,7 +984,8 @@ mod tests {
             let _ = br.read_line(&mut ready);
         }
 
-        let outcome = discover_session_with_diagnostic(child_pid, Some(&AgentEngine::Codex), &[]);
+        let pids = ProcSnapshot::capture().tree_pids(child_pid);
+        let outcome = discover_session_in_pids(&pids, Some(&AgentEngine::Codex), &[]);
         let discovered = outcome.attachment.expect("must discover open session fd");
         assert_eq!(discovered.method, SessionDiscoveryMethod::ProcessOpenFd);
         assert_eq!(discovered.confidence, DiscoveryConfidence::ExactFd);
@@ -1182,8 +1156,9 @@ mod tests {
 
         let empty_root = dir.0.join("empty-root");
         fs::create_dir_all(&empty_root).unwrap();
-        let diag = discover_session_with_diagnostic(
-            u32::MAX,
+        let pids = ProcSnapshot::capture().tree_pids(u32::MAX);
+        let diag = discover_session_in_pids(
+            &pids,
             Some(&AgentEngine::Codex),
             std::slice::from_ref(&empty_root),
         );
@@ -1245,7 +1220,13 @@ mod tests {
             let _ = br.read_line(&mut ready);
         }
 
-        let first = discover_session_cached(pid, Some(&AgentEngine::Codex), &[], true);
+        let first = discover_session_cached_in(
+            &ProcSnapshot::capture(),
+            pid,
+            Some(&AgentEngine::Codex),
+            &[],
+            true,
+        );
         assert_eq!(
             first
                 .attachment
@@ -1253,11 +1234,23 @@ mod tests {
                 .and_then(|a| a.native_session_id.as_deref()),
             Some("cache-1")
         );
-        let second = discover_session_cached(pid, Some(&AgentEngine::Codex), &[], true);
+        let second = discover_session_cached_in(
+            &ProcSnapshot::capture(),
+            pid,
+            Some(&AgentEngine::Codex),
+            &[],
+            true,
+        );
         assert_eq!(second.attachment, first.attachment);
 
         fs::remove_file(&log_path).expect("remove log file");
-        let after_rm = discover_session_cached(pid, Some(&AgentEngine::Codex), &[], false);
+        let after_rm = discover_session_cached_in(
+            &ProcSnapshot::capture(),
+            pid,
+            Some(&AgentEngine::Codex),
+            &[],
+            false,
+        );
         assert!(after_rm.attachment.is_none());
     }
 }

@@ -35,7 +35,7 @@ pub mod reflink;
 pub mod root;
 #[cfg(any(test, feature = "testing"))]
 pub mod scratch;
-pub mod session_discovery;
+pub(crate) mod session_discovery;
 pub mod systemd;
 mod terminal_support;
 pub mod transcripts;

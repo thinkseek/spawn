@@ -478,7 +478,7 @@ impl std::fmt::Debug for SecretString {
 }
 
 /// Maximum byte length of an un-truncated PostgreSQL identifier (`NAMEDATALEN - 1`).
-pub const MAX_SCHEMA_NAME_BYTES: usize = 63;
+pub(crate) const MAX_SCHEMA_NAME_BYTES: usize = 63;
 
 /// Validated unquoted PostgreSQL schema identifier (`[A-Za-z_][A-Za-z0-9_]*`, at most 63 bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -490,7 +490,7 @@ impl ValidatedSchemaName {
     /// # Errors
     ///
     /// Returns [`StoreError::Rejected`] when `name` is empty, exceeds
-    /// [`MAX_SCHEMA_NAME_BYTES`], begins with a digit, or contains characters
+    /// `MAX_SCHEMA_NAME_BYTES` (63 bytes), begins with a digit, or contains characters
     /// outside ASCII `[A-Za-z0-9_]`.
     pub fn parse(name: &str) -> Result<Self, StoreError> {
         if name.len() > MAX_SCHEMA_NAME_BYTES {

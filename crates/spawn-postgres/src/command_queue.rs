@@ -317,6 +317,12 @@ impl CommandQueue for PostgresStore {
         Ok(())
     }
 
+    /// Submits a command via `spawn_submit(...)` in one transaction, deduplicating
+    /// on `(principal, idempotency_key)` and returning the assigned [`CommandId`].
+    ///
+    /// Errors: invalid/disallowed submissions map to [`StoreError::Rejected`],
+    /// serialization faults to [`StoreError::Corrupt`], and connectivity errors to
+    /// [`StoreError::Unreachable`].
     fn submit(
         &self,
         principal: &Principal,
@@ -340,6 +346,9 @@ impl CommandQueue for PostgresStore {
         self.claim_for_shard(worker, ttl, BridgeShard::All)
     }
 
+    /// Claims the next eligible command for `worker` (scoped to `shard`) in one
+    /// `spawn_claim` / `spawn_claim_shard` transaction, assigning a `ttl` lease
+    /// and dead-lettering non-waiting commands past `CLAIM_MAX_ATTEMPTS`.
     fn claim_for_shard(
         &self,
         worker: &str,
@@ -393,6 +402,9 @@ impl CommandQueue for PostgresStore {
         Ok(())
     }
 
+    /// Finishes or cancels a claimed command attempt atomically in one
+    /// `spawn_finish` / `spawn_cancel` transaction with redacted failure text;
+    /// stale attempts map to [`StoreError::LeaseLost`].
     fn finish(&self, claimed: &Claimed, outcome: &Outcome) -> Result<(), StoreError> {
         let attempt = i32::try_from(claimed.attempt).unwrap_or(i32::MAX);
         let command = bigint(claimed.command_id.0);
@@ -429,8 +441,9 @@ impl CommandQueue for PostgresStore {
 }
 
 impl PostgresStore {
-    /// Cancels an open (unleased or leased) command without counting it as a
-    /// `command_failed` failure.
+    /// Cancels an open (unleased or leased) command in one `spawn_cancel(...)`
+    /// transaction without counting it as a `command_failed` failure; returns
+    /// `true` iff this call transitioned the row to `cancelled`.
     pub fn cancel_open_command(&self, command_id: i64, reason: &str) -> Result<bool, StoreError> {
         let reason = spawn_core::redact::redact(reason);
         let row = self.query_one("select spawn_cancel($1, null, $2)", &[&command_id, &reason])?;
