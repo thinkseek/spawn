@@ -2429,3 +2429,391 @@ fn price_registration_is_atomic_and_visible_to_an_existing_writer() {
         assert_eq!(cost_session_row(&schema, id).0, Some(expected));
     }
 }
+
+// --- Per-execution usage coverage (GitHub #728) -------------------------
+//
+// The denominator is the remote agent jobs that finished in the window, and
+// each is joined by execution id (`exec_<job_id>`) to the very cost record
+// `/api/cost` totals. These cases replay the desensitised 17 = 2 + 15
+// sample, prove the fold and the coverage read are idempotent, and show a
+// late usage line moving only its own execution's coverage.
+
+/// A node whose last beat names its daemon version; every fixture job runs
+/// on it unless a case says otherwise.
+fn coverage_node(db: &mut postgres::Client, name: &str, version: &str) {
+    db.execute(
+        "insert into spawn_node_state (name, node_id, pubkey, status, beat)
+         values ($1, repeat('a', 64), decode(repeat('ab', 32), 'hex'), 'active',
+                 jsonb_build_object('node_version', $2::text))",
+        &[&name, &version],
+    )
+    .expect("a node");
+}
+
+/// One remote agent job that finished at `finished`, with the model its
+/// grant requested (`""` when it pinned none).
+fn coverage_job(
+    db: &mut postgres::Client,
+    job: &str,
+    state: &str,
+    exit_code: Option<i32>,
+    attempts: i32,
+    requested_model: &str,
+    finished: i64,
+) {
+    let spec = if requested_model.is_empty() {
+        json!({"inputs": {"engine": "claude"}})
+    } else {
+        json!({"inputs": {"engine": "claude", "model": requested_model}})
+    };
+    db.execute(
+        "insert into spawn_remote_jobs
+             (job_id, kind, state, mission_id, task_id, spec, enqueued_at_ms,
+              finished_at_ms, exit_code, attempts, node_id)
+         values ($1, 'agent', $2, 1, 42, $3, $4, $5, $6, $7, repeat('a', 64))",
+        &[
+            &job,
+            &state,
+            &spec,
+            &(finished - 3_600_000),
+            &finished,
+            &exit_code,
+            &attempts,
+        ],
+    )
+    .expect("a job");
+}
+
+/// One `agent.observed` entry of `execution` with the fidelity the node's
+/// fusion reached (the evidence a missing usage is judged by).
+fn coverage_observe(db: &mut postgres::Client, execution: &str, fidelity: &str, key: &str) {
+    let kind = json!({"name": "agent.observed", "detail": {
+        "terminal_address": "n252/term", "engine": "claude", "fidelity": fidelity,
+        "event_kind": "assistant_message"
+    }});
+    db.query(
+        "select * from spawn_append_trusted(
+             'agent_term_cov', 'session_term_cov', $1, 'observer', $2, $3)",
+        &[&execution, &key, &kind],
+    )
+    .expect("an observation");
+}
+
+/// One `model.usage` line, as a node's push records it, that the cost fold
+/// reads into `spawn_cost_messages`.
+fn coverage_usage(
+    db: &mut postgres::Client,
+    execution: &str,
+    message: &str,
+    model: &str,
+    at_ms: i64,
+    input: i64,
+    key: &str,
+) {
+    let kind = json!({"name": "model.usage", "detail": {
+        "message_id": message, "model": model, "at_ms": at_ms,
+        "input_tokens": input, "output_tokens": 0,
+        "cache_write_tokens": 0, "cache_read_tokens": 0
+    }});
+    db.query(
+        "select * from spawn_append_trusted(
+             'agent_term_cov', 'session_term_cov', $1, 'usage', $2, $3)",
+        &[&execution, &key, &kind],
+    )
+    .expect("a usage line");
+}
+
+/// The cost record's rows: message id, the execution that first held it,
+/// and its dollars in µUSD (null when unpriced).
+fn coverage_messages(db: &mut postgres::Client) -> Vec<(String, String, Option<i64>)> {
+    db.query(
+        "select message_id, execution_id, (usd * 1000000)::bigint
+           from spawn_cost_messages order by message_id",
+        &[],
+    )
+    .expect("the cost record")
+    .iter()
+    .map(|row| (row.get(0), row.get(1), row.get(2)))
+    .collect()
+}
+
+fn coverage_message_count(db: &mut postgres::Client) -> i64 {
+    db.query_one("select count(*) from spawn_cost_messages", &[])
+        .expect("the count")
+        .get(0)
+}
+
+/// The 17 = 2 + 15 desensitised sample: two jobs with usage (both requests
+/// name a model their usage reports differently), five whose source never
+/// reached the native session, four the old node could read but sent no
+/// usage for (one a retry), three whose terminal pushed nothing, and three
+/// whose readable run failed, was cancelled or fell back. Each finished
+/// inside the hour, a minute before `now`.
+fn coverage_sample(db: &mut postgres::Client, now: i64, finished: i64) {
+    coverage_node(db, "n252", "0.1.25");
+    // 2 of 17: one priced message, one on a model no price names.
+    for (job, message, model) in [
+        ("agent-728-usage-priced", "msg-priced", "claude-sonnet-4-5"),
+        (
+            "agent-728-usage-unpriced",
+            "msg-unpriced",
+            "vendor/unknown-x",
+        ),
+    ] {
+        coverage_job(
+            db,
+            job,
+            "completed",
+            Some(0),
+            1,
+            "claude-opus-5-5",
+            finished,
+        );
+        coverage_usage(
+            db,
+            &format!("exec_{job}"),
+            message,
+            model,
+            now - 120_000,
+            1_000_000,
+            message,
+        );
+    }
+    // 5 missing because the node never reached the native session.
+    for i in 0..5 {
+        let job = format!("agent-728-screen-{i:02}");
+        coverage_job(db, &job, "completed", Some(0), 1, "", finished);
+        coverage_observe(db, &format!("exec_{job}"), "screen_only", &format!("s{i}"));
+    }
+    // 4 missing with a readable native session and no reason (one a retry).
+    for i in 0..4 {
+        let job = format!("agent-728-unknown-{i:02}");
+        coverage_job(
+            db,
+            &job,
+            "completed",
+            Some(0),
+            if i == 0 { 2 } else { 1 },
+            "",
+            finished,
+        );
+        coverage_observe(
+            db,
+            &format!("exec_{job}"),
+            "session_enriched",
+            &format!("k{i}"),
+        );
+    }
+    // 3 missing with no execution at all: the terminal pushed nothing.
+    for i in 0..3 {
+        let job = format!("agent-728-noexec-{i:02}");
+        coverage_job(db, &job, "completed", Some(0), 1, "", finished);
+    }
+    // 3 collection failures: a readable source whose run failed.
+    for (i, state) in ["dead_letter", "cancelled", "fallback_local"]
+        .iter()
+        .enumerate()
+    {
+        let job = format!("agent-728-failed-{i:02}");
+        let exit = if *state == "dead_letter" {
+            Some(1)
+        } else {
+            None
+        };
+        coverage_job(db, &job, state, exit, 1, "", finished);
+        coverage_observe(
+            db,
+            &format!("exec_{job}"),
+            "session_enriched",
+            &format!("f{i}"),
+        );
+    }
+}
+
+/// The summary of the sample: 17 finished, 2 with usage, 15 missing, and
+/// the outcomes split out.
+fn assert_coverage_summary(first: &Value) {
+    assert_eq!(first["total"], json!(17), "{first}");
+    assert_eq!(first["with_usage"], json!(2), "{first}");
+    assert_eq!(first["missing"], json!(15), "{first}");
+    assert_eq!(first["collected"], json!(1), "{first}");
+    assert_eq!(first["collected_unpriced"], json!(1), "{first}");
+    assert_eq!(first["not_provided"], json!(12), "{first}");
+    assert_eq!(first["collection_failed"], json!(3), "{first}");
+    assert_eq!(first["unpriced"], json!(1), "{first}");
+    assert_eq!(first["model_mismatch"], json!(2), "{first}");
+    assert_eq!(first["retried"], json!(1), "{first}");
+    assert_eq!(
+        first["reasons"],
+        json!({"unsupported": 5, "unknown": 4, "no_execution": 3, "failed": 3}),
+        "{first}"
+    );
+    assert_eq!(
+        first["outcomes"],
+        json!({"completed": 14, "failed": 1, "cancelled": 1, "fallback_local": 1}),
+        "{first}"
+    );
+    assert_eq!(first["listed"], json!(17), "{first}");
+    assert_eq!(first["truncated"], json!(false), "{first}");
+}
+
+/// Each row of the sample: recorded, unpriced and missing use read apart;
+/// the two requests are mismatched; the no-execution job is still there.
+fn assert_coverage_rows(first: &Value) {
+    let rows = first["executions"].as_array().expect("rows");
+    let row = |job: &str| {
+        rows.iter()
+            .find(|r| r["job"] == json!(job))
+            .unwrap_or_else(|| panic!("no row for {job}: {first}"))
+    };
+    let recorded = row("agent-728-usage-priced");
+    assert_eq!(recorded["coverage"], json!("collected"));
+    assert_eq!(recorded["reason"], Value::Null);
+    near(&recorded["estimate_usd"], 3.0, "the recorded estimate");
+    assert_eq!(recorded["model_mismatch"], json!(true));
+    assert_eq!(recorded["requested_model"], json!("claude-opus-5-5"));
+    assert_eq!(recorded["reported_models"], json!(["claude-sonnet-4-5"]));
+    let unpriced = row("agent-728-usage-unpriced");
+    assert_eq!(unpriced["coverage"], json!("collected_unpriced"));
+    assert_eq!(unpriced["unpriced_tokens"], json!(1_000_000));
+    near(&unpriced["estimate_usd"], 0.0, "no priced message");
+    assert_eq!(unpriced["model_mismatch"], json!(true));
+    let screen = row("agent-728-screen-00");
+    assert_eq!(screen["coverage"], json!("not_provided"));
+    assert_eq!(screen["reason"], json!("unsupported"));
+    assert_eq!(screen["estimate_usd"], Value::Null, "missing is not zero");
+    assert_eq!(screen["has_execution"], json!(true));
+    assert_eq!(row("agent-728-unknown-00")["reason"], json!("unknown"));
+    assert_eq!(row("agent-728-unknown-00")["attempts"], json!(2));
+    assert_eq!(
+        row("agent-728-noexec-00")["has_execution"],
+        json!(false),
+        "a job whose terminal pushed nothing is still in the denominator"
+    );
+    assert_eq!(row("agent-728-noexec-00")["reason"], json!("no_execution"));
+    assert_eq!(
+        row("agent-728-failed-00")["coverage"],
+        json!("collection_failed")
+    );
+    assert_eq!(row("agent-728-failed-00")["reason"], json!("failed"));
+}
+
+/// A late line of an execution that had none, timed hours before the
+/// window, moves only its row; the earlier messages keep their execution
+/// and amount, and every other row is unchanged.
+fn assert_late_usage(
+    store: &spawn_postgres::PostgresStore,
+    db: &mut postgres::Client,
+    since: i64,
+    until: i64,
+    now: i64,
+    prices: &Value,
+    first: &Value,
+) {
+    coverage_usage(
+        db,
+        "exec_agent-728-noexec-00",
+        "msg-late",
+        "claude-sonnet-4-5",
+        now - 10 * 3_600_000,
+        1_000_000,
+        "late",
+    );
+    assert_eq!(store.cost_record(prices).expect("the late fold"), 1);
+    let late = store
+        .cost_coverage(since, until)
+        .expect("coverage after it");
+    let late_again = store.cost_coverage(since, until).expect("the same window");
+    assert_eq!(late, late_again);
+    assert_eq!(late["with_usage"], json!(3));
+    assert_eq!(late["missing"], json!(14));
+    assert_eq!(late["collected"], json!(2));
+    assert_eq!(late["reasons"]["no_execution"], json!(2));
+    let late_row = late["executions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["job"] == json!("agent-728-noexec-00"))
+        .expect("the late row");
+    assert_eq!(late_row["coverage"], json!("collected"));
+    assert_eq!(late_row["reason"], Value::Null);
+    assert_eq!(late_row["has_execution"], json!(true));
+    near(&late_row["estimate_usd"], 3.0, "the late estimate");
+    let after = coverage_messages(db);
+    assert_eq!(after.len(), 3);
+    assert!(after.contains(&(
+        "msg-priced".to_string(),
+        "exec_agent-728-usage-priced".to_string(),
+        Some(3_000_000)
+    )));
+    assert!(after.contains(&(
+        "msg-unpriced".to_string(),
+        "exec_agent-728-usage-unpriced".to_string(),
+        None
+    )));
+    for row in first["executions"].as_array().expect("rows") {
+        if row["job"] == json!("agent-728-noexec-00") {
+            continue;
+        }
+        let other = late["executions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["job"] == row["job"])
+            .expect("the same row");
+        assert_eq!(row, other, "row {} changed", row["job"]);
+    }
+}
+
+#[test]
+fn coverage_replays_the_17_2_15_sample_and_a_late_line_moves_one_row() {
+    let (store, schema) = store("cost_coverage_17");
+    let mut db = admin(&schema);
+    let now = store.database_now_ms().expect("now");
+    let until = now;
+    let since = now - 3_600_000;
+    coverage_sample(&mut db, now, now - 60_000);
+    let prices = json!({"claude-sonnet-4-5": {
+        "input": 3.0, "output": 15.0, "cache_write": 3.75, "cache_read": 0.3}});
+    assert_eq!(store.cost_record(&prices).expect("the fold"), 2);
+    // A replay records nothing twice: the message is global and keeps the
+    // execution that first held it.
+    assert_eq!(store.cost_record(&prices).expect("the replay"), 0);
+    assert_eq!(coverage_messages(&mut db).len(), 2);
+    let first = store.cost_coverage(since, until).expect("the coverage");
+    let second = store.cost_coverage(since, until).expect("the same window");
+    assert_eq!(first, second, "one fixed watermark answers identically");
+    assert_eq!(
+        coverage_message_count(&mut db),
+        2,
+        "coverage reads write nothing"
+    );
+    assert_coverage_summary(&first);
+    assert_coverage_rows(&first);
+    assert_late_usage(&store, &mut db, since, until, now, &prices, &first);
+}
+
+#[test]
+fn coverage_caps_the_list_but_counts_every_job() {
+    let (store, schema) = store("cost_coverage_cap");
+    let mut db = admin(&schema);
+    let now = store.database_now_ms().expect("now");
+    coverage_node(&mut db, "n252", "0.1.25");
+    db.batch_execute(&format!(
+        "insert into spawn_remote_jobs
+             (job_id, kind, state, spec, enqueued_at_ms, finished_at_ms, exit_code, node_id)
+         select 'agent-728-cap-' || lpad(i::text, 4, '0'), 'agent', 'completed',
+                '{{\"inputs\":{{\"engine\":\"claude\"}}}}'::jsonb, {now} - 3601000, {now} - 1000, 0,
+                repeat('a', 64)
+           from generate_series(1, 520) as s(i)"
+    ))
+    .expect("520 jobs");
+    let coverage = store
+        .cost_coverage(now - 3_600_000, now)
+        .expect("the coverage");
+    assert_eq!(coverage["total"], json!(520));
+    assert_eq!(coverage["missing"], json!(520));
+    assert_eq!(coverage["listed"], json!(500));
+    assert_eq!(coverage["truncated"], json!(true));
+    assert_eq!(coverage["executions"].as_array().map(Vec::len), Some(500));
+}

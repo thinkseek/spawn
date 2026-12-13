@@ -4,8 +4,9 @@ import { CircleDollarSign, TriangleAlert } from "lucide-react";
 import { peekApi, readApi } from "../../api";
 import { useStorePoll } from "../../storePoll";
 import type { CostAnswer, CostView as Figures, Fold, Row } from "../../cost.ts";
-import { costView, dashboard, rowLines, unpricedNoteTitle, unpricedWord } from "../../cost.ts";
+import { costView, coverageView, dashboard, rowLines, unpricedNoteTitle, unpricedWord } from "../../cost.ts";
 import { Card, CardHeader, EmptyState, LiveStatus, PageHeader, cx, tr, useLocale } from "../ui";
+import { CostCoverage } from "./CostCoverage";
 import { CostDashboard } from "./CostDashboard";
 import { SegmentedControl } from "../aui/kit";
 
@@ -251,6 +252,7 @@ export function CostView() {
           <div className="flex flex-col gap-4">
             <Notice figures={figures} />
             <CostDashboard view={dashboard(data, locale)} />
+            <CostCoverage view={coverageView(data, locale)} />
             <Breakdown label={label} figures={figures} />
           </div>
         ) : (

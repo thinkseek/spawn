@@ -3342,6 +3342,8 @@ create index if not exists spawn_cost_messages_event on spawn_cost_messages (eve
 -- A task's latest call (`spawn_task_models`), read per task on the board.
 create index if not exists spawn_cost_messages_task on spawn_cost_messages (task_id, at_ms)
     where task_id is not null;
+create index if not exists spawn_cost_messages_execution on spawn_cost_messages (execution_id, at_ms);
+create index if not exists spawn_events_coverage_execution on spawn_events (execution_id) where event_name in ('agent.observed', 'model.usage') and execution_id is not null;
 
 -- One message's cost at `p_rates` (`{input, output, cache_write, cache_read}`,
 -- US dollars per million tokens): each count times its rate over a million,

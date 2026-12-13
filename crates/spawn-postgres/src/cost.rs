@@ -168,6 +168,184 @@ select jsonb_build_object(
                              / nullif((select sum(landed) from landings), 0)
                         from m))";
 
+/// What each remote agent job of `[$1, $2)` -- the executions the fleet
+/// dispatched, by the time each finished -- has usage for (GitHub #728). The
+/// denominator is every `agent` job of `spawn_remote_jobs` that finished in
+/// the window, whatever its outcome and whether or not its terminal ever
+/// pushed an event: a job with no execution record is still a row.
+///
+/// Each row joins the job's execution (`exec_<job_id>`, AR-5C) to
+/// `spawn_cost_messages`, the very rows `/api/cost` totals: a message is
+/// still recorded once whatever repeats it and keeps the execution that
+/// first held it, so this read only classifies, it never writes. `coverage`
+/// is `collected` (usage recorded, every message priced), `collected_unpriced`
+/// (usage recorded, some message on a model no price names), `not_provided`
+/// (no usage) or `collection_failed` (no usage and the run failed, was
+/// cancelled, or fell back to run locally).
+///
+/// A missing row says why: `no_execution` (the job's terminal pushed nothing,
+/// so no execution exists), `unsupported` (its observation never reached a
+/// native session, or it recorded usage events but no folded message, so the
+/// source cannot supply counts), `failed` (the source could read it but the
+/// run failed) or `unknown` (the node could read the native session and
+/// completed, yet sent no usage -- the reason a node newer than #731 would
+/// name). A late usage fold changes only its execution's row. Reading the
+/// same window twice over unchanged rows answers identically: this query is
+/// read-only and ordered deterministically.
+///
+/// `queued_at_ms` is when the job was enqueued (a remote execution records
+/// no start event); `requested_model` is the grant's `inputs.model` and
+/// `reported_models` the
+/// models the usage named; `model_mismatch` is true when a reported model
+/// differs from the requested one (null when no model was requested). The
+/// price table's `estimate_usd` is the sum of the priced messages (null when
+/// there are none; an all-unpriced row keeps its `unpriced_tokens` and never
+/// reads as $0). No provider receipt is read, so the actual amount paid is
+/// unknown, never zero: the page says so instead of showing a figure.
+///
+/// At most `$3` rows are listed, the latest first; the summary counts every
+/// job in the window (`truncated` when the list stops short), so a large
+/// window never bloats the answer.
+const COVERAGE: &str = r"
+with jobs as materialized (
+  select 'exec_' || j.job_id as execution,
+         j.job_id as job,
+         coalesce(n.name, j.node_id) as node,
+         n.beat ->> 'node_version' as node_version,
+         nullif(j.spec #>> '{inputs,engine}', '') as engine,
+         nullif(j.spec #>> '{inputs,model}', '') as requested_model,
+         j.task_id, j.mission_id, j.attempts,
+         j.enqueued_at_ms as queued_at_ms,
+         j.finished_at_ms as ended_at_ms,
+         case
+           when j.state = 'cancelled' then 'cancelled'
+           when j.state = 'fallback_local' then 'fallback_local'
+           when j.state = 'dead_letter' then 'failed'
+           when j.state = 'completed' and coalesce(j.exit_code, 0) = 0 then 'completed'
+           when j.state = 'completed' then 'failed'
+           else j.state
+         end as outcome
+    from spawn_remote_jobs j
+    left join spawn_node_state n on n.node_id = j.node_id
+   where j.kind = 'agent'
+     and j.finished_at_ms >= $1 and j.finished_at_ms < $2
+), usage as materialized (
+  -- Every message of an execution, whenever its at_ms falls: a late fold
+  -- still belongs to the execution it was first placed under.
+  select c.execution_id,
+         count(*) as messages,
+         count(*) filter (where c.usd is null) as unpriced_messages,
+         coalesce(sum(c.usd), 0) as usd,
+         coalesce(sum(c.input_tokens), 0) as input_tokens,
+         coalesce(sum(c.output_tokens), 0) as output_tokens,
+         coalesce(sum(c.cache_write_tokens), 0) as cache_write_tokens,
+         coalesce(sum(c.cache_read_tokens), 0) as cache_read_tokens,
+         coalesce(sum((c.input_tokens + c.output_tokens + c.cache_write_tokens
+                       + c.cache_read_tokens)::numeric) filter (where c.usd is null), 0)
+           as unpriced_tokens,
+         coalesce(jsonb_agg(distinct c.model order by c.model), '[]'::jsonb) as reported_models
+    from spawn_cost_messages c
+   where c.execution_id in (select execution from jobs)
+   group by c.execution_id
+), observed as materialized (
+  -- The node's own evidence: any event means the execution exists; a
+  -- session-enriched observation (or an already recorded usage event)
+  -- means its source could read the native session.
+  select e.execution_id,
+         bool_or(e.event_name = 'model.usage'
+                 or (e.event_name = 'agent.observed'
+                     and e.kind -> 'detail' ->> 'fidelity' = 'session_enriched'))
+           as source_reading
+    from spawn_events e
+   where e.execution_id in (select execution from jobs)
+     and e.event_name in ('agent.observed', 'model.usage')
+   group by e.execution_id
+), rows as (
+  select g.*,
+         coalesce(u.messages, 0) as messages,
+         coalesce(u.unpriced_messages, 0) as unpriced_messages,
+         u.usd,
+         coalesce(u.input_tokens, 0) as input_tokens,
+         coalesce(u.output_tokens, 0) as output_tokens,
+         coalesce(u.cache_write_tokens, 0) as cache_write_tokens,
+         coalesce(u.cache_read_tokens, 0) as cache_read_tokens,
+         coalesce(u.unpriced_tokens, 0) as unpriced_tokens,
+         coalesce(u.reported_models, '[]'::jsonb) as reported_models,
+         o.execution_id is not null as has_events,
+         coalesce(o.source_reading, false) as source_reading,
+         case
+           when coalesce(u.messages, 0) > 0 then null
+           when o.execution_id is null then 'no_execution'
+           when not coalesce(o.source_reading, false) then 'unsupported'
+           when g.outcome in ('failed', 'cancelled', 'fallback_local') then 'failed'
+           else 'unknown'
+         end as reason
+    from jobs g
+    left join usage u on u.execution_id = g.execution
+    left join observed o on o.execution_id = g.execution
+), classified as (
+  select r.*,
+         case
+           when r.messages > 0 and r.unpriced_messages = 0 then 'collected'
+           when r.messages > 0 then 'collected_unpriced'
+           when r.reason = 'failed' then 'collection_failed'
+           else 'not_provided'
+         end as coverage,
+         case when r.requested_model is null then null
+              else exists (select 1 from jsonb_array_elements_text(r.reported_models) as m
+                            where m <> r.requested_model) end as model_mismatch
+    from rows r
+)
+select jsonb_build_object(
+  'total', (select count(*) from classified),
+  'collected', (select count(*) from classified where coverage = 'collected'),
+  'collected_unpriced',
+    (select count(*) from classified where coverage = 'collected_unpriced'),
+  'not_provided', (select count(*) from classified where coverage = 'not_provided'),
+  'collection_failed',
+    (select count(*) from classified where coverage = 'collection_failed'),
+  'with_usage', (select count(*) from classified where messages > 0),
+  'missing', (select count(*) from classified where messages = 0),
+  'unpriced', (select count(*) from classified where unpriced_messages > 0),
+  'model_mismatch', (select count(*) from classified where model_mismatch),
+  'retried', (select count(*) from classified where attempts > 1),
+  'reasons', jsonb_build_object(
+      'unsupported', (select count(*) from classified where reason = 'unsupported'),
+      'unknown', (select count(*) from classified where reason = 'unknown'),
+      'no_execution', (select count(*) from classified where reason = 'no_execution'),
+      'failed', (select count(*) from classified where reason = 'failed')),
+  'outcomes', jsonb_build_object(
+      'completed', (select count(*) from classified where outcome = 'completed'),
+      'failed', (select count(*) from classified where outcome = 'failed'),
+      'cancelled', (select count(*) from classified where outcome = 'cancelled'),
+      'fallback_local',
+        (select count(*) from classified where outcome = 'fallback_local')),
+  'listed', (select count(*) from (select 1 from classified limit $3) l),
+  'truncated', (select count(*) from classified) > $3,
+  'executions', coalesce((select jsonb_agg(jsonb_build_object(
+        'execution', c.execution, 'job', c.job, 'node', c.node,
+        'node_version', c.node_version, 'engine', c.engine,
+        'requested_model', c.requested_model, 'reported_models', c.reported_models,
+        'model_mismatch', c.model_mismatch,
+        'task', c.task_id, 'mission', c.mission_id,
+        'queued_at_ms', c.queued_at_ms, 'ended_at_ms', c.ended_at_ms,
+        'outcome', c.outcome, 'attempts', c.attempts,
+        'has_execution', c.has_events,
+        'coverage', c.coverage, 'reason', c.reason,
+        'messages', c.messages,
+        'tokens', jsonb_build_object(
+            'input', c.input_tokens, 'output', c.output_tokens,
+            'cache_write', c.cache_write_tokens, 'cache_read', c.cache_read_tokens),
+        'unpriced_tokens', c.unpriced_tokens,
+        'estimate_usd', case when c.messages > 0 then coalesce(c.usd, 0) end)
+        order by c.ended_at_ms desc, c.execution desc)
+      from (select * from classified order by ended_at_ms desc, execution desc limit $3) c),
+    '[]'::jsonb))";
+
+/// [`COVERAGE`]'s most rows: a window with more executions is summarised,
+/// not listed past this many.
+const COVERAGE_ROWS: i64 = 500;
+
 /// The messages timed in `[$1, $2)` in steps of `$3` ms from `$1`, oldest
 /// first (GitHub #64, the cost page's trend): each step's `since_ms`, its
 /// priced dollars `usd` (0 for a step with none) and its `unpriced_tokens`
@@ -310,6 +488,15 @@ impl PostgresStore {
     /// [`Self::cost_window`] gives it.
     pub fn cost_summary(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
         self.query_json(SUMMARY, &[&since_ms, &until_ms])
+    }
+
+    /// Per-execution usage coverage of the remote agent jobs that finished
+    /// in `[since_ms, until_ms)` (`COVERAGE`, GitHub #728): the denominator
+    /// and its collected/unpriced/not-provided/collection-failed split, the
+    /// missing reasons and each job's row (at most [`COVERAGE_ROWS`]). Read
+    /// only: it joins the existing cost record and writes nothing.
+    pub fn cost_coverage(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
+        self.query_json(COVERAGE, &[&since_ms, &until_ms, &COVERAGE_ROWS])
     }
 
     /// The cost of the messages timed in `[since_ms, until_ms)` in steps

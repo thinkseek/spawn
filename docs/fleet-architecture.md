@@ -2330,6 +2330,30 @@ it per execution and prices it (objective 041;
   (`web/src/cost.ts`): to the cent, a cost that is not zero never as $0.00
   ("<$0.01"), use only on an unpriced model as "unpriced", and any unpriced
   use marked.
+- **Usage coverage per execution (GitHub #728).** The same answer carries
+  `coverage`: every remote `agent` job of `spawn_remote_jobs` that finished
+  in the window is the denominator, including jobs whose terminal pushed no
+  event (no execution record) and jobs with no usage. Each is joined by
+  execution id (`exec_<job_id>`, AR-5C) to the same `spawn_cost_messages`
+  the totals read, so the read only classifies and writes nothing: a message
+  is still recorded once and keeps the execution that first held it, and a
+  late usage fold moves only its execution's row. A job is `collected`
+  (every message priced), `collected_unpriced` (some message on a model no
+  price names), `not_provided` (no usage) or `collection_failed` (no usage
+  and the run failed, was cancelled or fell back). A missing job says why:
+  `no_execution` (the terminal pushed nothing), `unsupported` (its
+  observation never reached a native session, so the source cannot supply
+  counts), `failed` (the source could read it but the run failed) or
+  `unknown` (it could read the native session and the run ended yet sent no
+  usage; a node with the #731 reporting extension names its own reason).
+  Old nodes that silently omit usage are therefore split: screen/control
+  only observations read `unsupported`, native-session ones `unknown`. A
+  job with no event at all reads `has_execution: false` and `no_execution`,
+  and stays in the denominator. The
+  row also says the grant's requested model beside the usage's reported
+  model (`model_mismatch`), the in-plan token use, and the price table's
+  `estimate_usd` (null with no usage: missing is never $0). No provider
+  receipt is read, so the real amount paid is shown as unknown, never zero.
 - **A daily budget.** `spawn mission configure --id <mission> --daily-usd
   <amount>` records `budget.daily_usd` (`--no-daily-usd` clears it); the
   alerts step raises `cost_budget` once the mission's spend of the UTC day

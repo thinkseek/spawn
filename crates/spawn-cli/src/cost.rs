@@ -114,7 +114,15 @@ fn trend_step(length_ms: i64) -> i64 {
 /// ([`PostgresStore::cost_budgets`]). And `sessions`: the other Claude Code
 /// sessions on this host in the same window, KEPT APART from every figure
 /// above (`{total, rows (one per project directory), counted_since_ms}`,
-/// [`PostgresStore::cost_sessions`]; counted by [`sessions`]).
+/// [`PostgresStore::cost_sessions`]; counted by [`sessions`]). And
+/// `coverage` (GitHub #728): every remote agent job that finished in the
+/// window, joined by execution id to those same cost messages, as
+/// `{total, collected, collected_unpriced, not_provided, collection_failed,
+/// with_usage, missing, unpriced, model_mismatch, retried, reasons,
+/// outcomes, listed, truncated, executions}` ([`PostgresStore::cost_coverage`]);
+/// a job without usage says why (unsupported source, failed run, no
+/// execution, unknown), and its actual paid amount is unknown without a
+/// receipt, never zero.
 pub(crate) fn window(store: &PostgresStore, name: &str, length_ms: i64) -> Result<Value, String> {
     let mut answer = timed(store, name, length_ms, PostgresStore::cost_window)?;
     let (Some(since_ms), Some(until_ms)) =
@@ -140,12 +148,16 @@ pub(crate) fn window(store: &PostgresStore, name: &str, length_ms: i64) -> Resul
     let sessions = store
         .cost_sessions(since_ms, until_ms)
         .map_err(|error| error.to_string())?;
+    let coverage = store
+        .cost_coverage(since_ms, until_ms)
+        .map_err(|error| error.to_string())?;
     if let Value::Object(map) = &mut answer {
         map.insert("previous".to_string(), previous);
         map.insert("trend_step_ms".to_string(), json!(trend_step(length_ms)));
         map.insert("trend".to_string(), trend);
         map.insert("budgets".to_string(), budgets);
         map.insert("sessions".to_string(), sessions);
+        map.insert("coverage".to_string(), coverage);
     }
     Ok(answer)
 }

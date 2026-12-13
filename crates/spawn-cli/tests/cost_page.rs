@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-const { costView, perLanding } = await import(pathToFileURL(process.env.COST_TS).href);
+const { costView, coverageView, perLanding } = await import(pathToFileURL(process.env.COST_TS).href);
 
 const tokens = { input: 0, output: 0, cache_write: 0, cache_read: 0 };
 const answer = {
@@ -31,6 +31,92 @@ const answer = {
   agents: [],
   executions: [],
   counted_since_ms: null,
+};
+
+const recordedTokens = { input: 1_000_000, output: 0, cache_write: 0, cache_read: 0 };
+const coverage = {
+  total: 17,
+  collected: 1,
+  collected_unpriced: 1,
+  not_provided: 12,
+  collection_failed: 3,
+  with_usage: 2,
+  missing: 15,
+  unpriced: 1,
+  model_mismatch: 2,
+  retried: 1,
+  reasons: { unsupported: 5, unknown: 4, no_execution: 3, failed: 3 },
+  outcomes: { completed: 14, failed: 1, cancelled: 1, fallback_local: 1 },
+  listed: 17,
+  truncated: false,
+  executions: [
+    {
+      execution: "exec_agent-728-usage-priced",
+      job: "agent-728-usage-priced",
+      node: "n252",
+      node_version: "0.1.25",
+      engine: "claude",
+      requested_model: "claude-opus-5-5",
+      reported_models: ["claude-sonnet-4-5"],
+      model_mismatch: true,
+      task: 42,
+      mission: 1,
+      queued_at_ms: 1,
+      ended_at_ms: 2,
+      outcome: "completed",
+      attempts: 1,
+      coverage: "collected",
+      reason: null,
+      messages: 1,
+      tokens: recordedTokens,
+      unpriced_tokens: 0,
+      estimate_usd: 3.0,
+    },
+    {
+      execution: "exec_agent-728-usage-unpriced",
+      job: "agent-728-usage-unpriced",
+      node: "n252",
+      node_version: "0.1.25",
+      engine: "claude",
+      requested_model: "claude-opus-5-5",
+      reported_models: ["vendor/unknown-x"],
+      model_mismatch: true,
+      task: 42,
+      mission: 1,
+      queued_at_ms: 1,
+      ended_at_ms: 2,
+      outcome: "completed",
+      attempts: 1,
+      coverage: "collected_unpriced",
+      reason: null,
+      messages: 1,
+      tokens: recordedTokens,
+      unpriced_tokens: 1_000_000,
+      estimate_usd: 0,
+    },
+    {
+      execution: "exec_agent-728-screen-00",
+      job: "agent-728-screen-00",
+      node: "n252",
+      node_version: "0.1.25",
+      engine: "claude",
+      requested_model: null,
+      reported_models: [],
+      model_mismatch: null,
+      task: 42,
+      mission: 1,
+      queued_at_ms: 1,
+      ended_at_ms: 2,
+      outcome: "completed",
+      attempts: 1,
+      coverage: "not_provided",
+      reason: "unsupported",
+      messages: 0,
+      tokens,
+      unpriced_tokens: 0,
+      estimate_usd: null,
+    },
+  ],
 };
 
 test("the window's line: dollars per landing and how many landed", () => {
@@ -61,6 +147,65 @@ test("the dollars read as formatUsd says them: grouped, never $0.00 for a cost",
   assert.equal(perLanding({ landed: 1209, usd_per_landing: 1234.5678 }), "$1,234.57 per landing (1,209 landed)");
   assert.equal(perLanding({ landed: 3, usd_per_landing: 0.001 }), "<$0.01 per landing (3 landed)");
   assert.equal(perLanding({ landed: 2, usd_per_landing: 0 }), "$0.00 per landing (2 landed)");
+});
+
+test("coverage says 2 of 17 have usage and why the 15 missing have none", () => {
+  const view = coverageView({ ...answer, coverage });
+  assert.equal(view.headline, "2 of 17 executions have usage (12%)");
+  assert.equal(
+    view.detail,
+    "15 missing: 5 unsupported, 4 reason unknown, 3 no execution record, 3 run failed",
+  );
+  assert.equal(
+    view.outcomes,
+    "14 completed · 1 failed · 1 cancelled · 1 fell back locally · 1 retried · 2 model mismatches",
+  );
+  assert.deepEqual(view.columns, {
+    status: "Coverage",
+    usage: "In-plan usage",
+    estimate: "Price-table estimate",
+    paid: "Actual paid",
+  });
+  assert.equal(view.rows.length, 3);
+});
+
+test("a job's recorded, unpriced and missing use read apart; paid is never zero", () => {
+  const rows = coverageView({ ...answer, coverage }).rows;
+  const [priced, unpriced, missing] = rows;
+  assert.equal(priced.statusText, "recorded");
+  assert.equal(priced.usageText, "1.0M");
+  assert.equal(priced.estimateText, "$3.00");
+  assert.equal(priced.paidText, "unknown (no receipt)");
+  assert.equal(priced.mismatchText, "model mismatch: requested claude-opus-5-5, reported claude-sonnet-4-5");
+
+  assert.equal(unpriced.statusText, "recorded, unpriced");
+  assert.equal(unpriced.estimateText, "unpriced", "never $0.00 for unpriced use");
+  assert.equal(unpriced.unpricedText, "+ 1,000,000 tokens unpriced");
+
+  assert.equal(missing.statusText, "not provided");
+  assert.equal(missing.reasonText, "unsupported (no native usage to read)");
+  assert.equal(missing.usageText, "—");
+  assert.equal(missing.estimateText, "—", "a missing usage is not $0.00");
+  assert.equal(missing.paidText, "unknown (no receipt)");
+});
+
+test("an answer without coverage is no jobs, not a zero cost", () => {
+  const view = coverageView(answer);
+  assert.equal(view.total, 0);
+  assert.equal(view.withUsage, 0);
+  assert.equal(view.missing, 0);
+  assert.equal(view.headline, "0 of 0 executions have usage (0%)");
+  assert.deepEqual(view.rows, []);
+  assert.equal(view.truncated, false);
+});
+
+test("coverage words follow the page's locale", () => {
+  const view = coverageView({ ...answer, coverage }, "zh");
+  assert.equal(view.headline, "共 17 次执行，2 次有用量（12%）");
+  assert.equal(view.detail, "缺失 15：5 不支持、4 原因未知、3 无执行记录、3 运行失败");
+  assert.equal(view.rows[2].statusText, "未提供");
+  assert.equal(view.rows[2].reasonText, "不支持（无法读取原生用量）");
+  assert.equal(view.rows[0].paidText, "未知（无回执）");
 });
 "##;
 
