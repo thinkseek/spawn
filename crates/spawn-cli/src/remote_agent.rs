@@ -43,8 +43,8 @@ use spawn_core::node_proto::grant::{
 use spawn_core::node_proto::is_job_id;
 use spawn_core::node_proto::json::OrderedMap;
 use spawn_core::node_proto::recovery::{
-    HostHealth, NodeCandidate, RecoveryTarget, RemoteCheckpointState, RemoteRecoveryPlan,
-    plan_recovery, rank_nodes_for_agent,
+    HostHealth, NodeCandidate, NodeEligibility, RecoveryTarget, RemoteCheckpointState,
+    RemoteRecoveryPlan, plan_recovery, rank_nodes_for_agent,
 };
 use spawn_core::node_proto::spec::NodeSpec;
 use spawn_postgres::{
@@ -245,10 +245,12 @@ pub(crate) fn node_v1_to_candidate(node: &NodeV1, engine: &str) -> Option<NodeCa
         // says `status = 'active'` (the loss marker is set before/alongside
         // the status transition). It must never rank as a placement or
         // recovery candidate, and the explicit-target rank gate rejects it
-        // through the same `status_active` filter.
-        status_active: matches!(node.status, NodeStatus::Active) && !node.lost_recorded,
-        drained: node.drained,
-        degraded: node.degraded,
+        // through the same `NodeEligibility::Inactive` filter.
+        eligibility: NodeEligibility::from_flags(
+            matches!(node.status, NodeStatus::Active) && !node.lost_recorded,
+            node.drained,
+            node.degraded,
+        ),
         spec,
         warm_bases: node.warm_bases.clone(),
         free_engine_slots,

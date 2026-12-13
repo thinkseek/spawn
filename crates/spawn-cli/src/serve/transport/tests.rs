@@ -17,13 +17,14 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tiny_http::Response;
 
 use super::{
-    Ask, BoundServer, BridgeHandle, CLOSE_SENTINEL_LEN, ClientFraming, Clocks, Closing, Connection,
-    Door, FrameError, Gate, Halt, MAX_ABORT_DEADLINES, MAX_CHUNK_SIZE_LINE,
-    MAX_RELAY_CONTENT_LENGTH, MAX_RELAY_HEADER_BYTES, MAX_UPGRADE_TAIL, NEXT_ABORT_TOKEN, Open,
-    PeerTable, Pending, PendingReject, Rejecting, Relay, RequestLineInfo, SCRATCH, SentinelFilter,
-    Source, Step, StreamDeadline, TransportAbort, UpgradeGrantFilter, UpgradeOutcome,
-    UpgradeRefused, closing_deadline_passed, mint_close_sentinel, parse_header_routing, reset,
-    shutdown_bridge_write, tiny_http_connection_closes,
+    Ask, BoundServer, BridgeHandle, BridgeLink, CLOSE_SENTINEL_LEN, ClientDirection, ClientFraming,
+    Clocks, Closing, Connection, Door, FrameError, Gate, Halt, HeaderBodyMode, MAX_ABORT_DEADLINES,
+    MAX_CHUNK_SIZE_LINE, MAX_RELAY_CONTENT_LENGTH, MAX_RELAY_HEADER_BYTES, MAX_UPGRADE_TAIL,
+    NEXT_ABORT_TOKEN, Open, PeerTable, Pending, PendingReject, Rejecting, Relay, RequestLineInfo,
+    RequestLineProtocol, SCRATCH, SentinelFilter, Source, Step, StreamDeadline, TransportAbort,
+    UpgradeGrantFilter, UpgradeOutcome, UpgradeRefused, closing_deadline_passed,
+    mint_close_sentinel, parse_header_routing, reset, shutdown_bridge_write,
+    tiny_http_connection_closes,
 };
 
 fn door() -> BoundServer {
@@ -680,11 +681,10 @@ fn relayed(deadline: StreamDeadline, queued: &[u8]) -> (Open, TcpStream, TcpStre
         key,
         bridge,
         gate,
-        connected: true,
+        bridge_link: BridgeLink::Connected,
         up: Pending::default(),
         down,
-        client_ended: false,
-        bridge_told: false,
+        client_dir: ClientDirection::Open,
         deadline,
         abort_deadlines: Vec::new(),
         // Existing relay tests exercise raw byte forwarding / upgrade state
@@ -2947,9 +2947,14 @@ fn r6_request_line_and_connection_close_predicate_table() {
     for (line, want_head, want_http10, want_rejects) in lines {
         let info = RequestLineInfo::parse(line);
         assert_eq!(info.is_head, *want_head, "is_head for {line:?}");
-        assert_eq!(info.http10, *want_http10, "http10 for {line:?}");
         assert_eq!(
-            info.tiny_http_rejects, *want_rejects,
+            info.protocol == RequestLineProtocol::Http10,
+            *want_http10,
+            "http10 for {line:?}"
+        );
+        assert_eq!(
+            info.protocol == RequestLineProtocol::Rejected,
+            *want_rejects,
             "tiny_http_rejects for {line:?}"
         );
     }
@@ -2978,7 +2983,7 @@ fn r6_request_line_and_connection_close_predicate_table() {
     // terminating `\r\n\r\n`, exactly as the Headers arm passes `&input[..end]`.
     let routing_of = |wire: &[u8]| parse_header_routing(&wire[..wire.len() - 4]);
     let routed = routing_of(b"GET / HTTP/1.1\r\nConnection: Upgrade\r\n\r\n").unwrap();
-    assert!(routed.first_connection_upgrade);
+    assert_eq!(routed.body, HeaderBodyMode::Upgrade);
     assert!(routed.connection_close);
     let routed = routing_of(b"GET / HTTP/1.1\r\nConnection: Keep-Alive, Close\r\n\r\n").unwrap();
     assert!(routed.connection_close);
@@ -3148,8 +3153,7 @@ fn r5steer_request_line_bare_cr_lf_passes_routing_header_rejects() {
     let bare_lf_request = b"GET /api/session/x\nX-Injected:1 HTTP/1.1\r\nHost: 127.0.0.1\r\n";
     let routing = parse_header_routing(b"GET /api/session/x\nX-Injected:1 HTTP/1.1\r\nHost: x")
         .expect("bare LF inside the request line is left to tiny_http");
-    assert!(!routing.has_te);
-    assert!(routing.first_cl.is_none());
+    assert_eq!(routing.body, HeaderBodyMode::None);
 
     // Stray CR in the request line is likewise accepted.
     parse_header_routing(b"GET /api/session/x\rX-Injected:1 HTTP/1.1\r\nHost: x")
@@ -3236,8 +3240,9 @@ fn r6_open_header_error_before_bridge_use_refuses_now() {
         open.pending_reject.is_none(),
         "no parked reject on the immediate path"
     );
-    assert!(
-        !open.client_ended,
+    assert_eq!(
+        open.client_dir,
+        ClientDirection::Open,
         "the immediate-refuse path leaves the client to the caller"
     );
     assert!(!open.bridge_used);
@@ -3264,9 +3269,9 @@ fn r6_open_pipeline_header_error_keepalive_parks_reject_and_ends_bridge_write() 
         "park path keeps the loop: {step:?}"
     );
     assert!(open.bridge_used);
-    assert!(open.client_ended);
-    assert!(
-        open.bridge_told,
+    assert_eq!(
+        open.client_dir,
+        ClientDirection::BridgeNotified,
         "the client read direction is frozen -> bridge write shutdown"
     );
     let parked = open
@@ -3318,12 +3323,11 @@ fn r6_open_pipeline_header_error_connection_close_parks_nothing() {
         open.bridge_will_close,
         "the close predicate latches from request 1"
     );
-    assert!(open.client_ended);
+    assert_eq!(open.client_dir, ClientDirection::BridgeNotified);
     assert!(
         open.pending_reject.is_none(),
         "no ordered slot exists on a closing connection"
     );
-    assert!(open.bridge_told);
 
     let (seen, clean) = read_out(&mut backend);
     assert_eq!(seen, request1);
@@ -3348,7 +3352,7 @@ fn r6_open_body_state_chunk_error_after_headers_parks_nothing() {
     let step = open.turn(true, false, &mut [0u8; 8192], &mut clock);
     assert!(matches!(step, Step::Keep), "{step:?}");
     assert!(open.bridge_used);
-    assert!(open.client_ended);
+    assert_eq!(open.client_dir, ClientDirection::BridgeNotified);
     assert!(
         open.pending_reject.is_none(),
         "body-state errors never park a synthetic reject"
@@ -3357,7 +3361,6 @@ fn r6_open_body_state_chunk_error_after_headers_parks_nothing() {
         matches!(open.framing, ClientFraming::ChunkedSize { .. }),
         "the failing size line leaves the automaton in ChunkedSize"
     );
-    assert!(open.bridge_told);
 
     let (seen, clean) = read_out(&mut backend);
     assert_eq!(
@@ -3792,7 +3795,7 @@ fn r5steer_backend_broken_does_not_deliver_parked_reject() {
     // The exact parked shape Open::turn leaves after a validated prefix plus
     // a rejected pipelined second request.
     open.bridge_used = true;
-    open.client_ended = true;
+    open.client_dir = ClientDirection::Ended;
     open.pending_reject = Some(PendingReject {
         raw: FrameError::BadRequest.raw_response(),
     });
@@ -3839,33 +3842,39 @@ fn r7_request_line_info_parity_table() {
         parse(b"  GET / HTTP/1.0"),
         RequestLineInfo {
             is_head: false,
-            http10: true,
-            tiny_http_rejects: false
+            protocol: RequestLineProtocol::Http10,
         }
     );
     assert_eq!(
         parse(b"\tHEAD / HTTP/1.1"),
         RequestLineInfo {
             is_head: true,
-            http10: false,
-            tiny_http_rejects: false
+            protocol: RequestLineProtocol::OtherSupported,
         }
     );
     assert_eq!(
         parse(b"  GET / HTTP/1.1  "),
         RequestLineInfo {
             is_head: false,
-            http10: false,
-            tiny_http_rejects: false
+            protocol: RequestLineProtocol::OtherSupported,
         }
     );
     // Unknown / missing version and missing path are WrongRequestLine.
-    assert!(parse(b"GET / HTTP/1.9").tiny_http_rejects);
-    assert!(parse(b"GET /").tiny_http_rejects);
-    assert!(parse(b"GET").tiny_http_rejects);
+    assert_eq!(
+        parse(b"GET / HTTP/1.9").protocol,
+        RequestLineProtocol::Rejected
+    );
+    assert_eq!(parse(b"GET /").protocol, RequestLineProtocol::Rejected);
+    assert_eq!(parse(b"GET").protocol, RequestLineProtocol::Rejected);
     // Non-ASCII anywhere rejects.
-    assert!(parse(b"GET /\xff HTTP/1.1").tiny_http_rejects);
-    assert!(parse(b"GET / HTTP/1.1\xff").tiny_http_rejects);
+    assert_eq!(
+        parse(b"GET /\xff HTTP/1.1").protocol,
+        RequestLineProtocol::Rejected
+    );
+    assert_eq!(
+        parse(b"GET / HTTP/1.1\xff").protocol,
+        RequestLineProtocol::Rejected
+    );
     // Supported version tokens tiny_http 0.12 accepts.
     for version in [
         b"HTTP/0.9".as_slice(),
@@ -3876,18 +3885,28 @@ fn r7_request_line_info_parity_table() {
     ] {
         let mut line = b"GET / ".to_vec();
         line.extend_from_slice(version);
-        assert!(
-            !parse(&line).tiny_http_rejects,
+        assert_ne!(
+            parse(&line).protocol,
+            RequestLineProtocol::Rejected,
             "{version:?} must be a supported version"
         );
     }
     // Embedded bare CR/LF inside the target stays lenient (R5 Fix A parity
     // with the hostile-legacy integration vector: the injected segment has
     // no SP after its colon, so the line still has exactly three SP tokens).
-    assert!(!parse(b"GET /x\rY:1 HTTP/1.1").tiny_http_rejects);
-    assert!(!parse(b"GET /x\nY:1 HTTP/1.1").tiny_http_rejects);
+    assert_ne!(
+        parse(b"GET /x\rY:1 HTTP/1.1").protocol,
+        RequestLineProtocol::Rejected
+    );
+    assert_ne!(
+        parse(b"GET /x\nY:1 HTTP/1.1").protocol,
+        RequestLineProtocol::Rejected
+    );
     // VT/FF and trailing CR are line-trim whitespace.
-    assert!(!parse(b"\x0bGET / HTTP/1.1\x0c").tiny_http_rejects);
+    assert_ne!(
+        parse(b"\x0bGET / HTTP/1.1\x0c").protocol,
+        RequestLineProtocol::Rejected
+    );
     assert!(parse(b"HEAD /x HTTP/1.1\r").is_head);
 
     // End-to-end tooth 1: a leading TAB before HEAD now carries is_head into
@@ -3908,7 +3927,7 @@ fn r7_request_line_info_parity_table() {
         routed.connection_close,
         "trimmed HTTP/1.0 defaults to close"
     );
-    assert!(!routed.is_head);
+    assert!(!parse(b"  GET / HTTP/1.0").is_head);
 }
 
 /// R7 P1-1 cases (b) and (c): only the FIRST `Expect` header decides the
@@ -3987,12 +4006,15 @@ fn r7_expect_unsupported_pipelined_malformed_only_417() {
         open.bridge_will_close,
         "the first unsupported Expect latches bridge_will_close"
     );
-    assert!(open.client_ended);
+    assert_eq!(
+        open.client_dir,
+        ClientDirection::BridgeNotified,
+        "the bridge write side is half-closed"
+    );
     assert!(
         open.pending_reject.is_none(),
         "branch 4 parks no relay 400 behind the bridge's 417"
     );
-    assert!(open.bridge_told, "the bridge write side is half-closed");
 
     // The mock tiny_http reads exactly request 1 and observes the clean FIN.
     let (seen, clean) = read_out(&mut backend);

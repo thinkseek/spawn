@@ -287,7 +287,7 @@ impl Monitor {
                         .ok()
                         .and_then(|id| self.tasks.get(&id))
                         .and_then(|task| self.missions.get(&task.mission))
-                        .is_some_and(|mission| mission.paused || mission.closed());
+                        .is_some_and(|mission| mission.is_paused() || mission.closed());
                 missing || disabled_or_paused
             })
             .map(|(key, _)| key.clone())
@@ -312,7 +312,7 @@ impl Monitor {
         let task = self.tasks.get(&id);
         if task
             .and_then(|t| self.missions.get(&t.mission))
-            .is_some_and(|mission| mission.paused || mission.closed())
+            .is_some_and(|mission| mission.is_paused() || mission.closed())
         {
             return None;
         }
@@ -502,9 +502,11 @@ impl Monitor {
         // a human review). A missing mission row (synthetic pure folds)
         // leaves the watch active, matching the store-backed fold where the
         // row exists.
-        let mission_held = mission
-            .is_some_and(|mission| mission.paused || mission.halted.is_some() || mission.closed());
-        let gate_missing = watch.requires_gate && mission.is_some_and(|mission| !mission.has_gate);
+        let mission_held = mission.is_some_and(|mission| {
+            mission.is_paused() || mission.halted.is_some() || mission.closed()
+        });
+        let gate_missing =
+            watch.requires_gate && mission.is_some_and(|mission| !mission.has_gate());
         let inactive =
             threshold <= 0 || task.state.as_deref() != Some(state) || mission_held || gate_missing;
         if inactive {

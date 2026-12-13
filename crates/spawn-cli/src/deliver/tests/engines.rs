@@ -301,7 +301,7 @@ fn a_model_switch_stops_the_worker_then_resumes_it_with_the_task() {
 
     // The stop runs: nothing else goes to the session meanwhile.
     let stopping = Facts {
-        open_command: true,
+        command_state: crate::dispatch::DispatchCommandState::Open,
         recovered: None,
         ..worker(true, true)
     };
@@ -322,7 +322,7 @@ fn a_model_switch_stops_the_worker_then_resumes_it_with_the_task() {
     ));
     // Submitted: nothing more while it runs, and the task still waits.
     let mut resuming = Facts {
-        open_command: true,
+        command_state: crate::dispatch::DispatchCommandState::Open,
         recovered: None,
         ..stopped
     };

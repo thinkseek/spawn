@@ -34,7 +34,7 @@ fn watch_dirty(world: &World) -> bool {
         .expect("session_one is running")
         .follow
         .watch
-        .dirty
+        .is_dirty()
 }
 
 /// The transcript offset the Bridge holds for `session_one`.

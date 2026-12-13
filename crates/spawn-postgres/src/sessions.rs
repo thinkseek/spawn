@@ -340,13 +340,29 @@ pub struct SessionLatest {
     pub task: Option<String>,
 }
 
+/// Whether a session currently has a pending or leased command in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCommandState {
+    /// No command is pending or leased.
+    Idle,
+    /// A command for the session is pending or leased.
+    Open,
+}
+
+/// Whether the engine has bound a resumable native session id at least once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSessionBinding {
+    /// No native session id has been reported yet.
+    Unbound,
+    /// The engine reported a native session id at least once.
+    Bound,
+}
+
 /// What the supervisor's liveness rule knows about its session.
-// Four independent boolean columns returned directly by `LIVENESS_FACTS`.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivenessFacts {
-    /// A command for the session is pending or leased.
-    pub open_command: bool,
+    /// Whether a command for the session is pending or leased.
+    pub command_state: SessionCommandState,
     /// Newest execution.
     pub execution_id: Option<String>,
     /// The newest execution has not ended.
@@ -355,8 +371,8 @@ pub struct LivenessFacts {
     pub cause: Option<String>,
     /// Action type of the newest command.
     pub last_kind: Option<String>,
-    /// The engine reported a native session at least once.
-    pub native_bound: bool,
+    /// Whether the engine reported a native session at least once.
+    pub native_session: NativeSessionBinding,
     /// Failed revivals since the newest execution started.
     pub failures: u32,
     /// When the latest failed revival finished.
@@ -568,12 +584,20 @@ impl PostgresStore {
     ) -> Result<LivenessFacts, StoreError> {
         let row = self.query_one(LIVENESS_FACTS, &[&session.as_str(), &reviver])?;
         Ok(LivenessFacts {
-            open_command: row.get("open_command"),
+            command_state: if row.get::<_, bool>("open_command") {
+                SessionCommandState::Open
+            } else {
+                SessionCommandState::Idle
+            },
             execution_id: row.get("execution_id"),
             live: row.get("live"),
             cause: row.get("cause"),
             last_kind: row.get("last_kind"),
-            native_bound: row.get("native_bound"),
+            native_session: if row.get::<_, bool>("native_bound") {
+                NativeSessionBinding::Bound
+            } else {
+                NativeSessionBinding::Unbound
+            },
             failures: u32::try_from(row.get::<_, i64>("failures")).unwrap_or(u32::MAX),
             last_failure_ms: row.get("last_failure_ms"),
             engine: row.get("engine"),

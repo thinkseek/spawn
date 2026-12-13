@@ -58,6 +58,35 @@ pub enum HostHealth {
     Fenced,
 }
 
+/// Closed scheduling eligibility status of a candidate node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeEligibility {
+    /// Active, not drained, and not fault-degraded: eligible for placement.
+    Ready,
+    /// Not active (pending, revoked, or marked lost).
+    Inactive,
+    /// Operator-drained (refuses new leases).
+    Drained,
+    /// Fault-degraded (3 host faults).
+    Degraded,
+}
+
+impl NodeEligibility {
+    /// Projects raw ledger flags into a closed scheduling eligibility state.
+    #[must_use]
+    pub const fn from_flags(status_active: bool, drained: bool, degraded: bool) -> Self {
+        if !status_active {
+            Self::Inactive
+        } else if drained {
+            Self::Drained
+        } else if degraded {
+            Self::Degraded
+        } else {
+            Self::Ready
+        }
+    }
+}
+
 /// Snapshot of a candidate node evaluated for remote agent dispatch or recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeCandidate {
@@ -65,12 +94,8 @@ pub struct NodeCandidate {
     pub node_id: String,
     /// Human-readable unique node name.
     pub name: String,
-    /// Whether `status == 'active'`.
-    pub status_active: bool,
-    /// Whether operator-drained.
-    pub drained: bool,
-    /// Whether fault-degraded (3 host faults).
-    pub degraded: bool,
+    /// Scheduling eligibility derived from node status, drain, and fault state.
+    pub eligibility: NodeEligibility,
     /// Node advertised static spec.
     pub spec: NodeSpec,
     /// 40-hex base commits warm in the node's local cache.
@@ -173,9 +198,7 @@ pub fn rank_nodes_for_agent(
     let mut eligible: Vec<(&NodeCandidate, bool)> = nodes
         .iter()
         .filter(|node| {
-            node.status_active
-                && !node.drained
-                && !node.degraded
+            node.eligibility == NodeEligibility::Ready
                 && node.free_engine_slots > 0
                 && exclude_node_id != Some(node.node_id.as_str())
                 && agent::eligible(&node.spec, engine, attendance).is_ok()
@@ -266,9 +289,7 @@ pub fn plan_recovery(
     {
         let origin_eligible = candidates.iter().any(|n| {
             n.node_id == origin_node_id
-                && n.status_active
-                && !n.drained
-                && !n.degraded
+                && n.eligibility == NodeEligibility::Ready
                 && agent::eligible(&n.spec, engine, attendance).is_ok()
         });
         if origin_eligible {
@@ -358,9 +379,7 @@ mod tests {
         NodeCandidate {
             node_id: id.to_string(),
             name: name.to_string(),
-            status_active: true,
-            drained: false,
-            degraded: false,
+            eligibility: NodeEligibility::Ready,
             spec: NodeSpec {
                 v: 1,
                 name: name.to_string(),

@@ -611,8 +611,16 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         store: None,
         listener: None,
         schedule: Schedule::new(),
-        supervised: supervised(),
-        dispatching: env_value("SPAWN_DISPATCH").is_none_or(|value| value != "0"),
+        supervision: if supervised() {
+            LoopSupervision::Supervised
+        } else {
+            LoopSupervision::Unsupervised
+        },
+        dispatch_mode: if env_value("SPAWN_DISPATCH").is_none_or(|value| value != "0") {
+            LoopDispatch::Enabled
+        } else {
+            LoopDispatch::Disabled
+        },
         spawn: spawn_program(),
         workspace_root: root,
         disk: monitor,
@@ -674,6 +682,18 @@ impl Sessions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopSupervision {
+    Unsupervised,
+    Supervised,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopDispatch {
+    Disabled,
+    Enabled,
+}
+
 /// The loop between passes: the Bridge, the Observer and the reads over the
 /// store, and the marks that say what each has acted on.
 struct Fleet {
@@ -687,8 +707,8 @@ struct Fleet {
     /// The connection that listens for `spawn_events`, on its own session.
     listener: Option<spawn_postgres::Listener>,
     schedule: Schedule,
-    supervised: bool,
-    dispatching: bool,
+    supervision: LoopSupervision,
+    dispatch_mode: LoopDispatch,
     spawn: String,
     workspace_root: Option<std::path::PathBuf>,
     disk: disk::Monitor,
@@ -983,10 +1003,12 @@ impl Fleet {
         // it has recorded (docs/fleet-architecture.md §3.1).
         let reused_work = self.recovery_step(open, dispatch_watermark, now, lines, errors);
         laps.lap("recovery");
-        if self.dispatching && self.schedule.dispatch.runs(dispatch_watermark, now) {
+        if self.dispatch_mode == LoopDispatch::Enabled
+            && self.schedule.dispatch.runs(dispatch_watermark, now)
+        {
             match dispatch::step_with_options(
                 open,
-                self.supervised,
+                self.supervision == LoopSupervision::Supervised,
                 &self.spawn,
                 self.workspace_root.as_deref(),
                 &self.disk,
@@ -1003,7 +1025,9 @@ impl Fleet {
             }
             laps.lap("dispatch");
         }
-        if self.dispatching && self.schedule.automations.runs(dispatch_watermark, now) {
+        if self.dispatch_mode == LoopDispatch::Enabled
+            && self.schedule.automations.runs(dispatch_watermark, now)
+        {
             match crate::automations::tick(open, now) {
                 Ok((more, due)) => {
                     lines.extend(more);
@@ -1025,7 +1049,9 @@ impl Fleet {
             }
             laps.lap("residents");
         }
-        if self.supervised && self.schedule.alive.runs(dispatch_watermark, now) {
+        if self.supervision == LoopSupervision::Supervised
+            && self.schedule.alive.runs(dispatch_watermark, now)
+        {
             match supervise::keep_alive(open) {
                 Ok((line, due)) => {
                     lines.extend(line);
@@ -2785,8 +2811,8 @@ mod tests {
             store: None,
             listener: None,
             schedule: Schedule::new(),
-            supervised: false,
-            dispatching: false,
+            supervision: super::LoopSupervision::Unsupervised,
+            dispatch_mode: super::LoopDispatch::Disabled,
             spawn: "spawn".to_string(),
             workspace_root: Some(root.to_path_buf()),
             disk: super::disk::Monitor::new(Some(root)),

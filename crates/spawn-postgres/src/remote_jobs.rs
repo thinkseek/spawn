@@ -1771,8 +1771,7 @@ fn validate_node_release_inputs(
 }
 
 /// Closed outcome of judging a completed remote job as a host fault (`spawn_remote_job_fault`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "RawFaultOutcome")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultOutcome {
     /// Job was not completed at that lease epoch or had already been judged.
     NotApplied,
@@ -1816,87 +1815,123 @@ impl FaultOutcome {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawFaultOutcome {
-    ok: bool,
-    #[serde(default)]
-    next: Option<FaultNext>,
-    #[serde(default)]
-    poison: Option<bool>,
-    #[serde(default)]
-    strikes: Option<i32>,
-    #[serde(default)]
-    degraded: Option<bool>,
+#[serde(field_identifier, rename_all = "snake_case")]
+enum FaultOutcomeField {
+    Ok,
+    Next,
+    Poison,
+    Strikes,
+    Degraded,
 }
 
-impl TryFrom<RawFaultOutcome> for FaultOutcome {
-    type Error = String;
-
-    fn try_from(raw: RawFaultOutcome) -> Result<Self, String> {
-        if !raw.ok {
-            if raw.next.is_some()
-                || raw.poison.is_some()
-                || raw.strikes.is_some()
-                || raw.degraded.is_some()
-            {
-                return Err(
-                    "fault outcome ok=false must not carry next, poison, strikes, or degraded"
-                        .to_string(),
-                );
-            }
-            return Ok(Self::NotApplied);
+fn decode_fault_outcome(
+    ok: bool,
+    next: Option<FaultNext>,
+    poison: Option<bool>,
+    strikes: Option<i32>,
+    degraded: Option<bool>,
+) -> Result<FaultOutcome, String> {
+    if !ok {
+        if next.is_some() || poison.is_some() || strikes.is_some() || degraded.is_some() {
+            return Err(
+                "fault outcome ok=false must not carry next, poison, strikes, or degraded"
+                    .to_string(),
+            );
         }
-
-        let next = raw
-            .next
-            .ok_or_else(|| "fault outcome ok=true missing next".to_string())?;
-        let poison = raw
-            .poison
-            .ok_or_else(|| "fault outcome ok=true missing poison".to_string())?;
-        let degraded = raw
-            .degraded
-            .ok_or_else(|| "fault outcome ok=true missing degraded".to_string())?;
-
-        if poison {
-            if next == FaultNext::Queued {
-                return Err("poison fault outcome must not transition to queued".to_string());
-            }
-            if raw.strikes.is_some() || degraded {
-                return Err("poison fault outcome must not carry strikes or degraded".to_string());
-            }
-            return Ok(Self::Applied {
-                next,
-                poison: true,
-                strike: None,
-            });
+        return Ok(FaultOutcome::NotApplied);
+    }
+    let next = next.ok_or_else(|| "fault outcome ok=true missing next".to_string())?;
+    let poison = poison.ok_or_else(|| "fault outcome ok=true missing poison".to_string())?;
+    let degraded = degraded.ok_or_else(|| "fault outcome ok=true missing degraded".to_string())?;
+    if poison {
+        if next == FaultNext::Queued {
+            return Err("poison fault outcome must not transition to queued".to_string());
         }
-
-        if let Some(count) = raw.strikes {
-            let strike = FaultStrike::new(count)
-                .ok_or_else(|| format!("applied fault outcome strikes {count} must be positive"))?;
-            if degraded != strike.degraded() {
-                return Err(format!(
-                    "fault outcome degraded={degraded} inconsistent with strikes={count}"
-                ));
-            }
-            Ok(Self::Applied {
-                next,
-                poison: false,
-                strike: Some(strike),
-            })
-        } else {
-            if degraded {
-                return Err(
-                    "applied fault outcome without strikes must not report degraded=true"
-                        .to_string(),
-                );
-            }
-            Ok(Self::Applied {
-                next,
-                poison: false,
-                strike: None,
-            })
+        if strikes.is_some() || degraded {
+            return Err("poison fault outcome must not carry strikes or degraded".to_string());
         }
+        return Ok(FaultOutcome::Applied {
+            next,
+            poison: true,
+            strike: None,
+        });
+    }
+    if let Some(count) = strikes {
+        let strike = FaultStrike::new(count)
+            .ok_or_else(|| format!("applied fault outcome strikes {count} must be positive"))?;
+        if degraded != strike.degraded() {
+            return Err(format!(
+                "fault outcome degraded={degraded} inconsistent with strikes={count}"
+            ));
+        }
+        Ok(FaultOutcome::Applied {
+            next,
+            poison: false,
+            strike: Some(strike),
+        })
+    } else {
+        if degraded {
+            return Err(
+                "applied fault outcome without strikes must not report degraded=true".to_string(),
+            );
+        }
+        Ok(FaultOutcome::Applied {
+            next,
+            poison: false,
+            strike: None,
+        })
+    }
+}
+
+struct FaultOutcomeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for FaultOutcomeVisitor {
+    type Value = FaultOutcome;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a fault outcome JSON object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        use serde::de;
+        let mut ok: Option<bool> = None;
+        let mut next: Option<Option<FaultNext>> = None;
+        let mut poison: Option<Option<bool>> = None;
+        let mut strikes: Option<Option<i32>> = None;
+        let mut degraded: Option<Option<bool>> = None;
+        while let Some(field) = map.next_key::<FaultOutcomeField>()? {
+            match field {
+                FaultOutcomeField::Ok if ok.is_none() => ok = Some(map.next_value()?),
+                FaultOutcomeField::Next if next.is_none() => next = Some(map.next_value()?),
+                FaultOutcomeField::Poison if poison.is_none() => poison = Some(map.next_value()?),
+                FaultOutcomeField::Strikes if strikes.is_none() => {
+                    strikes = Some(map.next_value()?);
+                }
+                FaultOutcomeField::Degraded if degraded.is_none() => {
+                    degraded = Some(map.next_value()?);
+                }
+                FaultOutcomeField::Ok => return Err(de::Error::duplicate_field("ok")),
+                FaultOutcomeField::Next => return Err(de::Error::duplicate_field("next")),
+                FaultOutcomeField::Poison => return Err(de::Error::duplicate_field("poison")),
+                FaultOutcomeField::Strikes => return Err(de::Error::duplicate_field("strikes")),
+                FaultOutcomeField::Degraded => return Err(de::Error::duplicate_field("degraded")),
+            }
+        }
+        let ok = ok.ok_or_else(|| de::Error::missing_field("ok"))?;
+        decode_fault_outcome(
+            ok,
+            next.flatten(),
+            poison.flatten(),
+            strikes.flatten(),
+            degraded.flatten(),
+        )
+        .map_err(de::Error::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for FaultOutcome {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(FaultOutcomeVisitor)
     }
 }
 

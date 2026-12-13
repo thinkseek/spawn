@@ -40,7 +40,7 @@ impl Bridge {
             // write-back below) treat them as seen.
             let mut newly_seen: Vec<String> = Vec::new();
             if changed.contains(&active.terminal()) {
-                active.follow.again = true;
+                active.follow.capture_retry = super::follow::CaptureRetry::NextPass;
             }
             let prefetch = AdvancePrefetch {
                 register_watch: !prefetched.registered.contains(&session),
@@ -126,7 +126,7 @@ impl Bridge {
         // still runs on this same pass. The cleared mark then keeps later
         // notification-free passes quiet (no transcript read, no exit
         // check), which is what the #361 clear is for.
-        let watch_dirty = active.follow.watch.dirty;
+        let watch_dirty = active.follow.watch.is_dirty();
         self.follow_output(
             agent_id,
             session,

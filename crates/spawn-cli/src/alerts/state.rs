@@ -200,9 +200,42 @@ impl Monitor {
     }
 }
 
-/// A mission's watched fold fields; the four booleans are independent
-/// lifecycle/placement flags mirrored one-to-one from records.
-#[allow(clippy::struct_excessive_bools)]
+/// Whether a mission was configured with a gate directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MissionGate {
+    ReviewOnly,
+    Gated,
+}
+
+/// Whether a mission pulls tasks from an objective backlog or owner requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MissionWorkSource {
+    Owner,
+    Backlog,
+}
+
+/// Whether the owner has paused the mission (`mission.paused`, objective 099).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MissionPause {
+    Running,
+    Paused,
+}
+
+/// Startup phase of an alert [`Monitor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MonitorBoot {
+    Unstarted,
+    Started,
+}
+
+/// One-time seeding state of guardrail history samples on [`Monitor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GuardrailSeed {
+    Unseeded,
+    Seeded,
+}
+
+/// A mission's watched fold fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Mission {
     pub(super) state: String,
@@ -220,25 +253,37 @@ pub(super) struct Mission {
     /// `mission.configured` with a non-empty `gate`). The
     /// `task_gate_wait_stalled` watch exists only for such missions: a
     /// review-accept mission has no gate verdict to wait for.
-    pub(super) has_gate: bool,
+    pub(super) gate: MissionGate,
     /// Its latest `mission.closed` record's event.
     pub(super) closed_event: Option<i64>,
     /// It takes its work from an objective backlog (`objectives` on its
     /// record: `--backlog`, `--resident`); owner work does not.
-    pub(super) backlog: bool,
+    pub(super) work_source: MissionWorkSource,
     /// When its last task ended with none in work after it, and the record
     /// that ended it (`at_ms`, `event_id`); none while a task is in work.
     /// The owner's resume of a pause starts it again, at its record.
     pub(super) idle: Option<(i64, i64)>,
     /// The owner has paused it (`mission.paused`, objective 099): no
     /// `mission_idle` while the pause lasts.
-    pub(super) paused: bool,
+    pub(super) pause: MissionPause,
 }
 
 impl Mission {
     /// Closed: `done`, `cancelled` or any state but `open` and `active`.
     pub(super) fn closed(&self) -> bool {
         !matches!(self.state.as_str(), "open" | "active")
+    }
+
+    pub(super) fn is_paused(&self) -> bool {
+        self.pause == MissionPause::Paused
+    }
+
+    pub(super) fn has_gate(&self) -> bool {
+        self.gate == MissionGate::Gated
+    }
+
+    pub(super) fn is_backlog(&self) -> bool {
+        self.work_source == MissionWorkSource::Backlog
     }
 }
 
@@ -288,7 +333,7 @@ pub(super) struct LogWatch {
 /// The loop's alert step: what it knows, and what it records.
 pub(crate) struct Monitor {
     pub(super) settings: Settings,
-    pub(super) started: bool,
+    pub(super) boot: MonitorBoot,
     /// The last event id the step looked at.
     pub(super) watermark: i64,
     /// Transaction ID (`xid8`) paired with [`Self::watermark`].
@@ -385,7 +430,7 @@ pub(crate) struct Monitor {
     /// Whether this loop's first answered reading has seeded the counts
     /// from the hourly samples (objective 192): once per loop, whatever it
     /// found.
-    pub(super) guardrail_seeded: bool,
+    pub(super) guardrail_seed: GuardrailSeed,
     /// Each figure whose newest `guardrail_out_of_range` alert the owner
     /// judged while open, with that alert's out-since (objective 192 (5)),
     /// from the alert rows the loop starts with or an `alert.judged` record
@@ -518,7 +563,7 @@ impl Monitor {
         let server_error_watch = server_errors::SpoolWatch::new();
         Self {
             settings,
-            started: false,
+            boot: MonitorBoot::Unstarted,
             watermark: 0,
             watermark_xid: 0,
             control_after: spawn_postgres::CommittedWatermark::default(),
@@ -554,7 +599,7 @@ impl Monitor {
             guardrail_out: BTreeMap::new(),
             guardrail_back: BTreeMap::new(),
             guardrail_reads: guardrails::Reads::default(),
-            guardrail_seeded: false,
+            guardrail_seed: GuardrailSeed::Unseeded,
             guardrail_judged: BTreeMap::new(),
             guardrail_in: BTreeMap::new(),
             stuck_judged: BTreeMap::new(),

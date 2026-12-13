@@ -1901,7 +1901,7 @@ impl GatewayBridgeClient {
             inbound: leftover,
             outbound: VecDeque::new(),
             close_queued: false,
-            interactive: mode.is_interactive(),
+            mode,
         })
     }
 }
@@ -2324,7 +2324,7 @@ pub(in crate::serve) struct RemoteAttachStream {
     /// Mirrors the `mode` query the gateway accepted: only interactive relays
     /// may queue upstream WIRE_DATA/WIRE_RESIZE (the gateway enforces the same
     /// rule server-side).
-    interactive: bool,
+    mode: AttachMode,
 }
 
 impl RemoteAttachStream {
@@ -2343,14 +2343,14 @@ impl RemoteAttachStream {
 
     /// Queue raw stdin as a channel-1 `WIRE_DATA` frame; no-op on observe relays.
     fn queue_input_frame(&mut self, data: &[u8]) {
-        if self.interactive {
+        if self.mode.is_interactive() {
             self.queue_wire(WIRE_DATA, data);
         }
     }
 
     /// Queue a `u16le cols, rows` `WIRE_RESIZE` frame; no-op on observe relays.
     fn queue_resize_frame(&mut self, cols: u16, rows: u16) {
-        if !self.interactive {
+        if !self.mode.is_interactive() {
             return;
         }
         let mut payload = [0_u8; 4];
@@ -4628,34 +4628,42 @@ fn note_write_progress(written: usize, pending: usize, since: &mut Option<Instan
 /// `client_out_bytes` is `WsOut::pending_bytes()` and drives both the
 /// client `OUT` arm (`> 0`) and the herdr `IN` backpressure arm
 /// (`< OUTPUT_HIGH_WATER`).
+/// Client-side read readiness state for [`session_poll_interest`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ClientReadPoll {
+    /// Client write side is open (or post-abort receive drain is still under
+    /// [`MAX_ABORT_DRAIN_BYTES`]), so client `IN` stays requested.
+    #[default]
+    Active,
+    /// Client write side reached EOF (TCP FIN seen).
+    Eof,
+    /// R16-1: post-abort discard drain hit [`MAX_ABORT_DRAIN_BYTES`]; `IN`
+    /// interest is dropped while `OUT` keeps draining any queued Close tail.
+    AbortDrainCapped,
+}
+
+/// Herdr upstream stream lifecycle for [`session_poll_interest`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum HerdrLinkPoll {
+    /// Herdr stream is open and readable.
+    #[default]
+    Live,
+    /// Herdr attach stream observed clean EOF (no more `IN`).
+    Eof,
+    /// Herdr outbound socket failed and the side is detached (never polled).
+    Dead,
+}
+
 /// Inputs to [`session_poll_interest`], grouped so the pure mask matrix stays
-/// table-testable without a long bool parameter list. The independent R6
-/// P2-2/P2-3 session states (FIN, close sent, herdr EOF/dead, herdr outbound
-/// pending) each map one-to-one to a mask arm in the table test; R15-3 added
-/// the fatal client-protocol-abort state and R16-1 refines it into the
-/// drain-cap latch so the post-abort receive queue keeps being polled/drained
-/// until the peer FIN or the 1 MiB cap.
-#[allow(clippy::struct_excessive_bools)]
+/// table-testable without a long bool parameter list.
 #[derive(Debug, Clone, Copy, Default)]
 struct SessionPollState {
-    /// The client's write side reached EOF (TCP FIN seen).
-    client_read_eof: bool,
-    /// R16-1: the post-abort discard drain reached
-    /// [`MAX_ABORT_DRAIN_BYTES`]. `IN` interest is dropped (the session gives
-    /// up draining and exits through the capped arm) while `OUT` stays
-    /// whenever the terminal Close tail is still queued. While the drain is
-    /// still active (`false`) client `IN` REMAINS requested so poll wakes on
-    /// the remaining unread kernel bytes / peer FIN and they are consumed
-    /// cleanly (no busy-spin: poll waits on the 200 ms tick / grace bound).
-    client_abort_drain_capped: bool,
+    client_read: ClientReadPoll,
     /// [`WsOut::pending_bytes`] at the top of the iteration.
     client_out_bytes: usize,
     /// A WS close has been sent (our own or an echoed client close).
     close_sent: bool,
-    /// The herdr attach stream observed clean EOF.
-    herdr_eof: bool,
-    /// The herdr outbound socket failed and the side is detached.
-    herdr_dead: bool,
+    herdr_link: HerdrLinkPoll,
     /// A CLOSE/credit frame is queued for the herdr socket.
     herdr_outbound_pending: bool,
 }
@@ -4673,39 +4681,43 @@ struct SessionPollState {
 ///   terminal Close tail); it carries `OUT` whenever the browser queue has
 ///   pending bytes (the terminal Close tail must keep draining in all cases);
 /// * the herdr fd carries `IN` only while no close is in flight, the stream
-///   is not at EOF, and the browser queue is below [`OUTPUT_HIGH_WATER`]
-///   (backpressure) — and its `OUT` is requested whenever a close/credit
-///   frame is queued for the herdr socket. A dead herdr is never polled.
+///   is live (not EOF/dead), and the browser queue is below
+///   [`OUTPUT_HIGH_WATER`] (backpressure) — and its `OUT` is requested
+///   whenever a close/credit frame is queued for the herdr socket. A dead
+///   herdr is never polled.
 fn session_poll_interest(state: SessionPollState) -> (PollFlags, PollFlags, bool) {
     let SessionPollState {
-        client_read_eof,
-        client_abort_drain_capped,
+        client_read,
         client_out_bytes,
         close_sent,
-        herdr_eof,
-        herdr_dead,
+        herdr_link,
         herdr_outbound_pending,
     } = state;
-    let client_events = (if client_read_eof || client_abort_drain_capped {
-        PollFlags::empty()
-    } else {
+    let client_events = (if client_read == ClientReadPoll::Active {
         PollFlags::IN
+    } else {
+        PollFlags::empty()
     }) | if client_out_bytes > 0 {
         PollFlags::OUT
     } else {
         PollFlags::empty()
     };
-    let herdr_in = !close_sent && !herdr_eof && client_out_bytes < OUTPUT_HIGH_WATER;
-    let herdr_events = (if herdr_in {
-        PollFlags::IN
-    } else {
+    let herdr_in =
+        !close_sent && herdr_link == HerdrLinkPoll::Live && client_out_bytes < OUTPUT_HIGH_WATER;
+    let herdr_events = if herdr_link == HerdrLinkPoll::Dead {
         PollFlags::empty()
-    }) | if herdr_outbound_pending {
-        PollFlags::OUT
     } else {
-        PollFlags::empty()
+        (if herdr_in {
+            PollFlags::IN
+        } else {
+            PollFlags::empty()
+        }) | if herdr_outbound_pending {
+            PollFlags::OUT
+        } else {
+            PollFlags::empty()
+        }
     };
-    let push_herdr = !herdr_dead && !herdr_events.is_empty();
+    let push_herdr = !herdr_events.is_empty();
     (client_events, herdr_events, push_herdr)
 }
 
@@ -5173,13 +5185,25 @@ fn run_session_with_mode<S: AttachStreamOps>(
         // entirely when dead or when it has no interest (a closing/EOF/
         // backpressured herdr with no outbound frame would otherwise wake
         // every 200 ms tick with a meaningless IN).
+        let client_read = if client_read_eof {
+            ClientReadPoll::Eof
+        } else if client_abort_drain_capped {
+            ClientReadPoll::AbortDrainCapped
+        } else {
+            ClientReadPoll::Active
+        };
+        let herdr_link = if herdr_dead {
+            HerdrLinkPoll::Dead
+        } else if herdr.eof() {
+            HerdrLinkPoll::Eof
+        } else {
+            HerdrLinkPoll::Live
+        };
         let (client_events, herdr_events, push_herdr) = session_poll_interest(SessionPollState {
-            client_read_eof,
-            client_abort_drain_capped,
+            client_read,
             client_out_bytes: out.pending_bytes(),
             close_sent,
-            herdr_eof: herdr.eof(),
-            herdr_dead,
+            herdr_link,
             herdr_outbound_pending: herdr.outbound_pending(),
         });
 
@@ -6421,7 +6445,7 @@ mod tests {
         // Client half-close (FIN seen): client IN is dropped; the read gate
         // is additionally masked by client_read_eof in run_session.
         let (client_events, _, _) = session_poll_interest(SessionPollState {
-            client_read_eof: true,
+            client_read: ClientReadPoll::Eof,
             ..SessionPollState::default()
         });
         assert_eq!(client_events, EMPTY);
@@ -6429,7 +6453,7 @@ mod tests {
         // Pending browser output adds client OUT even with read EOF (tail
         // flush of the echo/Close must keep draining).
         let (client_events, _, _) = session_poll_interest(SessionPollState {
-            client_read_eof: true,
+            client_read: ClientReadPoll::Eof,
             client_out_bytes: 1,
             ..SessionPollState::default()
         });
@@ -6447,14 +6471,14 @@ mod tests {
         // and `drain_aborted_client` consumes them, preventing the RST that
         // would otherwise wipe the flushed Close tail.
         let (client_events, _, _) = session_poll_interest(SessionPollState {
-            client_abort_drain_capped: false,
+            client_read: ClientReadPoll::Active,
             ..SessionPollState::default()
         });
         assert_eq!(client_events, IN);
         // Active drain with the terminal Close still queued asks for both
         // read (drain) and write (Close flush) readiness.
         let (client_events, _, _) = session_poll_interest(SessionPollState {
-            client_abort_drain_capped: false,
+            client_read: ClientReadPoll::Active,
             client_out_bytes: 1,
             ..SessionPollState::default()
         });
@@ -6462,25 +6486,18 @@ mod tests {
         // Reaching the 1 MiB discard cap drops IN (the session exits through
         // the capped arm); with no queued output the fd carries no interest.
         let (client_events, _, _) = session_poll_interest(SessionPollState {
-            client_abort_drain_capped: true,
+            client_read: ClientReadPoll::AbortDrainCapped,
             ..SessionPollState::default()
         });
         assert_eq!(client_events, EMPTY);
         // The terminal Close still queued for flush keeps OUT even after the
         // cap dropped IN; once flushed the run_session exit verdict returns.
         let (client_events, _, _) = session_poll_interest(SessionPollState {
-            client_abort_drain_capped: true,
+            client_read: ClientReadPoll::AbortDrainCapped,
             client_out_bytes: 1,
             ..SessionPollState::default()
         });
         assert_eq!(client_events, OUT);
-        // A real FIN plus the cap combines the same IN omission.
-        let (client_events, _, _) = session_poll_interest(SessionPollState {
-            client_read_eof: true,
-            client_abort_drain_capped: true,
-            ..SessionPollState::default()
-        });
-        assert_eq!(client_events, EMPTY);
 
         // Herdr IN backpressure arm: boundary at OUTPUT_HIGH_WATER.
         let (_, herdr_events, _) = session_poll_interest(SessionPollState {
@@ -6507,7 +6524,7 @@ mod tests {
         assert_eq!(herdr_events, EMPTY);
         assert!(!push);
         let (_, herdr_events, push) = session_poll_interest(SessionPollState {
-            herdr_eof: true,
+            herdr_link: HerdrLinkPoll::Eof,
             ..SessionPollState::default()
         });
         assert_eq!(herdr_events, EMPTY);
@@ -6518,7 +6535,7 @@ mod tests {
         let (_, herdr_events, push) = session_poll_interest(SessionPollState {
             client_out_bytes: HW,
             close_sent: true,
-            herdr_eof: true,
+            herdr_link: HerdrLinkPoll::Eof,
             herdr_outbound_pending: true,
             ..SessionPollState::default()
         });
@@ -6531,27 +6548,26 @@ mod tests {
         assert_eq!(herdr_events, IN | OUT);
         assert!(push);
 
-        // A dead herdr is never polled even if the helper would otherwise
-        // compute interest (defense in depth at the call site).
+        // A dead herdr is never polled even with outbound bytes pending.
         let (_, herdr_events, push) = session_poll_interest(SessionPollState {
-            herdr_dead: true,
+            herdr_link: HerdrLinkPoll::Dead,
             herdr_outbound_pending: true,
             ..SessionPollState::default()
         });
-        assert_eq!(herdr_events, IN | OUT);
+        assert_eq!(herdr_events, EMPTY);
         assert!(!push);
         let (_, herdr_events, push) = session_poll_interest(SessionPollState {
-            herdr_dead: true,
+            herdr_link: HerdrLinkPoll::Dead,
             ..SessionPollState::default()
         });
-        assert_eq!(herdr_events, IN);
+        assert_eq!(herdr_events, EMPTY);
         assert!(!push);
 
         // Combined P2-3 half-close state: client read EOF with tail output
         // pending (client OUT), herdr close queued and flushing (herdr OUT),
         // no herdr IN because close_sent is true.
         let (client_events, herdr_events, push) = session_poll_interest(SessionPollState {
-            client_read_eof: true,
+            client_read: ClientReadPoll::Eof,
             client_out_bytes: 64,
             close_sent: true,
             herdr_outbound_pending: true,

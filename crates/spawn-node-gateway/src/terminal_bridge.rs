@@ -1373,6 +1373,18 @@ enum WsReadStatus {
     Error,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WsTxState {
+    /// Normal outbound framing; a WS close frame may still be sent on shutdown.
+    Open,
+    /// A partial frame was interrupted mid-write; never inject a close frame.
+    MidFrame,
+    /// A WS close frame has been initiated; never send a second close frame.
+    CloseSent,
+    /// Authorization failed; all outbound writes are permanently halted.
+    Aborted,
+}
+
 struct NodeLoopState {
     inner: Arc<BridgeInner>,
     session: Arc<NodeSession>,
@@ -1381,21 +1393,19 @@ struct NodeLoopState {
     ws_tx: VecDeque<Vec<u8>>,
     ws_tx_front_offset: usize,
     ws_tx_bytes: usize,
-    ws_tx_mid_frame: bool,
+    ws_tx_state: WsTxState,
     streams: HashMap<String, RelayStream>,
     /// Frames arriving between `AttachOpen`/`AttachReady` and `ActivateStream`
     /// (such as initial `first_paint` bytes sent right after `AttachReady`).
     pending_streams: HashMap<String, Vec<(u8, Vec<u8>)>>,
     last_rx: Instant,
     last_ping: Instant,
-    close_sent: bool,
-    abort_tx: bool,
 }
 
 impl NodeLoopState {
     fn drop_ws_tx(&mut self) {
-        if self.ws_tx_front_offset > 0 {
-            self.ws_tx_mid_frame = true;
+        if self.ws_tx_front_offset > 0 && self.ws_tx_state == WsTxState::Open {
+            self.ws_tx_state = WsTxState::MidFrame;
         }
         self.ws_tx.clear();
         self.ws_tx_front_offset = 0;
@@ -1489,7 +1499,7 @@ impl NodeLoopState {
                 &self.inner,
                 &self.session,
                 &mut *self.ws_sock,
-                self.abort_tx,
+                self.ws_tx_state == WsTxState::Aborted,
                 &front[self.ws_tx_front_offset..],
                 true,
             );
@@ -1504,7 +1514,7 @@ impl NodeLoopState {
                 }
                 WsWriteOutcome::WouldBlock => break,
                 WsWriteOutcome::Unauthorized => {
-                    self.abort_tx = true;
+                    self.ws_tx_state = WsTxState::Aborted;
                     self.drop_ws_tx();
                     return false;
                 }
@@ -1526,24 +1536,21 @@ impl NodeLoopState {
                 &self.inner,
                 &self.session,
                 &mut *self.ws_sock,
-                self.abort_tx,
+                self.ws_tx_state == WsTxState::Aborted,
                 &frame[written..],
                 false,
             ) {
                 WsWriteOutcome::Wrote(n) => written += n,
                 WsWriteOutcome::Unauthorized => {
-                    if written > 0 && written < frame.len() {
-                        self.ws_tx_mid_frame = true;
-                    }
-                    self.abort_tx = true;
+                    self.ws_tx_state = WsTxState::Aborted;
                     self.drop_ws_tx();
                     return;
                 }
                 WsWriteOutcome::WouldBlock
                 | WsWriteOutcome::Displaced
                 | WsWriteOutcome::IoError => {
-                    if written > 0 && written < frame.len() {
-                        self.ws_tx_mid_frame = true;
+                    if written > 0 && written < frame.len() && self.ws_tx_state == WsTxState::Open {
+                        self.ws_tx_state = WsTxState::MidFrame;
                     }
                     return;
                 }
@@ -1579,11 +1586,11 @@ impl NodeLoopState {
                 }
                 Ok(Some(WsClientMessage::Close)) => {
                     self.drop_ws_tx();
-                    if !self.check_authorized() || self.abort_tx {
+                    if !self.check_authorized() || self.ws_tx_state == WsTxState::Aborted {
                         return false;
                     }
-                    if !self.close_sent && !self.ws_tx_mid_frame {
-                        self.close_sent = true;
+                    if self.ws_tx_state == WsTxState::Open {
+                        self.ws_tx_state = WsTxState::CloseSent;
                         self.write_close_frame_only(1000);
                     }
                     return false;
@@ -1877,7 +1884,7 @@ impl NodeLoopState {
                     self.session.stop.store(true, Ordering::Relaxed);
                 }
                 SessionCmd::Revoke => {
-                    self.abort_tx = true;
+                    self.ws_tx_state = WsTxState::Aborted;
                     self.session.stop.store(true, Ordering::Relaxed);
                 }
             }
@@ -2112,7 +2119,7 @@ impl NodeLoopState {
         {
             true
         } else {
-            self.abort_tx = true;
+            self.ws_tx_state = WsTxState::Aborted;
             false
         }
     }
@@ -2186,15 +2193,15 @@ impl NodeLoopState {
 
     fn finish_session(&mut self) {
         self.drop_ws_tx();
-        if !self.check_authorized() || self.abort_tx {
+        if !self.check_authorized() || self.ws_tx_state == WsTxState::Aborted {
             let _ = self.ws_sock.shutdown_both();
             for (_, stream) in self.streams.drain() {
                 let _ = stream.sock.shutdown_both();
             }
             return;
         }
-        if !self.close_sent && !self.ws_tx_mid_frame {
-            self.close_sent = true;
+        if self.ws_tx_state == WsTxState::Open {
+            self.ws_tx_state = WsTxState::CloseSent;
             self.write_close_frame_only(1001);
         }
         let _ = self.ws_sock.shutdown_both();
@@ -2221,13 +2228,11 @@ fn run_node_session(
         ws_tx: VecDeque::new(),
         ws_tx_front_offset: 0,
         ws_tx_bytes: 0,
-        ws_tx_mid_frame: false,
+        ws_tx_state: WsTxState::Open,
         streams: HashMap::new(),
         pending_streams: HashMap::new(),
         last_rx: Instant::now(),
         last_ping: Instant::now(),
-        close_sent: false,
-        abort_tx: false,
     };
 
     if state.check_authorized() && state.drain_ws_messages() {

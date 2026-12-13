@@ -474,7 +474,7 @@ fn a_delivery_with_nothing_to_retry_waits_for_no_time() {
         "it got through"
     );
     let mut busy = worker(true, true);
-    busy.open_command = true;
+    busy.command_state = crate::dispatch::DispatchCommandState::Open;
     busy.dispatched = vec![sent(
         31,
         "deliver-7-0",

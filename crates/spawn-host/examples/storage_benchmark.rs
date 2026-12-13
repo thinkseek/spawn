@@ -98,6 +98,12 @@ impl Backend {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScratchCleanup {
+    Remove,
+    Keep,
+}
+
 #[derive(Debug)]
 struct Config {
     root: Option<PathBuf>,
@@ -120,7 +126,7 @@ struct Config {
     land_payload_bytes: usize,
     crash_restart_drill: bool,
     save_crash_manifest: Option<PathBuf>,
-    keep: bool,
+    cleanup: ScratchCleanup,
 }
 
 impl Default for Config {
@@ -146,7 +152,7 @@ impl Default for Config {
             land_payload_bytes: DEFAULT_LAND_PAYLOAD_BYTES,
             crash_restart_drill: false,
             save_crash_manifest: None,
-            keep: false,
+            cleanup: ScratchCleanup::Remove,
         }
     }
 }
@@ -292,7 +298,7 @@ fn config() -> Result<Option<Config>, String> {
                         "--save-crash-manifest needs a path".to_string()
                     })?));
             }
-            "--keep" => config.keep = true,
+            "--keep" => config.cleanup = ScratchCleanup::Keep,
             "--help" | "-h" => return Ok(None),
             _ => return Err(format!("unknown option {argument:?}\n\n{USAGE}")),
         }
@@ -1748,6 +1754,12 @@ struct PreTornJournalState {
     pg_seq_pre: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileVerdict {
+    Converged,
+    Diverged,
+}
+
 struct PostTornCommitReport {
     branch: String,
     post_commit_snapshot: String,
@@ -1762,7 +1774,7 @@ struct PostTornCommitReport {
     reconcile_post_last_journal_seq: u64,
     reconcile_post_last_ledger_seq: u64,
     reconcile_converged_entries_considered: usize,
-    post_torn_commit_reconciled: bool,
+    reconcile: ReconcileVerdict,
 }
 
 fn commit_post_torn_healing_change(
@@ -1886,7 +1898,11 @@ fn execute_post_torn_commit_and_reconcile(
         reconcile_post_last_journal_seq: reconcile_post.last_journal_seq,
         reconcile_post_last_ledger_seq: reconcile_post.last_ledger_seq,
         reconcile_converged_entries_considered: reconcile_converged.entries_considered,
-        post_torn_commit_reconciled,
+        reconcile: if post_torn_commit_reconciled {
+            ReconcileVerdict::Converged
+        } else {
+            ReconcileVerdict::Diverged
+        },
     })
 }
 
@@ -1922,13 +1938,39 @@ impl CrashVerifyMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TornTailOutcome {
+    MissingBeforeCommit,
+    PresentNotHealed,
+    HealedAndCommitted,
+}
+
+impl TornTailOutcome {
+    const fn classify(present_before: bool, tolerated: bool, post: &PostTornCommitReport) -> Self {
+        if !present_before {
+            Self::MissingBeforeCommit
+        } else if tolerated && post.torn_tail_healed_on_disk && post.committed_new_entry {
+            Self::HealedAndCommitted
+        } else {
+            Self::PresentNotHealed
+        }
+    }
+
+    const fn present_before_commit(self) -> bool {
+        !matches!(self, Self::MissingBeforeCommit)
+    }
+
+    const fn healed_and_committed(self) -> bool {
+        matches!(self, Self::HealedAndCommitted)
+    }
+}
+
 struct CrashVerifyJsonInput<'a> {
     manifest: &'a CrashManifest,
     refs_check: &'a ManifestRefsCheck,
     post_torn: &'a PostTornCommitReport,
     mode: CrashVerifyMode,
-    torn_tail_present_before_commit: bool,
-    torn_tail_healed_and_committed: bool,
+    torn_tail: TornTailOutcome,
     pg_latest_ref_seq: u64,
     reconcile_pre_entries_considered: usize,
     reconcile_pre_last_journal_seq: u64,
@@ -1954,10 +1996,10 @@ fn build_crash_verify_json(input: &CrashVerifyJsonInput<'_>) -> Value {
         "acknowledged_recovered": input.refs_check.acknowledged_recovered,
         "journal_entries_before_commit": input.post_torn.entries_before,
         "journal_entries_after_commit": input.post_torn.entries_after,
-        "torn_tail_present_before_commit": input.torn_tail_present_before_commit,
+        "torn_tail_present_before_commit": input.torn_tail.present_before_commit(),
         "torn_tail_healed_on_disk": input.post_torn.torn_tail_healed_on_disk,
-        "torn_tail_healed_and_committed": input.torn_tail_healed_and_committed,
-        "post_torn_commit_reconciled": input.post_torn.post_torn_commit_reconciled,
+        "torn_tail_healed_and_committed": input.torn_tail.healed_and_committed(),
+        "post_torn_commit_reconciled": input.post_torn.reconcile == ReconcileVerdict::Converged,
         "post_torn_commit_branch": input.post_torn.branch,
         "post_torn_commit_snapshot": input.post_torn.post_commit_snapshot,
         "pg_latest_ref_seq_before_commit": input.pg_latest_ref_seq,
@@ -2053,15 +2095,17 @@ fn internal_crash_verify_main(manifest_path: &Path, inject_torn: bool) -> Result
         },
     )?;
 
-    let torn_tail_healed_and_committed = torn_tolerated_before_commit
-        && post_torn.torn_tail_healed_on_disk
-        && post_torn.committed_new_entry;
+    let torn_tail = TornTailOutcome::classify(
+        torn_tail_present_before_commit,
+        torn_tolerated_before_commit,
+        &post_torn,
+    );
     let verified = refs_check.lost_refs == 0
         && lost_commits == 0
         && corrupt_objects == 0
         && refs_check.acknowledged_recovered == manifest.acked_snapshots.len()
-        && torn_tail_healed_and_committed
-        && post_torn.post_torn_commit_reconciled;
+        && torn_tail.healed_and_committed()
+        && post_torn.reconcile == ReconcileVerdict::Converged;
 
     Ok(build_crash_verify_json(&CrashVerifyJsonInput {
         manifest: &manifest,
@@ -2072,8 +2116,7 @@ fn internal_crash_verify_main(manifest_path: &Path, inject_torn: bool) -> Result
         } else {
             CrashVerifyMode::FreshKill
         },
-        torn_tail_present_before_commit,
-        torn_tail_healed_and_committed,
+        torn_tail,
         pg_latest_ref_seq,
         reconcile_pre_entries_considered: reconcile_pre.entries_considered,
         reconcile_pre_last_journal_seq: reconcile_pre.last_journal_seq,
@@ -3308,7 +3351,11 @@ fn run(config: &Config) -> Result<Value, String> {
         std::process::id()
     );
 
-    let scratch = Scratch::new(config.root.clone(), config.tmpfs_root.clone(), config.keep)?;
+    let scratch = Scratch::new(
+        config.root.clone(),
+        config.tmpfs_root.clone(),
+        config.cleanup == ScratchCleanup::Keep,
+    )?;
     let archive_root = scratch.root.join(".transcripts");
     fs::create_dir_all(&archive_root).map_err(|e| e.to_string())?;
 
@@ -3447,7 +3494,7 @@ fn finalize_and_build_report(
         "operations": operations,
         "totals": totals,
         "disk": disk,
-        "scratch_kept": config.keep,
+        "scratch_kept": config.cleanup == ScratchCleanup::Keep,
     });
     if let Some(always_on) = driver.always_on_d6_json(config, logical_written_bytes)? {
         report["always_on_d6"] = always_on;

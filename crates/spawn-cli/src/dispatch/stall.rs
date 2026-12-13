@@ -173,6 +173,24 @@ pub(crate) struct Stale {
     pub(crate) at_ms: i64,
 }
 
+/// Whether an open landing task's source is currently held by the owner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SourceHold {
+    #[default]
+    Free,
+    Held,
+}
+
+fn deserialize_source_hold<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<SourceHold, D::Error> {
+    Ok(if bool::deserialize(deserializer)? {
+        SourceHold::Held
+    } else {
+        SourceHold::Free
+    })
+}
+
 /// One open task, as `stall_facts` reads it.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct OpenTask {
@@ -196,8 +214,8 @@ pub(crate) struct OpenTask {
     #[serde(default)]
     pub(crate) stale: Option<Stale>,
     /// A landing whose source the owner holds now: it waits behind the hold.
-    #[serde(default)]
-    pub(crate) held: bool,
+    #[serde(default, rename = "held", deserialize_with = "deserialize_source_hold")]
+    pub(crate) source_hold: SourceHold,
     /// For a landing, the latest record that ended a hold on its source
     /// (`source.released` or `source.hold_expired`).
     #[serde(default)]
@@ -618,7 +636,7 @@ fn gate(
 /// while its source is held (it waits behind the hold, not for the
 /// integrator).
 fn landing(task: &OpenTask, record: &Record, now: i64, bound_ms: i64) -> Option<Measured> {
-    if task.held {
+    if task.source_hold == SourceHold::Held {
         return None;
     }
     let accepted = format!("the gate accepted it: {}", named(record, now));

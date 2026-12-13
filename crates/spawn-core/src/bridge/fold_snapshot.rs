@@ -41,9 +41,9 @@ use crate::screen::ScreenState;
 
 use super::active::Active;
 use super::archive_state::Archiving;
-use super::follow::{Binding, Follow, Watching};
+use super::follow::{Binding, CaptureRetry, Follow, Watching};
 use super::state::Bridge;
-use super::steps_state::{Inputs, Press, Steps};
+use super::steps_state::{Inputs, Press, Steps, TypingStep};
 use super::view::SessionView;
 
 /// The snapshot format version. Bump when the [`SessionFoldState`] encoding
@@ -247,8 +247,8 @@ impl SessionFoldState {
                         mounts: steps.mounts,
                         released: steps.released,
                         started: steps.started,
-                        typing_at: steps.typing_at.map(|position| position.0),
-                        typed: steps.typed,
+                        typing_at: steps.typing.typing_at().map(|position| position.0),
+                        typed: steps.typing.is_typed(),
                         press: steps.press.into(),
                     },
                 )
@@ -373,8 +373,10 @@ impl SessionFoldState {
                     mounts: state.mounts,
                     released: state.released,
                     started: state.started,
-                    typing_at: state.typing_at.map(GlobalPosition),
-                    typed: state.typed,
+                    typing: TypingStep::from_parts(
+                        state.typing_at.map(GlobalPosition),
+                        state.typed,
+                    ),
                     press: state.press.into(),
                 },
             );
@@ -521,7 +523,7 @@ impl ActiveFoldState {
             follow: Follow {
                 watch: Watching::default(),
                 unread_since: None,
-                again: false,
+                capture_retry: CaptureRetry::Idle,
                 settling: None,
                 last_capture: None,
                 due_at: None,

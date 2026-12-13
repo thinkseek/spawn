@@ -204,7 +204,7 @@ impl Bridge {
             if let Some(active) = view.active.as_mut()
                 && changed.contains(&watch_key(&active.execution_id))
             {
-                active.follow.watch.dirty = true;
+                active.follow.watch.mark_dirty();
             }
         }
     }

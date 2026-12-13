@@ -76,7 +76,7 @@ fn a_stopped_resident_is_told_before_its_waiting_task_which_waits_for_the_notice
 
     // The notice is under way, then failed: the waiting task still waits.
     let mut sending = stopped();
-    sending.open_command = true;
+    sending.command_state = crate::dispatch::DispatchCommandState::Open;
     assert!(orders(&after_cancel(false), &[sending]).is_empty());
     let mut resumed = worker(true, true);
     resumed.dispatched.push(Sent {
@@ -151,7 +151,7 @@ fn a_recorded_cancel_notice_does_not_block_an_idle_pane() {
         }
     }
     let mut open = worker(true, true);
-    open.open_command = true;
+    open.command_state = crate::dispatch::DispatchCommandState::Open;
     open.dispatched.push(Sent {
         succeeded: None,
         finished_at_ms: None,
@@ -340,7 +340,7 @@ fn a_notice_a_busy_pane_refused_waits_before_its_next_try() {
 #[test]
 fn a_second_pass_after_a_cancel_sends_nothing_new() {
     let mut stopping = working();
-    stopping.open_command = true;
+    stopping.command_state = crate::dispatch::DispatchCommandState::Open;
     assert!(orders(&after_cancel(false), &[stopping]).is_empty());
     let mut pursued = working();
     pursued

@@ -169,7 +169,7 @@ nothing written for it is collected. Wait for your next task.",
 /// number only guard a pass whose task row predates a notice the commands
 /// already hold.
 pub(super) fn cancel_order(cancelled: &Cancelled, facts: &Facts, now_ms: i64) -> Option<Order> {
-    if facts.open_command || facts.stopping() {
+    if facts.has_open_command() || facts.stopping() {
         return None;
     }
     let prefix = cancelled.notice_prefix();

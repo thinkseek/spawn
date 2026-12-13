@@ -488,7 +488,7 @@ fn supervisor(facts: &Facts, question: &Value, for_owner: &Value) -> Value {
         "live": facts.live,
         "execution_id": facts.execution_id,
         "end_cause": facts.end_cause,
-        "busy": facts.open_command,
+        "busy": facts.has_open_command(),
         "turn_ended": facts.turn_ended,
         "judgement": judgement,
         "question": question,
@@ -514,7 +514,7 @@ fn asks(facts: &Facts) -> Option<&Observation> {
         .turn_seq
         .is_some_and(|turn| observation.based_on_seq.0 >= turn);
     (facts.live
-        && facts.watched
+        && facts.watch == crate::dispatch::BridgeWatch::Watched
         && facts.turn_ended
         && of_this_turn
         && observation.human_question.is_some())
@@ -2049,7 +2049,7 @@ Baked for 41s · done 8:53 PM";
         // Bridge vouches for is no question on Home or in the dispatch, as
         // the fleet reads it unreachable.
         let mut unreachable = rows[4].clone();
-        unreachable.watched = false;
+        unreachable.watch = crate::dispatch::BridgeWatch::Unwatched;
         assert!(asks(&unreachable).is_none(), "no Bridge reaches it");
         let mut sure = rows[4].clone();
         if let Some(observation) = sure.observation.as_mut() {

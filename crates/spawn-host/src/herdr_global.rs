@@ -1327,17 +1327,11 @@ pub enum HerdrAttachFrame {
 /// CLOSE, INPUT and RESIZE frames are queued and flushed by the caller's poll
 /// loop.
 #[derive(Debug)]
-// Four independent protocol-state flags (mode capability, negotiated resize
-// notifications, EOF and close-once); the public open_with_mode keeps the
-// explicit `interactive: bool` contract.
-#[allow(clippy::struct_excessive_bools)]
 pub struct HerdrAttachStream {
     stream: UnixStream,
     channel: u32,
     resize_notifications: bool,
-    /// `true` for a bidirectional `observe: false` attachment that may send
-    /// stdin/resize frames; `false` for the passive observe path.
-    interactive: bool,
+    mode: HerdrAttachMode,
     /// Accumulated unparsed wire bytes (header + payload reassembly).
     inbound: Vec<u8>,
     /// Clean EOF observed after a zero-length read.
@@ -1347,7 +1341,23 @@ pub struct HerdrAttachStream {
     /// Number of bytes of `outbound` already written.
     out_sent: usize,
     /// A CLOSE frame has been queued (or the Drop fallback ran); never send twice.
-    close_queued: bool,
+    close_state: HerdrCloseState,
+}
+
+/// Attachment direction negotiated with `herdr-core` on `terminal.attach`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HerdrAttachMode {
+    /// Passive observe (`observe: true`): stdin/resize frames are ignored.
+    Observe,
+    /// Bidirectional interactive (`observe: false`): stdin/resize frames flow upstream.
+    Interactive,
+}
+
+/// Outbound close-frame latch on a [`HerdrAttachStream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HerdrCloseState {
+    Open,
+    CloseQueued,
 }
 
 impl HerdrAttachStream {
@@ -1490,19 +1500,23 @@ impl HerdrAttachStream {
             stream,
             channel,
             resize_notifications,
-            interactive,
+            mode: if interactive {
+                HerdrAttachMode::Interactive
+            } else {
+                HerdrAttachMode::Observe
+            },
             inbound: Vec::new(),
             eof: false,
             outbound: Vec::new(),
             out_sent: 0,
-            close_queued: false,
+            close_state: HerdrCloseState::Open,
         })
     }
 
     /// Whether this stream was opened in bidirectional interactive mode.
     #[must_use]
     pub fn is_interactive(&self) -> bool {
-        self.interactive
+        self.mode == HerdrAttachMode::Interactive
     }
 
     /// Negotiated attach channel id.
@@ -1539,10 +1553,10 @@ impl HerdrAttachStream {
 
     /// Queue a CLOSE frame detaching this observer. Idempotent.
     pub fn queue_close(&mut self) {
-        if self.close_queued {
+        if self.close_state == HerdrCloseState::CloseQueued {
             return;
         }
-        self.close_queued = true;
+        self.close_state = HerdrCloseState::CloseQueued;
         self.queue_frame(WIRE_CLOSE, &[]);
     }
 
@@ -1555,7 +1569,7 @@ impl HerdrAttachStream {
     /// attachment must never inject bytes into the PTY. The caller (the
     /// `spawn-cli` attach session) enforces the 64 KiB per-frame UTF-8 bound.
     pub fn queue_input(&mut self, data: &[u8]) {
-        if !self.interactive || data.is_empty() {
+        if self.mode != HerdrAttachMode::Interactive || data.is_empty() {
             return;
         }
         self.queue_frame(WIRE_DATA, data);
@@ -1569,7 +1583,7 @@ impl HerdrAttachStream {
     /// viewer the size leader and resizes the live PTY (and broadcasts the new
     /// size to any resize-notification observers).
     pub fn queue_resize(&mut self, cols: u16, rows: u16) {
-        if !self.interactive {
+        if self.mode != HerdrAttachMode::Interactive {
             return;
         }
         let mut payload = [0_u8; 4];
@@ -1810,7 +1824,7 @@ impl Drop for HerdrAttachStream {
         // budget (the core closed the socket or stopped reading), skip the
         // standalone CLOSE: the fd close detaches the viewer regardless.
         // All errors are ignored.
-        if !self.outbound_pending() && self.close_queued {
+        if !self.outbound_pending() && self.close_state == HerdrCloseState::CloseQueued {
             return;
         }
         let _ = self.stream.set_nonblocking(false);
@@ -1820,12 +1834,12 @@ impl Drop for HerdrAttachStream {
             self.outbound.clear();
             self.out_sent = 0;
         }
-        if !tail_ok || self.close_queued {
+        if !tail_ok || self.close_state == HerdrCloseState::CloseQueued {
             return;
         }
         // No CLOSE was queued yet: emit the standalone 9-byte WIRE_CLOSE at
         // the current wire boundary, under the same deadline budget.
-        self.close_queued = true;
+        self.close_state = HerdrCloseState::CloseQueued;
         let mut frame = [0_u8; WIRE_HEADER_LEN];
         frame[0..4].copy_from_slice(&self.channel.to_le_bytes());
         frame[4] = WIRE_CLOSE;
@@ -4027,12 +4041,16 @@ time.sleep(30)
             stream: client_sock,
             channel,
             resize_notifications: !interactive,
-            interactive,
+            mode: if interactive {
+                HerdrAttachMode::Interactive
+            } else {
+                HerdrAttachMode::Observe
+            },
             inbound: Vec::new(),
             eof: false,
             outbound: Vec::new(),
             out_sent: 0,
-            close_queued: false,
+            close_state: HerdrCloseState::Open,
         };
         (stream, peer)
     }
@@ -4609,7 +4627,7 @@ time.sleep(30)
             .write_all(&att.outbound[..3])
             .expect("write first 3 credit bytes");
         att.out_sent = 3;
-        assert!(!att.close_queued);
+        assert_eq!(att.close_state, HerdrCloseState::Open);
 
         // The core end vanishes: the bounded tail write fails with
         // BrokenPipe. The extracted helper reports failure and must not arm
@@ -4638,8 +4656,9 @@ time.sleep(30)
             ),
             "tail write to a closed peer must fail"
         );
-        assert!(
-            !att.close_queued,
+        assert_eq!(
+            att.close_state,
+            HerdrCloseState::Open,
             "CLOSE must not be queued after tail failure"
         );
         assert!(
@@ -4680,7 +4699,7 @@ time.sleep(30)
         // A large unsent userspace tail awaits the Drop flush.
         att.outbound = vec![0xCD_u8; 8 << 20];
         att.out_sent = 0;
-        att.close_queued = false;
+        att.close_state = HerdrCloseState::Open;
         // The test's own long timeout must be overridden by the Drop budget.
         att.stream
             .set_write_timeout(Some(Duration::from_secs(10)))
@@ -4907,7 +4926,7 @@ time.sleep(30)
             .write_all(&partial)
             .expect("write first 3 credit bytes");
         att.out_sent = 3;
-        assert!(!att.close_queued);
+        assert_eq!(att.close_state, HerdrCloseState::Open);
 
         // Drop must finish the CREDIT tail with blocking writes and then emit
         // exactly one CLOSE at the clean frame boundary.

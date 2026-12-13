@@ -86,7 +86,7 @@ impl Monitor {
     /// again at the next check.
     pub(crate) fn check(&mut self, store: &PostgresStore) -> Result<Vec<String>, String> {
         let mut lines = Vec::new();
-        if !self.started {
+        if self.boot == super::state::MonitorBoot::Unstarted {
             self.start(store, &mut lines)?;
         }
         let (clock_wm, now) = store
@@ -487,9 +487,9 @@ impl Monitor {
         now: i64,
         next: &mut i64,
     ) {
-        if mission
-            .is_some_and(|mission| mission.paused || mission.halted.is_some() || mission.closed())
-        {
+        if mission.is_some_and(|mission| {
+            mission.is_paused() || mission.halted.is_some() || mission.closed()
+        }) {
             return;
         }
         if let Some(since) = task.revise_since_ms
@@ -505,7 +505,7 @@ impl Monitor {
         // mission without a gate has no gate verdict to wait for. While a
         // remote gate is judging the task (#742) no due is planned either:
         // the next reading sees the gate run end, and the bound applies then.
-        let gate_watch_active = mission.is_none_or(|mission| mission.has_gate);
+        let gate_watch_active = mission.is_none_or(super::state::Mission::has_gate);
         if gate_watch_active
             && self.running_gate(id, now).is_none()
             && let Some(since) = task.reported_since_ms

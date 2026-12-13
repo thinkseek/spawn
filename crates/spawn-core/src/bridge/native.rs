@@ -105,7 +105,7 @@ impl Bridge {
         active.follow.binding = Binding::Bound(Some(native.clone()));
         active.follow.offset = 0;
         active.follow.tail.clear();
-        active.follow.watch.dirty = true;
+        active.follow.watch.mark_dirty();
         Ok(native)
     }
 
@@ -142,7 +142,7 @@ impl Bridge {
                 && view.is_some_and(|view| {
                     view.steps
                         .get(command)
-                        .is_some_and(|steps| steps.typing_at.is_some())
+                        .is_some_and(|steps| steps.typing.typing_at().is_some())
                 })
         };
         let driver = active.driver;
@@ -181,9 +181,9 @@ impl Bridge {
         if bound.is_none()
             && let Some(dir) = scan_dir
             && view.is_some_and(|view| {
-                view.steps
-                    .iter()
-                    .any(|(command, steps)| command.0 >= first && steps.typing_at.is_some())
+                view.steps.iter().any(|(command, steps)| {
+                    command.0 >= first && steps.typing.typing_at().is_some()
+                })
             })
             && active
                 .follow

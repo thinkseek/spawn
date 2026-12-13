@@ -174,7 +174,7 @@ impl Terminal {
 
     /// Returns `true` when the alternate screen buffer is active.
     pub fn alt_screen(&self) -> bool {
-        self.engine.alt_active
+        self.engine.is_alt_active()
     }
 
     /// Queries a DEC private mode (e.g. `1004`, `2004`, `2027`).
@@ -189,7 +189,9 @@ impl Terminal {
 
     /// Returns scrollback plus the active screen as plain text (soft wraps joined).
     pub fn plain_text(&self) -> String {
-        self.engine.active().plain_text(!self.engine.alt_active)
+        self.engine
+            .active()
+            .plain_text(!self.engine.is_alt_active())
     }
 
     /// Emits VT bytes that repaint this terminal on a fresh viewer, including up to `history`
@@ -200,7 +202,7 @@ impl Terminal {
 \x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[H\x1b[2J"
             .to_vec();
 
-        if self.engine.alt_active {
+        if self.engine.is_alt_active() {
             out.extend_from_slice(&self.engine.primary.render_vt(
                 history,
                 true,
@@ -240,7 +242,7 @@ impl Terminal {
     /// Emits VT bytes of the screen and scrollback with colors, but without modes, cursor, or title.
     pub fn replay(&self) -> Vec<u8> {
         let mut out = self.engine.primary.replay_vt();
-        if self.engine.alt_active {
+        if self.engine.is_alt_active() {
             if !out.is_empty() {
                 out.extend_from_slice(b"\x1b[0m\r\n");
             }

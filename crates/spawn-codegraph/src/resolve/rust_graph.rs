@@ -48,34 +48,48 @@ pub(super) struct Module {
     pub(super) test: bool,
 }
 
+/// How a path resolution stopped in [`Hit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HitKind {
+    /// Resolved to the module itself (precision `module`).
+    Module,
+    /// Stopped at a module with unresolved trailing segments (missing item;
+    /// precision `module` plus `UnresolvedItem` diagnostic on non-glob uses).
+    Leftover,
+    /// Resolved to an item declared by or re-exported through the module.
+    Item,
+    /// No explicit item matched, but an item-level macro call of the module
+    /// mentions the name (precision `macro`).
+    MacroGuess,
+}
+
+impl HitKind {
+    pub(super) const fn is_item(self) -> bool {
+        matches!(self, Self::Item | Self::MacroGuess)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Hit {
     pub(super) module: usize,
-    pub(super) item: bool,
+    pub(super) kind: HitKind,
     pub(super) via: Option<String>,
-    /// The walk stopped at a module with segments left that name nothing it
-    /// declares (a missing item).
-    pub(super) leftover: bool,
-    /// A guess: nothing declares the name, but an item-level macro call of
-    /// `module` mentions it (precision `macro`).
-    pub(super) macro_guess: bool,
 }
 
 impl Hit {
     pub(super) fn item(module: usize, via: Option<String>) -> Self {
         Self {
             module,
-            item: true,
+            kind: HitKind::Item,
             via,
-            leftover: false,
-            macro_guess: false,
         }
     }
 
     pub(super) fn macro_guess(module: usize, via: Option<String>) -> Self {
         Self {
-            macro_guess: true,
-            ..Self::item(module, via)
+            module,
+            kind: HitKind::MacroGuess,
+            via,
         }
     }
 }
@@ -684,9 +698,11 @@ impl Graph<'_> {
             "self" => self.walk(at, &segments[1..], depth, None),
             "super" => self.walk(at, segments, depth, None),
             name => {
-                if let Some(entry) = self.uses_of(at).iter().find(|entry| {
-                    !entry.glob && entry.name.as_deref() == Some(name) && skip != Some(name)
-                }) {
+                if let Some(entry) = self
+                    .uses_of(at)
+                    .iter()
+                    .find(|entry| entry.named() == Some(name) && skip != Some(name))
+                {
                     let mut full = entry.segments.clone();
                     full.extend_from_slice(&segments[1..]);
                     return self.resolve_in(
@@ -744,10 +760,7 @@ impl Graph<'_> {
         self.modules[module].children.contains_key(name)
             || self.module_facts(module).is_some_and(|facts| {
                 facts.items.contains(name)
-                    || facts
-                        .uses
-                        .iter()
-                        .any(|entry| !entry.glob && entry.name.as_deref() == Some(name))
+                    || facts.uses.iter().any(|entry| entry.named() == Some(name))
             })
     }
 
@@ -762,7 +775,7 @@ impl Graph<'_> {
     pub(super) fn glob_modules(&self, module: usize, depth: u8) -> (Vec<usize>, bool) {
         let mut found = Vec::new();
         let mut too_deep = false;
-        for entry in self.uses_of(module).iter().filter(|entry| entry.glob) {
+        for entry in self.uses_of(module).iter().filter(|entry| entry.is_glob()) {
             match self.resolve_in(
                 module,
                 &entry.segments,
@@ -772,7 +785,9 @@ impl Graph<'_> {
                 false,
             ) {
                 Lookup::TooDeep => too_deep = true,
-                Lookup::Found(hit) if !hit.item && hit.module != module => found.push(hit.module),
+                Lookup::Found(hit) if !hit.kind.is_item() && hit.module != module => {
+                    found.push(hit.module);
+                }
                 _ => {}
             }
         }
@@ -858,7 +873,7 @@ impl Graph<'_> {
             if let Some(entry) = facts
                 .uses
                 .iter()
-                .find(|entry| !entry.glob && entry.name.as_deref() == Some(segment.as_str()))
+                .find(|entry| entry.named() == Some(segment.as_str()))
             {
                 return match self.resolve(
                     at,
@@ -867,7 +882,7 @@ impl Graph<'_> {
                     depth + 1,
                     Some(segment),
                 ) {
-                    Lookup::Found(hit) if hit.item || index + 1 == rest.len() => {
+                    Lookup::Found(hit) if hit.kind.is_item() || index + 1 == rest.len() => {
                         Lookup::Found(Hit {
                             via: first_via(),
                             ..hit
@@ -904,10 +919,12 @@ impl Graph<'_> {
         }
         Lookup::Found(Hit {
             module: at,
-            item: false,
+            kind: if leftover {
+                HitKind::Leftover
+            } else {
+                HitKind::Module
+            },
             via,
-            leftover,
-            macro_guess: false,
         })
     }
 
@@ -930,12 +947,10 @@ impl Graph<'_> {
             scope,
             line,
             via: hit.via.clone().filter(|via| via != to),
-            precision: if hit.macro_guess {
-                Precision::Macro
-            } else if hit.item {
-                Precision::Item
-            } else {
-                Precision::Module
+            precision: match hit.kind {
+                HitKind::MacroGuess => Precision::Macro,
+                HitKind::Item => Precision::Item,
+                HitKind::Module | HitKind::Leftover => Precision::Module,
             },
         });
     }
@@ -959,22 +974,16 @@ impl Graph<'_> {
             };
             let file = self.modules[at].file.clone();
             for entry in &facts.uses {
-                let kind = if entry.public {
+                let kind = if entry.is_public() {
                     EdgeKind::Reexport
                 } else {
                     EdgeKind::Use
                 };
                 let scope = self.scope_of(at, entry.test);
                 let written = entry.segments.join("::");
-                match self.resolve(
-                    at,
-                    &entry.segments,
-                    entry.leading_colon,
-                    0,
-                    entry.name.as_deref(),
-                ) {
+                match self.resolve(at, &entry.segments, entry.leading_colon, 0, entry.named()) {
                     Lookup::Found(hit) => {
-                        if hit.leftover && !entry.glob {
+                        if hit.kind == HitKind::Leftover && !entry.is_glob() {
                             self.diagnostics.push(diagnostic(
                                 DiagnosticCode::UnresolvedItem,
                                 &file,
@@ -989,7 +998,7 @@ impl Graph<'_> {
                         self.add_edge(&file, &hit, kind, scope, entry.line);
                         // A re-exported name the module also uses itself is
                         // a real dependency besides the structural re-export.
-                        if let (true, Some(name)) = (entry.public, &entry.name)
+                        if let (true, Some(name)) = (entry.is_public(), entry.named())
                             && let Some(&(line, test)) = facts.local_refs.get(name)
                         {
                             let scope = self.scope_of(at, test);

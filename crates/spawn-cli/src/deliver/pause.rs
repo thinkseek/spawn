@@ -103,7 +103,7 @@ pub(super) fn pause_orders(work: &Work, facts: &BTreeMap<&str, &Facts>) -> Vec<O
                     .started_at_ms
                     .is_some_and(|started| started < unpaused_at);
             if facts.live
-                || facts.open_command
+                || facts.has_open_command()
                 || facts.execution_id.is_none()
                 || !stopped_by_pause
                 || worker.resumed

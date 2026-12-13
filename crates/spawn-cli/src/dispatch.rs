@@ -202,10 +202,45 @@ impl FailedResume {
     }
 }
 
+/// Whether a Bridge currently vouches for a live execution's engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum BridgeWatch {
+    #[default]
+    Unwatched,
+    Watched,
+}
+
+fn deserialize_bridge_watch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BridgeWatch, D::Error> {
+    Ok(if bool::deserialize(deserializer)? {
+        BridgeWatch::Watched
+    } else {
+        BridgeWatch::Unwatched
+    })
+}
+
+/// Whether a session has an open (pending or leased) command in flight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DispatchCommandState {
+    #[default]
+    Idle,
+    Open,
+}
+
+fn deserialize_dispatch_command_state<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<DispatchCommandState, D::Error> {
+    Ok(if bool::deserialize(deserializer)? {
+        DispatchCommandState::Open
+    } else {
+        DispatchCommandState::Idle
+    })
+}
+
 /// Facts about one session, as `dispatch_facts` returns them: each field a
 /// column of that read, so each flag is its own fact of the log.
 #[derive(Debug, Clone, Deserialize)]
-#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Facts {
     pub(crate) session_id: String,
     pub(crate) agent_id: String,
@@ -215,8 +250,12 @@ pub(crate) struct Facts {
     pub(crate) execution_id: Option<String>,
     /// A Bridge vouches for the live execution's engine now (spawn-postgres
     /// `spawn_watched`, as the fleet board reads it).
-    #[serde(default)]
-    pub(crate) watched: bool,
+    #[serde(
+        default,
+        rename = "watched",
+        deserialize_with = "deserialize_bridge_watch"
+    )]
+    pub(crate) watch: BridgeWatch,
     #[serde(default)]
     pub(crate) end_cause: Option<String>,
     #[serde(default)]
@@ -250,8 +289,12 @@ pub(crate) struct Facts {
     pub(crate) checkpoint: Option<String>,
     #[serde(default)]
     pub(crate) episode: Option<i64>,
-    #[serde(default)]
-    pub(crate) open_command: bool,
+    #[serde(
+        default,
+        rename = "open_command",
+        deserialize_with = "deserialize_dispatch_command_state"
+    )]
+    pub(crate) command_state: DispatchCommandState,
     #[serde(default)]
     pub(crate) dispatched: Vec<Sent>,
     /// The tags of every input the dispatcher delivered into the session,
@@ -319,6 +362,10 @@ fn stopped_at_prompt(observation: &Observation) -> bool {
 }
 
 impl Facts {
+    pub(crate) const fn has_open_command(&self) -> bool {
+        matches!(self.command_state, DispatchCommandState::Open)
+    }
+
     /// Refuses facts no row of `dispatch_facts` has, so nothing read from
     /// them is a guess (each rule is the query's own, `DISPATCH_FACTS`):
     /// - a live session has its execution (`agent_status.live` is
@@ -390,7 +437,7 @@ impl Facts {
 
     /// Live, with no command in flight.
     pub(crate) fn live_and_free(&self) -> bool {
-        self.live && !self.open_command
+        self.live && self.command_state == DispatchCommandState::Idle
     }
 
     /// Whether the worker sits at its prompt, judged on its latest fact,
@@ -437,7 +484,7 @@ impl Facts {
         if !self.live {
             return Some("worker not live");
         }
-        if self.open_command {
+        if self.command_state == DispatchCommandState::Open {
             return Some("command in flight");
         }
         if !self.turn_ended {
@@ -911,7 +958,10 @@ fn idle_drain_wake_ms(
 /// to the ladder's `done-<episode>` told item, which is already a
 /// [`digest::DrainSignal::ToldItem`].
 fn dangling_ephemeral(facts: &Facts, work: &Work) -> bool {
-    if !facts.agent_id.starts_with("agent_worker_") || facts.open_command || facts.stopping() {
+    if !facts.agent_id.starts_with("agent_worker_")
+        || facts.command_state == DispatchCommandState::Open
+        || facts.stopping()
+    {
         return false;
     }
     let tasks: Vec<&crate::deliver::TaskRow> = work
@@ -1395,7 +1445,10 @@ fn cancel_stale_continue_nudges(
     lines: &mut Vec<String>,
 ) -> bool {
     let mut cancelled_any = false;
-    for facts in rows.iter().filter(|f| f.open_command && is_worker(f)) {
+    for facts in rows
+        .iter()
+        .filter(|f| f.command_state == DispatchCommandState::Open && is_worker(f))
+    {
         let cooldown = facts
             .last_liveness_recovery_ms
             .is_some_and(|at| now.saturating_sub(at) < worker::RECOVERY_COOLDOWN_MS);
@@ -2283,8 +2336,9 @@ pub(crate) fn merge_main_before(
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::{
-        Escalation, Facts, FailedResume, Order, SUPERVISOR_SESSION, Sent, Why, decide, decide_with,
-        decide_with_deferred, deferred_follow_up_sessions, idle_drain_wake_ms,
+        BridgeWatch, DispatchCommandState, Escalation, Facts, FailedResume, Order,
+        SUPERVISOR_SESSION, Sent, Why, decide, decide_with, decide_with_deferred,
+        deferred_follow_up_sessions, idle_drain_wake_ms,
     };
     use crate::deliver::Work;
     use spawn_core::command::CommandAction;
@@ -2317,7 +2371,7 @@ mod tests {
             agent_id: "agent_worker_a".to_string(),
             live: true,
             execution_id: Some("exec_5".to_string()),
-            watched: true,
+            watch: BridgeWatch::Watched,
             end_cause: None,
             observation: Some(observation),
             observation_event_id: Some(100),
@@ -2325,7 +2379,7 @@ mod tests {
             evidence_seq: Some(9),
             episode: Some(7),
             stops: Vec::new(),
-            open_command: false,
+            command_state: DispatchCommandState::Idle,
             dispatched: Vec::new(),
             told: std::collections::BTreeSet::new(),
             last_delivery: None,
@@ -2466,7 +2520,7 @@ mod tests {
             agent_id: "agent_supervisor".to_string(),
             live: true,
             execution_id: Some("exec_2".to_string()),
-            watched: true,
+            watch: BridgeWatch::Watched,
             end_cause: None,
             observation: Some(observation),
             observation_event_id: Some(50),
@@ -2474,7 +2528,7 @@ mod tests {
             evidence_seq: Some(9),
             episode: Some(1),
             stops: Vec::new(),
-            open_command: false,
+            command_state: DispatchCommandState::Idle,
             dispatched: Vec::new(),
             told: std::collections::BTreeSet::new(),
             last_delivery: None,
@@ -2848,7 +2902,7 @@ mod tests {
         }];
         let mut busy = idle_supervisor();
         busy.told.insert("host disk-drain-6".to_string());
-        busy.open_command = true;
+        busy.command_state = DispatchCommandState::Open;
         let plan = decide_with(
             std::slice::from_ref(&busy),
             &Work::default(),
@@ -4034,7 +4088,7 @@ mod tests {
         let mut blocked = judged(SemanticState::Blocked, 0.8);
         blocked.attention = true;
         let mut busy = idle_supervisor();
-        busy.open_command = true;
+        busy.command_state = DispatchCommandState::Open;
         let plan = decide(&[worker(blocked.clone()), busy], true, NOW, "spawn");
         assert!(plan.orders.is_empty());
         assert_eq!(plan.pending.len(), 1, "it waits, coalescing");

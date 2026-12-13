@@ -2335,11 +2335,26 @@ fn repo_relative_if_inside(
     match_exclusion(boundary, &norm).is_none().then_some(norm)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    DryRun,
+    Apply { force: bool },
+}
+
+impl WriteMode {
+    const fn is_apply(self) -> bool {
+        matches!(self, Self::Apply { .. })
+    }
+
+    const fn is_force(self) -> bool {
+        matches!(self, Self::Apply { force: true })
+    }
+}
+
 struct GenerateOpts {
     root: PathBuf,
     registry: PathBuf,
-    apply: bool,
-    force: bool,
+    mode: WriteMode,
     json: bool,
 }
 
@@ -2353,11 +2368,17 @@ fn parse_generate_opts(args: &[String]) -> Result<GenerateOpts, String> {
     let registry = flags
         .get("registry")
         .map_or_else(|| default_registry_path(&root), PathBuf::from);
+    let mode = if flags.switch("apply") {
+        WriteMode::Apply {
+            force: flags.switch("force"),
+        }
+    } else {
+        WriteMode::DryRun
+    };
     Ok(GenerateOpts {
         root,
         registry,
-        apply: flags.switch("apply"),
-        force: flags.switch("force"),
+        mode,
         json: flags.switch("json"),
     })
 }
@@ -2742,26 +2763,27 @@ fn build_generated_registry(
 
 fn cmd_generate(args: &[String]) -> Result<i32, String> {
     let opts = parse_generate_opts(args)?;
-    if opts.apply && opts.registry.exists() && !opts.force {
+    let apply = opts.mode.is_apply();
+    if apply && opts.registry.exists() && !opts.mode.is_force() {
         return Err(format!(
             "registry {} already exists; re-run with --force to overwrite",
             opts.registry.display()
         ));
     }
-    let (registry, graph) = build_generated_registry(&opts.root, &opts.registry, opts.apply)?;
+    let (registry, graph) = build_generated_registry(&opts.root, &opts.registry, apply)?;
     let truth = feature_deps::truth(&graph, &registry, &TruthPolicy::default(), &utc_today());
     let purity = feature_deps::check_purity(&registry, Some(&graph));
     let total_files: usize = registry.features.iter().map(|f| f.files.len()).sum();
 
-    if opts.apply {
+    if apply {
         save_registry_atomic(&opts.registry, &registry)?;
     }
 
-    if opts.json || !opts.apply {
+    if opts.json || !apply {
         let payload = json!({
             "schema_version": 1,
-            "applied": opts.apply,
-            "dry_run": !opts.apply,
+            "applied": apply,
+            "dry_run": !apply,
             "root": opts.root.display().to_string(),
             "registry_path": opts.registry.display().to_string(),
             "feature_count": registry.features.len(),

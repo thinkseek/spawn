@@ -24,8 +24,8 @@ impl Bridge {
             || active.checkpoint.is_some()
             || active.follow.stale.is_some()
             || active.follow.end_failures > 0
-            || active.follow.watch.poll
-            || active.follow.watch.dirty
+            || active.follow.watch.is_polling()
+            || active.follow.watch.is_dirty()
             || self.due_to_read(active)
             || self.in_flight(session)
             || !matches!(self.screen_wanted(session, active), Wanted::Nothing)
@@ -104,10 +104,10 @@ impl Bridge {
         let follow = &active.follow;
         // No watch: read on every pass, as before watches. A command in
         // flight reads it too: its next move waits on what the pane says.
-        if self.config.watch.is_none() || follow.watch.poll || self.in_flight(session) {
+        if self.config.watch.is_none() || follow.watch.is_polling() || self.in_flight(session) {
             return Wanted::Now;
         }
-        if follow.again {
+        if follow.capture_retry == super::follow::CaptureRetry::NextPass {
             return Wanted::Now;
         }
         let now = self.clock.now().0;
@@ -228,7 +228,9 @@ impl Bridge {
         let Ok(captured) = self.capture_screen(active) else {
             // A pane that cannot be read says nothing: the reading is due
             // again on the next pass, never read as a state (§14).
-            active.follow.again = self.config.watch.is_some() && !active.follow.watch.poll;
+            active.follow.capture_retry = super::follow::CaptureRetry::from_retry(
+                self.config.watch.is_some() && !active.follow.watch.is_polling(),
+            );
             return Ok(());
         };
         let now = self.clock.now().0;
@@ -270,11 +272,11 @@ impl Bridge {
                 Merged::Own => {}
                 // The engine may have exited: its exit status is read on
                 // the next pass, and the screen goes by its own readings.
-                Merged::Gone => active.follow.watch.dirty = true,
+                Merged::Gone => active.follow.watch.mark_dirty(),
                 // Another agent in the engine's pane: nothing is known.
                 Merged::Foreign => {
                     active.follow.seen = None;
-                    active.follow.again = true;
+                    active.follow.capture_retry = super::follow::CaptureRetry::NextPass;
                     return Ok(());
                 }
             }
@@ -298,7 +300,7 @@ impl Bridge {
         // Unknown is never a fact, and one reading is not one either: what
         // the log cannot say now is read again next pass.
         let record = due && confirmed && reading.state != ScreenState::Unknown;
-        active.follow.again = due && !record;
+        active.follow.capture_retry = super::follow::CaptureRetry::from_retry(due && !record);
         if !record {
             return Ok(());
         }

@@ -296,7 +296,7 @@ impl Monitor {
             }
         }
         self.flush(store, now, &events, lines);
-        self.started = true;
+        self.boot = super::state::MonitorBoot::Started;
         self.next_reading_ms = now;
         self.plan(now);
         Ok(())
@@ -404,13 +404,25 @@ impl Monitor {
                     // MIRROR emits `gated` as `m.gate is not null`; the
                     // live `mission.configured` fold maintains the same
                     // field for records folded after start.
-                    has_gate: mission["gated"].as_bool().unwrap_or(false),
+                    gate: if mission["gated"].as_bool().unwrap_or(false) {
+                        super::state::MissionGate::Gated
+                    } else {
+                        super::state::MissionGate::ReviewOnly
+                    },
                     closed_event: mission["closed_event"].as_i64(),
-                    backlog: mission["backlog"].as_bool().unwrap_or(false),
+                    work_source: if mission["backlog"].as_bool().unwrap_or(false) {
+                        super::state::MissionWorkSource::Backlog
+                    } else {
+                        super::state::MissionWorkSource::Owner
+                    },
                     idle: mission["idle"]["at_ms"]
                         .as_i64()
                         .zip(mission["idle"]["event_id"].as_i64()),
-                    paused: mission["paused"].as_bool().unwrap_or(false),
+                    pause: if mission["paused"].as_bool().unwrap_or(false) {
+                        super::state::MissionPause::Paused
+                    } else {
+                        super::state::MissionPause::Running
+                    },
                 },
             );
         }

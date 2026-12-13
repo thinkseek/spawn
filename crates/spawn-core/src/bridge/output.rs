@@ -270,8 +270,8 @@ impl Bridge {
         prefetch: FollowPrefetch<'_>,
         report: &mut TickReport,
     ) -> Result<(), StoreError> {
-        let watched = self.config.watch.is_some() && !active.follow.watch.poll;
-        if watched && !active.follow.watch.dirty && !self.due_to_read(active) {
+        let watched = self.config.watch.is_some() && !active.follow.watch.is_polling();
+        if watched && !active.follow.watch.is_dirty() && !self.due_to_read(active) {
             return Ok(());
         }
         let Some(native) = native else {
@@ -305,7 +305,7 @@ impl Bridge {
                 // The file's appearance is a change the watch reports: with
                 // one set, it is not asked again every pass, only once at
                 // the grace that reports a transcript that never came.
-                active.follow.watch.dirty = false;
+                active.follow.watch.clear_dirty();
                 active.follow.due_at =
                     (!active.follow.warned).then(|| since.saturating_add(60_001));
                 return Ok(());
@@ -346,7 +346,7 @@ impl Bridge {
                 // snapshots `watch.dirty` before this call and ORs it into
                 // `looked_at`, so an exit-file change is still checked and
                 // ended on this same pass.
-                active.follow.watch.dirty = false;
+                active.follow.watch.clear_dirty();
                 return Ok(());
             }
             // A full read without a newline is one line longer than the
@@ -355,7 +355,7 @@ impl Bridge {
             // still being written: it is read next pass, with the mark kept.
             if bytes.len() >= limit {
                 active.follow.advance(&bytes);
-                active.follow.watch.dirty = false;
+                active.follow.watch.clear_dirty();
                 report.warnings.push(format!(
                     "{session}: skipped a line over {READ_LIMIT} bytes in {path}"
                 ));
@@ -378,7 +378,7 @@ impl Bridge {
             report,
         )? {
             active.follow.advance(&bytes[..=end]);
-            active.follow.watch.dirty = false;
+            active.follow.watch.clear_dirty();
         }
         Ok(())
     }
@@ -450,7 +450,7 @@ impl Bridge {
         // execution ([`Self::mark_changed_files`]) calls again, so a watch
         // the kernel dropped (its directory went) is carried again or falls
         // back.
-        if !active.follow.watch.dirty {
+        if !active.follow.watch.is_dirty() {
             return;
         }
         let key = watch_key(&active.execution_id);
@@ -465,10 +465,7 @@ impl Bridge {
         }
         for path in paths {
             if let Err(error) = watch.watch(&key, &path) {
-                active.follow.watch.poll = true;
-                active.follow.watch.dirty = true;
-                if !active.follow.watch.said {
-                    active.follow.watch.said = true;
+                if active.follow.watch.fallback_to_poll() {
                     report.warnings.push(format!(
                         "{session}: no watch on {path} ({error}); its files are read on every pass"
                     ));

@@ -1345,7 +1345,7 @@ fn a_started_step_reads_a_missions_idle_time_from_the_store() {
             monitor.missions[&1].idle.map(|(_, event)| event),
             Some(ended)
         );
-        assert!(monitor.missions[&1].backlog && !monitor.missions[&2].backlog);
+        assert!(monitor.missions[&1].is_backlog() && !monitor.missions[&2].is_backlog());
         assert_eq!(alert(client, &key).0, "open");
         let idle: i64 = client
             .query_one(
