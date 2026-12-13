@@ -46,41 +46,17 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "097: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
-# The candidate's tree: the gate runs a scenario from inside it, and its
-# web/src is what the page would run (the controller holds main's copy).
-tree=$(pwd)
+BB_SCENARIO_ID=097
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
+bb_scenario_bootstrap 097 bb_097_growth --no-runtime-dir psql git jq od bash sed grep awk curl node df head
+
+tree=$(pwd)
 [ -f "$tree/web/src/home.ts" ] || harness "no web/src/home.ts under $tree (run from the candidate's tree)"
-for tool in psql git jq od bash sed grep awk curl node df head; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
 
 WORK=$(mktemp -d) || harness "mktemp failed"
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_097_growth_$run"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "097"
-# The tmux server's socket lives in WORK, so the cleanup removes nothing
-# outside it (cc-rules (a), 2026-11-12).
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 loop_pid=""
 serve_pid=""
@@ -97,27 +73,22 @@ cleanup() {
     chmod -R u+rwX "$WORK" 2>/dev/null || true
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        if [ -s "$WORK/loop.log" ]; then
-            echo "097: the loop's last lines:" >&2
-            tail -n 10 "$WORK/loop.log" >&2
-        fi
-        if [ -n "$database_made" ]; then
-            echo "097: the host.storage records (recorded, record):" >&2
-            psql -d "$SPAWN_DB_NAME" -tA -c "select recorded_at_ms, kind -> 'detail' -> 'record' from spawn_events
-                where kind -> 'detail' -> 'record' ->> 'type' = 'host.storage' order by id" >&2 2>/dev/null || true
-        fi
-        if [ -s "$WORK/api.json" ]; then
-            echo "097: the answer's storage:" >&2
-            jq -c '.health.storage' "$WORK/api.json" >&2 2>/dev/null || true
-        fi
+scenario_diagnostics() {
+    if [ -s "$WORK/loop.log" ]; then
+        echo "097: the loop's last lines:" >&2
+        tail -n 10 "$WORK/loop.log" >&2
     fi
-    bb_scenario_finish "$rc" "097"
+    if [ -n "$database_made" ]; then
+        echo "097: the host.storage records (recorded, record):" >&2
+        psql -d "$SPAWN_DB_NAME" -tA -c "select recorded_at_ms, kind -> 'detail' -> 'record' from spawn_events
+            where kind -> 'detail' -> 'record' ->> 'type' = 'host.storage' order by id" >&2 2>/dev/null || true
+    fi
+    if [ -s "$WORK/api.json" ]; then
+        echo "097: the answer's storage:" >&2
+        jq -c '.health.storage' "$WORK/api.json" >&2 2>/dev/null || true
+    fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
@@ -125,17 +96,8 @@ bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# A failed check is reported and the run goes on; the run fails at its end
-# if any did. Unless the database is gone: then nothing read can be trusted.
 : >"$WORK/failures"
-check_failed() {
-    bb_scenario_check_failed "$@"
-}
-expect_eq() { # <got> <want> <what>
-    [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"
-}
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 repo=$WORK/repo.git
@@ -146,8 +108,6 @@ git -C "$WORK/seed" add -A
 git -C "$WORK/seed" commit -qm base
 git -C "$WORK/seed" push -q "$repo" main:main
 
-# A quiet engine: the loop may deliver the tasks below to a worker; this
-# one shows a prompt, takes what is typed and does nothing with it.
 bb_engine >"$WORK/claude" <<'ENGINE'
 #!/usr/bin/env bash
 printf 'Welcome to Claude Code\n\n❯ '
@@ -193,20 +153,7 @@ printf '<!doctype html><title>spawn</title>\n' >"$WORK/web/index.html"
 
 bb_scenario_init_db
 
-# --- helpers ----------------------------------------------------------------
 
-now() { date +%s; }
-q() { scalar "$1"; }
-note() { echo "097: $*" >&2; }
-wait_until() { # <seconds> <command...>
-    limit=$1
-    shift
-    deadline=$(($(now) + limit))
-    until "$@"; do
-        [ "$(now)" -lt "$deadline" ] || return 1
-        sleep 0.5
-    done
-}
 # The log is emptied here, by this shell, before the launch: with `>log &`
 # the truncation ran in the child, after the fork, so at (3)'s restart this
 # shell could read the stopped serve's port line first and send the request
@@ -233,15 +180,11 @@ near() { # <got> <want> <slack>: |got - want| <= slack
 
 # --- the disk: archive, Claude Code's projects, workspaces ------------------------------
 
-# A scratch HOME: nothing here reads or writes the real one.
 real_home=$HOME
 HOME=$WORK/home
 export HOME
 mkdir -p "$HOME"
 [ "$HOME" != "$real_home" ] && [ "${HOME#"$WORK"/}" != "$HOME" ] || harness "HOME is not a scratch directory under WORK: $HOME"
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
 bb_scenario_runtime_bus
 MIB=1048576
 root=$SPAWN_WORKSPACE_ROOT

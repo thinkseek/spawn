@@ -142,10 +142,9 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "029: harness: $*" >&2
-    exit 2
-}
+BB_SCENARIO_ID=029
+controller=$(cd "$(dirname "$0")/../.." && pwd)
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 # Not judgeable on this host: the gate's cannot_judge exit (6), never a
 # harness failure (2), and never an assertion (1: that is a regression on
 # every candidate).
@@ -159,14 +158,8 @@ cannot_judge() {
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
 MEASURE=${BB_029_MEASURE-}
 
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
-. "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed awk sha256sum python3 systemctl; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_require_assertions
+bb_scenario_require_tools psql git jq od bash sed awk sha256sum python3 systemctl
 
 # --- the host: a user manager, cgroup v2, memory delegated ---------------------
 
@@ -181,24 +174,11 @@ manager_cg=$(systemctl --user show -p ControlGroup --value 2>/dev/null || true)
 grep -qw memory "/sys/fs/cgroup$manager_cg/cgroup.subtree_control" 2>/dev/null ||
     cannot_judge "the user manager does not delegate the memory controller ($(cat "/sys/fs/cgroup$manager_cg/cgroup.subtree_control" 2>/dev/null))"
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
-HOME=$WORK/home
-mkdir -p "$HOME"
-[ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home";; esac
-export HOME
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
+bb_scenario_new_work
+bb_scenario_home
 bb_scenario_runtime_bus
-# Not $$ alone: the gate's PID namespace makes it the same small number.
 # Digits and `_` only: a `-` in a slice's name nests it in another slice.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_029_envelope_$run"
+bb_scenario_db_name "bb_029_envelope"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "029"
 SPAWN_PSQL=psql
@@ -207,16 +187,12 @@ slice="$stem.slice"
 slice_dir="/sys/fs/cgroup$manager_cg/$slice"
 export WORK SPAWN_DB_NAME SPAWN_PSQL
 
-# Configure this scenario's private PostgreSQL server.
 bb_scenario_pg_url
 
 database_made=""
 loop_pid=""
 cleanup() {
-    if [ -n "$loop_pid" ]; then
-        kill "$loop_pid" 2>/dev/null || true
-        wait "$loop_pid" 2>/dev/null || true
-    fi
+    bb_scenario_kill_pid "$loop_pid"
     herdr_cleanup
     # This run's units only: its slice (and every scope left in it), failed
     # scopes of its stem, and the slice's runtime drop-ins.
@@ -226,55 +202,42 @@ cleanup() {
     if [ -n "${real_runtime-}" ] && [ -d "$real_runtime/systemd/user.control/$slice.d" ]; then
         rm -rf "$real_runtime/systemd/user.control/$slice.d"
     fi
-    # The database and the logins init-db made for it.
     bb_scenario_database_drop
-    chmod -R u+rwX "$WORK" 2>/dev/null || true
-    rm -rf "$WORK"
+    bb_scenario_remove_work_writable
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        if [ -s "$WORK/loop.log" ]; then
-            echo "029: the loop's last lines:" >&2
-            tail -n 12 "$WORK/loop.log" >&2
-        fi
-        if [ -s "$WORK/engines.log" ]; then
-            echo "029: the engines (ms|name|execution|start|pid|cgroup|memory.max|memory.swap.max|child cgroup|work.txt|memory.high):" >&2
-            cat "$WORK/engines.log" >&2
-        fi
-        if [ -s "$WORK/gate.log" ]; then
-            echo "029: the gate runs (ms|cgroup|memory.max|memory.swap.max|memory.high|run):" >&2
-            cat "$WORK/gate.log" >&2
-        fi
-        if [ -n "$database_made" ]; then
-            echo "029: the executions and the envelope records:" >&2
-            psql -d "$SPAWN_DB_NAME" -tA -c "select session_id, execution_id, coalesce(cause, 'live'), coalesce(exit_code::text, '-')
-                from agent_executions order by started_at_ms" >&2 2>/dev/null || true
-            psql -d "$SPAWN_DB_NAME" -tA -c "select left((e.kind -> 'detail' -> 'record')::text, 300)
-                from spawn_events e
-                where e.session_id = 'session_control'
-                  and e.kind -> 'detail' -> 'record' ->> 'type' similar to '(execution|admission|host|task\.gated)%'
-                order by e.session_seq" >&2 2>/dev/null || true
-        fi
+scenario_diagnostics() {
+    if [ -s "$WORK/loop.log" ]; then
+        echo "029: the loop's last lines:" >&2
+        tail -n 12 "$WORK/loop.log" >&2
     fi
-    bb_scenario_finish "$rc" "029"
+    if [ -s "$WORK/engines.log" ]; then
+        echo "029: the engines (ms|name|execution|start|pid|cgroup|memory.max|memory.swap.max|child cgroup|work.txt|memory.high):" >&2
+        cat "$WORK/engines.log" >&2
+    fi
+    if [ -s "$WORK/gate.log" ]; then
+        echo "029: the gate runs (ms|cgroup|memory.max|memory.swap.max|memory.high|run):" >&2
+        cat "$WORK/gate.log" >&2
+    fi
+    if [ -n "$database_made" ]; then
+        echo "029: the executions and the envelope records:" >&2
+        psql -d "$SPAWN_DB_NAME" -tA -c "select session_id, execution_id, coalesce(cause, 'live'), coalesce(exit_code::text, '-')
+            from agent_executions order by started_at_ms" >&2 2>/dev/null || true
+        psql -d "$SPAWN_DB_NAME" -tA -c "select left((e.kind -> 'detail' -> 'record')::text, 300)
+            from spawn_events e
+            where e.session_id = 'session_control'
+              and e.kind -> 'detail' -> 'record' ->> 'type' similar to '(execution|admission|host|task\.gated)%'
+            order by e.session_seq" >&2 2>/dev/null || true
+    fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
-# scenario read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
+bb_scenario_install_db_fail
 # A check that BB_029_MEASURE=1 only reports.
 failed_any=""
 measured_fail() {
@@ -299,7 +262,6 @@ SLICE_MAX=$((144 * MIB))
 SLICE_WEIGHT=50
 THRESHOLD=$((SLICE_MAX - EXEC_MAX))
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 
@@ -567,11 +529,8 @@ while :; do
     sleep 1
 done
 
-# --- helpers ----------------------------------------------------------------
 
-now() { date +%s; }
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
-q() { scalar "$1"; }
 mib() { awk -v b="$1" 'BEGIN { if (b ~ /^[0-9]+$/) printf "%.1f MiB", b / 1048576; else print b }'; }
 
 # The latest engines.log line of a resident: ms|name|execution|start|pid|

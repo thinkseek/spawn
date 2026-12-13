@@ -83,49 +83,14 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "035: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=035
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed grep awk date sha256sum sort find uname; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap 035 bb_035_bind --no-runtime-dir psql git jq od bash sed grep awk date sha256sum sort find uname
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
-HOME=$WORK/home
-mkdir -p "$HOME"
-[ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home";; esac
-export HOME
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_035_bind_$run"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "035"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
 TEST_URL=$SPAWN_TEST_DATABASE_URL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 loop_pid=""
 integrator_pid=""
@@ -134,55 +99,38 @@ cleanup() {
         kill "$integrator_pid" 2>/dev/null || true
         wait "$integrator_pid" 2>/dev/null || true
     fi
-    if [ -n "$loop_pid" ]; then
-        kill "$loop_pid" 2>/dev/null || true
-        wait "$loop_pid" 2>/dev/null || true
-    fi
+    bb_scenario_kill_pid "$loop_pid"
     herdr_cleanup
-    # The database and the logins init-db made for it.
     bb_scenario_database_drop
-    chmod -R u+rwX "$WORK" 2>/dev/null || true
-    rm -rf "$WORK"
+    bb_scenario_remove_work_writable
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        if [ -s "$WORK/loop.log" ]; then
-            echo "035: the loop's last lines:" >&2
-            tail -n 12 "$WORK/loop.log" >&2
-        fi
-        if [ -s "$WORK/integrate.log" ]; then
-            echo "035: the integrator's last lines:" >&2
-            grep -v '^\s*$' "$WORK/integrate.log" | grep -v '^| ' | tail -n 12 >&2
-        fi
-        if [ -s "$WORK/judged.log" ]; then
-            echo "035: the gate runs (time_ms name base candidate scenarios scenario):" >&2
-            cat "$WORK/judged.log" >&2
-        fi
+scenario_diagnostics() {
+    if [ -s "$WORK/loop.log" ]; then
+        echo "035: the loop's last lines:" >&2
+        tail -n 12 "$WORK/loop.log" >&2
     fi
-    bb_scenario_finish "$rc" "035"
+    if [ -s "$WORK/integrate.log" ]; then
+        echo "035: the integrator's last lines:" >&2
+        grep -v '^\s*$' "$WORK/integrate.log" | grep -v '^| ' | tail -n 12 >&2
+    fi
+    if [ -s "$WORK/judged.log" ]; then
+        echo "035: the gate runs (time_ms name base candidate scenarios scenario):" >&2
+        cat "$WORK/judged.log" >&2
+    fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
-# scenario read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
+bb_scenario_install_db_fail
 expect_eq() { # <got> <want> <what>
     [ "$1" = "$2" ] || fail "$3: expected [$2], got [$1]"
 }
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 
@@ -406,10 +354,7 @@ while :; do
     sleep 1
 done
 
-# --- helpers ----------------------------------------------------------------
 
-now() { date +%s; }
-q() { scalar "$1"; }
 task_state() { q "select state from mission_tasks where id = $1"; }
 rejections() { q "select gate_rejections from mission_missions where id = $mission"; }
 halted() { q "select coalesce(halted, '') from mission_missions where id = $mission"; }

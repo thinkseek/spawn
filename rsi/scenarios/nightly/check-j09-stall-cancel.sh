@@ -66,54 +66,21 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "j09: harness: $*" >&2
-    exit 2
-}
+BB_SCENARIO_ID=j09
+controller=$(cd "$(dirname "$0")/../.." && pwd)
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
+bb_scenario_bootstrap j09 bb_j09_stall --no-runtime-dir psql git jq od bash sed grep stty sha256sum
 
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
 MEASURE=${BB_026_MEASURE-}
 
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
-. "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed grep stty sha256sum; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
-
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-bb_scenario_home
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "j09"
-SPAWN_DB_NAME="bb_j09_stall_$run"
 DB026="bb_j09_overrun_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
 # journey read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
-
+bb_scenario_install_db_fail
 database_made=""
 loop_pid=""
 s012_pid=""
@@ -124,21 +91,15 @@ cleanup() {
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     done
-    if [ -n "$loop_pid" ]; then
-        kill "$loop_pid" 2>/dev/null || true
-        wait "$loop_pid" 2>/dev/null || true
-    fi
+    bb_scenario_kill_pid "$loop_pid"
     herdr_cleanup
-    # The database and the logins init-db made for it.
     bb_scenario_database_drop
     sh "$controller/scripts/blackbox/scenario-db.sh" drop "$DB026" >/dev/null 2>&1 || true
     chmod -R u+rwX "$WORK" 2>/dev/null || true
     rm -rf "$WORK"
 }
 finish() {
-    rc=$?
-    trap - EXIT
-    set +e
+    bb_finish_begin
     if [ "$rc" -ne 0 ]; then
         if [ -s "$WORK/loop.log" ]; then
             echo "j09: the loop's last lines:" >&2
@@ -964,14 +925,10 @@ mkdir -p "$SPAWN_WORKSPACE_ROOT" "$WORK/p012/integrator"
 : >"$WORK/p012/engine.log"
 : >"$WORK/p012/started.list"
 
-# The test server is shared: another run's init-db can collide on cluster-wide
-# objects ("tuple concurrently updated"). init-db is idempotent.
 bb_scenario_init_db
 
 # --- 013's helpers ----------------------------------------------------------------
 
-now() { date +%s; }
-q() { scalar "$1"; }
 
 # wait_for <seconds> <command...>: true once the command is, false past the
 # limit.

@@ -61,119 +61,64 @@ set -eu
 
 
 asserted=""
-harness() {
-    echo "050: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=050
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed grep awk curl node; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap 050 bb_050_clears --no-runtime-dir psql git jq od bash sed grep awk curl node
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
-HOME=$WORK/home
-mkdir -p "$HOME"
-[ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home";; esac
-export HOME
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_050_clears_$run"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "050"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 loop_pid=""
 serve_pid=""
-stop_loop() {
-    bb_scenario_stop_loop
-}
 cleanup() {
     stop_loop
-    if [ -n "$serve_pid" ]; then
-        kill "$serve_pid" 2>/dev/null || true
-        wait "$serve_pid" 2>/dev/null || true
-    fi
+    bb_scenario_kill_pid "$serve_pid"
     herdr_cleanup
-    # The database and the logins init-db made for it.
     bb_scenario_database_drop
-    chmod -R u+rwX "$WORK" 2>/dev/null || true
-    rm -rf "$WORK"
+    bb_scenario_remove_work_writable
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        if [ -s "$WORK/loop.log" ]; then
-            echo "050: the loop's last lines:" >&2
-            tail -n 15 "$WORK/loop.log" >&2
-        fi
-        if [ -s "$WORK/serve.log" ]; then
-            echo "050: serve's last lines:" >&2
-            tail -n 5 "$WORK/serve.log" >&2
-        fi
-        if [ -s "$WORK/turns.log" ]; then
-            echo "050: the engines' turns (time, agent, execution, plan):" >&2
-            cat "$WORK/turns.log" >&2
-        fi
-        if [ -s "$WORK/cost-7d.json" ]; then
-            echo "050: the last 7 d answer (first 1500 bytes):" >&2
-            head -c 1500 "$WORK/cost-7d.json" >&2
-            echo >&2
-        fi
-        if [ -n "$database_made" ]; then
-            echo "050: the tasks (id, mission, state, agent):" >&2
-            psql -d "$SPAWN_DB_NAME" -tA -c "select id, mission_id, state, agent_id
-                from mission_tasks order by id" >&2 2>/dev/null || true
-            echo "050: the alerts (key, kind, subject, state, text):" >&2
-            psql -d "$SPAWN_DB_NAME" -tA -c "select key, kind, subject, state, left(coalesce(text, ''), 120)
-                from spawn_alerts where not notice order by fired_at_ms" >&2 2>/dev/null || true
-        fi
+scenario_diagnostics() {
+    if [ -s "$WORK/loop.log" ]; then
+        echo "050: the loop's last lines:" >&2
+        tail -n 15 "$WORK/loop.log" >&2
     fi
-    bb_scenario_finish "$rc" "050"
+    if [ -s "$WORK/serve.log" ]; then
+        echo "050: serve's last lines:" >&2
+        tail -n 5 "$WORK/serve.log" >&2
+    fi
+    if [ -s "$WORK/turns.log" ]; then
+        echo "050: the engines' turns (time, agent, execution, plan):" >&2
+        cat "$WORK/turns.log" >&2
+    fi
+    if [ -s "$WORK/cost-7d.json" ]; then
+        echo "050: the last 7 d answer (first 1500 bytes):" >&2
+        head -c 1500 "$WORK/cost-7d.json" >&2
+        echo >&2
+    fi
+    if [ -n "$database_made" ]; then
+        echo "050: the tasks (id, mission, state, agent):" >&2
+        psql -d "$SPAWN_DB_NAME" -tA -c "select id, mission_id, state, agent_id
+            from mission_tasks order by id" >&2 2>/dev/null || true
+        echo "050: the alerts (key, kind, subject, state, text):" >&2
+        psql -d "$SPAWN_DB_NAME" -tA -c "select key, kind, subject, state, left(coalesce(text, ''), 120)
+            from spawn_alerts where not notice order by fired_at_ms" >&2 2>/dev/null || true
+    fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
-# scenario read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
+bb_scenario_install_db_fail
 
 tree=$(pwd)
 [ -f "$tree/web/package.json" ] && [ -d "$tree/web/src" ] ||
     harness "run from the tree under test: no web/src under $tree"
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 
@@ -309,35 +254,17 @@ mkdir -p "$SPAWN_WORKSPACE_ROOT" "$WORK/ctl"
 : >"$SPAWN_MISSION_FILE"
 : >"$WORK/turns.log"
 
-# The test server is shared: another run's init-db can collide on cluster-wide
-# objects ("tuple concurrently updated"). init-db is idempotent.
 bb_scenario_init_db
 
-# --- helpers ----------------------------------------------------------------
 
-now() { date +%s; }
-q() { scalar "$1"; }
 day=$(date -u +%F)
 same_day() {
     [ "$(date -u +%F)" = "$day" ] || harness "the UTC day changed during the run ($day to $(date -u +%F)); run it again"
 }
 
-start_loop() {
-    "$SPAWN_BIN" loop --repo "$repo" --root "$SPAWN_WORKSPACE_ROOT" >>"$WORK/loop.log" 2>&1 &
-    loop_pid=$!
-}
 
 # wait_until <seconds> <command...>: true once the command is, false past
 # the limit.
-wait_until() {
-    limit=$1
-    shift
-    deadline=$(($(now) + limit))
-    until "$@"; do
-        [ "$(now)" -lt "$deadline" ] || return 1
-        sleep 0.5
-    done
-}
 
 reported() { [ "$(q "select state from mission_tasks where id = $1")" = reported ]; }
 
@@ -383,7 +310,6 @@ costs() { near "$(task_usd "$1")" "$2"; }
 alerts_for() { q "select count(*) from spawn_alerts where kind = 'cost_budget' and subject = 'mission #$1'"; }
 
 
-note() { echo "050: $*" >&2; }
 
 # --- the records --------------------------------------------------------------------
 

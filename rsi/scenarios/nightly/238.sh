@@ -66,9 +66,7 @@ check_failed() {
 tree=$PWD
 unit_file=$tree/deploy/systemd/spawn-backup.service
 [ -f "$unit_file" ] || harness "no $unit_file (run from the tree under test)"
-for tool in systemctl systemd-run awk sed grep od tr date sleep cat; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_require_tools systemctl systemd-run awk sed grep od tr date sleep cat
 [ -n "$(systemctl --user show -p Version --value 2>/dev/null || true)" ] ||
     cannot_judge "no systemd user manager is reachable"
 

@@ -29,42 +29,16 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "181: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=181
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql jq od sed grep curl head; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap 181 bb_181_sustainability --no-runtime-dir psql jq od sed grep curl head
 
 WORK=$(mktemp -d) || harness "mktemp failed"
 [ -d "$WORK" ] || harness "mktemp gave no directory"
 trap 'rm -rf "$WORK"' EXIT
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_181_sustainability_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 serve_pid=""
-stop_serve() {
-    [ -n "$serve_pid" ] || return 0
-    kill "$serve_pid" 2>/dev/null || true
-    wait "$serve_pid" 2>/dev/null || true
-    serve_pid=""
-}
 cleanup() {
     stop_serve
     if [ -n "$database_made" ]; then
@@ -72,16 +46,13 @@ cleanup() {
     fi
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ] && [ -s "$WORK/api.json" ]; then
-        echo "181: the last answer's sustainability line:" >&2
-        jq -c '.lines[] | select(.line == "sustainability")' "$WORK/api.json" >&2 2>/dev/null || true
-    fi
-    bb_scenario_finish "$rc" "181"
+scenario_diagnostics() {
+if [ -s "$WORK/api.json" ]; then
+    echo "181: the last answer's sustainability line:" >&2
+    jq -c '.lines[] | select(.line == "sustainability")' "$WORK/api.json" >&2 2>/dev/null || true
+fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
@@ -90,12 +61,6 @@ bb_scenario_database_create
 . "$controller/scripts/blackbox/assertions.sh"
 
 : >"$WORK/failures"
-check_failed() {
-    bb_scenario_check_failed "$@"
-}
-expect_eq() { # <got> <want> <what>
-    [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"
-}
 
 for name in SPAWN_SERVE_DATABASE_URL SPAWN_SESSION_BACKUP_STATUS SPAWN_FLEET_TEST_DATABASE_URL \
     SPAWN_API_TOKEN http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; do
@@ -124,8 +89,6 @@ while :; do
     sleep 1
 done
 
-q() { scalar "$1"; }
-note() { echo "181: $*" >&2; }
 KIB=1024
 MIB=1048576
 now_ms=$(q "select (floor(extract(epoch from clock_timestamp()) * 1000))::bigint")

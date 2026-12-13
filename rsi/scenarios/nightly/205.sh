@@ -105,49 +105,15 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "205: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
+BB_SCENARIO_ID=205
+controller=$(cd "$(dirname "$0")/../.." && pwd)
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
+bb_scenario_bootstrap 205 bb_205_branch --no-runtime-dir psql git jq od bash sed awk python3 base64 cmp
 
 tree=$(pwd)
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
-. "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed awk python3 base64 cmp; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
-HOME=$WORK/home
-mkdir -p "$HOME"
-[ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home";; esac
-export HOME
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_205_branch_$run"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "205"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 wrapper_pid=""
 serve_pid=""
@@ -174,12 +140,6 @@ _stop_runner() {
     wrapper_pid=""
 }
 stop_loop() { _stop_runner; }
-stop_serve() {
-    [ -n "$serve_pid" ] || return 0
-    kill "$serve_pid" 2>/dev/null || true
-    wait "$serve_pid" 2>/dev/null || true
-    serve_pid=""
-}
 cleanup() {
     # The private tmux server first: it daemonizes out of the script's
     # session, so nothing after a failure below may stand between it and
@@ -187,46 +147,32 @@ cleanup() {
     herdr_cleanup
     stop_serve
     _stop_runner
-    # The database and the logins init-db made for it.
     bb_scenario_database_drop
-    chmod -R u+rwX "$WORK" 2>/dev/null || true
-    rm -rf "$WORK"
+    bb_scenario_remove_work_writable
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        for log in loop serve; do
-            if [ -s "$WORK/$log.log" ]; then
-                echo "205: the $log's last lines:" >&2
-                grep -v '^\s*$' "$WORK/$log.log" | tail -n 8 >&2
-            fi
-        done
-        if [ -s "$WORK/engine.log" ]; then
-            echo "205: the engines' last lines (ms agent what):" >&2
-            tail -n 8 "$WORK/engine.log" >&2
+scenario_diagnostics() {
+    for log in loop serve; do
+        if [ -s "$WORK/$log.log" ]; then
+            echo "205: the $log's last lines:" >&2
+            grep -v '^\s*$' "$WORK/$log.log" | tail -n 8 >&2
         fi
+    done
+    if [ -s "$WORK/engine.log" ]; then
+        echo "205: the engines' last lines (ms agent what):" >&2
+        tail -n 8 "$WORK/engine.log" >&2
     fi
-    bb_scenario_finish "$rc" "205"
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
-# scenario read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
+bb_scenario_install_db_fail
 note() { echo "205: $*"; }
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 
@@ -315,7 +261,6 @@ export SPAWN_ARCHIVE_LOCATIONS_TOOL SPAWN_GATE_SANDBOX
 
 # Spawn's tmux, on the private socket.
 
-# `spawn loop` as systemd runs spawn-loop.service: started again 5 s after
 # it exits (Restart=always, RestartSec=5).
 cat >"$WORK/run-loop" <<'EOF'
 #!/bin/sh
@@ -369,21 +314,9 @@ mkdir -p "$SPAWN_WORKSPACE_ROOT"
 
 bb_scenario_init_db
 
-start_loop() {
-    rm -f "$WORK/loop.stop" "$WORK/loop.pid"
-    sh "$WORK/run-loop" &
-    wrapper_pid=$!
-    i=0
-    until [ -s "$WORK/loop.pid" ]; do
-        i=$((i + 1))
-        [ "$i" -lt 100 ] || harness "the loop did not start"
-        sleep 0.1
-    done
-}
+start_loop() { bb_run_loop_start; }
 
-# --- helpers ----------------------------------------------------------------
 
-q() { scalar "$1"; }
 put() { printf '%s\n' "$3" >"$WORK/state/$1.$2"; }
 get() { cat "$WORK/state/$1.$2" 2>/dev/null || true; }
 # send <label> <key> <text>: a person's input.

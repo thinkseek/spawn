@@ -53,43 +53,18 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "169: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=169
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql jq od git sed grep curl cut; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap 169 bb_169_checks psql jq od git sed grep curl cut
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-trap 'rm -rf "$WORK"' EXIT
 real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_169_checks_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
 HOME=$WORK/home
 SPAWN_CLAUDE_PROJECTS=$WORK/home/projects
 export HOME SPAWN_CLAUDE_PROJECTS
 mkdir -p "$SPAWN_CLAUDE_PROJECTS" || harness "mkdir $SPAWN_CLAUDE_PROJECTS failed"
 [ "${HOME#"$WORK"/}" != "$HOME" ] || harness "HOME is not a scratch directory under WORK: $HOME"
 [ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home" ;; esac
-XDG_RUNTIME_DIR=$WORK/runtime
-mkdir -m 700 "$XDG_RUNTIME_DIR"
-export XDG_RUNTIME_DIR
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 : >"$WORK/pids"
 cleanup() {
@@ -101,18 +76,13 @@ cleanup() {
     fi
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        echo "169: the gate runs:" >&2
-        cat "$WORK/judged.log" >&2 2>/dev/null || true
-        echo "169: the integrator's last lines:" >&2
-        grep -v '^| ' "$WORK/integrate.log" 2>/dev/null | tail -n 20 >&2 || true
-    fi
-    bb_scenario_finish "$rc" "169"
+scenario_diagnostics() {
+    echo "169: the gate runs:" >&2
+    cat "$WORK/judged.log" >&2 2>/dev/null || true
+    echo "169: the integrator's last lines:" >&2
+    grep -v '^| ' "$WORK/integrate.log" 2>/dev/null | tail -n 20 >&2 || true
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
@@ -121,9 +91,6 @@ bb_scenario_database_create
 . "$controller/scripts/blackbox/assertions.sh"
 
 : >"$WORK/failures"
-check_failed() {
-    bb_scenario_check_failed "$@"
-}
 
 for name in SPAWN_PROGRAM SPAWN_JUDGE_URL SPAWN_JUDGE_MODEL SPAWN_MODEL_RELAY SPAWN_GATE \
     SPAWN_DISPATCH SPAWN_SUPERVISOR CLAUDE_CONFIG_DIR SPAWN_SERVE_TOKEN SPAWN_SERVE_DATABASE_URL \
@@ -146,10 +113,7 @@ while :; do
     sleep 1
 done
 
-note() { echo "169: $*" >&2; }
-q() { scalar "$1"; }
 
-# --- the world -------------------------------------------------------------------------
 
 bb_scenario_git_config
 

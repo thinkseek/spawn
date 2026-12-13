@@ -73,13 +73,9 @@ harness() {
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
 
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed grep awk date df cut sha1sum; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_require_assertions
+bb_scenario_require_tools psql git jq od bash sed grep awk date df cut sha1sum
 real_git=$(command -v git)
 real_version=$("$real_git" --version | sed -n 's/^git version \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
 [ -n "$real_version" ] || harness "cannot read the real git's version"
@@ -90,7 +86,6 @@ set -- $real_version
 TEST_URL=$SPAWN_TEST_DATABASE_URL
 SPAWN_PSQL=psql
 export SPAWN_PSQL
-# Configure this scenario's private PostgreSQL server.
 bb_scenario_pg_url
 
 # The loop-wide environment both lanes share; each lane adds its own.
@@ -125,9 +120,7 @@ lane_cleanup() {
     rm -rf "$WORK"
 }
 lane_finish() {
-    rc=$?
-    trap - EXIT
-    set +e
+    bb_finish_begin
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 130 ]; then
         echo "j10: lane $lane failed in part ${P##*/}" >&2
         if [ -s "$WORK/loop.log" ]; then
@@ -174,25 +167,18 @@ lane_world() {
     loop_pid=""
     P=""
     WORK=$(mktemp -d) || harness "mktemp failed"
-    # Gone again if a check below refuses, before the cleanup is set.
-    trap 'rm -rf "$WORK"' EXIT
-    # A scratch HOME in WORK: nothing here reads or writes the real home, nor
-    # is left outside it (cc-rules (a), 2026-11-12).
-    real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+        trap 'rm -rf "$WORK"' EXIT
+            real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
     HOME=$WORK/home
     mkdir -p "$HOME"
     [ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home" ;; esac
     export HOME
-    # The runtime directory too (backlog S20): what Spawn keeps there (a
-    # launch's environment file, its terminals' leaders) stays in WORK, never
-    # in the real one. systemd's user manager stays reachable by its bus.
-    real_runtime=${XDG_RUNTIME_DIR-}
+                real_runtime=${XDG_RUNTIME_DIR-}
     if [ -z "${DBUS_SESSION_BUS_ADDRESS-}" ] && [ -S "$real_runtime/bus" ]; then
         DBUS_SESSION_BUS_ADDRESS=unix:path=$real_runtime/bus
         export DBUS_SESSION_BUS_ADDRESS
     fi
-    # Not $$ alone: the gate's PID namespace makes it the same small number.
-    run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+        run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
     . "$controller/scripts/blackbox/lib-herdr.sh"
     herdr_setup "$WORK" "j10$lane"
     SPAWN_DB_NAME="bb_j10${lane}_verdicts_$run"
@@ -200,15 +186,13 @@ lane_world() {
     trap lane_finish EXIT
     trap 'exit 130' INT TERM
     # Logins of this lane's databases that a run killed before its cleanup
-    # left behind (scripts/blackbox/scenario-db.sh): this prefix only.
-    sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1 || true
+        sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1 || true
     psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 ||
         harness "cannot create the lane $lane database"
     database_made=1
 
     . "$controller/scripts/blackbox/assertions.sh"
-    # An assertion exits 1, unless the database is gone: then nothing the
-    # journey read can be trusted, and that is the harness's failure.
+        # journey read can be trusted, and that is the harness's failure.
     fail() {
         if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1; then
             harness "the database is unreachable (while checking: $*)"
@@ -415,9 +399,7 @@ lane_init_db() {
     done
 }
 
-now() { date +%s; }
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
-q() { scalar "$1"; }
 task_state() { q "select state from mission_tasks where id = $1"; }
 revisions() { q "select revisions from mission_tasks where id = $1"; }
 tasks_line() { q "select string_agg(id || ':' || state, ' ' order by id) from mission_tasks"; }

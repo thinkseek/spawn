@@ -75,18 +75,10 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "221: harness: $*" >&2
-    exit 2
-}
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
+BB_SCENARIO_ID=221
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-for tool in psql od timeout git; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap 221 bb_221_one --no-runtime-dir psql od timeout git
 
 WORK=$(mktemp -d) || harness "mktemp failed"
 [ -n "$WORK" ] && [ -d "$WORK" ] || harness "mktemp gave no directory"
@@ -96,11 +88,6 @@ HOME=$WORK/home
 mkdir -m 700 "$HOME"
 [ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home" ;; esac
 export HOME
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_221_one_$run"
 database_made=""
 pids=""
 cleanup() {
@@ -117,13 +104,7 @@ cleanup() {
     chmod -R u+rwX "$WORK" 2>/dev/null || true
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    bb_scenario_finish "$rc" "221"
-}
-trap finish EXIT
+trap bb_default_finish EXIT
 trap 'exit 130' INT TERM
 
 bb_scenario_database_create

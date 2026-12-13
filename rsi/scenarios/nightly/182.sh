@@ -51,36 +51,16 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "182: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=182
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql jq od sed grep curl head git awk python3; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap 182 bb_182_lines --no-runtime-dir psql jq od sed grep curl head git awk python3
 
 WORK=$(mktemp -d) || harness "mktemp failed"
 [ -d "$WORK" ] || harness "mktemp gave no directory"
 trap 'rm -rf "$WORK"' EXIT
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "182"
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_182_lines_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 test_made=""
 serve_pid=""
@@ -101,12 +81,6 @@ stop_loop() {
         sleep 0.2
     done
 }
-stop_serve() {
-    [ -n "$serve_pid" ] || return 0
-    kill "$serve_pid" 2>/dev/null || true
-    wait "$serve_pid" 2>/dev/null || true
-    serve_pid=""
-}
 cleanup() {
     stop_serve
     stop_loop
@@ -119,16 +93,13 @@ cleanup() {
     fi
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ] && [ -s "$WORK/api.json" ]; then
-        echo "182: the last answer's lists:" >&2
-        jq -c '{readings: [.lines[] | {line, readings: [.readings[]? | .key]}], alert_figures: [.alert_figures[]? | .key], diagnostics: [.diagnostics[]? | {key, line, value}], ignored_ranges}' "$WORK/api.json" >&2 2>/dev/null || true
-    fi
-    bb_scenario_finish "$rc" "182"
+scenario_diagnostics() {
+if [ -s "$WORK/api.json" ]; then
+    echo "182: the last answer's lists:" >&2
+    jq -c '{readings: [.lines[] | {line, readings: [.readings[]? | .key]}], alert_figures: [.alert_figures[]? | .key], diagnostics: [.diagnostics[]? | {key, line, value}], ignored_ranges}' "$WORK/api.json" >&2 2>/dev/null || true
+fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
@@ -143,12 +114,6 @@ test_made=1
 . "$controller/scripts/blackbox/assertions.sh"
 
 : >"$WORK/failures"
-check_failed() {
-    bb_scenario_check_failed "$@"
-}
-expect_eq() { # <got> <want> <what>
-    [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"
-}
 
 for name in SPAWN_SERVE_DATABASE_URL SPAWN_SESSION_BACKUP_STATUS SPAWN_FLEET_TEST_DATABASE_URL \
     SPAWN_API_TOKEN http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; do
@@ -177,8 +142,6 @@ while :; do
     sleep 1
 done
 
-q() { scalar "$1"; }
-note() { echo "182: $*" >&2; }
 KIB=1024
 MIB=1048576
 now_ms=$(q "select (floor(extract(epoch from clock_timestamp()) * 1000))::bigint")
@@ -195,27 +158,7 @@ SQL
     capture psql -d "$SPAWN_DB_NAME" -q -v ON_ERROR_STOP=1 -v record="$1" -v at="$2" -f "$WORK/seed.sql"
     [ "$status" -eq 0 ] || harness "seeding $1 failed: $(err)"
 }
-answer() { # <what>: GET /api/core-lines into WORK/api.json
-    # Emptied here, in the scenario's shell: a redirect in the background
-    # serve truncates only in the child process, so the port read below
-    # could still see the last serve's port (the 155.sh pattern).
-    : >"$WORK/serve.log" || harness "cannot empty serve.log"
-    SPAWN_TEST_DATABASE_URL="$server_url/$TEST_DB_NAME" \
-        "$SPAWN_BIN" serve --address "127.0.0.1:0" --web "$WORK/web" >>"$WORK/serve.log" 2>&1 &
-    serve_pid=$!
-    port=""
-    i=0
-    while [ "$i" -lt 100 ]; do
-        i=$((i + 1))
-        port=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$WORK/serve.log" 2>/dev/null | head -n 1)
-        [ -n "$port" ] && break
-        sleep 0.1
-    done
-    [ -n "$port" ] || harness "serve did not start ($1): $(head -c 400 "$WORK/serve.log")"
-    code=$(curl -s --noproxy '*' -o "$WORK/api.json" -w '%{http_code}' "http://127.0.0.1:$port/api/core-lines" 2>/dev/null) || code=000
-    [ "$code" = 200 ] || harness "GET /api/core-lines answered $code ($1): $(head -c 200 "$WORK/api.json")"
-    stop_serve
-}
+answer() { bb_answer_core_lines "$1" "$TEST_DB_NAME"; }
 api() { jq -c "$1" "$WORK/api.json"; }
 keys() { api "[.$1[]? | .key]"; }
 leaked_where() { # where leaked test schemas is: "diagnostic <line> <value>", "alert <line> <value> last|not-last", or "nowhere"

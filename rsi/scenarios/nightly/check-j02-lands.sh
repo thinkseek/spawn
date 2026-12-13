@@ -50,67 +50,29 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "j02: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=j02
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap j02 bb_j02_lands --no-runtime-dir psql git jq od bash sed
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-bb_scenario_home
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "j02"
-SPAWN_DB_NAME="bb_j02_lands_$run"
 DB004="bb_j02_pushed_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
 # journey read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
-
+bb_scenario_install_db_fail
 database_made=""
 loop_pid=""
 s004_pid=""
 cleanup() {
-    if [ -n "$loop_pid" ]; then
-        kill "$loop_pid" 2>/dev/null || true
-        wait "$loop_pid" 2>/dev/null || true
-    fi
+    bb_scenario_kill_pid "$loop_pid"
     if [ -n "$s004_pid" ]; then
         kill "$s004_pid" 2>/dev/null || true
         wait "$s004_pid" 2>/dev/null || true
     fi
     herdr_cleanup
-    # The database and the logins init-db made for it.
     bb_scenario_database_drop
     if [ -n "$s004_pid" ]; then
         sh "$controller/scripts/blackbox/scenario-db.sh" drop "$DB004" >/dev/null 2>&1 || true
@@ -119,9 +81,7 @@ cleanup() {
     rm -rf "$WORK"
 }
 finish() {
-    rc=$?
-    trap - EXIT
-    set +e
+    bb_finish_begin
     if [ "$rc" -ne 0 ]; then
         if [ -s "$WORK/loop.log" ]; then
             echo "j02: the loop's last lines:" >&2
@@ -150,8 +110,6 @@ trap 'exit 130' INT TERM
 
 bb_scenario_git_config
 
-now() { date +%s; }
-q() { scalar "$1"; }
 
 # =============================================================================
 # Section 004: the second Bridge root (scenario 004), in a database of its
@@ -477,10 +435,8 @@ s004_pid=$!
 # =============================================================================
 
 # Logins of this journey's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
-# --- the world ----------------------------------------------------------------
 
 repo=$WORK/repo.git
 src3=$WORK/src3.git
@@ -714,11 +670,8 @@ export SPAWN_DATABASE_URL SPAWN_GIT_REPO SPAWN_WORKSPACE_ROOT SPAWN_CLAUDE_PROGR
     SPAWN_LOOP_INTERVAL_MS SPAWN_DISK_WARN_GB SPAWN_DISK_FLOOR_GB
 mkdir -p "$SPAWN_WORKSPACE_ROOT" "$WORK/integrator"
 
-# The test server is shared: another run's init-db can collide on cluster-wide
-# objects ("tuple concurrently updated"). init-db is idempotent.
 bb_scenario_init_db
 
-# --- helpers ----------------------------------------------------------------
 
 # barrier <tasks> <seconds>: what the fake engine waits for, from now on.
 barrier() {

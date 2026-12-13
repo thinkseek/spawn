@@ -30,39 +30,20 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "202: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
+BB_SCENARIO_ID=202
+controller=$(cd "$(dirname "$0")/../.." && pwd)
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
+bb_scenario_bootstrap 202 bb_202_storage_why --no-runtime-dir psql jq od sed grep head cp sync python3 nice
 
 # The candidate's tree: the gate runs a scenario from inside it, and its
 # scripts/storage-extents.py is what the loop would run.
 tree=$(pwd)
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
-. "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql jq od sed grep head cp sync python3 nice; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
 
 WORK=$(mktemp -d) || harness "mktemp failed"
 [ -d "$WORK" ] || harness "mktemp gave no directory"
 trap 'rm -rf "$WORK"' EXIT
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_202_storage_why_$run"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "202"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 loop_pid=""
 stop_loop() {
@@ -80,23 +61,18 @@ cleanup() {
     chmod -R u+rwX "$WORK" 2>/dev/null || true
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        if [ -s "$WORK/loop.log" ]; then
-            echo "202: the loop's last storage lines:" >&2
-            grep -i "storage" "$WORK/loop.log" | tail -n 8 >&2 || true
-        fi
-        if [ -n "$database_made" ]; then
-            echo "202: the host.storage_bytes records:" >&2
-            psql -d "$SPAWN_DB_NAME" -tA -c "select recorded_at_ms, kind -> 'detail' -> 'record' -> 'sources' from spawn_events
-                where kind -> 'detail' -> 'record' ->> 'type' = 'host.storage_bytes' order by id" >&2 2>/dev/null || true
-        fi
+scenario_diagnostics() {
+    if [ -s "$WORK/loop.log" ]; then
+        echo "202: the loop's last storage lines:" >&2
+        grep -i "storage" "$WORK/loop.log" | tail -n 8 >&2 || true
     fi
-    bb_scenario_finish "$rc" "202"
+    if [ -n "$database_made" ]; then
+        echo "202: the host.storage_bytes records:" >&2
+        psql -d "$SPAWN_DB_NAME" -tA -c "select recorded_at_ms, kind -> 'detail' -> 'record' -> 'sources' from spawn_events
+            where kind -> 'detail' -> 'record' ->> 'type' = 'host.storage_bytes' order by id" >&2 2>/dev/null || true
+    fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
@@ -105,14 +81,7 @@ bb_scenario_database_create
 . "$controller/scripts/blackbox/assertions.sh"
 
 : >"$WORK/failures"
-check_failed() {
-    bb_scenario_check_failed "$@"
-}
-expect_eq() { # <got> <want> <what>
-    [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"
-}
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 repo=$WORK/repo.git
@@ -176,18 +145,6 @@ while :; do
     sleep 1
 done
 
-now() { date +%s; }
-q() { scalar "$1"; }
-note() { echo "202: $*" >&2; }
-wait_until() { # <seconds> <command...>
-    limit=$1
-    shift
-    deadline=$(($(now) + limit))
-    until "$@"; do
-        [ "$(now)" -lt "$deadline" ] || return 1
-        sleep 0.5
-    done
-}
 start_loop() {
     env -u SPAWN_TEST_DATABASE_URL "$SPAWN_BIN" loop --repo "$repo" --root "$SPAWN_WORKSPACE_ROOT" >>"$WORK/loop.log" 2>&1 &
     loop_pid=$!

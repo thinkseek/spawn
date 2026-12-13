@@ -57,46 +57,12 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "178: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=178
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql pg_dump pg_restore gpg git jq od sha256sum python3 tar gzip awk sed cmp; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap 178 bb_178_commit_now psql pg_dump pg_restore gpg git jq od sha256sum python3 tar gzip awk sed cmp
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-bb_scenario_home
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-XDG_RUNTIME_DIR=$WORK/runtime
-mkdir -m 700 "$XDG_RUNTIME_DIR"
-export XDG_RUNTIME_DIR
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_178_commit_now_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
 db_password=${PGPASSWORD-}
-
 database_made=""
 r2_pid=""
 serve_pid=""
@@ -104,10 +70,7 @@ R2=$WORK/r2
 GNUPGHOME=$WORK/gnupg
 export GNUPGHOME
 cleanup() {
-    if [ -n "$serve_pid" ]; then
-        kill "$serve_pid" 2>/dev/null || true
-        wait "$serve_pid" 2>/dev/null || true
-    fi
+    bb_scenario_kill_pid "$serve_pid"
     if [ -n "$r2_pid" ]; then
         kill "$r2_pid" 2>/dev/null || true
         wait "$r2_pid" 2>/dev/null || true
@@ -130,49 +93,36 @@ cleanup() {
             *"$run"*) sh "$controller/scripts/blackbox/scenario-db.sh" drop "$left" >/dev/null 2>&1 || true ;;
             esac
         done
-        # The database and the logins init-db made for it.
-        sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1 || true
+            sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1 || true
     fi
     chmod -R u+rwX "$WORK" 2>/dev/null || true
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        if [ -s "$R2/requests.log" ]; then
-            echo "178: the stand-in's last requests:" >&2
-            tail -n 12 "$R2/requests.log" >&2
-        fi
-        if [ -s "$R2/err" ]; then
-            echo "178: the stand-in's errors:" >&2
-            tail -n 8 "$R2/err" >&2
-        fi
-        if [ -n "$database_made" ]; then
-            echo "178: the backup records:" >&2
-            psql -d "$SPAWN_DB_NAME" -tA -c "select e.id, left((e.kind -> 'detail' -> 'record')::text, 300)
-                from spawn_events e where e.session_id = 'session_control'
-                 and e.kind -> 'detail' -> 'record' ->> 'type' like 'backup.%' order by e.id" >&2 2>/dev/null || true
-        fi
+scenario_diagnostics() {
+    if [ -s "$R2/requests.log" ]; then
+        echo "178: the stand-in's last requests:" >&2
+        tail -n 12 "$R2/requests.log" >&2
     fi
-    bb_scenario_finish "$rc" "178"
+    if [ -s "$R2/err" ]; then
+        echo "178: the stand-in's errors:" >&2
+        tail -n 8 "$R2/err" >&2
+    fi
+    if [ -n "$database_made" ]; then
+        echo "178: the backup records:" >&2
+        psql -d "$SPAWN_DB_NAME" -tA -c "select e.id, left((e.kind -> 'detail' -> 'record')::text, 300)
+            from spawn_events e where e.session_id = 'session_control'
+             and e.kind -> 'detail' -> 'record' ->> 'type' like 'backup.%' order by e.id" >&2 2>/dev/null || true
+    fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
-# scenario read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
-# --- the world ----------------------------------------------------------------
+bb_scenario_install_db_fail
 
 # Nothing of the owner's: no R2 or backup setting from outside, HOME and
 # git's config in the scratch.
@@ -447,14 +397,6 @@ EOF
 umask 022
 
 : >"$WORK/failures"
-check_failed() {
-    bb_scenario_check_failed "$@"
-}
-note() { echo "178: $*" >&2; }
-q() { scalar "$1"; }
-expect_eq() { # <got> <want> <what>
-    [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"
-}
 for name in SPAWN_PROGRAM SPAWN_JUDGE_URL SPAWN_JUDGE_MODEL SPAWN_MODEL_RELAY SPAWN_GATE \
     SPAWN_DISPATCH SPAWN_SUPERVISOR CLAUDE_CONFIG_DIR SPAWN_SERVE_TOKEN SPAWN_SERVE_DATABASE_URL \
     SPAWN_GATE_MIN_FREE_GB SPAWN_GATE_JOBS SPAWN_GATE_WORKER_CORES SPAWN_GATE_MIN_FREE_MEMORY_MB \
