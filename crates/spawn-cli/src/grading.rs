@@ -26,6 +26,8 @@ use spawn_postgres::{ModelPrice, PostgresStore};
 use crate::model_prices::{Prices, declaration};
 use crate::{Flags, open_store};
 
+pub(crate) mod resource_routing;
+
 pub(crate) const USAGE: &str = "usage:
   spawn grade register <preset_id> --engine-label <label> --model-label <label> --cost-rank <n>
                        [--model-profile default|cheap] [--execution-profile <name>]
@@ -79,7 +81,19 @@ pub(crate) const USAGE: &str = "usage:
       (read-only catalog and PV5 28-day calibration window readiness status: presets with
        routing_grade, profile, driver, tier_role and reprobe_due, profiles, and
        calibration_window with samples_collected, window_days_elapsed, min_window_days (28),
-       min_samples, ready_to_calibrate and per-tier sample counts l1/l2/l3)";
+       min_samples, ready_to_calibrate and per-tier sample counts l1/l2/l3)
+  spawn grade route [--input <snapshot.json>] [--policy auto|subscription-first|quality-first|speed-first]
+                    [--difficulty l1|l2|l3 | --brief <text>] [--rework <n>]
+                    [--lock-preset <id> | --lock-model <label> | --lock-engine <name> | --lock-node <name>]
+                    [--budget-usd <usd>] [--subscription-only] [--data-scope public|internal|confidential|local_only]
+                    [--require-cap <tags>] [--min-context <tokens>] [--min-mem-mb <mb>]
+                    [--max-queue-secs <s>] [--require-free-slot] [--quota-ttl-secs <s>] [--require-fresh-quota] [--json]
+      (deterministic execution resource selection over catalog, nodes, cooldowns, and peer evidence,
+       with selected rationale, ranked alternatives, and hard-filter rejection reasons)
+  spawn grade replay [--policy auto|subscription-first|quality-first|speed-first] [--input <sanitized.json>] [--json]
+      (compare resource routing against baseline over sanitized historical episodes, reporting
+       first-pass rate, delivery time quantiles, incremental spend, sample coverage, and isolated
+       counterfactual estimates)";
 
 /// The onboarding suite's place in a Spawn tree.
 const SUITE: &str = "evals/onboarding";
@@ -124,6 +138,8 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         "upkeep" => upkeep_command(rest)?,
         "init-topdown" => init_topdown_command(rest)?,
         "status" => status_command(rest)?,
+        "route" => resource_routing::route_command(rest)?,
+        "replay" => resource_routing::replay_command(rest)?,
         "exam" => {
             let flags = Flags::parse(rest)?;
             only(&flags, &["workspaces", "suite"])?;

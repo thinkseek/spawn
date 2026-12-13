@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
+  formatBpsPercent,
+  formatMicroUsd,
   groupByTopDownTier,
   normalizeGrading,
   presetEngineModelLabel,
@@ -418,4 +420,123 @@ test("Issue #383: grading presets preserve multi-engine labels without a hardcod
   for (const source of sources) {
     assert.doesNotMatch(source, /claude/i, "grading layer contains no hardcoded claude reference");
   }
+});
+
+test("normalizeGrading parses resource_routing decisions, unknown quota, and isolated counterfactual replay", () => {
+  const catalog = normalizeGrading({
+    presets: [],
+    resource_routing: {
+      decisions: {
+        l2: {
+          "subscription-first": {
+            policy: "subscription-first",
+            difficulty: "l2",
+            routed_difficulty: "l2",
+            required_grade: "l2",
+            evidence_mode: { mode: "empirical_peer_evidence" },
+            selected: {
+              candidate_id: "p-sub@n1",
+              preset_id: "p-sub",
+              engine: "eng-a",
+              model_label: "m-sub",
+              routing_grade: "l2",
+              node_name: "n1",
+              billing: { mode: "subscription", pool_id: "pool-1" },
+              quota: { status: "unknown", stale_age_secs: 600 },
+              estimate: {
+                first_pass_bps: 9000,
+                expected_passes_bps: 11000,
+                time: { queue_secs: 0, prep_secs: 15, exec_secs: 120, verify_secs: 30, expected_rework_secs: 15, total_expected_secs: 180 },
+                cost: { per_pass_cash_micro_usd: 0, incremental_cash_micro_usd: 0, subscription_opportunity_micro_usd: 82500, auto_objective_micro_usd: 262500 },
+              },
+              reasons: ["subscription pool pool-1: $0.00 incremental cash"],
+            },
+            alternatives: [
+              {
+                candidate_id: "p-paid@n1",
+                preset_id: "p-paid",
+                engine: "eng-b",
+                model_label: "m-paid",
+                routing_grade: "l2",
+                node_name: "n1",
+                billing: { mode: "pay_per_use" },
+                quota: { status: "not_applicable" },
+                estimate: {
+                  first_pass_bps: 8800,
+                  expected_passes_bps: 11200,
+                  time: { queue_secs: 0, prep_secs: 15, exec_secs: 100, verify_secs: 30, expected_rework_secs: 20, total_expected_secs: 165 },
+                  cost: { per_pass_cash_micro_usd: 200000, incremental_cash_micro_usd: 224000, subscription_opportunity_micro_usd: 0, auto_objective_micro_usd: 389000 },
+                },
+                not_chosen_reason: "higher incremental cash spend ($0.2240 vs $0.0000)",
+              },
+            ],
+            rejected: [
+              {
+                candidate_id: "p-cool@n1",
+                preset_id: "p-cool",
+                node_name: "n1",
+                summary: "preset cooling until 999999 ms",
+              },
+            ],
+          },
+        },
+      },
+      replay: {
+        "subscription-first": {
+          policy: "subscription-first",
+          sample_coverage: {
+            total_records: 4,
+            judged_records: 3,
+            infra_fault_excluded: 1,
+            evaluable_records: 4,
+            same_choice_records: 2,
+            switched_choice_records: 2,
+            coverage_bps: 10000,
+          },
+          baseline_observed: {
+            judged_count: 3,
+            first_pass_count: 2,
+            first_pass_bps: 6667,
+            delivery_time_quantiles: { count: 4, p50_secs: 200, p90_secs: 400, p95_secs: 450 },
+            total_incremental_cash_micro_usd: 500000,
+            measured_spend_count: 4,
+          },
+          router_matched_observed: {
+            judged_count: 2,
+            first_pass_count: 2,
+            first_pass_bps: 10000,
+            delivery_time_quantiles: { count: 2, p50_secs: 180, p90_secs: 200, p95_secs: 200 },
+            total_incremental_cash_micro_usd: 100000,
+            measured_spend_count: 2,
+          },
+          counterfactual_estimates: {
+            disclaimer: "Counterfactual estimates only; never observed outcomes.",
+            switched_count: 2,
+            estimated_switched_first_pass_bps: 9000,
+            estimated_switched_delivery_quantiles: { count: 2, p50_secs: 180, p90_secs: 190, p95_secs: 190 },
+            estimated_switched_incremental_cash_micro_usd: 0,
+            estimated_switched_opportunity_micro_usd: 165000,
+            counterfactual_share_bps: 5000,
+          },
+        },
+      },
+    },
+  });
+
+  const decision = catalog.resourceRouting?.decisions.l2["subscription-first"];
+  assert.ok(decision);
+  assert.equal(decision.selected?.preset_id, "p-sub");
+  assert.equal(decision.selected?.quota_status, "unknown");
+  assert.equal(decision.selected?.billing_mode, "subscription");
+  assert.equal(decision.alternatives.length, 1);
+  assert.equal(decision.rejected.length, 1);
+  assert.equal(formatMicroUsd(82_500), "$0.0825");
+  assert.equal(formatBpsPercent(9_000), "90.0%");
+
+  const replay = catalog.resourceRouting?.replay["subscription-first"];
+  assert.ok(replay);
+  assert.equal(replay.coverage.infra_fault_excluded, 1);
+  assert.equal(replay.router_matched_observed.first_pass_bps, 10_000);
+  assert.equal(replay.counterfactual_estimates.switched_count, 2);
+  assert.equal(replay.counterfactual_estimates.counterfactual_share_bps, 5_000);
 });

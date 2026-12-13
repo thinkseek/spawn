@@ -135,7 +135,7 @@ pub(crate) const USAGE: &str = "usage:
   spawn mission close --id N --state done|dropped [--summary <text>]
   spawn task assign --mission N --kind ephemeral|resident --worker <label|resident> (--brief <text|-> | --brief-file <path>)
                     [--model default|cheap] [--engine <claude|agy|codex|gemini>] [--model-label <label>] [--again] [--pin]
-                    [--difficulty l1|l2|l3] [--preset <preset_id>] [(--contract-file <path> | --feature <id> [--registry <path>]) [--cas-dir <dir>]]
+                    [--difficulty l1|l2|l3] [--preset <preset_id>] [--policy auto|subscription-first|quality-first|speed-first] [(--contract-file <path> | --feature <id> [--registry <path>]) [--cas-dir <dir>]]
                     [--placement local|remote]
       (--placement: where an ephemeral task runs, over its mission's placement; the owner or the
        supervisor. remote: no session here delivers it, the integrator dispatches it to a node
@@ -815,8 +815,13 @@ enum Placement {
     /// through a catalog that holds presets.
     Model { fallback: Option<String> },
     /// Through the grading catalog; with the difficulty classifier's
-    /// decision when the assigner named neither a difficulty nor a preset.
-    Routed(RoutingDecision, Option<DifficultyClassification>),
+    /// decision when the assigner named neither a difficulty nor a preset,
+    /// and the resource-routing explanation when `--policy` was given.
+    Routed(
+        RoutingDecision,
+        Option<DifficultyClassification>,
+        Option<Box<spawn_core::grading::resource_router::ResourceSelectionDecision>>,
+    ),
 }
 
 /// `spawn task assign`: through the grading catalog when [`placement`]
@@ -926,10 +931,13 @@ fn assign_routed(
     let direct_engine = direct_engine(flags)?;
     let direct_label = direct_model_label(flags, direct_engine.as_deref())?;
     if direct_engine.is_some() || direct_label.is_some() {
-        if flags.get("difficulty").is_some() || flags.get("preset").is_some() {
+        if flags.get("difficulty").is_some()
+            || flags.get("preset").is_some()
+            || flags.get("policy").is_some()
+        {
             return Err(
                 "--engine / --model-label bypasses the grading catalog: do not combine with \
-                 --difficulty or --preset"
+                 --difficulty, --preset or --policy"
                     .to_string(),
             );
         }
@@ -952,25 +960,28 @@ fn assign_routed(
         }
         return Ok(answer);
     }
-    let (decision, classified) = match placement(store, flags, &brief, reprobe_interval_ms)? {
-        Placement::Routed(decision, classified) => (decision, classified),
-        Placement::Model { fallback } => {
-            let model = model(flags)?;
-            let (mission, kind, worker) = target()?;
-            let task = place(&Assignment {
-                again: flags.switch("again"),
-                pin: flags.switch("pin"),
-                ..Assignment::new(mission, &kind, &worker, &brief, model.as_str())
-            })
-            .map_err(err)?;
-            let mut answer = json!({ "task": task, "model": model.as_str() });
-            if let Some(why) = fallback {
-                eprintln!("spawn: agent grading: task {task}: {why}");
-                answer["routing_fallback"] = json!(why);
+    let (decision, classified, explanation) =
+        match placement(store, flags, &brief, reprobe_interval_ms)? {
+            Placement::Routed(decision, classified, explanation) => {
+                (decision, classified, explanation)
             }
-            return Ok(answer);
-        }
-    };
+            Placement::Model { fallback } => {
+                let model = model(flags)?;
+                let (mission, kind, worker) = target()?;
+                let task = place(&Assignment {
+                    again: flags.switch("again"),
+                    pin: flags.switch("pin"),
+                    ..Assignment::new(mission, &kind, &worker, &brief, model.as_str())
+                })
+                .map_err(err)?;
+                let mut answer = json!({ "task": task, "model": model.as_str() });
+                if let Some(why) = fallback {
+                    eprintln!("spawn: agent grading: task {task}: {why}");
+                    answer["routing_fallback"] = json!(why);
+                }
+                return Ok(answer);
+            }
+        };
     let classification = classified
         .as_ref()
         .map(|classified| crate::grading::classification_record(classified, &decision));
@@ -990,24 +1001,43 @@ fn assign_routed(
         )
     })
     .map_err(err)?;
-    let mut answer = json!({ "task": task, "model": decision.model_profile.as_str(),
-                             "difficulty": decision.difficulty, "preset_id": decision.preset_id,
-                             "preset_grade": decision.preset_grade });
+    let answer = routed_assign_answer(
+        task,
+        &decision,
+        classified.as_ref(),
+        classification,
+        explanation,
+    );
+    for note in route_notes(&format!("task {task}"), &decision, classified.as_ref()) {
+        eprintln!("spawn: agent grading: {note}");
+    }
+    Ok(answer)
+}
+
+fn routed_assign_answer(
+    task: i64,
+    decision: &RoutingDecision,
+    classified: Option<&DifficultyClassification>,
+    classification: Option<Value>,
+    explanation: Option<Box<spawn_core::grading::resource_router::ResourceSelectionDecision>>,
+) -> Value {
+    let mut answer = json!({
+        "task": task,
+        "model": decision.model_profile.as_str(),
+        "difficulty": decision.difficulty,
+        "preset_id": decision.preset_id,
+        "preset_grade": decision.preset_grade
+    });
     if let Some(engine_label) = &decision.engine_label {
         answer["engine_label"] = json!(engine_label);
     }
     if let Some(model_label) = &decision.model_label {
         answer["model_label"] = json!(model_label);
     }
-    // Phase 2's additions, each only when it says something, so a phase-1
-    // answer reads as it did.
     if let Some(profile) = &decision.execution_profile {
         answer["execution_profile"] = json!(profile);
     }
-    for note in route_notes(&format!("task {task}"), &decision, classified.as_ref()) {
-        eprintln!("spawn: agent grading: {note}");
-    }
-    if let (Some(classified), Some(record)) = (&classified, classification)
+    if let (Some(classified), Some(record)) = (classified, classification)
         && classified.has_signal()
     {
         answer["classification"] = record;
@@ -1015,7 +1045,11 @@ fn assign_routed(
     if decision.reprobe {
         answer["reprobe"] = json!(true);
     }
-    Ok(answer)
+    if let Some(explanation) = explanation {
+        answer["routing_policy"] = json!(explanation.policy);
+        answer["routing_explanation"] = json!(explanation);
+    }
+    answer
 }
 
 /// Where `spawn task assign` places a task (docs/agent-grading.md,
@@ -1049,15 +1083,45 @@ fn placement(
         })
         .transpose()?;
     let preset = flags.get("preset");
+    let policy = flags
+        .get("policy")
+        .map(|text| {
+            spawn_core::grading::resource_router::RoutingPolicy::parse(&text).ok_or_else(|| {
+                format!(
+                    "--policy is auto, subscription-first, quality-first or speed-first, not {text}\n{USAGE}"
+                )
+            })
+        })
+        .transpose()?;
     if flags.get("model").is_some() {
-        if difficulty.is_some() || preset.is_some() {
+        if difficulty.is_some() || preset.is_some() || policy.is_some() {
             return Err(
-                "--model keeps the grading catalog out: give it, or --difficulty and --preset, \
+                "--model keeps the grading catalog out: give it, or --difficulty/--preset/--policy, \
                  not both"
                     .to_string(),
             );
         }
         return Ok(Placement::Model { fallback: None });
+    }
+    if let Some(policy) = policy {
+        let (target_difficulty, classified) = if let Some(explicit_diff) = difficulty {
+            (explicit_diff, None)
+        } else {
+            let c = classify_difficulty(brief);
+            (c.difficulty, Some(c))
+        };
+        let (decision, explanation) = crate::grading::resource_routing::route_for_assignment(
+            store,
+            target_difficulty,
+            policy,
+            preset.as_deref(),
+            crate::grading::now_ms(),
+        )?;
+        return Ok(Placement::Routed(
+            decision,
+            classified,
+            Some(Box::new(explanation)),
+        ));
     }
     let explicit = difficulty.is_some() || preset.is_some();
     if !explicit && flags.get("kind").as_deref() == Some("resident") {
@@ -1072,13 +1136,13 @@ fn placement(
             &catalog,
             crate::grading::now_ms(),
         )
-        .map(|decision| Placement::Routed(decision, None))
+        .map(|decision| Placement::Routed(decision, None, None))
         .map_err(|error| format!("agent grading: {error}"));
     }
     Ok(
         match route_unflagged_with_reprobe(store, brief, "--model default", reprobe_interval_ms)? {
             CatalogRoute::Routed(decision, classified) => {
-                Placement::Routed(decision, Some(classified))
+                Placement::Routed(decision, Some(classified), None)
             }
             CatalogRoute::Unrouted { fallback } => Placement::Model { fallback },
         },

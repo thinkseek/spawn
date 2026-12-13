@@ -33,6 +33,8 @@ use crate::control::GateVerdict;
 use crate::event::ModelProfile;
 
 pub mod friction_analyst;
+pub mod resource_replay;
+pub mod resource_router;
 
 /// The rolling window of a preset's outcomes calibration reads: its
 /// latest closed tasks at one difficulty, newest first.
