@@ -97,6 +97,7 @@ const NAV_LABELS: Record<string, { zh: string; en: string }> = {
   features: { zh: "能力地图", en: "Feature Map" },
   cost: { zh: "费用", en: "Cost" },
   hardware: { zh: "硬件监控", en: "Hardware" },
+  subscriptions: { zh: "订阅中心", en: "Subscriptions" },
   sessions: { zh: "会话", en: "Sessions" },
   terminal: { zh: "独立终端", en: "Terminal" },
   grading: { zh: "评级", en: "Grading" },

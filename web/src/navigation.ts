@@ -74,9 +74,11 @@ export const FIVE_ENTRIES: readonly PrimaryNavEntry[] = [
   },
 ];
 
-/** Settings sub-tabs managed directly by SettingsView. */
-export const SETTINGS_TABS = ["subscriptions", "policies"] as const;
-export type SettingsTab = (typeof SETTINGS_TABS)[number];
+/** Settings sub-tabs. `subscriptions` is answered by the dedicated
+ * SubscriptionsView (mounted under the Settings primary entry); `policies`
+ * is the SettingsView access/project-policy page. */
+export type SettingsTab = "subscriptions" | "policies";
+export const SETTINGS_TABS: readonly SettingsTab[] = ["subscriptions", "policies"];
 
 /** Which of the five top-level entries owns `view` (`show` is unlisted). */
 export function primaryEntryOf(view: NavView): PrimaryEntryId | null {

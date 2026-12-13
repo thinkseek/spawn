@@ -531,7 +531,11 @@ pub(crate) fn engines(probe: &Probe) -> Engines {
 /// the group (`setsid`, as agy's background updater does) and still holds
 /// the output open fails the run at the bound, and the reading thread is
 /// left to end when that process closes it.
-fn run_bounded(program: &str, arguments: &[&str], limit: Duration) -> Result<String, String> {
+pub(crate) fn run_bounded(
+    program: &str,
+    arguments: &[&str],
+    limit: Duration,
+) -> Result<String, String> {
     use std::os::unix::process::CommandExt as _;
     let deadline = Instant::now() + limit;
     let mut child = Command::new(program)

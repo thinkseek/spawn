@@ -69,7 +69,6 @@ import {
   type NavView,
   type Route,
   type RouteContext,
-  type SettingsTab,
 } from "./navigation";
 import { NewChatDialog, ProjectContextBar, WorkspaceSubnav } from "./components/WorkspaceChrome";
 import { FOCUS_RING, cx } from "./components/ui";
@@ -95,6 +94,7 @@ const loadMissionsView = () => import("./components/missions/MissionsView");
 const loadScorecardView = () => import("./components/scorecard/ScorecardView");
 const loadSessionsView = () => import("./components/SessionsView");
 const loadSettingsView = () => import("./components/settings/SettingsView");
+const loadSubscriptionsView = () => import("./components/subscriptions/SubscriptionsView");
 const loadShowView = () => import("./components/show/ShowView");
 const loadStandaloneTerminalView = () => import("./components/agents/StandaloneTerminalView");
 const loadDeviceAuthModal = () => import("./components/DeviceAuthModal");
@@ -154,6 +154,9 @@ const SessionsView = retryableLazy(() =>
 );
 const SettingsView = retryableLazy(() =>
   loadSettingsView().then((module) => ({ default: module.SettingsView })),
+);
+const SubscriptionsView = retryableLazy(() =>
+  loadSubscriptionsView().then((module) => ({ default: module.SubscriptionsView })),
 );
 const ShowView = retryableLazy(() =>
   loadShowView().then((module) => ({ default: module.ShowView })),
@@ -1438,9 +1441,10 @@ function DashboardShell({
               onNavigateHash={navigateHash}
               onOpenNewTask={isReadOnly ? undefined : () => openNewChat(activeProjectId)}
             />
+          ) : view === "settings" && route.detail !== "policies" ? (
+            <SubscriptionsView />
           ) : view === "settings" ? (
             <SettingsView
-              tab={(route.detail === "policies" ? "policies" : "subscriptions") as SettingsTab}
               missions={missions}
               authSession={authSession}
               readOnly={isReadOnly}

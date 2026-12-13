@@ -1,11 +1,13 @@
-//! HTTP API and static files for the observer UI: 34 GET route patterns
-//! (`GET /api/stream` among them) and 11 POST routes. Eight are a person's
+//! HTTP API and static files for the observer UI: 35 GET route patterns
+//! (`GET /api/stream` among them) and 17 POST routes. Eight are a person's
 //! writes: session input, key, restart or reassign, mission resume, a
 //! message to the supervisor ([`master_message`]), approval act
 //! (`POST /api/approvals/<session_id>/act`) and attention triage
 //! (`POST /api/attention/triage`). Two are the feature registry's: scan and
 //! file association ([`feature_scan_post`], [`feature_associate_post`]). One
-//! is read-only side chat (`POST /api/sessions/<id>/side-chat`). Every route is a row of [`ROUTES`], which
+//! is read-only side chat (`POST /api/sessions/<id>/side-chat`). Five are the
+//! subscription center's (issue #732): discovery, connection, verification,
+//! reauthorization and revocation ([`subscriptions::respond`]). Every route is a row of [`ROUTES`], which
 //! the router dispatches on; every route, with its method and CLI twin, is
 //! listed in docs/api.md, and a test keeps the two equal. The 11 routes
 //! issue 98 renamed answer under their old spellings too, 14 alias patterns
@@ -199,6 +201,7 @@ mod small_model;
 mod stall;
 mod storage;
 mod stream;
+mod subscriptions;
 mod transport;
 mod workers;
 
@@ -416,6 +419,7 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         gateway_bridge,
         #[cfg(test)]
         test_devices: None,
+        subscriptions: subscriptions::Store::from_env(),
         peers: server.peers(),
     };
     // Listen again on the same socket, or on the bound address, so a
@@ -720,6 +724,8 @@ struct Shared {
     /// In-memory device store double used by HTTP unit/integration tests in `serve.rs`.
     #[cfg(test)]
     test_devices: Option<Arc<device_auth::TestDeviceStore>>,
+    /// The subscription center's records (issue #732): display state only.
+    subscriptions: Arc<subscriptions::Store>,
     /// Whose request each is: tiny_http sees the front door's loopback
     /// bridge, never the client ([`transport`]).
     peers: Arc<transport::PeerTable>,
@@ -3219,6 +3225,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/alerts"),
     ("GET", "/api/cost"),
     ("GET", "/api/core-lines"),
+    ("GET", "/api/subscriptions"),
     ("GET", "/api/verifications"),
     ("GET", "/api/nodes"),
     ("GET", "/api/grading"),
@@ -3242,6 +3249,11 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/master/message"),
     ("POST", "/api/approvals/<session_id>/act"),
     ("POST", "/api/attention/triage"),
+    ("POST", "/api/subscriptions/connect"),
+    ("POST", "/api/subscriptions/discover"),
+    ("POST", "/api/subscriptions/<id>/verify"),
+    ("POST", "/api/subscriptions/<id>/reauth"),
+    ("POST", "/api/subscriptions/<id>/revoke"),
     ("POST", "/api/features/scan"),
     ("POST", "/api/features/associate"),
 ];
@@ -3735,6 +3747,16 @@ fn handle_api_request(
         "/api/attention/triage" => {
             return guarded
                 .handle(|request| attention_triage::respond(request, &access, shared))
+                .map(|()| None);
+        }
+        "/api/subscriptions"
+        | "/api/subscriptions/connect"
+        | "/api/subscriptions/discover"
+        | "/api/subscriptions/<id>/verify"
+        | "/api/subscriptions/<id>/reauth"
+        | "/api/subscriptions/<id>/revoke" => {
+            return guarded
+                .handle(|request| subscriptions::respond(request, pattern, id, &access, shared))
                 .map(|()| None);
         }
         "/api/features/scan" => {
@@ -12698,6 +12720,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         };
@@ -12783,6 +12806,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -12999,6 +13023,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         }
@@ -13878,6 +13903,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -14126,6 +14152,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -14679,6 +14706,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -14897,6 +14925,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -16249,6 +16278,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -17728,7 +17758,7 @@ mod tests {
         );
         let gets = super::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
         let posts = super::ROUTES.iter().filter(|(m, _)| *m == "POST").count();
-        assert_eq!((gets, posts), (34, 12));
+        assert_eq!((gets, posts), (35, 17));
         assert!(
             doc.contains(&format!(
                 "serves {gets} GET route patterns and {posts} POST routes"
@@ -17742,6 +17772,92 @@ mod tests {
         assert_eq!(
             aliases, legacy,
             "docs/api.md's alias table and serve.rs's ALIASES, in the same order"
+        );
+    }
+
+    /// Issue #732: a read-only viewer reads the subscription center and
+    /// changes nothing of it.
+    #[test]
+    fn a_read_only_viewer_cannot_change_subscriptions() {
+        let now = super::auth_token::current_epoch_secs().expect("the clock");
+        let (viewer, _) =
+            super::auth_token::mint_viewer_token("secret", now, 60).expect("mint a viewer");
+        let answer = post(
+            Some("secret"),
+            "",
+            None,
+            "/api/subscriptions/discover",
+            &format!(
+                "Host: 127.0.0.1:PORT\r\nAuthorization: Bearer {viewer}\r\n\
+                 Content-Type: application/json\r\n"
+            ),
+            "{}",
+        );
+        assert_eq!(answer.status, 403);
+        assert_eq!(
+            answer.body["error"],
+            super::auth_token::READONLY_MUTATION_ERROR
+        );
+    }
+
+    /// Issue #732's routes answer through the owner's token: a read, a
+    /// zero-cost discovery with no providers named, a missing subscription,
+    /// and a paid probe refused before anything costs money. Nothing the
+    /// answer carries is credential-shaped.
+    #[test]
+    fn the_subscription_routes_answer_and_hold_no_credential() {
+        let headers = "Host: 127.0.0.1:PORT\r\nAuthorization: Bearer secret\r\n";
+        let read = exchange(
+            Some("secret"),
+            "",
+            None,
+            &format!("GET /api/subscriptions HTTP/1.1\r\n{headers}Connection: close\r\n\r\n"),
+        );
+        assert_eq!(read.status, 200, "{:?}", read.body);
+        let subscriptions = read.body["subscriptions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("an array of subscriptions: {:?}", read.body));
+        assert_eq!(
+            read.body["counts"]["subscriptions"].as_u64(),
+            Some(subscriptions.len() as u64)
+        );
+        assert_eq!(read.body["storage"]["durable"], true);
+        let text = read.body.to_string();
+        for forbidden in ["\"secret\":", "\"token\":", "\"credential\":"] {
+            assert!(!text.contains(forbidden), "{forbidden} in {text}");
+        }
+        let discover = post(
+            Some("secret"),
+            "",
+            None,
+            "/api/subscriptions/discover",
+            &format!("{headers}Content-Type: application/json\r\n"),
+            r#"{"providers":[]}"#,
+        );
+        assert_eq!(discover.status, 200, "{:?}", discover.body);
+        assert_eq!(discover.body["candidates"], json!([]));
+        let missing = post(
+            Some("secret"),
+            "",
+            None,
+            "/api/subscriptions/nope/verify",
+            &format!("{headers}Content-Type: application/json\r\n"),
+            "{}",
+        );
+        assert_eq!(missing.status, 404);
+        let paid = post(
+            Some("secret"),
+            "",
+            None,
+            "/api/subscriptions/nope/verify",
+            &format!("{headers}Content-Type: application/json\r\n"),
+            r#"{"probe":"paid"}"#,
+        );
+        assert_eq!(paid.status, 403);
+        assert!(
+            paid.body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("allow_paid"))
         );
     }
 
@@ -18194,7 +18310,7 @@ mod tests {
             .filter(|(method, _)| *method == "POST")
             .map(|(_, pattern)| *pattern)
             .collect();
-        assert_eq!(posts.len(), 12);
+        assert_eq!(posts.len(), 17);
         for pattern in posts {
             let path = filled(pattern, "7");
             // A read method: the write's own 405, naming POST (a route
@@ -18242,7 +18358,7 @@ mod tests {
                 "duplicate route in routes.json: {method} {pattern}"
             );
         }
-        assert_eq!(super::ROUTES.len(), 46);
+        assert_eq!(super::ROUTES.len(), 52);
         for &(method, pattern) in super::ROUTES {
             let entry = by_key.get(&(method, pattern)).unwrap_or_else(|| {
                 panic!("missing canonical route in routes.json: {method} {pattern}")
@@ -18260,6 +18376,11 @@ mod tests {
                     "/api/features/scan"
                         | "/api/features/associate"
                         | "/api/sessions/<id>/side-chat"
+                        | "/api/subscriptions/connect"
+                        | "/api/subscriptions/discover"
+                        | "/api/subscriptions/<id>/verify"
+                        | "/api/subscriptions/<id>/reauth"
+                        | "/api/subscriptions/<id>/revoke"
                 ) {
                     "none"
                 } else {
@@ -19175,6 +19296,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         };
@@ -19521,6 +19643,7 @@ mod tests {
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
                 device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
                 test_devices: None,
+                subscriptions: super::subscriptions::Store::in_memory(),
                 gateway_bridge: None,
                 peers: server.peers(),
             });
@@ -19657,6 +19780,7 @@ mod tests {
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
                 device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
                 test_devices: None,
+                subscriptions: super::subscriptions::Store::in_memory(),
                 gateway_bridge: None,
                 peers: server.peers(),
             });
@@ -20063,6 +20187,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -21509,6 +21634,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         };
@@ -22416,6 +22542,7 @@ mod tests {
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
                 device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
                 test_devices: devices,
+                subscriptions: super::subscriptions::Store::in_memory(),
                 gateway_bridge: None,
                 peers: server.peers(),
             });

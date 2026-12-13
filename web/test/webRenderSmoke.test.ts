@@ -1297,7 +1297,6 @@ test("#738 Automation, Settings, NewChatDialog and ProjectContextBar honour read
 
   const settingsPolicies = render(
     h(SettingsView, {
-      tab: "policies",
       missions: missionsPoll,
       authSession: { authenticated: true, principal: "viewer", role: "viewer", can_mutate: false, persistent: false, expires_at_ms: null, cookie_bound: false, device: null },
       readOnly: true,

@@ -229,6 +229,12 @@
       "summary_zh": "归并展示系统通知与主干推进摘要，保持界面安静不刷屏、重要变更不遗漏。",
       "source": "seed"
     },
+    "987484a6d200fd93": {
+      "id": "cap-web-subscriptions",
+      "title_zh": "Web 订阅中心",
+      "summary_zh": "在 Web 接入、验证、重新授权和撤销账号订阅：仅用服务商零费用的登录状态接口与 Keep 代理的状态接口，展示脱敏账号、未知额度及其来源与下次探测、并发槽和共享额度池，并保证响应、浏览器存储和导出物不含凭据。",
+      "source": "seed"
+    },
     "de41e939429368dc": {
       "id": "cap-web-scorecard-cost",
       "title_zh": "工程质量评分卡与 Token 费用看板",
