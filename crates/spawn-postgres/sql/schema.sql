@@ -3365,7 +3365,7 @@ create table if not exists spawn_model_prices (
         and rates - array['input','output','cache_write','cache_read'] = '{}'
         and not jsonb_path_exists(rates, '$.* ? (@.type() != "number" || @ < 0)')),
     source text not null check (source in ('builtin','override','registered')),
-    updated_at_ms bigint not null default spawn_now_ms()
+    updated_at_ms bigint not null
 );
 
 create or replace function spawn_cost_catalog(p_prices jsonb)

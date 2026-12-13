@@ -22,8 +22,9 @@ impl PostgresStore {
             "with locked as materialized (select pg_advisory_xact_lock(1399957341)),
                   removed as (delete from spawn_model_prices using locked
                     where source <> 'registered' and not ($2::jsonb ? model))
-             insert into spawn_model_prices as p (model, rates, source)
-             select key, value, case when $1::jsonb -> key = value then 'builtin' else 'override' end
+             insert into spawn_model_prices as p (model, rates, source, updated_at_ms)
+             select key, value, case when $1::jsonb -> key = value then 'builtin' else 'override' end,
+                    spawn_now_ms()
                from locked, jsonb_each($2::jsonb)
              on conflict (model) do update set rates=excluded.rates, source=excluded.source,
                  updated_at_ms=spawn_now_ms()
@@ -70,8 +71,8 @@ impl PostgresStore {
         // Do not freeze a suffix when the database already resolves its base.
         let explicit = !matches!(declaration, ModelPrice::Lookup {});
         tx.execute(
-            "insert into spawn_model_prices (model, rates, source)
-             select $1, $2, 'registered'
+            "insert into spawn_model_prices (model, rates, source, updated_at_ms)
+             select $1, $2, 'registered', spawn_now_ms()
               where $3 or spawn_cost_price_lookup(spawn_cost_catalog('{}'), $1) is null
              on conflict (model) do update set rates=excluded.rates, source='registered',
                  updated_at_ms=spawn_now_ms()",

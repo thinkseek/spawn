@@ -1120,7 +1120,7 @@ mod tests {
                 "{removed} stays an unknown command"
             );
         }
-        assert_eq!(COMMANDS.len(), 45, "the commands: {words:?}");
+        assert_eq!(COMMANDS.len(), 46, "the commands: {words:?}");
     }
 
     #[test]
