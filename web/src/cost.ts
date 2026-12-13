@@ -444,8 +444,8 @@ export function countedSince(answer: Partial<CostAnswer> | null | undefined, loc
 export function unpricedNoteTitle(view: Pick<CostView, "unpriced_note"> & { locale?: Locale }): string {
   const hint = tr(
     view.locale ?? "en",
-    "SPAWN_MODEL_PRICES 是从模型名到四档单价的 JSON 对象；设置后整体替换内置价格，只对设置之后记录的调用生效。",
-    "SPAWN_MODEL_PRICES is a JSON object from model name to its four rates; set, it replaces the built-in prices whole. A price applies to calls recorded after it is set.",
+    "SPAWN_MODEL_PRICES 只覆盖同名内置价。用 spawn cost price set 登记的价格优先，自动补算未计价调用，保留已有费用。",
+    "SPAWN_MODEL_PRICES is a JSON object overriding matching defaults. Prices from spawn cost price set take priority and fill missing costs without changing priced calls.",
   );
   return view.unpriced_note ? `${view.unpriced_note}\n\n${hint}` : hint;
 }

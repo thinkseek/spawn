@@ -217,9 +217,9 @@ function TierBlock({ group, stats }: { group: TopDownTierGroup; stats: Map<strin
         <p className="px-4 py-2.5 text-caption text-faint-foreground">
           {group.id === "t1" ? (
             <>
-              {tr(locale, "未启用。用 ", "Off. Enable with ")}
-              <code className="font-mono select-all">spawn grade init-topdown --with-l1</code>
-              {tr(locale, " 开启；在此之前 L1 任务由 T2 承接。", "; until then L1 tasks run on T2.")}
+              {tr(locale, "未启用。选择已定价的模型，运行 ", "Off. Choose a priced model and run ")}
+              <code className="font-mono select-all">spawn grade init-topdown --with-l1 --l1-model &lt;model&gt;</code>
+              {tr(locale, "。启用前 L1 任务由 T2 承接。", ". Until then L1 tasks run on T2.")}
             </>
           ) : (
             tr(locale, "此层级暂无预设。", "No presets in this tier.")

@@ -13626,7 +13626,8 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
 
     // 2. Enable T1 (`init-topdown --with-l1`): pure mechanical L1 now offloads to T1,
     //    while explicit backlog `"model": "cheap"` bypasses catalog routing cleanly.
-    crate::grading::init_topdown(&db.store, true, Some("deepseek-v4")).expect("add l1 tier");
+    crate::grading::init_topdown(&db.store, true, Some("deepseek-v4-1-flash"))
+        .expect("add l1 tier");
     let m3_base = base.join("three_tier");
     let m3 = prompted_mission(
         &db,

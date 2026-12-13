@@ -103,6 +103,7 @@ mod managed_sources;
 mod mask;
 mod memory;
 mod missions;
+mod model_prices;
 mod nodes;
 mod objectives;
 mod provenance;
@@ -193,6 +194,7 @@ const MORE_USAGE: &str = concat!(
      spawn features graph [--root <dir>] [--registry <file>] [--level file|unit|feature] [--from <id|path>] [--to <id|path>] [--feature <id>] [--json]\n       \
      spawn features plan-waves [--root <dir>] [--registry <file>] [--json]\n       \
      spawn features truth [--root <dir>] [--registry <file>] [--out <path>] [--json]\n       \
+     spawn cost price set <model> (--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free)\n       \
      spawn grade register|list|exam|onboard|lock-grade|unlock-grade|enable|disable|calibrate|upkeep|init-topdown|status ...   (the grading catalog: spawn grade --help for each verb's flags)\n       \
      spawn friction analyze [--window-hours N] [--repo owner/name] [--apply] [--wake-supervisor] [--json]\n       \
      spawn prov index|who|show|blast|revert|split|compose|snapshot|refs|rollback|durability ...   (file provenance: spawn prov --help for each verb's flags)\n       \
@@ -453,6 +455,12 @@ const COMMANDS: &[Command] = &[
         aliases: &[],
         usage: &[feature_inventory::USAGE],
         run: feature_inventory::command,
+    },
+    Command {
+        name: "cost",
+        aliases: &[],
+        usage: &[cost::USAGE],
+        run: cost::command,
     },
     Command {
         name: "grade",
@@ -1112,7 +1120,7 @@ mod tests {
                 "{removed} stays an unknown command"
             );
         }
-        assert_eq!(COMMANDS.len(), 45, "the commands: {words:?}");
+        assert_eq!(COMMANDS.len(), 46, "the commands: {words:?}");
     }
 
     #[test]

@@ -125,6 +125,19 @@ if rc == 0 and al_out:
 elif rc != 0:
     alert_lines.append(f"spawn alerts {al_err}" if rc is None else f"spawn alerts rc={rc}" + (f": {al_err}" if al_err else ""))
 
+if db_url:
+    usage = "select model, input_tokens::numeric + output_tokens + cache_write_tokens + cache_read_tokens tokens from {} where usd is null and at_ms >= spawn_now_ms() - 86400000"
+    union = " union all ".join(usage.format(t) for t in ("spawn_cost_messages", "spawn_cost_session_messages"))
+    query = f"select regexp_replace(left(model,128), '[^a-zA-Z0-9._:/-]', '_', 'g'), count(*), sum(tokens) from ({union}) u group by model order by 2 desc"
+    rc, gaps, _ = run(["psql", db_url, "-XAt", "-F", "|", "-c", query], err_stderr=False)
+    if rc != 0:
+        alert_lines.append("unpriced model query failed")
+    else:
+        for row in gaps.splitlines():
+            model, calls, tokens = row.split("|")
+            open_keys.append(f"unpriced:{model}")
+            alert_lines.append(f"[unpriced] {model} calls={calls} tokens={tokens} (24h) — spawn cost price set {model} --price <input,output,cache_write,cache_read>")
+
 load = host_load(env("PROC_ROOT") or "/proc")
 holding = load["suspects"] if load else []
 if load is None: load_text = "load not read (no /proc on this host)"

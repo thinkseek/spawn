@@ -2377,3 +2377,55 @@ fn backfill_unpriced_is_owner_only() {
         "{refused}"
     );
 }
+
+#[test]
+fn price_registration_is_atomic_and_visible_to_an_existing_writer() {
+    use spawn_postgres::ModelPrice::{Like, Lookup, Rates};
+    let (store, schema) = store("cost_register");
+    let now = store.database_now_ms().unwrap();
+    let empty = json!({});
+    let model = "new-high-20261201";
+    let preset = json!({"type":"preset.registered","preset_id":"first","engine_label":"claude",
+        "model_label":model,"model_profile":"default","cost_rank":1});
+    let write = |id| {
+        store
+            .cost_session_record(
+                &empty,
+                &[session_message(id, model, now, [1_000_000, 0, 0, 0])],
+                &[],
+            )
+            .unwrap()
+    };
+    write("before");
+    assert!(
+        store
+            .cost_price(&empty, model, &Lookup {}, Some(&preset))
+            .is_err()
+    );
+    store.cost_seed(&prices(3.0), &prices(4.0)).unwrap();
+    let (_, count) = store
+        .cost_price(&empty, "new", &Like("model-x".into()), None)
+        .unwrap();
+    assert_eq!(count, 1);
+    assert!(
+        store
+            .cost_price(&empty, model, &Lookup {}, Some(&preset))
+            .unwrap()
+            .0
+            .is_some()
+    );
+    assert!(
+        store
+            .cost_price(&empty, model, &Rates([0.0; 4]), Some(&preset))
+            .is_err()
+    );
+    write("after");
+    store
+        .cost_price(&empty, "new", &Rates([0.0; 4]), None)
+        .unwrap();
+    store.cost_seed(&prices(3.0), &prices(3.0)).unwrap();
+    write("free");
+    for (id, expected) in [("before", 4.0), ("after", 4.0), ("free", 0.0)] {
+        assert_eq!(cost_session_row(&schema, id).0, Some(expected));
+    }
+}

@@ -21,13 +21,15 @@ use spawn_core::grading::{
     is_preset_id, is_quality_rejection, registered_profile, reprobe_plan, tier_role,
     topdown_default_stack,
 };
-use spawn_postgres::PostgresStore;
+use spawn_postgres::{ModelPrice, PostgresStore};
 
+use crate::model_prices::{Prices, declaration};
 use crate::{Flags, open_store};
 
 pub(crate) const USAGE: &str = "usage:
   spawn grade register <preset_id> --engine-label <label> --model-label <label> --cost-rank <n>
                        [--model-profile default|cheap] [--execution-profile <name>]
+                       [--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free]
       (a new graded preset, unexamined: never routed until onboarded. preset_id:
        [a-z0-9][a-z0-9_-]{0,63}; cost rank: 0 to 1000000, lower is cheaper; model profile:
        the --model switch its worker runs on, default unless named, and in phase 1 the only
@@ -147,7 +149,11 @@ fn record_command(verb: &str, rest: &[String]) -> Result<(), String> {
             "a preset id is [a-z0-9][a-z0-9_-]{{0,63}}, not '{preset_id}'"
         ));
     }
-    let flags = Flags::parse(rest)?;
+    let flags = if verb == "register" {
+        Flags::parse_with_switches(rest, &["price-free"])?
+    } else {
+        Flags::parse(rest)?
+    };
     let store = open_store()?;
     let record = if verb == "register" {
         registered(preset_id, &flags)?
@@ -182,9 +188,20 @@ fn record_command(verb: &str, rest: &[String]) -> Result<(), String> {
             }
         }
     };
-    let event = store
-        .grading_record(&record)
-        .map_err(|error| error.to_string())?;
+    let event = if verb == "register" {
+        store
+            .cost_price(
+                Prices::from_env()?.as_value(),
+                &flags.required("model-label")?,
+                &declaration(&flags)?,
+                Some(&record),
+            )
+            .map_err(|e| e.to_string())?
+            .0
+            .ok_or("missing registration event")?
+    } else {
+        store.grading_record(&record).map_err(|e| e.to_string())?
+    };
     let mut answer = record;
     if let Some(map) = answer.as_object_mut() {
         map.insert("event".to_string(), json!(event));
@@ -342,14 +359,26 @@ pub(crate) fn init_topdown(
     }
     let existing = store.grading_catalog().map_err(|error| error.to_string())?;
     let specs = topdown_default_stack(with_l1, l1_model);
+    let prices = Prices::from_env()?;
+    let present = |id: &str| existing.iter().any(|preset| preset.preset_id == id);
+    let lookup = |model: &str, record: Option<&Value>| {
+        store
+            .cost_price(prices.as_value(), model, &ModelPrice::Lookup {}, record)
+            .map_err(|e| e.to_string())
+    };
+    // Reject an unknown optional model before seeding either built-in tier.
+    if let Some(l1) = specs
+        .iter()
+        .find(|s| s.preset_id == spawn_core::grading::TOPDOWN_L1_PRESET_ID)
+        && !present(l1.preset_id)
+    {
+        lookup(&l1.model_label, None)?;
+    }
     let mut created = Vec::new();
     let mut already_present = Vec::new();
 
     for spec in specs {
-        if existing
-            .iter()
-            .any(|preset| preset.preset_id == spec.preset_id)
-        {
+        if present(spec.preset_id) {
             already_present.push(json!({
                 "preset_id": spec.preset_id,
                 "tier": spec.tier.as_str(),
@@ -365,9 +394,7 @@ pub(crate) fn init_topdown(
             "cost_rank": spec.cost_rank,
             "execution_profile": spec.execution_profile,
         });
-        store
-            .grading_record(&reg)
-            .map_err(|error| error.to_string())?;
+        lookup(&spec.model_label, Some(&reg))?;
         let find_preset = || -> Result<GradedPreset, String> {
             store
                 .grading_catalog()
@@ -473,6 +500,8 @@ fn registered(preset_id: &str, flags: &Flags) -> Result<Value, String> {
     only(
         flags,
         &[
+            "price",
+            "price-like",
             "engine-label",
             "model-label",
             "cost-rank",
@@ -2907,7 +2936,16 @@ mod database_tests {
         let schema = TestSchema::new("cli_grading_init_topdown_three");
         let store = schema.store();
 
-        let seeded = super::init_topdown(&store, true, Some("deepseek-v4.1-flash")).unwrap();
+        let unknown = Some("missing-price");
+        assert!(
+            super::init_topdown(&store, true, unknown)
+                .unwrap_err()
+                .contains("no price")
+        );
+        assert!(store.grading_catalog().unwrap().is_empty());
+        let seeded = super::init_topdown(&store, true, Some("deepseek-v4-1-flash")).unwrap();
+        let again = super::init_topdown(&store, true, unknown).unwrap();
+        assert_eq!(again["created"], json!([]));
         assert_eq!(seeded["with_l1"], json!(true));
         assert_eq!(seeded["created"].as_array().unwrap().len(), 3);
 
@@ -2920,7 +2958,7 @@ mod database_tests {
         assert_eq!(l1.onboarded_grade, Some(SkillGrade::L1));
         assert_eq!(l1.calibrated_grade, Some(SkillGrade::L1));
         assert_eq!(l1.locked_grade, None);
-        assert_eq!(l1.model_label, "deepseek-v4.1-flash");
+        assert_eq!(l1.model_label, "deepseek-v4-1-flash");
         assert_eq!(l1.model_profile, spawn_core::event::ModelProfile::Cheap);
     }
 

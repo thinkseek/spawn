@@ -2311,7 +2311,11 @@ it per execution and prices it (objective 041;
   `spawn_cost_backfill_unpriced` fills rows whose `usd` and `rates` are
   both null and that now resolve, in both cost records; it never rewrites a
   row that already has a price or rates, so earlier costs are untouched.
-  Set, the setting replaces the table whole. A value that is not such an
+  The loop overlays the setting on the built-ins and refreshes
+  `spawn_model_prices` at startup. Explicitly registered prices take precedence.
+  All writers consult the catalog under the cost lock. Registration and
+  `spawn cost price set` backfill missing rates in the same transaction.
+  A value that is not such an
   object stops `spawn loop` and `spawn serve` at start, naming the setting.
 - **Served and shown.** `GET /api/cost?window=24h|7d` (24h when absent; any
   other window 400) answers the messages timed in [now minus the window,
