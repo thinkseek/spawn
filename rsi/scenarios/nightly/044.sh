@@ -92,114 +92,52 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "044: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=044
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed awk python3; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap 044 bb_044_restart --no-runtime-dir psql git jq od bash sed awk python3
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-bb_scenario_home
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "044"
-SPAWN_DB_NAME="bb_044_restart_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 wrapper_pid=""
-stop_loop() {
-    [ -n "$wrapper_pid" ] || return 0
-    : >"$WORK/loop.stop"
-    child=$(cat "$WORK/loop.pid" 2>/dev/null || true)
-    if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || true; fi
-    i=0
-    while kill -0 "$wrapper_pid" 2>/dev/null; do
-        i=$((i + 1))
-        if [ "$i" -eq 150 ] && [ -n "$child" ]; then kill -KILL "$child" 2>/dev/null || true; fi
-        if [ "$i" -ge 200 ]; then
-            kill -KILL "$wrapper_pid" 2>/dev/null || true
-            break
-        fi
-        sleep 0.2
-    done
-    wait "$wrapper_pid" 2>/dev/null || true
-    wrapper_pid=""
-}
+stop_loop() { bb_run_loop_stop; }
 second_ws=""
 cleanup() {
     [ -z "$second_ws" ] || chmod 755 "$second_ws" 2>/dev/null || true
     stop_loop
     herdr_cleanup
-    # The database and the logins init-db made for it.
     bb_scenario_database_drop
-    chmod -R u+rwX "$WORK" 2>/dev/null || true
-    rm -rf "$WORK"
+    bb_scenario_remove_work_writable
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        if [ -s "$WORK/loop.log" ]; then
-            echo "044: the loop's last lines:" >&2
-            grep -v '^\s*$' "$WORK/loop.log" | tail -n 12 >&2
-        fi
-        if [ -s "$WORK/turns.log" ]; then
-            echo "044: the engines' last turns (ms agent session execution native how lines valid):" >&2
-            tail -n 6 "$WORK/turns.log" >&2
-        fi
-        if [ -n "$database_made" ]; then
-            echo "044: interruption records:" >&2
-            psql -d "$SPAWN_DB_NAME" -tA -c "select r ->> 'type', r ->> 'execution_id', r ->> 'cause', r ->> 'path'
-                from spawn_events e, lateral (select e.kind -> 'detail' -> 'record' as r) x
-                where e.session_id = 'session_control' and r ->> 'type' like 'execution.%'
-                order by e.session_seq" >&2 2>/dev/null || true
-        fi
+scenario_diagnostics() {
+    if [ -s "$WORK/loop.log" ]; then
+        echo "044: the loop's last lines:" >&2
+        grep -v '^\s*$' "$WORK/loop.log" | tail -n 12 >&2
     fi
-    bb_scenario_finish "$rc" "044"
+    if [ -s "$WORK/turns.log" ]; then
+        echo "044: the engines' last turns (ms agent session execution native how lines valid):" >&2
+        tail -n 6 "$WORK/turns.log" >&2
+    fi
+    if [ -n "$database_made" ]; then
+        echo "044: interruption records:" >&2
+        psql -d "$SPAWN_DB_NAME" -tA -c "select r ->> 'type', r ->> 'execution_id', r ->> 'cause', r ->> 'path'
+            from spawn_events e, lateral (select e.kind -> 'detail' -> 'record' as r) x
+            where e.session_id = 'session_control' and r ->> 'type' like 'execution.%'
+            order by e.session_seq" >&2 2>/dev/null || true
+    fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
-# scenario read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
+bb_scenario_install_db_fail
 note() { echo "044: $*"; }
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 
@@ -295,8 +233,6 @@ chmod 755 "$WORK/claude"
 # While `slow-start` exists, `spawn-hc server start` sleeps 3.5 s first.
 herdr_use_slow_wrapper "$WORK" "$WORK/slow-start" 3.5
 
-# `spawn loop` as systemd runs spawn-loop.service: started again 5 s after
-# it exits (Restart=always, RestartSec=5). Each start and exit is logged.
 cat >"$WORK/run-loop" <<'EOF'
 #!/bin/sh
 while [ ! -f "$WORK/loop.stop" ]; do
@@ -349,22 +285,10 @@ mkdir -p "$SPAWN_WORKSPACE_ROOT"
 
 bb_scenario_init_db
 
-start_loop() {
-    rm -f "$WORK/loop.stop" "$WORK/loop.pid"
-    sh "$WORK/run-loop" &
-    wrapper_pid=$!
-    i=0
-    until [ -s "$WORK/loop.pid" ]; do
-        i=$((i + 1))
-        [ "$i" -lt 100 ] || harness "the loop did not start"
-        sleep 0.1
-    done
-}
+start_loop() { bb_run_loop_start; }
 
-# --- helpers ----------------------------------------------------------------
 
 now_ms() { date +%s%3N; }
-q() { scalar "$1"; }
 put() { printf '%s\n' "$3" >"$WORK/state/$1.$2"; }
 get() { cat "$WORK/state/$1.$2" 2>/dev/null || true; }
 secs() { awk -v ms="$1" 'BEGIN { printf "%.1f", ms / 1000 }'; }

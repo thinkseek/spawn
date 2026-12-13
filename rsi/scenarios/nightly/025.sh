@@ -62,22 +62,10 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "025: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=025
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed grep awk python3; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap 025 bb_025_follow --no-runtime-dir psql git jq od bash sed grep awk python3
 
 MEASURE=${BB_025_MEASURE:-}
 AGENTS=12
@@ -87,68 +75,35 @@ CLAIM_MAX_MS=750
 READY_MAX_MS=2500
 LEASE_MS=120000
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-bb_scenario_home
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "025"
-SPAWN_DB_NAME="bb_025_follow_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 loop_pid=""
 cleanup() {
-    if [ -n "$loop_pid" ]; then
-        kill "$loop_pid" 2>/dev/null || true
-        wait "$loop_pid" 2>/dev/null || true
-    fi
+    bb_scenario_kill_pid "$loop_pid"
     herdr_cleanup
-    # The database and the logins init-db made for it.
     bb_scenario_database_drop
-    chmod -R u+rwX "$WORK" 2>/dev/null || true
-    rm -rf "$WORK"
+    bb_scenario_remove_work_writable
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        if [ -s "$WORK/loop.log" ]; then
-            echo "025: the loop's last lines:" >&2
-            tail -n 15 "$WORK/loop.log" >&2
-        fi
-        if [ -s "$WORK/engine.log" ]; then
-            echo "025: the engines' turn ends:" >&2
-            tail -n 6 "$WORK/engine.log" >&2
-        fi
+scenario_diagnostics() {
+    if [ -s "$WORK/loop.log" ]; then
+        echo "025: the loop's last lines:" >&2
+        tail -n 15 "$WORK/loop.log" >&2
     fi
-    bb_scenario_finish "$rc" "025"
+    if [ -s "$WORK/engine.log" ]; then
+        echo "025: the engines' turn ends:" >&2
+        tail -n 6 "$WORK/engine.log" >&2
+    fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-fail() {
-    bb_scenario_fail "$@"
-}
+bb_scenario_install_db_fail
 # A check that BB_025_MEASURE=1 only reports.
 measured_fail() {
     if [ -n "$MEASURE" ]; then
@@ -158,7 +113,6 @@ measured_fail() {
     fi
 }
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 
@@ -261,11 +215,8 @@ mkdir -p "$SPAWN_WORKSPACE_ROOT"
 
 bb_scenario_init_db
 
-# --- helpers ----------------------------------------------------------------
 
-now() { date +%s; }
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
-q() { scalar "$1"; }
 names=$(i=1; while [ "$i" -le "$AGENTS" ]; do printf 'r%02d ' "$i"; i=$((i + 1)); done)
 
 waiting() {
@@ -277,15 +228,6 @@ waiting() {
 all_waiting() {
     for name in $names; do
         waiting "session_resident_$name" || return 1
-    done
-}
-wait_until() { # <seconds> <command...>
-    limit=$1
-    shift
-    deadline=$(($(now) + limit))
-    until "$@"; do
-        [ "$(now)" -lt "$deadline" ] || return 1
-        sleep 0.5
     done
 }
 # Settled: no command open and no event for `$1` seconds in a row.

@@ -55,18 +55,12 @@
 set -u
 
 asserted=""
-harness() {
-    echo "237: harness: $*" >&2
-    exit 2
-}
+BB_SCENARIO_ID=237
+controller=$(cd "$(dirname "$0")/../.." && pwd)
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 [ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
-. "$controller/rsi/scenarios/lib/blackbox-common.sh"
-for tool in psql od timeout mkfifo date; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_require_tools psql od timeout mkfifo date
 real_psql=$(command -v psql)
 
 WORK=$(mktemp -d) || harness "mktemp failed"
@@ -98,13 +92,7 @@ cleanup() {
     fi
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    bb_scenario_finish "$rc" "237"
-}
-trap finish EXIT
+trap bb_default_finish EXIT
 trap 'exit 130' INT TERM
 
 : >"$WORK/failures"

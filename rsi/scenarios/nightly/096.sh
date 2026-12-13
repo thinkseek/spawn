@@ -60,57 +60,22 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "096: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=096
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-# The tree under test: the gate runs a scenario from the candidate's tree,
-# and $controller is the deployed controller's copy, which lacks the
-# candidate's web/src until it lands.
+bb_scenario_bootstrap 096 bb_096_warm psql jq od git sed grep sha256sum cut setpriv
+
 tree=$(pwd)
 [ -f "$tree/web/package.json" ] && [ -d "$tree/web/src" ] ||
     harness "run from the tree under test: no web/src under $tree"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql jq od git sed grep sha256sum cut setpriv; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
 real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_096_warm_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-# A scratch HOME and Claude Code projects dir: nothing here reads or writes
-# the real ones.
 HOME=$WORK/home
 SPAWN_CLAUDE_PROJECTS=$WORK/home/projects
 export HOME SPAWN_CLAUDE_PROJECTS
 mkdir -p "$SPAWN_CLAUDE_PROJECTS" || harness "mkdir $SPAWN_CLAUDE_PROJECTS failed"
 [ "${HOME#"$WORK"/}" != "$HOME" ] || harness "HOME is not a scratch directory under WORK: $HOME"
 [ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home" ;; esac
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-XDG_RUNTIME_DIR=$WORK/runtime
-mkdir -m 700 "$XDG_RUNTIME_DIR"
-export XDG_RUNTIME_DIR
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 # The integrators and warms this run started, by pid, one per line.
 : >"$WORK/pids"
@@ -118,37 +83,24 @@ cleanup() {
     while read -r pid; do
         kill -KILL "$pid" 2>/dev/null || true
     done <"$WORK/pids"
-    # The database and the logins init-db made for it.
     bb_scenario_database_drop
-    rm -rf "$WORK"
+    bb_scenario_remove_work
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        echo "096: the gate runs:" >&2
-        cat "$WORK/judged.log" >&2 2>/dev/null || true
-        echo "096: the integrators' last lines:" >&2
-        grep -v '^| ' "$WORK/integrate.log" 2>/dev/null | tail -n 20 >&2 || true
-    fi
-    bb_scenario_finish "$rc" "096"
+scenario_diagnostics() {
+    echo "096: the gate runs:" >&2
+    cat "$WORK/judged.log" >&2 2>/dev/null || true
+    echo "096: the integrators' last lines:" >&2
+    grep -v '^| ' "$WORK/integrate.log" 2>/dev/null | tail -n 20 >&2 || true
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# A failed check is reported and the run goes on; the run fails at its end
-# if any did. Unless the database is gone: then nothing read can be trusted.
 : >"$WORK/failures"
-check_failed() {
-    bb_scenario_check_failed "$@"
-}
 
 for name in SPAWN_PROGRAM SPAWN_JUDGE_URL SPAWN_JUDGE_MODEL SPAWN_MODEL_RELAY SPAWN_GATE \
     SPAWN_DISPATCH SPAWN_SUPERVISOR CLAUDE_CONFIG_DIR SPAWN_SERVE_TOKEN SPAWN_SERVE_DATABASE_URL \
@@ -172,13 +124,8 @@ while :; do
 done
 
 
-note() { echo "096: $*" >&2; }
-expect_eq() { # <got> <want> <what>
-    [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"
-}
 
 
-# --- the world -------------------------------------------------------------------------
 
 bb_scenario_git_config
 source_repo=$WORK/source.git
@@ -240,10 +187,7 @@ exit 0
 EOF
 chmod 755 "$WORK/fake-gate.sh"
 
-# --- helpers ---------------------------------------------------------------------------------
 
-now() { date +%s; }
-q() { scalar "$1"; }
 task_state() { q "select state from mission_tasks where id = $task"; }
 warm_runs() { # <commit>: how many warms of it started
     awk -v c="$1" '$2 == "warm-start" && $4 == c { n++ } END { print n + 0 }' "$WORK/judged.log"

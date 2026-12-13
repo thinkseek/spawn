@@ -28,17 +28,13 @@ check_failed() {
     exit 1
 }
 
-for tool in bash mktemp getent; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_require_tools bash mktemp getent
 tree=$(pwd)
 [ -d "$tree/deploy" ] || harness "run from the tree under test: no deploy/ under $tree"
 
 WORK=$(mktemp -d) || harness "mktemp failed"
 finish() {
-    rc=$?
-    trap - EXIT
-    set +e
+    bb_finish_begin
     rm -rf "$WORK"
     if [ "$rc" -eq 0 ]; then exit 0; fi
     if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi

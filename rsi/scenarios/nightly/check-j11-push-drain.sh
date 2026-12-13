@@ -54,40 +54,28 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "j11: harness: $*" >&2
-    exit 2
-}
+BB_SCENARIO_ID=j11
+controller=$(cd "$(dirname "$0")/../.." && pwd)
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 
 [ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
 
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
-. "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed grep; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_require_assertions
+bb_scenario_require_tools psql git jq od bash sed grep
 
 ROOT=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
 trap 'rm -rf "$ROOT"' EXIT
 # A scratch HOME in $ROOT: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
 real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
 HOME=$ROOT/home
 mkdir -p "$HOME"
 [ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home" ;; esac
 export HOME
-# The runtime directory too (backlog S20): what Spawn keeps there (a
 # launch's environment file, its terminals' leaders) stays in ROOT, never
-# in the real one. systemd's user manager stays reachable by its bus.
 bb_scenario_runtime_bus
 W021=$ROOT/s021
 mkdir -p "$W021"
-# Not $$ alone: the gate's PID namespace makes it the same small number.
 run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$W021" "j11p"
@@ -95,16 +83,12 @@ DB021="bb_j11_push_$run"
 SPAWN_PSQL=psql
 export SPAWN_PSQL
 
-# Configure this scenario's private PostgreSQL server.
 bb_scenario_pg_url
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
 # journey read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
+bb_scenario_install_db_fail
 
 made021=""
 loop_pid=""
@@ -136,8 +120,7 @@ teardown_021() {
     loop_pid=""
     herdr_cleanup
     if [ -n "$made021" ]; then
-        # The database and the logins init-db made for it.
-        sh "$controller/scripts/blackbox/scenario-db.sh" drop "$DB021" >/dev/null 2>&1 || true
+            sh "$controller/scripts/blackbox/scenario-db.sh" drop "$DB021" >/dev/null 2>&1 || true
         made021=""
     fi
 }
@@ -147,9 +130,7 @@ cleanup() {
     rm -rf "$ROOT"
 }
 finish() {
-    rc=$?
-    trap - EXIT
-    set +e
+    bb_finish_begin
     if [ "$rc" -ne 0 ]; then
         echo "j11: ended in section $section" >&2
         if [ "$section" = 021 ]; then
@@ -187,7 +168,6 @@ trap finish EXIT
 trap 'exit 130' INT TERM
 
 # Logins of this journey's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${DB021%"$run"}" >/dev/null 2>&1 || true
 
 journey_started=$(date +%s)
@@ -204,7 +184,6 @@ psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 ||
     harness "cannot create the database of section 021"
 made021=1
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 
@@ -363,10 +342,7 @@ while :; do
     sleep 1
 done
 
-# --- helpers ----------------------------------------------------------------
 
-now() { date +%s; }
-q() { scalar "$1"; }
 task_state() { q "select state from mission_tasks where id = $1"; }
 halted() { q "select coalesce(halted, '') from mission_missions where id = $1"; }
 baseline() { q "select coalesce(baseline, '') from mission_missions where id = $1"; }

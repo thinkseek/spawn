@@ -66,9 +66,7 @@ check_failed() {
 tree=$(pwd)
 relay_script=$tree/scripts/jev-relay.py
 [ -f "$relay_script" ] || harness "no scripts/jev-relay.py in the working directory $tree"
-for tool in python3 curl od; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_require_tools python3 curl od
 
 WORK=$(mktemp -d) || harness "mktemp failed"
 [ -d "$WORK" ] || harness "mktemp gave no directory"

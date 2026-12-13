@@ -33,10 +33,9 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "139: harness: $*" >&2
-    exit 2
-}
+BB_SCENARIO_ID=139
+controller=$(cd "$(dirname "$0")/../.." && pwd)
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 check_failed() {
     asserted=1
     echo "blackbox: $*" >&2
@@ -44,12 +43,7 @@ check_failed() {
 }
 
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-for tool in cargo psql od; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
-. "$controller/rsi/scenarios/lib/blackbox-common.sh"
+bb_scenario_require_tools cargo psql od
 [ -f "$controller/scripts/pg-url.sh" ] && [ -f "$controller/scripts/blackbox/scenario-db.sh" ] ||
     harness "no scripts/pg-url.sh or scripts/blackbox/scenario-db.sh in $controller"
 # The tree under test is the working directory (as in 107.sh): the gate runs
@@ -60,8 +54,7 @@ tree=$(pwd)
     harness "run from the tree under test: no Cargo.toml, Cargo.lock and crates/spawn-postgres under $tree"
 
 WORK=$(mktemp -d) || harness "mktemp failed"
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_139_schemas_$run"
+bb_scenario_db_name "bb_139_schemas"
 database_made=""
 cleanup() {
     if [ -n "$database_made" ]; then
@@ -69,16 +62,9 @@ cleanup() {
     fi
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    bb_scenario_finish "$rc" "139"
-}
-trap finish EXIT
+trap bb_default_finish EXIT
 trap 'exit 130' INT TERM
 
-# Configure this scenario's private PostgreSQL server.
 bb_scenario_pg_url
 SPAWN_PSQL=psql
 export SPAWN_PSQL

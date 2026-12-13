@@ -46,17 +46,14 @@ harness() {
 [ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
 command -v python3 >/dev/null 2>&1 || harness "python3 is not installed"
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-trap 'rm -rf "$WORK"' EXIT
+bb_scenario_new_work
 real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
 HOME=$WORK/home
 mkdir -m 700 "$HOME"
 [ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home" ;; esac
 export HOME
 finish() {
-    rc=$?
-    trap - EXIT
-    set +e
+    bb_finish_begin
     rm -rf "$WORK"
     if [ "$rc" -eq 0 ]; then exit 0; fi
     if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi

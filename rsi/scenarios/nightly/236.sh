@@ -57,9 +57,7 @@ elif [ -f "$tree/rsi/scenarios/nightly/145.sh" ]; then
 else
     harness "run from the tree under test: no rsi/scenarios/145.sh or rsi/scenarios/nightly/145.sh under $tree"
 fi
-for tool in gpg-connect-agent gpgconf readlink; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_require_tools gpg-connect-agent gpgconf readlink
 
 WORK=$(mktemp -d) || harness "mktemp failed"
 if [ "$s145" != rsi/scenarios/145.sh ]; then
@@ -80,9 +78,7 @@ cleanup() {
     rm -rf "$WORK"
 }
 finish() {
-    rc=$?
-    trap - EXIT
-    set +e
+    bb_finish_begin
     cleanup
     if [ "$rc" -eq 0 ]; then exit 0; fi
     if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
@@ -97,7 +93,6 @@ check_failed() {
     echo "blackbox: $*" >&2
     echo "$*" >>"$WORK/failures"
 }
-note() { echo "236: $*" >&2; }
 
 # The wrapper. State: $WORK/armed (the (4) refused excuse was seen), $WORK/left
 # (churned calls left; "all" for every call), $WORK/last (the last agent's home).

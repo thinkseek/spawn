@@ -44,48 +44,15 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "149: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=149
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
+bb_scenario_bootstrap 149 bb_149_drill psql pg_dump pg_restore gpg git jq od sha256sum python3 tar gzip awk sed cmp
+
 # Shared backup/R2/restore harness helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/backup-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql pg_dump pg_restore gpg git jq od sha256sum python3 tar gzip awk sed cmp; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-bb_scenario_home
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-XDG_RUNTIME_DIR=$WORK/runtime
-mkdir -m 700 "$XDG_RUNTIME_DIR"
-export XDG_RUNTIME_DIR
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_149_drill_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
 db_password=${PGPASSWORD-}
-
 database_made=""
 r2_pid=""
 serve_pid=""
@@ -96,18 +63,11 @@ finish() { bb_backup_finish "$?" "149"; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
-# scenario read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
-# --- the world ----------------------------------------------------------------
+bb_scenario_install_db_fail
 
 # The shared scratch world and this run's keys.
 bb_backup_world 149
@@ -168,7 +128,6 @@ export SPAWN_DATABASE_URL SPAWN_WORKSPACE_ROOT SPAWN_R2_ENV_FILE SPAWN_BACKUP_KE
 
 bb_scenario_init_db
 
-# --- helpers ----------------------------------------------------------------
 
 add_missions() { # add_missions <from> <to>: control records by a real command
     i=$1
@@ -235,7 +194,6 @@ snapshot() {
         done
     done
 }
-note() { echo "149: $*" >&2; }
 drill() { # drill <log>: run the restore drill into the scratch parent
     mkdir -p "$WORK/drills"
     capture "$SPAWN_BIN" backup restore-drill --into "$WORK/drills"

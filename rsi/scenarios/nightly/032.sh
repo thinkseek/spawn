@@ -129,10 +129,9 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "032: harness: $*" >&2
-    exit 2
-}
+BB_SCENARIO_ID=032
+controller=$(cd "$(dirname "$0")/../.." && pwd)
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 
 [ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
@@ -150,37 +149,17 @@ WINDOW_MS=20000     # a fault with no resumed work this long after it never reco
 CADENCE_MS=1000     # the engine's work unit cadence
 GAP_MS=5000         # a gap in durable progress longer than this is downtime
 
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
-. "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed awk sort comm curl python3; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_require_assertions
+bb_scenario_require_tools psql git jq od bash sed awk sort comm curl python3
 real_df=$(command -v df) || harness "df is not installed"
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
-HOME=$WORK/home
-mkdir -p "$HOME"
-[ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home";; esac
-export HOME
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
+bb_scenario_new_work
+bb_scenario_home
 bb_scenario_runtime_bus
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_032_soak_$run"
+bb_scenario_db_name "bb_032_soak"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "032"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
+bb_scenario_psql_env
 
 # shellcheck source=scripts/pg-url.sh
 . "$controller/scripts/pg-url.sh"
@@ -224,45 +203,32 @@ cleanup() {
     if [ -n "$slice" ]; then
         systemctl --user stop "$slice" >/dev/null 2>&1 || true
     fi
-    # The database and the logins init-db made for it.
     bb_scenario_database_drop
-    chmod -R u+rwX "$WORK" 2>/dev/null || true
-    rm -rf "$WORK"
+    bb_scenario_remove_work_writable
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        if [ -s "$WORK/loop.log" ]; then
-            echo "032: the loop's last lines:" >&2
-            grep -v '^\s*$' "$WORK/loop.log" | tail -n 12 >&2
-        fi
-        if [ -s "$WORK/loop-runs" ]; then
-            echo "032: the loop's runs (started_ms ended_ms status):" >&2
-            tail -n 8 "$WORK/loop-runs" >&2
-        fi
-        if [ -s "$WORK/engine.log" ]; then
-            echo "032: the engine's last starts and turns:" >&2
-            tail -n 10 "$WORK/engine.log" >&2
-        fi
+scenario_diagnostics() {
+    if [ -s "$WORK/loop.log" ]; then
+        echo "032: the loop's last lines:" >&2
+        grep -v '^\s*$' "$WORK/loop.log" | tail -n 12 >&2
     fi
-    bb_scenario_finish "$rc" "032"
+    if [ -s "$WORK/loop-runs" ]; then
+        echo "032: the loop's runs (started_ms ended_ms status):" >&2
+        tail -n 8 "$WORK/loop-runs" >&2
+    fi
+    if [ -s "$WORK/engine.log" ]; then
+        echo "032: the engine's last starts and turns:" >&2
+        tail -n 10 "$WORK/engine.log" >&2
+    fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
-# scenario read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
+bb_scenario_install_db_fail
 # A check that BB_032_MEASURE=1 only reports.
 failed_any=""
 measured_fail() {
@@ -275,12 +241,10 @@ measured_fail() {
 }
 
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
-q() { scalar "$1"; }
 secs() { # secs <ms>: seconds with one decimal
     awk -v ms="$1" 'BEGIN { printf "%.1f", ms / 1000 }'
 }
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 

@@ -87,84 +87,36 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "049: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=049
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-# The tree under test: the gate runs a scenario from the candidate's tree,
-# and $controller is the deployed controller's copy, which lacks the
-# candidate's web/src until it lands.
+bb_scenario_bootstrap 049 bb_049_intents psql jq od curl sed grep node
+
 tree=$(pwd)
 [ -f "$tree/web/package.json" ] && [ -d "$tree/web/src" ] ||
     harness "run from the tree under test: no web/src under $tree"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql jq od curl sed grep node; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
-
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-bb_scenario_home
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-XDG_RUNTIME_DIR=$WORK/runtime
-mkdir -m 700 "$XDG_RUNTIME_DIR"
-export XDG_RUNTIME_DIR
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_049_intents_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 serve_pid=""
 cleanup() {
-    if [ -n "$serve_pid" ]; then
-        kill "$serve_pid" 2>/dev/null || true
-        wait "$serve_pid" 2>/dev/null || true
-    fi
-    # The database and the logins init-db made for it.
+    bb_scenario_kill_pid "$serve_pid"
     bb_scenario_database_drop
-    rm -rf "$WORK"
+    bb_scenario_remove_work
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ] && [ -s "$WORK/api.json" ]; then
-        echo "049: the last answer (first 60 lines):" >&2
-        head -n 60 "$WORK/api.json" >&2
-    fi
-    bb_scenario_finish "$rc" "049"
+scenario_diagnostics() {
+if [ -s "$WORK/api.json" ]; then
+    echo "049: the last answer (first 60 lines):" >&2
+    head -n 60 "$WORK/api.json" >&2
+fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-fail() {
-    bb_scenario_fail "$@"
-}
+bb_scenario_install_db_fail
 
 for name in SPAWN_PROGRAM SPAWN_JUDGE_URL SPAWN_JUDGE_MODEL SPAWN_MODEL_RELAY SPAWN_GATE \
     SPAWN_DISPATCH SPAWN_SUPERVISOR CLAUDE_CONFIG_DIR SPAWN_SERVE_TOKEN SPAWN_SERVE_DATABASE_URL; do
@@ -178,7 +130,6 @@ mkdir -p "$SPAWN_WORKSPACE_ROOT"
 bb_scenario_init_db
 
 
-# --- the history ----------------------------------------------------------------
 
 U_MS=$(scalar "select (floor(extract(epoch from clock_timestamp())) * 1000)::bigint")
 case "$U_MS" in '' | *[!0-9]*) harness "no database time: [$U_MS]" ;; esac

@@ -62,47 +62,16 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "239: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=239
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed grep date; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap 239 bb_239_steal --no-runtime-dir psql git jq od bash sed grep date
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-trap 'rm -rf "$WORK"' EXIT
 # A scratch HOME, and the tmux server's socket, in WORK (cc-rules (a)).
-real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
-HOME=$WORK/home
-mkdir -p "$HOME"
-[ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home";; esac
-export HOME
-bb_scenario_runtime_bus
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_239_steal_$run"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "239"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 loop_pid=""
-stop_loop() {
-    bb_scenario_stop_loop
-}
 cleanup() {
     stop_loop
     herdr_cleanup
@@ -112,16 +81,13 @@ cleanup() {
     chmod -R u+rwX "$WORK" 2>/dev/null || true
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ] && [ -s "$WORK/loop.log" ]; then
-        echo "239: the loop's last lines:" >&2
-        tail -n 12 "$WORK/loop.log" >&2
-    fi
-    bb_scenario_finish "$rc" "239"
+scenario_diagnostics() {
+if [ -s "$WORK/loop.log" ]; then
+    echo "239: the loop's last lines:" >&2
+    tail -n 12 "$WORK/loop.log" >&2
+fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
@@ -129,14 +95,11 @@ bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-fail() {
-    bb_scenario_fail "$@"
-}
+bb_scenario_install_db_fail
 expect_eq() { # <got> <want> <what>
     [ "$1" = "$2" ] || fail "$3: expected [$2], got [$1]"
 }
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 
@@ -259,10 +222,7 @@ init_db() {
 }
 init_db
 
-# --- helpers ----------------------------------------------------------------
 
-now() { date +%s; }
-q() { scalar "$1"; }
 spawn_ok() {
     capture "$SPAWN_BIN" "$@"
     [ "$status" -eq 0 ] || harness "spawn $*: exit $status: $(err)"

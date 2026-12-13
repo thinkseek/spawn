@@ -38,63 +38,30 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "077: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
-# The candidate's tree: the gate runs a scenario from inside it, and its
-# web/src is what the page would run (the controller holds main's copy).
-tree=$(pwd)
+BB_SCENARIO_ID=077
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
+bb_scenario_bootstrap 077 bb_077_runs --no-runtime-dir psql git jq od bash sed grep awk curl node
+
+tree=$(pwd)
 [ -f "$tree/web/src/fleetDecisions.ts" ] || harness "no web/src/fleetDecisions.ts under $tree (run from the candidate's tree)"
-for tool in psql git jq od bash sed grep awk curl node; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
-
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-bb_scenario_home
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_077_runs_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 serve_pid=""
 cleanup() {
-    if [ -n "$serve_pid" ]; then
-        kill "$serve_pid" 2>/dev/null || true
-        wait "$serve_pid" 2>/dev/null || true
-    fi
+    bb_scenario_kill_pid "$serve_pid"
     if [ -n "$database_made" ]; then
         sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1 || true
     fi
     chmod -R u+rwX "$WORK" 2>/dev/null || true
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ] && [ -s "$WORK/serve.log" ]; then
-        echo "077: serve's last lines:" >&2
-        tail -n 10 "$WORK/serve.log" >&2
-    fi
-    bb_scenario_finish "$rc" "077"
+scenario_diagnostics() {
+if [ -s "$WORK/serve.log" ]; then
+    echo "077: serve's last lines:" >&2
+    tail -n 10 "$WORK/serve.log" >&2
+fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
@@ -102,17 +69,8 @@ bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# A failed check is reported and the run goes on; the run fails at its end
-# if any did. Unless the database is gone: then nothing read can be trusted.
 : >"$WORK/failures"
-check_failed() {
-    bb_scenario_check_failed "$@"
-}
-expect_eq() { # <got> <want> <what>
-    [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"
-}
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 repo=$WORK/repo.git
@@ -157,9 +115,7 @@ printf '<!doctype html><title>spawn</title>\n' >"$WORK/web/index.html"
 
 bb_scenario_init_db
 
-# --- helpers ----------------------------------------------------------------
 
-note() { echo "077: $*" >&2; }
 
 record() { # <JSON>: written as the integrator writes it; prints the event id
     id=$(psql -d "$SPAWN_DB_NAME" -tA -v ON_ERROR_STOP=1 -c "select spawn_control_record('$1'::jsonb)" 2>"$WORK/rec.err" | head -n 1)
@@ -167,20 +123,6 @@ record() { # <JSON>: written as the integrator writes it; prints the event id
     echo "$id"
 }
 
-start_serve() {
-    "$SPAWN_BIN" serve --address "127.0.0.1:0" --web "$WORK/web" >"$WORK/serve.log" 2>&1 &
-    serve_pid=$!
-    port=""
-    i=0
-    while [ "$i" -lt 100 ]; do
-        i=$((i + 1))
-        port=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$WORK/serve.log" 2>/dev/null | head -n 1)
-        [ -n "$port" ] && break
-        sleep 0.1
-    done
-    [ -n "$port" ] || harness "serve did not start: $(head -c 400 "$WORK/serve.log")"
-    base="http://127.0.0.1:$port"
-}
 
 # --- the missions ----------------------------------------------------------------
 

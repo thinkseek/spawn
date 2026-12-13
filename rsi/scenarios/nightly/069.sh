@@ -42,90 +42,50 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "069: harness: $*" >&2
-    exit 2
-}
+BB_SCENARIO_ID=069
+controller=$(cd "$(dirname "$0")/../.." && pwd)
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 
 [ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
 
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
-. "$controller/rsi/scenarios/lib/blackbox-common.sh"
-# The tree under test: the gate runs a scenario from the candidate's tree,
-# and $controller is the deployed controller's copy, which lacks the
-# candidate's web/src until it lands.
 tree=$(pwd)
 [ -f "$tree/web/package.json" ] && [ -d "$tree/web/src" ] ||
     harness "run from the tree under test: no web/src under $tree"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql jq od curl sed grep sha1sum cut node; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_require_assertions
+bb_scenario_require_tools psql jq od curl sed grep sha1sum cut node
 
 WORK=$(mktemp -d) || harness "mktemp failed"
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_069_conflicts_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-# A scratch HOME and Claude Code projects dir: nothing here reads or writes
-# the real ones.
-real_home=$HOME
-HOME=$WORK/home
-SPAWN_CLAUDE_PROJECTS=$WORK/home/projects
-export HOME SPAWN_CLAUDE_PROJECTS
-mkdir -p "$SPAWN_CLAUDE_PROJECTS" || harness "mkdir $SPAWN_CLAUDE_PROJECTS failed"
-[ "$HOME" != "$real_home" ] && [ "${HOME#"$WORK"/}" != "$HOME" ] || harness "HOME is not a scratch directory under WORK: $HOME"
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
+bb_scenario_db_name "bb_069_conflicts"
+bb_scenario_psql_env
+bb_scenario_home_projects
 bb_scenario_runtime_bus
-XDG_RUNTIME_DIR=$WORK/runtime
-mkdir -m 700 "$XDG_RUNTIME_DIR"
-export XDG_RUNTIME_DIR
+bb_scenario_runtime_dir
 
-# Configure this scenario's private PostgreSQL server.
 bb_scenario_pg_url
 
 database_made=""
 serve_pid=""
 cleanup() {
-    if [ -n "$serve_pid" ]; then
-        kill "$serve_pid" 2>/dev/null || true
-        wait "$serve_pid" 2>/dev/null || true
-    fi
-    # The database and the logins init-db made for it.
+    bb_scenario_kill_pid "$serve_pid"
     bb_scenario_database_drop
-    rm -rf "$WORK"
+    bb_scenario_remove_work
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ] && [ -s "$WORK/api.json" ]; then
-        echo "069: the last answer (first 60 lines):" >&2
-        head -n 60 "$WORK/api.json" >&2
-    fi
-    bb_scenario_finish "$rc" "069"
+scenario_diagnostics() {
+if [ -s "$WORK/api.json" ]; then
+    echo "069: the last answer (first 60 lines):" >&2
+    head -n 60 "$WORK/api.json" >&2
+fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# A failed check is reported and the run goes on; the run fails at its end
-# if any did. Unless the database is gone: then nothing read can be trusted.
 : >"$WORK/failures"
-check_failed() {
-    bb_scenario_check_failed "$@"
-}
 
 for name in SPAWN_PROGRAM SPAWN_JUDGE_URL SPAWN_JUDGE_MODEL SPAWN_MODEL_RELAY SPAWN_GATE \
     SPAWN_DISPATCH SPAWN_SUPERVISOR CLAUDE_CONFIG_DIR SPAWN_SERVE_TOKEN SPAWN_SERVE_DATABASE_URL; do
@@ -139,13 +99,8 @@ mkdir -p "$SPAWN_WORKSPACE_ROOT"
 bb_scenario_init_db
 
 
-note() { echo "069: $*" >&2; }
-expect_eq() { # <got> <want> <what>
-    [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"
-}
 
 
-# --- the history -------------------------------------------------------------------------
 
 B=$(printf 'bb-069-base' | sha1sum | cut -c1-40)
 C=$(printf 'bb-069-candidate' | sha1sum | cut -c1-40)

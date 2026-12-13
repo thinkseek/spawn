@@ -33,116 +33,49 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "138: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
+BB_SCENARIO_ID=138
+controller=$(cd "$(dirname "$0")/../.." && pwd)
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
+bb_scenario_bootstrap 138 bb_138_later --no-runtime-dir psql git jq od bash sed awk curl node python3
 
 tree=$(pwd)
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
-. "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed awk curl node python3; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-bb_scenario_home
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "138"
-SPAWN_DB_NAME="bb_138_later_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 wrapper_pid=""
 serve_pid=""
-stop_loop() {
-    [ -n "$wrapper_pid" ] || return 0
-    : >"$WORK/loop.stop"
-    child=$(cat "$WORK/loop.pid" 2>/dev/null || true)
-    if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || true; fi
-    i=0
-    while kill -0 "$wrapper_pid" 2>/dev/null; do
-        i=$((i + 1))
-        if [ "$i" -eq 150 ] && [ -n "$child" ]; then kill -KILL "$child" 2>/dev/null || true; fi
-        if [ "$i" -ge 200 ]; then
-            kill -KILL "$wrapper_pid" 2>/dev/null || true
-            break
-        fi
-        sleep 0.2
-    done
-    wait "$wrapper_pid" 2>/dev/null || true
-    wrapper_pid=""
-}
-stop_serve() {
-    [ -n "$serve_pid" ] || return 0
-    kill "$serve_pid" 2>/dev/null || true
-    wait "$serve_pid" 2>/dev/null || true
-    serve_pid=""
-}
+stop_loop() { bb_run_loop_stop; }
 cleanup() {
     stop_serve
     stop_loop
     herdr_cleanup
-    # The database and the logins init-db made for it.
     bb_scenario_database_drop
-    chmod -R u+rwX "$WORK" 2>/dev/null || true
-    rm -rf "$WORK"
+    bb_scenario_remove_work_writable
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        for log in loop serve; do
-            if [ -s "$WORK/$log.log" ]; then
-                echo "138: the $log's last lines:" >&2
-                grep -v '^\s*$' "$WORK/$log.log" | tail -n 8 >&2
-            fi
-        done
-        if [ -s "$WORK/engine.log" ]; then
-            echo "138: the engines' last lines (ms agent what):" >&2
-            tail -n 8 "$WORK/engine.log" >&2
+scenario_diagnostics() {
+    for log in loop serve; do
+        if [ -s "$WORK/$log.log" ]; then
+            echo "138: the $log's last lines:" >&2
+            grep -v '^\s*$' "$WORK/$log.log" | tail -n 8 >&2
         fi
+    done
+    if [ -s "$WORK/engine.log" ]; then
+        echo "138: the engines' last lines (ms agent what):" >&2
+        tail -n 8 "$WORK/engine.log" >&2
     fi
-    bb_scenario_finish "$rc" "138"
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
-# scenario read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
+bb_scenario_install_db_fail
 note() { echo "138: $*"; }
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 
@@ -248,7 +181,6 @@ chmod 755 "$WORK/claude"
 # terminal fails before typing (`agent_not_ready`).
 herdr_use_fault_proxy "$WORK" --refuse-stage-file "$WORK/refuse"
 
-# `spawn loop` as systemd runs spawn-loop.service: started again 5 s after
 # it exits (Restart=always, RestartSec=5).
 cat >"$WORK/run-loop" <<'EOF'
 #!/bin/sh
@@ -300,17 +232,7 @@ mkdir -p "$SPAWN_WORKSPACE_ROOT"
 
 bb_scenario_init_db
 
-start_loop() {
-    rm -f "$WORK/loop.stop" "$WORK/loop.pid"
-    sh "$WORK/run-loop" &
-    wrapper_pid=$!
-    i=0
-    until [ -s "$WORK/loop.pid" ]; do
-        i=$((i + 1))
-        [ "$i" -lt 100 ] || harness "the loop did not start"
-        sleep 0.1
-    done
-}
+start_loop() { bb_run_loop_start; }
 web=$WORK/web
 mkdir -p "$web"
 printf '<!doctype html><title>spawn</title>\n' >"$web/index.html"
@@ -318,29 +240,10 @@ printf '<!doctype html><title>spawn</title>\n' >"$web/index.html"
 # the launch, and the launch appends. With `serve >"$WORK/serve.log" &` the
 # truncation ran in the child, after the fork, so this shell could read the
 # stopped serve's port line first and send every request to a dead port.
-start_serve() {
-    : >"$WORK/serve.log"
-    "$SPAWN_BIN" serve --address "127.0.0.1:0" --web "$web" >>"$WORK/serve.log" 2>&1 &
-    serve_pid=$!
-    port=""
-    i=0
-    while [ "$i" -lt 100 ]; do
-        i=$((i + 1))
-        port=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$WORK/serve.log" 2>/dev/null | head -n 1)
-        [ -n "$port" ] && break
-        sleep 0.1
-    done
-    [ -n "$port" ] || harness "serve did not start: $(head -c 400 "$WORK/serve.log")"
-    base="http://127.0.0.1:$port"
-    # This launch answers on the port it named.
-    ready=$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' "$base/" 2>"$WORK/ready.err") || true
-    [ "$ready" = 200 ] || harness "serve (pid $serve_pid) named port $port and GET / there answered [$ready]: $(head -c 300 "$WORK/ready.err")"
-}
+start_serve() { bb_start_serve_ready "$web"; }
 
-# --- helpers ----------------------------------------------------------------
 
 now_ms() { date +%s%3N; }
-q() { scalar "$1"; }
 put() { printf '%s\n' "$3" >"$WORK/state/$1.$2"; }
 get() { cat "$WORK/state/$1.$2" 2>/dev/null || true; }
 # api <path> <file>: GET from serve; its status code.

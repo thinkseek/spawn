@@ -51,52 +51,16 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "057: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
-# The candidate's tree: the gate runs a scenario from inside it, and its
-# web/src is what the page would run (the controller holds main's copy).
-tree=$(pwd)
+BB_SCENARIO_ID=057
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-[ -f "$tree/web/src/home.ts" ] || harness "no web/src/home.ts under $tree (run from the candidate's tree)"
-for tool in psql git jq od bash sed grep awk curl node python3; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap 057 bb_057_runs --no-runtime-dir psql git jq od bash sed grep awk curl node python3
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
-HOME=$WORK/home
-mkdir -p "$HOME"
-[ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home";; esac
-export HOME
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_057_runs_$run"
+tree=$(pwd)
+[ -f "$tree/web/src/home.ts" ] || harness "no web/src/home.ts under $tree (run from the candidate's tree)"
+
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "057"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 loop_pid=""
 serve_pid=""
@@ -114,29 +78,24 @@ cleanup() {
     chmod -R u+rwX "$WORK" 2>/dev/null || true
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        if [ -s "$WORK/loop.log" ]; then
-            echo "057: the loop's last lines:" >&2
-            tail -n 12 "$WORK/loop.log" >&2
-        fi
-        if [ -s "$WORK/judge.log" ]; then
-            echo "057: the judge's answers (ms, session, stuck):" >&2
-            tail -n 12 "$WORK/judge.log" >&2
-        fi
-        if [ -n "$database_made" ]; then
-            echo "057: the tasks (id, state, session):" >&2
-            psql -d "$SPAWN_DB_NAME" -tA -c "select id, state, session_id from mission_tasks order by id" >&2 2>/dev/null || true
-            echo "057: the stuck alerts (key, state, evidence, cleared evidence):" >&2
-            psql -d "$SPAWN_DB_NAME" -tA -c "select key, state, fired_at_ms, evidence::text, coalesce(cleared_evidence::text, '')
-                from spawn_alerts where kind = 'agent_stuck' order by fired_event_id" >&2 2>/dev/null || true
-        fi
+scenario_diagnostics() {
+    if [ -s "$WORK/loop.log" ]; then
+        echo "057: the loop's last lines:" >&2
+        tail -n 12 "$WORK/loop.log" >&2
     fi
-    bb_scenario_finish "$rc" "057"
+    if [ -s "$WORK/judge.log" ]; then
+        echo "057: the judge's answers (ms, session, stuck):" >&2
+        tail -n 12 "$WORK/judge.log" >&2
+    fi
+    if [ -n "$database_made" ]; then
+        echo "057: the tasks (id, state, session):" >&2
+        psql -d "$SPAWN_DB_NAME" -tA -c "select id, state, session_id from mission_tasks order by id" >&2 2>/dev/null || true
+        echo "057: the stuck alerts (key, state, evidence, cleared evidence):" >&2
+        psql -d "$SPAWN_DB_NAME" -tA -c "select key, state, fired_at_ms, evidence::text, coalesce(cleared_evidence::text, '')
+            from spawn_alerts where kind = 'agent_stuck' order by fired_event_id" >&2 2>/dev/null || true
+    fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
@@ -144,17 +103,8 @@ bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# A failed check is reported and the run goes on; the run fails at its end
-# if any did. Unless the database is gone: then nothing read can be trusted.
 : >"$WORK/failures"
-check_failed() {
-    bb_scenario_check_failed "$@"
-}
-expect_eq() { # <got> <want> <what>
-    [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"
-}
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 repo=$WORK/repo.git
@@ -282,7 +232,6 @@ SPAWN_WORKER=worker-bb
 SPAWN_SUPERVISOR=1
 SPAWN_JUDGE_URL=http://127.0.0.1:$judge_port
 SPAWN_LOOP_INTERVAL_MS=300
-# The alert step reads every 2 s (default 30 s) with zero stuck dwell.
 SPAWN_ALERT_CHECK_SECS=2
 SPAWN_ALERT_STUCK_IDLE_DWELL_SECS=0
 SPAWN_ALERT_STUCK_QUIET_DWELL_SECS=0
@@ -310,20 +259,7 @@ printf '<!doctype html><title>spawn</title>\n' >"$WORK/web/index.html"
 
 bb_scenario_init_db
 
-# --- helpers ----------------------------------------------------------------
 
-now() { date +%s; }
-q() { scalar "$1"; }
-note() { echo "057: $*" >&2; }
-wait_until() { # <seconds> <command...>
-    limit=$1
-    shift
-    deadline=$(($(now) + limit))
-    until "$@"; do
-        [ "$(now)" -lt "$deadline" ] || return 1
-        sleep 0.5
-    done
-}
 record() { # <JSON>: written as the integrator writes it; prints the event id
     id=$(psql -d "$SPAWN_DB_NAME" -tA -v ON_ERROR_STOP=1 -c "select spawn_control_record('$1'::jsonb)" 2>"$WORK/rec.err" | head -n 1)
     case "$id" in '' | *[!0-9]*) harness "writing $1 failed: $(head -c 300 "$WORK/rec.err")";; esac
@@ -365,20 +301,6 @@ observed_stuck() {
               and (kind -> 'detail' -> 'observation' ->> 'stuck')::float8 >= 0.5")" -gt 0 ]
 }
 
-start_serve() {
-    "$SPAWN_BIN" serve --address "127.0.0.1:0" --web "$WORK/web" >"$WORK/serve.log" 2>&1 &
-    serve_pid=$!
-    port=""
-    i=0
-    while [ "$i" -lt 100 ]; do
-        i=$((i + 1))
-        port=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$WORK/serve.log" 2>/dev/null | head -n 1)
-        [ -n "$port" ] && break
-        sleep 0.1
-    done
-    [ -n "$port" ] || harness "serve did not start: $(head -c 400 "$WORK/serve.log")"
-    base="http://127.0.0.1:$port"
-}
 home_json() {
     code=$(curl -s --noproxy '*' -o "$WORK/home.json" -w '%{http_code}' "$base/api/home" 2>/dev/null) || code=000
     [ "$code" = 200 ] || harness "GET /api/home answered $code: $(head -c 300 "$WORK/home.json" 2>/dev/null)"

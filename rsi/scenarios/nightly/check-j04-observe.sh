@@ -63,7 +63,6 @@ PHASE_DB=observe
 # shellcheck source=scripts/blackbox/phase.sh
 . "$(cd "$(dirname "$0")/../.." && pwd)/scripts/blackbox/phase.sh"
 
-# --- the world ----------------------------------------------------------------
 
 cat >"$WORK/gitconfig" <<'EOF'
 [user]
@@ -186,8 +185,6 @@ export SPAWN_DATABASE_URL SPAWN_GIT_REPO SPAWN_WORKSPACE_ROOT SPAWN_CLAUDE_PROGR
 mkdir -p "$SPAWN_WORKSPACE_ROOT"
 : >"$WORK/engine.log"
 
-# The test server is shared: another run's init-db can collide on cluster-wide
-# objects ("tuple concurrently updated"). init-db is idempotent.
 tries=0
 while :; do
     capture "$SPAWN_BIN" init-db
@@ -197,10 +194,7 @@ while :; do
     sleep 1
 done
 
-# --- helpers ----------------------------------------------------------------
 
-now() { date +%s; }
-q() { scalar "$1"; }
 
 session=session_resident_core
 agent=agent_resident_core

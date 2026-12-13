@@ -32,43 +32,17 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "225: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=225
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql jq od sed grep curl head; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap 225 bb_225_basis --no-runtime-dir psql jq od sed grep curl head
 
 WORK=$(mktemp -d) || harness "mktemp failed"
 [ -d "$WORK" ] || harness "mktemp gave no directory"
 trap 'rm -rf "$WORK"' EXIT
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_225_basis_$run"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 test_made=""
 serve_pid=""
-stop_serve() {
-    [ -n "$serve_pid" ] || return 0
-    kill "$serve_pid" 2>/dev/null || true
-    wait "$serve_pid" 2>/dev/null || true
-    serve_pid=""
-}
 cleanup() {
     stop_serve
     if [ -n "$database_made" ]; then
@@ -79,16 +53,13 @@ cleanup() {
     fi
     rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ] && [ -s "$WORK/api.json" ]; then
-        echo "225: the last answer's disk figures:" >&2
-        jq -c '[.diagnostics[]? | select(.key == "storage.disk_fall" or .key == "storage.free_bytes")]' "$WORK/api.json" >&2 2>/dev/null || true
-    fi
-    bb_scenario_finish "$rc" "225"
+scenario_diagnostics() {
+if [ -s "$WORK/api.json" ]; then
+    echo "225: the last answer's disk figures:" >&2
+    jq -c '[.diagnostics[]? | select(.key == "storage.disk_fall" or .key == "storage.free_bytes")]' "$WORK/api.json" >&2 2>/dev/null || true
+fi
 }
+finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
@@ -102,12 +73,6 @@ test_made=1
 . "$controller/scripts/blackbox/assertions.sh"
 
 : >"$WORK/failures"
-check_failed() {
-    bb_scenario_check_failed "$@"
-}
-expect_eq() { # <got> <want> <what>
-    [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"
-}
 
 for name in SPAWN_SERVE_DATABASE_URL SPAWN_SESSION_BACKUP_STATUS SPAWN_FLEET_TEST_DATABASE_URL \
     SPAWN_API_TOKEN http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; do
@@ -137,32 +102,11 @@ while :; do
     sleep 1
 done
 
-q() { scalar "$1"; }
-note() { echo "225: $*" >&2; }
 HOUR=3600000
 DAY=$((24 * HOUR))
 GB=1000000000
 
-answer() { # <what>: GET /api/core-lines into WORK/api.json
-    # The last serve's log goes first: the redirection below truncates it in
-    # the child, so a read right after the fork could see the old port.
-    rm -f "$WORK/serve.log" "$WORK/api.json"
-    SPAWN_TEST_DATABASE_URL="$server_url/$TEST_DB_NAME" \
-        "$SPAWN_BIN" serve --address "127.0.0.1:0" --web "$WORK/web" >"$WORK/serve.log" 2>&1 &
-    serve_pid=$!
-    port=""
-    i=0
-    while [ "$i" -lt 100 ]; do
-        i=$((i + 1))
-        port=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$WORK/serve.log" 2>/dev/null | head -n 1)
-        [ -n "$port" ] && break
-        sleep 0.1
-    done
-    [ -n "$port" ] || harness "serve did not start ($1): $(head -c 400 "$WORK/serve.log")"
-    code=$(curl -s --noproxy '*' -o "$WORK/api.json" -w '%{http_code}' "http://127.0.0.1:$port/api/core-lines" 2>/dev/null) || code=000
-    [ "$code" = 200 ] || harness "GET /api/core-lines answered $code ($1): $(head -c 200 "$WORK/api.json")"
-    stop_serve
-}
+answer() { bb_answer_core_lines "$1" "$TEST_DB_NAME"; }
 # The disk_fall diagnostic: "<value> <basis>", "none" for a missing field.
 fall_said() {
     jq -r '[.diagnostics[]? | select(.key == "storage.disk_fall")] | first

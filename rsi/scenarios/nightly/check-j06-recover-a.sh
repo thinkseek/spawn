@@ -77,70 +77,18 @@
 set -eu
 
 asserted=""
-harness() {
-    echo "j06: harness: $*" >&2
-    exit 2
-}
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
+BB_SCENARIO_ID=j06
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql git jq od bash sed awk curl python3 sha256sum openssl dd; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
-done
+bb_scenario_bootstrap j06 bb_j06_recover --no-runtime-dir psql git jq od bash sed awk curl python3 sha256sum openssl dd
 
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
-HOME=$WORK/home
-mkdir -p "$HOME"
-[ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home";; esac
-export HOME
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
-bb_scenario_runtime_bus
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-SPAWN_DB_NAME="bb_j06_recover_$run"
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "j06"
-SPAWN_PSQL=psql
-export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
-
 database_made=""
 wrapper_pid=""
 relay_pid=""
 watch_pid=""
-stop_loop() {
-    [ -n "$wrapper_pid" ] || return 0
-    : >"$WORK/loop.stop"
-    child=$(cat "$WORK/loop.pid" 2>/dev/null || true)
-    if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || true; fi
-    i=0
-    while kill -0 "$wrapper_pid" 2>/dev/null; do
-        i=$((i + 1))
-        if [ "$i" -eq 150 ] && [ -n "$child" ]; then kill -KILL "$child" 2>/dev/null || true; fi
-        if [ "$i" -ge 200 ]; then
-            kill -KILL "$wrapper_pid" 2>/dev/null || true
-            break
-        fi
-        sleep 0.2
-    done
-    wait "$wrapper_pid" 2>/dev/null || true
-    wrapper_pid=""
-}
+stop_loop() { bb_run_loop_stop; }
 cleanup() {
     stop_loop
     herdr_cleanup
@@ -148,15 +96,11 @@ cleanup() {
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     done
-    # The database and the logins init-db made for it.
     bb_scenario_database_drop
-    chmod -R u+rwX "$WORK" 2>/dev/null || true
-    rm -rf "$WORK"
+    bb_scenario_remove_work_writable
 }
 finish() {
-    rc=$?
-    trap - EXIT
-    set +e
+    bb_finish_begin
     if [ "$rc" -ne 0 ]; then
         if [ -s "$WORK/loop.log" ]; then
             echo "j06: the loop's last lines:" >&2
@@ -184,7 +128,6 @@ trap finish EXIT
 trap 'exit 130' INT TERM
 
 # Logins of this journey's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1 || true
 psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 ||
     harness "cannot create the journey database"
@@ -192,16 +135,12 @@ database_made=1
 
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
 # journey read can be trusted, and that is the harness's failure.
-fail() {
-    bb_scenario_fail "$@"
-}
+bb_scenario_install_db_fail
 # 028's BB_028_MEASURE is not carried: a check fails as it does in the gate.
 measured_fail() { fail "$*"; }
 note() { echo "j06: $*"; }
 
-# --- the world ----------------------------------------------------------------
 
 bb_scenario_git_config
 
@@ -460,8 +399,6 @@ ENGINE
 chmod 755 "$WORK/claude"
 
 
-# `spawn loop` as systemd runs spawn-loop.service: started again 5 s after
-# it exits (Restart=always, RestartSec=5). Each start and exit is logged.
 cat >"$WORK/run-loop.sh" <<'EOF'
 #!/bin/sh
 while [ ! -f "$WORK/loop.stop" ]; do
@@ -565,10 +502,8 @@ start_loop() {
     done
 }
 
-# --- helpers ----------------------------------------------------------------
 
 now_ms() { date +%s%3N; }
-q() { scalar "$1"; }
 put() { printf '%s\n' "$3" >"$WORK/state/$1.$2"; }
 get() { cat "$WORK/state/$1.$2" 2>/dev/null || true; }
 secs() { awk -v ms="$1" 'BEGIN { printf "%.1f", ms / 1000 }'; }
