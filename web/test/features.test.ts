@@ -1416,3 +1416,116 @@ test("release evidence keeps deploy, baseline, verification and runtime apart", 
     "missing proof is not styled as a runtime failure",
   );
 });
+
+test("issue #754 normalizes baseline TTL states and per-feature online runtime probes", () => {
+  const head = "c".repeat(40);
+  const map = normalizeFeatureMap({
+    generated_at_ms: 2_000,
+    missions: [
+      {
+        id: 4,
+        text: "Spawn",
+        release_evidence: {
+          deploy: { event: 12, head, at_ms: 1_500 },
+          baseline: {
+            commit: head,
+            signed: true,
+            issued_at_ms: 1_000,
+            expires_at_ms: 1_900,
+            at_ms: 1_005,
+            ttl_state: "rollback_grace",
+            rollback_grace_until_ms: 2_500,
+          },
+          verification: { state: "live", counts: { live: 2 }, root_proof_hash: "sha256:aa", source: "single_truth" },
+          runtime: {
+            state: "unknown",
+            source: "partial_probes",
+            observed_features: 1,
+            healthy_features: 1,
+            red_features: 0,
+            unobserved_features: 1,
+          },
+        },
+        features: [
+          {
+            id: "cap-observed",
+            title: "Observed",
+            single_truth: { kind: "live", commit: head, proof_hash: "sha256:11", deploy_event: 12 },
+            release_evidence: {
+              deploy: { event: 12, head, at_ms: 1_500 },
+              baseline: {
+                commit: head,
+                signed: true,
+                issued_at_ms: 1_000,
+                expires_at_ms: 1_900,
+                at_ms: 1_005,
+                ttl_state: "rollback_grace",
+                rollback_grace_until_ms: 2_500,
+              },
+              verification: { state: "live", commit: head, proof_hash: "sha256:11", source: "signed_baseline" },
+              runtime: {
+                state: "healthy",
+                source: "http_probe",
+                target_kind: "route",
+                target: "/api/features",
+                commit: head,
+                at_ms: 1_800,
+                expires_at_ms: 2_400,
+                detail: "200 OK",
+              },
+            },
+          },
+          {
+            id: "cap-expired-probe",
+            title: "Expired Probe",
+            single_truth: {
+              kind: "unproven",
+              reason: "signed baseline expired",
+              cause: "stale_signature",
+              next_step: "Re-run the trusted gate verifier on the deployed commit to issue a fresh signed baseline.",
+            },
+            release_evidence: {
+              deploy: { event: 12, head, at_ms: 1_500 },
+              baseline: {
+                commit: head,
+                signed: true,
+                issued_at_ms: 100,
+                expires_at_ms: 500,
+                at_ms: 105,
+                ttl_state: "expired",
+                stale_reason: "signed baseline expired",
+              },
+              verification: { state: "stale", commit: null, proof_hash: null, source: "none" },
+              runtime: {
+                state: "unknown",
+                source: "expired",
+                stale: true,
+                target_kind: "file",
+                target: "crates/a/lib.rs",
+                at_ms: 1_100,
+                expires_at_ms: 1_400,
+              },
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const mission = map.missions[0];
+  assert.equal(mission.release_evidence.baseline?.ttl_state, "rollback_grace");
+  assert.equal(mission.release_evidence.baseline?.rollback_grace_until_ms, 2_500);
+  assert.equal(mission.release_evidence.runtime.state, "unknown");
+  assert.equal(mission.release_evidence.runtime.healthy_features, 1);
+  assert.equal(mission.release_evidence.runtime.unobserved_features, 1);
+
+  const obs = mission.features[0];
+  assert.equal(obs.release_evidence.runtime.state, "healthy");
+  assert.equal(obs.release_evidence.runtime.target_kind, "route");
+  assert.equal(obs.release_evidence.runtime.target, "/api/features");
+  assert.equal(obs.release_evidence.runtime.detail, "200 OK");
+
+  const exp = mission.features[1];
+  assert.equal(exp.release_evidence.baseline?.ttl_state, "expired");
+  assert.equal(exp.release_evidence.runtime.state, "unknown");
+  assert.equal(exp.release_evidence.runtime.stale, true);
+});

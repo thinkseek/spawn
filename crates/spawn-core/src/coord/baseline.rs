@@ -54,6 +54,12 @@ pub struct BaselineAttestationStatement {
     pub verifier_digest: Sha256,
     /// The signing gate verifier identity.
     pub signer: Text<200>,
+    /// Verifier-authored UTC epoch milliseconds when this baseline was signed.
+    /// Optional on the wire only so legacy v1 attestations still decode
+    /// canonically (and fail closed under TTL enforcement); `feature_verify`
+    /// always signs a positive timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_at_ms: Option<i64>,
     /// Results, strictly sorted by `id`.
     pub results: Vec<BaselineCheckResult>,
 }
@@ -64,15 +70,26 @@ pub fn baseline_check_digest(kind: &str, check: &str) -> Sha256 {
     Sha256::of(format!("spawn-feature-check-v1\n{k}:{kind}{c}:{check}").as_bytes())
 }
 
+/// Whether `commit` is a canonical 40-character lowercase hex commit SHA.
+pub fn is_commit_sha(commit: &str) -> bool {
+    commit.len() == 40 && commit.bytes().all(|b| b"0123456789abcdef".contains(&b))
+}
+
 impl BaselineAttestationStatement {
     /// The signed bytes, [`BASELINE_MAGIC`] then compact JSON; refused for a
     /// commit not 40 lowercase hex digits and empty, unsorted or repeated ids.
     pub fn encode(&self) -> Result<Vec<u8>, CoordError> {
         let what = "baseline attestation";
         let invalid = |reason| CoordError::Invalid { what, reason };
-        let commit = self.commit.as_str();
-        if commit.len() != 40 || commit.bytes().any(|b| !b"0123456789abcdef".contains(&b)) {
+        if !is_commit_sha(self.commit.as_str()) {
             return Err(invalid("commit is not 40 lowercase hex digits"));
+        }
+        if let Some(issued_at_ms) = self.issued_at_ms
+            && issued_at_ms <= 0
+        {
+            return Err(invalid(
+                "issued_at_ms must be a positive epoch millisecond timestamp",
+            ));
         }
         let unsorted = self.results.windows(2).any(|w| w[0].id >= w[1].id);
         if unsorted || self.results.first().is_some_and(|r| r.id.is_empty()) {

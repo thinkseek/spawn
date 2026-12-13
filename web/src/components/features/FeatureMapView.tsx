@@ -29,6 +29,7 @@ import type {
 } from "../../features";
 import {
   TRUTH_BAR_TONE,
+  baselineTtlLabel,
   deriveMissionStatusSummary,
   evidenceGapLabel,
   evidenceGapNextStep,
@@ -1345,9 +1346,16 @@ function FeatureReleaseEvidenceLine({
   const ev = feature.release_evidence;
   const deploy = ev.deploy;
   const baseline = ev.baseline;
+  const baselineTag = baseline
+    ? locale === "zh"
+      ? `（${baselineTtlLabel(baseline, locale)}）`
+      : ` (${baselineTtlLabel(baseline, locale)})`
+    : "";
   const runtime =
     ev.runtime.state === "unknown"
-      ? tr(locale, "运行观测：未知", "runtime: unknown")
+      ? ev.runtime.stale
+        ? tr(locale, "运行观测：未知（已过期）", "runtime: unknown (expired)")
+        : tr(locale, "运行观测：未知", "runtime: unknown")
       : ev.runtime.state === "red"
         ? tr(locale, "运行观测：异常", "runtime: red")
         : tr(locale, "运行观测：正常", "runtime: healthy");
@@ -1370,13 +1378,23 @@ function FeatureReleaseEvidenceLine({
         {baseline
           ? tr(
               locale,
-              `基线 ${baseline.commit.slice(0, 8)}${baseline.signed ? "（已签核）" : "（未签核）"}`,
-              `baseline ${baseline.commit.slice(0, 8)}${baseline.signed ? " (signed)" : " (unsigned)"}`,
+              `基线 ${baseline.commit.slice(0, 8)}${baselineTag}`,
+              `baseline ${baseline.commit.slice(0, 8)}${baselineTag}`,
             )
           : tr(locale, "基线：无", "baseline: none")}
       </span>
       <span>{tr(locale, `验证：${ev.verification.source}`, `proof: ${ev.verification.source}`)}</span>
-      <span className={ev.runtime.state === "red" ? "text-destructive" : undefined}>{runtime}</span>
+      <span
+        className={
+          ev.runtime.state === "red"
+            ? "text-destructive"
+            : ev.runtime.state === "healthy"
+              ? "text-success"
+              : undefined
+        }
+      >
+        {runtime}
+      </span>
     </p>
   );
 }
@@ -1423,8 +1441,8 @@ function MissionEvidenceLine({
         {baseline
           ? tr(
               locale,
-              `基线 ${baseline.commit.slice(0, 8)}${baseline.signed ? "（已签核）" : "（未签核）"}`,
-              `baseline ${baseline.commit.slice(0, 8)}${baseline.signed ? " (signed)" : " (unsigned)"}`,
+              `基线 ${baseline.commit.slice(0, 8)}（${baselineTtlLabel(baseline, locale)}）`,
+              `baseline ${baseline.commit.slice(0, 8)} (${baselineTtlLabel(baseline, locale)})`,
             )
           : tr(locale, "基线：无", "baseline: none")}
       </span>

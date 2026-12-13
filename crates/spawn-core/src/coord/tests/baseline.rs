@@ -31,6 +31,7 @@ fn statement() -> BaselineAttestationStatement {
         registry_digest: sha("registry"),
         verifier_digest: sha("verifier"),
         signer: text("gate-n252"),
+        issued_at_ms: Some(1_700_000_000_000),
         results: vec![result("cap-a", true), result("cap-b", false)],
     }
 }
@@ -138,6 +139,22 @@ fn unsorted_duplicate_empty_ids_and_short_commits_are_refused() {
     let mut upper = statement();
     upper.commit = CommitId::new(COMMIT.to_uppercase()).unwrap();
     assert!(upper.encode().is_err());
+    for bad_ts in [0, -1, i64::MIN] {
+        let mut bad = statement();
+        bad.issued_at_ms = Some(bad_ts);
+        assert!(bad.encode().is_err(), "issued_at_ms={bad_ts} must fail");
+    }
+    let mut legacy = statement();
+    legacy.issued_at_ms = None;
+    let legacy_bytes = legacy.encode().unwrap();
+    assert!(
+        !String::from_utf8_lossy(&legacy_bytes).contains("issued_at_ms"),
+        "None omits issued_at_ms for legacy canonical round-trip"
+    );
+    assert_eq!(
+        BaselineAttestationStatement::decode(&legacy_bytes).unwrap(),
+        legacy
+    );
     let mut bytes = statement().encode().unwrap();
     bytes.push(b' ');
     assert_eq!(

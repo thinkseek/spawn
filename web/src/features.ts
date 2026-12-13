@@ -322,11 +322,24 @@ export interface EvidenceDeploy {
   at_ms: number | null;
 }
 
+export const BASELINE_TTL_STATES = [
+  "fresh",
+  "rollback_grace",
+  "expired",
+  "missing_timestamp",
+] as const;
+export type BaselineTtlState = (typeof BASELINE_TTL_STATES)[number];
+
 /** The task-line baseline in force, signed by a trusted verifier or not. */
 export interface EvidenceBaseline {
   commit: string;
   signed: boolean;
+  issued_at_ms?: number | null;
+  expires_at_ms?: number | null;
   at_ms: number | null;
+  ttl_state?: BaselineTtlState | null;
+  rollback_grace_until_ms?: number | null;
+  stale_reason?: string | null;
   rejected?: string | null;
 }
 
@@ -337,17 +350,27 @@ export interface FeatureVerificationEvidence {
   source: string;
 }
 
-/** No online probe names a capability yet: runtime stays unknown rather than
- *  being inferred from missing evidence. */
+/** Attributable per-feature or mission online runtime observation: missing or
+ *  expired observations stay strictly `unknown`, never inferred as a failure. */
 export interface FeatureRuntimeEvidence {
   state: "unknown" | "red" | "healthy";
   source: string;
+  target_kind?: "scenario" | "file" | "route" | null;
+  target?: string | null;
+  commit?: string | null;
   scenario?: string | null;
   main?: string | null;
   current_main?: string | null;
   at_ms?: number | null;
   probed_ms?: number | null;
+  expires_at_ms?: number | null;
+  detail?: string | null;
+  stale?: boolean;
   failures?: string[];
+  observed_features?: number;
+  healthy_features?: number;
+  red_features?: number;
+  unobserved_features?: number;
 }
 
 /** The four evidence kinds kept apart on one feature: deploy version,
@@ -913,30 +936,66 @@ function normalizeEvidenceBaseline(value: unknown): EvidenceBaseline | null {
   if (!isRecord(value)) return null;
   const commit = optionalText(value.commit);
   if (!commit) return null;
+  const ttl_state = BASELINE_TTL_STATES.includes(value.ttl_state as BaselineTtlState)
+    ? (value.ttl_state as BaselineTtlState)
+    : null;
+  const issued_at_ms = optionalNumber(value.issued_at_ms);
+  const expires_at_ms = optionalNumber(value.expires_at_ms);
+  const rollback_grace_until_ms = optionalNumber(value.rollback_grace_until_ms);
+  const stale_reason = optionalText(value.stale_reason);
   return {
     commit,
     signed: bool(value.signed),
+    ...(issued_at_ms !== null ? { issued_at_ms } : {}),
+    ...(expires_at_ms !== null ? { expires_at_ms } : {}),
     at_ms: optionalNumber(value.at_ms),
+    ...(ttl_state !== null ? { ttl_state } : {}),
+    ...(rollback_grace_until_ms !== null ? { rollback_grace_until_ms } : {}),
+    ...(stale_reason !== null ? { stale_reason } : {}),
     rejected: optionalText(value.rejected),
   };
 }
 
 const RUNTIME_STATES = ["unknown", "red", "healthy"] as const;
+const RUNTIME_TARGET_KINDS = ["scenario", "file", "route"] as const;
 
 function normalizeRuntimeEvidence(value: unknown): FeatureRuntimeEvidence {
   if (!isRecord(value)) return { state: "unknown", source: "none" };
   const state = RUNTIME_STATES.includes(value.state as FeatureRuntimeEvidence["state"])
     ? (value.state as FeatureRuntimeEvidence["state"])
     : "unknown";
+  const target_kind = RUNTIME_TARGET_KINDS.includes(
+    value.target_kind as NonNullable<FeatureRuntimeEvidence["target_kind"]>,
+  )
+    ? (value.target_kind as NonNullable<FeatureRuntimeEvidence["target_kind"]>)
+    : null;
+  const target = optionalText(value.target);
+  const commit = optionalText(value.commit);
+  const detail = optionalText(value.detail);
+  const expires_at_ms = optionalNumber(value.expires_at_ms);
+  const observed_features = optionalNumber(value.observed_features);
+  const healthy_features = optionalNumber(value.healthy_features);
+  const red_features = optionalNumber(value.red_features);
+  const unobserved_features = optionalNumber(value.unobserved_features);
   return {
     state,
     source: text(value.source, "none"),
+    ...(target_kind !== null ? { target_kind } : {}),
+    ...(target !== null ? { target } : {}),
+    ...(commit !== null ? { commit } : {}),
     ...(optionalText(value.scenario) ? { scenario: optionalText(value.scenario) } : {}),
     ...(optionalText(value.main) ? { main: optionalText(value.main) } : {}),
     ...(optionalText(value.current_main) ? { current_main: optionalText(value.current_main) } : {}),
     ...(optionalNumber(value.at_ms) !== null ? { at_ms: optionalNumber(value.at_ms) } : {}),
     ...(optionalNumber(value.probed_ms) !== null ? { probed_ms: optionalNumber(value.probed_ms) } : {}),
+    ...(expires_at_ms !== null ? { expires_at_ms } : {}),
+    ...(detail !== null ? { detail } : {}),
+    ...(value.stale === true ? { stale: true } : {}),
     ...(strings(value.failures).length > 0 ? { failures: strings(value.failures) } : {}),
+    ...(observed_features !== null ? { observed_features } : {}),
+    ...(healthy_features !== null ? { healthy_features } : {}),
+    ...(red_features !== null ? { red_features } : {}),
+    ...(unobserved_features !== null ? { unobserved_features } : {}),
   };
 }
 

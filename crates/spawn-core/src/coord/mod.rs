@@ -48,7 +48,9 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-pub use baseline::{BaselineAttestationStatement, BaselineCheckResult, baseline_check_digest};
+pub use baseline::{
+    BaselineAttestationStatement, BaselineCheckResult, baseline_check_digest, is_commit_sha,
+};
 pub use bundle::{ContextBundle, DecisionRecord, Sibling, Subject, Supersedes};
 pub use chain::{
     AttestationKind, AttestationStatement, ChainAttestation, ChainBundle, ChainLink, ChainReceipt,

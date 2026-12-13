@@ -64,6 +64,7 @@ import {
   mindMapNodeTitle,
 } from "../../featuresGraph";
 import {
+  baselineTtlLabel,
   evidenceGapLabel,
   evidenceGapNextStep,
   humanizeTruthReason,
@@ -662,8 +663,9 @@ function SingleTruthBadge({
   );
 }
 
-/** Deploy version, task-line baseline, verification source and runtime kept
- *  apart. A missing runtime observation reads unknown, not "failed". */
+/** Deploy version, task-line baseline (with TTL state), verification source
+ *  and per-feature runtime observation kept apart. A missing or expired
+ *  runtime observation reads unknown, never "failed". */
 function ReleaseEvidenceGrid({
   feature,
   locale,
@@ -676,6 +678,12 @@ function ReleaseEvidenceGrid({
   const baseline = ev.baseline;
   const runtime = ev.runtime;
   const at = (ms: number | null | undefined) => (ms ? relativeTime(ms, locale) : "");
+  const baselineWhen = at(baseline?.issued_at_ms ?? baseline?.at_ms);
+  const runtimeTarget =
+    runtime.target_kind && runtime.target
+      ? `${runtime.target_kind}:${runtime.target}`
+      : runtime.scenario ?? "";
+  const runtimeWhen = at(runtime.at_ms);
   return (
     <dl
       data-release-evidence="true"
@@ -688,9 +696,18 @@ function ReleaseEvidenceGrid({
           : tr(locale, "无部署记录", "no deploy record")}
       </dd>
       <dt className="text-faint-foreground">{tr(locale, "任务线基线", "Baseline")}</dt>
-      <dd className="min-w-0 truncate text-foreground" title={baseline?.commit}>
+      <dd
+        data-baseline-ttl={baseline?.ttl_state ?? undefined}
+        className={cx(
+          "min-w-0 truncate",
+          baseline?.ttl_state === "expired" || baseline?.ttl_state === "missing_timestamp"
+            ? "text-warning"
+            : "text-foreground",
+        )}
+        title={baseline?.stale_reason ?? baseline?.commit}
+      >
         {baseline
-          ? `${baseline.commit.slice(0, 12)} · ${baseline.signed ? tr(locale, "已签核", "signed") : tr(locale, "未签核", "unsigned")}`
+          ? `${baseline.commit.slice(0, 12)} · ${baselineTtlLabel(baseline, locale)}${baselineWhen ? ` · ${baselineWhen}` : ""}`
           : tr(locale, "无基线", "no baseline")}
       </dd>
       <dt className="text-faint-foreground">{tr(locale, "验证状态", "Verification")}</dt>
@@ -701,21 +718,36 @@ function ReleaseEvidenceGrid({
       <dt className="text-faint-foreground">{tr(locale, "运行观测", "Runtime")}</dt>
       <dd
         data-runtime-state={runtime.state}
+        data-runtime-source={runtime.source}
         className={cx(
           "min-w-0 truncate",
-          runtime.state === "red" ? "text-destructive" : "text-faint-foreground",
+          runtime.state === "red"
+            ? "text-destructive"
+            : runtime.state === "healthy"
+              ? "text-success"
+              : "text-faint-foreground",
         )}
-        title={runtime.scenario ?? undefined}
+        title={runtime.detail ?? (runtimeTarget || undefined)}
       >
         {runtime.state === "unknown"
-          ? tr(locale, "未知（无在线观测）", "unknown (no online observation)")
+          ? runtime.stale
+            ? tr(
+                locale,
+                `未知（观测已过期${runtimeWhen ? ` · ${runtimeWhen}` : ""}）`,
+                `unknown (observation expired${runtimeWhen ? ` · ${runtimeWhen}` : ""})`,
+              )
+            : tr(locale, "未知（无在线观测）", "unknown (no online observation)")
           : runtime.state === "red"
             ? tr(
                 locale,
-                `异常${runtime.scenario ? `：${runtime.scenario}` : ""}${runtime.failures?.length ? `（${runtime.failures.length} 项失败）` : ""}`,
-                `red${runtime.scenario ? `: ${runtime.scenario}` : ""}${runtime.failures?.length ? ` (${runtime.failures.length} failures)` : ""}`,
+                `异常${runtimeTarget ? ` · ${runtimeTarget}` : ""}${runtime.failures?.length ? `（${runtime.failures.length} 项失败）` : runtime.detail ? `（${runtime.detail}）` : ""}${runtimeWhen ? ` · ${runtimeWhen}` : ""}`,
+                `red${runtimeTarget ? ` · ${runtimeTarget}` : ""}${runtime.failures?.length ? ` (${runtime.failures.length} failures)` : runtime.detail ? ` (${runtime.detail})` : ""}${runtimeWhen ? ` · ${runtimeWhen}` : ""}`,
               )
-            : tr(locale, "正常", "healthy")}
+            : tr(
+                locale,
+                `正常${runtimeTarget ? ` · ${runtimeTarget}` : ""}${runtime.source !== "none" ? ` · ${runtime.source}` : ""}${runtimeWhen ? ` · ${runtimeWhen}` : ""}`,
+                `healthy${runtimeTarget ? ` · ${runtimeTarget}` : ""}${runtime.source !== "none" ? ` · ${runtime.source}` : ""}${runtimeWhen ? ` · ${runtimeWhen}` : ""}`,
+              )}
       </dd>
     </dl>
   );

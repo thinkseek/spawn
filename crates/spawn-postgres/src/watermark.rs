@@ -29,6 +29,8 @@ pub struct ServeWatermark {
     pub feature_maps_max_ms: i64,
     /// `max(mission_feature_attestations.at_ms)`.
     pub attestations_max_ms: i64,
+    /// `max(mission_feature_runtime_probes.observed_at_ms)`.
+    pub runtime_probes_max_ms: i64,
     /// The newest beat, spec or degradation of any node.
     pub node_state_max_ms: i64,
 }
@@ -44,6 +46,7 @@ const SERVE_WATERMARK: &str = "select
   coalesce((select max(at_ms) from spawn_attention_triage), 0),
   coalesce((select max(updated_at_ms) from mission_feature_maps), 0),
   coalesce((select max(at_ms) from mission_feature_attestations), 0),
+  coalesce((select max(observed_at_ms) from mission_feature_runtime_probes), 0),
   coalesce((select max(greatest(coalesce(last_beat_ms, 0), coalesce(spec_at_ms, 0),
                                 coalesce(degraded_at_ms, 0))) from spawn_node_state), 0)";
 
@@ -63,7 +66,8 @@ impl PostgresStore {
             triage_max_ms: row.get(2),
             feature_maps_max_ms: row.get(3),
             attestations_max_ms: row.get(4),
-            node_state_max_ms: row.get(5),
+            runtime_probes_max_ms: row.get(5),
+            node_state_max_ms: row.get(6),
         })
     }
 }

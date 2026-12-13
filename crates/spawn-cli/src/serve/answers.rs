@@ -68,17 +68,36 @@ pub(super) struct Answer {
     pub(super) status: u16,
     pub(super) body: String,
     pub(super) etag: Option<String>,
+    /// Earliest UTC epoch-ms deadline at which a time-bounded verdict in this
+    /// answer (e.g. `/api/features` baseline TTL, rollback grace, or runtime
+    /// probe expiry) becomes stale and must be recomputed regardless of DB watermark.
+    valid_until_ms: Option<i64>,
     gzip: OnceLock<Option<Arc<[u8]>>>,
 }
 
 impl Answer {
     pub(super) fn new(status: u16, body: String, etag: Option<String>) -> Self {
+        Self::new_with_deadline(status, body, etag, None)
+    }
+
+    pub(super) fn new_with_deadline(
+        status: u16,
+        body: String,
+        etag: Option<String>,
+        valid_until_ms: Option<i64>,
+    ) -> Self {
         Self {
             status,
             body,
             etag,
+            valid_until_ms,
             gzip: OnceLock::new(),
         }
+    }
+
+    fn expired_at(&self, now_ms: i64) -> bool {
+        self.valid_until_ms
+            .is_some_and(|deadline| now_ms > deadline)
     }
 
     /// The body gzip-compressed, when it is long enough and that shrinks it.
@@ -102,6 +121,70 @@ impl PartialEq for Answer {
 
 impl Eq for Answer {}
 
+fn min_deadline(slot: &mut Option<i64>, candidate: Option<i64>) {
+    if let Some(ts) = candidate {
+        *slot = Some(slot.map_or(ts, |cur| cur.min(ts)));
+    }
+}
+
+fn evidence_expiry_ms(evidence: &Value, deadline: &mut Option<i64>) {
+    if let Some(baseline) = evidence.get("baseline") {
+        match baseline.get("ttl_state").and_then(Value::as_str) {
+            Some("fresh") => {
+                min_deadline(
+                    deadline,
+                    baseline.get("expires_at_ms").and_then(Value::as_i64),
+                );
+            }
+            Some("rollback_grace") => min_deadline(
+                deadline,
+                baseline
+                    .get("rollback_grace_until_ms")
+                    .and_then(Value::as_i64),
+            ),
+            _ => {}
+        }
+    }
+    if let Some(runtime) = evidence.get("runtime")
+        && matches!(
+            runtime.get("state").and_then(Value::as_str),
+            Some("healthy" | "red")
+        )
+    {
+        min_deadline(
+            deadline,
+            runtime.get("expires_at_ms").and_then(Value::as_i64),
+        );
+    }
+}
+
+/// Earliest UTC epoch-ms deadline at which any active signature TTL, rollback
+/// grace, or runtime probe in a `/api/features` payload expires.
+fn features_valid_until_ms(value: &Value) -> Option<i64> {
+    let mut deadline = None;
+    for mission in value
+        .get("missions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(ev) = mission.get("release_evidence") {
+            evidence_expiry_ms(ev, &mut deadline);
+        }
+        for feature in mission
+            .get("features")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(ev) = feature.get("release_evidence") {
+                evidence_expiry_ms(ev, &mut deadline);
+            }
+        }
+    }
+    deadline
+}
+
 /// The answer of a read of `path`: 200 with its weak ETag, or the error's
 /// status (400 for a caller's mistake, `bad_request` prefixed, 503 when
 /// saturated, else 500) and no tag.
@@ -110,7 +193,10 @@ pub(super) fn answer(path: &str, read: Result<Value, String>, bad_request: &str)
         Ok(value) => {
             let body = value.to_string();
             let etag = etag(path, &value, &body);
-            Answer::new(200, body, Some(etag))
+            let valid_until_ms = (path == "/api/features")
+                .then(|| features_valid_until_ms(&value))
+                .flatten();
+            Answer::new_with_deadline(200, body, Some(etag), valid_until_ms)
         }
         Err(error) => {
             let status = if error.starts_with(bad_request) {
@@ -456,7 +542,7 @@ pub(super) fn stamp(
             mark.feature_maps_max_ms,
             mark.attestations_max_ms,
             anchors_ns,
-            0,
+            mark.runtime_probes_max_ms,
         ],
         "/api/objectives" => [control, mark.feature_maps_max_ms, 0, 0, 0],
         "/api/cost" | "/api/scorecard" | "/api/core-lines" => [control, now_ms / 30_000, 0, 0, 0],
@@ -759,7 +845,9 @@ impl Answers {
                     }
                 } else {
                     let mut unread = false;
-                    if let Some(kept) = &mut state.kept {
+                    if let Some(kept) = &mut state.kept
+                        && !kept.answer.expired_at(super::now_ms())
+                    {
                         if kept.validated_at.elapsed() <= accepted {
                             return Arc::clone(&kept.answer);
                         }
@@ -818,6 +906,7 @@ impl Answers {
                                 // published): its answer is current.
                                 Some(answer)
                             } else if let Some(kept) = &state.kept
+                                && !kept.answer.expired_at(super::now_ms())
                                 && now.saturating_duration_since(kept.validated_at) < accepted
                             {
                                 // A newer answer exists and is still inside
@@ -1744,6 +1833,7 @@ mod tests {
             triage_max_ms: 2,
             feature_maps_max_ms: 3,
             attestations_max_ms: 4,
+            runtime_probes_max_ms: 5,
             node_state_max_ms: 12_345,
         };
         let beat = ServeWatermark {
@@ -1777,7 +1867,7 @@ mod tests {
         );
         assert_eq!(
             stamp("/api/features", &mark, 0, 7),
-            AnswerStamp([9, 3, 4, 7, 0])
+            AnswerStamp([9, 3, 4, 7, 5])
         );
         assert_eq!(
             stamp("/api/cost", &mark, 29_999, 0),
@@ -1797,6 +1887,10 @@ mod tests {
             attestations_max_ms: mark.attestations_max_ms + 1,
             ..mark
         };
+        let probe = ServeWatermark {
+            runtime_probes_max_ms: mark.runtime_probes_max_ms + 1,
+            ..mark
+        };
         assert_ne!(
             stamp("/api/features", &mark, 0, 7),
             stamp("/api/features", &deploy, 0, 7)
@@ -1804,6 +1898,10 @@ mod tests {
         assert_ne!(
             stamp("/api/features", &mark, 0, 7),
             stamp("/api/features", &baseline, 0, 7)
+        );
+        assert_ne!(
+            stamp("/api/features", &mark, 0, 7),
+            stamp("/api/features", &probe, 0, 7)
         );
         assert_eq!(
             stamp("/api/features", &mark, 0, 7),
@@ -1817,6 +1915,110 @@ mod tests {
     }
 
     #[test]
+    fn features_answer_cache_expires_when_signature_or_probe_deadline_passes() {
+        let now = crate::serve::now_ms();
+        let future_payload = serde_json::json!({
+            "missions": [{
+                "release_evidence": {
+                    "baseline": {"ttl_state": "rollback_grace", "expires_at_ms": now - 10_000, "rollback_grace_until_ms": now + 60_000},
+                    "runtime": {"state": "unknown", "source": "none"}
+                },
+                "features": [{
+                    "release_evidence": {
+                        "baseline": {"ttl_state": "fresh", "expires_at_ms": now + 90_000},
+                        "runtime": {"state": "healthy", "expires_at_ms": now + 30_000}
+                    }
+                }]
+            }]
+        });
+        assert_eq!(
+            super::features_valid_until_ms(&future_payload),
+            Some(now + 30_000),
+            "picks earliest active deadline across baseline TTL, rollback grace, and runtime probe"
+        );
+        let expired_only_payload = serde_json::json!({
+            "missions": [{
+                "release_evidence": {
+                    "baseline": {"ttl_state": "expired", "expires_at_ms": now - 1_000},
+                    "runtime": {"state": "unknown", "source": "expired", "stale": true, "expires_at_ms": now - 500}
+                },
+                "features": []
+            }]
+        });
+        assert_eq!(
+            super::features_valid_until_ms(&expired_only_payload),
+            None,
+            "already-expired verdicts impose no immediate cache invalidation deadline"
+        );
+
+        let answers = Answers::default();
+        let fixed_stamp = Some(AnswerStamp([1, 2, 3, 4, 5]));
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        // Seed a cached answer whose deadline has already passed: even with
+        // unchanged stamp and max-age=1, the very next read MUST recompute.
+        let first = answers.get_validated(
+            "/api/features",
+            Duration::from_secs(1),
+            Duration::from_mins(5),
+            || fixed_stamp,
+            || {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                super::answer(
+                    "/api/features",
+                    Ok(serde_json::json!({
+                        "missions": [{
+                            "release_evidence": {
+                                "baseline": {"ttl_state": "fresh", "expires_at_ms": now - 1},
+                                "runtime": {"state": "healthy", "expires_at_ms": now - 1}
+                            },
+                            "features": []
+                        }]
+                    })),
+                    "BAD:",
+                )
+            },
+        );
+        let second = answers.get_validated(
+            "/api/features",
+            Duration::from_secs(1),
+            Duration::from_mins(5),
+            || fixed_stamp,
+            || {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                super::answer(
+                    "/api/features",
+                    Ok(serde_json::json!({
+                        "missions": [{
+                            "release_evidence": {
+                                "baseline": {"ttl_state": "expired", "expires_at_ms": now - 1},
+                                "runtime": {"state": "unknown", "source": "expired", "stale": true}
+                            },
+                            "features": []
+                        }]
+                    })),
+                    "BAD:",
+                )
+            },
+        );
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_ne!(first.etag, second.etag);
+        // Once recomputed as expired (no active future deadline), the next
+        // read within max-age=1 reuses the kept answer normally.
+        let third = answers.get_validated(
+            "/api/features",
+            Duration::from_secs(1),
+            Duration::from_mins(5),
+            || fixed_stamp,
+            || {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                unreachable!("expired answer should stay cached until next write");
+            },
+        );
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(third.etag, second.etag);
+    }
+
+    #[test]
     fn control_boards_ignore_session_events_and_live_boards_follow_them() {
         let mark = ServeWatermark {
             control_seq: 9,
@@ -1824,6 +2026,7 @@ mod tests {
             triage_max_ms: 2,
             feature_maps_max_ms: 3,
             attestations_max_ms: 4,
+            runtime_probes_max_ms: 5,
             node_state_max_ms: 12_345,
         };
         let session = ServeWatermark {

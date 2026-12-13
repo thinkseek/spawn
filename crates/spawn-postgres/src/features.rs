@@ -115,6 +115,29 @@ on conflict (mission_id) do update
         excluded.updated_at_ms, case when $6 then 0 else mission_feature_maps.sync_attempts end,
         excluded.backlog)";
 
+/// One online runtime probe observation stored in `mission_feature_runtime_probes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureRuntimeProbe<'a> {
+    /// Mission owning the probed capability.
+    pub mission_id: i64,
+    /// Closed attribution kind: `"scenario"`, `"file"`, or `"route"`.
+    pub target_kind: &'a str,
+    /// Normalized target identifier for `target_kind`.
+    pub target: &'a str,
+    /// 40-char lowercase hex commit observed running.
+    pub commit: &'a str,
+    /// Closed runtime probe status: `"healthy"` or `"red"`.
+    pub status: &'a str,
+    /// Observer identity (e.g. `"http_probe"`, `"canary"`).
+    pub source: &'a str,
+    /// Optional concise observation detail or failure summary.
+    pub detail: Option<&'a str>,
+    /// UTC epoch milliseconds when the probe ran.
+    pub observed_at_ms: i64,
+    /// UTC epoch milliseconds when the observation expires.
+    pub expires_at_ms: i64,
+}
+
 impl PostgresStore {
     /// The newest `deploy.finished` records, newest first, at most `limit`
     /// (clamped to 1..=100), each `{event, at_ms, ok, head, by, reason}`
@@ -205,6 +228,73 @@ impl PostgresStore {
                    from mission_feature_attestations where mission_id = any($1)";
         let commits = self.query_json(sql, &[&missions])?;
         serde_json::from_value(commits).map_err(|error| StoreError::Corrupt(error.to_string()))
+    }
+
+    /// Upsert one attributable online runtime probe observation keyed by
+    /// `(mission_id, target_kind, target)`.
+    pub fn feature_runtime_probe_upsert(
+        &self,
+        probe: &FeatureRuntimeProbe<'_>,
+    ) -> Result<u64, StoreError> {
+        let sql = "insert into mission_feature_runtime_probes \
+                   (mission_id, target_kind, target, commit, status, source, detail, \
+                    observed_at_ms, expires_at_ms) \
+                   values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                   on conflict (mission_id, target_kind, target) do update set \
+                   (commit, status, source, detail, observed_at_ms, expires_at_ms) = \
+                   (excluded.commit, excluded.status, excluded.source, excluded.detail, \
+                    excluded.observed_at_ms, excluded.expires_at_ms)";
+        self.execute(
+            sql,
+            &[
+                &probe.mission_id,
+                &probe.target_kind,
+                &probe.target,
+                &probe.commit,
+                &probe.status,
+                &probe.source,
+                &probe.detail,
+                &probe.observed_at_ms,
+                &probe.expires_at_ms,
+            ],
+        )
+    }
+
+    /// All recorded online runtime probe observations for `missions`, newest first.
+    pub fn feature_runtime_probes_get(&self, missions: &[i64]) -> Result<Value, StoreError> {
+        let sql = "select coalesce(jsonb_agg(jsonb_build_object(\
+                   'mission_id', mission_id, \
+                   'target_kind', target_kind, \
+                   'target', target, \
+                   'commit', commit, \
+                   'status', status, \
+                   'source', source, \
+                   'detail', detail, \
+                   'observed_at_ms', observed_at_ms, \
+                   'expires_at_ms', expires_at_ms) \
+                   order by observed_at_ms desc, target_kind asc, target asc), '[]'::jsonb) \
+                   from mission_feature_runtime_probes where mission_id = any($1)";
+        self.query_json(sql, &[&missions])
+    }
+
+    /// Every open `mission_source_reds` episode across `sources`, commit-mapped
+    /// to current `main`, so per-feature runtime attribution sees every active
+    /// red scenario rather than only the single mission-header pick.
+    pub fn feature_source_reds(&self, sources: &[&str]) -> Result<Value, StoreError> {
+        let sql = "select coalesce(jsonb_agg(jsonb_build_object(\
+                   'source', r.source, \
+                   'scenario', r.scenario, \
+                   'main', coalesce(rm.now, r.main), \
+                   'since_ms', r.since_ms, \
+                   'red_ms', r.red_ms, \
+                   'probed_ms', p.probed_ms, \
+                   'failures', r.failures) \
+                   order by r.red_ms desc, r.since_ms desc, r.scenario asc), '[]'::jsonb) \
+                   from mission_source_reds r \
+                   cross join lateral spawn_commit_now_rows(r.main) rm \
+                   left join mission_source_red_probes p on p.source = r.source \
+                   where r.source = any($1)";
+        self.query_json(sql, &[&sources])
     }
 
     /// Set `mission`'s sync head, pending task and attempts.

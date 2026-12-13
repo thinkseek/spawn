@@ -10,7 +10,7 @@ use crate::serve::{BAD_REQUEST, err, feature_missions, now_ms, open_store, param
 
 use super::ControlPlaneFallback;
 use super::chain_proof::{
-    SingleTruthContext, attach_single_truth, merge_single_truth_into_graph,
+    SingleTruthContext, VerifyClock, VerifyEnv, attach_single_truth, merge_single_truth_into_graph,
     mission_release_evidence, verify_mission_tasks_crypto,
 };
 use super::graph::graph_summary;
@@ -131,6 +131,13 @@ pub(crate) fn read_map(
     let cas_dir = crate::coord_store::cas::ContextCas::locate(None)
         .ok()
         .filter(|dir| dir.join(spawn_cas::CAS_MARKER).is_file());
+    let now = now_ms();
+    let verify_env = VerifyEnv {
+        cas_dir: cas_dir.as_deref(),
+        trust: trust.as_ref(),
+        config_error: trust_err.as_deref(),
+        clock: VerifyClock::from_env(now),
+    };
     let single_truth_by_mission: BTreeMap<i64, SingleTruthContext> = missions
         .iter()
         .filter_map(|m| {
@@ -143,9 +150,7 @@ pub(crate) fn read_map(
                     m,
                     stream,
                     anchor_for(m, Some(&live_anchor), canonical_spawn_repo.as_deref()),
-                    cas_dir.as_deref(),
-                    trust.as_ref(),
-                    trust_err.as_deref(),
+                    &verify_env,
                 ),
             ))
         })
@@ -159,7 +164,7 @@ pub(crate) fn read_map(
         control_plane_fallback,
         canonical_spawn_repo.as_deref(),
         &single_truth_by_mission,
-        now_ms(),
+        now,
     ))
 }
 
