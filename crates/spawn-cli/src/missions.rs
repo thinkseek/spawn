@@ -671,6 +671,9 @@ fn show(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, S
     )?;
     // Read, never written: no root made, no probe tried (a read command).
     view["workspace_backend"] = crate::config::WorkspaceSettings::peek(std::path::Path::new(&root));
+    if let Ok(audit) = store.dispatch_audit_list(Some(id), None, 20) {
+        view["dispatch_admission_audit"] = json!(audit);
+    }
     Ok(view)
 }
 

@@ -1944,6 +1944,13 @@ fn assign(
     continues: Option<&Overrun>,
     explicit_model: Option<ModelProfile>,
 ) -> Result<i64, String> {
+    crate::admission::admit_automation_assignment(
+        store,
+        mission.id,
+        mission.source.as_deref(),
+        spawn_core::driver::DEFAULT,
+        explicit_model.map(ModelProfile::as_str),
+    )?;
     let id = i32::try_from(task.id).map_err(|_| format!("objective {} is too large", task.id))?;
     let history: Vec<GateRecord> = serde_json::from_value(
         store

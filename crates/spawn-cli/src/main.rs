@@ -66,6 +66,7 @@
 #![forbid(unsafe_code)]
 
 mod ack;
+mod admission;
 mod agent_cmd;
 mod agent_jobs;
 mod alerts;
@@ -461,6 +462,12 @@ const COMMANDS: &[Command] = &[
         aliases: &[],
         usage: &[cost::USAGE],
         run: cost::command,
+    },
+    Command {
+        name: "policy",
+        aliases: &[],
+        usage: &[admission::USAGE],
+        run: admission::command,
     },
     Command {
         name: "grade",

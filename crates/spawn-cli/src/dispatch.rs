@@ -1805,6 +1805,13 @@ fn run_orders(
         }
         let line = format!("dispatch: {} -> {}", order.key, order.session_id);
         let delivers = deliver::delivered_task(&order.key).is_some();
+        let admitted = match crate::admission::admit_local_order(store, work, &order) {
+            Ok(admitted) => admitted,
+            Err(blocked) => {
+                lines.push(format!("{line}: {blocked}"));
+                continue;
+            }
+        };
         // Before the command exists, so the worker's report for it comes
         // after the mark (the mark decides which report is new).
         if let Some(mounts) = mounts
@@ -1812,16 +1819,28 @@ fn run_orders(
         {
             lines.push(format!("deliver: {error}"));
         }
-        if submit(store, principal, order, expected_remote_gen)? {
-            lines.push(line);
-        } else if delivers {
-            lines.push(format!(
-                "{line}: not sent, the task no longer waits for a delivery here"
-            ));
-        } else {
-            lines.push(format!(
-                "{line}: not sent, the session holds a task delivered to a node"
-            ));
+        match submit(store, principal, order, expected_remote_gen) {
+            Ok(true) => lines.push(line),
+            Ok(false) => {
+                if let Some(adm) = &admitted {
+                    crate::admission::cancel_before_outbound(store, adm);
+                }
+                if delivers {
+                    lines.push(format!(
+                        "{line}: not sent, the task no longer waits for a delivery here"
+                    ));
+                } else {
+                    lines.push(format!(
+                        "{line}: not sent, the session holds a task delivered to a node"
+                    ));
+                }
+            }
+            Err(error) => {
+                if let Some(adm) = &admitted {
+                    crate::admission::cancel_before_outbound(store, adm);
+                }
+                return Err(error);
+            }
         }
     }
     Ok(())

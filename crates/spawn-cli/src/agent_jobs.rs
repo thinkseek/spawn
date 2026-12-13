@@ -1038,6 +1038,26 @@ fn deliver_remote(
             facts.mission_id
         ));
     }
+    let entry = if revision.is_some() {
+        spawn_core::admission::DispatchEntry::Redispatch {}
+    } else if mode == DispatchMode::Auto {
+        spawn_core::admission::DispatchEntry::Automation {}
+    } else {
+        spawn_core::admission::DispatchEntry::Initial {}
+    };
+    let admitted = crate::admission::admit_remote_dispatch(
+        store,
+        &crate::admission::RemoteDispatchContext {
+            mission_id: facts.mission_id,
+            task_id: task,
+            session_id: &facts.session_id,
+            source,
+            engine: &remote.engine,
+            model: remote.model.as_deref(),
+            entry,
+            job_id: &job_id,
+        },
+    )?;
     // What this delivery was built from: the contract its pack came from
     // (or none), the agent's returned work, and the log its resident
     // memory was folded from. Any of it moved meanwhile leaves the job
@@ -1049,9 +1069,26 @@ fn deliver_remote(
         handoff_seq: Some(memory_seq),
         auto: mode == DispatchMode::Auto,
     };
-    let delivered = store
+    let delivered = crate::admission::execute_outbound_guarded(store, &admitted, |_| match store
         .task_delivered_remote_as_built(task, &facts.fence(), &spec, &built)
-        .map_err(|error| format!("task {task}: {error}"))?;
+    {
+        Ok(ok) => {
+            let (receipt_id, actual_micro_usd) = if ok {
+                (None, None)
+            } else {
+                (Some(format!("fence_not_queued:{job_id}")), Some(0))
+            };
+            Ok(crate::admission::OutboundOutcome::Completed {
+                output: ok,
+                receipt_id,
+                actual_micro_usd,
+            })
+        }
+        Err(StoreError::Unreachable(error)) => Ok(crate::admission::OutboundOutcome::TimedOut {
+            reason: format!("task {task} ledger unreachable during remote enqueue: {error}"),
+        }),
+        Err(error) => Err(format!("task {task}: {error}")),
+    })?;
     if !delivered {
         return Err(undelivered(task));
     }
@@ -1066,6 +1103,8 @@ fn deliver_remote(
         "attended_on": remote.attended_on,
         "prompt_mode": spec.spec["inputs"]["prompt_mode"],
         "context_digest": spec.spec["inputs"]["context_digest"],
+        "admission_audit_id": admitted.audit_id,
+        "budget_reservation_id": admitted.reservation_id,
     }))
 }
 
