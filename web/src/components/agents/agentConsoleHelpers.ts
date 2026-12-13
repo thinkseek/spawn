@@ -10,6 +10,7 @@ import {
   type StyledSpan,
   type TerminalLiveState,
   type TuiActionOutcome,
+  type TuiSnapshot,
 } from "../../agentRuntime.ts";
 import {
   ATTACH_RESIZE_COLS_MIN,
@@ -865,4 +866,9 @@ export function terminalSidebarRow(
     status,
     tooltip,
   };
+}
+
+/** True when a captured terminal snapshot contains only empty/whitespace lines. */
+export function isSnapshotVisuallyBlank(snapshot: TuiSnapshot | null): boolean {
+  return snapshot !== null && snapshot.plain_lines.every((line) => line.trim().length === 0);
 }

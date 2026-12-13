@@ -97,6 +97,20 @@ pub fn ws_accept_key(sec_websocket_key: &str) -> Option<String> {
     Some(BASE64.encode(sha.finalize()))
 }
 
+/// Promotes a remote terminal's `External` origin to `SpawnManaged` when its
+/// labels carry `spawn_terminal` + (`spawn_owner` or `spawn_job_id`).
+fn normalize_terminal_origin(
+    origin: &mut TerminalOrigin,
+    labels: &std::collections::BTreeMap<String, String>,
+) {
+    if matches!(origin, TerminalOrigin::External) {
+        let derived = TerminalOrigin::from_labels(labels);
+        if matches!(derived, TerminalOrigin::SpawnManaged { .. }) {
+            *origin = derived;
+        }
+    }
+}
+
 /// Encodes one unmasked RFC 6455 server-to-client frame (`FIN = true`).
 fn encode_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     let len = payload.len();
@@ -1098,7 +1112,24 @@ impl TerminalBridge {
         });
         match self.dispatch_request(node_name, &id, frame, timeout)? {
             WaiterAnswer::Snapshot(res) => {
-                let snap = res.map(|boxed| *boxed)?;
+                let mut snap = res.map(|boxed| *boxed)?;
+                if matches!(snap.origin, TerminalOrigin::External) {
+                    let max_age = Duration::from_secs(INVENTORY_TTL_SECS);
+                    let reg = self
+                        .inner
+                        .registry
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(sess) = reg.sessions_by_name.get(node_name)
+                        && let Some(entry) = reg.inventories.get(node_name)
+                        && entry.session_id == sess.session_id
+                        && entry.updated_at.elapsed() <= max_age
+                        && let Some(found) = entry.terminals.iter().find(|t| t.local == local)
+                        && matches!(found.origin, TerminalOrigin::SpawnManaged { .. })
+                    {
+                        snap.origin = found.origin.clone();
+                    }
+                }
                 if scope == BridgeScope::SpawnManagedOnly
                     && !matches!(snap.origin, TerminalOrigin::SpawnManaged { .. })
                 {
@@ -1620,7 +1651,10 @@ impl NodeLoopState {
             return false;
         };
         match frame {
-            BridgeFrame::Inventory(push) => {
+            BridgeFrame::Inventory(mut push) => {
+                for item in &mut push.terminals {
+                    normalize_terminal_origin(&mut item.origin, &item.labels);
+                }
                 let mut reg = self
                     .inner
                     .registry
@@ -4280,5 +4314,119 @@ mod tests {
             rest.is_empty(),
             "unexpected trailing bytes after Close(1001): {rest:?}"
         );
+    }
+
+    fn external_snapshot_resp(id: String, local: String) -> BridgeFrame {
+        BridgeFrame::SnapshotResp(Box::new(
+            spawn_node_proto::terminal_bridge::BridgeSnapshotResponse {
+                id,
+                snapshot: Some(RemoteRawSnapshot {
+                    local,
+                    origin: TerminalOrigin::External,
+                    state: TerminalLiveState::Live { pid: Some(777) },
+                    cols: 80,
+                    rows: 24,
+                    title: Some("agy".to_string()),
+                    raw_vt: None,
+                    raw_text: Some(String::new()),
+                    how: Some("visible".to_string()),
+                    complete: true,
+                    why: None,
+                    osc_status: None,
+                    agent: Some("agy".to_string()),
+                    agent_status: AgentStatus::Working,
+                    turn: 1,
+                }),
+                error: None,
+            },
+        ))
+    }
+
+    #[test]
+    fn external_origin_with_spawn_job_id_is_promoted_to_spawn_managed() {
+        let bridge = Arc::new(TerminalBridge::new());
+        let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
+        node_sock
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        node_sock
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        bridge.attach_node(
+            &"c".repeat(64),
+            &"d".repeat(32),
+            "n252",
+            Box::new(gw_sock),
+            Vec::new(),
+        );
+
+        let mut job_term = sample_node_terminal("t60", false);
+        job_term
+            .labels
+            .insert("spawn_terminal".to_string(), "t60".to_string());
+        job_term
+            .labels
+            .insert("spawn_job_id".to_string(), "agent-job42".to_string());
+        let inv = BridgeFrame::Inventory(TerminalInventoryPush {
+            seq: 1,
+            terminals: vec![job_term, sample_node_terminal("ext9", false)],
+        });
+        let inv_bytes = encode_bridge_frame(&inv).unwrap();
+        node_sock
+            .write_all(&mask_client_frame(OPCODE_TEXT, &inv_bytes))
+            .unwrap();
+
+        let mut managed = Vec::new();
+        for _ in 0..50 {
+            managed = bridge.list_terminals(BridgeScope::SpawnManagedOnly);
+            if !managed.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(managed.len(), 1);
+        assert_eq!(managed[0].address, "n252/t60");
+        assert!(matches!(
+            managed[0].origin,
+            TerminalOrigin::SpawnManaged { ref owner_session, ref terminal_name, .. }
+                if owner_session == "spawn" && terminal_name == "t60"
+        ));
+        let all = bridge.list_terminals(BridgeScope::All);
+        assert_eq!(all.len(), 2);
+        let ext = all.iter().find(|t| t.address == "n252/ext9").unwrap();
+        assert_eq!(ext.origin, TerminalOrigin::External);
+
+        let timeout = Duration::from_secs(2);
+        let err = bridge
+            .snapshot("n252", "ext9", BridgeScope::SpawnManagedOnly, timeout)
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let responder = thread::spawn(move || {
+            let (op, bytes) = read_server_ws_frame(&mut node_sock);
+            assert_eq!(op, OPCODE_TEXT);
+            let BridgeFrame::SnapshotReq(req) = parse_bridge_frame(&bytes).unwrap() else {
+                panic!("expected SnapshotReq");
+            };
+            let resp = external_snapshot_resp(req.id, req.local);
+            let resp_bytes = encode_bridge_frame(&resp).unwrap();
+            node_sock
+                .write_all(&mask_client_frame(OPCODE_TEXT, &resp_bytes))
+                .unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let snap = bridge
+            .snapshot("n252", "t60", BridgeScope::SpawnManagedOnly, timeout)
+            .unwrap();
+        assert!(matches!(
+            snap.origin,
+            TerminalOrigin::SpawnManaged { ref owner_session, ref terminal_name, .. }
+                if owner_session == "spawn" && terminal_name == "t60"
+        ));
+        let _ = done_tx.send(());
+        responder.join().unwrap();
+        bridge.drain(timeout);
     }
 }

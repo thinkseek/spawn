@@ -162,6 +162,7 @@ export interface RsiPane {
   session_id: string | null;
   captured_at_ms: number;
   text: string;
+  source?: "pty" | "observed";
 }
 
 /** One landed value of a metric, for the chart. */
@@ -376,6 +377,7 @@ export function normalizePane(value: unknown): RsiPane {
     session_id: optionalText(raw.session_id),
     captured_at_ms: number(raw.captured_at_ms),
     text: text(raw.text),
+    source: raw.source === "observed" ? "observed" : "pty",
   };
 }
 

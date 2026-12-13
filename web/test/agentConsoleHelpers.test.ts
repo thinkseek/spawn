@@ -33,6 +33,7 @@ const {
   observePassiveKey,
   shouldUseInteractiveAttach,
   isObserveOnlyTerminal,
+  isSnapshotVisuallyBlank,
   stripTerminalMachine,
   terminalCarrierLabel,
   terminalSidebarRow,
@@ -288,19 +289,24 @@ test("R3 P1/P2-1: the panel mounts the viewport only for connecting/live/reconne
   // after a prior ready: the mount predicate enumerates the three phases.
   assert.match(
     panel,
-    /\{attachGateOpen &&\s*\(effectiveAttach\.kind === "connecting" \|\|\s*effectiveAttach\.kind === "live" \|\|\s*effectiveAttach\.kind === "reconnecting"\) && \(/,
-    "observe layer mounts only for connecting/live/reconnecting",
+    /\{xtermGateOpen &&\s*\(effectiveAttach\.kind === "connecting" \|\|\s*effectiveAttach\.kind === "live" \|\|\s*effectiveAttach\.kind === "reconnecting"\) && \(/,
+    "observe layer mounts only for connecting/live/reconnecting when xtermGateOpen",
   );
-  // The gate predicate auto-connects live whenever not exited and visible.
+  // The gate predicate auto-connects live whenever not exited, visible, and not showing structured activity.
   assert.match(
     panel,
     /const attachGateOpen = !capabilities\.terminalExited && observeVisible;/,
-    "attachGateOpen is the single effective gate predicate",
+    "attachGateOpen is the base visibility predicate",
+  );
+  assert.match(
+    panel,
+    /const xtermGateOpen = attachGateOpen && !showActivityView;/,
+    "xtermGateOpen folds blank-PTY activity view into the xterm gate",
   );
   // Retry renders strictly on fallback && canRetry.
   assert.match(
     panel,
-    /attachGateOpen && effectiveAttach\.kind === "fallback" && effectiveAttach\.canRetry && \(/,
+    /xtermGateOpen && effectiveAttach\.kind === "fallback" && effectiveAttach\.canRetry && \(/,
     "toolbar Retry renders only on fallback && canRetry",
   );
   assert.ok(
@@ -311,12 +317,12 @@ test("R3 P1/P2-1: the panel mounts the viewport only for connecting/live/reconne
   // adjusted-state pattern with a seeded ref).
   assert.match(
     panel,
-    /const prevAttachGateOpenRef = useRef\(attachGateOpen\);/,
-    "gate-edge ref is seeded to the initial gate",
+    /const prevAttachGateOpenRef = useRef\(xtermGateOpen\);/,
+    "gate-edge ref is seeded to the initial xterm gate",
   );
   assert.match(
     panel,
-    /if \(prevAttachGateOpenRef\.current !== attachGateOpen\) \{[\s\S]{0,400}?setAttachScope\(\(scope\) => \(\{ address: selectedAddress, generation: scope\.generation \+ 1 \}\)\);\s*\}/,
+    /if \(prevAttachGateOpenRef\.current !== xtermGateOpen\) \{[\s\S]{0,400}?setAttachScope\(\(scope\) => \(\{ address: selectedAddress, generation: scope\.generation \+ 1 \}\)\);\s*\}/,
     "every gate edge resets connecting state and bumps attach scope generation",
   );
 });
@@ -710,4 +716,26 @@ test("isScrolledNearBottom: within 32px of the bottom a terminal scroller follow
   assert.equal(isScrolledNearBottom({ scrollHeight: 1000, clientHeight: 200, scrollTop: 768 }), true, "inside the slack");
   assert.equal(isScrolledNearBottom({ scrollHeight: 1000, clientHeight: 200, scrollTop: 767 }), false, "scrolled up");
   assert.equal(isScrolledNearBottom({ scrollHeight: 100, clientHeight: 200, scrollTop: 0 }), true, "nothing to scroll");
+});
+
+test("isSnapshotVisuallyBlank identifies blank or whitespace-only snapshots", () => {
+  assert.equal(isSnapshotVisuallyBlank(null), false);
+  const base = {
+    address: "n252/t60",
+    cols: 80,
+    rows: 24,
+    live_state: { state: "live" as const, pid: 100 },
+    title: "",
+    fidelity: { fidelity: "plain_text_only" as const },
+    plain_lines: [] as string[],
+    agent: "agy",
+    agent_status: "working" as const,
+    rule: null,
+    blocker_visible: false,
+    choices: [],
+    guard: "g1",
+  };
+  assert.equal(isSnapshotVisuallyBlank(base), true);
+  assert.equal(isSnapshotVisuallyBlank({ ...base, plain_lines: ["", "   ", "\t"] }), true);
+  assert.equal(isSnapshotVisuallyBlank({ ...base, plain_lines: ["", "ready", ""] }), false);
 });

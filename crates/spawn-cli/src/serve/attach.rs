@@ -2155,11 +2155,7 @@ pub(super) fn pane_with_bridge(
             }
             None => match other {
                 Some(ex) => (ex.execution_id.as_str().to_string(), false, false),
-                None => {
-                    return Ok(
-                        json!({ "live": false, "terminal": null, "captured_at_ms": now_ms(), "text": "" }),
-                    );
-                }
+                None => return Ok(pane_json_payload(false, None, &[], false)),
             },
         },
     };
@@ -2216,6 +2212,7 @@ pub(super) fn pane_with_bridge(
             live = true;
         }
     }
+    let mut from_observed = false;
     if (live || is_remote) && lines.is_empty() {
         let obs = open_store()
             .ok()
@@ -2225,14 +2222,30 @@ pub(super) fn pane_with_bridge(
             })
             .unwrap_or_default();
         lines = format_observed_pane_lines(&obs);
-        live = !lines.is_empty();
+        from_observed = !lines.is_empty();
+        live = from_observed;
     }
-    Ok(json!({
-        "live": live && !lines.is_empty(),
-        "terminal": matched_addr.unwrap_or(terminal_str),
+    Ok(pane_json_payload(
+        live && !lines.is_empty(),
+        Some(matched_addr.as_deref().unwrap_or(&terminal_str)),
+        &lines,
+        from_observed,
+    ))
+}
+
+fn pane_json_payload(
+    live: bool,
+    terminal: Option<&str>,
+    lines: &[String],
+    from_observed: bool,
+) -> Value {
+    json!({
+        "live": live,
+        "terminal": terminal,
         "captured_at_ms": now_ms(),
         "text": lines.join("\n"),
-    }))
+        "source": if from_observed { "observed" } else { "pty" },
+    })
 }
 
 /// Format persisted `agent.observed` rows as concise `[HH:MM:SS] <summary>` pane lines.
@@ -11516,6 +11529,15 @@ mod tests {
             }),
         }]);
         assert_eq!(lines, vec!["[01:01:01] Bash: cargo test"]);
+
+        let observed_pane = pane_json_payload(true, Some("n252/t60"), &lines, true);
+        assert_eq!(observed_pane["source"], "observed");
+        assert_eq!(observed_pane["live"], true);
+        assert_eq!(observed_pane["text"], "[01:01:01] Bash: cargo test");
+
+        let pty_pane = pane_json_payload(true, Some("orb/t31"), &["$ ls".to_string()], false);
+        assert_eq!(pty_pane["source"], "pty");
+        assert_eq!(pty_pane["live"], true);
     }
 
     #[test]

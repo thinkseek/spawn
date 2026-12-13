@@ -2804,13 +2804,13 @@ test("toolbar polish: conditional Retry, snapshot-only age, unified split pill, 
   );
   assert.match(
     panelSource,
-    /attachGateOpen && effectiveAttach\.kind === "fallback" && effectiveAttach\.canRetry && \(/,
+    /xtermGateOpen && effectiveAttach\.kind === "fallback" && effectiveAttach\.canRetry && \(/,
     "Retry renders strictly on retryable fallback",
   );
   assert.match(
     panelSource,
-    /\(!attachGateOpen \|\| effectiveAttach\.kind === "fallback"\) &&\s*scopedSnapshotState\.kind === "ready" && \(/,
-    "snapshot age renders strictly when exited or in fallback",
+    /\(!xtermGateOpen \|\| effectiveAttach\.kind === "fallback"\) &&\s*scopedSnapshotState\.kind === "ready" && \(/,
+    "snapshot age renders strictly when exited, activity-mode, or in fallback",
   );
   assert.match(
     panelSource,

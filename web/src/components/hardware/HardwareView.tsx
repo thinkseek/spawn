@@ -6,6 +6,7 @@ import { compareTerminalListOrder } from "../../agentRoster";
 import type { DiscoveredTerminal } from "../../agentRuntime";
 import { fetchGlobalAgents, peekGlobalAgents } from "../../agentRuntimeApi";
 import { peekApi, readApi } from "../../api";
+import { fetchMissionsSummary, normalizeMissions, type Missions } from "../../missions";
 import { peekHome } from "../../homeApi";
 import type { HomeNodeSummary } from "../../homeModel";
 import { deriveLinkTone, sanitizeLinkError } from "../../linkHealth";
@@ -511,23 +512,69 @@ function terminalMachine(t: DiscoveredTerminal): string | null {
   return slash > 0 ? t.address.slice(0, slash) : null;
 }
 
+const ACTIVE_REMOTE_STATES = new Set(["queued", "leased", "result_pending"]);
+
+interface ActiveRemoteJob {
+  kind: "gate" | "agent";
+  job: string;
+  state: string;
+  node: string | null;
+  missionId: number | null;
+  label: string;
+}
+
+function collectActiveRemoteJobs(
+  missions: Missions | null,
+  terminals: readonly DiscoveredTerminal[] | null,
+): ActiveRemoteJob[] {
+  if (!missions) return [];
+  const covered = new Set((terminals ?? []).map((t) => t.labels?.["spawn_job_id"]).filter(Boolean));
+  const out: ActiveRemoteJob[] = [];
+  for (const m of missions.missions) {
+    const mName = m.mission_name ?? m.text ?? (m.id !== null ? `M${m.id}` : "");
+    for (const task of m.tasks) {
+      const label = [m.id !== null ? `M${m.id}` : null, task.id !== null ? `T${task.id}` : null, task.label ?? mName]
+        .filter(Boolean)
+        .join(" · ");
+      for (const [kind, ref] of [["gate", task.remote?.gate], ["agent", task.remote?.agent]] as const) {
+        if (!ref || !ACTIVE_REMOTE_STATES.has(ref.state) || covered.has(ref.job)) continue;
+        covered.add(ref.job);
+        out.push({ kind, job: ref.job, state: ref.state, node: ref.node, missionId: m.id, label });
+      }
+    }
+  }
+  return out;
+}
+
+function remoteJobStateText(state: string, locale: Locale): string {
+  if (state === "queued") return tr(locale, "排队中", "queued");
+  if (state === "leased") return tr(locale, "运行中", "leased");
+  return state === "result_pending" ? tr(locale, "上报中", "finishing") : state;
+}
+
 function NodeWorkloadsCard({
   terminals,
+  remoteJobs,
   selectedNode,
   locale,
 }: {
   terminals: readonly DiscoveredTerminal[] | null;
+  remoteJobs: readonly ActiveRemoteJob[];
   selectedNode: string | null;
   locale: Locale;
 }) {
   const rows = useMemo(() => {
     if (!terminals) return null;
-    const filtered = selectedNode
-      ? terminals.filter((t) => terminalMachine(t) === selectedNode)
-      : terminals;
+    const filtered = selectedNode ? terminals.filter((t) => terminalMachine(t) === selectedNode) : terminals;
     return [...filtered].sort(compareTerminalListOrder);
   }, [terminals, selectedNode]);
-  const liveCount = rows ? rows.filter((t) => t.state.state === "live").length : 0;
+  const jobs = useMemo(
+    () => (selectedNode === null ? remoteJobs : remoteJobs.filter((j) => j.node === selectedNode)),
+    [remoteJobs, selectedNode],
+  );
+  const liveCount = (rows ? rows.filter((t) => t.state.state === "live").length : 0) + jobs.length;
+  const totalCount = (rows?.length ?? 0) + jobs.length;
+  const loading = rows === null && jobs.length === 0;
   return (
     <Card>
       <header className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-surface-border px-4 py-2">
@@ -537,21 +584,21 @@ function NodeWorkloadsCard({
         </h2>
         <span className="tnum ml-auto text-caption text-muted-foreground">
           {selectedNode ?? tr(locale, "全部节点", "All nodes")}
-          {rows !== null &&
-            ` · ${tr(locale, `${liveCount}/${rows.length} 活跃`, `${liveCount}/${rows.length} live`)}`}
+          {!loading &&
+            ` · ${tr(locale, `${liveCount}/${totalCount} 活跃`, `${liveCount}/${totalCount} live`)}`}
         </span>
       </header>
-      {rows === null ? (
+      {loading ? (
         <p className="px-4 py-3 text-caption text-faint-foreground">
           {tr(locale, "正在读取算力节点终端与进程…", "Loading node terminals & processes…")}
         </p>
-      ) : rows.length === 0 ? (
+      ) : totalCount === 0 ? (
         <p className="px-4 py-3 text-caption text-faint-foreground">
-          {tr(locale, "当前节点暂无活跃终端或外部进程", "No live terminals or external processes reported")}
+          {tr(locale, "当前节点暂无活跃终端或远端作业", "No live terminals or remote jobs reported")}
         </p>
       ) : (
         <ul className="divide-y divide-surface-border">
-          {rows.map((t) => {
+          {(rows ?? []).map((t) => {
             const machine = terminalMachine(t);
             const live = t.state.state === "live";
             const jobId = t.labels?.["spawn_job_id"] ?? null;
@@ -586,6 +633,25 @@ function NodeWorkloadsCard({
               </li>
             );
           })}
+          {jobs.map((job) => (
+            <li key={`remote:${job.job}`}>
+              <a
+                href={job.missionId !== null ? `#/missions/${job.missionId}` : "#/missions"}
+                data-remote-job-row={job.job}
+                title={job.label ? `${job.job} · ${job.label}` : job.job}
+                className={cx("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-4 py-2 text-caption transition-colors hover:bg-surface-hover", FOCUS_RING)}
+              >
+                <span aria-hidden="true" className={cx("size-1.5 shrink-0 rounded-full", job.state === "queued" ? "bg-wait-mark" : "bg-ok-mark")} />
+                {selectedNode === null && job.node && (
+                  <span className="shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro text-muted-foreground shadow-hairline">{job.node}</span>
+                )}
+                <span className="shrink-0 font-mono font-medium text-foreground">{job.job}</span>
+                <span className="shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro text-muted-foreground shadow-hairline">{job.kind}</span>
+                <span className={cx("shrink-0 text-micro", job.state === "queued" ? "text-warning" : "text-success")}>{remoteJobStateText(job.state, locale)}</span>
+                {job.label && <span className="min-w-0 flex-1 truncate text-micro text-faint-foreground">{job.label}</span>}
+              </a>
+            </li>
+          ))}
         </ul>
       )}
     </Card>
@@ -770,6 +836,19 @@ export function HardwareView({
     10_000,
     { initial: () => peekGlobalAgents()?.agents ?? null },
   );
+  const missionsPoll = useStorePoll<Missions>(
+    "hardware:missions",
+    fetchMissionsSummary,
+    POLL_MS,
+    {
+      live: ["missions"],
+      initial: () => peekApi("/api/missions?summary=1", normalizeMissions),
+    },
+  );
+  const remoteJobs = useMemo(
+    () => collectActiveRemoteJobs(missionsPoll.data, agentsPoll.data),
+    [missionsPoll.data, agentsPoll.data],
+  );
   const homeBootstrapNodes = useMemo(
     () => (poll.data ? [] : (peekHome()?.cluster.nodes ?? [])),
     [poll.data, poll.error],
@@ -893,6 +972,7 @@ export function HardwareView({
             </Card>
             <NodeWorkloadsCard
               terminals={agentsPoll.data}
+              remoteJobs={remoteJobs}
               selectedNode={selectedNode}
               locale={locale}
             />

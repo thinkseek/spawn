@@ -1169,14 +1169,17 @@ function AgentScreen({
   const [streamView, setStreamView] = useState<StreamScopeState>(() =>
     makeInitialStreamScope(scopeKey),
   );
+  const [preferRawPty, setPreferRawPty] = useState(false);
 
   // Reset stored attach state with a fresh monotonic attachmentId whenever
   // scopeKey changes (including when a live terminal disappears and returns
   // on the same address).
   if (streamView.scopeKey !== scopeKey) {
     setStreamView((curr) => syncStreamScope(curr, scopeKey));
+    if (preferRawPty) setPreferRawPty(false);
   }
   const effectiveStreamView = syncStreamScope(streamView, scopeKey);
+  const rawPtyPreferred = streamView.scopeKey === scopeKey && preferRawPty;
   const attachState = effectiveStreamView.attach;
   const activeAttachmentId = effectiveStreamView.attachmentId;
 
@@ -1194,17 +1197,19 @@ function AgentScreen({
 
   const data = pane.data;
   const live = view === "live";
+  const observedAvailable = live && data?.source === "observed" && data.text.trim().length > 0;
+  const showingObserved = observedAvailable && !rawPtyPreferred;
   const streamRequested = live && liveAddress !== null;
   const streamMountPhase =
     attachState.kind === "idle" ||
     attachState.kind === "connecting" ||
     attachState.kind === "live" ||
     attachState.kind === "reconnecting";
-  const mountObserveLayer = streamRequested && streamMountPhase;
+  const mountObserveLayer = streamRequested && streamMountPhase && !showingObserved;
   const streamLive = mountObserveLayer && attachState.kind === "live";
 
   // keysTo is null once the agent is closed.
-  const inputMode = terminalInputMode({ closed: keysTo === null, liveAddress, interactiveAttach, attachState: attachState.kind });
+  const inputMode = terminalInputMode({ closed: keysTo === null, liveAddress: showingObserved ? null : liveAddress, interactiveAttach, attachState: attachState.kind });
   useLayoutEffect(() => onInputMode(inputMode), [inputMode.kind, onInputMode]);
   // The attach controller carries bytes, not focus: focus xterm's input, once.
   const layerRef = useRef<HTMLDivElement | null>(null);
@@ -1215,7 +1220,7 @@ function AgentScreen({
     layerRef.current?.querySelector<HTMLElement>("textarea")?.focus();
   }, [focusTerminal, inputMode.kind]);
 
-  const nextInterval = streamLive ? 30_000 : paneIntervalMs(data, keysTo !== null);
+  const nextInterval = showingObserved ? 3_000 : streamLive ? 30_000 : paneIntervalMs(data, keysTo !== null);
   if (nextInterval !== intervalMs) setIntervalMs(nextInterval);
 
   const screen = liveScreen(data, judged);
@@ -1326,6 +1331,16 @@ function AgentScreen({
       controls={
         live && liveAddress !== null ? (
           <>
+            {observedAvailable && (
+              <button
+                type="button"
+                data-toggle-raw-pty=""
+                onClick={() => setPreferRawPty((v) => !v)}
+                className={cx(DARK_TOOLBAR_BUTTON, "border-white/[0.14] bg-white/[0.05] text-foreground hover:bg-white/[0.1]", FOCUS_RING)}
+              >
+                {rawPtyPreferred ? tr(locale, "实时活动", "Live activity") : tr(locale, "原始 PTY", "Raw PTY")}
+              </button>
+            )}
             <a
               href={hashFor({ view: "terminal", detail: liveAddress })}
               data-interactive-fullscreen=""
@@ -1476,6 +1491,15 @@ function AgentScreen({
                 attachState.kind === "reconnecting"
                   ? tr(locale, "重连中…", "Reconnecting…")
                   : tr(locale, "连接实时屏…", "Connecting live…")
+              }
+            />
+          ) : showingObserved ? (
+            <LiveBadge
+              live
+              label={
+                matchedTerminal?.machine || remoteNode ? (
+                  <>{tr(locale, "实时活动", "Live activity")}<span className="hidden sm:inline"> · {matchedTerminal?.machine ?? remoteNode}</span></>
+                ) : tr(locale, "实时活动", "Live activity")
               }
             />
           ) : screen.kind === "snapshot" ? (
