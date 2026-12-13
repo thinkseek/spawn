@@ -670,6 +670,33 @@ impl PostgresStore {
             .get(0))
     }
 
+    /// Reconcile active and timed-out budget reservations against completed
+    /// executions, folded `spawn_cost_messages` totals, and expired TTLs.
+    pub fn budget_reconcile(&self) -> Result<Value, StoreError> {
+        Ok(self
+            .query_one("select spawn_budget_reconcile()", &[])?
+            .get(0))
+    }
+
+    /// Resolve the active `(mission_id, task_id, primary_source)` for a worker
+    /// session so recovery revival enforces project policy and mission-scoped grants.
+    pub fn session_active_mission_context(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(i64, i64, Option<String>)>, StoreError> {
+        let rows = self.query(
+            "select t.mission_id, t.id, m.sources ->> 0
+               from mission_tasks t
+               join mission_missions m on m.id = t.mission_id
+              where t.session_id = $1
+                and t.state in ('assigned', 'delivered', 'revise')
+              order by t.id desc
+              limit 1",
+            &[&session_id],
+        )?;
+        Ok(rows.first().map(|row| (row.get(0), row.get(1), row.get(2))))
+    }
+
     /// Read a mission's encumbered/recorded spend for the current UTC day in microdollars.
     pub fn mission_daily_spent_micro_usd(
         &self,

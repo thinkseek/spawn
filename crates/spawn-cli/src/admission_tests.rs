@@ -676,3 +676,96 @@ fn e2e_mid_flight_revocation_policy_change_model_lock_and_service_restart() {
     drop(restarted);
     drop(schema);
 }
+
+#[test]
+fn revival_enforces_project_policy_and_pre_outbound_checks_cumulative_daily_cap() {
+    let schema = TestSchema::new("admission_f3_f5");
+    let store = schema.store();
+    let mission = setup_midflight_env(&store, "acct_f3_f5", "grant_f3_f5");
+    let task = store
+        .task_assign(mission, "ephemeral", "revive_w", "brief", "default")
+        .expect("task_assign");
+    let worker_session = format!("session_worker_revive_w_{task}");
+
+    // F3: project locks model to `claude-sonnet-4-6`; revival with another model must fail.
+    store
+        .dispatch_policy_set(
+            "project",
+            &mission.to_string(),
+            &PolicyLayer {
+                locked_model: Some("claude-sonnet-4-6".to_string()),
+                ..PolicyLayer::default()
+            },
+            "owner",
+        )
+        .expect("set project lock");
+    let bad_start = spawn_core::command::CommandAction::Start {
+        engine: "claude".to_string(),
+        prompt: "resume".to_string(),
+        parent_session_id: None,
+        from: None,
+        model: None,
+        charter: None,
+        model_label: Some("gpt-5.4".to_string()),
+    };
+    let revive_err = super::admit_revival(&store, &worker_session, &bad_start)
+        .expect_err("revival must enforce project model lock");
+    assert!(revive_err.contains("model_locked"), "{revive_err}");
+
+    // F5: admit two $0.30 holds under $1.00 daily cap, then tighten project daily cap to $0.50
+    // before the second hold fires outbound -> pre-outbound revalidation catches cumulative $0.60 > $0.50!
+    let r1 = paid_request(
+        mission,
+        401,
+        "acct_f3_f5",
+        "claude-sonnet-4-6",
+        Some("grant_f3_f5"),
+        DispatchEntry::Initial {},
+        "f5_first",
+    );
+    let r2 = paid_request(
+        mission,
+        402,
+        "acct_f3_f5",
+        "claude-sonnet-4-6",
+        Some("grant_f3_f5"),
+        DispatchEntry::Initial {},
+        "f5_second",
+    );
+    assert!(matches!(
+        admit_dispatch(&store, &r1).unwrap(),
+        AdmissionGateOutcome::Admitted(_)
+    ));
+    let adm2 = match admit_dispatch(&store, &r2).unwrap() {
+        AdmissionGateOutcome::Admitted(a) => a,
+        other => panic!("expected admitted r2, got {other:?}"),
+    };
+    store
+        .dispatch_policy_set(
+            "project",
+            &mission.to_string(),
+            &PolicyLayer {
+                locked_model: Some("claude-sonnet-4-6".to_string()),
+                max_project_daily_micro_usd: Some(500_000), // tightened to $0.50!
+                ..PolicyLayer::default()
+            },
+            "owner",
+        )
+        .expect("tighten project daily cap");
+
+    let called = AtomicUsize::new(0);
+    let err = execute_outbound_guarded(&store, &adm2, |_| {
+        called.fetch_add(1, Ordering::SeqCst);
+        Ok(OutboundOutcome::Completed {
+            output: (),
+            receipt_id: None,
+            actual_micro_usd: None,
+        })
+    })
+    .expect_err("cumulative daily cap tightening must block pre-outbound");
+    assert!(err.contains("exceeds_project_daily_cap"), "{err}");
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+
+    drop(store);
+    drop(schema);
+}

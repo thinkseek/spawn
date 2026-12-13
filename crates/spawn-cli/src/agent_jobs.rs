@@ -1072,18 +1072,9 @@ fn deliver_remote(
     let delivered = crate::admission::execute_outbound_guarded(store, &admitted, |_| match store
         .task_delivered_remote_as_built(task, &facts.fence(), &spec, &built)
     {
-        Ok(ok) => {
-            let (receipt_id, actual_micro_usd) = if ok {
-                (None, None)
-            } else {
-                (Some(format!("fence_not_queued:{job_id}")), Some(0))
-            };
-            Ok(crate::admission::OutboundOutcome::Completed {
-                output: ok,
-                receipt_id,
-                actual_micro_usd,
-            })
-        }
+        Ok(ok) => Ok(crate::admission::OutboundOutcome::fence_completed(
+            ok, ok, &job_id,
+        )),
         Err(StoreError::Unreachable(error)) => Ok(crate::admission::OutboundOutcome::TimedOut {
             reason: format!("task {task} ledger unreachable during remote enqueue: {error}"),
         }),
@@ -1560,6 +1551,7 @@ pub(crate) fn collect(
     }
     sweep(store, root, results);
     alert_dead_waiting(store);
+    let _ = store.budget_reconcile();
     collected
 }
 

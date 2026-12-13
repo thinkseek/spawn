@@ -2,7 +2,7 @@
 -- Unified dispatch admission, relaxation grants, atomic budget reservations,
 -- and sanitized allow/deny audit trail (#734).
 -- Row lock order across all budget/grant mutators:
---   spawn_dispatch_grants -> spawn_budget_accounts -> spawn_budget_reservations
+--   mission_missions -> spawn_dispatch_grants -> spawn_budget_accounts -> spawn_budget_reservations
 -- =========================================================================
 
 create table if not exists spawn_dispatch_policies (
@@ -389,7 +389,10 @@ begin
         );
     end if;
 
-    -- Deterministic lock order: grant -> account -> reservations.
+    -- Deterministic lock order: mission -> grant -> account -> reservations.
+    if p_mission_id is not null then
+        perform 1 from mission_missions where id = p_mission_id for update;
+    end if;
     if p_grant_id is not null then
         select * into v_grant
           from spawn_dispatch_grants
@@ -604,6 +607,9 @@ begin
             update spawn_budget_reservations
                set state = 'cancelled_before_outbound', updated_at_ms = v_now
              where reservation_id = p_reservation_id;
+            update spawn_dispatch_grants
+               set uses_consumed = greatest(0, uses_consumed - 1)
+             where grant_id = v_grant_id;
         end if;
         return jsonb_build_object(
             'ok', false,
@@ -620,6 +626,11 @@ begin
             update spawn_budget_reservations
                set state = 'cancelled_before_outbound', updated_at_ms = v_now
              where reservation_id = p_reservation_id;
+            if v_grant_id is not null then
+                update spawn_dispatch_grants
+                   set uses_consumed = greatest(0, uses_consumed - 1)
+                 where grant_id = v_grant_id;
+            end if;
         end if;
         return jsonb_build_object(
             'ok', false,
@@ -899,6 +910,108 @@ begin
     return v_id;
 end $$;
 
+create or replace function spawn_budget_reconcile()
+returns jsonb language plpgsql as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_res record;
+    v_settled integer := 0;
+    v_timed_out integer := 0;
+    v_terminal boolean;
+    v_priced_count bigint;
+    v_actual_micro bigint;
+    v_out jsonb;
+begin
+    perform spawn_lock_migrate_shared();
+    for v_res in
+        select reservation_id, execution_id, task_id, state, created_at_ms, expires_at_ms
+          from spawn_budget_reservations
+         where state in ('reserved', 'timed_out_unconfirmed')
+         order by created_at_ms asc
+    loop
+        v_terminal := false;
+        v_priced_count := 0;
+        v_actual_micro := 0;
+
+        if v_res.execution_id is not null then
+            select exists (
+                       select 1 from spawn_remote_jobs j
+                        where ('exec_' || j.job_id) = v_res.execution_id
+                          and j.state in ('completed', 'dead_letter', 'cancelled', 'fallback_local')
+                   )
+                   or exists (
+                       select 1 from spawn_events e
+                        where e.execution_id = v_res.execution_id
+                          and e.event_name = 'execution.ended'
+                   )
+              into v_terminal;
+            if v_terminal then
+                select count(*) filter (where usd is not null),
+                       coalesce(round(sum(coalesce(usd, 0)) * 1000000), 0)::bigint
+                  into v_priced_count, v_actual_micro
+                  from spawn_cost_messages
+                 where execution_id = v_res.execution_id;
+                if v_priced_count > 0 then
+                    v_out := spawn_budget_settle(
+                        v_res.reservation_id,
+                        'reconcile:exec:' || v_res.execution_id,
+                        v_actual_micro
+                    );
+                    if not coalesce((v_out ->> 'duplicate')::boolean, false) then
+                        v_settled := v_settled + 1;
+                    end if;
+                    continue;
+                elsif v_res.state = 'reserved' then
+                    perform spawn_budget_timeout(v_res.reservation_id);
+                    v_timed_out := v_timed_out + 1;
+                    continue;
+                end if;
+            end if;
+        elsif v_res.task_id is not null then
+            select exists (
+                       select 1 from mission_tasks t
+                        where t.id = v_res.task_id
+                          and t.state in ('reported', 'accepted', 'landed', 'cancelled')
+                   )
+              into v_terminal;
+            if v_terminal then
+                select count(*) filter (where usd is not null),
+                       coalesce(round(sum(coalesce(usd, 0)) * 1000000), 0)::bigint
+                  into v_priced_count, v_actual_micro
+                  from spawn_cost_messages
+                 where task_id = v_res.task_id
+                   and at_ms >= v_res.created_at_ms;
+                if v_priced_count > 0 then
+                    v_out := spawn_budget_settle(
+                        v_res.reservation_id,
+                        'reconcile:task:' || v_res.task_id || ':' || v_res.reservation_id,
+                        v_actual_micro
+                    );
+                    if not coalesce((v_out ->> 'duplicate')::boolean, false) then
+                        v_settled := v_settled + 1;
+                    end if;
+                    continue;
+                elsif v_res.state = 'reserved' and exists (
+                    select 1 from mission_tasks t
+                     where t.id = v_res.task_id
+                       and t.state in ('accepted', 'landed', 'cancelled')
+                ) then
+                    perform spawn_budget_timeout(v_res.reservation_id);
+                    v_timed_out := v_timed_out + 1;
+                    continue;
+                end if;
+            end if;
+        end if;
+
+        if v_res.state = 'reserved' and v_res.expires_at_ms <= v_now then
+            perform spawn_budget_timeout(v_res.reservation_id);
+            v_timed_out := v_timed_out + 1;
+        end if;
+    end loop;
+
+    return jsonb_build_object('settled', v_settled, 'timed_out', v_timed_out);
+end $$;
+
 do $$
 declare
     v_login text;
@@ -917,6 +1030,7 @@ begin
         'spawn_budget_timeout(text)',
         'spawn_budget_late_debit(text, text, bigint)',
         'spawn_budget_cancel_before_outbound(text)',
+        'spawn_budget_reconcile()',
         'spawn_dispatch_audit_record(text, text, text, text, bigint, bigint, text, text, text, text, text, text, text, text, text, bigint, jsonb, jsonb)'
     ] loop
         execute format('alter function %s set search_path = %I, pg_temp', v_fn, current_schema());

@@ -8,6 +8,8 @@
 //! `spawn_dispatch_audit`.
 
 use std::collections::BTreeSet;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
@@ -36,15 +38,23 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) const USAGE: &str = "usage:
   spawn policy show [--mission N]
   spawn policy set --scope global|project [--mission N] --json <policy-json>
-  spawn policy grant --reason <text> --expires-in <secs> [--grant-id <id>] [--mission N]
-                     [--task N] [--account <id>] [--model <model>]
+  spawn policy grant --reason <text> --expires-in <secs> [--grant-id <id>] [--issued-by <principal>]
+                     [--mission N] [--task N] [--account <id>] [--model <model>]
                      [--entries <initial,redispatch,fallback,automation>]
-                     [--allow-paid] [--max-usd <usd>] [--max-uses <N>]
+                     [--allow-paid] [--max-usd <usd>] [--relax-json <json>] [--max-uses <N>]
   spawn policy revoke --grant <id> [--reason <text>]
   spawn policy account set --id <account> --provider <name> --billing subscription|paid|free
                            [--status active|revoked|expired|unavailable] [--status-reason <text>]
                            [--budget-usd <usd>] [--verified] [--pool <id>]
   spawn policy account show --id <account>
+  spawn policy dispatch [--entry initial|redispatch|fallback|automation] [--mission N] [--task N]
+                        [--engine <name>] [--model <model>] [--account <id>] [--grant <id>]
+                        [--max-usd <usd>] [--billing subscription|paid|free] [--data-zone <z>]
+                        [--source <src>] [--permissions <a,b>] [--external-relay]
+                        [--unavailable] [--unavailable-reason <text>] [--run-policy <json>]
+                        [--idempotency-key <key>] [--ttl-ms <ms>] [--outbound-url <http://...>]
+                        [--timeout-ms <ms>]
+  spawn policy reconcile
   spawn policy audit [--mission N] [--task N] [--limit N]";
 
 /// Unified admission request across all dispatch entry points.
@@ -126,6 +136,23 @@ pub(crate) enum OutboundOutcome<T> {
     },
     /// Outbound call timed out with uncertain provider debit; reservation stays committed.
     TimedOut { reason: String },
+}
+
+impl<T> OutboundOutcome<T> {
+    /// Map a fenced queue enqueue result to an outbound outcome: queued items
+    /// remain in-flight until reconciled, while lost-fence skips settle at $0.
+    pub(crate) fn fence_completed(output: T, queued: bool, key: &str) -> Self {
+        let (receipt_id, actual_micro_usd) = if queued {
+            (None, None)
+        } else {
+            (Some(format!("fence_not_queued:{key}")), Some(0))
+        };
+        Self::Completed {
+            output,
+            receipt_id,
+            actual_micro_usd,
+        }
+    }
 }
 
 /// Coordinates of a remote agent dispatch passed to [`admit_remote_dispatch`].
@@ -754,6 +781,14 @@ fn revalidate_before_outbound(
     {
         *in_flight_reserved_micro_usd = in_flight_reserved_micro_usd.saturating_sub(own_hold);
     }
+    let day_start_ms = now_ms - now_ms.rem_euclid(DAY_MS);
+    let mission_daily_spent_micro_usd = match admitted.mission_id {
+        Some(mid) => store
+            .mission_daily_spent_micro_usd(mid, day_start_ms)
+            .map_err(|error| format!("re-validate mission {mid} daily spend: {error}"))?
+            .saturating_sub(admitted.effective_max_spend_micro_usd.unwrap_or(0)),
+        None => 0,
+    };
     let recheck = evaluate_admission(&AdmissionInput {
         entry: admitted.entry,
         now_ms,
@@ -773,7 +808,7 @@ fn revalidate_before_outbound(
             .map_or(AccountStatus::Active {}, parse_account_status),
         pricing,
         budget: check_budget,
-        mission_daily_spent_micro_usd: 0,
+        mission_daily_spent_micro_usd,
         requested_max_spend_micro_usd: admitted.effective_max_spend_micro_usd,
         global_policy,
         project_policy,
@@ -1050,17 +1085,24 @@ pub(crate) fn admit_revival(
         ),
         _ => return Ok(None),
     };
+    let (mission_id, task_id, source) = match store
+        .session_active_mission_context(session_id)
+        .map_err(|error| format!("resolve revival mission context for {session_id}: {error}"))?
+    {
+        Some((mid, tid, src)) => (Some(mid), Some(tid), src),
+        None => (None, None, None),
+    };
     let req = DispatchRequest {
         entry: DispatchEntry::Redispatch {},
-        mission_id: None,
-        task_id: None,
+        mission_id,
+        task_id,
         session_id: Some(session_id.to_string()),
         execution_id: None,
         principal: "spawn-recover".to_string(),
         engine,
         model,
         account_id: None,
-        source: None,
+        source,
         data_zone: Some("local".to_string()),
         required_permissions: BTreeSet::new(),
         external_relay_used: ExternalRelayPolicy::Forbidden {},
@@ -1200,17 +1242,25 @@ fn cmd_grant(rest: &[String]) -> Result<Value, String> {
         model: flags.get("model"),
         entry_points,
     };
-    let relaxation = GrantRelaxation {
-        billing: flags
-            .switch("allow-paid")
-            .then_some(BillingPermission::PaidAllowed {}),
-        max_run_micro_usd: parse_optional_usd_micro(&flags, "max-usd")?,
-        ..GrantRelaxation::default()
+    let mut relaxation: GrantRelaxation = match flags.get("relax-json") {
+        Some(raw) => {
+            serde_json::from_str(&raw).map_err(|error| format!("invalid --relax-json: {error}"))?
+        }
+        None => GrantRelaxation::default(),
     };
+    if flags.switch("allow-paid") {
+        relaxation.billing = Some(BillingPermission::PaidAllowed {});
+    }
+    if let Some(max_usd) = parse_optional_usd_micro(&flags, "max-usd")? {
+        relaxation.max_run_micro_usd = Some(max_usd);
+    }
+    let issued_by = flags
+        .get("issued-by")
+        .unwrap_or_else(|| "owner".to_string());
     let grant = store
         .dispatch_grant_issue(&GrantIssueParams {
             grant_id: &grant_id,
-            issued_by: "owner",
+            issued_by: &issued_by,
             reason: &reason,
             scope: &scope,
             relaxation: &relaxation,
@@ -1219,6 +1269,284 @@ fn cmd_grant(rest: &[String]) -> Result<Value, String> {
         })
         .map_err(|error| error.to_string())?;
     serde_json::to_value(&grant).map_err(|error| error.to_string())
+}
+
+fn parse_csv_set(raw: Option<String>) -> BTreeSet<String> {
+    raw.map(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn parse_dispatch_entry(raw: Option<&str>) -> Result<DispatchEntry, String> {
+    match raw.unwrap_or("initial") {
+        "initial" => Ok(DispatchEntry::Initial {}),
+        "redispatch" => Ok(DispatchEntry::Redispatch {}),
+        "fallback" => Ok(DispatchEntry::Fallback {}),
+        "automation" => Ok(DispatchEntry::Automation {}),
+        other => Err(format!(
+            "--entry must be initial|redispatch|fallback|automation, not {other:?}"
+        )),
+    }
+}
+
+fn parse_billing_override(raw: Option<&str>) -> Result<Option<BillingKind>, String> {
+    match raw {
+        None => Ok(None),
+        Some("subscription") => Ok(Some(BillingKind::Subscription { pool_id: None })),
+        Some("paid") => Ok(Some(BillingKind::Paid {})),
+        Some("free") => Ok(Some(BillingKind::Free {})),
+        Some(other) => Err(format!(
+            "--billing must be subscription|paid|free, not {other:?}"
+        )),
+    }
+}
+
+fn post_outbound_json(
+    url: &str,
+    payload: &Value,
+    timeout_ms: u64,
+) -> Result<OutboundOutcome<Value>, String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!(
+            "--outbound-url must start with http:// or https://, not {url:?}"
+        ));
+    }
+    let body = serde_json::to_string(payload).map_err(|e| format!("encode outbound json: {e}"))?;
+    let ms = timeout_ms.max(100);
+    let max_time = format!("{}.{:03}", ms / 1000, ms % 1000);
+    let mut child = match Command::new("curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--max-time",
+            &max_time,
+            "--noproxy",
+            "127.0.0.1,localhost,::1",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "--write-out",
+            "\n%{http_code}",
+            "--data-binary",
+            "@-",
+            "--",
+            url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            return Ok(OutboundOutcome::TimedOut {
+                reason: format!("outbound curl spawn error: {error}"),
+            });
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(error) = stdin.write_all(body.as_bytes())
+    {
+        return Ok(OutboundOutcome::TimedOut {
+            reason: format!("outbound write error: {error}"),
+        });
+    }
+    let output = match child.wait_with_output() {
+        Ok(out) => out,
+        Err(error) => {
+            return Ok(OutboundOutcome::TimedOut {
+                reason: format!("outbound wait error: {error}"),
+            });
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Ok(OutboundOutcome::TimedOut {
+            reason: format!(
+                "outbound request failed ({}): {}",
+                output.status,
+                sanitize_text(stderr.trim())
+            ),
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (resp_body, code_str) = stdout.rsplit_once('\n').unwrap_or(("", stdout.trim()));
+    let status = code_str.trim().parse::<u16>().unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Ok(OutboundOutcome::TimedOut {
+            reason: format!("outbound endpoint returned HTTP {status}"),
+        });
+    }
+    let parsed: Value = serde_json::from_str(resp_body.trim())
+        .unwrap_or_else(|_| json!({ "status": status, "body": sanitize_text(resp_body) }));
+    let receipt_id = parsed
+        .get("receipt_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let actual_micro_usd = parsed
+        .get("actual_micro_usd")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            parsed
+                .get("actual_usd")
+                .and_then(Value::as_f64)
+                .and_then(|usd| usd_to_micro_usd(usd).ok())
+        });
+    Ok(OutboundOutcome::Completed {
+        output: json!({ "status": status, "body": parsed }),
+        receipt_id,
+        actual_micro_usd,
+    })
+}
+
+fn build_cli_dispatch_request(flags: &Flags) -> Result<DispatchRequest, String> {
+    let run_preference: PolicyLayer = match flags.get("run-policy") {
+        Some(raw) => {
+            serde_json::from_str(&raw).map_err(|error| format!("invalid --run-policy: {error}"))?
+        }
+        None => PolicyLayer::default(),
+    };
+    let candidate_availability = if flags.switch("unavailable") {
+        CandidateAvailability::Unavailable {
+            reason: flags
+                .get("unavailable-reason")
+                .unwrap_or_else(|| "locked candidate unavailable".to_string()),
+        }
+    } else {
+        CandidateAvailability::Available {}
+    };
+    Ok(DispatchRequest {
+        entry: parse_dispatch_entry(flags.get("entry").as_deref())?,
+        mission_id: parse_optional_i64(flags, "mission")?,
+        task_id: parse_optional_i64(flags, "task")?,
+        session_id: flags.get("session"),
+        execution_id: flags.get("execution"),
+        principal: flags
+            .get("principal")
+            .unwrap_or_else(|| "owner".to_string()),
+        engine: flags.get("engine").unwrap_or_else(|| "claude".to_string()),
+        model: flags.get("model"),
+        account_id: flags.get("account"),
+        source: flags.get("source"),
+        data_zone: flags.get("data-zone"),
+        required_permissions: parse_csv_set(flags.get("permissions")),
+        external_relay_used: if flags.switch("external-relay") {
+            ExternalRelayPolicy::Allowed {}
+        } else {
+            ExternalRelayPolicy::Forbidden {}
+        },
+        billing_kind_override: parse_billing_override(flags.get("billing").as_deref())?,
+        candidate_availability,
+        requested_max_spend_micro_usd: parse_optional_usd_micro(flags, "max-usd")?,
+        run_preference,
+        grant_id: flags.get("grant"),
+        idempotency_key: flags
+            .get("idempotency-key")
+            .unwrap_or_else(|| fresh_id("cli")),
+        reservation_ttl_ms: parse_optional_i64(flags, "ttl-ms")?
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_RESERVATION_TTL_MS),
+    })
+}
+
+fn cmd_dispatch(rest: &[String]) -> Result<(i32, Value), String> {
+    let flags = Flags::parse_with_switches(rest, &["external-relay", "unavailable"])?;
+    let store = open_store()?;
+    let req = build_cli_dispatch_request(&flags)?;
+    let outcome = admit_dispatch(&store, &req)?;
+    match outcome {
+        AdmissionGateOutcome::Wait {
+            audit_id,
+            code,
+            reason,
+        } => Ok((
+            2,
+            json!({
+                "decision": "wait",
+                "audit_id": audit_id,
+                "reason_code": code.as_str(),
+                "reason": reason,
+            }),
+        )),
+        AdmissionGateOutcome::Deny {
+            audit_id,
+            code,
+            reason,
+        } => Ok((
+            2,
+            json!({
+                "decision": "deny",
+                "audit_id": audit_id,
+                "reason_code": code.as_str(),
+                "reason": reason,
+            }),
+        )),
+        AdmissionGateOutcome::Admitted(admitted) => {
+            if let Some(url) = flags.get("outbound-url") {
+                let timeout_ms = parse_optional_i64(&flags, "timeout-ms")?
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(5_000);
+                let payload = json!({
+                    "audit_id": admitted.audit_id,
+                    "reservation_id": admitted.reservation_id,
+                    "grant_id": admitted.grant_id,
+                    "mission_id": admitted.mission_id,
+                    "task_id": admitted.task_id,
+                    "account_id": admitted.account_id,
+                    "engine": admitted.engine,
+                    "model": admitted.model,
+                    "max_spend_micro_usd": admitted.effective_max_spend_micro_usd,
+                    "idempotency_key": req.idempotency_key,
+                });
+                match execute_outbound_guarded(&store, &admitted, |_| {
+                    post_outbound_json(&url, &payload, timeout_ms)
+                }) {
+                    Ok(outbound) => Ok((
+                        0,
+                        json!({
+                            "decision": "allow",
+                            "audit_id": admitted.audit_id,
+                            "reservation_id": admitted.reservation_id,
+                            "grant_id": admitted.grant_id,
+                            "account_id": admitted.account_id,
+                            "effective_max_spend_micro_usd": admitted.effective_max_spend_micro_usd,
+                            "outbound": outbound,
+                        }),
+                    )),
+                    Err(blocked) => Ok((
+                        2,
+                        json!({
+                            "decision": "deny",
+                            "audit_id": admitted.audit_id,
+                            "reservation_id": admitted.reservation_id,
+                            "reason": sanitize_text(&blocked),
+                        }),
+                    )),
+                }
+            } else {
+                cancel_before_outbound(&store, &admitted);
+                Ok((
+                    0,
+                    json!({
+                        "decision": "allow",
+                        "dry_run": true,
+                        "audit_id": admitted.audit_id,
+                        "grant_id": admitted.grant_id,
+                        "account_id": admitted.account_id,
+                        "effective_max_spend_micro_usd": admitted.effective_max_spend_micro_usd,
+                        "effective_policy": admitted.effective_policy,
+                    }),
+                ))
+            }
+        }
+    }
 }
 
 fn cmd_account(rest: &[String]) -> Result<Value, String> {
@@ -1315,6 +1643,20 @@ pub(crate) fn command(args: &[String]) -> Result<i32, String> {
             serde_json::to_value(&grant).map_err(|error| error.to_string())?
         }
         "account" => cmd_account(rest)?,
+        "dispatch" => {
+            let (code, value) = cmd_dispatch(rest)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+            );
+            return Ok(code);
+        }
+        "reconcile" => {
+            let store = open_store()?;
+            store
+                .budget_reconcile()
+                .map_err(|error| error.to_string())?
+        }
         "audit" => {
             let flags = Flags::parse(rest)?;
             let store = open_store()?;

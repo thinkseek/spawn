@@ -1819,28 +1819,35 @@ fn run_orders(
         {
             lines.push(format!("deliver: {error}"));
         }
-        match submit(store, principal, order, expected_remote_gen) {
-            Ok(true) => lines.push(line),
-            Ok(false) => {
-                if let Some(adm) = &admitted {
-                    crate::admission::cancel_before_outbound(store, adm);
-                }
-                if delivers {
-                    lines.push(format!(
-                        "{line}: not sent, the task no longer waits for a delivery here"
-                    ));
-                } else {
-                    lines.push(format!(
-                        "{line}: not sent, the session holds a task delivered to a node"
-                    ));
+        let key_for_receipt = order.key.clone();
+        let submitted = if let Some(adm) = &admitted {
+            match crate::admission::execute_outbound_guarded(store, adm, |_| {
+                let sent = submit(store, principal, order, expected_remote_gen)?;
+                Ok(crate::admission::OutboundOutcome::fence_completed(
+                    sent,
+                    sent,
+                    &key_for_receipt,
+                ))
+            }) {
+                Ok(sent) => sent,
+                Err(blocked) => {
+                    lines.push(format!("{line}: {blocked}"));
+                    continue;
                 }
             }
-            Err(error) => {
-                if let Some(adm) = &admitted {
-                    crate::admission::cancel_before_outbound(store, adm);
-                }
-                return Err(error);
-            }
+        } else {
+            submit(store, principal, order, expected_remote_gen)?
+        };
+        if submitted {
+            lines.push(line);
+        } else if delivers {
+            lines.push(format!(
+                "{line}: not sent, the task no longer waits for a delivery here"
+            ));
+        } else {
+            lines.push(format!(
+                "{line}: not sent, the session holds a task delivered to a node"
+            ));
         }
     }
     Ok(())
