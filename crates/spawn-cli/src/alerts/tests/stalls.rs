@@ -868,3 +868,114 @@ fn a_running_gate_clears_the_earlier_stall_and_a_dead_run_realerts() {
     monitor.bounds(since + 2_000_001, &mut out);
     assert!(stall_clears(&decided(&monitor, out), &again));
 }
+
+/// N252 / #742 follow-up: a suffixed-first alert (`:J0`) cleared by a newer
+/// running gate (`J1`) must re-alert under `:J1` after a restart, whether the
+/// ledger still holds the dead `J1` or has swept it. The old merge compared the
+/// ledger's `(J1, leased_at=L1)` with the row's `(J0, cleared_at=C1)` by
+/// timestamp; `C1 >= L1`, so the stale `J0` suffix won and `known` suppressing
+/// the `:J1` key forever. The cleared row's own suffix is `J0` too, so the
+/// cleared evidence must name `J1` and the live ledger must be authoritative.
+#[test]
+fn a_takeover_gate_j1_realarms_after_restart_with_or_without_ledger() {
+    let since = T0 + 2_000;
+    let due = since + 900_000;
+    let j0 = "gate-j0";
+    let j1 = "gate-j1";
+    let j0_key = format!("task_gate_wait_stalled:8:{since}:{j0}");
+    let j1_key = format!("task_gate_wait_stalled:8:{since}:{j1}");
+
+    // The live loop first fires the suffixed `:J0` alert: J0 ran and died
+    // without a verdict before the bound.
+    let mut live = Monitor::with(stall_settings(3_600_000, 900_000));
+    seed_gated_mission(&mut live);
+    reported_task(&mut live, 8, T0);
+    let j0_dead = json!([{
+        "task": 8, "job": j0, "state": "result_pending", "node_id": "node_j0",
+        "enqueued_at_ms": since + 10_000, "leased_at_ms": since + 60_000,
+        "lease_expires_ms": since + 1_700_000, "timeout_ms": 7_200_000,
+    }]);
+    let mut reading = Vec::new();
+    live.gates(&j0_dead, due, &mut reading);
+    let mut fired = Vec::new();
+    live.bounds(due, &mut fired);
+    assert_eq!(fires(&fired), [j0_key.as_str()], "the suffixed-first alert");
+    let recorded = decided(&live, fired);
+    commit(&mut live, &recorded);
+
+    // The newer gate J1 is judging and clears that row, naming J1 in the
+    // clear evidence. Its lease L1 precedes the clear time C1.
+    let lease1 = since + 1_100_000;
+    let clear_at = since + 1_200_000;
+    assert!(clear_at >= lease1, "the clear is stamped after the lease");
+    let j1_live = json!([{
+        "task": 8, "job": j1, "state": "leased", "node_id": "node_j1",
+        "enqueued_at_ms": since + 1_000_000, "leased_at_ms": lease1,
+        "lease_expires_ms": since + 1_700_000, "timeout_ms": 7_200_000,
+    }]);
+    let mut reading = Vec::new();
+    live.gates(&j1_live, clear_at, &mut reading);
+    let cleared = decided(&live, reading);
+    assert_eq!(cleared.len(), 1, "{cleared:?}");
+    let Event::Clear { key, evidence } = &cleared[0] else {
+        panic!("a clear");
+    };
+    assert_eq!(key, &j0_key);
+    assert_eq!(evidence["gate_job"], j1);
+    let clear_evidence = evidence.clone();
+    commit(&mut live, &cleared);
+
+    // The row the store reads back: key suffix J0, state cleared, clear
+    // evidence naming the newer J1, cleared at C1.
+    let cleared_row = json!({
+        "key": j0_key,
+        "kind": "task_gate_wait_stalled",
+        "subject": "task #8",
+        "state": "cleared",
+        "notice": false,
+        "text": "old",
+        "evidence": json!({"task": 8, "kind": "task_gate_wait_stalled",
+                           "since_ms": since, "gate_job": j0, "reading_ms": due}),
+        "fired_event_id": 608,
+        "fired_at_ms": due,
+        "cleared_event_id": 901,
+        "cleared_at_ms": clear_at,
+        "cleared_evidence": clear_evidence,
+    });
+
+    // J1 then dies without a verdict. A fresh loop restarts from the row and
+    // reads the ledger either still holding the dead J1 or swept empty.
+    let j1_dead = json!([{
+        "task": 8, "job": j1, "state": "result_pending", "node_id": "node_j1",
+        "enqueued_at_ms": since + 1_000_000, "leased_at_ms": lease1,
+        "lease_expires_ms": since + 1_700_000, "timeout_ms": 7_200_000,
+    }]);
+    let dead_at = since + 1_800_000;
+    for (case, ledger) in [
+        ("ledger holds dead J1", Some(j1_dead)),
+        ("ledger swept empty", None),
+    ] {
+        let mut restarted = Monitor::with(stall_settings(3_600_000, 900_000));
+        seed_gated_mission(&mut restarted);
+        reported_task(&mut restarted, 8, T0);
+        // The exact two reads `Monitor::start` performs for alert rows.
+        restarted.seed_rows(&json!([cleared_row.clone()]));
+        restarted.seed_gate_episodes(&json!([cleared_row.clone()]));
+        let mut reading = Vec::new();
+        match &ledger {
+            Some(jobs) => restarted.gates(jobs, dead_at, &mut reading),
+            None => restarted.gates(&json!([]), dead_at, &mut reading),
+        }
+        let mut out = Vec::new();
+        restarted.bounds(dead_at, &mut out);
+        assert_eq!(
+            fires(&out),
+            [j1_key.as_str()],
+            "{case}: the restart must re-alert under the clearing gate J1"
+        );
+        let Event::Fire { evidence, .. } = &out[0] else {
+            panic!("a fire");
+        };
+        assert_eq!(evidence["gate_job"], j1, "{case}");
+    }
+}

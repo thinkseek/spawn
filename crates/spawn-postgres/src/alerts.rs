@@ -39,6 +39,7 @@ pub(crate) const MISSION_GATES: &str = "select coalesce(jsonb_agg(jsonb_build_ob
 /// lease has not lapsed.
 pub(crate) const GATE_JOBS: &str = "select coalesce(jsonb_agg(jsonb_build_object(
         'task', j.task_id, 'job', j.job_id, 'state', j.state,
+        'node_id', j.node_id,
         'enqueued_at_ms', j.enqueued_at_ms,
         'leased_at_ms', j.leased_at_ms, 'lease_expires_ms', j.lease_expires_ms,
         'timeout_ms', case when jsonb_typeof(j.spec -> 'timeout_s') = 'number'

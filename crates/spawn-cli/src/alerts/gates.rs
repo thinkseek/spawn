@@ -103,6 +103,13 @@ impl Monitor {
 /// The gate job one `task_gate_wait_stalled` alert row names, and when it was
 /// the episode's: the job a suffixed key fired for, else the one its clear
 /// named. `None` for another kind, or a row of an episode no gate had run in.
+///
+/// A cleared row's key suffix names the run the alert originally fired under
+/// (`J0`), while `cleared_evidence.gate_job` names the newer gate that
+/// actually cleared it (`J1`). After a restart the episode must follow the
+/// clearing gate, so for a cleared row the clear evidence wins over the suffix
+/// (the ledger is authoritative while it still lists the task; this hint is
+/// what remains once the ledger has swept).
 fn gate_episode(row: &Value) -> Option<(i64, String, i64)> {
     if row["kind"].as_str() != Some("task_gate_wait_stalled") {
         return None;
@@ -112,20 +119,22 @@ fn gate_episode(row: &Value) -> Option<(i64, String, i64)> {
     parts.next()?;
     let task: i64 = parts.next()?.parse().ok()?;
     parts.next()?;
-    let job = parts
-        .next()
-        .or_else(|| {
-            row["cleared_evidence"]["gate_job"]
-                .as_str()
-                .or_else(|| row["evidence"]["gate_job"].as_str())
-        })?
-        .to_string();
+    let key_job = parts.next();
+    let cleared_job = row["cleared_evidence"]["gate_job"].as_str();
+    let evidence_job = row["evidence"]["gate_job"].as_str();
+    let cleared = row["state"].as_str() != Some("open");
+    let job = if cleared {
+        cleared_job.or(key_job).or(evidence_job)
+    } else {
+        key_job.or(cleared_job).or(evidence_job)
+    }?
+    .to_string();
     let cleared_at = row["cleared_at_ms"].as_i64().unwrap_or(0);
     let fired_at = row["fired_at_ms"].as_i64().unwrap_or(0);
-    let at = if row["state"].as_str() == Some("open") {
-        fired_at
-    } else {
+    let at = if cleared {
         cleared_at.max(fired_at)
+    } else {
+        fired_at
     };
     Some((task, job, at))
 }

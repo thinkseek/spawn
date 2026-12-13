@@ -141,23 +141,26 @@ pub(super) struct Task {
 
 impl Monitor {
     /// The gate job the task's reported episode last had leased, and when
-    /// (#742): the newest of the ledger's jobs enqueued since it entered
-    /// `reported` and the episode the alert rows remember (after the
-    /// ledger's sweep). `None` while no gate has run in the episode.
+    /// (#742): the live ledger is authoritative while it still lists the
+    /// task, and only a task the ledger has swept falls back to the episode
+    /// the alert rows remember.
+    ///
+    /// The two sources must not be merged by timestamp: a cleared row is
+    /// stamped at its clear time (`C1`), which is always later than the
+    /// clearing gate's lease (`L1`), so `max_by_key(at)` let the row's stale
+    /// key suffix (`J0`, the run the alert first fired under) beat the newer
+    /// ledger gate (`J1`) even though `J1` is the run that cleared it. That
+    /// composed the known `:J0` key forever and suppressed the `:J1`
+    /// re-alert when `J1` later died without a verdict.
     pub(super) fn gate_episode(&self, task: i64, since: i64) -> Option<(String, i64)> {
-        let from_ledger = self
-            .gate_jobs
-            .get(&task)
-            .into_iter()
-            .flatten()
-            .filter(|job| job.enqueued_at_ms >= since)
-            .filter_map(|job| job.leased_at_ms.map(|leased| (job.job.clone(), leased)))
-            .max_by_key(|(_, leased)| *leased);
-        let from_rows = self.gate_episodes.get(&task).cloned();
-        [from_ledger, from_rows]
-            .into_iter()
-            .flatten()
-            .max_by_key(|(_, at)| *at)
+        if let Some(jobs) = self.gate_jobs.get(&task) {
+            return jobs
+                .iter()
+                .filter(|job| job.enqueued_at_ms >= since)
+                .filter_map(|job| job.leased_at_ms.map(|leased| (job.job.clone(), leased)))
+                .max_by_key(|(_, leased)| *leased);
+        }
+        self.gate_episodes.get(&task).cloned()
     }
 
     /// The remote gate judging the task at `now` (#742), if one is: leased,
