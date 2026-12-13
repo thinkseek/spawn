@@ -380,6 +380,10 @@ class MiniStorage {
   removeItem(key: string): void {
     this.#items.delete(key);
   }
+
+  clear(): void {
+    this.#items.clear();
+  }
 }
 
 /** Timers that never keep the test process alive: views poll on intervals,

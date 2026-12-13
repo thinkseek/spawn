@@ -102,19 +102,44 @@ import {
   tr,
   useLocale,
 } from "../ui";
-import { getServeToken } from "../../api.ts";
-import { tokenScope } from "../../snapshotCache.ts";
-import { readStoredText, writeStoredJson } from "../../browserStorage.ts";
+import {
+  getServeToken,
+  live,
+  subscribeAuthEpoch,
+  subscribeAuthSync,
+  type AuthSessionInfo,
+} from "../../api.ts";
+import {
+  preferredDraftStorage,
+  readStoredText,
+  writeStoredText,
+} from "../../browserStorage.ts";
 import { Badge } from "../ui/badge";
 import {
+  agentOutboxStorageKey,
+  checkAgentDeliveryTarget,
+  classifyPendingAgentError,
   draftBlocks,
-  parseStash,
-  splitBlocks,
+  draftIdentityScope,
+  draftStorageKey,
+  expectedPrincipalTag,
   latestRecallableQueueItem,
+  parsePendingAgentEntries,
+  parseScopedDraft,
+  promptStashStorageKey,
+  readPendingAgentEntries,
+  readScopedDraft,
   routeQueueMode,
+  scopeHash,
   serializeBlocks,
+  splitBlocks,
+  terminalProjectScope,
+  writePendingAgentEntries,
+  writeScopedDraft,
+  type DraftScope,
   type FollowUpRoute,
   type FoldedPaste,
+  type PendingAgentEntry,
 } from "../../composerErgonomics.ts";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { AgentComposerPanel } from "./AgentComposerPanel";
@@ -240,10 +265,13 @@ interface AgentsConsoleViewProps {
   onOpenAgent?: (sessionId: string) => void;
   /** Optional initial `/api/agents` snapshot hydrated from session/memory cache. */
   initialAgents?: AgentsListResponse | null;
+  /** Verified auth session (separates cookie-bound accounts and pins X-Spawn-Expected-Principal). */
+  authSession?: AuthSessionInfo | null;
 }
 
 const NO_AGENT_PAGE = () => undefined;
 const NO_FLEET: FleetRead = { agents: null, error: null, checkedAt: null };
+const LAST_PROJECT_PREFIX = "spawn.lastProject.v1:";
 
 export function AgentsConsoleView({
   role,
@@ -252,6 +280,7 @@ export function AgentsConsoleView({
   fleet = NO_FLEET,
   onOpenAgent = NO_AGENT_PAGE,
   initialAgents = null,
+  authSession = null,
 }: AgentsConsoleViewProps) {
   const [includeAll, setIncludeAll] = useState(false);
   const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
@@ -333,50 +362,44 @@ export function AgentsConsoleView({
     null,
   );
 
-  // One tab-local draft. Never restore into another terminal or token scope.
-  const [draftStore] = useState(() => {
-    try { return window.sessionStorage; } catch { return null; }
-  });
-  const [draftSlot] = useState(() => "spawn.composer." + tokenScope(getServeToken()));
-  const [saved] = useState(() => {
-    const entry = parseStash(readStoredText(draftStore, draftSlot))[0];
-    if (!selectedAddress || entry?.sessionScope !== selectedAddress) return null;
-    const uses = new Map<string, QueueKeyUse>();
-    if (entry.sentMode) uses.set(entry.id, {
-      kind: "sent",
-      request: { address: selectedAddress, mode: entry.sentMode, text: serializeBlocks(entry.blocks) },
-    });
-    return { ...splitBlocks(entry.blocks), key: entry.id, uses };
-  });
-  const [heldQueueKey, setHeldQueueKey] = useState<HeldQueueKey>(() =>
-    saved ? { origin: "auto", key: saved.key } : freshQueueKey(),
+  // Scoped draft & pending outbox state (#739): isolated by identity × project × session.
+  const [authVersion, setAuthVersion] = useState(0);
+  useEffect(() => {
+    const bump = () => setAuthVersion((n) => n + 1);
+    const unsubEpoch = subscribeAuthEpoch(bump);
+    const unsubSync = subscribeAuthSync(bump);
+    return () => {
+      unsubEpoch();
+      unsubSync();
+    };
+  }, []);
+  const [storageUnavailable, setStorageUnavailable] = useState(
+    () => preferredDraftStorage() === null,
   );
+  const [heldQueueKey, setHeldQueueKey] = useState<HeldQueueKey>(freshQueueKey);
+  const heldQueueKeyRef = useRef(heldQueueKey);
+  heldQueueKeyRef.current = heldQueueKey;
   // Every idempotency key this view has sent a queue dispatch with, and what
   // became of it. A ref, read when a dispatch leaves: the key it carries is
   // judged against what has been sent by then, not against a render.
-  const queueKeyUsesRef = useRef(saved?.uses ?? new Map<string, QueueKeyUse>());
-  const textDraft = useDraft(saved?.text);
+  const queueKeyUsesRef = useRef(new Map<string, QueueKeyUse>());
+  const textDraft = useDraft();
+  const textDraftRef = useRef(textDraft.text);
+  textDraftRef.current = textDraft.text;
   // Large pastes folded out of the composer text (#617); they leave with it.
-  const [composerFolds, setComposerFolds] = useState<FoldedPaste[]>(saved?.folds ?? []);
-  useEffect(() => {
-    if (!selectedAddress || !draftStore) return;
-    if (!textDraft.text && !composerFolds.length) {
-      if (parseStash(readStoredText(draftStore, draftSlot))[0]?.sessionScope === selectedAddress)
-        writeStoredJson(draftStore, draftSlot, []);
-      return;
-    }
-    const blocks = draftBlocks(textDraft.text, composerFolds);
-    const use = queueKeyUsesRef.current.get(heldQueueKey.key);
-    const sentMode = use?.kind === "sent" && queueKeyServes(use, {
-      address: selectedAddress, mode: use.request.mode, text: serializeBlocks(blocks),
-    }) ? use.request.mode : undefined;
-    writeStoredJson(draftStore, draftSlot, [{
-      id: use && !sentMode ? freshQueueKey().key : heldQueueKey.key,
-      sessionScope: selectedAddress, createdAtMs: Date.now(), blocks, sentMode,
-    }]);
-  }, [draftStore, draftSlot, selectedAddress, heldQueueKey, textDraft.text, composerFolds, queueMutationState.kind]);
+  const [composerFolds, setComposerFolds] = useState<FoldedPaste[]>([]);
   const composerFoldsRef = useRef(composerFolds);
   composerFoldsRef.current = composerFolds;
+  const [pendingSubmissions, setPendingSubmissions] = useState<PendingAgentEntry[]>([]);
+  const pendingSubmissionsRef = useRef(pendingSubmissions);
+  pendingSubmissionsRef.current = pendingSubmissions;
+  const activeScopeRef = useRef<DraftScope | null>(null);
+  const lastIdentityRef = useRef<string | null>(null);
+  const memoryDraftsRef = useRef(new Map<string, ReturnType<typeof parseScopedDraft>>());
+  const memoryPendingRef = useRef(new Map<string, PendingAgentEntry[]>());
+  const lastLocalEditAtRef = useRef<number>(0);
+  const flushingPendingRef = useRef(false);
+  const flushPendingAgainRef = useRef(false);
 
   // Queue list interactive state. `queueOpen` is the operator's choice for
   // the selection on show; null follows the queue (open while items wait).
@@ -1035,6 +1058,356 @@ export function AgentsConsoleView({
   const selectedCarrierLabel = terminalCarrierLabel(selectedSummary, locale);
   const composerReadOnly = isReadOnly || selectedObserveOnly;
 
+  // Resolve identity × project × session draft scope (#739).
+  const activeToken = getServeToken();
+  const identityScope = useMemo(
+    () => draftIdentityScope(activeToken, role.kind, authSession),
+    [activeToken, role.kind, authSession, authVersion],
+  );
+  const expectedPrincipal = useMemo(
+    () => expectedPrincipalTag(authSession),
+    [authSession],
+  );
+  const pageOrigin =
+    typeof window !== "undefined" && window.location?.origin
+      ? window.location.origin
+      : "local";
+  const resolvedProject = useMemo(() => {
+    if (!selectedAddress) return null;
+    const direct = terminalProjectScope(selectedSummary, pageOrigin);
+    if (direct !== null) return direct;
+    if (discovery.kind === "loading") return null;
+    const store = preferredDraftStorage();
+    const remembered = readStoredText(
+      store,
+      `${LAST_PROJECT_PREFIX}${identityScope}:${scopeHash(selectedAddress)}`,
+    );
+    return remembered?.trim() || pageOrigin;
+  }, [selectedAddress, selectedSummary, pageOrigin, discovery.kind, identityScope]);
+
+  const draftScope: DraftScope | null = useMemo(
+    () =>
+      selectedAddress && resolvedProject
+        ? { identity: identityScope, project: resolvedProject, session: selectedAddress }
+        : null,
+    [selectedAddress, resolvedProject, identityScope],
+  );
+  const draftScopeKey = draftScope ? draftStorageKey(draftScope) : null;
+  const stashStorageKey = useMemo(
+    () => promptStashStorageKey(identityScope, resolvedProject ?? pageOrigin),
+    [identityScope, resolvedProject, pageOrigin],
+  );
+  const currentOwnerSession =
+    selectedSummary?.origin.kind === "spawn_managed"
+      ? selectedSummary.origin.owner_session
+      : null;
+
+  useEffect(() => {
+    if (!selectedAddress || !selectedSummary || !resolvedProject || isReadOnly) return;
+    const store = preferredDraftStorage();
+    if (store) {
+      writeStoredText(
+        store,
+        `${LAST_PROJECT_PREFIX}${identityScope}:${scopeHash(selectedAddress)}`,
+        resolvedProject,
+      );
+    }
+  }, [selectedAddress, selectedSummary, resolvedProject, identityScope, isReadOnly]);
+
+  const persistScopedDraftNow = useCallback(
+    (
+      scope: DraftScope | null,
+      text: string,
+      folds: readonly FoldedPaste[],
+      key: HeldQueueKey,
+    ) => {
+      if (!scope) return;
+      const scopeKey = draftStorageKey(scope);
+      const store = preferredDraftStorage();
+      if (!text && folds.length === 0) {
+        memoryDraftsRef.current.delete(scopeKey);
+        if (!store) {
+          setStorageUnavailable(true);
+          return;
+        }
+        const ok = writeScopedDraft(store, scope, null);
+        if (!ok) setStorageUnavailable(true);
+        return;
+      }
+      const blocks = draftBlocks(text, folds);
+      const use = queueKeyUsesRef.current.get(key.key);
+      const sentMode =
+        use?.kind === "sent" &&
+        queueKeyServes(use, {
+          address: scope.session,
+          mode: use.request.mode,
+          text: serializeBlocks(blocks),
+        })
+          ? use.request.mode
+          : undefined;
+      const persistedId = use && !sentMode ? freshQueueKey().key : key.key;
+      const record = {
+        version: 2 as const,
+        id: persistedId,
+        identity: scope.identity,
+        project: scope.project,
+        session: scope.session,
+        ...(sentMode ? { sentMode } : {}),
+        blocks,
+        updatedAtMs: Date.now(),
+      };
+      memoryDraftsRef.current.set(scopeKey, record);
+      if (!store) {
+        setStorageUnavailable(true);
+        return;
+      }
+      const ok = writeScopedDraft(store, scope, record);
+      setStorageUnavailable(!ok);
+    },
+    [],
+  );
+
+  const readPendingForScope = useCallback((scope: DraftScope): PendingAgentEntry[] => {
+    const store = preferredDraftStorage();
+    const outboxKey = agentOutboxStorageKey(scope);
+    if (!store) {
+      return memoryPendingRef.current.get(outboxKey) ?? [];
+    }
+    const stored = readPendingAgentEntries(store, scope);
+    if (stored.length > 0) return stored;
+    // Only fall back to memory when storage failed to persist earlier.
+    return readStoredText(store, outboxKey) === null
+      ? (memoryPendingRef.current.get(outboxKey) ?? [])
+      : [];
+  }, []);
+
+  const savePendingForScope = useCallback(
+    (scope: DraftScope | null, next: PendingAgentEntry[]) => {
+      if (!scope) {
+        pendingSubmissionsRef.current = next;
+        setPendingSubmissions(next);
+        return;
+      }
+      const sameScope = next.filter(
+        (e) =>
+          e.identity === scope.identity &&
+          e.project === scope.project &&
+          e.session === scope.session,
+      );
+      const outboxKey = agentOutboxStorageKey(scope);
+      if (sameScope.length === 0) {
+        memoryPendingRef.current.delete(outboxKey);
+      } else {
+        memoryPendingRef.current.set(outboxKey, sameScope);
+      }
+      const store = preferredDraftStorage();
+      if (!store) {
+        if (sameScope.length > 0) setStorageUnavailable(true);
+      } else {
+        const ok = writePendingAgentEntries(store, scope, sameScope);
+        if (!ok) setStorageUnavailable(true);
+      }
+      // Never clobber global UI state/ref when the user switched to another scope mid-flight.
+      const active = activeScopeRef.current;
+      if (active && draftStorageKey(active) === draftStorageKey(scope)) {
+        pendingSubmissionsRef.current = sameScope;
+        setPendingSubmissions(sameScope);
+      }
+    },
+    [],
+  );
+
+  const updatePendingEntryInScope = useCallback(
+    (
+      scope: DraftScope,
+      key: string,
+      transform: (entry: PendingAgentEntry) => PendingAgentEntry | null,
+    ) => {
+      const latest = readPendingForScope(scope);
+      const updated: PendingAgentEntry[] = [];
+      for (const item of latest) {
+        if (item.key !== key) {
+          updated.push(item);
+        } else {
+          const next = transform(item);
+          if (next) updated.push(next);
+        }
+      }
+      savePendingForScope(scope, updated);
+    },
+    [readPendingForScope, savePendingForScope],
+  );
+
+  const handleTextDraftChange = useCallback(
+    (next: string) => {
+      lastLocalEditAtRef.current = Date.now();
+      textDraft.set(next);
+      textDraftRef.current = next;
+      persistScopedDraftNow(
+        activeScopeRef.current,
+        next,
+        composerFoldsRef.current,
+        heldQueueKeyRef.current,
+      );
+    },
+    [textDraft.set, persistScopedDraftNow],
+  );
+
+  const handleFoldsChange = useCallback(
+    (next: FoldedPaste[]) => {
+      lastLocalEditAtRef.current = Date.now();
+      setComposerFolds(next);
+      composerFoldsRef.current = next;
+      persistScopedDraftNow(
+        activeScopeRef.current,
+        textDraftRef.current,
+        next,
+        heldQueueKeyRef.current,
+      );
+    },
+    [persistScopedDraftNow],
+  );
+
+  const applyDraftState = useCallback(
+    (
+      text: string,
+      folds: FoldedPaste[],
+      key: HeldQueueKey,
+    ) => {
+      heldQueueKeyRef.current = key;
+      setHeldQueueKey(key);
+      textDraft.set(text);
+      textDraftRef.current = text;
+      setComposerFolds(folds);
+      composerFoldsRef.current = folds;
+    },
+    [textDraft.set],
+  );
+
+  const restoreRecordIntoComposer = useCallback(
+    (saved: ReturnType<typeof parseScopedDraft>, scope: DraftScope) => {
+      if (!saved) {
+        applyDraftState("", [], freshQueueKey());
+        return;
+      }
+      const { text, folds } = splitBlocks(saved.blocks);
+      const knownUse = queueKeyUsesRef.current.get(saved.id);
+      if (knownUse?.kind === "taken") {
+        applyDraftState(text, folds, freshQueueKey());
+        return;
+      }
+      if (saved.sentMode && !knownUse) {
+        queueKeyUsesRef.current.set(saved.id, {
+          kind: "sent",
+          request: {
+            address: scope.session,
+            mode: saved.sentMode,
+            text: serializeBlocks(saved.blocks),
+          },
+        });
+      }
+      applyDraftState(text, folds, { origin: "auto", key: saved.id });
+    },
+    [applyDraftState],
+  );
+
+  // Hydrate composer draft & pending outbox whenever scope or read-only status changes.
+  // Never auto-sends restored drafts; never leaks drafts across identity/project/session.
+  useEffect(() => {
+    const prevScope = activeScopeRef.current;
+    const identityChanged =
+      lastIdentityRef.current !== null && lastIdentityRef.current !== identityScope;
+    lastIdentityRef.current = identityScope;
+    if (identityChanged) {
+      queueKeyUsesRef.current = new Map();
+      memoryDraftsRef.current.clear();
+      memoryPendingRef.current.clear();
+    }
+    if (composerReadOnly) {
+      activeScopeRef.current = draftScope;
+      applyDraftState("", [], freshQueueKey());
+      // Same-tab read-only downgrade: block any held pending entries so user can copy text,
+      // while cross-account switches drop foreign entries cleanly.
+      const sameSessionDowngrade =
+        prevScope !== null &&
+        selectedAddress !== null &&
+        prevScope.session === selectedAddress &&
+        (serverReadOnlyRefused || role.kind === "viewer");
+      const nextPending =
+        sameSessionDowngrade && pendingSubmissionsRef.current.length > 0
+          ? pendingSubmissionsRef.current.map((entry) =>
+              entry.state.kind === "pending"
+                ? {
+                    ...entry,
+                    state: {
+                      kind: "blocked_auth" as const,
+                      reason: tr(
+                        locale,
+                        "当前会话已切换为只读，已阻止自动发送；可复制原文。",
+                        "Session switched to read-only — auto-send blocked; copy original text.",
+                      ),
+                    },
+                  }
+                : entry,
+            )
+          : [];
+      pendingSubmissionsRef.current = nextPending;
+      setPendingSubmissions(nextPending);
+      return;
+    }
+    if (!draftScope) return;
+    if (
+      prevScope === null &&
+      lastLocalEditAtRef.current > 0 &&
+      (textDraftRef.current.length > 0 || composerFoldsRef.current.length > 0)
+    ) {
+      activeScopeRef.current = draftScope;
+      persistScopedDraftNow(
+        draftScope,
+        textDraftRef.current,
+        composerFoldsRef.current,
+        heldQueueKeyRef.current,
+      );
+      return;
+    }
+    activeScopeRef.current = draftScope;
+    const store = preferredDraftStorage();
+    setStorageUnavailable(store === null);
+    const saved =
+      readScopedDraft(store, draftScope) ??
+      memoryDraftsRef.current.get(draftStorageKey(draftScope)) ??
+      null;
+    restoreRecordIntoComposer(saved, draftScope);
+    const restoredPending = readPendingForScope(draftScope);
+    pendingSubmissionsRef.current = restoredPending;
+    setPendingSubmissions(restoredPending);
+  }, [draftScopeKey, composerReadOnly]);
+
+  // Cross-tab draft & outbox sync via `storage` event (never auto-sends).
+  useEffect(() => {
+    if (!draftScope || composerReadOnly || typeof window === "undefined") return;
+    const dKey = draftStorageKey(draftScope);
+    const oKey = agentOutboxStorageKey(draftScope);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === dKey) {
+        const incoming = parseScopedDraft(event.newValue, draftScope);
+        if (!incoming) {
+          queueKeyUsesRef.current = new Map();
+          applyDraftState("", [], freshQueueKey());
+          return;
+        }
+        if (incoming.updatedAtMs <= lastLocalEditAtRef.current) return;
+        restoreRecordIntoComposer(incoming, draftScope);
+      } else if (event.key === oKey) {
+        const incoming = parsePendingAgentEntries(event.newValue, draftScope);
+        pendingSubmissionsRef.current = incoming;
+        setPendingSubmissions(incoming);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [draftScope, composerReadOnly, applyDraftState, restoreRecordIntoComposer]);
+
   // Persistent queue polling (suppressed completely on observe-only carriers)
   useEffect(() => {
     if (!selectedAddress || selectedObserveOnly) {
@@ -1501,21 +1874,196 @@ export function AgentsConsoleView({
   const retireQueueKey = (sent: HeldQueueKey) => {
     queueKeyUsesRef.current.set(sent.key, { kind: "taken" });
     const fresh = freshQueueKey();
-    setHeldQueueKey((curr) => (curr === sent ? fresh : curr));
+    setHeldQueueKey((curr) => {
+      if (curr === sent || (curr.origin === "auto" && curr.key === sent.key)) {
+        heldQueueKeyRef.current = fresh;
+        return fresh;
+      }
+      return curr;
+    });
   };
+
+  // Flush explicitly submitted pending agent messages on reconnect/retry,
+  // checking target and authorization invariants before every send (#739).
+  const flushPendingSubmissions = useStableCallback(async () => {
+    if (composerReadOnly) return;
+    if (flushingPendingRef.current) {
+      flushPendingAgainRef.current = true;
+      return;
+    }
+    const scope = activeScopeRef.current;
+    if (!scope || discovery.kind !== "ready") return;
+    const scopeKey = draftStorageKey(scope);
+    const candidates = readPendingForScope(scope).filter((e) => e.state.kind === "pending");
+    if (candidates.length === 0) return;
+    flushingPendingRef.current = true;
+    try {
+      const terminalPresent = selectedSummary !== null && selectedSummary.address === scope.session;
+      for (const entry of candidates) {
+        const activeNow = activeScopeRef.current;
+        if (!activeNow || draftStorageKey(activeNow) !== scopeKey) break;
+        const targetCheck = checkAgentDeliveryTarget(
+          entry,
+          activeNow,
+          currentOwnerSession,
+          terminalPresent,
+        );
+        if (!targetCheck.ok) {
+          updatePendingEntryInScope(scope, entry.key, (curr) => ({
+            ...curr,
+            state: { kind: targetCheck.kind, reason: targetCheck.reason },
+          }));
+          continue;
+        }
+        const epoch = selectionEpochRef.current;
+        const res = await postGlobalAgentQueueDispatch(
+          entry.session,
+          { mode: entry.mode, text: entry.text, key: entry.key },
+          undefined,
+          {
+            expectedPrincipal: entry.expectedPrincipal,
+            expectedTargetSession: entry.ownerSession,
+          },
+        );
+        if (res.ok) {
+          queueKeyUsesRef.current.set(entry.key, { kind: "taken" });
+          updatePendingEntryInScope(scope, entry.key, () => null);
+        } else {
+          const classified = classifyPendingAgentError(res.error);
+          if (classified === "retry") {
+            updatePendingEntryInScope(scope, entry.key, (curr) => ({
+              ...curr,
+              attempts: curr.attempts + 1,
+              lastError: res.error.message,
+            }));
+          } else {
+            updatePendingEntryInScope(scope, entry.key, (curr) => ({
+              ...curr,
+              attempts: curr.attempts + 1,
+              lastError: res.error.message,
+              state: { kind: classified, reason: res.error.message },
+            }));
+          }
+        }
+        if (!mountedRef.current || !deliveryAnswerIsShown(entry.session, epoch, res)) return;
+        const scopeAfter = activeScopeRef.current;
+        if (!scopeAfter || draftStorageKey(scopeAfter) !== scopeKey) return;
+        if (res.ok) {
+          const { item, dispatched, replayed } = res.data;
+          setQueueNowMs(Date.now());
+          upsertQueueItem(entry.session, item);
+          const replayNote = replayed
+            ? tr(locale, " · 重复提交已合并", " · duplicate merged")
+            : "";
+          const summaryMsg = dispatched
+            ? tr(locale, `#${item.id} 已送达${replayNote}`, `#${item.id} delivered${replayNote}`)
+            : tr(locale, `#${item.id} 已加入队列${replayNote}`, `#${item.id} queued${replayNote}`);
+          succeedQueueMutation(entry.session, "dispatch", summaryMsg);
+          refreshAfterQueueMutation(entry.session, true);
+        } else {
+          const classified = classifyPendingAgentError(res.error);
+          if (classified === "retry") break;
+          if (res.error.kind === "forbidden_readonly") {
+            setServerReadOnlyRefused(true);
+          }
+        }
+      }
+    } finally {
+      flushingPendingRef.current = false;
+      if (flushPendingAgainRef.current) {
+        flushPendingAgainRef.current = false;
+        if (mountedRef.current) {
+          queueMicrotask(() => void flushPendingSubmissions());
+        }
+      }
+    }
+  });
+
+  useEffect(() => {
+    if (composerReadOnly || discovery.kind !== "ready") return;
+    if (pendingSubmissionsRef.current.some((e) => e.state.kind === "pending")) {
+      void flushPendingSubmissions();
+    }
+  }, [discovery.kind, selectedSummary, currentOwnerSession, composerReadOnly, draftScopeKey]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const retry = () => void flushPendingSubmissions();
+    const onVisible = () => {
+      if (!pageHidden(document)) retry();
+    };
+    window.addEventListener("online", retry);
+    document.addEventListener("visibilitychange", onVisible);
+    const unsubLive = live.subscribe((signal) => {
+      if (signal.kind === "ready") retry();
+    });
+    return () => {
+      window.removeEventListener("online", retry);
+      document.removeEventListener("visibilitychange", onVisible);
+      unsubLive();
+    };
+  }, [flushPendingSubmissions]);
+
+  const handleRecoverPending = useCallback(
+    (entry: PendingAgentEntry) => {
+      const scope = activeScopeRef.current;
+      const { text, folds } = splitBlocks(entry.blocks);
+      const fresh = freshQueueKey();
+      heldQueueKeyRef.current = fresh;
+      setHeldQueueKey(fresh);
+      lastLocalEditAtRef.current = Date.now();
+      textDraft.set(text);
+      textDraftRef.current = text;
+      setComposerFolds(folds);
+      composerFoldsRef.current = folds;
+      persistScopedDraftNow(scope, text, folds, fresh);
+      const entryScope: DraftScope = {
+        identity: entry.identity,
+        project: entry.project,
+        session: entry.session,
+      };
+      updatePendingEntryInScope(entryScope, entry.key, () => null);
+    },
+    [textDraft.set, persistScopedDraftNow, updatePendingEntryInScope],
+  );
+
+  const handleDiscardPending = useCallback(
+    (key: string) => {
+      const target = pendingSubmissionsRef.current.find((e) => e.key === key);
+      const remaining = pendingSubmissionsRef.current.filter((e) => e.key !== key);
+      pendingSubmissionsRef.current = remaining;
+      setPendingSubmissions(remaining);
+      if (target) {
+        const entryScope: DraftScope = {
+          identity: target.identity,
+          project: target.project,
+          session: target.session,
+        };
+        updatePendingEntryInScope(entryScope, key, () => null);
+      } else if (activeScopeRef.current) {
+        updatePendingEntryInScope(activeScopeRef.current, key, () => null);
+      }
+    },
+    [updatePendingEntryInScope],
+  );
 
   const handleQueueDispatch = async (route: FollowUpRoute) => {
     if (!selectedAddress || queueSubmitting || composerReadOnly) return;
     const targetAddress = selectedAddress;
+    const scope = activeScopeRef.current;
+    const targetOwnerSession = currentOwnerSession;
+    const targetPrincipal = expectedPrincipal;
     const freshCaps = capabilitiesNow(targetAddress);
     // Auto-route by execution state: durable queue when exited, otherwise
     // auto, or steer when the operator asked for the opposite of waiting.
     const queueMode: AgentQueueMode = routeQueueMode(route, freshCaps.terminalExited);
+    const sentText = textDraft.text;
     const sentFolds = composerFolds;
+    const blocks = draftBlocks(sentText, sentFolds);
     const identity: QueueRequestIdentity = {
       address: targetAddress,
       mode: queueMode,
-      text: serializeBlocks(draftBlocks(textDraft.text, sentFolds)),
+      text: serializeBlocks(blocks),
     };
     // A key the operator typed leaves as typed. A key of the view's own leaves
     // with this request only if it serves it: one sent as another request, or
@@ -1526,7 +2074,10 @@ export function AgentsConsoleView({
       queueKeyUsesRef.current,
       identity,
     );
-    if (leaving !== heldQueueKey) setHeldQueueKey(leaving);
+    if (leaving !== heldQueueKey) {
+      heldQueueKeyRef.current = leaving;
+      setHeldQueueKey(leaving);
+    }
     const built = buildQueueDispatchRequest({
       mode: identity.mode,
       text: identity.text,
@@ -1542,10 +2093,21 @@ export function AgentsConsoleView({
       kind: "sent",
       request: identity,
     });
+    // Persist the in-flight key before dispatching so an unload before response
+    // restores the exact retry key without auto-sending (#718).
+    persistScopedDraftNow(scope, sentText, sentFolds, leaving);
     const draftVersion = textDraft.version();
     beginQueueMutation(targetAddress, "dispatch");
     const epoch = selectionEpochRef.current;
-    const res = await postGlobalAgentQueueDispatch(targetAddress, built.request);
+    const res = await postGlobalAgentQueueDispatch(
+      targetAddress,
+      built.request,
+      undefined,
+      {
+        expectedPrincipal: targetPrincipal,
+        expectedTargetSession: targetOwnerSession,
+      },
+    );
     if (res.ok) retireQueueKey(leaving);
     if (!deliveryAnswerIsShown(targetAddress, epoch, res)) return;
     if (res.ok) {
@@ -1561,10 +2123,45 @@ export function AgentsConsoleView({
       succeedQueueMutation(targetAddress, "dispatch", summaryMsg);
       // Only the draft that was dispatched: one typed since stays.
       if (textDraft.release(draftVersion) && composerFoldsRef.current === sentFolds) {
+        textDraftRef.current = "";
         setComposerFolds([]);
+        composerFoldsRef.current = [];
+        persistScopedDraftNow(scope, "", [], heldQueueKeyRef.current);
       }
       refreshAfterQueueMutation(targetAddress, true);
     } else {
+      const kind = classifyPendingAgentError(res.error);
+      if (kind === "retry" && scope) {
+        const nextEntry: PendingAgentEntry = {
+          key: leaving.key,
+          identity: scope.identity,
+          project: scope.project,
+          session: scope.session,
+          ownerSession: targetOwnerSession,
+          expectedPrincipal: targetPrincipal,
+          mode: queueMode,
+          blocks,
+          text: identity.text,
+          createdAtMs: Date.now(),
+          attempts: 1,
+          lastError: res.error.message,
+          state: { kind: "pending" },
+        };
+        const nextList = [
+          ...readPendingForScope(scope).filter((e) => e.key !== leaving.key),
+          nextEntry,
+        ];
+        savePendingForScope(scope, nextList);
+        const fresh = freshQueueKey();
+        heldQueueKeyRef.current = fresh;
+        setHeldQueueKey(fresh);
+        if (textDraft.release(draftVersion) && composerFoldsRef.current === sentFolds) {
+          textDraftRef.current = "";
+          setComposerFolds([]);
+          composerFoldsRef.current = [];
+          persistScopedDraftNow(scope, "", [], fresh);
+        }
+      }
       handleQueueMutationFailure(targetAddress, "dispatch", res.error);
     }
   };
@@ -2095,14 +2692,25 @@ export function AgentsConsoleView({
                   setQueueMutationState({ kind: "idle" })
                 }
                 queueKey={heldQueueKey.key}
-                onRegenerateQueueKey={() => setHeldQueueKey(freshQueueKey())}
+                onRegenerateQueueKey={() => {
+                  const fresh = freshQueueKey();
+                  heldQueueKeyRef.current = fresh;
+                  setHeldQueueKey(fresh);
+                }}
                 textDraft={textDraft.text}
-                onTextDraftChange={textDraft.set}
+                onTextDraftChange={handleTextDraftChange}
                 actionSubmitting={actionSubmitting}
                 queueSubmitting={queueSubmitting}
                 folds={composerFolds}
-                onFoldsChange={setComposerFolds}
+                onFoldsChange={handleFoldsChange}
                 stashScope={selectedAddress}
+                stashStorageKey={stashStorageKey}
+                storageUnavailable={storageUnavailable}
+                onStorageUnavailable={() => setStorageUnavailable(true)}
+                pendingSubmissions={pendingSubmissions}
+                onRetryPending={() => void flushPendingSubmissions()}
+                onRecoverPending={handleRecoverPending}
+                onDiscardPending={handleDiscardPending}
                 onQueueDispatch={(route) => void handleQueueDispatch(route)}
                 onRecallQueued={() => {
                   const item = latestRecallableQueueItem(queueData?.items ?? [], editingItemId);

@@ -17,6 +17,7 @@ import { test } from "node:test";
 import type { TuiAction, TuiChoice, TuiSnapshot } from "../src/agentRuntime.ts";
 import type { AgentStatus } from "../src/agentStatus.ts";
 import type { FleetRead } from "../src/agentRoster.ts";
+import type { AuthSessionInfo } from "../src/api.ts";
 import type { FleetAgent } from "../src/fleet.ts";
 
 import {
@@ -216,7 +217,7 @@ function strayFooterSnapshot(address: string, turn: number): TuiSnapshot {
   };
 }
 
-function discoveredTerminal(address: string) {
+function discoveredTerminal(address: string, workspace = "/repo") {
   return {
     address,
     machine: null,
@@ -225,10 +226,10 @@ function discoveredTerminal(address: string) {
       kind: "spawn_managed",
       owner_session: "sess-1",
       terminal_name: `spawn-${address}`,
-      workspace: "/repo",
+      workspace,
     },
     state: { state: "live", pid: 4242 },
-    cwd: "/repo",
+    cwd: workspace,
     title: "shell",
     argv: ["claude"],
     labels: {},
@@ -387,6 +388,16 @@ function terminalHost(addresses: readonly string[]) {
     /** While true, an action or a delivering queue request is taken at once
      * and its answer is held. */
     holdingActions: false,
+    /** While true, every fetch rejects as offline. */
+    networkOffline: false,
+    /** While true, the next queue dispatch commits & executes on the server
+     * then drops the TCP response (server-succeeded-but-response-lost). */
+    dropResponseAfterCommit: false,
+    nextQueueError: null as { status: number; body: unknown } | null,
+    /** Exact execution count (turns applied) on `address`. */
+    executions: (address: string) => turns.get(address) ?? 0,
+    /** Snapshot of persisted queue items on `address`. */
+    queueItems: (address: string) => (queues.get(address) ?? []).map((i) => ({ ...i })),
     /** While true, the next dispatch finds its key already kept for another
      * request, as after a request from elsewhere. The key stays kept. */
     keyTakenElsewhere: false,
@@ -423,12 +434,15 @@ function terminalHost(addresses: readonly string[]) {
       answers.release();
     },
     async fetch(url: string, init: RequestInit = {}) {
+      if (host.networkOffline) {
+        throw new TypeError("Failed to fetch (offline)");
+      }
       const { pathname } = new URL(url, "http://console.test");
       if (pathname === "/api/agents") {
         if (host.discoveryFails !== null) {
           return answer(host.discoveryFails, { error: "herdr-core: connection refused (os error 111)" });
         }
-        const agents = host.listed ?? addresses.map(discoveredTerminal);
+        const agents = host.listed ?? addresses.map((address) => discoveredTerminal(address));
         return answer(200, { agents, count: agents.length });
       }
       const [, address, endpoint, rest = ""] =
@@ -489,6 +503,13 @@ function terminalHost(addresses: readonly string[]) {
             item: queueItemOf(address, 999, "a prompt sent from elsewhere"),
           });
         }
+        if (host.nextQueueError && request === "dispatch") {
+          const err = host.nextQueueError;
+          host.nextQueueError = null;
+          host.deliveries.push({ address, request, body, status: err.status });
+          host.timeline.push(`POST ${address} queue dispatch -> ${err.status}`);
+          return answer(err.status, err.body);
+        }
         const kept = request === "dispatch" && body.key !== undefined ? keys.get(body.key) : undefined;
         if (kept !== undefined) {
           const replay = kept.address === address && kept.mode === body.mode && kept.text === (body.text ?? "");
@@ -538,6 +559,11 @@ function terminalHost(addresses: readonly string[]) {
         turns.set(address, turn + 1);
         item.status = "delivered";
         item.delivered_at_ms = 2;
+        if (host.dropResponseAfterCommit && request === "dispatch") {
+          host.dropResponseAfterCommit = false;
+          host.timeline.push(`POST ${address} queue dispatch -> response lost after commit`);
+          throw new TypeError("network connection lost after server commit");
+        }
         if (host.holdingActions) await answers.wait(address, init.signal);
         return request === "drain"
           ? answer(200, { drained: true, reason: null, item, delivery: null })
@@ -625,6 +651,8 @@ interface MountedConsole {
 interface ConsoleContext {
   fleet?: FleetRead;
   onOpenAgent?: (sessionId: string) => void;
+  role?: { kind: "operator" } | { kind: "viewer"; expiresAtMs: number };
+  authSession?: AuthSessionInfo | null;
   /** How the selected terminal's live screen fares. `unavailable` (the
    * default): the xterm boot fails — node cannot load its stylesheet — so the
    * panel falls back and the console's guarded composer is the input, which
@@ -701,11 +729,12 @@ async function mountConsole(
     return leaving
       ? null
       : React.createElement(AgentsConsoleView, {
-          role: { kind: "operator" },
+          role: context.role ?? { kind: "operator" },
           selectedAddress: selected,
           onSelectAddress: setSelected,
           fleet: context.fleet,
           onOpenAgent: context.onOpenAgent,
+          authSession: context.authSession ?? null,
         });
   }
 
@@ -1625,7 +1654,8 @@ test("the same words dispatched to another terminal are another request: a key o
   await view.click(view.button(SEND_BUTTON));
   await view.click(view.terminal("t2"));
   await liveScreenSettled(view.container);
-  assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "the draft goes along to the next terminal");
+  assert.equal(view.field(DRAFT_LABEL).value, "", "t1's draft is isolated and does not leak into t2");
+  await view.type(view.field(DRAFT_LABEL), "same prompt");
   await view.click(view.button(SEND_BUTTON));
 
   const [k1, k2] = dispatchKeys(host);
@@ -3007,6 +3037,7 @@ test("the snapshot screen stays on its bottom rows (the agent's prompt) unless t
 });
 
 test("a reload restores the terminal draft and retry key without sending it", async () => {
+  const originalSession = Object.getOwnPropertyDescriptor(window, "sessionStorage");
   const store = new Map<string, string>();
   Object.defineProperty(window, "sessionStorage", { configurable: true, value: {
     getItem: (key: string) => store.get(key) ?? null,
@@ -3044,6 +3075,412 @@ test("a reload restores the terminal draft and retry key without sending it", as
     assert.equal(sent.field(DRAFT_LABEL).value, "");
     await sent.unmount();
   } finally {
-    Reflect.deleteProperty(window, "sessionStorage");
+    if (originalSession) Object.defineProperty(window, "sessionStorage", originalSession);
+    else Reflect.deleteProperty(window, "sessionStorage");
+    window.localStorage.clear();
+  }
+});
+
+test("#739 two projects, two accounts, two sessions alternating input, folded paste, multi-tab sync and reload isolate drafts without auto-sending", async () => {
+  const { setServeToken } = await import("../src/api.ts");
+  const { reloadOnceForChunkLoadError } = await import("../src/chunkReloadGuard.ts");
+  const { draftIdentityScope, draftStorageKey, draftBlocks } = await import("../src/composerErgonomics.ts");
+  window.localStorage.clear();
+  try {
+    const host = terminalHost(["t1", "t2"]);
+    host.listed = [discoveredTerminal("t1", "/proj-alpha"), discoveredTerminal("t2", "/proj-alpha")];
+    // Account A, Project Alpha: alternate t1 (with folded paste) and t2.
+    setServeToken("tok-account-alpha");
+    const acctAProj1 = await mountConsole(host, "t1");
+    await acctAProj1.type(acctAProj1.field(DRAFT_LABEL), "A-alpha-t1");
+    const bigPaste = "line-of-log-payload\n".repeat(2_000); // > 32 KiB
+    fire(acctAProj1.field(DRAFT_LABEL), "paste", {
+      clipboardData: { getData: () => bigPaste },
+    });
+    await settle();
+    assert.equal(
+      acctAProj1.container.findAll((el) => el.hasAttribute("data-folded-paste")).length,
+      1,
+      "large paste folds into chip",
+    );
+    await acctAProj1.click(acctAProj1.terminal("t2"));
+    assert.equal(acctAProj1.field(DRAFT_LABEL).value, "", "switching to t2 starts clean");
+    assert.equal(acctAProj1.container.findAll((el) => el.hasAttribute("data-folded-paste")).length, 0);
+    await acctAProj1.type(acctAProj1.field(DRAFT_LABEL), "A-alpha-t2");
+    await acctAProj1.click(acctAProj1.terminal("t1"));
+    assert.equal(acctAProj1.field(DRAFT_LABEL).value, "A-alpha-t1", "switching back to t1 restores t1 draft");
+    assert.equal(
+      acctAProj1.container.findAll((el) => el.hasAttribute("data-folded-paste")).length,
+      1,
+      "switching back to t1 restores folded paste chip",
+    );
+
+    // Multi-tab sync via storage event on the same scope (never auto-sends).
+    const scopeA = {
+      identity: draftIdentityScope("tok-account-alpha", "operator"),
+      project: "local|/proj-alpha",
+      session: "t1",
+    };
+    const keyA = draftStorageKey(scopeA);
+    const syncedValue = JSON.stringify({
+      version: 2,
+      id: "webq-tab2-sync",
+      ...scopeA,
+      blocks: draftBlocks("A-alpha-t1-from-tab2", []),
+      updatedAtMs: Date.now() + 60_000,
+    });
+    window.localStorage.setItem(keyA, syncedValue);
+    window.deliver(
+      {
+        type: "storage",
+        target: window,
+        bubbles: false,
+        cancelable: false,
+        defaultPrevented: false,
+        timeStamp: performance.now(),
+        preventDefault() {},
+        stopPropagation() {},
+        key: keyA,
+        newValue: syncedValue,
+      } as unknown as MiniEvent,
+      false,
+    );
+    await settle();
+    assert.equal(acctAProj1.field(DRAFT_LABEL).value, "A-alpha-t1-from-tab2", "multi-tab storage sync updates composer");
+    assert.deepEqual(dispatchKeys(host), [], "multi-tab sync never auto-sends");
+    await acctAProj1.unmount();
+
+    // Account A, Project Beta (same terminal address in a different workspace): isolated from Project Alpha.
+    host.listed = [discoveredTerminal("t1", "/proj-beta"), discoveredTerminal("t2", "/proj-beta")];
+    const acctAProj2 = await mountConsole(host, "t1");
+    assert.equal(acctAProj2.field(DRAFT_LABEL).value, "", "proj-beta does not see proj-alpha draft");
+    await acctAProj2.type(acctAProj2.field(DRAFT_LABEL), "A-beta-t1");
+    await acctAProj2.unmount();
+
+    // Account B, Project Alpha: isolated from Account A.
+    host.listed = [discoveredTerminal("t1", "/proj-alpha"), discoveredTerminal("t2", "/proj-alpha")];
+    setServeToken("tok-account-beta");
+    const acctBProj1 = await mountConsole(host, "t1");
+    assert.equal(acctBProj1.field(DRAFT_LABEL).value, "", "account B does not see account A draft");
+    await acctBProj1.type(acctBProj1.field(DRAFT_LABEL), "B-alpha-t1");
+    await acctBProj1.unmount();
+
+    // Resource-version auto-refresh reloads once and restores Account A / Project Alpha without auto-sending.
+    let reloaded = 0;
+    assert.equal(
+      reloadOnceForChunkLoadError("build-v2", window.sessionStorage, () => {
+        reloaded += 1;
+      }),
+      true,
+    );
+    assert.equal(reloaded, 1);
+    setServeToken("tok-account-alpha");
+    const afterRefresh = await mountConsole(host, "t1");
+    assert.equal(afterRefresh.field(DRAFT_LABEL).value, "A-alpha-t1-from-tab2");
+    await afterRefresh.click(afterRefresh.terminal("t2"));
+    assert.equal(afterRefresh.field(DRAFT_LABEL).value, "A-alpha-t2");
+    assert.deepEqual(dispatchKeys(host), [], "restored drafts never auto-send");
+    await afterRefresh.unmount();
+  } finally {
+    setServeToken(null);
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+  }
+});
+
+test("#739 offline submit, server-succeeded-but-response-lost, and overnight reconnect deliver exactly once", async () => {
+  window.localStorage.clear();
+  try {
+    const host = terminalHost(["t1", "t2"]);
+    // Evening: leave an unsent draft on t2, then explicitly submit on t1 where
+    // the server commits and executes but the response is lost mid-flight.
+    const evening = await mountConsole(host, "t2");
+    await evening.type(evening.field(DRAFT_LABEL), "unsent morning notes");
+    await evening.click(evening.terminal("t1"));
+    await evening.type(evening.field(DRAFT_LABEL), "run overnight release gate");
+    const expectedKey = heldKey(evening);
+
+    host.dropResponseAfterCommit = true;
+    await evening.click(evening.button(SEND_BUTTON));
+    assert.equal(host.executions("t1"), 1, "server executed once before response dropped");
+    assert.equal(
+      evening.container.findAll((el) => el.hasAttribute("data-pending-entry")).length,
+      1,
+      "submitted message recorded in pending outbox",
+    );
+    assert.equal(evening.field(DRAFT_LABEL).value, "", "composer cleared after moving to pending outbox");
+
+    // Simulate overnight offline state and reload while still offline.
+    host.networkOffline = true;
+    await evening.unmount();
+
+    const offlineReload = await mountConsole(host, "t1");
+    assert.equal(
+      offlineReload.container.findAll((el) => el.hasAttribute("data-pending-entry")).length,
+      1,
+      "pending outbox survives offline reload",
+    );
+    assert.equal(host.executions("t1"), 1, "no duplicate execution while offline");
+    await offlineReload.unmount();
+
+    // Next morning: network returns; reload + online event flush with the SAME idempotency key.
+    host.networkOffline = false;
+    const morning = await mountConsole(host, "t1");
+    window.deliver(
+      {
+        type: "online",
+        target: window,
+        bubbles: false,
+        cancelable: false,
+        defaultPrevented: false,
+        timeStamp: performance.now(),
+        preventDefault() {},
+        stopPropagation() {},
+      } as unknown as MiniEvent,
+      false,
+    );
+    await settle();
+
+    // Verify receipt, exact single execution, and delivered queue state.
+    assert.equal(
+      morning.container.findAll((el) => el.hasAttribute("data-pending-entry")).length,
+      0,
+      "pending outbox cleared once server receipt arrives",
+    );
+    assert.ok(
+      said(morning, "status").some((msg) => msg.includes("#1") && msg.includes("重复提交已合并")),
+      `expected deduplicated receipt, got ${JSON.stringify(said(morning, "status"))}`,
+    );
+    assert.deepEqual(dispatchKeys(host), [expectedKey, expectedKey], "retry reused exact idempotency key");
+    assert.equal(host.executions("t1"), 1, "delivered and executed EXACTLY ONCE");
+    assert.equal(host.queueItems("t1").length, 1);
+    assert.equal(host.queueItems("t1")[0].status, "delivered");
+
+    // Unsent draft on t2 is still intact and NEVER auto-sent.
+    await morning.click(morning.terminal("t2"));
+    assert.equal(morning.field(DRAFT_LABEL).value, "unsent morning notes");
+    assert.equal(host.executions("t2"), 0, "unsent draft on t2 never auto-sent");
+    await morning.unmount();
+  } finally {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+  }
+});
+
+test("#739 target change, read-only switch, logout and token rotation block misdelivery and allow text recovery", async () => {
+  const { setServeToken } = await import("../src/api.ts");
+  window.localStorage.clear();
+  try {
+    const host = terminalHost(["t1"]);
+    setServeToken("tok-op-v1");
+    const first = await mountConsole(host, "t1");
+    await first.type(first.field(DRAFT_LABEL), "sensitive deploy command");
+    host.networkOffline = true;
+    await first.click(first.button(SEND_BUTTON));
+    assert.equal(first.container.findAll((el) => el.hasAttribute("data-pending-entry")).length, 1);
+    assert.equal(host.executions("t1"), 0);
+    await first.unmount();
+
+    // 1. Token rotation (tok-op-v1 -> tok-op-v2) never cross-wires or auto-sends tok-op-v1's message.
+    host.networkOffline = false;
+    setServeToken("tok-op-v2");
+    const rotated = await mountConsole(host, "t1");
+    assert.equal(rotated.container.findAll((el) => el.hasAttribute("data-pending-entry")).length, 0);
+    assert.equal(host.executions("t1"), 0, "rotated token must not send old token's pending message");
+    await rotated.unmount();
+
+    // 2. Read-only switch never leaks or auto-sends operator's pending message.
+    setServeToken("tok-op-v1");
+    const viewer = await mountConsole(host, "t1", {
+      role: { kind: "viewer", expiresAtMs: Date.now() + 60_000 },
+    });
+    assert.equal(host.executions("t1"), 0, "viewer must not send operator's pending message");
+    await viewer.unmount();
+
+    // 3. Target owner_session changed while offline -> auto-delivery BLOCKED, original text recoverable!
+    host.listed = [
+      {
+        ...discoveredTerminal("t1"),
+        origin: {
+          kind: "spawn_managed",
+          owner_session: "sess-REPLACED",
+          terminal_name: "spawn-t1",
+          workspace: "/repo",
+        },
+      },
+    ];
+    const targetChanged = await mountConsole(host, "t1");
+    window.deliver(
+      {
+        type: "online",
+        target: window,
+        bubbles: false,
+        cancelable: false,
+        defaultPrevented: false,
+        timeStamp: performance.now(),
+        preventDefault() {},
+        stopPropagation() {},
+      } as unknown as MiniEvent,
+      false,
+    );
+    await settle();
+    assert.equal(host.executions("t1"), 0, "target change blocks misdelivery with ZERO execution");
+    const blockedEntry = targetChanged.container.find(
+      "blocked pending entry",
+      (el) => el.getAttribute("data-pending-state") === "blocked_target",
+    );
+    assert.ok(blockedEntry, "pending entry marked blocked_target");
+    const recoverBtn = targetChanged.container.find(
+      "recover text button",
+      (el) => el.hasAttribute("data-pending-recover"),
+    );
+    await targetChanged.click(recoverBtn);
+    assert.equal(
+      targetChanged.field(DRAFT_LABEL).value,
+      "sensitive deploy command",
+      "operator recovers exact original text",
+    );
+    await targetChanged.unmount();
+  } finally {
+    setServeToken(null);
+    window.localStorage.clear();
+  }
+});
+
+test("#739 blocked or full browser storage warns non-persisted and provides Copy action", async () => {
+  const originalLocal = Object.getOwnPropertyDescriptor(window, "localStorage");
+  const originalSession = Object.getOwnPropertyDescriptor(window, "sessionStorage");
+  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  let copied = "";
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copied = text;
+      },
+    },
+  });
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+      removeItem: () => undefined,
+      clear: () => undefined,
+    },
+  });
+  Object.defineProperty(window, "sessionStorage", {
+    configurable: true,
+    get() {
+      throw new Error("SecurityError");
+    },
+  });
+  try {
+    const host = terminalHost(["t1"]);
+    const view = await mountConsole(host, "t1");
+    await view.type(view.field(DRAFT_LABEL), "draft under full storage");
+    const warning = view.container.find(
+      "storage warning banner",
+      (el) => el.hasAttribute("data-draft-storage-warning"),
+    );
+    assert.ok(warning.textContent.includes("未持久化"), "shows non-persisted warning");
+    const copyBtn = view.container.find(
+      "copy draft button",
+      (el) => el.hasAttribute("data-draft-copy"),
+    );
+    await view.click(copyBtn);
+    assert.equal(copied, "draft under full storage", "Copy action copies full draft text");
+    await view.unmount();
+  } finally {
+    if (originalLocal) Object.defineProperty(window, "localStorage", originalLocal);
+    if (originalSession) Object.defineProperty(window, "sessionStorage", originalSession);
+    if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
+});
+
+test("#739 switching sessions mid-flush never cross-writes storage and drains the new session; read-only discard clears owning bucket", async () => {
+  const { setServeToken } = await import("../src/api.ts");
+  const { draftIdentityScope, readPendingAgentEntries } = await import("../src/composerErgonomics.ts");
+  window.localStorage.clear();
+  try {
+    const host = terminalHost(["t1", "t2"]);
+    setServeToken("tok-race-test");
+    const offline = await mountConsole(host, "t1");
+    host.networkOffline = true;
+    await offline.type(offline.field(DRAFT_LABEL), "pending for t1");
+    await offline.click(offline.button(SEND_BUTTON));
+    await offline.unmount();
+
+    host.networkOffline = false;
+    const offlineT2 = await mountConsole(host, "t2");
+    host.networkOffline = true;
+    await offlineT2.type(offlineT2.field(DRAFT_LABEL), "pending for t2");
+    await offlineT2.click(offlineT2.button(SEND_BUTTON));
+    assert.equal(host.executions("t1"), 0);
+    assert.equal(host.executions("t2"), 0);
+    await offlineT2.unmount();
+
+    // Reconnect with held actions so t1's auto-flush stays in-flight while user switches to t2.
+    host.networkOffline = false;
+    host.holdingActions = true;
+    const view = await mountConsole(host, "t1");
+    assert.equal(host.deliveries.length, 1, "t1 auto-flush is in-flight");
+    await view.click(view.terminal("t2"));
+    assert.equal(
+      view.container.findAll((el) => el.hasAttribute("data-pending-entry")).length,
+      1,
+      "t2 displays its own pending entry while t1 flush is in-flight",
+    );
+
+    // Release t1's in-flight flush: t1 finishes in its own bucket and queued follow-up flushes t2.
+    host.releaseActions();
+    await settle();
+    await settle();
+    assert.equal(host.executions("t1"), 1, "t1 delivered exactly once");
+    assert.equal(host.executions("t2"), 1, "t2 queued follow-up flush delivered exactly once");
+    assert.equal(
+      view.container.findAll((el) => el.hasAttribute("data-pending-entry")).length,
+      0,
+      "t2 pending strip clears after delivery",
+    );
+    const id = draftIdentityScope("tok-race-test", "operator");
+    assert.deepEqual(
+      readPendingAgentEntries(window.localStorage, { identity: id, project: "local|/repo", session: "t1" }),
+      [],
+    );
+    assert.deepEqual(
+      readPendingAgentEntries(window.localStorage, { identity: id, project: "local|/repo", session: "t2" }),
+      [],
+    );
+
+    // Same-tab read-only downgrade: Discard removes the entry from its owning operator bucket.
+    host.networkOffline = true;
+    await view.type(view.field(DRAFT_LABEL), "operator pending before readonly");
+    await view.click(view.button(SEND_BUTTON));
+    assert.equal(
+      readPendingAgentEntries(window.localStorage, { identity: id, project: "local|/repo", session: "t2" }).length,
+      1,
+    );
+    host.networkOffline = false;
+    host.nextQueueError = {
+      status: 403,
+      body: { error: "read-only viewer session cannot mutate" },
+    };
+    const retryBtn = view.container.find("retry pending", (el) => el.hasAttribute("data-pending-retry"));
+    await view.click(retryBtn);
+    const discardBtn = view.container.find("discard pending", (el) => el.hasAttribute("data-pending-discard"));
+    await view.click(discardBtn);
+    assert.deepEqual(
+      readPendingAgentEntries(window.localStorage, { identity: id, project: "local|/repo", session: "t2" }),
+      [],
+      "discard under same-tab read-only downgrade clears the owning operator storage bucket",
+    );
+    await view.unmount();
+  } finally {
+    setServeToken(null);
+    window.localStorage.clear();
   }
 });

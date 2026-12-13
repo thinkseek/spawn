@@ -555,6 +555,7 @@ export async function postAgentQueueDispatchWithFetch(
   options: {
     signal?: AbortSignal;
     onUnauthorized?: () => void;
+    extraHeaders?: Record<string, string>;
   } = {},
 ): Promise<AgentResult<AgentQueueDispatchOutcome>> {
   const badAddress = invalidAddress(address);
@@ -596,7 +597,7 @@ export async function postAgentQueueDispatchWithFetch(
   }
   return mutateAgentJson(
     fetcher,
-    headers,
+    options.extraHeaders ? { ...headers, ...options.extraHeaders } : headers,
     agentQueueListUrl(address),
     "POST",
     parseAgentQueueDispatchOutcome,

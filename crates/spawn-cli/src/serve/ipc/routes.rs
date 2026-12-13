@@ -542,6 +542,7 @@ fn handle_agent_ipc_queue_route(
                     ipc_queue_target(&address, state, discovery_env),
                     &req.body,
                     req.idempotency_key.clone(),
+                    None,
                 )
             })),
             _ => ipc_not_allowed("GET, HEAD, POST"),

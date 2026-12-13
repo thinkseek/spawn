@@ -18,6 +18,16 @@
 //
 // Pure (no imports), tested in web/test/outbox.test.ts.
 
+export interface OutboxBlockedState {
+  readonly kind: "auth_changed" | "target_changed" | "refused";
+  readonly reason: string;
+}
+
+export interface OutboxScope {
+  readonly identity: string;
+  readonly project: string;
+}
+
 export interface OutboxEntry {
   /** The idempotency key, the message's for good. */
   key: string;
@@ -26,6 +36,15 @@ export interface OutboxEntry {
   created_at_ms: number;
   attempts: number;
   last_error: string | null;
+  /** Identity scope that created this entry (isolates accounts & rotated tokens). */
+  identity?: string;
+  /** Project/origin scope that created this entry. */
+  project?: string;
+  /** Server principal tag pinned for `X-Spawn-Expected-Principal` defense-in-depth. */
+  expected_principal?: string | null;
+  /** Set when delivery is blocked (auth/target changed or refused): kept for
+   * original-text recovery instead of silently deleted. */
+  blocked?: OutboxBlockedState | null;
 }
 
 export interface OutboxStore {
@@ -141,16 +160,36 @@ export async function openOutboxStore(
 }
 
 /** What one send of an entry came to. */
-export type SendOutcome = { state: "sent" } | { state: "retry"; error: string } | { state: "refused"; error: string };
+export type SendOutcome =
+  | { state: "sent" }
+  | { state: "retry"; error: string }
+  | { state: "refused"; error: string }
+  | { state: "blocked"; kind: OutboxBlockedState["kind"]; error: string };
 
 export interface FlushResult {
   sent: OutboxEntry[];
   refused: { entry: OutboxEntry; error: string }[];
+  /** Blocked (auth/target changed or refused without discarding): kept for text recovery. */
+  blocked: OutboxEntry[];
   /** Still waiting (the first one failed to reach the server). */
   kept: OutboxEntry[];
   /** Too old to send by themselves (`hold`): waiting for the person. */
   held: OutboxEntry[];
 }
+
+function isLegacyUnscopedEntry(entry: OutboxEntry): boolean {
+  return entry.identity === undefined && entry.project === undefined;
+}
+
+function matchesOutboxScope(entry: OutboxEntry, scope?: OutboxScope): boolean {
+  if (!scope) return true;
+  return entry.identity === scope.identity && entry.project === scope.project;
+}
+
+const LEGACY_BLOCKED: OutboxBlockedState = {
+  kind: "auth_changed",
+  reason: "Legacy pre-isolation message — recover or copy text before resending",
+};
 
 const message = (cause: unknown, fallback: string) => (cause instanceof Error ? cause.message : fallback);
 
@@ -193,14 +232,32 @@ export class Outbox {
   }
 
   /** Write a message before it is sent: kept in memory if IndexedDB fails. */
-  async add(key: string, text: string, mode: string): Promise<OutboxEntry> {
-    const entry: OutboxEntry = { key, text, mode, created_at_ms: this.now(), attempts: 0, last_error: null };
+  async add(
+    key: string,
+    text: string,
+    mode: string,
+    meta?: { identity?: string; project?: string; expected_principal?: string | null },
+  ): Promise<OutboxEntry> {
+    const entry: OutboxEntry = {
+      key,
+      text,
+      mode,
+      created_at_ms: this.now(),
+      attempts: 0,
+      last_error: null,
+      ...(meta?.identity !== undefined ? { identity: meta.identity } : {}),
+      ...(meta?.project !== undefined ? { project: meta.project } : {}),
+      ...(meta?.expected_principal !== undefined ? { expected_principal: meta.expected_principal } : {}),
+      blocked: null,
+    };
     await this.write((store) => store.put(entry));
     return entry;
   }
 
-  /** The waiting messages, oldest first. */
-  async pending(): Promise<OutboxEntry[]> {
+  /** The waiting messages, oldest first (optionally filtered to one identity/project scope).
+   * Legacy pre-#739 unscoped entries are surfaced as blocked for recovery rather than
+   * silently stranded or auto-delivered. */
+  async pending(scope?: OutboxScope): Promise<OutboxEntry[]> {
     let entries: OutboxEntry[];
     try {
       entries = await this.current.all();
@@ -208,7 +265,14 @@ export class Outbox {
       await this.fallBack(cause);
       entries = await this.current.all();
     }
-    return entries.sort((left, right) => left.created_at_ms - right.created_at_ms);
+    return entries
+      .filter((entry) => matchesOutboxScope(entry, scope) || (scope !== undefined && isLegacyUnscopedEntry(entry)))
+      .map((entry) =>
+        scope !== undefined && isLegacyUnscopedEntry(entry) && !entry.blocked
+          ? { ...entry, blocked: LEGACY_BLOCKED }
+          : entry,
+      )
+      .sort((left, right) => left.created_at_ms - right.created_at_ms);
   }
 
   /** The person discards a waiting message: it is never sent. */
@@ -218,35 +282,36 @@ export class Outbox {
 
   /** The person sends a held message anyway: it is as if written now (its
    * key unchanged, so a copy that did reach the server types once). */
-  async renew(key: string): Promise<void> {
-    const entry = (await this.pending()).find((candidate) => candidate.key === key);
-    if (!entry) return;
+  async renew(key: string, scope?: OutboxScope): Promise<void> {
+    const entry = (await this.pending(scope)).find((candidate) => candidate.key === key);
+    if (!entry || entry.blocked) return;
     await this.write((store) => store.put({ ...entry, created_at_ms: this.now() }));
   }
 
   /** Send every waiting message, oldest first, each with its own key; one
-   * `hold` says is too old is left for the person. One flush at a time: a
-   * flush asked during another runs once more after it (so a message
-   * added meanwhile is not left behind), and both callers get the last
-   * result. The first message the server is not reached for stops the
-   * flush (the network is down: the rest wait with it). */
+   * `hold` says is too old is left for the person, and one marked `blocked`
+   * stays for original-text recovery without retrying. */
   flush(
     send: (entry: OutboxEntry) => Promise<SendOutcome>,
     hold: (entry: OutboxEntry) => boolean = () => false,
+    scope?: OutboxScope,
   ): Promise<FlushResult> {
     if (this.flushing) {
       this.again = true;
       return this.flushing;
     }
     const run = async (): Promise<FlushResult> => {
-      const result: FlushResult = { sent: [], refused: [], kept: [], held: [] };
+      const result: FlushResult = { sent: [], refused: [], blocked: [], kept: [], held: [] };
       do {
         this.again = false;
         result.kept = [];
         result.held = [];
-        const entries = await this.pending();
+        const entries = await this.pending(scope);
         for (let at = 0; at < entries.length; at += 1) {
           const entry = entries[at];
+          if (entry.blocked) {
+            continue;
+          }
           if (hold(entry)) {
             result.held.push(entry);
             continue;
@@ -263,10 +328,19 @@ export class Outbox {
           } else if (outcome.state === "refused") {
             await this.write((store) => store.remove(entry.key));
             result.refused.push({ entry, error: outcome.error });
+          } else if (outcome.state === "blocked") {
+            const blockedEntry: OutboxEntry = {
+              ...entry,
+              attempts: entry.attempts + 1,
+              last_error: outcome.error,
+              blocked: { kind: outcome.kind, reason: outcome.error },
+            };
+            await this.write((store) => store.put(blockedEntry));
+            result.blocked.push(blockedEntry);
           } else {
             const kept = { ...entry, attempts: entry.attempts + 1, last_error: outcome.error };
             await this.write((store) => store.put(kept));
-            const rest = entries.slice(at + 1);
+            const rest = entries.slice(at + 1).filter((other) => !other.blocked);
             result.kept = [kept, ...rest.filter((other) => !hold(other))];
             result.held.push(...rest.filter(hold));
             this.again = false;

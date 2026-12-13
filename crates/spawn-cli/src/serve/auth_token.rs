@@ -229,6 +229,18 @@ impl AuthPrincipal {
             Self::ReadOnlyViewer { .. } => "readonly_viewer",
         }
     }
+
+    /// Stable non-secret principal identity tag used to reject cross-account
+    /// or post-rotation retries when the client pins `X-Spawn-Expected-Principal`.
+    pub(super) fn identity_tag(&self) -> String {
+        match self {
+            Self::LocalOwner => "local_owner".to_string(),
+            Self::AdminToken => "admin_token".to_string(),
+            Self::DeviceOperator { device_id, .. } => format!("device_operator:{device_id}"),
+            Self::DeviceViewer { device_id, .. } => format!("device_viewer:{device_id}"),
+            Self::ReadOnlyViewer { .. } => "readonly_viewer".to_string(),
+        }
+    }
 }
 
 /// Current Unix timestamp in milliseconds, returning `None` if the system

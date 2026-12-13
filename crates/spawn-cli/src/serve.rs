@@ -4644,6 +4644,8 @@ fn respond_agent_queue_route(
                 respond_agent_answer(request, answer)
             }
             Method::Post => {
+                let expected_target =
+                    header(&request, "X-Spawn-Expected-Target-Session").map(str::to_string);
                 let res = write_body(&mut request, access, shared, "a queue dispatch").and_then(
                     |(raw_body, header_key)| {
                         let pools = agent_queue_pools(shared)?;
@@ -4652,6 +4654,7 @@ fn respond_agent_queue_route(
                             queue_target(&address, shared),
                             &raw_body,
                             header_key,
+                            expected_target.as_deref(),
                         )
                     },
                 );
@@ -5041,7 +5044,7 @@ fn authorize_mutation_request(
     shared: &Shared,
     what: &str,
 ) -> Result<(), (u16, String)> {
-    match access {
+    let role_result = match access {
         AuthPrincipal::AdminToken
         | AuthPrincipal::DeviceOperator {
             via_cookie: false, ..
@@ -5077,7 +5080,24 @@ fn authorize_mutation_request(
             }
             Ok(())
         }
+    };
+    role_result?;
+    if let Some(expected) = header(request, "X-Spawn-Expected-Principal")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let actual = access.identity_tag();
+        if expected != actual {
+            return Err((
+                403,
+                format!(
+                    "auth_changed: authorization changed from {expected} to {actual}; \
+                     refused to prevent misdelivery"
+                ),
+            ));
+        }
     }
+    Ok(())
 }
 
 fn optional_json_mutation_body(
@@ -9657,7 +9677,7 @@ mod tests {
     /// in the shared `/tmp`: an existing entry, symlink included, makes us
     /// retry with a fresh sequence). The guard exists before any listener
     /// binds and removes the directory on drop, panic paths included.
-    struct UdsScratch(PathBuf);
+    pub(super) struct UdsScratch(PathBuf);
 
     impl std::ops::Deref for UdsScratch {
         type Target = std::path::Path;
@@ -9676,7 +9696,7 @@ mod tests {
     /// Allocate a short, exclusive 0700 socket scratch named
     /// `sp-sv-<pid>-<seq>`. `_tag` documents the caller but stays out of the
     /// path so the final `hc.sock` path is always well under 100 bytes.
-    fn short_uds_sock_dir(_tag: &str) -> UdsScratch {
+    pub(super) fn short_uds_sock_dir(_tag: &str) -> UdsScratch {
         use std::os::unix::fs::DirBuilderExt;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -10615,7 +10635,7 @@ mod tests {
     /// `session_supervisor` used by `agent_supervisor`, with its owner's URL
     /// (the schema on its search path, as an install's URL names it) and
     /// store. The schema is dropped afterwards.
-    fn in_test_schema(case: impl FnOnce(&str, &spawn_postgres::PostgresStore)) {
+    pub(super) fn in_test_schema(case: impl FnOnce(&str, &spawn_postgres::PostgresStore)) {
         use spawn_core::event::{EventKind, NewEvent, Source};
         use spawn_core::id::AgentId;
         use spawn_core::port::EventLog;
@@ -11628,7 +11648,7 @@ mod tests {
     }
 
     /// The supervisor's session starts an execution, as the Bridge records it.
-    fn execution_starts(store: &spawn_postgres::PostgresStore) {
+    pub(super) fn execution_starts(store: &spawn_postgres::PostgresStore) {
         spawn_core::port::EventLog::append(
             store,
             spawn_core::event::NewEvent {
@@ -19673,7 +19693,13 @@ mod tests {
         )
     }
 
-    fn raw_method(port: u16, method: &str, path: &str, headers: &str, body: &str) -> Answer {
+    pub(super) fn raw_method(
+        port: u16,
+        method: &str,
+        path: &str,
+        headers: &str,
+        body: &str,
+    ) -> Answer {
         use std::io::{Read, Write};
         let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
         client
@@ -19959,7 +19985,7 @@ mod tests {
         with_live_viewer_server_with_agent_socket(owner, master, None, body);
     }
 
-    fn with_live_viewer_server_with_agent_socket(
+    pub(super) fn with_live_viewer_server_with_agent_socket(
         owner: &str,
         master: &str,
         agent_socket: Option<PathBuf>,
@@ -20245,10 +20271,10 @@ mod tests {
         let _ = stream.write_all(payload);
     }
 
-    struct MockAgentServerState {
+    pub(super) struct MockAgentServerState {
         selected: std::sync::atomic::AtomicUsize,
         turn: std::sync::atomic::AtomicU64,
-        mutations: std::sync::atomic::AtomicUsize,
+        pub(super) mutations: std::sync::atomic::AtomicUsize,
         external_screen_reads: std::sync::atomic::AtomicUsize,
     }
 
@@ -20467,7 +20493,7 @@ mod tests {
         }
     }
 
-    fn spawn_mock_agent_uds(
+    pub(super) fn spawn_mock_agent_uds(
         sock: &std::path::Path,
     ) -> (std::thread::JoinHandle<()>, Arc<MockAgentServerState>) {
         use std::io::{BufRead as _, Write as _};
@@ -20507,7 +20533,7 @@ mod tests {
         (handle, state)
     }
 
-    fn stop_mock_agent_uds(sock: &std::path::Path) {
+    pub(super) fn stop_mock_agent_uds(sock: &std::path::Path) {
         use std::io::Write as _;
         if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock) {
             let _ = stream

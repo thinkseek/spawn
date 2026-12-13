@@ -1,13 +1,17 @@
 import {
   AlertTriangle,
   CheckCircle2,
+  CloudOff,
   Lock,
+  RotateCcw,
   Send,
   ShieldAlert,
   Square,
+  Trash2,
   X,
 } from "lucide-react";
 import {
+  useEffect,
   useLayoutEffect,
   useState,
   useRef,
@@ -43,12 +47,13 @@ import {
   trackPrimaryAction,
   type FollowUpRoute,
   type FoldedPaste,
+  type PendingAgentEntry,
   type PromptStashEntry,
 } from "../../composerErgonomics.ts";
-import { browserStorage, readStoredText, writeStoredJson } from "../../browserStorage";
+import { preferredDraftStorage, readStoredText, writeStoredJson } from "../../browserStorage";
 import { usePasteToFocusComposer } from "../../hooks/usePasteToFocusComposer.ts";
 import type { Locale } from "../../i18n.ts";
-import { Card, FOCUS_RING, cx, tr } from "../ui";
+import { Card, CopyTextButton, FOCUS_RING, blockedDeliveryLabel, cx, tr } from "../ui";
 import {
   formatActionOutcome,
   utf8ByteLength,
@@ -78,6 +83,16 @@ export interface AgentComposerPanelProps {
   onFoldsChange: (folds: FoldedPaste[]) => void;
   /** The session a stashed draft is noted against (display only). */
   stashScope: string | null;
+  /** Storage key isolating Prompt Stash by identity and project. */
+  stashStorageKey?: string;
+  /** True when browser storage is blocked or full (draft kept in memory only). */
+  storageUnavailable?: boolean;
+  onStorageUnavailable?: () => void;
+  /** Explicitly submitted messages waiting for reconnect/retry or blocked for text recovery. */
+  pendingSubmissions?: readonly PendingAgentEntry[];
+  onRetryPending?: () => void;
+  onRecoverPending?: (entry: PendingAgentEntry) => void;
+  onDiscardPending?: (key: string) => void;
   onQueueDispatch: (route: FollowUpRoute) => void;
   /** Alt+Up on an empty draft: edit the newest waiting queue item. */
   onRecallQueued: () => void;
@@ -104,6 +119,7 @@ const TEXTAREA =
  * primary button state when the agent is working. */
 export function AgentComposerPanel(props: AgentComposerPanelProps) {
   const { locale, isReadOnly, capabilities } = props;
+  const pending = props.pendingSubmissions ?? [];
   if (isReadOnly) {
     return (
       <Card className="p-3.5">
@@ -118,6 +134,13 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
               )}
           </span>
         </div>
+        {pending.length > 0 && (
+          <PendingSubmissionsStrip
+            locale={locale}
+            entries={pending}
+            onDiscard={props.onDiscardPending}
+          />
+        )}
         {props.queue}
       </Card>
     );
@@ -139,6 +162,15 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
     >
       <Banners {...props} />
       {props.terminalFirst ? null : <ComposerBody {...props} />}
+      {pending.length > 0 && (
+        <PendingSubmissionsStrip
+          locale={locale}
+          entries={pending}
+          onRetry={props.onRetryPending}
+          onRecover={props.onRecoverPending}
+          onDiscard={props.onDiscardPending}
+        />
+      )}
       {props.queue}
     </section>
   );
@@ -151,15 +183,135 @@ function newId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-/** The Prompt Stash, persisted in localStorage (in memory without it: a
- * full or unavailable store keeps the stash for this page only). */
-function usePromptStash(): [PromptStashEntry[], (next: PromptStashEntry[]) => void] {
-  const [stash, setStash] = useState(() => parseStash(readStoredText(browserStorage(), PROMPT_STASH_STORAGE_KEY)));
+/** The Prompt Stash, persisted in browser storage scoped by identity & project. */
+function usePromptStash(
+  storageKey: string,
+  onStorageUnavailable?: () => void,
+): [PromptStashEntry[], (next: PromptStashEntry[]) => void] {
+  const [stash, setStash] = useState(() =>
+    parseStash(readStoredText(preferredDraftStorage(), storageKey)),
+  );
+  useEffect(() => {
+    setStash(parseStash(readStoredText(preferredDraftStorage(), storageKey)));
+  }, [storageKey]);
   const save = (next: PromptStashEntry[]) => {
     setStash(next);
-    writeStoredJson(browserStorage(), PROMPT_STASH_STORAGE_KEY, next);
+    const ok = writeStoredJson(preferredDraftStorage(), storageKey, next);
+    if (!ok) onStorageUnavailable?.();
   };
   return [stash, save];
+}
+
+function PendingSubmissionsStrip({
+  locale,
+  entries,
+  onRetry,
+  onRecover,
+  onDiscard,
+}: {
+  locale: Locale;
+  entries: readonly PendingAgentEntry[];
+  onRetry?: () => void;
+  onRecover?: (entry: PendingAgentEntry) => void;
+  onDiscard?: (key: string) => void;
+}) {
+  return (
+    <ul
+      data-pending-outbox=""
+      aria-label={tr(locale, "待发送消息", "Pending submitted messages")}
+      className="mx-3.5 mb-2.5 space-y-1.5 text-caption"
+    >
+      {entries.map((entry) => {
+        const blocked = entry.state.kind !== "pending";
+        const statusLabel =
+          entry.state.kind === "pending"
+            ? tr(locale, "离线待发送", "Offline, will retry")
+            : blockedDeliveryLabel(locale, entry.state.kind);
+        const detail =
+          entry.state.kind === "pending"
+            ? entry.lastError
+              ? tr(locale, `已尝试 ${entry.attempts} 次`, `tried ${entry.attempts}×`)
+              : null
+            : entry.state.reason;
+        return (
+          <li
+            key={entry.key}
+            data-pending-entry={entry.key}
+            data-pending-state={entry.state.kind}
+            className={cx(
+              "flex flex-wrap items-center gap-2 rounded-control px-2.5 py-1.5 shadow-hairline",
+              blocked ? "bg-fail-tint text-destructive" : "bg-wait-tint text-warning",
+            )}
+          >
+            {blocked ? (
+              <ShieldAlert size={13} className="shrink-0" aria-hidden="true" />
+            ) : (
+              <CloudOff size={13} className="shrink-0" aria-hidden="true" />
+            )}
+            <span className="shrink-0 font-semibold">{statusLabel}</span>
+            <span className="min-w-0 flex-1 truncate text-foreground" title={entry.text}>
+              {entry.text.replace(/\s+/g, " ")}
+            </span>
+            {detail && (
+              <span className="basis-full text-micro text-muted-foreground sm:basis-auto" title={detail}>
+                {detail}
+              </span>
+            )}
+            <span className="ml-auto flex shrink-0 items-center gap-1">
+              {entry.state.kind === "pending" && onRetry && (
+                <button
+                  type="button"
+                  data-pending-retry={entry.key}
+                  onClick={onRetry}
+                  className={cx(
+                    "inline-flex items-center gap-1 rounded-control bg-surface px-2 py-0.5 text-micro font-medium text-foreground shadow-hairline hover:bg-surface-hover",
+                    FOCUS_RING,
+                  )}
+                >
+                  {tr(locale, "立即重试", "Retry")}
+                </button>
+              )}
+              {onRecover && (
+                <button
+                  type="button"
+                  data-pending-recover={entry.key}
+                  onClick={() => onRecover(entry)}
+                  className={cx(
+                    "inline-flex items-center gap-1 rounded-control bg-surface px-2 py-0.5 text-micro font-medium text-foreground shadow-hairline hover:bg-surface-hover",
+                    FOCUS_RING,
+                  )}
+                >
+                  <RotateCcw size={11} aria-hidden="true" />
+                  {tr(locale, "找回原文", "Recover text")}
+                </button>
+              )}
+              <CopyTextButton
+                locale={locale}
+                text={entry.text}
+                label={tr(locale, "复制", "Copy")}
+                dataAttr="data-pending-copy"
+              />
+              {onDiscard && (
+                <button
+                  type="button"
+                  data-pending-discard={entry.key}
+                  onClick={() => onDiscard(entry.key)}
+                  aria-label={tr(locale, "丢弃", "Discard")}
+                  className={cx(
+                    "inline-flex items-center gap-0.5 rounded-control px-1.5 py-0.5 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                    FOCUS_RING,
+                  )}
+                >
+                  <Trash2 size={11} aria-hidden="true" />
+                  {tr(locale, "丢弃", "Discard")}
+                </button>
+              )}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
 }
 
 function ByteCount({ text }: { text: string }) {
@@ -200,7 +352,11 @@ function Banners({
   visibleQueueMutationState: queue,
   onDismissQueueMutationState,
   onRegenerateQueueKey,
+  storageUnavailable,
+  textDraft,
+  folds,
 }: AgentComposerPanelProps) {
+  const fullDraftText = serializeBlocks(draftBlocks(textDraft, folds));
   const refreshNote = (phase: ConflictRefreshPhase) =>
     phase === "refreshing"
       ? tr(locale, "正在刷新最新屏幕…", "Refreshing the screen…")
@@ -209,6 +365,30 @@ function Banners({
         : tr(locale, "自动刷新失败，请点击「刷新」后重新发送。", "Refreshing failed; click Refresh, then send again.");
   return (
     <>
+      {storageUnavailable && (
+        <div
+          role="alert"
+          data-draft-storage-warning=""
+          className={cx(BANNER, "flex-wrap items-center bg-wait-tint text-warning")}
+        >
+          <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+          <p className="min-w-0 flex-1">
+            {tr(
+              locale,
+              "浏览器不允许本地存储或存储空间不足，草稿未持久化（刷新可能丢失）。",
+              "Browser storage is blocked or full: draft is not persisted and may be lost on reload.",
+            )}
+          </p>
+          {fullDraftText.trim().length > 0 && (
+            <CopyTextButton
+              locale={locale}
+              text={fullDraftText}
+              label={tr(locale, "复制草稿", "Copy draft")}
+              dataAttr="data-draft-copy"
+            />
+          )}
+        </div>
+      )}
       {/* On show exactly while the guard is stale: the first snapshot fetched
           after the action takes it away, no dismissal needed. */}
       {!capabilities.guarded.allowed && capabilities.guarded.reason === "stale_after_action" && (
@@ -354,7 +534,10 @@ function ComposerBody(props: AgentComposerPanelProps) {
   const bytes = utf8ByteLength(outgoing);
   const overBytes = bytes > MAX_QUEUE_TEXT_BYTES;
   const emptyDraft = outgoing.trim().length === 0;
-  const [stash, saveStash] = usePromptStash();
+  const [stash, saveStash] = usePromptStash(
+    props.stashStorageKey ?? PROMPT_STASH_STORAGE_KEY,
+    props.onStorageUnavailable,
+  );
   const [stashOpen, setStashOpen] = useState(false);
   const [expandedFold, setExpandedFold] = useState<string | null>(null);
   const forceInlineAtRef = useRef(-Infinity);

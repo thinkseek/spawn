@@ -1,7 +1,7 @@
 import { MessageSquareText, Radio, X } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
 
-import { fetchSessionTail, type SessionDetail, type TimelineEvent } from "../api";
+import { fetchSessionTail, type AuthSessionInfo, type SessionDetail, type TimelineEvent } from "../api";
 import { fetchCommands, type CommandRecord } from "../fleet";
 import { relativeTime } from "../format";
 import { formatMasterContextChip, type MasterContext } from "../masterContext";
@@ -25,6 +25,8 @@ export interface MasterDrawerProps {
   context?: MasterContext;
   /** Clear the anchor without closing the drawer. */
   onClearContext?: () => void;
+  /** Active verified auth session for draft/outbox scoping. */
+  authSession?: AuthSessionInfo | null;
 }
 
 /** One line of the transcript: a person's message to Master, or something
@@ -108,7 +110,7 @@ function commandItem(record: CommandRecord): FeedItem | null {
  * conversation of the supervisor's session (`GET /api/sessions/<id>` and its
  * `/commands`), the active page anchor, and the composer.
  */
-export function MasterDrawer({ onClose, context, onClearContext }: MasterDrawerProps) {
+export function MasterDrawer({ onClose, context, onClearContext, authSession = null }: MasterDrawerProps) {
   const { locale } = useLocale();
   const commands = useStorePoll<CommandRecord[]>(
     "master:commands",
@@ -289,7 +291,7 @@ export function MasterDrawer({ onClose, context, onClearContext }: MasterDrawerP
             )}
           </div>
         )}
-        <MasterComposer autoFocus context={context} />
+        <MasterComposer autoFocus context={context} authSession={authSession} />
       </div>
     </Drawer>
   );
