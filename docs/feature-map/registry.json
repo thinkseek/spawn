@@ -4013,6 +4013,7 @@
         "crates/spawn-cli/src/serve/storage.rs",
         "crates/spawn-cli/src/serve/stream.rs",
         "crates/spawn-cli/src/serve/subscriptions.rs",
+        "crates/spawn-cli/src/serve/subscriptions/tests.rs",
         "crates/spawn-cli/src/serve/transport.rs",
         "crates/spawn-cli/src/serve/workers.rs",
         "crates/spawn-cli/tests/ws_observe_contract.rs",
