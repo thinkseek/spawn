@@ -75,6 +75,8 @@ use spawn_core::agent_events::{
     FusedEventsReport, SessionDiscoveryMethod, SessionDiscoveryStatus, SummaryInput,
     fuse_all_agent_events, slice_events_after_key, summarize_agent_observability,
 };
+use spawn_core::id::{TerminalName, WorkspaceId};
+use spawn_core::port::TerminalHost;
 use spawn_core::tui::{
     DiscoveredTerminal, InterruptOutcome, InterruptReport, KeyChord, RawPlainSnapshot,
     RawStyledSnapshot, SPAWN_JOB_ID_LABEL, TerminalLiveState, TerminalOrigin, TuiAction,
@@ -95,8 +97,9 @@ use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
 use super::device_auth::{self, DeviceLookup};
 use super::transport::{UpgradeOutcome, UpgradeRefused};
 use super::{
-    Shared, json_response, not_allowed, request_connection_upgrade, request_has_lazy_body,
-    respond_terminal_json, respond_terminal_raw,
+    Shared, err, give_back_reader, json_response, not_allowed, now_ms, open_store,
+    request_connection_upgrade, request_has_lazy_body, respond_terminal_json, respond_terminal_raw,
+    session_id,
 };
 
 /// The only WebSocket subprotocol this server selects. The ticket rides as a
@@ -2113,6 +2116,123 @@ pub(crate) fn match_remote_pane_terminal<'a>(
         }
     }
     best.map(|(_, t)| t)
+}
+
+/// Pane lines the RSI page shows.
+const PANE_LINES: usize = 120;
+
+/// The tail of a session's terminal, read from Herdr: a live peek at compute,
+/// not storage. Capturing a pane changes nothing, so the API stays read-only.
+/// It leaves the host masked unless the session's newest start is
+/// positively Claude Code's (decision C2, N4: a failed lookup masks;
+/// `spawn_core::driver::excerpt_for`).
+/// `owner` names the session's agent when the session has no state yet (a
+/// resident before its first event).
+pub(super) fn pane_with_bridge(
+    id: &str,
+    owner: Option<&str>,
+    gateway_bridge: Option<&GatewayBridgeClient>,
+) -> Result<Value, String> {
+    let store = open_store()?;
+    let session = session_id(id)?;
+    let latest = store.executions(&session).map_err(err)?.into_iter().next();
+    let (exec_id, mut live, is_remote) = match latest {
+        Some(ex) if ex.ended_at.is_none() => (ex.execution_id.as_str().to_string(), true, false),
+        other => match store.latest_session_remote_execution(id).map_err(err)? {
+            Some(rem) => {
+                let active = rem
+                    .strip_prefix("exec_")
+                    .and_then(|j| store.remote_job(j).ok().flatten())
+                    .is_some_and(|j| {
+                        matches!(
+                            j.state(),
+                            spawn_postgres::RemoteJobState::Queued
+                                | spawn_postgres::RemoteJobState::Leased
+                                | spawn_postgres::RemoteJobState::ResultPending
+                        )
+                    });
+                (rem, active, true)
+            }
+            None => match other {
+                Some(ex) => (ex.execution_id.as_str().to_string(), false, false),
+                None => {
+                    return Ok(
+                        json!({ "live": false, "terminal": null, "captured_at_ms": now_ms(), "text": "" }),
+                    );
+                }
+            },
+        },
+    };
+    let Some(agent) = store
+        .state(&session)
+        .map_err(err)?
+        .map(|s| s.agent_id.to_string())
+        .or_else(|| owner.map(str::to_string))
+        .or_else(|| {
+            is_remote.then(|| {
+                id.strip_prefix("session_")
+                    .map_or_else(|| id.to_string(), |s| format!("agent_{s}"))
+            })
+        })
+    else {
+        return Err(format!("{id} has no owner"));
+    };
+    let engine = store.latest_engine(&session).ok().flatten();
+    let terminal_str = format!("spawn-{exec_id}");
+    let mut lines: Vec<String> = Vec::new();
+    if live && !is_remote {
+        let terminal = TerminalName::for_execution(
+            &spawn_core::id::ExecutionId::new(exec_id.clone()).map_err(err)?,
+        );
+        let root = crate::env_or("SPAWN_WORKSPACE_ROOT", "/tmp");
+        let workspace = WorkspaceId::new(format!("{agent}:{root}/{agent}")).map_err(err)?;
+        let raw = crate::config::terminal_host()?
+            .capture_tail(&terminal, &workspace, PANE_LINES)
+            .unwrap_or_default();
+        lines = spawn_core::driver::excerpt_for(engine.as_deref(), &raw)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+    }
+    let mut matched_addr = None;
+    if (live || is_remote)
+        && lines.is_empty()
+        && let Some(bridge) = gateway_bridge
+    {
+        give_back_reader();
+        let (addr, remote_lines) = bridge.capture_remote_pane(
+            id,
+            &exec_id,
+            &terminal_str,
+            Some(&agent),
+            engine.as_deref(),
+        );
+        matched_addr = addr;
+        if !remote_lines.is_empty() {
+            lines = remote_lines;
+            live = true;
+        }
+    }
+    if (live || is_remote) && lines.is_empty() {
+        let obs = open_store()
+            .ok()
+            .and_then(|s| {
+                s.recent_agent_observed(Some(&exec_id), matched_addr.as_deref(), 40)
+                    .ok()
+            })
+            .unwrap_or_default();
+        lines = format_observed_pane_lines(&obs);
+        live = !lines.is_empty();
+    }
+    Ok(json!({
+        "live": live && !lines.is_empty(),
+        "terminal": matched_addr.unwrap_or(terminal_str),
+        "captured_at_ms": now_ms(),
+        "text": lines.join("\n"),
+    }))
 }
 
 /// Format persisted `agent.observed` rows as concise `[HH:MM:SS] <summary>` pane lines.
