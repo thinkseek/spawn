@@ -380,7 +380,12 @@ struct PoolAcc {
 
 /// Build shared quota pools strictly from real Keep leases and PostgreSQL
 /// budget accounts; each shared pool is counted once (`counted_once: true`).
-fn build_pools(keep: &KeepRead, observed: &[LeaseView], accounts: &[AccountView], now: i64) -> Vec<Value> {
+fn build_pools(
+    keep: &KeepRead,
+    observed: &[LeaseView],
+    accounts: &[AccountView],
+    now: i64,
+) -> Vec<Value> {
     let keep_ok = match keep {
         KeepRead::State {
             state,

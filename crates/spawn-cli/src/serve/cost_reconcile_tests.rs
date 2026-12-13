@@ -93,10 +93,24 @@ fn the_cost_answer_filters_by_mission_and_rejects_non_positive_ids() {
             .mission_add("Beta Mission", &json!(["/x/beta.git"]), "human")
             .expect("m2");
         store
-            .mission_configure(m1, None, "review", Some(&json!({"daily_usd": 10.0})), None, &[])
+            .mission_configure(
+                m1,
+                None,
+                "review",
+                Some(&json!({"daily_usd": 10.0})),
+                None,
+                &[],
+            )
             .expect("b1");
         store
-            .mission_configure(m2, None, "review", Some(&json!({"daily_usd": 20.0})), None, &[])
+            .mission_configure(
+                m2,
+                None,
+                "review",
+                Some(&json!({"daily_usd": 20.0})),
+                None,
+                &[],
+            )
             .expect("b2");
         let t1 = store
             .task_assign(m1, "ephemeral", "w1", "alpha task", "default")

@@ -171,9 +171,7 @@ pub(super) fn canonical_ipc_routes() -> Vec<IpcRoute> {
         } else {
             let role = if matches!(
                 pattern,
-                "/api/features/scan"
-                    | "/api/features/associate"
-                    | "/api/sessions/<id>/side-chat"
+                "/api/features/scan" | "/api/features/associate" | "/api/sessions/<id>/side-chat"
             ) {
                 PgRole::None
             } else {

@@ -938,7 +938,10 @@ impl PostgresStore {
         until_ms: i64,
         mission_id: Option<i64>,
     ) -> Result<Value, StoreError> {
-        self.query_json(COVERAGE, &[&since_ms, &until_ms, &COVERAGE_ROWS, &mission_id])
+        self.query_json(
+            COVERAGE,
+            &[&since_ms, &until_ms, &COVERAGE_ROWS, &mission_id],
+        )
     }
 
     /// The cost of the messages timed in `[since_ms, until_ms)` in steps
