@@ -246,6 +246,7 @@ mod agent_queue;
 mod alerts;
 mod attention_triage;
 mod automations;
+mod checkpoints;
 mod command_queue;
 mod commit_map;
 pub mod control_mask;
@@ -299,6 +300,10 @@ pub use attention_triage::{
 pub use automations::{
     AdmitRunOutcome, AdmitRunRequest, AutomationRecord, AutomationRunRecord, CompleteRunRequest,
     RunDispatchMode,
+};
+pub use checkpoints::{
+    HandoffAuthFacts, HandoffTargetNodeFacts, TaskActiveRemoteJob, TaskCheckpointEntry,
+    TaskCheckpointView, TaskSyncBoardEntry,
 };
 pub use control_mask::stored_text as control_stored_text;
 pub use coord::{SplitChildRecorded, SplitChildSpec, TaskSplitRecorded, credential_free};
@@ -374,6 +379,8 @@ pub const SCHEMA: &str = concat!(
     include_str!("../sql/attention_triage.sql"),
     "\n",
     include_str!("../sql/automations.sql"),
+    "\n",
+    include_str!("../sql/checkpoints.sql"),
 );
 
 /// Dispatch admission, relaxation grants, atomic budget reservation, and

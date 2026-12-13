@@ -181,6 +181,7 @@ mod attention_triage;
 mod auth_token;
 pub(crate) mod automations;
 pub(crate) mod capabilities;
+pub(crate) mod checkpoints;
 pub(crate) mod core_lines;
 mod device_auth;
 mod digest;
@@ -3214,6 +3215,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/sessions/<id>/pane"),
     ("GET", "/api/tasks/<n>"),
     ("GET", "/api/tasks/<n>/gate"),
+    ("GET", "/api/tasks/<n>/checkpoints"),
     ("GET", "/api/objectives"),
     ("GET", "/api/objectives/<m>/<n>"),
     ("GET", "/api/objectives/pane"),
@@ -3253,6 +3255,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/subscriptions/<id>/verify"),
     ("POST", "/api/subscriptions/<id>/reauth"),
     ("POST", "/api/subscriptions/<id>/revoke"),
+    ("POST", "/api/tasks/<n>/checkpoints/action"),
     ("POST", "/api/features/scan"),
     ("POST", "/api/features/associate"),
     ("POST", "/api/automations/act"),
@@ -3762,6 +3765,11 @@ fn handle_api_request(
         "/api/automations/act" => {
             return guarded
                 .handle(|request| automations::respond(request, &access, shared))
+                .map(|()| None);
+        }
+        "/api/tasks/<n>/checkpoints/action" => {
+            return guarded
+                .handle(|request| checkpoints::respond(request, id, &access, shared))
                 .map(|()| None);
         }
         "/api/features/scan" => {
@@ -4865,6 +4873,7 @@ fn reader_with_bridge<'a>(
         }
         "/api/tasks/<n>" => Box::new(move || mission_task(id)),
         "/api/tasks/<n>/gate" => Box::new(move || rsi_task(id)),
+        "/api/tasks/<n>/checkpoints" => Box::new(move || checkpoints::task_checkpoints(id)),
         _ => return None,
     })
 }
@@ -6735,6 +6744,7 @@ fn missions(query: &str) -> Result<Value, String> {
         with_task_recovery(&mut board, &recoveries);
     }
     with_task_liveness(&mut board, now_ms());
+    checkpoints::with_task_sync_state(&store, &mut board, now_ms());
     labels::label_board(&mut board);
     if flag_param(query, "summary") {
         answers::summary_board(&mut board);
@@ -17675,7 +17685,7 @@ mod tests {
         );
         let gets = super::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
         let posts = super::ROUTES.iter().filter(|(m, _)| *m == "POST").count();
-        assert_eq!((gets, posts), (36, 18));
+        assert_eq!((gets, posts), (37, 19));
         assert!(
             doc.contains(&format!(
                 "serves {gets} GET route patterns and {posts} POST routes"
@@ -18141,7 +18151,7 @@ mod tests {
             .filter(|(method, _)| *method == "POST")
             .map(|(_, pattern)| *pattern)
             .collect();
-        assert_eq!(posts.len(), 18);
+        assert_eq!(posts.len(), 19);
         for pattern in posts {
             let path = filled(pattern, "7");
             // A read method: the write's own 405, naming POST (a route
@@ -18189,7 +18199,7 @@ mod tests {
                 "duplicate route in routes.json: {method} {pattern}"
             );
         }
-        assert_eq!(super::ROUTES.len(), 54);
+        assert_eq!(super::ROUTES.len(), 56);
         for &(method, pattern) in super::ROUTES {
             let entry = by_key.get(&(method, pattern)).unwrap_or_else(|| {
                 panic!("missing canonical route in routes.json: {method} {pattern}")

@@ -29,6 +29,7 @@ import {
 import { TaskText, useTaskTexts } from "./TaskTexts";
 import { AgentLink, Collapsible, TaskGradingDetails } from "./parts";
 import { TaskActivityLine } from "./TaskActivity";
+import { TaskCheckpoints } from "./TaskCheckpoints";
 import { HaltGuardChips, TaskGateChecks, type HaltGuards } from "./TaskGate";
 import { PHASE_COLOR, verdictColor } from "./timelineStyle";
 
@@ -396,6 +397,9 @@ export function TaskPanel({
         </section>
 
         {lane.mission.gate && task.id !== null && <TaskGateChecks task={task.id} settled={terminal} />}
+        {task.id !== null && (
+          <TaskCheckpoints taskId={task.id} settled={terminal} initialSync={task.sync} />
+        )}
 
         {task.stages.length > 0 && (
           <Collapsible label={tr(locale, "原始记录", "Records")}>

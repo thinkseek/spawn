@@ -155,7 +155,8 @@ const MORE_USAGE: &str = concat!(
      spawn node release off\n       \
      spawn remote-agent enqueue --engine <engine> --base-commit <40-hex> [--workspace-repo <repo>] [--attendance unattended|attended] [--target-node <name-or-id>] [--model <model>] [--prompt <text>] [--json]\n       \
      spawn remote-agent status [--job-id <id>] [--json]\n       \
-     spawn remote-agent recover --job-id <id> [--target-node <name-or-id>] [--json]\n       \
+     spawn remote-agent recover --job-id <id> [--target-node <name-or-id>] [--checkpoint-turn <n>] [--target-engine <eng>] [--target-model <model>] [--cas-dir <dir>] [--json]\n       \
+     spawn remote-agent checkpoint <capture|verify|drill> ...\n       \
      spawn alerts --once [--json] [--since <90s|30m|2h|1d|ms>]\n       \
      spawn alerts --follow [--json] [--since <event id>]\n       \
      spawn alert judge <key> [<key>...] right|false|stale|duplicate\n       \

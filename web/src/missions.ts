@@ -24,6 +24,7 @@ import type {
 import { normalizeActivity, normalizeTaskLivenessState } from "./taskActivity.ts";
 import type { TaskActivity, TaskLivenessState } from "./taskActivity.ts";
 import { normalizeTaskRecovery, type TaskRecoveryView } from "./taskRecovery.ts";
+import { normalizeTaskSync, type TaskSyncAssessment } from "./taskCheckpoints.ts";
 import { normalizeHolds } from "./attention.ts";
 import type { SourceHold } from "./attention.ts";
 import {
@@ -227,6 +228,7 @@ export interface MissionTask extends Labels, TaskGradingInput {
   liveness_state?: TaskLivenessState | null;
   /** Durable automatic recovery state, attempt audit trail, and billing reconciliation (#735). */
   recovery?: TaskRecoveryView | null;
+  sync?: TaskSyncAssessment | null;
 }
 
 /** The halt a mission is in (/api/missions' `halt`): its `mission.halted`
@@ -434,6 +436,7 @@ function normalizeTask(value: unknown): MissionTask | null {
     silence_ms: optionalNumber(value.silence_ms),
     liveness_state: normalizeTaskLivenessState(value.liveness_state),
     recovery: normalizeTaskRecovery(value.recovery),
+    sync: normalizeTaskSync(value.sync),
   };
 }
 

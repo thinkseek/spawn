@@ -153,6 +153,14 @@ const ENDPOINT_READS: Record<string, { reader: string; reads: readonly LiveDomai
       "(verdict/reason/metric/candidate/log/at_ms -> grading)",
     reads: ["work", "grading"],
   },
+  "/api/tasks/<n>/checkpoints": {
+    reader:
+      "route table GET /api/tasks/<n>/checkpoints (serve.rs -> serve/checkpoints.rs) calls " +
+      "task_checkpoint_view (spawn-postgres checkpoints.rs): mission_tasks row for <n> (work) " +
+      "joined with spawn_remote_jobs, spawn_remote_checkpoints, spawn_node_state, and " +
+      "spawn_snapshots (node)",
+    reads: ["work", "node"],
+  },
 };
 
 /** Independent spec: the topics that must refetch when a frame changes `D`.
@@ -441,6 +449,12 @@ const EXPECTED_LIVE_RESOURCES: readonly LiveResource[] = [
     key: "HOME_URL",
     topics: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"],
     endpoints: ["/api/home"],
+  },
+  {
+    file: "web/src/components/missions/TaskCheckpoints.tsx",
+    key: "url",
+    topics: ["missions", "nodes"],
+    endpoints: ["/api/tasks/<n>/checkpoints"],
   },
   {
     file: "web/src/taskGateResource.ts",

@@ -17,6 +17,7 @@ pub mod agent_files;
 pub mod archive_mask;
 pub mod beneath;
 pub mod cas_merkle;
+pub mod checkpoint_policy;
 pub mod container;
 pub mod d6_bundle;
 pub mod d6_layer0;
@@ -53,6 +54,18 @@ pub use cas_merkle::{
     LedgerSnapshot, PublishRequest, PublishedSnapshot, ReconcileReport, RefLedger, RefsJournalLock,
     SnapshotRecord, TrackedSetPolicy, VerifiedCasObjects, bind_store_gc_fence, check_gc_fence,
     format_commit_body, reconcile_refs_journal, run_persistent_gc_for_ledger,
+};
+pub use checkpoint_policy::{
+    CHECKPOINT_BUILD_CACHE_DIRS, CaptureCheckpointRequest, CapturedVerifiableCheckpoint,
+    CheckpointCandidate, CheckpointDrillReport, CheckpointExclusionReason, CheckpointForkOutcome,
+    CheckpointIntegrity, CheckpointRollbackOutcome, CheckpointSelection, CheckpointTaskContext,
+    CheckpointVerification, DamagedCheckpoint, ExcludedCheckpointEntry, IncludedUntrackedFile,
+    MaterializedVerification, TrackedDiffKind, TrackedFileDiff, VerifiableCheckpointManifest,
+    VerificationProgressItem, VerificationStepStatus, capture_verifiable_checkpoint,
+    classify_build_or_cache_path, contains_credential_material, fork_branch_from_checkpoint,
+    is_cachedir_tagged, is_credential_path, rollback_branch_non_destructive,
+    run_checkpoint_restore_drill, select_valid_checkpoint, verify_checkpoint_migration_ready,
+    verify_materialized_workspace,
 };
 pub use container::{BwrapCapability, ContainerEnv, detect_container, probe_bwrap};
 pub use d6_bundle::{BundleDrillReport, LocalOnlyLargeFile, verify_bundle_snapshot_roundtrip};

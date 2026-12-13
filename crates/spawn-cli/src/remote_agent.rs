@@ -26,7 +26,11 @@
 //! share it: the gateway, which signs grants and ingests
 //! `/node/v1/agent-events`, and this CLI, which places and recovers jobs.
 
+mod checkpoint_cli;
+mod handoff;
+
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
@@ -54,7 +58,8 @@ use crate::verify::now_ms;
 pub(crate) const USAGE: &str = concat!(
     "usage: spawn remote-agent enqueue --engine <engine> --base-commit <40-hex> [--workspace-repo <repo>] [--attendance unattended|attended] [--target-node <name-or-id>] [--model <model>] [--prompt <text>] [--json]\n",
     "       spawn remote-agent status [--job-id <id>] [--json]\n",
-    "       spawn remote-agent recover --job-id <id> [--target-node <name-or-id>] [--json]"
+    "       spawn remote-agent recover --job-id <id> [--target-node <name-or-id>] [--checkpoint-turn <n>] [--target-engine <eng>] [--target-model <model>] [--cas-dir <dir>] [--json]\n",
+    "       spawn remote-agent checkpoint <capture|verify|drill> ..."
 );
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -842,6 +847,10 @@ fn resolve_explicit_recovery_target(
 pub(crate) struct RecoverArgs {
     pub(crate) job_id: Option<String>,
     pub(crate) target_node: Option<String>,
+    pub(crate) checkpoint_turn: Option<u64>,
+    pub(crate) target_engine: Option<String>,
+    pub(crate) target_model: Option<String>,
+    pub(crate) cas_dir: Option<PathBuf>,
     pub(crate) json_out: bool,
 }
 
@@ -853,6 +862,22 @@ pub(crate) fn parse_recover_args(args: &[String]) -> Result<RecoverArgs, String>
             "--job-id" => parsed.job_id = Some(take_flag_value(&mut iter, "--job-id")?),
             "--target-node" => {
                 parsed.target_node = Some(take_flag_value(&mut iter, "--target-node")?);
+            }
+            "--checkpoint-turn" => {
+                let raw = take_flag_value(&mut iter, "--checkpoint-turn")?;
+                let turn = raw.parse::<u64>().ok().filter(|n| *n >= 1).ok_or_else(|| {
+                    format!("--checkpoint-turn must be a positive integer, got {raw:?}")
+                })?;
+                parsed.checkpoint_turn = Some(turn);
+            }
+            "--target-engine" => {
+                parsed.target_engine = Some(take_flag_value(&mut iter, "--target-engine")?);
+            }
+            "--target-model" => {
+                parsed.target_model = Some(take_flag_value(&mut iter, "--target-model")?);
+            }
+            "--cas-dir" => {
+                parsed.cas_dir = Some(PathBuf::from(take_flag_value(&mut iter, "--cas-dir")?));
             }
             "--json" => parsed.json_out = true,
             other => return Err(format!("unknown flag {other:?}\n{USAGE}")),
@@ -991,11 +1016,17 @@ fn recover_report_with_confirm(
         return Ok(RecoverReport::CanonicalDedup { response });
     }
 
-    let ckpt_row = store
-        .remote_job_latest_checkpoint(&old_job_id)
-        .map_err(|error| error.to_string())?;
-    let engine = old_job.spec["inputs"]["engine"]
-        .as_str()
+    let selected_ckpt = handoff::select_recoverable_checkpoint(
+        store,
+        &old_job_id,
+        args.checkpoint_turn,
+        args.cas_dir.as_deref(),
+    )?;
+    let ckpt_row = selected_ckpt.as_ref().map(|s| s.row.clone());
+    let engine = args
+        .target_engine
+        .as_deref()
+        .or_else(|| old_job.spec["inputs"]["engine"].as_str())
         .unwrap_or("claude");
     // AR-5C attendance is the pinned operator node (`attended_on`); the
     // recovery planner applies the matching eligibility gate.
@@ -1228,12 +1259,14 @@ fn recover_report_with_confirm(
     // carry an attended binding (the planner already gates the arm on
     // `Attendance::Attended`; an unattended job's SQL contract is oneshot with
     // a null native session id and must reach the cross-host branch).
+    let model_or_engine_switched = args.target_engine.is_some() || args.target_model.is_some();
     let native_resume = match &plan {
         RemoteRecoveryPlan::SameHostNativeResume {
             node_id,
             resume_native_session_id,
             ..
-        } if old_job.attended_on.is_some()
+        } if !model_or_engine_switched
+            && old_job.attended_on.is_some()
             && explicit_target_id
                 .as_deref()
                 .is_none_or(|target| target == node_id.as_str()) =>
@@ -1322,6 +1355,31 @@ fn recover_report_with_confirm(
     let inputs =
         normalize_cross_host_inputs(old_job.spec.get("inputs"), old_job.attended_on.is_some());
     let mut rec_spec = json!({ "inputs": inputs, "recovery_plan": cross_plan.clone() });
+    if let Some(selected) = selected_ckpt.as_ref() {
+        let handoff_envelope = if model_or_engine_switched {
+            let tgt_model = args
+                .target_model
+                .as_deref()
+                .or_else(|| old_job.spec["inputs"]["model"].as_str())
+                .unwrap_or("default");
+            Some(handoff::build_and_validate_handoff(
+                &old_job,
+                &selected.row,
+                destination,
+                engine,
+                tgt_model,
+            )?)
+        } else {
+            None
+        };
+        handoff::attach_checkpoint_and_handoff(
+            &mut rec_spec,
+            selected,
+            handoff_envelope.as_ref(),
+            args.target_engine.as_deref(),
+            args.target_model.as_deref(),
+        );
+    }
     // R5-1: the automatic Case D arm (no explicit target, origin still online
     // with a dead terminal) carries the same renewal-race guard as Case C.
     if require_lease_expired_guard {
@@ -1625,6 +1683,9 @@ pub(crate) fn command(args: &[String]) -> Result<i32, String> {
     let Some((verb, rest)) = args.split_first() else {
         return Err(USAGE.to_string());
     };
+    if verb == "checkpoint" {
+        return checkpoint_cli::run(rest);
+    }
     // Flag/shape validation first: a bad `--job-id` or unknown verb must not
     // open the store (or incur its side effects) before the usage error.
     preflight_command_args(verb, rest)?;
