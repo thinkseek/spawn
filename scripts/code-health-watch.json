@@ -35,7 +35,7 @@
     "crates/spawn-cli/src/remote_main_sync.rs": 2174,
     "crates/spawn-cli/src/runtime.rs": 3499,
     "crates/spawn-cli/src/scorecard/tests.rs": 2631,
-    "crates/spawn-cli/src/serve.rs": 22368,
+    "crates/spawn-cli/src/serve.rs": 9657,
     "crates/spawn-cli/src/serve/answers.rs": 2497,
     "crates/spawn-cli/src/serve/attach.rs": 10907,
     "crates/spawn-cli/src/serve/attention.rs": 3701,
@@ -100,7 +100,7 @@
   },
   "rust_ratchets": {
     "dead_or_unused": 0,
-    "too_many_lines": 315,
+    "too_many_lines": 302,
     "too_many_arguments": 63,
     "tagged_unit_variant": 0,
     "bool_cartesian_struct": 41
