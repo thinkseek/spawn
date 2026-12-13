@@ -18,7 +18,7 @@
 //!   `spawn_node_place` makes the same choice; `remote_agent.rs` holds the
 //!   two to one table.
 //! - **The grant** ([`agent_grant`]): an `agent` grant's exact fields,
-//!   validated as the Go node checks them, within 8 KiB, its own bytes
+//!   validated as the Go node checks them, within 32 KiB, its own bytes
 //!   read back as a node reads them ([`read_grant`]).
 //! - **What a session cost** ([`model_usage`]): an `agent.observed` entry
 //!   of event kind [`MODEL_USAGE`] read as the [`EventKind::ModelUsage`]
@@ -229,7 +229,7 @@ pub struct AgentLease<'a> {
 /// ([`read_grant`]) as this very grant: strict JSON with every integer
 /// below 2^53 (a `timeout_s`, `turn_timeout_s`, epoch or deadline past it
 /// is refused here, never sent to a node that refuses it), the checks the
-/// Go node makes, within 8 KiB.
+/// Go node makes, within 32 KiB.
 pub fn agent_grant(
     lease: AgentLease<'_>,
     inputs: AgentInputs,
@@ -597,7 +597,7 @@ mod tests {
             .is_ok()
         );
         assert!(matches!(
-            bad(|i| i.initial_prompt = Some("x".repeat(9000))),
+            bad(|i| i.initial_prompt = Some("x".repeat(33_000))),
             Err(Error::TooLarge {
                 limit: Limit::Grant,
                 ..

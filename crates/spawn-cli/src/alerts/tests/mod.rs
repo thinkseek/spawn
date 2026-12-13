@@ -383,6 +383,21 @@ fn a_task_records_each_state_change_once_with_from_and_to() {
         decided(&monitor, again).is_empty(),
         "a replay records nothing"
     );
+
+    let restarted = feed(
+        &mut monitor,
+        12,
+        3000,
+        json!({"type": "task.restarted", "task": 7, "session_id": "session_x",
+               "agent_id": "agent_x", "redispatch": true, "remote": true, "revisions": 0}),
+    );
+    assert_eq!(fires(&restarted), ["task_state:7:12"]);
+    let Event::Fire { evidence, .. } = &restarted[0] else {
+        panic!("a fire");
+    };
+    assert_eq!(evidence["from"], "delivered");
+    assert_eq!(evidence["to"], "assigned");
+    assert_eq!(evidence["record"], "task.restarted");
 }
 
 #[test]

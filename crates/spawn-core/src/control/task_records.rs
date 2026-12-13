@@ -171,6 +171,24 @@ pub struct TaskReroutedRecord {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Task state transition for a `task.restarted` control record: local restarts
+/// stay `delivered` (`None`), while remote redispatches reset to `assigned` or
+/// `revise` depending on `revisions` (matches `sql/schema.sql::spawn_control_apply`).
+#[must_use]
+pub const fn remote_restart_reset_state(
+    redispatch: bool,
+    revisions: i64,
+) -> Option<crate::mission::TaskState> {
+    if !redispatch {
+        return None;
+    }
+    Some(if revisions > 0 {
+        crate::mission::TaskState::Revise
+    } else {
+        crate::mission::TaskState::Assigned
+    })
+}
+
 /// Payload for `task.restarted`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskRestartedRecord {
@@ -195,9 +213,36 @@ pub struct TaskRestartedRecord {
     /// Optional alert or idempotency key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// True when resetting a terminal remote job for a fresh remote dispatch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redispatch: bool,
+    /// True when the restart originated on a remote-delivered task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
+    /// Previous terminal remote job id when `redispatch` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_remote_job: Option<String>,
+    /// Parent mission id when recorded on remote redispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<i64>,
+    /// Task revision count at restart time (decides `assigned` vs `revise`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisions: Option<i64>,
     /// Forward-compatible extra JSON fields.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl TaskRestartedRecord {
+    /// Task state transition produced by this restart, or `None` when the task
+    /// stays `delivered` (matches `sql/schema.sql::spawn_control_apply`).
+    #[must_use]
+    pub fn reset_state(&self, fallback_revisions: i64) -> Option<crate::mission::TaskState> {
+        remote_restart_reset_state(
+            self.redispatch,
+            self.revisions.unwrap_or(fallback_revisions),
+        )
+    }
 }
 
 /// Payload for `task.cancelled`.

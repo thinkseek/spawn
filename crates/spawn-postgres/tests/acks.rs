@@ -253,3 +253,87 @@ fn a_report_answers_the_delivery_it_reports_on_once() {
     );
     assert_eq!(message(&mut client, second)["state"], "acted");
 }
+
+#[test]
+fn ack_done_is_refused_while_named_operational_alert_is_still_open() {
+    let (store, schema): (PostgresStore, _) = store("acks_open_op_alert");
+    let mut client = admin(&schema);
+    // Fire an operational alert; spawn_alert_record returns its fired_event_id.
+    let fired_id: i64 = client
+        .query_one(
+            "select spawn_alert_record($1)",
+            &[&json!({
+                "type": "alert.fired",
+                "key": "task_stalled:77",
+                "kind": "task_stalled",
+                "subject": "task #77",
+                "evidence": {"task": 77},
+                "text": "task #77 stalled",
+                "notice": false
+            })],
+        )
+        .expect("fire alert")
+        .get(0);
+    let tag = format!("host op-alert-{fired_id}-deadbeef");
+    let msg = command(
+        &mut client,
+        "agent_supervisor",
+        "dispatch-digest-1-op",
+        &json!({"type": "input", "text": "[task_stalled] task #77", "tags": [tag]}),
+    );
+
+    // Claiming `done` while the operational alert is still open is refused.
+    let ans = store
+        .record_ack("agent_supervisor", msg, "done", None)
+        .expect("record ack");
+    assert!(
+        refused(&ans, "still open"),
+        "expected refusal while alert open, got {ans:?}"
+    );
+    assert_eq!(acted_count(&mut client), 0);
+
+    // Clearing the alert unlocks `done`.
+    client
+        .query_one(
+            "select spawn_alert_record($1)",
+            &[&json!({
+                "type": "alert.cleared",
+                "key": "task_stalled:77",
+                "kind": "task_stalled",
+                "subject": "task #77",
+                "evidence": {"task": 77}
+            })],
+        )
+        .expect("clear alert");
+    assert!(matches!(
+        store.record_ack("agent_supervisor", msg, "done", None),
+        Ok(AckRecord::Recorded { .. })
+    ));
+
+    // Declining an open operational alert is always allowed (escalates to owner).
+    let fired_id2: i64 = client
+        .query_one(
+            "select spawn_alert_record($1)",
+            &[&json!({
+                "type": "alert.fired",
+                "key": "task_stalled:78",
+                "kind": "task_stalled",
+                "subject": "task #78",
+                "evidence": {"task": 78},
+                "text": "task #78 stalled",
+                "notice": false
+            })],
+        )
+        .expect("fire alert 2")
+        .get(0);
+    let msg2 = command(
+        &mut client,
+        "agent_supervisor",
+        "dispatch-digest-2-op",
+        &json!({"type": "input", "text": "[task_stalled] task #78", "tags": [format!("host op-alert-{fired_id2}-cafebabe")]}),
+    );
+    assert!(matches!(
+        store.record_ack("agent_supervisor", msg2, "declined", Some("needs owner")),
+        Ok(AckRecord::Recorded { .. })
+    ));
+}

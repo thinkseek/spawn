@@ -6,8 +6,8 @@
 //!   assigned task, or one sent back, becomes an `agent` job. Its base is
 //!   the source's main, or for a revision the head of the task's
 //!   `spawn/<agent>`, published for the gateway; its brief is the session's
-//!   prompt, inline only and at most [`MAX_PROMPT_BYTES`] (a grant is capped
-//!   at 8 KiB); it takes an engine slot (`agent_<engine>`) and, unattended,
+//!   prompt, inline only and at most [`MAX_PROMPT_BYTES`] (grants are capped
+//!   at 32 KiB; inline prompts stay <= 6 KiB for older-node 8 KiB compat); it takes an engine slot (`agent_<engine>`) and, unattended,
 //!   [`UNATTENDED_TMPFS_MB`] of the node's L0. It is queued with the task's
 //!   `task.delivered` in one transaction (`spawn_task_delivered_remote`),
 //!   which a delivery to the task's session on this host excludes, either
@@ -90,8 +90,8 @@ pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_hours(4);
 /// The longest wall clock `--timeout-s` takes.
 const MAX_TIMEOUT: Duration = Duration::from_hours(24);
 
-/// The largest inline prompt (brief and footer): a grant is capped at 8 KiB
-/// and carries the rest of the job beside it.
+/// The largest inline prompt (brief and footer): grants are capped at 32 KiB
+/// (inline prompts stay <= 6 KiB for older-node 8 KiB compatibility) and carry the rest of the job beside it.
 pub(crate) const MAX_PROMPT_BYTES: usize = 6 * 1024;
 
 /// Default cap on a remote task's automatic revision rounds (the initial
@@ -353,7 +353,7 @@ pub(crate) fn prompt_with(brief: &str, footer: Footer) -> Result<String, String>
     if prompt.len() > MAX_PROMPT_BYTES {
         return Err(format!(
             "the task's brief makes a prompt of {} bytes: a remote agent's prompt is inline, at \
-             most {MAX_PROMPT_BYTES} bytes (a grant is capped at 8 KiB); shorten the brief",
+             most {MAX_PROMPT_BYTES} bytes (protocol grant cap is 32 KiB; inline limit keeps older 8 KiB nodes compatible); shorten the brief",
             prompt.len()
         ));
     }
@@ -364,7 +364,7 @@ pub(crate) fn prompt_with(brief: &str, footer: Footer) -> Result<String, String>
 /// as `.spawn/context/brief.md` in the job's single context pack (PR
 /// self-heal root cause 6: Spawn's own rsi/backlog Objective 4 brief composed
 /// to 6396 bytes, over the 6144-byte inline budget, and the grant JSON is
-/// hard-capped at 8 KiB by the node protocol). The pointer is well under the
+/// hard-capped at 32 KiB by the node protocol, and older nodes enforce 8 KiB). The pointer is well under the
 /// cap for any footer/context shape; the pack is unpacked by spawn-node
 /// v0.1.11+ under the workspace's `.spawn/context/`.
 pub(crate) fn external_brief_prompt() -> String {
@@ -909,7 +909,7 @@ fn deliver_remote(
         crate::deliver::remote_context(store, root, &facts.agent_id, task, held.as_ref())?;
     let footer = Footer::of(context.pack.as_ref());
     // The inline prompt is bounded by [`MAX_PROMPT_BYTES`] because the grant
-    // JSON is hard-capped at 8 KiB by the node protocol. A brief that
+    // JSON is hard-capped at 32 KiB by the node protocol (8 KiB on older nodes). A brief that
     // overflows — e.g. Spawn's own rsi/backlog Objective 4 composing to
     // 6396 bytes — is NOT a delivery failure: the full prompt is externalized
     // as `.spawn/context/brief.md` in the job's single context pack and the

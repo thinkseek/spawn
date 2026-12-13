@@ -300,7 +300,7 @@ with jobs as materialized (
          end as coverage,
          case when r.requested_model is null then null
               else exists (select 1 from jsonb_array_elements_text(r.reported_models) as m
-                            where m <> r.requested_model) end as model_mismatch
+                            where spawn_cost_model_mismatch(r.requested_model, m, null)) end as model_mismatch
     from rows r
 )
 select jsonb_build_object(

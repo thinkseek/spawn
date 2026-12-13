@@ -164,3 +164,68 @@ fn replay_tracks_over_budget_yield_and_mission_drop_closure() {
     assert_eq!(episodes[2].state, TaskState::Cancelled);
     assert_eq!(episodes[2].outcome, EpisodeOutcome::Cancelled);
 }
+
+#[test]
+fn replay_task_restarted_matches_sql_fold_for_local_and_remote_redispatch() {
+    let stream = parse_stream(&[
+        (
+            1,
+            100,
+            json!({"type": "mission.added", "id": 1, "text": "m", "sources": ["/tmp/r"]}),
+        ),
+        (
+            2,
+            110,
+            json!({"type": "task.assigned", "id": 31, "mission_id": 1, "kind": "ephemeral", "agent_id": "agent_w_31", "session_id": "session_w_31", "brief": "local"}),
+        ),
+        (
+            3,
+            120,
+            json!({"type": "task.delivered", "id": 31, "command_id": 1}),
+        ),
+        (
+            4,
+            130,
+            json!({"type": "task.restarted", "task": 31, "session_id": "session_w_31", "agent_id": "agent_w_31", "execution_id": "exec-1", "n": 1}),
+        ),
+        (
+            5,
+            140,
+            json!({"type": "task.assigned", "id": 32, "mission_id": 1, "kind": "ephemeral", "agent_id": "agent_w_32", "session_id": "session_w_32", "brief": "remote-first"}),
+        ),
+        (
+            6,
+            150,
+            json!({"type": "task.delivered", "id": 32, "command_id": 2}),
+        ),
+        (
+            7,
+            160,
+            json!({"type": "task.restarted", "task": 32, "session_id": "session_w_32", "agent_id": "agent_w_32", "redispatch": true, "remote": true, "old_remote_job": "agent-dead-1", "mission_id": 1, "revisions": 0, "n": 1}),
+        ),
+        (
+            8,
+            170,
+            json!({"type": "task.assigned", "id": 33, "mission_id": 1, "kind": "ephemeral", "agent_id": "agent_w_33", "session_id": "session_w_33", "brief": "remote-revise"}),
+        ),
+        (
+            9,
+            180,
+            json!({"type": "task.delivered", "id": 33, "command_id": 3}),
+        ),
+        (
+            10,
+            190,
+            json!({"type": "task.restarted", "task": 33, "session_id": "session_w_33", "agent_id": "agent_w_33", "redispatch": true, "remote": true, "old_remote_job": "agent-dead-2", "mission_id": 1, "revisions": 2, "n": 1}),
+        ),
+    ]);
+
+    let episodes = replay_task_episodes(&stream);
+    assert_eq!(episodes.len(), 3);
+    assert_eq!(episodes[0].state, TaskState::Delivered);
+    assert_eq!(episodes[0].restarts, 1);
+    assert_eq!(episodes[1].state, TaskState::Assigned);
+    assert_eq!(episodes[1].restarts, 1);
+    assert_eq!(episodes[2].state, TaskState::Revise);
+    assert_eq!(episodes[2].restarts, 1);
+}

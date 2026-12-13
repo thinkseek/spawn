@@ -30,12 +30,42 @@ do $$ begin
     end if;
 end $$;
 
--- True when requested, reported, or attested models conflict (#733); never infers a vendor.
+-- True when requested, reported, or attested models conflict (#733): trim and
+-- lowercase, strip effort tiers and 6-8 digit date suffixes, resolve explicit
+-- closed request aliases (`gemini-pro-orchestrator-neon` -> `gemini-4-neon`).
+-- Single source of truth for mismatch detection; never infers a vendor.
 create or replace function spawn_cost_model_mismatch(p_req text, p_rep text, p_att text)
 returns boolean language sql immutable as $$
-    select coalesce((nullif(btrim(p_req), '') is not null and nullif(btrim(p_rep), '') is not null and btrim(p_req) <> btrim(p_rep))
-        or (nullif(btrim(p_req), '') is not null and nullif(btrim(p_att), '') is not null and btrim(p_req) <> btrim(p_att))
-        or (nullif(btrim(p_rep), '') is not null and nullif(btrim(p_att), '') is not null and btrim(p_rep) <> btrim(p_att)), false)
+    with norm as (
+        select
+            case s.c
+                when 'gemini-pro-orchestrator-neon' then 'gemini-4-neon'
+                when 'gemini-pro-orchestrator' then 'gemini-4-carbon'
+                when 'gemini-pro-orchestrator-argon' then 'gemini-4-argon'
+                else s.c
+            end as canonical
+        from unnest(array[p_req, p_rep, p_att]) as u(raw)
+        cross join lateral (
+            select nullif(
+                regexp_replace(
+                    regexp_replace(
+                        regexp_replace(
+                            lower(btrim(
+                                regexp_replace(coalesce(u.raw, ''), '^\s+|\s+$', '', 'g'),
+                                E' \t\r\n\x0b\x0c' || chr(160) || chr(12288)
+                            )),
+                            '-(low|medium|high|xhigh|max)$', ''
+                        ),
+                        '-[0-9]{6,8}$', ''
+                    ),
+                    '-(low|medium|high|xhigh|max)$', ''
+                ),
+                ''
+            ) as c
+        ) s
+        where s.c is not null
+    )
+    select count(distinct canonical) > 1 from norm
 $$;
 
 create or replace function spawn_cost_task_conflict(p_task bigint)
@@ -395,11 +425,12 @@ end $$;
 create or replace function spawn_task_models(p_task bigint)
 returns jsonb language sql stable security definer as $$
     select jsonb_build_object(
-        'served_model', m.model,
+        'served_model', coalesce(m.attested_model, m.model),
         'reported_model', m.model,
         'requested_model', coalesce(m.requested_model, s.kind -> 'detail' -> 'launch' ->> 'model'),
         'attested_model', m.attested_model,
         'attestation_kind', m.attestation_kind,
+        'usage_source', m.usage_source,
         'model_mismatch', spawn_cost_model_mismatch(
             coalesce(m.requested_model, s.kind -> 'detail' -> 'launch' ->> 'model'),
             m.model,
@@ -409,7 +440,7 @@ returns jsonb language sql stable security definer as $$
         'launch_model', s.kind -> 'detail' -> 'launch' ->> 'model')
       from (select 1) one
       left join lateral (
-        select c.model, c.requested_model, c.attested_model, c.attestation_kind
+        select c.model, c.requested_model, c.attested_model, c.attestation_kind, c.usage_source
           from spawn_cost_messages c
          where c.task_id = p_task
          order by c.at_ms desc, c.event_id desc limit 1) m on true

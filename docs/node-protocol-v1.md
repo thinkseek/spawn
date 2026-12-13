@@ -161,7 +161,7 @@ spawn-node-grant-v1
 <hex SHA-256 of the grant bytes>
 ```
 
-On the wire a grant is `{"grant":"<b64u bytes>","sig":"<b64u>"}`, at most 8 KiB of grant.
+On the wire a grant is `{"grant":"<b64u bytes>","sig":"<b64u>"}`, at most 32 KiB of grant.
 The node verifies the signature, then parses those same bytes. It refuses a grant for another node, an expired one, or one whose `env` names a variable the node sets itself (`PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`, `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`).
 The gateway drops a lease whose grant cannot be built, and logs it. The node never holds that lease, so its next beat gives it back.
 

@@ -88,6 +88,11 @@ fn task_state_after(record: &Value, accept_gate: bool, revisions: i64) -> Option
         }
         "task.landed" => "landed",
         "task.aborted" | "task.over_budget" | "task.cancelled" => "cancelled",
+        "task.restarted" => spawn_core::control::remote_restart_reset_state(
+            record["redispatch"].as_bool() == Some(true),
+            record["revisions"].as_i64().unwrap_or(revisions),
+        )?
+        .as_str(),
         _ => return None,
     };
     Some(state.to_string())
@@ -106,6 +111,15 @@ fn bumps_revision(record: &Value) -> bool {
     }
 }
 
+/// Task id of a `task.*` control record (`task.restarted` uses `task`).
+fn task_record_id(kind: &str, record: &Value) -> Option<i64> {
+    record["id"].as_i64().or_else(|| {
+        (kind == "task.restarted")
+            .then(|| record["task"].as_i64())
+            .flatten()
+    })
+}
+
 impl Monitor {
     /// A task record: its state notice, its mission's counters when it was
     /// gated, 033's notice, and the delivery bound's clearing.
@@ -117,7 +131,7 @@ impl Monitor {
         out: &mut Vec<Event>,
     ) {
         let kind = record["type"].as_str().unwrap_or_default();
-        let Some(id) = record["id"].as_i64() else {
+        let Some(id) = task_record_id(kind, record) else {
             return;
         };
         self.parked_record(event_id, id, record, out);

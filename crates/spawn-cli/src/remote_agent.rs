@@ -145,7 +145,7 @@ pub(crate) fn enqueue_remote_agent_job(
 
     // Validate the exact grant contract before writing anything to
     // PostgreSQL: strict JSON, the inputs/env allowlists, JSON-integer
-    // safety, the 8 KiB wire cap and the AR-5C runtime-2 tier charge. The
+    // safety, the 32 KiB wire cap and the AR-5C runtime-2 tier charge. The
     // probe must carry the job's real cost: the engine-only `agent_grant`
     // constructor is the pre-runtime-2 shape and its read-back validation
     // rejects an unattended oneshot workspace grant. This mirrors the

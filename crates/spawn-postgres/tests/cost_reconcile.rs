@@ -838,3 +838,68 @@ fn timeout_possible_charge_flags_duplicate_charge_chain_without_auto_reversal() 
         );
     }
 }
+
+#[test]
+fn agy_alias_and_effort_suffix_parity_between_sql_and_core() {
+    let (store, schema) = store("cost_reconcile_agy_alias");
+    let mut client = admin(&schema);
+    let cases = [
+        (
+            Some("gemini-pro-orchestrator-neon"),
+            Some("gemini-4-neon-high"),
+            None,
+            false,
+        ),
+        (
+            Some("gemini-pro-orchestrator-neon"),
+            Some("gemini-4-neon-xhigh"),
+            Some("gemini-4-neon"),
+            false,
+        ),
+        (
+            Some("claude-opus-5-5"),
+            Some("claude-opus-5-5-20261128-high"),
+            None,
+            false,
+        ),
+        (
+            Some("gemini-pro-orchestrator-neon"),
+            Some("gemini-4-hydrogen-high"),
+            None,
+            true,
+        ),
+        (
+            Some("claude-opus-5-5"),
+            Some("claude-sonnet-4-5"),
+            None,
+            true,
+        ),
+        (
+            Some("gemini-pro-orchestrator-neon"),
+            Some("gemini-4-neon-high"),
+            Some("claude-opus-5-5"),
+            true,
+        ),
+        (
+            Some("\t\n \u{00a0}\u{3000}"),
+            Some("gemini-4-neon"),
+            None,
+            false,
+        ),
+        (Some("-high"), Some("gemini-4-neon"), None, false),
+        (Some("-20261128"), Some("gemini-4-neon"), None, false),
+        (Some("-high-20261128"), Some("gemini-4-neon"), None, false),
+        (Some("-20261128-high"), Some("gemini-4-neon"), None, false),
+    ];
+    for (req, rep, att, want) in cases {
+        let sql: bool = client
+            .query_one(
+                "select spawn_cost_model_mismatch($1, $2, $3)",
+                &[&req, &rep, &att],
+            )
+            .expect("sql mismatch")
+            .get(0);
+        assert_eq!(sql, want, "SQL mismatch for ({req:?}, {rep:?}, {att:?})");
+    }
+    drop(store);
+}

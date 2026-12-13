@@ -8430,6 +8430,19 @@ begin
                 raise exception 'idempotency key % was already used for another restart or reassign: send this one with a new key',
                     quote_literal(p_key) using errcode = '23505';
             end if;
+            if coalesce((v_first.r ->> 'redispatch')::boolean, false) then
+                return jsonb_build_object(
+                    'task', (v_first.r ->> 'task')::bigint,
+                    'mission_id', (v_first.r ->> 'mission_id')::bigint,
+                    'session_id', v_first.r ->> 'session_id',
+                    'agent_id', v_first.r ->> 'agent_id',
+                    'remote', coalesce((v_first.r ->> 'remote')::boolean, true),
+                    'redispatch', true,
+                    'old_remote_job', v_first.r ->> 'old_remote_job',
+                    'revisions', coalesce((v_first.r ->> 'revisions')::integer, 0),
+                    'reset_state', case when coalesce((v_first.r ->> 'revisions')::integer, 0) > 0
+                                        then 'revise' else 'assigned' end);
+            end if;
             return jsonb_build_object(
                 'task', (v_first.r ->> 'task')::bigint,
                 'session_id', v_first.r ->> 'session_id',
@@ -14232,7 +14245,7 @@ language sql immutable as $$
 -- `context_digest` (a `sha256:` digest) exactly when the artifacts carry
 -- one `context_pack`, of that digest and of 1 byte to 64 MiB
 -- (`Grant::validate`, Track 2B); the grant
--- within 8 KiB (bounded from above by the spec's text); one slot of its
+-- within 32 KiB (bounded from above by the spec's text); one slot of its
 -- engine's pool; every charge (a tier's too) a positive integer below
 -- 2^53; never both tiers; unattended exactly when `oneshot`, then an engine that needs no
 -- operator (`claude`, `codex`, `agy`) and one tier charged; attended, never L0 (the jail's tmpfs).
@@ -14406,7 +14419,7 @@ begin
         return 'context_pack';
     end if;
     if octet_length(v_inputs::text) + octet_length(v_env::text) + octet_length(v_cost::text)
-       + octet_length(v_requires::text) + octet_length(v_artifacts::text) + 512 > 8192 then
+       + octet_length(v_requires::text) + octet_length(v_artifacts::text) + 512 > 32768 then
         return 'size';
     end if;
     if (v_cost -> ('agent_' || v_engine)) is distinct from '1'::jsonb then

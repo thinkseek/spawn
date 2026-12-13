@@ -50,7 +50,7 @@ pub enum Limit {
     Enroll,
     /// A GET carries no body.
     GetBody,
-    /// A grant's JSON bytes: under 8 KB.
+    /// A grant's JSON bytes: under 32 KiB.
     Grant,
     /// A result's metadata line: 256 KiB.
     ResultMeta,
@@ -75,7 +75,7 @@ impl Limit {
             Self::AgentEvents | Self::ResultMeta => 256 * 1024,
             Self::Enroll => 64 * 1024 + 1024,
             Self::GetBody => 0,
-            Self::Grant => 8 * 1024,
+            Self::Grant => 32 * 1024,
             Self::ResultLog => 32 * 1024 * 1024,
             Self::ResultBundle => 64 * 1024 * 1024,
         }

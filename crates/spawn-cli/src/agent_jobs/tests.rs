@@ -1213,7 +1213,8 @@ fn rc6_a_6396_byte_backlog_prompt_is_externalized_and_the_grant_stays_small() {
         prompt.len()
     );
 
-    // The grant a node validates is within the 8 KiB protocol cap.
+    // The grant a node validates stays within the 32 KiB protocol cap (and even
+    // under the 8 KiB legacy cap for older spawn-node v0.1.11 nodes).
     let grant = queued_grant(&row);
     grant
         .validate()
@@ -1221,7 +1222,7 @@ fn rc6_a_6396_byte_backlog_prompt_is_externalized_and_the_grant_stays_small() {
     let grant_bytes = serde_json::to_vec(&grant).expect("grant json");
     assert!(
         grant_bytes.len() <= 8 * 1024,
-        "the serialized grant is {} bytes, over the 8 KiB Limit::Grant",
+        "the serialized grant is {} bytes, over the 8 KiB legacy compat cap (protocol Limit::Grant is 32 KiB)",
         grant_bytes.len()
     );
 

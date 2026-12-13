@@ -1257,7 +1257,7 @@ fn refused_result(job_id: &str, error: results::Refused) -> Answer {
 /// A grant's exact bytes from a lease `spawn_node_gw_beat` returned: the
 /// job's kind, epoch, attempt and cost, and the grant fields of its spec
 /// (without the baseline bundle when the ledger says `needs_baseline:
-/// false`); validated, within 8 KiB.
+/// false`); validated, within 32 KiB.
 pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<u8>, String> {
     build_grant_with_offload(grant, node_id, expires_ms, 0, None)
 }
