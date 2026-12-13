@@ -43,7 +43,14 @@ case $* in
     if [ -n "${FAIL_FRICTION:-}" ]; then echo "gh: not authenticated" >&2; exit 1; fi ;;
   # What `spawn submit` prints: the command it queued. The patrol reads it
   # to know which `message.taken` is its wake's (#741).
-  submit*) echo "command=$((1000 + $(grep -c '^submit' "$LOG")))" ;;
+  submit*)
+    if [ -n "${FAIL_TAKEOVER:-}" ] && [[ "$*" == *"ops-patrol-takeover-"* ]]; then
+      echo "${FAIL_TAKEOVER_MSG:-takeover submit failed}" >&2; exit 1
+    fi
+    if [ -n "${FAIL_SUBMIT:-}" ] && [[ "$*" != *"ops-patrol-takeover-"* ]]; then
+      echo "${FAIL_SUBMIT_MSG:-submit failed}" >&2; exit 1
+    fi
+    echo "command=$((1000 + $(grep -c '^submit' "$LOG")))" ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
 SH
@@ -364,6 +371,149 @@ patrol_run "$state" "$root/proc-normal" "$root/no-alerts.json"
 check "a reported task with no gate yet raises no alert and wakes nobody" test "$(resident_submits)" = 0
 check "a lone WAITING resident is not read as a failure" grep -q 'resident: live, waiting' "$snapshot"
 check_not "a lone WAITING resident triggers no takeover" grep -q 'takeover' "$snapshot"
+
+# #741 controlled-clock tests: revise task whose last execution dead-lettered,
+# unconsumed past deadline -> auditable takeover -> recovery past cooldown ->
+# consumption confirmed in one patrol cycle with zero duplicate dispatch.
+state=$root/state-741-revise-dl
+snapshot_of "$state"
+cat >"$root/revise-dl.json" <<'JSON'
+[
+  {"state":"open","kind":"task_revise_stalled","subject":"task #31","key":"task_revise_stalled:31:1700000000000","text":"task #31 has been in `revise` for 2000 s: `spawn task restart --id 31` gives it a fresh execution"},
+  {"state":"open","kind":"remote_agent_dead_letter","subject":"task #31","key":"remote_agent_dead:exec_31","text":"task #31's last execution entered dead_letter"}
+]
+JSON
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700000000
+check "revise+dead_letter enqueues one wake under controlled clock" test "$(resident_submits)" = 1
+check "revise+dead_letter never runs task restart" bash -c '! grep -q "task restart" "$1"' _ "$root/log"
+check "revise+dead_letter unconsumed wake leaves last_wake at 0" \
+  python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s["last_wake"]==0 and s["wake"]["command"]==1001 and s["wake"]["submitted_at"]==1700000000, s' "$state/ops-patrol.state.json"
+
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700000300
+check "before deadline: no duplicate wake and no premature takeover" \
+  bash -c '[ "$1" = 0 ] && [ "$2" = 0 ]' _ "$(resident_submits)" "$(takeovers)"
+
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700000900
+check "at deadline: one takeover sent to supervisor" test "$(takeovers)" = 1
+check "at deadline: no duplicate resident wake" test "$(resident_submits)" = 0
+
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700001200
+check "after takeover: no second takeover and no duplicate wake" \
+  bash -c '[ "$1" = 0 ] && [ "$2" = 0 ]' _ "$(resident_submits)" "$(takeovers)"
+check "after takeover: auditable takeover record stays in snapshot" \
+  grep -q 'takeover wake:1001: recorded at 2023-11-14T22:28:20Z -> session_supervisor' "$snapshot"
+
+echo '{"events":[{"event_name":"message.taken","detail":{"command_id":1001},"recorded_at_ms":1700001450000}]}' >"$root/tail-741-taken.json"
+TAIL="$root/tail-741-taken.json" patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700001500
+check "recovery past cooldown confirms consumption in one cycle without duplicate dispatch" \
+  bash -c '[ "$1" = 0 ] && [ "$2" = 0 ]' _ "$(resident_submits)" "$(takeovers)"
+check "recovery snapshot confirms message.taken" grep -q 'wake command #1001 .*taken by session_resident_ops' "$snapshot"
+check "cooldown starts from consumption time, not old submit time" \
+  python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert "wake" not in s and s["last_wake"]==1700001450 and s["escalation"]["resolved_at"]==1700001500, s' "$state/ops-patrol.state.json"
+
+cat >"$root/revise-dl-stale-mnt.json" <<'JSON'
+[
+  {"state":"open","kind":"task_revise_stalled","subject":"task #31","key":"task_revise_stalled:31:1700000000000","text":"still open"},
+  {"state":"open","kind":"remote_agent_dead_letter","subject":"task #31","key":"remote_agent_dead:exec_31","text":"still open"},
+  {"state":"open","kind":"message_not_taken","subject":"session_resident_ops","key":"message_not_taken:1001","text":"stale alert for already taken wake"}
+]
+JSON
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl-stale-mnt.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700001560
+check "stale message_not_taken for confirmed wake causes neither takeover nor duplicate wake" \
+  bash -c '[ "$1" = 0 ] && [ "$2" = 0 ]' _ "$(resident_submits)" "$(takeovers)"
+
+# #741 controlled-clock bounded retries + retry-after compliance (takeover & wake submit).
+state=$root/state-741-retry-after
+snapshot_of "$state"
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700000000
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700000900 \
+  FAIL_TAKEOVER=1 FAIL_TAKEOVER_MSG="429 quota exhausted; Retry-After: 300"
+check "takeover attempt 1/3 records retry-after and concrete blocker" \
+  python3 -c 'import json,sys; e=json.load(open(sys.argv[1]))["escalation"]; assert e["attempts"]==1 and e["retry_after_at"]==1700001200 and "Retry-After: 300" in e["blocker"], e' "$state/ops-patrol.state.json"
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700001100 \
+  FAIL_TAKEOVER=1 FAIL_TAKEOVER_MSG="429 quota exhausted; Retry-After: 300"
+check "before retry-after: takeover does not retry or burn an attempt" \
+  bash -c '[ "$1" = 0 ] && python3 -c "import json,sys; assert json.load(open(sys.argv[2]))[\"escalation\"][\"attempts\"]==1" _ "$2"' _ "$(takeovers)" "$state/ops-patrol.state.json"
+check "before retry-after: snapshot states waiting retry-after" grep -q 'waiting retry-after until 2023-11-14T22:33:20Z' "$snapshot"
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700001200 \
+  FAIL_TAKEOVER=1 FAIL_TAKEOVER_MSG="429 quota exhausted; Retry-After: 600"
+check "at retry-after: takeover attempt 2/3 runs and updates retry-after" \
+  bash -c '[ "$1" = 1 ] && python3 -c "import json,sys; e=json.load(open(sys.argv[2]))[\"escalation\"]; assert e[\"attempts\"]==2 and e[\"retry_after_at\"]==1700001800, e" _ "$2"' _ "$(takeovers)" "$state/ops-patrol.state.json"
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700001500 \
+  FAIL_TAKEOVER=1 FAIL_TAKEOVER_MSG="429 quota exhausted; Retry-After: 600"
+check "inside second retry-after window: no takeover retry" test "$(takeovers)" = 0
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700001800 \
+  FAIL_TAKEOVER=1 FAIL_TAKEOVER_MSG="429 quota exhausted; Retry-After: 600"
+check "at second retry-after: final attempt 3/3 runs" test "$(takeovers)" = 1
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700003000 \
+  FAIL_TAKEOVER=1 FAIL_TAKEOVER_MSG="429 quota exhausted; Retry-After: 600"
+check "past max takeover attempts: no 4th attempt and blocker stays in snapshot" \
+  bash -c '[ "$1" = 0 ] && grep -q "exhausted 3/3 attempts; blocker:" "$2"' _ "$(takeovers)" "$snapshot"
+
+state=$root/state-741-wake-retry-after
+snapshot_of "$state"
+rc=0; patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  OPS_PATROL_NOW_EPOCH=1700000000 FAIL_SUBMIT=1 FAIL_SUBMIT_MSG="429 rate limited; Retry-After: 180" 2>/dev/null || rc=$?
+check "wake submit failure with Retry-After exits non-zero and leaves last_wake untouched" \
+  bash -c '[ "$1" != 0 ] && python3 -c "import json,sys; s=json.load(open(sys.argv[2])); assert s[\"last_wake\"]==0 and \"wake\" not in s and s[\"wake_retry\"][\"retry_after_at\"]==1700000180, s" _ "$2"' _ "$rc" "$state/ops-patrol.state.json"
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" OPS_PATROL_NOW_EPOCH=1700000100
+check "wake submit honors Retry-After before window elapses" \
+  bash -c '[ "$1" = 0 ] && grep -q "wake retry deferred until" "$2"' _ "$(resident_submits)" "$snapshot"
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" OPS_PATROL_NOW_EPOCH=1700000180
+check "wake submit retries once Retry-After elapses" test "$(resident_submits)" = 1
+
+# #741 input 2: reported task with no gate yet (task_gate_wait_stalled open) —
+# tracks wake, takes over if unconsumed, never runs task restart, never treats
+# standalone WAITING as failure.
+state=$root/state-741-reported-nogate-open
+snapshot_of "$state"
+echo '[{"state":"open","kind":"task_gate_wait_stalled","subject":"task #42","key":"task_gate_wait_stalled:42:1700000000000","text":"task #42 has been in `reported` for 7900 s: check integrator and live gate state first; only if no gate is actively running, `spawn task restart --id 42` gives it a fresh execution"}]' >"$root/reported-nogate.json"
+patrol_run "$state" "$root/proc-normal" "$root/reported-nogate.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700000000
+check "reported task without gate wakes resident and never runs task restart" \
+  bash -c '[ "$1" = 1 ] && ! grep -q "task restart" "$2"' _ "$(resident_submits)" "$root/log"
+patrol_run "$state" "$root/proc-normal" "$root/reported-nogate.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700000900
+check "reported task without gate escalates once past consume deadline, still no task restart" \
+  bash -c '[ "$1" = 1 ] && ! grep -q "task restart" "$2"' _ "$(takeovers)" "$root/log"
+
+# #741 control cases: (1) non-zero submit exit preserves next-cycle retry;
+# (2) normal consumption before deadline maintains dedup with no takeover.
+state=$root/state-741-ctrl-nonzero
+snapshot_of "$state"
+rc=0; patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  OPS_PATROL_NOW_EPOCH=1700000000 FAIL_SUBMIT=1 FAIL_SUBMIT_MSG="gateway unavailable" 2>/dev/null || rc=$?
+check "control: non-zero submit exits non-zero and does not advance last_wake" \
+  bash -c '[ "$1" != 0 ] && python3 -c "import json,sys; s=json.load(open(sys.argv[2])); assert s[\"last_wake\"]==0 and \"wake\" not in s and \"wake_retry\" not in s, s" _ "$2"' _ "$rc" "$state/ops-patrol.state.json"
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" OPS_PATROL_NOW_EPOCH=1700000060
+check "control: next patrol cycle retries immediately after plain non-zero submit" test "$(resident_submits)" = 1
+
+state=$root/state-741-ctrl-normal
+snapshot_of "$state"
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700000000
+echo '{"events":[{"event_name":"message.taken","detail":{"command_id":1001},"recorded_at_ms":1700000120000}]}' >"$root/tail-741-ctrl.json"
+TAIL="$root/tail-741-ctrl.json" patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700000300
+check "control: normal consumption confirms with zero takeover and zero duplicate wake" \
+  bash -c '[ "$1" = 0 ] && [ "$2" = 0 ]' _ "$(resident_submits)" "$(takeovers)"
+patrol_run "$state" "$root/proc-normal" "$root/revise-dl.json" \
+  FLEET="$root/with-supervisor.json" OPS_PATROL_NOW_EPOCH=1700000600
+check "control: normal consumption maintains dedup inside cooldown" \
+  bash -c '[ "$1" = 0 ] && [ "$2" = 0 ]' _ "$(resident_submits)" "$(takeovers)"
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

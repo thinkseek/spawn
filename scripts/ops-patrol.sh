@@ -5,7 +5,7 @@ if [ $# -eq 1 ] && [ "$1" = "--snapshot-only" ]; then MODE="snapshot"
 elif [ $# -gt 0 ]; then echo "usage: ops-patrol.sh [--snapshot-only]" >&2; exit 2
 fi
 python3 - "$MODE" <<'PY'
-import datetime, json, os, subprocess, sys, tempfile, time
+import datetime, json, os, re, subprocess, sys, tempfile, time
 
 env, mode = os.environ.get, sys.argv[1]
 spawn_bin = env("SPAWN_BIN") or os.path.expanduser("~/.local/share/spawn-rsi/bin/spawn")
@@ -90,9 +90,10 @@ def atomic_write(path, text, mode=0o644):
         if tmp and os.path.exists(tmp): os.unlink(tmp)
 
 os.makedirs(state_dir, exist_ok=True)
-now_utc = datetime.datetime.now(datetime.timezone.utc)
+now_override = env("OPS_PATROL_NOW_EPOCH") or env("SPAWN_OPS_NOW_EPOCH")
+now_s = int(now_override) if now_override else int(time.time())
+now_utc = datetime.datetime.fromtimestamp(now_s, datetime.timezone.utc)
 now_sh = now_utc.astimezone(datetime.timezone(datetime.timedelta(hours=8)))
-now_s = int(time.time())
 units = ("spawn-loop", "spawn-integrate", "spawn-node", "spawn-model-relay", "spawn-jev-relay", "spawn-hc")
 rc, u_out, u_err = run(["systemctl", "--user", "is-active", *units], timeout=10)
 units_text = u_out or u_err or f"rc={rc}"
@@ -168,6 +169,7 @@ keys = sorted(set(open_keys))
 fp = json.dumps(keys)
 take_deadline = int(env("WAKE_TAKE_DEADLINE_SECS") or "900")
 max_takeovers = int(env("MAX_TAKEOVER_ATTEMPTS") or "3")
+takeover_retry_after = int(env("TAKEOVER_RETRY_AFTER_SECS") or env("SPAWN_OPS_TAKEOVER_RETRY_AFTER_SECS") or "300")
 sup_agent = env("SUPERVISOR_AGENT") or "agent_supervisor"
 sup_session = env("SUPERVISOR_SESSION") or "session_supervisor"
 state = {}
@@ -180,24 +182,38 @@ last_wake = int(state.get("last_wake") or state.get("last_wake_epoch") or 0)
 last_fp = str(state.get("last_fp") or state.get("last_fingerprint") or "")
 wake = state.get("wake") if isinstance(state.get("wake"), dict) else None
 if wake is not None and int(wake.get("command") or 0) <= 0: wake = None
+last_taken_cmd = int(state.get("last_taken_command") or 0)
+if last_taken_cmd > 0:
+    self_not_taken_keys = [k for k in self_not_taken_keys if k != f"message_not_taken:{last_taken_cmd}"]
+    self_not_taken = bool(self_not_taken_keys)
+
+RETRY_AFTER_RE = re.compile(r"retry[-_\s]?after(?:_s)?\s*[:=\s]\s*(\d+)\s*s?\b", re.IGNORECASE)
+
+def parse_retry_after(text):
+    m = RETRY_AFTER_RE.search(text or "")
+    return int(m.group(1)) if m else None
 
 def iso(ts):
     return datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 def tail_taken(command):
-    """Whether the resident's transcript recorded `message.taken` for
-    `command`; None when that could not be read (never read as taken)."""
+    """Return (True, taken_at_s) when the resident's transcript recorded
+    `message.taken` for `command`, (False, None) when read and absent, or
+    (None, None) when unreadable (never read as taken)."""
     rc, out, _ = run([spawn_bin, "tail", "--session", ops_session, "--events", "200"], timeout=20)
-    if rc != 0 or not out: return None
+    if rc != 0 or not out: return None, None
     try: events = json.loads(out).get("events") or []
-    except (ValueError, TypeError, AttributeError): return None
+    except (ValueError, TypeError, AttributeError): return None, None
     for event in events if isinstance(events, list) else []:
         if not isinstance(event, dict) or event.get("event_name") != "message.taken": continue
         detail = event.get("detail") if isinstance(event.get("detail"), dict) else {}
         try: named = int(detail.get("command_id") or 0)
         except (TypeError, ValueError): named = 0
-        if named == command: return True
-    return False
+        if named == command:
+            raw_ms = event.get("recorded_at_ms")
+            taken_at = int(raw_ms) // 1000 if isinstance(raw_ms, (int, float)) and raw_ms > 0 else now_s
+            return True, taken_at
+    return False, None
 
 def submit(agent, session, text, key):
     return run([spawn_bin, "submit", "--agent", agent, "--session", session,
@@ -228,28 +244,64 @@ def row_signals(row):
     last_ms = activity.get("last_event_at_ms", row.get("last_event_at_ms"))
     return stuck, ambiguity, last_ms if isinstance(last_ms, (int, float)) else None
 
+def format_escalation(esc):
+    key = esc.get("key") or "unknown"
+    attempts = int(esc.get("attempts") or 0)
+    if esc.get("at"):
+        cmd = f" (command #{esc['command']})" if esc.get("command") else ""
+        return f"takeover {key}: recorded at {iso(esc['at'])} -> {esc.get('target') or sup_session}{cmd} (attempt {attempts}/{max_takeovers})"
+    blocker = esc.get("blocker") or "unknown"
+    if attempts >= max_takeovers:
+        return f"takeover {key}: exhausted {attempts}/{max_takeovers} attempts; blocker: {blocker}"
+    retry_at = int(esc.get("retry_after_at") or 0)
+    if retry_at > now_s:
+        return f"takeover {key}: waiting retry-after until {iso(retry_at)} (attempt {attempts}/{max_takeovers}; blocker: {blocker})"
+    return None
+
 def escalate(key, why):
-    """One takeover per key, at most MAX_TAKEOVER_ATTEMPTS attempts: to the
-    supervisor when one is live, else named in the state for the snapshot."""
+    """One takeover per key, bounded to MAX_TAKEOVER_ATTEMPTS and honoring
+    retry-after: sent to a live supervisor, else the blocker is persisted
+    in state and reported in the snapshot."""
     esc = state.get("escalation") if isinstance(state.get("escalation"), dict) else {}
     if esc.get("key") != key: esc = {"key": key, "attempts": 0}
-    if esc.get("at") or int(esc.get("attempts") or 0) >= max_takeovers:
+    if esc.get("at") or int(esc.get("attempts") or 0) >= max_takeovers or int(esc.get("retry_after_at") or 0) > now_s:
         state["escalation"] = esc
-        return None
+        return format_escalation(esc)
     esc["attempts"] = int(esc.get("attempts") or 0) + 1
+    esc["last_attempt_at"] = now_s
     state["escalation"] = esc
     if not sup_row:
-        return f"takeover {key}: no live supervisor session {sup_session} (attempt {esc['attempts']}/{max_takeovers})"
-    text = (f"[ops-patrol] takeover: {why} The snapshot is {snap_path}.")
-    rc, out, err = submit(sup_agent, sup_session, text, f"ops-patrol-takeover-{now_s}")
+        blocker = f"no live supervisor session {sup_session}"
+        esc["blocker"] = blocker
+        if esc["attempts"] < max_takeovers and takeover_retry_after > 0:
+            esc["retry_after_at"] = now_s + takeover_retry_after
+        else:
+            esc.pop("retry_after_at", None)
+        return f"takeover {key}: {blocker} (attempt {esc['attempts']}/{max_takeovers})"
+    target_session = str(sup_row.get("session_id") or sup_session)
+    target_agent = str(sup_row.get("agent_id") or sup_agent)
+    text = f"[ops-patrol] takeover: {why} The snapshot is {snap_path}."
+    rc, out, err = submit(target_agent, target_session, text, f"ops-patrol-takeover-{now_s}-{esc['attempts']}")
     if rc != 0:
-        return f"takeover {key}: submit failed (rc={rc}): {(err or out)[:200]}"
-    esc["at"] = now_s; esc["target"] = sup_session; esc["reason"] = why
+        blocker = f"submit failed (rc={rc}): {(err or out)[:200]}"
+        esc["blocker"] = blocker
+        wait_s = parse_retry_after(err or out)
+        if wait_s is None: wait_s = takeover_retry_after
+        if esc["attempts"] < max_takeovers and wait_s > 0:
+            esc["retry_after_at"] = now_s + wait_s
+        else:
+            esc.pop("retry_after_at", None)
+        return f"takeover {key}: {blocker} (attempt {esc['attempts']}/{max_takeovers})"
+    esc["at"] = now_s; esc["target"] = target_session; esc["reason"] = why
+    cmd = command_id(out)
+    if cmd > 0: esc["command"] = cmd
+    esc.pop("blocker", None); esc.pop("retry_after_at", None)
     state["escalation"] = esc
-    return f"takeover {key}: sent to {sup_session} after {esc['attempts']} attempt(s)"
+    return f"takeover {key}: sent to {target_session} after {esc['attempts']} attempt(s)"
 
 ops_row = next((r for r in rows if isinstance(r, dict) and r.get("session_id") == ops_session), None)
-sup_row = next((r for r in rows if isinstance(r, dict) and r.get("agent_id") == sup_agent and r.get("live")), None)
+sup_row = (next((r for r in rows if isinstance(r, dict) and r.get("session_id") == sup_session and r.get("live")), None)
+           or next((r for r in rows if isinstance(r, dict) and r.get("agent_id") == sup_agent and r.get("live")), None))
 supervisor = next((r for r in rows if isinstance(r, dict) and r.get("session_id") == sup_session), None)
 resident_live = bool(ops_row and ops_row.get("live"))
 resident_state = ops_row.get("state") if resident_live else None
@@ -313,17 +365,23 @@ if mode == "patrol" and resident_state == "WORKING":
         interrupted = True
 resident_busy = resident_state == "WORKING" and not interrupted
 
-wake_lines = []
+wake_lines, confirmed_this_pass = [], False
 if wake:
     command = int(wake.get("command") or 0)
     submitted = int(wake.get("submitted_at") or 0)
-    taken_now = tail_taken(command) if command > 0 else None
+    taken_now, taken_at = tail_taken(command) if command > 0 else (None, None)
     if taken_now:
         if mode == "patrol":
-            # Consumption confirmed: from here the alert's cooldown counts.
-            last_wake, last_fp = submitted, str(wake.get("fp") or "")
+            # Consumption confirmed: cooldown counts from consumption, not submit.
+            last_wake = max(submitted, min(now_s, int(taken_at or now_s)))
+            last_fp = str(wake.get("fp") or "")
+            state["last_taken_command"] = command
             state.pop("wake", None)
+            state.pop("wake_retry", None)
+            if isinstance(state.get("escalation"), dict) and state["escalation"].get("key") == f"wake:{command}":
+                state["escalation"]["resolved_at"] = now_s
             wake = None
+            confirmed_this_pass = True
         wake_lines.append(f"wake command #{command} submitted {iso(submitted)} "
                           f"({duration(max(0, now_s - submitted))} ago): taken by {ops_session}")
     else:
@@ -339,6 +397,9 @@ if wake:
                             + (f"; open message_not_taken: {', '.join(self_not_taken_keys)}" if self_not_taken_keys else "")
                             + (f"; resident {ops_session} is not live" if not resident_live else ""))
             if line: wake_lines.append("  " + line)
+        elif mode == "snapshot" and isinstance(state.get("escalation"), dict) and state["escalation"].get("key") == f"wake:{command}":
+            line = format_escalation(state["escalation"])
+            if line: wake_lines.append("  " + line)
 elif mode == "patrol" and self_not_taken:
     # No wake of this patrol's is tracked, yet an earlier message to the
     # resident is still untaken: the one record that says nobody consumed it.
@@ -347,14 +408,22 @@ elif mode == "patrol" and self_not_taken:
                     f"({', '.join(self_not_taken_keys)})")
     if line: wake_lines.append(line)
 
+wake_retry = state.get("wake_retry") if isinstance(state.get("wake_retry"), dict) else None
+if wake_retry and wake_retry.get("fp") != fp:
+    state.pop("wake_retry", None)
+    wake_retry = None
+
 wake_reason = None
 if mode == "patrol" and wake is None and not self_not_taken:
     if not resident_live:
         wake_lines.append(f"not woken: no live resident session {ops_session}")
     elif resident_busy:
         wake_lines.append(f"not woken: {ops_session} is working")
-    elif keys and (fp != last_fp or now_s - last_wake >= cooldown): wake_reason = "anomaly"
-    elif now_s - last_wake >= periodic: wake_reason = "periodic"
+    elif wake_retry and int(wake_retry.get("retry_after_at") or 0) > now_s:
+        wake_lines.append(f"wake retry deferred until {iso(wake_retry['retry_after_at'])} "
+                          f"(retry-after; blocker: {wake_retry.get('blocker') or 'submit failed'})")
+    elif keys and (fp != last_fp or (not confirmed_this_pass and now_s - last_wake >= cooldown)): wake_reason = "anomaly"
+    elif not confirmed_this_pass and now_s - last_wake >= periodic: wake_reason = "periodic"
     if wake_reason:
         preview = ", ".join(keys[:3]) + (f" (+{len(keys) - 3} more)" if len(keys) > 3 else "") if keys else "none"
         wake_text = f"[ops-patrol] trigger={wake_reason} open_alerts={len(keys)} ({preview})."
@@ -367,9 +436,19 @@ if mode == "patrol" and wake is None and not self_not_taken:
         rc, out, sub_err = submit(ops_agent, ops_session, wake_text, f"ops-patrol-{now_s}")
         if rc != 0:
             print(f"ops-patrol: submit failed (rc={rc}): {sub_err}", file=sys.stderr)
-            wake_lines.append(f"wake NOT sent: submit failed (rc={rc}): {(sub_err or out)[:200]}")
+            detail = (sub_err or out)[:200]
+            wait_s = parse_retry_after(sub_err or out)
+            if wait_s is not None and wait_s > 0:
+                attempts = int((wake_retry or {}).get("attempts") or 0) + 1
+                state["wake_retry"] = {"fp": fp, "attempts": attempts, "retry_after_at": now_s + wait_s,
+                                       "blocker": f"submit failed (rc={rc}): {detail}"}
+                wake_lines.append(f"wake NOT sent: submit failed (rc={rc}): {detail}; retry-after until {iso(now_s + wait_s)}")
+            else:
+                state.pop("wake_retry", None)
+                wake_lines.append(f"wake NOT sent: submit failed (rc={rc}): {detail}")
             failed = True
         else:
+            state.pop("wake_retry", None)
             command = command_id(out)
             if command <= 0:
                 print("ops-patrol: submit printed no command id; the wake cannot be tracked", file=sys.stderr)
