@@ -542,13 +542,23 @@ fn set_record_times(client: &mut Client, task: i64, base: i64, seconds: &[i64]) 
         .collect();
     assert_eq!(seqs.len(), seconds.len());
     for (seq, after) in seqs.iter().zip(seconds) {
+        let at = base + after * 1000;
         client
             .execute(
                 "update spawn_events set recorded_at_ms = $1
                   where session_id = 'session_control' and session_seq = $2",
-                &[&(base + after * 1000), seq],
+                &[&at, seq],
             )
             .expect("set the record's time");
+        // `mission_task_stage_facts` is the derived projection the stage reads
+        // use; keep its timestamp in lockstep with the test's log rewrite.
+        client
+            .execute(
+                "update mission_task_stage_facts set recorded_at_ms = $1
+                  where session_seq = $2",
+                &[&at, seq],
+            )
+            .expect("set the folded record's time");
     }
 }
 
@@ -2881,6 +2891,14 @@ fn a_task_cancelled_before_the_records_gets_its_record_once_on_migration() {
             &[],
         )
         .expect("the log as an earlier writer left it");
+    // The stage fold is a projection of that log; drop the cancelled facts the
+    // deleted records had produced so the stage read matches the log again.
+    client
+        .execute(
+            "delete from mission_task_stage_facts where event_type = 'task.cancelled'",
+            &[],
+        )
+        .expect("the fold follows the deleted log records");
     assert_eq!(last_stage(&store, reported), "reported");
 
     store.migrate().expect("migrate");

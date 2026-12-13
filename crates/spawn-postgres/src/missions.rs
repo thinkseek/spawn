@@ -1659,17 +1659,14 @@ pub(crate) const DRAIN_EXPIRIES: &str = concat!(supervisor_told_cte!(), drain_ex
 /// read `spawn_events`.
 pub(crate) const LAST_GATES: &str = r"
 select coalesce(jsonb_object_agg(z.task, z.gate), '{}'::jsonb)
-  from (select distinct on (r ->> 'id') r ->> 'id' as task,
-               jsonb_build_object('verdict', r ->> 'verdict', 'reason', r ->> 'reason',
-                                  'metric', r ->> 'metric', 'candidate', r ->> 'candidate',
-                                  'at_ms', e.recorded_at_ms)
-               || (r - array(select k from jsonb_object_keys(r) k
-                              where k not in ('class', 'inputs', 'env', 'head_inputs'))) as gate
-          from spawn_events e
-         cross join lateral (select e.kind -> 'detail' -> 'record' as r) g
-         where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-           and r ->> 'type' = 'task.gated'
-         order by r ->> 'id', e.session_seq desc) z";
+  from (select distinct on (f.task_id) f.task_id::text as task,
+               jsonb_build_object('verdict', f.verdict, 'reason', f.reason,
+                                  'metric', f.metric, 'candidate', f.candidate,
+                                  'at_ms', f.recorded_at_ms)
+               || f.binding as gate
+          from mission_task_stage_facts f
+         where f.event_type = 'task.gated'
+         order by f.task_id, f.session_seq desc) z";
 
 /// Open objective missions with their backlog directory, `[{mission,
 /// backlog}]`: what the dispatcher checks the backlog's named order of.
@@ -1810,15 +1807,11 @@ from (
                      ) end,
                      'gates', coalesce((
                         select jsonb_agg(jsonb_build_object(
-                                 'verdict', r ->> 'verdict', 'reason', r ->> 'reason',
-                                 'metric', r ->> 'metric', 'candidate', r ->> 'candidate',
-                                 'at_ms', e.recorded_at_ms) order by e.session_seq)
-                          from spawn_events e
-                         cross join lateral (select e.kind -> 'detail' -> 'record' as r) g
-                         where e.session_id = 'session_control'
-                           and e.event_name = 'control.recorded'
-                           and r ->> 'type' = 'task.gated'
-                           and r ->> 'id' = k.id::text), '[]'::jsonb))
+                                 'verdict', f.verdict, 'reason', f.reason,
+                                 'metric', f.metric, 'candidate', f.candidate,
+                                 'at_ms', f.recorded_at_ms) order by f.session_seq)
+                          from mission_task_stage_facts f
+                         where f.task_id = k.id and f.event_type = 'task.gated'), '[]'::jsonb))
                      order by k.id desc)
                    from mission_tasks k where k.mission_id = m.id), '[]'::jsonb) as tasks
     from mission_missions m

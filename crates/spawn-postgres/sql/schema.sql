@@ -4382,6 +4382,35 @@ $$;
 -- record never validates: the log is the truth, and replaying it must give
 -- the same tables. `p_at` is the record's time and `p_event` its event's id
 -- (a hold is named by its `source.held` event).
+-- Fold task.* stage/gate metadata (never the multi-MB log/verified_tests TOAST) so the stage/gate reads scan one tiny row per integer-id task event; capture runs before the stale-revision return.
+create table if not exists mission_task_stage_facts (
+    task_id bigint not null, session_seq bigint not null, event_type text not null,
+    recorded_at_ms bigint not null, verdict text, reason text, metric text, candidate text, binding jsonb not null default '{}'::jsonb, primary key (task_id, session_seq));
+create index if not exists mission_task_stage_facts_gated on mission_task_stage_facts (task_id, session_seq desc) where event_type = 'task.gated';
+-- Shared gate-evidence projection: present keys only (explicit JSON null survives), absent keys omitted.
+create or replace function spawn_task_stage_binding(p_type text, p_record jsonb)
+returns jsonb language sql immutable as $$
+select case p_type
+  when 'task.gated' then coalesce((select jsonb_object_agg(k, p_record -> k) filter (where p_record ? k) from unnest(array['class','inputs','env','head_inputs']) k), '{}'::jsonb)
+  when 'task.stolen' then jsonb_build_object('from', p_record ->> 'from_session', 'to', p_record ->> 'to_session', 'by', p_record ->> 'by')
+  else '{}'::jsonb end $$;
+revoke execute on function spawn_task_stage_binding(text, jsonb) from public;
+-- Shared verdict projection: gated uses verdict; reviewed maps accepted bool; other types NULL.
+create or replace function spawn_task_stage_verdict(p_type text, p_record jsonb)
+returns text language sql immutable as $$
+select case p_type when 'task.gated' then p_record ->> 'verdict'
+  when 'task.reviewed' then case when (p_record ->> 'accepted')::boolean then 'accepted' else 'rejected' end end $$;
+revoke execute on function spawn_task_stage_verdict(text, jsonb) from public;
+-- Idempotent backfill from session_control; pure decimal ids, spawn_record_id skips overflow.
+insert into mission_task_stage_facts (task_id, session_seq, event_type, recorded_at_ms, verdict, reason, metric, candidate, binding)
+select spawn_record_id(r ->> 'id'), e.session_seq, r ->> 'type', e.recorded_at_ms,
+       spawn_task_stage_verdict(r ->> 'type', r),
+       r ->> 'reason', r ->> 'metric', r ->> 'candidate', spawn_task_stage_binding(r ->> 'type', r)
+  from spawn_events e cross join lateral (select e.kind -> 'detail' -> 'record' as r) rec
+ where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+   and r ->> 'type' like 'task.%' and r ->> 'id' ~ '^[0-9]+$'
+   and spawn_record_id(r ->> 'id') is not null
+ on conflict (task_id, session_seq) do nothing;
 drop function if exists spawn_control_apply(jsonb, bigint);
 create or replace function spawn_control_apply(p_record jsonb, p_at bigint, p_event bigint)
 returns void language plpgsql as $$
@@ -4396,6 +4425,14 @@ declare
     v_old_gate text;
 begin
     perform spawn_lock_migrate_shared();
+    -- Fold before dispatch/early-return so stale-revision gates are captured as logged; session_seq is the appended event's (missing event => no row).
+    insert into mission_task_stage_facts (task_id, session_seq, event_type, recorded_at_ms, verdict, reason, metric, candidate, binding)
+    select v_id, e.session_seq, v_type, p_at,
+           spawn_task_stage_verdict(v_type, p_record),
+           p_record ->> 'reason', p_record ->> 'metric', p_record ->> 'candidate', spawn_task_stage_binding(v_type, p_record)
+      from spawn_events e
+     where e.id = p_event and v_type like 'task.%' and p_record ->> 'id' ~ '^[0-9]+$' and v_id is not null
+    on conflict (task_id, session_seq) do nothing;
     case v_type
     when 'mission.added' then
         insert into mission_missions (id, text, origin, sources, created_at_ms, updated_at_ms)
@@ -5562,6 +5599,7 @@ begin
     perform spawn_lock_migrate_shared();
     perform pg_advisory_xact_lock(1399957402, 0);
     perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
+    delete from mission_task_stage_facts;
     delete from mission_source_holds;
     delete from mission_retired_objectives;
     delete from mission_source_reds;
@@ -16867,36 +16905,14 @@ $$;
 
 create or replace function spawn_task_stages(p_task bigint)
 returns jsonb language sql stable security definer as $$
-    -- A verdict's `class`, `inputs` and `env` (objective 035) as recorded,
-    -- their nulls kept (a controller that was unknown, a run that printed
-    -- no toolchain); a record from before them shows none.
+    -- Compact fold, not detoasted full task.* JSONB; strip nulls on the base BEFORE `|| binding` so an explicit null in a binding key survives.
     select coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
-               'stage', substr(s.type, 6), 'verdict', s.verdict, 'at_ms', s.at_ms,
-               'took_ms', s.at_ms - s.previous_ms))
-               || s.binding order by s.seq), '[]'::jsonb)
-      from (select e.session_seq as seq, r.record ->> 'type' as type,
-                   case when r.record ->> 'type' = 'task.gated' then
-                     r.record - array(select k from jsonb_object_keys(r.record) k
-                                       where k not in ('class', 'inputs', 'env', 'head_inputs'))
-                   -- A move (objective 239): from and to whose session, by whom.
-                   when r.record ->> 'type' = 'task.stolen' then
-                     jsonb_build_object('from', r.record ->> 'from_session',
-                                        'to', r.record ->> 'to_session',
-                                        'by', r.record ->> 'by')
-                   else '{}'::jsonb end as binding,
-                   case r.record ->> 'type'
-                     when 'task.gated' then r.record ->> 'verdict'
-                     when 'task.reviewed' then
-                       case when (r.record ->> 'accepted')::boolean then 'accepted'
-                            else 'rejected' end
-                   end as verdict,
-                   e.recorded_at_ms as at_ms,
-                   lag(e.recorded_at_ms) over (order by e.session_seq) as previous_ms
-              from spawn_events e
-             cross join lateral (select e.kind -> 'detail' -> 'record' as record) r
-             where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-               and (e.kind -> 'detail' -> 'record' ->> 'id') = p_task::text
-               and r.record ->> 'type' like 'task.%') s
+               'stage', substr(s.event_type, 6), 'verdict', s.verdict, 'at_ms', s.recorded_at_ms,
+               'took_ms', s.recorded_at_ms - s.previous_ms))
+               || s.binding order by s.session_seq), '[]'::jsonb)
+      from (select event_type, verdict, binding, recorded_at_ms, session_seq,
+                   lag(recorded_at_ms) over (order by session_seq) as previous_ms
+              from mission_task_stage_facts where task_id = p_task) s
 $$;
 
 -- A database from before the control stream has rows and no records. Each
