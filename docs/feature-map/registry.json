@@ -4476,6 +4476,7 @@
         "crates/spawn-cli/src/serve/feature_map/tests/graph.rs",
         "crates/spawn-cli/src/serve/feature_map/tests/mapping.rs",
         "crates/spawn-cli/src/serve/feature_map/tests/mod.rs",
+        "crates/spawn-cli/src/serve/feature_map/tests/perf_p3_dedup.rs",
         "crates/spawn-cli/src/serve/feature_map/tests/records.rs",
         "crates/spawn-cli/src/serve/feature_map/tests/registry.rs",
         "crates/spawn-cli/src/serve/feature_map/tests/translate.rs",

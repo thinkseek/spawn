@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
+use spawn_postgres::SourceMovedEdge;
 
 use crate::serve::{BAD_REQUEST, err, feature_missions, now_ms, open_store, parameter};
 
@@ -100,7 +101,18 @@ pub(crate) fn read_map(
         .map_err(|error| error.to_string())?;
     let sources: BTreeSet<&str> = missions.iter().filter_map(first_source).collect();
     let sources: Vec<&str> = sources.into_iter().collect();
-    let siblings = store.source_missions(&sources).map_err(err)?;
+    // The page missions are already loaded as full rows (the same
+    // `mission_rows!` shape the old `source_missions` returned), so only the
+    // siblings outside the page are re-fetched: closed/dropped missions and
+    // open peers truncated out by `?mission=`/`?limit=`. They come back as a
+    // lean landed-only projection. Excluding every loaded id is what keeps
+    // both the full page and the filtered/truncated page exact.
+    let exclude_ids: Vec<i64> = missions.iter().filter_map(|m| m["id"].as_i64()).collect();
+    let extra_siblings = store.source_missions(&sources, &exclude_ids).map_err(err)?;
+    let siblings: Vec<&Value> = missions
+        .iter()
+        .chain(extra_siblings.as_array().into_iter().flatten())
+        .collect();
     let moves = store.source_moved_transitions(&sources).map_err(err)?;
     let fallback_registry = crate::config::feature_registry_override();
     let canonical_spawn_repo = crate::config::canonical_spawn_mission_repo();
@@ -123,22 +135,7 @@ pub(crate) fn read_map(
         .iter()
         .filter_map(|m| {
             let id = m["id"].as_i64()?;
-            let stream = first_source(m).map(|source| {
-                let shared = siblings.as_array().into_iter().flatten();
-                let shared: Vec<&Value> = shared
-                    .filter(|sibling| first_source(sibling) == Some(source))
-                    .collect();
-                let tasks = shared
-                    .iter()
-                    .flat_map(|s| s["tasks"].as_array().into_iter().flatten());
-                let landed = tasks.filter(|task| task["state"] == "landed").collect();
-                let peers = shared.iter().filter_map(|s| s["id"].as_i64()).collect();
-                (
-                    landed,
-                    moves.get(source).map_or(&[][..], Vec::as_slice),
-                    peers,
-                )
-            });
+            let stream = shared_stream(m, &siblings, &moves);
             Some((
                 id,
                 verify_mission_tasks_crypto(
@@ -169,6 +166,40 @@ pub(crate) fn read_map(
 /// `mission`'s first source, the one its landings move.
 fn first_source(mission: &Value) -> Option<&str> {
     mission["sources"][0].as_str().filter(|s| !s.is_empty())
+}
+
+/// The shared-source proof stream for one displayed mission: every sibling
+/// row on its first source (the page's full rows plus the lean rows of
+/// siblings outside the page), all of their landed tasks, the source's
+/// recorded `source.moved` edges and the peer mission ids. This reproduces
+/// exactly the view the former full `source_missions` fetch assembled, so
+/// the lean extra projection cannot change verification.
+pub(super) fn shared_stream<'a, 'm>(
+    mission: &Value,
+    siblings: &[&'a Value],
+    moves: &'m BTreeMap<String, Vec<SourceMovedEdge>>,
+) -> Option<(Vec<&'a Value>, &'m [SourceMovedEdge], Vec<i64>)> {
+    let source = first_source(mission)?;
+    let mut shared: Vec<&'a Value> = siblings
+        .iter()
+        .copied()
+        .filter(|sibling| first_source(sibling) == Some(source))
+        .collect();
+    // The former `SOURCE_MISSIONS` aggregate ordered rows by mission id;
+    // the page+extra concatenation is not globally sorted, so restore that
+    // order (peer ids feed the baseline/attestation reads).
+    shared.sort_by_key(|sibling| sibling["id"].as_i64().unwrap_or(i64::MAX));
+    let landed: Vec<&'a Value> = shared
+        .iter()
+        .flat_map(|sibling| sibling["tasks"].as_array().into_iter().flatten())
+        .filter(|task| task["state"] == "landed")
+        .collect();
+    let peers: Vec<i64> = shared
+        .iter()
+        .filter_map(|sibling| sibling["id"].as_i64())
+        .collect();
+    let move_slice: &[SourceMovedEdge] = moves.get(source).map_or(&[][..], Vec::as_slice);
+    Some((landed, move_slice, peers))
 }
 
 /// `anchor` only for a Spawn mission: Spawn's deploys never anchor another project.

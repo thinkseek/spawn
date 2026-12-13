@@ -339,7 +339,11 @@ fn source_missions_span_every_state_and_moves_come_oldest_first() {
         .mission_add("other", &json!([other, shared]), "human")
         .expect("other");
     store.mission_close(done, "done", "shipped").expect("close");
-    let rows = store.source_missions(&[shared]).expect("source missions");
+    // An empty exclude list returns every matching mission in every state,
+    // as a lean id/sources/tasks projection.
+    let rows = store
+        .source_missions(&[shared], &[])
+        .expect("source missions");
     let ids: Vec<i64> = rows
         .as_array()
         .expect("rows")
@@ -347,8 +351,53 @@ fn source_missions_span_every_state_and_moves_come_oldest_first() {
         .filter_map(|m| m["id"].as_i64())
         .collect();
     assert_eq!(ids, [open, done], "{rows}");
-    assert_eq!(rows[1]["state"], "done");
-    assert!(rows[0]["tasks"].is_array(), "{rows}");
+    let done_row = store
+        .mission_by_id(done)
+        .expect("done lookup")
+        .expect("done row");
+    assert_eq!(done_row["state"], "done");
+    // The lean projection carries only id, sources and tasks (no state/gates/
+    // retired/resident/solved_on_base).
+    for row in rows.as_array().expect("rows") {
+        let object = row.as_object().expect("object");
+        assert_eq!(
+            object.keys().collect::<Vec<_>>(),
+            vec!["id", "sources", "tasks"],
+            "{row}"
+        );
+        assert!(row["tasks"].is_array(), "{row}");
+        assert!(row.get("state").is_none(), "lean rows omit state: {row}");
+        assert!(row.get("gates").is_none(), "lean rows omit gates: {row}");
+        assert!(
+            row.get("retired").is_none(),
+            "lean rows omit retired: {row}"
+        );
+        assert!(
+            row.get("solved_on_base").is_none(),
+            "lean rows omit solved_on_base: {row}"
+        );
+        assert!(
+            row.get("resident").is_none(),
+            "lean rows omit resident: {row}"
+        );
+    }
+    // Excluding the loaded page ids leaves exactly the extra siblings (the
+    // closed `done`), which is what read_map fetches.
+    let extra = store
+        .source_missions(&[shared], &[open])
+        .expect("extra source missions");
+    let extra_ids: Vec<i64> = extra
+        .as_array()
+        .expect("extra rows")
+        .iter()
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    assert_eq!(extra_ids, [done], "{extra}");
+    // Excluding every matching id returns an empty aggregate.
+    let none = store
+        .source_missions(&[shared], &[open, done])
+        .expect("no extra");
+    assert_eq!(none, json!([]));
 
     let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
     store.source_moved(shared, &a, &b).expect("a to b");
