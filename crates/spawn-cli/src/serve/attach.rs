@@ -52,7 +52,7 @@
 //! session truncates its outbound queue to the current frame boundary, sends
 //! WebSocket close `1012` there, and queues herdr `CLOSE`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read as _, Write as _};
 use std::net::IpAddr;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -71,13 +71,14 @@ use sha1::{Digest as _, Sha1};
 use tiny_http::{Header, Method, Request, Response};
 
 use spawn_core::agent_events::{
-    EventFidelity, FusedEventsReport, SessionDiscoveryStatus, SummaryInput, slice_events_after_key,
-    summarize_agent_observability,
+    DiscoveryConfidence, EventFidelity, EventOrigin, FusedAgentEvent, FusedEventKind,
+    FusedEventsReport, SessionDiscoveryMethod, SessionDiscoveryStatus, SummaryInput,
+    fuse_all_agent_events, slice_events_after_key, summarize_agent_observability,
 };
 use spawn_core::tui::{
     DiscoveredTerminal, InterruptOutcome, InterruptReport, KeyChord, RawPlainSnapshot,
-    RawStyledSnapshot, TerminalLiveState, TerminalOrigin, TuiAction, TuiActionOutcome, TuiSnapshot,
-    WaitOutcome, WaitReason,
+    RawStyledSnapshot, SPAWN_JOB_ID_LABEL, TerminalLiveState, TerminalOrigin, TuiAction,
+    TuiActionOutcome, TuiSnapshot, WaitOutcome, WaitReason,
 };
 use spawn_host::herdr_global::{
     DiscoveryScope, GlobalErrorKind, GlobalHerdrError, HerdrAttachFrame, HerdrAttachStream,
@@ -1482,44 +1483,7 @@ impl GatewayBridgeClient {
         limit: usize,
         after_key: Option<&str>,
     ) -> Result<(TerminalOrigin, FusedEventsReport), (u16, String)> {
-        let raw = self.fetch_raw_snapshot(node, local, scope)?;
-        let origin = raw.origin.clone();
-        let is_live = matches!(raw.state, TerminalLiveState::Live { .. });
-        let has_osc = raw.osc_status.is_some();
-        let snap = Self::raw_snapshot_to_tui(node, raw);
-        let full_events = herdr_events_from_snapshot(&snap, is_live);
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_millis()).ok());
-        let summary = summarize_agent_observability(&SummaryInput {
-            events: &full_events,
-            is_live,
-            agent_status: snap.agent_status(),
-            active_rule: snap.rule(),
-            has_osc_signal: has_osc,
-            process_tree: None,
-            discovery_status: SessionDiscoveryStatus::RemoteTerminalUnscanned,
-            now_ms,
-        });
-        let (events, latest_key, truncated, cursor_reset) =
-            slice_events_after_key(full_events, after_key, limit.clamp(1, 1000));
-        Ok((
-            origin,
-            FusedEventsReport {
-                address: snap.address().to_string(),
-                engine: snap.agent().map(str::to_string),
-                session: None,
-                fidelity: EventFidelity::ScreenOnly,
-                summary,
-                process_tree: None,
-                latest_key,
-                cursor_reset,
-                count: events.len(),
-                truncated,
-                events,
-            },
-        ))
+        self.events_with_observed(node, local, scope, limit, after_key, &[])
     }
 
     /// Captures screen-derived events for a remote node terminal.
@@ -1533,6 +1497,156 @@ impl GatewayBridgeClient {
     ) -> Result<FusedEventsReport, (u16, String)> {
         self.events_with_origin(node, local, scope, limit, after_key)
             .map(|(_, report)| report)
+    }
+
+    /// Captures remote terminal events fused with persisted `agent.observed` rows.
+    pub(crate) fn events_with_observed(
+        &self,
+        node: &str,
+        local: &str,
+        scope: DiscoveryScope,
+        limit: usize,
+        after_key: Option<&str>,
+        persisted: &[spawn_postgres::ObservedEventRow],
+    ) -> Result<(TerminalOrigin, FusedEventsReport), (u16, String)> {
+        let raw = self.fetch_raw_snapshot(node, local, scope)?;
+        let origin = raw.origin.clone();
+        let is_live = matches!(raw.state, TerminalLiveState::Live { .. });
+        let has_osc = raw.osc_status.is_some();
+        let snap = Self::raw_snapshot_to_tui(node, raw);
+        let mut herdr_events = herdr_events_from_snapshot(&snap, is_live);
+        let mut session_events = Vec::new();
+        let mut control_events = Vec::new();
+        let mut obs_engine: Option<String> = None;
+        let mut persisted_count = 0usize;
+        for row in persisted {
+            if let Some((eng, ev)) = observed_row_to_fused(row) {
+                if obs_engine.is_none() {
+                    obs_engine = eng;
+                }
+                persisted_count += 1;
+                if ev.origins.contains(&EventOrigin::NativeSession)
+                    || ev.fidelity == EventFidelity::SessionEnriched
+                {
+                    session_events.push(ev);
+                } else if ev.origins.contains(&EventOrigin::SpawnControl) {
+                    control_events.push(ev);
+                } else {
+                    herdr_events.push(ev);
+                }
+            }
+        }
+        let full_events = fuse_all_agent_events(herdr_events, session_events, control_events);
+        let fidelity = if full_events
+            .iter()
+            .any(|e| e.fidelity == EventFidelity::SessionEnriched)
+        {
+            EventFidelity::SessionEnriched
+        } else if full_events
+            .iter()
+            .any(|e| e.fidelity == EventFidelity::ControlOnly)
+        {
+            EventFidelity::ControlOnly
+        } else {
+            EventFidelity::ScreenOnly
+        };
+        let discovery_status = if persisted_count > 0 {
+            SessionDiscoveryStatus::Attached {
+                method: SessionDiscoveryMethod::DriverHint,
+                confidence: DiscoveryConfidence::MatchedMetadata,
+            }
+        } else {
+            SessionDiscoveryStatus::RemoteTerminalUnscanned
+        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok());
+        let summary = summarize_agent_observability(&SummaryInput {
+            events: &full_events,
+            is_live,
+            agent_status: snap.agent_status(),
+            active_rule: snap.rule(),
+            has_osc_signal: has_osc,
+            process_tree: None,
+            discovery_status,
+            now_ms,
+        });
+        let (events, latest_key, truncated, cursor_reset) =
+            slice_events_after_key(full_events, after_key, limit.clamp(1, 1000));
+        Ok((
+            origin,
+            FusedEventsReport {
+                address: snap.address().to_string(),
+                engine: snap.agent().map(str::to_string).or(obs_engine),
+                session: None,
+                fidelity,
+                summary,
+                process_tree: None,
+                latest_key,
+                cursor_reset,
+                count: events.len(),
+                truncated,
+                events,
+            },
+        ))
+    }
+
+    /// Finds the remote Spawn-managed terminal for a session/execution and
+    /// captures its excerpted plain-text screen lines when available.
+    pub(crate) fn capture_remote_pane(
+        &self,
+        session_id: &str,
+        exec_id: &str,
+        terminal_name_want: &str,
+        agent_id: Option<&str>,
+        engine: Option<&str>,
+    ) -> (Option<String>, Vec<String>) {
+        let Ok(terminals) = self.list_terminals(false, DiscoveryScope::SpawnManagedOnly) else {
+            return (None, Vec::new());
+        };
+        let Some(found) = match_remote_pane_terminal(
+            &terminals,
+            session_id,
+            exec_id,
+            terminal_name_want,
+            agent_id,
+        ) else {
+            return (None, Vec::new());
+        };
+        let addr = found.address.clone();
+        let Some((node, local)) = Self::split_remote_address(&addr) else {
+            return (Some(addr), Vec::new());
+        };
+        let Ok(snap) = self.snapshot(node, local, DiscoveryScope::SpawnManagedOnly) else {
+            return (Some(addr), Vec::new());
+        };
+        let mut lines: Vec<String> = spawn_core::driver::excerpt_for(engine, &snap.plain_text())
+            .lines()
+            .map(str::to_string)
+            .collect();
+        while lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
+        }
+        (Some(addr), lines)
+    }
+
+    /// Resolves `spawn_job_id` label (or `agent-*` local name) for `address`.
+    pub(crate) fn remote_job_execution_id(
+        &self,
+        address: &str,
+        local: &str,
+        scope: DiscoveryScope,
+    ) -> Option<String> {
+        self.list_terminals(true, scope)
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|t| t.address == address)
+                    .and_then(|t| t.labels.get(SPAWN_JOB_ID_LABEL).cloned())
+            })
+            .or_else(|| local.starts_with("agent-").then(|| local.to_string()))
+            .map(|j| format!("exec_{j}"))
     }
 
     fn verify_remote_guard(
@@ -1787,6 +1901,250 @@ impl GatewayBridgeClient {
             interactive: mode.is_interactive(),
         })
     }
+}
+
+fn observed_event_kind(
+    event_kind: &str,
+    summary_opt: Option<&str>,
+    meta: Option<&serde_json::Map<String, Value>>,
+) -> FusedEventKind {
+    let summary = summary_opt.unwrap_or("");
+    let mstr = |k: &str| meta.and_then(|m| m.get(k)?.as_str()).map(str::to_string);
+    let mu64 = |k: &str| meta.and_then(|m| m.get(k)?.as_u64());
+    let mbool = |k: &str, d: bool| meta.and_then(|m| m.get(k)?.as_bool()).unwrap_or(d);
+    let tool_body = |name: &str| {
+        summary
+            .strip_prefix(name)
+            .and_then(|r| {
+                if name.is_empty() {
+                    None
+                } else {
+                    r.strip_prefix(": ")
+                }
+            })
+            .unwrap_or(summary)
+            .to_string()
+    };
+    match event_kind {
+        "session_meta" => FusedEventKind::SessionMeta {
+            engine: mstr("engine"),
+            cli_version: mstr("cli_version"),
+            cwd: mstr("cwd"),
+            model: mstr("model"),
+        },
+        "turn_started" => FusedEventKind::TurnStarted {
+            turn_id: mstr("turn_id"),
+        },
+        "turn_completed" => FusedEventKind::TurnCompleted {
+            turn_id: mstr("turn_id"),
+            duration_ms: mu64("duration_ms"),
+            error: summary_opt.map(str::to_string),
+        },
+        "user_input" => FusedEventKind::UserInput {
+            summary: summary.to_string(),
+        },
+        "thinking" => FusedEventKind::Thinking {
+            summary: summary.to_string(),
+            duration_ms: mu64("duration_ms"),
+        },
+        "assistant_message" => FusedEventKind::AssistantMessage {
+            summary: summary.to_string(),
+        },
+        "tool_started" => {
+            let tool_name = mstr("tool_name").unwrap_or_default();
+            FusedEventKind::ToolStarted {
+                tool_call_id: mstr("tool_call_id"),
+                summary: tool_body(&tool_name),
+                tool_name,
+            }
+        }
+        "tool_completed" => {
+            let tool_name = mstr("tool_name").unwrap_or_default();
+            FusedEventKind::ToolCompleted {
+                tool_call_id: mstr("tool_call_id"),
+                ok: mbool("ok", true),
+                duration_ms: mu64("duration_ms"),
+                summary: tool_body(&tool_name),
+                tool_name,
+            }
+        }
+        "usage_recorded" | "model_usage" => FusedEventKind::UsageRecorded {
+            model: mstr("model").or_else(|| summary_opt.map(str::to_string)),
+            input_tokens: mu64("input_tokens").unwrap_or(0),
+            output_tokens: mu64("output_tokens").unwrap_or(0),
+            cache_read_tokens: mu64("cache_read_tokens").unwrap_or(0),
+            cache_write_tokens: mu64("cache_write_tokens").unwrap_or(0),
+            cumulative: mbool("cumulative", false),
+        },
+        "prompt_blocked" => FusedEventKind::PromptBlocked {
+            rule: mstr("rule").unwrap_or_else(|| summary.to_string()),
+            choices_count: usize::try_from(mu64("choices_count").unwrap_or(0)).unwrap_or(0),
+        },
+        "process_state" => FusedEventKind::ProcessState {
+            status: mstr("status").unwrap_or_else(|| summary.to_string()),
+            rule: mstr("rule"),
+        },
+        "error_observed" => FusedEventKind::ErrorObserved {
+            message: summary.to_string(),
+        },
+        _ => summary_opt.map_or_else(
+            || FusedEventKind::ProcessState {
+                status: event_kind.to_string(),
+                rule: None,
+            },
+            |s| FusedEventKind::AssistantMessage {
+                summary: s.to_string(),
+            },
+        ),
+    }
+}
+
+fn observed_row_to_fused(
+    row: &spawn_postgres::ObservedEventRow,
+) -> Option<(Option<String>, FusedAgentEvent)> {
+    let detail = row.kind.get("detail")?.as_object()?;
+    let event_kind = detail.get("event_kind").and_then(Value::as_str)?;
+    let summary_opt = detail
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind = observed_event_kind(
+        event_kind,
+        summary_opt,
+        detail.get("metadata").and_then(Value::as_object),
+    );
+    let fidelity = match detail.get("fidelity").and_then(Value::as_str) {
+        Some("session_enriched") => EventFidelity::SessionEnriched,
+        Some("control_only") => EventFidelity::ControlOnly,
+        _ => EventFidelity::ScreenOnly,
+    };
+    let mut origins: BTreeSet<EventOrigin> = detail
+        .get("origins")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| match v.as_str()? {
+            "herdr_pty" => Some(EventOrigin::HerdrPty),
+            "native_session" => Some(EventOrigin::NativeSession),
+            "spawn_control" => Some(EventOrigin::SpawnControl),
+            _ => None,
+        })
+        .collect();
+    if origins.is_empty() {
+        origins.insert(match fidelity {
+            EventFidelity::SessionEnriched => EventOrigin::NativeSession,
+            EventFidelity::ControlOnly => EventOrigin::SpawnControl,
+            EventFidelity::ScreenOnly => EventOrigin::HerdrPty,
+        });
+    }
+    let canonical_key = row.source_event_id.as_deref().map_or_else(
+        || format!("obs:{}", row.id),
+        |s| s.strip_prefix("ar4c:obs:").unwrap_or(s).to_string(),
+    );
+    Some((
+        detail
+            .get("engine")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        FusedAgentEvent {
+            canonical_key,
+            timestamp_ms: detail
+                .get("observed_at_ms")
+                .and_then(Value::as_i64)
+                .or(Some(row.recorded_at_ms)),
+            fidelity,
+            origins,
+            kind,
+            session_id: detail
+                .get("native_session_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            terminal_address: detail
+                .get("terminal_address")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        },
+    ))
+}
+
+/// Match a Spawn-managed remote terminal for `/api/sessions/<id>/pane` by
+/// owner session, execution/job id, terminal name, or agent workspace prefix.
+pub(crate) fn match_remote_pane_terminal<'a>(
+    terminals: &'a [DiscoveredTerminal],
+    session_id: &str,
+    exec_id: &str,
+    terminal_name_want: &str,
+    agent_id: Option<&str>,
+) -> Option<&'a DiscoveredTerminal> {
+    let bare_job = exec_id.strip_prefix("exec_");
+    let mut best: Option<(u8, &'a DiscoveredTerminal)> = None;
+    for t in terminals {
+        let TerminalOrigin::SpawnManaged {
+            owner_session,
+            terminal_name,
+            workspace,
+        } = &t.origin
+        else {
+            continue;
+        };
+        let tier = if owner_session == session_id {
+            Some(0)
+        } else if terminal_name == terminal_name_want
+            || terminal_name == exec_id
+            || bare_job == Some(terminal_name.as_str())
+            || (bare_job.is_some()
+                && t.labels.get(SPAWN_JOB_ID_LABEL).map(String::as_str) == bare_job)
+        {
+            Some(1)
+        } else if agent_id.is_some_and(|a| {
+            workspace
+                .as_deref()
+                .is_some_and(|w| w == a || w.starts_with(&format!("{a}:")))
+        }) {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(rank) = tier
+            && best.is_none_or(|(best_rank, _)| rank < best_rank)
+        {
+            best = Some((rank, t));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// Format persisted `agent.observed` rows as concise `[HH:MM:SS] <summary>` pane lines.
+pub(crate) fn format_observed_pane_lines(rows: &[spawn_postgres::ObservedEventRow]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|row| {
+            let detail = row.kind.get("detail")?.as_object()?;
+            let body = detail
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    detail
+                        .get("event_kind")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })?;
+            let ts_ms = detail
+                .get("observed_at_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(row.recorded_at_ms);
+            let secs = ts_ms.div_euclid(1000).rem_euclid(86_400);
+            Some(format!(
+                "[{:02}:{:02}:{:02}] {body}",
+                secs / 3600,
+                (secs % 3600) / 60,
+                secs % 60
+            ))
+        })
+        .collect()
 }
 
 fn read_upgrade_head(stream: &mut std::net::TcpStream) -> Result<(String, Vec<u8>), (u16, String)> {
@@ -10943,6 +11301,198 @@ mod tests {
         let full = client.snapshot("orb", "ext1", DiscoveryScope::All).unwrap();
         assert_eq!(full.address(), "orb/ext1");
 
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pane_matches_remote_terminals_by_job_id_exec_and_workspace_and_formats_observed() {
+        let make = |addr: &str, owner: &str, tname: &str, ws: Option<&str>, job: Option<&str>| {
+            let mut labels = std::collections::BTreeMap::new();
+            if let Some(j) = job {
+                labels.insert(SPAWN_JOB_ID_LABEL.to_string(), j.to_string());
+            }
+            DiscoveredTerminal {
+                address: addr.to_string(),
+                machine: Some("n252".to_string()),
+                name: Some(tname.to_string()),
+                origin: TerminalOrigin::SpawnManaged {
+                    owner_session: owner.to_string(),
+                    terminal_name: tname.to_string(),
+                    workspace: ws.map(str::to_string),
+                },
+                state: TerminalLiveState::Live { pid: Some(100) },
+                cwd: "/ws".to_string(),
+                title: String::new(),
+                argv: vec!["agy".to_string()],
+                labels,
+                cols: 80,
+                rows: 24,
+                agent: Some("agy".to_string()),
+                agent_status: spawn_core::port::AgentStatus::Working,
+                turn: 0,
+                keep: false,
+                session: None,
+                telemetry: None,
+            }
+        };
+        let n252 = make("n252/t60", "spawn", "t60", None, Some("agent-job1"));
+        let orb = make(
+            "orb/t2",
+            "spawn",
+            "spawn-exec_20",
+            Some("agent_sup:/ws/agent_sup"),
+            None,
+        );
+        let terminals = vec![orb.clone(), n252.clone()];
+
+        assert_eq!(
+            match_remote_pane_terminal(
+                &terminals,
+                "session_resident_langlogic",
+                "exec_agent-job1",
+                "spawn-exec_agent-job1",
+                Some("agent_resident_langlogic"),
+            )
+            .map(|t| t.address.as_str()),
+            Some("n252/t60")
+        );
+        assert_eq!(
+            match_remote_pane_terminal(
+                &terminals,
+                "session_sup",
+                "exec_20",
+                "spawn-exec_20",
+                Some("agent_sup"),
+            )
+            .map(|t| t.address.as_str()),
+            Some("orb/t2")
+        );
+        assert_eq!(
+            match_remote_pane_terminal(
+                &terminals,
+                "session_sup",
+                "exec_99",
+                "spawn-exec_99",
+                Some("agent_sup"),
+            )
+            .map(|t| t.address.as_str()),
+            Some("orb/t2")
+        );
+
+        let lines = format_observed_pane_lines(&[spawn_postgres::ObservedEventRow {
+            id: 1,
+            recorded_at_ms: 3_661_000,
+            execution_id: Some("exec_agent-job1".to_string()),
+            source_event_id: Some("k-1".to_string()),
+            kind: json!({
+                "name": "agent.observed",
+                "detail": {
+                    "event_kind": "tool_started",
+                    "summary": "Bash: cargo test",
+                    "observed_at_ms": 3_661_000
+                }
+            }),
+        }]);
+        assert_eq!(lines, vec!["[01:01:01] Bash: cargo test"]);
+    }
+
+    #[test]
+    fn agent_events_fuses_persisted_observed_rows_and_upgrades_fidelity() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let body = serde_json::to_vec(&json!({
+                "local": "t60",
+                "origin": {"kind": "spawn_managed", "owner_session": "spawn", "terminal_name": "t60", "workspace": null},
+                "state": {"state": "live", "pid": 77},
+                "cols": 80, "rows": 24, "raw_text": "", "how": "visible",
+                "complete": true, "agent": "agy", "agent_status": "working", "turn": 1
+            }))
+            .unwrap();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let _ = sock.read(&mut [0u8; 4096]);
+                write_mock_admin_json(&mut sock, &body);
+            }
+        });
+        let client = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{addr}"),
+            token: crate::config::SecretString::new("bridge-client-events-token-0123456789"),
+        })
+        .unwrap();
+        let obs = |id: i64, ts: i64, key: &str, ek: &str, sum: &str, meta: Value| {
+            spawn_postgres::ObservedEventRow {
+                id,
+                recorded_at_ms: ts,
+                execution_id: Some("exec_agent-job1".to_string()),
+                source_event_id: Some(key.to_string()),
+                kind: json!({"name": "agent.observed", "detail": {
+                    "terminal_address": "n252/t60", "engine": "agy",
+                    "fidelity": "session_enriched", "origins": ["native_session"],
+                    "event_kind": ek, "summary": sum, "observed_at_ms": ts, "metadata": meta
+                }}),
+            }
+        };
+        let persisted = vec![
+            obs(
+                10,
+                1_764_400_000_000,
+                "n252:t60:k-1",
+                "tool_started",
+                "Bash: cargo test",
+                json!({"tool_name": "Bash", "tool_call_id": "t1"}),
+            ),
+            obs(
+                11,
+                1_764_400_005_000,
+                "n252:t60:k-2",
+                "tool_completed",
+                "Bash: ok",
+                json!({"tool_name": "Bash", "tool_call_id": "t1", "ok": true}),
+            ),
+        ];
+
+        let (_, report) = client
+            .events_with_observed(
+                "n252",
+                "t60",
+                DiscoveryScope::SpawnManagedOnly,
+                50,
+                None,
+                &persisted,
+            )
+            .unwrap();
+        assert_eq!(report.fidelity, EventFidelity::SessionEnriched);
+        assert!(matches!(
+            report.summary.discovery_status,
+            SessionDiscoveryStatus::Attached { .. }
+        ));
+        assert_eq!(report.summary.tool_call_count, 1);
+        assert!(
+            report
+                .summary
+                .sources_observed
+                .contains(&spawn_core::agent_events::ObservabilitySource::NativeSession)
+        );
+        assert_eq!(report.latest_key.as_deref(), Some("n252:t60:k-2"));
+
+        let (_, after) = client
+            .events_with_observed(
+                "n252",
+                "t60",
+                DiscoveryScope::SpawnManagedOnly,
+                50,
+                Some("n252:t60:k-1"),
+                &persisted,
+            )
+            .unwrap();
+        assert!(!after.cursor_reset);
+        assert_eq!(after.events.len(), 1);
+        assert_eq!(after.events[0].canonical_key, "n252:t60:k-2");
         server.join().unwrap();
     }
 }

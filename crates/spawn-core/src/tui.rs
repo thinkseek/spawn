@@ -27,6 +27,10 @@ pub const SPAWN_TERMINAL_LABEL: &str = "spawn_terminal";
 /// (aligned with `crates/spawn-host/src/herdr_core.rs`).
 pub const SPAWN_WORKSPACE_LABEL: &str = "spawn_workspace";
 
+/// Label key holding the remote `spawn_remote_jobs.job_id` set by `spawn-node`
+/// on managed agent PTYs.
+pub const SPAWN_JOB_ID_LABEL: &str = "spawn_job_id";
+
 /// Reserved label prefix protecting Spawn-managed terminal ownership metadata.
 pub const SPAWN_RESERVED_LABEL_PREFIX: &str = "spawn_";
 
@@ -733,6 +737,17 @@ impl TerminalOrigin {
                 terminal_name: terminal_name.clone(),
                 workspace: labels.get(SPAWN_WORKSPACE_LABEL).cloned(),
             },
+            (None, Some(terminal_name))
+                if labels
+                    .get(SPAWN_JOB_ID_LABEL)
+                    .is_some_and(|job| !job.trim().is_empty()) =>
+            {
+                Self::SpawnManaged {
+                    owner_session: "spawn".to_string(),
+                    terminal_name: terminal_name.clone(),
+                    workspace: labels.get(SPAWN_WORKSPACE_LABEL).cloned(),
+                }
+            }
             _ => Self::External,
         }
     }
@@ -3736,6 +3751,38 @@ mod tests {
             Some(guard),
             tick.dialog_guard(),
             "corner frame ignores chrome tick"
+        );
+    }
+
+    #[test]
+    fn terminal_origin_classifies_spawn_job_id_as_managed_and_bare_terminal_as_external() {
+        let managed = BTreeMap::from([
+            (SPAWN_JOB_ID_LABEL.to_string(), "agent-abc123".to_string()),
+            (SPAWN_TERMINAL_LABEL.to_string(), "t60".to_string()),
+            (
+                SPAWN_WORKSPACE_LABEL.to_string(),
+                "agent_worker_1:/ws/agent_worker_1".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            TerminalOrigin::from_labels(&managed),
+            TerminalOrigin::SpawnManaged {
+                owner_session: "spawn".to_string(),
+                terminal_name: "t60".to_string(),
+                workspace: Some("agent_worker_1:/ws/agent_worker_1".to_string()),
+            }
+        );
+
+        let bare = BTreeMap::from([(SPAWN_TERMINAL_LABEL.to_string(), "t60".to_string())]);
+        assert_eq!(TerminalOrigin::from_labels(&bare), TerminalOrigin::External);
+
+        let blank_job = BTreeMap::from([
+            (SPAWN_JOB_ID_LABEL.to_string(), "   ".to_string()),
+            (SPAWN_TERMINAL_LABEL.to_string(), "t60".to_string()),
+        ]);
+        assert_eq!(
+            TerminalOrigin::from_labels(&blank_job),
+            TerminalOrigin::External
         );
     }
 }

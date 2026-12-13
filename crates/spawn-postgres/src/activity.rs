@@ -92,11 +92,96 @@ select coalesce(jsonb_object_agg(t.id::text, jsonb_build_object(
           and e.kind -> 'detail' ->> 'event_kind' = 'tool_started') r
  where t.state = 'delivered'";
 
+/// Persisted `agent.observed` row read from `spawn_events`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedEventRow {
+    /// Monotonic `spawn_events.id`.
+    pub id: i64,
+    /// UTC event recording timestamp in milliseconds.
+    pub recorded_at_ms: i64,
+    /// Associated execution id (`exec_agent-...`), when present.
+    pub execution_id: Option<String>,
+    /// Producer idempotency key (`source_event_id`), when present.
+    pub source_event_id: Option<String>,
+    /// Raw JSON `EventKind::AgentObserved` payload (`{ name, detail }`).
+    pub kind: Value,
+}
+
+const RECENT_AGENT_OBSERVED: &str = r"
+select id, recorded_at_ms, execution_id, source_event_id, kind from (
+  select distinct on (u.id) u.id, u.recorded_at_ms, u.execution_id, u.source_event_id, u.kind from (
+    (select e.id, e.recorded_at_ms, e.execution_id, e.source_event_id, e.kind from spawn_events e
+      where $1::text is not null and e.execution_id = $1::text and e.event_name = 'agent.observed'
+      order by e.id desc limit $3::bigint)
+    union all
+    (select e.id, e.recorded_at_ms, e.execution_id, e.source_event_id, e.kind from spawn_events e
+      where $2::text is not null
+        and e.session_id = 'session_term_'
+            || coalesce(nullif(lower(regexp_replace(left($2::text, 16), '[^A-Za-z0-9_-]', '_', 'g')), ''), 'term')
+            || '_' || left(encode(sha256(convert_to($2::text, 'UTF8')), 'hex'), 16)
+        and e.event_name = 'agent.observed' and e.kind -> 'detail' ->> 'terminal_address' = $2::text
+      order by e.id desc limit $3::bigint)
+  ) u order by u.id desc limit $3::bigint
+) recent order by id asc";
+
+const LATEST_SESSION_REMOTE_EXECUTION: &str = r"
+select execution_id from (
+  (select e.execution_id, e.recorded_at_ms as at_ms from spawn_events e
+    where e.session_id = $1 and e.execution_id like 'exec_agent-%' order by e.session_seq desc limit 1)
+  union all
+  (select 'exec_' || rj.job as execution_id, coalesce(t.delivered_at_ms, t.updated_at_ms, t.created_at_ms) as at_ms
+     from mission_tasks t
+    cross join lateral (
+      select coalesce(spawn_task_remote_job(t.id),
+        (select j.job_id from spawn_remote_jobs j where j.task_id = t.id and j.kind = 'agent'
+          order by j.enqueued_at_ms desc limit 1)) as job) rj
+    where t.session_id = $1 and rj.job is not null
+    order by coalesce(t.delivered_at_ms, t.updated_at_ms, t.created_at_ms) desc, t.id desc limit 1)
+) cand order by at_ms desc limit 1";
+
 impl PostgresStore {
     /// What each delivered task's worker did since the task reached it
     /// (`TASK_ACTIVITY`), keyed by task id. Needs read access to
     /// `spawn_events` (the owner, the dashboard's reader).
     pub fn task_activity(&self) -> Result<Value, StoreError> {
         self.query_json(TASK_ACTIVITY, &[])
+    }
+
+    /// Fetch the newest `limit` persisted `agent.observed` rows matching
+    /// `execution_id` and/or `terminal_address`, returned chronologically.
+    pub fn recent_agent_observed(
+        &self,
+        execution_id: Option<&str>,
+        terminal_address: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ObservedEventRow>, StoreError> {
+        if limit <= 0 || (execution_id.is_none() && terminal_address.is_none()) {
+            return Ok(Vec::new());
+        }
+        let capped = limit.clamp(1, 1000);
+        let rows = self.query(
+            RECENT_AGENT_OBSERVED,
+            &[&execution_id, &terminal_address, &capped],
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ObservedEventRow {
+                id: r.get(0),
+                recorded_at_ms: r.get(1),
+                execution_id: r.get(2),
+                source_event_id: r.get(3),
+                kind: r.get(4),
+            })
+            .collect())
+    }
+
+    /// Find the latest remote `exec_agent-...` execution linked to `session_id`.
+    pub fn latest_session_remote_execution(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .query_opt(LATEST_SESSION_REMOTE_EXECUTION, &[&session_id])?
+            .map(|row| row.get(0)))
     }
 }

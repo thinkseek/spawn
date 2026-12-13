@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { Activity, Coins, Cpu, MemoryStick, Server } from "lucide-react";
+import { Activity, Coins, Cpu, MemoryStick, Server, SquareTerminal } from "lucide-react";
 
+import { compareTerminalListOrder } from "../../agentRoster";
+import type { DiscoveredTerminal } from "../../agentRuntime";
+import { fetchGlobalAgents, peekGlobalAgents } from "../../agentRuntimeApi";
 import { peekApi, readApi } from "../../api";
 import { peekHome } from "../../homeApi";
 import type { HomeNodeSummary } from "../../homeModel";
@@ -35,8 +38,9 @@ import {
   type NodeRollout,
   type RolloutTone,
 } from "../../nodes";
+import { stripTerminalMachine, terminalCarrierLabel } from "../agents/agentConsoleHelpers";
 import { SegmentedControl } from "../aui/kit";
-import { Card, EmptyState, LinkHealthBadge, LiveStatus, PageHeader, cx, tr, useLinkHealth, useLocale, useNow, type Locale } from "../ui";
+import { Card, EmptyState, FOCUS_RING, LinkHealthBadge, LiveStatus, PageHeader, cx, tr, useLinkHealth, useLocale, useNow, type Locale } from "../ui";
 import { Loading, Skeleton } from "../ui/skeleton";
 import { HostPressureBanner } from "./HostPressureBanner";
 import { TelemetryChart } from "./TelemetryChart";
@@ -501,6 +505,93 @@ function ScopePill({
   );
 }
 
+function terminalMachine(t: DiscoveredTerminal): string | null {
+  if (t.machine) return t.machine;
+  const slash = t.address.indexOf("/");
+  return slash > 0 ? t.address.slice(0, slash) : null;
+}
+
+function NodeWorkloadsCard({
+  terminals,
+  selectedNode,
+  locale,
+}: {
+  terminals: readonly DiscoveredTerminal[] | null;
+  selectedNode: string | null;
+  locale: Locale;
+}) {
+  const rows = useMemo(() => {
+    if (!terminals) return null;
+    const filtered = selectedNode
+      ? terminals.filter((t) => terminalMachine(t) === selectedNode)
+      : terminals;
+    return [...filtered].sort(compareTerminalListOrder);
+  }, [terminals, selectedNode]);
+  const liveCount = rows ? rows.filter((t) => t.state.state === "live").length : 0;
+  return (
+    <Card>
+      <header className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-surface-border px-4 py-2">
+        <h2 className="flex shrink-0 items-center gap-2 text-label font-medium text-foreground">
+          <SquareTerminal size={14} className="text-faint-foreground" />
+          {tr(locale, "算力节点实时运行面", "Compute node live workloads")}
+        </h2>
+        <span className="tnum ml-auto text-caption text-muted-foreground">
+          {selectedNode ?? tr(locale, "全部节点", "All nodes")}
+          {rows !== null &&
+            ` · ${tr(locale, `${liveCount}/${rows.length} 活跃`, `${liveCount}/${rows.length} live`)}`}
+        </span>
+      </header>
+      {rows === null ? (
+        <p className="px-4 py-3 text-caption text-faint-foreground">
+          {tr(locale, "正在读取算力节点终端与进程…", "Loading node terminals & processes…")}
+        </p>
+      ) : rows.length === 0 ? (
+        <p className="px-4 py-3 text-caption text-faint-foreground">
+          {tr(locale, "当前节点暂无活跃终端或外部进程", "No live terminals or external processes reported")}
+        </p>
+      ) : (
+        <ul className="divide-y divide-surface-border">
+          {rows.map((t) => {
+            const machine = terminalMachine(t);
+            const live = t.state.state === "live";
+            const jobId = t.labels?.["spawn_job_id"] ?? null;
+            const localName = stripTerminalMachine(t.address, machine);
+            return (
+              <li key={t.address}>
+                <a
+                  href={`#/agents/${encodeURIComponent(t.address)}`}
+                  title={t.cwd ? `${t.address} · ${t.cwd}` : t.address}
+                  className={cx(
+                    "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-4 py-2 text-caption transition-colors hover:bg-surface-hover",
+                    FOCUS_RING,
+                  )}
+                >
+                  <span aria-hidden="true" className={cx("size-1.5 shrink-0 rounded-full", live ? "bg-ok-mark" : "bg-idle-mark")} />
+                  {selectedNode === null && machine && (
+                    <span className="shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro text-muted-foreground shadow-hairline">{machine}</span>
+                  )}
+                  <span className="shrink-0 font-mono font-medium text-foreground">{localName}</span>
+                  <span className="shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro text-muted-foreground shadow-hairline">
+                    {terminalCarrierLabel(t, locale) ?? (localName.startsWith("proc-") ? tr(locale, "进程", "process") : "PTY")}
+                  </span>
+                  {t.agent && <span className="shrink-0 font-mono text-micro text-foreground">{t.agent}</span>}
+                  <span className={cx("shrink-0 text-micro", live ? "text-success" : "text-muted-foreground")}>
+                    {live ? tr(locale, "运行中", "live") : tr(locale, "已退出", "exited")}
+                  </span>
+                  {jobId && (
+                    <span className="max-w-[14rem] truncate rounded-chip bg-inset px-1.5 py-px font-mono text-micro text-faint-foreground shadow-hairline">{jobId}</span>
+                  )}
+                  {t.cwd && <span className="min-w-0 flex-1 truncate font-mono text-micro text-faint-foreground">{t.cwd}</span>}
+                </a>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
 /** Read the default window ahead of a click (routePrefetch.ts). */
 export async function warmHardware(): Promise<void> {
   await readApi(hardwareUrl("24h", null), new AbortController().signal, normalizeHardware);
@@ -661,6 +752,24 @@ export function HardwareView({
       initial: () => peekApi(hardwareUrl(windowSpan, selectedNode), normalizeHardware),
     },
   );
+  const agentsPoll = useStorePoll<DiscoveredTerminal[]>(
+    "hardware:agents",
+    async (signal) => {
+      const res = await fetchGlobalAgents(false, signal);
+      if (res.ok) return res.data.agents;
+      if (
+        res.error.kind === "unauthorized" ||
+        res.error.kind === "forbidden_readonly" ||
+        res.error.kind === "forbidden_external" ||
+        res.error.kind === "forbidden_origin"
+      ) {
+        return [];
+      }
+      throw new Error(res.error.message);
+    },
+    10_000,
+    { initial: () => peekGlobalAgents()?.agents ?? null },
+  );
   const homeBootstrapNodes = useMemo(
     () => (poll.data ? [] : (peekHome()?.cluster.nodes ?? [])),
     [poll.data, poll.error],
@@ -782,6 +891,11 @@ export function HardwareView({
                 />
               </div>
             </Card>
+            <NodeWorkloadsCard
+              terminals={agentsPoll.data}
+              selectedNode={selectedNode}
+              locale={locale}
+            />
             <section aria-label={tr(locale, "节点硬件", "Node hardware")} className="flex min-w-0 flex-col gap-2">
               <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 px-1 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
                 {tr(locale, "节点硬件规格与实时负载", "Node specs & live load")}

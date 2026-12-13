@@ -4311,7 +4311,26 @@ pub(in crate::serve) fn agent_events_answer_with_bridge(
         && let Some((node, local)) =
             attach::GatewayBridgeClient::split_remote_address(address.as_str())
     {
-        let report = bridge.events(node, local, visibility, limit, after_key.as_deref())?;
+        let exec_id = bridge.remote_job_execution_id(address.as_str(), local, visibility);
+        let persisted = open_store()
+            .ok()
+            .and_then(|store| {
+                let cap = i64::try_from(limit.clamp(1, 1000).max(200)).unwrap_or(200);
+                let rows = store
+                    .recent_agent_observed(exec_id.as_deref(), Some(address.as_str()), cap)
+                    .ok();
+                give_back_reader();
+                rows
+            })
+            .unwrap_or_default();
+        let (_, report) = bridge.events_with_observed(
+            node,
+            local,
+            visibility,
+            limit,
+            after_key.as_deref(),
+            &persisted,
+        )?;
         let value = serde_json::to_value(&report)
             .map_err(|err| (500, format!("serialize agent events: {err}")))?;
         return Ok(answers::answer(
@@ -8881,78 +8900,100 @@ fn pane_with_bridge(
     let store = open_store()?;
     let session = session_id(id)?;
     let latest = store.executions(&session).map_err(err)?.into_iter().next();
-    let Some(execution) = latest else {
-        return Ok(
-            json!({ "live": false, "terminal": null, "captured_at_ms": now_ms(), "text": "" }),
-        );
+    let (exec_id, mut live, is_remote) = match latest {
+        Some(ex) if ex.ended_at.is_none() => (ex.execution_id.as_str().to_string(), true, false),
+        other => match store.latest_session_remote_execution(id).map_err(err)? {
+            Some(rem) => {
+                let active = rem
+                    .strip_prefix("exec_")
+                    .and_then(|j| store.remote_job(j).ok().flatten())
+                    .is_some_and(|j| {
+                        matches!(
+                            j.state(),
+                            spawn_postgres::RemoteJobState::Queued
+                                | spawn_postgres::RemoteJobState::Leased
+                                | spawn_postgres::RemoteJobState::ResultPending
+                        )
+                    });
+                (rem, active, true)
+            }
+            None => match other {
+                Some(ex) => (ex.execution_id.as_str().to_string(), false, false),
+                None => {
+                    return Ok(
+                        json!({ "live": false, "terminal": null, "captured_at_ms": now_ms(), "text": "" }),
+                    );
+                }
+            },
+        },
     };
     let Some(agent) = store
         .state(&session)
         .map_err(err)?
-        .map(|state| state.agent_id.to_string())
+        .map(|s| s.agent_id.to_string())
         .or_else(|| owner.map(str::to_string))
+        .or_else(|| {
+            is_remote.then(|| {
+                id.strip_prefix("session_")
+                    .map_or_else(|| id.to_string(), |s| format!("agent_{s}"))
+            })
+        })
     else {
         return Err(format!("{id} has no owner"));
     };
-    let live = execution.ended_at.is_none();
     let engine = store.latest_engine(&session).ok().flatten();
-    let terminal = TerminalName::for_execution(&execution.execution_id);
-    let root = env_or("SPAWN_WORKSPACE_ROOT", "/tmp");
-    let workspace = WorkspaceId::new(format!("{agent}:{root}/{agent}")).map_err(err)?;
-    let host = crate::config::terminal_host()?;
-    let text = if live {
-        let raw = host
+    let terminal_str = format!("spawn-{exec_id}");
+    let mut lines: Vec<String> = Vec::new();
+    if live && !is_remote {
+        let terminal = TerminalName::for_execution(
+            &spawn_core::id::ExecutionId::new(exec_id.clone()).map_err(err)?,
+        );
+        let root = env_or("SPAWN_WORKSPACE_ROOT", "/tmp");
+        let workspace = WorkspaceId::new(format!("{agent}:{root}/{agent}")).map_err(err)?;
+        let raw = crate::config::terminal_host()?
             .capture_tail(&terminal, &workspace, PANE_LINES)
             .unwrap_or_default();
-        spawn_core::driver::excerpt_for(engine.as_deref(), &raw)
-    } else {
-        String::new()
-    };
-    let mut lines: Vec<&str> = text.lines().collect();
-    while lines.last().is_some_and(|line| line.trim().is_empty()) {
-        lines.pop();
+        lines = spawn_core::driver::excerpt_for(engine.as_deref(), &raw)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
     }
-    if live
+    let mut matched_addr = None;
+    if (live || is_remote)
         && lines.is_empty()
         && let Some(bridge) = gateway_bridge
     {
         give_back_reader();
-        if let Ok(terminals) = bridge.list_terminals(
-            false,
-            spawn_host::herdr_global::DiscoveryScope::SpawnManagedOnly,
-        ) && let Some(found) = terminals.into_iter().find(|t| {
-            matches!(
-                &t.origin,
-                spawn_core::tui::TerminalOrigin::SpawnManaged { owner_session, .. }
-                if owner_session == id
-            )
-        }) && let Some((node, local)) =
-            attach::GatewayBridgeClient::split_remote_address(&found.address)
-            && let Ok(snap) = bridge.snapshot(
-                node,
-                local,
-                spawn_host::herdr_global::DiscoveryScope::SpawnManagedOnly,
-            )
-        {
-            let excerpt = spawn_core::driver::excerpt_for(engine.as_deref(), &snap.plain_text());
-            let mut remote_lines: Vec<&str> = excerpt.lines().collect();
-            while remote_lines
-                .last()
-                .is_some_and(|line| line.trim().is_empty())
-            {
-                remote_lines.pop();
-            }
-            return Ok(json!({
-                "live": !remote_lines.is_empty(),
-                "terminal": found.address,
-                "captured_at_ms": now_ms(),
-                "text": remote_lines.join("\n"),
-            }));
+        let (addr, remote_lines) = bridge.capture_remote_pane(
+            id,
+            &exec_id,
+            &terminal_str,
+            Some(&agent),
+            engine.as_deref(),
+        );
+        matched_addr = addr;
+        if !remote_lines.is_empty() {
+            lines = remote_lines;
+            live = true;
         }
+    }
+    if (live || is_remote) && lines.is_empty() {
+        let obs = open_store()
+            .ok()
+            .and_then(|s| {
+                s.recent_agent_observed(Some(&exec_id), matched_addr.as_deref(), 40)
+                    .ok()
+            })
+            .unwrap_or_default();
+        lines = attach::format_observed_pane_lines(&obs);
+        live = !lines.is_empty();
     }
     Ok(json!({
         "live": live && !lines.is_empty(),
-        "terminal": terminal.as_str(),
+        "terminal": matched_addr.unwrap_or(terminal_str),
         "captured_at_ms": now_ms(),
         "text": lines.join("\n"),
     }))
