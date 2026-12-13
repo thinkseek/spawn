@@ -74,10 +74,7 @@ function SubscriptionCard({
 }) {
   const { locale } = useLocale();
   const now = useNow(POLL_MS);
-  const leaseExpiry = subscription.leases
-    .map((lease) => lease.expires_at_ms)
-    .filter((ms): ms is number => ms !== null)
-    .sort((a, b) => a - b)[0];
+  const leaseExpires = subscription.leases.some((lease) => lease.expires_at_ms !== null);
   return (
     <Card className="min-w-0">
       <CardHeader
@@ -173,7 +170,7 @@ function SubscriptionCard({
                 </li>
               ))}
             </ul>
-            {leaseExpiry !== undefined && subscription.state === "revoked" && (
+            {leaseExpires && subscription.state === "revoked" && (
               <p className="mt-1 text-micro text-faint-foreground">
                 {tr(
                   locale,

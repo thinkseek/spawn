@@ -5104,16 +5104,16 @@
         }
       ],
       "provenance": {
-        "objectives": [
-          "4/732"
-        ],
+        "objectives": [],
         "tasks": [],
         "agents": [],
         "commits": [],
         "tests": [],
         "deploys": [],
         "artifacts": [],
-        "discussions": []
+        "discussions": [
+          "https://github.com/thinkseek/spawn/issues/732"
+        ]
       },
       "verification": {
         "check": {

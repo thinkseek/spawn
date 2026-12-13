@@ -2,8 +2,6 @@
 
 use super::*;
 
-use super::*;
-
 fn record(source: &str, now: i64, outcome: &str) -> Record {
     Record {
         id: "anthropic-cli-000000000000".to_string(),
@@ -337,12 +335,6 @@ fn the_store_round_trips_and_refuses_a_bad_file() {
     std::fs::write(&path, "not json").expect("write");
     let broken = Store::at(Some(path));
     assert!(broken.insert(record("cli", now, "ok"), |_| Ok(())).is_err());
-    let _ = std::fs::remove_file(&dir.join("subscriptions.json"));
+    let _ = std::fs::remove_file(dir.join("subscriptions.json"));
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_paid_probe_needs_permission_before_it_is_even_unsupported() {
-    assert!(PAID_NEEDS_PERMISSION.contains("allow_paid"));
-    assert!(PAID_UNSUPPORTED.contains("zero-cost"));
 }

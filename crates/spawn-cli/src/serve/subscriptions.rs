@@ -53,6 +53,7 @@ use tiny_http::{Method, Request};
 
 use super::auth_token::AuthPrincipal;
 use super::{BAD_REQUEST, Shared, authorize_mutation_request, json_response};
+use crate::scorecard::time::parse_rfc3339 as parse_rfc3339_ms;
 
 /// How long one login-status reading stays the answer: five minutes. Older
 /// than this, the subscription is `unknown` and the answer says when to
@@ -154,6 +155,18 @@ struct Observation {
     detail: Option<String>,
     /// When the engine says the login ends, if it says.
     expires_at_ms: Option<i64>,
+}
+
+impl Observation {
+    /// The reading of a source that did not answer.
+    fn offline(now: i64, detail: impl Into<String>) -> Self {
+        Self {
+            at_ms: now,
+            outcome: "offline".to_string(),
+            detail: Some(detail.into()),
+            expires_at_ms: None,
+        }
+    }
 }
 
 /// The subscriptions store: an optional path, the records, and why the path
@@ -347,6 +360,22 @@ struct Status {
     detail: Option<String>,
 }
 
+impl Status {
+    /// The status a status interface that did not answer gives: not logged
+    /// in, and why.
+    fn absent(detail: String) -> Self {
+        Self {
+            logged_in: false,
+            auth_method: None,
+            identity: None,
+            account: None,
+            plan: None,
+            expires_at_ms: None,
+            detail: Some(detail),
+        }
+    }
+}
+
 /// The engines whose own status interface this module reads, and the
 /// provider each points at.
 const ENGINES: [(&str, &str, &str); 3] = [
@@ -386,28 +415,12 @@ fn status(engine: &str) -> Status {
             STATUS_LIMIT,
         ) {
             Ok(out) => claude_status(&out),
-            Err(error) => Status {
-                logged_in: false,
-                auth_method: None,
-                identity: None,
-                account: None,
-                plan: None,
-                expires_at_ms: None,
-                detail: Some(sanitize(&error)),
-            },
+            Err(error) => Status::absent(sanitize(&error)),
         },
         "codex" => {
             match super::capabilities::run_bounded(&program, &["login", "status"], STATUS_LIMIT) {
                 Ok(out) => codex_status(&out),
-                Err(error) => Status {
-                    logged_in: false,
-                    auth_method: None,
-                    identity: None,
-                    account: None,
-                    plan: None,
-                    expires_at_ms: None,
-                    detail: Some(sanitize(&error)),
-                },
+                Err(error) => Status::absent(sanitize(&error)),
             }
         }
         "agy" => {
@@ -421,26 +434,10 @@ fn status(engine: &str) -> Status {
                     expires_at_ms: None,
                     detail: None,
                 },
-                Err(error) => Status {
-                    logged_in: false,
-                    auth_method: None,
-                    identity: None,
-                    account: None,
-                    plan: None,
-                    expires_at_ms: None,
-                    detail: Some(sanitize(&error)),
-                },
+                Err(error) => Status::absent(sanitize(&error)),
             }
         }
-        _ => Status {
-            logged_in: false,
-            auth_method: None,
-            identity: None,
-            account: None,
-            plan: None,
-            expires_at_ms: None,
-            detail: Some(format!("{engine} has no supported status interface")),
-        },
+        _ => Status::absent(format!("{engine} has no supported status interface")),
     }
 }
 
@@ -522,10 +519,9 @@ fn mask_account(raw: &str) -> String {
 
 /// The stable id of a record's pool, when the source gives an identity.
 fn pool_id(provider: &str, source: &str, identity: Option<&str>, engine: Option<&str>) -> String {
-    match (source, identity) {
-        ("keep", _) => String::new(), // the entry id completes it
-        (_, Some(identity)) => format!("{provider}:account:{}", stable_hash(identity)),
-        (_, None) => format!(
+    match identity {
+        Some(identity) => format!("{provider}:account:{}", stable_hash(identity)),
+        None => format!(
             "{provider}:{source}:{}:unidentified",
             engine.unwrap_or("unknown")
         ),
@@ -705,79 +701,9 @@ fn keep_pool(provider: &str, entry_id: &str) -> String {
     format!("{provider}:keep:{entry_id}")
 }
 
-/// A keep record's answer.
+/// This host's clock, in milliseconds.
 fn now_ms() -> i64 {
     spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0
-}
-
-/// The parse of an RFC 3339 UTC stamp with optional fractions and offset;
-/// `None` for anything else.
-fn parse_rfc3339_ms(text: &str) -> Option<i64> {
-    let text = text.trim();
-    let (date, rest) = text.split_once('T')?;
-    let mut date_parts = date.split('-');
-    let year: i64 = date_parts.next()?.parse().ok()?;
-    let month: i64 = date_parts.next()?.parse().ok()?;
-    let day: i64 = date_parts.next()?.parse().ok()?;
-    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let (clock, offset_minutes) = if let Some(rest) = rest.strip_suffix('Z') {
-        (rest, 0)
-    } else {
-        let split = rest
-            .rfind(['+', '-'])
-            .filter(|index| *index > 1)
-            .unwrap_or(rest.len());
-        let (clock, offset) = rest.split_at(split);
-        let sign = if offset.starts_with('-') { -1 } else { 1 };
-        let digits = offset.trim_start_matches(['+', '-']).replace(':', "");
-        if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let hours: i64 = digits[..2].parse().ok()?;
-        let minutes: i64 = digits[2..].parse().ok()?;
-        (clock, sign * (hours * 60 + minutes))
-    };
-    let mut clock_parts = clock.split(':');
-    let hour: i64 = clock_parts.next()?.parse().ok()?;
-    let minute: i64 = clock_parts.next()?.parse().ok()?;
-    let second_text = clock_parts.next()?;
-    if clock_parts.next().is_some() || !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
-        return None;
-    }
-    let (second, fraction) = second_text
-        .split_once('.')
-        .map_or((second_text, ""), |(second, fraction)| (second, fraction));
-    let second: i64 = second.parse().ok()?;
-    if !(0..=60).contains(&second) {
-        return None;
-    }
-    let millis: i64 = if fraction.is_empty() {
-        0
-    } else {
-        let digits: String = fraction.chars().take(3).collect();
-        let mut digits = digits;
-        while digits.len() < 3 {
-            digits.push('0');
-        }
-        digits.parse().ok()?
-    };
-    let days = days_from_civil(year, month, day);
-    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_minutes * 60;
-    Some(seconds * 1_000 + millis)
-}
-
-/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
-/// `days_from_civil`).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month_index = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
 }
 
 /// Bound and sanitize a message from a status run: one line, at most 300
@@ -1251,36 +1177,21 @@ fn observe(record: &Record, keep: &KeepRead, now: i64) -> Observation {
 /// entry has a live lease; otherwise the account is connected but its use
 /// is unobserved (`unknown`).
 fn keep_observation(record: &Record, keep: &KeepRead, now: i64) -> Observation {
-    let KeepRead::State {
-        state,
-        last_contact_ms,
-    } = keep
-    else {
-        let KeepRead::Unavailable(why) = keep else {
-            unreachable!()
-        };
-        return Observation {
-            at_ms: now,
-            outcome: "offline".to_string(),
-            detail: Some(sanitize(why)),
-            expires_at_ms: None,
-        };
+    let (state, last_contact_ms) = match keep {
+        KeepRead::Unavailable(why) => return Observation::offline(now, sanitize(why)),
+        KeepRead::State {
+            state,
+            last_contact_ms,
+        } => (state, *last_contact_ms),
     };
     if state.mode != "connected" {
-        return Observation {
-            at_ms: now,
-            outcome: "offline".to_string(),
-            detail: Some(format!("Keep agent mode is {}", state.mode)),
-            expires_at_ms: None,
-        };
+        return Observation::offline(now, format!("Keep agent mode is {}", state.mode));
     }
     if last_contact_ms.is_some_and(|at| (now - at).abs() > KEEP_STALE_MS) {
-        return Observation {
-            at_ms: now,
-            outcome: "offline".to_string(),
-            detail: Some("Keep's last contact is stale (clock skew or no network)".to_string()),
-            expires_at_ms: None,
-        };
+        return Observation::offline(
+            now,
+            "Keep's last contact is stale (clock skew or no network)",
+        );
     }
     let entry = record.entry_id.as_deref().unwrap_or_default();
     let lease = state
@@ -1314,16 +1225,7 @@ fn leases_for(keep: &KeepRead, pool: &str) -> Vec<LeaseView> {
         .iter()
         .map(|held| &held.lease)
         .filter(|lease| keep_pool(&lease_provider(lease), &lease.entry_id) == pool)
-        .map(|lease| LeaseView {
-            lease_id: lease.lease_id.clone(),
-            entry_id: lease.entry_id.clone(),
-            provider: lease_provider(lease),
-            node: lease.node.clone(),
-            session: lease.session.clone(),
-            route: lease.route.clone(),
-            issued_at_ms: lease.issued_at.as_deref().and_then(parse_rfc3339_ms),
-            expires_at_ms: lease.expires_at.as_deref().and_then(parse_rfc3339_ms),
-        })
+        .map(LeaseView::of)
         .collect()
 }
 
@@ -1400,6 +1302,21 @@ struct LeaseView {
     route: String,
     issued_at_ms: Option<i64>,
     expires_at_ms: Option<i64>,
+}
+
+impl LeaseView {
+    fn of(lease: &KeepLease) -> Self {
+        Self {
+            lease_id: lease.lease_id.clone(),
+            entry_id: lease.entry_id.clone(),
+            provider: lease_provider(lease),
+            node: lease.node.clone(),
+            session: lease.session.clone(),
+            route: lease.route.clone(),
+            issued_at_ms: lease.issued_at.as_deref().and_then(parse_rfc3339_ms),
+            expires_at_ms: lease.expires_at.as_deref().and_then(parse_rfc3339_ms),
+        }
+    }
 }
 
 /// One subscription's answer.
@@ -1712,18 +1629,10 @@ fn observed_views(
     };
     for held in &state.held {
         let lease = &held.lease;
-        let provider = lease_provider(lease);
-        let pool = keep_pool(&provider, &lease.entry_id);
-        observed.push(LeaseView {
-            lease_id: lease.lease_id.clone(),
-            entry_id: lease.entry_id.clone(),
-            provider: provider.clone(),
-            node: lease.node.clone(),
-            session: lease.session.clone(),
-            route: lease.route.clone(),
-            issued_at_ms: lease.issued_at.as_deref().and_then(parse_rfc3339_ms),
-            expires_at_ms: lease.expires_at.as_deref().and_then(parse_rfc3339_ms),
-        });
+        let lease_view = LeaseView::of(lease);
+        let pool = keep_pool(&lease_view.provider, &lease.entry_id);
+        let provider = lease_view.provider.clone();
+        observed.push(lease_view);
         if known_pools.insert(pool.clone()) {
             let synthetic = synthetic_record(&provider, lease, &pool, now);
             views.push(view_record(&synthetic, keep, now));
@@ -1864,6 +1773,5 @@ fn pools(views: &[SubscriptionView]) -> Vec<Value> {
         .collect()
 }
 
-#[cfg(test)]
 #[cfg(test)]
 mod tests;
