@@ -9,7 +9,10 @@ import {
 
 import {
   choiceClickChords,
+  describeFusedEvent,
+  formatRssKib,
   type ActionCapabilities,
+  type AgentEventsViewData,
   type DiscoveredTerminal,
   type SnapshotLoadState,
   type StyledSpan,
@@ -37,6 +40,7 @@ import {
   fitScreenFontSize,
   isObserveOnlyTerminal,
   isScrolledNearBottom,
+  isSnapshotVisuallyBlank,
   measureCharAdvanceRatio,
   measureContentWidthPx,
   MONO_CHAR_ADVANCE_RATIO,
@@ -141,6 +145,8 @@ export interface AgentScreenPanelProps {
   /** Where the operator types: the live interactive terminal, nowhere yet
    *  while it connects, or the console's fallback composer. */
   onInputModeChange?: (mode: TerminalInputMode) => void;
+  /** Structured activity events for blank-PTY remote/headless terminals. */
+  eventsData?: AgentEventsViewData | null;
   locale: Locale;
 }
 
@@ -159,6 +165,7 @@ export function AgentScreenPanel({
   onAttachLiveChange,
   onAttachTerminalExited,
   onInputModeChange,
+  eventsData = null,
   locale,
 }: AgentScreenPanelProps) {
   const machine = terminalMachine(selectedAddress);
@@ -183,9 +190,11 @@ export function AgentScreenPanel({
     attempt: 1,
     maxAttempts: ATTACH_MAX_ATTEMPTS,
   });
+  const [preferRawPty, setPreferRawPty] = useState(false);
   const prevSelectedAddressRef = useRef(selectedAddress);
   if (prevSelectedAddressRef.current !== selectedAddress) {
     prevSelectedAddressRef.current = selectedAddress;
+    if (preferRawPty) setPreferRawPty(false);
     setAttachScope((scope) => ({ address: selectedAddress, generation: scope.generation + 1 }));
     setAttachState({
       kind: "connecting",
@@ -196,11 +205,18 @@ export function AgentScreenPanel({
     });
   }
 
-  // Always auto-connect live when the terminal is live/reachable and visible.
+  // Always auto-connect live when the terminal is live/reachable and visible,
+  // unless the PTY is visually blank and structured activity is shown instead.
+  const blankPty = isSnapshotVisuallyBlank(activeSnapshot);
+  const hasStructuredActivity =
+    (eventsData?.events.length ?? 0) > 0 ||
+    Boolean(selectedSummary?.labels?.["spawn_job_id"]);
+  const showActivityView = blankPty && hasStructuredActivity && !preferRawPty;
   const attachGateOpen = !capabilities.terminalExited && observeVisible;
-  const prevAttachGateOpenRef = useRef(attachGateOpen);
-  if (prevAttachGateOpenRef.current !== attachGateOpen) {
-    prevAttachGateOpenRef.current = attachGateOpen;
+  const xtermGateOpen = attachGateOpen && !showActivityView;
+  const prevAttachGateOpenRef = useRef(xtermGateOpen);
+  if (prevAttachGateOpenRef.current !== xtermGateOpen) {
+    prevAttachGateOpenRef.current = xtermGateOpen;
     setAttachState({
       kind: "connecting",
       reason: "connecting",
@@ -227,7 +243,7 @@ export function AgentScreenPanel({
     observeVisible,
     state: attachState,
   });
-  const effectiveLive = attachGateOpen && effectiveAttach.kind === "live";
+  const effectiveLive = xtermGateOpen && effectiveAttach.kind === "live";
   useEffect(() => {
     onAttachLiveChange?.(effectiveLive);
   }, [effectiveLive, onAttachLiveChange]);
@@ -242,7 +258,7 @@ export function AgentScreenPanel({
   // it falls back to the composer like a failed attach.
   const inputMode = terminalInputMode({
     closed: capabilities.terminalExited,
-    liveAddress: attachGateOpen ? selectedAddress : null,
+    liveAddress: xtermGateOpen ? selectedAddress : null,
     interactiveAttach,
     attachState:
       effectiveAttach.kind === "live" && effectiveAttach.mode === "observe" ? "fallback" : effectiveAttach.kind,
@@ -387,7 +403,12 @@ export function AgentScreenPanel({
                 the guarded snapshot, NO stale Live/Retry UI is rendered;
                 every hook reads effectiveAttach (scope-folded), never the
                 raw attachState. */}
-            {attachGateOpen && (() => {
+            {showActivityView ? (
+              <span className="agent-observe-badge" data-activity-live-badge="">
+                <span className="agent-observe-dot" data-attach-dot="live" aria-hidden="true" />
+                {tr(locale, "活动实时", "Live activity")}
+              </span>
+            ) : xtermGateOpen ? (() => {
               const safeDetail = sanitizeAttachDetail(effectiveAttach.reason, effectiveAttach.detail);
               return (
                 <span
@@ -404,7 +425,7 @@ export function AgentScreenPanel({
                   {attachBadgeLabel(effectiveAttach, locale)}
                 </span>
               );
-            })()}
+            })() : null}
             {activeSnapshot?.fidelity.fidelity === "plain_text_only" && (
               <span
                 className={cx(
@@ -425,7 +446,17 @@ export function AgentScreenPanel({
             data-screen-toolbar-actions=""
             className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 sm:gap-2"
           >
-            {attachGateOpen && effectiveAttach.kind === "fallback" && effectiveAttach.canRetry && (
+            {blankPty && hasStructuredActivity && (
+              <button
+                type="button"
+                data-toggle-raw-pty=""
+                onClick={() => setPreferRawPty((v) => !v)}
+                className={cx(DARK_TOOLBAR_BUTTON, "border-white/[0.14] bg-white/[0.05] text-foreground hover:bg-white/[0.1]", FOCUS_RING)}
+              >
+                {showActivityView ? tr(locale, "原始 PTY", "Raw PTY") : tr(locale, "活动流", "Activity")}
+              </button>
+            )}
+            {xtermGateOpen && effectiveAttach.kind === "fallback" && effectiveAttach.canRetry && (
               <button
                 type="button"
                 data-attach-retry
@@ -475,7 +506,7 @@ export function AgentScreenPanel({
                 <ExternalLink size={12} aria-hidden="true" />
               </a>
             </div>
-            {(!attachGateOpen || effectiveAttach.kind === "fallback") &&
+            {(!xtermGateOpen || effectiveAttach.kind === "fallback") &&
               scopedSnapshotState.kind === "ready" && (
               <span
                 data-snapshot-age=""
@@ -499,7 +530,7 @@ export function AgentScreenPanel({
             visibility gate and Direct Keyboard. R3 P2-1: the strip (like
             the badge/Retry/layer) is gated on the same attachGateOpen and
             reads ONLY effectiveAttach — never the raw scoped ADT. */}
-        {attachGateOpen && effectiveAttach.kind !== "live" && (() => {
+        {xtermGateOpen && effectiveAttach.kind !== "live" && (() => {
           const diagnostic =
             effectiveAttach.kind === "fallback"
               ? diagnoseAttachFailure(effectiveAttach, selectedAddress, locale)
@@ -577,7 +608,51 @@ export function AgentScreenPanel({
             }}
             className="absolute inset-0 overflow-auto px-3.5 py-3 font-mono text-[12px] leading-5 text-terminal-foreground outline-none"
           >
-            {activeSnapshot === null ? (
+            {showActivityView ? (() => {
+              const jobId = selectedSummary?.labels?.["spawn_job_id"] ?? null;
+              const agentName = activeSnapshot?.agent ?? selectedSummary?.agent ?? null;
+              const tree = eventsData?.process_tree ?? null;
+              const rssKib = tree?.total_rss_kib ?? selectedSummary?.telemetry?.total_rss_kib ?? null;
+              const summary = eventsData?.summary ?? null;
+              const inFlight = summary?.in_flight_tools ?? [];
+              const leaf = tree?.active_leaf_command ?? selectedSummary?.telemetry?.active_command ?? null;
+              const events = eventsData?.events ?? [];
+              return (
+                <div data-activity-screen="" className="flex flex-col gap-2.5">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-[11px] text-muted-foreground">
+                    {jobId && <span className="font-semibold text-foreground">{jobId}</span>}
+                    {agentName && <span className="text-info">{agentName}</span>}
+                    {inFlight.length > 0 ? (
+                      <span className="truncate text-success">{inFlight[0].tool_name}{inFlight.length > 1 ? ` +${inFlight.length - 1}` : ""}</span>
+                    ) : leaf ? <span className="truncate text-foreground">{leaf}</span> : null}
+                    {summary && <span className="tnum">T{summary.turn_count} · {tr(locale, "工具", "tools")} {summary.tool_call_count}</span>}
+                    {rssKib !== null && <span className="tnum">RSS {formatRssKib(rssKib)}</span>}
+                    {selectedSummary?.cwd && <span className="min-w-0 truncate text-faint-foreground" title={selectedSummary.cwd}>{selectedSummary.cwd}</span>}
+                  </div>
+                  {events.length === 0 ? (
+                    <div className="rounded-md border border-white/[0.08] bg-white/[0.02] px-3 py-4 text-center text-caption text-muted-foreground">
+                      {tr(locale, "PTY 当前无画面输出，正在等待实时活动事件…", "PTY has no visible output yet; waiting for live activity events…")}
+                    </div>
+                  ) : (
+                    <ul className="space-y-1.5">
+                      {[...events].reverse().map((ev) => {
+                        const view = describeFusedEvent(ev, locale);
+                        return (
+                          <li key={ev.canonical_key} className="flex min-w-0 items-start gap-2 rounded-md border border-white/[0.06] bg-white/[0.03] px-2.5 py-1.5">
+                            <Badge tone={view.tone} className="shrink-0">{view.badge}</Badge>
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="break-words text-terminal-foreground">{view.text}</div>
+                              {view.detail && <div className="truncate text-[11px] text-faint-foreground">{view.detail}</div>}
+                            </div>
+                            {ev.timestamp_ms !== null && <span className="shrink-0 text-[11px] text-faint-foreground">{relativeTime(ev.timestamp_ms, locale)}</span>}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              );
+            })() : activeSnapshot === null ? (
               <div className="grid h-36 place-items-center text-caption text-faint-foreground">
                 {tr(locale, "正在获取屏幕…", "Loading screen…")}
               </div>
@@ -635,7 +710,7 @@ export function AgentScreenPanel({
               funnel marks data-xterm-live="1". The layer itself is
               pointer-transparent; only the live xterm host accepts
               pointer/selection events. */}
-          {attachGateOpen &&
+          {xtermGateOpen &&
             (effectiveAttach.kind === "connecting" ||
               effectiveAttach.kind === "live" ||
               effectiveAttach.kind === "reconnecting") && (
@@ -657,7 +732,7 @@ export function AgentScreenPanel({
           )}
         </div>
 
-        {attachGateOpen &&
+        {xtermGateOpen &&
           interactiveAttach &&
           effectiveAttach.kind !== "fallback" &&
           (effectiveAttach.kind !== "live" || effectiveAttach.mode !== "observe") && (

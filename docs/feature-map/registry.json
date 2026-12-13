@@ -4307,6 +4307,7 @@
         "web/test/standaloneTerminalView.test.ts",
         "web/test/stream.test.ts",
         "web/test/validated.test.ts",
+        "web/test/visibilityFixes.test.ts",
         "web/test/xtermTheme.test.ts",
         "web/src/components/home/ActionRequired.tsx",
         "web/src/replyFocus.ts",

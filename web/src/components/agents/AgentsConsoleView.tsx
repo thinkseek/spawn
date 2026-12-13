@@ -125,6 +125,7 @@ import {
   SNAPSHOT_POLL_MS,
   SNAPSHOT_POLL_LIVE_MS,
   isObserveOnlyTerminal,
+  isSnapshotVisuallyBlank,
   matchesSearch,
   preferredDefaultTerminal,
   primaryAgentStatus,
@@ -316,7 +317,7 @@ export function AgentsConsoleView({
     useState<QueueMutationState>({ kind: "idle" });
   const [observabilityTab, setObservabilityTab] =
     useState<ObservabilityTab>("events");
-  const [observabilityExpanded, setObservabilityExpanded] = useState(false);
+  const [observabilityExpanded, setObservabilityExpanded] = useState<boolean | null>(null);
   const [actionState, setActionState] = useState<ActionSubmissionState>({
     kind: "idle",
   });
@@ -492,6 +493,7 @@ export function AgentsConsoleView({
     setEditingItemId(null);
     setEditDraft("");
     setQueueOpen(null);
+    setObservabilityExpanded(null);
     if (selectedAddress === null) {
       setMobileDetailOpen(false);
       setSnapshotState({ kind: "idle" });
@@ -2076,6 +2078,7 @@ export function AgentsConsoleView({
                 onAttachLiveChange={setAttachLive}
                 onAttachTerminalExited={handleAttachTerminalExited}
                 onInputModeChange={setInputMode}
+                eventsData={eventsData}
                 locale={locale}
               />
 
@@ -2153,8 +2156,10 @@ export function AgentsConsoleView({
                 telemetry={selectedSummary?.telemetry ?? null}
                 tab={observabilityTab}
                 onTabChange={setObservabilityTab}
-                expanded={observabilityExpanded}
-                onToggleExpanded={() => setObservabilityExpanded((v) => !v)}
+                expanded={observabilityExpanded ?? isSnapshotVisuallyBlank(activeSnapshot)}
+                onToggleExpanded={() =>
+                  setObservabilityExpanded(!(observabilityExpanded ?? isSnapshotVisuallyBlank(activeSnapshot)))
+                }
               />
             </div>
           )}
