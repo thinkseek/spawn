@@ -2159,6 +2159,7 @@ mod tests {
             gateway_bridge: None,
             device_cache: Arc::new(DeviceAuthCache::new()),
             test_devices: Some(Arc::clone(devices)),
+            subscriptions: super::super::subscriptions::Store::in_memory(),
             peers: Arc::new(PeerTable::new()),
         }
     }

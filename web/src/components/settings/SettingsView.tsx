@@ -1,29 +1,25 @@
 import { ArrowRight, CircleDollarSign, Cpu, Gauge, KeyRound, Layers, Lock, ShieldCheck, SlidersHorizontal } from "lucide-react";
 
 import type { AuthSessionInfo } from "../../api";
-import { presetEngineModelLabel, type GradingCatalog } from "../../grading";
-import { fetchGrading, peekGrading } from "../../gradingApi";
 import type { Missions } from "../../missions";
-import { handleHashLinkClick, withRouteContext, type SettingsTab } from "../../navigation";
+import { handleHashLinkClick, withRouteContext } from "../../navigation";
 import { missionName } from "../../ordering";
 import { acceptPolicyLabel, deriveProjectPolicy } from "../../projectPolicy";
-import { useStorePoll, type PollResult } from "../../storePoll";
+import type { PollResult } from "../../storePoll";
 import { Card, CardHeader, EmptyState, FOCUS_RING, LiveStatus, PageHeader, cx, tr, useLocale } from "../ui";
 
-/** Settings entry (`#/settings`, `#/settings/subscriptions`, `#/settings/policies`):
- * unifies Subscriptions (wired to live provider/preset catalog until #732's
- * binding backend merges), Project Policies & Access (backed by real missions
- * and auth/device state), and direct navigation to Cost, Hardware, Grading,
- * and Scorecard. */
+/** Settings → Policies & Access (`#/settings/policies`): the read-only
+ * access role/devices and the real per-project policy summary. The sibling
+ * Settings → Subscriptions tab (`#/settings/subscriptions`, `#/subscriptions`)
+ * is answered by the dedicated SubscriptionsView (the #732 binding backend).
+ * Direct cards also reach Cost, Hardware, Grading, and Scorecard. */
 export function SettingsView({
-  tab,
   missions,
   authSession,
   readOnly,
   onOpenDevices,
   onNavigateHash,
 }: {
-  tab: SettingsTab;
   missions: PollResult<Missions>;
   authSession: AuthSessionInfo | null;
   readOnly: boolean;
@@ -31,14 +27,6 @@ export function SettingsView({
   onNavigateHash: (hash: string) => void;
 }) {
   const { locale } = useLocale();
-  // Reuse the shared `"grading"` poll key (same as GradingView: zero duplicate polling).
-  const grading = useStorePoll<GradingCatalog>("grading", fetchGrading, 15_000, {
-    initial: peekGrading,
-    enabled: tab === "subscriptions",
-  });
-
-  const presets = grading.data?.presets ?? [];
-  const routableCount = presets.filter((preset) => preset.routing_grade !== null).length;
   const missionList = missions.data?.missions ?? [];
 
   return (
@@ -47,14 +35,12 @@ export function SettingsView({
         repeatsNav
         title={
           <h1 className="truncate text-body font-semibold text-foreground">
-            {tab === "subscriptions"
-              ? tr(locale, "设置 · 订阅与模型渠道", "Settings · Subscriptions & channels")
-              : tr(locale, "设置 · 策略与访问", "Settings · Policies & access")}
+            {tr(locale, "设置 · 策略与访问", "Settings · Policies & access")}
           </h1>
         }
       >
         <LiveStatus
-          error={tab === "subscriptions" ? grading.error : missions.error}
+          error={missions.error}
           label={
             readOnly
               ? tr(locale, "只读访问", "Read-only")
@@ -65,88 +51,7 @@ export function SettingsView({
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
         <div className="mx-auto flex max-w-[1280px] flex-col gap-5">
-          {tab === "subscriptions" ? (
-            <>
-              <Card>
-                <CardHeader
-                  icon={<KeyRound size={14} />}
-                  title={tr(locale, "已接入模型渠道与预设", "Connected model channels & presets")}
-                  meta={
-                    grading.data && (
-                      <span className="tnum text-caption text-faint-foreground">
-                        {tr(locale, `${routableCount}/${presets.length} 个可路由`, `${routableCount}/${presets.length} routable`)}
-                      </span>
-                    )
-                  }
-                />
-                {grading.error && !grading.data ? (
-                  <div className="space-y-2 px-4 py-4 text-caption">
-                    <p className="text-destructive">
-                      {tr(locale, `无法读取模型与渠道目录：${grading.error}`, `Could not load channel catalog: ${grading.error}`)}
-                    </p>
-                    <a href="#/fleet" onClick={(event) => handleHashLinkClick(event, "#/fleet", onNavigateHash)} className={cx("inline-flex items-center gap-1 rounded-chip text-info hover:underline", FOCUS_RING)}>
-                      {tr(locale, "前往首页检查连接", "Check connection on Home")}
-                      <ArrowRight size={12} aria-hidden="true" />
-                    </a>
-                  </div>
-                ) : !grading.data ? (
-                  <p className="px-4 py-4 text-caption text-faint-foreground">
-                    {tr(locale, "正在读取渠道目录…", "Loading model channel catalog…")}
-                  </p>
-                ) : presets.length === 0 ? (
-                  <div className="p-5">
-                    <EmptyState
-                      icon={<KeyRound size={18} />}
-                      title={tr(locale, "暂无已注册的模型预设", "No model presets registered yet")}
-                      hint={tr(locale, "在控制面配置模型与订阅后，可在此查看状态与可路由等级。", "Configure models and subscriptions on the control plane to inspect routing status here.")}
-                    />
-                  </div>
-                ) : (
-                  <ul className="divide-y divide-surface-border">
-                    {presets.map((preset) => (
-                      <li key={preset.preset_id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 text-caption">
-                        <span className="font-medium text-foreground">{preset.preset_id}</span>
-                        <span className="font-mono text-micro text-muted-foreground">
-                          {presetEngineModelLabel(preset)}
-                        </span>
-                        <span
-                          className={cx(
-                            "ml-auto rounded-chip px-2 py-0.5 text-micro font-medium",
-                            preset.routing_grade !== null
-                              ? "bg-ok-tint text-success"
-                              : "bg-muted text-muted-foreground",
-                          )}
-                        >
-                          {preset.routing_grade !== null
-                            ? tr(locale, `可路由 · ${preset.routing_grade.toUpperCase()}`, `Routable · ${preset.routing_grade.toUpperCase()}`)
-                            : tr(locale, "未路由", "Not routable")}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                <div className="flex flex-wrap items-center gap-3 border-t border-surface-border px-4 py-2.5 text-caption text-muted-foreground">
-                  <span className="min-w-0 flex-1">
-                    {tr(
-                      locale,
-                      "Web 订阅接入、验证与共享额度池管理将在订阅中心后端合入后直接在此页提供。",
-                      "Web subscription onboarding, verification and shared quota pool controls appear here once the subscription center backend lands.",
-                    )}
-                  </span>
-                  <a
-                    href="#/grading"
-                    onClick={(event) => handleHashLinkClick(event, "#/grading", onNavigateHash)}
-                    className={cx("inline-flex shrink-0 items-center gap-1 rounded-chip font-medium text-foreground hover:underline", FOCUS_RING)}
-                  >
-                    {tr(locale, "查看完整评级与回放", "Open full Grading")}
-                    <ArrowRight size={12} aria-hidden="true" />
-                  </a>
-                </div>
-              </Card>
-            </>
-          ) : (
-            <>
-              <Card>
+          <Card>
                 <CardHeader
                   icon={<ShieldCheck size={14} />}
                   title={tr(locale, "访问权限与设备", "Access role & devices")}
@@ -254,8 +159,6 @@ export function SettingsView({
                   </ul>
                 )}
               </Card>
-            </>
-          )}
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             {[

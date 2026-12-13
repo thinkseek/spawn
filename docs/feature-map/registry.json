@@ -4014,6 +4014,9 @@
         "crates/spawn-cli/src/serve/small_model.rs",
         "crates/spawn-cli/src/serve/storage.rs",
         "crates/spawn-cli/src/serve/stream.rs",
+        "crates/spawn-cli/src/serve/subscriptions.rs",
+        "crates/spawn-cli/src/serve/subscriptions/tests.rs",
+        "crates/spawn-cli/src/serve/support_tests.rs",
         "crates/spawn-cli/src/serve/transport.rs",
         "crates/spawn-cli/src/serve/workers.rs",
         "crates/spawn-cli/tests/ws_observe_contract.rs",
@@ -5078,6 +5081,54 @@
       ]
     },
     {
+      "id": "cap-web-subscriptions",
+      "title": "Web Subscription Center",
+      "kind": "capability",
+      "parent": "domain-dashboard-web",
+      "summary": "Connect, verify, reauthorize and revoke account subscriptions from the Web (`#/subscriptions`): the engines' own zero-cost status interfaces and Keep's agent `GET /v1/state` leases, a masked account, the quota (unknown without an official figure), its source and next probe, concurrency slots, shared quota pools counted once, and no credential, token or raw account in the answer, browser storage or an export.",
+      "files": [
+        "web/src/components/subscriptions/SubscriptionsView.tsx",
+        "web/src/subscriptions.ts",
+        "web/src/subscriptionsApi.ts",
+        "web/test/subscriptions.test.ts"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-web-shell-design-system"
+        },
+        {
+          "kind": "relates_to",
+          "target": "cap-node-registry"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": [
+          "https://github.com/thinkseek/spawn/issues/732"
+        ]
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-cli --bin spawn subscriptions::tests && node --test web/test/subscriptions.test.ts"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
+      },
+      "derives_from": [
+        "intent-human-clarity",
+        "intent-fail-closed-safety"
+      ]
+    },
+    {
       "id": "cap-web-scorecard-cost",
       "title": "Web Scorecard & Token Cost Dashboards",
       "kind": "capability",
@@ -5816,6 +5867,10 @@
         {
           "kind": "depends_on",
           "target": "cap-web-show-view"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-web-subscriptions"
         },
         {
           "kind": "depends_on",

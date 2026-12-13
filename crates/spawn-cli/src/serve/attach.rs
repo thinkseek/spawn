@@ -7360,6 +7360,7 @@ mod tests {
             gateway_bridge: None,
             device_cache: Arc::new(crate::serve::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::super::subscriptions::Store::in_memory(),
             peers: server.peers(),
         }
     }
@@ -8921,6 +8922,7 @@ mod tests {
             gateway_bridge: None,
             device_cache: Arc::new(crate::serve::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            subscriptions: super::super::subscriptions::Store::in_memory(),
             peers: server.peers(),
         };
 
