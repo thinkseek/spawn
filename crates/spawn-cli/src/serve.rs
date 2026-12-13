@@ -203,7 +203,7 @@ mod storage;
 mod stream;
 mod subscriptions;
 #[cfg(test)]
-mod test_support;
+mod support_tests;
 mod transport;
 mod workers;
 
@@ -9661,7 +9661,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use serde_json::json;
 
-    use super::test_support::{Answer, exchange, post};
+    use super::support_tests::{Answer, exchange, post};
     use super::transport::BoundServer;
     use super::{
         Arc, BAD_REQUEST, Condvar, DEFAULT_LIMIT, FeatureAssociateRefusal, LogStart, MAX_IN_FLIGHT,

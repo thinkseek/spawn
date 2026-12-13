@@ -1,6 +1,6 @@
 //! The subscription center's tests: described in `serve/subscriptions.rs`.
 
-use super::super::test_support::{exchange, post};
+use super::super::support_tests::{exchange, post};
 use super::*;
 use serde_json::json;
 
