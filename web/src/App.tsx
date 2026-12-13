@@ -1422,6 +1422,7 @@ function DashboardShell({
               fleet={{ agents: fleet.data?.agents ?? null, error: fleet.error, checkedAt: fleet.checkedAt ?? null }}
               onOpenAgent={selectFleetAgent}
               initialAgents={peekGlobalAgents()}
+              authSession={authSession}
             />
           ) : view === "missions" ? (
             <MissionsView
@@ -1517,6 +1518,7 @@ function DashboardShell({
               onClose={() => setMasterOpen(false)}
               context={masterContext}
               onClearContext={() => setMasterContext(undefined)}
+              authSession={authSession}
             />
           </Suspense>
         </RouteErrorBoundary>

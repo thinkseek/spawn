@@ -225,3 +225,70 @@ test("a message too old to send by itself is held; the person discards it or sen
   assert.deepEqual(await box.pending(), []);
   await box.renew("gone");
 });
+
+test("#739 scoped outbox isolates accounts/projects and keeps blocked messages for text recovery", async () => {
+  const box = new Outbox(new MemoryOutboxStore(), counter());
+  const scopeA = { identity: "tok:aaa:operator", project: "https://spawn.local|/proj-a" };
+  const scopeB = { identity: "tok:bbb:operator", project: "https://spawn.local|/proj-a" };
+  await box.add("k-a1", "from account A", "auto", { ...scopeA, expected_principal: "device_operator:dev_a" });
+  await box.add("k-b1", "from account B", "auto", { ...scopeB, expected_principal: "device_operator:dev_b" });
+
+  // Account B sees and flushes ONLY its own entry; Account A's entry is untouched.
+  assert.deepEqual((await box.pending(scopeB)).map((e) => e.key), ["k-b1"]);
+  const flushedKeys: string[] = [];
+  const resB = await box.flush(
+    async (entry) => {
+      flushedKeys.push(entry.key);
+      return { state: "sent" };
+    },
+    () => false,
+    scopeB,
+  );
+  assert.deepEqual(flushedKeys, ["k-b1"]);
+  assert.deepEqual(resB.sent.map((e) => e.key), ["k-b1"]);
+  assert.deepEqual((await box.pending(scopeA)).map((e) => e.key), ["k-a1"]);
+
+  // Auth change blocks delivery WITHOUT deleting the message, so original text can be recovered.
+  const blockedRes = await box.flush(
+    async () => ({ state: "blocked", kind: "auth_changed", error: "HTTP 403: auth_changed" }),
+    () => false,
+    scopeA,
+  );
+  assert.equal(blockedRes.blocked.length, 1);
+  assert.equal(blockedRes.blocked[0].blocked?.kind, "auth_changed");
+  const stillKept = await box.pending(scopeA);
+  assert.equal(stillKept.length, 1);
+  assert.equal(stillKept[0].text, "from account A");
+
+  // Subsequent flushes NEVER retry a blocked entry automatically.
+  let retried = 0;
+  await box.flush(
+    async () => {
+      retried += 1;
+      return { state: "sent" };
+    },
+    () => false,
+    scopeA,
+  );
+  assert.equal(retried, 0);
+
+  // Legacy pre-#739 unscoped entries are surfaced as blocked for recovery (never stranded or auto-sent).
+  await box.add("k-legacy", "pre-upgrade master prompt", "auto");
+  const visible = await box.pending(scopeB);
+  assert.equal(visible.length, 1);
+  assert.equal(visible[0].key, "k-legacy");
+  assert.equal(visible[0].blocked?.kind, "auth_changed");
+  let legacySent = 0;
+  await box.flush(
+    async () => {
+      legacySent += 1;
+      return { state: "sent" };
+    },
+    () => false,
+    scopeB,
+  );
+  assert.equal(legacySent, 0);
+  await box.renew("k-legacy", scopeB);
+  await box.discard("k-legacy");
+  assert.deepEqual(await box.pending(scopeB), []);
+});

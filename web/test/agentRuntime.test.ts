@@ -5171,14 +5171,15 @@ test("AgentsConsoleView shares one serialized action chain and enforces epoch gu
   );
   // So does every queue request that can deliver at once, and each binds when it leaves.
   for (const [handler, request, first] of [
-    ["handleQueueDispatch", "postGlobalAgentQueueDispatch(targetAddress, built.request)", "if (res.ok) retireQueueKey(leaving);"],
-    ["handleQueueDrain", "postGlobalAgentQueueDrain(targetAddress, req)", ""],
-    ["handleQueuePromote", "postGlobalAgentQueuePromote(targetAddress, id, req)", ""],
-  ]) {
+    ["handleQueueDispatch", /await postGlobalAgentQueueDispatch\(\s*targetAddress,\s*built\.request[\s\S]*?\);/, "if (res.ok) retireQueueKey(leaving);"],
+    ["handleQueueDrain", /await postGlobalAgentQueueDrain\(targetAddress, req\);/, ""],
+    ["handleQueuePromote", /await postGlobalAgentQueuePromote\(targetAddress, id, req\);/, ""],
+  ] as const) {
     const body = view.slice(view.indexOf(`const ${handler} =`));
-    const sent = body.indexOf(`await ${request};`);
-    assert.ok(sent > 0, handler);
-    const answered = body.slice(sent + `await ${request};`.length).trimStart();
+    const match = request.exec(body);
+    assert.ok(match && match.index > 0, handler);
+    const sent = match.index;
+    const answered = body.slice(sent + match[0].length).trimStart();
     assert.ok(answered.startsWith(first), handler);
     assert.match(
       answered.slice(first.length),

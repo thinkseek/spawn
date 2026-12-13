@@ -1057,6 +1057,7 @@ export async function postMaster(
   body: Record<string, unknown>,
   signal?: AbortSignal,
   timeoutMs = MASTER_TIMEOUT_MS,
+  extraHeaders?: Record<string, string>,
 ): Promise<{ status: number | null; body: unknown }> {
   const controller = new AbortController();
   let timedOut = false;
@@ -1067,7 +1068,10 @@ export async function postMaster(
   const onAbort = () => controller.abort();
   signal?.addEventListener("abort", onAbort);
   try {
-    return await postJson(MASTER_URL, body, controller.signal, keyHeader(body));
+    return await postJson(MASTER_URL, body, controller.signal, {
+      ...keyHeader(body),
+      ...extraHeaders,
+    });
   } catch (cause) {
     if (timedOut && !signal?.aborted) {
       return { status: null, body: { error: `No answer in ${Math.round(timeoutMs / 1000)} s.` } };

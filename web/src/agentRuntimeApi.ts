@@ -439,9 +439,20 @@ export function postGlobalAgentQueueDispatch(
   address: string,
   request: AgentQueueDispatchRequest,
   signal?: AbortSignal,
+  guards?: {
+    readonly expectedPrincipal?: string | null;
+    readonly expectedTargetSession?: string | null;
+  },
 ): Promise<AgentResult<AgentQueueDispatchOutcome>> {
   const requestEpoch = getAuthEpoch();
   const { onUnauthorized, requestGeneration } = epochGuards(requestEpoch, signal);
+  const extraHeaders: Record<string, string> = {};
+  if (guards?.expectedPrincipal) {
+    extraHeaders["X-Spawn-Expected-Principal"] = guards.expectedPrincipal;
+  }
+  if (guards?.expectedTargetSession) {
+    extraHeaders["X-Spawn-Expected-Target-Session"] = guards.expectedTargetSession;
+  }
   return invalidateQueueOnSuccess(
     address,
     requestEpoch,
@@ -449,6 +460,7 @@ export function postGlobalAgentQueueDispatch(
     postAgentQueueDispatchWithFetch(browserFetch, apiHeaders(), address, request, {
       signal,
       onUnauthorized,
+      ...(Object.keys(extraHeaders).length > 0 ? { extraHeaders } : {}),
     }),
   );
 }

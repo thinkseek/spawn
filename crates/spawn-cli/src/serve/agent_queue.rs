@@ -367,6 +367,50 @@ pub(crate) fn dispatch_queue(
     key: &str,
     principal: &str,
 ) -> Result<(u16, AgentQueueDispatchOutcome), (u16, String)> {
+    dispatch_queue_with_target(access, target, req, key, principal, None)
+}
+
+fn verify_expected_target_session(
+    address: &TerminalAddress,
+    origin: &spawn_core::tui::TerminalOrigin,
+    expected_owner_session: Option<&str>,
+) -> Result<(), (u16, String)> {
+    let Some(expected) = expected_owner_session
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    match origin {
+        spawn_core::tui::TerminalOrigin::SpawnManaged { owner_session, .. }
+            if owner_session == expected =>
+        {
+            Ok(())
+        }
+        spawn_core::tui::TerminalOrigin::SpawnManaged { owner_session, .. } => Err((
+            409,
+            format!(
+                "target_changed: terminal {address} now belongs to session {owner_session}, \
+                 expected {expected}"
+            ),
+        )),
+        spawn_core::tui::TerminalOrigin::External => Err((
+            409,
+            format!(
+                "target_changed: terminal {address} is now external, expected session {expected}"
+            ),
+        )),
+    }
+}
+
+fn dispatch_queue_with_target(
+    access: QueueStoreAccess<'_>,
+    target: QueueHerdrTarget<'_>,
+    req: &AgentQueueDispatchRequest,
+    key: &str,
+    principal: &str,
+    expected_owner_session: Option<&str>,
+) -> Result<(u16, AgentQueueDispatchOutcome), (u16, String)> {
     let text = validate_dispatch_request(req).map_err(|e| (400, format!("{BAD_REQUEST}{e}")))?;
     validate_queue_key(key).map_err(|e| (400, format!("{BAD_REQUEST}{e}")))?;
 
@@ -391,6 +435,7 @@ pub(crate) fn dispatch_queue(
     }
 
     let (client, snap, origin) = inspect_live_client(target)?;
+    verify_expected_target_session(target.address, &origin, expected_owner_session)?;
     let is_live = matches!(snap.live_state(), TerminalLiveState::Live { .. });
     if is_live {
         verify_guard(&snap, req.expected_guard)?;
@@ -937,15 +982,17 @@ pub(super) fn post_queue_bytes(
     target: QueueHerdrTarget<'_>,
     raw_body: &[u8],
     header_key: Option<String>,
+    expected_owner_session: Option<&str>,
 ) -> Result<(u16, Value), (u16, String)> {
     let req: AgentQueueDispatchRequest = parse_required_json(raw_body, "agent queue dispatch")?;
     let key = super::idempotency(req.key.clone(), header_key, "a queue message")?;
-    let (status, outcome) = dispatch_queue(
+    let (status, outcome) = dispatch_queue_with_target(
         QueueStoreAccess::Pooled(pools),
         target,
         &req,
         key.as_str(),
         "human",
+        expected_owner_session,
     )?;
     serialize_json(status, outcome, "AgentQueueDispatchOutcome")
 }
@@ -1044,4 +1091,163 @@ pub(super) fn sync_events_bytes(
     let req: AgentEventsSyncRequest = parse_optional_json(raw_body, "agent events sync")?;
     let summary = sync_agent_events(QueueStoreAccess::WritePool(human), target, &req)?;
     serialize_json(200, summary, "AgentLedgerSyncSummary")
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::serve::auth_token;
+    use crate::serve::tests::{
+        MockAgentServerState, execution_starts, in_test_schema, raw_method, short_uds_sock_dir,
+        spawn_mock_agent_uds, stop_mock_agent_uds, with_live_viewer_server_with_agent_socket,
+    };
+
+    fn assert_issue_739_guards(
+        port: u16,
+        admin_json_hdr: &str,
+        viewer_json_hdr: &str,
+        srv_state: &MockAgentServerState,
+    ) -> usize {
+        let before = srv_state
+            .mutations
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let wrong_p =
+            format!("{admin_json_hdr}X-Spawn-Expected-Principal: device_operator:dev_other\r\n");
+        for (path, body) in [
+            (
+                "/api/agents/t1/queue",
+                r#"{"mode":"auto","text":"blocked by auth","key":"k739-auth-1"}"#,
+            ),
+            (
+                "/api/master/message",
+                r#"{"mode":"auto","text":"blocked master","key":"k739-master-auth"}"#,
+            ),
+        ] {
+            let res = raw_method(port, "POST", path, &wrong_p, body);
+            assert_eq!(res.status, 403, "{path}: {res:?}");
+            assert!(
+                res.body["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("auth_changed")),
+                "{path}: {res:?}"
+            );
+        }
+        assert_eq!(
+            raw_method(
+                port,
+                "POST",
+                "/api/agents/t1/queue",
+                viewer_json_hdr,
+                r#"{"mode":"auto","text":"viewer","key":"k739-viewer"}"#,
+            )
+            .status,
+            403
+        );
+        for (path, expected, body) in [
+            (
+                "/api/agents/t1/queue",
+                "session-other",
+                r#"{"mode":"auto","text":"wrong session","key":"k739-target-1"}"#,
+            ),
+            (
+                "/api/agents/t2/queue",
+                "loop-a",
+                r#"{"mode":"auto","text":"external","key":"k739-target-2"}"#,
+            ),
+        ] {
+            let hdr = format!("{admin_json_hdr}X-Spawn-Expected-Target-Session: {expected}\r\n");
+            let res = raw_method(port, "POST", path, &hdr, body);
+            assert_eq!(res.status, 409, "{path}: {res:?}");
+            assert!(
+                res.body["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("target_changed")),
+                "{path}: {res:?}"
+            );
+        }
+        assert_eq!(
+            srv_state
+                .mutations
+                .load(std::sync::atomic::Ordering::SeqCst),
+            before
+        );
+        before
+    }
+
+    #[test]
+    fn agent_queue_and_master_auth_target_guard_and_overnight_replay() {
+        let sock_dir = short_uds_sock_dir("agent-queue-739");
+        let mock_sock = sock_dir.join("hc.sock");
+        let (srv_handle, srv_state) = spawn_mock_agent_uds(&mock_sock);
+
+        in_test_schema(|owner, store| {
+            execution_starts(store);
+            let master = "issue-739-master-token";
+            let now = auth_token::current_epoch_secs().expect("clock");
+            let (viewer, _) =
+                auth_token::mint_viewer_token(master, now, 3_600).expect("mint viewer");
+            let admin_json =
+                format!("Authorization: Bearer {master}\r\nContent-Type: application/json\r\n");
+            let viewer_json =
+                format!("Authorization: Bearer {viewer}\r\nContent-Type: application/json\r\n");
+
+            with_live_viewer_server_with_agent_socket(
+                owner,
+                master,
+                Some(mock_sock.clone()),
+                |port, _pools| {
+                    let before =
+                        assert_issue_739_guards(port, &admin_json, &viewer_json, &srv_state);
+                    let pinned = format!(
+                        "{admin_json}X-Spawn-Expected-Principal: admin_token\r\n\
+                         X-Spawn-Expected-Target-Session: loop-a\r\n"
+                    );
+                    let body =
+                        r#"{"mode":"auto","text":"overnight task","key":"k739-overnight-1"}"#;
+                    let first = raw_method(port, "POST", "/api/agents/t1/queue", &pinned, body);
+                    assert_eq!(
+                        (
+                            first.status,
+                            &first.body["replayed"],
+                            &first.body["dispatched"]
+                        ),
+                        (200, &json!(false), &json!(true))
+                    );
+                    assert_eq!(first.body["item"]["status"], "delivered");
+                    let first_id = first.body["item"]["id"].as_i64().expect("item id");
+                    for _ in 0..2 {
+                        let rep = raw_method(port, "POST", "/api/agents/t1/queue", &pinned, body);
+                        assert_eq!(
+                            (
+                                rep.status,
+                                &rep.body["replayed"],
+                                rep.body["item"]["id"].as_i64()
+                            ),
+                            (200, &json!(true), Some(first_id))
+                        );
+                    }
+                    assert_eq!(
+                        srv_state
+                            .mutations
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                        before + 1
+                    );
+
+                    let m_hdr = format!("{admin_json}X-Spawn-Expected-Principal: admin_token\r\n");
+                    let m_body = r#"{"mode":"auto","text":"overnight master","key":"k739-m1"}"#;
+                    let m1 = raw_method(port, "POST", "/api/master/message", &m_hdr, m_body);
+                    let m2 = raw_method(port, "POST", "/api/master/message", &m_hdr, m_body);
+                    assert_eq!((m1.status, &m1.body["replayed"]), (202, &json!(false)));
+                    assert_eq!(
+                        (m2.status, &m2.body["replayed"], &m2.body["command_id"]),
+                        (202, &json!(true), &m1.body["command_id"])
+                    );
+                },
+            );
+        });
+
+        stop_mock_agent_uds(&mock_sock);
+        srv_handle.join().expect("mock agent srv join");
+    }
 }

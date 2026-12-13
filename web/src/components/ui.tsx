@@ -1,6 +1,8 @@
-import { CircleAlert, RefreshCw, WifiOff, X } from "lucide-react";
+import { CircleAlert, Copy, RefreshCw, WifiOff, X } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
+
+import { copyText } from "../clipboard";
 
 import { absoluteTitle, relativeTime, sinceText } from "../format";
 import {
@@ -577,4 +579,53 @@ export function AdtContractCard({
       )}
     </section>
   );
+}
+
+export function CopyTextButton({
+  locale,
+  text,
+  label,
+  dataAttr,
+}: {
+  locale: Locale;
+  text: string;
+  label?: string;
+  dataAttr?: string;
+}) {
+  const [copied, setCopied] = useState<"idle" | "ok" | "fail">("idle");
+  const handleCopy = async () => {
+    const ok = await copyText(text);
+    setCopied(ok ? "ok" : "fail");
+  };
+  return (
+    <button
+      type="button"
+      {...(dataAttr ? { [dataAttr]: "" } : {})}
+      onClick={() => void handleCopy()}
+      className={cx(
+        "inline-flex shrink-0 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 py-0.5 text-micro font-medium text-foreground hover:bg-surface-hover",
+        FOCUS_RING,
+      )}
+    >
+      <Copy size={11} aria-hidden="true" />
+      {copied === "ok"
+        ? tr(locale, "已复制", "Copied")
+        : copied === "fail"
+          ? tr(locale, "复制失败", "Copy failed")
+          : (label ?? tr(locale, "复制原文", "Copy"))}
+    </button>
+  );
+}
+
+export function blockedDeliveryLabel(
+  locale: Locale,
+  kind: "auth_changed" | "target_changed" | "blocked_auth" | "blocked_target" | "refused",
+): string {
+  if (kind === "auth_changed" || kind === "blocked_auth") {
+    return tr(locale, "授权已变，已阻止发送", "Authorization changed — blocked");
+  }
+  if (kind === "target_changed" || kind === "blocked_target") {
+    return tr(locale, "目标已变，已阻止发送", "Target changed — blocked");
+  }
+  return tr(locale, "未送达，可找回原文", "Not sent — recover text");
 }

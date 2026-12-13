@@ -2,7 +2,18 @@
 // shortcuts, large-paste folding and Prompt Stash. No React, no DOM: the
 // panel feeds it key chords and pasted text, and acts on what it answers.
 
-import type { AgentQueueItem, AgentQueueMode } from "./agent-runtime/types.ts";
+import type {
+  AgentHttpError,
+  AgentQueueItem,
+  AgentQueueMode,
+  TerminalOrigin,
+} from "./agent-runtime/types.ts";
+import {
+  readStoredText,
+  removeStoredText,
+  writeStoredJson,
+  type KeyValueStore,
+} from "./browserStorage.ts";
 
 /** Where a send goes while the agent is busy. The default follows the
  * auto-route (`auto` live, `queue` exited); the opposite steers into the
@@ -281,4 +292,364 @@ export function releaseSendGuard(track: PrimaryActionTrack): PrimaryActionTrack 
 /** Whether a Send click at `nowMs` lands inside the Stop → Send guard. */
 export function sendClickGuarded(track: PrimaryActionTrack, nowMs: number): boolean {
   return track.role === "send" && nowMs - track.sendAfterStopMs < STOP_SEND_GUARD_MS;
+}
+
+// ---------------------------------------------------------------------------
+// Scoped draft persistence & explicitly submitted pending agent outbox (#739)
+// ---------------------------------------------------------------------------
+
+/** Isolation boundary for unsent drafts and pending submissions:
+ * identity (account/credential) × project (origin/workspace) × target session. */
+export interface DraftScope {
+  readonly identity: string;
+  readonly project: string;
+  readonly session: string;
+}
+
+/** One unsent composer draft persisted under a specific {@link DraftScope}. */
+export interface ScopedDraftRecord {
+  readonly version: 2;
+  readonly id: string;
+  readonly identity: string;
+  readonly project: string;
+  readonly session: string;
+  readonly sentMode?: AgentQueueMode;
+  readonly blocks: readonly ComposerBlock[];
+  readonly updatedAtMs: number;
+}
+
+/** Closed delivery state for an explicitly submitted agent message. */
+export type PendingAgentState =
+  | { readonly kind: "pending" }
+  | { readonly kind: "blocked_target"; readonly reason: string }
+  | { readonly kind: "blocked_auth"; readonly reason: string }
+  | { readonly kind: "refused"; readonly reason: string };
+
+/** Explicitly submitted agent message waiting for reconnect/retry or recovery. */
+export interface PendingAgentEntry {
+  readonly key: string;
+  readonly identity: string;
+  readonly project: string;
+  readonly session: string;
+  readonly ownerSession: string | null;
+  readonly expectedPrincipal: string | null;
+  readonly mode: AgentQueueMode;
+  readonly blocks: readonly ComposerBlock[];
+  readonly text: string;
+  readonly createdAtMs: number;
+  readonly attempts: number;
+  readonly lastError: string | null;
+  readonly state: PendingAgentState;
+}
+
+export const DRAFT_STORAGE_PREFIX = "spawn.draft.v2:";
+export const AGENT_OUTBOX_STORAGE_PREFIX = "spawn.agentOutbox.v1:";
+const PROMPT_STASH_SCOPED_PREFIX = "spawn.composer.promptStash.v2:";
+const MAX_PENDING_AGENT_ENTRIES = 20;
+
+/** Non-reversible 64-bit hex fingerprint so raw tokens/paths never appear in storage keys. */
+export function scopeHash(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x050c5d1f;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= (code + i) & 0xffff;
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+/** Minimal auth-session shape needed to derive a non-secret identity scope. */
+export interface DraftAuthPrincipal {
+  readonly principal: string;
+  readonly role: string;
+  readonly device: { readonly id: string } | null;
+}
+
+/** Stable non-secret identity scope separating accounts, rotated tokens,
+ * cookie-bound devices, and read-only viewers. */
+export function draftIdentityScope(
+  token: string | null,
+  roleKind: "operator" | "viewer",
+  authSession?: DraftAuthPrincipal | null,
+): string {
+  if (token !== null) {
+    return `tok:${scopeHash(`tok:${token}`)}:${roleKind}`;
+  }
+  if (authSession) {
+    return `${authSession.principal}:${authSession.device?.id ?? "none"}:${authSession.role}`;
+  }
+  return `open:${roleKind}`;
+}
+
+/** Server `X-Spawn-Expected-Principal` header value for a verified session, or null. */
+export function expectedPrincipalTag(
+  authSession?: DraftAuthPrincipal | null,
+): string | null {
+  if (!authSession) return null;
+  if (authSession.device?.id) {
+    return `${authSession.principal}:${authSession.device.id}`;
+  }
+  return authSession.principal;
+}
+
+/** Project scope for a terminal: combines origin with workspace/project/cwd.
+ * Returns null when terminal metadata is not loaded yet. */
+export function terminalProjectScope(
+  terminal:
+    | {
+        readonly origin: TerminalOrigin;
+        readonly labels?: Record<string, string>;
+        readonly cwd?: string;
+      }
+    | null
+    | undefined,
+  origin: string,
+): string | null {
+  if (!terminal) return null;
+  const host = origin.trim() || "local";
+  const fromTerminal =
+    (terminal.origin.kind === "spawn_managed" ? terminal.origin.workspace?.trim() : "") ||
+    terminal.labels?.spawn_project?.trim() ||
+    terminal.labels?.project?.trim() ||
+    terminal.labels?.spawn_workspace?.trim() ||
+    terminal.labels?.repo?.trim() ||
+    terminal.cwd?.trim() ||
+    "";
+  return fromTerminal ? `${host}|${fromTerminal}` : host;
+}
+
+export function draftStorageKey(scope: DraftScope): string {
+  return `${DRAFT_STORAGE_PREFIX}${scope.identity}:${scopeHash(scope.project)}:${scopeHash(scope.session)}`;
+}
+
+export function agentOutboxStorageKey(scope: DraftScope): string {
+  return `${AGENT_OUTBOX_STORAGE_PREFIX}${scope.identity}:${scopeHash(scope.project)}:${scopeHash(scope.session)}`;
+}
+
+export function promptStashStorageKey(identity: string, project: string): string {
+  return `${PROMPT_STASH_SCOPED_PREFIX}${identity}:${scopeHash(project)}`;
+}
+
+function isQueueMode(raw: unknown): raw is AgentQueueMode {
+  return raw === "auto" || raw === "queue" || raw === "steer" || raw === "interrupt";
+}
+
+/** Parse one scoped draft; rejects malformed payloads or any scope mismatch (fail-closed). */
+export function parseScopedDraft(
+  raw: string | null,
+  expected: DraftScope,
+): ScopedDraftRecord | null {
+  if (!raw) return null;
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return null;
+  const r = data as Record<string, unknown>;
+  if (
+    r.version !== 2 ||
+    typeof r.id !== "string" ||
+    r.id.length === 0 ||
+    r.identity !== expected.identity ||
+    r.project !== expected.project ||
+    r.session !== expected.session ||
+    typeof r.updatedAtMs !== "number" ||
+    !Number.isFinite(r.updatedAtMs) ||
+    !Array.isArray(r.blocks) ||
+    !r.blocks.every(isBlock)
+  ) {
+    return null;
+  }
+  return {
+    version: 2,
+    id: r.id,
+    identity: r.identity,
+    project: r.project,
+    session: r.session,
+    ...(isQueueMode(r.sentMode) ? { sentMode: r.sentMode } : {}),
+    blocks: r.blocks,
+    updatedAtMs: r.updatedAtMs,
+  };
+}
+
+export function readScopedDraft(
+  store: KeyValueStore | null,
+  scope: DraftScope,
+): ScopedDraftRecord | null {
+  return parseScopedDraft(readStoredText(store, draftStorageKey(scope)), scope);
+}
+
+export function writeScopedDraft(
+  store: KeyValueStore | null,
+  scope: DraftScope,
+  record: ScopedDraftRecord | null,
+): boolean {
+  const key = draftStorageKey(scope);
+  if (record === null) return removeStoredText(store, key);
+  return writeStoredJson(store, key, record);
+}
+
+function parsePendingAgentState(raw: unknown): PendingAgentState | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const s = raw as Record<string, unknown>;
+  if (s.kind === "pending") return { kind: "pending" };
+  if (
+    (s.kind === "blocked_target" || s.kind === "blocked_auth" || s.kind === "refused") &&
+    typeof s.reason === "string"
+  ) {
+    return { kind: s.kind, reason: s.reason };
+  }
+  return null;
+}
+
+/** Parse pending agent submissions strictly filtered to `expected` scope. */
+export function parsePendingAgentEntries(
+  raw: string | null,
+  expected: DraftScope,
+): PendingAgentEntry[] {
+  if (!raw) return [];
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(data)) return [];
+  const out: PendingAgentEntry[] = [];
+  for (const item of data) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const r = item as Record<string, unknown>;
+    const state = parsePendingAgentState(r.state);
+    if (
+      state === null ||
+      typeof r.key !== "string" ||
+      r.key.length === 0 ||
+      r.identity !== expected.identity ||
+      r.project !== expected.project ||
+      r.session !== expected.session ||
+      (r.ownerSession !== null && typeof r.ownerSession !== "string") ||
+      (r.expectedPrincipal !== null && typeof r.expectedPrincipal !== "string") ||
+      !isQueueMode(r.mode) ||
+      typeof r.text !== "string" ||
+      typeof r.createdAtMs !== "number" ||
+      !Number.isFinite(r.createdAtMs) ||
+      typeof r.attempts !== "number" ||
+      !Number.isFinite(r.attempts) ||
+      (r.lastError !== null && typeof r.lastError !== "string") ||
+      !Array.isArray(r.blocks) ||
+      !r.blocks.every(isBlock)
+    ) {
+      continue;
+    }
+    out.push({
+      key: r.key,
+      identity: r.identity,
+      project: r.project,
+      session: r.session,
+      ownerSession: r.ownerSession,
+      expectedPrincipal: r.expectedPrincipal,
+      mode: r.mode,
+      blocks: r.blocks,
+      text: r.text,
+      createdAtMs: r.createdAtMs,
+      attempts: r.attempts,
+      lastError: r.lastError,
+      state,
+    });
+  }
+  return out.slice(0, MAX_PENDING_AGENT_ENTRIES);
+}
+
+export function readPendingAgentEntries(
+  store: KeyValueStore | null,
+  scope: DraftScope,
+): PendingAgentEntry[] {
+  return parsePendingAgentEntries(readStoredText(store, agentOutboxStorageKey(scope)), scope);
+}
+
+export function writePendingAgentEntries(
+  store: KeyValueStore | null,
+  scope: DraftScope,
+  entries: readonly PendingAgentEntry[],
+): boolean {
+  const key = agentOutboxStorageKey(scope);
+  if (entries.length === 0) return removeStoredText(store, key);
+  return writeStoredJson(store, key, entries.slice(0, MAX_PENDING_AGENT_ENTRIES));
+}
+
+export type TargetDeliveryCheck =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly kind: "blocked_target" | "blocked_auth";
+      readonly reason: string;
+    };
+
+/** Verify before retrying a pending submission that neither authorization nor target
+ * session/project has changed; returns a closed block reason otherwise. */
+export function checkAgentDeliveryTarget(
+  entry: PendingAgentEntry,
+  currentScope: DraftScope,
+  currentOwnerSession: string | null,
+  terminalPresent: boolean,
+): TargetDeliveryCheck {
+  if (entry.identity !== currentScope.identity) {
+    return {
+      ok: false,
+      kind: "blocked_auth",
+      reason: "当前登录身份或权限已变化，已阻止自动发送；可找回或复制原文。",
+    };
+  }
+  if (entry.project !== currentScope.project || entry.session !== currentScope.session) {
+    return {
+      ok: false,
+      kind: "blocked_target",
+      reason: "目标项目或会话已切换，已阻止自动发送；可找回或复制原文。",
+    };
+  }
+  if (!terminalPresent) {
+    return {
+      ok: false,
+      kind: "blocked_target",
+      reason: "目标终端已不存在，已阻止自动发送；可找回或复制原文。",
+    };
+  }
+  if (entry.ownerSession !== null && currentOwnerSession !== entry.ownerSession) {
+    return {
+      ok: false,
+      kind: "blocked_target",
+      reason: "目标终端所属会话已变化，已阻止自动发送；可找回或复制原文。",
+    };
+  }
+  return { ok: true };
+}
+
+/** Classify a failed agent queue dispatch into retryable vs blocked/refused recovery. */
+export function classifyPendingAgentError(
+  error: AgentHttpError,
+): "retry" | "blocked_auth" | "blocked_target" | "refused" {
+  switch (error.kind) {
+    case "network":
+    case "unavailable":
+      return "retry";
+    case "unauthorized":
+    case "forbidden_readonly":
+    case "forbidden_external":
+    case "forbidden_origin":
+      return "blocked_auth";
+    case "not_found":
+      return "blocked_target";
+    case "state_conflict":
+      return /target_changed/i.test(error.message) ? "blocked_target" : "refused";
+    case "idempotency_conflict":
+    case "guard_mismatch":
+    case "unobservable_selection":
+    case "bad_request":
+      return "refused";
+  }
 }
