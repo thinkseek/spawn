@@ -9,6 +9,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use spawn_core::task_recovery::{HandlerKind, RecoveryPhase, TaskRecoveryView};
 
 use super::{MissionRef, int, items, text};
 
@@ -166,6 +167,12 @@ pub(in crate::serve) struct InFlightTask {
     /// The `conflict` gate verdicts of the mission's earlier attempts at
     /// the same objective.
     pub(in crate::serve) earlier_conflicts: usize,
+    /// Who is currently handling this task when recovery/failover is active (#735).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::serve) handler: Option<HandlerKind>,
+    /// Scheduled retry/recheck timestamp in epoch ms when in `ScheduledRetry` (#735).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::serve) next_retry_at_ms: Option<i64>,
 }
 
 /// The latest send-back today.
@@ -327,13 +334,26 @@ fn progress(mission: &Value, since: i64) -> (HomeMissionProgress, i64) {
     let mut in_flight: Vec<InFlightTask> = tasks
         .iter()
         .filter(|(task, _)| task.is_open())
-        .map(|(task, raw)| InFlightTask {
-            task_id: int(raw, "id"),
-            title: text(raw, "task_title").map(str::to_string),
-            state_label: task.state_label(),
-            since_ms: task.latest_record(),
-            conflicts: task.conflicts(),
-            earlier_conflicts: earlier_conflicts(task, raw, &tasks),
+        .map(|(task, raw)| {
+            let recovery = raw
+                .get("recovery")
+                .and_then(|v| serde_json::from_value::<TaskRecoveryView>(v.clone()).ok());
+            let next_retry_at_ms = recovery.as_ref().and_then(|r| match r.phase {
+                RecoveryPhase::ScheduledRetry {
+                    next_retry_at_ms, ..
+                } => Some(next_retry_at_ms),
+                _ => None,
+            });
+            InFlightTask {
+                task_id: int(raw, "id"),
+                title: text(raw, "task_title").map(str::to_string),
+                state_label: task.state_label(),
+                since_ms: task.latest_record(),
+                conflicts: task.conflicts(),
+                earlier_conflicts: earlier_conflicts(task, raw, &tasks),
+                handler: recovery.map(|r| r.handler),
+                next_retry_at_ms,
+            }
         })
         .collect();
     in_flight.sort_by_key(|task| task.task_id.unwrap_or(0));

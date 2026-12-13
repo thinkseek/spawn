@@ -4614,6 +4614,7 @@ impl Integrator {
         }
         if upkeep {
             crate::agent_jobs::collect_from_env(store, &self.judge.root);
+            crate::agent_jobs::recovery::step_from_env(store, &self.judge.root);
             crate::remote_redispatch::redispatch_revisions_from_env(
                 store,
                 &self.judge.root,
@@ -4621,7 +4622,8 @@ impl Integrator {
             );
             crate::agent_jobs::reconcile_dead_letter_alerts(store);
         } else {
-            // Queue deadlines can expire without a log append.
+            // Queue deadlines and scheduled recovery timers can expire without a log append.
+            crate::agent_jobs::recovery::step_from_env(store, &self.judge.root);
             crate::agent_jobs::queue_admission_watch(store);
         }
         steps

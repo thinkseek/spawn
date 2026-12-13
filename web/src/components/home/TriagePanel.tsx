@@ -63,6 +63,17 @@ export function fullActionText(item: HomeActionItem): string | null {
       return [subject.summary, subject.excerpt].filter(Boolean).join("\n");
     case "agent_waiting":
       return [subject.ask, subject.text].filter(Boolean).join("\n");
+    case "task_recovery":
+      return [
+        `task #${subject.task_id} (${subject.mission_name})`,
+        `phase: ${subject.phase_kind}`,
+        subject.reason,
+        subject.bill_count && subject.total_usd
+          ? `bills: ${subject.bill_count} ($${subject.total_usd})`
+          : null,
+      ]
+        .filter(Boolean)
+        .join("\n");
   }
 }
 

@@ -60,8 +60,8 @@ use spawn_core::node_proto::grant::{
     AgentInputs, ArtifactRole, ArtifactUrl, TMPFS_MB, UNATTENDED_ENGINES, is_engine,
 };
 use spawn_core::node_proto::result::{
-    AgentReturn, PANE_KILLED, QUOTA_EXHAUSTED, ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED,
-    WrapperErrorKind,
+    AUTH_FAILURE, AUTH_REVOKED, AgentReturn, PANE_KILLED, QUOTA_EXHAUSTED, RATE_LIMITED,
+    ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED, WrapperErrorKind,
 };
 use spawn_core::port::StoreError;
 use spawn_postgres::{
@@ -1172,12 +1172,27 @@ pub(crate) fn ending(meta: &ResultMeta) -> Result<&AgentReturn, Failure> {
             ),
             // The engine's account is out of quota: its billing state, never
             // the node's hardware, so the node is not struck. The collection
-            // cools the preset and degrades the task onto another one when
-            // the catalog has one ([`quota_degrade`]); only then does it
-            // dead-letter.
+            // cools the quota pool and fails over to an independent candidate
+            // or schedules bounded retry (`recovery::handle_result_fault`).
             WrapperErrorKind::QuotaExhausted {} => Failure::dead(
                 QUOTA_EXHAUSTED,
                 "the engine's account is out of quota (quota_exhausted)",
+            ),
+            // Transient 429 rate limit: respects Retry-After, cools pool,
+            // never strikes the node.
+            WrapperErrorKind::RateLimited {} => Failure::dead(
+                RATE_LIMITED,
+                "the engine hit a transient HTTP 429 rate limit (rate_limited)",
+            ),
+            // Auth failure / revocation: never strikes the node; triggers
+            // re-auth at most once per pool incident.
+            WrapperErrorKind::AuthFailure {} => Failure::dead(
+                AUTH_FAILURE,
+                "the engine failed authentication (auth_failure)",
+            ),
+            WrapperErrorKind::AuthRevoked {} => Failure::dead(
+                AUTH_REVOKED,
+                "the engine's account authorization was revoked (auth_revoked)",
             ),
             WrapperErrorKind::FetchFailed {}
             | WrapperErrorKind::DigestMismatch {}
@@ -1517,6 +1532,9 @@ fn alert_dead_waiting(store: &PostgresStore) {
     match store.remote_agent_jobs_dead_waiting() {
         Ok(dead) => {
             for (job, task) in dead {
+                if recovery::suppresses_dead_letter_alert(store, task) {
+                    continue;
+                }
                 let why = "its job is dead-lettered: a node lost it, or it ran out of attempts";
                 alert_dead_letter(store, &job, Some(task), why);
             }
@@ -1558,6 +1576,24 @@ pub(crate) fn collect_from_env(store: &PostgresStore, root: &Path) {
     }
 }
 
+fn collect_ending_fault(
+    store: &PostgresStore,
+    dest: &Dest<'_>,
+    results: &AgentResults,
+    job: &RemoteAgentCompleted,
+    meta: &ResultMeta,
+    failure: Failure,
+) -> Collected {
+    match results.live() {
+        Ok(()) => settle_reserved(store, dest.root, results, job).unwrap_or_else(|| {
+            let now_ms = crate::grading::now_ms();
+            recovery::handle_result_fault(store, dest, results, job, meta, failure.clone(), now_ms)
+                .unwrap_or_else(|| fault(store, results, job, failure))
+        }),
+        Err(why) => Collected::Later(why),
+    }
+}
+
 /// One completed job, its result in `dir`.
 fn collect_one(
     store: &PostgresStore,
@@ -1583,19 +1619,14 @@ fn collect_one(
         Ok(checked) => checked,
         Err(Stop::Later(why)) => return Collected::Later(why),
         Err(Stop::Fault(failure)) => {
-            // A quota-exhausted engine: never a node fault, and the task's
-            // preset is cooled and, when possible, replaced (quota_degrade).
-            let quota = failure.evidence == QUOTA_EXHAUSTED;
-            return match results.live() {
-                Ok(()) => settle_reserved(store, root, results, job).unwrap_or_else(|| {
-                    if quota {
-                        quota_degrade(store, &Dest { root, lookup }, results, job, &meta, failure)
-                    } else {
-                        fault(store, results, job, failure)
-                    }
-                }),
-                Err(why) => Collected::Later(why),
-            };
+            return collect_ending_fault(
+                store,
+                &Dest { root, lookup },
+                results,
+                job,
+                &meta,
+                failure,
+            );
         }
     };
     // Git reads a copy here, never the spool, which may go away meanwhile.
@@ -1899,7 +1930,10 @@ fn report(
     reported: Reported,
 ) -> Collected {
     match reported.taken {
-        Ok(true) => valid(store, results, job, Collected::Reported { task, head }),
+        Ok(true) => {
+            recovery::record_attempt_succeeded(store, task, job, crate::grading::now_ms());
+            valid(store, results, job, Collected::Reported { task, head })
+        }
         Ok(false) => {
             let why = format!(
                 "task {task} took no report: it is no longer delivered as {} (its work is on \
@@ -3367,9 +3401,7 @@ fn unread(
     }
 }
 
-/// How long a quota-exhausted preset cools: the engine's hint
-/// (`meta.env.quota_retry_after_s`), 1800 s by default, bounded to the 5
-/// minutes to one day the integrator accepts.
+#[cfg(test)]
 fn quota_retry_after_s(meta: &ResultMeta) -> i64 {
     const DEFAULT: i64 = 1800;
     const MIN: i64 = 300;
@@ -3384,203 +3416,9 @@ fn quota_retry_after_s(meta: &ResultMeta) -> i64 {
 
 /// Where a degraded task's fresh remote job is dispatched from: the
 /// integrator's root and the deployment's settings.
-struct Dest<'a> {
-    root: &'a Path,
-    lookup: &'a dyn Fn(&str) -> Option<String>,
-}
-
-/// A quota-exhausted agent run (`failure`): cool the task's preset until the
-/// engine's retry hint, and, when the catalog has another sufficient preset
-/// that is not cooling, move the task onto it and dispatch a fresh job
-/// there instead of dead-lettering. The failed job is dead-lettered either
-/// way (unstruck); with no fallback the task waits with a `quota_exhausted`
-/// dead-letter alert, never on the same preset again, so there is no
-/// ping-pong loop.
-fn quota_degrade(
-    store: &PostgresStore,
-    dest: &Dest<'_>,
-    results: &AgentResults,
-    job: &RemoteAgentCompleted,
-    meta: &ResultMeta,
-    failure: Failure,
-) -> Collected {
-    let retry_s = quota_retry_after_s(meta);
-    let (Some(task), now_ms) = (job.task_id, crate::grading::now_ms()) else {
-        return fault(store, results, job, failure);
-    };
-    let cooling_until_ms = now_ms.saturating_add(retry_s.saturating_mul(1000));
-    let routed = match store.routed_task(task) {
-        Ok(Some(routed)) => routed,
-        Ok(None) => return fault(store, results, job, failure),
-        Err(error) => return Collected::Later(format!("task {task}: {error}")),
-    };
-    // Only a task still waiting for this run is degraded: one that moved on
-    // (a review, a cancel, a recovery) is its own, judged as any fault.
-    if routed.state != "delivered" {
-        return fault(store, results, job, failure);
-    }
-    let Some(current) = routed.preset_id.clone() else {
-        return fault(store, results, job, failure);
-    };
-    let catalog = match store.grading_catalog() {
-        Ok(catalog) => catalog,
-        Err(error) => return Collected::Later(format!("the grading catalog: {error}")),
-    };
-    let rejections = u32::try_from(routed.quality_rejections).unwrap_or(0);
-    // The preset being cooled is out of the race even before its record
-    // lands: routing otherwise picks it back as the cheapest sufficient one.
-    let others: Vec<_> = catalog
-        .iter()
-        .filter(|preset| preset.preset_id != current)
-        .cloned()
-        .collect();
-    let fallback =
-        spawn_core::grading::route_preset_at(routed.difficulty, rejections, None, &others, now_ms);
-    let Ok(fallback) = fallback else {
-        return quota_no_fallback(
-            store,
-            results,
-            job,
-            task,
-            &current,
-            cooling_until_ms,
-            failure,
-        );
-    };
-    // Settle the failed job first: the task's restart needs it ended, and a
-    // dead-lettered job no task waits on raises no alert.
-    match store.remote_job_fault(
-        &job.job_id,
-        job.lease_epoch,
-        &failure.evidence,
-        false,
-        FaultNext::DeadLetter,
-    ) {
-        Ok(outcome) => {
-            results.remove(&job.job_id, job.lease_epoch);
-            if outcome.next() != Some(FaultNext::DeadLetter) {
-                return Collected::Faulted {
-                    failure,
-                    next: outcome.next(),
-                };
-            }
-        }
-        Err(error) => return Collected::Later(format!("judge {}'s fault: {error}", job.job_id)),
-    }
-    println!(
-        "integrate: task {task}: preset {current} ran out of quota: cooled until \
-         {cooling_until_ms}, degraded to {}",
-        fallback.preset_id
-    );
-    if let Err(error) = store.task_degrade(
-        task,
-        &fallback.preset_id,
-        &current,
-        cooling_until_ms,
-        "quota_exhausted",
-    ) {
-        // The job is settled and the task waits: a person decides, with the
-        // alert's reason saying why the fallback stopped.
-        let why = format!(
-            "{}; the fallback to preset {} failed: {error}",
-            failure.reason, fallback.preset_id
-        );
-        alert_dead_letter(store, &job.job_id, Some(task), &why);
-        return Collected::Faulted {
-            failure: Failure {
-                reason: why,
-                ..failure
-            },
-            next: Some(FaultNext::DeadLetter),
-        };
-    }
-    quota_redispatch(store, dest, task, &job.job_id, &fallback, failure)
-}
-
-/// A quota-exhausted task with no other sufficient preset: cool the failing
-/// one and dead-letter, its alert saying so, unstruck.
-fn quota_no_fallback(
-    store: &PostgresStore,
-    results: &AgentResults,
-    job: &RemoteAgentCompleted,
-    task: i64,
-    current: &str,
-    cooling_until_ms: i64,
-    failure: Failure,
-) -> Collected {
-    if let Err(error) = store.grading_cool(current, Some(cooling_until_ms), "quota_exhausted") {
-        return Collected::Later(format!("cool preset {current}: {error}"));
-    }
-    fault(
-        store,
-        results,
-        job,
-        Failure {
-            reason: format!(
-                "{}; no other preset is graded for task {task} (cooled until \
-                 {cooling_until_ms})",
-                failure.reason
-            ),
-            ..failure
-        },
-    )
-}
-
-/// Dispatch a fresh remote job for the degraded task `task` onto `fallback`,
-/// keeping the failed job's timeout and attendance; a dispatch that fails
-/// leaves the task for a person (`spawn task remote --id <task>`).
-fn quota_redispatch(
-    store: &PostgresStore,
-    dest: &Dest<'_>,
-    task: i64,
-    job_id: &str,
-    fallback: &spawn_core::grading::RoutingDecision,
-    failure: Failure,
-) -> Collected {
-    let old = match store.remote_job(job_id) {
-        Ok(Some(old)) => old,
-        Ok(None) => {
-            return Collected::Faulted {
-                failure,
-                next: Some(FaultNext::DeadLetter),
-            };
-        }
-        Err(error) => return Collected::Later(format!("remote job {job_id}: {error}")),
-    };
-    let remote = Remote {
-        task,
-        engine: fallback
-            .engine_label
-            .clone()
-            .unwrap_or_else(|| DEFAULT_ENGINE.to_string()),
-        model: fallback.model_label.clone(),
-        attended_on: old.attended_on.clone(),
-        timeout_s: old
-            .spec
-            .get("timeout_s")
-            .and_then(Value::as_u64)
-            .filter(|seconds| *seconds >= 1)
-            .unwrap_or(DEFAULT_TIMEOUT.as_secs()),
-    };
-    // Automatic: the delivery re-checks the mission is still open (the
-    // task's path was not a person's `spawn task remote`).
-    if let Err(error) = dispatch(store, dest.root, &remote, &dest.lookup, DispatchMode::Auto) {
-        eprintln!(
-            "integrate: task {task}: its fresh remote job on {}: {error}: dispatch it with \
-             `spawn task remote --id {task}`",
-            fallback.preset_id
-        );
-    }
-    Collected::Faulted {
-        failure: Failure {
-            reason: format!(
-                "{}; rerouted to preset {}",
-                failure.reason, fallback.preset_id
-            ),
-            ..failure
-        },
-        next: Some(FaultNext::DeadLetter),
-    }
+pub(crate) struct Dest<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) lookup: &'a dyn Fn(&str) -> Option<String>,
 }
 
 /// `job`'s run judged valid (`spawn_remote_job_valid`), its stored result
@@ -4063,6 +3901,8 @@ pub(crate) fn queue_admission_watch(store: &PostgresStore) {
         }
     }
 }
+
+pub(crate) mod recovery;
 
 #[cfg(test)]
 mod tests;

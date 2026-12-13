@@ -695,3 +695,60 @@ test("home reads a queued remote agent with its node/task block", () => {
   const residentIdle = { ...queued!, task: null, role: { kind: "resident", name: "langlogic" } as const };
   assert.match(homeAgentName(residentIdle, "zh"), /langlogic/);
 });
+
+test("home reads task_recovery action items, handler ownership, and deep links (#735)", () => {
+  const raw = JSON.parse(readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8")) as Record<string, any>;
+  raw.missions.items[0].in_flight.push({
+    task_id: 735,
+    title: "Auto recovery task",
+    state_label: "in work",
+    since_ms: NOW - 10_000,
+    conflicts: 0,
+    earlier_conflicts: 0,
+    handler: {
+      kind: "auto_retry",
+      next_retry_at_ms: NOW + 60_000,
+      attempt: 1,
+      max_attempts: 3,
+    },
+    next_retry_at_ms: NOW + 60_000,
+  });
+  raw.action_required.items.push({
+    key: "task_recovery:735:reconcile_billing",
+    tone: "act",
+    since_ms: NOW - 5_000,
+    session_id: null,
+    agent_id: "agent_w_735",
+    subject: {
+      kind: "task_recovery",
+      task_id: 735,
+      mission_name: "Alpha",
+      handler: { kind: "human", reason: { kind: "reconcile_billing" } },
+      phase_kind: "reconcile_billing",
+      reason: "upstream billed 2 distinct charges",
+      next_retry_at_ms: null,
+      bill_count: 2,
+      total_usd: "0.60",
+    },
+    capability: { kind: "info_only" },
+    attention: { kind: "active" },
+  });
+  raw.action_required.act_count += 1;
+
+  const home = normalizeHome(raw);
+  const flight = home.missions.items[0].in_flight.find((t) => t.task_id === 735);
+  assert.equal(flight?.handler?.kind, "auto_retry");
+  assert.equal(flight?.next_retry_at_ms, NOW + 60_000);
+
+  const item = home.action_required.items.find((i) => i.key === "task_recovery:735:reconcile_billing");
+  assert.ok(item);
+  const words = subjectWords(item, "zh", NOW);
+  assert.ok(words.title.includes("T735"));
+  assert.ok(words.detail?.includes("2 笔账单"));
+  assert.deepEqual(actionDestination(item), {
+    kind: "hash",
+    href: "#/missions?task=735",
+    zh: "查看任务 T735",
+    en: "Open T735",
+  });
+});

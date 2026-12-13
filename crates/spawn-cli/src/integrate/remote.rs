@@ -79,8 +79,8 @@ use spawn_cas::{Digest, GitOid, TREE_SKIP_REGISTRY};
 use spawn_core::node_proto::artifact_path;
 use spawn_core::node_proto::grant::{ArtifactRole, ArtifactUrl, NODE_OWNED_ENV};
 use spawn_core::node_proto::result::{
-    QUOTA_EXHAUSTED, ResultMeta, SCRATCH_BUDGET_EXCEEDED, Signal, TMPFS_BUDGET_EXCEEDED,
-    WrapperErrorKind,
+    AUTH_FAILURE, AUTH_REVOKED, QUOTA_EXHAUSTED, RATE_LIMITED, ResultMeta, SCRATCH_BUDGET_EXCEEDED,
+    Signal, TMPFS_BUDGET_EXCEEDED, WrapperErrorKind,
 };
 use spawn_host::git_border::{BorderRefTarget, GitBorderAdapter};
 use spawn_host::workspace::DynRefLedger;
@@ -5290,13 +5290,31 @@ fn judge_without_a_run(meta: &ResultMeta) -> Option<Judged> {
                 FaultNext::Queued,
                 "the node's watchdog stopped the job: its data mount ran low",
             ),
-            // The engine's account is out of quota: a billing state, never
-            // the node's, so the job is requeued without a strike.
+            // The engine's account is out of quota, rate-limited, or failed auth:
+            // an external account state, never the node's hardware, so unstruck.
             WrapperErrorKind::QuotaExhausted {} => Judged::fault(
                 QUOTA_EXHAUSTED,
                 false,
                 FaultNext::Queued,
                 "the engine's account is out of quota (quota_exhausted)",
+            ),
+            WrapperErrorKind::RateLimited {} => Judged::fault(
+                RATE_LIMITED,
+                false,
+                FaultNext::Queued,
+                "the engine hit a transient rate limit (rate_limited)",
+            ),
+            WrapperErrorKind::AuthFailure {} => Judged::fault(
+                AUTH_FAILURE,
+                false,
+                FaultNext::Queued,
+                "the engine failed authentication (auth_failure)",
+            ),
+            WrapperErrorKind::AuthRevoked {} => Judged::fault(
+                AUTH_REVOKED,
+                false,
+                FaultNext::Queued,
+                "the engine's authorization was revoked (auth_revoked)",
             ),
             WrapperErrorKind::AgentDrained {}
             | WrapperErrorKind::PaneKilled {}

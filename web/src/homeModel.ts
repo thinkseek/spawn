@@ -13,6 +13,7 @@ import { tr } from "./i18n.ts";
 import { labelWords } from "./approvals.ts";
 import type { HomeNodeBuild, HomeUpgrade, NodeRolloutStatus, UpgradeLifecycle } from "./versionSkew.ts";
 import { ageText, alertTitle, escalationTitle, haltWords, oneLine, taskLabelText } from "./home.ts";
+import { handlerDisplay, normalizeHandlerKind, type HandlerKind } from "./taskRecovery.ts";
 
 // ---------------------------------------------------------------------------
 // The ADT
@@ -229,6 +230,8 @@ export interface InFlightTask {
   since_ms: number | null;
   conflicts: number;
   earlier_conflicts: number;
+  handler?: HandlerKind | null;
+  next_retry_at_ms?: number | null;
 }
 
 export interface HomeMissionProgress {
@@ -284,7 +287,18 @@ export type ActionSubject =
       node: string | null;
     }
   | { kind: "prompt"; approval_kind: string; label: string; summary: string | null; excerpt: string }
-  | { kind: "agent_waiting"; ask: string | null; text: string | null; label: string };
+  | { kind: "agent_waiting"; ask: string | null; text: string | null; label: string }
+  | {
+      kind: "task_recovery";
+      task_id: number;
+      mission_name: string;
+      handler: HandlerKind;
+      phase_kind: string;
+      reason: string;
+      next_retry_at_ms: number | null;
+      bill_count: number | null;
+      total_usd: string | null;
+    };
 
 export type ChoiceAction = "allow" | "allow_always" | "deny" | "keys";
 
@@ -803,7 +817,7 @@ function missions(value: unknown): MissionsSummary {
         in_flight: arr(mission.in_flight, `${path}.in_flight`).map((item, at) => {
           const taskPath = `${path}.in_flight[${at}]`;
           const task = obj(item, taskPath);
-          return {
+          const row: InFlightTask = {
             task_id: optNum(task.task_id, `${taskPath}.task_id`),
             title: optStr(task.title, `${taskPath}.title`),
             state_label: str(task.state_label, `${taskPath}.state_label`),
@@ -811,6 +825,13 @@ function missions(value: unknown): MissionsSummary {
             conflicts: num(task.conflicts, `${taskPath}.conflicts`),
             earlier_conflicts: num(task.earlier_conflicts, `${taskPath}.earlier_conflicts`),
           };
+          if (task.handler !== undefined) {
+            row.handler = normalizeHandlerKind(task.handler);
+          }
+          if (task.next_retry_at_ms !== undefined) {
+            row.next_retry_at_ms = optNum(task.next_retry_at_ms, `${taskPath}.next_retry_at_ms`);
+          }
+          return row;
         }),
         last_rejection: rejection && {
           task_id: optNum(rejection.task_id, `${path}.last_rejection.task_id`),
@@ -836,6 +857,7 @@ function subject(value: unknown, path: string): ActionSubject {
       "task_stall",
       "prompt",
       "agent_waiting",
+      "task_recovery",
     ] as const,
     `${path}.kind`,
   );
@@ -899,6 +921,21 @@ function subject(value: unknown, path: string): ActionSubject {
       };
     case "agent_waiting":
       return { kind, ask: optStr(raw.ask, `${path}.ask`), text: optStr(raw.text, `${path}.text`), label: str(raw.label, `${path}.label`) };
+    case "task_recovery": {
+      const handler = normalizeHandlerKind(raw.handler);
+      if (!handler) throw new HomeSchemaError(`${path}.handler`, "a HandlerKind");
+      return {
+        kind,
+        task_id: num(raw.task_id, `${path}.task_id`),
+        mission_name: str(raw.mission_name, `${path}.mission_name`),
+        handler,
+        phase_kind: str(raw.phase_kind, `${path}.phase_kind`),
+        reason: str(raw.reason, `${path}.reason`),
+        next_retry_at_ms: optNum(raw.next_retry_at_ms, `${path}.next_retry_at_ms`),
+        bill_count: optNum(raw.bill_count, `${path}.bill_count`),
+        total_usd: optStr(raw.total_usd, `${path}.total_usd`),
+      };
+    }
     default:
       return unknownKind(path, kind);
   }
@@ -1429,6 +1466,26 @@ export function subjectWords(
               : tr(locale, "它在等你回复", "It waits for your reply")));
       return { title: item.agent_id ?? item.session_id ?? labelWords(subject.label, locale), detail: asked, full: null };
     }
+    case "task_recovery": {
+      const display = handlerDisplay(subject.handler, locale, now);
+      const billingNote =
+        subject.bill_count !== null && subject.bill_count >= 2 && subject.total_usd
+          ? tr(
+              locale,
+              ` · 保留 ${subject.bill_count} 笔账单（合计 $${subject.total_usd}）待核对`,
+              ` · ${subject.bill_count} preserved bills ($${subject.total_usd}) to reconcile`,
+            )
+          : "";
+      return {
+        title: tr(
+          locale,
+          `T${subject.task_id} ${subject.mission_name} · ${display.label}`,
+          `T${subject.task_id} ${subject.mission_name} · ${display.label}`,
+        ),
+        detail: `${subject.reason}${billingNote}`,
+        full: null,
+      };
+    }
     default:
       return unknownKind("action.subject", subject);
   }
@@ -1542,6 +1599,13 @@ export function actionDestination(item: HomeActionItem): ActionDestination | nul
       }
       return null;
     }
+    case "task_recovery":
+      return {
+        kind: "hash",
+        href: `#/missions?task=${subject.task_id}`,
+        zh: `查看任务 T${subject.task_id}`,
+        en: `Open T${subject.task_id}`,
+      };
     case "supervisor_question":
     case "prompt":
     case "agent_waiting":
