@@ -13235,7 +13235,6 @@ fn a_labelled_job_requeued_by_a_graceful_drain_keeps_its_node() {
     };
     assert_eq!(granted_id.as_str(), id);
 }
-
 /// #748: `home_remote_agents` projects leased/queued agent jobs with the
 /// mission task's authoritative agent/session, text and resident name.
 #[test]

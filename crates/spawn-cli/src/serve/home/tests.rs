@@ -415,6 +415,26 @@ fn mission_progress_counts_open_missions_by_status() {
     assert!(matches!(summary.items[2].status, MissionStatus::Idle));
 }
 
+/// #729: a task that only reported is in flight, never counted delivered or
+/// completed; its words say it waits for its gate.
+#[test]
+fn a_reported_task_is_not_delivered() {
+    let board = json!({"missions": [{
+        "id": 1, "mission_name": "Gate", "state": "active", "gate": "/g", "accept": "gate",
+        "halted": null, "tasks": [
+            {"id": 20, "state": "reported", "created_at_ms": NOW - 2_000, "stages": []},
+            {"id": 21, "state": "landed", "created_at_ms": NOW - 1_000, "stages": []},
+        ],
+    }]});
+    let summary = super::missions::missions(Some(&board), NOW);
+    let mission = &summary.items[0];
+    assert_eq!(mission.total_tasks, 2);
+    assert_eq!(mission.completed_tasks, 1, "only the landed task is done");
+    assert_eq!(mission.in_flight_tasks, 1);
+    assert_eq!(mission.in_flight[0].task_id, Some(20));
+    assert_eq!(mission.in_flight[0].state_label, "gating");
+}
+
 // ---------------------------------------------------------------------------
 // Action required
 
@@ -1627,6 +1647,296 @@ fn remote_and_terminal_task_alerts_filter_moot_and_commandless_items() {
     assert_eq!(keys, ["alert:remote_agent_unreported:j56"]);
 }
 
+/// A board task with the `remote` ledger facts `/api/missions` annotates.
+fn remote_task(id: i64, state: &str, agent: &Value, gate: &Value) -> Value {
+    json!({
+        "id": id,
+        "mission_id": 7,
+        "state": state,
+        "agent_id": format!("agent_worker_{id}"),
+        "session_id": format!("session_worker_{id}"),
+        "remote": {"agent": agent, "gate": gate},
+    })
+}
+
+fn board_with(tasks: &Value) -> Value {
+    json!({
+        "missions": [{
+            "id": 7, "mission_name": "Remote", "state": "active", "halted": null,
+            "tasks": tasks,
+        }],
+        "residents": [], "holds": [],
+    })
+}
+
+fn ledger_job(job: &str, state: &str, node: Option<&str>) -> Value {
+    json!({
+        "job": job, "state": state, "attempts": 1, "max_attempts": 2,
+        "node": node, "enqueued_at_ms": NOW - 3_600_000,
+        "leased_at_ms": NOW - 600_000, "lease_expires_ms": NOW + 120_000,
+        "grace_until_ms": null, "queue_deadline_ms": null,
+        "finished_at_ms": null, "timeout_ms": 7_200_000,
+    })
+}
+
+fn queue_with_board(
+    board: &Value,
+    alerts: &Value,
+    now: i64,
+) -> super::actions::ActionRequiredSummary {
+    super::actions::action_required(&super::actions::Sources {
+        rows: &[],
+        attention: None,
+        board: Some(board),
+        alerts: Some(alerts),
+        approvals: None,
+        now,
+    })
+}
+
+/// #729 case 1: a rework task whose last job dead-lettered with no successor
+/// plan shows a stall with the command that gives it a fresh execution —
+/// from the ledger, even with no alert (or with its alert routed elsewhere).
+#[test]
+fn a_rework_dead_letter_without_a_successor_shows_a_recoverable_stall() {
+    let mut job = ledger_job("job_r61", "dead_letter", Some("node-a"));
+    job["finished_at_ms"] = json!(NOW - 900_000);
+    let board = board_with(&json!([remote_task(61, "revise", &job, &Value::Null)]));
+    let summary = queue_with_board(&board, &json!([]), NOW);
+    assert_eq!(summary.act_count, 1, "{:?}", summary.items);
+    let item = &summary.items[0];
+    assert_eq!(item.key, "task_stall:61");
+    let super::actions::ActionSubject::TaskStall {
+        task,
+        task_state,
+        job,
+        job_state,
+        reason,
+        node,
+    } = &item.subject
+    else {
+        panic!("not a task stall: {:?}", item.subject);
+    };
+    assert_eq!(*task, 61);
+    assert_eq!(task_state, "revise");
+    assert_eq!(job, "job_r61");
+    assert_eq!(job_state, "dead_letter");
+    assert_eq!(node.as_deref(), Some("node-a"));
+    assert_eq!(
+        reason,
+        "its remote job is dead-lettered and no successor job is planned"
+    );
+    assert_eq!(item.since_ms, Some(NOW - 900_000));
+    assert_eq!(
+        item.capability,
+        super::actions::ActionCapability::ReadOnly {
+            command: "spawn task restart --id 61".to_string()
+        }
+    );
+}
+
+/// #729: the `/api/missions` annotation and Home's stall reading agree on
+/// the same ledger rows — the same snapshot gives a dead-lettered rework
+/// task an action and a beating gate no action.
+#[test]
+fn the_board_annotation_and_the_home_stalls_read_the_same_ledger_rows() {
+    let mut board = json!({"missions": [{
+        "id": 7, "mission_name": "Remote", "state": "active", "halted": null,
+        "tasks": [
+            {"id": 61, "state": "revise", "agent_id": "agent_worker_61"},
+            {"id": 62, "state": "reported", "agent_id": "agent_worker_62"},
+        ],
+    }], "residents": [], "holds": []});
+    crate::serve::with_task_jobs(
+        &mut board,
+        &json!([
+            {"task": 61, "kind": "agent",
+             "job": "job_61", "state": "dead_letter", "attempts": 1, "max_attempts": 2,
+             "node": "node-a", "enqueued_at_ms": NOW - 7_200_000, "leased_at_ms": NOW - 7_000_000,
+             "lease_expires_ms": null, "grace_until_ms": null, "queue_deadline_ms": null,
+             "finished_at_ms": NOW - 900_000, "timeout_ms": 14_400_000},
+            {"task": 62, "kind": "gate",
+             "job": "job_62", "state": "leased", "attempts": 1, "max_attempts": 1,
+             "node": "node-b", "enqueued_at_ms": NOW - 600_000, "leased_at_ms": NOW - 300_000,
+             "lease_expires_ms": NOW + 120_000, "grace_until_ms": null,
+             "queue_deadline_ms": null, "finished_at_ms": null, "timeout_ms": 7_200_000},
+        ]),
+    );
+    let summary = queue_with_board(&board, &json!([]), NOW);
+    assert_eq!(summary.act_count, 1, "{:?}", summary.items);
+    assert_eq!(summary.items[0].key, "task_stall:61");
+    assert!(matches!(
+        &summary.items[0].subject,
+        super::actions::ActionSubject::TaskStall {
+            task: 61, job_state, job, ..
+        } if job_state == "dead_letter" && job == "job_61"
+    ));
+}
+
+/// #729 case 2: a gate job whose lease still beats is work in progress, not
+/// a stall; the same job with an expired lease shows again.
+#[test]
+fn a_live_gate_lease_is_processing_and_an_expired_one_is_a_stall() {
+    let alert = json!([{
+        "key": "task_gate_wait_stalled:62:1799", "kind": "task_gate_wait_stalled",
+        "subject": "task #62", "state": "open", "text": "gate waited too long",
+        "fired_at_ms": NOW - 60_000,
+        "evidence": {"task": 62, "command": "spawn task restart --id 62"},
+    }]);
+    let gate = ledger_job("job_g62", "leased", Some("node-b"));
+    let board = board_with(&json!([remote_task(62, "reported", &Value::Null, &gate)]));
+    assert!(
+        queue_with_board(&board, &alert, NOW).items.is_empty(),
+        "a beating gate lease is processing, not a stall"
+    );
+
+    // Its lease stopped beating: the alert applies and the task shows once.
+    let mut expired = gate;
+    expired["lease_expires_ms"] = json!(NOW - 1_000);
+    let board = board_with(&json!([remote_task(
+        62,
+        "reported",
+        &Value::Null,
+        &expired
+    )]));
+    let summary = queue_with_board(&board, &alert, NOW);
+    assert_eq!(summary.act_count, 1);
+    assert_eq!(summary.items[0].key, "alert:task_gate_wait_stalled:62:1799");
+    assert_eq!(
+        summary.items[0].subject,
+        super::actions::ActionSubject::Alert {
+            alert_key: "task_gate_wait_stalled:62:1799".to_string(),
+            alert_kind: "task_gate_wait_stalled".to_string(),
+            subject: "task #62".to_string(),
+            text: "gate waited too long".to_string(),
+            verdict: None,
+        }
+    );
+
+    // With no alert left, the ledger still says the lease expired.
+    let summary = queue_with_board(&board, &json!([]), NOW);
+    assert_eq!(summary.act_count, 1);
+    assert!(matches!(
+        summary.items[0].subject,
+        super::actions::ActionSubject::TaskStall { task: 62, .. }
+    ));
+}
+
+/// #729: a new attempt that took the task over makes the old dead letter
+/// history; when the new attempt misses its queue deadline, the stall shows
+/// again — one item for the one task.
+#[test]
+fn a_new_attempt_supersedes_the_old_dead_letter_and_its_missed_deadline_shows_again() {
+    let old = json!([{
+        "key": "remote_agent_dead:job_old", "kind": "remote_agent_dead_letter",
+        "subject": "task #63", "state": "open", "text": "old attempt died",
+        "fired_at_ms": NOW - 3_600_000,
+        "evidence": {"task": 63, "job_id": "job_old", "command": "spawn task restart --id 63"},
+    }]);
+    let mut retry = ledger_job("job_new", "queued", None);
+    retry["leased_at_ms"] = Value::Null;
+    retry["lease_expires_ms"] = Value::Null;
+    retry["queue_deadline_ms"] = json!(NOW + 300_000);
+    let board = board_with(&json!([remote_task(63, "delivered", &retry, &Value::Null)]));
+    assert!(
+        queue_with_board(&board, &old, NOW).items.is_empty(),
+        "the old dead letter is superseded and the retry is not due yet"
+    );
+
+    retry["queue_deadline_ms"] = json!(NOW - 1_000);
+    let board = board_with(&json!([remote_task(63, "delivered", &retry, &Value::Null)]));
+    let summary = queue_with_board(&board, &old, NOW);
+    assert_eq!(
+        summary.act_count, 1,
+        "one task, one action: {:?}",
+        summary.items
+    );
+    assert_eq!(summary.items[0].key, "task_stall:63");
+}
+
+/// #729 counterexamples: a paused or halted mission's task, a cancelled or
+/// landed task, and a dead letter beaten by a fresh running attempt are not
+/// stalls.
+#[test]
+fn paused_halted_terminal_and_running_tasks_are_not_stalls() {
+    let mut dead = ledger_job("job_64", "dead_letter", Some("node-c"));
+    dead["finished_at_ms"] = json!(NOW - 10_000);
+    let board = json!({
+        "missions": [
+            {"id": 7, "state": "active", "halted": null,
+             "paused": {"event_id": 5, "at_ms": NOW - 1_000},
+             "tasks": [remote_task(64, "delivered", &dead, &Value::Null)]},
+            {"id": 8, "state": "done", "halted": null,
+             "tasks": [remote_task(66, "cancelled", &dead, &Value::Null)]},
+            {"id": 9, "state": "active", "halted": "floor",
+             "tasks": [remote_task(65, "delivered", &dead, &Value::Null)]},
+            {"id": 10, "state": "active", "halted": null,
+             "tasks": [remote_task(67, "landed", &dead, &Value::Null)]},
+            {"id": 11, "state": "active", "halted": null,
+             "tasks": [remote_task(68, "delivered",
+                                   &ledger_job("job_68", "leased", Some("node-d")), &Value::Null)]},
+        ],
+        "residents": [], "holds": [],
+    });
+    let summary = queue_with_board(&board, &json!([]), NOW);
+    // The halted mission's own resume row is its one item; none of the tasks
+    // is a stall.
+    let stalls: Vec<_> = summary
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.subject,
+                super::actions::ActionSubject::TaskStall { .. }
+            )
+        })
+        .collect();
+    assert!(
+        stalls.is_empty(),
+        "no stall for paused, halted, terminal or running work: {:?}",
+        summary.items
+    );
+}
+
+/// #729: two stall alerts about one task count as one owner action, and the
+/// supervisor being online does not hide either.
+#[test]
+fn task_stall_actions_are_deduplicated_per_task_even_with_a_live_supervisor() {
+    let alerts = json!([
+        {"key": "remote_agent_dead:job_70", "kind": "remote_agent_dead_letter",
+         "subject": "task #70", "state": "open", "text": "dead",
+         "fired_at_ms": NOW - 60_000,
+         "evidence": {"task": 70, "job_id": "job_70", "command": "spawn task restart --id 70"}},
+        {"key": "task_revise_stalled:70:1799", "kind": "task_revise_stalled",
+         "subject": "task #70", "state": "open", "text": "stalled",
+         "fired_at_ms": NOW - 30_000,
+         "evidence": {"task": 70, "command": "spawn task restart --id 70"}},
+    ]);
+    let board = board_with(&json!([remote_task(
+        70,
+        "delivered",
+        &ledger_job("job_70", "dead_letter", Some("node-e")),
+        &Value::Null
+    )]));
+    let mut sup = row(
+        "session_supervisor",
+        "agent_supervisor",
+        "supervisor",
+        &working(),
+    );
+    sup["judgement"] = json!({"stuck": 0.05, "state": "WORKING"});
+    let summary = super::actions::action_required(&super::actions::Sources {
+        rows: &[sup],
+        attention: None,
+        board: Some(&board),
+        alerts: Some(&alerts),
+        approvals: None,
+        now: NOW,
+    });
+    assert_eq!(summary.act_count, 1, "{:?}", summary.items);
+    assert_eq!(summary.items[0].key, "alert:remote_agent_dead:job_70");
+}
+
 /// #620: the bucket is the server's: unmarked or woken by a newer event or
 /// a passed snooze is active; else settled or snoozed as the owner marked.
 #[test]
@@ -1977,9 +2287,19 @@ fn supervisor_first_routing_hides_operational_alerts_when_healthy_and_escalates_
         "told": [],
         "holds": [],
     });
+    // #729: a live supervisor does not hide a task stall. Its presence may
+    // be working a red main, a host-fault streak or a landing behind a
+    // deploy, but a dead-lettered, stalled, undelivered or gate-waiting task
+    // still needs the owner's decision visible.
     assert_eq!(
         action_keys(&[healthy_sup.clone()], &op_alerts, Some(&attention)),
         [
+            "alert:k3",
+            "alert:k4",
+            "alert:k5",
+            "alert:k6",
+            "alert:k9",
+            "alert:k10",
             "alert:keep1",
             "alert:keep2",
             "alert:keep3",
@@ -2042,7 +2362,18 @@ fn supervisor_first_routing_escalates_on_supervisor_stuck_alert_judge_down_and_c
     rejudged_sup["judgement"] = json!({"stuck": Value::Null, "state": "WORKING"});
     assert_eq!(
         action_keys(&[rejudged_sup], &Value::Array(with_sup_stuck), None),
-        ["alert:keep1", "alert:keep2", "alert:keep3", "alert:keep4"]
+        [
+            "alert:k3",
+            "alert:k4",
+            "alert:k5",
+            "alert:k6",
+            "alert:k9",
+            "alert:k10",
+            "alert:keep1",
+            "alert:keep2",
+            "alert:keep3",
+            "alert:keep4"
+        ]
     );
 
     // Open judge_down escalates operational alerts to Home.

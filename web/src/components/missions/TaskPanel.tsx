@@ -17,6 +17,7 @@ import { taskTitle } from "../../ordering";
 import { VerdictBadge } from "../rsi/Phase";
 import { FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
 import { taskLiveness } from "../../taskActivity";
+import { taskRemoteLine } from "../../taskRemote";
 import { TaskText, useTaskTexts } from "./TaskTexts";
 import { AgentLink, Collapsible, TaskGradingDetails } from "./parts";
 import { TaskActivityLine } from "./TaskActivity";
@@ -66,6 +67,7 @@ export function TaskPanel({
   const outcome = OUTCOME_LABEL[bar.outcome];
   const title = task.label ?? taskTitle(task, { missionName: lane.name });
   const hasDetails = Boolean(task.candidate || task.metric || task.model === "cheap" || grading);
+  const remoteLine = taskRemoteLine(task.remote, now, locale, task.raw_state ?? task.state);
 
   return (
     <motion.aside
@@ -100,6 +102,21 @@ export function TaskPanel({
                 liveness={taskLiveness(task, Boolean(lane.mission.gate), now)}
                 now={now}
               />
+            </div>
+          )}
+          {!terminal && remoteLine && (
+            <div
+              className={cx(
+                "mt-1 text-micro",
+                remoteLine.tone === "warning"
+                  ? "text-warning"
+                  : remoteLine.tone === "success"
+                    ? "text-success"
+                    : "text-muted-foreground",
+              )}
+              data-remote-job-state={task.remote?.agent?.state ?? task.remote?.gate?.state ?? null}
+            >
+              {remoteLine.text}
             </div>
           )}
         </div>

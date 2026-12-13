@@ -123,6 +123,35 @@ export interface TaskParked {
   scenarios: string[];
 }
 
+/** The remote job a task waits on now (`/api/missions` task `remote`): the
+ * delivery's canonical agent job (recovery successors followed) or its
+ * latest gate job, with the lease, retry and owner facts the ledger holds. */
+export interface TaskRemoteJob {
+  job: string;
+  /** `queued`, `leased`, `result_pending`, `completed`, `fallback_local`,
+   * `dead_letter` or `cancelled`. */
+  state: string;
+  attempts: number;
+  max_attempts: number | null;
+  /** The node that held it, when one did: who was working on it. */
+  node: string | null;
+  enqueued_at_ms: number | null;
+  leased_at_ms: number | null;
+  lease_expires_ms: number | null;
+  grace_until_ms: number | null;
+  queue_deadline_ms: number | null;
+  finished_at_ms: number | null;
+  /** The wall clock its spec set, in milliseconds. */
+  timeout_ms: number | null;
+}
+
+/** A task's remote jobs: its canonical agent job and its latest gate job,
+ * each null when it has none (an older server sends no `remote` at all). */
+export interface TaskRemote {
+  agent: TaskRemoteJob | null;
+  gate: TaskRemoteJob | null;
+}
+
 /** One of a task's records in the control stream (`spawn task stages`). */
 export interface TaskStage {
   /** The record type without `task.`: assigned, delivered, reported,
@@ -185,6 +214,9 @@ export interface MissionTask extends Labels, TaskGradingInput {
   /** Parked by the load-sensitive bound; null for any other task, and
    * absent from an older server. */
   parked?: TaskParked | null;
+  /** The remote job it waits on now; null when it has none, and absent from
+   * an older server. */
+  remote?: TaskRemote | null;
   created_by: string | null;
   created_at_ms: number | null;
   updated_at_ms: number | null;
@@ -308,6 +340,35 @@ function normalizeParked(value: unknown): TaskParked | null {
   return { pushed, scenarios };
 }
 
+function normalizeRemoteJob(value: unknown): TaskRemoteJob | null {
+  if (!isObject(value)) return null;
+  const job = optionalText(value.job);
+  const state = optionalText(value.state);
+  if (job === null || state === null) return null;
+  return {
+    job,
+    state,
+    attempts: Math.max(0, Math.trunc(optionalNumber(value.attempts) ?? 0)),
+    max_attempts: optionalNumber(value.max_attempts),
+    node: optionalText(value.node),
+    enqueued_at_ms: optionalNumber(value.enqueued_at_ms),
+    leased_at_ms: optionalNumber(value.leased_at_ms),
+    lease_expires_ms: optionalNumber(value.lease_expires_ms),
+    grace_until_ms: optionalNumber(value.grace_until_ms),
+    queue_deadline_ms: optionalNumber(value.queue_deadline_ms),
+    finished_at_ms: optionalNumber(value.finished_at_ms),
+    timeout_ms: optionalNumber(value.timeout_ms),
+  };
+}
+
+function normalizeRemote(value: unknown): TaskRemote | null {
+  if (!isObject(value)) return null;
+  const agent = normalizeRemoteJob(value.agent);
+  const gate = normalizeRemoteJob(value.gate);
+  if (agent === null && gate === null) return null;
+  return { agent, gate };
+}
+
 function normalizeStage(value: unknown): TaskStage | null {
   if (!isObject(value)) return null;
   const stage = optionalText(value.stage);
@@ -361,6 +422,7 @@ function normalizeTask(value: unknown): MissionTask | null {
     rework_step_up: normalizeTaskReworkStepUp(value.rework_step_up),
     held_by: optionalNumber(value.held_by),
     parked: normalizeParked(value.parked),
+    remote: normalizeRemote(value.remote),
     created_by: optionalText(value.created_by),
     created_at_ms: optionalNumber(value.created_at_ms),
     updated_at_ms: optionalNumber(value.updated_at_ms),

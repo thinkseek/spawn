@@ -271,6 +271,18 @@ export type ActionSubject =
   | { kind: "mission_halted"; mission_id: number; mission_name: string; reason: string; gone: string[] }
   | { kind: "source_held"; source: string; waiting: number; reason: string | null; expires_ms: number | null }
   | { kind: "alert"; alert_key: string; alert_kind: string; subject: string; text: string; verdict?: string | null }
+  /** A task whose remote job stopped moving it (dead letter with no
+   * successor, expired lease or missed retry deadline), read from the ledger
+   * (#729) rather than from an alert. */
+  | {
+      kind: "task_stall";
+      task: number;
+      task_state: string;
+      job: string;
+      job_state: string;
+      reason: string;
+      node: string | null;
+    }
   | { kind: "prompt"; approval_kind: string; label: string; summary: string | null; excerpt: string }
   | { kind: "agent_waiting"; ask: string | null; text: string | null; label: string };
 
@@ -815,7 +827,16 @@ function subject(value: unknown, path: string): ActionSubject {
   const raw = obj(value, path);
   const kind = oneOf(
     raw.kind,
-    ["supervisor_question", "escalation", "mission_halted", "source_held", "alert", "prompt", "agent_waiting"] as const,
+    [
+      "supervisor_question",
+      "escalation",
+      "mission_halted",
+      "source_held",
+      "alert",
+      "task_stall",
+      "prompt",
+      "agent_waiting",
+    ] as const,
     `${path}.kind`,
   );
   switch (kind) {
@@ -858,6 +879,16 @@ function subject(value: unknown, path: string): ActionSubject {
       }
       return alertSubject;
     }
+    case "task_stall":
+      return {
+        kind,
+        task: num(raw.task, `${path}.task`),
+        task_state: str(raw.task_state, `${path}.task_state`),
+        job: str(raw.job, `${path}.job`),
+        job_state: str(raw.job_state, `${path}.job_state`),
+        reason: str(raw.reason, `${path}.reason`),
+        node: optStr(raw.node, `${path}.node`),
+      };
     case "prompt":
       return {
         kind,
@@ -1371,6 +1402,16 @@ export function subjectWords(
         detail: subject.text,
         full: null,
       };
+    case "task_stall": {
+      const dead = subject.job_state === "dead_letter";
+      const title = dead
+        ? tr(locale, `任务 T${subject.task} 的远端作业已死信，无人接手`, `T${subject.task}'s remote job is dead-lettered; no one will pick it up`)
+        : tr(locale, `任务 T${subject.task} 无人推进`, `T${subject.task} is not moving`);
+      const owner = subject.node
+        ? tr(locale, ` · 最后在 ${subject.node}`, ` · last on ${subject.node}`)
+        : "";
+      return { title, detail: `${subject.reason}${owner}`, full: null };
+    }
     case "prompt":
       return {
         title: item.agent_id ?? item.session_id ?? labelWords(subject.label, locale),
@@ -1428,6 +1469,13 @@ export function actionDestination(item: HomeActionItem): ActionDestination | nul
       };
     case "source_held":
       return { kind: "hash", href: "#/missions", zh: "查看任务线", en: "Open missions" };
+    case "task_stall":
+      return {
+        kind: "hash",
+        href: `#/missions?task=${subject.task}`,
+        zh: `查看任务 T${subject.task}`,
+        en: `Open T${subject.task}`,
+      };
     case "alert": {
       const haystack = `${subject.subject} ${subject.alert_key}`;
       const taskId = idAfterMarker(haystack, "task #");

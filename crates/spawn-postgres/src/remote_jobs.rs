@@ -1971,6 +1971,50 @@ select coalesce(jsonb_agg(jsonb_build_object(
         or (j.state = 'queued'
             and (mt.state is null or mt.state in ('assigned', 'delivered', 'revise'))))";
 
+/// The remote job each open task waits on now
+/// ([`PostgresStore::home_task_jobs`]): the delivery's canonical agent job
+/// (`spawn_task_remote_job`, which walks recovery successors) and the
+/// latest gate job of the task, each with the lease, retry time and node
+/// Home needs to tell "being worked on" from "nobody will pick it up".
+/// Only open tasks are read; a landed or cancelled task's dead letter is
+/// history. Whether the task is even a stall is the board's to say: its task
+/// state and its mission's halt/pause are already on `/api/missions`.
+const HOME_TASK_JOBS: &str = r"
+select coalesce(jsonb_agg(jsonb_build_object(
+         'task', r.task, 'kind', r.kind, 'job', r.job,
+         'state', r.job_state, 'attempts', r.attempts, 'max_attempts', r.max_attempts,
+         'node', r.node, 'enqueued_at_ms', r.enqueued_at_ms,
+         'leased_at_ms', r.leased_at_ms, 'lease_expires_ms', r.lease_expires_ms,
+         'grace_until_ms', r.grace_until_ms, 'queue_deadline_ms', r.queue_deadline_ms,
+         'finished_at_ms', r.finished_at_ms, 'timeout_ms', r.timeout_ms)
+       order by r.task, r.kind), '[]'::jsonb)
+  from (
+      select k.id as task, 'agent' as kind, j.job_id as job, j.state as job_state,
+             j.attempts, j.max_attempts, coalesce(n.name, j.node_id) as node,
+             j.enqueued_at_ms, j.leased_at_ms, j.lease_expires_ms, j.grace_until_ms,
+             j.queue_deadline_ms, j.finished_at_ms,
+             case when jsonb_typeof(j.spec -> 'timeout_s') = 'number'
+                  then (j.spec ->> 'timeout_s')::bigint * 1000 end as timeout_ms
+        from mission_tasks k
+        cross join lateral (select spawn_task_remote_job(k.id) as job_id) c
+        join spawn_remote_jobs j on j.job_id = c.job_id and j.kind = 'agent'
+        left join spawn_node_state n on n.node_id = j.node_id
+       where k.state not in ('landed', 'cancelled')
+      union all
+      select k.id, 'gate', g.job_id, g.state,
+             g.attempts, g.max_attempts, coalesce(n.name, g.node_id),
+             g.enqueued_at_ms, g.leased_at_ms, g.lease_expires_ms, g.grace_until_ms,
+             g.queue_deadline_ms, g.finished_at_ms,
+             case when jsonb_typeof(g.spec -> 'timeout_s') = 'number'
+                  then (g.spec ->> 'timeout_s')::bigint * 1000 end
+        from mission_tasks k
+        cross join lateral (
+            select j.* from spawn_remote_jobs j
+             where j.task_id = k.id and j.kind in ('gate', 'gate_shadow')
+             order by j.enqueued_at_ms desc, j.job_id desc limit 1) g
+        left join spawn_node_state n on n.node_id = g.node_id
+       where k.state not in ('landed', 'cancelled')
+  ) r";
 impl PostgresStore {
     /// One gateway function in a transaction of its own, verify-then-commit
     /// (design §4.2 step 7): `commit` sees the answer; true commits, false
@@ -3152,6 +3196,14 @@ impl PostgresStore {
     /// agent is a registered resident (#748).
     pub fn home_remote_agents(&self) -> Result<Value, StoreError> {
         self.query_json(HOME_REMOTE_AGENTS, &[])
+    }
+
+    /// Each open task's canonical remote agent job and latest gate job, with
+    /// its lease, retry and owner facts ([`HOME_TASK_JOBS`]): `/api/missions`
+    /// carries them as the task's `remote`, where Home and the task detail
+    /// tell work in progress from a dead letter no successor replaces.
+    pub fn home_task_jobs(&self) -> Result<Value, StoreError> {
+        self.query_json(HOME_TASK_JOBS, &[])
     }
 
     /// One remote job, or `None`.

@@ -5247,9 +5247,11 @@
         "web/src/missionTimeline.ts",
         "web/src/missions.ts",
         "web/src/taskActivity.ts",
+        "web/src/taskRemote.ts",
         "web/test/missionTimeline.test.ts",
         "web/test/missionsWindow.test.ts",
         "web/test/taskActivity.test.ts",
+        "web/test/taskRemote.test.ts",
         "web/src/taskGateResource.ts"
       ],
       "relations": [

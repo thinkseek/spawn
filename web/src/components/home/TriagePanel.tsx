@@ -51,6 +51,14 @@ export function fullActionText(item: HomeActionItem): string | null {
         .join("\n");
     case "alert":
       return `${subject.subject}\n${subject.text}`;
+    case "task_stall":
+      return [
+        `task #${subject.task} (${subject.task_state})`,
+        `${subject.reason} [job ${subject.job}: ${subject.job_state}]`,
+        subject.node ? `node: ${subject.node}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n");
     case "prompt":
       return [subject.summary, subject.excerpt].filter(Boolean).join("\n");
     case "agent_waiting":

@@ -406,6 +406,37 @@ test("an approval's label is said in words: a judge's reason code never shows ra
   assert.ok(!JSON.stringify(prompt).includes("WAITING_FOR"), JSON.stringify(prompt));
 });
 
+test("a ledger task stall says who stopped it and links to the task (#729)", () => {
+  const item = {
+    key: "task_stall:61",
+    tone: "act" as const,
+    agent_id: null,
+    session_id: null,
+    subject: {
+      kind: "task_stall" as const,
+      task: 61,
+      task_state: "revise",
+      job: "job_61",
+      job_state: "dead_letter",
+      reason: "its remote job is dead-lettered and no successor job is planned",
+      node: "node-a",
+    },
+  };
+  const words = subjectWords(item, "en", NOW);
+  assert.equal(words.title, "T61's remote job is dead-lettered; no one will pick it up");
+  assert.equal(
+    words.detail,
+    "its remote job is dead-lettered and no successor job is planned · last on node-a",
+  );
+  assert.deepEqual(actionDestination(item), {
+    kind: "hash",
+    href: "#/missions?task=61",
+    zh: "查看任务 T61",
+    en: "Open T61",
+  });
+  assert.equal(subjectWords({ ...item, subject: { ...item.subject, job_state: "queued" } }, "zh", NOW).title, "任务 T61 无人推进");
+});
+
 // ---------------------------------------------------------------------------
 // Deep-link destinations: every system pill and action row answers somewhere
 // ---------------------------------------------------------------------------
