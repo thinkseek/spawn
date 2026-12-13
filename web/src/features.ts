@@ -34,6 +34,20 @@ export const FEATURE_TRUTH_KINDS = [
 ] as const;
 export type FeatureTruthKind = (typeof FEATURE_TRUTH_KINDS)[number];
 
+/** Why a defined feature is not proven yet (`serve::feature_map::chain_proof::EvidenceGap`).
+ *  One kind per missing-evidence cause, so the card names the gap and the next
+ *  step instead of rendering every absence the same way. */
+export const EVIDENCE_GAPS = [
+  "missing_signature",
+  "stale_signature",
+  "untrusted_signature",
+  "chain_broken",
+  "verification_failed",
+  "dependency_unverified",
+  "verification_unavailable",
+] as const;
+export type EvidenceGapKind = (typeof EVIDENCE_GAPS)[number];
+
 export type FeatureTruth =
   | { kind: "undefined" }
   | {
@@ -41,6 +55,8 @@ export type FeatureTruth =
       reason: string;
       missing_children?: string[];
       unverified_dependencies?: string[];
+      cause?: EvidenceGapKind;
+      next_step?: string;
     }
   | { kind: "verified"; commit: string; proof_hash: string }
   | { kind: "live"; commit: string; proof_hash: string; deploy_event: number }
@@ -181,10 +197,10 @@ export const TRUTH_INFO: Record<FeatureTruthKind, StateInfo> = {
     dot: "bg-ok-mark",
   },
   unverified_live_drift: {
-    label: "Unverified drift",
-    blurb: "Live deployment claims this feature without a cryptographic verification proof",
-    badge: "bg-fail-tint text-destructive ring-destructive/35",
-    dot: "bg-fail-mark",
+    label: "Live without proof",
+    blurb: "Live deployment claims this feature without a cryptographic verification proof; this is missing evidence, not a runtime failure",
+    badge: "bg-wait-tint text-warning ring-warning/30",
+    dot: "bg-wait-mark",
   },
 };
 
@@ -299,6 +315,64 @@ export interface FeatureEvidence {
   newest_landing_at_ms: number | null;
 }
 
+/** A deploy version as release evidence names it: event, commit, time. */
+export interface EvidenceDeploy {
+  event: number | null;
+  head: string | null;
+  at_ms: number | null;
+}
+
+/** The task-line baseline in force, signed by a trusted verifier or not. */
+export interface EvidenceBaseline {
+  commit: string;
+  signed: boolean;
+  at_ms: number | null;
+  rejected?: string | null;
+}
+
+export interface FeatureVerificationEvidence {
+  state: string;
+  commit: string | null;
+  proof_hash: string | null;
+  source: string;
+}
+
+/** No online probe names a capability yet: runtime stays unknown rather than
+ *  being inferred from missing evidence. */
+export interface FeatureRuntimeEvidence {
+  state: "unknown" | "red" | "healthy";
+  source: string;
+  scenario?: string | null;
+  main?: string | null;
+  current_main?: string | null;
+  at_ms?: number | null;
+  probed_ms?: number | null;
+  failures?: string[];
+}
+
+/** The four evidence kinds kept apart on one feature: deploy version,
+ *  task-line baseline, verification with its source, and runtime. */
+export interface FeatureReleaseEvidence {
+  deploy: EvidenceDeploy | null;
+  baseline: EvidenceBaseline | null;
+  verification: FeatureVerificationEvidence;
+  runtime: FeatureRuntimeEvidence;
+}
+
+/** A mission's release evidence: the same four kinds, with verification
+ *  counts instead of one feature's commit. */
+export interface MissionReleaseEvidence {
+  deploy: EvidenceDeploy | null;
+  baseline: EvidenceBaseline | null;
+  verification: {
+    state: string;
+    counts: SingleTruthCounts;
+    root_proof_hash: string | null;
+    source: string;
+  };
+  runtime: FeatureRuntimeEvidence;
+}
+
 /** An objective's key algebraic-data-type details: a summary, the types it
  * introduces and the invariants the work must preserve. */
 export interface ObjectiveAdtContract {
@@ -380,6 +454,8 @@ export interface Feature {
   blocked: FeatureBlocker | null;
   gaps: FeatureGap[];
   evidence: FeatureEvidence;
+  /** The four evidence kinds, kept apart from the closed single-truth verdict. */
+  release_evidence: FeatureReleaseEvidence;
   single_truth: FeatureTruth;
 }
 
@@ -420,6 +496,8 @@ export interface FeatureMission {
    *  field; the normalizer defaults it to `true` (legacy fetch behaviour). */
   truth_supported: boolean;
   blocker: FeatureBlocker | null;
+  /** Deploy version, baseline, verification counts and runtime, kept apart. */
+  release_evidence: MissionReleaseEvidence;
   counts: {
     features: number;
     planned: number;
@@ -764,11 +842,17 @@ function normalizeSingleTruth(rawTruth: unknown): FeatureTruth {
     case "unproven": {
       const missing_children = strings(rawTruth.missing_children);
       const unverified_dependencies = strings(rawTruth.unverified_dependencies);
+      const cause = EVIDENCE_GAPS.includes(rawTruth.cause as EvidenceGapKind)
+        ? (rawTruth.cause as EvidenceGapKind)
+        : undefined;
+      const next_step = optionalText(rawTruth.next_step)?.trim() || undefined;
       return {
         kind: "unproven",
         reason: text(rawTruth.reason, "unproven"),
         ...(missing_children.length > 0 ? { missing_children } : {}),
         ...(unverified_dependencies.length > 0 ? { unverified_dependencies } : {}),
+        ...(cause ? { cause } : {}),
+        ...(next_step ? { next_step } : {}),
       };
     }
     case "verified": {
@@ -816,6 +900,81 @@ function normalizeSingleTruth(rawTruth: unknown): FeatureTruth {
   }
 }
 
+function normalizeEvidenceDeploy(value: unknown): EvidenceDeploy | null {
+  if (!isRecord(value)) return null;
+  return {
+    event: optionalNumber(value.event),
+    head: optionalText(value.head),
+    at_ms: optionalNumber(value.at_ms),
+  };
+}
+
+function normalizeEvidenceBaseline(value: unknown): EvidenceBaseline | null {
+  if (!isRecord(value)) return null;
+  const commit = optionalText(value.commit);
+  if (!commit) return null;
+  return {
+    commit,
+    signed: bool(value.signed),
+    at_ms: optionalNumber(value.at_ms),
+    rejected: optionalText(value.rejected),
+  };
+}
+
+const RUNTIME_STATES = ["unknown", "red", "healthy"] as const;
+
+function normalizeRuntimeEvidence(value: unknown): FeatureRuntimeEvidence {
+  if (!isRecord(value)) return { state: "unknown", source: "none" };
+  const state = RUNTIME_STATES.includes(value.state as FeatureRuntimeEvidence["state"])
+    ? (value.state as FeatureRuntimeEvidence["state"])
+    : "unknown";
+  return {
+    state,
+    source: text(value.source, "none"),
+    ...(optionalText(value.scenario) ? { scenario: optionalText(value.scenario) } : {}),
+    ...(optionalText(value.main) ? { main: optionalText(value.main) } : {}),
+    ...(optionalText(value.current_main) ? { current_main: optionalText(value.current_main) } : {}),
+    ...(optionalNumber(value.at_ms) !== null ? { at_ms: optionalNumber(value.at_ms) } : {}),
+    ...(optionalNumber(value.probed_ms) !== null ? { probed_ms: optionalNumber(value.probed_ms) } : {}),
+    ...(strings(value.failures).length > 0 ? { failures: strings(value.failures) } : {}),
+  };
+}
+
+function normalizeFeatureReleaseEvidence(
+  value: unknown,
+  truth: FeatureTruth,
+): FeatureReleaseEvidence {
+  const raw = object(value);
+  const verification = object(raw.verification);
+  return {
+    deploy: normalizeEvidenceDeploy(raw.deploy),
+    baseline: normalizeEvidenceBaseline(raw.baseline),
+    verification: {
+      state: text(verification.state, truth.kind),
+      commit: optionalText(verification.commit),
+      proof_hash: optionalText(verification.proof_hash),
+      source: text(verification.source, "none"),
+    },
+    runtime: normalizeRuntimeEvidence(raw.runtime),
+  };
+}
+
+function normalizeMissionReleaseEvidence(value: unknown): MissionReleaseEvidence {
+  const raw = object(value);
+  const verification = object(raw.verification);
+  return {
+    deploy: normalizeEvidenceDeploy(raw.deploy),
+    baseline: normalizeEvidenceBaseline(raw.baseline),
+    verification: {
+      state: text(verification.state, "unproven"),
+      counts: normalizeSingleTruthCounts(verification.counts, []),
+      root_proof_hash: optionalText(verification.root_proof_hash),
+      source: text(verification.source, "none"),
+    },
+    runtime: normalizeRuntimeEvidence(raw.runtime),
+  };
+}
+
 function normalizeFeature(value: unknown): Feature {
   const raw = object(value);
   const evidence = object(raw.evidence);
@@ -825,6 +984,7 @@ function normalizeFeature(value: unknown): Feature {
   const live = bool(raw.live);
   const evidenceDeploy = normalizeDeploy(evidence.deploy);
   const single_truth = normalizeSingleTruth(raw.single_truth);
+  const release_evidence = normalizeFeatureReleaseEvidence(raw.release_evidence, single_truth);
   return {
     id: text(raw.id),
     title: text(raw.title, "Untitled capability"),
@@ -863,6 +1023,7 @@ function normalizeFeature(value: unknown): Feature {
       last_deploy: normalizeDeploy(evidence.last_deploy),
       newest_landing_at_ms: optionalNumber(evidence.newest_landing_at_ms),
     },
+    release_evidence,
     single_truth,
   };
 }
@@ -909,6 +1070,7 @@ function normalizeMission(value: unknown): FeatureMission {
     // to true so the truth enrichment keeps its legacy fetch behaviour.
     truth_supported: raw.truth_supported == null ? true : bool(raw.truth_supported),
     blocker: normalizeBlocker(raw.blocker),
+    release_evidence: normalizeMissionReleaseEvidence(raw.release_evidence),
     counts: {
       features: number(counts.features, features.length),
       planned: number(counts.planned),
@@ -1093,8 +1255,8 @@ const TRUTH_ZH: Record<FeatureTruthKind, { label: string; blurb: string }> = {
     blurb: "密码学已验提交与当前生产部署锚点一致",
   },
   unverified_live_drift: {
-    label: "未验漂移",
-    blurb: "线上运行态声称已上线，但缺少密码学验证证明",
+    label: "线上缺证",
+    blurb: "线上运行态声称包含该能力，但缺少密码学验证证明（缺证，不是运行故障）",
   },
 };
 

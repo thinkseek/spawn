@@ -37,7 +37,30 @@ fn is_test_only_spec(spec: &Spec) -> bool {
 const SINGLE_TRUTH_NODE_DOMAIN: &[u8] = b"spawn-single-truth-node-v1";
 const SINGLE_TRUTH_ROOT_DOMAIN: &[u8] = b"spawn-single-truth-mission-root-v1";
 
-/// Closed-ADT single-truth verdict attached to each feature node under `"single_truth"`.
+/// Why a defined feature is not yet proven. One closed classification per
+/// missing-evidence kind, so the card can name the gap and the next step
+/// instead of rendering every absence as the same failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum EvidenceGap {
+    /// No signed baseline and no verified task chain names this feature.
+    MissingSignature,
+    /// A trusted baseline exists, but not for the deployed commit and the
+    /// verified chain does not carry it there (old signature).
+    StaleSignature,
+    /// A stored baseline at the deploy commit was refused by the trust policy.
+    UntrustedSignature,
+    /// A task chain touching this feature was cryptographically rejected.
+    ChainBroken,
+    /// The trusted baseline ran this feature's check and it did not pass.
+    VerificationFailed,
+    /// The feature's own proof holds but a dependency or child has none.
+    DependencyUnverified,
+    /// Chain verification could not run (trust anchors or store read).
+    VerificationUnavailable,
+}
+
+/// The closed-ADT single-truth verdict attached to each feature node under `"single_truth"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum FeatureTruth {
@@ -51,6 +74,13 @@ pub(super) enum FeatureTruth {
         missing_children: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unverified_dependencies: Vec<String>,
+        /// The kind of evidence that is missing. `None` only for payloads
+        /// written before the classification existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<EvidenceGap>,
+        /// One actionable sentence naming what proves this feature.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_step: Option<String>,
     },
     /// Candidate commit and all production dependencies/children pass cryptographic `verify_chain`.
     Verified { commit: String, proof_hash: String },
@@ -60,7 +90,8 @@ pub(super) enum FeatureTruth {
         proof_hash: String,
         deploy_event: i64,
     },
-    /// Legacy projection claims `live == true` without cryptographic chain proof.
+    /// A deploy claims this feature without a cryptographic proof: an
+    /// observation, never a promotion to `Live`.
     UnverifiedLiveDrift { deploy_event: i64, reason: String },
 }
 
@@ -98,6 +129,7 @@ pub(super) struct UnverifiedLandedTask {
 pub(super) struct VerifiedBaseline {
     pub(super) statement: BaselineAttestationStatement,
     pub(super) digest: Sha256,
+    pub(super) at_ms: Option<i64>,
 }
 
 /// Per-mission cryptographic verification context computed from PG + D6 CAS + TrustPolicy.
@@ -113,6 +145,32 @@ pub(super) struct SingleTruthContext {
     pub(super) mission_baseline: Option<String>,
     pub(super) verification_error: Option<String>,
     pub(super) baseline: Option<VerifiedBaseline>,
+    /// Why a stored baseline at the target was refused, when one was.
+    pub(super) baseline_rejected: Option<String>,
+}
+
+/// Where a feature's own proof came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProofSource {
+    VerifiedTaskChain,
+    SignedBaseline,
+}
+
+impl ProofSource {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::VerifiedTaskChain => "verified_task_chain",
+            Self::SignedBaseline => "signed_baseline",
+        }
+    }
+}
+
+/// One feature's own proven commit and proof hash, with the evidence source.
+#[derive(Debug, Clone)]
+pub(super) struct OwnProof {
+    pub(super) commit: String,
+    pub(super) proof_hash: String,
+    pub(super) source: ProofSource,
 }
 
 /// Canonical cache key binding a deterministic `verify_chain` outcome to its exact inputs.
@@ -890,7 +948,7 @@ pub(super) fn verify_mission_tasks_crypto(
             .map(str::to_string),
         ..SingleTruthContext::default()
     };
-    let anchor_head = parse_live_anchor(live_anchor).map(|(_, head)| head);
+    let anchor_head = parse_live_anchor(live_anchor).map(|anchor| anchor.head);
     let target = anchor_head.clone().or_else(|| ctx.mission_baseline.clone());
     let (stream, moves, peers) =
         stream.map_or((None, &[][..], Vec::new()), |(l, m, p)| (Some(l), m, p));
@@ -900,8 +958,16 @@ pub(super) fn verify_mission_tasks_crypto(
         .chain(peers.into_iter().filter(|p| Some(*p) != own))
         .collect();
     let baseline_at = |at: Option<&str>| load_verified_baseline(store, &missions, at, trust);
-    ctx.baseline = baseline_at(target.as_deref())
-        .or_else(|| baseline_at(anchor_head.and(ctx.mission_baseline.clone()).as_deref()));
+    let mission_baseline = anchor_head.and(ctx.mission_baseline.clone());
+    let (baseline, rejected) = load_mission_baseline(
+        store,
+        &missions,
+        target.as_deref(),
+        mission_baseline.as_deref(),
+        trust,
+    );
+    ctx.baseline = baseline;
+    ctx.baseline_rejected = rejected;
     let Some(tasks) = mission.get("tasks").and_then(Value::as_array) else {
         return ctx;
     };
@@ -922,25 +988,10 @@ pub(super) fn verify_mission_tasks_crypto(
         let base = base.or(task["chain"]["base_commit"].as_str());
         reanchor = base
             .filter(|b| attested.contains(*b))
-            .and_then(|b| baseline_at(Some(b)));
+            .and_then(|b| baseline_at(Some(b)).0);
         reanchor.is_some()
     });
-    if partition.contiguous_landed.is_empty()
-        && partition.post_gap_contracted.is_empty()
-        && partition.other_contracted.is_empty()
-    {
-        ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks);
-        return ctx;
-    }
-    if let Some(err) = config_error {
-        ctx.verification_error = Some(err.to_string());
-        ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks);
-        return ctx;
-    }
-    let Some(trust) = trust else {
-        ctx.verification_error =
-            Some("SPAWN_TRUST_ANCHORS_FILE is not configured for chain verification".to_string());
-        ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks);
+    let Some(trust) = begin_verification(&mut ctx, tasks, &partition, config_error, trust) else {
         return ctx;
     };
 
@@ -983,6 +1034,33 @@ pub(super) fn verify_mission_tasks_crypto(
     ctx
 }
 
+/// Prepare the verification pass: no contracted work and every gap that
+/// leaves nothing to verify return `None` after recording why. Fails closed
+/// without a trust policy; never promotes an unverifiable chain.
+fn begin_verification<'a>(
+    ctx: &mut SingleTruthContext,
+    tasks: &[Value],
+    partition: &PartitionedTasks<'_>,
+    config_error: Option<&str>,
+    trust: Option<&'a TrustPolicy>,
+) -> Option<&'a TrustPolicy> {
+    let empty = partition.contiguous_landed.is_empty()
+        && partition.post_gap_contracted.is_empty()
+        && partition.other_contracted.is_empty();
+    let reason = if empty {
+        None
+    } else if let Some(err) = config_error {
+        Some(err.to_string())
+    } else if trust.is_none() {
+        Some("SPAWN_TRUST_ANCHORS_FILE is not configured for chain verification".to_string())
+    } else {
+        return trust;
+    };
+    ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks);
+    ctx.verification_error = reason;
+    None
+}
+
 /// Whether `b` carries forward to `target`: a chain from `b`'s commit itself
 /// verified, with nothing rejected or unproven, up to the target.
 fn carries_forward(ctx: &SingleTruthContext, b: &VerifiedBaseline, target: Option<&str>) -> bool {
@@ -993,32 +1071,93 @@ fn carries_forward(ctx: &SingleTruthContext, b: &VerifiedBaseline, target: Optio
         && ctx.verified_chain_head.as_deref() == target
 }
 
-/// The first of `missions`' baselines at `target` that names it and verifies as a gate attestation.
+/// The trusted baseline in force: one at the target when present, else the
+/// mission's own carried-forward one. A rejection is reported only when no
+/// baseline verified, so a stale row can never shadow a good one.
+fn load_mission_baseline(
+    store: &spawn_postgres::PostgresStore,
+    missions: &[i64],
+    target: Option<&str>,
+    fallback: Option<&str>,
+    trust: Option<&TrustPolicy>,
+) -> (Option<VerifiedBaseline>, Option<String>) {
+    let (primary, primary_rejected) = load_verified_baseline(store, missions, target, trust);
+    if primary.is_some() {
+        return (primary, None);
+    }
+    if fallback == target {
+        return (None, primary_rejected);
+    }
+    let (fallback, fallback_rejected) = load_verified_baseline(store, missions, fallback, trust);
+    if fallback.is_some() {
+        (fallback, None)
+    } else {
+        (None, primary_rejected.or(fallback_rejected))
+    }
+}
+
+/// The first of `missions`' baselines at `target` that names it and verifies
+/// as a gate attestation, plus why a stored one was refused when none
+/// verified. A refused statement is never promoted; the reason is only
+/// evidence for the card's diagnosis.
 fn load_verified_baseline(
     store: &spawn_postgres::PostgresStore,
     missions: &[i64],
     target: Option<&str>,
     trust: Option<&TrustPolicy>,
-) -> Option<VerifiedBaseline> {
-    let (target, trust) = (target?, trust?);
-    missions.iter().find_map(|&mission| {
-        let row = store.feature_attestation_get(mission, target).ok()??;
-        let text = row.get("statement")?.as_str()?;
-        let statement = BaselineAttestationStatement::decode(text.as_bytes()).ok()?;
+) -> (Option<VerifiedBaseline>, Option<String>) {
+    let (Some(target), Some(trust)) = (target, trust) else {
+        return (None, None);
+    };
+    let at = short_commit(target);
+    let mut rejected = None;
+    for &mission in missions {
+        let Ok(Some(row)) = store.feature_attestation_get(mission, target) else {
+            continue;
+        };
+        let Some(text) = row.get("statement").and_then(Value::as_str) else {
+            rejected.get_or_insert_with(|| format!("stored baseline at {at} has no statement"));
+            continue;
+        };
+        let Ok(statement) = BaselineAttestationStatement::decode(text.as_bytes()) else {
+            rejected.get_or_insert_with(|| {
+                format!("stored baseline at {at} is not a canonical statement")
+            });
+            continue;
+        };
         let verify = crate::coord_store::keys::verify_ed25519_raw;
-        let trusted = statement.verify_trusted(row.get("signature")?.as_str()?, trust, verify);
-        let ok = trusted && statement.commit.as_str() == target;
+        let signature = row
+            .get("signature")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !statement.verify_trusted(signature, trust, verify) {
+            rejected.get_or_insert_with(|| {
+                format!("stored baseline at {at} is not signed by a trusted gate verifier")
+            });
+            continue;
+        }
+        if statement.commit.as_str() != target {
+            rejected.get_or_insert_with(|| format!("stored baseline at {at} names another commit"));
+            continue;
+        }
         let digest = Sha256::of(text.as_bytes());
-        ok.then_some(VerifiedBaseline { statement, digest })
-    })
+        let at_ms = row.get("at_ms").and_then(Value::as_i64);
+        return (
+            Some(VerifiedBaseline {
+                statement,
+                digest,
+                at_ms,
+            }),
+            None,
+        );
+    }
+    (None, rejected)
 }
-
-type Own = (String, String);
 
 /// `spec`'s result in the trusted baseline: its proof when its check passed
 /// there, else why not. The baseline attests the whole tree at its commit, so
 /// landings before it never poison it.
-fn baseline_result(spec: &Spec, ctx: &SingleTruthContext) -> Option<Result<Own, String>> {
+fn baseline_result(spec: &Spec, ctx: &SingleTruthContext) -> Option<Result<OwnProof, String>> {
     let baseline = ctx.baseline.as_ref()?;
     let commit = baseline.statement.commit.as_str();
     let (kind, check) = spec.verification.as_ref()?.check.run_parts()?;
@@ -1036,10 +1175,11 @@ fn baseline_result(spec: &Spec, ctx: &SingleTruthContext) -> Option<Result<Own, 
     }
     let (digest, id) = (&baseline.digest, &spec.id);
     let leaf = format!("spawn-single-truth-baseline-leaf-v1\n{digest}\n{id}");
-    Some(Ok((
-        commit.to_string(),
-        Sha256::of(leaf.as_bytes()).to_string(),
-    )))
+    Some(Ok(OwnProof {
+        commit: commit.to_string(),
+        proof_hash: Sha256::of(leaf.as_bytes()).to_string(),
+        source: ProofSource::SignedBaseline,
+    }))
 }
 
 fn spec_prod_files(spec: &Spec) -> BTreeSet<&str> {
@@ -1071,10 +1211,9 @@ fn match_verified_for_spec<'a>(
         .max_by_key(|entry| entry.task_id)
 }
 
-fn match_rejected_reason(spec: &Spec, ctx: &SingleTruthContext) -> Option<String> {
+fn match_rejected_task_reason(spec: &Spec, ctx: &SingleTruthContext) -> Option<String> {
     let prod_files = spec_prod_files(spec);
-    if let Some(rej) = ctx
-        .rejected_tasks
+    ctx.rejected_tasks
         .iter()
         .filter(|entry| {
             let objective_matches = entry
@@ -1088,10 +1227,7 @@ fn match_rejected_reason(spec: &Spec, ctx: &SingleTruthContext) -> Option<String
             objective_matches || file_matches
         })
         .max_by_key(|entry| entry.task_id)
-    {
-        return Some(format!("task #{}: {}", rej.task_id, rej.reason));
-    }
-    ctx.verification_error.clone()
+        .map(|rej| format!("task #{}: {}", rej.task_id, rej.reason))
 }
 
 struct SingleTruthGraph {
@@ -1150,7 +1286,7 @@ fn build_single_truth_graph(specs: &[Spec]) -> SingleTruthGraph {
 fn solve_least_fixed_point(
     specs: &[Spec],
     graph: &SingleTruthGraph,
-    own_verified: &BTreeMap<String, (String, String)>,
+    own_verified: &BTreeMap<String, OwnProof>,
 ) -> BTreeMap<String, (String, String)> {
     // Least-fixed-point induction guarantees dependency cycles never self-certify.
     let mut proven: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -1185,19 +1321,19 @@ fn solve_least_fixed_point(
                     proven.insert(spec.id.clone(), (commit, proof_hash));
                     changed = true;
                 }
-            } else if let Some((commit, own_hash)) = own_verified.get(&spec.id) {
+            } else if let Some(own) = own_verified.get(&spec.id) {
                 let proof_hash = if children.is_empty() && deps.is_empty() {
-                    own_hash.clone()
+                    own.proof_hash.clone()
                 } else {
                     compute_single_truth_node_hash(
                         &spec.id,
-                        Some(own_hash),
+                        Some(&own.proof_hash),
                         children,
                         deps,
                         &proven,
                     )
                 };
-                proven.insert(spec.id.clone(), (commit.clone(), proof_hash));
+                proven.insert(spec.id.clone(), (own.commit.clone(), proof_hash));
                 changed = true;
             }
         }
@@ -1235,25 +1371,79 @@ fn has_defined_descendant(
     false
 }
 
-fn parse_live_anchor(live_anchor: Option<&Value>) -> Option<(i64, String)> {
+/// The live deploy anchor: the deploy event that shipped the running source.
+#[derive(Debug, Clone)]
+pub(super) struct LiveAnchor {
+    pub(super) event: i64,
+    pub(super) head: String,
+    pub(super) at_ms: Option<i64>,
+}
+
+fn parse_live_anchor(live_anchor: Option<&Value>) -> Option<LiveAnchor> {
     let anchor = live_anchor?;
     if anchor.get("ok").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let deploy_event = anchor.get("event").and_then(Value::as_i64)?;
+    let event = anchor.get("event").and_then(Value::as_i64)?;
     let head = anchor
         .get("head")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|h| !h.is_empty())?
         .to_string();
-    Some((deploy_event, head))
+    Some(LiveAnchor {
+        event,
+        head,
+        at_ms: anchor.get("at_ms").and_then(Value::as_i64),
+    })
+}
+
+/// The next action that would prove a feature with `gap`, one sentence.
+fn gap_next_step(gap: EvidenceGap) -> &'static str {
+    match gap {
+        EvidenceGap::MissingSignature => {
+            "Run the trusted gate verifier on the deployed commit and store its signed baseline."
+        }
+        EvidenceGap::StaleSignature => {
+            "Re-run the trusted gate verifier on the deployed commit; a signature for another commit does not prove it."
+        }
+        EvidenceGap::UntrustedSignature => {
+            "Store a baseline signed by a trusted gate verifier for the deployed commit."
+        }
+        EvidenceGap::ChainBroken => {
+            "Re-verify the rejected task's chain and re-land it with a valid proof."
+        }
+        EvidenceGap::VerificationFailed => {
+            "Fix the failing check, then re-run the trusted verifier and sign a new baseline."
+        }
+        EvidenceGap::DependencyUnverified => {
+            "Prove the named dependencies and children first; this feature inherits their evidence."
+        }
+        EvidenceGap::VerificationUnavailable => {
+            "Configure SPAWN_TRUST_ANCHORS_FILE so cryptographic chain verification can run."
+        }
+    }
+}
+
+fn unproven(
+    reason: String,
+    cause: EvidenceGap,
+    missing_children: Vec<String>,
+    unverified_dependencies: Vec<String>,
+) -> FeatureTruth {
+    FeatureTruth::Unproven {
+        reason,
+        missing_children,
+        unverified_dependencies,
+        cause: Some(cause),
+        next_step: Some(gap_next_step(cause).to_string()),
+    }
 }
 
 fn derive_node_base_truth(
     spec: &Spec,
     ctx: &SingleTruthContext,
-    own_verified: &BTreeMap<String, (String, String)>,
+    own_verified: &BTreeMap<String, OwnProof>,
     proven: &BTreeMap<String, (String, String)>,
     spec_by_id: &BTreeMap<&str, &Spec>,
     graph: &SingleTruthGraph,
@@ -1289,6 +1479,13 @@ fn derive_node_base_truth(
         {
             return FeatureTruth::Undefined {};
         }
+        let cause = if !missing_children.is_empty() || !unverified_dependencies.is_empty() {
+            EvidenceGap::DependencyUnverified
+        } else if ctx.baseline_rejected.is_some() {
+            EvidenceGap::UntrustedSignature
+        } else {
+            EvidenceGap::MissingSignature
+        };
         let reason = if !missing_children.is_empty() {
             format!("missing verified children: {}", missing_children.join(", "))
         } else if !unverified_dependencies.is_empty() {
@@ -1299,20 +1496,34 @@ fn derive_node_base_truth(
         } else {
             "domain has no verified child features".to_string()
         };
-        return FeatureTruth::Unproven {
-            reason,
-            missing_children,
-            unverified_dependencies,
-        };
+        return unproven(reason, cause, missing_children, unverified_dependencies);
     }
     if spec.verification.is_none() {
         return FeatureTruth::Undefined {};
     }
     let baseline_failure = baseline_result(spec, ctx).and_then(Result::err);
     let baseline_failure = baseline_failure.filter(|_| !own_verified.contains_key(&spec.id));
-    let reason = if let Some(rej) = baseline_failure.or_else(|| match_rejected_reason(spec, ctx)) {
-        rej
-    } else if own_verified.contains_key(&spec.id) {
+    let task_rejection = match_rejected_task_reason(spec, ctx);
+    let rejected = task_rejection
+        .clone()
+        .or_else(|| ctx.verification_error.clone());
+    let own = own_verified.contains_key(&spec.id);
+    let cause = if baseline_failure.is_some() {
+        EvidenceGap::VerificationFailed
+    } else if own {
+        EvidenceGap::DependencyUnverified
+    } else if ctx.verification_error.is_some() {
+        EvidenceGap::VerificationUnavailable
+    } else if task_rejection.is_some() {
+        EvidenceGap::ChainBroken
+    } else if ctx.baseline_rejected.is_some() {
+        EvidenceGap::UntrustedSignature
+    } else if ctx.baseline.is_some() {
+        EvidenceGap::StaleSignature
+    } else {
+        EvidenceGap::MissingSignature
+    };
+    let reason = if own {
         if !unverified_dependencies.is_empty() {
             format!(
                 "unverified dependencies: {}",
@@ -1323,14 +1534,14 @@ fn derive_node_base_truth(
         } else {
             "dependency cycle prevented proof".to_string()
         }
+    } else if let Some(rej) = baseline_failure.or(rejected) {
+        rej
+    } else if ctx.baseline.is_some() {
+        "signed baseline does not cover this feature on the deployed commit".to_string()
     } else {
         "no cryptographically verified task for feature".to_string()
     };
-    FeatureTruth::Unproven {
-        reason,
-        missing_children,
-        unverified_dependencies,
-    }
+    unproven(reason, cause, missing_children, unverified_dependencies)
 }
 
 fn spec_matches_task(
@@ -1396,35 +1607,118 @@ fn reconcile_with_live_anchor(
     spec: &Spec,
     base_truth: FeatureTruth,
     ctx: &SingleTruthContext,
-    anchor_info: Option<&(i64, String)>,
+    anchor_info: Option<&LiveAnchor>,
 ) -> FeatureTruth {
     match base_truth {
         FeatureTruth::Verified { commit, proof_hash } => match anchor_info {
-            Some((deploy_event, anchor_head))
-                if anchor_head == &commit
-                    || (ctx.verified_chain_head.as_deref() == Some(anchor_head.as_str())
+            // Live requires the anchor's exact commit or a verified chain
+            // that ends at it: a deploy record alone never proves a feature.
+            // A rollback anchor is older than the chain, so its head cannot
+            // match a newer verified head and nothing is promoted by it.
+            Some(anchor)
+                if anchor.head == commit
+                    || (ctx.verified_chain_head.as_deref() == Some(anchor.head.as_str())
                         && ctx.verified_chain_commits.contains(&commit)) =>
             {
                 FeatureTruth::Live {
                     commit,
                     proof_hash,
-                    deploy_event: *deploy_event,
+                    deploy_event: anchor.event,
                 }
             }
             _ => FeatureTruth::Verified { commit, proof_hash },
         },
         other => {
-            if let Some((deploy_event, anchor_head)) = anchor_info
-                && let Some(reason) = unverified_live_drift_reason(spec, ctx, anchor_head)
+            if let Some(anchor) = anchor_info
+                && let Some(reason) = unverified_live_drift_reason(spec, ctx, &anchor.head)
             {
                 return FeatureTruth::UnverifiedLiveDrift {
-                    deploy_event: *deploy_event,
+                    deploy_event: anchor.event,
                     reason,
                 };
             }
             other
         }
     }
+}
+
+/// The verification word for a feature's release evidence: the same verdict
+/// as `single_truth`, worded for the separated evidence panel.
+fn verification_state(truth: &FeatureTruth) -> &'static str {
+    match truth {
+        FeatureTruth::Undefined {} => "undefined",
+        FeatureTruth::Verified { .. } => "verified",
+        FeatureTruth::Live { .. } => "live",
+        FeatureTruth::UnverifiedLiveDrift { .. } => "unproven",
+        FeatureTruth::Unproven { cause, .. } => match cause {
+            Some(EvidenceGap::VerificationFailed) => "failed",
+            Some(EvidenceGap::UntrustedSignature) => "untrusted",
+            Some(EvidenceGap::StaleSignature) => "stale",
+            Some(EvidenceGap::ChainBroken) => "broken",
+            Some(EvidenceGap::VerificationUnavailable) => "unavailable",
+            _ => "unproven",
+        },
+    }
+}
+
+/// One feature's release evidence, kept apart by kind: the deploy version,
+/// the task-line baseline, the verification verdict with its source, and
+/// the runtime observation (unknown unless a live probe names this feature).
+fn feature_release_evidence(
+    ctx: &SingleTruthContext,
+    anchor: Option<&LiveAnchor>,
+    own: Option<&OwnProof>,
+    truth: &FeatureTruth,
+) -> Value {
+    let deploy = anchor.map_or(
+        Value::Null,
+        |anchor| json!({"event": anchor.event, "head": anchor.head, "at_ms": anchor.at_ms}),
+    );
+    let baseline = ctx.baseline.as_ref().map_or_else(
+        || {
+            ctx.mission_baseline.as_ref().map_or(
+                Value::Null,
+                |commit| json!({"commit": commit, "signed": false, "at_ms": Value::Null}),
+            )
+        },
+        |baseline| {
+            json!({
+                "commit": baseline.statement.commit.as_str(),
+                "signed": true,
+                "at_ms": baseline.at_ms,
+            })
+        },
+    );
+    // A domain's proof is its children's rollup, not one task's leaf.
+    let leaf = match (own, truth) {
+        (Some(proof), _) => Some((proof.commit.clone(), proof.proof_hash.clone())),
+        (
+            None,
+            FeatureTruth::Verified { commit, proof_hash }
+            | FeatureTruth::Live {
+                commit, proof_hash, ..
+            },
+        ) => Some((commit.clone(), proof_hash.clone())),
+        (None, _) => None,
+    };
+    let source = match (own, truth) {
+        (Some(proof), _) => proof.source.as_str(),
+        (None, FeatureTruth::Verified { .. } | FeatureTruth::Live { .. }) => "domain_rollup",
+        (None, _) => "none",
+    };
+    json!({
+        "deploy": deploy,
+        "baseline": baseline,
+        "verification": {
+            "state": verification_state(truth),
+            "commit": leaf.as_ref().map(|(commit, _)| commit.clone()),
+            "proof_hash": leaf.as_ref().map(|(_, proof_hash)| proof_hash.clone()),
+            "source": source,
+        },
+        // No online probe names a capability yet: absence of a runtime
+        // observation is unknown, never a feature failure.
+        "runtime": {"state": "unknown", "source": "none"},
+    })
 }
 
 /// Derive closed-ADT [`FeatureTruth`] for every node via bottom-up least-fixed-point
@@ -1439,22 +1733,25 @@ pub(super) fn attach_single_truth(
     let graph = build_single_truth_graph(specs);
     let spec_by_id: BTreeMap<&str, &Spec> = specs.iter().map(|s| (s.id.as_str(), s)).collect();
     let anchor_info = parse_live_anchor(live_anchor);
-    let anchor_head = anchor_info.as_ref().map(|(_, head)| head.as_str());
+    let anchor_head = anchor_info.as_ref().map(|anchor| anchor.head.as_str());
     // A baseline at the target binds it; one carried forward from an older
     // commit yields to the landings after it.
     let direct = ctx.baseline.as_ref().is_some_and(|b| {
         let at = Some(b.statement.commit.as_str());
         anchor_head == at || ctx.mission_baseline.as_deref() == at
     });
-    let own_verified: BTreeMap<String, (String, String)> = specs
+    let own_verified: BTreeMap<String, OwnProof> = specs
         .iter()
         .filter_map(|spec| {
             if spec.kind == "domain" || spec.verification.is_none() {
                 return None;
             }
             let task = || {
-                match_verified_for_spec(spec, &ctx.verified_tasks)
-                    .map(|proof| (proof.commit.clone(), proof.proof_hash.clone()))
+                match_verified_for_spec(spec, &ctx.verified_tasks).map(|proof| OwnProof {
+                    commit: proof.commit.clone(),
+                    proof_hash: proof.proof_hash.clone(),
+                    source: ProofSource::VerifiedTaskChain,
+                })
             };
             // A direct baseline that ran this check and failed (or ran another
             // check) fails closed: an older task proof never masks it.
@@ -1490,6 +1787,15 @@ pub(super) fn attach_single_truth(
         }
         if let Some(fields) = row.as_object_mut() {
             fields.insert(
+                "release_evidence".to_string(),
+                feature_release_evidence(
+                    ctx,
+                    anchor_info.as_ref(),
+                    own_verified.get(&spec.id),
+                    &final_truth,
+                ),
+            );
+            fields.insert(
                 "single_truth".to_string(),
                 serde_json::to_value(&final_truth).unwrap_or(Value::Null),
             );
@@ -1505,6 +1811,89 @@ pub(super) fn attach_single_truth(
     }
 
     summary
+}
+
+/// A mission's release evidence, the four kinds kept apart: the deploy
+/// version, the task-line baseline (signed or not), the verification counts
+/// and root proof, and the runtime observation. A main-red episode on the
+/// deployed version is a runtime reading; with none, runtime is unknown.
+pub(super) fn mission_release_evidence(
+    mission: &Value,
+    live_anchor: Option<&Value>,
+    ctx: &SingleTruthContext,
+    summary: &SingleTruthSummary,
+    blocker: Option<&Value>,
+) -> Value {
+    let anchor = parse_live_anchor(live_anchor);
+    let deploy = anchor.map_or(
+        Value::Null,
+        |anchor| json!({"event": anchor.event, "head": anchor.head, "at_ms": anchor.at_ms}),
+    );
+    let mission_baseline = ctx.mission_baseline.as_deref().or_else(|| {
+        mission
+            .get("baseline")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|commit| !commit.is_empty())
+    });
+    let baseline = ctx.baseline.as_ref().map_or_else(
+        || {
+            mission_baseline.map_or(Value::Null, |commit| {
+                json!({
+                    "commit": commit,
+                    "signed": false,
+                    "at_ms": Value::Null,
+                    "rejected": ctx.baseline_rejected,
+                })
+            })
+        },
+        |baseline| {
+            json!({
+                "commit": baseline.statement.commit.as_str(),
+                "signed": true,
+                "at_ms": baseline.at_ms,
+                "rejected": Value::Null,
+            })
+        },
+    );
+    let runtime = match blocker {
+        Some(red) if red["kind"] == "main_red" && red["stale"].as_bool() == Some(false) => json!({
+            "state": "red",
+            "source": "main_red",
+            "scenario": red["scenario"],
+            "main": red["main"],
+            "current_main": red["current_main"],
+            "at_ms": red["red_ms"],
+            "probed_ms": red["probed_ms"],
+            "failures": red["failures"],
+        }),
+        _ => json!({"state": "unknown", "source": "none"}),
+    };
+    json!({
+        "deploy": deploy,
+        "baseline": baseline,
+        "verification": {
+            "state": if summary.unproven > 0 || summary.unverified_live_drift > 0 {
+                "unproven"
+            } else if summary.live > 0 {
+                "live"
+            } else if summary.verified > 0 {
+                "verified"
+            } else {
+                "undefined"
+            },
+            "counts": {
+                "undefined": summary.undefined,
+                "unproven": summary.unproven,
+                "verified": summary.verified,
+                "live": summary.live,
+                "unverified_live_drift": summary.unverified_live_drift,
+            },
+            "root_proof_hash": summary.root_proof_hash,
+            "source": "single_truth",
+        },
+        "runtime": runtime,
+    })
 }
 
 /// Merge closed-ADT `single_truth_counts` and `single_truth_root_proof_hash`

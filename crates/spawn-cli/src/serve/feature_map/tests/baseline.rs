@@ -63,6 +63,10 @@ fn fixture(tag: &str) -> Fixture {
 }
 
 fn statement(commit: &str) -> BaselineAttestationStatement {
+    statement_ids(commit, &["leaf-a", "leaf-b"])
+}
+
+fn statement_ids(commit: &str, ids: &[&str]) -> BaselineAttestationStatement {
     let result = |id: &str| BaselineCheckResult {
         id: id.to_string(),
         check_digest: baseline_check_digest("check", "tests"),
@@ -71,12 +75,14 @@ fn statement(commit: &str) -> BaselineAttestationStatement {
         tests: 5,
         output_digest: Sha256::of(id.as_bytes()),
     };
+    let mut results: Vec<BaselineCheckResult> = ids.iter().map(|id| result(id)).collect();
+    results.sort_by(|a, b| a.id.cmp(&b.id));
     BaselineAttestationStatement {
         commit: CommitId::new(commit).unwrap(),
         registry_digest: Sha256::of(b"registry"),
         verifier_digest: Sha256::of(b"gate-verifier"),
         signer: Text::new(SIGNER).unwrap(),
-        results: vec![result("leaf-a"), result("leaf-b")],
+        results,
     }
 }
 
@@ -119,7 +125,23 @@ fn evaluate_with(
     head: &str,
     older_tasks: Vec<VerifiedTaskProof>,
 ) -> (Vec<Value>, SingleTruthSummary, bool) {
-    let anchor = json!({"event": 7, "ok": true, "head": head});
+    let (rows, summary, verified) = evaluate_rows(fix, mission, peers, head, older_tasks);
+    let truths = rows
+        .into_iter()
+        .map(|row| row["single_truth"].clone())
+        .collect();
+    (truths, summary, verified)
+}
+
+/// The full feature rows (evidence included) for one evaluation.
+fn evaluate_rows(
+    fix: &Fixture,
+    mission: &Value,
+    peers: Vec<i64>,
+    head: &str,
+    older_tasks: Vec<VerifiedTaskProof>,
+) -> (Vec<Value>, SingleTruthSummary, bool) {
+    let anchor = json!({"event": 7, "ok": true, "head": head, "at_ms": 1_000});
     let mut ctx = verify_mission_tasks_crypto(
         &fix.store,
         mission,
@@ -157,11 +179,7 @@ fn evaluate_with(
         json!({"id": "leaf-b"}),
     ];
     let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
-    let truths = rows
-        .into_iter()
-        .map(|row| row["single_truth"].clone())
-        .collect();
-    (truths, summary, ctx.baseline.is_some())
+    (rows, summary, ctx.baseline.is_some())
 }
 
 fn kinds(truths: &[Value]) -> Vec<&str> {
@@ -294,6 +312,165 @@ fn a_baseline_at_the_missions_own_main_verifies_and_names_its_failures() {
 
 /// A direct baseline at the target that failed `leaf-a`'s check, or ran
 /// another one, fails closed: an older verified task never masks it.
+/// The release evidence names the four kinds separately: the deploy version,
+/// the signed task-line baseline, the verification source, and runtime. A
+/// signed baseline proves Live without any runtime observation.
+#[test]
+fn a_trusted_baseline_separates_deploy_baseline_verification_and_runtime() {
+    let fix = fixture("feature_map_baseline_evidence");
+    let head = "c8".repeat(20);
+    store_signed(&fix, &head, &statement(&head), &fix.key);
+    let mission = json!({"id": fix.mission, "baseline": head, "tasks": []});
+    let (rows, _, verified) = evaluate_rows(&fix, &mission, Vec::new(), &head, Vec::new());
+    assert!(verified);
+
+    let leaf = &rows[1];
+    assert_eq!(leaf["single_truth"]["kind"], "live");
+    let evidence = &leaf["release_evidence"];
+    assert_eq!(evidence["deploy"]["event"], 7);
+    assert_eq!(evidence["deploy"]["head"], head.as_str());
+    assert_eq!(evidence["deploy"]["at_ms"], 1_000);
+    assert_eq!(evidence["baseline"]["commit"], head.as_str());
+    assert_eq!(evidence["baseline"]["signed"], true);
+    assert_eq!(evidence["verification"]["state"], "live");
+    assert_eq!(evidence["verification"]["source"], "signed_baseline");
+    assert_eq!(evidence["verification"]["commit"], head.as_str());
+    assert_eq!(evidence["runtime"]["state"], "unknown");
+    assert_eq!(evidence["runtime"]["source"], "none");
+}
+
+/// An untrusted or tampered signature is named as such and never lifts a
+/// feature to Live; a later correct signature does.
+#[test]
+fn untrusted_and_tampered_baselines_are_named_and_never_live() {
+    let fix = fixture("feature_map_baseline_untrusted");
+    let head = "d9".repeat(20);
+    let stranger = SigningKey::from_seed(&[7; 32]).unwrap();
+    store_signed(&fix, &head, &statement(&head), &stranger);
+    let mission = json!({"id": fix.mission, "baseline": head, "tasks": []});
+    let (rows, summary, verified) = evaluate_rows(&fix, &mission, Vec::new(), &head, Vec::new());
+    assert!(!verified);
+    assert_eq!(summary.live, 0);
+    assert_eq!(rows[1]["single_truth"]["kind"], "unproven");
+    assert_eq!(rows[1]["single_truth"]["cause"], "untrusted_signature");
+    assert_eq!(
+        rows[1]["release_evidence"]["verification"]["state"],
+        "untrusted"
+    );
+    assert!(
+        rows[1]["single_truth"]["next_step"]
+            .as_str()
+            .is_some_and(|step| step.contains("trusted gate verifier")),
+        "{:?}",
+        rows[1]["single_truth"]
+    );
+
+    // A statement changed after signing verifies no better.
+    let signed = statement(&head);
+    let bytes = signed.encode().unwrap();
+    let signature = fix.key.sign_b64u(&bytes);
+    let mut tampered = statement(&head);
+    tampered.results[0].passed = false;
+    tampered.results[0].exit = 1;
+    fix.store
+        .feature_attestation_upsert(
+            fix.mission,
+            &head,
+            &String::from_utf8(tampered.encode().unwrap()).unwrap(),
+            &signature,
+        )
+        .unwrap();
+    let (rows, summary, verified) = evaluate_rows(&fix, &mission, Vec::new(), &head, Vec::new());
+    assert!(!verified);
+    assert_eq!(summary.live, 0);
+    assert_eq!(rows[1]["single_truth"]["cause"], "untrusted_signature");
+
+    store_signed(&fix, &head, &statement(&head), &fix.key);
+    let (rows, summary, verified) = evaluate_rows(&fix, &mission, Vec::new(), &head, Vec::new());
+    assert!(verified, "the trusted signature proves the feature");
+    assert_eq!(summary.live, 3);
+    assert_eq!(rows[1]["single_truth"]["kind"], "live");
+}
+
+/// An old signature for a previous commit never overwrites a newer deploy:
+/// the feature is Verified at the old commit, not Live. A feature the old
+/// baseline does not cover is a stale signature, and a late replay of the old
+/// signature changes nothing. A new signature on the new deploy does.
+#[test]
+fn an_old_signature_never_overwrites_a_newer_deploy() {
+    let fix = fixture("feature_map_baseline_stale");
+    let (old, new) = ("e1".repeat(20), "f2".repeat(20));
+    store_signed(&fix, &old, &statement_ids(&old, &["leaf-a"]), &fix.key);
+    let mission = json!({"id": fix.mission, "baseline": old, "tasks": []});
+
+    let (rows, summary, verified) = evaluate_rows(&fix, &mission, Vec::new(), &new, Vec::new());
+    assert!(
+        verified,
+        "the old baseline is still valid evidence at its commit"
+    );
+    assert_eq!(summary.live, 0, "nothing is live on the newer deploy");
+    assert_eq!(rows[1]["single_truth"]["kind"], "verified");
+    assert_eq!(rows[1]["single_truth"]["commit"], old.as_str());
+    assert_eq!(rows[1]["release_evidence"]["deploy"]["head"], new.as_str());
+    assert_eq!(rows[2]["single_truth"]["kind"], "unproven");
+    assert_eq!(rows[2]["single_truth"]["cause"], "stale_signature");
+    assert!(
+        rows[2]["single_truth"]["next_step"]
+            .as_str()
+            .is_some_and(|step| step.contains("Re-run")),
+        "{:?}",
+        rows[2]["single_truth"]
+    );
+
+    // A late replay of the old signature (same commit) changes nothing.
+    store_signed(&fix, &old, &statement_ids(&old, &["leaf-a"]), &fix.key);
+    let (rows, summary, _) = evaluate_rows(&fix, &mission, Vec::new(), &new, Vec::new());
+    assert_eq!(summary.live, 0);
+    assert_eq!(rows[1]["single_truth"]["kind"], "verified");
+    assert_eq!(rows[2]["single_truth"]["cause"], "stale_signature");
+
+    // A signature on the new deploy is the only thing that makes it Live.
+    store_signed(&fix, &new, &statement(&new), &fix.key);
+    let (rows, summary, verified) = evaluate_rows(&fix, &mission, Vec::new(), &new, Vec::new());
+    assert!(verified);
+    assert_eq!(summary.live, 3);
+    assert_eq!(rows[1]["single_truth"]["deploy_event"], 7);
+    assert_eq!(rows[1]["release_evidence"]["deploy"]["head"], new.as_str());
+    assert_eq!(
+        rows[1]["release_evidence"]["baseline"]["commit"],
+        new.as_str()
+    );
+}
+
+/// Two published deploys: the anchor picks the newest, and a rollback to an
+/// older head cannot resurrect the newer commit's Live state.
+#[test]
+fn concurrent_deploys_and_a_rollback_anchor_pick_one_version() {
+    let fix = fixture("feature_map_baseline_rollback");
+    let (older, newer) = ("a3".repeat(20), "b4".repeat(20));
+    store_signed(&fix, &older, &statement(&older), &fix.key);
+    store_signed(&fix, &newer, &statement(&newer), &fix.key);
+    let mission = json!({"id": fix.mission, "baseline": newer, "tasks": []});
+
+    let (rows, summary, _) = evaluate_rows(&fix, &mission, Vec::new(), &newer, Vec::new());
+    assert_eq!(summary.live, 3);
+    assert_eq!(rows[1]["single_truth"]["commit"], newer.as_str());
+    assert_eq!(
+        rows[1]["release_evidence"]["deploy"]["head"],
+        newer.as_str()
+    );
+
+    // Rollback: the newest deploy ships the older commit.
+    let (rows, summary, _) = evaluate_rows(&fix, &mission, Vec::new(), &older, Vec::new());
+    assert_eq!(summary.live, 3, "the older head has its own signature");
+    assert_eq!(rows[1]["single_truth"]["commit"], older.as_str());
+    assert_eq!(
+        rows[1]["release_evidence"]["deploy"]["head"],
+        older.as_str()
+    );
+    assert_ne!(rows[1]["single_truth"]["commit"], newer.as_str());
+}
+
 #[test]
 fn a_failing_direct_baseline_is_never_masked_by_an_older_verified_task() {
     let fix = fixture("feature_map_baseline_no_mask");

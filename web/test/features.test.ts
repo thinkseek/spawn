@@ -1339,3 +1339,80 @@ test("an objective's adt_contract normalizes fail-closed and defaults to null", 
     invariants: [],
   });
 });
+
+test("release evidence keeps deploy, baseline, verification and runtime apart", () => {
+  const head = "a".repeat(40);
+  const base = "b".repeat(40);
+  const map = normalizeFeatureMap({
+    generated_at_ms: 1_000,
+    live_anchor: { event: 9, ok: true, head, at_ms: 900 },
+    missions: [
+      {
+        id: 4,
+        text: "Mission",
+        release_evidence: {
+          deploy: { event: 9, head, at_ms: 900 },
+          baseline: { commit: base, signed: true, at_ms: 800 },
+          verification: {
+            state: "unproven",
+            counts: { live: 0, verified: 1, unproven: 2 },
+            root_proof_hash: null,
+            source: "single_truth",
+          },
+          runtime: {
+            state: "red",
+            source: "main_red",
+            scenario: "check-tests.sh",
+            failures: ["spawn_core::fold::refold_matches"],
+          },
+        },
+        features: [
+          {
+            id: "cap",
+            title: "Cap",
+            single_truth: {
+              kind: "unproven",
+              reason: "no cryptographically verified task for feature",
+              cause: "missing_signature",
+              next_step: "Run the trusted gate verifier on the deployed commit.",
+            },
+            release_evidence: {
+              deploy: { event: 9, head, at_ms: 900 },
+              baseline: { commit: base, signed: false, at_ms: null },
+              verification: { state: "missing", commit: null, proof_hash: null, source: "none" },
+              runtime: { state: "unknown", source: "none" },
+            },
+          },
+          { id: "legacy", title: "Legacy" },
+        ],
+      },
+    ],
+  });
+  const mission = map.missions[0];
+  assert.deepEqual(mission.release_evidence.deploy, { event: 9, head, at_ms: 900 });
+  assert.equal(mission.release_evidence.baseline?.signed, true);
+  assert.equal(mission.release_evidence.verification.counts.unproven, 2);
+  assert.equal(mission.release_evidence.runtime.state, "red");
+  assert.deepEqual(mission.release_evidence.runtime.failures, [
+    "spawn_core::fold::refold_matches",
+  ]);
+
+  const cap = mission.features[0];
+  assert.equal(cap.release_evidence.runtime.state, "unknown");
+  assert.equal(cap.release_evidence.verification.source, "none");
+  assert.equal(cap.release_evidence.baseline?.signed, false);
+  assert.equal(cap.single_truth.kind, "unproven");
+  if (cap.single_truth.kind === "unproven") {
+    assert.equal(cap.single_truth.cause, "missing_signature");
+    assert.match(cap.single_truth.next_step ?? "", /trusted gate verifier/);
+  }
+
+  // A server without the field still renders: unknown, never a failure.
+  assert.equal(mission.features[1].release_evidence.runtime.state, "unknown");
+  assert.equal(mission.features[1].release_evidence.verification.source, "none");
+  assert.equal(
+    TRUTH_INFO.unverified_live_drift.badge.includes("destructive"),
+    false,
+    "missing proof is not styled as a runtime failure",
+  );
+});

@@ -91,6 +91,25 @@ fn sources_link_native_objectives_tasks_and_the_deploy() {
         .expect("external artifact link");
     assert_eq!(artifact["native"], false);
     assert_eq!(artifact["linked"], false);
+
+    // At one moment: the deploy version, the (unsigned) task-line baseline,
+    // the verification source and runtime are separate fields, and the
+    // answer's clock and build head name the same read.
+    let mission_row = &answer["missions"][0];
+    let evidence = &mission_row["release_evidence"];
+    assert_eq!(evidence["deploy"]["event"], 400);
+    assert_eq!(evidence["deploy"]["head"], "d".repeat(40));
+    assert_eq!(evidence["baseline"]["commit"], "b");
+    assert_eq!(evidence["baseline"]["signed"], false);
+    assert_eq!(evidence["verification"]["source"], "single_truth");
+    assert_eq!(evidence["runtime"]["state"], "unknown");
+    assert_eq!(answer["generated_at_ms"], 0);
+    assert_eq!(answer["server_build_head"], "d".repeat(40));
+    assert_eq!(
+        feature["release_evidence"]["deploy"]["head"],
+        "d".repeat(40)
+    );
+    assert_eq!(feature["release_evidence"]["runtime"]["state"], "unknown");
 }
 
 /// A mission's pause or halt surfaces cleanly on `mission["blocker"]`.
@@ -197,6 +216,17 @@ fn the_store_gives_the_map_anchors_and_single_truth() {
     let map = read_map(&store, Some(4), 50).expect("read_map");
     assert_eq!(map["live_anchor"]["head"], "b".repeat(40));
     assert_eq!(map["server_build_head"], "b".repeat(40));
+    // Same moment, same answer: the counts, the deploy version and the
+    // evidence source all name this read of the records.
+    let mission_row = &map["missions"][0];
+    let evidence = &mission_row["release_evidence"];
+    // This project's source is not Spawn's own: the global anchor is not its
+    // deploy version (the anchor stays scoped, as `live_anchor` itself shows).
+    assert!(evidence["deploy"].is_null());
+    assert_eq!(evidence["verification"]["counts"]["undefined"], 4);
+    assert_eq!(evidence["verification"]["source"], "single_truth");
+    assert_eq!(evidence["runtime"]["state"], "unknown");
+    assert!(map["generated_at_ms"].is_i64());
     let feature = |id: &str| {
         map["missions"][0]["features"]
             .as_array()
@@ -214,6 +244,13 @@ fn the_store_gives_the_map_anchors_and_single_truth() {
     ] {
         let row = feature(id);
         assert_eq!(row["single_truth"]["kind"], "undefined", "{row}");
+        assert!(row["release_evidence"]["deploy"].is_null());
+        assert_eq!(
+            row["release_evidence"]["verification"]["state"],
+            "undefined"
+        );
+        assert_eq!(row["release_evidence"]["verification"]["source"], "none");
+        assert_eq!(row["release_evidence"]["runtime"]["state"], "unknown");
         assert!(row.get("state").is_none(), "legacy state removed: {row}");
     }
     let _ = std::fs::remove_dir_all(&dir);

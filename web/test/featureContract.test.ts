@@ -217,10 +217,15 @@ test("view/api/config/source wiring implements the contract end to end", () => {
   assert.match(view, /single_truth_counts/, "view renders canonical single_truth_counts");
   assert.match(view, /single_truth_root_proof_hash/, "view renders single_truth_root_proof_hash");
   assert.match(view, /data-drift-warning="true"/, "view surfaces unverified_live_drift warning");
+  assert.match(view, /release_evidence/, "view renders separated release evidence");
+  assert.match(view, /data-runtime-state/, "view names the runtime observation");
+  assert.match(view, /evidenceGapNextStep/, "view renders the missing-evidence next step");
 
   const inspector = read("../src/components/features/FeatureInspector.tsx");
   assert.match(inspector, /data-single-truth-panel=\{truth\.kind\}/, "inspector renders SingleTruthPanel");
   assert.match(inspector, /unverified_live_drift/, "inspector handles unverified_live_drift");
+  assert.match(inspector, /ReleaseEvidenceGrid/, "inspector separates deploy, baseline, verification and runtime");
+  assert.match(inspector, /data-evidence-next-step="true"/, "inspector renders the next step");
 
   const spine = read("../src/components/features/ActiveSpineView.tsx");
   assert.match(spine, /data-single-truth=\{truth\.kind\}/, "spine uses canonical single_truth badge");

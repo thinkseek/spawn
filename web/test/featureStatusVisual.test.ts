@@ -31,6 +31,8 @@ import {
   buildDomainLandscape,
   deriveMissionStatusSummary,
   directDependencyRoles,
+  evidenceGapLabel,
+  evidenceGapNextStep,
   humanizeTruthReason,
   truthSegmentWidths,
 } from "../src/featureStatusVisual.ts";
@@ -307,4 +309,19 @@ test("SSR render exposes landscape tiles, truth filtering, architecture flow str
   );
   assert.ok(mindMapHtml.includes('data-mindmap-truth-legend="true"'));
   assert.ok(mindMapHtml.includes("已验证"));
+});
+
+test("evidence gap causes name the missing kind and the next step in both locales", () => {
+  assert.equal(evidenceGapLabel("missing_signature", "zh"), "缺少签核");
+  assert.equal(evidenceGapLabel("missing_signature", "en"), "No signature");
+  assert.equal(evidenceGapLabel("stale_signature", "zh"), "签核过期");
+  assert.equal(evidenceGapLabel("untrusted_signature", "zh"), "签核不受信");
+  assert.equal(evidenceGapLabel("verification_failed", "zh"), "校验失败");
+  assert.equal(evidenceGapLabel("dependency_unverified", "zh"), "依赖未验证");
+  assert.match(evidenceGapNextStep("missing_signature", "zh"), /受信验证端/);
+  assert.match(
+    evidenceGapNextStep("missing_signature", "en", "Server step text"),
+    /Server step text/,
+  );
+  assert.match(evidenceGapNextStep("stale_signature", "en"), /deployed commit/);
 });

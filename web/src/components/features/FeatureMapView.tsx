@@ -30,6 +30,8 @@ import type {
 import {
   TRUTH_BAR_TONE,
   deriveMissionStatusSummary,
+  evidenceGapLabel,
+  evidenceGapNextStep,
   humanizeTruthReason,
   type MissionStatusVerdictKind,
 } from "../../featureStatusVisual";
@@ -1169,6 +1171,8 @@ function MissionHead({
           </div>
         </div>
 
+        <MissionEvidenceLine mission={mission} locale={locale} />
+
         {summary.total > 0 && (
           <div className="flex flex-col gap-1">
             <div className="flex items-center gap-2.5">
@@ -1295,6 +1299,7 @@ function FeatureCard({
       </div>
       {summary && <p className="line-clamp-2 text-caption text-muted-foreground">{summary}</p>}
       <FeatureTruthCardMeta feature={feature} locale={locale} />
+      <FeatureReleaseEvidenceLine feature={feature} locale={locale} />
       {feature.blocked && (
         <p className="rounded-control bg-fail-tint px-2 py-1 text-micro text-destructive">
           {blockerText(feature.blocked, locale)}
@@ -1315,6 +1320,117 @@ function FeatureCard({
         </div>
       )}
     </Card>
+  );
+}
+
+/** The four evidence kinds on one line, each named: deploy version,
+ *  task-line baseline, verification source, runtime observation. A missing
+ *  runtime reading says unknown, never "failed". */
+function FeatureReleaseEvidenceLine({
+  feature,
+  locale,
+}: {
+  feature: Feature;
+  locale: "zh" | "en";
+}) {
+  const ev = feature.release_evidence;
+  const deploy = ev.deploy;
+  const baseline = ev.baseline;
+  const runtime =
+    ev.runtime.state === "unknown"
+      ? tr(locale, "运行观测：未知", "runtime: unknown")
+      : ev.runtime.state === "red"
+        ? tr(locale, "运行观测：异常", "runtime: red")
+        : tr(locale, "运行观测：正常", "runtime: healthy");
+  return (
+    <p
+      data-release-evidence="true"
+      data-runtime-state={ev.runtime.state}
+      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-faint-foreground"
+    >
+      <span>
+        {deploy
+          ? tr(
+              locale,
+              `部署 #${deploy.event ?? "?"}@${(deploy.head ?? "").slice(0, 8)}`,
+              `deploy #${deploy.event ?? "?"}@${(deploy.head ?? "").slice(0, 8)}`,
+            )
+          : tr(locale, "部署：无", "deploy: none")}
+      </span>
+      <span>
+        {baseline
+          ? tr(
+              locale,
+              `基线 ${baseline.commit.slice(0, 8)}${baseline.signed ? "（已签核）" : "（未签核）"}`,
+              `baseline ${baseline.commit.slice(0, 8)}${baseline.signed ? " (signed)" : " (unsigned)"}`,
+            )
+          : tr(locale, "基线：无", "baseline: none")}
+      </span>
+      <span>{tr(locale, `验证：${ev.verification.source}`, `proof: ${ev.verification.source}`)}</span>
+      <span className={ev.runtime.state === "red" ? "text-destructive" : undefined}>{runtime}</span>
+    </p>
+  );
+}
+
+/** A mission's four evidence kinds, kept apart from its capability verdicts:
+ *  deploy version, task-line baseline, verification counts/source, runtime. */
+function MissionEvidenceLine({
+  mission,
+  locale,
+}: {
+  mission: FeatureMission;
+  locale: "zh" | "en";
+}) {
+  const ev = mission.release_evidence;
+  const deploy = ev.deploy;
+  const baseline = ev.baseline;
+  const runtime = ev.runtime;
+  const failureCount = runtime.failures?.length ?? 0;
+  const runtimeText =
+    runtime.state === "unknown"
+      ? tr(locale, "运行观测：未知", "runtime: unknown")
+      : runtime.state === "red"
+        ? tr(
+            locale,
+            `运行观测：异常${runtime.scenario ? `（${runtime.scenario}${failureCount ? `，${failureCount} 项失败` : ""}）` : failureCount ? `（${failureCount} 项失败）` : ""}`,
+            `runtime: red${runtime.scenario ? ` (${runtime.scenario}${failureCount ? `, ${failureCount} failures` : ""})` : failureCount ? ` (${failureCount} failures)` : ""}`,
+          )
+        : tr(locale, "运行观测：正常", "runtime: healthy");
+  return (
+    <div
+      data-mission-release-evidence="true"
+      className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-micro text-faint-foreground"
+    >
+      <span data-evidence-kind="deploy">
+        {deploy
+          ? tr(
+              locale,
+              `部署 #${deploy.event ?? "?"}@${(deploy.head ?? "").slice(0, 8)}`,
+              `deploy #${deploy.event ?? "?"}@${(deploy.head ?? "").slice(0, 8)}`,
+            )
+          : tr(locale, "部署：无记录", "deploy: none")}
+      </span>
+      <span data-evidence-kind="baseline">
+        {baseline
+          ? tr(
+              locale,
+              `基线 ${baseline.commit.slice(0, 8)}${baseline.signed ? "（已签核）" : "（未签核）"}`,
+              `baseline ${baseline.commit.slice(0, 8)}${baseline.signed ? " (signed)" : " (unsigned)"}`,
+            )
+          : tr(locale, "基线：无", "baseline: none")}
+      </span>
+      <span data-evidence-kind="verification">
+        {tr(locale, `验证：${ev.verification.state}`, `verification: ${ev.verification.state}`)}
+        {ev.verification.source !== "none" ? ` · ${ev.verification.source}` : ""}
+      </span>
+      <span
+        data-evidence-kind="runtime"
+        data-runtime-state={runtime.state}
+        className={runtime.state === "red" ? "text-destructive" : undefined}
+      >
+        {runtimeText}
+      </span>
+    </div>
   );
 }
 
@@ -1367,9 +1483,20 @@ function FeatureTruthCardMeta({
       const depsCount = st.unverified_dependencies?.length ?? 0;
       return (
         <div className="flex flex-col gap-0.5 text-micro text-muted-foreground">
+          {st.cause && (
+            <p className="text-warning" data-evidence-gap={st.cause}>
+              {evidenceGapLabel(st.cause, locale)}
+            </p>
+          )}
           <p className="line-clamp-2" title={st.reason}>
             {humanizeTruthReason(st.reason, locale)}
           </p>
+          {st.cause && (
+            <p className="line-clamp-2 text-faint-foreground" title={st.next_step}>
+              {tr(locale, "下一步：", "Next: ")}
+              {evidenceGapNextStep(st.cause, locale, st.next_step)}
+            </p>
+          )}
           {(missingCount > 0 || depsCount > 0) && (
             <p className="tnum text-warning">
               {missingCount > 0
