@@ -5472,6 +5472,24 @@ language sql immutable parallel safe as $$
 $$;
 revoke execute on function spawn_mission_lock_key(bigint) from public;
 
+-- A resident's native session, branch and sealed history all outlive its
+-- current assignment. Reserve it to one mission, including closed tasks.
+-- Serialize first use across different mission locks, including configuration
+-- before a resident has been proposed. Replay still folds historical events.
+create or replace function spawn_check_resident_mission(p_agent text, p_mission bigint)
+returns void language plpgsql strict as $$
+begin
+    if not starts_with(p_agent, 'agent_resident_') then return; end if;
+    if exists (select 1 from mission_tasks
+                where agent_id = p_agent and mission_id <> p_mission)
+       or exists (select 1 from mission_missions
+                   where 'agent_resident_' || (objectives ->> 'resident') = p_agent
+                     and id <> p_mission) then
+        raise exception 'resident % belongs to another mission; use a dedicated resident', p_agent;
+    end if;
+end $$;
+revoke execute on function spawn_check_resident_mission(text, bigint) from public;
+
 -- Append one record to the control stream and fold it into the tables.
 create or replace function spawn_control_record(p_record jsonb)
 returns bigint language plpgsql as $$
@@ -5484,6 +5502,17 @@ begin
       from spawn_append_trusted('agent_control', 'session_control', null, 'control', null,
                                 jsonb_build_object('name', 'control.recorded',
                                                    'detail', jsonb_build_object('record', p_record))) a;
+    -- The control append now holds session_control through commit. Check
+    -- before folding, so a raced first claim rolls back the whole append.
+    if p_record ->> 'type' = 'task.assigned' and p_record ->> 'kind' = 'resident' then
+        perform spawn_check_resident_mission(p_record ->> 'agent_id', (p_record ->> 'mission_id')::bigint);
+    elsif p_record ->> 'type' = 'mission.configured' then
+        perform spawn_check_resident_mission('agent_resident_' || (p_record #>> '{objectives,resident}'),
+                                             (p_record ->> 'id')::bigint);
+    elsif p_record ->> 'type' = 'task.stolen' then
+        perform spawn_check_resident_mission(p_record ->> 'to_agent',
+            (select mission_id from mission_tasks where id = (p_record ->> 'id')::bigint));
+    end if;
     -- A host fault is judged again `backoff_ms` after its own record: its
     -- `due_ms` is the record's time plus that, which only the append knows.
     -- It is written into the record in the transaction that appends it, so
@@ -5605,6 +5634,9 @@ begin
         end if;
     end loop;
     v_id := nextval(pg_get_serial_sequence('mission_missions', 'id'));
+    -- An atomic add + configure takes this mission lock again. Acquire
+    -- it before the control append, never L2 after L3.
+    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_id));
     perform spawn_control_record(jsonb_build_object(
         'type', 'mission.added', 'id', v_id, 'text', p_text,
         'origin', case when v_caller = 'spawn_supervisor' then 'spawn_supervisor'
@@ -6025,6 +6057,8 @@ begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not deliver tasks', session_user using errcode = '42501';
     end if;
+    -- Quarantine sessions already shared before this rule was introduced.
+    perform spawn_check_resident_mission(p_agent, v_lock_mission);
     if exists (select 1 from mission_tasks k
                 where k.session_id = p_session and k.id <> p_task and k.state = 'delivered')
        or exists (select 1 from mission_tasks k
@@ -6309,6 +6343,8 @@ begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record deliveries', session_user using errcode = '42501';
     end if;
+    -- Quarantine sessions already shared before this rule was introduced.
+    perform spawn_check_resident_mission(p_agent, v_lock_mission);
     if not exists (select 1 from mission_tasks
                     where id = p_task and state in ('assigned', 'revise')
                       and revisions = p_revisions and agent_id = p_agent

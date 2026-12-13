@@ -6,7 +6,7 @@
 //! mission's lock, is not taken; nor is a prose report of a task whose
 //! first contract came while the report waited for that lock. A contract
 //! takes its leases in the repository its worker mounts, the only source it
-//! may name, so a resident working across missions collides where it
+//! may name, so a resident collides where it
 //! works, and a contracted task is stolen only by a resident mounting that
 //! repository. A reported task keeps the contract its report passed (or
 //! none, for prose) until it is sent back. A command's idempotency key is
@@ -299,8 +299,7 @@ fn a_contract_takes_its_leases_in_the_repository_its_worker_mounts() {
         .expect("a mission on another repository");
     store.resident_propose("core", "Owns it").expect("propose");
     store.resident_approve("core").expect("approve");
-    // The resident's first task is of mission one: it works in mission
-    // one's repository, for its later tasks of mission two too.
+    // The resident belongs to mission one.
     let first = store
         .task_assign(one, "resident", "core", "first", "default")
         .expect("a task");
@@ -313,25 +312,32 @@ fn a_contract_takes_its_leases_in_the_repository_its_worker_mounts() {
             &[lease("src/x.rs", Exclusive)],
         ))
         .expect("holds src/x.rs");
-    let across = store
-        .task_assign(two, "resident", "core", "across", "default")
-        .expect("a task of another mission");
+    assert!(
+        store
+            .task_assign(two, "resident", "core", "across", "default")
+            .expect_err("dedicated resident")
+            .to_string()
+            .contains("another mission")
+    );
+    let next = store
+        .task_assign(one, "resident", "core", "next", "default")
+        .expect("another task");
     let error = store
         .task_contract(&contract(
-            across,
-            two,
+            next,
+            one,
             OTHER,
             1,
             &[lease("src/x.rs", Exclusive)],
         ))
-        .expect_err("its mission's source is not where its worker works");
+        .expect_err("wrong repository");
     assert!(
         error.to_string().contains(&format!("mounts {SOURCE}")),
         "{error}"
     );
     match store.task_contract(&contract(
-        across,
-        two,
+        next,
+        one,
         SOURCE,
         1,
         &[lease("src/x.rs", Exclusive)],
@@ -465,10 +471,7 @@ fn a_contracted_task_is_stolen_only_by_a_resident_mounting_its_repository() {
         .task_steal(queued, "ann", "human", Some("ann is idle"))
         .expect_err("ann mounts another repository")
         .to_string();
-    assert!(
-        message.contains(&format!("it mounts {OTHER}")) && message.contains(SOURCE),
-        "{message}"
-    );
+    assert!(message.contains("another mission"), "{message}");
     let mut client = admin(&schema);
     assert_eq!(
         session_of(&mut client, queued),

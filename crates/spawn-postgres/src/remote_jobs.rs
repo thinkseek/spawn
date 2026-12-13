@@ -2823,6 +2823,32 @@ impl PostgresStore {
             .get(0))
     }
 
+    /// Bounded, accepted prose from the same unattended resident and placement.
+    /// Sealed reports already travel as canonical handoffs in the context pack.
+    pub fn resident_remote_reports(
+        &self,
+        task: i64,
+        agent: &str,
+        labels: &[String],
+    ) -> Result<Option<Value>, StoreError> {
+        Ok(self
+            .query_one(
+                "select jsonb_agg(row_to_json(r) order by r.id desc) from (
+                select p.id, left(p.report, 2048) as summary
+                  from mission_tasks k
+                  join mission_tasks p on p.mission_id = k.mission_id and p.agent_id = k.agent_id
+                  join spawn_remote_jobs j on j.job_id = spawn_task_remote_job(p.id)
+                 where k.id = $1 and k.kind = 'resident' and k.agent_id = $2
+                   and p.id < k.id and p.report_contract is null and p.report is not null
+                   and p.state in ('accepted', 'landed') and j.state = 'completed'
+                   and j.attended_on is null and j.required_labels = $3
+                 order by p.id desc limit 4
+             ) r",
+                &[&task, &agent, &labels],
+            )?
+            .get(0))
+    }
+
     /// Record the work a node returned for agent job `job_id` at
     /// `lease_epoch` as the agent's checkpoint (owner only, AR-5C):
     /// `artifact.committed` with reason `node_returned`, under the agent's
