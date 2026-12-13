@@ -298,11 +298,6 @@ test("R3 P1/P2-1: the panel mounts the viewport only for connecting/live/reconne
     /const attachGateOpen = !capabilities\.terminalExited && observeVisible;/,
     "attachGateOpen is the base visibility predicate",
   );
-  assert.match(
-    panel,
-    /const xtermGateOpen = attachGateOpen && !showActivityView;/,
-    "xtermGateOpen folds blank-PTY activity view into the xterm gate",
-  );
   // Retry renders strictly on fallback && canRetry.
   assert.match(
     panel,

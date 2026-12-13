@@ -841,7 +841,6 @@ export function HardwareView({
     fetchMissionsSummary,
     POLL_MS,
     {
-      live: ["missions"],
       initial: () => peekApi("/api/missions?summary=1", normalizeMissions),
     },
   );
