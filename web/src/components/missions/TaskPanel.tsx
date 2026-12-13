@@ -193,7 +193,7 @@ export function TaskPanel({
                   className="h-2 w-3 shrink-0 rounded-full"
                   style={{ background: PHASE_COLOR[segment.phase] }}
                 />
-                <span className="text-foreground">{PHASE_LABEL[segment.phase]}</span>
+                <span className="text-foreground">{PHASE_LABEL[segment.phase][locale]}</span>
                 {bar.attempts > 1 && (
                   <span className="text-caption text-faint-foreground">
                     {tr(locale, `第 ${segment.attempt} 轮`, `try ${segment.attempt}`)}

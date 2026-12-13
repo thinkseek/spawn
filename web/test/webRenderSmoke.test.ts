@@ -510,6 +510,7 @@ test("MissionTimeline renders the empty state and a populated lane bilingually",
     h(MissionTimeline, { missions, holds: [], missionFilter: null, onMissionFilter: noop, guards }),
   );
   assert.ok(populatedZh.includes("Supply PA"), "lane carries the mission name");
+  assert.ok(populatedZh.includes("常驻 supply"));
   assert.ok(populatedZh.includes("任务状态"));
   assert.ok(populatedZh.includes("1 个任务"));
   assert.ok(populatedZh.includes('aria-label="任务时间线"'));
@@ -520,9 +521,29 @@ test("MissionTimeline renders the empty state and a populated lane bilingually",
     h(MissionTimeline, { missions, holds: [], missionFilter: null, onMissionFilter: noop, guards }),
   );
   assert.ok(populatedEn.includes("Supply PA"));
+  assert.ok(populatedEn.includes("Resident supply"));
   assert.ok(populatedEn.includes("Task state"));
   assert.ok(populatedEn.includes("1 task"));
   assert.ok(populatedEn.includes('aria-label="Missions timeline"'));
+});
+
+test("timeline separates the topic resident from a dispatched temporary worker and its output", () => {
+  setZh();
+  const task = {
+    ...missionTaskFixture(17, "delivered", [["assigned", 0], ["delivered", 1]]),
+    kind: "ephemeral", agent_id: "agent_worker_eval", session_id: "session_eval",
+  };
+  const mission = { ...missionFixture(7, [task]), objectives: { resident: "papers", backlog: "papers" } };
+  const view = () => render(h(MissionTimeline, {
+    missions: [mission], holds: [], missionFilter: null, onMissionFilter: noop, guards: new Map(),
+  }));
+  const dispatched = view();
+  assert.ok(dispatched.includes("常驻 · papers"));
+  assert.ok(dispatched.includes("临时 eval"));
+  assert.ok(!dispatched.includes("最近输出"));
+  mission.tasks[0].activity = { since_ms: T0 + 60000, at_ms: T0 + 61000, tool_calls: 1, event: "tool.started" };
+  assert.ok(view().includes("最近输出"));
+  setEn();
 });
 
 // ---------------------------------------------------------------------------

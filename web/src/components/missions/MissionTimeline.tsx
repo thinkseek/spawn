@@ -8,9 +8,11 @@ import { VirtualLayout, scrollTopForIndex } from "../../framework/virtualList.ts
 import type { VirtualRange } from "../../framework/virtualList.ts";
 import { useKeyScrollAnchor } from "../../framework/useKeyScrollAnchor.ts";
 import { retainTreeFocus } from "../../framework/treeFocus.ts";
+import { activityLine } from "../../taskActivity";
 import { clockTime, formatDuration } from "../../format";
 import {
   PHASE_LABEL,
+  taskAgent,
   STATE_FILTERS,
   deriveMissionTimeline,
   earlierLabel,
@@ -1223,6 +1225,7 @@ function LaneLabel({
   const day = laneToday(whole, now);
   const today = laneTodayText(day, now, locale);
   const lifetime = laneLifetimeText(lane.counts);
+  const resident = lane.mission.objectives?.resident?.trim();
   return (
     <div
       role="treeitem"
@@ -1253,6 +1256,13 @@ function LaneLabel({
         <span className="min-w-[4rem] max-w-[24rem] truncate text-label font-semibold text-foreground">
           {lane.name}
         </span>
+        {resident ? (
+          <span className="max-w-36 truncate text-caption text-muted-foreground" title={resident}>
+            {tr(locale, "常驻", "Resident")} · {resident}
+          </span>
+        ) : lane.mission.objectives ? (
+          <span className="truncate text-caption text-warning">{tr(locale, "未指定常驻", "No resident assigned")}</span>
+        ) : null}
         {/* A running lane is its green dot alone: "进行中" is already the
             filter chip's and the group heading's word. */}
         {lane.state === "active" && !lane.halted ? (
@@ -1318,6 +1328,11 @@ function TaskLabel({
   onSelect: () => void;
 }) {
   const { bar } = row;
+  const { locale } = useLocale();
+  const { task } = bar;
+  const output = task.state === "delivered" ? task.activity?.at_ms : null;
+  const agent = taskAgent(task, locale);
+  const evidence = output == null ? "" : tr(locale, ` · 最近输出 ${clockTime(output)}`, ` · Last output ${clockTime(output)}`);
   const nested = row.depth === 1;
   const labelText = row.title
     ? `${bar.label} · ${row.title}`
@@ -1361,45 +1376,50 @@ function TaskLabel({
         tabIndex={-1}
         onClick={onSelect}
         onPointerDown={(event) => event.stopPropagation()}
-        title={row.title || row.outcome ? labelText : undefined}
+        title={`${labelText} · ${agent}${evidence}`}
         className={cx(
           "flex h-full shrink-0 items-center gap-2 pr-3 text-left outline-none",
           nested ? "pl-12" : "pl-9",
         )}
         style={{ width: labelW }}
       >
-        {nested ? (
-          <>
-            <span aria-hidden="true" className="h-3 w-2 shrink-0 border-b border-l border-border-strong" />
-            <span className="tnum shrink-0 font-mono text-micro text-muted-foreground">{bar.label}</span>
-            {titled && (
-              <span
-                className={cx(
-                  "min-w-0 truncate text-micro",
-                  row.outcome?.startsWith("aborted") ? "text-destructive" : "text-muted-foreground",
+        <span className="flex min-w-0 flex-1 flex-col leading-none">
+          <span className="flex min-w-0 items-center gap-1">
+            {nested ? (
+              <>
+                <span aria-hidden="true" className="h-3 w-2 shrink-0 border-b border-l border-border-strong" />
+                <span className="tnum shrink-0 font-mono text-micro text-muted-foreground">{bar.label}</span>
+                {titled && (
+                  <span
+                    className={cx(
+                      "min-w-0 truncate text-micro",
+                      row.outcome?.startsWith("aborted") ? "text-destructive" : "text-muted-foreground",
+                    )}
+                  >
+                    {row.outcome}
+                  </span>
                 )}
-              >
-                {row.outcome}
-              </span>
+              </>
+            ) : (
+              <>
+                <span
+                  className={cx(
+                    "tnum shrink-0 font-mono",
+                    titled ? "text-micro text-faint-foreground" : "text-caption text-foreground/90",
+                  )}
+                >
+                  {bar.label}
+                </span>
+                {titled && (
+                  <span className="min-w-0 flex-1 truncate text-caption text-foreground">
+                    {row.title ?? (bar.task.objective !== null ? `objective ${bar.task.objective}` : "")}
+                  </span>
+                )}
+              </>
             )}
-          </>
-        ) : (
-          <>
-            <span
-              className={cx(
-                "tnum shrink-0 font-mono",
-                titled ? "text-micro text-faint-foreground" : "text-caption text-foreground/90",
-              )}
-            >
-              {bar.label}
-            </span>
-            {titled && (
-              <span className="min-w-0 flex-1 truncate text-caption text-foreground">
-                {row.title ?? (bar.task.objective !== null ? `objective ${bar.task.objective}` : "")}
-              </span>
-            )}
-          </>
-        )}
+          </span>
+          <span className="truncate text-micro leading-3 text-muted-foreground">{agent}{evidence}</span>
+        </span>
         {again > 0 && (
           <span
             className="tnum flex shrink-0 items-center gap-0.5 text-micro text-warning"
@@ -1571,6 +1591,7 @@ function SegmentMark({
   ids: string;
   stalled: boolean;
 }) {
+  const { locale } = useLocale();
   const open = segment.end === null;
   const a = px(segment.start);
   const b = px(segment.end ?? Math.max(now, segment.start));
@@ -1583,8 +1604,14 @@ function SegmentMark({
   const revise = segment.phase === "revise";
   const fill = revise ? `url(#${ids}-hatch)` : color;
   const duration = (segment.end ?? now) - segment.start;
-  const label = formatDuration(duration);
-  const fits = !revise && segment.phase !== "queued" && x1 - x0 >= label.length * 5.8 + 10;
+  const durationText = formatDuration(duration);
+  const phase = PHASE_LABEL[segment.phase][locale];
+  const width = x1 - x0;
+  const phaseWidth = phase.length * (locale === "zh" ? 10 : 6);
+  const label = width >= phaseWidth + durationText.length * 6 + 22
+    ? `${phase} · ${durationText}`
+    : width >= phaseWidth + 10 ? phase : durationText;
+  const fits = !revise && width >= label.length * 5.8 + 10;
   const cy = top + BAR_H / 2;
 
   return (
@@ -1705,6 +1732,10 @@ function TaskTip({
             : bar.outcome}
         </span>
       </div>
+      <div>{taskAgent(bar.task, locale)}</div>
+      {segment?.phase === "working" && segment.end === null && bar.task.activity && (
+        <div>{activityLine(bar.task.activity, now, locale).text}</div>
+      )}
       {title && <div className="mt-0.5 line-clamp-2 text-white/85">{title}</div>}
       {grading && (
         <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-white/80">
@@ -1716,7 +1747,7 @@ function TaskTip({
       {segment && (
         <div className="mt-0.5 flex items-center gap-1.5">
           <span className="h-1.5 w-2.5 rounded-full" style={{ background: PHASE_COLOR[segment.phase] }} />
-          {PHASE_LABEL[segment.phase]}
+          {PHASE_LABEL[segment.phase][locale]}
           {bar.attempts > 1 && <span className="text-white/50">try {segment.attempt}</span>}
           <span className="tnum text-white/60">
             {formatDuration((segment.end ?? now) - segment.start)}

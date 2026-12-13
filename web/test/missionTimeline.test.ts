@@ -22,6 +22,7 @@ import {
   missionName,
   phaseAt,
   taskBar,
+  taskAgent,
 } from "../src/missionTimeline.ts";
 
 const T0 = 1_780_000_000_000;
@@ -618,4 +619,11 @@ test("LaneLabel: its header truncates instead of colliding, and a running lane i
   const bar = readFileSync(new URL("../src/components/missions/MissionsView.tsx", import.meta.url), "utf8");
   assert.match(bar, /active: \{ dot: "bg-success", zh: "运行中", en: "running" \}/);
   assert.match(bar, /\{tone \? tr\(locale, tone\.zh, tone\.en\) : state\}/, "no raw English state word in Chinese");
+});
+
+test("task ownership comes from the assignment, never the mission default", () => {
+  assert.equal(taskAgent({ kind: "resident", agent_id: "agent_resident_math" }, "zh"), "常驻 math");
+  assert.equal(taskAgent({ kind: "ephemeral", agent_id: "agent_worker_12" }, "en"), "Temporary 12");
+  assert.equal(taskAgent({ kind: "resident", agent_id: null }, "zh"), "执行者未知");
+  assert.equal(taskAgent({ kind: null, agent_id: "agent_worker_12" }, "en"), "agent_worker_12");
 });
