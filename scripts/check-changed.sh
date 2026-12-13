@@ -24,6 +24,31 @@ elif ! git rev-parse --verify --quiet "$BASE" >/dev/null 2>&1; then
   echo "check-changed: unknown base ref '$BASE'" >&2; exit 2
 fi
 
+# Commit hygiene for the commits $BASE..HEAD introduces. Enforced in real and
+# --dry-run modes; the range excludes BASE so legacy identity/trailer history
+# is never scanned.
+if [ -n "$BASE" ]; then
+  hygiene_bad=0
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    an=$(git log -1 --format='%an' "$c")
+    cn=$(git log -1 --format='%cn' "$c")
+    if printf '%s\n%s\n' "$an" "$cn" | grep -Fqi 'ByteDance User'; then
+      echo "check-changed: $c forbids identity name '$an'/'$cn' (ByteDance User)" >&2
+      hygiene_bad=1
+    fi
+    body=$(git log -1 --format='%B' "$c")
+    if printf '%s' "$body" | grep -Eqi '^co-authored-by:'; then
+      echo "check-changed: $c forbids a Co-Authored-By trailer" >&2
+      hygiene_bad=1
+    fi
+  done < <(git rev-list "$BASE..HEAD")
+  if [ "$hygiene_bad" -ne 0 ]; then
+    echo "check-changed: commit hygiene failed for $BASE..HEAD" >&2
+    exit 1
+  fi
+fi
+
 collect_files() {
   local filter=${1:-}
   local args=(--name-only)
@@ -45,6 +70,8 @@ STAGED=$(git diff --cached --name-only)
 NEED_HEALTH=0
 NEED_WEB=0
 NEED_FEATURES=0
+NEED_STATIC_GUARDS=0
+NEED_CLI_USAGE=0
 CRATES=()
 SH_FILES=()
 
@@ -52,6 +79,10 @@ for f in "${CHANGED[@]}"; do
   case "$f" in crates/*|scripts/*|deploy/*|web/src/*|Cargo.toml) NEED_HEALTH=1 ;; esac
   case "$f" in web/*) NEED_WEB=1 ;; esac
   case "$f" in docs/feature-map/*) NEED_FEATURES=1 ;; esac
+  case "$f" in crates/*) NEED_STATIC_GUARDS=1 ;; esac
+  case "$f" in
+    crates/spawn-cli/src/main.rs|crates/spawn-cli/src/serve.rs|docs/spawn-ipc-v1.md) NEED_CLI_USAGE=1 ;;
+  esac
   case "$f" in scripts/*.sh|rsi/scenarios/*.sh) [ -f "$f" ] && SH_FILES+=("$f") ;; esac
   if [[ "$f" == crates/*/* ]]; then
     rest=${f#crates/}
@@ -83,6 +114,11 @@ run_cmd() {
 if [ -n "$BASE" ]; then run_cmd git diff --check "$BASE...HEAD"; fi
 run_cmd git diff --check
 if [ -n "$STAGED" ]; then run_cmd git diff --cached --check; fi
+# Fast docs-link/registry/wild-file audit on any tracked change (working
+# tree/index vs HEAD, or the committed $BASE...HEAD range).
+if ! git diff --quiet HEAD 2>/dev/null || { [ -n "$BASE" ] && ! git diff --quiet "$BASE...HEAD" 2>/dev/null; }; then
+  run_cmd python3 -I scripts/check-docs.py
+fi
 if [ "$NEED_HEALTH" -eq 1 ]; then run_cmd python3 -I scripts/check-code-health.py --enforce; fi
 if [ "$NEED_WEB" -eq 1 ]; then
   run_cmd pnpm --dir web exec tsc --noEmit
@@ -93,6 +129,21 @@ for crate in "${CRATES[@]}"; do
   run_cmd cargo clippy -p "$crate" --all-targets --locked -- -D warnings
   run_cmd cargo test -p "$crate" --lib --locked
 done
+# Always-on zero-DB static contract guards for any crate change. These are
+# source-tree audits, not database tests; they must never be gated on PG.
+if [ "$NEED_STATIC_GUARDS" -eq 1 ]; then
+  run_cmd cargo test -p spawn-core --locked --test dependency_guard
+  run_cmd cargo test -p spawn-postgres --locked --test env_boundary_guard
+fi
+# The CLI usage table is a hard contract for the command surface and the IPC
+# doc. Re-run its three table tests whenever the table source or contract doc
+# moves (main.rs/serve.rs are the command/usage homes).
+if [ "$NEED_CLI_USAGE" -eq 1 ]; then
+  run_cmd cargo test -p spawn-cli --bin spawn --locked -- \
+    tests::the_table_holds_every_command_of_the_usage_once_and_no_retired_word \
+    tests::every_verb_of_a_command_after_the_contracts_line_is_on_its_lines \
+    tests::every_line_after_the_contracts_line_is_its_commands_own_usage
+fi
 if [ "${#SH_FILES[@]}" -gt 0 ]; then run_cmd shellcheck "${SH_FILES[@]}"; fi
 if [ "$NEED_FEATURES" -eq 1 ]; then
   run_cmd cargo run --bin spawn --locked -- features check --purity enforce --deps enforce
