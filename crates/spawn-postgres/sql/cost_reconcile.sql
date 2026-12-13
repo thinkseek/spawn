@@ -32,19 +32,24 @@ end $$;
 
 -- True when requested, reported, or attested models conflict (#733): trim and
 -- lowercase, strip effort tiers and 6-8 digit date suffixes, resolve explicit
--- closed request aliases (`gemini-pro-orchestrator-neon` -> `gemini-4-neon`).
+-- closed request aliases (`gemini-pro-orchestrator-neon` -> `gemini-4-neon`),
+-- and allow Antigravity orchestrator requests (`gemini-pro-orchestrator*`) to
+-- route sub-turns across the closed Gemini 4 companion family while still
+-- enforcing reported==attested parity and rejecting cross-vendor/direct swaps.
 -- Single source of truth for mismatch detection; never infers a vendor.
 create or replace function spawn_cost_model_mismatch(p_req text, p_rep text, p_att text)
 returns boolean language sql immutable as $$
     with norm as (
         select
+            u.ord,
+            s.c as raw_c,
             case s.c
                 when 'gemini-pro-orchestrator-neon' then 'gemini-4-neon'
                 when 'gemini-pro-orchestrator' then 'gemini-4-carbon'
                 when 'gemini-pro-orchestrator-argon' then 'gemini-4-argon'
                 else s.c
             end as canonical
-        from unnest(array[p_req, p_rep, p_att]) as u(raw)
+        from unnest(array[p_req, p_rep, p_att]) with ordinality as u(raw, ord)
         cross join lateral (
             select nullif(
                 regexp_replace(
@@ -65,7 +70,30 @@ returns boolean language sql immutable as $$
         ) s
         where s.c is not null
     )
-    select count(distinct canonical) > 1 from norm
+    select case
+        when exists (
+            select 1 from norm
+            where ord = 1
+              and raw_c in (
+                  'gemini-pro-orchestrator-neon',
+                  'gemini-pro-orchestrator',
+                  'gemini-pro-orchestrator-argon'
+              )
+        ) then
+            exists (
+                select 1 from norm
+                where ord > 1
+                  and canonical not in (
+                      'gemini-4-neon',
+                      'gemini-4-carbon',
+                      'gemini-4-hydrogen',
+                      'gemini-4-argon'
+                  )
+            )
+            or (select count(distinct canonical) > 1 from norm where ord > 1)
+        else
+            (select count(distinct canonical) > 1 from norm)
+    end
 $$;
 
 create or replace function spawn_cost_task_conflict(p_task bigint)

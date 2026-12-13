@@ -715,7 +715,7 @@ test("home reads task_recovery action items, handler ownership, and deep links (
   });
   raw.action_required.items.push({
     key: "task_recovery:735:reconcile_billing",
-    tone: "act",
+    tone: "know",
     since_ms: NOW - 5_000,
     session_id: null,
     agent_id: "agent_w_735",
@@ -733,7 +733,7 @@ test("home reads task_recovery action items, handler ownership, and deep links (
     capability: { kind: "info_only" },
     attention: { kind: "active" },
   });
-  raw.action_required.act_count += 1;
+  raw.action_required.know_count += 1;
 
   const home = normalizeHome(raw);
   const flight = home.missions.items[0].in_flight.find((t) => t.task_id === 735);
@@ -742,6 +742,7 @@ test("home reads task_recovery action items, handler ownership, and deep links (
 
   const item = home.action_required.items.find((i) => i.key === "task_recovery:735:reconcile_billing");
   assert.ok(item);
+  assert.equal(item.tone, "know");
   const words = subjectWords(item, "zh", NOW);
   assert.ok(words.title.includes("T735"));
   assert.ok(words.detail?.includes("2 笔账单"));

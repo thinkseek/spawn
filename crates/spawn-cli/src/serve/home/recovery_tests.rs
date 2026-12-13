@@ -1,7 +1,7 @@
 //! Home `/api/home` projection tests for issue #735:
 //! - In-flight tasks carry explicit `handler` and `next_retry_at_ms`;
-//! - `ScheduledRetry` appears as `know` (auto-retry scheduled, suppressing duplicate dead-letter alert);
-//! - `Escalated`, `ReauthRequired`, `NeedsVerification`, and `ReconcileBilling` appear as `act`.
+//! - `ScheduledRetry` and non-terminal `ReconcileBilling` appear as `know` (informational, never `act` without an action); terminal `ReconcileBilling` clears off Home;
+//! - `Escalated`, `ReauthRequired`, and `NeedsVerification` appear as `act`.
 
 use serde_json::json;
 use spawn_core::task_recovery::{
@@ -114,6 +114,13 @@ fn home_distinguishes_auto_retry_from_human_decisions_and_suppresses_duplicate_d
                     "updated_at_ms": NOW - 200,
                     "recovery": billing_view,
                 },
+                {
+                    "id": 4,
+                    "task_title": "Landed double billed task",
+                    "state": "landed",
+                    "updated_at_ms": NOW - 100,
+                    "recovery": billing_view,
+                },
             ],
         }],
         "residents": [],
@@ -155,9 +162,10 @@ fn home_distinguishes_auto_retry_from_human_decisions_and_suppresses_duplicate_d
         .expect("scheduled_retry item");
     assert_eq!(rec1.tone, ActionTone::Know);
 
-    // 3. NeedsVerification and ReconcileBilling require human `act`!
-    assert_eq!(home.action_required.act_count, 2);
-    assert_eq!(home.action_required.know_count, 1);
+    // 3. NeedsVerification requires human `act`; non-terminal InfoOnly ReconcileBilling
+    // is `know` (never stuck in `act` without an action), and terminal task #4 clears off Home.
+    assert_eq!(home.action_required.act_count, 1);
+    assert_eq!(home.action_required.know_count, 2);
     assert!(home.action_required.items.iter().any(|item| item.key
         == "task_recovery:2:needs_verification"
         && item.tone == ActionTone::Act));
@@ -169,5 +177,13 @@ fn home_distinguishes_auto_retry_from_human_decisions_and_suppresses_duplicate_d
             total_usd: Some(total),
             ..
         } if total == "0.60"
-    ) && item.tone == ActionTone::Act));
+    ) && item.tone == ActionTone::Know));
+    assert!(
+        !home
+            .action_required
+            .items
+            .iter()
+            .any(|item| item.key == "task_recovery:4:reconcile_billing"),
+        "terminal task #4 billing audit note must not stay pinned on Home"
+    );
 }

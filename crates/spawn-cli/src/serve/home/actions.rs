@@ -1168,8 +1168,8 @@ fn task_recoveries(sources: &Sources) -> (Vec<HomeActionItem>, BTreeSet<i64>) {
                         "spawn task restart --id {task_id} --reason 'verified side effects'"
                     )),
                 ),
-                RecoveryPhase::Clear {} if view.billing_reconciliation.is_some() => (
-                    ActionTone::Act,
+                RecoveryPhase::Clear {} if !terminal && view.billing_reconciliation.is_some() => (
+                    ActionTone::Know,
                     "reconcile_billing",
                     view.billing_reconciliation
                         .as_ref()

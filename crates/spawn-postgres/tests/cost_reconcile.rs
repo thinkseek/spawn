@@ -866,7 +866,43 @@ fn agy_alias_and_effort_suffix_parity_between_sql_and_core() {
             Some("gemini-pro-orchestrator-neon"),
             Some("gemini-4-hydrogen-high"),
             None,
+            false,
+        ),
+        (
+            Some("gemini-pro-orchestrator-neon"),
+            Some("gemini-4-hydrogen-high"),
+            Some("gemini-4-hydrogen"),
+            false,
+        ),
+        (
+            Some("gemini-pro-orchestrator-neon"),
+            Some("gemini-4-carbon-high"),
+            None,
+            false,
+        ),
+        (
+            Some("gemini-pro-orchestrator-neon"),
+            Some("gemini-4-neon-high"),
+            Some("gemini-4-hydrogen"),
             true,
+        ),
+        (
+            Some("gemini-pro-orchestrator-neon"),
+            Some("claude-opus-5-5"),
+            None,
+            true,
+        ),
+        (
+            Some("gemini-4-neon"),
+            Some("gemini-4-hydrogen-high"),
+            None,
+            true,
+        ),
+        (
+            None,
+            Some("gemini-pro-orchestrator-neon"),
+            Some("gemini-4-neon"),
+            false,
         ),
         (
             Some("claude-opus-5-5"),
