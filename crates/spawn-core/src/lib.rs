@@ -19,6 +19,7 @@ pub mod command;
 pub mod contract;
 pub mod control;
 pub mod coord;
+pub mod cost_reconcile;
 pub mod driver;
 pub mod driver_codex;
 pub mod driver_gemini;

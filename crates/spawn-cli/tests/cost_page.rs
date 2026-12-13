@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-const { costView, coverageView, perLanding } = await import(pathToFileURL(process.env.COST_TS).href);
+const { costView, coverageView, perLanding, reconciliationView } = await import(pathToFileURL(process.env.COST_TS).href);
 
 const tokens = { input: 0, output: 0, cache_write: 0, cache_read: 0 };
 const answer = {
@@ -206,6 +206,86 @@ test("coverage words follow the page's locale", () => {
   assert.equal(view.rows[2].statusText, "未提供");
   assert.equal(view.rows[2].reasonText, "不支持（无法读取原生用量）");
   assert.equal(view.rows[0].paidText, "未知（无回执）");
+});
+
+test("reconciliationView renders model attestation, bill delta, and unreconciled states without zeroing missing actuals", () => {
+  const missing = reconciliationView({
+    ...answer,
+    reconciliation: {
+      watermark: { event_id: 1, as_of_ms: 10 },
+      allocation_basis: "estimated_usd",
+      summary: {
+        status: "unreconciled_missing_fx",
+        estimated_usd: 3,
+        actual_usd: null,
+        delta_usd: null,
+        delta_pct: null,
+        unreconciled_reasons: ["missing_fx:EUR"],
+        bill_documents: 1,
+        model_mismatches: 1,
+        attested_executions: 0,
+        potential_duplicate_charges: 1,
+      },
+      documents: [
+        {
+          source: "csv",
+          document_id: "inv-1",
+          currency: "EUR",
+          period_start_ms: 0,
+          period_end_ms: 10,
+          ingested_at_ms: 10,
+          lines: 1,
+          actual_amount: 10,
+          actual_usd: null,
+          estimated_usd: 3,
+          delta_usd: null,
+          status: "unreconciled_missing_fx",
+          unreconciled_reason: "missing_fx:EUR",
+        },
+      ],
+      total: 1,
+      listed: 1,
+      truncated: false,
+      executions: [
+        {
+          execution: "exec_1",
+          task_id: 7,
+          mission_id: 1,
+          agent: "a1",
+          attempts: 2,
+          outcome: "completed",
+          requested_model: "claude-opus-5-5",
+          reported_model: "relay-model",
+          reported_models: ["relay-model"],
+          attested_model: null,
+          attestation_kind: null,
+          attestation_ref: null,
+          model_mismatch: true,
+          grading_excluded: true,
+          usage_sources: ["claude"],
+          usage_status: "collected",
+          missing_reason: null,
+          estimated_usd: 3,
+          tokens,
+          unpriced_tokens: 0,
+          allocated_actual_usd: null,
+          delta_usd: null,
+          reconciliation_status: "unreconciled_missing_fx",
+          potential_duplicate_charge: true,
+          duplicate_charge_reason: "timeout_possible_charge_retry",
+          duplicate_charge_chain: ["exec_0", "exec_1"],
+        },
+      ],
+    },
+  });
+  assert.equal(missing.reconciled, false);
+  assert.equal(missing.status_label, "Unreconciled (missing FX)");
+  assert.equal(missing.estimated, "$3.00");
+  assert.equal(missing.actual, "—");
+  assert.equal(missing.delta, "—");
+  assert.equal(missing.executions[0].attested_model, "—");
+  assert.equal(missing.executions[0].model_mismatch, true);
+  assert.equal(missing.executions[0].potential_duplicate_charge, true);
 });
 "##;
 

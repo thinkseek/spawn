@@ -314,7 +314,8 @@ pub use coord_read::{
     TaskChainEvidence, TaskMerge, TaskSigningContext, evidence_record_digest,
 };
 pub use cost::{
-    ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, SessionCounted, SessionFile,
+    ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, BillImportResult,
+    BillRollbackResult, CostWatermark, ReconciliationQuery, SessionCounted, SessionFile,
     SessionMessage,
 };
 pub use d6_refs::{
@@ -381,6 +382,8 @@ pub const SCHEMA: &str = concat!(
     include_str!("../sql/automations.sql"),
     "\n",
     include_str!("../sql/checkpoints.sql"),
+    "\n",
+    include_str!("../sql/cost_reconcile.sql"),
 );
 
 /// Dispatch admission, relaxation grants, atomic budget reservation, and

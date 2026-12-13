@@ -63,6 +63,7 @@ select k.first_preset_id,
                                 or s.reassign_of = k.id
                                 or (s.continues = k.id
                                     and s.first_preset_id = k.first_preset_id))))
+   and not spawn_cost_task_conflict(k.id)
  group by k.first_preset_id, k.difficulty
  order by k.first_preset_id, k.difficulty";
 
@@ -100,6 +101,7 @@ select k.id, (k.state in ('landed', 'accepted') and k.quality_rejections = 0) as
                              where s.reissue_of = k.id or s.reassign_of = k.id
                                 or (s.continues = k.id
                                     and s.first_preset_id = k.first_preset_id))))
+   and not spawn_cost_task_conflict(k.id)
  order by k.updated_at_ms desc, k.id desc
  limit $4";
 

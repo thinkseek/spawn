@@ -4,10 +4,11 @@ import { CircleDollarSign, TriangleAlert } from "lucide-react";
 import { peekApi, readApi } from "../../api";
 import { useStorePoll } from "../../storePoll";
 import type { CostAnswer, CostView as Figures, Fold, Row } from "../../cost.ts";
-import { costView, coverageView, dashboard, rowLines, unpricedNoteTitle, unpricedWord } from "../../cost.ts";
+import { costView, coverageView, dashboard, reconciliationView, rowLines, unpricedNoteTitle, unpricedWord } from "../../cost.ts";
 import { Card, CardHeader, EmptyState, LiveStatus, PageHeader, cx, tr, useLocale } from "../ui";
 import { CostCoverage } from "./CostCoverage";
 import { CostDashboard } from "./CostDashboard";
+import { CostReconciliation } from "./CostReconciliation";
 import { SegmentedControl } from "../aui/kit";
 
 const POLL_MS = 30_000;
@@ -232,6 +233,7 @@ export function CostView() {
   // answers: show it only when it is the picked window's.
   const data = poll.data && poll.data.window === picked ? poll.data : null;
   const figures = data ? costView(data, locale) : null;
+  const recon = data ? reconciliationView(data, locale) : null;
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
       <PageHeader
@@ -252,6 +254,7 @@ export function CostView() {
             <Notice figures={figures} />
             <CostDashboard view={dashboard(data, locale)} />
             <CostCoverage view={coverageView(data, locale)} />
+            {recon && <CostReconciliation view={recon} />}
             <Breakdown label={label} figures={figures} />
           </div>
         ) : (

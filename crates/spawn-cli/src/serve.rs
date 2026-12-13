@@ -183,6 +183,8 @@ pub(crate) mod automations;
 pub(crate) mod capabilities;
 pub(crate) mod checkpoints;
 pub(crate) mod core_lines;
+#[cfg(test)]
+mod cost_reconcile_tests;
 mod device_auth;
 mod digest;
 mod drain;
@@ -9318,8 +9320,15 @@ fn cost(query: &str) -> Result<Value, String> {
         .transpose()?;
     let (name, length_ms) = crate::cost::window_of(asked.as_deref())
         .map_err(|error| format!("{BAD_REQUEST}{error}"))?;
+    let recon_query = crate::cost::reconciliation_query(
+        parameter(query, "allocation"),
+        parameter(query, "task"),
+        parameter(query, "watermark_event_id"),
+        parameter(query, "watermark_ms"),
+    )
+    .map_err(|error| format!("{BAD_REQUEST}{error}"))?;
     let store = open_store()?;
-    let mut answer = crate::cost::window(&store, name, length_ms)?;
+    let mut answer = crate::cost::window(&store, name, length_ms, &recon_query)?;
     label_cost_tasks(&store, &mut answer)?;
     Ok(answer)
 }
@@ -11486,7 +11495,8 @@ mod tests {
             for (name, length_ms, steps, step_ms, before) in
                 [("24h", DAY, 24, HOUR, 1.5), ("7d", 7 * DAY, 7, DAY, 0.3)]
             {
-                let answer = crate::cost::window(store, name, length_ms).expect("the window");
+                let q = spawn_postgres::ReconciliationQuery::default();
+                let answer = crate::cost::window(store, name, length_ms, &q).expect("the window");
                 let since = answer["since_ms"].as_i64().expect("since");
                 let previous = &answer["previous"];
                 assert_eq!(
