@@ -1683,59 +1683,18 @@ select coalesce(jsonb_agg(jsonb_build_object('mission', m.id,
 
 pub(crate) const OBJECTIVE_BACKLOGS: &str = objective_backlogs_body!();
 
-/// Open objective missions (`objectives` = `{backlog, resident}`), for the
-/// RSI page: settings, the resident, and every task newest first with its
-/// gate verdicts from the control stream (oldest first, without logs).
-/// Also what the integrator's choice reads besides the tasks and their
-/// outcomes: `configured_ms` (when the mission was last configured, as
-/// [`GATED`] reads it: an overrun chain's hold ends with a newer one) and
-/// `solved_on_base`, the mission's `objective.solved` records, oldest first
-/// (`[{event, objective, task, base, at_ms}]`): the records
-/// [`OBJECTIVE_LANDINGS`] counts as landings, by the same condition; and
-/// `retired`, the objectives retired by hand (objective 210, `[{objective,
-/// by, reason, caller, at_ms}]`, oldest first), as [`MISSION_BOARD`] gives
-/// them.
-macro_rules! mission_rows {
-    ($missions:literal) => {
-        concat!(
-            r"
-select coalesce(jsonb_agg(row_to_json(x) order by x.id), '[]'::jsonb)
-from (
-  select m.id, m.text, m.state, m.sources, m.gate, m.accept, m.budget, m.baseline, m.halted,
-         m.scenario_floor, m.gate_rejections, m.gate_aborts, m.objectives,
-         m.created_at_ms, m.updated_at_ms,
-         (select max(e.recorded_at_ms) from spawn_events e
-           where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-             and e.kind -> 'detail' -> 'record' ->> 'type' = 'mission.configured'
-             and e.kind -> 'detail' -> 'record' ->> 'id' = m.id::text) as configured_ms,
-         coalesce((select jsonb_agg(jsonb_build_object(
-                     'event', e.id,
-                     'objective', (e.kind -> 'detail' -> 'record' ->> 'objective')::integer,
-                     'task', (e.kind -> 'detail' -> 'record' ->> 'task')::bigint,
-                     'base', e.kind -> 'detail' -> 'record' ->> 'base',
-                     'at_ms', e.recorded_at_ms) order by e.session_seq, e.id)
-                     from spawn_events e
-                    where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-                      and e.kind -> 'detail' -> 'record' ->> 'type' = 'objective.solved'
-                      and e.kind -> 'detail' -> 'record' ->> 'id' = m.id::text), '[]'::jsonb)
-           as solved_on_base,
-         coalesce((select jsonb_agg(jsonb_build_object(
-                     'objective', o.objective, 'by', o.by, 'reason', o.reason,
-                     'caller', o.caller, 'at_ms', o.at_ms) order by o.at_ms, o.event)
-                     from mission_retired_objectives o where o.mission_id = m.id), '[]'::jsonb)
-           as retired,
-         (select jsonb_build_object('name', r.name, 'agent_id', r.agent_id,
-                                    'session_id', r.session_id, 'state', r.state)
-            from mission_residents r where r.name = m.objectives ->> 'resident') as resident,
-         coalesce((select jsonb_agg(jsonb_build_object(
-                     'id', k.id, 'kind', k.kind, 'agent_id', k.agent_id,
-                     'session_id', k.session_id, 'state', k.state, 'revisions', k.revisions,
-                     'objective', k.objective, 'candidate', k.candidate, 'base', k.base,
-                     'metric', k.metric, 'scenario', k.scenario,
-                     'brief', left(k.brief, 600), 'review_note', left(k.review_note, 2000),
-                     'created_by', k.created_by, 'created_at_ms', k.created_at_ms,
-                     'delivered_at_ms', k.delivered_at_ms, 'updated_at_ms', k.updated_at_ms,
-                     'landed_seq', case when k.state = 'landed' then (
+/// The `landed_seq` and `chain` keys of one task object, projected identically
+/// by the full [`mission_rows!`] task list and the lean [`SOURCE_MISSIONS`]
+/// sibling list. This is the single source of truth for the verification
+/// chain shape: `landed_seq` is the task's newest `task.landed` control-record
+/// sequence (guarded by `k.state = 'landed'`, which is always true for the
+/// lean query's landed-only filter), and `chain` is the latest contract plus
+/// its reported handoff and the accepted gate / review attestations. The
+/// fragment ends after the `chain` `end` with no comma, so each caller adds the
+/// separator its following key needs.
+macro_rules! mission_task_chain {
+    () => {
+        r"'landed_seq', case when k.state = 'landed' then (
                        select max(e.session_seq)
                          from spawn_events e
                         where e.session_id = 'session_control'
@@ -1804,7 +1763,65 @@ from (
                               and rr ->> 'accepted' = 'true'
                               and rr ->> 'handoff_digest' = rp.handoff_digest
                             order by e.session_seq desc limit 1) rv on true
-                     ) end,
+                     ) end"
+    };
+}
+
+/// Open objective missions (`objectives` = `{backlog, resident}`), for the
+/// RSI page: settings, the resident, and every task newest first with its
+/// gate verdicts from the control stream (oldest first, without logs).
+/// Also what the integrator's choice reads besides the tasks and their
+/// outcomes: `configured_ms` (when the mission was last configured, as
+/// [`GATED`] reads it: an overrun chain's hold ends with a newer one) and
+/// `solved_on_base`, the mission's `objective.solved` records, oldest first
+/// (`[{event, objective, task, base, at_ms}]`): the records
+/// [`OBJECTIVE_LANDINGS`] counts as landings, by the same condition; and
+/// `retired`, the objectives retired by hand (objective 210, `[{objective,
+/// by, reason, caller, at_ms}]`, oldest first), as [`MISSION_BOARD`] gives
+/// them.
+macro_rules! mission_rows {
+    ($missions:literal) => {
+        concat!(
+            r"
+select coalesce(jsonb_agg(row_to_json(x) order by x.id), '[]'::jsonb)
+from (
+  select m.id, m.text, m.state, m.sources, m.gate, m.accept, m.budget, m.baseline, m.halted,
+         m.scenario_floor, m.gate_rejections, m.gate_aborts, m.objectives,
+         m.created_at_ms, m.updated_at_ms,
+         (select max(e.recorded_at_ms) from spawn_events e
+           where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+             and e.kind -> 'detail' -> 'record' ->> 'type' = 'mission.configured'
+             and e.kind -> 'detail' -> 'record' ->> 'id' = m.id::text) as configured_ms,
+         coalesce((select jsonb_agg(jsonb_build_object(
+                     'event', e.id,
+                     'objective', (e.kind -> 'detail' -> 'record' ->> 'objective')::integer,
+                     'task', (e.kind -> 'detail' -> 'record' ->> 'task')::bigint,
+                     'base', e.kind -> 'detail' -> 'record' ->> 'base',
+                     'at_ms', e.recorded_at_ms) order by e.session_seq, e.id)
+                     from spawn_events e
+                    where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+                      and e.kind -> 'detail' -> 'record' ->> 'type' = 'objective.solved'
+                      and e.kind -> 'detail' -> 'record' ->> 'id' = m.id::text), '[]'::jsonb)
+           as solved_on_base,
+         coalesce((select jsonb_agg(jsonb_build_object(
+                     'objective', o.objective, 'by', o.by, 'reason', o.reason,
+                     'caller', o.caller, 'at_ms', o.at_ms) order by o.at_ms, o.event)
+                     from mission_retired_objectives o where o.mission_id = m.id), '[]'::jsonb)
+           as retired,
+         (select jsonb_build_object('name', r.name, 'agent_id', r.agent_id,
+                                    'session_id', r.session_id, 'state', r.state)
+            from mission_residents r where r.name = m.objectives ->> 'resident') as resident,
+         coalesce((select jsonb_agg(jsonb_build_object(
+                     'id', k.id, 'kind', k.kind, 'agent_id', k.agent_id,
+                     'session_id', k.session_id, 'state', k.state, 'revisions', k.revisions,
+                     'objective', k.objective, 'candidate', k.candidate, 'base', k.base,
+                     'metric', k.metric, 'scenario', k.scenario,
+                     'brief', left(k.brief, 600), 'review_note', left(k.review_note, 2000),
+                     'created_by', k.created_by, 'created_at_ms', k.created_at_ms,
+                     'delivered_at_ms', k.delivered_at_ms, 'updated_at_ms', k.updated_at_ms,
+                     ",
+            mission_task_chain!(),
+            r",
                      'gates', coalesce((
                         select jsonb_agg(jsonb_build_object(
                                  'verdict', f.verdict, 'reason', f.reason,
@@ -1832,8 +1849,47 @@ pub(crate) const FEATURE_MISSIONS: &str = mission_rows!(
      and m.state in ('open', 'active')"
 );
 
-/// [`FEATURE_MISSIONS`] of every mission, in any state, whose first source is one of `$1`.
-pub(crate) const SOURCE_MISSIONS: &str = mission_rows!("m.sources ->> 0 = any($1)");
+/// The source-sharing siblings the feature map's single-truth proof reads
+/// (`read_map`): every mission, in any state, whose first source is one of
+/// `$1`, except the page ids already loaded as full [`FEATURE_MISSIONS`]
+/// rows (`$2`). Only the fields the sibling stream consumes are projected:
+/// the mission `id`/`sources` and its *landed* tasks with exactly the
+/// ordering, continuity and cache-key fields [`verify_mission_tasks_crypto`]
+/// reads. The full `mission_rows!` projection (gates, retired objectives,
+/// solved-on-base, resident and every non-landed task) is deliberately not
+/// fetched for these extra siblings. `$2` is `not (m.id = any($2))` rather
+/// than an open-state filter, so an open peer truncated out of the page
+/// (`?mission=`/`?limit=`) is still returned.
+///
+/// The task `landed_seq`/`chain` keys are the shared [`mission_task_chain!`]
+/// fragment — the same projection [`mission_rows!`] emits — so a lean sibling
+/// task is field-for-field indistinguishable from the full row's task for
+/// verification. The guarded `landed_seq` is always taken here because the
+/// task filter is `k.state = 'landed'`.
+pub(crate) const SOURCE_MISSIONS: &str = concat!(
+    r"
+select coalesce(jsonb_agg(row_to_json(x) order by x.id), '[]'::jsonb)
+from (
+  select m.id, m.sources,
+         coalesce((select jsonb_agg(jsonb_build_object(
+                     'id', k.id,
+                     'state', k.state,
+                     'objective', k.objective,
+                     'base', k.base,
+                     'candidate', k.candidate,
+                     'updated_at_ms', k.updated_at_ms,
+                     ",
+    mission_task_chain!(),
+    r"
+                     )
+                     order by k.id desc)
+                   from mission_tasks k
+                  where k.mission_id = m.id and k.state = 'landed'), '[]'::jsonb) as tasks
+    from mission_missions m
+   where m.sources ->> 0 = any($1)
+     and not (m.id = any($2))
+) x"
+);
 
 /// Each `source.moved` edge of a source in `$1`, by source, oldest first.
 pub(crate) const SOURCE_MOVED_TRANSITIONS: &str = r"
@@ -3278,9 +3334,18 @@ impl PostgresStore {
         self.query_json(FEATURE_MISSIONS, &[])
     }
 
-    /// Every mission, in any state, whose first source is one of `sources` (`SOURCE_MISSIONS`).
-    pub fn source_missions(&self, sources: &[&str]) -> Result<Value, StoreError> {
-        self.query_json(SOURCE_MISSIONS, &[&sources])
+    /// Extra source-sharing siblings for the feature map's proof stream
+    /// (`SOURCE_MISSIONS`): every mission, in any state, whose first source
+    /// is one of `sources`, excluding `exclude_ids` — the page missions the
+    /// caller already holds as full rows. Only the proof-consumed lean
+    /// fields are projected (landed tasks only). Pass every loaded page id
+    /// so `?mission=`/`?limit=` truncation never hides an open peer.
+    pub fn source_missions(
+        &self,
+        sources: &[&str],
+        exclude_ids: &[i64],
+    ) -> Result<Value, StoreError> {
+        self.query_json(SOURCE_MISSIONS, &[&sources, &exclude_ids])
     }
 
     /// Each of `sources`' recorded `source.moved` edges, oldest first.

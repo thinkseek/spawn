@@ -19,6 +19,7 @@ mod contract;
 mod control_plane;
 mod graph;
 mod mapping;
+mod perf_p3_dedup;
 mod records;
 mod registry;
 mod translate;
