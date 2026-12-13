@@ -1923,25 +1923,53 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, StoreError>
     serde_json::from_value(value).map_err(|error| StoreError::Backend(error.to_string()))
 }
 
-/// Every agent job leased now, with the node its lease names and the
-/// engine and model its spec's grant carries ([`PostgresStore::home_remote_agents`]).
-/// Home's board reads these sessions from nowhere else: a remote worker has
-/// no local fleet row, so without them it is invisible while it works.
+/// Every active agent job Home's and Fleet's agent views need
+/// ([`PostgresStore::home_remote_agents`]): `leased` jobs always show because
+/// they hold a node slot; a `queued` job shows only when it names no task or
+/// its task is still executable (`assigned`/`delivered`/`revise`), so an
+/// orphan queue entry whose task was cancelled/landed is not drawn as a
+/// zombie "queued" thread (#748). Home's board reads these sessions from
+/// nowhere else: a remote worker has no local fleet row, so without them it
+/// is invisible while it works. The authoritative agent and session are the
+/// mission task's (`mission_tasks.agent_id/session_id`): a task delivery's job
+/// spec does not carry them, so reading only `spec ->> 'agent_id'` left the
+/// resident behind an empty `agent_id`. The mission and task text come along
+/// so the serve layer names them with the same label rules as the board;
+/// `resident_name` is set when the task's agent is a registered resident.
 const HOME_REMOTE_AGENTS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
            'job_id', j.job_id,
-           'session_id', j.spec ->> 'session_id',
-           'agent_id', j.spec ->> 'agent_id',
+           'state', j.state,
+           'session_id', coalesce(nullif(mt.session_id, ''), j.spec ->> 'session_id'),
+           'agent_id', coalesce(nullif(mt.agent_id, ''), j.spec ->> 'agent_id'),
            'node', n.name,
+           'node_id', j.node_id,
            'engine', jsonb_extract_path_text(j.spec, 'inputs', 'engine'),
            'model', jsonb_extract_path_text(j.spec, 'inputs', 'model'),
            'leased_at_ms', j.leased_at_ms,
+           'enqueued_at_ms', j.enqueued_at_ms,
+           'lease_expires_ms', j.lease_expires_ms,
+           'queue_deadline_ms', j.queue_deadline_ms,
            'mission_id', j.mission_id,
-           'task_id', j.task_id
-       ) order by j.leased_at_ms, j.job_id), '[]'::jsonb)
+           'task_id', j.task_id,
+           'task_kind', mt.kind,
+           'task_state', mt.state,
+           'task_brief', mt.brief,
+           'task_objective', mt.objective,
+           'mission_text', mm.text,
+           'mission_sources', mm.sources,
+           'resident_name', mr.name
+       ) order by j.state, coalesce(j.leased_at_ms, j.enqueued_at_ms), j.job_id), '[]'::jsonb)
   from spawn_remote_jobs j
   left join spawn_node_state n on n.node_id = j.node_id
- where j.kind = 'agent' and j.state = 'leased'";
+  left join mission_tasks mt on mt.id = j.task_id
+  left join mission_missions mm on mm.id = j.mission_id
+  left join mission_residents mr
+    on mr.agent_id = coalesce(nullif(mt.agent_id, ''), nullif(j.spec ->> 'agent_id', ''))
+ where j.kind = 'agent'
+   and (j.state = 'leased'
+        or (j.state = 'queued'
+            and (mt.state is null or mt.state in ('assigned', 'delivered', 'revise'))))";
 
 impl PostgresStore {
     /// One gateway function in a transaction of its own, verify-then-commit
@@ -3116,10 +3144,12 @@ impl PostgresStore {
         Ok(Publication::Recorded(reported))
     }
 
-    /// The agent jobs running now (`kind = 'agent'`, `state = 'leased'`),
-    /// for Home's agent list: each job's session and agent (when the spec
-    /// names them), the node it is leased to, the engine and model its
-    /// grant carries, when it was leased, and the mission task it serves.
+    /// The active agent jobs (`kind = 'agent'`, `state` `leased` or
+    /// `queued`), for Home's and Fleet's agent views: each job's authoritative
+    /// agent and session (its mission task's, else the spec's), the node it
+    /// is leased to, the engine and model its grant carries, its timing, the
+    /// mission task it serves with its text, and the resident name when its
+    /// agent is a registered resident (#748).
     pub fn home_remote_agents(&self) -> Result<Value, StoreError> {
         self.query_json(HOME_REMOTE_AGENTS, &[])
     }

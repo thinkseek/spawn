@@ -141,6 +141,9 @@ export interface FleetAgent extends Labels {
    * what decides whether keys and messages reach it and whether it counts
    * as up. False when it is not live. */
   watched: boolean;
+  /** The active remote agent job backing this row when it runs or queues
+   * on a node (#748); null for a purely local session. */
+  remote: RemoteWork | null;
 }
 
 export const LADDER_STEPS = [
@@ -354,6 +357,56 @@ function normalizeJobs(value: unknown): BackgroundJob[] {
 /** An agent's delivered task as the board names it (`{id, may_reassign}`). */
 export type DeliveredTask = { id: number; may_reassign: boolean };
 
+/** An active remote agent job merged into a fleet row (#748): the node,
+ * engine/model, task and timing the home/fleet views draw. */
+export interface RemoteWork {
+  job_id: string | null;
+  /** `leased` (on a node) or `queued` (waiting for one). */
+  state: "leased" | "queued" | string;
+  node: string | null;
+  node_id: string | null;
+  engine: string | null;
+  model: string | null;
+  mission_id: number | null;
+  task_id: number | null;
+  mission_name: string | null;
+  task_title: string | null;
+  task_state: string | null;
+  /** `resident` for a registered resident's task, `ephemeral` otherwise. */
+  task_kind: string | null;
+  resident_name: string | null;
+  leased_at_ms: number | null;
+  enqueued_at_ms: number | null;
+  lease_expires_ms: number | null;
+  queue_deadline_ms: number | null;
+  since_ms: number | null;
+}
+
+function normalizeRemoteWork(value: unknown): RemoteWork | null {
+  if (!isObject(value)) return null;
+  const raw = value;
+  return {
+    job_id: optionalText(raw.job_id),
+    state: optionalText(raw.state) ?? "leased",
+    node: optionalText(raw.node),
+    node_id: optionalText(raw.node_id),
+    engine: optionalText(raw.engine),
+    model: optionalText(raw.model),
+    mission_id: optionalNumber(raw.mission_id),
+    task_id: optionalNumber(raw.task_id),
+    mission_name: optionalText(raw.mission_name),
+    task_title: optionalText(raw.task_title),
+    task_state: optionalText(raw.task_state),
+    task_kind: optionalText(raw.task_kind),
+    resident_name: optionalText(raw.resident_name),
+    leased_at_ms: optionalNumber(raw.leased_at_ms),
+    enqueued_at_ms: optionalNumber(raw.enqueued_at_ms),
+    lease_expires_ms: optionalNumber(raw.lease_expires_ms),
+    queue_deadline_ms: optionalNumber(raw.queue_deadline_ms),
+    since_ms: optionalNumber(raw.since_ms),
+  };
+}
+
 function normalizeDeliveredTask(value: unknown): DeliveredTask | null {
   const raw = object(value);
   const id = optionalNumber(raw.id);
@@ -401,6 +454,7 @@ function normalizeAgent(value: unknown): FleetAgent | null {
     status: normalizeAgentStatus(raw.status),
     delivered_task: normalizeDeliveredTask(raw.delivered_task),
     watched: raw.live === true && raw.watched === true,
+    remote: normalizeRemoteWork(raw.remote),
   };
 }
 

@@ -165,7 +165,7 @@ export interface AlwaysOnSummary {
   residents: AlwaysOnResident[];
 }
 
-export type AgentLiveBucket = "running" | "waiting_human" | "idle" | "unreachable";
+export type AgentLiveBucket = "running" | "queued" | "waiting_human" | "idle" | "unreachable";
 export type AgentRole = { kind: "supervisor" } | { kind: "resident"; name: string } | { kind: "worker" };
 export type Doing =
   | { kind: "tool"; tool: string; summary: string | null }
@@ -181,6 +181,19 @@ export interface HomeTaskRef {
   state_label: string;
 }
 
+/** The active remote job backing a Home agent (#748). */
+export interface HomeRemote {
+  job_id: string | null;
+  state: string;
+  node: string | null;
+  engine: string | null;
+  model: string | null;
+  task_id: number | null;
+  mission_id: number | null;
+  resident_name: string | null;
+  since_ms: number | null;
+}
+
 export interface HomeAgentSummary {
   session_id: string;
   agent_id: string;
@@ -190,10 +203,12 @@ export interface HomeAgentSummary {
   task: HomeTaskRef | null;
   doing: Doing;
   label: string | null;
+  remote: HomeRemote | null;
 }
 
 export interface AgentsSummary {
   running: number;
+  queued: number;
   idle: number;
   waiting_human: number;
   unreachable: number;
@@ -674,12 +689,13 @@ function doing(value: unknown, path: string): Doing {
   }
 }
 
-const BUCKETS = ["running", "waiting_human", "idle", "unreachable"] as const;
+const BUCKETS = ["running", "queued", "waiting_human", "idle", "unreachable"] as const;
 
 function agents(value: unknown): AgentsSummary {
   const raw = obj(value, "agents");
   return {
     running: num(raw.running, "agents.running"),
+    queued: optNum(raw.queued, "agents.queued") ?? 0,
     idle: num(raw.idle, "agents.idle"),
     waiting_human: num(raw.waiting_human, "agents.waiting_human"),
     unreachable: num(raw.unreachable, "agents.unreachable"),
@@ -696,8 +712,25 @@ function agents(value: unknown): AgentsSummary {
         task: taskRef(agent.task, `${path}.task`),
         doing: doing(agent.doing, `${path}.doing`),
         label: optStr(agent.label, `${path}.label`),
+        remote: homeRemote(agent.remote, `${path}.remote`),
       };
     }),
+  };
+}
+
+function homeRemote(value: unknown, path: string): HomeRemote | null {
+  if (value === null || value === undefined) return null;
+  const raw = obj(value, path);
+  return {
+    job_id: optStr(raw.job_id, `${path}.job_id`),
+    state: optStr(raw.state, `${path}.state`) ?? "leased",
+    node: optStr(raw.node, `${path}.node`),
+    engine: optStr(raw.engine, `${path}.engine`),
+    model: optStr(raw.model, `${path}.model`),
+    task_id: optNum(raw.task_id, `${path}.task_id`),
+    mission_id: optNum(raw.mission_id, `${path}.mission_id`),
+    resident_name: optStr(raw.resident_name, `${path}.resident_name`),
+    since_ms: optNum(raw.since_ms, `${path}.since_ms`),
   };
 }
 
@@ -1249,6 +1282,7 @@ export function homeAgentName(agent: Pick<HomeAgentSummary, "role" | "task" | "a
 
 const BUCKET_WORDS: Record<AgentLiveBucket, { zh: string; en: string }> = {
   running: { zh: "运行中", en: "working" },
+  queued: { zh: "排队中", en: "queued" },
   waiting_human: { zh: "等你处理", en: "waiting for you" },
   idle: { zh: "空闲", en: "idle" },
   unreachable: { zh: "失联", en: "unreachable" },

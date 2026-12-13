@@ -5,9 +5,9 @@
 // in the Jev panel, never as the agent's status: only `needs_owner`, a fact
 // of the agent's records, reads "Needs you".
 //
-// A page shows four states, each with one plain reason and one next
-// action: Working, Idle, Needs you, Offline. Offline covers `ended` and
-// `unreachable`, kept apart in the data (history, recovery) and in the
+// A page shows the closed states, each with one plain reason and one next
+// action: Working, Queued, Idle, Needs you, Offline. Offline covers `ended`
+// and `unreachable`, kept apart in the data (history, recovery) and in the
 // reason. Whether a message reaches the agent now is the server's
 // `watched` (a Bridge vouches for its engine), never read from the status.
 //
@@ -40,6 +40,8 @@ export type End =
 export type AgentStatus =
   /** A turn runs, a tool call is open, or a job it started runs. */
   | { kind: "working"; since_ms: number | null }
+  /** A remote job is queued waiting for a node to lease it (#748). */
+  | { kind: "queued"; since_ms: number | null }
   /** Its turn ended and nothing is pending. */
   | { kind: "idle"; since_ms: number | null }
   /** It waits on its owner, by a fact of its records. */
@@ -98,6 +100,7 @@ export function normalizeAgentStatus(value: unknown): AgentStatus | null {
   if (status === null) return null;
   switch (status.kind) {
     case "working":
+    case "queued":
     case "idle":
     case "unreachable":
       return { kind: status.kind, since_ms: time(status.since_ms) };
@@ -200,6 +203,13 @@ export function statusWords(status: AgentStatus | null, locale: Locale): StatusW
         tone: "success",
         reason: tr(locale, "它正在跑一轮、一个工具调用或它自己的后台任务", "A turn, a tool call or a job of its own is running"),
         action: tr(locale, "看它在做什么", "Watch it work"),
+      };
+    case "queued":
+      return {
+        label: tr(locale, "排队中", "Queued"),
+        tone: "info",
+        reason: tr(locale, "远端作业已排队，正在等待节点分配", "Its remote job is queued, waiting for a node"),
+        action: tr(locale, "查看任务与执行节点", "See the task and node"),
       };
     case "idle":
       return {

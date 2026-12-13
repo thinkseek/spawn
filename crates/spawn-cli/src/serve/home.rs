@@ -37,10 +37,12 @@
 //!   remotely. A board (or those facts) that could not be read is never
 //!   taken for idle.
 //! - `agents`: every agent that has not ended, in exactly one bucket by its
-//!   status (serve/agent_status.rs): `running + idle + waiting_human +
-//!   unreachable == total`. A worker leased on a node (`spawn_remote_jobs`
-//!   `kind = 'agent'`, `leased`) is running, though it has no local session
-//!   row; one a local row names is counted once.
+//!   status (serve/agent_status.rs): `running + queued + idle +
+//!   waiting_human + unreachable == total`. A worker leased or queued on a
+//!   node (`spawn_remote_jobs` `kind = 'agent'`, `leased`/`queued`) is
+//!   running or queued though it has no local session row; a local row a job
+//!   names that is not live is overlaid with the remote reality; one a local
+//!   row names and runs is counted once.
 //! - `missions`: each open mission's progress, and the counts by status.
 //! - `action_required`: one queue, each thing once: approvals on live
 //!   panes, escalations, halted missions, held sources and the alerts worth
@@ -64,6 +66,10 @@ mod test_fixtures;
 #[cfg(test)]
 mod tests;
 mod upgrade;
+
+// The Fleet endpoint (`serve.rs`) merges the same active remote jobs into
+// its raw board as Home does; the module itself stays Home's internal.
+pub(in crate::serve) use fleet::merge_remote_agents;
 
 use serde::Serialize;
 use serde_json::Value;

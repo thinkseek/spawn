@@ -18,6 +18,7 @@ const T = 1_796_050_000_000;
  * crates/spawn-cli/src/serve/agent_status.rs). */
 const STATUSES: Record<string, AgentStatus> = {
   working: { kind: "working", since_ms: T - 60_000 },
+  queued: { kind: "queued", since_ms: T - 30_000 },
   idle: { kind: "idle", since_ms: T - 98 * 60_000 },
   permission: { kind: "needs_owner", since_ms: T - 60_000, ask: { what: "permission" } },
   question: { kind: "needs_owner", since_ms: T - 60_000, ask: { what: "question", text: "Deploy ffc9fe7 now?" } },
@@ -51,11 +52,12 @@ test("every status the server sends reads back as itself; anything else is no st
   assert.deepEqual(normalizeAgentStatus({ kind: "idle", since_ms: "soon" }), { kind: "idle", since_ms: null });
 });
 
-test("a page shows four states, each with one plain reason and one next action", () => {
-  // Round 3 of #352: Working, Idle, Needs you, Offline; nothing else.
+test("a page shows the closed states, each with one plain reason and one next action", () => {
+  // Round 3 of #352: Working, Idle, Needs you, Offline; #748 adds Queued.
   const zh = Object.fromEntries(Object.entries(STATUSES).map(([name, status]) => [name, statusWords(status, "zh").label]));
   assert.deepEqual(zh, {
     working: "工作中",
+    queued: "排队中",
     idle: "空闲",
     permission: "等你处理",
     question: "等你处理",
@@ -71,7 +73,7 @@ test("a page shows four states, each with one plain reason and one next action",
   });
   for (const locale of ["zh", "en"] as const) {
     const labels = new Set([...Object.values(STATUSES), null].map((status) => statusWords(status, locale).label));
-    assert.equal(labels.size, 4, `${locale}: ${[...labels].join(", ")}`);
+    assert.equal(labels.size, 5, `${locale}: ${[...labels].join(", ")}`);
   }
   for (const [name, status] of [...Object.entries(STATUSES), ["none", null] as const]) {
     for (const locale of ["zh", "en"] as const) {

@@ -792,12 +792,25 @@ export function MissionCompletionCard({ model, onShowMissions }: { model: Missio
   );
 }
 
-/** Who works now and on what, by the server's buckets: running and
+/** One remote job's execution line: node then engine/model (#748). */
+function remoteNodeLine(agent: AgentsSummary["items"][number]): string | null {
+  const remote = agent.remote;
+  if (!remote) return null;
+  const engineModel = [remote.engine, remote.model].filter(Boolean).join("/");
+  return [remote.node, engineModel].filter((part): part is string => Boolean(part)).join(" · ") || null;
+}
+
+/** Who works now and on what, by the server's buckets: running, queued and
  * waiting rows, then idle and unreachable folded into a line each. */
 export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsSummary; onOpenAgent: (session: string) => void }) {
   const { locale } = useLocale();
   if (model.total === 0) return null;
-  const rows = model.items.filter((agent) => agent.bucket === "running" || agent.bucket === "waiting_human");
+  const rows = model.items.filter(
+    (agent) =>
+      agent.bucket === "running" ||
+      agent.bucket === "queued" ||
+      agent.bucket === "waiting_human",
+  );
   const folded = (bucket: "idle" | "unreachable") => model.items.filter((agent) => agent.bucket === bucket);
   const idle = folded("idle");
   const unreachable = folded("unreachable");
@@ -828,7 +841,10 @@ export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsSummary; on
     >
       {rows.length > 0 && (
         <ul className="divide-y divide-surface-border">
-          {rows.map((agent) => (
+          {rows.map((agent) => {
+            const nodeLine = remoteNodeLine(agent);
+            const title = agent.task?.title ?? agent.label ?? tr(locale, "未绑定任务", "No task");
+            return (
             <li key={agent.session_id}>
               <button
                 type="button"
@@ -839,11 +855,21 @@ export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsSummary; on
                 )}
               >
                 <span className="inline-flex min-w-0 items-center gap-2">
-                  <PixelGridLoader tone={agent.bucket === "running" ? "success" : "warning"} size="xs" />
+                  <PixelGridLoader
+                    tone={agent.bucket === "running" ? "success" : agent.bucket === "queued" ? "accent" : "warning"}
+                    size="xs"
+                  />
                   <span className="truncate text-label font-medium text-foreground">{homeAgentName(agent, locale)}</span>
                 </span>
-                <span className="truncate text-caption text-muted-foreground" title={agent.task?.title ?? agent.label ?? undefined}>
-                  {agent.task?.title ?? agent.label ?? tr(locale, "未绑定任务", "No task")}
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span className="truncate text-caption text-muted-foreground" title={title}>
+                    {title}
+                  </span>
+                  {nodeLine && (
+                    <span className="truncate font-mono text-micro text-faint-foreground" title={nodeLine}>
+                      {nodeLine}
+                    </span>
+                  )}
                 </span>
                 <span className="tnum flex min-w-0 items-center gap-1.5 text-caption text-foreground sm:justify-end">
                   <ToolChip label={agent.bucket === "waiting_human" ? bucketWords(agent.bucket, locale) : doingText(agent, locale)} tone="active" />
@@ -851,7 +877,8 @@ export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsSummary; on
                 </span>
               </button>
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
       {foldedLine(idle, tr(locale, "空闲：", "Idle: "), "text-faint-foreground")}
