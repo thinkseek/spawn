@@ -103,6 +103,7 @@ mod managed_sources;
 mod mask;
 mod memory;
 mod missions;
+mod model_prices;
 mod nodes;
 mod objectives;
 mod provenance;

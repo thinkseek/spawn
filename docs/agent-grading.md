@@ -262,13 +262,14 @@ phase 1 only a review did.
 ## 登记模型单价
 
 `spawn grade register` 先按完整模型名查价，再尝试去掉推理档位、日期或两者。
-新模型无法匹配时，必须随注册指定一种价格。可选的机械层模型也须先有价。
+新模型无法匹配时，必须随注册指定一种价格。首次启用机械层前，先给默认模型 `deepseek-v4` 登记实际费率，或用 `--l1-model` 指定已定价的模型。
 下列示例中的四个数依次为每百万输入、输出、缓存写入、缓存读取 token 的美元单价。
 
 ```sh
 spawn grade register demo --engine-label claude --model-label demo-v1 --cost-rank 1 --price 1,4,1.25,0.1
 spawn cost price set demo-alias --price-like demo-v1
 spawn cost price set internal-demo --price-free
+spawn grade init-topdown --with-l1 --l1-model demo-v1
 ```
 
 `--price-like` 复制当前费率，原模型以后变价不会影响副本。

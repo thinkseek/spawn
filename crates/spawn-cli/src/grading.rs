@@ -21,8 +21,9 @@ use spawn_core::grading::{
     is_preset_id, is_quality_rejection, registered_profile, reprobe_plan, tier_role,
     topdown_default_stack,
 };
-use spawn_postgres::PostgresStore;
+use spawn_postgres::{ModelPrice, PostgresStore};
 
+use crate::model_prices::{Prices, declaration};
 use crate::{Flags, open_store};
 
 pub(crate) const USAGE: &str = "usage:
@@ -190,9 +191,9 @@ fn record_command(verb: &str, rest: &[String]) -> Result<(), String> {
     let event = if verb == "register" {
         store
             .cost_price(
-                crate::cost::Prices::from_env()?.as_value(),
+                Prices::from_env()?.as_value(),
                 &flags.required("model-label")?,
-                &crate::cost::declaration(&flags)?,
+                &declaration(&flags)?,
                 Some(&record),
             )
             .map_err(|e| e.to_string())?
@@ -333,17 +334,6 @@ fn init_topdown_command(rest: &[String]) -> Result<(), String> {
     let flags = Flags::parse_with_switches(rest, &["with-l1", "json"])?;
     let (with_l1, l1_model) = validate_init_topdown_flags(rest)?;
     let store = open_store()?;
-    // Check the optional custom model before creating even the first tier.
-    if with_l1 && let Some(spec) = topdown_default_stack(true, l1_model.as_deref()).last() {
-        store
-            .cost_price(
-                crate::cost::Prices::from_env()?.as_value(),
-                &spec.model_label,
-                &spawn_postgres::ModelPrice::Lookup {},
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-    }
     let answer = init_topdown(&store, with_l1, l1_model.as_deref())?;
     if flags.switch("json") {
         print(&answer);
@@ -369,14 +359,26 @@ pub(crate) fn init_topdown(
     }
     let existing = store.grading_catalog().map_err(|error| error.to_string())?;
     let specs = topdown_default_stack(with_l1, l1_model);
+    let prices = Prices::from_env()?;
+    let present = |id: &str| existing.iter().any(|preset| preset.preset_id == id);
+    let lookup = |model: &str, record: Option<&Value>| {
+        store
+            .cost_price(prices.as_value(), model, &ModelPrice::Lookup {}, record)
+            .map_err(|e| e.to_string())
+    };
+    // Reject an unknown optional model before seeding either built-in tier.
+    if let Some(l1) = specs
+        .iter()
+        .find(|s| s.preset_id == spawn_core::grading::TOPDOWN_L1_PRESET_ID)
+        && !present(l1.preset_id)
+    {
+        lookup(&l1.model_label, None)?;
+    }
     let mut created = Vec::new();
     let mut already_present = Vec::new();
 
     for spec in specs {
-        if existing
-            .iter()
-            .any(|preset| preset.preset_id == spec.preset_id)
-        {
+        if present(spec.preset_id) {
             already_present.push(json!({
                 "preset_id": spec.preset_id,
                 "tier": spec.tier.as_str(),
@@ -392,9 +394,7 @@ pub(crate) fn init_topdown(
             "cost_rank": spec.cost_rank,
             "execution_profile": spec.execution_profile,
         });
-        store
-            .grading_record(&reg)
-            .map_err(|error| error.to_string())?;
+        lookup(&spec.model_label, Some(&reg))?;
         let find_preset = || -> Result<GradedPreset, String> {
             store
                 .grading_catalog()
@@ -2936,7 +2936,16 @@ mod database_tests {
         let schema = TestSchema::new("cli_grading_init_topdown_three");
         let store = schema.store();
 
-        let seeded = super::init_topdown(&store, true, Some("deepseek-v4.1-flash")).unwrap();
+        let unknown = Some("missing-price");
+        assert!(
+            super::init_topdown(&store, true, unknown)
+                .unwrap_err()
+                .contains("no price")
+        );
+        assert!(store.grading_catalog().unwrap().is_empty());
+        let seeded = super::init_topdown(&store, true, Some("deepseek-v4-1-flash")).unwrap();
+        let again = super::init_topdown(&store, true, unknown).unwrap();
+        assert_eq!(again["created"], json!([]));
         assert_eq!(seeded["with_l1"], json!(true));
         assert_eq!(seeded["created"].as_array().unwrap().len(), 3);
 
@@ -2949,7 +2958,7 @@ mod database_tests {
         assert_eq!(l1.onboarded_grade, Some(SkillGrade::L1));
         assert_eq!(l1.calibrated_grade, Some(SkillGrade::L1));
         assert_eq!(l1.locked_grade, None);
-        assert_eq!(l1.model_label, "deepseek-v4.1-flash");
+        assert_eq!(l1.model_label, "deepseek-v4-1-flash");
         assert_eq!(l1.model_profile, spawn_core::event::ModelProfile::Cheap);
     }
 

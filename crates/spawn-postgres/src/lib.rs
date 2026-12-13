@@ -266,6 +266,7 @@ pub mod gc;
 mod grading;
 mod host;
 mod missions;
+mod model_prices;
 mod nodes;
 mod passfile;
 pub mod provenance;
@@ -296,8 +297,8 @@ pub use coord_read::{
     TaskChainEvidence, TaskMerge, TaskSigningContext, evidence_record_digest,
 };
 pub use cost::{
-    ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, ModelPrice, SessionCounted,
-    SessionFile, SessionMessage,
+    ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, SessionCounted, SessionFile,
+    SessionMessage,
 };
 pub use d6_refs::{
     DbIdentity, RefKind, RefLogRow, RefRow, SnapshotRecordRow, SnapshotRow, SnapshotState,
@@ -322,6 +323,7 @@ pub use missions::SourceMovedEdge;
 pub use missions::{
     ActivityEvent, ControlRecordStream, LandingHold, PushRequest, ResidentToKeep, ReviewAttribution,
 };
+pub use model_prices::ModelPrice;
 pub use nodes::StoreConnector;
 pub use passfile::resolve_passfile_path;
 pub use provenance::{

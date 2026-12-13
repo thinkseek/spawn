@@ -6529,14 +6529,14 @@ mod database_tests {
         );
         assert_eq!(l1_up["preset_grade"], json!("l2"));
 
-        // 4. Enable L1 preset (`deepseek-v4.1-flash`) -> deterministic L1 now offloads to T1.
+        // 4. Enable L1 preset (`deepseek-v4-1-flash`) -> deterministic L1 now offloads to T1.
         let second_schema = TestSchema::new("cli_missions_topdown_with_l1");
         let second_store = second_schema.store();
         let second_mission = second_store
             .mission_add("WithL1", &json!([]), "human")
             .unwrap();
         let second_mission_id = second_mission.to_string();
-        crate::grading::init_topdown(&second_store, true, Some("deepseek-v4.1-flash")).unwrap();
+        crate::grading::init_topdown(&second_store, true, Some("deepseek-v4-1-flash")).unwrap();
         let l1_offload = super::assign_with_reader(
             &second_store,
             &flags(&[
@@ -6558,7 +6558,7 @@ mod database_tests {
             json!(spawn_core::grading::TOPDOWN_L1_PRESET_ID)
         );
         assert_eq!(l1_offload["model"], json!("cheap"));
-        assert_eq!(l1_offload["model_label"], json!("deepseek-v4.1-flash"));
+        assert_eq!(l1_offload["model_label"], json!("deepseek-v4-1-flash"));
 
         // 5. Disable L3 preset -> L3 brief MUST NOT silently downgrade to L2 Neon!
         second_store
@@ -6607,7 +6607,7 @@ mod database_tests {
             .unwrap();
         let mission_id = mission.to_string();
 
-        crate::grading::init_topdown(&store, true, Some("deepseek-v4.1-flash")).unwrap();
+        crate::grading::init_topdown(&store, true, Some("deepseek-v4-1-flash")).unwrap();
 
         let t1 = super::assign(
             &store,
