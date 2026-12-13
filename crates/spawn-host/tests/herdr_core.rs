@@ -339,6 +339,15 @@ fn embedded_herdr_core_lifecycle_scripts_long_names_and_termination() {
     let facts = host.server_facts().expect("server_facts");
     assert_eq!(facts["engine"], "herdr-core");
     assert_eq!(facts["witness"], "host");
+    assert!(facts["version"].is_string(), "the running version stays");
+    let build = facts["build"].as_str().expect("build");
+    assert!(
+        build == "unknown"
+            || build
+                .strip_prefix("elf:")
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit())),
+        "build identifies the running binary: {build}"
+    );
     assert_eq!(
         host.runners(&[
             (one.clone(), workspace.clone()),
