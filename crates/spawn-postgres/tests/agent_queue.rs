@@ -641,3 +641,137 @@ fn non_human_roles_cannot_call_agent_queue_or_events_ingest() {
         assert_eq!(e_err.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
     }
 }
+
+#[test]
+fn a_repeated_queue_key_returns_the_stored_row_without_a_second_write() {
+    let (_owner, schema) = store("ar4c_idempotent_revision_contract");
+    let human = login_store(&schema, "spawn_human");
+    let mut client = admin(&schema);
+    let addr = TerminalAddress::parse("t-idem-rev").expect("addr");
+    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+
+    let (first, replayed_first) = human
+        .agent_queue_enqueue(&enqueue_params(
+            &addr,
+            &identity,
+            "idem-key-1",
+            AgentQueueMode::Queue,
+            "initial body",
+            false,
+        ))
+        .expect("initial enqueue");
+    assert!(!replayed_first);
+    assert_eq!(first.revision, 1);
+
+    let (second, replayed_second) = human
+        .agent_queue_enqueue(&enqueue_params(
+            &addr,
+            &identity,
+            "idem-key-1",
+            AgentQueueMode::Queue,
+            "initial body",
+            false,
+        ))
+        .expect("replayed enqueue");
+    assert!(replayed_second);
+    assert_eq!(second.id, first.id);
+    assert_eq!(second.revision, first.revision);
+
+    let row_count: i64 = client
+        .query_one(
+            "select count(*) from spawn_agent_queue where idempotency_key = 'idem-key-1'",
+            &[],
+        )
+        .expect("count queue rows")
+        .get(0);
+    assert_eq!(row_count, 1, "replayed key must not insert a second row");
+
+    let edited1 = human
+        .agent_queue_edit(&addr, first.id, "edit one")
+        .expect("first edit");
+    assert_eq!(edited1.revision, first.revision + 1);
+    let edited2 = human
+        .agent_queue_edit(&addr, first.id, "edit two")
+        .expect("second edit");
+    assert_eq!(edited2.revision, first.revision + 2);
+}
+
+#[test]
+fn a_finished_queue_row_never_returns_to_queued() {
+    let (_owner, schema) = store("ar4c_terminal_contract");
+    let human = login_store(&schema, "spawn_human");
+    let addr = TerminalAddress::parse("t-terminal").expect("addr");
+    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+    let enqueue = |key: &str, text: &str| {
+        human
+            .agent_queue_enqueue(&enqueue_params(
+                &addr,
+                &identity,
+                key,
+                AgentQueueMode::Queue,
+                text,
+                false,
+            ))
+            .expect("enqueue")
+            .0
+    };
+    let assert_closed = |id: i64, requeue_blocked: bool| {
+        assert!(matches!(
+            human.agent_queue_edit(&addr, id, "nope"),
+            Err(AgentQueueError::Conflict(_))
+        ));
+        assert!(matches!(
+            human.agent_queue_promote(&addr, id),
+            Err(AgentQueueError::Conflict(_))
+        ));
+        assert!(matches!(
+            human.agent_queue_cancel(&addr, id),
+            Err(AgentQueueError::Conflict(_))
+        ));
+        if requeue_blocked {
+            assert!(matches!(
+                human.agent_queue_requeue(&addr, id),
+                Err(AgentQueueError::Conflict(_))
+            ));
+        }
+        assert!(
+            human
+                .agent_queue_claim_head(&addr)
+                .expect("claim")
+                .is_none()
+        );
+    };
+
+    // Delivered and cancelled rows are strictly terminal (requeue also refused).
+    let item_deliv = enqueue("term-delivered", "deliver me");
+    let claimed = human
+        .agent_queue_claim_head(&addr)
+        .expect("claim")
+        .expect("head");
+    assert_eq!(claimed.id, item_deliv.id);
+    let delivered = human
+        .agent_queue_complete(&addr, claimed.id, true, Some("delivered"), None)
+        .expect("complete delivered");
+    assert_eq!(delivered.status, AgentQueueStatus::Delivered);
+    assert_closed(delivered.id, true);
+
+    let item_cancel = enqueue("term-cancelled", "cancel me");
+    let cancelled = human
+        .agent_queue_cancel(&addr, item_cancel.id)
+        .expect("cancel");
+    assert_eq!(cancelled.status, AgentQueueStatus::Cancelled);
+    assert_closed(cancelled.id, true);
+
+    // Failed rows are never auto-claimed or edited/promoted/cancelled back to queued.
+    let item_fail = enqueue("term-failed", "fail me");
+    let claimed_fail = human
+        .agent_queue_claim_head(&addr)
+        .expect("claim")
+        .expect("head");
+    assert_eq!(claimed_fail.id, item_fail.id);
+    let failed = human
+        .agent_queue_complete(&addr, claimed_fail.id, false, Some("failed"), Some("boom"))
+        .expect("complete failed");
+    assert_eq!(failed.status, AgentQueueStatus::Failed);
+    assert_closed(failed.id, false);
+}

@@ -68,15 +68,15 @@ pub const SET_ASIDE_WAITS: &str = "SetAsideWaits";
 /// `SPAWN_MAX_FILE_MB` does not set one: git stores every version of a file
 /// whole, so a file over it would cost its full size in the repository at
 /// every checkpoint that changed it (docs/storage.md).
-pub const DEFAULT_MAX_FILE_MB: u64 = 100;
+pub(crate) const DEFAULT_MAX_FILE_MB: u64 = 100;
 
 /// The default size cap of one file in a checkpoint, in bytes
-/// ([`DEFAULT_MAX_FILE_MB`] MiB).
+/// (`DEFAULT_MAX_FILE_MB` = 100 MiB).
 pub const DEFAULT_MAX_FILE_BYTES: u64 = DEFAULT_MAX_FILE_MB << 20;
 
 /// The size cap of one file in a checkpoint, in bytes: `SPAWN_MAX_FILE_MB`
 /// (`value`) when it is a positive number of MiB, else
-/// [`DEFAULT_MAX_FILE_MB`].
+/// `DEFAULT_MAX_FILE_MB` (100 MiB).
 pub fn max_file_bytes(value: Option<&str>) -> u64 {
     value
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -285,10 +285,10 @@ pub(crate) fn oversized_digest(
 /// The trailer by which a checkpoint of an earlier version named a manifest
 /// of large files it kept outside git, in a chunk store this version does
 /// not have.
-pub const LARGE_FILE_TRAILER: &str = "Spawn-Large";
+pub(crate) const LARGE_FILE_TRAILER: &str = "Spawn-Large";
 
 /// Whether a commit message names large files kept outside git: a
-/// `Spawn-Large: <hash>` line in its last paragraph ([`LARGE_FILE_TRAILER`]).
+/// `Spawn-Large: <hash>` line in its last paragraph (`LARGE_FILE_TRAILER`).
 /// Such a commit's tree is not the whole workspace, so a mount of it is
 /// refused and a landing of it drops the trailer.
 pub fn names_files_outside_git(message: &str) -> bool {
@@ -377,7 +377,7 @@ pub fn has_conflict_block_sized(bytes: &[u8], shortest: usize) -> bool {
 }
 
 /// Ref prefix where Spawn preserves the latest worker-authored `HEAD` for a branch.
-pub const WORKER_HEAD_REF_PREFIX: &str = "refs/spawn/workers/";
+pub(crate) const WORKER_HEAD_REF_PREFIX: &str = "refs/spawn/workers/";
 
 /// Ref prefix where Spawn pins task-scoped worker `HEAD` commits by stage.
 pub const TASK_HEAD_REF_PREFIX: &str = "refs/spawn/tasks/";
@@ -404,15 +404,8 @@ pub fn task_head_ref(task_id: i64, stage: &str) -> String {
 
 /// Worker branch reference under `refs/heads/spawn/`.
 #[must_use]
-pub fn spawn_branch_ref(branch: &str) -> String {
+pub(crate) fn spawn_branch_ref(branch: &str) -> String {
     format!("{SPAWN_BRANCH_REF_PREFIX}{branch}")
-}
-
-/// Reference where a stale workspace's diverged work is kept (`never pushed`,
-/// `never landed`).
-#[must_use]
-pub fn stale_ref(branch: &str) -> String {
-    format!("{STALE_REF_PREFIX}{branch}")
 }
 
 /// Candidate full ref names checked in priority order when resolving a task's
@@ -431,19 +424,6 @@ pub fn candidate_task_refs(task_id: i64, agent_id: &str) -> Vec<String> {
 #[must_use]
 pub fn is_protected_task_ref(ref_name: &str) -> bool {
     ref_name.starts_with(TASK_HEAD_REF_PREFIX)
-}
-
-/// Whether `ref_name` is an internal Spawn coordination, preservation, or
-/// staging reference outside user-facing branches and tags.
-#[must_use]
-pub fn is_spawn_internal_ref(ref_name: &str) -> bool {
-    ref_name.starts_with(TASK_HEAD_REF_PREFIX)
-        || ref_name.starts_with(WORKER_HEAD_REF_PREFIX)
-        || ref_name.starts_with(STALE_REF_PREFIX)
-        || ref_name.starts_with("refs/spawn-integrate/")
-        || ref_name.starts_with("refs/spawn-restore/")
-        || ref_name.starts_with("refs/spawn-owner/")
-        || ref_name.starts_with("refs/d6-stage/")
 }
 
 #[cfg(test)]
@@ -507,7 +487,6 @@ mod tests {
             "refs/spawn/tasks/42/accepted"
         );
         assert_eq!(spawn_branch_ref("w-1"), "refs/heads/spawn/w-1");
-        assert_eq!(stale_ref("w-1"), "refs/spawn-stale/w-1");
 
         assert_eq!(
             candidate_task_refs(42, "w-1"),
@@ -524,20 +503,5 @@ mod tests {
 
         assert!(is_protected_task_ref("refs/spawn/tasks/42/head"));
         assert!(!is_protected_task_ref("refs/spawn/workers/w-1/head"));
-
-        for internal in [
-            "refs/spawn/tasks/42/head",
-            "refs/spawn/workers/w-1/head",
-            "refs/spawn-stale/w-1",
-            "refs/spawn-integrate/w-1",
-            "refs/spawn-restore/w-1",
-            "refs/spawn-owner/push-1",
-            "refs/d6-stage/run-1",
-        ] {
-            assert!(is_spawn_internal_ref(internal), "{internal}");
-        }
-        assert!(!is_spawn_internal_ref("refs/heads/main"));
-        assert!(!is_spawn_internal_ref("refs/heads/spawn/w-1"));
-        assert!(!is_spawn_internal_ref("refs/tags/v1.0"));
     }
 }

@@ -31,6 +31,8 @@ where excluded.last_event_id > spawn_session_fold_snapshots.last_event_id
        and excluded.fold_version <> spawn_session_fold_snapshots.fold_version)";
 
 impl SessionFoldSnapshotStore for PostgresStore {
+    /// Loads every cached fold snapshot in a single read-only statement snapshot
+    /// with no advisory lock; connectivity errors map to [`StoreError::Unreachable`].
     fn load_fold_snapshots(&self) -> Result<Vec<FoldSnapshotRow>, StoreError> {
         let rows = self.query(LOAD_SNAPSHOTS, &[])?;
         let mut snapshots = Vec::with_capacity(rows.len());
@@ -51,6 +53,9 @@ impl SessionFoldSnapshotStore for PostgresStore {
         Ok(snapshots)
     }
 
+    /// Compare-and-delete of one corrupt snapshot row in a single statement
+    /// transaction, matching `(session_id, fold_version, last_event_id, payload)`
+    /// so a concurrent newer repair is never removed.
     fn discard_corrupt_fold_snapshot(&self, row: &FoldSnapshotRow) -> Result<(), StoreError> {
         // A concurrent repair must survive.
         self.execute(
@@ -66,6 +71,9 @@ impl SessionFoldSnapshotStore for PostgresStore {
         Ok(())
     }
 
+    /// Monotonic compare-and-set upsert (`ON CONFLICT (session_id) DO UPDATE WHERE`)
+    /// in a single statement transaction: advances `last_event_id` (or replaces an
+    /// equal watermark on a `fold_version` upgrade) and silently ignores stale writes.
     fn upsert_fold_snapshot(&self, row: &FoldSnapshotRow) -> Result<(), StoreError> {
         // The values are a format version (1) and a primary-key event id, far
         // inside the signed column ranges; the fallbacks only satisfy the

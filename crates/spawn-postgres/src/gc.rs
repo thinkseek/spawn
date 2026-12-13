@@ -9,23 +9,23 @@ use spawn_core::port::StoreError;
 use crate::{PostgresStore, backend};
 
 /// Default retention window for terminal `spawn_agent_queue` rows (14 days).
-pub const DEFAULT_QUEUE_RETENTION_MS: i64 = 1_209_600_000;
+pub(crate) const DEFAULT_QUEUE_RETENTION_MS: i64 = 1_209_600_000;
 /// Minimum allowed `queue_retention_ms` policy bound (1 hour).
-pub const MIN_QUEUE_RETENTION_MS: i64 = 3_600_000;
+pub(crate) const MIN_QUEUE_RETENTION_MS: i64 = 3_600_000;
 /// Maximum allowed `queue_retention_ms` policy bound (365 days).
-pub const MAX_QUEUE_RETENTION_MS: i64 = 31_536_000_000;
+pub(crate) const MAX_QUEUE_RETENTION_MS: i64 = 31_536_000_000;
 
 /// Default retention window for terminal `spawn_remote_jobs` rows (30 days).
-pub const DEFAULT_JOBS_RETENTION_MS: i64 = 2_592_000_000;
+pub(crate) const DEFAULT_JOBS_RETENTION_MS: i64 = 2_592_000_000;
 /// Minimum allowed `jobs_retention_ms` policy bound (1 hour).
-pub const MIN_JOBS_RETENTION_MS: i64 = 3_600_000;
+pub(crate) const MIN_JOBS_RETENTION_MS: i64 = 3_600_000;
 /// Maximum allowed `jobs_retention_ms` policy bound (365 days).
-pub const MAX_JOBS_RETENTION_MS: i64 = 31_536_000_000;
+pub(crate) const MAX_JOBS_RETENTION_MS: i64 = 31_536_000_000;
 
 /// Default maximum expired/terminal rows pruned per operational table in one sweep.
-pub const DEFAULT_MAX_ROW_DELETES: i32 = 10_000;
+pub(crate) const DEFAULT_MAX_ROW_DELETES: i32 = 10_000;
 /// Minimum allowed `max_row_deletes` bound.
-pub const MIN_MAX_ROW_DELETES: i32 = 1;
+pub(crate) const MIN_MAX_ROW_DELETES: i32 = 1;
 /// Maximum allowed `max_row_deletes` bound.
 pub const MAX_MAX_ROW_DELETES: i32 = 100_000;
 
@@ -158,7 +158,17 @@ fn collect_json_digests(value: &Value, out: &mut BTreeSet<String>) {
 impl PostgresStore {
     /// Invoke the owner-only `spawn_gc_sweep(p_policy)` PostgreSQL RPC.
     ///
-    /// When `policy.apply` is `true`, SQL records a single `host.gc` control event.
+    /// Runs in a single PostgreSQL statement transaction: when `policy.apply` is
+    /// `true`, expired leases, terminal operational row pruning, `spawn_node_sweep()`,
+    /// and one `host.gc` audit event commit atomically under SQL's GC/append locks;
+    /// when `false`, performs a read-only count snapshot without mutating rows.
+    ///
+    /// # Errors
+    ///
+    /// - [`StoreError::Rejected`] on out-of-range policy bounds (client or SQL
+    ///   `22023`) or missing owner privilege;
+    /// - [`StoreError::Unreachable`] on connection loss;
+    /// - [`StoreError::Corrupt`] if the returned JSON cannot decode into [`GcSweepOutcome`].
     pub fn gc_sweep(&self, policy: &GcPolicy) -> Result<GcSweepOutcome, StoreError> {
         policy.validate().map_err(StoreError::Rejected)?;
         let policy_json =
@@ -185,6 +195,9 @@ impl PostgresStore {
     /// `result_pending`, and an `agent` job completed but not yet judged: its bundle
     /// and result wait for the integrator's collection) so host disk GC never deletes
     /// artifacts or results in flight.
+    ///
+    /// Runs as one read-only `SELECT` snapshot with no advisory lock; connectivity
+    /// failures map to [`StoreError::Unreachable`].
     pub fn active_remote_job_refs(&self) -> Result<ActiveRemoteJobRefs, StoreError> {
         let mut client = self
             .client

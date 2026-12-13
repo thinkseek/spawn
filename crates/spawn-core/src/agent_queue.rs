@@ -24,10 +24,10 @@ use crate::redact::{redact, redact_event};
 use crate::tui::{ScreenGuard, TerminalAddress, TerminalOrigin, TuiActionOutcome};
 
 /// Maximum queued message body size in UTF-8 bytes (aligned with `spawn_human_input`).
-pub const MAX_QUEUE_TEXT_BYTES: usize = 8192;
+pub(crate) const MAX_QUEUE_TEXT_BYTES: usize = 8192;
 
 /// Maximum idempotency key length in UTF-8 bytes (aligned with `MAX_MASTER_KEY_BYTES`).
-pub const MAX_QUEUE_KEY_BYTES: usize = 240;
+pub(crate) const MAX_QUEUE_KEY_BYTES: usize = 240;
 
 /// Default maximum queue items returned by list queries.
 pub const DEFAULT_QUEUE_LIST_LIMIT: usize = 50;
@@ -39,31 +39,29 @@ pub const MAX_QUEUE_LIST_LIMIT: usize = 200;
 pub const MAX_LEDGER_BATCH_EVENTS: usize = 200;
 
 /// Maximum UTF-8 bytes kept in a persisted `agent.observed` summary.
-pub const MAX_LEDGER_SUMMARY_BYTES: usize = 1024;
+pub(crate) const MAX_LEDGER_SUMMARY_BYTES: usize = 1024;
 
 /// Maximum Unicode scalar values kept in an `agent.queue_updated` audit preview.
-pub const MAX_QUEUE_AUDIT_SUMMARY_CHARS: usize = 256;
+pub(crate) const MAX_QUEUE_AUDIT_SUMMARY_CHARS: usize = 256;
 
 /// Default lease duration for a claimed `delivering` queue item (milliseconds).
-pub const DEFAULT_QUEUE_LEASE_MS: i64 = 60_000;
-
-/// Minimum allowed delivery lease duration (milliseconds).
-pub const MIN_QUEUE_LEASE_MS: i64 = 1_000;
-
-/// Maximum allowed delivery lease duration (milliseconds).
-pub const MAX_QUEUE_LEASE_MS: i64 = 3_600_000;
+pub(crate) const DEFAULT_QUEUE_LEASE_MS: i64 = 60_000;
 
 const fn default_queue_lease_ms() -> i64 {
     DEFAULT_QUEUE_LEASE_MS
 }
 
 /// Closed allowlist of `audit_action` values when completing as `delivered`.
-pub const COMPLETE_DELIVERED_ACTIONS: [&str; 3] = ["delivered", "steered", "interrupted"];
+pub(crate) const COMPLETE_DELIVERED_ACTIONS: [&str; 3] = ["delivered", "steered", "interrupted"];
 
 /// Closed allowlist of `audit_action` values when completing as `failed`.
-pub const COMPLETE_FAILED_ACTIONS: [&str; 2] = ["failed", "lease_expired"];
+pub(crate) const COMPLETE_FAILED_ACTIONS: [&str; 2] = ["failed", "lease_expired"];
 
 /// Delivery mode for a global agent queue message.
+///
+/// Closed `snake_case` wire enum: `"auto"`, `"steer"`, `"queue"`, `"interrupt"`.
+/// [`Self::as_str`] and [`Self::parse`] match the serde wire names identically,
+/// and any other string is rejected.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentQueueMode {
@@ -109,6 +107,10 @@ impl fmt::Display for AgentQueueMode {
 }
 
 /// Lifecycle state of one persisted item in `spawn_agent_queue`.
+///
+/// Closed `snake_case` wire enum: `"queued"`, `"delivering"`, `"delivered"`,
+/// `"cancelled"`, `"failed"`. [`Self::as_str`] and [`Self::parse`] match the
+/// serde wire names identically, and any other string is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentQueueStatus {
@@ -475,7 +477,7 @@ pub fn resolve_terminal_ledger_identity(
 
 /// Builds a deterministic, control-char-free `source_event_id` within `MAX_QUEUE_KEY_BYTES`.
 #[must_use]
-pub fn bounded_source_event_id(prefix: &str, raw_key: &str) -> String {
+pub(crate) fn bounded_source_event_id(prefix: &str, raw_key: &str) -> String {
     let candidate = format!("{prefix}{raw_key}");
     if !raw_key.is_empty()
         && candidate.len() <= MAX_QUEUE_KEY_BYTES
@@ -908,5 +910,97 @@ mod tests {
             .expect_err("secret action rejected");
         assert!(!secret_err.contains("ghp_secret"));
         assert!(validate_complete_audit_action(true, "queued").is_err());
+    }
+
+    #[test]
+    fn the_queue_adt_wire_names_are_as_str() {
+        for mode in AgentQueueMode::ALL {
+            let wire = serde_json::to_value(mode).expect("serialize AgentQueueMode");
+            assert_eq!(wire.as_str(), Some(mode.as_str()));
+            let back: AgentQueueMode =
+                serde_json::from_value(wire).expect("deserialize AgentQueueMode");
+            assert_eq!(back, mode);
+            assert_eq!(AgentQueueMode::parse(mode.as_str()).unwrap(), mode);
+        }
+        for bad in ["AUTO", "Queue", "push", ""] {
+            assert!(serde_json::from_value::<AgentQueueMode>(serde_json::json!(bad)).is_err());
+            assert!(AgentQueueMode::parse(bad).is_err());
+        }
+
+        for status in [
+            AgentQueueStatus::Queued,
+            AgentQueueStatus::Delivering,
+            AgentQueueStatus::Delivered,
+            AgentQueueStatus::Cancelled,
+            AgentQueueStatus::Failed,
+        ] {
+            let wire = serde_json::to_value(status).expect("serialize AgentQueueStatus");
+            assert_eq!(wire.as_str(), Some(status.as_str()));
+            let back: AgentQueueStatus =
+                serde_json::from_value(wire).expect("deserialize AgentQueueStatus");
+            assert_eq!(back, status);
+            assert_eq!(AgentQueueStatus::parse(status.as_str()).unwrap(), status);
+        }
+    }
+
+    #[test]
+    fn an_unknown_queue_status_is_refused() {
+        for bad in ["QUEUED", "Delivered", "pending", "canceled", ""] {
+            assert!(
+                serde_json::from_value::<AgentQueueStatus>(serde_json::json!(bad)).is_err(),
+                "serde must refuse AgentQueueStatus {bad:?}"
+            );
+            assert!(
+                AgentQueueStatus::parse(bad).is_err(),
+                "parse must refuse AgentQueueStatus {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_queue_request_refuses_an_unknown_field() {
+        assert!(
+            serde_json::from_value::<AgentQueueDispatchRequest>(serde_json::json!({
+                "mode": "queue",
+                "text": "hi",
+                "unexpected": true
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<super::AgentQueueEditRequest>(serde_json::json!({
+                "text": "hi",
+                "unexpected": 1
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<super::AgentQueueReorderRequest>(serde_json::json!({
+                "before_id": 2,
+                "unexpected": "x"
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<super::AgentQueuePromoteRequest>(serde_json::json!({
+                "force": false,
+                "unexpected": "x"
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<super::AgentQueueDrainRequest>(serde_json::json!({
+                "force": false,
+                "unexpected": "x"
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<super::AgentEventsSyncRequest>(serde_json::json!({
+                "limit": 10,
+                "unexpected": "x"
+            }))
+            .is_err()
+        );
     }
 }

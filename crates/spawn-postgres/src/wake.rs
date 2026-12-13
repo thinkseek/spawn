@@ -225,12 +225,16 @@ const CHANNEL: &str = "spawn_events";
 /// The channel a cost fold that changed the cost record notifies, its
 /// payload the schema of that record (`spawn_cost_record`,
 /// `spawn_cost_archive_record`; [`PostgresStore::cost_record_schema`]). A
-/// hint like [`CHANNEL`]'s, never a record.
+/// hint like `CHANNEL`'s, never a record.
 pub const COST_CHANNEL: &str = "spawn_cost";
 
 impl PostgresStore {
     /// Authoritative committed event frontier (`WATERMARK`), typed as
     /// [`CommittedWatermark`].
+    ///
+    /// Runs as one read-only commit-watermark snapshot (`commit_xid < safe_xid`,
+    /// retrying on snapshot race, no advisory lock); malformed `xid8` text maps to
+    /// [`StoreError::Corrupt`] and connection loss to [`StoreError::Unreachable`].
     pub fn committed_watermark(&self) -> Result<CommittedWatermark, StoreError> {
         let row = self.query_one_watermark(WATERMARK, &[])?;
         let xid: String = row.get("xid");
@@ -262,14 +266,12 @@ impl PostgresStore {
     /// `node.heartbeat` sample nor read-only `agent.observed` telemetry.
     ///
     /// `spawn loop` gates the heavy dispatch pass on this instead of the
-    /// control-only [`crate::remote_jobs::PostgresStore::control_watermark`]
-    /// (which misses the worker-turn events that complete a local task's
-    /// report chain) or the unfiltered [`Self::watermark`] (which moves on
-    /// every heartbeat). The commit-watermark CTE and
-    /// [`PostgresStore::query_one_watermark`] give the same in-flight
-    /// transaction safety and race retry as [`Self::watermark`]; the
-    /// matching partial index `spawn_events_dispatch_watermark` backs the
-    /// frontier scan.
+    /// control-only `control_watermark` (which misses the worker-turn events that
+    /// complete a local task's report chain) or the unfiltered [`Self::watermark`]
+    /// (which moves on every heartbeat). The commit-watermark CTE and
+    /// `query_one_watermark` give the same in-flight transaction safety and race
+    /// retry as [`Self::watermark`]; the matching partial index
+    /// `spawn_events_dispatch_watermark` backs the frontier scan.
     pub fn dispatch_watermark(&self) -> Result<i64, StoreError> {
         let row = self.query_one_watermark(DISPATCH_WATERMARK, &[])?;
         Ok(row.get("id"))
@@ -328,7 +330,7 @@ impl PostgresStore {
 
     /// [`Self::listen`], and on the same connection for the cost record's
     /// changes ([`COST_CHANNEL`]): what `spawn serve`'s stream tells its
-    /// pages. Read with [`Listener::heard`].
+    /// pages. Read with [`Listener::hear`].
     pub fn listen_with_cost(&self) -> Result<Listener, StoreError> {
         self.listen_channels(&[CHANNEL, COST_CHANNEL])
     }

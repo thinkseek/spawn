@@ -1438,7 +1438,7 @@ fn card_to_json(
     })
 }
 
-fn build_hardware_payload(
+pub(super) fn build_hardware_payload(
     query: &str,
     now_ms: i64,
     hw_store: &HardwareTelemetryStore,

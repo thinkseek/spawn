@@ -231,12 +231,6 @@ impl ProcSnapshot {
     }
 }
 
-/// Walks the live `/proc` process tree rooted at `leader_pid` in BFS order,
-/// returning all live (non-zombie) PIDs starting with `leader_pid`.
-pub(crate) fn collect_process_tree(leader_pid: u32) -> Vec<u32> {
-    ProcSnapshot::capture().tree_pids(leader_pid)
-}
-
 const MAX_PROCESS_TREE_NODES: usize = 32;
 const MAX_CMDLINE_CHARS: usize = 160;
 const IGNORE_LEAF_COMMS: &[&str] = &[

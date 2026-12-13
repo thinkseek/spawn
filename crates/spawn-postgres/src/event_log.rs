@@ -81,6 +81,18 @@ pub(crate) const OPEN_EXECUTION: &str = concat!(
 );
 
 impl EventLog for PostgresStore {
+    /// Appends one redacted event via `spawn_append(...)` in a single database
+    /// transaction.
+    ///
+    /// Under the schema-local per-session append advisory lock (`xact`), SQL
+    /// assigns a dense monotonic `session_seq`, a monotonic `global_position`
+    /// (`id`), and `recorded_at_ms`, deduplicates on `(source, source_event_id)`
+    /// (`inserted = false` on replay), and emits `NOTIFY spawn_events` atomically:
+    /// a rolled-back append leaves no row, no sequence gap, and no notification.
+    ///
+    /// Errors: invalid/disallowed writes map to [`StoreError::Rejected`],
+    /// serialization failures to [`StoreError::Corrupt`], and connectivity errors
+    /// to [`StoreError::Unreachable`].
     fn append(&self, mut event: NewEvent) -> Result<Appended, StoreError> {
         spawn_core::redact::redact_event(&mut event.kind);
         let kind = serde_json::to_value(&event.kind).map_err(corrupt)?;
@@ -109,9 +121,17 @@ impl EventLog for PostgresStore {
         })
     }
 
-    /// Records this build cannot read (`event_record`) are skipped, and
-    /// the read goes on past them: fewer than `limit` records still means
-    /// the end of the log, however long a run of skipped ones.
+    /// Reads up to `limit` committed events strictly after `after` in
+    /// `(commit_xid, id)` order under the commit-watermark CTE snapshot
+    /// (`commit_xid < safe_xid`), retrying if an in-flight writer races the
+    /// watermark so lower-`id` commits are never skipped.
+    ///
+    /// Records this build cannot read (`event_record`) are skipped, and the read
+    /// goes on past them: fewer than `limit` records still means the end of the
+    /// log, however long a run of skipped ones.
+    ///
+    /// Errors: invalid stored rows map to [`StoreError::Corrupt`]; connection
+    /// faults map to [`StoreError::Unreachable`].
     fn read_global(
         &self,
         after: GlobalPosition,
@@ -147,6 +167,13 @@ impl EventLog for PostgresStore {
         Ok(records)
     }
 
+    /// Returns the session's latest `execution.started` row (by `id desc`) when
+    /// no Bridge-written `execution.ended` for the same `execution_id` follows it,
+    /// in a single read-only statement snapshot matching `spawn_append_trusted`'s
+    /// overlap check.
+    ///
+    /// Errors: row decode faults map to [`StoreError::Corrupt`]; connection faults
+    /// map to [`StoreError::Unreachable`].
     fn open_execution(&self, session: &SessionId) -> Result<Option<EventRecord>, StoreError> {
         match self.query_opt(OPEN_EXECUTION, &[&session.as_str()])? {
             Some(row) => event_record(&row),
