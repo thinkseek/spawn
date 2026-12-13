@@ -125,7 +125,11 @@ fn resume_binding(previous: &Value, scope: &str, repo: &str, remote: &Remote) ->
         && result["timed_out"] == json!(false)
         && result["signal"].is_null()
         && result["self_fenced"] != json!(true)
-        && matches!(&result["wrapper_error"], Value::Null | Value::String(s) if s.is_empty());
+        && match &result["wrapper_error"] {
+            Value::Null => true,
+            Value::String(error) => error.is_empty(),
+            _ => false,
+        };
     if !clean {
         return None;
     }
