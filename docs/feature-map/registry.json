@@ -4025,6 +4025,7 @@
         "crates/spawn-host/src/systemd.rs",
         "crates/spawn-postgres/sql/schema.sql",
         "crates/spawn-postgres/tests/dashboard.rs",
+        "crates/spawn-postgres/tests/home_liveness.rs",
         "crates/spawn-postgres/tests/human_input.rs",
         "crates/spawn-postgres/tests/human_key.rs",
         "crates/spawn-postgres/tests/human_resume.rs",

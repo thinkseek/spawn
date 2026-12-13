@@ -281,6 +281,28 @@ select jsonb_build_object(
                               end from live_ms l, intervened i)
 )";
 
+/// The two fields Home reads out of [`FLEET_HEALTH`]: its `generated_at_ms`
+/// clock and `ladder_24h.liveness`, without that query's scans of
+/// `spawn_interventions`, `agent_judgements`, `agent_executions` and
+/// `spawn_events`. The count is exactly the `liveness` tier of
+/// `spawn_decisions`: `spawn_commands` whose principal maps to `liveness`,
+/// i.e. `'spawn-liveness'` (the explicit `when`) and the bare
+/// `'liveness'` (the `else c.principal` fall-through, reachable via
+/// `spawn submit --principal liveness`); the view keeps both where it drops
+/// `human` and `spawn`. Match both here, or the lean read undercounts that
+/// tier, over the same half-open
+/// `[now - 86400000, now)` window on the same `spawn_now_ms()` clock. The
+/// bounds stay scalar `now` subqueries so the range reaches
+/// `spawn_commands_created_at_ms`.
+pub(crate) const HOME_LIVENESS_24H: &str = r"
+with now as (select spawn_now_ms() as ms)
+select (select ms from now) as now_ms,
+       (select count(*)
+          from spawn_commands c
+         where c.principal in ('spawn-liveness', 'liveness')
+           and c.created_at_ms >= (select ms from now) - 86400000
+           and c.created_at_ms < (select ms from now)) as restarts_24h";
+
 /// What the dispatcher decides from: every worker session and the
 /// supervisor, with the latest judgement (without the `evidence` the model
 /// was shown, which no rule reads: it is most of a judgement's bytes, and
@@ -775,6 +797,15 @@ impl PostgresStore {
     /// Fleet health and the decision ladder over the last hour and day.
     pub fn fleet_health(&self) -> Result<Value, StoreError> {
         self.query_json(FLEET_HEALTH, &[])
+    }
+
+    /// The database clock and the `spawn-liveness` restarts in the last 24 h:
+    /// the lean projection of [`Self::fleet_health`] that Home reads
+    /// (`generated_at_ms`, `ladder_24h.liveness`), identical values by the
+    /// same clock and half-open window.
+    pub fn home_liveness_24h(&self) -> Result<(i64, i64), StoreError> {
+        let row = self.query_one(HOME_LIVENESS_24H, &[])?;
+        Ok((row.get(0), row.get(1)))
     }
 
     /// One session's judgements, newest first, with the evidence each saw.
