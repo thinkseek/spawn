@@ -591,11 +591,13 @@ fn refold_rebuilds_stage_facts_exactly() {
     assert_eq!(again, seeded);
 }
 
-/// Least-privilege boundary: the reader selects the fold directly and calls
-/// the definer stages function; the supervisor has NO direct table grant but
-/// still reaches stages through the SECURITY DEFINER function.
+/// Least-privilege boundary: both `spawn_reader` and `spawn_supervisor` hold
+/// read-only `SELECT` on `mission_task_stage_facts` (matching the supervisor's
+/// existing `spawn_events` and `mission_tasks` grants so `LAST_GATES`,
+/// `spawn mission show`, and `mission_rows!` work) and can call
+/// `spawn_task_stages($1)`, while both are denied `DELETE` and `INSERT`.
 #[test]
-fn reader_selects_facts_but_supervisor_uses_definer_only() {
+fn reader_and_supervisor_select_facts_read_only() {
     let (store, schema) = store("stage_facts_rbac");
     let mut admin_client = admin(&schema);
     let mission = store
@@ -609,26 +611,40 @@ fn reader_selects_facts_but_supervisor_uses_definer_only() {
         &json!({"type":"task.gated","id":task,"verdict":"accepted","class":"C"}),
     );
 
-    let mut reader = as_login(&schema, "spawn_reader");
-    let n: i64 = reader
-        .query_one("select count(*) from mission_task_stage_facts", &[])
-        .expect("reader selects the fold")
-        .get(0);
-    assert!(n >= 1);
-    let stages: Value = reader
-        .query_one("select spawn_task_stages($1)", &[&task])
-        .expect("reader calls the definer")
-        .get(0);
-    assert!(stages.is_array());
+    for role in ["spawn_reader", "spawn_supervisor"] {
+        let mut client = as_login(&schema, role);
+        let n: i64 = client
+            .query_one("select count(*) from mission_task_stage_facts", &[])
+            .unwrap_or_else(|e| panic!("{role} selects the fold: {e}"))
+            .get(0);
+        assert!(n >= 1, "{role} should see seeded facts");
 
-    let mut supervisor = as_login(&schema, "spawn_supervisor");
-    let denied = supervisor
-        .query_one("select count(*) from mission_task_stage_facts", &[])
-        .expect_err("supervisor has no direct grant on the fold");
-    assert_eq!(denied.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
-    let stages: Value = supervisor
-        .query_one("select spawn_task_stages($1)", &[&task])
-        .expect("supervisor reaches stages via the definer")
-        .get(0);
-    assert!(stages.is_array());
+        let stages: Value = client
+            .query_one("select spawn_task_stages($1)", &[&task])
+            .unwrap_or_else(|e| panic!("{role} calls spawn_task_stages: {e}"))
+            .get(0);
+        assert!(stages.is_array(), "{role} stages must be an array");
+
+        let del = client
+            .execute("delete from mission_task_stage_facts", &[])
+            .unwrap_err();
+        assert_eq!(
+            del.code(),
+            Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+            "{role} must be denied DELETE on the fold"
+        );
+
+        let ins = client
+            .execute(
+                "insert into mission_task_stage_facts (task_id, session_seq, event_type, recorded_at_ms) \
+                 values ($1, 999999, 'task.gated', 0)",
+                &[&task],
+            )
+            .unwrap_err();
+        assert_eq!(
+            ins.code(),
+            Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+            "{role} must be denied INSERT on the fold"
+        );
+    }
 }
