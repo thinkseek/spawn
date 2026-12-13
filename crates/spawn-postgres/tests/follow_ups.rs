@@ -1071,9 +1071,8 @@ fn r2_unicode_whitespace_parity_matches_rust_and_schema_literals() {
 
     // The schema text must carry every explicit escape and the canonical
     // literal at all four trim sites (two table CHECKs + key/note function
-    // validation). This test file lives in `tests/`, so the schema is one
-    // directory up (`../sql/schema.sql`).
-    let schema_sql = include_str!("../sql/schema.sql");
+    // validation).
+    let schema_sql = spawn_postgres::SCHEMA;
     let backslash = char::from(92);
     for &cp in &WHITESPACE_CPS {
         if cp == 0x0020 {

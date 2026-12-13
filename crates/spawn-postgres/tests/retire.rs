@@ -36,7 +36,7 @@ fn mission(client: &mut Client, id: i64, backlog: bool) {
         &json!({"type": "mission.added", "id": id, "text": format!("mission {id}"),
                 "origin": "human", "sources": []}),
     );
-    let objectives = backlog.then(|| json!({"backlog": "/backlog", "resident": "r"}));
+    let objectives = backlog.then(|| json!({"backlog": "/backlog", "resident": format!("r_{id}")}));
     control(
         client,
         &json!({"type": "mission.configured", "id": id, "gate": "/gate", "accept": "gate",

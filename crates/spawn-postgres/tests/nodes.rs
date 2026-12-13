@@ -502,7 +502,7 @@ fn the_node_index_is_built_after_the_schema_and_again_when_invalid() {
     };
     assert_eq!(valid(&mut client), Some(true));
     // Not in the schema's transaction: its text never makes it.
-    let sql = include_str!("../sql/schema.sql");
+    let sql = spawn_postgres::SCHEMA;
     assert!(!sql.contains("create index if not exists spawn_events_node"));
     // A build cut short leaves an invalid index: the next migration drops
     // it and builds it again; one that finds it valid does nothing.
@@ -777,7 +777,7 @@ fn the_remote_execution_index_is_built_after_the_schema_and_kept() {
     let mut client = admin(&schema);
     let built = execution_index(&mut client, &schema).expect("built by the migration");
     assert!(built.1, "valid");
-    let sql = include_str!("../sql/schema.sql");
+    let sql = spawn_postgres::SCHEMA;
     assert!(!sql.contains("create index if not exists spawn_events_remote_execution"));
     store.migrate().expect("migrated again");
     assert_eq!(

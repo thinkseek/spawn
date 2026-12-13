@@ -1048,10 +1048,14 @@ mod tests {
         let head = test_git(&["-C", &bare, "rev-parse", "main"]).expect("head");
         let text = serde_json::to_string_pretty(&registry()).expect("registry");
         let store = &fix.store;
+        store
+            .resident_propose("web_res", "charter")
+            .expect("propose");
+        store.resident_approve("web_res").expect("approve");
         let web = store.mission_add("Demo: Web", &json!([bare]), "human");
         let web = web.expect("mission");
         let objectives = json!({"backlog": "docs/feature-map/backlog/web",
-                                "resident": "core_res", "workers": 1});
+                                "resident": "web_res", "workers": 1});
         let gate = fix.gate.display().to_string();
         store
             .mission_configure(web, Some(&gate), "gate", None, Some(&objectives), &[])

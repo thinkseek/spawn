@@ -355,7 +355,11 @@ pub use wake::{
 pub use watermark::ServeWatermark;
 
 /// Schema installed by [`PostgresStore::migrate`].
-const SCHEMA: &str = include_str!("../sql/schema.sql");
+pub const SCHEMA: &str = concat!(
+    include_str!("../sql/schema.sql"),
+    "\n",
+    include_str!("../sql/attention_triage.sql"),
+);
 
 fn is_transient_driver_error(error: &postgres::Error) -> bool {
     if error.is_closed() {

@@ -19,7 +19,7 @@ use spawn_postgres::{PostgresStore, PushRequest};
 mod common;
 use common::{admin, store};
 
-const SCHEMA_SQL: &str = include_str!("../sql/schema.sql");
+const SCHEMA_SQL: &str = spawn_postgres::SCHEMA;
 
 fn extract_pg_function(sql: &str, name: &str) -> String {
     let sig = format!("create or replace function {name}(");
@@ -346,6 +346,10 @@ fn drive_review_mission(store: &PostgresStore, sha_a: &str, sha_b: &str) -> (i64
 
 fn drive_gated_and_ops_mission(store: &PostgresStore) -> (i64, i64, i64) {
     let source = "/tmp/spawn-control-records-repo";
+    store
+        .resident_propose_in("gamma", "Gated mission resident", Some("workers"))
+        .expect("propose gamma");
+    store.resident_approve("gamma").expect("approve gamma");
     let m2 = store
         .mission_add("Gated objective mission", &json!([source]), "human")
         .expect("add m2");
@@ -355,7 +359,7 @@ fn drive_gated_and_ops_mission(store: &PostgresStore) -> (i64, i64, i64) {
             Some("/tmp/gate.sh"),
             "gate",
             Some(&json!({"tool_calls": 5})),
-            Some(&json!({"backlog": "/tmp/backlog", "resident": "alpha", "workers": 2})),
+            Some(&json!({"backlog": "/tmp/backlog", "resident": "gamma", "workers": 2})),
             &[],
         )
         .expect("configure m2");

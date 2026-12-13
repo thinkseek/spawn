@@ -1045,6 +1045,7 @@
         "crates/spawn-kdf/Cargo.toml",
         "crates/spawn-kdf/src/lib.rs",
         "crates/spawn-postgres/Cargo.toml",
+        "crates/spawn-postgres/sql/attention_triage.sql",
         "crates/spawn-postgres/sql/schema.sql",
         "crates/spawn-postgres/src/agent_queue.rs",
         "crates/spawn-postgres/src/command_queue.rs",

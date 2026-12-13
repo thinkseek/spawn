@@ -31,15 +31,15 @@ fn mission(store: &PostgresStore, text: &str) -> i64 {
 
 /// A gated objective mission, accepted by its gate, of resident `alpha`.
 fn objective_mission(store: &PostgresStore) -> i64 {
-    store
-        .resident_propose_in("alpha", "Primary resident", Some("workers"))
-        .expect("propose");
-    store.resident_approve("alpha").expect("approve");
-    alpha_mission(store)
+    objective_mission_of(store, "alpha")
 }
 
-/// Another gated objective mission of the approved resident `alpha`.
-fn alpha_mission(store: &PostgresStore) -> i64 {
+/// A gated objective mission with its own approved resident.
+fn objective_mission_of(store: &PostgresStore, resident: &str) -> i64 {
+    store
+        .resident_propose_in(resident, "Primary resident", Some("workers"))
+        .expect("propose");
+    store.resident_approve(resident).expect("approve");
     let m = mission(store, "objectives");
     store
         .mission_configure(
@@ -47,7 +47,7 @@ fn alpha_mission(store: &PostgresStore) -> i64 {
             Some("/tmp/gate.sh"),
             "gate",
             None,
-            Some(&json!({"backlog": "/tmp/backlog", "resident": "alpha", "workers": 2})),
+            Some(&json!({"backlog": "/tmp/backlog", "resident": resident, "workers": 2})),
             &[],
         )
         .expect("configure");
@@ -305,7 +305,7 @@ fn an_objective_solved_frees_the_overruns_of_its_own_mission_only() {
         .expect("assign");
     // The solved mission's id is the other mission's overrun's task id.
     widen(&mut client, "mission_missions");
-    let m2 = alpha_mission(&store);
+    let m2 = objective_mission_of(&store, "beta");
     assert_eq!((first, m2), (1_001, 1_001));
     let second = store
         .objective_assign(m2, 3, None, "Objective 3")
