@@ -552,15 +552,47 @@ fn assert_real_registry_semantic_invariants(
     }
 }
 
-fn assert_integrated_slice_associations(registry: &FeatureRegistry, report: &ScanReport) {
-    let find_node = |id: &str| {
-        registry
-            .features
-            .iter()
-            .find(|f| f.id == id)
-            .unwrap_or_else(|| panic!("missing feature {id}"))
-    };
-    let slice_a = find_node("t559u-slice-a-mindmap");
+const RETIRED_SLICE_IDS: &[&str] = &[
+    "t559u-feature-map-initiative",
+    "t559u-slice-a-mindmap",
+    "t559u-slice-b-coverage",
+    "t559u-slice-c-storage-keys",
+    "t565u-wild-file-scan",
+    "t567u-multi-machine-distributed",
+];
+
+fn report_owns(report: &ScanReport, path: &str, feat: &str) -> bool {
+    report
+        .bidirectional_index
+        .file_to_features
+        .get(path)
+        .is_some_and(|feats| feats.iter().any(|id| id == feat))
+}
+
+fn report_owns_any(report: &ScanReport, path: &str, feats: &[&str]) -> bool {
+    report
+        .bidirectional_index
+        .file_to_features
+        .get(path)
+        .is_some_and(|owners| owners.iter().any(|owner| feats.contains(&owner.as_str())))
+}
+
+fn assert_retired_slice_nodes_gone(registry: &FeatureRegistry) {
+    let ids: BTreeSet<&str> = registry.features.iter().map(|f| f.id.as_str()).collect();
+    for retired in RETIRED_SLICE_IDS {
+        assert!(
+            !ids.contains(retired),
+            "retired node {retired} must be folded away"
+        );
+    }
+}
+
+fn assert_mindmap_slice_folded(registry: &FeatureRegistry, report: &ScanReport) {
+    let map_status = registry
+        .features
+        .iter()
+        .find(|f| f.id == "cap-feature-map-status")
+        .expect("cap-feature-map-status");
     for expected in [
         "docs/feature-map-mindmap.md",
         "web/src/featuresGraph.ts",
@@ -569,73 +601,241 @@ fn assert_integrated_slice_associations(registry: &FeatureRegistry, report: &Sca
         "web/test/featuresGraph.test.ts",
     ] {
         assert!(
-            slice_a.files.iter().any(|p| p == expected),
-            "t559u-slice-a-mindmap must associate real Slice A file {expected}"
+            map_status.files.iter().any(|p| p == expected),
+            "cap-feature-map-status must own folded Slice A file {expected}"
+        );
+        assert!(
+            report_owns(report, expected, "cap-feature-map-status"),
+            "expected {expected} -> cap-feature-map-status, got {:?}",
+            report.bidirectional_index.file_to_features.get(expected)
         );
     }
     assert!(
-        !slice_a
+        !map_status
             .files
             .iter()
             .any(|p| p == "web/src/App.tsx" || p == "web/src/components/Sidebar.tsx"),
-        "t559u-slice-a-mindmap must not claim unrelated App.tsx or Sidebar.tsx"
+        "cap-feature-map-status must not claim the App/Sidebar composition roots"
     );
+    assert!(report_owns_any(
+        report,
+        "web/src/App.tsx",
+        &["cap-web-dashboard", "cap-web-shell-design-system"]
+    ));
+    assert!(report_owns_any(
+        report,
+        "web/src/components/Sidebar.tsx",
+        &["cap-web-dashboard", "cap-web-shell-design-system"]
+    ));
+}
 
-    let slice_c = find_node("t559u-slice-c-storage-keys");
+fn assert_storage_keys_slice_folded(registry: &FeatureRegistry, report: &ScanReport) {
+    let backup = registry
+        .features
+        .iter()
+        .find(|f| f.id == "cap-backup-and-drills")
+        .expect("cap-backup-and-drills");
     for expected in [
         "crates/spawn-cli/src/backup/recoverable.rs",
         "crates/spawn-cli/tests/recoverable_storage.rs",
         "docs/recoverable-storage-keys.md",
     ] {
         assert!(
-            slice_c.files.iter().any(|p| p == expected),
-            "t559u-slice-c-storage-keys must associate real Slice C file {expected}"
+            backup.files.iter().any(|p| p == expected),
+            "cap-backup-and-drills must own folded Slice C file {expected}"
         );
     }
+    assert!(report_owns(
+        report,
+        "crates/spawn-cli/src/backup/recoverable.rs",
+        "cap-backup-and-drills"
+    ));
+    assert!(report_owns(
+        report,
+        "crates/spawn-cli/src/backup/recoverable.rs",
+        "cap-storage-lifecycle"
+    ));
+    assert!(report_owns(
+        report,
+        "crates/spawn-cli/tests/recoverable_storage.rs",
+        "cap-backup-and-drills"
+    ));
+    assert!(report_owns(
+        report,
+        "docs/recoverable-storage-keys.md",
+        "cap-backup-and-drills"
+    ));
+    assert!(report_owns(
+        report,
+        "docs/recoverable-storage-keys.md",
+        "cap-storage-lifecycle"
+    ));
     assert!(
-        !slice_c.files.iter().any(|p| p == "docs/storage.md"),
-        "t559u-slice-c-storage-keys must not claim unrelated docs/storage.md"
+        !backup.files.iter().any(|p| p == "docs/storage.md"),
+        "cap-backup-and-drills must not claim unrelated docs/storage.md"
     );
+    let lifecycle = registry
+        .features
+        .iter()
+        .find(|f| f.id == "cap-storage-lifecycle")
+        .expect("cap-storage-lifecycle");
     assert!(
-        !find_node("t567u-multi-machine-distributed")
+        !lifecycle
             .files
             .iter()
-            .any(|p| p == "docs/storage.md"),
-        "t567u-multi-machine-distributed must not claim unrelated docs/storage.md"
+            .any(|p| p == "docs/feature-map/t567u-t568u-distributed-research.md"),
+        "the deleted multi-machine research memo must not be owned"
     );
+}
 
-    let f2f = &report.bidirectional_index.file_to_features;
-    for (path, expected_feat) in [
-        ("docs/feature-map-mindmap.md", "cap-feature-map-status"),
-        (
-            "docs/feature-map-mindmap.md",
-            "t559u-feature-map-initiative",
-        ),
-        ("web/src/featuresGraph.ts", "cap-feature-map-status"),
-        (
-            "crates/spawn-cli/src/backup/recoverable.rs",
-            "cap-backup-and-drills",
-        ),
-        (
-            "crates/spawn-cli/src/backup/recoverable.rs",
-            "cap-storage-lifecycle",
-        ),
-        (
-            "crates/spawn-cli/tests/recoverable_storage.rs",
-            "cap-backup-and-drills",
-        ),
-        (
-            "docs/recoverable-storage-keys.md",
-            "t567u-multi-machine-distributed",
-        ),
+fn assert_coverage_slice_folded(registry: &FeatureRegistry, report: &ScanReport) {
+    let truth = registry
+        .features
+        .iter()
+        .find(|f| f.id == "cap-feature-dependency-truth")
+        .expect("cap-feature-dependency-truth");
+    for expected in [
+        "crates/spawn-core/src/feature_coverage.rs",
+        "crates/spawn-core/tests/feature_coverage.rs",
+        "rsi/scenarios/check-features.sh",
     ] {
         assert!(
-            f2f.get(path)
-                .is_some_and(|feats| feats.iter().any(|id| id == expected_feat)),
-            "expected cross-link {path} -> {expected_feat}, got {:?}",
-            f2f.get(path)
+            truth.files.iter().any(|p| p == expected),
+            "cap-feature-dependency-truth must own folded coverage file {expected}"
+        );
+        assert!(
+            report_owns(report, expected, "cap-feature-dependency-truth"),
+            "expected {expected} -> cap-feature-dependency-truth"
         );
     }
+    let map_status = registry
+        .features
+        .iter()
+        .find(|f| f.id == "cap-feature-map-status")
+        .expect("cap-feature-map-status");
+    for expected in [
+        "docs/feature-map/coverage-spec.md",
+        "docs/feature-map/registry.json",
+        "web/src/components/features/CoveragePage.tsx",
+        "web/src/components/features/WildFileScanPanel.tsx",
+        "web/test/featureCoverage.test.ts",
+    ] {
+        assert!(
+            map_status.files.iter().any(|p| p == expected),
+            "cap-feature-map-status must own folded coverage file {expected}"
+        );
+        assert!(report_owns(report, expected, "cap-feature-map-status"));
+    }
+    // The shared coverage parser/api serve both the status page and the
+    // dependency-truth panel, so both real caps co-own them.
+    for expected in [
+        "web/src/featureCoverage.ts",
+        "web/src/featureCoverageApi.ts",
+    ] {
+        assert!(report_owns(report, expected, "cap-feature-map-status"));
+        assert!(report_owns(
+            report,
+            expected,
+            "cap-feature-dependency-truth"
+        ));
+    }
+}
+
+fn assert_truth_reparented_to_dashboard_domain(registry: &FeatureRegistry) {
+    let truth = registry
+        .features
+        .iter()
+        .find(|f| f.id == "cap-feature-dependency-truth")
+        .expect("cap-feature-dependency-truth");
+    assert_eq!(truth.parent.as_deref(), Some("domain-dashboard-web"));
+    let domain = registry
+        .features
+        .iter()
+        .find(|f| f.id == "domain-dashboard-web")
+        .expect("domain-dashboard-web");
+    assert!(
+        domain.relations.iter().any(|r| r.kind == RelationKind::Contains
+            && r.target == "cap-feature-dependency-truth"),
+        "domain-dashboard-web must contain cap-feature-dependency-truth"
+    );
+}
+
+fn assert_integrated_slice_associations(registry: &FeatureRegistry, report: &ScanReport) {
+    assert_retired_slice_nodes_gone(registry);
+    assert_mindmap_slice_folded(registry, report);
+    assert_storage_keys_slice_folded(registry, report);
+    assert_coverage_slice_folded(registry, report);
+    assert_truth_reparented_to_dashboard_domain(registry);
+}
+
+fn assert_folded_meta_nodes_and_edges(registry: &FeatureRegistry) {
+    let ids: BTreeSet<&str> = registry.features.iter().map(|f| f.id.as_str()).collect();
+    // The six historical meta/initiative/slice nodes were folded into real
+    // capabilities; the real homes must remain present.
+    for retired in [
+        "t559u-feature-map-initiative",
+        "t559u-slice-a-mindmap",
+        "t559u-slice-b-coverage",
+        "t559u-slice-c-storage-keys",
+        "t565u-wild-file-scan",
+        "t567u-multi-machine-distributed",
+    ] {
+        assert!(
+            !ids.contains(retired),
+            "retired node {retired} must be gone"
+        );
+    }
+    for required in [
+        "cap-feature-map-status",
+        "cap-feature-dependency-truth",
+        "cap-backup-and-drills",
+        "cap-storage-lifecycle",
+    ] {
+        assert!(
+            ids.contains(required),
+            "missing folded capability {required}"
+        );
+    }
+
+    // The dependency-truth capability was re-parented off the retired
+    // initiative onto the dashboard-web domain, and the wildcard-scan
+    // dependency edge now points at the folded truth capability.
+    let truth = registry
+        .features
+        .iter()
+        .find(|f| f.id == "cap-feature-dependency-truth")
+        .expect("cap-feature-dependency-truth node");
+    assert_eq!(truth.parent.as_deref(), Some("domain-dashboard-web"));
+    assert!(
+        truth
+            .relations
+            .iter()
+            .any(|r| r.kind == RelationKind::DependsOn && r.target == "cap-git-workspaces"),
+        "folded truth capability carries the migrated git-workspaces dependency"
+    );
+    let map_status = registry
+        .features
+        .iter()
+        .find(|f| f.id == "cap-feature-map-status")
+        .expect("cap-feature-map-status node");
+    assert!(
+        map_status.relations.iter().any(
+            |r| r.kind == RelationKind::DependsOn && r.target == "cap-feature-dependency-truth"
+        ),
+        "map-status re-points its wild-scan dependency at cap-feature-dependency-truth"
+    );
+    assert!(
+        registry
+            .features
+            .iter()
+            .find(|f| f.id == "cap-web-e2e-journeys")
+            .and_then(|f| f
+                .relations
+                .iter()
+                .find(|r| r.kind == RelationKind::Verifies && r.target == "cap-feature-map-status"))
+            .is_some(),
+        "cap-web-e2e-journeys verifies the folded map-status capability"
+    );
 }
 
 #[test]
@@ -654,38 +854,7 @@ fn real_project_registry_covers_every_in_scope_file_with_zero_drift() {
         "docs/feature-map/registry.json boundary policy must match BoundaryPolicy::default_spawn_boundary()"
     );
 
-    let ids: BTreeSet<&str> = registry.features.iter().map(|f| f.id.as_str()).collect();
-    for required in [
-        "t559u-feature-map-initiative",
-        "t559u-slice-a-mindmap",
-        "t559u-slice-b-coverage",
-        "t559u-slice-c-storage-keys",
-        "t565u-wild-file-scan",
-        "t567u-multi-machine-distributed",
-    ] {
-        assert!(
-            ids.contains(required),
-            "missing required feature node {required}"
-        );
-    }
-
-    let t567u = registry
-        .features
-        .iter()
-        .find(|f| f.id == "t567u-multi-machine-distributed")
-        .expect("t567u node");
-    assert_eq!(t567u.kind, FeatureKind::ResearchInitiative);
-    assert!(
-        t567u.parent.is_none(),
-        "t567u must be a distinct research initiative, not a child slice of t559u"
-    );
-    assert!(
-        t567u
-            .relations
-            .iter()
-            .any(|r| r.target == "t559u-feature-map-initiative"),
-        "t567u must link to t559u-feature-map-initiative"
-    );
+    assert_folded_meta_nodes_and_edges(&registry);
 
     let inventory = collect_repo_inventory(&root, &registry.boundary);
     let report = scan_coverage(&registry, &inventory, 1_795_000_000_000);

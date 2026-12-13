@@ -320,9 +320,12 @@ fn feature_contract_derives_all_frontier_nodes_and_lease_modes() {
             },
         ),
         (
-            "t565u-wild-file-scan",
-            Acceptance::Scenario {
-                name: Text::new("check-features").expect("features"),
+            "cap-feature-dependency-truth",
+            Acceptance::Test {
+                name: Text::new(
+                    "cargo test -p spawn-cli --test features_sync --test features_graph",
+                )
+                .expect("features"),
             },
         ),
         (

@@ -905,7 +905,9 @@ fn registry_verification_coverage_ratchet_enforces_complete_specs_and_scenarios(
         .count();
     let non_domain_count = registry.features.len().saturating_sub(domain_count);
     assert!(domain_count >= 8, "expected >= 8 domain rollups");
-    assert!(non_domain_count >= 47, "expected >= 47 non-domain features");
+    // Wave 1B folded six historical meta/initiative/slice nodes into real
+    // capabilities: 58 - 6 = 52 features, 8 domains -> 44 non-domain.
+    assert!(non_domain_count >= 44, "expected >= 44 non-domain features");
 
     for node in &registry.features {
         validate_node_verification(&repo_root, node)

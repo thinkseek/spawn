@@ -649,8 +649,8 @@ fn resolve_repo_scenario_file(repo_root: &Path, raw: &str) -> Result<std::path::
 /// Permanent Single Truth projection ratchet over `docs/feature-map/registry.json`:
 /// `specs_for_with_fallback` parses all non-domain `verification` specs, every
 /// `Scenario` resolves to a regular `.sh` file under `rsi/scenarios/`, and running
-/// `build` yields `single_truth_counts.undefined == 0` across all 55 nodes
-/// (including all 8 `domain` parent rollups).
+/// `build` yields `single_truth_counts.undefined == 0` across all 52 nodes
+/// (including all 8 `domain` parent rollups) after the Wave 1B meta-node fold.
 #[test]
 fn the_repository_registry_has_complete_verification_and_zero_undefined_single_truth() {
     use spawn_core::feature_coverage::FeatureCheck;
@@ -664,8 +664,8 @@ fn the_repository_registry_has_complete_verification_and_zero_undefined_single_t
     assert_eq!(mapping["kind"], "file", "{mapping}");
     assert!(mapping["error"].is_null(), "{mapping}");
     assert!(
-        specs.len() >= 55,
-        "expected >= 55 specs, got {}",
+        specs.len() >= 52,
+        "expected >= 52 specs, got {}",
         specs.len()
     );
 

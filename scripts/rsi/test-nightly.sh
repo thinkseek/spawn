@@ -419,5 +419,49 @@ check "its work directory is gone" bash -c '! ls -d "$1"/.run-spawn.* 2>/dev/nul
 check "the controller itself is as it was (read-only)" bash -c '[ ! -w "$1/deploy/ro" ] && [ -f "$1/deploy/ro/file" ]' _ "$ctl"
 chmod -R u+w "$ctl/deploy"
 
+echo "== a task-only nightly scenario is honestly skipped, never gated, never a pass =="
+# 029.sh/238.sh carry `# rsi: task-only`. gate.sh's not_a_regression answers
+# such a script `accepted` with zero checks, so nightly.sh used to record a
+# fake pass. nightly must detect the marker before invoking gate.sh.
+cat >"$ctl/rsi/scenarios/nightly/029.sh" <<'EOF'
+#!/bin/sh
+# rsi: task-only
+# Needs the owner's systemd user manager and a delegated cgroup the sandbox lacks.
+echo "this must never run under the stub gate"
+exit 1
+EOF
+rm -f "$scratch/behave/023.sh" "$scratch/behave/025.sh"
+nightly
+rc=$?
+check "task-only run exits 0 ($(tail -n 1 "$scratch/out"))" [ "$rc" -eq 0 ]
+check "the task-only scenario is recorded in skipped" \
+  bash -c 'jq -e ".skipped | index(\"029.sh\") != null" "$1"' _ "$fact"
+check "its reason is the honest task-only reason" \
+  grep -Fq "task-only: host-only scenario cannot run in sandbox" <<<"$(field .reason)"
+check "the gate is never invoked for the task-only scenario" \
+  bash -c '! grep -q "check-nightly-029-run.sh" "$1"' _ "$scratch/calls"
+check "only the two judgeable scenarios called the gate" [ "$(grep -c '^call' "$scratch/calls")" = 2 ]
+check "the judgeable scenarios still judge the night green" [ "$(field .state)" = green ]
+check "task-only does not advance the skipped-run stale counter" [ "$(field .skipped_runs)" = 0 ]
+check "the run output names it skipped" grep -Fq "029.sh: skipped in" "$scratch/out"
+check "the run output gives the task-only reason" \
+  grep -Fq "task-only: host-only scenario cannot run in sandbox" "$scratch/out"
+
+echo "== a night whose only scenario is task-only is skipped, not fake-green =="
+mv "$ctl/rsi/scenarios/nightly/023.sh" "$scratch/023.sh.bak"
+mv "$ctl/rsi/scenarios/nightly/025.sh" "$scratch/025.sh.bak"
+nightly
+check "only task-only scenarios: state skipped (not green)" [ "$(field .state)" = skipped ]
+check "the sole task-only scenario is named in skipped" \
+  bash -c 'jq -e ".skipped | index(\"029.sh\") != null" "$1"' _ "$fact"
+check "it counts as one skipped run for the stale counter" [ "$(field .skipped_runs)" = 1 ]
+check "no gate call at all" [ ! -s "$scratch/calls" ]
+mv "$scratch/023.sh.bak" "$ctl/rsi/scenarios/nightly/023.sh"
+mv "$scratch/025.sh.bak" "$ctl/rsi/scenarios/nightly/025.sh"
+rm -f "$ctl/rsi/scenarios/nightly/029.sh"
+# Restore a judged-green fact and clear the skipped-run counter for the summary.
+nightly
+check "restored night is green again" [ "$(field .state)" = green ]
+
 echo "test-nightly: $oks ok, $fails FAIL"
 [ "$fails" -eq 0 ]

@@ -94,6 +94,131 @@ fn write_code_registry(dir: &Path) -> PathBuf {
     path
 }
 
+/// A deterministic three-node / five-file synthetic workspace whose truth and
+/// coverage scans are provably closed: one empty domain root, `cap-a` owning
+/// `src/a.rs` (which imports `crate::b`) and declaring `depends_on cap-b`,
+/// and `cap-b` owning every other file. Every in-scope file has exactly one
+/// owner, every cross-capability import is declared, and the dependency graph
+/// is acyclic, so the truth report and coverage report are both clean.
+fn write_synthetic_sources(root: &Path) {
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\n\
+         name = \"contract-sample\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2021\"\n\
+         \n\
+         [lib]\n\
+         path = \"src/lib.rs\"\n",
+    )
+    .expect("write synth Cargo.toml");
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "//! Contract sample crate root.\n\
+         //! It declares both modules but does not call across the capability\n\
+         //! boundary; the only cross-capability import is `a` -> `b`, which\n\
+         //! `cap-a` declares as `depends_on cap-b`.\n\
+         mod a;\n\
+         mod b;\n",
+    )
+    .expect("write synth lib.rs");
+    std::fs::write(
+        root.join("src/a.rs"),
+        "use crate::b::answer;\n\
+         \n\
+         pub fn run() -> i32 {\n\
+             answer() + 1\n\
+         }\n",
+    )
+    .expect("write synth a.rs");
+    std::fs::write(
+        root.join("src/b.rs"),
+        "pub fn answer() -> i32 {\n\
+             42\n\
+         }\n",
+    )
+    .expect("write synth b.rs");
+}
+
+fn synthetic_registry() -> Value {
+    let empty_provenance = json!({
+        "objectives": [], "tasks": [], "agents": [], "commits": [],
+        "tests": [], "deploys": [], "artifacts": [], "discussions": []
+    });
+    json!({
+        "schema_version": 1,
+        "initiative_id": "contract-synth",
+        "boundary": {
+            "project_name": "ContractSample",
+            "description": "Deterministic closed synthetic workspace for the contract fixture.",
+            "included_categories": ["tracked-source", "untracked-in-scope-artifacts"],
+            "exclusions": []
+        },
+        "intent": [{
+            "id": "intent-synth",
+            "statement": "The synthetic capabilities trace to one root intent.",
+            "examples": ["a capability with a declared dependency"],
+            "counterexamples": ["an unowned file"]
+        }],
+        "features": [
+            {
+                "id": "dom-root",
+                "title": "Contract Sample Domain",
+                "kind": "domain",
+                "parent": null,
+                "summary": "Root domain grouping the two synthetic capabilities.",
+                "files": [],
+                "relations": [{"kind": "contains", "target": "cap-a"},
+                               {"kind": "contains", "target": "cap-b"}],
+                "derives_from": ["intent-synth"],
+                "provenance": empty_provenance
+            },
+            {
+                "id": "cap-a",
+                "title": "Synthetic Capability A",
+                "kind": "capability",
+                "parent": "dom-root",
+                "summary": "Owns a.rs and depends on cap-b for the answer.",
+                "files": ["src/a.rs"],
+                "relations": [{"kind": "depends_on", "target": "cap-b"}],
+                "derives_from": ["intent-synth"],
+                "provenance": empty_provenance
+            },
+            {
+                "id": "cap-b",
+                "title": "Synthetic Capability B",
+                "kind": "capability",
+                "parent": "dom-root",
+                "summary": "Owns the crate root, manifest and b.rs kernel.",
+                "files": [
+                    "Cargo.toml",
+                    "src/lib.rs",
+                    "src/b.rs",
+                    "docs/feature-map/registry.json"
+                ],
+                "relations": [],
+                "derives_from": ["intent-synth"],
+                "provenance": empty_provenance
+            }
+        ]
+    })
+}
+
+fn write_synthetic_workspace(parent: &Path) -> PathBuf {
+    let root = parent.join("synth");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).expect("create synth src");
+    std::fs::create_dir_all(root.join("docs/feature-map")).expect("create synth docs");
+    write_synthetic_sources(&root);
+    let path = root.join("docs/feature-map/registry.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&synthetic_registry()).unwrap(),
+    )
+    .expect("write synth registry");
+    root
+}
+
 /// The deterministic two-mission `/api/features` answer: mission 1 maps a code
 /// registry (`truth_supported=true`); mission 2 is the non-code Media board
 /// with no `--features` registry (`truth_supported=false`). The host has no
@@ -282,21 +407,22 @@ fn export_contract_fixture() {
     let code_registry = write_code_registry(&dir);
     let features = contract_features_answer(&code_registry);
 
-    // The real Spawn worktree registry: exact truth + coverage route payloads.
-    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = crate_root.join("../..");
-    let repo_root = repo_root.canonicalize().expect("canonicalize repo root");
-    let registry_path = repo_root.join("docs/feature-map/registry.json");
+    // A deterministic closed synthetic workspace: exact truth + coverage route
+    // payloads with every count at zero and no findings, instead of dumping
+    // the entire live Spawn tree into the checked-in fixture.
+    let synth = write_synthetic_workspace(&dir);
+    let synth_root = synth.canonicalize().expect("canonicalize synth root");
+    let synth_registry = synth_root.join("docs/feature-map/registry.json");
     let truth = build_truth_payload(
-        &repo_root,
-        &registry_path,
+        &synth_root,
+        &synth_registry,
         Some(CONTRACT_HEAD),
         CONTRACT_TODAY,
     )
     .expect("build truth payload");
     let coverage = api_coverage_payload_from_source(&FeatureCoverageSource::LiveRepo {
-        root: repo_root.clone(),
-        registry: registry_path.clone(),
+        root: synth_root.clone(),
+        registry: synth_registry.clone(),
     })
     .expect("build coverage payload");
 
@@ -308,16 +434,23 @@ fn export_contract_fixture() {
         "coverage_response": coverage,
     });
     // Keep machine-specific temp/worktree paths out of the checked-in artifact.
+    // The synthetic truth/coverage root is normalized to the stable
+    // `<spawn-root>` token the web contract test asserts on.
     let sanitize = |value: &mut Value| {
         let text = serde_json::to_string(value).unwrap();
+        let text = text.replace(&dir.display().to_string(), "<contract-temp-root>");
+        *value = serde_json::from_str(&text).unwrap();
+    };
+    let sanitize_synth = |value: &mut Value| {
+        let text = serde_json::to_string(value).unwrap();
         let text = text
-            .replace(&dir.display().to_string(), "<contract-temp-root>")
-            .replace(&repo_root.display().to_string(), "<spawn-root>");
+            .replace(&synth_root.display().to_string(), "<spawn-root>")
+            .replace(&dir.display().to_string(), "<contract-temp-root>");
         *value = serde_json::from_str(&text).unwrap();
     };
     sanitize(&mut fixture["features_response"]);
-    sanitize(&mut fixture["truth_response"]);
-    sanitize(&mut fixture["coverage_response"]);
+    sanitize_synth(&mut fixture["truth_response"]);
+    sanitize_synth(&mut fixture["coverage_response"]);
 
     let out = serde_json::to_string_pretty(&fixture).unwrap() + "\n";
     let path = fixture_path();
