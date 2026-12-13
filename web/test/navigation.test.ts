@@ -3,47 +3,47 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
+  ALL_NAV_VIEWS,
   DIAGNOSTIC_VIEWS,
-  NAV_ENTRIES,
-  PRIMARY_VIEWS,
+  FIVE_ENTRIES,
   RETIRED_ROUTES,
-  SECONDARY_VIEWS,
   hashFor,
   isDiagnosticView,
   missionTargetFromHash,
+  primaryEntryOf,
   retiredRoute,
+  routeContextFromHash,
   routeFromHash,
-  shouldExpandDiagnostics,
+  withRouteContext,
 } from "../src/navigation.ts";
-import { agentGroupLabel } from "../src/ordering.ts";
 
-test("side-tab taxonomy: four core views, Cost and Hardware, two diagnostics", () => {
-  assert.deepEqual(PRIMARY_VIEWS, ["fleet", "missions", "agents", "features"]);
-  assert.deepEqual(SECONDARY_VIEWS, ["cost", "hardware"]);
+test("five-entry taxonomy: Home, Projects, Chat, Automation, Settings cover all daily views without duplicating stores", () => {
+  assert.deepEqual(
+    FIVE_ENTRIES.map((entry) => entry.id),
+    ["home", "projects", "chat", "automation", "settings"],
+  );
+  assert.equal(primaryEntryOf("fleet"), "home");
+  assert.equal(primaryEntryOf("missions"), "projects");
+  assert.equal(primaryEntryOf("features"), "projects");
+  assert.equal(primaryEntryOf("agents"), "chat");
+  assert.equal(primaryEntryOf("sessions"), "chat");
+  assert.equal(primaryEntryOf("terminal"), "chat");
+  assert.equal(primaryEntryOf("automation"), "automation");
+  assert.equal(primaryEntryOf("settings"), "settings");
+  assert.equal(primaryEntryOf("cost"), "settings");
+  assert.equal(primaryEntryOf("hardware"), "settings");
+  assert.equal(primaryEntryOf("grading"), "settings");
+  assert.equal(primaryEntryOf("scorecard"), "settings");
+  assert.equal(primaryEntryOf("show"), null);
+
   assert.deepEqual(DIAGNOSTIC_VIEWS, ["scorecard", "grading"]);
-
-  const combined = [...PRIMARY_VIEWS, ...SECONDARY_VIEWS, ...DIAGNOSTIC_VIEWS];
-  assert.equal(new Set(combined).size, combined.length, "no duplicate view ids across tiers");
-  assert.deepEqual(NAV_ENTRIES.map((entry) => entry.id), combined);
-  // Sessions has its own entry; Show is never listed.
-  for (const unlisted of ["sessions", "show"] as const) {
-    assert.equal(combined.includes(unlisted), false, unlisted);
-  }
-
   assert.equal(isDiagnosticView("fleet"), false);
-  assert.equal(isDiagnosticView("cost"), false);
+  assert.equal(isDiagnosticView("automation"), false);
+  assert.equal(isDiagnosticView("settings"), false);
   assert.equal(isDiagnosticView("scorecard"), true);
   assert.equal(isDiagnosticView("grading"), true);
-
-  assert.equal(shouldExpandDiagnostics("closed", "fleet"), false);
-  assert.equal(shouldExpandDiagnostics("closed", "missions"), false);
-  assert.equal(shouldExpandDiagnostics("closed", "grading"), true);
-  assert.equal(shouldExpandDiagnostics("closed", "scorecard"), true);
-  assert.equal(shouldExpandDiagnostics("open", "fleet"), true);
-  // Explicit user toggle overrides diagnostic-route auto-expand
-  assert.equal(shouldExpandDiagnostics("closed", "grading", "closed"), false);
-  assert.equal(shouldExpandDiagnostics("open", "grading", "closed"), false);
-  assert.equal(shouldExpandDiagnostics("closed", "fleet", "open"), true);
+  assert.equal(ALL_NAV_VIEWS.includes("show"), false);
+  assert.equal(ALL_NAV_VIEWS.includes("terminal"), false);
 });
 
 test("retired routes land on their successors; live routes round-trip through the hash", () => {
@@ -66,6 +66,10 @@ test("retired routes land on their successors; live routes round-trip through th
     "#/agents",
     "#/features",
     "#/features/coverage",
+    "#/automation",
+    "#/settings",
+    "#/settings/subscriptions",
+    "#/settings/policies",
     "#/cost",
     "#/hardware",
     "#/scorecard",
@@ -74,6 +78,17 @@ test("retired routes land on their successors; live routes round-trip through th
   ]) {
     assert.equal(hashFor(routeFromHash(hash)), hash, hash);
   }
+  // Five-entry semantic aliases resolve cleanly to their backing views.
+  assert.deepEqual(routeFromHash("#/home"), { view: "fleet", detail: null });
+  assert.deepEqual(routeFromHash("#/projects"), { view: "missions", detail: null });
+  assert.deepEqual(routeFromHash("#/projects/features"), { view: "features", detail: null });
+  assert.deepEqual(routeFromHash("#/projects/coverage"), { view: "features", detail: "coverage" });
+  assert.deepEqual(routeFromHash("#/chat"), { view: "agents", detail: null });
+  assert.deepEqual(routeFromHash("#/chat/sessions"), { view: "sessions", detail: null });
+  assert.deepEqual(routeFromHash("#/subscriptions"), { view: "settings", detail: "subscriptions" });
+  assert.deepEqual(routeFromHash("#/policies"), { view: "settings", detail: "policies" });
+  assert.deepEqual(routeFromHash("#/settings/cost"), { view: "cost", detail: null });
+  assert.deepEqual(routeFromHash("#/settings/hardware?node=n252"), { view: "hardware", detail: "n252" });
   const agent = routeFromHash("#/fleet/session%2Fa");
   assert.deepEqual(agent, { view: "fleet", detail: "session/a" });
   assert.equal(hashFor(agent), "#/fleet/session%2Fa");
@@ -215,7 +230,7 @@ test("the shell: no session tree, no host/online line, no RSI badge or Diagnosti
   for (const gone of ["GroupedSessions", "SessionRow", "window.location.host", "rsiPhase", "phaseStyle", "openAlerts", "DIAGNOSTIC_VIEWS.length", "rsi/Phase"]) {
     assert.equal(sidebarSrc.includes(gone), false, `Sidebar drops ${gone}`);
   }
-  assert.ok(sidebarSrc.includes('item("sessions")'), "Sessions keeps its own nav entry");
+  assert.ok(sidebarSrc.includes("FIVE_ENTRIES"), "Sidebar renders the five daily entries");
   assert.ok(sidebarSrc.includes("LocaleSwitch"), "Sidebar and MobileNav expose 1-click locale switcher");
   assert.equal(
     sidebarSrc.includes("overflow-x-auto"),
@@ -302,7 +317,7 @@ test("Overview is one page of answers: no details drawer, one Action Required ca
 
 test("#/terminal standalone route and #/hardware?node= deep links round-trip cleanly", () => {
   assert.equal(
-    NAV_ENTRIES.some((entry) => (entry.id as string) === "terminal"),
+    ALL_NAV_VIEWS.includes("terminal"),
     false,
     "standalone terminal stays unlisted outside primary/secondary nav",
   );
@@ -331,4 +346,21 @@ test("missionTargetFromHash reads mission/task query params without changing rou
   // The route grammar still drops the query (existing contract stays intact).
   assert.deepEqual(routeFromHash("#/missions?task=22"), { view: "missions", detail: null });
   assert.deepEqual(routeFromHash("#/missions?mission=4"), { view: "missions", detail: null });
+  // Deep-link context query params survive canonical hashFor on refresh,
+  // and external `from` URLs are rejected.
+  assert.equal(
+    hashFor(routeFromHash("#/missions?mission=4&task=22"), "#/missions?mission=4&task=22"),
+    "#/missions?mission=4&task=22",
+  );
+  assert.equal(
+    hashFor(routeFromHash("#/projects?mission=4&task=22"), "#/projects?mission=4&task=22"),
+    "#/missions?mission=4&task=22",
+  );
+  const withBack = withRouteContext("#/sessions/s1", { missionId: 4, taskId: 22, from: "#/missions?mission=4&task=22" });
+  assert.deepEqual(routeContextFromHash(withBack), {
+    missionId: 4,
+    taskId: 22,
+    from: "#/missions?mission=4&task=22",
+  });
+  assert.equal(routeContextFromHash("#/sessions/s1?from=https://evil.example").from, null);
 });

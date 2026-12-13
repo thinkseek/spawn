@@ -118,6 +118,9 @@ const { GateChecks } = await import("../src/components/missions/TaskGate.tsx");
 const { TerminalPanel } = await import("../src/components/Terminal.tsx");
 const { AgentDetail } = await import("../src/components/fleet/AgentDetail.tsx");
 const { MasterDrawer } = await import("../src/components/MasterDrawer.tsx");
+const { AutomationView } = await import("../src/components/automation/AutomationView.tsx");
+const { SettingsView } = await import("../src/components/settings/SettingsView.tsx");
+const { NewChatDialog, ProjectContextBar } = await import("../src/components/WorkspaceChrome.tsx");
 const { chainFromAlertAction, chainFromTaskDetail } = await import("../src/causalTrace.ts");
 const { CAUSAL_STATUS_WORDS } = await import("../src/causalTrace.ts");
 
@@ -1258,5 +1261,86 @@ test("the Master drawer shows its page anchor and a readable transcript state", 
   );
   assert.ok(zh.includes("上下文"), zh);
   assert.ok(zh.includes("功能 · cap-web-dashboard · Dashboard"), zh);
+  setEn();
+});
+
+test("#738 Automation, Settings, NewChatDialog and ProjectContextBar honour read-only gating and project policy", () => {
+  const mission = {
+    ...missionFixture(6, [missionTaskFixture(16, "delivered", [["assigned", 0], ["delivered", 1]])]),
+    budget: { minutes: 45, tool_calls: 120 },
+    hold: null,
+    halt: null,
+    paused: null,
+    objectives: { resident: "supply", backlog: "supply" },
+  };
+  const missionsPoll = {
+    data: { generated_at_ms: T0, missions: [mission], residents: [], holds: [] },
+    error: null,
+    checkedAt: T0,
+  };
+  const homePoll = { data: null, error: null, checkedAt: null };
+
+  setZh();
+  const autoOp = render(
+    h(AutomationView, { missions: missionsPoll, home: homePoll, readOnly: false, onNavigateHash: noop }),
+  );
+  assert.ok(autoOp.includes("任务线"), autoOp);
+  assert.ok(autoOp.includes("最近运行记录"), autoOp);
+  assert.ok(autoOp.includes("调用链") && autoOp.includes("评级"), "Automation links to trace and grading");
+  assert.ok(autoOp.includes("暂停"), "operator sees real Pause control on active task line");
+
+  const autoRo = render(
+    h(AutomationView, { missions: missionsPoll, home: homePoll, readOnly: true, onNavigateHash: noop }),
+  );
+  assert.ok(!autoRo.includes("暂停"), "read-only Automation hides mutating Pause button");
+  assert.ok(!autoRo.includes("问主控"), "read-only Automation hides Ask Master button");
+
+  const settingsPolicies = render(
+    h(SettingsView, {
+      tab: "policies",
+      missions: missionsPoll,
+      authSession: { authenticated: true, principal: "viewer", role: "viewer", can_mutate: false, persistent: false, expires_at_ms: null, cookie_bound: false, device: null },
+      readOnly: true,
+      onOpenDevices: noop,
+      onNavigateHash: noop,
+    }),
+  );
+  assert.ok(settingsPolicies.includes("只读访客"), settingsPolicies);
+  assert.ok(settingsPolicies.includes("Supply PA"), settingsPolicies);
+
+  const chatOp = render(
+    h(NewChatDialog, {
+      missions: [mission],
+      initialMissionId: 6,
+      catalog: null,
+      role: { kind: "operator" },
+      onClose: noop,
+    }),
+  );
+  assert.ok(chatOp.includes("已默认继承"), chatOp);
+  assert.ok(chatOp.includes('data-testid="toggle-policy-override"'), "operator sees override toggle");
+  assert.ok(chatOp.includes('data-testid="new-chat-submit"'), "operator sees submit button");
+
+  const chatRo = render(
+    h(NewChatDialog, {
+      missions: [mission],
+      initialMissionId: 6,
+      catalog: null,
+      role: { kind: "viewer", expiresAtMs: T0 + 60_000 },
+      onClose: noop,
+    }),
+  );
+  assert.ok(chatRo.includes("已默认继承"), "read-only can inspect inherited policy");
+  assert.ok(!chatRo.includes('data-testid="toggle-policy-override"'), "read-only hides override controls");
+  assert.ok(!chatRo.includes('data-testid="new-chat-submit"'), "read-only hides submit button");
+
+  const bar = render(
+    h(ProjectContextBar, {
+      context: { missionId: 6, taskId: 16, from: "#/missions?mission=6&task=16" },
+      missions: [mission],
+      onNavigateHash: noop,
+    }),
+  );
+  assert.ok(bar.includes("返回项目：Supply PA"), bar);
   setEn();
 });

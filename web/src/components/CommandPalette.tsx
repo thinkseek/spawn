@@ -8,7 +8,7 @@ import { browserStorage, writeStoredText } from "../browserStorage";
 import { filterPaletteItems, isPaletteShortcut, nextActiveIndex, type PaletteCategory, type PaletteItem } from "../commandPalette";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { navLabel } from "../i18n";
-import { NAV_ENTRIES, hashFor } from "../navigation";
+import { ALL_NAV_VIEWS, hashFor } from "../navigation";
 import { THEME_EVENT, THEME_KEY } from "../theme";
 import { FOCUS_RING, FOCUS_RING_INSET, cx, tr, useLocale, type Locale } from "./ui";
 import { Badge } from "./ui/badge";
@@ -42,7 +42,7 @@ export interface PaletteData {
   terminals: () => { agents: readonly { address: string; name: string | null; title: string }[] } | null;
   missions: readonly { id: number | null; mission_name: string | null; state: string | null }[];
   nodes: readonly { name: string; state: string }[];
-  onOpenMaster: () => void;
+  onOpenMaster?: () => void;
   onOpenDevices: () => void;
 }
 
@@ -67,10 +67,11 @@ function toggleTheme(): void {
 }
 
 function paletteEntries(data: PaletteData, locale: Locale, setLocale: (next: Locale) => void): Entry[] {
-  const views = [...NAV_ENTRIES.map((entry) => entry.id), "sessions" as const];
   return [
-    ...views.map((view): Entry => ["view", view, navLabel(view, locale), hashFor({ view, detail: null })]),
-    ["action", "master", tr(locale, "向主控发消息", "Open Master drawer"), data.onOpenMaster],
+    ...ALL_NAV_VIEWS.map((view): Entry => ["view", view, navLabel(view, locale), hashFor({ view, detail: null })]),
+    ...(data.onOpenMaster
+      ? [["action", "master", tr(locale, "向主控发消息", "Open Master drawer"), data.onOpenMaster] as Entry]
+      : []),
     ["action", "devices", tr(locale, "设备与访问", "Open Devices & access"), data.onOpenDevices],
     ["action", "locale", tr(locale, "切换为 English", "切换为中文 (toggle locale)"), () => setLocale(locale === "zh" ? "en" : "zh")],
     ["action", "theme", tr(locale, "切换深浅主题", "Toggle theme"), toggleTheme],

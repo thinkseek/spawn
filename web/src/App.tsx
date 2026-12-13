@@ -1,4 +1,4 @@
-import { ShieldAlert, WifiOff, X } from "lucide-react";
+import { MessageSquarePlus, ShieldAlert, WifiOff, X } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import {
@@ -59,7 +59,20 @@ import { fetchFleet, peekFleet } from "./fleet";
 import type { Missions } from "./missions";
 import { fetchMissions, fetchMissionsSummary, normalizeMissions } from "./missions";
 import { subscribeMasterContext, type MasterContext } from "./masterContext";
-import { hashFor, missionTargetFromHash, routeFromHash, type MissionTarget, type NavView, type Route } from "./navigation";
+import {
+  hashFor,
+  handleHashLinkClick,
+  primaryEntryOf,
+  routeContextFromHash,
+  routeFromHash,
+  withRouteContext,
+  type NavView,
+  type Route,
+  type RouteContext,
+  type SettingsTab,
+} from "./navigation";
+import { NewChatDialog, ProjectContextBar, WorkspaceSubnav } from "./components/WorkspaceChrome";
+import { FOCUS_RING, cx } from "./components/ui";
 import { fleetContext } from "./ordering";
 import { agentNames } from "./home";
 import { useHomePoll } from "./homeResource";
@@ -73,6 +86,7 @@ import { useStableCallback } from "./hooks/useStableCallback";
 // Only Overview (FleetView) stays in the main entry chunk; every secondary,
 // diagnostic, trace, and chart view splits into its own on-demand chunk.
 const loadAgentsConsoleView = () => import("./components/agents/AgentsConsoleView");
+const loadAutomationView = () => import("./components/automation/AutomationView");
 const loadCostView = () => import("./components/cost/CostView");
 const loadFeatureMapView = () => import("./components/features/FeatureMapView");
 const loadGradingView = () => import("./components/grading/GradingView");
@@ -80,6 +94,7 @@ const loadHardwareView = () => import("./components/hardware/HardwareView");
 const loadMissionsView = () => import("./components/missions/MissionsView");
 const loadScorecardView = () => import("./components/scorecard/ScorecardView");
 const loadSessionsView = () => import("./components/SessionsView");
+const loadSettingsView = () => import("./components/settings/SettingsView");
 const loadShowView = () => import("./components/show/ShowView");
 const loadStandaloneTerminalView = () => import("./components/agents/StandaloneTerminalView");
 const loadDeviceAuthModal = () => import("./components/DeviceAuthModal");
@@ -88,6 +103,7 @@ const loadMasterDrawer = () => import("./components/MasterDrawer");
 // Show is an unlisted wall-screen route: it loads when opened, never warmed.
 registerRouteLoaders({
   agents: loadAgentsConsoleView,
+  automation: loadAutomationView,
   cost: loadCostView,
   devices: loadDeviceAuthModal,
   features: loadFeatureMapView,
@@ -97,6 +113,7 @@ registerRouteLoaders({
   missions: loadMissionsView,
   scorecard: loadScorecardView,
   sessions: loadSessionsView,
+  settings: loadSettingsView,
 });
 // A pointer over a view's link also reads its first answer, so the view
 // opens on it (the devices list is warmed per session, below).
@@ -110,6 +127,9 @@ registerDataWarmers({
 
 const AgentsConsoleView = retryableLazy(() =>
   loadAgentsConsoleView().then((module) => ({ default: module.AgentsConsoleView })),
+);
+const AutomationView = retryableLazy(() =>
+  loadAutomationView().then((module) => ({ default: module.AutomationView })),
 );
 const CostView = retryableLazy(() =>
   loadCostView().then((module) => ({ default: module.CostView })),
@@ -131,6 +151,9 @@ const ScorecardView = retryableLazy(() =>
 );
 const SessionsView = retryableLazy(() =>
   loadSessionsView().then((module) => ({ default: module.SessionsView })),
+);
+const SettingsView = retryableLazy(() =>
+  loadSettingsView().then((module) => ({ default: module.SettingsView })),
 );
 const ShowView = retryableLazy(() =>
   loadShowView().then((module) => ({ default: module.ShowView })),
@@ -705,12 +728,18 @@ function DashboardShell({
     return () => window.clearTimeout(timer);
   }, []);
   const [route, setRoute] = useState<Route>(currentRoute);
-  // The Missions deep-link query (`?mission=` / `?task=`) is captured here at
-  // App boot/hashchange: routeFromHash drops query params and the route-sync
-  // effect canonicalizes the hash via replaceState before the lazy MissionsView
-  // chunk finishes loading, so MissionsView must receive the target as a prop.
-  const [missionTarget, setMissionTarget] = useState<MissionTarget>(() =>
-    missionTargetFromHash(typeof window === "undefined" ? "" : window.location.hash),
+  const [routeContext, setRouteContext] = useState<RouteContext>(() =>
+    routeContextFromHash(typeof window === "undefined" ? "" : window.location.hash),
+  );
+  // Remember the active project id across Projects <-> Chat <-> Settings tabs.
+  const [activeProjectId, setActiveProjectId] = useState<number | null>(() =>
+    routeContextFromHash(typeof window === "undefined" ? "" : window.location.hash).missionId,
+  );
+  const [newChatOpen, setNewChatOpen] = useState(false);
+  const [newChatMissionId, setNewChatMissionId] = useState<number | null>(null);
+  const missionTarget = useMemo(
+    () => ({ missionId: routeContext.missionId, taskId: routeContext.taskId }),
+    [routeContext.missionId, routeContext.taskId],
   );
   const view = route.view;
   const overview = useStorePoll(
@@ -784,9 +813,11 @@ function DashboardShell({
     setMasterContext(undefined);
     setMasterOpen(true);
   }, []);
-  // A view's "Ask Master" trigger: open the drawer on the anchor it names.
+  // A view's "Ask Master" trigger: open the drawer on the anchor it names
+  // (ignored in read-only sessions).
   useEffect(() => {
     return subscribeMasterContext((context) => {
+      if (readOnlyRef.current) return;
       setMasterContext(context);
       setMasterOpen(true);
     });
@@ -892,6 +923,18 @@ function DashboardShell({
     () => sessionRoleForVerifiedSession(authSession, getServeToken()),
     [authSession, hasStoredToken, sessionRefreshSeq, currentAuthEpoch],
   );
+  const isReadOnly =
+    tokenRole.kind === "viewer" || (authSession !== null && !authSession.can_mutate);
+  const readOnlyRef = useRef(isReadOnly);
+  readOnlyRef.current = isReadOnly;
+  const openNewChat = useCallback(
+    (missionId: number | null = null) => {
+      if (readOnlyRef.current) return;
+      setNewChatMissionId(missionId ?? routeContext.missionId ?? activeProjectId);
+      setNewChatOpen(true);
+    },
+    [routeContext.missionId, activeProjectId],
+  );
   const canSignOut = hasStoredToken || Boolean(authSession?.cookie_bound);
   // Only a session that may list devices reads the list ahead of a click.
   const canListDevices = Boolean(authSession?.can_mutate);
@@ -902,33 +945,64 @@ function DashboardShell({
         : undefined,
     });
   }, [canListDevices]);
-  const selectAgentAddress = useCallback(
-    (agent: string | null) =>
-      setRoute((curr) =>
-        curr.view === "agents" ? { view: "agents", detail: agent } : curr,
-      ),
-    [],
+  const navigateHash = useCallback((nextHash: string, replace = false) => {
+    const nextRoute = routeFromHash(nextHash);
+    const nextCtx = routeContextFromHash(nextHash);
+    const canonical = hashFor(nextRoute, nextHash);
+    setRoute(nextRoute);
+    setRouteContext(nextCtx);
+    if (nextCtx.missionId !== null) setActiveProjectId(nextCtx.missionId);
+    if (typeof window !== "undefined" && window.location.hash !== canonical) {
+      if (replace) window.history.replaceState(null, "", canonical);
+      else window.location.hash = canonical;
+    }
+  }, []);
+  const navigateRoute = useCallback(
+    (nextRoute: Route, ctx?: Partial<RouteContext>, replace = false) => {
+      const base = hashFor(nextRoute);
+      const nextHash = ctx ? withRouteContext(base, ctx) : base;
+      navigateHash(nextHash, replace);
+    },
+    [navigateHash],
   );
-  // Read where missions are shown or counted: the whole board on Missions,
-  // the summary on the Scorecard, Cost and the agent board's names.
-  const missionsKey = view === "missions" ? "missions" : "missions:summary";
-  const fetchMissionsForView = view === "missions" ? fetchMissions : fetchMissionsSummary;
+  const selectAgentAddress = useCallback(
+    (agent: string | null) => {
+      const current = routeFromHash(window.location.hash);
+      if (current.view !== "agents") return;
+      navigateRoute({ view: "agents", detail: agent }, routeContext);
+    },
+    [navigateRoute, routeContext],
+  );
+  // Read where missions are shown or counted: the whole board on Missions and
+  // Automation, the summary on Settings, Scorecard, Cost, New Chat, and the agent board.
+  const fullMissionsView = view === "missions" || view === "automation";
+  const missionsKey = fullMissionsView ? "missions" : "missions:summary";
+  const fetchMissionsForView = fullMissionsView ? fetchMissions : fetchMissionsSummary;
   const missionsInitial = useCallback(
     () =>
-      view === "missions"
+      fullMissionsView
         ? (peekMissions() ?? peekMissionsSummary())
         : (peekMissionsSummary() ?? peekMissions()),
-    [view],
+    [fullMissionsView],
   );
   const missions = useStorePoll<Missions>(
     missionsKey,
     fetchMissionsForView,
-    view === "missions" ? 5_000 : 15_000,
+    fullMissionsView ? 5_000 : 15_000,
     {
       live: ["missions"],
       checked: true,
       initial: missionsInitial,
-      enabled: view === "missions" || view === "scorecard" || view === "cost" || boardShown,
+      enabled:
+        fullMissionsView ||
+        view === "settings" ||
+        view === "scorecard" ||
+        view === "cost" ||
+        view === "grading" ||
+        view === "sessions" ||
+        newChatOpen ||
+        routeContext.missionId !== null ||
+        boardShown,
     },
   );
   const context = useMemo(() => fleetContext(missions.data), [missions.data]);
@@ -952,48 +1026,104 @@ function DashboardShell({
     const href = to?.kind === "hash" ? to.href : hashFor({ view: "fleet", detail: to?.sessionId ?? null });
     return { title: subjectWords(item, locale, Date.now()).title, href };
   });
-  const setView = useCallback((next: View) => setRoute({ view: next, detail: null }), []);
-  const showAgents = useCallback(() => setView("agents"), [setView]);
+  const setView = useCallback(
+    (next: View) => {
+      if (next === "missions" && activeProjectId !== null) {
+        navigateRoute({ view: "missions", detail: null }, { missionId: activeProjectId });
+        return;
+      }
+      navigateRoute({ view: next, detail: null });
+    },
+    [activeProjectId, navigateRoute],
+  );
+  const showAgents = useCallback(() => navigateRoute({ view: "agents", detail: null }), [navigateRoute]);
   const showMissions = useCallback(() => setView("missions"), [setView]);
+  const selectMissionInProjects = useCallback(
+    (missionId: number | null) => {
+      setActiveProjectId(missionId);
+      navigateRoute(
+        { view: "missions", detail: null },
+        missionId !== null ? { missionId } : undefined,
+      );
+    },
+    [navigateRoute],
+  );
   const showHardware = useCallback(
-    (node?: string | null) => setRoute({ view: "hardware", detail: node ?? null }),
-    [],
+    (node?: string | null) => navigateRoute({ view: "hardware", detail: node ?? null }),
+    [navigateRoute],
   );
   const selectTerminalAddress = useCallback(
-    (address: string | null) => setRoute({ view: "terminal", detail: address }),
-    [],
+    (address: string | null) => navigateRoute({ view: "terminal", detail: address }),
+    [navigateRoute],
   );
   const openAgentsConsole = useCallback(
-    (address: string | null) => setRoute({ view: "agents", detail: address }),
-    [],
+    (address: string | null) => navigateRoute({ view: "agents", detail: address }),
+    [navigateRoute],
   );
   const setCoverage = useCallback(
-    (open: boolean) => setRoute({ view: "features", detail: open ? "coverage" : null }),
-    [],
+    (open: boolean) =>
+      navigateRoute(
+        { view: "features", detail: open ? "coverage" : null },
+        activeProjectId !== null ? { missionId: activeProjectId } : undefined,
+      ),
+    [activeProjectId, navigateRoute],
   );
-  const selectFleetAgent = useCallback((agent: string | null) => setRoute({ view: "fleet", detail: agent }), []);
+  const selectFleetAgent = useCallback(
+    (agent: string | null) => navigateRoute({ view: "fleet", detail: agent }),
+    [navigateRoute],
+  );
 
+  // Canonicalize initial hash without pushing a duplicate history entry.
   useEffect(() => {
-    const next = hashFor(route, window.location.hash);
-    if (window.location.hash !== next) {
-      window.history.replaceState(null, "", next);
+    const raw = window.location.hash;
+    const parsed = routeFromHash(raw);
+    const canonical = hashFor(parsed, raw);
+    if (window.location.hash !== canonical) {
+      window.history.replaceState(null, "", canonical);
     }
-  }, [route]);
+  }, []);
 
   useEffect(() => {
-    const onHash = () => {
-      setRoute(currentRoute());
-      setMissionTarget(missionTargetFromHash(window.location.hash));
+    const syncFromLocation = () => {
+      const raw = window.location.hash;
+      const parsed = routeFromHash(raw);
+      const ctx = routeContextFromHash(raw);
+      setRoute(parsed);
+      setRouteContext(ctx);
+      if (ctx.missionId !== null) setActiveProjectId(ctx.missionId);
+      const canonical = hashFor(parsed, raw);
+      if (raw !== canonical) {
+        window.history.replaceState(null, "", canonical);
+      }
     };
-    window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
+    window.addEventListener("hashchange", syncFromLocation);
+    return () => window.removeEventListener("hashchange", syncFromLocation);
   }, []);
 
   /** Open one session: the Sessions view with it selected, named in the hash. */
-  const selectSession = useCallback((sessionId: string) => {
-    setPickedId(sessionId);
-    setRoute({ view: "sessions", detail: sessionId });
-  }, []);
+  const selectSession = useCallback(
+    (sessionId: string) => {
+      setPickedId(sessionId);
+      navigateRoute({ view: "sessions", detail: sessionId });
+    },
+    [navigateRoute],
+  );
+  const resolveTakeoverHash = useCallback(
+    (sid: string, missionId: number | null, taskId: number | null, from: string): string => {
+      const liveAddr =
+        peekGlobalAgents()?.agents.find(
+          (entry) =>
+            entry.state.state === "live" &&
+            entry.origin.kind === "spawn_managed" &&
+            entry.origin.owner_session === sid,
+        )?.address ?? null;
+      const base = liveAddr
+        ? `#/agents/${encodeURIComponent(liveAddr)}`
+        : `#/fleet/${encodeURIComponent(sid)}`;
+      return withRouteContext(base, { missionId, taskId, from });
+    },
+    [],
+  );
   const openTimeline = selectSession;
 
   // Which session shows: the one the hash names (a picker choice, a link
@@ -1067,9 +1197,10 @@ function DashboardShell({
         transport={transport}
         attention={humanCount}
         onNavigate={setView}
-        onOpenMaster={openMaster}
+        onOpenMaster={isReadOnly ? undefined : openMaster}
         onOpenDevices={openDevices}
         deviceLabel={authSession?.device?.label ?? null}
+        readOnly={isReadOnly}
         onSignOut={canSignOut ? handleSidebarSignOut : undefined}
       />
       <Sidebar
@@ -1077,9 +1208,10 @@ function DashboardShell({
         transport={transport}
         attention={humanCount}
         onNavigate={setView}
-        onOpenMaster={openMaster}
+        onOpenMaster={isReadOnly ? undefined : openMaster}
         onOpenDevices={openDevices}
         deviceLabel={authSession?.device?.label ?? null}
+        readOnly={isReadOnly}
         onSignOut={canSignOut ? handleSidebarSignOut : undefined}
       />
       <CommandPalette
@@ -1089,21 +1221,188 @@ function DashboardShell({
           terminals: peekGlobalAgents,
           missions: missions.data?.missions ?? [],
           nodes: home.data?.cluster.nodes ?? [],
-          onOpenMaster: openMaster,
+          onOpenMaster: isReadOnly ? undefined : openMaster,
           onOpenDevices: openDevices,
         }}
       />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <ServerStallBanner />
+      {primaryEntryOf(view) === "projects" && (
+        <WorkspaceSubnav
+          label={tr(locale, "项目分区", "Project sections")}
+          tabs={[
+            {
+              id: "missions",
+              label: tr(locale, "任务与进展", "Tasks & Progress"),
+              href: withRouteContext("#/missions", { missionId: activeProjectId }),
+              active: view === "missions",
+              onSelect: () =>
+                navigateRoute(
+                  { view: "missions", detail: null },
+                  activeProjectId !== null ? { missionId: activeProjectId } : undefined,
+                ),
+            },
+            {
+              id: "features",
+              label: tr(locale, "能力与证据", "Capabilities & Evidence"),
+              href: withRouteContext("#/features", { missionId: activeProjectId }),
+              active: view === "features",
+              onSelect: () =>
+                navigateRoute(
+                  { view: "features", detail: null },
+                  activeProjectId !== null ? { missionId: activeProjectId } : undefined,
+                ),
+            },
+            {
+              id: "spend",
+              label: tr(locale, "费用", "Spend"),
+              href: withRouteContext("#/cost", { missionId: activeProjectId, from: hashFor(route, window.location.hash) }),
+              active: false,
+              onSelect: () =>
+                navigateHash(
+                  withRouteContext("#/cost", {
+                    missionId: activeProjectId,
+                    from: hashFor(route, window.location.hash),
+                  }),
+                ),
+            },
+          ]}
+          trailing={
+            !isReadOnly ? (
+              <button
+                type="button"
+                data-testid="projects-new-chat"
+                onClick={() => openNewChat(activeProjectId)}
+                className={cx(
+                  "inline-flex h-8 items-center gap-1.5 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-10",
+                  FOCUS_RING,
+                )}
+              >
+                <MessageSquarePlus size={13} aria-hidden="true" />
+                {tr(locale, "项目对话", "Project chat")}
+              </button>
+            ) : undefined
+          }
+        />
+      )}
+      {primaryEntryOf(view) === "chat" && (
+        <WorkspaceSubnav
+          label={tr(locale, "对话分区", "Chat sections")}
+          tabs={[
+            {
+              id: "agents",
+              label: tr(locale, "实时对话与终端", "Live & Terminal"),
+              href: "#/agents",
+              active: view === "agents",
+              onSelect: () => navigateRoute({ view: "agents", detail: null }),
+            },
+            {
+              id: "sessions",
+              label: tr(locale, "会话与调用链", "Sessions & Traces"),
+              href: "#/sessions",
+              active: view === "sessions",
+              onSelect: () => navigateRoute({ view: "sessions", detail: null }),
+            },
+          ]}
+          trailing={
+            !isReadOnly ? (
+              <button
+                type="button"
+                data-testid="chat-new-button"
+                onClick={() => openNewChat(routeContext.missionId ?? activeProjectId)}
+                className={cx(
+                  "inline-flex h-8 items-center gap-1.5 rounded-control bg-primary px-3 text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90 pointer-coarse:h-10",
+                  FOCUS_RING,
+                )}
+              >
+                <MessageSquarePlus size={13} aria-hidden="true" />
+                {tr(locale, "新建对话", "New chat")}
+              </button>
+            ) : undefined
+          }
+        />
+      )}
+      {primaryEntryOf(view) === "settings" && (
+        <WorkspaceSubnav
+          label={tr(locale, "设置分区", "Settings sections")}
+          tabs={[
+            {
+              id: "subscriptions",
+              label: tr(locale, "订阅", "Subscriptions"),
+              href: "#/settings/subscriptions",
+              active: view === "settings" && route.detail !== "policies",
+              onSelect: () => navigateRoute({ view: "settings", detail: "subscriptions" }),
+            },
+            {
+              id: "policies",
+              label: tr(locale, "策略与访问", "Policies & Access"),
+              href: "#/settings/policies",
+              active: view === "settings" && route.detail === "policies",
+              onSelect: () => navigateRoute({ view: "settings", detail: "policies" }),
+            },
+            {
+              id: "cost",
+              label: tr(locale, "费用", "Cost"),
+              href: "#/cost",
+              active: view === "cost",
+              onSelect: () => navigateRoute({ view: "cost", detail: null }),
+            },
+            {
+              id: "hardware",
+              label: tr(locale, "硬件", "Hardware"),
+              href: "#/hardware",
+              active: view === "hardware",
+              onSelect: () => navigateRoute({ view: "hardware", detail: null }),
+            },
+          ]}
+          trailing={
+            <div className="flex items-center gap-1">
+              <a
+                href="#/grading"
+                aria-current={view === "grading" ? "page" : undefined}
+                onClick={(event) => handleHashLinkClick(event, "#/grading", navigateHash)}
+                className={cx(
+                  "inline-flex h-7 items-center rounded-chip px-2 text-micro font-medium",
+                  view === "grading" ? "bg-surface-selected text-foreground" : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                {tr(locale, "评级", "Grading")}
+              </a>
+              <a
+                href="#/scorecard"
+                aria-current={view === "scorecard" ? "page" : undefined}
+                onClick={(event) => handleHashLinkClick(event, "#/scorecard", navigateHash)}
+                className={cx(
+                  "inline-flex h-7 items-center rounded-chip px-2 text-micro font-medium",
+                  view === "scorecard" ? "bg-surface-selected text-foreground" : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                {tr(locale, "评分卡", "Scorecard")}
+              </a>
+            </div>
+          }
+        />
+      )}
+      {view !== "missions" && view !== "fleet" && (
+        <ProjectContextBar
+          context={routeContext}
+          missions={missions.data?.missions ?? []}
+          onNavigateHash={navigateHash}
+        />
+      )}
       {view === "fleet" ? (
         <FleetView
           home={home}
           fleet={fleet}
           context={context}
+          readOnly={isReadOnly}
           onShowMissions={showMissions}
+          onOpenMission={selectMissionInProjects}
           onShowAgents={showAgents}
-          onOpenMaster={openMaster}
+          onOpenMaster={isReadOnly ? undefined : openMaster}
           onShowHardware={showHardware}
           selectedId={route.detail}
           onSelect={selectFleetAgent}
@@ -1122,14 +1421,40 @@ function DashboardShell({
               initialAgents={peekGlobalAgents()}
             />
           ) : view === "missions" ? (
-            <MissionsView missions={missions} target={missionTarget} />
+            <MissionsView
+              missions={missions}
+              target={missionTarget}
+              readOnly={isReadOnly}
+              onSelectMission={selectMissionInProjects}
+              onOpenNewTask={isReadOnly ? undefined : openNewChat}
+              resolveTakeoverHash={resolveTakeoverHash}
+              onNavigateHash={navigateHash}
+            />
+          ) : view === "automation" ? (
+            <AutomationView
+              missions={missions}
+              home={home}
+              readOnly={isReadOnly}
+              onNavigateHash={navigateHash}
+              onOpenNewTask={isReadOnly ? undefined : () => openNewChat(activeProjectId)}
+            />
+          ) : view === "settings" ? (
+            <SettingsView
+              tab={(route.detail === "policies" ? "policies" : "subscriptions") as SettingsTab}
+              missions={missions}
+              authSession={authSession}
+              readOnly={isReadOnly}
+              onOpenDevices={openDevices}
+              onNavigateHash={navigateHash}
+            />
           ) : view === "grading" ? (
-            <GradingView />
+            <GradingView initialMissionId={routeContext.missionId} />
           ) : view === "features" ? (
             <FeatureMapView
               onOpenSession={openTimeline}
               coverage={route.detail === "coverage"}
               onCoverageChange={setCoverage}
+              initialMissionId={routeContext.missionId ?? activeProjectId}
             />
           ) : view === "scorecard" ? (
             <ScorecardView missions={missions.data} health={fleetPoll.data?.health ?? null} />
@@ -1163,7 +1488,17 @@ function DashboardShell({
       )}
       </div>
 
-      {masterOpen && (
+      {newChatOpen && !isReadOnly && (
+        <RouteErrorBoundary resetKey="new-chat-dialog">
+          <NewChatDialog
+            missions={missions.data?.missions ?? []}
+            initialMissionId={newChatMissionId}
+            role={tokenRole}
+            onClose={() => setNewChatOpen(false)}
+          />
+        </RouteErrorBoundary>
+      )}
+      {masterOpen && !isReadOnly && (
         <RouteErrorBoundary resetKey="master-drawer">
           <Suspense
             fallback={

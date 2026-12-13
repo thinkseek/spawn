@@ -21,9 +21,11 @@ export interface HomeData {
   home: Home;
   /** Home's last read failed (what shows is the last one read). */
   error: string | null;
+  readOnly?: boolean;
   onOpenAgent: (session: string) => void;
-  onOpenMaster: () => void;
+  onOpenMaster?: () => void;
   onShowMissions: () => void;
+  onOpenMission?: (missionId: number) => void;
   onShowAgents: () => void;
   onShowHardware?: (nodeName?: string) => void;
 }
@@ -31,9 +33,11 @@ export interface HomeData {
 export function HomeView({
   home,
   error,
+  readOnly = false,
   onOpenAgent,
   onOpenMaster,
   onShowMissions,
+  onOpenMission,
   onShowAgents,
   onShowHardware,
 }: HomeData) {
@@ -68,9 +72,14 @@ export function HomeView({
             agents={home.agents.items}
             actCount={home.action_required.act_count}
             error={safeError}
+            readOnly={readOnly}
             onOpenAgent={onOpenAgent}
           />
-          <MissionCompletionCard model={home.missions} onShowMissions={onShowMissions} />
+          <MissionCompletionCard
+            model={home.missions}
+            onShowMissions={onShowMissions}
+            onOpenMission={onOpenMission}
+          />
         </div>
         <div className="flex min-w-0 flex-col gap-5 lg:col-span-5">
           <SupervisorCard supervisor={home.supervisor} onOpenAgent={onOpenAgent} onOpenMaster={onOpenMaster} />

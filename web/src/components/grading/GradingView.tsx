@@ -86,7 +86,7 @@ export async function warmGrading(): Promise<void> {
  * one hierarchical view of the top-down tiers and the presets in each (with
  * their replayed track record), then the episode replay below.
  */
-export function GradingView() {
+export function GradingView({ initialMissionId = null }: { initialMissionId?: number | null } = {}) {
   const { locale } = useLocale();
   const grading = useStorePoll<GradingCatalog>("grading", fetchGrading, POLL_MS, { initial: peekGrading });
   const episodes = useOptionalEpisodesState();
@@ -96,7 +96,6 @@ export function GradingView() {
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
       <PageHeader
-        repeatsNav
         title={<h1 className="truncate text-body font-semibold text-foreground">{tr(locale, "评级", "Agent grading")}</h1>}
       >
         <LiveStatus
@@ -134,7 +133,7 @@ export function GradingView() {
               </Card>
             )}
             <TierHierarchy catalog={data} episodes={episodes.data} />
-            <EpisodesTimelineSection data={episodes.data} error={episodes.error} />
+            <EpisodesTimelineSection data={episodes.data} error={episodes.error} initialMissionId={initialMissionId} />
           </div>
         </div>
       )}
@@ -388,9 +387,22 @@ function useOptionalEpisodesState() {
   return { data, error };
 }
 
-function EpisodesTimelineSection({ data, error }: { data: EpisodesResponse | null; error: string | null }) {
+function EpisodesTimelineSection({
+  data,
+  error,
+  initialMissionId = null,
+}: {
+  data: EpisodesResponse | null;
+  error: string | null;
+  initialMissionId?: number | null;
+}) {
   const { locale } = useLocale();
-  const [missionFilter, setMissionFilter] = useState<string>("all");
+  const [missionFilter, setMissionFilter] = useState<string>(() =>
+    initialMissionId !== null ? String(initialMissionId) : "all",
+  );
+  useEffect(() => {
+    if (initialMissionId !== null) setMissionFilter(String(initialMissionId));
+  }, [initialMissionId]);
   const [outcomeFilter, setOutcomeFilter] = useState<EpisodeOutcome | "all">("all");
   const [reworkOnly, setReworkOnly] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);

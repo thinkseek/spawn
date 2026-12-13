@@ -30,9 +30,11 @@ interface FleetViewProps {
   fleet: PollResult<Fleet>;
   /** Residents and held tasks, from /api/missions: the drawer's names. */
   context: FleetContext;
+  readOnly?: boolean;
   onShowMissions: () => void;
+  onOpenMission?: (missionId: number) => void;
   onShowAgents: () => void;
-  onOpenMaster: () => void;
+  onOpenMaster?: () => void;
   onShowHardware?: (nodeName?: string) => void;
   selectedId: string | null;
   onSelect: (sessionId: string | null) => void;
@@ -112,10 +114,12 @@ export function FleetView({
   home,
   fleet,
   context,
+  readOnly = false,
   selectedId,
   onSelect,
   onOpenTimeline,
   onShowMissions,
+  onOpenMission,
   onShowAgents,
   onOpenMaster,
   onShowHardware,
@@ -186,9 +190,11 @@ export function FleetView({
             <HomeView
               home={data}
               error={safeHomeError}
+              readOnly={readOnly}
               onOpenAgent={openAgent}
               onOpenMaster={onOpenMaster}
               onShowMissions={onShowMissions}
+              onOpenMission={onOpenMission}
               onShowAgents={onShowAgents}
               onShowHardware={onShowHardware}
             />

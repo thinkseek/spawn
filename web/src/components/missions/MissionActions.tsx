@@ -6,12 +6,23 @@
 import { Copy, MessageSquareText, PauseCircle, Play } from "lucide-react";
 import { useState } from "react";
 
+import { appStore } from "../../appStore";
 import { postPause, postResume } from "../../api";
 import { copyText } from "../../clipboard";
 import { newKey } from "../../input";
 import { openMasterWithContext } from "../../masterContext";
+import { pollStoreKey } from "../../storePoll";
 import { Button } from "../aui/kit";
 import { tr, useLocale } from "../ui";
+
+/** Re-read the missions board immediately after a write or retry. */
+export function refreshMissions(): void {
+  try {
+    void appStore.refresh(pollStoreKey("missions"), { fresh: true }).catch(() => undefined);
+  } catch {
+    // Standalone render/tests without a mounted poll entry.
+  }
+}
 
 /** What a resume from the page came to. */
 type Resumed = { state: "idle" } | { state: "sending" } | { state: "done" } | { state: "refused"; why: string };

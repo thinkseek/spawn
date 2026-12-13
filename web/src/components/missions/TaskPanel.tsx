@@ -1,9 +1,10 @@
-import { Check, Copy, Crosshair, RotateCcw, X } from "lucide-react";
+import { Check, CheckCircle2, Copy, Crosshair, FileText, GitBranch, Layers, RotateCcw, ShieldCheck, SquareTerminal, X } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { copyText } from "../../clipboard";
 import { clockTime, formatDuration, relativeTime, stageDuration } from "../../format";
+import { openMasterWithContext } from "../../masterContext";
 import { PHASE_LABEL } from "../../missionTimeline";
 import type { Lane, TaskBar } from "../../missionTimeline";
 import {
@@ -13,6 +14,7 @@ import {
   taskReviewCommands,
   type TaskReviewCommand,
 } from "../../missions";
+import { handleHashLinkClick, withRouteContext } from "../../navigation";
 import { taskTitle } from "../../ordering";
 import { VerdictBadge } from "../rsi/Phase";
 import { FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
@@ -41,6 +43,9 @@ export function TaskPanel({
   now,
   guards,
   reduceMotion,
+  readOnly = false,
+  resolveTakeoverHash,
+  onNavigateHash,
   onClose,
   onZoom,
 }: {
@@ -50,10 +55,14 @@ export function TaskPanel({
   /** Its mission's halt guards, for an objective mission. */
   guards: HaltGuards | null;
   reduceMotion: boolean;
+  readOnly?: boolean;
+  resolveTakeoverHash?: (sessionId: string, missionId: number | null, taskId: number | null, from: string) => string;
+  onNavigateHash?: (hash: string) => void;
   onClose: () => void;
   onZoom: () => void;
 }) {
   const { locale } = useLocale();
+  const reportRef = useRef<HTMLDivElement | null>(null);
   const task = bar.task;
   const grading = formatTaskGrading(task);
   const terminal = task.state === "landed" || task.state === "cancelled";
@@ -65,9 +74,39 @@ export function TaskPanel({
   const reason = lastVerdict?.reason ?? task.last_gate?.reason ?? null;
   const total = (bar.end ?? now) - bar.start;
   const outcome = OUTCOME_LABEL[bar.outcome];
-  const title = task.label ?? taskTitle(task, { missionName: lane.name });
+  const title = task.label ?? taskTitle(task, { missionName: lane.name }) ?? tr(locale, "未命名任务", "Untitled task");
   const hasDetails = Boolean(task.candidate || task.metric || task.model === "cheap" || grading);
   const remoteLine = taskRemoteLine(task.remote, now, locale, task.raw_state ?? task.state);
+  const hasReport = task.report !== null || (task.report_bytes ?? 0) > 0;
+  const returnHash = withRouteContext("#/missions", {
+    missionId: lane.mission.id,
+    taskId: task.id,
+  });
+  const takeoverHash = task.session_id
+    ? resolveTakeoverHash
+      ? resolveTakeoverHash(task.session_id, lane.mission.id, task.id, returnHash)
+      : withRouteContext(`#/fleet/${encodeURIComponent(task.session_id)}`, {
+          missionId: lane.mission.id,
+          taskId: task.id,
+          from: returnHash,
+        })
+    : null;
+  const traceHash = task.session_id
+    ? withRouteContext(`#/sessions/${encodeURIComponent(task.session_id)}`, {
+        missionId: lane.mission.id,
+        taskId: task.id,
+        from: returnHash,
+      })
+    : null;
+  const gradingHash = withRouteContext("#/grading", {
+    missionId: lane.mission.id,
+    taskId: task.id,
+    from: returnHash,
+  });
+  const evidenceHash = withRouteContext("#/features", {
+    missionId: lane.mission.id,
+    from: returnHash,
+  });
 
   return (
     <motion.aside
@@ -89,10 +128,11 @@ export function TaskPanel({
             </h3>
           )}
           <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-micro">
-            <span className="select-all font-mono text-faint-foreground">
-              T{task.id ?? "?"}
-              {task.objective !== null && ` · ${tr(locale, "目标", "objective")} ${task.objective}`}
-            </span>
+            {task.objective !== null && (
+              <span className="text-faint-foreground">
+                {tr(locale, `目标 ${task.objective}`, `Objective ${task.objective}`)}
+              </span>
+            )}
             <AgentLink sessionId={task.session_id} agentId={task.agent_id} />
           </div>
           {!terminal && (
@@ -167,6 +207,95 @@ export function TaskPanel({
             <span className="tnum">{tr(locale, `第 ${bar.attempts} 轮`, `round ${bar.attempts}`)}</span>
           )}
         </div>
+
+        <section aria-label={tr(locale, "操作与交付物", "Actions and deliverables")} className="flex flex-wrap items-center gap-1.5">
+          {!readOnly && takeoverHash && !terminal && (
+            <a
+              href={takeoverHash}
+              data-testid="task-takeover"
+              onClick={(event) => handleHashLinkClick(event, takeoverHash, onNavigateHash)}
+              className={cx(
+                "inline-flex h-8 items-center gap-1.5 rounded-control bg-primary px-3 text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90 pointer-coarse:h-10",
+                FOCUS_RING,
+              )}
+            >
+              <SquareTerminal size={13} aria-hidden="true" />
+              {tr(locale, "接管对话", "Take over")}
+            </a>
+          )}
+          {!readOnly && isReviewable(task) && lane.mission.id !== null && (
+            <button
+              type="button"
+              data-testid="task-accept-master"
+              onClick={() =>
+                openMasterWithContext({
+                  kind: "mission",
+                  id: lane.mission.id!,
+                  title: `${lane.name} · ${title}`,
+                })
+              }
+              className={cx(
+                "inline-flex h-8 items-center gap-1.5 rounded-control bg-ok-tint px-3 text-caption font-semibold text-success ring-1 ring-inset ring-success/25 hover:bg-surface-hover pointer-coarse:h-10",
+                FOCUS_RING,
+              )}
+            >
+              <CheckCircle2 size={13} aria-hidden="true" />
+              {tr(locale, "确认验收", "Accept")}
+            </button>
+          )}
+          {hasReport && (
+            <button
+              type="button"
+              data-testid="task-open-deliverable"
+              onClick={() => reportRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+              className={cx(
+                "inline-flex h-8 items-center gap-1.5 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-10",
+                FOCUS_RING,
+              )}
+            >
+              <FileText size={13} aria-hidden="true" />
+              {tr(locale, "打开成果", "Deliverable")}
+            </button>
+          )}
+          <a
+            href={evidenceHash}
+            data-testid="task-open-evidence"
+            onClick={(event) => handleHashLinkClick(event, evidenceHash, onNavigateHash)}
+            className={cx(
+              "inline-flex h-8 items-center gap-1 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-10",
+              FOCUS_RING,
+            )}
+          >
+            <ShieldCheck size={13} aria-hidden="true" />
+            {tr(locale, "验证证据", "Evidence")}
+          </a>
+          {traceHash && (
+            <a
+              href={traceHash}
+              data-testid="task-open-trace"
+              onClick={(event) => handleHashLinkClick(event, traceHash, onNavigateHash)}
+              className={cx(
+                "inline-flex h-8 items-center gap-1 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-10",
+                FOCUS_RING,
+              )}
+            >
+              <GitBranch size={13} aria-hidden="true" />
+              {tr(locale, "调用链", "Call chain")}
+            </a>
+          )}
+          <a
+            href={gradingHash}
+            data-testid="task-open-grading"
+            onClick={(event) => handleHashLinkClick(event, gradingHash, onNavigateHash)}
+            className={cx(
+              "inline-flex h-8 items-center gap-1 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-10",
+              FOCUS_RING,
+            )}
+          >
+            <Layers size={13} aria-hidden="true" />
+            {tr(locale, "评级", "Grading")}
+          </a>
+        </section>
 
         {!terminal && <HaltGuardChips guards={guards} />}
 
@@ -310,16 +439,18 @@ export function TaskPanel({
             />
           </Collapsible>
         )}
-        {(task.report !== null || (task.report_bytes ?? 0) > 0) && (
-          <Collapsible label={tr(locale, "交付报告", "Report")} defaultOpen>
-            <TaskText
-              what="report"
-              excerpt={task.report}
-              bytes={task.report_bytes}
-              full={texts.texts?.report}
-              read={texts}
-            />
-          </Collapsible>
+        {hasReport && (
+          <div ref={reportRef}>
+            <Collapsible label={tr(locale, "交付报告", "Report")} defaultOpen>
+              <TaskText
+                what="report"
+                excerpt={task.report}
+                bytes={task.report_bytes}
+                full={texts.texts?.report}
+                read={texts}
+              />
+            </Collapsible>
+          </div>
         )}
       </div>
     </motion.aside>

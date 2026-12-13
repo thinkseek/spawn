@@ -4307,7 +4307,12 @@
         "web/src/terminalInput.ts",
         "web/src/terminalLinks.ts",
         "web/test/terminalInput.test.ts",
-        "web/test/terminalLinks.test.ts"
+        "web/test/terminalLinks.test.ts",
+        "web/src/projectPolicy.ts",
+        "web/src/components/WorkspaceChrome.tsx",
+        "web/src/components/automation/AutomationView.tsx",
+        "web/src/components/settings/SettingsView.tsx",
+        "web/test/projectPolicy.test.ts"
       ],
       "relations": [
         {

@@ -1423,9 +1423,15 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
 
         const routes = [
           ["#/fleet", "#/fleet"],
+          ["#/home", "#/fleet"],
           ["#/missions", "#/missions"],
+          ["#/projects", "#/missions"],
           ["#/agents", "#/agents"],
+          ["#/chat", "#/agents"],
           ["#/features", "#/features"],
+          ["#/automation", "#/automation"],
+          ["#/settings", "#/settings"],
+          ["#/settings/policies", "#/settings/policies"],
           ["#/cost", "#/cost"],
           ["#/hardware", "#/hardware"],
           ["#/scorecard", "#/scorecard"],
@@ -1541,7 +1547,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await page.click({ label: "发消息给主控", selector: "button" });
         await page.waitForElement('aside[role=dialog] section[aria-label="发消息给主控"] textarea');
         const header = await drawerHeader(page);
-        assert.equal(header.title, "向主控发消息");
+        assert.equal(header.title, "主控");
         assertHeaderRow(header, "master drawer");
         assert.ok(inside(await page.rect("aside[role=dialog] textarea"), header.dialog), "the composer leaves the drawer");
         await assertNoOverflow(page, "master drawer");
@@ -1549,13 +1555,11 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await page.waitFor(() => document.querySelector("aside[role=dialog]") === null, { what: "the drawer closes" });
 
         for (const [view, label] of [
-          ["missions", "任务进度"],
-          ["agents", "Agents"],
-          ["features", "能力地图"],
-          ["cost", "费用"],
-          ["hardware", "硬件监控"],
-          ["sessions", "会话"],
-          ["fleet", "总览"],
+          ["missions", "项目"],
+          ["agents", "对话"],
+          ["automation", "自动化"],
+          ["settings", "设置"],
+          ["fleet", "首页"],
         ]) {
           if (mobile) {
             await page.click({ label: "打开侧边导航" });
@@ -1612,6 +1616,81 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         "#/agents",
         (page) => runJUi09MobileVisibility(page, mobile),
       );
+    });
+
+    test("J-UI-10 Five-entry IA (#738): deep-link refresh, browser back/forward, policy-inherited new chat, detail-to-trace/grading, and read-only hiding", async () => {
+      // Operator flow: deep link survives reload, task detail reaches trace & grading with project back bar,
+      // browser Back/Forward steps between objects, and New Chat inherits project policy and dispatches once.
+      await journey("J-UI-10-operator", viewport, "remote-operator", "#/missions?mission=4&task=812", async (page) => {
+        await page.waitForText("Spawn self-iteration");
+        await page.waitForElement('[data-testid="task-open-trace"]');
+        assert.equal(
+          await page.evaluate(() => location.hash),
+          "#/missions?mission=4&task=812",
+          "deep link query survives initial canonicalization",
+        );
+
+        // Reload preserves the exact deep-linked task & project.
+        await page.evaluate(() => location.reload());
+        await page.waitForElement('[data-testid="task-open-trace"]');
+        assert.equal(
+          await page.evaluate(() => location.hash),
+          "#/missions?mission=4&task=812",
+          "deep link survives full reload",
+        );
+
+        // Reach Grading from task detail with ProjectContextBar, then return via browser Back.
+        await page.click('[data-testid="task-open-grading"]');
+        await page.waitFor(() => location.hash.startsWith("#/grading"), { what: "grading route" });
+        await page.waitForElement('[data-testid="project-context-bar"]');
+        await page.waitForText("返回项目：Spawn self-iteration");
+        await assertNoOverflow(page, "J-UI-10 grading");
+
+        await page.evaluate(() => history.back());
+        await page.waitFor(() => location.hash === "#/missions?mission=4&task=812", { what: "browser Back restores task" });
+        await page.evaluate(() => history.forward());
+        await page.waitFor(() => location.hash.startsWith("#/grading"), { what: "browser Forward restores grading" });
+
+        // Return via ProjectContextBar link and open New Chat with inherited project policy.
+        await page.click('[data-testid="project-context-bar"] a');
+        await page.waitFor(() => location.hash === "#/missions?mission=4&task=812", { what: "back bar returns to task" });
+        await page.click('[data-testid="projects-new-chat"]');
+        await page.waitForElement('[data-testid="inherited-policy-card"]');
+        await page.waitForText("已默认继承");
+        server.clear();
+        await page.click("#new-chat-prompt");
+        await page.type("Verify the first task deliverables.");
+        await page.click('[data-testid="new-chat-submit"]');
+        await page.waitForElement('[data-testid="new-chat-delivered"]');
+        const masterWrites = server
+          .find(/^\/api\/master\/message$/, "POST")
+          .filter((entry) => entry.body?.probe !== true);
+        assert.equal(masterWrites.length, 1, "new chat dispatches exactly once");
+        assert.equal(masterWrites[0].body.context?.kind, "mission");
+        assert.equal(masterWrites[0].body.context?.id, 4);
+        await assertNoOverflow(page, "J-UI-10 new chat");
+      });
+
+      // Read-only viewer flow: submit & mutating controls stay hidden across entries.
+      await journey("J-UI-10-readonly", viewport, "remote-readonly", "#/missions?mission=4&task=812", async (page) => {
+        await page.waitForText("Spawn self-iteration");
+        await page.waitForElement('[data-testid="task-open-trace"]');
+        assert.equal(await page.exists('[data-testid="projects-new-chat"]'), false, "read-only hides project chat CTA");
+        assert.equal(await page.exists('[data-testid="project-new-task"]'), false, "read-only hides new task CTA");
+        assert.equal(await page.exists('[data-testid="task-takeover"]'), false, "read-only hides takeover CTA");
+        assert.equal(await page.exists('[data-testid="task-accept-master"]'), false, "read-only hides accept CTA");
+        assert.equal(
+          await page.exists('button[aria-label="发消息给主控"]'),
+          false,
+          "read-only hides Master sidebar/mobile CTA",
+        );
+        await page.evaluate(() => {
+          location.hash = "#/automation";
+        });
+        await page.waitForElement('[data-testid="automation-runtime-scope"]');
+        assert.equal(await page.exists('button[title^="暂停"]'), false, "read-only hides Automation pause");
+        await assertNoOverflow(page, "J-UI-10 readonly");
+      });
     });
   });
 }
