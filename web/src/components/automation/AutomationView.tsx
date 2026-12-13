@@ -7,8 +7,11 @@ import type { Mission, MissionTask, Missions } from "../../missions";
 import { handleHashLinkClick, withRouteContext } from "../../navigation";
 import { missionClass, missionName, taskTitle } from "../../ordering";
 import type { PollResult } from "../../storePoll";
+import { AutomationsView, warmAutomations } from "../automations/AutomationsView";
 import { MissionAskMasterButton, PauseButton, ResumeButton, refreshMissions } from "../missions/MissionActions";
 import { Card, CardHeader, EmptyState, FOCUS_RING, LiveStatus, PageHeader, cx, tr, useLocale, type Locale } from "../ui";
+
+export { warmAutomations };
 
 const RUNS_PREVIEW = 12;
 
@@ -48,10 +51,8 @@ function missionStateBadge(mission: Mission, locale: Locale): { label: string; c
   return { label: tr(locale, "运行中", "Running"), cls: "bg-ok-tint text-success" };
 }
 
-/** Automation entry (`#/automation`): live task lines, resident loops, and
- * recent execution records backed strictly by real runtime data. Scheduled
- * trigger management joins this entry once #740 lands; no unwired schedule
- * forms or fake controls are rendered here. */
+/** Automation entry (`#/automation`): live task lines, resident loops,
+ * authorized schedules/events/long-running goals, and execution records. */
 export function AutomationView({
   missions,
   home,
@@ -136,11 +137,13 @@ export function AutomationView({
             <span className="min-w-0 flex-1">
               {tr(
                 locale,
-                "当前接入已上线的真实任务线、常驻循环与执行记录；定时与事件触发器将在对应运行能力上线后接入此入口。",
-                "Connected to live task lines, resident loops and execution records; scheduled and event triggers will appear here once their runtime ships.",
+                "当前接入真实任务线、常驻循环、已授权定时/事件触发器、长期目标与执行时间线；付费与外发授权保持严格分离。",
+                "Connected to live task lines, resident loops, authorized schedules/event triggers, long-running goals, and execution timelines with separate paid and outbound authorizations.",
               )}
             </span>
           </div>
+
+          <AutomationsView canMutate={!readOnly} />
 
           {!data && missions.error ? (
             <Card className="p-5">

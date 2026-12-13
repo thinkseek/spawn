@@ -71,6 +71,8 @@ mod agent_cmd;
 mod agent_jobs;
 mod alerts;
 mod auth;
+mod automations;
+mod automations_cli;
 mod backup;
 mod commands;
 mod commit_map;
@@ -216,7 +218,8 @@ const MORE_USAGE: &str = concat!(
      spawn gc (--host | --all) [--dry-run | --apply] [--json] [--ram-root <dir>] [--ram-ttl-minutes <N>] [--tmp-root <dir>] [--tmp-ttl-hours <N>] [--worktree-root <dir>] [--target-ttl-days <N>]\n       \
      spawn follow-up set --session <session_id> --key <key> (--in <ms> | --at <epoch_ms>) --note <note> [--json]\n       \
      spawn follow-up list [--session <session_id>] [--all] [--json]\n       \
-     spawn follow-up cancel --id <id> [--json]\n",
+     spawn follow-up cancel --id <id> [--json]\n       \
+     spawn automation list|create|pause|resume|cancel|revoke-auth|event|tick|deliver|timeline ...\n",
     agent_cmd::agent_usage_body!("       "),
 );
 
@@ -445,6 +448,12 @@ const COMMANDS: &[Command] = &[
         aliases: &[],
         usage: &[follow_up_cli::USAGE],
         run: follow_up_cli::command,
+    },
+    Command {
+        name: "automation",
+        aliases: &[],
+        usage: &[automations_cli::USAGE],
+        run: automations_cli::command,
     },
     Command {
         name: "commit-map",
@@ -1128,7 +1137,7 @@ mod tests {
                 "{removed} stays an unknown command"
             );
         }
-        assert_eq!(COMMANDS.len(), 47, "the commands: {words:?}");
+        assert_eq!(COMMANDS.len(), 48, "the commands: {words:?}");
     }
 
     #[test]

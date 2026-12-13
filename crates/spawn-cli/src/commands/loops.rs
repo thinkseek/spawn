@@ -368,6 +368,7 @@ struct Schedule {
     observer: Step,
     recovery: Step,
     dispatch: Step,
+    automations: Step,
     residents: Step,
     alive: Step,
 }
@@ -379,18 +380,20 @@ impl Schedule {
             observer: Step::new(),
             recovery: Step::new(),
             dispatch: Step::new(),
+            automations: Step::new(),
             residents: Step::new(),
             alive: Step::new(),
         }
     }
 
     /// Every step, for the rules that hold for all of them.
-    fn steps(&self) -> [&Step; 6] {
+    fn steps(&self) -> [&Step; 7] {
         [
             &self.bridge,
             &self.observer,
             &self.recovery,
             &self.dispatch,
+            &self.automations,
             &self.residents,
             &self.alive,
         ]
@@ -999,6 +1002,16 @@ impl Fleet {
                 Err(error) => Fleet::fail(errors, "dispatch", &error),
             }
             laps.lap("dispatch");
+        }
+        if self.dispatching && self.schedule.automations.runs(dispatch_watermark, now) {
+            match crate::automations::tick(open, now) {
+                Ok((more, due)) => {
+                    lines.extend(more);
+                    self.schedule.automations.ran(dispatch_watermark, due);
+                }
+                Err(error) => Fleet::fail(errors, "automations", &error),
+            }
+            laps.lap("automations");
         }
         // Under the disk floor no resident is revived (a new execution); the
         // supervisor still is, to act on the warning.
@@ -1778,6 +1791,7 @@ mod tests {
             &mut schedule.dispatch,
             &mut schedule.residents,
             &mut schedule.alive,
+            &mut schedule.automations,
         ] {
             step.ran(watermark, None);
         }

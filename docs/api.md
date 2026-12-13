@@ -6,7 +6,7 @@ Every route `spawn serve` answers under `/api/`, on one page. The router is
 dispatch on one table, `ROUTES`; what each answer holds is documented on its
 handler there. Words are as in the [glossary](./glossary.md).
 
-`main` serves 35 GET route patterns and 17 POST routes. (Before issue 98's
+`main` serves 36 GET route patterns and 18 POST routes. (Before issue 98's
 canonical names it was 28 GET patterns: a session's commands and
 judgements were one pattern, `/api/fleet/<session>/<view>`, and are two
 routes now.) A `<name>` in a path is one non-empty segment: `<id>` a
@@ -76,6 +76,7 @@ to a second ago ([`serve/answers.rs`](../crates/spawn-cli/src/serve/answers.rs))
 | GET | `/api/prov/who` | Who made a file as the last recorded first-parent commit of `main` that touched it left it: that `land` or `import` Change, its entry, the `edit` revision the content came from (`origin`) and the path's history, oldest first; `?path=` (required), `?source=` (the domain `git:<source>`; every domain when empty); a `line` is 400 (a line's blame needs the repository) ([`serve/prov.rs`](../crates/spawn-cli/src/serve/prov.rs), [provenance](./provenance.md)) | `spawn prov who <path>[:<line>] --source <source>` (file-level from git's `main`, and a line's blame) | no web page yet |
 | GET | `/api/prov/change/<id>` | Every revision of a Change (`<id>` its `change_id`), every Change of a task (digits) or the Change recorded for a commit (40 hex characters, read through the commit map both ways), each with its entries and edges; `{changes: []}` when none is recorded | `spawn prov show <id>`: the same JSON | no web page yet |
 | GET | `/api/prov/blast` | The blast radius of a Change (`?target=` its `change_id`), of a task (digits) or of the Change recorded for a commit (40 hex characters): the Changes it names, every later Change with an entry on one of their paths (each with those paths), the landings that include them (`landed_by`), every Change that depends on them by an edge or an entry's `origin` (`radius`, nearest first, with one shortest path) and the part reached by `used` edges alone (`used`); from the database alone, on the reader login; 400 without a valid `target` ([`serve/prov.rs`](../crates/spawn-cli/src/serve/prov.rs), [provenance](./provenance.md)) | `spawn prov blast <target>`: the same JSON | no web page yet |
+| GET | `/api/automations` | Configured schedules, event triggers and long-running goals with chronological run timeline and overnight summary (cost, deliverable links, decision-needed items); `?mission=&id=&limit=` ([`serve/automations.rs`](../crates/spawn-cli/src/serve/automations.rs)) | `spawn automation timeline --json` | web (Automations, `#/automations`) |
 
 ### Out-of-table read-only endpoints
 
@@ -143,6 +144,7 @@ writes nothing, so the page knows before it offers the box.
 | POST | `/api/subscriptions/<id>/revoke` | Revokes the subscription (`{"confirm": true}`): no new lease is requested, and the answer names when each held lease ends (`in_flight`, each `expires_at_ms`; `new_leases: "stopped"`). Idempotent (`already_revoked`). The engine's own credentials are left unchanged; the provider's sign-out stays the person's | – | web (Subscriptions: Revoke) |
 | POST | `/api/features/scan` | A fresh read-only scan of the feature registry's coverage; changes no file | `spawn features scan` | web (Coverage) |
 | POST | `/api/features/associate` | Associates one file with features and saves the registry | `spawn features associate --path <file> --feature <id>` | web (Coverage) |
+| POST | `/api/automations/act` | Manages automations (`create`, `pause`, `resume`, `cancel`, `revoke_auth`, `update_auth`, `approve_publish`) through `spawn_human_automation`, enforcing project boundaries, separate paid/outbound authorizations and zero ghost tasks | `spawn automation create\|pause\|resume\|cancel\|revoke-auth` | web (Automations, `#/automations`) |
 
 A refused restart or reassign is 409 with `{"error", "refused"}`:
 `refused` is `not_movable` (the session holds no delivered task, or its

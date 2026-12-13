@@ -669,10 +669,11 @@ fn held(client: &mut Client, role: &str) -> Held {
 }
 
 /// The functions granted to a database's human login (schema.sql).
-const HUMAN_FUNCTIONS: [&str; 10] = [
+const HUMAN_FUNCTIONS: [&str; 11] = [
     "spawn_human_agent_events_ingest(text,jsonb) EXECUTE",
     "spawn_human_agent_queue(text,text,jsonb) EXECUTE",
     "spawn_human_attention_triage(jsonb) EXECUTE",
+    "spawn_human_automation(text,jsonb) EXECUTE",
     "spawn_human_device_tokens(text,jsonb) EXECUTE",
     "spawn_human_input(text,text,text) EXECUTE",
     "spawn_human_key(text,text,text) EXECUTE",
@@ -789,7 +790,7 @@ const GATEWAY_FUNCTIONS: [&str; 8] = [
 ];
 
 /// The relations a database's supervisor login selects by a grant of its own.
-const SUPERVISOR_SELECTS: [&str; 29] = [
+const SUPERVISOR_SELECTS: [&str; 31] = [
     "coord_chain_bundles",
     "coord_contracts",
     "coord_decisions",
@@ -806,6 +807,8 @@ const SUPERVISOR_SELECTS: [&str; 29] = [
     "mission_tasks",
     "spawn_alert_scores",
     "spawn_alerts",
+    "spawn_automation_runs",
+    "spawn_automations",
     "spawn_commit_map",
     "spawn_decisions",
     "spawn_escalations",
