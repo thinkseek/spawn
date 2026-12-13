@@ -1,4 +1,4 @@
-import { ArrowRight, CircleDollarSign, Cpu, Gauge, KeyRound, Layers, Lock, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { KeyRound, Lock, ShieldCheck, SlidersHorizontal } from "lucide-react";
 
 import type { AuthSessionInfo } from "../../api";
 import type { Missions } from "../../missions";
@@ -11,8 +11,7 @@ import { Card, CardHeader, EmptyState, FOCUS_RING, LiveStatus, PageHeader, cx, t
 /** Settings → Policies & Access (`#/settings/policies`): the read-only
  * access role/devices and the real per-project policy summary. The sibling
  * Settings → Subscriptions tab (`#/settings/subscriptions`, `#/subscriptions`)
- * is answered by the dedicated SubscriptionsView (the #732 binding backend).
- * Direct cards also reach Cost, Hardware, Grading, and Scorecard. */
+ * is answered by the dedicated read-only SubscriptionsView. */
 export function SettingsView({
   missions,
   authSession,
@@ -82,8 +81,8 @@ export function SettingsView({
                           )
                         : tr(
                             locale,
-                            "可在项目策略上限内发起任务、调整单次对话策略、暂停或恢复任务线。",
-                            "Authorized to create tasks, override per-chat policy within project ceilings, and pause or resume task lines.",
+                            "可在项目策略下发起任务、选择投递方式、暂停或恢复任务线。",
+                            "Authorized to create tasks, choose delivery mode, and pause or resume task lines.",
                           )}
                     </p>
                   </div>
@@ -159,52 +158,6 @@ export function SettingsView({
                   </ul>
                 )}
               </Card>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {[
-              {
-                href: "#/cost",
-                icon: <CircleDollarSign size={14} />,
-                title: tr(locale, "费用", "Cost"),
-                hint: tr(locale, "模型支出、预算进度与明细", "Model spend, budgets and breakdown"),
-              },
-              {
-                href: "#/hardware",
-                icon: <Cpu size={14} />,
-                title: tr(locale, "硬件监控", "Hardware"),
-                hint: tr(locale, "节点规格、CPU/内存与算力池", "Node specs, CPU/Memory and capacity"),
-              },
-              {
-                href: "#/grading",
-                icon: <Layers size={14} />,
-                title: tr(locale, "评级", "Grading"),
-                hint: tr(locale, "难度分层与预设路由回放", "Difficulty tiers and routing replay"),
-              },
-              {
-                href: "#/scorecard",
-                icon: <Gauge size={14} />,
-                title: tr(locale, "评分卡", "Scorecard"),
-                hint: tr(locale, "工程质量趋势与自治指标", "Engineering trends and autonomy metrics"),
-              },
-            ].map((item) => (
-              <a
-                key={item.href}
-                href={item.href}
-                onClick={(event) => handleHashLinkClick(event, item.href, onNavigateHash)}
-                className={cx(
-                  "flex flex-col gap-1 rounded-card border border-surface-border bg-surface p-3.5 shadow-card transition-colors hover:bg-surface-hover",
-                  FOCUS_RING,
-                )}
-              >
-                <div className="flex items-center gap-1.5 text-label font-semibold text-foreground">
-                  <span className="text-muted-foreground">{item.icon}</span>
-                  <span>{item.title}</span>
-                  <ArrowRight size={12} className="ml-auto text-faint-foreground" aria-hidden="true" />
-                </div>
-                <p className="text-micro text-muted-foreground">{item.hint}</p>
-              </a>
-            ))}
-          </div>
         </div>
       </div>
     </main>

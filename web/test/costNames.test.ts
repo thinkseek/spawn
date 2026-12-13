@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import type { CostAnswer, CostEntry } from "../src/cost.ts";
-import { compactCount, costView, rowLines, unpricedShort } from "../src/cost.ts";
+import { compactCount, costApiUrl, costRowHref, costView, rowLines, unpricedShort } from "../src/cost.ts";
 
 function entry(usd: number, unpriced: number): CostEntry {
   return { usd, tokens: { input: 100_000 + unpriced, output: 0, cache_write: 0, cache_read: 0 }, unpriced_tokens: unpriced };
@@ -154,4 +154,16 @@ test("the Cost page renders each row from rowLines, the amount and share on the 
   assert.match(page, /\{second\.length > 0 && \(\s*<div className="[^"]*flex-wrap/);
   // Every grid column is min-w-0.
   assert.match(page, /grid grid-cols-1 lg:grid-cols-3 \[&>\*\]:min-w-0/);
+});
+
+test("costApiUrl and costRowHref encode mission filtering and exact deep links", () => {
+  assert.equal(costApiUrl("24h", null), "/api/cost?window=24h");
+  assert.equal(costApiUrl("7d", 4), "/api/cost?window=7d&mission=4");
+  assert.equal(costApiUrl("24h", 0), "/api/cost?window=24h");
+
+  const view = costView(answer());
+  assert.equal(costRowHref("Missions", view.missions[0]), "#/missions?mission=1");
+  assert.equal(costRowHref("Tasks", view.tasks[0]), "#/missions?mission=1&task=1");
+  assert.equal(costRowHref("Tasks", { key: "T9", mission_id: null }), "#/missions?task=9");
+  assert.equal(costRowHref("Agents", view.agents[0]), "#/fleet/agent_worker_objective_1");
 });

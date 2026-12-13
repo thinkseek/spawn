@@ -57,10 +57,12 @@ export function TaskCheckpoints({
   taskId,
   settled,
   initialSync,
+  readOnly = false,
 }: {
   taskId: number;
   settled: boolean;
   initialSync?: TaskSyncAssessment | null;
+  readOnly?: boolean;
 }) {
   const { locale } = useLocale();
   const { data } = useTaskCheckpoints(taskId, settled);
@@ -80,6 +82,7 @@ export function TaskCheckpoints({
   }
 
   const runAction = (action: CheckpointActionKind, entry: TaskCheckpointEntry) => {
+    if (readOnly) return;
     const rowKey = `${action}:${entry.job_id}:${entry.turn_seq}`;
     setFeedback({ state: "sending", key: rowKey });
     void postTaskCheckpointAction(
@@ -271,33 +274,39 @@ export function TaskCheckpoints({
                       {entry.summary}
                     </p>
                   )}
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={busy || !entry.snapshot_live}
-                      loading={feedback.state === "sending" && feedback.key === forkKey}
-                      icon={<GitBranch size={11} aria-hidden="true" />}
-                      onClick={() => runAction("fork", entry)}
-                    >
-                      {tr(locale, "从此点分叉", "Fork")}
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={busy || !entry.snapshot_live}
-                      loading={feedback.state === "sending" && feedback.key === rollbackKey}
-                      icon={<RotateCcw size={11} aria-hidden="true" />}
-                      onClick={() => runAction("rollback", entry)}
-                    >
-                      {tr(locale, "安全回退", "Rollback")}
-                    </Button>
-                    {!entry.snapshot_live && (
-                      <span className="text-micro text-destructive">
-                        {tr(locale, "快照已不可用", "Snapshot unavailable")}
-                      </span>
-                    )}
-                  </div>
+                  {(!readOnly || !entry.snapshot_live) && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {!readOnly && (
+                        <>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={busy || !entry.snapshot_live}
+                            loading={feedback.state === "sending" && feedback.key === forkKey}
+                            icon={<GitBranch size={11} aria-hidden="true" />}
+                            onClick={() => runAction("fork", entry)}
+                          >
+                            {tr(locale, "从此点分叉", "Fork")}
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={busy || !entry.snapshot_live}
+                            loading={feedback.state === "sending" && feedback.key === rollbackKey}
+                            icon={<RotateCcw size={11} aria-hidden="true" />}
+                            onClick={() => runAction("rollback", entry)}
+                          >
+                            {tr(locale, "安全回退", "Rollback")}
+                          </Button>
+                        </>
+                      )}
+                      {!entry.snapshot_live && (
+                        <span className="text-micro text-destructive">
+                          {tr(locale, "快照已不可用", "Snapshot unavailable")}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </li>
               );
             })}

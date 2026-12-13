@@ -3,10 +3,11 @@ import { useState } from "react";
 import {
   describeTrigger,
   formatUsdMicros,
+  isDraftAwaitingPublishDecision,
   type AutomationItem,
   type AutomationsBoard,
 } from "../../automations";
-import { fetchAutomations, peekAutomations, postAutomationAct } from "../../automationsApi";
+import { approveAutomationPublish, fetchAutomations, peekAutomations, postAutomationAct } from "../../automationsApi";
 import { useStorePoll } from "../../storePoll";
 import { tr, useLocale } from "../ui";
 import { Badge, type BadgeTone } from "../ui/badge";
@@ -41,6 +42,7 @@ export function AutomationsView({ canMutate }: AutomationsViewProps) {
   const { locale } = useLocale();
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [busyRunId, setBusyRunId] = useState<number | null>(null);
   const [actError, setActError] = useState<string | null>(null);
   const board = useStorePoll<AutomationsBoard>(
     `automations:${refreshSeq}`,
@@ -59,6 +61,19 @@ export function AutomationsView({ canMutate }: AutomationsViewProps) {
       setActError(error instanceof Error ? error.message : String(error));
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const runApprovePublish = async (runId: number) => {
+    setBusyRunId(runId);
+    setActError(null);
+    try {
+      await approveAutomationPublish(runId);
+      setRefreshSeq((n) => n + 1);
+    } catch (error) {
+      setActError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyRunId(null);
     }
   };
 
@@ -182,9 +197,24 @@ export function AutomationsView({ canMutate }: AutomationsViewProps) {
           </h2>
           <ul className="space-y-1.5 text-caption">
             {data.summary.decisions_needed.map((item, idx) => (
-              <li key={`${item.automation_id}-${item.run_id ?? idx}`} className="flex items-start gap-2">
-                <Badge tone="warning">{item.category}</Badge>
-                <span>{item.summary}</span>
+              <li key={`${item.automation_id}-${item.run_id ?? idx}`} className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-start gap-2">
+                  <Badge tone="warning">{item.category}</Badge>
+                  <span className="min-w-0 break-words">{item.summary}</span>
+                </div>
+                {canMutate && isDraftAwaitingPublishDecision(item) && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid={`approve-publish-${item.run_id}`}
+                    disabled={busyRunId === item.run_id}
+                    onClick={() => void runApprovePublish(item.run_id)}
+                  >
+                    {busyRunId === item.run_id
+                      ? tr(locale, "审批中…", "Approving…")
+                      : tr(locale, "批准发布", "Approve publish")}
+                  </Button>
+                )}
               </li>
             ))}
           </ul>

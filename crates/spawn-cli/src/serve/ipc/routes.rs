@@ -174,11 +174,6 @@ pub(super) fn canonical_ipc_routes() -> Vec<IpcRoute> {
                 "/api/features/scan"
                     | "/api/features/associate"
                     | "/api/sessions/<id>/side-chat"
-                    | "/api/subscriptions/connect"
-                    | "/api/subscriptions/discover"
-                    | "/api/subscriptions/<id>/verify"
-                    | "/api/subscriptions/<id>/reauth"
-                    | "/api/subscriptions/<id>/revoke"
             ) {
                 PgRole::None
             } else {

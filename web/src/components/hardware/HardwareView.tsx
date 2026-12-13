@@ -636,7 +636,7 @@ function NodeWorkloadsCard({
           {jobs.map((job) => (
             <li key={`remote:${job.job}`}>
               <a
-                href={job.missionId !== null ? `#/missions/${job.missionId}` : "#/missions"}
+                href={job.missionId !== null ? `#/missions?mission=${job.missionId}` : "#/missions"}
                 data-remote-job-row={job.job}
                 title={job.label ? `${job.job} · ${job.label}` : job.job}
                 className={cx("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-4 py-2 text-caption transition-colors hover:bg-surface-hover", FOCUS_RING)}

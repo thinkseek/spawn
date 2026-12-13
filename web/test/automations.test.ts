@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
+  approvePublishPayload,
   describeTrigger,
   formatUsdMicros,
+  isDraftAwaitingPublishDecision,
   normalizeAutomationsBoard,
 } from "../src/automations.ts";
 import { hashFor, routeFromHash } from "../src/navigation.ts";
@@ -107,4 +110,42 @@ test("normalizeAutomationsBoard normalizes schedules, timeline, cost, deliverabl
     }),
     "long-run max 5 rounds / $2.0000",
   );
+});
+
+test("approve_publish action targets draft_awaiting_publish decisions with concrete run_id and obeys canMutate", () => {
+  assert.deepEqual(approvePublishPayload(11), { op: "approve_publish", run_id: 11 });
+  assert.equal(
+    isDraftAwaitingPublishDecision({
+      automation_id: 7,
+      run_id: 11,
+      category: "draft_awaiting_publish",
+      summary: "draft ready",
+      at_ms: 1_770_000_060_000,
+    }),
+    true,
+  );
+  assert.equal(
+    isDraftAwaitingPublishDecision({
+      automation_id: 7,
+      run_id: null,
+      category: "draft_awaiting_publish",
+      summary: "missing run_id",
+      at_ms: 1_770_000_060_000,
+    }),
+    false,
+  );
+  assert.equal(
+    isDraftAwaitingPublishDecision({
+      automation_id: 7,
+      run_id: 11,
+      category: "budget_exhausted",
+      summary: "other category",
+      at_ms: 1_770_000_060_000,
+    }),
+    false,
+  );
+
+  const viewSrc = readFileSync(new URL("../src/components/automations/AutomationsView.tsx", import.meta.url), "utf8");
+  assert.ok(viewSrc.includes("approveAutomationPublish("), "AutomationsView wires approve_publish API");
+  assert.ok(viewSrc.includes("canMutate && isDraftAwaitingPublishDecision(item)"), "approve_publish button is gated on canMutate");
 });

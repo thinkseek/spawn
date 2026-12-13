@@ -398,7 +398,7 @@ export function TaskPanel({
 
         {lane.mission.gate && task.id !== null && <TaskGateChecks task={task.id} settled={terminal} />}
         {task.id !== null && (
-          <TaskCheckpoints taskId={task.id} settled={terminal} initialSync={task.sync} />
+          <TaskCheckpoints taskId={task.id} settled={terminal} initialSync={task.sync} readOnly={readOnly} />
         )}
 
         {task.stages.length > 0 && (

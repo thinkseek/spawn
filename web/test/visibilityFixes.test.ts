@@ -413,7 +413,7 @@ test("HardwareView NodeWorkloadsCard displays active gate and non-duplicate agen
     const rows = host.findAll((el) => el.hasAttribute("data-remote-job-row"));
     const ids = rows.map((el) => el.getAttribute("data-remote-job-row"));
     assert.deepEqual(ids, ["gate-99", "agent-queued-1"], "shows active gate + non-covered agent job, omits completed & terminal-covered");
-    assert.equal(rows[0].getAttribute("href"), "#/missions/42");
+    assert.equal(rows[0].getAttribute("href"), "#/missions?mission=42");
     assert.ok(host.textContent.includes("3/3 live"), "counts 1 live terminal + 2 active remote jobs");
 
     // Scoping to n252 keeps gate-99 (node=n252) and drops queued job (node=null).

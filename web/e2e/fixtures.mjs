@@ -907,6 +907,49 @@ export function answer(scenario, url, state) {
     default:
       break;
   }
+  if ((match = /^\/api\/tasks\/(\d+)\/checkpoints$/.exec(path))) {
+    const taskId = Number(match[1]);
+    return {
+      task_id: taskId,
+      mission_id: 4,
+      task_state: "delivered",
+      active_job: null,
+      sync: {
+        last_sync_at_ms: now - 30_000,
+        checkpoint_count: 1,
+        unsynced_risk: { level: "low" },
+        unsynced_reason: "Confirmed turn 1 protected.",
+        sync_age_ms: 30_000,
+        recoverable_scope: {
+          kind: "confirmed_checkpoint",
+          turn_seq: 1,
+          snapshot_digest: `sha256:${"1".repeat(64)}`,
+          tree_digest: `sha256:${"2".repeat(64)}`,
+          has_context_bundle: true,
+          has_transcript_tail: false,
+          unconfirmed_edits_at_risk: false,
+        },
+        confirmed_only_guarantee: true,
+      },
+      checkpoints: [
+        {
+          job_id: "agent-e2e-001",
+          lease_epoch: 1,
+          turn_seq: 1,
+          node_id: "node-n252",
+          node_name: "n252",
+          snapshot_digest: `sha256:${"1".repeat(64)}`,
+          tree_digest: `sha256:${"2".repeat(64)}`,
+          reason: "turn_end",
+          summary: "Confirmed checkpoint",
+          recorded_at_ms: now - 30_000,
+          engine: "claude",
+          model: "claude-opus-5-5",
+          snapshot_live: true,
+        },
+      ],
+    };
+  }
   if ((match = /^\/api\/sessions\/([^/]+)\/pane$/.exec(path))) return pane(now, scenario, decodeURIComponent(match[1]));
   if ((match = /^\/api\/sessions\/([^/]+)\/judgements$/.exec(path))) return judgements(now, scenario, decodeURIComponent(match[1]));
   if (/^\/api\/sessions\/([^/]+)\/commands$/.test(path)) return commands(now);
@@ -1105,48 +1148,63 @@ function costEntry(usd, input) {
   };
 }
 
-function cost(now, window) {
+function cost(now, window, missionRaw = null) {
   const span = window === "7d" ? 7 * 24 * HOUR : 24 * HOUR;
   const steps = 24;
   const step = Math.round(span / steps);
+  const missionId = missionRaw && /^\d+$/.test(missionRaw) && Number(missionRaw) > 0 ? Number(missionRaw) : null;
+  const allMissions = [{ mission: 4, name: "Spawn self-iteration", ...costEntry(41.27, 3_200_000), landed: 3, usd_per_landing: 13.76 }];
+  const allTasks = [
+    { task: 812, mission: 4, label: "task #812 · Hardware sampler keeps memory exact", ...costEntry(12.1, 900_000) },
+    { task: 815, mission: 4, label: "task #815 · Rebuild the web bundle", ...costEntry(4.02, 300_000) },
+  ];
+  const allBudgets = [{ mission: 4, budget_usd: 120, spent_usd: 41.27 }];
+  const missions = missionId !== null ? allMissions.filter((m) => m.mission === missionId) : allMissions;
+  const tasks = missionId !== null ? allTasks.filter((t) => t.mission === missionId) : allTasks;
+  const budgets = missionId !== null ? allBudgets.filter((b) => b.mission === missionId) : allBudgets;
+  const empty = missionId !== null && missions.length === 0;
   return {
     window: window === "7d" ? "7d" : "24h",
+    ...(missionId !== null ? { mission: missionId } : {}),
     since_ms: now - span,
     until_ms: now,
-    total: costEntry(41.27, 3_200_000),
-    models: [
-      { model: "claude-opus-5-5", usd: 33.9, tokens: costEntry(0, 2_400_000).tokens, unpriced_tokens: 0 },
-      { model: "gpt-6.2-sol", usd: 7.37, tokens: costEntry(0, 800_000).tokens, unpriced_tokens: 0 },
-    ],
-    missions: [{ mission: 4, name: "Spawn self-iteration", ...costEntry(41.27, 3_200_000), landed: 3, usd_per_landing: 13.76 }],
-    tasks: [
-      { task: 812, mission: 4, label: "task #812 · Hardware sampler keeps memory exact", ...costEntry(12.1, 900_000) },
-      { task: 815, mission: 4, label: "task #815 · Rebuild the web bundle", ...costEntry(4.02, 300_000) },
-    ],
-    agents: [
-      { agent: "agent_supervisor", ...costEntry(25.15, 2_000_000) },
-      { agent: "agent_worker_7", ...costEntry(16.12, 1_200_000) },
-    ],
-    executions: [
-      {
-        execution: "exec_worker_7_2",
-        agent: "agent_worker_7",
-        task: 812,
-        ...costEntry(12.1, 900_000),
-        models: [{ model: "gpt-6.2-sol", usd: 12.1, tokens: costEntry(0, 900_000).tokens, unpriced_tokens: 0 }],
-      },
-    ],
+    total: empty ? costEntry(0, 0) : costEntry(41.27, 3_200_000),
+    models: empty
+      ? []
+      : [
+          { model: "claude-opus-5-5", usd: 33.9, tokens: costEntry(0, 2_400_000).tokens, unpriced_tokens: 0 },
+          { model: "gpt-6.2-sol", usd: 7.37, tokens: costEntry(0, 800_000).tokens, unpriced_tokens: 0 },
+        ],
+    missions,
+    tasks,
+    agents: empty
+      ? []
+      : [
+          { agent: "agent_supervisor", ...costEntry(25.15, 2_000_000) },
+          { agent: "agent_worker_7", ...costEntry(16.12, 1_200_000) },
+        ],
+    executions: empty
+      ? []
+      : [
+          {
+            execution: "exec_worker_7_2",
+            agent: "agent_worker_7",
+            task: 812,
+            ...costEntry(12.1, 900_000),
+            models: [{ model: "gpt-6.2-sol", usd: 12.1, tokens: costEntry(0, 900_000).tokens, unpriced_tokens: 0 }],
+          },
+        ],
     counted_since_ms: now - 40 * 24 * HOUR,
-    landed: 3,
-    usd_per_landing: 13.76,
-    previous: { total: costEntry(37.8, 2_900_000), since_ms: now - 2 * span, until_ms: now - span, landed: 2, usd_per_landing: 18.9 },
+    landed: empty ? 0 : 3,
+    usd_per_landing: empty ? null : 13.76,
+    previous: { total: empty ? costEntry(0, 0) : costEntry(37.8, 2_900_000), since_ms: now - 2 * span, until_ms: now - span, landed: empty ? 0 : 2, usd_per_landing: empty ? null : 18.9 },
     trend: Array.from({ length: steps }, (_, index) => ({
       since_ms: now - span + index * step,
-      usd: Math.round((1.2 + Math.sin(index / 3)) * 100) / 100 + 0.6,
+      usd: empty ? 0 : Math.round((1.2 + Math.sin(index / 3)) * 100) / 100 + 0.6,
       unpriced_tokens: 0,
     })),
     trend_step_ms: step,
-    budgets: [{ mission: 4, budget_usd: 120, spent_usd: 41.27 }],
+    budgets,
   };
 }
 
@@ -1155,7 +1213,7 @@ function cost(now, window) {
 function extraAnswer(_scenario, url, now) {
   switch (url.pathname) {
     case "/api/cost":
-      return cost(now, url.searchParams.get("window"));
+      return cost(now, url.searchParams.get("window"), url.searchParams.get("mission"));
     case "/api/scorecard":
       return {
         since_ms: now - 7 * 24 * HOUR,
@@ -1201,6 +1259,101 @@ function extraAnswer(_scenario, url, now) {
       };
     case "/api/objectives":
       return { generated_at_ms: now, halt_after: 3, missions: [] };
+    case "/api/subscriptions":
+      return {
+        generated_at_ms: now,
+        read_only: true,
+        keep: {
+          available: true,
+          reason: null,
+          node: "n252",
+          mode: "connected",
+          last_contact_ms: now - 5_000,
+          clock_skew_ms: 0,
+          stale: false,
+          leases: [
+            {
+              lease_id: "kl_e2e_1",
+              entry_id: "claude-main",
+              provider: "anthropic",
+              node: "n252",
+              session: "session_worker_7",
+              route: "claude",
+              issued_at_ms: now - 60_000,
+              expires_at_ms: now + 600_000,
+            },
+          ],
+        },
+        accounts: [
+          {
+            account_id: "claude-sub-primary",
+            provider: "anthropic",
+            billing_kind: "subscription",
+            status: "active",
+            status_reason: null,
+            pool_id: "anthropic:keep:claude-main",
+            budget_micro_usd: null,
+            budget_verified: false,
+            spent_micro_usd: 0,
+            committed_micro_usd: 0,
+            in_flight_reserved_micro_usd: 0,
+            available_micro_usd: null,
+            updated_at_ms: now,
+          },
+        ],
+        pools: [
+          {
+            id: "anthropic:keep:claude-main",
+            provider: "anthropic",
+            source: "keep+budget",
+            available: true,
+            availability: "available",
+            unavailable_reason: null,
+            counted_once: true,
+            nodes: ["n252"],
+            accounts: ["claude-sub-primary"],
+            billing_kinds: ["subscription"],
+            leases_in_use: 1,
+          },
+        ],
+        presets: [
+          {
+            preset_id: "claude-main",
+            engine_label: "claude",
+            model_label: "claude-opus-5-5",
+            profile: "default",
+            driver: "claude",
+            state: "active",
+            routing_grade: "l2",
+            cost_rank: 1,
+            routable: true,
+            cooling_until_ms: null,
+          },
+        ],
+        counts: {
+          accounts: 1,
+          pools: 1,
+          available_pools: 1,
+          leases_in_use: 1,
+          presets: 1,
+          routable_presets: 1,
+        },
+      };
+    case "/api/automations":
+      return {
+        automations: [],
+        timeline: [],
+        summary: {
+          total_runs: 0,
+          completed_runs: 0,
+          blocked_runs: 0,
+          cancelled_runs: 0,
+          total_cost_usd_micros: 0,
+          paid_cost_usd_micros: 0,
+          deliverables: [],
+          decisions_needed: [],
+        },
+      };
     case "/api/agents":
       return { agents: [], count: 0 };
     default:

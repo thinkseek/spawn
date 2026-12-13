@@ -1,9 +1,9 @@
-import { ArrowLeft, CheckCircle2, Lock, MessageSquarePlus, SendHorizontal, ShieldCheck, SlidersHorizontal } from "lucide-react";
-import { useMemo, useState, type ReactNode } from "react";
+import { ArrowLeft, CheckCircle2, Lock, MessageSquarePlus, SendHorizontal, ShieldCheck } from "lucide-react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { postMaster } from "../api";
 import type { GradingCatalog } from "../grading";
-import { peekGrading } from "../gradingApi";
+import { fetchGrading, peekGrading } from "../gradingApi";
 import { newKey, textProblem } from "../input";
 import { MASTER_MODES, masterBody, masterVerdict, modeText, type MasterMode } from "../master";
 import type { Mission } from "../missions";
@@ -11,10 +11,9 @@ import { handleHashLinkClick, withRouteContext, type RouteContext } from "../nav
 import { missionName } from "../ordering";
 import {
   acceptPolicyLabel,
+  canDispatchNewChat,
   composeNewChatDispatch,
   deriveProjectPolicy,
-  policyErrorText,
-  resolveEffectiveChatPolicy,
 } from "../projectPolicy";
 import type { SessionRole } from "../token";
 import { Drawer, FOCUS_RING, cx, tr, useLocale } from "./ui";
@@ -122,13 +121,14 @@ export function ProjectContextBar({
   );
 }
 
-/** New Chat drawer: inherits active project policy by default, shows effective
- * policy clearly, allows authorized operator overrides within project ceilings,
- * and dispatches through the real `POST /api/master/message` endpoint. */
+/** New Chat drawer: shows the read-only inherited project policy (loading the
+ * real `/api/grading` catalog so routable presets display reliably) and
+ * dispatches strictly through real `POST /api/master/message` parameters
+ * (`context`, `mode`, `text`). */
 export function NewChatDialog({
   missions,
   initialMissionId,
-  catalog = peekGrading(),
+  catalog,
   role,
   onClose,
   onDispatched,
@@ -141,6 +141,22 @@ export function NewChatDialog({
   onDispatched?: (missionId: number | null) => void;
 }) {
   const { locale } = useLocale();
+  const [loadedCatalog, setLoadedCatalog] = useState<GradingCatalog | null>(() =>
+    catalog !== undefined ? catalog : peekGrading(),
+  );
+  useEffect(() => {
+    if (catalog !== undefined) {
+      setLoadedCatalog(catalog);
+      return;
+    }
+    const controller = new AbortController();
+    void fetchGrading(controller.signal).then(
+      (next) => setLoadedCatalog(next),
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [catalog]);
+
   const selectable = useMemo(
     () => missions.filter((entry): entry is Mission & { id: number } => entry.id !== null),
     [missions],
@@ -153,37 +169,18 @@ export function NewChatDialog({
     [selectable, selectedMissionId],
   );
   const inherited = useMemo(
-    () => deriveProjectPolicy(activeMission, catalog),
-    [activeMission, catalog],
+    () => deriveProjectPolicy(activeMission, loadedCatalog),
+    [activeMission, loadedCatalog],
   );
-  const [overrideOpen, setOverrideOpen] = useState(false);
+  const canSubmit = canDispatchNewChat(role);
   const [deliveryMode, setDeliveryMode] = useState<MasterMode>("auto");
-  const [budgetInput, setBudgetInput] = useState<string>("");
-  const [presetId, setPresetId] = useState<string>("");
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [delivered, setDelivered] = useState<{ woke: boolean } | null>(null);
 
-  const parsedBudget =
-    budgetInput.trim() === "" ? undefined : Number(budgetInput.trim());
-
-  const effective = useMemo(
-    () =>
-      resolveEffectiveChatPolicy(
-        inherited,
-        {
-          deliveryMode,
-          budgetMinutes: parsedBudget,
-          presetId: presetId.trim() || null,
-        },
-        role,
-      ),
-    [inherited, deliveryMode, parsedBudget, presetId, role],
-  );
-
   const submit = async () => {
-    if (!effective.canSubmit || busy) return;
+    if (!canSubmit || busy) return;
     const problem = textProblem(prompt);
     if (problem) {
       setSubmitError(problem);
@@ -191,7 +188,7 @@ export function NewChatDialog({
     }
     setBusy(true);
     setSubmitError(null);
-    const payload = composeNewChatDispatch(prompt, effective);
+    const payload = composeNewChatDispatch(prompt, inherited, deliveryMode);
     const key = newKey();
     try {
       const reply = await postMaster(
@@ -240,8 +237,6 @@ export function NewChatDialog({
             onChange={(event) => {
               const raw = event.target.value;
               setSelectedMissionId(raw ? Number(raw) : null);
-              setBudgetInput("");
-              setPresetId("");
               setDelivered(null);
             }}
             className={cx(
@@ -270,11 +265,6 @@ export function NewChatDialog({
                 ? tr(locale, `已默认继承「${inherited.projectName}」策略`, `Inherits policy from "${inherited.projectName}"`)
                 : tr(locale, "使用全局默认策略", "Using global default policy")}
             </span>
-            {effective.overriddenFields.length > 0 && (
-              <span className="rounded-chip bg-info-tint px-2 py-0.5 text-micro font-medium text-info">
-                {tr(locale, `已覆盖 ${effective.overriddenFields.length} 项`, `${effective.overriddenFields.length} overridden`)}
-              </span>
-            )}
           </div>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
             <dt className="text-faint-foreground">{tr(locale, "验收策略", "Acceptance")}</dt>
@@ -299,144 +289,74 @@ export function NewChatDialog({
                 <dd className="text-foreground">{inherited.resident}</dd>
               </>
             )}
+            <dt className="text-faint-foreground">{tr(locale, "可用路由预设", "Routable presets")}</dt>
+            <dd className="min-w-0 break-words font-mono text-micro text-foreground">
+              {inherited.routablePresets.length > 0
+                ? inherited.routablePresets.join(", ")
+                : tr(locale, "自动路由（评级目录加载中或暂无预设）", "Automatic routing (catalog loading or empty)")}
+            </dd>
           </dl>
 
-          {effective.canOverride ? (
-            <div className="pt-1">
-              <button
-                type="button"
-                onClick={() => setOverrideOpen((open) => !open)}
-                aria-expanded={overrideOpen}
-                data-testid="toggle-policy-override"
-                className={cx(
-                  "inline-flex items-center gap-1.5 rounded-chip px-2 py-1 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                  FOCUS_RING,
-                )}
-              >
-                <SlidersHorizontal size={12} aria-hidden="true" />
-                {overrideOpen
-                  ? tr(locale, "收起本次覆盖项", "Hide per-chat overrides")
-                  : tr(locale, "在授权范围内调整本次策略", "Override within project limits")}
-              </button>
-              {overrideOpen && (
-                <div className="mt-2.5 space-y-2.5 border-t border-surface-border pt-2.5">
-                  <div className="space-y-1">
-                    <label htmlFor="override-delivery" className="block text-micro font-medium text-muted-foreground">
-                      {tr(locale, "投递方式", "Delivery mode")}
-                    </label>
-                    <select
-                      id="override-delivery"
-                      value={deliveryMode}
-                      onChange={(event) => setDeliveryMode(event.target.value as MasterMode)}
-                      className={cx(
-                        "h-8 w-full rounded-control border border-surface-border bg-surface px-2.5 text-caption text-foreground",
-                        FOCUS_RING,
-                      )}
-                    >
-                      {MASTER_MODES.filter((mode) => mode !== "restart").map((mode) => (
-                        <option key={mode} value={mode}>
-                          {modeText(mode, locale).label} — {modeText(mode, locale).hint}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="space-y-1">
-                    <label htmlFor="override-budget" className="block text-micro font-medium text-muted-foreground">
-                      {inherited.budgetMinutes !== null
-                        ? tr(
-                            locale,
-                            `单次时长上限（分钟，最高 ${inherited.budgetMinutes}）`,
-                            `Per-chat time cap (minutes, max ${inherited.budgetMinutes})`,
-                          )
-                        : tr(locale, "单次时长上限（分钟，留空则继承）", "Per-chat time cap (minutes, blank to inherit)")}
-                    </label>
-                    <input
-                      id="override-budget"
-                      type="number"
-                      min={1}
-                      max={inherited.budgetMinutes ?? undefined}
-                      value={budgetInput}
-                      onChange={(event) => setBudgetInput(event.target.value)}
-                      placeholder={
-                        inherited.budgetMinutes !== null
-                          ? String(inherited.budgetMinutes)
-                          : tr(locale, "继承项目默认", "Inherit default")
-                      }
-                      className={cx(
-                        "h-8 w-full rounded-control border border-surface-border bg-surface px-2.5 text-caption text-foreground",
-                        FOCUS_RING,
-                      )}
-                    />
-                  </div>
-                  {inherited.routablePresets.length > 0 && (
-                    <div className="space-y-1">
-                      <label htmlFor="override-preset" className="block text-micro font-medium text-muted-foreground">
-                        {tr(locale, "首选路由预设（可选）", "Preferred routing preset (optional)")}
-                      </label>
-                      <select
-                        id="override-preset"
-                        value={presetId}
-                        onChange={(event) => setPresetId(event.target.value)}
-                        className={cx(
-                          "h-8 w-full rounded-control border border-surface-border bg-surface px-2.5 text-caption text-foreground",
-                          FOCUS_RING,
-                        )}
-                      >
-                        <option value="">{tr(locale, "继承项目自动路由", "Inherit automatic routing")}</option>
-                        {inherited.routablePresets.map((id) => (
-                          <option key={id} value={id}>
-                            {id}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          ) : (
+          {!canSubmit && (
             <p className="flex items-center gap-1.5 text-micro text-muted-foreground">
               <Lock size={12} aria-hidden="true" />
-              {tr(locale, "只读模式：可查看策略，不能修改或发起新对话。", "Read-only mode: policy is visible, overrides and submission are disabled.")}
-            </p>
-          )}
-
-          {effective.error && (
-            <p role="alert" data-testid="policy-override-error" className="text-micro font-medium text-destructive">
-              {policyErrorText(effective.error, locale)}
+              {tr(locale, "只读模式：可查看策略，不能发起新对话。", "Read-only mode: policy is visible, submission is disabled.")}
             </p>
           )}
         </section>
 
-        {effective.canOverride && (
-          <div className="space-y-2">
-            <label htmlFor="new-chat-prompt" className="block text-caption font-medium text-foreground">
-              {tr(locale, "目标或指令", "Task or message")}
-            </label>
-            <textarea
-              id="new-chat-prompt"
-              rows={4}
-              value={prompt}
-              onChange={(event) => {
-                setPrompt(event.target.value);
-                if (submitError) setSubmitError(null);
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
-                  event.preventDefault();
-                  void submit();
-                }
-              }}
-              placeholder={tr(
-                locale,
-                "描述要推进的目标、交付物和验收条件…（Ctrl+Enter 发送）",
-                "Describe the goal, deliverable, and acceptance criteria… (Ctrl+Enter to send)",
-              )}
-              className={cx(
-                "block w-full resize-y rounded-control border border-surface-border bg-surface px-3 py-2 text-label text-foreground placeholder:text-faint-foreground",
-                FOCUS_RING,
-              )}
-            />
+        {canSubmit && (
+          <div className="space-y-3">
+            <div className="space-y-1">
+              <label htmlFor="new-chat-delivery" className="block text-caption font-medium text-foreground">
+                {tr(locale, "投递方式", "Delivery mode")}
+              </label>
+              <select
+                id="new-chat-delivery"
+                data-testid="new-chat-delivery"
+                value={deliveryMode}
+                onChange={(event) => setDeliveryMode(event.target.value as MasterMode)}
+                className={cx(
+                  "h-9 w-full rounded-control border border-surface-border bg-surface px-3 text-caption text-foreground pointer-coarse:h-11",
+                  FOCUS_RING,
+                )}
+              >
+                {MASTER_MODES.filter((mode) => mode !== "restart").map((mode) => (
+                  <option key={mode} value={mode}>
+                    {modeText(mode, locale).label} — {modeText(mode, locale).hint}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="new-chat-prompt" className="block text-caption font-medium text-foreground">
+                {tr(locale, "目标或指令", "Task or message")}
+              </label>
+              <textarea
+                id="new-chat-prompt"
+                rows={4}
+                value={prompt}
+                onChange={(event) => {
+                  setPrompt(event.target.value);
+                  if (submitError) setSubmitError(null);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    void submit();
+                  }
+                }}
+                placeholder={tr(
+                  locale,
+                  "描述要推进的目标、交付物和验收条件…（Ctrl+Enter 发送）",
+                  "Describe the goal, deliverable, and acceptance criteria… (Ctrl+Enter to send)",
+                )}
+                className={cx(
+                  "block w-full resize-y rounded-control border border-surface-border bg-surface px-3 py-2 text-label text-foreground placeholder:text-faint-foreground",
+                  FOCUS_RING,
+                )}
+              />
+            </div>
             {submitError && (
               <p role="alert" className="text-caption text-destructive">
                 {submitError}
@@ -451,8 +371,8 @@ export function NewChatDialog({
                 <CheckCircle2 size={14} className="shrink-0" aria-hidden="true" />
                 <span>
                   {delivered.woke
-                    ? tr(locale, "已唤醒主控并带着项目策略送达。", "Woke Master and delivered with project policy.")
-                    : tr(locale, "已带着项目策略送达，可在项目或对话中跟进。", "Delivered with project policy; track progress in Projects or Chat.")}
+                    ? tr(locale, "已唤醒主控并带着项目上下文送达。", "Woke Master and delivered with project context.")
+                    : tr(locale, "已带着项目上下文送达，可在项目或对话中跟进。", "Delivered with project context; track progress in Projects or Chat.")}
                 </span>
               </div>
             )}
@@ -470,7 +390,7 @@ export function NewChatDialog({
               <button
                 type="button"
                 data-testid="new-chat-submit"
-                disabled={!effective.canSubmit || busy || prompt.trim() === ""}
+                disabled={busy || prompt.trim() === ""}
                 onClick={() => void submit()}
                 className={cx(
                   "inline-flex h-9 items-center gap-1.5 rounded-control bg-primary px-4 text-caption font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11",

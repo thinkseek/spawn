@@ -1,11 +1,21 @@
-import { useState } from "react";
-import { CircleDollarSign, TriangleAlert } from "lucide-react";
+import { useEffect, useState } from "react";
+import { CircleDollarSign, TriangleAlert, X } from "lucide-react";
 
 import { peekApi, readApi } from "../../api";
 import { useStorePoll } from "../../storePoll";
 import type { CostAnswer, CostView as Figures, Fold, Row } from "../../cost.ts";
-import { costView, coverageView, dashboard, reconciliationView, rowLines, unpricedNoteTitle, unpricedWord } from "../../cost.ts";
-import { Card, CardHeader, EmptyState, LiveStatus, PageHeader, cx, tr, useLocale } from "../ui";
+import {
+  costApiUrl,
+  costRowHref,
+  costView,
+  coverageView,
+  dashboard,
+  reconciliationView,
+  rowLines,
+  unpricedNoteTitle,
+  unpricedWord,
+} from "../../cost.ts";
+import { Card, CardHeader, EmptyState, FOCUS_RING, LiveStatus, PageHeader, cx, tr, useLocale } from "../ui";
 import { CostCoverage } from "./CostCoverage";
 import { CostDashboard } from "./CostDashboard";
 import { CostReconciliation } from "./CostReconciliation";
@@ -20,13 +30,13 @@ type WindowId = (typeof WINDOWS)[number];
 
 const costAnswer = (raw: unknown) => raw as CostAnswer;
 
-function fetchCost(window: string, signal: AbortSignal): Promise<CostAnswer> {
-  return readApi(`/api/cost?window=${window}`, signal, costAnswer);
+function fetchCost(window: string, missionId: number | null, signal: AbortSignal): Promise<CostAnswer> {
+  return readApi(costApiUrl(window, missionId), signal, costAnswer);
 }
 
 /** Read the view's first answer ahead of a click (routePrefetch.ts). */
 export async function warmCost(): Promise<void> {
-  await fetchCost("24h", new AbortController().signal);
+  await fetchCost("24h", null, new AbortController().signal);
 }
 
 /** The mark of a row whose figure leaves out use on a model with no
@@ -67,9 +77,9 @@ function ShareMark({ share }: { share: string | null }) {
 
 /** The three lists of the breakdown, keyed by their English title. */
 const LISTS = {
-  Missions: { zh: "任务", go: () => "#/missions" },
-  Tasks: { zh: "子任务", go: () => "#/missions" },
-  Agents: { zh: "Agent", go: (key: string) => `#/fleet/${encodeURIComponent(key)}` },
+  Missions: { zh: "任务" },
+  Tasks: { zh: "子任务" },
+  Agents: { zh: "Agent" },
 } as const;
 
 function Rows({ title, rows, more = null }: { title: keyof typeof LISTS; rows: Row[]; more?: Fold | null }) {
@@ -89,7 +99,7 @@ function Rows({ title, rows, more = null }: { title: keyof typeof LISTS; rows: R
             return (
               <li key={first.key} className="min-w-0 text-caption">
                 <a
-                  href={list.go(first.key)}
+                  href={costRowHref(title, row)}
                   data-cost-row-link
                   className="block min-w-0 px-4 py-1 transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
                 >
@@ -218,27 +228,80 @@ function Breakdown({ label, figures }: { label: string; figures: Figures }) {
  * a link to its mission or agent. A figure of only unpriced use reads
  * "unpriced", never $0.00. Strictly read-only.
  */
-export function CostView() {
+export function CostView({
+  initialMissionId = null,
+  onNavigateHash,
+}: {
+  initialMissionId?: number | null;
+  onNavigateHash?: (hash: string) => void;
+} = {}) {
   const { locale } = useLocale();
   const [picked, setPicked] = useState<WindowId>("24h");
-  const poll = useStorePoll(`cost-${picked}`, (signal) => fetchCost(picked, signal), POLL_MS, {
-    initial: () => peekApi(`/api/cost?window=${picked}`, costAnswer),
+  const [missionId, setMissionId] = useState<number | null>(initialMissionId);
+  useEffect(() => {
+    setMissionId(initialMissionId);
+  }, [initialMissionId]);
+  const url = costApiUrl(picked, missionId);
+  const pollKey = missionId !== null ? `cost-${picked}-m${missionId}` : `cost-${picked}`;
+  const poll = useStorePoll(pollKey, (signal) => fetchCost(picked, missionId, signal), POLL_MS, {
+    initial: () => peekApi(url, costAnswer),
   });
+  const clearMissionFilter = () => {
+    setMissionId(null);
+    if (onNavigateHash) {
+      onNavigateHash("#/cost");
+    } else if (typeof window !== "undefined") {
+      window.location.hash = "#/cost";
+    }
+  };
   const windowOptions = WINDOWS.map((id) => ({
     value: id,
     label: id === "24h" ? tr(locale, "近 24 小时", "Last 24 h") : tr(locale, "近 7 天", "Last 7 days"),
   }));
   const label = windowOptions.find((window) => window.value === picked)?.label ?? picked;
-  // A poll of the window picked before keeps its data until the new one
-  // answers: show it only when it is the picked window's.
-  const data = poll.data && poll.data.window === picked ? poll.data : null;
+  // A poll of the window or mission picked before keeps its data until the new
+  // one answers: show it only when it matches both the picked window and mission.
+  const data =
+    poll.data &&
+    poll.data.window === picked &&
+    (poll.data.mission ?? null) === missionId
+      ? poll.data
+      : null;
   const figures = data ? costView(data, locale) : null;
   const recon = data ? reconciliationView(data, locale) : null;
+  const activeMissionName =
+    missionId !== null
+      ? (data?.missions.find((entry) => entry.mission === missionId)?.name ?? null)
+      : null;
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
       <PageHeader
         title={<h1 className="text-body font-semibold text-foreground">{tr(locale, "费用统计", "Cost")}</h1>}
       >
+        {missionId !== null && (
+          <span
+            data-testid="cost-mission-filter"
+            className="inline-flex h-7 items-center gap-1.5 rounded-chip bg-info-tint px-2.5 text-caption font-medium text-info"
+          >
+            <span className="max-w-48 truncate">
+              {activeMissionName
+                ? tr(locale, `项目 #${missionId} · ${activeMissionName}`, `Project #${missionId} · ${activeMissionName}`)
+                : tr(locale, `项目 #${missionId}`, `Project #${missionId}`)}
+            </span>
+            <button
+              type="button"
+              data-testid="cost-clear-mission"
+              onClick={clearMissionFilter}
+              aria-label={tr(locale, "清除项目筛选", "Clear project filter")}
+              className={cx(
+                "inline-flex size-4 items-center justify-center rounded-full hover:bg-info/15",
+                FOCUS_RING,
+              )}
+            >
+              <X size={11} aria-hidden="true" />
+            </button>
+          </span>
+        )}
         <SegmentedControl
           size="sm"
           aria-label={tr(locale, "费用时间窗", "Cost window")}

@@ -1405,3 +1405,14 @@ xid_tests::rust_xid_boundaries_match_the_rust_lexer
 # a_task_sent_back_from_a_remote_node_takes_a_contract.
 agent_jobs::tests::a_contracted_task_is_refused_with_nothing_published_or_queued
 a_task_sent_back_from_a_remote_node_takes_no_contract
+#
+# Wave 1C: retired the display-only subscriptions.json file store and its five
+# fake POST CRUD routes (/api/subscriptions/{discover,connect,<id>/verify,<id>/reauth,<id>/revoke})
+# in favor of 100% real read-only runtime truth on GET /api/subscriptions.
+serve::subscriptions::tests::identifiers_are_stable_and_do_not_reveal_their_input
+serve::subscriptions::tests::a_known_account_is_one_pool_across_nodes_and_never_written
+serve::subscriptions::tests::availability_is_never_guessed
+serve::subscriptions::tests::revoking_stops_new_leases_and_names_when_the_held_ones_end
+serve::subscriptions::tests::claude_status_is_fail_closed
+serve::subscriptions::tests::the_store_round_trips_and_refuses_a_bad_file
+serve::subscriptions::tests::a_read_only_viewer_cannot_change_subscriptions

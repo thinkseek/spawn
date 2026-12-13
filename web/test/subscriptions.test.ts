@@ -1,231 +1,205 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { isSnapshotAllowed } from "../src/snapshotCache.ts";
 import {
-  accountText,
+  SUBSCRIPTIONS_URL,
   availabilityText,
+  availabilityTone,
+  formatMicroUsd,
   maskAccount,
-  modelsText,
-  nextProbeText,
-  normalizeCandidates,
   normalizeSubscriptions,
-  planText,
   poolsSummary,
-  quotaText,
-  sharedPoolText,
-  slotsText,
-  type Subscription,
 } from "../src/subscriptions.ts";
 
 const now = 1_797_126_862_941;
 
-function subscription(overrides: Record<string, unknown> = {}) {
+function payload(overrides: Record<string, unknown> = {}) {
   return {
-    id: "anthropic-cli-0123456789ab",
-    provider: "anthropic",
-    source: "cli",
-    auth_method: "oauth_token",
-    engine: "claude",
-    label: "Claude Code (claude)",
-    account: "a***@example.com",
-    identity: "unknown",
-    plan: null,
-    allowed_models: [],
-    presets: ["default", "cheap"],
-    pool_id: "anthropic:cli:claude:unidentified",
-    shared_pool: false,
-    node: null,
-    state: "active",
-    availability: "available",
-    unavailable_reason: null,
-    quota: {
-      source: "cli-status",
-      status: "unknown",
-      available: null,
-      observed_at_ms: now,
-      next_probe_at_ms: now + 300_000,
-      detail: "no official quota interface: the amount is unknown",
+    generated_at_ms: now,
+    read_only: true,
+    keep: {
+      available: true,
+      reason: null,
+      node: "n252",
+      mode: "connected",
+      last_contact_ms: now,
+      clock_skew_ms: 0,
+      stale: false,
+      leases: [
+        {
+          lease_id: "kl_1",
+          entry_id: "claude-main",
+          provider: "anthropic",
+          node: "n252",
+          session: "session_worker_1",
+          route: "claude",
+          issued_at_ms: now - 60_000,
+          expires_at_ms: now + 600_000,
+        },
+      ],
     },
-    slots: { in_use: 0, limit: 1, check: "ok" },
-    leases: [],
-    observed_at_ms: now,
-    next_probe_at_ms: now + 300_000,
-    created_at_ms: now,
-    updated_at_ms: now,
-    revoked_at_ms: null,
+    accounts: [
+      {
+        account_id: "alice@example.com",
+        provider: "anthropic",
+        billing_kind: "subscription",
+        status: "active",
+        status_reason: null,
+        pool_id: "anthropic:keep:claude-main",
+        budget_micro_usd: 50_000_000,
+        budget_verified: true,
+        spent_micro_usd: 1_250_000,
+        committed_micro_usd: 0,
+        in_flight_reserved_micro_usd: 500_000,
+        available_micro_usd: 48_250_000,
+        updated_at_ms: now,
+      },
+    ],
+    pools: [
+      {
+        id: "anthropic:keep:claude-main",
+        provider: "anthropic",
+        source: "keep+budget",
+        available: true,
+        availability: "available",
+        unavailable_reason: null,
+        counted_once: true,
+        nodes: ["n252"],
+        accounts: ["alice@example.com"],
+        billing_kinds: ["subscription"],
+        leases_in_use: 1,
+      },
+    ],
+    presets: [
+      {
+        preset_id: "claude-main",
+        engine_label: "claude",
+        model_label: "claude-opus-5-5",
+        profile: "default",
+        driver: "claude",
+        state: "active",
+        routing_grade: "l2",
+        cost_rank: 1,
+        routable: true,
+        cooling_until_ms: null,
+      },
+    ],
+    counts: {
+      accounts: 1,
+      pools: 1,
+      available_pools: 1,
+      leases_in_use: 1,
+      presets: 1,
+      routable_presets: 1,
+    },
     ...overrides,
   };
 }
 
-function payload(subscriptions: unknown[] = [subscription()], pools: unknown[] = []) {
-  return {
-    generated_at_ms: now,
-    storage: { durable: true, error: null },
-    sources: {
-      keep: {
-        available: true,
-        reason: null,
-        node: "n252",
-        last_contact_ms: now,
-        clock_skew_ms: 0,
-        stale: false,
-        leases: [],
-      },
-      cli: {
-        interfaces: [
-          {
-            engine: "claude",
-            provider: "anthropic",
-            title: "Claude Code",
-            status: "supported",
-            paid: false,
-            sign_in: "claude auth login",
-          },
-        ],
-      },
-    },
-    subscriptions,
-    pools,
-    counts: { subscriptions: subscriptions.length, pools: pools.length, available_pools: 0, leases_in_use: 0 },
-    keep_node: "n252",
-  };
-}
-
-test("normalizeSubscriptions refuses a shape without its two lists", () => {
-  for (const bad of [null, "html", {}, { subscriptions: [] }, { pools: [] }]) {
+test("normalizeSubscriptions refuses payloads missing keep or pools", () => {
+  for (const bad of [null, "html", {}, { keep: {} }, { pools: [] }]) {
     assert.throws(() => normalizeSubscriptions(bad), /not a valid subscriptions payload/);
   }
 });
 
-test("normalizeSubscriptions keeps only the documented fields", () => {
+test("normalizeSubscriptions keeps only documented non-secret fields and masks emails", () => {
   const decoded = normalizeSubscriptions(
-    payload([
-      subscription({
-        token: "sk-ant-raw",
-        secret: "raw-secret",
-        credential: "raw-credential",
-        api_key: "raw-key",
-        account: "alice@example.com",
-      }),
-    ]),
-  );
-  const text = JSON.stringify(decoded);
-  assert.equal(decoded.subscriptions.length, 1);
-  assert.equal(decoded.subscriptions[0].account, "a***@example.com");
-  for (const forbidden of ["sk-ant-raw", "raw-secret", "raw-credential", "raw-key", "alice@example.com", '"token"', '"secret"', '"credential"', '"api_key"']) {
-    assert.equal(text.includes(forbidden), false, `${forbidden} survived the decoder`);
-  }
-  assert.equal(decoded.keep.node, "n252");
-  assert.equal(decoded.keep.available, true);
-  assert.equal(decoded.cli[0].sign_in, "claude auth login");
-  assert.equal(decoded.counts.subscriptions, 1);
-});
-
-test("a malformed row is dropped, not shown as a blank subscription", () => {
-  const decoded = normalizeSubscriptions(payload([{ id: "", provider: "anthropic" }, { id: "x" }, subscription()]));
-  assert.equal(decoded.subscriptions.length, 1);
-  assert.equal(decoded.subscriptions[0].id, "anthropic-cli-0123456789ab");
-});
-
-test("a shared pool says it counts once", () => {
-  const decoded = normalizeSubscriptions(
-    payload(
-      [subscription({ shared_pool: true })],
-      [
+    payload({
+      accounts: [
         {
-          id: "anthropic:cli:claude:unidentified",
+          account_id: "alice@example.com",
           provider: "anthropic",
-          available: true,
-          availability: "available",
-          unavailable_reason: null,
-          counted_once: true,
-          presets: ["default", "cheap"],
-          subscriptions: ["one", "two"],
-          nodes: ["n252"],
-          slots: { in_use: 1, limit: 1, check: "full" },
+          billing_kind: "subscription",
+          status: "active",
+          token: "sk-ant-raw",
+          secret: "raw-secret",
+          credential: "raw-credential",
+          api_key: "raw-key",
+          updated_at_ms: now,
         },
       ],
-    ),
+    }),
   );
-  const pool = decoded.pools[0];
-  assert.equal(sharedPoolText(pool, "en"), "2 subscriptions on this one pool count once");
-  assert.equal(poolsSummary(decoded.pools, "en"), "1 quota pools, 1 available (1 shared by several presets, counted once)");
-  assert.equal(sharedPoolText({ ...pool, subscriptions: ["one"] }, "en"), "");
+  const text = JSON.stringify(decoded);
+  assert.equal(decoded.read_only, true);
+  assert.equal(decoded.accounts.length, 1);
+  assert.equal(decoded.accounts[0].account_id, "a***@example.com");
+  assert.equal(decoded.pools[0].accounts[0], "a***@example.com");
+  for (const forbidden of [
+    "sk-ant-raw",
+    "raw-secret",
+    "raw-credential",
+    "raw-key",
+    "alice@example.com",
+    '"token"',
+    '"secret"',
+    '"credential"',
+    '"api_key"',
+  ]) {
+    assert.equal(text.includes(forbidden), false, `${forbidden} survived decoder`);
+  }
+  assert.equal(decoded.keep.node, "n252");
+  assert.equal(decoded.keep.leases.length, 1);
+  assert.equal(decoded.presets[0].preset_id, "claude-main");
+  assert.equal(decoded.counts.routable_presets, 1);
 });
 
-test("availability never reads as available when it is not", () => {
+test("malformed account, pool, and preset entries are dropped fail-closed", () => {
+  const decoded = normalizeSubscriptions(
+    payload({
+      accounts: [{ account_id: "", provider: "anthropic" }, { account_id: "x" }],
+      pools: [{ id: "" }, { id: "valid-pool", provider: "google", available: false, availability: "unavailable" }],
+      presets: [{ preset_id: "" }, { preset_id: "p1", engine_label: "claude", model_label: "opus", state: "active", routable: true }],
+    }),
+  );
+  assert.equal(decoded.accounts.length, 0);
+  assert.equal(decoded.pools.length, 1);
+  assert.equal(decoded.pools[0].id, "valid-pool");
+  assert.equal(decoded.presets.length, 1);
+  assert.equal(decoded.presets[0].preset_id, "p1");
+});
+
+test("availability, pool summary, masking, and micro-USD helpers format honestly", () => {
   assert.equal(availabilityText("available", null, "en"), "available");
-  assert.equal(availabilityText("expired", null, "zh"), "已过期");
-  assert.equal(availabilityText("unavailable", "revoked", "en"), "unavailable: revoked");
-  assert.equal(availabilityText("unknown", "not observed yet", "en"), "unknown: not observed yet");
-  assert.equal(availabilityText("unknown", null, "en"), "unknown");
-});
+  assert.equal(availabilityText("unavailable", "Keep agent unreachable", "en"), "unavailable: Keep agent unreachable");
+  assert.equal(availabilityTone("available"), "text-success");
+  assert.equal(availabilityTone("unavailable"), "text-warning");
 
-test("unknown quota, plan and models say unknown, never a number", () => {
-  const one = normalizeSubscriptions(payload()).subscriptions[0];
-  assert.equal(quotaText(one.quota, "en"), "quota unknown");
-  assert.equal(one.quota.available, null);
-  assert.equal(planText(null, "en"), "unknown");
-  assert.equal(modelsText([], "en"), "unknown (no official list probed)");
-  assert.equal(modelsText(["claude-opus-5-5"], "en"), "claude-opus-5-5");
-});
+  const decoded = normalizeSubscriptions(payload());
+  assert.equal(poolsSummary(decoded.pools, "en"), "1 quota pool, 1 available");
+  assert.equal(poolsSummary(decoded.pools, "zh"), "1 个额度池，1 个可用");
 
-test("concurrency reads the slot check", () => {
-  const one = normalizeSubscriptions(payload()).subscriptions[0];
-  assert.equal(slotsText(one.slots, "en"), "0/1 in use");
-  assert.equal(slotsText({ in_use: 1, limit: 1, check: "full" }, "zh"), "并发 1/1（已满）");
-  assert.equal(slotsText({ in_use: 2, limit: 1, check: "over_capacity" }, "en"), "2/1 in use (over the granted slots)");
-  assert.equal(slotsText({ in_use: 2, limit: null, check: "unknown" }, "en"), "2 in use (limit unknown)");
-  assert.equal(slotsText({ in_use: 1, limit: 2, check: "unknown" }, "en"), "1/2 in use (not observed)");
-});
-
-test("the next probe is said in the page's words", () => {
-  assert.equal(nextProbeText(now + 30_000, now, "en"), "in 30s");
-  assert.equal(nextProbeText(now + 120_000, now, "en"), "in 2m");
-  assert.equal(nextProbeText(null, now, "en"), "verify to collect");
-  assert.equal(nextProbeText(now, now, "zh"), "现在");
-});
-
-test("an account is masked again on the page and an unknown one is said so", () => {
   assert.equal(maskAccount("alice@example.com"), "a***@example.com");
-  assert.equal(maskAccount("a***@example.com"), "a***@example.com");
   assert.equal(maskAccount("abcdef"), "ab***f");
   assert.equal(maskAccount("abc"), "***");
   assert.equal(maskAccount(null), null);
-  const unknown = normalizeSubscriptions(payload([subscription({ account: null })])).subscriptions[0] as Subscription;
-  assert.equal(accountText(unknown, "en"), "account unknown");
+
+  assert.equal(formatMicroUsd(1_250_000), "$1.25");
+  assert.equal(formatMicroUsd(0), "$0.00");
+  assert.equal(formatMicroUsd(null), "—");
 });
 
-test("the subscription answer is never written to browser storage", () => {
+test("subscriptions endpoint is never cached in browser snapshot storage", () => {
+  assert.equal(SUBSCRIPTIONS_URL, "/api/subscriptions");
   assert.equal(isSnapshotAllowed("/api/subscriptions"), false);
-  assert.equal(isSnapshotAllowed("/api/subscriptions/connect"), false);
-  assert.equal(isSnapshotAllowed("/api/subscriptions/discover"), false);
 });
 
-test("normalizeCandidates keeps only the discovery fields", () => {
-  const candidates = normalizeCandidates({
-    probed_at_ms: now,
-    candidates: [
-      {
-        id: "anthropic:cli:claude",
-        engine: "claude",
-        provider: "anthropic",
-        supported: true,
-        paid: false,
-        logged_in: true,
-        auth_method: "oauth_token",
-        account: "bob@example.com",
-        plan: "max",
-        expires_at_ms: null,
-        detail: null,
-        sign_in: "claude auth login",
-        token: "raw",
-      },
-    ],
-  });
-  assert.equal(candidates.length, 1);
-  assert.equal(candidates[0].account, "b***@example.com");
-  assert.equal(candidates[0].logged_in, true);
-  assert.equal(JSON.stringify(candidates).includes("raw"), false);
+test("SubscriptionsView is strictly read-only with zero fake forms or mutation controls", () => {
+  const viewSrc = readFileSync(new URL("../src/components/subscriptions/SubscriptionsView.tsx", import.meta.url), "utf8");
+  for (const forbidden of [
+    "Keep 条目 ID",
+    "default, cheap",
+    "DiscoverPanel",
+    "connectKeep",
+    "discoverSubscriptions",
+    "revokeSubscription",
+    "verifySubscription",
+    "reauthSubscription",
+    "<input",
+    "<select",
+  ]) {
+    assert.equal(viewSrc.includes(forbidden), false, `SubscriptionsView must not contain fake control: ${forbidden}`);
+  }
 });

@@ -234,32 +234,40 @@ pub(crate) fn window(
     length_ms: i64,
     query: &ReconciliationQuery,
 ) -> Result<Value, String> {
-    let mut answer = timed(store, name, length_ms, PostgresStore::cost_window)?;
-    let (Some(since_ms), Some(until_ms)) =
-        (answer["since_ms"].as_i64(), answer["until_ms"].as_i64())
-    else {
-        return Ok(answer);
-    };
+    let mission_id = query.mission_id;
+    let until_ms = store.database_now_ms().map_err(|error| error.to_string())?;
+    let since_ms = until_ms.saturating_sub(length_ms);
+    let mut answer = store
+        .cost_window_for_mission(since_ms, until_ms, mission_id)
+        .map_err(|error| error.to_string())?;
+    if let Value::Object(map) = &mut answer {
+        map.insert("window".to_string(), json!(name));
+        map.insert("since_ms".to_string(), json!(since_ms));
+        map.insert("until_ms".to_string(), json!(until_ms));
+        if let Some(mid) = mission_id {
+            map.insert("mission".to_string(), json!(mid));
+        }
+    }
     let previous_since = since_ms.saturating_sub(length_ms);
     let mut previous = store
-        .cost_summary(previous_since, since_ms)
+        .cost_summary_for_mission(previous_since, since_ms, mission_id)
         .map_err(|error| error.to_string())?;
     if let Value::Object(map) = &mut previous {
         map.insert("since_ms".to_string(), json!(previous_since));
         map.insert("until_ms".to_string(), json!(since_ms));
     }
     let trend = store
-        .cost_trend(since_ms, until_ms, trend_step(length_ms))
+        .cost_trend_for_mission(since_ms, until_ms, trend_step(length_ms), mission_id)
         .map_err(|error| error.to_string())?;
     let day_start = until_ms - until_ms.rem_euclid(DAY_MS);
     let budgets = store
-        .cost_budgets(day_start, until_ms.saturating_add(1))
+        .cost_budgets_for_mission(day_start, until_ms.saturating_add(1), mission_id)
         .map_err(|error| error.to_string())?;
     let sessions = store
         .cost_sessions(since_ms, until_ms)
         .map_err(|error| error.to_string())?;
     let coverage = store
-        .cost_coverage(since_ms, until_ms)
+        .cost_coverage_for_mission(since_ms, until_ms, mission_id)
         .map_err(|error| error.to_string())?;
     let (rec_since, rec_until) = match query.watermark_ms {
         Some(wm_ms) => (wm_ms.saturating_sub(length_ms), wm_ms.saturating_add(1)),
@@ -280,10 +288,11 @@ pub(crate) fn window(
     Ok(answer)
 }
 
-/// Parse optional `allocation`, `task`, `watermark_event_id`, and
+/// Parse optional `allocation`, `mission`, `task`, `watermark_event_id`, and
 /// `watermark_ms` parameters for `/api/cost`.
 pub(crate) fn reconciliation_query(
     allocation: Option<&str>,
+    mission: Option<&str>,
     task: Option<&str>,
     watermark_event_id: Option<&str>,
     watermark_ms: Option<&str>,
@@ -298,11 +307,21 @@ pub(crate) fn reconciliation_query(
             .map(|t| t.parse::<i64>().map_err(|_| format!("bad {name} {t}")))
             .transpose()
     };
+    let mission_id = opt_i64("mission", mission)?
+        .map(|id| {
+            if id > 0 {
+                Ok(id)
+            } else {
+                Err(format!("mission must be a positive integer, not {id}"))
+            }
+        })
+        .transpose()?;
     Ok(ReconciliationQuery {
         watermark_event_id: opt_i64("watermark_event_id", watermark_event_id)?,
         watermark_ms: opt_i64("watermark_ms", watermark_ms)?,
         allocation,
         task_id: opt_i64("task", task)?,
+        mission_id,
         ..ReconciliationQuery::default()
     })
 }
@@ -367,5 +386,19 @@ mod tests {
         assert_eq!(dollars(0.5), "$0.50");
         assert_eq!(dollars(0.001), "<$0.01");
         assert_eq!(dollars(0.0), "$0.00");
+    }
+
+    #[test]
+    fn mission_filter_requires_a_positive_integer() {
+        let parsed = super::reconciliation_query(None, Some("42"), None, None, None).expect("ok");
+        assert_eq!(parsed.mission_id, Some(42));
+        let empty = super::reconciliation_query(None, Some(""), None, None, None).expect("empty");
+        assert_eq!(empty.mission_id, None);
+        for bad in ["0", "-3", "abc", "1.5"] {
+            assert!(
+                super::reconciliation_query(None, Some(bad), None, None, None).is_err(),
+                "{bad} must be rejected"
+            );
+        }
     }
 }

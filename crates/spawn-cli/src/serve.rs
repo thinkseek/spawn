@@ -1,13 +1,10 @@
-//! HTTP API and static files for the observer UI: 35 GET route patterns
-//! (`GET /api/stream` among them) and 17 POST routes. Eight are a person's
-//! writes: session input, key, restart or reassign, mission resume, a
-//! message to the supervisor ([`master_message`]), approval act
-//! (`POST /api/approvals/<session_id>/act`) and attention triage
-//! (`POST /api/attention/triage`). Two are the feature registry's: scan and
-//! file association ([`feature_scan_post`], [`feature_associate_post`]). One
-//! is read-only side chat (`POST /api/sessions/<id>/side-chat`). Five are the
-//! subscription center's (issue #732): discovery, connection, verification,
-//! reauthorization and revocation ([`subscriptions::respond`]). Every route is a row of [`ROUTES`], which
+//! HTTP API and static files for the observer UI: 37 GET route patterns
+//! (`GET /api/stream` among them) and 14 POST routes. Eleven are a person's
+//! writes through `spawn_human_*`; two are the feature registry's: scan and
+//! file association ([`feature_scan_post`], [`feature_associate_post`]); one
+//! is read-only side chat (`POST /api/sessions/<id>/side-chat`). `GET
+//! /api/subscriptions` is strictly read-only runtime truth
+//! ([`subscriptions::read`]). Every route is a row of [`ROUTES`], which
 //! the router dispatches on; every route, with its method and CLI twin, is
 //! listed in docs/api.md, and a test keeps the two equal. The 11 routes
 //! issue 98 renamed answer under their old spellings too, 14 alias patterns
@@ -420,7 +417,6 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         gateway_bridge,
         #[cfg(test)]
         test_devices: None,
-        subscriptions: subscriptions::Store::from_env(),
         peers: server.peers(),
     };
     // Listen again on the same socket, or on the bound address, so a
@@ -725,8 +721,6 @@ struct Shared {
     /// In-memory device store double used by HTTP unit/integration tests in `serve.rs`.
     #[cfg(test)]
     test_devices: Option<Arc<device_auth::TestDeviceStore>>,
-    /// The subscription center's records (issue #732): display state only.
-    subscriptions: Arc<subscriptions::Store>,
     /// Whose request each is: tiny_http sees the front door's loopback
     /// bridge, never the client ([`transport`]).
     peers: Arc<transport::PeerTable>,
@@ -3252,11 +3246,6 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/master/message"),
     ("POST", "/api/approvals/<session_id>/act"),
     ("POST", "/api/attention/triage"),
-    ("POST", "/api/subscriptions/connect"),
-    ("POST", "/api/subscriptions/discover"),
-    ("POST", "/api/subscriptions/<id>/verify"),
-    ("POST", "/api/subscriptions/<id>/reauth"),
-    ("POST", "/api/subscriptions/<id>/revoke"),
     ("POST", "/api/tasks/<n>/checkpoints/action"),
     ("POST", "/api/features/scan"),
     ("POST", "/api/features/associate"),
@@ -3752,16 +3741,6 @@ fn handle_api_request(
         "/api/attention/triage" => {
             return guarded
                 .handle(|request| attention_triage::respond(request, &access, shared))
-                .map(|()| None);
-        }
-        "/api/subscriptions"
-        | "/api/subscriptions/connect"
-        | "/api/subscriptions/discover"
-        | "/api/subscriptions/<id>/verify"
-        | "/api/subscriptions/<id>/reauth"
-        | "/api/subscriptions/<id>/revoke" => {
-            return guarded
-                .handle(|request| subscriptions::respond(request, pattern, id, &access, shared))
                 .map(|()| None);
         }
         "/api/automations/act" => {
@@ -4855,6 +4834,7 @@ fn reader_with_bridge<'a>(
         "/api/alerts" => Box::new(move || alerts(query)),
         "/api/cost" => Box::new(move || cost(query)),
         "/api/core-lines" => Box::new(core_lines::core_lines),
+        "/api/subscriptions" => Box::new(|| Ok(subscriptions::read())),
         "/api/verifications" => Box::new(verifications),
         "/api/nodes" => Box::new(nodes),
         "/api/grading" => Box::new(grading),
@@ -9322,6 +9302,7 @@ fn cost(query: &str) -> Result<Value, String> {
         .map_err(|error| format!("{BAD_REQUEST}{error}"))?;
     let recon_query = crate::cost::reconciliation_query(
         parameter(query, "allocation"),
+        parameter(query, "mission"),
         parameter(query, "task"),
         parameter(query, "watermark_event_id"),
         parameter(query, "watermark_ms"),
@@ -12743,7 +12724,6 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
-            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -12960,7 +12940,6 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
-            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         }
@@ -13840,7 +13819,6 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
-            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -14089,7 +14067,6 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
-            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -14643,7 +14620,6 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
-            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -14862,7 +14838,6 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
-            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -16215,7 +16190,6 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
-            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -17695,7 +17669,7 @@ mod tests {
         );
         let gets = super::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
         let posts = super::ROUTES.iter().filter(|(m, _)| *m == "POST").count();
-        assert_eq!((gets, posts), (37, 19));
+        assert_eq!((gets, posts), (37, 14));
         assert!(
             doc.contains(&format!(
                 "serves {gets} GET route patterns and {posts} POST routes"
@@ -18209,7 +18183,7 @@ mod tests {
                 "duplicate route in routes.json: {method} {pattern}"
             );
         }
-        assert_eq!(super::ROUTES.len(), 56);
+        assert_eq!(super::ROUTES.len(), 51);
         for &(method, pattern) in super::ROUTES {
             let entry = by_key.get(&(method, pattern)).unwrap_or_else(|| {
                 panic!("missing canonical route in routes.json: {method} {pattern}")
@@ -18227,11 +18201,6 @@ mod tests {
                     "/api/features/scan"
                         | "/api/features/associate"
                         | "/api/sessions/<id>/side-chat"
-                        | "/api/subscriptions/connect"
-                        | "/api/subscriptions/discover"
-                        | "/api/subscriptions/<id>/verify"
-                        | "/api/subscriptions/<id>/reauth"
-                        | "/api/subscriptions/<id>/revoke"
                 ) {
                     "none"
                 } else {
@@ -19147,7 +19116,6 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
-            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         };
@@ -19494,7 +19462,6 @@ mod tests {
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
                 device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
                 test_devices: None,
-                subscriptions: super::subscriptions::Store::in_memory(),
                 gateway_bridge: None,
                 peers: server.peers(),
             });
@@ -19631,7 +19598,6 @@ mod tests {
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
                 device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
                 test_devices: None,
-                subscriptions: super::subscriptions::Store::in_memory(),
                 gateway_bridge: None,
                 peers: server.peers(),
             });
@@ -20044,7 +20010,6 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
-            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         });
@@ -21491,7 +21456,6 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
-            subscriptions: super::subscriptions::Store::in_memory(),
             gateway_bridge: None,
             peers: server.peers(),
         };
@@ -22399,7 +22363,6 @@ mod tests {
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
                 device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
                 test_devices: devices,
-                subscriptions: super::subscriptions::Store::in_memory(),
                 gateway_bridge: None,
                 peers: server.peers(),
             });
