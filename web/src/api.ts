@@ -1,5 +1,6 @@
 import type { TriageSet } from "./attentionTriage.ts";
 import { normalizeAttention, type Attention } from "./attention.ts";
+import type { CheckpointActionRequest } from "./taskCheckpoints.ts";
 import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
   TOKEN_KEY,
@@ -959,6 +960,22 @@ export async function postPause(
   return postJson(
     `/api/missions/${encodeURIComponent(String(mission))}/pause`,
     reason === undefined ? {} : { reason },
+    signal,
+    keyHeader({ key }),
+  );
+}
+
+/** `POST /api/tasks/<n>/checkpoints/action`: non-destructive fork, rollback, or
+ * authorized cross-model handoff from a confirmed workspace checkpoint (#736). */
+export async function postTaskCheckpointAction(
+  taskId: number,
+  body: CheckpointActionRequest,
+  key: string,
+  signal?: AbortSignal,
+): Promise<{ status: number | null; body: unknown }> {
+  return postJson(
+    `/api/tasks/${encodeURIComponent(String(taskId))}/checkpoints/action`,
+    { ...body },
     signal,
     keyHeader({ key }),
   );

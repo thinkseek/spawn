@@ -12,6 +12,7 @@ pub mod cas_batch;
 pub mod cas_sync;
 pub mod codec;
 pub mod grant;
+pub mod handoff;
 pub mod json;
 pub mod recovery;
 pub mod refusal;

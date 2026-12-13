@@ -1430,6 +1430,12 @@ pub(crate) fn auth_profiles_root_dir() -> Result<PathBuf, String> {
     auth_profiles_root_dir_with(&|name| env_value(name))
 }
 
+/// Optional local D6 CAS root configured for checkpoint integrity verification
+/// and corruption fallback (`SPAWN_CAS_DIR`).
+pub(crate) fn checkpoint_cas_dir() -> Option<PathBuf> {
+    env_value("SPAWN_CAS_DIR").map(PathBuf::from)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

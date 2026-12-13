@@ -15324,6 +15324,7 @@ declare
     v_event_name text := 'control';
     v_fenced_epoch bigint;
     v_spec jsonb;
+    v_cost jsonb;
     v_problem text;
     v_effective_target text;
     -- R5-1 (PR#400): the caller's opt-in to refuse fencing a lease that is
@@ -15376,13 +15377,12 @@ begin
     -- boolean; anything else is a bad request before the job row is locked
     -- or any write happens. Extraction happens here; the key is stripped
     -- from the merged spec below so it never reaches `spawn_remote_jobs.spec`.
-    if p_recovery_spec ? 'require_lease_expired'
-       and jsonb_typeof(p_recovery_spec -> 'require_lease_expired') not in ('null', 'boolean') then
+    if (p_recovery_spec ? 'require_lease_expired' and jsonb_typeof(p_recovery_spec -> 'require_lease_expired') not in ('null', 'boolean'))
+       or (p_recovery_spec ? 'checkpoint_turn_seq' and jsonb_typeof(p_recovery_spec -> 'checkpoint_turn_seq') <> 'null' and (jsonb_typeof(p_recovery_spec -> 'checkpoint_turn_seq') <> 'number' or (p_recovery_spec ->> 'checkpoint_turn_seq') !~ '^[1-9][0-9]*$'))
+       or (p_recovery_spec ? 'checkpoint_lease_epoch' and jsonb_typeof(p_recovery_spec -> 'checkpoint_lease_epoch') <> 'null' and (jsonb_typeof(p_recovery_spec -> 'checkpoint_lease_epoch') <> 'number' or (p_recovery_spec ->> 'checkpoint_lease_epoch') !~ '^[1-9][0-9]*$')) then
         return jsonb_build_object('ok', false, 'error', 'bad_request');
     end if;
-    v_require_lease_expired := coalesce(
-        (p_recovery_spec ->> 'require_lease_expired')::boolean, false
-    );
+    v_require_lease_expired := coalesce((p_recovery_spec ->> 'require_lease_expired')::boolean, false);
 
     select j.* into v_old from spawn_remote_jobs j where j.job_id = p_job_id for update;
     if not found then
@@ -15575,6 +15575,7 @@ begin
     select c.* into v_ckpt
       from spawn_remote_checkpoints c
      where c.job_id = p_job_id
+       and (nullif(p_recovery_spec ->> 'checkpoint_turn_seq', '') is null or c.turn_seq = (p_recovery_spec ->> 'checkpoint_turn_seq')::bigint) and (nullif(p_recovery_spec ->> 'checkpoint_lease_epoch', '') is null or c.lease_epoch = (p_recovery_spec ->> 'checkpoint_lease_epoch')::bigint)
      order by c.recorded_at_ms desc, c.lease_epoch desc, c.turn_seq desc
      limit 1;
     if not found then
@@ -15625,7 +15626,7 @@ begin
               );
     -- R5-1: the guard flag is control-plane only; remove it from the spec
     -- that becomes the successor row (and from any re-merged old spec).
-    v_spec := v_spec - 'require_lease_expired';
+    v_spec := v_spec - 'require_lease_expired' - 'checkpoint_turn_seq' - 'checkpoint_lease_epoch';
     if jsonb_typeof(v_spec -> 'inputs') is distinct from 'object' then
         return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', 'inputs');
     end if;
@@ -15658,11 +15659,13 @@ begin
                                   'problem', 'context_digest');
     end if;
 
+    v_cost := case when (v_spec #>> '{inputs,engine}') is not null and (v_spec #>> '{inputs,engine}') is distinct from (v_old.spec #>> '{inputs,engine}') then (coalesce(v_old.cost, '{}'::jsonb) - ('agent_' || coalesce(v_old.spec #>> '{inputs,engine}', ''))) || jsonb_build_object('agent_' || (v_spec #>> '{inputs,engine}'), 1) else coalesce(v_old.cost, '{}'::jsonb) end;
+
     v_problem := spawn_remote_agent_job_problem(jsonb_build_object(
         'job_id', p_new_job_id,
         'kind', 'agent',
         'spec', v_spec,
-        'cost', coalesce(v_old.cost, '{}'::jsonb),
+        'cost', v_cost,
         'attended_on', v_old.attended_on
     ));
     if v_problem is not null then
@@ -15719,7 +15722,7 @@ begin
         'job_id', p_new_job_id,
         'kind', 'agent',
         'spec', v_spec,
-        'cost', coalesce(v_old.cost, '{}'::jsonb),
+        'cost', v_cost,
         'attended_on', v_old.attended_on
     ));
     if v_problem is not null then
@@ -15769,7 +15772,7 @@ begin
     v_cand.kind := 'agent';
     v_cand.spec := v_spec;
     v_cand.requires := coalesce(v_old.requires, '{}'::jsonb);
-    v_cand.cost := coalesce(v_old.cost, '{}'::jsonb);
+    v_cand.cost := v_cost;
     v_cand.required_labels := coalesce(v_old.required_labels, '{}'::text[]);
     v_cand.excluded_nodes := v_excluded;
 
@@ -15849,7 +15852,7 @@ begin
         enqueued_at_ms, queue_deadline_ms, attended_on, required_labels
     ) values (
         p_new_job_id, 'agent', v_old.cell_id, v_old.priority, null, v_old.mission_id, v_old.task_id,
-        v_spec, coalesce(v_old.requires, '{}'::jsonb), coalesce(v_old.cost, '{}'::jsonb),
+        v_spec, coalesce(v_old.requires, '{}'::jsonb), v_cost,
         v_old.base_commit, v_excluded, v_old.max_attempts, v_now, v_now + 60000, v_old.attended_on,
         coalesce(v_old.required_labels, '{}'::text[])
     );
@@ -19648,17 +19651,16 @@ begin
                -- An agent job completed and not yet judged waits for collection.
                and not (j.kind = 'agent' and j.state = 'completed'
                         and j.result ->> 'lease_epoch' = j.lease_epoch::text)
-               -- A dead-lettered agent job its delivered task still waits on
-               -- stays until its alert is recorded (agent_jobs' dead letter).
                and not spawn_remote_job_dead_unalerted(j.job_id, j.kind, j.state, j.task_id)
+               and not (j.task_id is not null and exists (select 1 from mission_tasks t where t.id = j.task_id and t.state not in ('landed', 'cancelled')) and exists (select 1 from spawn_remote_checkpoints c where c.job_id = j.job_id))
              order by coalesce(j.finished_at_ms, j.enqueued_at_ms), j.job_id
              limit v_max_row_deletes
                for update skip locked
-        )
-        delete from spawn_remote_jobs j
-         using doomed_j d
-         where j.job_id = d.job_id;
-        get diagnostics v_deleted_remote_jobs = row_count;
+        ),
+        deleted_j as (delete from spawn_remote_jobs j using doomed_j d where j.job_id = d.job_id returning j.job_id),
+        deleted_r as (delete from spawn_refs r using deleted_j d where r.kind = 'wip' and r.name = 'remote-ckpt/' || d.job_id returning r.project, r.name, r.kind, r.snapshot),
+        logged_r as (insert into spawn_ref_log (project, name, kind, old_snapshot, new_snapshot, reason, at_ms) select project, name, kind, snapshot, snapshot, 'gc.remote_ckpt_pruned', v_now from deleted_r)
+        select count(*)::integer into v_deleted_remote_jobs from deleted_j;
 
         -- Single audit record in control log.
         v_audit_event_id := spawn_host_record(jsonb_build_object(
@@ -19729,6 +19731,7 @@ begin
                  and not (j.kind = 'agent' and j.state = 'completed'
                           and j.result ->> 'lease_epoch' = j.lease_epoch::text)
                  and not spawn_remote_job_dead_unalerted(j.job_id, j.kind, j.state, j.task_id)
+                 and not (j.task_id is not null and exists (select 1 from mission_tasks t where t.id = j.task_id and t.state not in ('landed', 'cancelled')) and exists (select 1 from spawn_remote_checkpoints c where c.job_id = j.job_id))
                order by coalesce(j.finished_at_ms, j.enqueued_at_ms), j.job_id
                limit v_max_row_deletes
           ) cand;
