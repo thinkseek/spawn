@@ -27,14 +27,27 @@ export { missionName };
 
 export type Phase = "queued" | "working" | "review" | "gate" | "landing" | "revise";
 
-export const PHASE_LABEL: Record<Phase, string> = {
-  queued: "assigned",
-  working: "working",
-  review: "review",
-  gate: "gated",
-  landing: "landing",
-  revise: "sent back",
-};
+// A delivery may still be queued on a remote node. It does not prove runtime.
+export const PHASE_LABEL = {
+  queued: { zh: "等待派发", en: "Awaiting dispatch" },
+  working: { zh: "已派给 Agent", en: "Dispatched to agent" },
+  review: { zh: "评审", en: "Review" },
+  gate: { zh: "自动验证", en: "Gate" },
+  landing: { zh: "合入中", en: "Landing" },
+  revise: { zh: "退回待重派", en: "Awaiting rework" },
+} satisfies Record<Phase, { zh: string; en: string }>;
+
+export function taskAgent(task: Pick<MissionTask, "agent_id" | "kind">, locale: "zh" | "en") {
+  const id = task.agent_id?.trim();
+  if (!id) return locale === "zh" ? "执行者未知" : "Unknown agent";
+  if (task.kind === "resident") {
+    return (locale === "zh" ? "常驻 " : "Resident ") + id.replace(/^agent_resident_/, "");
+  }
+  if (task.kind === "ephemeral") {
+    return (locale === "zh" ? "临时 " : "Temporary ") + id.replace(/^agent_worker_/, "");
+  }
+  return id;
+}
 
 /** How a bar ended: `accepted` is the end of an ungated mission's task. */
 export type Outcome = "landed" | "accepted" | "cancelled" | "aborted" | "open";
