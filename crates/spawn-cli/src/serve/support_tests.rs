@@ -5,6 +5,7 @@
 //! reused by `serve`'s own unit tests and the subscription center tests
 //! (`serve/subscriptions/tests.rs`).
 
+#![cfg(test)]
 #![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
