@@ -106,7 +106,7 @@ pub use task_records::{
     TaskAbortedRecord, TaskCancelledRecord, TaskDeliveredRecord, TaskDelivery,
     TaskForkFailedRecord, TaskHeldRecord, TaskLandedRecord, TaskOverBudgetRecord,
     TaskReleasedRecord, TaskReportUnfinishedRecord, TaskReroutedRecord, TaskRestartedRecord,
-    TaskReviewedRecord, TaskShadowGatedRecord, TaskStolenRecord,
+    TaskReviewedRecord, TaskShadowGatedRecord, TaskStolenRecord, remote_restart_reset_state,
 };
 pub use task_reported::{ReportBody, TaskReportedRecord};
 pub use vocab::{

@@ -88,13 +88,11 @@ fn task_state_after(record: &Value, accept_gate: bool, revisions: i64) -> Option
         }
         "task.landed" => "landed",
         "task.aborted" | "task.over_budget" | "task.cancelled" => "cancelled",
-        "task.restarted" if record["redispatch"].as_bool() == Some(true) => {
-            if record["revisions"].as_i64().unwrap_or(revisions) > 0 {
-                "revise"
-            } else {
-                "assigned"
-            }
-        }
+        "task.restarted" => spawn_core::control::remote_restart_reset_state(
+            record["redispatch"].as_bool() == Some(true),
+            record["revisions"].as_i64().unwrap_or(revisions),
+        )?
+        .as_str(),
         _ => return None,
     };
     Some(state.to_string())

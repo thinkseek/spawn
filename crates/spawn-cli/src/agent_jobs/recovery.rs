@@ -685,11 +685,7 @@ fn commit_peer_failover(
         DispatchMode::Auto,
     ) {
         Ok(val) => {
-            if let Some(job_id) = val
-                .get("remote_job")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            {
+            if let Some(job_id) = remote_job_id(&val) {
                 job_id.to_string()
             } else {
                 eprintln!(
@@ -1047,11 +1043,7 @@ fn wake_one_recovery(
     let remote = build_wake_remote(store, task.task_id, task.remote_job.as_deref());
     let new_job = match dispatch(store, root, &remote, &lookup, DispatchMode::Auto) {
         Ok(val) => {
-            if let Some(job_id) = val
-                .get("remote_job")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            {
+            if let Some(job_id) = remote_job_id(&val) {
                 job_id.to_string()
             } else {
                 return Some(format!(
@@ -1086,6 +1078,12 @@ fn wake_one_recovery(
         "recovery-wake: task {} woke once (seq {wake_seq}) -> dispatched {new_job}",
         task.task_id
     ))
+}
+
+fn remote_job_id(val: &Value) -> Option<&str> {
+    val.get("remote_job")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
 }
 
 fn build_wake_remote(store: &PostgresStore, task_id: i64, old_job_id: Option<&str>) -> Remote {

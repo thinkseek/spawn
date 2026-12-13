@@ -171,23 +171,22 @@ pub struct TaskReroutedRecord {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// Closed classification of a `task.restarted` record: either a local
-/// session resume (task stays `delivered`) or a remote dead/terminal job
-/// redispatch (task resets to `assigned` or `revise`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestartMode<'a> {
-    /// Local worker restart; the task stays `delivered`.
-    LocalResume {
-        /// Optional restarted execution identifier.
-        execution_id: Option<&'a str>,
-    },
-    /// Remote non-running job restart; resets task state for fresh dispatch.
-    RemoteRedispatch {
-        /// Previous terminal remote job identifier.
-        old_remote_job: Option<&'a str>,
-        /// Task revision count at the time of restart.
-        revisions: i64,
-    },
+/// Task state transition for a `task.restarted` control record: local restarts
+/// stay `delivered` (`None`), while remote redispatches reset to `assigned` or
+/// `revise` depending on `revisions` (matches `sql/schema.sql::spawn_control_apply`).
+#[must_use]
+pub const fn remote_restart_reset_state(
+    redispatch: bool,
+    revisions: i64,
+) -> Option<crate::mission::TaskState> {
+    if !redispatch {
+        return None;
+    }
+    Some(if revisions > 0 {
+        crate::mission::TaskState::Revise
+    } else {
+        crate::mission::TaskState::Assigned
+    })
 }
 
 /// Payload for `task.restarted`.
@@ -235,36 +234,14 @@ pub struct TaskRestartedRecord {
 }
 
 impl TaskRestartedRecord {
-    /// Closed restart mode matching SQL `spawn_control_apply`.
-    #[must_use]
-    pub fn restart_mode(&self) -> RestartMode<'_> {
-        if self.redispatch {
-            RestartMode::RemoteRedispatch {
-                old_remote_job: self.old_remote_job.as_deref(),
-                revisions: self.revisions.unwrap_or(0),
-            }
-        } else {
-            RestartMode::LocalResume {
-                execution_id: self.execution_id.as_deref(),
-            }
-        }
-    }
-
     /// Task state transition produced by this restart, or `None` when the task
     /// stays `delivered` (matches `sql/schema.sql::spawn_control_apply`).
     #[must_use]
     pub fn reset_state(&self, fallback_revisions: i64) -> Option<crate::mission::TaskState> {
-        match self.restart_mode() {
-            RestartMode::LocalResume { .. } => None,
-            RestartMode::RemoteRedispatch { .. } => {
-                let revs = self.revisions.unwrap_or(fallback_revisions);
-                Some(if revs > 0 {
-                    crate::mission::TaskState::Revise
-                } else {
-                    crate::mission::TaskState::Assigned
-                })
-            }
-        }
+        remote_restart_reset_state(
+            self.redispatch,
+            self.revisions.unwrap_or(fallback_revisions),
+        )
     }
 }
 

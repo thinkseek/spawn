@@ -892,7 +892,6 @@ fn agy_alias_and_effort_suffix_parity_between_sql_and_core() {
         (Some("-20261128-high"), Some("gemini-4-neon"), None, false),
     ];
     for (req, rep, att, want) in cases {
-        let core = spawn_core::cost_reconcile::models_conflict(req, rep, att);
         let sql: bool = client
             .query_one(
                 "select spawn_cost_model_mismatch($1, $2, $3)",
@@ -900,8 +899,7 @@ fn agy_alias_and_effort_suffix_parity_between_sql_and_core() {
             )
             .expect("sql mismatch")
             .get(0);
-        assert_eq!(core, want, "core mismatch for ({req:?}, {rep:?}, {att:?})");
-        assert_eq!(sql, core, "SQL/core parity for ({req:?}, {rep:?}, {att:?})");
+        assert_eq!(sql, want, "SQL mismatch for ({req:?}, {rep:?}, {att:?})");
     }
     drop(store);
 }

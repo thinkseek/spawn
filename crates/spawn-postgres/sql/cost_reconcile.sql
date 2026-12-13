@@ -30,45 +30,42 @@ do $$ begin
     end if;
 end $$;
 
--- True when requested, reported, or attested models conflict (#733); mirrors
--- `spawn_core::cost_reconcile::canonical_model_id` (trim/lowercase, strip effort
--- and 6-8 digit date suffixes, resolve explicit closed request aliases like
--- `gemini-pro-orchestrator-neon` -> `gemini-4-neon`). Never infers a vendor.
+-- True when requested, reported, or attested models conflict (#733): trim and
+-- lowercase, strip effort tiers and 6-8 digit date suffixes, resolve explicit
+-- closed request aliases (`gemini-pro-orchestrator-neon` -> `gemini-4-neon`).
+-- Single source of truth for mismatch detection; never infers a vendor.
 create or replace function spawn_cost_model_mismatch(p_req text, p_rep text, p_att text)
 returns boolean language sql immutable as $$
     with norm as (
         select
-            case s.req
+            case s.c
                 when 'gemini-pro-orchestrator-neon' then 'gemini-4-neon'
                 when 'gemini-pro-orchestrator' then 'gemini-4-carbon'
                 when 'gemini-pro-orchestrator-argon' then 'gemini-4-argon'
-                else s.req
-            end as req,
-            case s.rep
-                when 'gemini-pro-orchestrator-neon' then 'gemini-4-neon'
-                when 'gemini-pro-orchestrator' then 'gemini-4-carbon'
-                when 'gemini-pro-orchestrator-argon' then 'gemini-4-argon'
-                else s.rep
-            end as rep,
-            case s.att
-                when 'gemini-pro-orchestrator-neon' then 'gemini-4-neon'
-                when 'gemini-pro-orchestrator' then 'gemini-4-carbon'
-                when 'gemini-pro-orchestrator-argon' then 'gemini-4-argon'
-                else s.att
-            end as att
-        from (
-            select
-                nullif(regexp_replace(regexp_replace(regexp_replace(lower(btrim(regexp_replace(coalesce(p_req, ''), '^\s+|\s+$', '', 'g'), E' \t\r\n\x0b\x0c' || chr(160) || chr(12288))), '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as req,
-                nullif(regexp_replace(regexp_replace(regexp_replace(lower(btrim(regexp_replace(coalesce(p_rep, ''), '^\s+|\s+$', '', 'g'), E' \t\r\n\x0b\x0c' || chr(160) || chr(12288))), '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as rep,
-                nullif(regexp_replace(regexp_replace(regexp_replace(lower(btrim(regexp_replace(coalesce(p_att, ''), '^\s+|\s+$', '', 'g'), E' \t\r\n\x0b\x0c' || chr(160) || chr(12288))), '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as att
+                else s.c
+            end as canonical
+        from unnest(array[p_req, p_rep, p_att]) as u(raw)
+        cross join lateral (
+            select nullif(
+                regexp_replace(
+                    regexp_replace(
+                        regexp_replace(
+                            lower(btrim(
+                                regexp_replace(coalesce(u.raw, ''), '^\s+|\s+$', '', 'g'),
+                                E' \t\r\n\x0b\x0c' || chr(160) || chr(12288)
+                            )),
+                            '-(low|medium|high|xhigh|max)$', ''
+                        ),
+                        '-[0-9]{6,8}$', ''
+                    ),
+                    '-(low|medium|high|xhigh|max)$', ''
+                ),
+                ''
+            ) as c
         ) s
+        where s.c is not null
     )
-    select coalesce(
-        (req is not null and rep is not null and req <> rep)
-        or (req is not null and att is not null and req <> att)
-        or (rep is not null and att is not null and rep <> att),
-        false
-    ) from norm
+    select count(distinct canonical) > 1 from norm
 $$;
 
 create or replace function spawn_cost_task_conflict(p_task bigint)
