@@ -283,6 +283,7 @@ mod wake;
 mod watermark;
 
 pub use acks::{AckRecord, ReportAnswer};
+pub use activity::ObservedEventRow;
 pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMatch};
 pub use attention_triage::{
     MAX_SNOOZE_MS, MAX_TRIAGE_TARGET_BYTES, TriageApplied, TriageMark, TriageMarks, TriageSet,

@@ -219,8 +219,6 @@ use spawn_core::server_error::{self, Service as ServerErrorService};
 use spawn_postgres::ServeWatermark;
 use tiny_http::{Header, Method, Request, Response};
 
-use spawn_core::id::{TerminalName, WorkspaceId};
-use spawn_core::port::TerminalHost;
 use spawn_core::tui::{TerminalAddress, TuiAction};
 use spawn_host::herdr_global::{DiscoveryScope, HerdrGlobalClient, SocketScope};
 
@@ -245,9 +243,6 @@ pub(super) fn session_id(id: &str) -> Result<SessionId, String> {
 /// Gate rejections (or aborts) in a row that halt a mission, mirrored from
 /// the integrator for display.
 const HALT_AFTER: u32 = 3;
-
-/// Pane lines the RSI page shows.
-const PANE_LINES: usize = 120;
 
 /// Default page size of the timeline.
 const DEFAULT_LIMIT: usize = 200;
@@ -4311,7 +4306,26 @@ pub(in crate::serve) fn agent_events_answer_with_bridge(
         && let Some((node, local)) =
             attach::GatewayBridgeClient::split_remote_address(address.as_str())
     {
-        let report = bridge.events(node, local, visibility, limit, after_key.as_deref())?;
+        let exec_id = bridge.remote_job_execution_id(address.as_str(), local, visibility);
+        let persisted = open_store()
+            .ok()
+            .and_then(|store| {
+                let cap = i64::try_from(limit).unwrap_or(1000).clamp(200, 1000);
+                let rows = store
+                    .recent_agent_observed(exec_id.as_deref(), Some(address.as_str()), cap)
+                    .ok();
+                give_back_reader();
+                rows
+            })
+            .unwrap_or_default();
+        let (_, report) = bridge.events_with_observed(
+            node,
+            local,
+            visibility,
+            limit,
+            after_key.as_deref(),
+            &persisted,
+        )?;
         let value = serde_json::to_value(&report)
             .map_err(|err| (500, format!("serialize agent events: {err}")))?;
         return Ok(answers::answer(
@@ -4810,7 +4824,9 @@ fn reader_with_bridge<'a>(
         "/api/sessions/<id>" => Box::new(move || session(id, query)),
         "/api/sessions/<id>/commands" => Box::new(move || session_list(id, "commands", query)),
         "/api/sessions/<id>/judgements" => Box::new(move || session_list(id, "judgements", query)),
-        "/api/sessions/<id>/pane" => Box::new(move || pane_with_bridge(id, None, gateway_bridge)),
+        "/api/sessions/<id>/pane" => {
+            Box::new(move || attach::pane_with_bridge(id, None, gateway_bridge))
+        }
         "/api/tasks/<n>" => Box::new(move || mission_task(id)),
         "/api/tasks/<n>/gate" => Box::new(move || rsi_task(id)),
         _ => return None,
@@ -8723,7 +8739,8 @@ fn rsi_pane_with_bridge(
                           "captured_at_ms": now_ms(), "text": "" }));
     };
     let session = resident["session_id"].as_str().unwrap_or_default();
-    let mut body = pane_with_bridge(session, resident["agent_id"].as_str(), gateway_bridge)?;
+    let mut body =
+        attach::pane_with_bridge(session, resident["agent_id"].as_str(), gateway_bridge)?;
     body["session_id"] = json!(session);
     Ok(body)
 }
@@ -8864,98 +8881,6 @@ fn session_list(id: &str, what: &str, query: &str) -> Result<Value, String> {
             .commands_json(session.as_str(), limit, crate::config::message_taken_ms())
             .map_err(err),
     }
-}
-
-/// The tail of a session's terminal, read from Herdr: a live peek at compute,
-/// not storage. Capturing a pane changes nothing, so the API stays read-only.
-/// It leaves the host masked unless the session's newest start is
-/// positively Claude Code's (decision C2, N4: a failed lookup masks;
-/// `spawn_core::driver::excerpt_for`).
-/// `owner` names the session's agent when the session has no state yet (a
-/// resident before its first event).
-fn pane_with_bridge(
-    id: &str,
-    owner: Option<&str>,
-    gateway_bridge: Option<&attach::GatewayBridgeClient>,
-) -> Result<Value, String> {
-    let store = open_store()?;
-    let session = session_id(id)?;
-    let latest = store.executions(&session).map_err(err)?.into_iter().next();
-    let Some(execution) = latest else {
-        return Ok(
-            json!({ "live": false, "terminal": null, "captured_at_ms": now_ms(), "text": "" }),
-        );
-    };
-    let Some(agent) = store
-        .state(&session)
-        .map_err(err)?
-        .map(|state| state.agent_id.to_string())
-        .or_else(|| owner.map(str::to_string))
-    else {
-        return Err(format!("{id} has no owner"));
-    };
-    let live = execution.ended_at.is_none();
-    let engine = store.latest_engine(&session).ok().flatten();
-    let terminal = TerminalName::for_execution(&execution.execution_id);
-    let root = env_or("SPAWN_WORKSPACE_ROOT", "/tmp");
-    let workspace = WorkspaceId::new(format!("{agent}:{root}/{agent}")).map_err(err)?;
-    let host = crate::config::terminal_host()?;
-    let text = if live {
-        let raw = host
-            .capture_tail(&terminal, &workspace, PANE_LINES)
-            .unwrap_or_default();
-        spawn_core::driver::excerpt_for(engine.as_deref(), &raw)
-    } else {
-        String::new()
-    };
-    let mut lines: Vec<&str> = text.lines().collect();
-    while lines.last().is_some_and(|line| line.trim().is_empty()) {
-        lines.pop();
-    }
-    if live
-        && lines.is_empty()
-        && let Some(bridge) = gateway_bridge
-    {
-        give_back_reader();
-        if let Ok(terminals) = bridge.list_terminals(
-            false,
-            spawn_host::herdr_global::DiscoveryScope::SpawnManagedOnly,
-        ) && let Some(found) = terminals.into_iter().find(|t| {
-            matches!(
-                &t.origin,
-                spawn_core::tui::TerminalOrigin::SpawnManaged { owner_session, .. }
-                if owner_session == id
-            )
-        }) && let Some((node, local)) =
-            attach::GatewayBridgeClient::split_remote_address(&found.address)
-            && let Ok(snap) = bridge.snapshot(
-                node,
-                local,
-                spawn_host::herdr_global::DiscoveryScope::SpawnManagedOnly,
-            )
-        {
-            let excerpt = spawn_core::driver::excerpt_for(engine.as_deref(), &snap.plain_text());
-            let mut remote_lines: Vec<&str> = excerpt.lines().collect();
-            while remote_lines
-                .last()
-                .is_some_and(|line| line.trim().is_empty())
-            {
-                remote_lines.pop();
-            }
-            return Ok(json!({
-                "live": !remote_lines.is_empty(),
-                "terminal": found.address,
-                "captured_at_ms": now_ms(),
-                "text": remote_lines.join("\n"),
-            }));
-        }
-    }
-    Ok(json!({
-        "live": live && !lines.is_empty(),
-        "terminal": terminal.as_str(),
-        "captured_at_ms": now_ms(),
-        "text": lines.join("\n"),
-    }))
 }
 
 fn session(id: &str, query: &str) -> Result<Value, String> {

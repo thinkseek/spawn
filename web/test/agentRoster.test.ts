@@ -524,4 +524,18 @@ test("a queued remote worker is listed as active with its remote descriptor", as
   assert.equal(remote?.node, "n252");
   assert.equal(remote?.resident_name, "langlogic");
   assert.equal(normalized.agents[0]?.status?.kind, "working");
+
+  // Remote spawn-node terminal matched via `spawn_job_id` label even when
+  // `origin.kind === "external"` or `execution_id` is `exec_<job_id>`.
+  const remoteTerm: DiscoveredTerminal = {
+    ...terminal("n252/t60", null, true),
+    machine: "n252",
+    name: "t60",
+    labels: { spawn_job_id: "agent-2f61", spawn_terminal: "t60" },
+  };
+  assert.equal(
+    matchAgentTerminal([remoteTerm], { session_id: "session_resident_langlogic", execution_id: "exec_agent-2f61" }),
+    remoteTerm,
+  );
+  assert.equal(matchAgentTerminal([remoteTerm], normalized.agents[0]!), remoteTerm);
 });

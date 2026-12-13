@@ -9,14 +9,9 @@
 // Pure: no runtime imports, so `node --test` loads it as it is
 // (test/agentRoster.test.ts).
 
-import type { AgentDiscoveryState, DiscoveredTerminal, TerminalOrigin } from "./agentRuntime.ts";
+import type { AgentDiscoveryState, DiscoveredTerminal } from "./agentRuntime.ts";
 import type { FleetAgent } from "./fleet.ts";
 import { tr, type Locale } from "./i18n.ts";
-
-/** A terminal whose origin is the Spawn-managed variant (narrowed). */
-type SpawnManagedTerminal = DiscoveredTerminal & {
-  origin: Extract<TerminalOrigin, { kind: "spawn_managed" }>;
-};
 
 /** One agent of the list. */
 export interface RosterAgent {
@@ -82,6 +77,7 @@ export type AgentTerminalTarget =
       agentId?: string | null;
       execution_id?: string | null;
       executionId?: string | null;
+      remote?: { job_id?: string | null } | null;
     };
 
 interface NormalizedTarget {
@@ -94,10 +90,14 @@ function normalizeTarget(target: AgentTerminalTarget): NormalizedTarget {
   if (typeof target === "string") {
     return { sessionId: target, agentId: null, executionId: null };
   }
+  const remoteJobId = target.remote?.job_id ?? null;
   return {
     sessionId: target.session_id ?? target.sessionId ?? "",
     agentId: target.agent_id ?? target.agentId ?? null,
-    executionId: target.execution_id ?? target.executionId ?? null,
+    executionId:
+      target.execution_id ??
+      target.executionId ??
+      (remoteJobId ? `exec_${remoteJobId}` : null),
   };
 }
 
@@ -143,31 +143,45 @@ export function matchAgentTerminal(
   target: AgentTerminalTarget,
 ): DiscoveredTerminal | null {
   const { sessionId, agentId, executionId } = normalizeTarget(target);
-  const spawnManaged = terminals.filter(
-    (terminal): terminal is SpawnManagedTerminal => terminal.origin.kind === "spawn_managed",
+  const managed = terminals.filter(
+    (terminal) =>
+      terminal.origin.kind === "spawn_managed" || Boolean(terminal.labels?.["spawn_job_id"]),
   );
 
   const byOwnerSession = pickCandidate(
-    spawnManaged.filter((terminal) => terminal.origin.owner_session === sessionId),
+    managed.filter(
+      (terminal) =>
+        terminal.origin.kind === "spawn_managed" && terminal.origin.owner_session === sessionId,
+    ),
   );
   if (byOwnerSession) return byOwnerSession;
 
   if (executionId) {
+    const bareJobId = executionId.replace(/^exec_/, "");
     const byExecution = pickCandidate(
-      spawnManaged.filter(
-        (terminal) =>
-          terminal.origin.terminal_name === executionId ||
-          terminal.origin.terminal_name === `spawn-${executionId}`,
-      ),
+      managed.filter((terminal) => {
+        const termName =
+          terminal.origin.kind === "spawn_managed"
+            ? terminal.origin.terminal_name
+            : (terminal.labels?.["spawn_terminal"] ?? terminal.name);
+        const jobId = terminal.labels?.["spawn_job_id"];
+        return (
+          termName === executionId ||
+          termName === `spawn-${executionId}` ||
+          termName === bareJobId ||
+          (Boolean(jobId) && jobId === bareJobId)
+        );
+      }),
     );
     if (byExecution) return byExecution;
   }
 
   if (agentId) {
     const byWorkspace = pickCandidate(
-      spawnManaged.filter(
+      managed.filter(
         (terminal) =>
-          workspaceMatchesAgent(terminal.origin.workspace, agentId) ||
+          (terminal.origin.kind === "spawn_managed" &&
+            workspaceMatchesAgent(terminal.origin.workspace, agentId)) ||
           workspaceMatchesAgent(terminal.labels?.["spawn_workspace"], agentId),
       ),
     );

@@ -1141,6 +1141,7 @@ function AgentScreen({
         sessionId: sessionId,
         agentId: agent.agent_id ?? null,
         executionId: agent.execution_id ?? null,
+        remote: agent.remote ?? null,
       })
     : null;
   const liveAddress =
@@ -1271,6 +1272,23 @@ function AgentScreen({
   const handleRetryStream = () => {
     setStreamView((curr) => retryStreamScope(curr, scopeKey));
   };
+  const remoteNode = agent.remote?.node ?? null;
+  const fallbackActivity = agent.activity.current_tool
+    ? tr(
+        locale,
+        `远端算力节点运行中 · ${agent.activity.current_tool}${agent.activity.current_tool_summary ? ` (${agent.activity.current_tool_summary})` : ""}`,
+        `Remote compute node active · ${agent.activity.current_tool}${agent.activity.current_tool_summary ? ` (${agent.activity.current_tool_summary})` : ""}`,
+      )
+    : remoteNode
+      ? tr(
+          locale,
+          `远端算力节点 ${remoteNode} 已连通，等待新输出`,
+          `Remote compute node ${remoteNode} connected; waiting for output`,
+        )
+      : tr(locale, "远端算力节点已连通，等待新输出", "Remote compute node connected; waiting for output");
+  const hardwareHref = remoteNode
+    ? `#/hardware?node=${encodeURIComponent(remoteNode)}`
+    : "#/hardware";
   return (
     <TerminalPanel
       className={compact ? "h-32" : "h-[30rem]"}
@@ -1337,6 +1355,33 @@ function AgentScreen({
               </button>
             )}
           </>
+        ) : live && screen.kind === "elsewhere" ? (
+          <>
+            <a
+              href={hardwareHref}
+              className={cx(
+                DARK_TOOLBAR_BUTTON,
+                "border-white/[0.14] bg-white/[0.05] text-foreground hover:bg-white/[0.1]",
+                FOCUS_RING,
+              )}
+            >
+              <ExternalLink size={11} aria-hidden="true" />
+              {remoteNode
+                ? tr(locale, `${remoteNode} 终端`, `${remoteNode} node`)
+                : tr(locale, "算力节点", "Compute nodes")}
+            </a>
+            <a
+              href="#/agents"
+              className={cx(
+                DARK_TOOLBAR_BUTTON,
+                "border-white/[0.14] bg-white/[0.05] text-foreground hover:bg-white/[0.1]",
+                FOCUS_RING,
+              )}
+            >
+              <SquareTerminal size={11} aria-hidden="true" />
+              {tr(locale, "全部终端", "All terminals")}
+            </a>
+          </>
         ) : null
       }
       liveLayer={
@@ -1401,7 +1446,7 @@ function AgentScreen({
               : screen.kind === "live"
                 ? tr(locale, "屏幕为空", "The screen is empty")
                 : screen.kind === "elsewhere"
-                  ? tr(locale, "它在另一台主机上运行，这里读不到它的屏幕", "Its screen is not readable on this host")
+                  ? fallbackActivity
                   : tr(locale, "连接中…", "Connecting…")
           : judged.judged
             ? tr(locale, "这次判断没有保存屏幕", "No screen was kept with this judgement")
@@ -1473,7 +1518,7 @@ function AgentScreen({
                     ? undefined
                     : screen.kind === "live"
                       ? tr(locale, "屏幕实时", "Screen live")
-                      : tr(locale, "屏幕在其他主机", "Screen unavailable on this host")
+                      : tr(locale, "等待输出", "Waiting for output")
                 }
               />
             </>

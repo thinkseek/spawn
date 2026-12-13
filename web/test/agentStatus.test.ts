@@ -235,11 +235,12 @@ test("nothing typed reaches an agent no Bridge watches, whatever its status says
   assert.match(box, /const ready = state\.state === "yes";/);
 });
 
-test("the drawer never calls an unreadable screen Ended, and shows no server text", () => {
+test("the drawer never calls a waiting remote screen Ended, eliminates the dead wall, and shows no server text", () => {
   const source = readFileSync(new URL("../src/components/fleet/AgentDetail.tsx", import.meta.url), "utf8");
   const screen = source.slice(source.indexOf("function AgentScreen("), source.indexOf("// History and commands"));
-  assert.match(screen, /"Screen unavailable on this host"/);
-  assert.match(screen, /"Its screen is not readable on this host"/);
+  assert.doesNotMatch(screen, /它在另一台主机上运行，这里读不到它的屏幕|Its screen is not readable on this host/);
+  assert.match(screen, /"Waiting for output"/);
+  assert.match(screen, /"Remote compute node connected; waiting for output"/);
   assert.match(screen, /<LiveBadge[\s\S]*?label=\{/);
   assert.doesNotMatch(source, /\$\{pane\.error\}|\$\{error\}/, "no raw server text");
   assert.doesNotMatch(source, /agentLiveness|silenceMs/, "one status, no browser working grades");
