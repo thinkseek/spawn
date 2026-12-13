@@ -102,7 +102,7 @@ impl Snapshot {
                 | EventKind::ToolFailed { .. }
                 | EventKind::TurnStopped { .. }
                 | EventKind::TurnFailed { .. }
-                | EventKind::MessageReceived
+                | EventKind::MessageReceived {}
         ) {
             self.screen = None;
             self.permission_pending = false;
@@ -196,7 +196,7 @@ impl Snapshot {
                     self.permission_pending = false;
                 }
             }
-            EventKind::MessageReceived => {
+            EventKind::MessageReceived {} => {
                 self.turn = None;
                 self.last_error = None;
             }
@@ -486,7 +486,7 @@ mod tests {
             last_error(vec![
                 started(),
                 turn_failed(),
-                (Source::Claude, EventKind::MessageReceived)
+                (Source::Claude, EventKind::MessageReceived {})
             ]),
             None
         );

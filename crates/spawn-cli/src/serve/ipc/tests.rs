@@ -407,7 +407,7 @@ fn ipc_framing_enforces_reject_fixture_and_end_to_end_pg_routes() {
             execution_id: None,
             source: spawn_core::event::Source::Bridge,
             source_event_id: Some("ipc-seed-1".to_string()),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         },
     )
     .unwrap();
@@ -1405,7 +1405,7 @@ fn uds_four_concurrent_streams_under_reads_one_events_two_do_not_starve_reads() 
             execution_id: None,
             source: spawn_core::event::Source::Bridge,
             source_event_id: Some("uds-fanout-1".to_string()),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         },
     )
     .unwrap()
@@ -1433,7 +1433,7 @@ fn uds_four_concurrent_streams_under_reads_one_events_two_do_not_starve_reads() 
             execution_id: None,
             source: spawn_core::event::Source::Bridge,
             source_event_id: Some("uds-fanout-close-probe".to_string()),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         },
     )
     .unwrap();

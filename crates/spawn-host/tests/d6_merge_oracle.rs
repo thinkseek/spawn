@@ -1726,7 +1726,7 @@ fn verify_mixed_v1_v2_merge(
             branch_git_oid: None,
             created_at_ms: 1_700_000_400_000,
             actor: land_actor,
-            origin: CommitOrigin::Land,
+            origin: CommitOrigin::Land {},
             task_id: Some(88),
             transcript_ref: Some("transcript://land-88"),
             message: "land task 88 cleanly",
@@ -1764,7 +1764,7 @@ fn verify_pure_v2_merge(
             at_ms: 1_700_001_000_000,
             actor: land_actor.clone(),
             intent: CommitIntent {
-                origin: CommitOrigin::Import,
+                origin: CommitOrigin::Import {},
                 task_id: None,
                 transcript_ref: None,
                 message: "pure v2 root".to_string(),

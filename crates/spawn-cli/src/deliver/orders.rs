@@ -112,14 +112,14 @@ fn delivery(
                 // later pass resumes it, context kept, on the task's models,
                 // with the resume that delivers the task.
                 let key = format!("switch-model-{}-{}", task.id, task.revisions);
-                return Some(task.command(key, CommandAction::Stop));
+                return Some(task.command(key, CommandAction::Stop {}));
             }
             if switches_engine(task, found, engines) {
                 // An ephemeral worker on another engine: stopped, then
                 // started afresh on the task's, which a later pass does
                 // once it no longer runs (a resume would keep the old one).
                 let key = format!("switch-engine-{}-{}", task.id, task.revisions);
-                return Some(task.command(key, CommandAction::Stop));
+                return Some(task.command(key, CommandAction::Stop {}));
             }
             Some(task.delivery(
                 key,
@@ -376,7 +376,7 @@ pub(crate) fn orders(work: &Work, rows: &[Facts], now_ms: i64) -> Vec<Order> {
                     Some(_) => reassign_stop_key(task.id),
                     None => format!("retire-task-{}", task.id),
                 };
-                orders.push(task.command(key, CommandAction::Stop));
+                orders.push(task.command(key, CommandAction::Stop {}));
             }
             TaskState::Accepted
             | TaskState::Cancelled
@@ -390,7 +390,7 @@ pub(crate) fn orders(work: &Work, rows: &[Facts], now_ms: i64) -> Vec<Order> {
             // A paused mission's resident is stopped, and told only once
             // the mission is resumed.
             orders.extend(cancel_order(cancelled, facts, now_ms).filter(|order| {
-                !work.paused(cancelled.mission_id) || order.action == CommandAction::Stop
+                !work.paused(cancelled.mission_id) || order.action == CommandAction::Stop {}
             }));
         }
     }
@@ -406,7 +406,7 @@ pub(crate) fn orders(work: &Work, rows: &[Facts], now_ms: i64) -> Vec<Order> {
                     "retire-{session}-{}",
                     facts.execution_id.as_deref().unwrap_or("none")
                 ),
-                action: CommandAction::Stop,
+                action: CommandAction::Stop {},
                 task: None,
             });
         }
@@ -470,7 +470,7 @@ fn restart_order(task: &TaskRow, restart: &Restart, facts: &Facts) -> Option<Ord
         // An execution that started after the restart was asked for (a
         // worker that did not run then, resumed since) is not stopped.
         restart.execution_id.as_ref()?;
-        return Some(task.command(stop, CommandAction::Stop));
+        return Some(task.command(stop, CommandAction::Stop {}));
     }
     // The stopped execution's end is the recovery's to record first: it
     // reads only a session's latest execution.

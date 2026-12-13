@@ -445,7 +445,7 @@ fn m7_a_crash_between_unmount_and_ended_wedges_the_execution() {
     let mut bridge = rig.bridge();
     rig.start("");
     rig.settle_start(&mut bridge);
-    rig.submit("key_stop", CommandAction::Stop);
+    rig.submit("key_stop", CommandAction::Stop {});
     rig.fail_append_once(|event| matches!(event.kind, EventKind::ExecutionEnded { .. }));
     assert!(
         bridge.tick().is_err(),
@@ -678,7 +678,7 @@ fn every_end_completes() {
             let mut bridge = rig.bridge();
             rig.start("");
             rig.settle_start(&mut bridge);
-            rig.submit("key_stop", CommandAction::Stop);
+            rig.submit("key_stop", CommandAction::Stop {});
             if fail_once(&rig, bridge, failure, restart, 25).is_none() {
                 break;
             }

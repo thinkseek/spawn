@@ -317,7 +317,7 @@ mod tests {
         }
 
         let mut bad_kind = push.clone();
-        bad_kind.events[0].kind = EventKind::MessageReceived;
+        bad_kind.events[0].kind = EventKind::MessageReceived {};
         assert!(NodeAgentEventsPush::parse(&proto_json::to_vec(&bad_kind)).is_err());
 
         let mut too_many = push;

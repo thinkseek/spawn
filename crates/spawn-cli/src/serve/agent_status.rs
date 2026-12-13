@@ -110,7 +110,7 @@ pub(crate) enum AgentStatus {
 #[serde(tag = "what", rename_all = "snake_case")]
 pub(crate) enum Ask {
     /// A permission dialog is open.
-    Permission,
+    Permission {},
     /// It asked a question: its words when the Observer kept them (a
     /// `HUMAN:` line), null for a question tool's open call.
     Question {
@@ -119,7 +119,7 @@ pub(crate) enum Ask {
     },
     /// Its execution's end kept failing: its work stays mounted until a
     /// person settles it.
-    EndStalled,
+    EndStalled {},
 }
 
 /// How an agent's latest execution ended.
@@ -137,11 +137,11 @@ pub(crate) enum End {
         signal: i64,
     },
     /// A stop command ended it.
-    Stopped,
+    Stopped {},
     /// The Bridge found no runner of its own running it, and no exit status.
-    Lost,
+    Lost {},
     /// The session has no execution.
-    NeverStarted,
+    NeverStarted {},
 }
 
 /// The facts of one fleet board row the status is read from.
@@ -245,8 +245,8 @@ impl Facts {
         } else {
             let at = row["ended_at_ms"].as_i64();
             let end = match ended["cause"].as_str() {
-                Some("stopped") => End::Stopped,
-                Some("lost") => End::Lost,
+                Some("stopped") => End::Stopped {},
+                Some("lost") => End::Lost {},
                 _ => match ended["signal"].as_i64() {
                     Some(signal) => End::Killed { signal },
                     None => End::Exited {
@@ -349,7 +349,7 @@ impl Facts {
             Execution::None => {
                 return AgentStatus::Ended {
                     at_ms: None,
-                    end: End::NeverStarted,
+                    end: End::NeverStarted {},
                 };
             }
             Execution::Ended { at, end } => {
@@ -363,7 +363,7 @@ impl Facts {
         if let Some(at) = self.end_stalled_at {
             return AgentStatus::NeedsOwner {
                 since_ms: Some(at),
-                ask: Ask::EndStalled,
+                ask: Ask::EndStalled {},
             };
         }
         if !self.watched {
@@ -384,7 +384,7 @@ impl Facts {
         if let Some(Shown { since_ms }) = self.permission() {
             return AgentStatus::NeedsOwner {
                 since_ms,
-                ask: Ask::Permission,
+                ask: Ask::Permission {},
             };
         }
         // A question counts only from a judgement of this turn, once it

@@ -42,7 +42,7 @@ fn seen(store: &PostgresStore) {
         store,
         Source::Claude,
         "message-1",
-        EventKind::MessageReceived,
+        EventKind::MessageReceived {},
     );
 }
 

@@ -6,20 +6,145 @@
 //! `server_time_ms`; plus artifacts and their ranges, the public prefix,
 //! and malformed HTTP.
 
-// Each test binary uses part of the shared helpers.
-#[allow(dead_code)]
 mod common;
 
-use common::{Harness, Req, boot_id, no_database, node_id, read, signer, stranger, v};
-use serde_json::Value;
-use spawn_node_gateway::Rid;
-use spawn_node_gateway::http::Timeouts;
-use spawn_node_proto::response::{HEADER_PRIMARY_KEY, HEADER_PRIMARY_SIG};
-use spawn_node_proto::{Limit, Method, Refusal};
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use common::{
+    CoreHarness, Reply, Req, boot_id, node_id, node_key, now_ms, raw_to, read, signer, v,
+};
+use serde_json::Value;
+use spawn_node_gateway::http::Timeouts;
+use spawn_node_gateway::{Connector, Gateway, Rid, StagingLimits};
+use spawn_node_proto::response::{HEADER_PRIMARY_KEY, HEADER_PRIMARY_SIG, RefusalBody};
+use spawn_node_proto::{Limit, Method, NodeSigner, Refusal, SigningKey};
+
+fn no_database() -> Connector {
+    Arc::new(|| Err("no database in this test".to_string()))
+}
+
+fn stranger() -> NodeSigner {
+    NodeSigner::new(SigningKey::from_seed(&[0x77; 32]).unwrap(), &boot_id()).unwrap()
+}
+
+trait ReplyRefusalExt {
+    fn assert_refused(&self, refusal: Refusal, seq: u64);
+}
+
+impl ReplyRefusalExt for Reply {
+    fn assert_refused(&self, refusal: Refusal, seq: u64) {
+        assert_eq!(
+            (
+                self.status,
+                self.json()["error"].as_str().unwrap_or_default()
+            ),
+            (refusal.status(), refusal.error()),
+            "{:?}",
+            String::from_utf8_lossy(&self.body)
+        );
+        let time = self.verify(&node_id(), &boot_id(), seq);
+        let body: RefusalBody = serde_json::from_slice(&self.body).unwrap();
+        assert_eq!(body.server_time_ms, time);
+    }
+}
+
+struct Harness {
+    inner: CoreHarness,
+    gateway: Arc<Gateway>,
+    clock: Arc<AtomicU64>,
+    artifacts: PathBuf,
+}
+
+impl std::ops::Deref for Harness {
+    type Target = CoreHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl Harness {
+    fn start(name: &str, connector: Connector) -> Self {
+        Self::start_with_prefix(name, connector, "")
+    }
+
+    fn start_with_prefix(name: &str, connector: Connector, prefix: &str) -> Self {
+        Self::start_with(name, connector, prefix, Timeouts::default())
+    }
+
+    fn start_with(name: &str, connector: Connector, prefix: &str, timeouts: Timeouts) -> Self {
+        let (inner, gateway, clock) = CoreHarness::start_inner(
+            name,
+            connector,
+            prefix,
+            timeouts,
+            4,
+            StagingLimits::default(),
+        );
+        let artifacts = inner.root.join("artifacts");
+        Self {
+            inner,
+            gateway,
+            clock,
+            artifacts,
+        }
+    }
+
+    fn set_clock(&self, ms: u64) {
+        self.clock.store(ms, Ordering::SeqCst);
+    }
+
+    fn remember_node(&self) {
+        self.gateway
+            .keys()
+            .insert(&node_id(), node_key().public_key(), &boot_id());
+    }
+
+    fn raw(&self, bytes: &[u8]) -> Reply {
+        raw_to(self.addr, bytes)
+    }
+
+    fn post(&self, signer: &NodeSigner, target: &str, seq: u64, body: &[u8]) -> Reply {
+        self.signed(
+            signer,
+            &Req {
+                method: Method::Post,
+                target,
+                seq,
+                ts_ms: now_ms(),
+                signed_body: body,
+                body: Some(body),
+            },
+            &[],
+        )
+    }
+
+    fn get(
+        &self,
+        signer: &NodeSigner,
+        target: &str,
+        seq: u64,
+        extra: &[(String, String)],
+    ) -> Reply {
+        self.signed(
+            signer,
+            &Req {
+                method: Method::Get,
+                target,
+                seq,
+                ts_ms: now_ms(),
+                signed_body: b"",
+                body: None,
+            },
+            extra,
+        )
+    }
+}
 
 /// A request fixture: request line, `Name: value` lines, an empty line, the
 /// body.

@@ -484,10 +484,10 @@ fn a_resumed_cheap_worker_stays_cheap_until_a_command_names_another_profile() {
     let mut fleet = Fleet::new(Some(relay(&url)));
     fleet.start(Some(ModelProfile::Cheap));
     assert!(fleet.failure().is_none(), "{:?}", fleet.failure());
-    fleet.send(CommandAction::Stop);
+    fleet.send(CommandAction::Stop {});
     fleet.resume(None);
     assert!(fleet.failure().is_none(), "{:?}", fleet.failure());
-    fleet.send(CommandAction::Stop);
+    fleet.send(CommandAction::Stop {});
     fleet.resume(Some(ModelProfile::Default));
     assert!(fleet.failure().is_none(), "{:?}", fleet.failure());
     assert_eq!(
@@ -534,7 +534,7 @@ fn every_engine_the_bridge_starts_is_denied_the_credential_files() {
     // the fallback when the relay is down: every launch carries the rules.
     let mut fleet = Fleet::new(Some(relay(&up)));
     fleet.start(Some(ModelProfile::Cheap));
-    fleet.send(CommandAction::Stop);
+    fleet.send(CommandAction::Stop {});
     fleet.resume(Some(ModelProfile::Default));
     let mut launches = fleet.store.launches();
     for relay in [None, Some(relay(&closed()))] {
@@ -660,7 +660,7 @@ fn every_launch_refuses_cross_session_peer_messages() {
     let (_listener, up) = listening();
     let mut fleet = Fleet::new(Some(relay(&up)));
     fleet.start(Some(ModelProfile::Cheap));
-    fleet.send(CommandAction::Stop);
+    fleet.send(CommandAction::Stop {});
     fleet.resume(Some(ModelProfile::Default));
     let through_relay = fleet.store.launches();
     let mut launches = through_relay.clone();
@@ -724,7 +724,7 @@ fn the_launch_environment_is_asked_at_every_launch() {
         config.launch_environment = Some(launch);
     });
     fleet.start(None);
-    fleet.send(CommandAction::Stop);
+    fleet.send(CommandAction::Stop {});
     fleet.resume(None);
     let launches = fleet.store.launches();
     assert_eq!(launches.len(), 2);
@@ -843,7 +843,7 @@ fn every_start_records_what_its_engine_was_launched_with() {
     let (_listener, up) = listening();
     let mut fleet = Fleet::new(Some(configured_relay(&up)));
     fleet.start(Some(ModelProfile::Cheap));
-    fleet.send(CommandAction::Stop);
+    fleet.send(CommandAction::Stop {});
     fleet.resume(Some(ModelProfile::Default));
     assert!(fleet.failure().is_none(), "{:?}", fleet.failure());
     assert_eq!(

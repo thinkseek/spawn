@@ -113,7 +113,7 @@ impl SessionView {
         let kind = &record.event.kind;
         let is_progress = matches!(
             kind,
-            EventKind::MessageReceived
+            EventKind::MessageReceived {}
                 | EventKind::ToolStarted { .. }
                 | EventKind::ToolCompleted { .. }
                 | EventKind::TurnStopped { .. }
@@ -222,7 +222,7 @@ impl SessionView {
             EventKind::ExecutionStarted { command_id, .. } => {
                 self.steps.entry(*command_id).or_default().started = true;
             }
-            EventKind::MessageReceived => {
+            EventKind::MessageReceived {} => {
                 if let Some(execution) = event.execution_id.clone() {
                     self.last_message = Some((execution, record.position));
                 }

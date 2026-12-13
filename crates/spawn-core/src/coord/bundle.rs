@@ -47,7 +47,7 @@ pub enum Subject {
         id: i64,
     },
     /// The whole fleet.
-    Fleet,
+    Fleet {},
 }
 
 /// The decision a new one replaces.
@@ -55,7 +55,7 @@ pub enum Subject {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Supersedes {
     /// It replaces none.
-    Nothing,
+    Nothing {},
     /// It replaces this one.
     Decision {
         /// The replaced decision's digest.

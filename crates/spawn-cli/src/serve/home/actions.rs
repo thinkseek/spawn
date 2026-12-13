@@ -341,7 +341,7 @@ pub(in crate::serve) enum ActionCapability {
     /// Nothing to press here: the command that acts on it.
     ReadOnly { command: String },
     /// Nothing to act on from the page.
-    InfoOnly,
+    InfoOnly {},
 }
 
 /// One item of the queue.
@@ -853,7 +853,7 @@ fn session_capability(session: Option<&str>, command: Option<String>) -> ActionC
             command,
         },
         (None, Some(command)) => ActionCapability::ReadOnly { command },
-        (None, None) => ActionCapability::InfoOnly,
+        (None, None) => ActionCapability::InfoOnly {},
     }
 }
 
@@ -927,7 +927,7 @@ fn escalations(sources: &Sources, halted_mission_ids: &BTreeSet<i64>) -> Vec<Hom
             },
             capability: match tone {
                 ActionTone::Act => session_capability(session, None),
-                ActionTone::Know => ActionCapability::InfoOnly,
+                ActionTone::Know => ActionCapability::InfoOnly {},
             },
         }
     };
@@ -1197,7 +1197,7 @@ fn task_recoveries(sources: &Sources) -> (Vec<HomeActionItem>, BTreeSet<i64>) {
                     bill_count,
                     total_usd,
                 },
-                capability: command.map_or(ActionCapability::InfoOnly, |cmd| {
+                capability: command.map_or(ActionCapability::InfoOnly {}, |cmd| {
                     ActionCapability::ReadOnly { command: cmd }
                 }),
             });

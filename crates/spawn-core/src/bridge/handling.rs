@@ -36,7 +36,7 @@ impl Bridge {
         // an input is never typed into a terminal being killed (it fails
         // once the end is done, as every waiting input does), and a start or
         // a resume goes on once nothing runs.
-        if !matches!(action, CommandAction::Stop | CommandAction::Discard)
+        if !matches!(action, CommandAction::Stop {} | CommandAction::Discard {})
             && self
                 .running(&claimed.session_id)
                 .is_some_and(|active| active.follow.killing.is_some())
@@ -52,7 +52,7 @@ impl Bridge {
             | CommandAction::Resume { .. }
             | CommandAction::Input { .. }
             | CommandAction::Key { .. } => self.settle(claimed, report)?,
-            CommandAction::Stop | CommandAction::Discard => None,
+            CommandAction::Stop {} | CommandAction::Discard {} => None,
         };
         match (&action, settled) {
             (_, None) => {}
@@ -103,8 +103,8 @@ impl Bridge {
             ),
             CommandAction::Input { text, .. } => self.input(claimed, &text),
             CommandAction::Key { key } => self.press(claimed, key).map(Handled::Finished),
-            CommandAction::Stop => self.stop(claimed, false, report),
-            CommandAction::Discard => self.stop(claimed, true, report),
+            CommandAction::Stop {} => self.stop(claimed, false, report),
+            CommandAction::Discard {} => self.stop(claimed, true, report),
             CommandAction::Resume { prompt, model } => {
                 self.resume(claimed, prompt.as_deref(), model, report)
             }

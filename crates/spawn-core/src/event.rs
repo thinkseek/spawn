@@ -378,9 +378,97 @@ impl JobEnd {
     }
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes &bool"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+macro_rules! define_event_kind {
+    (
+        $(#[doc = $edoc:literal])*
+        pub enum EventKind {
+            $(
+                $(#[doc = $vdoc:literal])*
+                #[serde(rename = $wire:literal)]
+                $variant:ident {
+                    $(
+                        $(#[doc = $fdoc:literal])*
+                        $(#[serde($($fserde:tt)*)])?
+                        $field:ident : $fty:ty
+                    ),* $(,)?
+                }
+            ),* $(,)?
+        }
+    ) => {
+        $(#[doc = $edoc])*
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum EventKind {
+            $(
+                $(#[doc = $vdoc])*
+                $variant {
+                    $(
+                        $(#[doc = $fdoc])*
+                        $field : $fty
+                    ),*
+                }
+            ),*
+        }
+
+        #[derive(Serialize)]
+        #[serde(tag = "name", content = "detail")]
+        enum EventKindSer<'a> {
+            $(
+                #[serde(rename = $wire)]
+                $variant {
+                    $(
+                        $(#[serde($($fserde)*)])?
+                        $field : &'a $fty
+                    ),*
+                }
+            ),*
+        }
+
+        impl<'a> From<&'a EventKind> for EventKindSer<'a> {
+            fn from(kind: &'a EventKind) -> Self {
+                match kind {
+                    $(
+                        EventKind::$variant { $($field),* } => Self::$variant { $($field),* },
+                    )*
+                }
+            }
+        }
+
+        #[derive(Deserialize)]
+        #[serde(tag = "name", content = "detail")]
+        enum EventKindDe {
+            $(
+                #[serde(rename = $wire)]
+                $variant {
+                    $(
+                        $(#[serde($($fserde)*)])?
+                        $field : $fty
+                    ),*
+                }
+            ),*
+        }
+
+        impl From<EventKindDe> for EventKind {
+            fn from(kind: EventKindDe) -> Self {
+                match kind {
+                    $(
+                        EventKindDe::$variant { $($field),* } => Self::$variant { $($field),* },
+                    )*
+                }
+            }
+        }
+    };
+}
+
+define_event_kind! {
 /// Source-independent event vocabulary. Wire names are stable.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "name", content = "detail")]
 pub enum EventKind {
     /// A native engine session started or resumed. The Bridge records a
     /// new session before its engine starts, without a version; each
@@ -422,7 +510,7 @@ pub enum EventKind {
     },
     /// A prompt reached the engine.
     #[serde(rename = "message.received")]
-    MessageReceived,
+    MessageReceived {},
     /// The Bridge typed a command's text with its marker
     /// (`message_marker`): the command is a message whose
     /// taking the transcript says. Written after the text is staged and
@@ -476,7 +564,7 @@ pub enum EventKind {
         /// with the same summary are the same call, and a reader may fold
         /// them (`×N`). False when the summary leaves input out, and in
         /// every event recorded before it was.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(default, skip_serializing_if = "is_false")]
         summary_whole: bool,
     },
     /// A tool call succeeded.
@@ -649,7 +737,7 @@ pub enum EventKind {
     /// does not checkpoint again (the workspace may be gone already): it
     /// unmounts and records `execution.ended`.
     #[serde(rename = "execution.unmounting")]
-    ExecutionUnmounting,
+    ExecutionUnmounting {},
     /// A step of a command's handling ([`CommandStep`]), keyed
     /// `cmd_<id>:<step>`: written before the effect for an intent
     /// (`typing`), after it for a completion.
@@ -864,6 +952,40 @@ pub enum EventKind {
         error: Option<String>,
     },
 }
+}
+
+impl Serialize for EventKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::MessageReceived {} | Self::ExecutionUnmounting {} => {
+                use serde::ser::SerializeMap as _;
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("name", self.wire_name())?;
+                map.end()
+            }
+            other => EventKindSer::from(other).serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EventKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let Some(obj) = value.as_object()
+            && matches!(obj.get("detail"), None | Some(serde_json::Value::Null))
+            && let Some(name) = obj.get("name").and_then(serde_json::Value::as_str)
+        {
+            match name {
+                "message.received" => return Ok(Self::MessageReceived {}),
+                "execution.unmounting" => return Ok(Self::ExecutionUnmounting {}),
+                _ => {}
+            }
+        }
+        EventKindDe::deserialize(value)
+            .map(Self::from)
+            .map_err(serde::de::Error::custom)
+    }
+}
 
 /// Every active dotted wire name emitted by [`EventKind::name`].
 pub const ACTIVE_EVENT_NAMES: &[&str] = &[
@@ -912,7 +1034,7 @@ impl EventKind {
             Self::NativeSessionStarted { .. } => "session.native_started",
             Self::SessionCompacted { .. } => "session.compacted",
             Self::SessionLinked { .. } => "session.linked",
-            Self::MessageReceived => "message.received",
+            Self::MessageReceived {} => "message.received",
             Self::MessageTyped { .. } => "message.typed",
             Self::MessageTaken { .. } => "message.taken",
             Self::MessageActed { .. } => "message.acted",
@@ -928,7 +1050,7 @@ impl EventKind {
             Self::TerminalStarted { .. } => "execution.terminal_started",
             Self::ExecutionEnded { .. } => "execution.ended",
             Self::ExecutionEndStalled { .. } => "execution.end_stalled",
-            Self::ExecutionUnmounting => "execution.unmounting",
+            Self::ExecutionUnmounting {} => "execution.unmounting",
             Self::CommandStepped { .. } => "command.step",
             Self::ArtifactCommitted { .. } => "artifact.committed",
             Self::ArtifactBranchRecreated { .. } => "artifact.branch_recreated",
@@ -1128,7 +1250,7 @@ mod tests {
             EventKind::SessionLinked {
                 parent_session_id: SessionId::new("session_parent").expect("parent"),
             },
-            EventKind::MessageReceived,
+            EventKind::MessageReceived {},
             EventKind::MessageTyped {
                 command_id: CommandId(1),
             },
@@ -1215,7 +1337,7 @@ mod tests {
                 signal: None,
                 evidence: None,
             },
-            EventKind::ExecutionUnmounting,
+            EventKind::ExecutionUnmounting {},
             EventKind::CommandStepped {
                 command_id: CommandId(1),
                 step: CommandStep::Typing,
@@ -1435,6 +1557,37 @@ mod tests {
                     || b == b'_'
                     || b == b'.'),
                 "EventKind wire tag {name:?} must use lowercase ASCII snake_case segments"
+            );
+        }
+    }
+
+    #[test]
+    fn unit_struct_event_kinds_preserve_wire_json_without_detail() {
+        for (kind, wire_name) in [
+            (EventKind::MessageReceived {}, "message.received"),
+            (EventKind::ExecutionUnmounting {}, "execution.unmounting"),
+        ] {
+            let encoded = serde_json::to_value(&kind).expect("serialize");
+            assert_eq!(encoded, json!({"name": wire_name}));
+            assert_eq!(
+                serde_json::from_value::<EventKind>(json!({"name": wire_name}))
+                    .expect("decode without detail"),
+                kind
+            );
+            assert_eq!(
+                serde_json::from_value::<EventKind>(json!({"name": wire_name, "detail": {}}))
+                    .expect("decode with empty detail"),
+                kind
+            );
+            assert_eq!(
+                serde_json::from_value::<EventKind>(json!({"name": wire_name, "detail": null}))
+                    .expect("decode with null detail"),
+                kind
+            );
+            assert!(
+                serde_json::from_value::<EventKind>(json!({"name": wire_name, "detail": 123}))
+                    .is_err(),
+                "corrupt detail must fail closed for {wire_name}"
             );
         }
     }

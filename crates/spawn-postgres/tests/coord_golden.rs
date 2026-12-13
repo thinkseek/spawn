@@ -79,7 +79,7 @@ fn write_decisions(store: &PostgresStore, mission: i64, task: i64) -> Vec<Decisi
     let about_mission = DecisionRecord {
         about: Subject::Mission { id: mission },
         text: text(PROSE),
-        supersedes: Supersedes::Nothing,
+        supersedes: Supersedes::Nothing {},
     };
     let about_task = DecisionRecord {
         about: Subject::Task { id: task },
@@ -89,9 +89,9 @@ fn write_decisions(store: &PostgresStore, mission: i64, task: i64) -> Vec<Decisi
         },
     };
     let about_fleet = DecisionRecord {
-        about: Subject::Fleet,
+        about: Subject::Fleet {},
         text: text("One host.\tTab."),
-        supersedes: Supersedes::Nothing,
+        supersedes: Supersedes::Nothing {},
     };
     let written = vec![about_mission, about_task, about_fleet];
     for decision in &written {
@@ -117,7 +117,7 @@ fn write_reports(
             failure: Failure::Infeasible { why: text(PROSE) },
         },
         Outcome::Failed {
-            failure: Failure::Budget,
+            failure: Failure::Budget {},
         },
         Outcome::Failed {
             failure: Failure::Engine {

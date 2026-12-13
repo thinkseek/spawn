@@ -22,7 +22,7 @@ pub(crate) fn subject(text: &str) -> Result<Subject, String> {
             .map_err(|_| format!("--about {text}: `{raw}` is not a number"))
     };
     match text.split_once(':') {
-        None if text == "fleet" => Ok(Subject::Fleet),
+        None if text == "fleet" => Ok(Subject::Fleet {}),
         Some(("mission", raw)) => Ok(Subject::Mission { id: id(raw)? }),
         Some(("task", raw)) => Ok(Subject::Task { id: id(raw)? }),
         _ => Err(format!("--about is mission:N, task:N or fleet, not {text}")),
@@ -31,7 +31,7 @@ pub(crate) fn subject(text: &str) -> Result<Subject, String> {
 
 /// What `--supersedes` names: nothing, or a recorded decision's digest.
 pub(crate) fn supersedes(text: Option<&str>) -> Result<Supersedes, String> {
-    text.map_or(Ok(Supersedes::Nothing), |raw| {
+    text.map_or(Ok(Supersedes::Nothing {}), |raw| {
         raw.parse::<Sha256>()
             .map(|digest| Supersedes::Decision { digest })
             .map_err(|error| format!("--supersedes {raw}: {error}"))
@@ -156,10 +156,10 @@ mod tests {
 
     fn sample_decision() -> DecisionRecord {
         DecisionRecord {
-            about: Subject::Fleet,
+            about: Subject::Fleet {},
             text: Text::<DECISION_CAP>::new("keep bwrap CAS mounts read-only")
                 .expect("valid decision text"),
-            supersedes: Supersedes::Nothing,
+            supersedes: Supersedes::Nothing {},
         }
     }
 

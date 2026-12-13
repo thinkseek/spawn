@@ -154,7 +154,7 @@ pub enum Failure {
         why: Text<1024>,
     },
     /// The task ran out of budget.
-    Budget,
+    Budget {},
     /// The engine failed.
     Engine {
         /// Its error.

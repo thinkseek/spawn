@@ -83,7 +83,7 @@ pub fn agy_line(line: &str, cursor: &mut crate::driver::LineCursor) -> Vec<Norma
                 }
                 return events;
             }
-            events.push(keyed(EventKind::MessageReceived, key("received")));
+            events.push(keyed(EventKind::MessageReceived {}, key("received")));
             events.extend(
                 crate::message::markers(content)
                     .into_iter()

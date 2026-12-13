@@ -50,7 +50,7 @@ fn a_restart_stops_the_running_execution_then_resumes_its_session_once_its_end_i
             agent_id: running.agent_id.clone(),
             session_id: running.session_id.clone(),
             key: "restart-7-1-stop".to_string(),
-            action: CommandAction::Stop,
+            action: CommandAction::Stop {},
             task: None,
         }]
     );

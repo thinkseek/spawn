@@ -205,7 +205,7 @@ fn store_cached_discovery(
     engine_hint: Option<String>,
     outcome: &SessionDiscoveryOutcome,
 ) {
-    if matches!(outcome.status, SessionDiscoveryStatus::NoLivePid) {
+    if matches!(outcome.status, SessionDiscoveryStatus::NoLivePid {}) {
         return;
     }
     let mut cache = session_cache()
@@ -260,7 +260,7 @@ fn discover_session_in_pids(
         }
         return SessionDiscoveryOutcome {
             attachment: None,
-            status: SessionDiscoveryStatus::NoLivePid,
+            status: SessionDiscoveryStatus::NoLivePid {},
             file_bytes: None,
             file_mtime_ms: None,
         };
@@ -813,32 +813,32 @@ const fn no_match_outcome(scanned_roots: usize) -> SessionDiscoveryOutcome {
 
 fn format_matches_engine(format: SessionFileFormat, engine: Option<&AgentEngine>) -> bool {
     match engine {
-        None | Some(AgentEngine::Generic(_)) => true,
-        Some(AgentEngine::Claude) => {
+        None | Some(AgentEngine::Generic { .. }) => true,
+        Some(AgentEngine::Claude {}) => {
             matches!(
                 format,
                 SessionFileFormat::ClaudeJsonl | SessionFileFormat::GenericJsonl
             )
         }
-        Some(AgentEngine::Codex) => {
+        Some(AgentEngine::Codex {}) => {
             matches!(
                 format,
                 SessionFileFormat::CodexRolloutJsonl | SessionFileFormat::GenericJsonl
             )
         }
-        Some(AgentEngine::Agy) => {
+        Some(AgentEngine::Agy {}) => {
             matches!(
                 format,
                 SessionFileFormat::AgyFullJsonl | SessionFileFormat::GenericJsonl
             )
         }
-        Some(AgentEngine::OpenCode) => {
+        Some(AgentEngine::OpenCode {}) => {
             matches!(
                 format,
                 SessionFileFormat::OpenCodeJsonl | SessionFileFormat::GenericJsonl
             )
         }
-        Some(AgentEngine::Gemini) => {
+        Some(AgentEngine::Gemini {}) => {
             matches!(
                 format,
                 SessionFileFormat::AgyFullJsonl | SessionFileFormat::GenericJsonl
@@ -985,7 +985,7 @@ mod tests {
         }
 
         let pids = ProcSnapshot::capture().tree_pids(child_pid);
-        let outcome = discover_session_in_pids(&pids, Some(&AgentEngine::Codex), &[]);
+        let outcome = discover_session_in_pids(&pids, Some(&AgentEngine::Codex {}), &[]);
         let discovered = outcome.attachment.expect("must discover open session fd");
         assert_eq!(discovered.method, SessionDiscoveryMethod::ProcessOpenFd);
         assert_eq!(discovered.confidence, DiscoveryConfidence::ExactFd);
@@ -1040,7 +1040,7 @@ mod tests {
             &[dir.0.join("codex-home/sessions")],
             Some(&ws),
             None,
-            Some(&AgentEngine::Codex),
+            Some(&AgentEngine::Codex {}),
             SessionDiscoveryMethod::ProcessEnvAndCwd,
         )
         .expect("nested codex rollout must match");
@@ -1054,7 +1054,7 @@ mod tests {
                 &[dir.0.join("claude/projects")],
                 Some(&ws),
                 None,
-                Some(&AgentEngine::Claude),
+                Some(&AgentEngine::Claude {}),
                 SessionDiscoveryMethod::ProcessEnvAndCwd,
             ),
             None
@@ -1074,7 +1074,7 @@ mod tests {
             &[dir.0.join("custom-cli")],
             Some(&ws),
             None,
-            Some(&AgentEngine::OpenCode),
+            Some(&AgentEngine::OpenCode {}),
             SessionDiscoveryMethod::ProcessEnvAndCwd,
         )
         .expect("generic session file");
@@ -1132,7 +1132,7 @@ mod tests {
             &[dir.0.join("providers/antigravity")],
             None,
             None,
-            Some(&AgentEngine::Agy),
+            Some(&AgentEngine::Agy {}),
             SessionDiscoveryMethod::ProcessEnvAndCwd,
         )
         .expect("depth-6 agy log must be found");
@@ -1159,7 +1159,7 @@ mod tests {
         let pids = ProcSnapshot::capture().tree_pids(u32::MAX);
         let diag = discover_session_in_pids(
             &pids,
-            Some(&AgentEngine::Codex),
+            Some(&AgentEngine::Codex {}),
             std::slice::from_ref(&empty_root),
         );
         assert_eq!(diag.attachment, None);
@@ -1223,7 +1223,7 @@ mod tests {
         let first = discover_session_cached_in(
             &ProcSnapshot::capture(),
             pid,
-            Some(&AgentEngine::Codex),
+            Some(&AgentEngine::Codex {}),
             &[],
             true,
         );
@@ -1237,7 +1237,7 @@ mod tests {
         let second = discover_session_cached_in(
             &ProcSnapshot::capture(),
             pid,
-            Some(&AgentEngine::Codex),
+            Some(&AgentEngine::Codex {}),
             &[],
             true,
         );
@@ -1247,7 +1247,7 @@ mod tests {
         let after_rm = discover_session_cached_in(
             &ProcSnapshot::capture(),
             pid,
-            Some(&AgentEngine::Codex),
+            Some(&AgentEngine::Codex {}),
             &[],
             false,
         );

@@ -1751,7 +1751,7 @@ fn seed_v2_border_dag(
         id: "seed <bot>".to_string(),
     };
     let root_intent = CommitIntent {
-        origin: CommitOrigin::Import,
+        origin: CommitOrigin::Import {},
         task_id: None,
         transcript_ref: None,
         message: "import base commit".to_string(),
@@ -2044,7 +2044,7 @@ fn a_fresh_root_refuses_a_native_v2_envelope_its_cas_lacks() {
         id: "v2 <s@l>".to_string(),
     };
     let intent = CommitIntent {
-        origin: CommitOrigin::Import,
+        origin: CommitOrigin::Import {},
         task_id: None,
         transcript_ref: None,
         message: "native v2".to_string(),
@@ -2296,7 +2296,7 @@ fn native_checkpoints(
         id: "v2 <s@l>".to_string(),
     };
     let intent = CommitIntent {
-        origin: CommitOrigin::Import,
+        origin: CommitOrigin::Import {},
         task_id: None,
         transcript_ref: None,
         message: "native v2".to_string(),

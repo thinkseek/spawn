@@ -369,7 +369,7 @@ fn an_input_ends_an_execution_nothing_runs_and_the_resume_goes_on() {
 fn a_stop_writes_the_end_it_finds_no_runner_for() {
     for how in [Gone::Terminal, Gone::Restored] {
         let store = zombie(how);
-        submit(&store, "key_stop", "tester", CommandAction::Stop);
+        submit(&store, "key_stop", "tester", CommandAction::Stop {});
         tick_fresh(&store);
         assert!(outcome(&store, 2).0, "{how:?}");
         let ends = ends(&store);
@@ -475,7 +475,7 @@ fn an_execution_the_view_lost_and_the_log_holds_open_is_ended_by_each_command() 
     // Stop: it writes the end the log waits for.
     let store = zombie(Gone::Restored);
     let missed: Arc<dyn EventLog> = Arc::new(Missed(store.clone(), false));
-    submit(&store, "key_stop", "tester", CommandAction::Stop);
+    submit(&store, "key_stop", "tester", CommandAction::Stop {});
     tick_over(missed, &store);
     assert!(outcome(&store, 2).0);
     assert_eq!(ends(&store).len(), 1, "the stop wrote the end");

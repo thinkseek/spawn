@@ -168,7 +168,7 @@ fn append(store: &PostgresStore, n: usize) -> i64 {
             execution_id: None,
             source: Source::Claude,
             source_event_id: Some(format!("stream-{n}")),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         })
         .expect("appended");
     i64::try_from(event.record.position.0).expect("an id")

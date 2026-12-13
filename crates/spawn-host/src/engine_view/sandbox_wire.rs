@@ -69,7 +69,7 @@ pub(super) enum WireMount {
     /// whose full ancestor chain is trusted (real directories, no symlinks,
     /// sound ownership/mode); the planner records a [`PinnedMount`] identity
     /// pin and re-verifies it before launch.
-    #[allow(dead_code)] // Required by the complete 11-variant wire grammar.
+    #[cfg(test)]
     UnixSocketBind {
         /// Host socket path (a real `S_IFSOCK` inode, identity-pinned).
         src: PathBuf,
@@ -91,7 +91,6 @@ pub(super) enum WireMount {
 
 /// Errors returned while validating or planning engine-view mount words.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Preserve the complete published wire-error grammar.
 pub(super) enum WireError {
     /// A mount or working directory path is invalid (relative, empty, or contains NUL).
     InvalidPath {
@@ -100,16 +99,8 @@ pub(super) enum WireError {
         /// Explanation.
         reason: String,
     },
-    /// A forbidden credential or database URL environment variable would enter the sandbox.
-    SecretEnvLeak {
-        /// Offending variable name.
-        key: String,
-    },
-    /// Sandbox profile lacked an explicit writable working tree or target root.
-    MissingWritableRoot,
-    /// Resource limits or cgroup v2 parameters failed validation.
-    InvalidLimits(String),
     /// Requested isolation or backend feature is unsupported on this host.
+    #[cfg(not(unix))]
     UnsupportedOnHost(String),
     /// Backend-specific validation error.
     BackendValidation(String),
@@ -121,13 +112,7 @@ impl std::fmt::Display for WireError {
             Self::InvalidPath { path, reason } => {
                 write!(formatter, "invalid sandbox path `{path}`: {reason}")
             }
-            Self::SecretEnvLeak { key } => write!(
-                formatter,
-                "forbidden environment variable `{key}` blocked from entering sandbox"
-            ),
-            Self::MissingWritableRoot => formatter
-                .write_str("sandbox profile requires at least one writable workspace/tmp mount"),
-            Self::InvalidLimits(reason) => write!(formatter, "invalid resource limits: {reason}"),
+            #[cfg(not(unix))]
             Self::UnsupportedOnHost(reason) => {
                 write!(formatter, "sandbox backend unsupported on host: {reason}")
             }
@@ -146,6 +131,7 @@ pub(super) enum PinnedMountKind {
     /// A private empty `0o444` regular file bound over a secret file.
     MaskFile,
     /// A trusted host Unix-domain socket bound read-only into the sandbox.
+    #[cfg(test)]
     UnixSocket,
 }
 
@@ -257,6 +243,7 @@ pub(super) fn emit_mount_args_os(
                     Some(slot),
                 ));
             }
+            #[cfg(test)]
             WireMount::UnixSocketBind { src, dst } => {
                 let (s, metadata) = validate_unix_socket_source(src)?;
                 let d = normalize_abs_path(dst)?;
@@ -466,6 +453,7 @@ pub(super) fn invalid_path(path: &Path, reason: impl std::fmt::Display) -> WireE
 
 /// Canonicalize the longest existing prefix of `path` and re-append the
 /// non-existent tail components lexically.
+#[cfg(test)]
 fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -490,11 +478,13 @@ fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
 
 /// Whole runtime directories that may carry pathname Unix sockets. A socket
 /// source must name the socket FILE inside one of these, never the directory.
+#[cfg(test)]
 const RUNTIME_SOCKET_ROOTS: &[&str] = &["/run", "/var/run", "/tmp", "/var/tmp"];
 
 /// Strict validation for a host Unix socket explicitly bind-mounted into an
 /// engine view. The source must be a real socket, not a runtime directory or
 /// filesystem root, and must pass the trusted ancestor chain.
+#[cfg(test)]
 fn validate_unix_socket_source(path: &Path) -> Result<(PathBuf, std::fs::Metadata), WireError> {
     let normalized = normalize_abs_path(path)?;
     for root in RUNTIME_SOCKET_ROOTS {
@@ -953,6 +943,7 @@ pub(super) fn verify_pinned_mounts_list(pins: &[PinnedMount]) -> Result<(), Wire
                      the swapped mount source",
                     match pin.kind {
                         PinnedMountKind::MaskFile => "mask file",
+                        #[cfg(test)]
                         PinnedMountKind::UnixSocket => "Unix socket",
                     },
                     pin.src.display(),
@@ -983,6 +974,7 @@ pub(super) fn verify_pinned_mounts_list(pins: &[PinnedMount]) -> Result<(), Wire
                     });
                 }
             }
+            #[cfg(test)]
             PinnedMountKind::UnixSocket => {
                 #[cfg(unix)]
                 {

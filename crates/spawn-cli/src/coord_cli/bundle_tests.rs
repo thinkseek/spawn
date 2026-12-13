@@ -163,7 +163,7 @@ impl Mission {
         let decision = DecisionRecord {
             about: Subject::Mission { id: self.id },
             text: Text::new(format!("decision {n}")).expect("a text"),
-            supersedes: Supersedes::Nothing,
+            supersedes: Supersedes::Nothing {},
         };
         self.store.decision_record(&decision).expect("decided");
         decision.digest().expect("a digest")

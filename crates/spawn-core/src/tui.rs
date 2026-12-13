@@ -722,7 +722,7 @@ pub enum TerminalOrigin {
         workspace: Option<String>,
     },
     /// Terminal launched externally outside Spawn's own label ownership.
-    External,
+    External {},
 }
 
 impl TerminalOrigin {
@@ -748,7 +748,7 @@ impl TerminalOrigin {
                     workspace: labels.get(SPAWN_WORKSPACE_LABEL).cloned(),
                 }
             }
-            _ => Self::External,
+            _ => Self::External {},
         }
     }
 }
@@ -861,31 +861,31 @@ impl DiscoveredTerminal {
 
 /// How a snapshot's underlying terminal screen buffer was captured.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "mode",
-    content = "detail",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadMode {
     /// Visible screen buffer only.
-    Screen,
+    Screen {},
     /// Main screen combined with scrollback history.
-    History,
+    History {},
     /// Alt-screen full-screen application captured by scrolling/stitching.
-    Stitched,
+    Stitched {},
     /// Unrecognized future `how` value preserved verbatim.
-    Other(String),
+    Other {
+        /// Raw `how` value preserved verbatim.
+        detail: String,
+    },
 }
 
 impl ReadMode {
     /// Parses Herdr's `ReadResult.how` string.
     pub fn parse(raw: &str) -> Self {
         match raw {
-            "screen" => Self::Screen,
-            "history" => Self::History,
-            "stitched" => Self::Stitched,
-            other => Self::Other(other.to_string()),
+            "screen" => Self::Screen {},
+            "history" => Self::History {},
+            "stitched" => Self::Stitched {},
+            other => Self::Other {
+                detail: other.to_string(),
+            },
         }
     }
 }
@@ -1256,7 +1256,7 @@ impl TuiSnapshot {
     /// Source mode of the capture (`Screen` for framed `StyledVt`).
     pub fn read_mode(&self) -> ReadMode {
         match &self.fidelity {
-            SnapshotFidelity::StyledVt { .. } => ReadMode::Screen,
+            SnapshotFidelity::StyledVt { .. } => ReadMode::Screen {},
             SnapshotFidelity::PlainTextOnly { read_mode, .. } => read_mode.clone(),
         }
     }
@@ -2286,10 +2286,10 @@ fn hash_live_state(hash: &mut u64, live_state: &TerminalLiveState) {
 
 fn hash_read_mode(hash: &mut u64, mode: &ReadMode) {
     match mode {
-        ReadMode::Screen => hash_bytes(hash, &[1]),
-        ReadMode::History => hash_bytes(hash, &[2]),
-        ReadMode::Stitched => hash_bytes(hash, &[3]),
-        ReadMode::Other(raw) => {
+        ReadMode::Screen {} => hash_bytes(hash, &[1]),
+        ReadMode::History {} => hash_bytes(hash, &[2]),
+        ReadMode::Stitched {} => hash_bytes(hash, &[3]),
+        ReadMode::Other { detail: raw } => {
             hash_bytes(hash, &[4]);
             hash_str(hash, raw);
         }
@@ -2381,14 +2381,13 @@ pub enum StatusPrecondition {
 /// [`Self::ForceEvenIfBlocked`] and [`Self::OnlyIf`] are mutually exclusive
 /// variants so `--force` and `--if-guard` / status preconditions are
 /// unrepresentable together at both type and wire boundaries.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SendPolicy {
     /// Send unless the agent status is currently `blocked`.
-    #[default]
-    WhenUnblocked,
+    WhenUnblocked {},
     /// Deliver even when the agent reports `blocked` (`force = true`).
-    ForceEvenIfBlocked,
+    ForceEvenIfBlocked {},
     /// Require an optimistic pre-flight [`ScreenGuard`] (and optional status precondition).
     OnlyIf {
         /// Optimistic pre-flight screen digest required before sending.
@@ -2398,9 +2397,15 @@ pub enum SendPolicy {
         status: Option<StatusPrecondition>,
     },
     /// Require the agent status to equal `"idle"` (`if = "idle"`, `force = false`).
-    OnlyIfIdle,
+    OnlyIfIdle {},
     /// Require the agent status to equal `"working"` (`if = "working"`, `force = false`).
-    OnlyIfWorking,
+    OnlyIfWorking {},
+}
+
+impl Default for SendPolicy {
+    fn default() -> Self {
+        Self::WhenUnblocked {}
+    }
 }
 
 impl<'de> Deserialize<'de> for SendPolicy {
@@ -2425,15 +2430,15 @@ impl<'de> Deserialize<'de> for SendPolicy {
 
         let wire = Wire::deserialize(deserializer)?;
         match (wire.kind, wire.expected_guard, wire.status) {
-            (Kind::WhenUnblocked, None, None) => Ok(Self::WhenUnblocked),
-            (Kind::ForceEvenIfBlocked, None, None) => Ok(Self::ForceEvenIfBlocked),
+            (Kind::WhenUnblocked, None, None) => Ok(Self::WhenUnblocked {}),
+            (Kind::ForceEvenIfBlocked, None, None) => Ok(Self::ForceEvenIfBlocked {}),
             (Kind::OnlyIf, Some(expected_guard), status) => Ok(Self::OnlyIf {
                 expected_guard,
                 status,
             }),
             (Kind::OnlyIf, None, _) => Err(DeError::missing_field("expected_guard")),
-            (Kind::OnlyIfIdle, None, None) => Ok(Self::OnlyIfIdle),
-            (Kind::OnlyIfWorking, None, None) => Ok(Self::OnlyIfWorking),
+            (Kind::OnlyIfIdle, None, None) => Ok(Self::OnlyIfIdle {}),
+            (Kind::OnlyIfWorking, None, None) => Ok(Self::OnlyIfWorking {}),
             (_, Some(_), _) => Err(DeError::custom(
                 "expected_guard is only valid with send policy kind=\"only_if\"",
             )),
@@ -2449,28 +2454,28 @@ impl SendPolicy {
     pub const fn expected_guard(self) -> Option<ScreenGuard> {
         match self {
             Self::OnlyIf { expected_guard, .. } => Some(expected_guard),
-            Self::WhenUnblocked
-            | Self::ForceEvenIfBlocked
-            | Self::OnlyIfIdle
-            | Self::OnlyIfWorking => None,
+            Self::WhenUnblocked {}
+            | Self::ForceEvenIfBlocked {}
+            | Self::OnlyIfIdle {}
+            | Self::OnlyIfWorking {} => None,
         }
     }
 
     /// Returns `(force, if_param)` wire parameters for `herdr-core` `terminal.send`.
     pub const fn to_herdr_params(self) -> (bool, Option<&'static str>) {
         match self {
-            Self::WhenUnblocked | Self::OnlyIf { status: None, .. } => (false, None),
-            Self::ForceEvenIfBlocked => (true, None),
+            Self::WhenUnblocked {} | Self::OnlyIf { status: None, .. } => (false, None),
+            Self::ForceEvenIfBlocked {} => (true, None),
             Self::OnlyIf {
                 status: Some(StatusPrecondition::Idle),
                 ..
             }
-            | Self::OnlyIfIdle => (false, Some("idle")),
+            | Self::OnlyIfIdle {} => (false, Some("idle")),
             Self::OnlyIf {
                 status: Some(StatusPrecondition::Working),
                 ..
             }
-            | Self::OnlyIfWorking => (false, Some("working")),
+            | Self::OnlyIfWorking {} => (false, Some("working")),
         }
     }
 }
@@ -2545,29 +2550,34 @@ pub enum TuiActionOutcome {
 
 /// Result classification returned by `herdr-core` `terminal.interrupt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", content = "raw", rename_all = "snake_case")]
+#[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum InterruptOutcome {
     /// Program left `working` or returned to its prompt.
-    Stopped,
+    Stopped {},
     /// Process exited as a result of interrupting.
-    Exited,
+    Exited {},
     /// Program remained `working` past the observation window.
-    StillWorking,
+    StillWorking {},
     /// Program explicitly does not report status (`"unknown"` on wire).
-    Unreported,
+    Unreported {},
     /// Unrecognized future `outcome` value preserved verbatim.
-    Other(String),
+    Other {
+        /// Raw `outcome` value preserved verbatim.
+        raw: String,
+    },
 }
 
 impl InterruptOutcome {
     /// Parses Herdr's `InterruptResult::outcome` wire string.
     pub fn parse(raw: &str) -> Self {
         match raw {
-            "stopped" => Self::Stopped,
-            "exited" => Self::Exited,
-            "still_working" => Self::StillWorking,
-            "unknown" => Self::Unreported,
-            other => Self::Other(other.to_string()),
+            "stopped" => Self::Stopped {},
+            "exited" => Self::Exited {},
+            "still_working" => Self::StillWorking {},
+            "unknown" => Self::Unreported {},
+            other => Self::Other {
+                raw: other.to_string(),
+            },
         }
     }
 }
@@ -2586,20 +2596,20 @@ pub struct InterruptReport {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WaitReason {
     /// Status transitioned out of `working` (for example `idle`, `done`, `blocked`, `error`).
-    Status,
+    Status {},
     /// Terminal process exited.
     Exit {
         /// Mutually exclusive exit cause.
         cause: ExitCause,
     },
     /// Output produced during the wait matched the requested substring.
-    Output,
+    Output {},
     /// Timeout expired before settling (`ended() == false`).
-    Timeout,
+    Timeout {},
     /// Terminal never transitioned to `working` after a tracked send (`ended() == false`).
-    NotStarted,
+    NotStarted {},
     /// Child-wait aggregation returned (`--children`).
-    Children,
+    Children {},
     /// Wait woke early because another caller messaged the terminal (`ended() == false`).
     Message {
         /// Sender address when reported.
@@ -2618,8 +2628,8 @@ impl WaitReason {
     /// Whether this reason represents a settled completion (`true`) or an unsettled wakeup (`false`).
     pub const fn ended(&self) -> bool {
         match self {
-            Self::Status | Self::Exit { .. } | Self::Output | Self::Children => true,
-            Self::Timeout | Self::NotStarted | Self::Message { .. } => false,
+            Self::Status {} | Self::Exit { .. } | Self::Output {} | Self::Children {} => true,
+            Self::Timeout {} | Self::NotStarted {} | Self::Message { .. } => false,
             Self::Other { ended, .. } => *ended,
         }
     }
@@ -2633,14 +2643,14 @@ impl WaitReason {
         from: Option<String>,
     ) -> Result<Self, String> {
         let parsed = match raw {
-            "status" => Self::Status,
+            "status" => Self::Status {},
             "exit" => Self::Exit {
                 cause: ExitCause::from_herdr(exit_code, signal, None)?,
             },
-            "output" => Self::Output,
-            "timeout" => Self::Timeout,
-            "not_started" => Self::NotStarted,
-            "children" => Self::Children,
+            "output" => Self::Output {},
+            "timeout" => Self::Timeout {},
+            "not_started" => Self::NotStarted {},
+            "children" => Self::Children {},
             "message" => Self::Message { from },
             other => Self::Other {
                 raw: other.to_string(),
@@ -2834,7 +2844,7 @@ mod tests {
         );
         assert_eq!(snap1.plain_lines(), snap2.plain_lines());
         assert_eq!(snap1.live_state(), &live);
-        assert_eq!(snap1.read_mode(), ReadMode::Screen);
+        assert_eq!(snap1.read_mode(), ReadMode::Screen {});
         assert!(snap1.complete());
         assert!(snap1.why().is_none());
         assert!(snap1.styled_lines().is_some());
@@ -2893,7 +2903,7 @@ mod tests {
         assert!(matches!(
             plain_unmarked.fidelity(),
             SnapshotFidelity::PlainTextOnly {
-                read_mode: ReadMode::Screen,
+                read_mode: ReadMode::Screen {},
                 complete: true,
                 why: None,
             }
@@ -2948,11 +2958,13 @@ mod tests {
 
         assert_eq!(
             InterruptOutcome::parse("unknown"),
-            InterruptOutcome::Unreported
+            InterruptOutcome::Unreported {}
         );
         assert_eq!(
             InterruptOutcome::parse("escalated"),
-            InterruptOutcome::Other("escalated".to_string())
+            InterruptOutcome::Other {
+                raw: "escalated".to_string()
+            }
         );
 
         assert!(is_reserved_spawn_label(SPAWN_OWNER_LABEL));
@@ -2994,8 +3006,8 @@ mod tests {
             },
             wait_timeout_ms: Some(1500),
         };
-        assert_eq!(SendPolicy::WhenUnblocked.expected_guard(), None);
-        assert_eq!(SendPolicy::ForceEvenIfBlocked.expected_guard(), None);
+        assert_eq!(SendPolicy::WhenUnblocked {}.expected_guard(), None);
+        assert_eq!(SendPolicy::ForceEvenIfBlocked {}.expected_guard(), None);
         let send_json = serde_json::to_string(&send_guarded).expect("serialize send");
         assert_eq!(
             serde_json::from_str::<TuiAction>(&send_json).expect("roundtrip send"),
@@ -3774,7 +3786,10 @@ mod tests {
         );
 
         let bare = BTreeMap::from([(SPAWN_TERMINAL_LABEL.to_string(), "t60".to_string())]);
-        assert_eq!(TerminalOrigin::from_labels(&bare), TerminalOrigin::External);
+        assert_eq!(
+            TerminalOrigin::from_labels(&bare),
+            TerminalOrigin::External {}
+        );
 
         let blank_job = BTreeMap::from([
             (SPAWN_JOB_ID_LABEL.to_string(), "   ".to_string()),
@@ -3782,7 +3797,68 @@ mod tests {
         ]);
         assert_eq!(
             TerminalOrigin::from_labels(&blank_job),
-            TerminalOrigin::External
+            TerminalOrigin::External {}
         );
+    }
+
+    #[test]
+    fn read_mode_preserves_wire_json_and_rejects_unknown_fields() {
+        for (mode, expected) in [
+            (ReadMode::Screen {}, serde_json::json!({"mode": "screen"})),
+            (ReadMode::History {}, serde_json::json!({"mode": "history"})),
+            (
+                ReadMode::Stitched {},
+                serde_json::json!({"mode": "stitched"}),
+            ),
+            (
+                ReadMode::Other {
+                    detail: "custom".to_string(),
+                },
+                serde_json::json!({"mode": "other", "detail": "custom"}),
+            ),
+        ] {
+            let encoded = serde_json::to_value(&mode).expect("serialize ReadMode");
+            assert_eq!(encoded, expected);
+            let decoded: ReadMode = serde_json::from_value(expected).expect("deserialize ReadMode");
+            assert_eq!(decoded, mode);
+        }
+        assert!(
+            serde_json::from_value::<ReadMode>(serde_json::json!({"mode": "screen", "detail": {}}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn interrupt_outcome_preserves_wire_json_for_struct_variants() {
+        for (outcome, expected) in [
+            (
+                InterruptOutcome::Stopped {},
+                serde_json::json!({"outcome": "stopped"}),
+            ),
+            (
+                InterruptOutcome::Exited {},
+                serde_json::json!({"outcome": "exited"}),
+            ),
+            (
+                InterruptOutcome::StillWorking {},
+                serde_json::json!({"outcome": "still_working"}),
+            ),
+            (
+                InterruptOutcome::Unreported {},
+                serde_json::json!({"outcome": "unreported"}),
+            ),
+            (
+                InterruptOutcome::Other {
+                    raw: "escalated".to_string(),
+                },
+                serde_json::json!({"outcome": "other", "raw": "escalated"}),
+            ),
+        ] {
+            let encoded = serde_json::to_value(&outcome).expect("serialize InterruptOutcome");
+            assert_eq!(encoded, expected);
+            let decoded: InterruptOutcome =
+                serde_json::from_value(expected).expect("deserialize InterruptOutcome");
+            assert_eq!(decoded, outcome);
+        }
     }
 }

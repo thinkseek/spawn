@@ -232,7 +232,7 @@ pub(super) fn cancel_order(cancelled: &Cancelled, facts: &Facts, now_ms: i64) ->
             Some(_) if facts.sent(&reassign_stop).is_none() => reassign_stop,
             _ => format!("{stop_prefix}{execution}"),
         };
-        return Some(cancelled.command(key, CommandAction::Stop));
+        return Some(cancelled.command(key, CommandAction::Stop {}));
     }
     if !due {
         return None;

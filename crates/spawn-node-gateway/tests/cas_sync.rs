@@ -3,7 +3,6 @@
 
 #![allow(clippy::disallowed_methods)]
 
-#[allow(dead_code)]
 mod common;
 
 use std::collections::BTreeMap;
@@ -23,7 +22,7 @@ use spawn_host::{
     CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, RefLedger,
     reconcile_refs_journal,
 };
-use spawn_node_gateway::StagingLimits;
+use spawn_node_gateway::{Connector, Gateway, StagingLimits, http::Timeouts};
 use spawn_node_proto::agent::{
     AGENT_JAIL, AGENT_RUNTIME, AGENT_RUNTIME_VERSION, Attendance, HERDR_VERSION, SANDBOX_LABEL,
     SANDBOX_POOL,
@@ -51,7 +50,119 @@ use spawn_postgres::{
     ConnectOptions, NodeStatus, PostgresStore, RefKind, RemoteJobKind, RemoteJobSpec,
 };
 
-use common::{Harness, Reply, boot_id, node_id, now_ms, primary_key, signer, v};
+use common::{CoreHarness, Reply, Req, boot_id, node_id, now_ms, primary_key, signer, v};
+
+fn stranger() -> NodeSigner {
+    NodeSigner::new(SigningKey::from_seed(&[0x77; 32]).unwrap(), &boot_id()).unwrap()
+}
+
+trait ReplyRefusalExt {
+    fn assert_refused(&self, refusal: Refusal, seq: u64);
+}
+
+impl ReplyRefusalExt for Reply {
+    fn assert_refused(&self, refusal: Refusal, seq: u64) {
+        assert_eq!(
+            (
+                self.status,
+                self.json()["error"].as_str().unwrap_or_default()
+            ),
+            (refusal.status(), refusal.error()),
+            "{:?}",
+            String::from_utf8_lossy(&self.body)
+        );
+        let time = self.verify(&node_id(), &boot_id(), seq);
+        let body: RefusalBody = serde_json::from_slice(&self.body).unwrap();
+        assert_eq!(body.server_time_ms, time);
+    }
+}
+
+struct Harness {
+    inner: CoreHarness,
+    gateway: Arc<Gateway>,
+    clock: Arc<AtomicU64>,
+    cas_dir: PathBuf,
+}
+
+impl std::ops::Deref for Harness {
+    type Target = CoreHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl Harness {
+    fn start(name: &str, connector: Connector) -> Self {
+        Self::start_with_staging(name, connector, StagingLimits::default())
+    }
+
+    fn start_with_staging(name: &str, connector: Connector, staging: StagingLimits) -> Self {
+        let (inner, gateway, clock) =
+            CoreHarness::start_inner(name, connector, "", Timeouts::default(), 4, staging);
+        let cas_dir = inner.root.join("cas");
+        Self {
+            inner,
+            gateway,
+            clock,
+            cas_dir,
+        }
+    }
+
+    fn set_clock(&self, ms: u64) {
+        self.clock.store(ms, Ordering::SeqCst);
+    }
+
+    fn post(&self, signer: &NodeSigner, target: &str, seq: u64, body: &[u8]) -> Reply {
+        self.signed(
+            signer,
+            &Req {
+                method: Method::Post,
+                target,
+                seq,
+                ts_ms: now_ms(),
+                signed_body: body,
+                body: Some(body),
+            },
+            &[],
+        )
+    }
+
+    fn put(&self, signer: &NodeSigner, target: &str, seq: u64, body: &[u8]) -> Reply {
+        self.signed(
+            signer,
+            &Req {
+                method: Method::Put,
+                target,
+                seq,
+                ts_ms: now_ms(),
+                signed_body: body,
+                body: Some(body),
+            },
+            &[],
+        )
+    }
+
+    fn get(
+        &self,
+        signer: &NodeSigner,
+        target: &str,
+        seq: u64,
+        extra: &[(String, String)],
+    ) -> Reply {
+        self.signed(
+            signer,
+            &Req {
+                method: Method::Get,
+                target,
+                seq,
+                ts_ms: now_ms(),
+                signed_body: b"",
+                body: None,
+            },
+            extra,
+        )
+    }
+}
 
 struct Scratch(PathBuf);
 
@@ -2040,7 +2151,7 @@ fn pr399_r2_checkpoint_auth_first_depth_cap_and_memo() {
 
     // (a) Unenrolled stranger: the named snapshot does not exist, but auth
     // is first and returns 401 unknown_node without a closure walk.
-    let stranger = common::stranger();
+    let stranger = stranger();
     let stranger_seq = 1u64; // non-enroll verbs must carry seq != 0
     let stranger_body = wire_json::to_vec(&checkpoint_json(
         1,
@@ -2311,7 +2422,7 @@ fn pr399_r2_unknown_stranger_cannot_clear_owner_budget() {
     let d60 = put_blob_ok(&mut client, &body60, "owner 60B PUT");
 
     // A never-enrolled stranger probes the owner's job/epoch.
-    let stranger = common::stranger();
+    let stranger = stranger();
     let stranger_seq = 1u64;
     let stranger_reply = h.post(
         &stranger,
@@ -3964,7 +4075,7 @@ fn pr399_r6_canonical_v2_seed_checkpoint_journal_reconcile_already_applied() {
             id: "r6-3-host-land".to_string(),
         },
         intent: CommitIntent {
-            origin: CommitOrigin::Import,
+            origin: CommitOrigin::Import {},
             task_id: None,
             transcript_ref: None,
             message: "r6-3 host V2 seed".to_string(),

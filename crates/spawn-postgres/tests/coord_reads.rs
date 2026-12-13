@@ -46,7 +46,7 @@ fn decision(about: Subject, said: &str) -> DecisionRecord {
     DecisionRecord {
         about,
         text: Text::new(said).expect("a decision's text"),
-        supersedes: Supersedes::Nothing,
+        supersedes: Supersedes::Nothing {},
     }
 }
 
@@ -139,7 +139,7 @@ fn a_bundle_folds_the_decisions_in_force_and_the_other_tasks_leases_in_pages() {
             &[lease("src/a/", Exclusive), lease("docs/b.md", Exclusive)],
         ))
         .expect("holder");
-    let fleet = decision(Subject::Fleet, "One host.");
+    let fleet = decision(Subject::Fleet {}, "One host.");
     let mission_wide = decision(Subject::Mission { id: m }, "No schema change.");
     let for_asker = decision(Subject::Task { id: asker }, "Ask first.");
     let for_other = decision(Subject::Task { id: other }, "Not yours.");

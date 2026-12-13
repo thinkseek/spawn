@@ -1100,7 +1100,7 @@ impl HerdrGlobalClient {
                 {
                     return Ok(WaitOutcome {
                         terminal: resolved,
-                        reason: WaitReason::Status,
+                        reason: WaitReason::Status {},
                         status: cur_status,
                         turn: cur_turn,
                     });
@@ -2445,7 +2445,7 @@ fn build_terminal_telemetry_in(
                 child_count: 0,
                 total_rss_kib: 0,
                 active_command: None,
-                discovery_status: SessionDiscoveryStatus::NoLivePid,
+                discovery_status: SessionDiscoveryStatus::NoLivePid {},
                 session_bytes: None,
                 session_mtime_ms: None,
             }),
@@ -2459,7 +2459,7 @@ fn build_terminal_telemetry_in(
                 child_count: 0,
                 total_rss_kib: 0,
                 active_command: None,
-                discovery_status: SessionDiscoveryStatus::RemoteTerminalUnscanned,
+                discovery_status: SessionDiscoveryStatus::RemoteTerminalUnscanned {},
                 session_bytes: None,
                 session_mtime_ms: None,
             }),
@@ -2469,7 +2469,7 @@ fn build_terminal_telemetry_in(
     let outcome = pid.map(|p| discover_session_cached_in(procs, p, engine_hint, &[], true));
     let (session, discovery_status, session_bytes, session_mtime_ms) = match outcome {
         Some(o) => (o.attachment, o.status, o.file_bytes, o.file_mtime_ms),
-        None => (None, SessionDiscoveryStatus::NoLivePid, None, None),
+        None => (None, SessionDiscoveryStatus::NoLivePid {}, None, None),
     };
     let telemetry = TerminalTelemetrySummary {
         process_count: proc_tree.as_ref().map_or(0, |t| t.process_count),
@@ -2498,12 +2498,12 @@ fn collect_session_events_in(
     if !is_local {
         return (
             None,
-            SessionDiscoveryStatus::RemoteTerminalUnscanned,
+            SessionDiscoveryStatus::RemoteTerminalUnscanned {},
             Vec::new(),
         );
     }
     let Some(leader_pid) = pid.filter(|_| is_live) else {
-        return (None, SessionDiscoveryStatus::NoLivePid, Vec::new());
+        return (None, SessionDiscoveryStatus::NoLivePid {}, Vec::new());
     };
     let outcome = discover_session_cached_in(procs, leader_pid, engine_hint, &[], false);
     let Some(att) = outcome.attachment else {
@@ -2870,7 +2870,7 @@ mod tests {
             found[0].origin,
             TerminalOrigin::SpawnManaged { .. }
         ));
-        assert_eq!(found[1].origin, TerminalOrigin::External);
+        assert_eq!(found[1].origin, TerminalOrigin::External {});
         assert_eq!(found[1].agent_status, AgentStatus::Blocked);
         assert_eq!(found[2].machine.as_deref(), Some("n252"));
         assert_eq!(found[2].agent_status, AgentStatus::Working);
@@ -2901,7 +2901,7 @@ mod tests {
                 "t2",
                 &TuiAction::SendText {
                     text: "hello".to_string(),
-                    policy: SendPolicy::OnlyIfIdle,
+                    policy: SendPolicy::OnlyIfIdle {},
                     wait_timeout_ms: Some(2000),
                 },
             )
@@ -2925,7 +2925,7 @@ mod tests {
         assert_eq!(
             int_outcome,
             TuiActionOutcome::Interrupted(InterruptReport {
-                outcome: InterruptOutcome::Stopped,
+                outcome: InterruptOutcome::Stopped {},
                 key_sent: Some("esc".to_string()),
             })
         );
@@ -3017,7 +3017,7 @@ mod tests {
             .expect("wait_settled");
         assert!(matches!(
             wait_outcome,
-            TuiActionOutcome::Waited(ref w) if w.ended() && w.reason == WaitReason::Output
+            TuiActionOutcome::Waited(ref w) if w.ended() && w.reason == WaitReason::Output {}
         ));
 
         for forbidden in [
@@ -3356,7 +3356,7 @@ time.sleep(30)
             .iter()
             .find(|t| t.address == addr)
             .expect("still present");
-        assert_eq!(still_external.origin, TerminalOrigin::External);
+        assert_eq!(still_external.origin, TerminalOrigin::External {});
 
         let int_outcome = client
             .execute(
@@ -3373,9 +3373,9 @@ time.sleep(30)
                     if r.key_sent.is_some()
                         && matches!(
                             r.outcome,
-                            InterruptOutcome::Exited
-                                | InterruptOutcome::Stopped
-                                | InterruptOutcome::Unreported
+                            InterruptOutcome::Exited {}
+                                | InterruptOutcome::Stopped {}
+                                | InterruptOutcome::Unreported {}
                         )
             ),
             "unexpected interrupt report: {int_outcome:?}"
@@ -3516,7 +3516,7 @@ time.sleep(30)
             .iter()
             .find(|t| t.address == addr)
             .expect("unlabeled external terminal discovered");
-        assert_eq!(ext.origin, TerminalOrigin::External);
+        assert_eq!(ext.origin, TerminalOrigin::External {});
         assert!(matches!(
             ext.state,
             TerminalLiveState::Live { pid: Some(_) }
@@ -3597,7 +3597,7 @@ time.sleep(30)
         assert!(
             matches!(
                 wait_outcome,
-                TuiActionOutcome::Waited(ref w) if w.ended() && w.reason == WaitReason::Output
+                TuiActionOutcome::Waited(ref w) if w.ended() && w.reason == WaitReason::Output {}
             ),
             "expected PICKED_2 wait output: {wait_outcome:?}"
         );
@@ -3842,7 +3842,7 @@ time.sleep(30)
             .events_scoped_since("t1", DiscoveryScope::SpawnManagedOnly, 50, None)
             .expect("managed events");
         assert_eq!(report.fidelity, EventFidelity::SessionEnriched);
-        assert_eq!(report.summary.health, AgentHealth::Busy);
+        assert_eq!(report.summary.health, AgentHealth::Busy {});
         assert_eq!(report.summary.tool_call_count, 1);
         assert!(
             report
@@ -3973,7 +3973,7 @@ time.sleep(30)
         assert_eq!(report.process_tree, None);
         assert_eq!(
             report.summary.discovery_status,
-            SessionDiscoveryStatus::RemoteTerminalUnscanned
+            SessionDiscoveryStatus::RemoteTerminalUnscanned {}
         );
 
         let _ = client.call_rpc("__stop", &json!({}), CALL_LIMIT);

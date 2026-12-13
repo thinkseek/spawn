@@ -135,7 +135,7 @@ impl Bridge {
             Some(&active.execution_id),
             Source::Bridge,
             Some(format!("{}:unmounting", active.execution_id)),
-            EventKind::ExecutionUnmounting,
+            EventKind::ExecutionUnmounting {},
         )?;
         active.unmounting = true;
         self.finish_end(

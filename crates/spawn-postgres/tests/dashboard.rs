@@ -220,7 +220,7 @@ fn the_board_reads_the_live_turn_open_from_its_start_and_end_records_only() {
     assert_eq!(activity["turn_open"], false, "no turn began: {activity}");
     assert_eq!(activity["turn_at_ms"], Value::Null);
 
-    append("m1", Source::Claude, EventKind::MessageReceived);
+    append("m1", Source::Claude, EventKind::MessageReceived {});
     let received: i64 = admin(&schema)
         .query_one(
             "select recorded_at_ms from spawn_events where event_name = 'message.received'",
@@ -292,7 +292,7 @@ fn the_board_reads_the_live_turn_open_from_its_start_and_end_records_only() {
     );
 
     append("f1", Source::Claude, failed());
-    append("m2", Source::Claude, EventKind::MessageReceived);
+    append("m2", Source::Claude, EventKind::MessageReceived {});
     assert_eq!(board(&store)["turn_open"], true, "the next turn began");
     append("f2", Source::Claude, failed());
     assert_eq!(board(&store)["turn_open"], false, "a failed turn is over");
@@ -312,7 +312,12 @@ fn a_turn_its_execution_left_open_is_not_the_next_executions_turn() {
             .expect("append succeeds");
     };
     append(&killed, "k:started", Source::Bridge, started());
-    append(&killed, "k:m1", Source::Claude, EventKind::MessageReceived);
+    append(
+        &killed,
+        "k:m1",
+        Source::Claude,
+        EventKind::MessageReceived {},
+    );
     let board = row(&store.fleet_board().expect("the board reads"));
     assert_eq!(board["activity"]["turn_open"], true, "mid-turn: {board}");
     append(
@@ -761,7 +766,7 @@ fn a_fresh_check_never_vouches_for_an_execution_whose_end_is_under_way() {
     assert!(dispatch_watched(&store), "the other execution still is");
 
     store
-        .append(worker_event("x2", EventKind::ExecutionUnmounting))
+        .append(worker_event("x2", EventKind::ExecutionUnmounting {}))
         .expect("append succeeds");
     assert!(!dispatch_watched(&store), "an end unmounting its work");
     drop(ownership);
@@ -900,7 +905,7 @@ fn the_board_carries_the_turn_the_open_call_and_the_end_its_bridge_recorded() {
     assert_eq!(fresh["activity"]["turn_seq"], Value::Null, "no turn began");
 
     // The turn's place in the session and the open call's start.
-    append(&first, "m1", EventKind::MessageReceived);
+    append(&first, "m1", EventKind::MessageReceived {});
     append(
         &first,
         "t1",
@@ -1149,7 +1154,7 @@ fn a_turns_end_closes_its_calls_and_a_judgement_moves_no_clock() {
     };
     let activity = || row(&store.fleet_board().expect("board"))["activity"].clone();
     append("s1", started());
-    append("m1", EventKind::MessageReceived);
+    append("m1", EventKind::MessageReceived {});
     append("q1", tool("AskUserQuestion", "q1"));
     assert_eq!(
         activity()["current_tool"],
@@ -1162,7 +1167,7 @@ fn a_turns_end_closes_its_calls_and_a_judgement_moves_no_clock() {
         Value::Null,
         "the failed turn closed it"
     );
-    append("m2", EventKind::MessageReceived);
+    append("m2", EventKind::MessageReceived {});
     assert_eq!(
         activity()["current_tool"],
         Value::Null,
@@ -1232,7 +1237,7 @@ fn an_idle_supervisor_with_nothing_pending_is_not_flagged() {
 
     // Waiting at its prompt, the judge's standing opinion set, nothing open.
     append("s1", started());
-    append("m1", EventKind::MessageReceived);
+    append("m1", EventKind::MessageReceived {});
     append(
         "e1",
         EventKind::TurnStopped {
@@ -1300,7 +1305,7 @@ fn an_idle_supervisor_with_nothing_pending_is_not_flagged() {
         false,
         "idle again"
     );
-    append("m2", EventKind::MessageReceived);
+    append("m2", EventKind::MessageReceived {});
     assert_eq!(
         flag("session_idle_supervisor")["attention"],
         true,

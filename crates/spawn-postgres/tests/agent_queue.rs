@@ -57,7 +57,7 @@ fn enqueue_replay_edit_reorder_and_cancel() {
     let human = login_store(&schema, "spawn_human");
     let reader = login_store(&schema, "spawn_reader");
     let addr = TerminalAddress::parse("n1/t7").expect("addr");
-    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External {});
 
     let (first, replayed) = human
         .agent_queue_enqueue(&enqueue_params(
@@ -151,7 +151,7 @@ fn promote_claim_head_requeue_complete_and_redacted_audit() {
     let human = login_store(&schema, "spawn_human");
     let reader = login_store(&schema, "spawn_reader");
     let addr = TerminalAddress::parse("n1/t8").expect("addr");
-    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External {});
 
     let (first, _) = human
         .agent_queue_enqueue(&enqueue_params(
@@ -252,7 +252,7 @@ fn sample_observed_report() -> FusedEventsReport {
         active_rule: None,
         has_osc_signal: true,
         process_tree: None,
-        discovery_status: SessionDiscoveryStatus::NoLivePid,
+        discovery_status: SessionDiscoveryStatus::NoLivePid {},
         now_ms: Some(1_700_000_000_100),
     });
     FusedEventsReport {
@@ -281,7 +281,7 @@ fn events_ingest_is_idempotent_honors_managed_sessions_and_rejects_bad_kinds() {
             execution_id: None,
             source: Source::Claude,
             source_event_id: Some("seed-1".to_string()),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         })
         .expect("seed session");
 
@@ -314,7 +314,7 @@ fn events_ingest_is_idempotent_honors_managed_sessions_and_rejects_bad_kinds() {
 
     let bad = vec![AgentLedgerEventInput {
         source_event_id: "bad-1".to_string(),
-        kind: EventKind::MessageReceived,
+        kind: EventKind::MessageReceived {},
     }];
     assert!(matches!(
         human.agent_events_ingest(&addr, &identity, EventFidelity::ScreenOnly, None, &bad),
@@ -354,7 +354,7 @@ fn managed_session_metadata_and_observer_session_isolation() {
             execution_id: None,
             source: Source::Claude,
             source_event_id: Some("seed-w11".to_string()),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         })
         .expect("seed worker");
 
@@ -422,7 +422,7 @@ fn stale_delivering_lease_expires_and_allows_auto_and_requeue() {
     let human = login_store(&schema, "spawn_human");
     let reader = login_store(&schema, "spawn_reader");
     let addr = TerminalAddress::parse("t-lease").expect("addr");
-    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External {});
 
     let mut p1 = enqueue_params(
         &addr,
@@ -490,7 +490,7 @@ fn idempotent_replay_checks_immutable_initial_fingerprint() {
     let (_owner, schema) = store("ar4c_replay_immutable");
     let human = login_store(&schema, "spawn_human");
     let addr = TerminalAddress::parse("t-replay").expect("addr");
-    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External {});
 
     let (orig, replayed) = human
         .agent_queue_enqueue(&enqueue_params(
@@ -571,7 +571,7 @@ fn complete_requires_delivering_and_enforces_closed_audit_actions() {
     let human = login_store(&schema, "spawn_human");
     let mut human_client = as_login(&schema, "spawn_human");
     let addr = TerminalAddress::parse("t-complete").expect("addr");
-    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External {});
 
     let (queued, _) = human
         .agent_queue_enqueue(&enqueue_params(
@@ -648,7 +648,7 @@ fn a_repeated_queue_key_returns_the_stored_row_without_a_second_write() {
     let human = login_store(&schema, "spawn_human");
     let mut client = admin(&schema);
     let addr = TerminalAddress::parse("t-idem-rev").expect("addr");
-    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External {});
 
     let (first, replayed_first) = human
         .agent_queue_enqueue(&enqueue_params(
@@ -701,7 +701,7 @@ fn a_finished_queue_row_never_returns_to_queued() {
     let (_owner, schema) = store("ar4c_terminal_contract");
     let human = login_store(&schema, "spawn_human");
     let addr = TerminalAddress::parse("t-terminal").expect("addr");
-    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External {});
     let enqueue = |key: &str, text: &str| {
         human
             .agent_queue_enqueue(&enqueue_params(

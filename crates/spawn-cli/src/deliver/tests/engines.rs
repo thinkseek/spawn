@@ -167,7 +167,7 @@ fn an_ephemeral_worker_switches_engine_by_stop_then_start_and_a_resident_keeps_i
     };
     let plan = orders(&planned, &[worker(true, true)]);
     assert_eq!(plan.len(), 1);
-    assert_eq!(plan[0].action, CommandAction::Stop);
+    assert_eq!(plan[0].action, CommandAction::Stop {});
     assert_eq!(plan[0].key, "switch-engine-4-0");
     assert_eq!(plan[0].task, None, "a stop delivers nothing");
     let plan = orders(&planned, &[worker(false, false)]);
@@ -210,7 +210,7 @@ fn an_ephemeral_worker_switches_engine_by_stop_then_start_and_a_resident_keeps_i
         };
         let plan = orders(&planned, std::slice::from_ref(&other));
         assert_eq!(plan[0].key, "switch-engine-4-0", "{recorded:?}");
-        assert_eq!(plan[0].action, CommandAction::Stop);
+        assert_eq!(plan[0].action, CommandAction::Stop {});
         let stopped = Facts {
             live: false,
             ..other
@@ -292,7 +292,7 @@ fn a_model_switch_stops_the_worker_then_resumes_it_with_the_task() {
     // Idle on the other profile: the stop, which carries no task.
     let plan = orders(&work, &[worker(true, true)]);
     assert_eq!(plan.len(), 1);
-    assert_eq!(plan[0].action, CommandAction::Stop);
+    assert_eq!(plan[0].action, CommandAction::Stop {});
     assert_eq!(plan[0].task, None, "a stop delivers nothing");
     let mut idle = worker(true, true);
     idle.dispatched

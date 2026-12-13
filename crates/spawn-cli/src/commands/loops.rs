@@ -2474,7 +2474,7 @@ mod tests {
                         .expect("session"),
                     idempotency_key: spawn_core::id::IdempotencyKey::new("loop-pg-wake")
                         .expect("key"),
-                    action: spawn_core::command::CommandAction::Stop,
+                    action: spawn_core::command::CommandAction::Stop {},
                 };
                 store
                     .submit(

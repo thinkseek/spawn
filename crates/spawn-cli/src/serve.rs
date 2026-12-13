@@ -10688,7 +10688,7 @@ mod tests {
                     execution_id: None,
                     source: Source::Claude,
                     source_event_id: Some("message-1".to_string()),
-                    kind: EventKind::MessageReceived,
+                    kind: EventKind::MessageReceived {},
                 })
                 .expect("the session's first event");
             case(&owner, &store);
@@ -10729,7 +10729,7 @@ mod tests {
                     execution_id: None,
                     source: Source::Claude,
                     source_event_id: Some("message-1".to_string()),
-                    kind: EventKind::MessageReceived,
+                    kind: EventKind::MessageReceived {},
                 })
                 .expect("the session's first event");
             case(&owner, &store);
@@ -19675,7 +19675,7 @@ mod tests {
                     execution_id: None,
                     source: spawn_core::event::Source::Bridge,
                     source_event_id: Some("tcp-reads1-live".to_string()),
-                    kind: spawn_core::event::EventKind::MessageReceived,
+                    kind: spawn_core::event::EventKind::MessageReceived {},
                 })
                 .unwrap()
                 .record
@@ -20116,7 +20116,7 @@ mod tests {
                 execution_id: None,
                 source: spawn_core::event::Source::Bridge,
                 source_event_id: Some("viewer-sse-live".to_string()),
-                kind: spawn_core::event::EventKind::MessageReceived,
+                kind: spawn_core::event::EventKind::MessageReceived {},
             })
             .unwrap()
             .record
@@ -20236,7 +20236,7 @@ mod tests {
                         execution_id: None,
                         source: spawn_core::event::Source::Bridge,
                         source_event_id: Some("viewer-sse-after-expiry".to_string()),
-                        kind: spawn_core::event::EventKind::MessageReceived,
+                        kind: spawn_core::event::EventKind::MessageReceived {},
                     })
                     .unwrap()
                     .record
@@ -20684,7 +20684,7 @@ mod tests {
             .iter()
             .map(|item| serde_json::from_value(item["origin"].clone()).expect("origin"))
             .collect();
-        assert!(origins.contains(&TerminalOrigin::External));
+        assert!(origins.contains(&TerminalOrigin::External {}));
         assert_eq!(
             raw_method(port, "GET", "/api/agents?all=maybe", admin_hdr, "").status,
             400
@@ -20896,7 +20896,7 @@ mod tests {
         assert_eq!(wait_res.status, 200, "{wait_res:?}");
         assert!(matches!(
             serde_json::from_value::<TuiActionOutcome>(wait_res.body).expect("Waited"),
-            TuiActionOutcome::Waited(ref w) if w.ended() && w.reason == WaitReason::Status
+            TuiActionOutcome::Waited(ref w) if w.ended() && w.reason == WaitReason::Status {}
         ));
     }
 
@@ -23294,7 +23294,7 @@ mod tests {
         .unwrap();
         let raw_action = serde_json::to_vec(&TuiAction::SendText {
             text: "double-check".to_string(),
-            policy: SendPolicy::ForceEvenIfBlocked,
+            policy: SendPolicy::ForceEvenIfBlocked {},
             wait_timeout_ms: None,
         })
         .unwrap();

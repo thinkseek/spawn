@@ -305,7 +305,7 @@ fn agy_with_no_reported_session_binds_the_brain_conversation_it_typed_into() {
     assert_eq!(agy_natives(&store).len(), 1);
 
     // Stopped, the session resumes on the conversation found.
-    let stop = submit_agy(&store, "stop-agy", CommandAction::Stop);
+    let stop = submit_agy(&store, "stop-agy", CommandAction::Stop {});
     drive_work(&mut bridge, &store, || {
         command_outcome(&store, stop).is_some()
     });

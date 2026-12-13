@@ -6,26 +6,127 @@
 //! and reclaimed. The last test runs over a real ledger
 //! (`SPAWN_TEST_DATABASE_URL`).
 
-// Each test binary uses part of the shared helpers.
-#[allow(dead_code)]
 mod common;
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use common::{
-    Harness, Reply, Req, boot_id, no_database, node_id, now_ms, read, send_to, signer, v,
+    CoreHarness, Reply, Req, boot_id, node_id, node_key, now_ms, read, send_to, signer, v,
 };
 use serde_json::json;
 use spawn_node_gateway::admin::HEADER_ARTIFACT_SIZE;
+use spawn_node_gateway::http::Timeouts;
+use spawn_node_gateway::{Connector, Gateway, StagingLimits};
 use spawn_node_proto::enroll::EnrollToken;
 use spawn_node_proto::heartbeat::Ack;
 use spawn_node_proto::result::ResultMeta;
 use spawn_node_proto::{Method, NodeSigner};
 use spawn_postgres::testing::TestSchema;
 use spawn_postgres::{ConnectOptions, PostgresStore, RemoteJobKind, RemoteJobSpec};
+
+fn no_database() -> Connector {
+    Arc::new(|| Err("no database in this test".to_string()))
+}
+
+struct Harness {
+    inner: CoreHarness,
+    gateway: Arc<Gateway>,
+    artifacts: PathBuf,
+    results: PathBuf,
+}
+
+impl std::ops::Deref for Harness {
+    type Target = CoreHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl Harness {
+    fn start(name: &str, connector: Connector) -> Self {
+        Self::start_with_prefix(name, connector, "")
+    }
+
+    fn start_with_prefix(name: &str, connector: Connector, prefix: &str) -> Self {
+        let (inner, gateway, _) = CoreHarness::start_inner(
+            name,
+            connector,
+            prefix,
+            Timeouts::default(),
+            4,
+            StagingLimits::default(),
+        );
+        let artifacts = inner.root.join("artifacts");
+        let results = inner.root.join("results");
+        Self {
+            inner,
+            gateway,
+            artifacts,
+            results,
+        }
+    }
+
+    fn remember_node(&self) {
+        self.gateway
+            .keys()
+            .insert(&node_id(), node_key().public_key(), &boot_id());
+    }
+
+    fn admin(&self, token: &str) -> SocketAddr {
+        self.admin_server(token).addr()
+    }
+
+    fn admin_server(&self, token: &str) -> spawn_node_gateway::http::Server {
+        let bridge = Arc::new(spawn_node_gateway::admin::Admin::new(
+            self.artifacts.clone(),
+            self.results.clone(),
+            spawn_node_gateway::admin::AdminToken::new(token).unwrap(),
+            self.gateway.in_flight(),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        spawn_node_gateway::admin::spawn(listener, &bridge).unwrap()
+    }
+
+    fn post(&self, signer: &NodeSigner, target: &str, seq: u64, body: &[u8]) -> Reply {
+        self.signed(
+            signer,
+            &Req {
+                method: Method::Post,
+                target,
+                seq,
+                ts_ms: now_ms(),
+                signed_body: body,
+                body: Some(body),
+            },
+            &[],
+        )
+    }
+
+    fn get(
+        &self,
+        signer: &NodeSigner,
+        target: &str,
+        seq: u64,
+        extra: &[(String, String)],
+    ) -> Reply {
+        self.signed(
+            signer,
+            &Req {
+                method: Method::Get,
+                target,
+                seq,
+                ts_ms: now_ms(),
+                signed_body: b"",
+                body: None,
+            },
+            extra,
+        )
+    }
+}
 
 const TOKEN: &str = "admin-bridge-test-token-0123456789";
 

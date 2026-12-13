@@ -3406,7 +3406,7 @@ mod tests {
                         execution_id: None,
                         source: Source::Observer,
                         source_event_id: None,
-                        kind: EventKind::MessageReceived,
+                        kind: EventKind::MessageReceived {},
                     })
                     .expect("append");
             }

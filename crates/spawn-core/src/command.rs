@@ -68,12 +68,12 @@ pub enum CommandAction {
     },
     /// Stop the running execution after a final checkpoint. While the
     /// checkpoint fails the workspace stays mounted and the stop is retried.
-    Stop,
+    Stop {},
     /// Stop the running execution, and unmount its workspace even when the
     /// final checkpoint fails: what it did not commit is lost. Only a person
     /// or the supervisor sends it, after `execution.end_stalled`, having
     /// decided the work can go.
-    Discard,
+    Discard {},
     /// Press one named key in the running Claude session's terminal: Esc,
     /// an arrow, Enter, Y, N or a digit 1 to 9 (`{"type":"key","key":"escape"}`,
     /// `{"type":"key","key":"digit2"}`). Its own

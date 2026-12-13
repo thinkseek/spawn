@@ -2462,7 +2462,7 @@ fn verify_native_v2_branch_commits(
         cas.cas().get_commit_object(&main0.id).expect("read seed"),
         CommitObject::V2(ref c)
             if c.git_compat_body.is_none()
-                && c.intent.origin == CommitOrigin::Import
+                && c.intent.origin == CommitOrigin::Import {}
                 && matches!(c.actor, CommitActor::System { .. })
     ));
 
@@ -2569,7 +2569,7 @@ fn publish_test_v2_main(
         id: "integrator".to_string(),
     };
     let main_intent = CommitIntent {
-        origin: CommitOrigin::Land,
+        origin: CommitOrigin::Land {},
         task_id: None,
         transcript_ref: None,
         message: "land main doc".to_string(),

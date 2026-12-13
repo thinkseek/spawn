@@ -43,7 +43,7 @@ fn a_resident_working_on_a_cancelled_task_is_stopped_and_its_next_task_waits() {
         let plan = orders(&after_cancel(false), &[facts]);
         assert_eq!(plan.len(), 1, "{plan:?}");
         assert_eq!(plan[0].key, "cancel-stop-7-exec_3");
-        assert_eq!(plan[0].action, CommandAction::Stop);
+        assert_eq!(plan[0].action, CommandAction::Stop {});
         assert_eq!(plan[0].task, None, "the stop carries no task");
     }
 }
@@ -211,7 +211,7 @@ fn a_live_resident_already_stopped_for_its_cancelled_task_gets_the_notice_not_an
         let plan = orders(&after_cancel(false), &[facts]);
         assert_eq!(plan.len(), 1, "{plan:?}");
         assert_eq!(plan[0].key, "cancel-stop-7-exec_3");
-        assert_eq!(plan[0].action, CommandAction::Stop);
+        assert_eq!(plan[0].action, CommandAction::Stop {});
     }
 
     // A reassigned task: its reassign stop is the task's stop.
@@ -225,7 +225,7 @@ fn a_live_resident_already_stopped_for_its_cancelled_task_gets_the_notice_not_an
     let plan = orders(&reassigned, &[worker(true, true)]);
     assert_eq!(plan.len(), 1, "{plan:?}");
     assert_eq!(plan[0].key, reassign_stop_key(7));
-    assert_eq!(plan[0].action, CommandAction::Stop);
+    assert_eq!(plan[0].action, CommandAction::Stop {});
     let mut resumed = worker(true, true);
     resumed
         .dispatched
@@ -286,7 +286,7 @@ fn a_cancel_stop_reached_by_its_retry_counts_as_stopped_for_the_task() {
         let plan = orders(&after_cancel(false), &[resumed(dispatched.clone())]);
         assert_eq!(plan.len(), 1, "{dispatched:?}: {plan:?}");
         assert_eq!(plan[0].key, "cancel-stop-7-exec_5", "{dispatched:?}");
-        assert_eq!(plan[0].action, CommandAction::Stop);
+        assert_eq!(plan[0].action, CommandAction::Stop {});
     }
 }
 
@@ -377,7 +377,7 @@ fn only_a_residents_latest_cancelled_delivery_is_told_and_others_are_only_stoppe
     let plan = orders(&ephemeral, &[working()]);
     assert_eq!(plan.len(), 1);
     assert_eq!(plan[0].key, "retire-task-4");
-    assert_eq!(plan[0].action, CommandAction::Stop);
+    assert_eq!(plan[0].action, CommandAction::Stop {});
     assert!(orders(&ephemeral, &[stopped()]).is_empty(), "not told");
 
     let retired = Work {
@@ -389,7 +389,7 @@ fn only_a_residents_latest_cancelled_delivery_is_told_and_others_are_only_stoppe
     };
     let plan = orders(&retired, &[working()]);
     assert_eq!(plan.len(), 1);
-    assert_eq!(plan[0].action, CommandAction::Stop);
+    assert_eq!(plan[0].action, CommandAction::Stop {});
     assert!(
         orders(&retired, &[stopped()]).is_empty(),
         "not resumed to be told"

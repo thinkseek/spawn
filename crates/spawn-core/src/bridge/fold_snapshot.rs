@@ -159,7 +159,7 @@ struct ActiveFoldState {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum BindingFold {
     /// Not known yet.
-    Unbound,
+    Unbound {},
     /// Known; the native session when bound by the Bridge itself.
     Bound {
         /// The reported native session, when the Bridge bound it.
@@ -488,7 +488,7 @@ impl ActiveFoldState {
             unmounting: active.unmounting,
             started_at: active.started_at,
             binding: match &active.follow.binding {
-                Binding::Unbound => BindingFold::Unbound,
+                Binding::Unbound => BindingFold::Unbound {},
                 Binding::Bound(native) => BindingFold::Bound {
                     native: native.clone(),
                 },
@@ -506,7 +506,7 @@ impl ActiveFoldState {
         let workspace = WorkspaceId::new(&self.workspace)
             .map_err(|error| FoldSnapshotError::Body(error.to_string()))?;
         let binding = match self.binding {
-            BindingFold::Unbound => Binding::Unbound,
+            BindingFold::Unbound {} => Binding::Unbound,
             BindingFold::Bound { native } => Binding::Bound(native),
         };
         Ok(Active {

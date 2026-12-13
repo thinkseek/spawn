@@ -1955,7 +1955,7 @@ mod tests {
                 terminals: vec![spawn_node_proto::terminal_bridge::NodeTerminalSummary {
                     local: local.to_string(),
                     name: None,
-                    origin: spawn_core::tui::TerminalOrigin::External,
+                    origin: spawn_core::tui::TerminalOrigin::External {},
                     state: spawn_core::tui::TerminalLiveState::Live { pid: Some(1) },
                     cwd: String::new(),
                     title: String::new(),

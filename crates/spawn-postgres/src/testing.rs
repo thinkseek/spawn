@@ -19,6 +19,316 @@
 
 use crate::{ConnectOptions, PostgresStore};
 
+/// The test database URL from `SPAWN_TEST_DATABASE_URL`.
+///
+/// # Panics
+///
+/// When `SPAWN_TEST_DATABASE_URL` is not set (tests do not skip).
+#[must_use]
+#[allow(clippy::disallowed_methods)]
+pub fn url() -> String {
+    std::env::var(TEST_DATABASE_URL).unwrap_or_else(|_| {
+        panic!("{TEST_DATABASE_URL} must point at a disposable database; tests do not skip")
+    })
+}
+
+/// Shared database integration-test helpers (`url`, `store`, `admin`, roles, migrations).
+pub mod common {
+    use postgres::{Client, NoTls};
+
+    use crate::PostgresStore;
+
+    pub use super::TestSchema as Schema;
+    pub use super::{coord, url};
+
+    /// A schema name of its own. Not named by the pid alone: in the gate's PID
+    /// namespace the pid is the same on every run, and a schema an earlier run
+    /// left would be reused.
+    #[must_use]
+    pub fn schema_name(case: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
+        format!("spawn_test_{}_{nanos:x}_{case}", std::process::id())
+    }
+
+    /// Store in a schema of its own, and the schema's guard ([`Schema`]):
+    /// dropped when the test passes, kept (and named) when it fails.
+    #[must_use]
+    pub fn store(case: &str) -> (PostgresStore, Schema) {
+        let schema = Schema::new(case);
+        let store = schema.store();
+        (store, schema)
+    }
+
+    /// An owner connection inside the case's schema.
+    ///
+    /// # Panics
+    ///
+    /// When the test database cannot be reached or `search_path` cannot be set.
+    #[must_use]
+    pub fn admin(schema: &str) -> Client {
+        let mut client = Client::connect(&url(), NoTls).expect("admin connection");
+        client
+            .batch_execute(&format!("set search_path to {schema}"))
+            .expect("select the schema");
+        client
+    }
+
+    /// The test URL with `schema` as its search path, as an install's URL
+    /// names its schema.
+    #[must_use]
+    pub fn schema_url(schema: &str) -> String {
+        let url = url();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{separator}options=-csearch_path%3D{schema}")
+    }
+
+    /// The base names of a database's restricted logins, as `migrate` makes
+    /// them (`spawn_login_role(<base>)`): every test that lists, drops or
+    /// counts a database's logins names all of them, so none is left behind on
+    /// the shared server.
+    pub const LOGIN_BASES: [&str; 4] = [
+        "spawn_supervisor",
+        "spawn_reader",
+        "spawn_human",
+        "spawn_node_gateway",
+    ];
+
+    /// This database's role for a restricted login (`spawn_supervisor`,
+    /// `spawn_reader`), as the migrated `schema` names it.
+    ///
+    /// # Panics
+    ///
+    /// When the test database query fails.
+    #[must_use]
+    pub fn login(schema: &str, base: &str) -> String {
+        admin(schema)
+            .query_one("select spawn_login_role($1)", &[&base])
+            .expect("the database's login")
+            .get(0)
+    }
+
+    /// A connection logged in as the database's restricted login `base`
+    /// (`spawn_supervisor`, `spawn_reader`, `spawn_human`) in `schema`, by its
+    /// own password ([`crate::role_url_with_passfile`]), as an install's login
+    /// connects: `session_user` is the login.
+    ///
+    /// # Panics
+    ///
+    /// When the role URL cannot be derived or the connection fails.
+    #[must_use]
+    pub fn as_login(schema: &str, base: &str) -> Client {
+        let url = crate::role_url_with_passfile(&schema_url(schema), base, None)
+            .expect("the login's URL");
+        Client::connect(&url, NoTls).expect("log in as the restricted login")
+    }
+
+    /// A random password for a role a test makes: hex, nothing to quote.
+    #[must_use]
+    pub fn password() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        format!("{:x}{nanos:x}", std::process::id())
+    }
+
+    /// A connection logged in as `role` with `password` (a role the test
+    /// made with `login password`), in `schema`.
+    ///
+    /// # Panics
+    ///
+    /// When the test URL cannot be parsed or the connection fails.
+    #[must_use]
+    pub fn connect_as(schema: &str, role: &str, password: &str) -> Client {
+        let mut config: postgres::Config = url().parse().expect("the test URL parses");
+        config
+            .user(role)
+            .password(password)
+            .options(&format!("-csearch_path={schema}"));
+        config.connect(NoTls).expect("log in as the role")
+    }
+
+    /// A schema holding the first shape of every table (`tests/first-shapes.sql`),
+    /// not migrated yet, and an owner connection in it; the schema is dropped
+    /// with its guard, as [`store`]'s is.
+    ///
+    /// # Panics
+    ///
+    /// When the test database cannot be reached or the first-shapes SQL fails.
+    #[must_use]
+    pub fn first_shapes(case: &str) -> (Schema, Client) {
+        let schema = Schema::new(case);
+        let mut client = Client::connect(&url(), NoTls).expect("admin connection");
+        client
+            .batch_execute(&format!(
+                "{}; set search_path to {schema}; {}",
+                crate::made_schema_sql(&schema),
+                include_str!("../tests/first-shapes.sql")
+            ))
+            .expect("the first shapes");
+        (schema, client)
+    }
+
+    /// Run the schema over `schema` as the owner and return its warnings, but
+    /// those about the cluster-wide logins of earlier installs.
+    pub fn migrate_warnings(schema: &str) -> Vec<String> {
+        let mut warnings = all_migrate_warnings(schema);
+        warnings.retain(|warning| !warning.contains("from an earlier install"));
+        warnings
+    }
+
+    /// Run the schema over `schema` as the owner and return all its warnings.
+    ///
+    /// # Panics
+    ///
+    /// When the test database cannot be reached or migration fails.
+    pub fn all_migrate_warnings(schema: &str) -> Vec<String> {
+        let warnings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&warnings);
+        let mut config: postgres::Config = url().parse().expect("the test URL parses");
+        config.notice_callback(move |notice| {
+            if notice.parsed_severity() == Some(postgres::error::Severity::Warning) {
+                sink.lock()
+                    .expect("warnings")
+                    .push(notice.message().to_string());
+            }
+        });
+        let mut client = config.connect(NoTls).expect("owner connection");
+        client
+            .batch_execute(&format!("set search_path to {schema}; {}", crate::SCHEMA))
+            .expect("migrate");
+        drop(client);
+        std::mem::take(&mut *warnings.lock().expect("warnings"))
+    }
+}
+
+/// Coordination-record builders for database integration tests, built from the
+/// golden `spawn-context-v1` vectors and rebound to a case's own tasks/missions.
+pub mod coord {
+    use postgres::Client;
+    use spawn_core::coord::{
+        Canonical, FileLockLease, HandoffPacket, LeaseMode, LeasePath, RepoPath, TaskContract, Text,
+    };
+
+    use crate::PostgresStore;
+
+    const CONTRACT: &[u8] =
+        include_bytes!("../../spawn-core/testdata/context-v1/task-contract.ctx");
+
+    /// The golden handoff packet (task 612).
+    pub const PACKET: &[u8] =
+        include_bytes!("../../spawn-core/testdata/context-v1/handoff-packet.ctx");
+
+    /// A lease of `path` held `mode`: a directory when `path` ends in `/`,
+    /// else a file.
+    ///
+    /// # Panics
+    ///
+    /// When `path` is not a valid repository path.
+    #[must_use]
+    pub fn lease(path: &str, mode: LeaseMode) -> FileLockLease {
+        let (root, dir) = path
+            .strip_suffix('/')
+            .map_or((path, false), |root| (root, true));
+        let root = RepoPath::new(root).expect("a lease path");
+        FileLockLease {
+            path: if dir {
+                LeasePath::Dir(root)
+            } else {
+                LeasePath::File(root)
+            },
+            mode,
+        }
+    }
+
+    /// The golden contract, rebound: revision `revision` of `task`'s contract
+    /// in `mission`, on `source`, holding `leases`.
+    ///
+    /// # Panics
+    ///
+    /// When `source` is not valid bounded text.
+    #[must_use]
+    pub fn contract(
+        task: i64,
+        mission: i64,
+        source: &str,
+        revision: u32,
+        leases: &[FileLockLease],
+    ) -> TaskContract {
+        let mut contract = TaskContract::decode(CONTRACT).expect("the golden contract");
+        contract.task = task;
+        contract.mission = mission;
+        contract.revision = revision;
+        contract.source = Text::new(source).expect("a source");
+        contract.leases = leases.iter().cloned().collect();
+        contract
+    }
+
+    /// The golden packet, rebound: task `task`'s handoff sealed under `under`.
+    ///
+    /// # Panics
+    ///
+    /// When `under` cannot be canonicalized.
+    #[must_use]
+    pub fn sealed(task: i64, under: &TaskContract) -> HandoffPacket {
+        let mut packet = HandoffPacket::decode(PACKET).expect("the golden packet");
+        packet.task = task;
+        packet.contract = under.digest().expect("a digest");
+        packet
+    }
+
+    /// Report the delivered `task` as its worker's turn would.
+    ///
+    /// # Panics
+    ///
+    /// When the store queries fail.
+    #[must_use]
+    pub fn report(store: &PostgresStore, task: i64) -> bool {
+        match store.task_contract_held(task).expect("its contract") {
+            Some(held) => store
+                .task_reported_handoff(&sealed(task, &held.contract))
+                .expect("a sealed report"),
+            None => store.task_reported(task, "done").expect("a report"),
+        }
+    }
+
+    /// `record`'s canonical text, as the SQL writers take it.
+    ///
+    /// # Panics
+    ///
+    /// When `record` cannot be canonically encoded as UTF-8.
+    #[must_use]
+    pub fn text<R: Canonical>(record: &R) -> String {
+        String::from_utf8(record.encode().expect("encodes")).expect("UTF-8")
+    }
+
+    /// `spawn_task_contract` on `client`, past the store's checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns the PostgreSQL error when `spawn_task_contract` refuses the record.
+    pub fn contract_on(
+        client: &mut Client,
+        contract: &TaskContract,
+    ) -> Result<i64, postgres::Error> {
+        client
+            .query_one("select spawn_task_contract($1)", &[&text(contract)])
+            .map(|row| row.get(0))
+    }
+
+    /// A refusal's SQLSTATE and message.
+    ///
+    /// # Panics
+    ///
+    /// When `error` is not a database error.
+    #[must_use]
+    pub fn refusal(error: &postgres::Error) -> (String, String) {
+        let db = error.as_db_error().expect("a refusal of the database");
+        (db.code().code().to_string(), db.message().to_string())
+    }
+}
+
 /// The variable that names the test database.
 pub(crate) const TEST_DATABASE_URL: &str = "SPAWN_TEST_DATABASE_URL";
 

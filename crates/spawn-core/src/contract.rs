@@ -33,7 +33,7 @@ fn message(tag: &str, number: u32) -> NewEvent {
         execution_id: None,
         source: Source::Claude,
         source_event_id: None,
-        kind: EventKind::MessageReceived,
+        kind: EventKind::MessageReceived {},
     }
 }
 

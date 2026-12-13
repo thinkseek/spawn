@@ -505,7 +505,7 @@ fn a_stop_behind_a_waiting_input_is_handled_and_the_input_fails_as_stopped() {
     rig.say("human", "note", "the note");
     rig.tick();
     assert_eq!(rig.steps(2), [CommandStep::Waiting]);
-    rig.submit("human", "stop", CommandAction::Stop);
+    rig.submit("human", "stop", CommandAction::Stop {});
     rig.tick();
     assert_eq!(rig.finished(3), Some((true, String::new())), "the stop");
     let (succeeded, error) = rig.finished(2).expect("failed in the stop's tick");
@@ -678,7 +678,7 @@ fn a_key_that_may_have_been_pressed_is_not_pressed_again() {
 #[test]
 fn a_key_for_a_stopped_session_fails_with_the_reason() {
     let mut rig = Rig::new(Duration::ZERO);
-    rig.submit("human", "stop", CommandAction::Stop);
+    rig.submit("human", "stop", CommandAction::Stop {});
     rig.tick();
     assert!(rig.finished(2).is_some_and(|(ok, _)| ok), "the stop");
     rig.press("spawn_supervisor", "key-esc", NamedKey::Escape);

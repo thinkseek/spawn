@@ -469,7 +469,7 @@ pub fn resolve_terminal_ledger_identity(
             TerminalOrigin::SpawnManaged { owner_session, .. } => {
                 SessionId::new(owner_session.clone()).ok()
             }
-            TerminalOrigin::External => None,
+            TerminalOrigin::External {} => None,
         }
     };
     AgentLedgerIdentity { preferred_session }
@@ -776,12 +776,12 @@ mod tests {
         let local = TerminalAddress::parse("t7").unwrap();
         let remote = TerminalAddress::federated("n252", "t7").unwrap();
         assert!(
-            resolve_terminal_ledger_identity(&local, &TerminalOrigin::External)
+            resolve_terminal_ledger_identity(&local, &TerminalOrigin::External {})
                 .preferred_session
                 .is_none()
         );
         assert!(
-            resolve_terminal_ledger_identity(&remote, &TerminalOrigin::External)
+            resolve_terminal_ledger_identity(&remote, &TerminalOrigin::External {})
                 .preferred_session
                 .is_none()
         );
@@ -843,7 +843,7 @@ mod tests {
             active_rule: None,
             has_osc_signal: false,
             process_tree: None,
-            discovery_status: SessionDiscoveryStatus::NoLivePid,
+            discovery_status: SessionDiscoveryStatus::NoLivePid {},
             now_ms: Some(2000),
         });
         let report = FusedEventsReport {

@@ -550,7 +550,7 @@ mod tests {
             agent_id: spawn_core::id::AgentId::new("agent_resident_wake").expect("agent"),
             session_id: spawn_core::id::SessionId::new("session_resident_wake").expect("session"),
             idempotency_key: spawn_core::id::IdempotencyKey::new("wake-test").expect("key"),
-            action: spawn_core::command::CommandAction::Stop,
+            action: spawn_core::command::CommandAction::Stop {},
         };
         store
             .submit(
@@ -600,7 +600,7 @@ mod tests {
             agent_id: spawn_core::id::AgentId::new("agent_resident_lease").expect("agent"),
             session_id: spawn_core::id::SessionId::new("session_resident_lease").expect("session"),
             idempotency_key: spawn_core::id::IdempotencyKey::new("lease-test").expect("key"),
-            action: spawn_core::command::CommandAction::Stop,
+            action: spawn_core::command::CommandAction::Stop {},
         };
         store
             .submit(
@@ -655,7 +655,7 @@ mod tests {
             session_id: spawn_core::id::SessionId::new("session_resident_wake_chan")
                 .expect("session"),
             idempotency_key: spawn_core::id::IdempotencyKey::new("wake-chan-test").expect("key"),
-            action: spawn_core::command::CommandAction::Stop,
+            action: spawn_core::command::CommandAction::Stop {},
         };
         store
             .submit(

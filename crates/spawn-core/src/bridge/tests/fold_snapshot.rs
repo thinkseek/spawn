@@ -154,7 +154,7 @@ fn seed_prefix(
         agent,
         session,
         Some(execution),
-        EventKind::MessageReceived,
+        EventKind::MessageReceived {},
     );
     push(
         store,

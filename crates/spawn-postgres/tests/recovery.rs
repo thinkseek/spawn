@@ -1221,7 +1221,7 @@ fn a_catch_up_cut_mid_read_reads_on_as_a_fresh_replay_reads() {
         execution_id: None,
         source: Source::Observer,
         source_event_id: Some(key.to_owned()),
-        kind: EventKind::MessageReceived,
+        kind: EventKind::MessageReceived {},
     };
     let read = |after: GlobalPosition, limit: usize| -> Vec<GlobalPosition> {
         reader
@@ -1271,7 +1271,7 @@ fn a_catch_up_cut_mid_read_reads_on_as_a_fresh_replay_reads() {
         .expect("append")
         .record
         .position;
-    let kind = serde_json::to_value(EventKind::MessageReceived).expect("the kind");
+    let kind = serde_json::to_value(EventKind::MessageReceived {}).expect("the kind");
     let earlier: i64 = first
         .query_one(
             "select out_id from spawn_append($1, $2, null, 'observer', $3, $4)",

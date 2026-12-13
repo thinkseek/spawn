@@ -1059,7 +1059,7 @@ fn is_error_result_text(text: &str) -> bool {
 
 fn push_user_message_events(text: &str, line_key: &str, events: &mut Vec<Normalized>) {
     events.push(keyed(
-        EventKind::MessageReceived,
+        EventKind::MessageReceived {},
         format!("{line_key}:received"),
     ));
     for command_id in markers(text) {

@@ -357,7 +357,7 @@ fn stream_jsonl_parses_messages_tools_errors_and_result_usage() {
         &mut cursor,
     );
     assert_eq!(user.events.len(), 2);
-    assert!(matches!(user.events[0].kind, EventKind::MessageReceived));
+    assert!(matches!(user.events[0].kind, EventKind::MessageReceived {}));
     assert!(matches!(
         user.events[1].kind,
         EventKind::MessageTaken {
@@ -521,7 +521,7 @@ fn chat_jsonl_records_parse_messages_tool_calls_usage_and_patches() {
         &mut cursor,
     );
     assert_eq!(user.events.len(), 2);
-    assert!(matches!(user.events[0].kind, EventKind::MessageReceived));
+    assert!(matches!(user.events[0].kind, EventKind::MessageReceived {}));
     assert!(matches!(
         user.events[1].kind,
         EventKind::MessageTaken {

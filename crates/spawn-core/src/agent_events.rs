@@ -30,20 +30,23 @@ pub const DEFAULT_FUSED_EVENT_LIMIT: usize = 100;
 
 /// Coding-agent engine identified in a host terminal or native session log.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "engine", content = "name", rename_all = "snake_case")]
+#[serde(tag = "engine", rename_all = "snake_case")]
 pub enum AgentEngine {
     /// Anthropic Claude Code CLI (`claude`).
-    Claude,
+    Claude {},
     /// Antigravity CLI (`agy`).
-    Agy,
+    Agy {},
     /// OpenAI Codex CLI (`codex`).
-    Codex,
+    Codex {},
     /// OpenCode CLI (`opencode`).
-    OpenCode,
+    OpenCode {},
     /// Google Gemini CLI (`gemini`).
-    Gemini,
+    Gemini {},
     /// Any other interactive coding CLI identified by executable basename.
-    Generic(String),
+    Generic {
+        /// Executable basename identifying the generic coding CLI.
+        name: String,
+    },
 }
 
 impl AgentEngine {
@@ -51,12 +54,12 @@ impl AgentEngine {
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
-            Self::Claude => "claude",
-            Self::Agy => "agy",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
-            Self::Gemini => "gemini",
-            Self::Generic(name) => name.as_str(),
+            Self::Claude {} => "claude",
+            Self::Agy {} => "agy",
+            Self::Codex {} => "codex",
+            Self::OpenCode {} => "opencode",
+            Self::Gemini {} => "gemini",
+            Self::Generic { name } => name.as_str(),
         }
     }
 
@@ -64,11 +67,11 @@ impl AgentEngine {
     #[must_use]
     pub fn from_binary_name(name: &str) -> Option<Self> {
         match name {
-            "claude" => Some(Self::Claude),
-            "agy" => Some(Self::Agy),
-            "codex" => Some(Self::Codex),
-            "opencode" => Some(Self::OpenCode),
-            "gemini" => Some(Self::Gemini),
+            "claude" => Some(Self::Claude {}),
+            "agy" => Some(Self::Agy {}),
+            "codex" => Some(Self::Codex {}),
+            "opencode" => Some(Self::OpenCode {}),
+            "gemini" => Some(Self::Gemini {}),
             _ => None,
         }
     }
@@ -86,7 +89,11 @@ impl AgentEngine {
         {
             return None;
         }
-        Some(Self::from_binary_name(trimmed).unwrap_or_else(|| Self::Generic(trimmed.to_string())))
+        Some(
+            Self::from_binary_name(trimmed).unwrap_or_else(|| Self::Generic {
+                name: trimmed.to_string(),
+            }),
+        )
     }
 }
 
@@ -424,9 +431,9 @@ pub enum SessionDiscoveryStatus {
         confidence: DiscoveryConfidence,
     },
     /// Terminal has no live leader PID (e.g. exited or detached).
-    NoLivePid,
+    NoLivePid {},
     /// Remote federated terminal was not scanned via local `/proc`.
-    RemoteTerminalUnscanned,
+    RemoteTerminalUnscanned {},
     /// Scanned `scanned_roots` candidate paths without finding a matching session file.
     NoMatchingSessionFile {
         /// Count of unique roots scanned across open FDs, env roots, and hints.
@@ -445,8 +452,8 @@ impl SessionDiscoveryStatus {
     pub fn short_reason(&self) -> String {
         match self {
             Self::Attached { method, confidence } => format!("attached({method:?}/{confidence:?})"),
-            Self::NoLivePid => "no_live_pid".to_string(),
-            Self::RemoteTerminalUnscanned => "remote_unscanned".to_string(),
+            Self::NoLivePid {} => "no_live_pid".to_string(),
+            Self::RemoteTerminalUnscanned {} => "remote_unscanned".to_string(),
             Self::NoMatchingSessionFile { scanned_roots } => {
                 format!("no_session_file(roots={scanned_roots})")
             }
@@ -550,9 +557,9 @@ pub struct UsageTotals {
 #[serde(tag = "health", rename_all = "snake_case")]
 pub enum AgentHealth {
     /// Live and idle with no active blocker or unresolved error tail.
-    Healthy,
+    Healthy {},
     /// Actively executing a turn or running a child tool.
-    Busy,
+    Busy {},
     /// Waiting on a live interactive prompt/dialog blocker.
     Blocked {
         /// Matching screen/witness blocker rule.
@@ -574,7 +581,7 @@ pub enum AgentHealth {
         reason: String,
     },
     /// Backing terminal process has exited.
-    Exited,
+    Exited {},
 }
 
 /// Rolled-up structured observability summary computed across full fused events
@@ -2462,7 +2469,7 @@ fn fold_usage_totals(usage_by_key: &BTreeMap<String, FusedEventKind>) -> UsageTo
 
 fn derive_agent_health(input: &SummaryInput<'_>, acc: &SummaryAccum) -> AgentHealth {
     if !input.is_live {
-        return AgentHealth::Exited;
+        return AgentHealth::Exited {};
     }
     if input.agent_status == crate::port::AgentStatus::Blocked {
         return AgentHealth::Blocked {
@@ -2493,14 +2500,14 @@ fn derive_agent_health(input: &SummaryInput<'_>, acc: &SummaryAccum) -> AgentHea
                 silent_ms: u64::try_from(diff).unwrap_or(u64::MAX),
             };
         }
-        return AgentHealth::Busy;
+        return AgentHealth::Busy {};
     }
     if combined_errors > 0 && input.agent_status == crate::port::AgentStatus::Unknown {
         return AgentHealth::Erroring {
             error_count: combined_errors,
         };
     }
-    AgentHealth::Healthy
+    AgentHealth::Healthy {}
 }
 
 /// Compute structured [`AgentObservabilitySummary`] across the full fused event
@@ -2822,7 +2829,7 @@ mod tests {
                 .and_then(|e| e.timestamp_ms)
                 .map(|t| t + 1_000),
         });
-        assert_eq!(busy.health, AgentHealth::Busy);
+        assert_eq!(busy.health, AgentHealth::Busy {});
         assert_eq!(busy.in_flight_tools.len(), 1);
         assert_eq!(busy.in_flight_tools[0].tool_name, "Bash");
         assert_eq!(busy.usage_totals.input_tokens, 40);
@@ -2894,10 +2901,10 @@ mod tests {
             active_rule: None,
             has_osc_signal: false,
             process_tree: None,
-            discovery_status: SessionDiscoveryStatus::NoLivePid,
+            discovery_status: SessionDiscoveryStatus::NoLivePid {},
             now_ms: None,
         });
-        assert_eq!(exited.health, AgentHealth::Exited);
+        assert_eq!(exited.health, AgentHealth::Exited {});
     }
 
     #[test]
@@ -3029,7 +3036,7 @@ mod tests {
             active_rule: None,
             has_osc_signal: false,
             process_tree: None,
-            discovery_status: SessionDiscoveryStatus::NoLivePid,
+            discovery_status: SessionDiscoveryStatus::NoLivePid {},
             now_ms: None,
         });
         assert_eq!(summary.usage_totals.input_tokens, 1100);
@@ -3156,7 +3163,7 @@ mod tests {
                 active_rule: None,
                 has_osc_signal: false,
                 process_tree: None,
-                discovery_status: SessionDiscoveryStatus::NoLivePid,
+                discovery_status: SessionDiscoveryStatus::NoLivePid {},
                 now_ms: None,
             })
             .usage_totals
@@ -3176,5 +3183,40 @@ mod tests {
         let snapshots_only = sum_totals(&[cost1, cost_hi]);
         assert_eq!(snapshots_only.input_tokens, 220);
         assert_eq!(snapshots_only.output_tokens, 30);
+    }
+
+    #[test]
+    fn agent_engine_preserves_wire_json_for_struct_variants() {
+        for (engine, expected) in [
+            (
+                AgentEngine::Claude {},
+                serde_json::json!({"engine": "claude"}),
+            ),
+            (AgentEngine::Agy {}, serde_json::json!({"engine": "agy"})),
+            (
+                AgentEngine::Codex {},
+                serde_json::json!({"engine": "codex"}),
+            ),
+            (
+                AgentEngine::OpenCode {},
+                serde_json::json!({"engine": "open_code"}),
+            ),
+            (
+                AgentEngine::Gemini {},
+                serde_json::json!({"engine": "gemini"}),
+            ),
+            (
+                AgentEngine::Generic {
+                    name: "aider".to_string(),
+                },
+                serde_json::json!({"engine": "generic", "name": "aider"}),
+            ),
+        ] {
+            let encoded = serde_json::to_value(&engine).expect("serialize AgentEngine");
+            assert_eq!(encoded, expected);
+            let decoded: AgentEngine =
+                serde_json::from_value(expected).expect("deserialize AgentEngine");
+            assert_eq!(decoded, engine);
+        }
     }
 }

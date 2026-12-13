@@ -294,7 +294,7 @@ fn run_event_writer_loop(
         let session =
             SessionId::new(format!("session_ev_{sess_idx:03}")).expect("valid session id");
         let kind = if seq_idx.is_multiple_of(2) {
-            EventKind::MessageReceived
+            EventKind::MessageReceived {}
         } else {
             EventKind::ToolCompleted {
                 tool_use_id: format!("tool_{idx}"),
@@ -504,7 +504,7 @@ fn run_single_xid8_inversion(
             execution_id: None,
             source: Source::Observer,
             source_event_id: Some(format!("xid8-b:{round}")),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         })
         .map_err(|e| format!("append xid8 T2 event: {e}"))?;
     let pos_t2 = t2.record.position;
@@ -651,7 +651,7 @@ fn run_single_xmin_holdback(
             execution_id: None,
             source: Source::Observer,
             source_event_id: Some(format!("xmin-b:{round}")),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         })
         .map_err(|e| format!("append xmin T2 event: {e}"))?;
     let pos_t2 = t2.record.position;

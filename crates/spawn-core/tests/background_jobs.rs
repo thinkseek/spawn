@@ -221,7 +221,7 @@ fn a_stopped_turn_with_a_job_open_is_working_on_it_without_a_model_call() {
         None,
         job_ended("b8w03og7k", JobEnd::Completed),
     );
-    append(&fixture.store, 1, None, EventKind::MessageReceived);
+    append(&fixture.store, 1, None, EventKind::MessageReceived {});
     turn_stopped(&fixture.store, 1);
     let after = judge(&mut fixture);
     assert_eq!(after.ambiguity, Some(Ambiguity::TurnStoppedIdle));
@@ -249,7 +249,7 @@ fn a_monitor_whose_events_start_short_turns_keeps_the_worker_working() {
     waits_on_its_job(&judge(&mut fixture));
     // Each event wakes the agent for a short turn; the jobs stay open.
     for _ in 0..3 {
-        append(&fixture.store, 1, None, EventKind::MessageReceived);
+        append(&fixture.store, 1, None, EventKind::MessageReceived {});
         turn_stopped(&fixture.store, 1);
         waits_on_its_job(&judge(&mut fixture));
     }
@@ -260,7 +260,7 @@ fn a_monitor_whose_events_start_short_turns_keeps_the_worker_working() {
         None,
         job_ended("b6yqlx30i", JobEnd::Completed),
     );
-    append(&fixture.store, 1, None, EventKind::MessageReceived);
+    append(&fixture.store, 1, None, EventKind::MessageReceived {});
     turn_stopped(&fixture.store, 1);
     waits_on_its_job(&judge(&mut fixture));
     append(
@@ -269,7 +269,7 @@ fn a_monitor_whose_events_start_short_turns_keeps_the_worker_working() {
         None,
         job_ended("bv41gl0hm", JobEnd::Expired),
     );
-    append(&fixture.store, 1, None, EventKind::MessageReceived);
+    append(&fixture.store, 1, None, EventKind::MessageReceived {});
     turn_stopped(&fixture.store, 1);
     assert_eq!(
         judge(&mut fixture).ambiguity,
@@ -619,7 +619,7 @@ fn the_bridge_records_the_jobs_of_an_execution_from_its_transcript() {
 
     // Stopped and resumed with the Monitor still open: its execution's end
     // closed it. The new process reports it stopped; that changes nothing.
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     bridge.tick().expect("stop");
     submit(
         &store,

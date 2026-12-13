@@ -999,7 +999,7 @@ impl World {
                 id: self.facts().mission_id,
             },
             text: Text::new(text).expect("a text"),
-            supersedes: spawn_core::coord::Supersedes::Nothing,
+            supersedes: spawn_core::coord::Supersedes::Nothing {},
         };
         self.store
             .decision_record(&decision)

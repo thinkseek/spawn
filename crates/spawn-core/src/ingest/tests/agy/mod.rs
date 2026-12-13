@@ -44,7 +44,7 @@ fn kinds(events: &[Normalized]) -> Vec<&'static str> {
     events
         .iter()
         .map(|event| match event.kind {
-            EventKind::MessageReceived => "received",
+            EventKind::MessageReceived {} => "received",
             EventKind::MessageTaken { .. } => "taken",
             EventKind::ModelUsage { .. } => "usage",
             EventKind::ToolStarted { .. } => "tool.started",

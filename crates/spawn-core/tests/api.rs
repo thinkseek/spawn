@@ -82,7 +82,7 @@ fn ids_reject_empty_and_long_labels() {
 #[test]
 fn events_round_trip_through_json() {
     let kinds = [
-        EventKind::MessageReceived,
+        EventKind::MessageReceived {},
         EventKind::ToolStarted {
             tool_name: "Bash".to_string(),
             tool_use_id: "tool_1".to_string(),
@@ -400,7 +400,7 @@ fn bridge_lifecycle_survives_a_refold_per_tick() {
     }
     submit_start(&store, "first");
     tick_fresh(&store);
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     let report = tick_fresh(&store);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     assert_eq!(ended(&store), vec![EndCause::Stopped]);
@@ -825,7 +825,7 @@ fn a_resume_restores_a_deleted_transcript_from_the_archive() {
     let rewritten =
         format!("{{\"type\":\"user\",\"uuid\":\"u1\",{at},\"message\":{{\"content\":\"GO\"}}}}\n");
     store.replace_file(&first, rewritten.as_bytes());
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     tick(&mut bridge, &store).expect("stop");
     assert_eq!(ended(&store), vec![EndCause::Stopped]);
     assert_eq!(
@@ -1082,7 +1082,7 @@ fn a_resume_and_a_restart_follow_on_without_reading_again() {
         .collect();
     store.append_file(&path, &long);
     tick(&mut bridge, &store).expect("read");
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     tick(&mut bridge, &store).expect("stop");
     submit(
         &store,
@@ -1151,7 +1151,7 @@ fn a_resume_whose_transcript_is_gone_without_a_copy_fails_and_starts_nothing() {
         "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2099-01-01T00:00:00.000Z\",\"message\":{\"content\":\"go\"}}\n",
     );
     tick(&mut bridge, &store).expect("read the prompt");
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     tick(&mut bridge, &store).expect("stop");
     submit(
         &store,
@@ -1205,7 +1205,7 @@ fn a_resume_of_a_session_that_wrote_no_transcript_starts_its_engine_afresh() {
     submit_start(&store, "first");
     tick(&mut bridge, &store).expect("start");
     let (native, _) = transcript_of_latest(&store);
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     tick(&mut bridge, &store).expect("stop");
     submit(
         &store,
@@ -1454,7 +1454,7 @@ fn bridge_checkpoints_and_unmounts_on_stop() {
                 agent_id: agent(),
                 session_id: session(),
                 idempotency_key: IdempotencyKey::new("key_stop").expect("valid key"),
-                action: CommandAction::Stop,
+                action: CommandAction::Stop {},
             },
         )
         .expect("submit succeeds");
@@ -1873,7 +1873,7 @@ fn a_mask_that_fails_across_a_stop_and_a_resume_copies_nothing() {
         "{:?}",
         report.warnings
     );
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     tick(&mut bridge, &store).expect("stop");
     assert_eq!(ended(&store), vec![EndCause::Stopped]);
     resume(&store, "key_resume");
@@ -1911,7 +1911,7 @@ fn a_rotation_between_a_pass_and_a_resume_is_masked_with_the_new_value() {
     let (store, mut bridge, source, native, path) = masked_following();
     store.append_file(&path, &said_line("u1", ROTATED_ONE));
     tick(&mut bridge, &store).expect("copy");
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     tick(&mut bridge, &store).expect("stop");
     // Rotated while stopped; the resumed engine says the new value.
     source.rotate(ROTATED_TWO);
@@ -2255,7 +2255,7 @@ fn a_crashed_start_keeps_its_mount_events_and_executes_only_once() {
                 agent_id: submission.agent_id,
                 session_id: submission.session_id,
                 idempotency_key: IdempotencyKey::new("stop_after_recovery").expect("valid key"),
-                action: CommandAction::Stop,
+                action: CommandAction::Stop {},
             },
         )
         .expect("submit stop");

@@ -203,7 +203,7 @@ fn under_the_floor_new_executions_are_held_and_running_ones_are_not_touched() {
             prompt: None,
             model: None,
         }),
-        order(CommandAction::Stop),
+        order(CommandAction::Stop {}),
     ];
     assert_eq!(hold_new_executions(&mut orders), 2);
     let kept: Vec<&CommandAction> = orders.iter().map(|order| &order.action).collect();
@@ -214,7 +214,7 @@ fn under_the_floor_new_executions_are_held_and_running_ones_are_not_touched() {
                 text: "next".to_string(),
                 tags: Vec::new(),
             },
-            &CommandAction::Stop
+            &CommandAction::Stop {}
         ]
     );
 }

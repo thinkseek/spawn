@@ -69,7 +69,7 @@ fn a_stop_behind_a_waiting_input_is_handed_out_and_nothing_behind_an_input_not_w
     let ttl = Duration::from_mins(1);
     let first = submit(&store, "human", "note-1", input("first"));
     let second = submit(&store, "spawn_supervisor", "note-2", input("second"));
-    let stop = submit(&store, "human", "stop-1", CommandAction::Stop);
+    let stop = submit(&store, "human", "stop-1", CommandAction::Stop {});
 
     let claimed = store.claim("w1", ttl).expect("claim").expect("the first");
     assert_eq!(claimed.command_id, first);
@@ -113,7 +113,7 @@ fn only_the_bridges_waiting_step_lets_commands_pass() {
     let (store, _schema) = store("waiting_source");
     let ttl = Duration::from_mins(1);
     let first = submit(&store, "human", "note-1", input("first"));
-    submit(&store, "human", "stop-1", CommandAction::Stop);
+    submit(&store, "human", "stop-1", CommandAction::Stop {});
     let claimed = store.claim("w1", ttl).expect("claim").expect("the first");
     store
         .release(&claimed, Duration::from_mins(5))
@@ -188,7 +188,7 @@ fn a_waiting_step_is_not_evidence_the_judgement_must_cover() {
             execution_id: None,
             source: Source::Claude,
             source_event_id: Some("message-1".to_string()),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         })
         .expect("append");
     let evidence = || store.dispatch_facts().expect("facts")[0]["evidence_seq"].clone();
