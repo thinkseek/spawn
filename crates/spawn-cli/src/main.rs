@@ -198,7 +198,7 @@ const MORE_USAGE: &str = concat!(
      spawn features graph [--root <dir>] [--registry <file>] [--level file|unit|feature] [--from <id|path>] [--to <id|path>] [--feature <id>] [--json]\n       \
      spawn features plan-waves [--root <dir>] [--registry <file>] [--json]\n       \
      spawn features truth [--root <dir>] [--registry <file>] [--out <path>] [--json]\n       \
-     spawn cost price set <model> (--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free)\n       \
+     spawn cost (price set <model> (--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free) | bill import (--csv <path> | --json <path>) | bill rollback <source> <document_id> | fx set <currency> <rate_to_usd> [--effective-ms <ms>] [--source <name>] | attest --receipt <path> --key-file <path>)\n       \
      spawn policy show|set|grant|revoke|account|dispatch|reconcile|audit ...   (dispatch policy, relaxation grants and atomic budget caps: spawn policy --help for each verb's flags)\n       \
      spawn grade register|list|exam|onboard|lock-grade|unlock-grade|enable|disable|calibrate|upkeep|init-topdown|status|route|replay ...   (the grading catalog: spawn grade --help for each verb's flags)\n       \
      spawn friction analyze [--window-hours N] [--repo owner/name] [--apply] [--wake-supervisor] [--json]\n       \

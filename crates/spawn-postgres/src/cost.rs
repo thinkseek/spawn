@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use postgres::IsolationLevel;
 use serde_json::Value;
+use spawn_core::cost_reconcile::{AllocationBasis, BillLine, VerifiedAttestation};
 use spawn_core::port::StoreError;
 
 use crate::PostgresStore;
@@ -450,6 +452,407 @@ select coalesce(jsonb_agg(jsonb_build_object(
 const COST_RECORD_SCHEMA: &str = "select c.relnamespace::regnamespace::text from pg_class c
  where c.oid = 'spawn_cost_messages'::regclass";
 
+/// Derived model-attestation, bill-reconciliation, reversible allocation, and
+/// attempt-chain duplicate-charge view over `spawn_cost_messages`,
+/// `spawn_cost_bills`, `spawn_cost_fx_rates`, `spawn_remote_jobs`, and
+/// `spawn_events` (GitHub #733). Strictly read-only: creates no parallel
+/// billing ledger and never auto-reverses real bills.
+const RECONCILIATION: &str = r"
+with wm as (
+  select coalesce($3::bigint, (select coalesce(max(id), 0) from spawn_events)) as event_id,
+         coalesce($4::bigint, (extract(epoch from clock_timestamp()) * 1000)::bigint) as as_of_ms
+), msgs as materialized (
+  select c.*,
+         c.input_tokens::numeric + c.output_tokens::numeric
+           + c.cache_write_tokens::numeric + c.cache_read_tokens::numeric as total_tokens
+    from spawn_cost_messages c
+   where c.at_ms >= $1::bigint and c.at_ms < $2::bigint
+     and ($3::bigint is null or c.first_event_id <= $3::bigint)
+     and ($4::bigint is null or c.recorded_at_ms <= $4::bigint)
+     and ($6::bigint is null or c.task_id = $6::bigint)
+), jobs as materialized (
+  select 'exec_' || j.job_id as execution_id,
+         j.job_id, j.task_id, j.mission_id, j.attempts, j.state, j.exit_code,
+         j.enqueued_at_ms, j.finished_at_ms,
+         nullif(btrim(j.spec #>> '{inputs,model}'), '') as requested_model,
+         case
+           when j.state = 'cancelled' then 'cancelled'
+           when j.state = 'fallback_local' then 'fallback_local'
+           when j.state = 'dead_letter' then 'failed'
+           when j.state = 'completed' and coalesce(j.exit_code, 0) = 0 then 'completed'
+           when j.state = 'completed' then 'failed'
+           else j.state
+         end as outcome,
+         (j.exit_code = 124
+          or coalesce(j.result ->> 'reason', j.result ->> 'error', j.result ->> 'status', '')
+             ~* '(timeout|timed_out|lease_expired|uncertain)'
+          or coalesce((j.cost ->> 'charge_uncertain')::boolean, false)
+          or coalesce((j.spec ->> 'timeout_possible_charge')::boolean, false))
+           as timed_out_possible_charge
+    from spawn_remote_jobs j
+   where j.kind = 'agent'
+     and (($6::bigint is not null and j.task_id = $6::bigint)
+          or (coalesce(j.finished_at_ms, j.enqueued_at_ms) >= $1::bigint
+              and coalesce(j.finished_at_ms, j.enqueued_at_ms) < $2::bigint))
+     and ($4::bigint is null or j.enqueued_at_ms <= $4::bigint)
+), exec_msgs as materialized (
+  select c.execution_id,
+         max(c.agent_id) as agent_id,
+         (array_agg(c.task_id order by c.at_ms desc, c.message_id)
+          filter (where c.task_id is not null))[1] as task_id,
+         (array_agg(c.mission_id order by c.at_ms desc, c.message_id)
+          filter (where c.mission_id is not null))[1] as mission_id,
+         count(*) as messages,
+         count(*) filter (where c.usd is null) as unpriced_messages,
+         case when count(*) filter (where c.usd is not null) > 0
+              then sum(c.usd) else null end as estimated_usd,
+         sum(c.input_tokens) as input_tokens,
+         sum(c.output_tokens) as output_tokens,
+         sum(c.cache_write_tokens) as cache_write_tokens,
+         sum(c.cache_read_tokens) as cache_read_tokens,
+         sum(c.total_tokens) as total_tokens,
+         coalesce(sum(c.total_tokens) filter (where c.usd is null), 0) as unpriced_tokens,
+         (array_agg(c.requested_model order by c.at_ms desc, c.message_id)
+          filter (where c.requested_model is not null))[1] as requested_model,
+         (array_agg(c.model order by c.at_ms desc, c.message_id))[1] as reported_model,
+         coalesce(jsonb_agg(distinct c.model order by c.model), '[]'::jsonb) as reported_models,
+         (array_agg(c.attested_model order by c.at_ms desc, c.message_id)
+          filter (where c.attested_model is not null))[1] as attested_model,
+         (array_agg(c.attestation_kind order by c.at_ms desc, c.message_id)
+          filter (where c.attested_model is not null))[1] as attestation_kind,
+         (array_agg(c.attestation_ref order by c.at_ms desc, c.message_id)
+          filter (where c.attested_model is not null))[1] as attestation_ref,
+         bool_or(spawn_cost_model_mismatch(c.requested_model, c.model, c.attested_model))
+           as msg_mismatch,
+         coalesce(jsonb_agg(distinct c.usage_source order by c.usage_source), '[]'::jsonb)
+           as usage_sources,
+         min(c.at_ms) as earliest_at_ms,
+         max(c.at_ms) as latest_at_ms
+    from msgs c
+   group by c.execution_id
+), all_execs as materialized (
+  select execution_id from exec_msgs
+  union
+  select execution_id from jobs
+), ev as materialized (
+  select e.execution_id,
+         max(e.agent_id) as agent_id,
+         min(e.recorded_at_ms) as first_event_at_ms,
+         bool_or(e.event_name in ('agent.observed', 'model.usage')) as has_obs,
+         bool_or(e.event_name = 'model.usage'
+                 or (e.event_name = 'agent.observed'
+                     and e.kind -> 'detail' ->> 'fidelity' = 'session_enriched')) as source_reading,
+         (array_agg(nullif(btrim(e.kind -> 'detail' -> 'metadata' ->> 'reported_model'), '')
+                    order by e.id desc)
+          filter (where e.event_name = 'agent.observed'
+                    and e.kind -> 'detail' ->> 'event_kind' = 'usage_report'
+                    and nullif(btrim(e.kind -> 'detail' -> 'metadata' ->> 'reported_model'), '') is not null))[1]
+           as report_reported_model,
+         (array_agg(nullif(btrim(e.kind -> 'detail' -> 'metadata' ->> 'reason'), '')
+                    order by e.id desc)
+          filter (where e.event_name = 'agent.observed'
+                    and e.kind -> 'detail' ->> 'event_kind' = 'usage_report'
+                    and nullif(btrim(e.kind -> 'detail' -> 'metadata' ->> 'reason'), '') is not null))[1]
+           as report_reason,
+         bool_or((e.event_name = 'execution.ended'
+                  and (e.kind -> 'detail' ->> 'cause' = 'lost'
+                       or coalesce(e.kind -> 'detail' ->> 'evidence', '') ~* '(timeout|timed_out|uncertain)'))
+                 or (e.event_name = 'agent.observed'
+                     and (e.kind -> 'detail' ->> 'event_kind' in ('request_timeout', 'lease_expired')
+                          or coalesce(e.kind -> 'detail' -> 'metadata' ->> 'timeout', '') = 'true'
+                          or coalesce(e.kind -> 'detail' -> 'metadata' ->> 'fault', '') in ('request_timeout'))))
+           as event_timeout
+    from spawn_events e
+   where e.execution_id in (select execution_id from all_execs)
+     and ($3::bigint is null or e.id <= $3::bigint)
+   group by e.execution_id
+), bills_raw as materialized (
+  select b.*,
+         case
+           when b.currency = 'USD' then 1::numeric
+           when b.fx_rate_to_usd is not null then b.fx_rate_to_usd
+           else (select f.rate_to_usd
+                   from spawn_cost_fx_rates f
+                  where f.currency = b.currency
+                    and f.effective_ms <= b.period_end_ms
+                    and ($4::bigint is null or f.ingested_at_ms <= $4::bigint)
+                  order by f.effective_ms desc limit 1)
+         end as effective_fx
+    from spawn_cost_bills b
+   where b.period_start_ms < $2::bigint and b.period_end_ms > $1::bigint
+     and ($4::bigint is null or b.ingested_at_ms <= $4::bigint)
+     and ($6::bigint is null
+          or (b.execution_id is null and b.message_id is null)
+          or b.execution_id in (select execution_id from all_execs)
+          or exists (select 1 from msgs m
+                      where m.message_id = b.message_id
+                        and (b.usage_source is null or m.usage_source = b.usage_source)))
+), bills as materialized (
+  select br.*,
+         case when br.effective_fx is not null
+              then br.amount * br.effective_fx else null end as actual_usd,
+         coalesce(
+           br.execution_id,
+           (select m.execution_id from msgs m
+             where br.message_id is not null
+               and m.message_id = br.message_id
+               and (br.usage_source is null or m.usage_source = br.usage_source)
+             order by m.at_ms, m.usage_source limit 1)
+         ) as matched_execution_id
+    from bills_raw br
+), bill_totals as (
+  select count(*) as line_count,
+         bool_or(effective_fx is null) as has_missing_fx,
+         case when count(*) > 0 and not bool_or(effective_fx is null)
+              then sum(actual_usd) else null end as actual_usd,
+         coalesce(sum(actual_usd) filter (where matched_execution_id is null), 0) as pool_actual_usd,
+         coalesce(jsonb_agg(distinct 'missing_fx:' || currency order by 'missing_fx:' || currency)
+                  filter (where effective_fx is null), '[]'::jsonb) as missing_fx_reasons
+    from bills
+), direct_bill_by_exec as (
+  select matched_execution_id as execution_id,
+         count(*) as bill_lines,
+         bool_or(effective_fx is null) as missing_fx,
+         case when not bool_or(effective_fx is null)
+              then sum(actual_usd) else null end as direct_actual_usd
+    from bills
+   where matched_execution_id is not null
+   group by matched_execution_id
+), window_est as (
+  select case when count(*) filter (where usd is not null) > 0
+              then sum(usd) else null end as estimated_usd,
+         coalesce(sum(total_tokens), 0) as total_tokens
+    from msgs
+), exec_base as materialized (
+  select a.execution_id,
+         coalesce(m.task_id, j.task_id) as task_id,
+         coalesce(m.mission_id, j.mission_id) as mission_id,
+         coalesce(m.agent_id, ev.agent_id) as agent_id,
+         j.job_id,
+         coalesce(j.attempts, 1) as attempts,
+         coalesce(j.outcome, case when coalesce(m.messages, 0) > 0 then 'completed' else 'unknown' end)
+           as outcome,
+         coalesce(j.enqueued_at_ms, ev.first_event_at_ms, m.earliest_at_ms) as sort_at_ms,
+         coalesce(m.requested_model, j.requested_model) as requested_model,
+         coalesce(m.reported_model, ev.report_reported_model) as reported_model,
+         coalesce(m.reported_models,
+                  case when ev.report_reported_model is not null
+                       then jsonb_build_array(ev.report_reported_model) else '[]'::jsonb end)
+           as reported_models,
+         m.attested_model,
+         m.attestation_kind,
+         m.attestation_ref,
+         coalesce(m.msg_mismatch, false)
+           or spawn_cost_model_mismatch(
+                coalesce(m.requested_model, j.requested_model),
+                coalesce(m.reported_model, ev.report_reported_model),
+                m.attested_model) as model_mismatch,
+         coalesce(m.usage_sources, '[]'::jsonb) as usage_sources,
+         coalesce(m.messages, 0) as messages,
+         coalesce(m.unpriced_messages, 0) as unpriced_messages,
+         m.estimated_usd,
+         coalesce(m.input_tokens, 0) as input_tokens,
+         coalesce(m.output_tokens, 0) as output_tokens,
+         coalesce(m.cache_write_tokens, 0) as cache_write_tokens,
+         coalesce(m.cache_read_tokens, 0) as cache_read_tokens,
+         coalesce(m.total_tokens, 0) as total_tokens,
+         coalesce(m.unpriced_tokens, 0) as unpriced_tokens,
+         case
+           when coalesce(m.messages, 0) > 0 and coalesce(m.unpriced_messages, 0) = 0 then 'collected'
+           when coalesce(m.messages, 0) > 0 then 'collected_unpriced'
+           else 'missing'
+         end as usage_status,
+         case
+           when coalesce(m.messages, 0) > 0 then null
+           when ev.report_reason is not null then ev.report_reason
+           when not coalesce(ev.has_obs, false) then 'no_execution'
+           when not coalesce(ev.source_reading, false) then 'unsupported'
+           when j.outcome in ('failed', 'cancelled', 'fallback_local') then 'failed'
+           else 'unknown'
+         end as missing_reason,
+         (coalesce(j.timed_out_possible_charge, false) or coalesce(ev.event_timeout, false))
+           as timed_out_possible_charge,
+         case
+           when coalesce(m.task_id, j.task_id) is not null then
+             'task:' || coalesce(k.reissue_of, k.reassign_of, k.continues, coalesce(m.task_id, j.task_id))::text
+           when j.job_id is not null then 'job:' || j.job_id
+           else 'exec:' || a.execution_id
+         end as chain_key
+    from all_execs a
+    left join exec_msgs m on m.execution_id = a.execution_id
+    left join jobs j on j.execution_id = a.execution_id
+    left join ev on ev.execution_id = a.execution_id
+    left join mission_tasks k on k.id = coalesce(m.task_id, j.task_id)
+), chains as materialized (
+  select e.chain_key,
+         count(*) as exec_count,
+         max(e.attempts) as max_attempts,
+         bool_or(e.timed_out_possible_charge) as has_timeout,
+         bool_or(e.messages > 0 or db.bill_lines > 0 or e.timed_out_possible_charge) as has_possible_charge,
+         jsonb_agg(e.execution_id order by e.sort_at_ms nulls last, e.execution_id) as chain_execs
+    from exec_base e
+    left join direct_bill_by_exec db on db.execution_id = e.execution_id
+   group by e.chain_key
+), exec_allocated as materialized (
+  select e.*,
+         (ch.has_timeout and ch.has_possible_charge
+          and (ch.exec_count > 1 or ch.max_attempts > 1)) as potential_duplicate_charge,
+         case when ch.has_timeout and ch.has_possible_charge
+                   and (ch.exec_count > 1 or ch.max_attempts > 1)
+              then 'timeout_possible_charge_retry' else null end as duplicate_charge_reason,
+         case when ch.has_timeout and ch.has_possible_charge
+                   and (ch.exec_count > 1 or ch.max_attempts > 1)
+              then ch.chain_execs else '[]'::jsonb end as duplicate_charge_chain,
+         case
+           when $5::text = 'none' then null
+           when bt.line_count = 0 or bt.has_missing_fx then null
+           else (
+             case
+               when db.direct_actual_usd is not null or bt.pool_actual_usd > 0 then
+                 coalesce(db.direct_actual_usd, 0)
+                 + case
+                     when bt.pool_actual_usd = 0 then 0
+                     when $5::text = 'estimated_usd'
+                          and we.estimated_usd is not null and we.estimated_usd > 0
+                          and e.estimated_usd is not null
+                       then bt.pool_actual_usd * (e.estimated_usd / we.estimated_usd)
+                     when $5::text = 'tokens'
+                          and we.total_tokens > 0 and e.total_tokens > 0
+                       then bt.pool_actual_usd * (e.total_tokens / we.total_tokens)
+                     else 0
+                   end
+               else null
+             end)
+         end as allocated_actual_usd
+    from exec_base e
+    join chains ch on ch.chain_key = e.chain_key
+    left join direct_bill_by_exec db on db.execution_id = e.execution_id
+    cross join bill_totals bt
+    cross join window_est we
+), docs as (
+  select b.source,
+         b.document_id,
+         min(b.currency) as currency,
+         min(b.period_start_ms) as period_start_ms,
+         max(b.period_end_ms) as period_end_ms,
+         max(b.ingested_at_ms) as ingested_at_ms,
+         count(*) as lines,
+         sum(b.amount) as actual_amount,
+         bool_or(b.effective_fx is null) as missing_fx,
+         case when not bool_or(b.effective_fx is null) then sum(b.actual_usd) else null end
+           as actual_usd,
+         (select case when count(*) filter (where m.usd is not null) > 0
+                      then sum(m.usd) else null end
+            from msgs m
+           where m.at_ms >= min(b.period_start_ms) and m.at_ms < max(b.period_end_ms))
+           as estimated_usd
+    from bills b
+   group by b.source, b.document_id
+), summary_calc as (
+  select bt.line_count,
+         we.estimated_usd,
+         bt.actual_usd,
+         case when bt.actual_usd is not null and we.estimated_usd is not null
+              then bt.actual_usd - we.estimated_usd else null end as delta_usd,
+         case when bt.actual_usd is not null and we.estimated_usd is not null
+                   and we.estimated_usd <> 0
+              then round(((bt.actual_usd - we.estimated_usd) / we.estimated_usd) * 100, 4)
+              else null end as delta_pct,
+         case
+           when bt.line_count = 0 then 'unreconciled_no_bill'
+           when bt.has_missing_fx then 'unreconciled_missing_fx'
+           when we.estimated_usd is null then 'unreconciled_unpriced'
+           else 'reconciled'
+         end as status,
+         case
+           when bt.line_count = 0 then jsonb_build_array('no_bill')
+           when bt.has_missing_fx then bt.missing_fx_reasons
+           when we.estimated_usd is null then jsonb_build_array('unpriced_usage')
+           else '[]'::jsonb
+         end as unreconciled_reasons
+    from bill_totals bt
+    cross join window_est we
+)
+select jsonb_build_object(
+  'watermark', (select jsonb_build_object('event_id', event_id, 'as_of_ms', as_of_ms) from wm),
+  'allocation_basis', $5::text,
+  'summary', (select jsonb_build_object(
+      'status', s.status,
+      'estimated_usd', s.estimated_usd,
+      'actual_usd', s.actual_usd,
+      'delta_usd', s.delta_usd,
+      'delta_pct', s.delta_pct,
+      'unreconciled_reasons', s.unreconciled_reasons,
+      'bill_documents', (select count(*) from docs),
+      'model_mismatches', (select count(*) from exec_allocated where model_mismatch),
+      'attested_executions', (select count(*) from exec_allocated where attested_model is not null),
+      'potential_duplicate_charges', (select count(*) from exec_allocated where potential_duplicate_charge),
+      'auto_reversed', false
+    ) from summary_calc s),
+  'documents', coalesce((select jsonb_agg(jsonb_build_object(
+      'source', d.source,
+      'document_id', d.document_id,
+      'currency', d.currency,
+      'period_start_ms', d.period_start_ms,
+      'period_end_ms', d.period_end_ms,
+      'ingested_at_ms', d.ingested_at_ms,
+      'lines', d.lines,
+      'actual_amount', d.actual_amount,
+      'actual_usd', d.actual_usd,
+      'estimated_usd', d.estimated_usd,
+      'delta_usd', case when d.actual_usd is not null and d.estimated_usd is not null
+                        then d.actual_usd - d.estimated_usd else null end,
+      'status', case
+                  when d.missing_fx then 'unreconciled_missing_fx'
+                  when d.estimated_usd is null then 'unreconciled_unpriced'
+                  else 'reconciled'
+                end,
+      'unreconciled_reason', case
+                               when d.missing_fx then 'missing_fx:' || d.currency
+                               when d.estimated_usd is null then 'unpriced_usage'
+                               else null
+                             end
+    ) order by d.period_start_ms desc, d.source, d.document_id) from docs d), '[]'::jsonb),
+  'total', (select count(*) from exec_allocated),
+  'listed', least((select count(*) from exec_allocated), $7::bigint),
+  'truncated', (select count(*) > $7::bigint from exec_allocated),
+  'executions', coalesce((select jsonb_agg(jsonb_build_object(
+      'execution', e.execution_id,
+      'task_id', e.task_id,
+      'mission_id', e.mission_id,
+      'agent', e.agent_id,
+      'attempts', e.attempts,
+      'outcome', e.outcome,
+      'requested_model', e.requested_model,
+      'reported_model', e.reported_model,
+      'reported_models', e.reported_models,
+      'attested_model', e.attested_model,
+      'attestation_kind', e.attestation_kind,
+      'attestation_ref', e.attestation_ref,
+      'model_mismatch', e.model_mismatch,
+      'grading_excluded', e.model_mismatch,
+      'usage_sources', e.usage_sources,
+      'usage_status', e.usage_status,
+      'missing_reason', e.missing_reason,
+      'estimated_usd', e.estimated_usd,
+      'tokens', jsonb_build_object(
+          'input', e.input_tokens, 'output', e.output_tokens,
+          'cache_write', e.cache_write_tokens, 'cache_read', e.cache_read_tokens),
+      'unpriced_tokens', e.unpriced_tokens,
+      'allocated_actual_usd', e.allocated_actual_usd,
+      'delta_usd', case when e.allocated_actual_usd is not null and e.estimated_usd is not null
+                        then e.allocated_actual_usd - e.estimated_usd else null end,
+      'reconciliation_status', (select status from summary_calc),
+      'potential_duplicate_charge', e.potential_duplicate_charge,
+      'duplicate_charge_reason', e.duplicate_charge_reason,
+      'duplicate_charge_chain', e.duplicate_charge_chain,
+      'auto_reversed', false
+    ) order by e.sort_at_ms desc nulls last, e.execution_id)
+    from (select * from exec_allocated
+           order by sort_at_ms desc nulls last, execution_id
+           limit $7::bigint) e), '[]'::jsonb)
+)";
+
 impl PostgresStore {
     /// The schema of the cost record this connection reads: what a fold that
     /// changed that record carries on [`crate::COST_CHANNEL`].
@@ -694,6 +1097,323 @@ impl PostgresStore {
         )?;
         Ok(())
     }
+
+    /// Capture the current cost watermark `(event_id, as_of_ms)` for
+    /// reproducible fixed-watermark reconciliation recomputation.
+    pub fn cost_watermark(&self) -> Result<CostWatermark, StoreError> {
+        let row = self.query_one(
+            "select coalesce((select max(id) from spawn_events), 0)::bigint,
+                    greatest(
+                      coalesce((select max(recorded_at_ms) from spawn_cost_messages), 0),
+                      coalesce((select max(ingested_at_ms) from spawn_cost_bills), 0),
+                      coalesce((select max(ingested_at_ms) from spawn_cost_fx_rates), 0),
+                      (extract(epoch from clock_timestamp()) * 1000)::bigint
+                    )::bigint",
+            &[],
+        )?;
+        Ok(CostWatermark {
+            event_id: row.get(0),
+            as_of_ms: row.get(1),
+        })
+    }
+
+    /// Derived model-attestation, bill-reconciliation, reversible allocation,
+    /// and attempt-chain duplicate-charge view over `[since_ms, until_ms)`,
+    /// executed inside a `REPEATABLE READ READ ONLY` transaction so concurrent
+    /// writes never tear a fixed-watermark recomputation (GitHub #733).
+    pub fn cost_reconciliation(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        query: &ReconciliationQuery,
+    ) -> Result<Value, StoreError> {
+        let basis = query.allocation.as_str();
+        let limit = query.limit.clamp(1, 500);
+        let mut client = self.lock();
+        let mut tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        let row = tx
+            .query_one(
+                RECONCILIATION,
+                &[
+                    &since_ms,
+                    &until_ms,
+                    &query.watermark_event_id,
+                    &query.watermark_ms,
+                    &basis,
+                    &query.task_id,
+                    &limit,
+                ],
+            )
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        tx.commit()
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        Ok(row.get(0))
+    }
+
+    /// Attach a cryptographically verified provider attestation to a cost
+    /// message (owner only via table ACL). Only a [`VerifiedAttestation`]
+    /// produced by `spawn_core::cost_reconcile::verify_provider_receipt` is
+    /// accepted.
+    pub fn cost_attest_verified(&self, verified: &VerifiedAttestation) -> Result<bool, StoreError> {
+        let kind = verified.kind().as_str();
+        let db = |e| crate::backend(&e);
+        let mut client = self.lock();
+        let mut tx = client.transaction().map_err(db)?;
+        tx.batch_execute(
+            "select spawn_lock_migrate_shared(); select pg_advisory_xact_lock(1399957341)",
+        )
+        .map_err(db)?;
+        let updated = tx
+            .execute(
+                "update spawn_cost_messages
+                    set attested_model = btrim($3), attestation_kind = $4,
+                        attestation_ref = btrim($5)
+                  where usage_source = btrim($1) and message_id = btrim($2)",
+                &[
+                    &verified.usage_source(),
+                    &verified.message_id(),
+                    &verified.attested_model(),
+                    &kind,
+                    &verified.attestation_ref(),
+                ],
+            )
+            .map_err(db)?;
+        if updated > 0 {
+            notify_cost(&mut tx)?;
+        }
+        tx.commit().map_err(db)?;
+        Ok(updated > 0)
+    }
+
+    /// Idempotently import sanitized provider bill lines (owner only via table
+    /// ACL). Duplicate `(source, document_id, line_key)` lines are skipped
+    /// without double-counting, and bill lines naming `message_id` + `model`
+    /// attest the matching message with `attestation_kind = 'bill'`.
+    pub fn cost_bill_import(&self, lines: &[BillLine]) -> Result<BillImportResult, StoreError> {
+        if lines.is_empty() {
+            return Ok(BillImportResult::default());
+        }
+        let payload = serde_json::to_value(lines)
+            .map_err(|error| StoreError::Rejected(format!("bill lines: {error}")))?;
+        let total = i64::try_from(lines.len()).unwrap_or(i64::MAX);
+        let db = |e| crate::backend(&e);
+        let mut client = self.lock();
+        let mut tx = client.transaction().map_err(db)?;
+        tx.batch_execute(
+            "select spawn_lock_migrate_shared(); select pg_advisory_xact_lock(1399957341)",
+        )
+        .map_err(db)?;
+        let row = tx
+            .query_one(
+                "with parsed as (
+                     select btrim(x.source) as source, btrim(x.document_id) as document_id,
+                            coalesce(nullif(btrim(x.line_key), ''), '_total') as line_key,
+                            upper(btrim(x.currency)) as currency, x.amount::numeric as amount,
+                            case when nullif(btrim(x.fx_rate_to_usd), '') is not null
+                                 then (btrim(x.fx_rate_to_usd))::numeric end as fx_rate_to_usd,
+                            x.period_start_ms, x.period_end_ms,
+                            coalesce(x.ingested_at_ms, spawn_now_ms()) as ingested_at_ms,
+                            nullif(btrim(x.model), '') as model,
+                            nullif(btrim(x.usage_source), '') as usage_source,
+                            nullif(btrim(x.message_id), '') as message_id,
+                            nullif(btrim(x.execution_id), '') as execution_id,
+                            nullif(btrim(x.account), '') as account
+                       from jsonb_to_recordset($1::jsonb)
+                            as x(source text, document_id text, line_key text, currency text,
+                                 amount text, fx_rate_to_usd text, period_start_ms bigint,
+                                 period_end_ms bigint, ingested_at_ms bigint, model text,
+                                 usage_source text, message_id text, execution_id text, account text)
+                 ), inserted as (
+                     insert into spawn_cost_bills
+                         (source, document_id, line_key, currency, amount, fx_rate_to_usd,
+                          period_start_ms, period_end_ms, ingested_at_ms, model,
+                          usage_source, message_id, execution_id, account)
+                     select source, document_id, line_key, currency, amount, fx_rate_to_usd,
+                            period_start_ms, period_end_ms, ingested_at_ms, model,
+                            usage_source, message_id, execution_id, account
+                       from parsed
+                     on conflict (source, document_id, line_key) do nothing
+                     returning source, document_id, line_key, model, usage_source, message_id
+                 ), attested as (
+                     update spawn_cost_messages c
+                        set attested_model = i.model, attestation_kind = 'bill',
+                            attestation_ref = i.source || ':' || i.document_id || ':' || i.line_key
+                       from inserted i
+                      where i.message_id is not null and i.model is not null
+                        and c.message_id = i.message_id
+                        and (i.usage_source is null or c.usage_source = i.usage_source)
+                        and (c.attestation_kind is null or c.attestation_kind = 'bill')
+                     returning 1
+                 )
+                 select (select count(*) from inserted)::bigint,
+                        (select count(*) from attested)::bigint",
+                &[&payload],
+            )
+            .map_err(db)?;
+        let (inserted, attested): (i64, i64) = (row.get(0), row.get(1));
+        if inserted > 0 || attested > 0 {
+            notify_cost(&mut tx)?;
+        }
+        tx.commit().map_err(db)?;
+        Ok(BillImportResult {
+            inserted,
+            skipped_duplicate: total.saturating_sub(inserted),
+            attested,
+        })
+    }
+
+    /// Roll back an imported provider bill document and its bill-sourced model
+    /// attestations (owner only via table ACL), leaving execution usage untouched.
+    pub fn cost_bill_rollback(
+        &self,
+        source: &str,
+        document_id: &str,
+    ) -> Result<BillRollbackResult, StoreError> {
+        let (src, doc) = (source.trim(), document_id.trim());
+        if src.is_empty() || doc.is_empty() {
+            return Err(StoreError::Rejected(
+                "source and document_id must be non-blank".into(),
+            ));
+        }
+        let db = |e| crate::backend(&e);
+        let mut client = self.lock();
+        let mut tx = client.transaction().map_err(db)?;
+        tx.batch_execute(
+            "select spawn_lock_migrate_shared(); select pg_advisory_xact_lock(1399957341)",
+        )
+        .map_err(db)?;
+        let deleted = tx
+            .execute(
+                "delete from spawn_cost_bills where source = $1 and document_id = $2",
+                &[&src, &doc],
+            )
+            .map_err(db)?;
+        let prefix = format!("{src}:{doc}:");
+        let cleared = tx
+            .execute(
+                "update spawn_cost_messages
+                    set attested_model = null, attestation_kind = null, attestation_ref = null
+                  where attestation_kind = 'bill'
+                    and left(coalesce(attestation_ref, ''), length($1)) = $1",
+                &[&prefix],
+            )
+            .map_err(db)?;
+        if deleted > 0 || cleared > 0 {
+            notify_cost(&mut tx)?;
+        }
+        tx.commit().map_err(db)?;
+        Ok(BillRollbackResult {
+            deleted: i64::try_from(deleted).unwrap_or(i64::MAX),
+            cleared_attestations: i64::try_from(cleared).unwrap_or(i64::MAX),
+        })
+    }
+
+    /// Record or update an FX rate to USD (owner only via table ACL).
+    pub fn cost_fx_set(
+        &self,
+        currency: &str,
+        effective_ms: i64,
+        rate_to_usd: &str,
+        source: &str,
+        ingested_at_ms: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let cur = currency.trim().to_ascii_uppercase();
+        let src = source.trim();
+        if cur.len() != 3 || !cur.bytes().all(|b| b.is_ascii_uppercase()) || src.is_empty() {
+            return Err(StoreError::Rejected("invalid fx rate arguments".into()));
+        }
+        let db = |e| crate::backend(&e);
+        let mut client = self.lock();
+        let mut tx = client.transaction().map_err(db)?;
+        tx.batch_execute(
+            "select spawn_lock_migrate_shared(); select pg_advisory_xact_lock(1399957341)",
+        )
+        .map_err(db)?;
+        tx.execute(
+            "insert into spawn_cost_fx_rates
+                 (currency, effective_ms, rate_to_usd, source, ingested_at_ms)
+             values ($1, $2, ($3::text)::numeric, $4, coalesce($5, spawn_now_ms()))
+             on conflict (currency, effective_ms) do update
+                set rate_to_usd = excluded.rate_to_usd, source = excluded.source,
+                    ingested_at_ms = excluded.ingested_at_ms",
+            &[&cur, &effective_ms, &rate_to_usd, &src, &ingested_at_ms],
+        )
+        .map_err(db)?;
+        notify_cost(&mut tx)?;
+        tx.commit().map_err(db)?;
+        Ok(true)
+    }
+}
+
+fn notify_cost(tx: &mut postgres::Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute(
+        "select pg_notify('spawn_cost', (select c.relnamespace::regnamespace::text
+           from pg_class c where c.oid = 'spawn_cost_messages'::regclass))",
+        &[],
+    )
+    .map_err(|e| crate::backend(&e))?;
+    Ok(())
+}
+
+/// Snapshot watermark pinning fixed-watermark cost reconciliation reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct CostWatermark {
+    /// Highest `spawn_events.id` included in the watermark.
+    pub event_id: i64,
+    /// Upper timestamp bound in Unix epoch milliseconds.
+    pub as_of_ms: i64,
+}
+
+/// Filter and watermark options for [`PostgresStore::cost_reconciliation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconciliationQuery {
+    /// Optional fixed `spawn_events.id` upper bound.
+    pub watermark_event_id: Option<i64>,
+    /// Optional fixed timestamp upper bound (ms) for messages, bills, FX, and jobs.
+    pub watermark_ms: Option<i64>,
+    /// Reversible derived bill-allocation strategy.
+    pub allocation: AllocationBasis,
+    /// Optional task filter so callers can inspect one task's attempt chain.
+    pub task_id: Option<i64>,
+    /// Maximum execution rows returned (clamped to `1..=500`).
+    pub limit: i64,
+}
+
+impl Default for ReconciliationQuery {
+    fn default() -> Self {
+        Self {
+            watermark_event_id: None,
+            watermark_ms: None,
+            allocation: AllocationBasis::EstimatedUsd {},
+            task_id: None,
+            limit: 500,
+        }
+    }
+}
+
+/// Counts returned by [`PostgresStore::cost_bill_import`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+pub struct BillImportResult {
+    /// Newly inserted bill lines.
+    pub inserted: i64,
+    /// Existing duplicate lines skipped without double-counting.
+    pub skipped_duplicate: i64,
+    /// Cost messages attested via bill model match.
+    pub attested: i64,
+}
+
+/// Counts returned by [`PostgresStore::cost_bill_rollback`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+pub struct BillRollbackResult {
+    /// Deleted bill lines belonging to the rolled-back document.
+    pub deleted: i64,
+    /// Cost messages whose bill-sourced attestation was reverted to null.
+    pub cleared_attestations: i64,
 }
 
 /// One assistant message of the transcript archive, folded over its lines

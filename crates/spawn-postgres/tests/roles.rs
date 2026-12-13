@@ -685,7 +685,7 @@ const HUMAN_FUNCTIONS: [&str; 12] = [
 ];
 
 /// The functions granted to a database's reader login (schema.sql).
-const READER_FUNCTIONS: [&str; 15] = [
+const READER_FUNCTIONS: [&str; 17] = [
     "spawn_command_message(bigint,text,jsonb,text,boolean,bigint,bigint,bigint,bigint,bigint) \
     EXECUTE",
     "spawn_commit_now(text) EXECUTE",
@@ -696,6 +696,9 @@ const READER_FUNCTIONS: [&str; 15] = [
     "spawn_coord_held_digests(bigint,integer) EXECUTE",
     "spawn_coord_shared_extension(jsonb,jsonb) EXECUTE",
     "spawn_coord_valid_digests(bigint,integer,text,jsonb) EXECUTE",
+    // Pure model-mismatch helper and task-conflict predicate (#733).
+    "spawn_cost_model_mismatch(text,text,text) EXECUTE",
+    "spawn_cost_task_conflict(bigint) EXECUTE",
     "spawn_messages_marked_from() EXECUTE",
     "spawn_node_latest(text,text,bigint) EXECUTE",
     // The board tells a delivery to a node from a local one, which the
@@ -751,9 +754,10 @@ fn relations_shown_to_the_reader(client: &mut Client) -> Vec<String> {
 }
 
 /// The functions granted to a database's supervisor login (schema.sql).
-const SUPERVISOR_FUNCTIONS: [&str; 21] = [
+const SUPERVISOR_FUNCTIONS: [&str; 22] = [
     "spawn_commit_now(text) EXECUTE",
     "spawn_commit_now_rows(text) EXECUTE",
+    "spawn_cost_task_conflict(bigint) EXECUTE",
     "spawn_decision_record(text) EXECUTE",
     "spawn_follow_up_cancel(bigint) EXECUTE",
     "spawn_follow_up_set(text,text,bigint,text) EXECUTE",

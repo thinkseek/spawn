@@ -73,7 +73,75 @@ export interface CostExecution extends CostEntry {
   execution: string;
   agent: string;
   task: number | null;
+  requested_model?: string | null;
+  reported_model?: string | null;
+  attested_model?: string | null;
+  model_mismatch?: boolean;
+  usage_sources?: string[];
   models: CostModel[];
+}
+
+interface CostReconciliation {
+  watermark: { event_id: number; as_of_ms: number };
+  allocation_basis: string;
+  summary: {
+    status: string;
+    estimated_usd: number | null;
+    actual_usd: number | null;
+    delta_usd: number | null;
+    delta_pct: number | null;
+    unreconciled_reasons: string[];
+    bill_documents: number;
+    model_mismatches: number;
+    attested_executions: number;
+    potential_duplicate_charges: number;
+  };
+  documents: Array<{
+    source: string;
+    document_id: string;
+    currency: string;
+    period_start_ms: number;
+    period_end_ms: number;
+    ingested_at_ms: number;
+    lines: number;
+    actual_amount: number;
+    actual_usd: number | null;
+    estimated_usd: number | null;
+    delta_usd: number | null;
+    status: string;
+    unreconciled_reason: string | null;
+  }>;
+  total: number;
+  listed: number;
+  truncated: boolean;
+  executions: Array<{
+    execution: string;
+    task_id: number | null;
+    mission_id: number | null;
+    agent: string | null;
+    attempts: number;
+    outcome: string;
+    requested_model: string | null;
+    reported_model: string | null;
+    reported_models: string[];
+    attested_model: string | null;
+    attestation_kind: string | null;
+    attestation_ref: string | null;
+    model_mismatch: boolean;
+    grading_excluded: boolean;
+    usage_sources: string[];
+    usage_status: string;
+    missing_reason: string | null;
+    estimated_usd: number | null;
+    tokens: CostTokens;
+    unpriced_tokens: number;
+    allocated_actual_usd: number | null;
+    delta_usd: number | null;
+    reconciliation_status: string;
+    potential_duplicate_charge: boolean;
+    duplicate_charge_reason: string | null;
+    duplicate_charge_chain: string[];
+  }>;
 }
 
 /** `GET /api/cost?window=24h|7d`. */
@@ -102,6 +170,9 @@ export interface CostAnswer extends CostLandings {
   /** Per-execution usage coverage of the window's remote agent jobs
    * (GitHub #728); absent in an answer from before it. */
   coverage?: CostCoverage;
+  /** Derived model-attestation, bill-reconciliation, reversible allocation,
+   * and attempt-chain duplicate-charge audit (GitHub #733). */
+  reconciliation?: CostReconciliation;
 }
 
 export interface CostPrevious extends CostLandings {
@@ -1046,5 +1117,131 @@ export function dashboard(answer: Partial<CostAnswer> | null | undefined, locale
     trend_unpriced: trend.filter((bar) => bar.unpriced).length,
     budgets: budgetGauges(answer, locale),
     models: bars(models.rows, models.dollars, windowUsd),
+  };
+}
+
+/** Formatted summary and execution audit rows for `CostReconciliation`. */
+export interface ReconciliationView {
+  status_label: string;
+  reconciled: boolean;
+  estimated: string;
+  actual: string;
+  delta: string;
+  unreconciled_note: string | null;
+  documents: Array<{
+    key: string;
+    source: string;
+    document_id: string;
+    actual_amount: string;
+    actual_usd: string;
+    delta_usd: string;
+    period_label: string;
+    ingested_label: string;
+    status_label: string;
+  }>;
+  executions: Array<{
+    execution: string;
+    task_id: number | null;
+    requested_model: string;
+    reported_model: string;
+    attested_model: string;
+    model_mismatch: boolean;
+    usage_sources: string;
+    missing_reason: string | null;
+    estimated_usd: string;
+    allocated_actual_usd: string;
+    potential_duplicate_charge: boolean;
+    duplicate_charge_title: string | undefined;
+  }>;
+  truncated_note: string | null;
+}
+
+function statusText(status: string, locale: Locale): string {
+  switch (status) {
+    case "reconciled":
+      return tr(locale, "已对账", "Reconciled");
+    case "unreconciled_no_bill":
+      return tr(locale, "未对账（无账单）", "Unreconciled (no bill)");
+    case "unreconciled_missing_fx":
+      return tr(locale, "未对账（缺汇率）", "Unreconciled (missing FX)");
+    case "unreconciled_unpriced":
+      return tr(locale, "未对账（用量未定价）", "Unreconciled (unpriced)");
+    default:
+      return tr(locale, "未对账", "Unreconciled");
+  }
+}
+
+function formatSignedUsd(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  if (value === 0) return "$0.00";
+  const prefix = value > 0 ? "+" : "-";
+  return `${prefix}${formatUsd(Math.abs(value))}`;
+}
+
+function formatOptUsd(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return formatUsd(value);
+}
+
+function formatIsoDay(ms: number): string {
+  return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") + "Z" : "—";
+}
+
+/** Build the Cost page's model-attestation and bill-reconciliation view
+ * model (GitHub #733). Never invents a vendor or replaces missing actual
+ * spend with $0. */
+export function reconciliationView(
+  answer: Partial<CostAnswer> | null | undefined,
+  locale: Locale = "en",
+): ReconciliationView | null {
+  const rec = answer?.reconciliation;
+  if (!rec) return null;
+  const reasons = rec.summary.unreconciled_reasons ?? [];
+  const allExecs = rec.executions ?? [];
+  const shownExecs = allExecs.slice(0, 25);
+  const total = count(rec.total);
+  return {
+    status_label: statusText(rec.summary.status, locale),
+    reconciled: rec.summary.status === "reconciled",
+    estimated: formatOptUsd(rec.summary.estimated_usd),
+    actual: formatOptUsd(rec.summary.actual_usd),
+    delta: formatSignedUsd(rec.summary.delta_usd),
+    unreconciled_note: reasons.length > 0 ? reasons.join(", ") : null,
+    documents: (rec.documents ?? []).map((doc) => ({
+      key: `${doc.source}:${doc.document_id}`,
+      source: doc.source,
+      document_id: doc.document_id,
+      actual_amount: `${doc.actual_amount} ${doc.currency}`,
+      actual_usd: formatOptUsd(doc.actual_usd),
+      delta_usd: formatSignedUsd(doc.delta_usd),
+      period_label: `${formatIsoDay(doc.period_start_ms)} → ${formatIsoDay(doc.period_end_ms)}`,
+      ingested_label: formatIsoDay(doc.ingested_at_ms),
+      status_label: statusText(doc.status, locale),
+    })),
+    executions: shownExecs.map((row) => ({
+      execution: row.execution,
+      task_id: row.task_id,
+      requested_model: row.requested_model ?? "—",
+      reported_model: row.reported_model ?? "—",
+      attested_model: row.attested_model ?? "—",
+      model_mismatch: Boolean(row.model_mismatch),
+      usage_sources: (row.usage_sources ?? []).join(", ") || "—",
+      missing_reason: row.missing_reason,
+      estimated_usd: formatOptUsd(row.estimated_usd),
+      allocated_actual_usd: formatOptUsd(row.allocated_actual_usd),
+      potential_duplicate_charge: Boolean(row.potential_duplicate_charge),
+      duplicate_charge_title:
+        row.potential_duplicate_charge && (row.duplicate_charge_chain ?? []).length > 0
+          ? row.duplicate_charge_chain.join(" → ")
+          : undefined,
+    })),
+    truncated_note:
+      rec.truncated || total > shownExecs.length
+        ? tr(
+            locale,
+            `仅展示前 ${shownExecs.length} 条，共 ${COUNT.format(total)} 次执行`,
+            `Showing ${shownExecs.length} of ${COUNT.format(total)} executions`,
+          )
+        : null,
   };
 }

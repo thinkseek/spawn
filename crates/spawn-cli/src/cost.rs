@@ -16,7 +16,11 @@
 //! the time of the earliest message the record holds.
 
 use serde_json::{Value, json};
-use spawn_postgres::{ModelPrice, PostgresStore};
+use spawn_core::cost_reconcile::{
+    AllocationBasis, SignedProviderReceipt, parse_bill_csv, parse_bill_json,
+    verify_provider_receipt,
+};
+use spawn_postgres::{ModelPrice, PostgresStore, ReconciliationQuery};
 
 pub(crate) use crate::model_prices::Prices;
 
@@ -53,13 +57,63 @@ pub(crate) fn backfill_unpriced(
     }))
 }
 
-pub(crate) const USAGE: &str = "usage: spawn cost price set <model> (--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free)";
+pub(crate) const USAGE: &str = "usage: spawn cost (price set <model> (--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free) | bill import (--csv <path> | --json <path>) | bill rollback <source> <document_id> | fx set <currency> <rate_to_usd> [--effective-ms <ms>] [--source <name>] | attest --receipt <path> --key-file <path>)";
 
 pub(crate) fn command(args: &[String]) -> Result<i32, String> {
-    let [price, set, model, rest @ ..] = args else {
+    match args {
+        [price, set, model, rest @ ..] if price == "price" && set == "set" => {
+            price_set_command(model, rest)
+        }
+        [bill, import, rest @ ..] if bill == "bill" && import == "import" => {
+            bill_import_command(rest)
+        }
+        [bill, rollback, source, document_id] if bill == "bill" && rollback == "rollback" => {
+            let result = crate::open_store()?
+                .cost_bill_rollback(source, document_id)
+                .map_err(|e| e.to_string())?;
+            println!("{}", json!(result));
+            Ok(0)
+        }
+        [fx, set, currency, rate, rest @ ..] if fx == "fx" && set == "set" => {
+            fx_set_command(currency, rate, rest)
+        }
+        [attest, rest @ ..] if attest == "attest" => attest_command(rest),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn attest_command(rest: &[String]) -> Result<i32, String> {
+    let flags = crate::Flags::parse(rest)?;
+    if flags.names().any(|f| !matches!(f, "receipt" | "key-file")) {
         return Err(USAGE.into());
-    };
-    if price != "price" || set != "set" || !spawn_core::command::is_model_label(model) {
+    }
+    let receipt_path = flags
+        .get("receipt")
+        .ok_or_else(|| "attest requires --receipt <path>".to_string())?;
+    let key_path = flags
+        .get("key-file")
+        .ok_or_else(|| "attest requires --key-file <path>".to_string())?;
+    let key = std::fs::read(&key_path).map_err(|e| format!("read {key_path}: {e}"))?;
+    let raw =
+        std::fs::read_to_string(&receipt_path).map_err(|e| format!("read {receipt_path}: {e}"))?;
+    let receipt: SignedProviderReceipt =
+        serde_json::from_str(&raw).map_err(|e| format!("parse receipt: {e}"))?;
+    let verified =
+        verify_provider_receipt(&receipt, key.trim_ascii()).map_err(|e| e.to_string())?;
+    let updated = crate::open_store()?
+        .cost_attest_verified(&verified)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        json!({"attested": updated, "usage_source": verified.usage_source(),
+               "message_id": verified.message_id(), "attested_model": verified.attested_model(),
+               "kind": verified.kind().as_str()})
+    );
+    Ok(0)
+}
+
+fn price_set_command(model: &str, rest: &[String]) -> Result<i32, String> {
+    if !spawn_core::command::is_model_label(model) {
         return Err(USAGE.into());
     }
     let flags = crate::Flags::parse_with_switches(rest, &["price-free"])?;
@@ -74,6 +128,60 @@ pub(crate) fn command(args: &[String]) -> Result<i32, String> {
         .cost_price(Prices::from_env()?.as_value(), model, &declaration, None)
         .map_err(|e| e.to_string())?;
     println!("{}", json!({"model":model, "backfilled":count}));
+    Ok(0)
+}
+
+fn bill_import_command(rest: &[String]) -> Result<i32, String> {
+    let flags = crate::Flags::parse(rest)?;
+    if flags.names().any(|f| !matches!(f, "csv" | "json")) {
+        return Err(USAGE.into());
+    }
+    let (is_csv, path) = match (flags.get("csv"), flags.get("json")) {
+        (Some(path), None) => (true, path),
+        (None, Some(path)) => (false, path),
+        _ => {
+            return Err("bill import requires exactly one of --csv <path> or --json <path>".into());
+        }
+    };
+    let store = crate::open_store()?;
+    let now_ms = store.database_now_ms().map_err(|e| e.to_string())?;
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
+    let lines = if is_csv {
+        parse_bill_csv(&raw, now_ms)
+    } else {
+        parse_bill_json(&raw, now_ms)
+    }
+    .map_err(|e| e.to_string())?;
+    let result = store.cost_bill_import(&lines).map_err(|e| e.to_string())?;
+    println!("{}", json!(result));
+    Ok(0)
+}
+
+fn fx_set_command(currency: &str, rate: &str, rest: &[String]) -> Result<i32, String> {
+    let flags = crate::Flags::parse(rest)?;
+    if flags
+        .names()
+        .any(|f| !matches!(f, "effective-ms" | "source"))
+    {
+        return Err(USAGE.into());
+    }
+    let store = crate::open_store()?;
+    let now_ms = store.database_now_ms().map_err(|e| e.to_string())?;
+    let effective_ms = match flags.get("effective-ms") {
+        Some(raw) => raw
+            .parse::<i64>()
+            .map_err(|_| format!("invalid --effective-ms {raw}"))?,
+        None => now_ms,
+    };
+    let source = flags.get("source").unwrap_or_else(|| "manual".to_string());
+    store
+        .cost_fx_set(currency, effective_ms, rate, &source, Some(now_ms))
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        json!({"currency": currency.to_ascii_uppercase(), "effective_ms": effective_ms,
+               "rate_to_usd": rate, "source": source})
+    );
     Ok(0)
 }
 
@@ -116,14 +224,16 @@ fn trend_step(length_ms: i64) -> i64 {
 /// above (`{total, rows (one per project directory), counted_since_ms}`,
 /// [`PostgresStore::cost_sessions`]; counted by [`sessions`]). And
 /// `coverage` (GitHub #728): every remote agent job that finished in the
-/// window, joined by execution id to those same cost messages, as
-/// `{total, collected, collected_unpriced, not_provided, collection_failed,
-/// with_usage, missing, unpriced, model_mismatch, retried, reasons,
-/// outcomes, listed, truncated, executions}` ([`PostgresStore::cost_coverage`]);
-/// a job without usage says why (unsupported source, failed run, no
-/// execution, unknown), and its actual paid amount is unknown without a
-/// receipt, never zero.
-pub(crate) fn window(store: &PostgresStore, name: &str, length_ms: i64) -> Result<Value, String> {
+/// window, joined by execution id to those same cost messages
+/// ([`PostgresStore::cost_coverage`]). Plus `reconciliation` (GitHub #733):
+/// derived model-attestation, bill-reconciliation, reversible allocation,
+/// and attempt-chain duplicate-charge audit ([`PostgresStore::cost_reconciliation`]).
+pub(crate) fn window(
+    store: &PostgresStore,
+    name: &str,
+    length_ms: i64,
+    query: &ReconciliationQuery,
+) -> Result<Value, String> {
     let mut answer = timed(store, name, length_ms, PostgresStore::cost_window)?;
     let (Some(since_ms), Some(until_ms)) =
         (answer["since_ms"].as_i64(), answer["until_ms"].as_i64())
@@ -151,6 +261,13 @@ pub(crate) fn window(store: &PostgresStore, name: &str, length_ms: i64) -> Resul
     let coverage = store
         .cost_coverage(since_ms, until_ms)
         .map_err(|error| error.to_string())?;
+    let (rec_since, rec_until) = match query.watermark_ms {
+        Some(wm_ms) => (wm_ms.saturating_sub(length_ms), wm_ms.saturating_add(1)),
+        None => (since_ms, until_ms),
+    };
+    let reconciliation = store
+        .cost_reconciliation(rec_since, rec_until, query)
+        .map_err(|error| error.to_string())?;
     if let Value::Object(map) = &mut answer {
         map.insert("previous".to_string(), previous);
         map.insert("trend_step_ms".to_string(), json!(trend_step(length_ms)));
@@ -158,8 +275,36 @@ pub(crate) fn window(store: &PostgresStore, name: &str, length_ms: i64) -> Resul
         map.insert("budgets".to_string(), budgets);
         map.insert("sessions".to_string(), sessions);
         map.insert("coverage".to_string(), coverage);
+        map.insert("reconciliation".to_string(), reconciliation);
     }
     Ok(answer)
+}
+
+/// Parse optional `allocation`, `task`, `watermark_event_id`, and
+/// `watermark_ms` parameters for `/api/cost`.
+pub(crate) fn reconciliation_query(
+    allocation: Option<&str>,
+    task: Option<&str>,
+    watermark_event_id: Option<&str>,
+    watermark_ms: Option<&str>,
+) -> Result<ReconciliationQuery, String> {
+    let allocation = match allocation.filter(|t| !t.is_empty()) {
+        None => AllocationBasis::EstimatedUsd {},
+        Some(text) => AllocationBasis::parse(text)
+            .ok_or_else(|| format!("allocation is estimated_usd, tokens or none, not {text}"))?,
+    };
+    let opt_i64 = |name: &str, raw: Option<&str>| -> Result<Option<i64>, String> {
+        raw.filter(|t| !t.is_empty())
+            .map(|t| t.parse::<i64>().map_err(|_| format!("bad {name} {t}")))
+            .transpose()
+    };
+    Ok(ReconciliationQuery {
+        watermark_event_id: opt_i64("watermark_event_id", watermark_event_id)?,
+        watermark_ms: opt_i64("watermark_ms", watermark_ms)?,
+        allocation,
+        task_id: opt_i64("task", task)?,
+        ..ReconciliationQuery::default()
+    })
 }
 
 /// The same window's `total`, `landed` and `usd_per_landing` alone
