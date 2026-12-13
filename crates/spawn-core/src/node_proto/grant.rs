@@ -195,6 +195,85 @@ pub struct AgentInputs {
     /// and then the grant carries no pack ([`Grant::validate`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_digest: Option<String>,
+    /// An unattended session's native-session capture/restore (spawn-node
+    /// `NativeResumeSpec`, the node capability
+    /// [`NATIVE_RESUME_CLAUDE`]): only a `oneshot` job with a workspace and
+    /// no `resume_native_session_id` carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_resume: Option<Box<NativeResumeSpec>>,
+}
+
+/// The node capability (`spec.versions`) an unattended native-session job
+/// needs, and the version of it this control plane speaks.
+pub const NATIVE_RESUME_CLAUDE: &str = "native-resume-claude";
+/// The version of [`NATIVE_RESUME_CLAUDE`] this control plane speaks.
+pub const NATIVE_RESUME_VERSION: &str = "1";
+
+/// An unattended session's native-session capture/restore (Go
+/// `proto.NativeResumeSpec`): `scope` alone starts a fresh session and asks
+/// the node to hand back a session candidate on a clean exit; a session id
+/// with its transcript digest and the job that captured it restores the
+/// node's own cached session, and the node refuses any mismatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeResumeSpec {
+    /// The stable topic the session belongs to
+    /// (`^[A-Za-z0-9._:/-]{1,128}$`).
+    pub scope: String,
+    /// The session to restore: present with its transcript digest, or absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The digest (`sha256:<64 lowercase hex>`) of the session's transcript,
+    /// which the node's cache is keyed by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    /// The job that captured the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_job_id: Option<String>,
+    /// That job's lease epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_lease_epoch: Option<u64>,
+}
+
+impl NativeResumeSpec {
+    /// The checks the node makes (Go `NativeResumeSpec.Validate`).
+    fn validate(&self) -> Result<(), Error> {
+        let scope_char = |c: char| c.is_ascii_alphanumeric() || "._:/-".contains(c);
+        if self.scope.is_empty() || self.scope.len() > 128 || !self.scope.chars().all(scope_char) {
+            return Err(Error::Grant("agent native_resume scope"));
+        }
+        let name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+        match (&self.session_id, &self.content_sha256) {
+            (None, None) => {
+                if self.source_job_id.is_some() || self.source_lease_epoch.is_some() {
+                    return Err(Error::Grant("agent native_resume source"));
+                }
+                Ok(())
+            }
+            (Some(session), Some(digest)) => {
+                if session.is_empty()
+                    || session.len() > 128
+                    || !session.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    || !session.chars().all(name_char)
+                    || session.contains("..")
+                {
+                    return Err(Error::Grant("agent native_resume session_id"));
+                }
+                check_digest_syntax(digest)
+                    .map_err(|_| Error::Grant("agent native_resume content_sha256"))?;
+                if self
+                    .source_job_id
+                    .as_deref()
+                    .is_some_and(|job| !is_job_id(job))
+                {
+                    return Err(Error::Grant("agent native_resume source_job_id"));
+                }
+                Ok(())
+            }
+            _ => Err(Error::Grant(
+                "agent native_resume session_id/content_sha256",
+            )),
+        }
+    }
 }
 
 /// The largest context pack a grant carries (Go `spawn-node`'s bound on a
@@ -252,6 +331,17 @@ impl AgentInputs {
             if self.workspace.is_none() {
                 return Err(Error::Grant("agent context_digest without workspace"));
             }
+        }
+        if let Some(native) = &self.native_resume {
+            // Go `ParseAgentGrantInputs`: `native_resume` needs a seeded
+            // workspace and a `oneshot` session of its own.
+            if self.prompt_mode != Some(PromptMode::Oneshot)
+                || self.resume_native_session_id.is_some()
+                || self.workspace.is_none()
+            {
+                return Err(Error::Grant("agent native_resume"));
+            }
+            native.validate()?;
         }
         let resumes = self.prompt_mode == Some(PromptMode::Resume);
         match (resumes, self.resume_native_session_id.as_deref()) {
@@ -595,6 +685,7 @@ mod tests {
                 turn_timeout_s: None,
                 herdr_session: None,
                 context_digest: context.map(str::to_string),
+                native_resume: None,
             })),
             env: None,
             requires: None,

@@ -379,6 +379,7 @@ mod tests {
             turn_timeout_s: Some(900),
             herdr_session: None,
             context_digest: None,
+            native_resume: None,
         }
     }
 

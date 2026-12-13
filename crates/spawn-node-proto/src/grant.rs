@@ -229,6 +229,7 @@ mod tests {
                 turn_timeout_s: None,
                 herdr_session: None,
                 context_digest: named.map(str::to_string),
+                native_resume: None,
             })),
             env: None,
             requires: None,

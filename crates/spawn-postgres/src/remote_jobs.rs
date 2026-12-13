@@ -2893,6 +2893,71 @@ impl PostgresStore {
             .get(0))
     }
 
+    /// The active nodes of `cell` that could be leased an unattended agent
+    /// job of `pool` advertising `labels`, each with whether it declares
+    /// `capability` at `version`: `[{node_id, capable}]` (owner only). A
+    /// delivery reads it to decide whether the node that takes the job can
+    /// honour the inputs it would carry. It over-approximates what
+    /// `spawn_node_admits` places (drained, degraded, engine-model and
+    /// availability filters narrow it further), so it can only make a
+    /// delivery decline a resume, never hand one to a node that refuses it.
+    pub fn native_resume_nodes(
+        &self,
+        cell: &str,
+        pool: &str,
+        labels: &[String],
+        capability: &str,
+        version: &str,
+    ) -> Result<Value, StoreError> {
+        Ok(self
+            .query_one(
+                "select coalesce(jsonb_agg(jsonb_build_object(
+                            'node_id', n.node_id,
+                            'capable', coalesce(n.spec -> 'versions' ->> $4, '') = $5)
+                          order by n.name), '[]'::jsonb)
+                   from spawn_node_state n
+                  where n.node_id is not null
+                    and n.status = 'active'
+                    and not n.lost_recorded
+                    and coalesce(n.cell_id, 'c0') = $1
+                    and coalesce((n.spec -> 'capacities_total' ->> $2)::bigint, 0) > 0
+                    and coalesce(n.spec #>> '{versions,agent-runtime}', '') = '2'
+                    and coalesce(n.spec #>> '{versions,agent-jail}', '') <> ''
+                    and coalesce(n.spec -> 'labels', '[]'::jsonb) ? 'sandbox:namespace'
+                    and (cardinality($3::text[]) = 0
+                         or (jsonb_typeof(n.spec -> 'labels') = 'array'
+                             and (n.spec -> 'labels') ?& $3::text[]))",
+                &[&cell, &pool, &labels, &capability, &version],
+            )?
+            .get(0))
+    }
+
+    /// The resident agent's latest completed unattended agent job of an
+    /// earlier task in `task`'s mission: `{node_id, inputs, result}`, the
+    /// node it ran on, the inputs it was given and the metadata line it
+    /// returned (its `native_session` candidate among it), or `None` (owner
+    /// only). A delivery reads it to resume the session such a job captured.
+    pub fn resident_native_job(&self, task: i64, agent: &str) -> Result<Option<Value>, StoreError> {
+        Ok(self
+            .query_one(
+                "select (select jsonb_build_object(
+                            'node_id', j.node_id, 'inputs', j.spec -> 'inputs',
+                            'result', j.result)
+                           from mission_tasks k
+                           join mission_tasks p
+                             on p.mission_id = k.mission_id and p.agent_id = k.agent_id
+                           join spawn_remote_jobs j on j.task_id = p.id
+                          where k.id = $1 and k.kind = 'resident' and k.agent_id = $2
+                            and p.id < k.id
+                            and j.kind = 'agent' and j.state = 'completed'
+                            and j.attended_on is null and j.result is not null
+                          order by j.finished_at_ms desc nulls last, j.job_id desc
+                          limit 1)",
+                &[&task, &agent],
+            )?
+            .get(0))
+    }
+
     /// Record the work a node returned for agent job `job_id` at
     /// `lease_epoch` as the agent's checkpoint (owner only, AR-5C):
     /// `artifact.committed` with reason `node_returned`, under the agent's

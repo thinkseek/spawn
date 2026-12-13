@@ -256,6 +256,7 @@ fn an_unattended_agent_takes_l0_and_an_attended_one_only_its_engine_slot() {
             remote,
             artifacts: &artifacts,
             required_labels: &labels,
+            native_resume: None,
         })
     };
     let unattended = job(&remote(None, Some(CHEAP)));
@@ -336,6 +337,7 @@ fn an_unattended_agy_dispatch_is_admitted_and_charges_the_agy_slot() {
         remote: &remote,
         artifacts: &artifacts,
         required_labels: &labels,
+        native_resume: None,
     });
     let value = serde_json::to_value(&spec).expect("json");
     // One `agent_agy` engine slot plus the unattended L0 tier.
@@ -2134,6 +2136,7 @@ fn a_contracted_task_missing_its_records_is_refused_with_nothing_published_or_qu
         remote: &world.remote(),
         artifacts: &artifacts,
         required_labels: &[],
+        native_resume: None,
     });
     let facts = world.facts();
     let refused = world
@@ -3153,6 +3156,7 @@ fn the_prompt_and_the_job_name_the_context_by_what_it_carries() {
             remote: &remote,
             artifacts,
             required_labels: &[],
+            native_resume: None,
         })
     };
     let spec = job(&artifacts);
@@ -4273,6 +4277,7 @@ fn a_remote_delivery_read_before_the_task_moved_on_is_never_queued() {
         remote: &remote,
         artifacts: &artifacts,
         required_labels: &[],
+        native_resume: None,
     });
     let own = facts.fence();
     let stale = [
@@ -6797,4 +6802,232 @@ fn resident_prose_reaches_only_the_next_resident_context() {
             assert!(job.spec["inputs"]["context_digest"].is_null());
         }
     }
+}
+
+// ── Native session resume (`native-resume-claude`) ──────────────────────
+
+const RESIDENT: &str = "agent_resident_langlogic";
+
+/// A `native_resume_nodes` answer: `(node_id, capable)` pairs.
+fn resume_nodes(nodes: &[(&str, bool)]) -> Value {
+    Value::Array(
+        nodes
+            .iter()
+            .map(|(node_id, capable)| json!({"node_id": node_id, "capable": capable}))
+            .collect(),
+    )
+}
+
+/// A `resident_native_job` answer: the job on `node`, its inputs and result.
+fn resume_job(node: &str, model: Option<&str>, repo: &str, result: &Value) -> Value {
+    json!({
+        "node_id": node,
+        "inputs": {"workspace": {"repo": repo}, "model": model},
+        "result": result,
+    })
+}
+
+/// A clean result whose candidate belongs to `scope` on `model`.
+fn resume_result(scope: &str, model: &str) -> Value {
+    json!({
+        "exit_code": 0, "timed_out": false, "signal": null,
+        "native_session": {
+            "session_id": "0f6f0f7e-session",
+            "content_sha256": format!("sha256:{}", "a".repeat(64)),
+            "bytes": 4096, "engine": "claude", "model": model, "scope": scope,
+            "job_id": "agent-111111111111-k3x9q2ma", "lease_epoch": 3,
+        },
+    })
+}
+
+#[test]
+fn native_resume_rides_only_a_job_every_possible_node_advertises() {
+    let remote = remote(None, Some(CHEAP));
+    let scope = "mission:3/res:agent_resident_langlogic";
+    let one = resume_nodes(&[("n1", true)]);
+    assert_eq!(
+        native_resume_input(3, RESIDENT, "spawn", &remote, &one, None),
+        Some(json!({"scope": scope})),
+        "one capable node: the scope alone starts a fresh session"
+    );
+    let both = resume_nodes(&[("n1", true), ("n2", true)]);
+    assert_eq!(
+        native_resume_input(3, RESIDENT, "spawn", &remote, &both, None),
+        Some(json!({"scope": scope})),
+        "every possible node is capable"
+    );
+    for (what, nodes) in [
+        ("no possible node", resume_nodes(&[])),
+        (
+            "a possible node without the capability",
+            resume_nodes(&[("n1", true), ("n2", false)]),
+        ),
+        (
+            "the only possible node without it",
+            resume_nodes(&[("n1", false)]),
+        ),
+    ] {
+        assert_eq!(
+            native_resume_input(3, RESIDENT, "spawn", &remote, &nodes, None),
+            None,
+            "{what}: nothing new is sent"
+        );
+    }
+}
+
+#[test]
+fn only_an_unattended_claude_resident_carries_native_resume() {
+    let nodes = resume_nodes(&[("n1", true)]);
+    assert_eq!(
+        native_resume_input(
+            3,
+            "agent_worker_main_1",
+            "spawn",
+            &remote(None, None),
+            &nodes,
+            None
+        ),
+        None,
+        "a temp agent has no history to keep"
+    );
+    assert_eq!(
+        native_resume_input(
+            3,
+            RESIDENT,
+            "spawn",
+            &remote(Some("mac24"), None),
+            &nodes,
+            None
+        ),
+        None,
+        "an attended session resumes by its operator, not by scope"
+    );
+    let mut codex = remote(None, None);
+    codex.engine = "codex".to_string();
+    assert_eq!(
+        native_resume_input(3, RESIDENT, "spawn", &codex, &nodes, None),
+        None,
+        "another engine has no such cache"
+    );
+}
+
+#[test]
+fn a_resident_resumes_the_previous_clean_session_of_its_one_node() {
+    let remote = remote(None, Some(CHEAP));
+    let scope = "mission:3/res:agent_resident_langlogic";
+    let nodes = resume_nodes(&[("n1", true)]);
+    let previous = resume_job("n1", Some(CHEAP), "spawn", &resume_result(scope, CHEAP));
+    assert_eq!(
+        native_resume_input(3, RESIDENT, "spawn", &remote, &nodes, Some(&previous)),
+        Some(json!({
+            "scope": scope,
+            "session_id": "0f6f0f7e-session",
+            "content_sha256": format!("sha256:{}", "a".repeat(64)),
+            "source_job_id": "agent-111111111111-k3x9q2ma",
+            "source_lease_epoch": 3,
+        }))
+    );
+}
+
+#[test]
+fn a_changed_node_model_repo_or_scope_keeps_the_scope_alone() {
+    let remote = remote(None, Some(CHEAP));
+    let scope = "mission:3/res:agent_resident_langlogic";
+    let nodes = resume_nodes(&[("n1", true)]);
+    let cases = [
+        (
+            "another node",
+            resume_job("n2", Some(CHEAP), "spawn", &resume_result(scope, CHEAP)),
+        ),
+        (
+            "another model",
+            resume_job(
+                "n1",
+                Some("claude-fable-5-2"),
+                "spawn",
+                &resume_result(scope, CHEAP),
+            ),
+        ),
+        (
+            "another repo",
+            resume_job(
+                "n1",
+                Some(CHEAP),
+                "spawn-node",
+                &resume_result(scope, CHEAP),
+            ),
+        ),
+        (
+            "another scope",
+            resume_job(
+                "n1",
+                Some(CHEAP),
+                "spawn",
+                &resume_result("mission:4/res:agent_resident_langlogic", CHEAP),
+            ),
+        ),
+    ];
+    for (what, previous) in cases {
+        assert_eq!(
+            native_resume_input(3, RESIDENT, "spawn", &remote, &nodes, Some(&previous)),
+            Some(json!({"scope": scope})),
+            "{what}: a fresh session, never the old ones"
+        );
+    }
+}
+
+#[test]
+fn a_timed_out_or_abnormal_job_yields_no_session() {
+    let remote = remote(None, Some(CHEAP));
+    let scope = "mission:3/res:agent_resident_langlogic";
+    let nodes = resume_nodes(&[("n1", true)]);
+    let mut cases = Vec::new();
+    let mut timed_out = resume_result(scope, CHEAP);
+    timed_out["timed_out"] = json!(true);
+    cases.push(("timed out", timed_out));
+    let mut signalled = resume_result(scope, CHEAP);
+    signalled["exit_code"] = Value::Null;
+    signalled["signal"] = json!(15);
+    cases.push(("killed by a signal", signalled));
+    let mut failed = resume_result(scope, CHEAP);
+    failed["exit_code"] = json!(1);
+    cases.push(("a non-zero exit", failed));
+    let mut wrapped = resume_result(scope, CHEAP);
+    wrapped["wrapper_error"] = json!("sandbox_failed");
+    cases.push(("a wrapper error", wrapped));
+    for (what, result) in cases {
+        let previous = resume_job("n1", Some(CHEAP), "spawn", &result);
+        assert_eq!(
+            native_resume_input(3, RESIDENT, "spawn", &remote, &nodes, Some(&previous)),
+            Some(json!({"scope": scope})),
+            "{what}: only a clean end is believed"
+        );
+    }
+}
+
+#[test]
+fn a_delivery_carries_native_resume_into_the_job_inputs() {
+    let artifacts = [baseline()];
+    let labels = ["data:langlogic".to_string()];
+    let native = json!({"scope": "mission:3/res:agent_resident_langlogic"});
+    let job = job_spec(&Job {
+        id: JOB,
+        task: 7,
+        mission: 3,
+        repo: "spawn",
+        base: BASE,
+        prompt: "Fix the parser.",
+        remote: &remote(None, Some(CHEAP)),
+        artifacts: &artifacts,
+        required_labels: &labels,
+        native_resume: Some(native.clone()),
+    });
+    assert_eq!(job.spec["inputs"]["native_resume"], native);
+    check_inputs(&job).expect("inputs a node takes");
+    grant_of(&job).validate().expect("a grant a node takes");
+    // A session without its transcript digest is no node's input.
+    let mut broken = job.clone();
+    broken.spec["inputs"]["native_resume"] = json!({"scope": "mission:3", "session_id": "s-1"});
+    let refused = check_inputs(&broken).expect_err("a session is paired with its digest");
+    assert!(refused.contains("native_resume"), "{refused}");
 }

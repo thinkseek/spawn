@@ -75,6 +75,12 @@ use crate::deliver::{ContextPack, RemoteRefusal, RemoteReport};
 use crate::integrate::{AgentResultUnread, AgentResults};
 use crate::push::{Pushed, TimedOut};
 
+mod native_resume;
+
+#[cfg(test)]
+use native_resume::native_resume_input;
+use native_resume::resident_native_resume;
+
 /// The engine a remote agent runs unless `--engine` names another.
 pub(crate) const DEFAULT_ENGINE: &str = "claude";
 
@@ -389,6 +395,9 @@ pub(crate) struct Job<'a> {
     /// The labels a node must advertise to be leased it: its mission's
     /// `node_labels`.
     pub(crate) required_labels: &'a [String],
+    /// The `native_resume` an unattended resident's job carries, if any
+    /// (`native_resume_input`).
+    pub(crate) native_resume: Option<Value>,
 }
 
 /// The job as `spawn_task_delivered_remote` queues it: an engine slot, and
@@ -422,6 +431,9 @@ pub(crate) fn job_spec(job: &Job<'_>) -> RemoteJobSpec {
         .find(|artifact| artifact.role == ArtifactRole::ContextPack)
     {
         inputs["context_digest"] = json!(pack.digest);
+    }
+    if let Some(native) = &job.native_resume {
+        inputs["native_resume"] = native.clone();
     }
     RemoteJobSpec {
         job_id: job.id.to_string(),
@@ -983,6 +995,16 @@ fn deliver_remote(
         (None, None) => {}
     }
     let job_id = crate::integrate::agent_job_id(&base.base);
+    let native_resume = resident_native_resume(
+        store,
+        task,
+        facts.mission_id,
+        &facts.agent_id,
+        &base.repo,
+        remote,
+        &facts.node_labels,
+    )
+    .map_err(|error| format!("task {task}: {error}"))?;
     let spec = job_spec(&Job {
         id: &job_id,
         task,
@@ -993,6 +1015,7 @@ fn deliver_remote(
         remote,
         artifacts: &artifacts,
         required_labels: &facts.node_labels,
+        native_resume,
     });
     check_inputs(&spec)?;
     // Auto re-dispatch only: re-check the mission is still live immediately
