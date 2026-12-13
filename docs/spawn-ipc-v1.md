@@ -47,8 +47,8 @@ To guarantee dashboard read storms or SSE catch-ups never starve node heartbeats
 
 | Pool | Default Max Concurrency / Slots | Used By |
 | --- | --- | --- |
-| `reads` | **`6`** | All 34 canonical `GET /api/*` routes (including the Home aggregate `/api/home`) plus the out-of-table read-only `GET\|HEAD` routes `/api/features/truth`, `/api/episodes` and `/api/hardware`, the agent queue list (`GET /api/agents/<addr>/queue`), and `GET /ipc/v1/hello` (`spawn_reader`) |
-| `writes` | **`2`** | All 11 canonical `POST /api/*` routes plus the agent queue mutations (`/api/agents/<addr>/queue...`, which require the human write pool) and `POST /api/agents/<addr>/events/sync`; `spawn_human` backs the SQL writes (the eight session/mission/message/approval/attention-triage writes and agent queue storage), while PG role `none` backs the two feature-map routes and the read-only session side-chat route |
+| `reads` | **`6`** | All 35 canonical `GET /api/*` routes (including the Home aggregate `/api/home`) plus the out-of-table read-only `GET\|HEAD` routes `/api/features/truth`, `/api/episodes` and `/api/hardware`, the agent queue list (`GET /api/agents/<addr>/queue`), and `GET /ipc/v1/hello` (`spawn_reader`) |
+| `writes` | **`2`** | All 17 canonical `POST /api/*` routes plus the agent queue mutations (`/api/agents/<addr>/queue...`, which require the human write pool) and `POST /api/agents/<addr>/events/sync`; `spawn_human` backs the nine SQL writes (the session/mission/message/approval/attention-triage writes and agent queue storage), while PG role `none` backs the five `/api/subscriptions/*` routes alongside the two feature-map routes and the read-only session side-chat route |
 | `node` | **`6`** | All 7 `POST /ipc/v1/node/*` routes (`spawn_node_gateway` for the six ledger bridge endpoints; `/ipc/v1/node/cas` runs with PG role `none`) |
 | `events` | **`2`** | `GET /ipc/v1/events` long-lived NDJSON upstream subscription (`spawn_reader`) |
 
