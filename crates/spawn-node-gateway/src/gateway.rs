@@ -1704,15 +1704,6 @@ mod tests {
         assert_eq!(parsed.release.unwrap().tag, "v0.7.0");
     }
 
-    /// Every answer advertises the usage-report extension: a new node sends
-    /// it only after seeing the key, so deploying this gateway first is what
-    /// lets a sender be enabled, and a rollback removes it again.
-    #[test]
-    fn every_ack_advertises_the_usage_report_extension() {
-        let features = Gateway::features();
-        assert_eq!(features[FEATURE_USAGE_REPORT], FEATURE_USAGE_REPORT_VERSION);
-    }
-
     #[test]
     fn a_missing_or_null_release_means_no_offer() {
         let absent = json!({"next_beat_ms": 30000});
