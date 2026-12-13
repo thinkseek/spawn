@@ -290,7 +290,7 @@ test("ArchitectureView uses semantic tokens and keeps interactive controls unnes
 });
 
 test("all SHA-256 content-hash entries in translations.zh.json match registry.json without stale jargon", () => {
-  assert.ok(registry.length >= 51, `expected >= 51 registry features, got ${registry.length}`);
+  assert.ok(registry.length >= 52, `expected >= 52 registry features, got ${registry.length}`);
   assert.ok(
     Object.keys(entries).length >= registry.length,
     `expected >= ${registry.length} translation entries, got ${Object.keys(entries).length}`,

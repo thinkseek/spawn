@@ -265,46 +265,10 @@
       "summary_zh": "支持逐条回看会话执行事件、实时抓取终端尾屏、拖动时间窗口定位耗时片段与调用链。",
       "source": "seed"
     },
-    "878ee6f2f62283d2": {
-      "id": "t559u-feature-map-initiative",
-      "title_zh": "全项目能力地图体系演进",
-      "summary_zh": "统筹交互式架构与导图可视化、源码文件覆盖审计、依赖真值校验及内容寻址清单能力。",
-      "source": "seed"
-    },
-    "2eafbefbec2d237a": {
-      "id": "t559u-slice-a-mindmap",
-      "title_zh": "交互式架构视图、能力导图与主心骨",
-      "summary_zh": "提供系统架构实体、依赖主心骨、分支思维导图及分域聚合连线与详情侧栏联动浏览。",
-      "source": "seed"
-    },
-    "4706af74ad6c9afe": {
-      "id": "t559u-slice-b-coverage",
-      "title_zh": "源码覆盖率审计引擎与游离文件视图",
-      "summary_zh": "提供纯内存注册表一致性校验、接口装配及控制台文件覆盖率排查标签页。",
-      "source": "seed"
-    },
-    "4a18862bba08bd88": {
-      "id": "t565u-wild-file-scan",
-      "title_zh": "一键未归属文件扫描与多对多绑定",
-      "summary_zh": "一键识别仓库内尚未归属任何能力的游离源码文件，智能推荐所属模块并安全写入绑定。",
-      "source": "seed"
-    },
     "d178d26685ad35d4": {
       "id": "cap-feature-dependency-truth",
       "title_zh": "能力依赖声明与代码导入真值校验",
       "summary_zh": "基于跨语言源码导入图比对能力声明依赖，自动检出漏声明、幽灵依赖、反向引用与静态环路。",
-      "source": "seed"
-    },
-    "ee7b923c60dd134a": {
-      "id": "t559u-slice-c-storage-keys",
-      "title_zh": "内容寻址快照清单与存储键规范",
-      "summary_zh": "定义按内容哈希派生的确定性快照存储键与可校验清单格式。",
-      "source": "seed"
-    },
-    "491b2ca4c02c6801": {
-      "id": "t567u-multi-machine-distributed",
-      "title_zh": "多机分布式协同与存储架构预研",
-      "summary_zh": "针对跨主机故障模型、共识方案选型与分阶段落地的系统架构技术预研文档。",
       "source": "seed"
     },
     "082b496823ea20de": {

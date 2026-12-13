@@ -514,6 +514,10 @@
         {
           "kind": "contains",
           "target": "cap-web-e2e-journeys"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-feature-dependency-truth"
         }
       ],
       "provenance": {
@@ -1352,10 +1356,6 @@
         {
           "kind": "depends_on",
           "target": "cap-scorecard-and-cost"
-        },
-        {
-          "kind": "depends_on",
-          "target": "t565u-wild-file-scan"
         }
       ],
       "provenance": {
@@ -2514,7 +2514,7 @@
         },
         {
           "kind": "depends_on",
-          "target": "t565u-wild-file-scan"
+          "target": "cap-feature-dependency-truth"
         }
       ],
       "provenance": {
@@ -2739,8 +2739,7 @@
         "scripts/timing/shim-git.bash",
         "scripts/timing/shim-spawn.bash",
         "scripts/timing/timing.sh",
-        "scripts/timing/with.sh",
-        "scripts/universal-gate.sh"
+        "scripts/timing/with.sh"
       ],
       "relations": [
         {
@@ -4136,7 +4135,11 @@
         "rsi/scenarios/nightly/233.sh",
         "rsi/scenarios/nightly/check-j03-human.sh",
         "web/test/canonicalRoutes.test.ts",
-        "web/test/homeAlerts.test.ts"
+        "web/test/homeAlerts.test.ts",
+        "crates/spawn-cli/src/serve/prov.rs",
+        "crates/spawn-cli/src/serve/digest.rs",
+        "crates/spawn-cli/src/serve/pwa.rs",
+        "crates/spawn-cli/src/serve/stall.rs"
       ],
       "relations": [
         {
@@ -4363,7 +4366,9 @@
         "web/src/components/WorkspaceChrome.tsx",
         "web/src/components/automation/AutomationView.tsx",
         "web/src/components/settings/SettingsView.tsx",
-        "web/test/projectPolicy.test.ts"
+        "web/test/projectPolicy.test.ts",
+        "web/src/App.tsx",
+        "web/src/components/Sidebar.tsx"
       ],
       "relations": [
         {
@@ -4421,6 +4426,18 @@
         {
           "kind": "depends_on",
           "target": "cap-web-missions-view"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-web-scorecard-cost"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-web-show-view"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-web-subscriptions"
         }
       ],
       "provenance": {
@@ -4547,7 +4564,15 @@
         "web/test/featureContract.test.ts",
         "web/test/featureStatusVisual.test.ts",
         "web/test/featuresGraph.test.ts",
-        "web/test/fixtures/feature-contract.json"
+        "web/test/fixtures/feature-contract.json",
+        "docs/feature-map/coverage-spec.md",
+        "docs/feature-map/registry.json",
+        "web/src/components/features/CoveragePage.tsx",
+        "web/src/components/features/WildFileScanPanel.tsx",
+        "web/src/featureCoverage.ts",
+        "web/src/featureCoverageApi.ts",
+        "web/test/featureCoverage.test.ts",
+        "crates/spawn-cli/src/feature_inventory.rs"
       ],
       "relations": [
         {
@@ -4572,7 +4597,11 @@
         },
         {
           "kind": "depends_on",
-          "target": "t565u-wild-file-scan"
+          "target": "cap-feature-dependency-truth"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-backup-and-drills"
         }
       ],
       "provenance": {
@@ -5620,13 +5649,8 @@
         },
         {
           "kind": "verifies",
-          "target": "t559u-slice-a-mindmap",
-          "label": "J-UI-03 deep child click and progressive links"
-        },
-        {
-          "kind": "verifies",
           "target": "cap-feature-map-status",
-          "label": "J-UI-07 blocker banner, view modes, Coverage tab"
+          "label": "J-UI-03 deep child click and progressive links; J-UI-07 blocker banner, view modes, Coverage tab"
         },
         {
           "kind": "verifies",
@@ -5669,420 +5693,10 @@
       ]
     },
     {
-      "id": "t559u-feature-map-initiative",
-      "title": "Full-Project Feature Map Initiative (t559u)",
-      "kind": "initiative",
-      "summary": "Owner initiative t559u expanding Spawn's feature map with interactive mindmap visualization (Slice A), semantic file coverage & one-click wild-file scan (Slice B / t565u), and content-derived storage keys (Slice C).",
-      "status_note": "Active multi-slice initiative branched from main 6c5d22782.",
-      "files": [
-        "docs/feature-map-mindmap.md",
-        "docs/feature-map/coverage-spec.md",
-        "docs/feature-map/library-extraction-analysis.md",
-        "docs/feature-map/registry.json",
-        "docs/recoverable-storage-keys.md"
-      ],
-      "relations": [
-        {
-          "kind": "contains",
-          "target": "t559u-slice-a-mindmap"
-        },
-        {
-          "kind": "contains",
-          "target": "t559u-slice-b-coverage"
-        },
-        {
-          "kind": "contains",
-          "target": "t559u-slice-c-storage-keys"
-        },
-        {
-          "kind": "contains",
-          "target": "t565u-wild-file-scan"
-        },
-        {
-          "kind": "extends",
-          "target": "cap-feature-map-status"
-        }
-      ],
-      "provenance": {
-        "objectives": [
-          "t559u",
-          "t565u"
-        ],
-        "tasks": [
-          "494",
-          "slice-a",
-          "slice-b",
-          "slice-c"
-        ],
-        "agents": [
-          "lead-mac",
-          "slice-b-coverage-agent"
-        ],
-        "commits": [
-          "6c5d22782",
-          "e55c51819",
-          "6a89585d3"
-        ],
-        "tests": [
-          "crates/spawn-core/tests/feature_coverage.rs",
-          "web/test/featureCoverage.test.ts"
-        ],
-        "deploys": [
-          "2026-11-22-pr82-feature-map"
-        ],
-        "artifacts": [
-          "docs/feature-map/registry.json",
-          "docs/feature-map/coverage-spec.md",
-          "docs/feature-map/library-extraction-analysis.md"
-        ],
-        "discussions": [
-          "owner-t559u-feature-map-initiative",
-          "owner-t565u-wild-file-scan"
-        ]
-      },
-      "verification": {
-        "check": {
-          "kind": "scenario",
-          "name": "check-features"
-        },
-        "invariants": [
-          "leases_respected",
-          "registry_covers_files"
-        ]
-      }
-    },
-    {
-      "id": "t559u-slice-a-mindmap",
-      "title": "Slice A: Interactive Feature Mindmap & Graph View",
-      "kind": "slice",
-      "parent": "t559u-feature-map-initiative",
-      "summary": "Interactive mindmap / node-edge exploration UI slice (parallel branch `t559u-fm-mindmap`) consuming feature registry topology and capability status.",
-      "status_note": "Implemented on branch t559u-fm-mindmap (25d294eeb) and integrated via t559u-fm-integrate; all 9 Slice A mindmap/graph files are genuinely associated here and shared with cap-feature-map-status.",
-      "files": [
-        "crates/spawn-cli/src/serve/feature_map/answer.rs",
-        "crates/spawn-cli/src/serve/feature_map/chain_proof.rs",
-        "crates/spawn-cli/src/serve/feature_map/fields.rs",
-        "crates/spawn-cli/src/serve/feature_map/graph.rs",
-        "crates/spawn-cli/src/serve/feature_map/mapping.rs",
-        "crates/spawn-cli/src/serve/feature_map/mod.rs",
-        "crates/spawn-cli/src/serve/feature_map/model.rs",
-        "crates/spawn-cli/src/serve/feature_map/provenance.rs",
-        "crates/spawn-cli/src/serve/feature_map/sources.rs",
-        "crates/spawn-cli/src/serve/feature_map/spawn_repo.rs",
-        "crates/spawn-cli/src/serve/feature_map/specs.rs",
-        "crates/spawn-cli/src/serve/feature_map/tests/chain_proof_e2e.rs",
-        "crates/spawn-cli/src/serve/feature_map/tests/control_plane.rs",
-        "crates/spawn-cli/src/serve/feature_map/tests/graph.rs",
-        "crates/spawn-cli/src/serve/feature_map/tests/mapping.rs",
-        "crates/spawn-cli/src/serve/feature_map/tests/mod.rs",
-        "crates/spawn-cli/src/serve/feature_map/tests/records.rs",
-        "crates/spawn-cli/src/serve/feature_map/tests/registry.rs",
-        "crates/spawn-cli/src/serve/feature_map/tests/translate.rs",
-        "crates/spawn-cli/src/serve/feature_map/tests/truth.rs",
-        "crates/spawn-cli/src/serve/feature_map/translate.rs",
-        "crates/spawn-cli/src/serve/feature_map/truth.rs",
-        "crates/spawn-cli/src/serve/feature_map/truth_target.rs",
-        "docs/feature-map-mindmap.md",
-        "docs/feature-map/translations.zh.json",
-        "web/src/architectureModel.ts",
-        "web/src/components/features/ArchitectureView.tsx",
-        "web/src/components/features/FeatureInspector.tsx",
-        "web/src/components/features/FeatureMapView.tsx",
-        "web/src/components/features/FeatureMindMap.tsx",
-        "web/src/features.ts",
-        "web/src/featuresGraph.ts",
-        "web/src/features-graph/canvas.ts",
-        "web/src/features-graph/edges.ts",
-        "web/src/features-graph/layout.ts",
-        "web/src/features-graph/spine.ts",
-        "web/src/features-graph/tree.ts",
-        "web/src/features-graph/types.ts",
-        "web/src/features-graph/viewport.ts",
-        "web/test/features.test.ts",
-        "web/test/architectureModel.test.ts",
-        "web/test/featuresGraph.test.ts"
-      ],
-      "relations": [
-        {
-          "kind": "depends_on",
-          "target": "cap-feature-map-status"
-        },
-        {
-          "kind": "relates_to",
-          "target": "t559u-slice-b-coverage"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-feature-dependency-truth"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-backup-and-drills"
-        }
-      ],
-      "provenance": {
-        "objectives": [
-          "t559u"
-        ],
-        "tasks": [
-          "slice-a"
-        ],
-        "agents": [],
-        "commits": [
-          "6c5d22782",
-          "25d294eeb"
-        ],
-        "tests": [
-          "web/test/featuresGraph.test.ts",
-          "web/test/features.test.ts"
-        ],
-        "deploys": [],
-        "artifacts": [
-          "docs/feature-map-mindmap.md"
-        ],
-        "discussions": []
-      },
-      "verification": {
-        "check": {
-          "kind": "test",
-          "command": "cargo test -p spawn-cli feature_map::tests::graph"
-        },
-        "invariants": [
-          "leases_respected",
-          "no_build_time_code"
-        ]
-      },
-      "derives_from": [
-        "intent-human-clarity"
-      ]
-    },
-    {
-      "id": "t559u-slice-b-coverage",
-      "title": "Slice B: Pure Coverage Core, Registry, CLI/API & Wild-File UI",
-      "kind": "slice",
-      "parent": "t559u-feature-map-initiative",
-      "summary": "Reusable pure-Rust coverage/consistency core (`spawn-core::feature_coverage`), IO/CLI/HTTP adapter, semantically audited repo registry, library extraction analysis, and the Feature map's Coverage tab (`#/features/coverage`).",
-      "status_note": "Implemented on branch t559u-fm-coverage and semantically audited on t559u-fm-audit-coverage.",
-      "files": [
-        "crates/spawn-cli/src/feature_inventory.rs",
-        "crates/spawn-cli/src/main.rs",
-        "crates/spawn-cli/src/serve.rs",
-        "crates/spawn-core/src/feature_coverage.rs",
-        "crates/spawn-core/src/lib.rs",
-        "crates/spawn-core/tests/feature_coverage.rs",
-        "docs/feature-map/coverage-spec.md",
-        "docs/feature-map/library-extraction-analysis.md",
-        "docs/feature-map/registry.json",
-        "rsi/scenarios/check-features.sh",
-        "web/src/App.tsx",
-        "web/src/components/Sidebar.tsx",
-        "web/src/components/features/CoveragePage.tsx",
-        "web/src/components/features/WildFileScanPanel.tsx",
-        "web/src/featureCoverage.ts",
-        "web/src/featureCoverageApi.ts",
-        "web/test/featureCoverage.test.ts"
-      ],
-      "relations": [
-        {
-          "kind": "implements",
-          "target": "t565u-wild-file-scan"
-        },
-        {
-          "kind": "extends",
-          "target": "cap-feature-map-status"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-serve-http-api"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-agent-grading"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-fleet-board"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-home-core-lines"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-missions-view"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-rsi-view"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-scorecard-cost"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-session-trace-views"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-show-view"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-subscriptions"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-feature-dependency-truth"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-shell-design-system"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-node-registry"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-dashboard"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-feature-map-status"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-backup-and-drills"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-bridge-events"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-git-workspaces"
-        }
-      ],
-      "provenance": {
-        "objectives": [
-          "t559u",
-          "t565u",
-          "issue-98"
-        ],
-        "tasks": [
-          "slice-b"
-        ],
-        "agents": [
-          "slice-b-coverage-agent"
-        ],
-        "commits": [
-          "6c5d22782",
-          "f4ac04887",
-          "57dfd7784"
-        ],
-        "tests": [
-          "crates/spawn-core/tests/feature_coverage.rs",
-          "crates/spawn-cli/src/feature_inventory.rs",
-          "web/test/featureCoverage.test.ts",
-          "rsi/scenarios/check-features.sh"
-        ],
-        "deploys": [],
-        "artifacts": [
-          "docs/feature-map/registry.json",
-          "docs/feature-map/coverage-spec.md",
-          "docs/feature-map/library-extraction-analysis.md"
-        ],
-        "discussions": [
-          "owner-t565u-wild-file-scan"
-        ]
-      },
-      "verification": {
-        "check": {
-          "kind": "test",
-          "command": "cargo test -p spawn-core --test feature_coverage"
-        },
-        "invariants": [
-          "leases_respected",
-          "registry_covers_files",
-          "no_build_time_code"
-        ]
-      },
-      "derives_from": [
-        "intent-human-clarity",
-        "intent-closed-contracts"
-      ]
-    },
-    {
-      "id": "t565u-wild-file-scan",
-      "title": "One-Click Unassociated-File ('野文件') Scan (t565u)",
-      "kind": "capability",
-      "parent": "t559u-feature-map-initiative",
-      "summary": "Owner capability t565u: one-click scan surfacing unassociated in-scope files with evidence and feature suggestions, strictly separating stale references and explicit exclusions, supporting non-destructive many-to-many linking.",
-      "status_note": "All 5 t565u acceptance criteria plus strengthened orphan/unassociated fixtures verified.",
-      "files": [
-        "crates/spawn-cli/src/feature_inventory.rs",
-        "crates/spawn-cli/src/serve.rs",
-        "crates/spawn-core/src/feature_coverage.rs",
-        "crates/spawn-core/tests/feature_coverage.rs",
-        "docs/feature-map/coverage-spec.md",
-        "rsi/scenarios/check-features.sh",
-        "web/src/components/features/CoveragePage.tsx",
-        "web/src/components/features/WildFileScanPanel.tsx",
-        "web/src/featureCoverage.ts",
-        "web/src/featureCoverageApi.ts",
-        "web/test/featureCoverage.test.ts"
-      ],
-      "relations": [
-        {
-          "kind": "verifies",
-          "target": "t559u-slice-b-coverage"
-        }
-      ],
-      "provenance": {
-        "objectives": [
-          "t565u",
-          "t559u",
-          "issue-98"
-        ],
-        "tasks": [
-          "slice-b"
-        ],
-        "agents": [],
-        "commits": [],
-        "tests": [
-          "crates/spawn-core/tests/feature_coverage.rs",
-          "web/test/featureCoverage.test.ts",
-          "rsi/scenarios/check-features.sh"
-        ],
-        "deploys": [],
-        "artifacts": [
-          "docs/feature-map/coverage-spec.md"
-        ],
-        "discussions": [
-          "owner-t565u-wild-file-scan"
-        ]
-      },
-      "verification": {
-        "check": {
-          "kind": "scenario",
-          "name": "check-features"
-        },
-        "invariants": [
-          "leases_respected",
-          "registry_covers_files",
-          "no_build_time_code"
-        ]
-      },
-      "derives_from": [
-        "intent-closed-contracts"
-      ]
-    },
-    {
       "id": "cap-feature-dependency-truth",
       "title": "Code Dependency Truth for the Feature Map (issue #100)",
       "kind": "capability",
-      "parent": "t559u-feature-map-initiative",
+      "parent": "domain-dashboard-web",
       "summary": "Checks the registry's depends_on against the real code graph: file edges projected onto many-to-many owner sets, declared reachability, and findings for under-declared, implied-only, ghost, inverted and unverifiable dependencies, static cycles, kernel and entrypoint roles, and waivers.",
       "status_note": "PR 1 (pure model and findings in spawn-core::feature_deps), PR 2 (spawn-codegraph Rust extractor and spawn features graph), PR 3 (TypeScript / JavaScript extractor + N1/N2 optimizations), PR 4 (Python extractor: python.rs, pyproject.toml, relative / unit / script-sibling / __init__.py barrel resolution), PR 5 (features check --deps/--purity enforcement & semantic purity guard, polyglot features generate, and semantic-preserving features sync) and PR 6 (read-only GET /api/features/truth + Web UI dependency truth and semantic purity panel) of the issue #100 design.",
       "files": [
@@ -6117,13 +5731,15 @@
         "crates/spawn-codegraph/tests/rust_graph.rs",
         "crates/spawn-core/src/feature_deps.rs",
         "web/src/components/features/DependencyTruthPanel.tsx",
-        "web/test/featureTruth.test.ts"
+        "web/test/featureTruth.test.ts",
+        "crates/spawn-core/src/feature_coverage.rs",
+        "crates/spawn-core/tests/feature_coverage.rs",
+        "rsi/scenarios/check-features.sh",
+        "crates/spawn-cli/src/feature_observe.rs",
+        "web/src/featureCoverage.ts",
+        "web/src/featureCoverageApi.ts"
       ],
       "relations": [
-        {
-          "kind": "depends_on",
-          "target": "t565u-wild-file-scan"
-        },
         {
           "kind": "depends_on",
           "target": "cap-web-shell-design-system"
@@ -6131,6 +5747,10 @@
         {
           "kind": "depends_on",
           "target": "cap-bridge-events"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-git-workspaces"
         }
       ],
       "provenance": {
@@ -6144,7 +5764,9 @@
           "crates/spawn-codegraph/tests/ecma_graph.rs",
           "crates/spawn-codegraph/tests/python_graph.rs",
           "crates/spawn-codegraph/tests/rust_graph.rs",
-          "web/test/featureTruth.test.ts"
+          "web/test/featureTruth.test.ts",
+          "crates/spawn-core/tests/feature_coverage.rs",
+          "rsi/scenarios/check-features.sh"
         ],
         "deploys": [],
         "artifacts": [],
@@ -6167,134 +5789,6 @@
         "intent-objective-truth",
         "intent-closed-contracts"
       ]
-    },
-    {
-      "id": "t559u-slice-c-storage-keys",
-      "title": "Slice C: Content-Derived Storage Keys & Manifests (`fm-cas/v1`)",
-      "kind": "slice",
-      "parent": "t559u-feature-map-initiative",
-      "summary": "Deterministic content-derived storage keys and verifiable snapshot manifests (`fm-cas/v1`) developed on parallel branch `t559u-fm-storage-keys`.",
-      "status_note": "Implemented on branch t559u-fm-storage-keys (2104c1bf1), hardened on t559u-fm-audit-storage (8bf2127b3), and integrated via t559u-fm-integrate; all 4 fm-cas/v1 files plus the library-extraction seam doc are genuinely associated.",
-      "files": [
-        "crates/spawn-cli/src/backup.rs",
-        "crates/spawn-cli/src/backup/recoverable.rs",
-        "crates/spawn-cli/tests/recoverable_storage.rs",
-        "docs/feature-map/library-extraction-analysis.md",
-        "docs/recoverable-storage-keys.md"
-      ],
-      "relations": [
-        {
-          "kind": "depends_on",
-          "target": "cap-storage-lifecycle"
-        },
-        {
-          "kind": "relates_to",
-          "target": "t559u-slice-b-coverage"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-bridge-events"
-        }
-      ],
-      "provenance": {
-        "objectives": [
-          "t559u"
-        ],
-        "tasks": [
-          "slice-c"
-        ],
-        "agents": [],
-        "commits": [
-          "6c5d22782",
-          "2104c1bf1",
-          "8bf2127b3"
-        ],
-        "tests": [
-          "crates/spawn-cli/tests/recoverable_storage.rs"
-        ],
-        "deploys": [],
-        "artifacts": [
-          "docs/recoverable-storage-keys.md",
-          "docs/feature-map/library-extraction-analysis.md"
-        ],
-        "discussions": []
-      },
-      "verification": {
-        "check": {
-          "kind": "test",
-          "command": "cargo test -p spawn-cli --test recoverable_storage"
-        },
-        "invariants": [
-          "leases_respected",
-          "no_build_time_code"
-        ]
-      },
-      "derives_from": [
-        "intent-closed-contracts",
-        "intent-durable-execution"
-      ]
-    },
-    {
-      "id": "t567u-multi-machine-distributed",
-      "title": "Multi-Machine Distributed Compute & Storage Research (t567u/t568u)",
-      "kind": "research-initiative",
-      "summary": "Distinct staged research & design initiative (Stages 1-4: failure model, mature consensus evaluation, isolated PoCs, discarded alternatives & owner decisions). Explicitly NOT a production implementation and NOT a 4th slice of t559u; permanently excludes sold machine mac16.",
-      "status_note": "Staged research/design only — NOT a production implementation and NOT a 4th slice of t559u. Permanently excludes sold mac16.",
-      "files": [
-        "docs/feature-map/library-extraction-analysis.md",
-        "docs/feature-map/t567u-t568u-distributed-research.md",
-        "docs/recoverable-storage-keys.md"
-      ],
-      "relations": [
-        {
-          "kind": "relates_to",
-          "target": "t559u-feature-map-initiative"
-        },
-        {
-          "kind": "relates_to",
-          "target": "t559u-slice-b-coverage"
-        },
-        {
-          "kind": "relates_to",
-          "target": "t559u-slice-c-storage-keys"
-        },
-        {
-          "kind": "relates_to",
-          "target": "cap-storage-lifecycle"
-        }
-      ],
-      "provenance": {
-        "objectives": [
-          "t567u",
-          "t568u"
-        ],
-        "tasks": [],
-        "agents": [
-          "lead-mac",
-          "slice-b-coverage-agent"
-        ],
-        "commits": [
-          "6c5d22782"
-        ],
-        "tests": [],
-        "deploys": [],
-        "artifacts": [
-          "docs/feature-map/t567u-t568u-distributed-research.md",
-          "docs/feature-map/library-extraction-analysis.md"
-        ],
-        "discussions": [
-          "owner-t567u-t568u-distributed-research"
-        ]
-      },
-      "verification": {
-        "check": {
-          "kind": "test",
-          "command": "python3 scripts/check-docs.py"
-        },
-        "invariants": [
-          "leases_respected"
-        ]
-      }
     },
     {
       "id": "cap-interactive-terminal-bridge",
@@ -6643,15 +6137,10 @@
       "parent": "domain-observability-ops",
       "summary": "Deterministic CI and RSI gate ratchets (file caps, Rust allow/expect ceilings, Web dead-export/orphan graph) plus scheduled Seed semantic bloat patrol and owner alert lifecycle.",
       "files": [
-        "deploy/systemd/spawn-bloat-audit.service",
-        "deploy/systemd/spawn-bloat-audit.timer",
         "rsi/scenarios/check-code-health.sh",
-        "scripts/bloat-audit-patrol.sh",
-        "scripts/bloat-audit-seed.py",
         "scripts/check-changed.sh",
         "scripts/check-code-health.py",
         "scripts/code-health-watch.json",
-        "scripts/test-bloat-audit-seed.sh",
         "scripts/test-check-code-health.sh",
         "web/scripts/checkDeadExports.mjs",
         "web/test/checkDeadExports.test.ts"
@@ -6679,7 +6168,6 @@
         ],
         "tests": [
           "scripts/test-check-code-health.sh",
-          "scripts/test-bloat-audit-seed.sh",
           "web/test/checkDeadExports.test.ts"
         ],
         "deploys": [],

@@ -1804,15 +1804,16 @@ test("a same-column arc passes outside the expanded cards between its endpoints"
     assert.equal(hit, undefined, `arc ${arc.path} intersects ${card.id} at ${JSON.stringify(hit)}`);
   }
 
-  // Real registry: t567u-multi-machine-distributed -> t559u-feature-map-initiative under allBranchIds(tree).
+  // Real registry: cap-feature-map-status -> cap-feature-dependency-truth,
+  // both folded under domain-dashboard-web, under allBranchIds(tree).
   const { layout: realLayout } = realRegistryGraph();
   const realArc = realLayout.relationEdges.find(
-    (e) => e.sourceId === "t567u-multi-machine-distributed" && e.targetId === "t559u-feature-map-initiative",
+    (e) => e.sourceId === "cap-feature-map-status" && e.targetId === "cap-feature-dependency-truth",
   );
-  assert.ok(realArc, "expected real t567u-multi-machine-distributed -> t559u-feature-map-initiative arc");
+  assert.ok(realArc, "expected real cap-feature-map-status -> cap-feature-dependency-truth arc");
   assert.equal(
-    realLayout.nodeMap["t567u-multi-machine-distributed"].x,
-    realLayout.nodeMap["t559u-feature-map-initiative"].x,
+    realLayout.nodeMap["cap-feature-map-status"].x,
+    realLayout.nodeMap["cap-feature-dependency-truth"].x,
   );
   const realArcPoints = sampleSvgPath(realArc.path);
   assert.ok(realArcPoints.length >= 100);
@@ -1998,7 +1999,7 @@ test("Round 2 acceptance: all-links caps real registry bundles <= 22 and fans ov
     tree: realTree,
     layout: realLayout,
   } = realRegistryGraph();
-  assert.ok(realFeatures.length >= 51, `expected real registry (>= 51 features), got ${realFeatures.length}`);
+  assert.ok(realFeatures.length >= 52, `expected real registry (>= 52 features), got ${realFeatures.length}`);
 
   // 1. All-links mode produces <= 22 domain bundles, at most one bundle per directed branch pair.
   const allBundled = prepareVisibleRelationEdges(realTree, realLayout, null, true);

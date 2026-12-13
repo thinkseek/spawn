@@ -60,7 +60,12 @@
 #    this red, null otherwise), `flaky`, `skipped` (names), `gates_beside`,
 #    `reason` (for skipped), `skipped_runs` (skipped runs in a row, this
 #    one included) and `judged_at` (the last run that judged, not skipped). State: red if any failed, else skipped if
-#    any was skipped, else flaky if any was, else green. last_green moves to
+#    any genuine gate skip (or every scenario was task-only), else flaky if
+#    any was, else green. A `# rsi: task-only` scenario (029, 238) is recorded
+#    in `skipped` with reason `task-only: host-only scenario cannot run in
+#    sandbox` but is handled without gate.sh and does not by itself make the
+#    state skipped or advance `skipped_runs` (it is host-only every night).
+#    last_green moves to
 #    main on green or flaky, which end a red (red_since null). A skipped run
 #    during a red keeps it: red_since and the red's failed list stay, as
 #    nothing ran that showed main fixed (5b holds task landings while
@@ -526,6 +531,17 @@ sampler=$!
 judge() {
   local file=$1 name dir ctl checked status verdict on runs
   name=$(basename "$file")
+  # A `# rsi: task-only` scenario (029, 238) needs the owner's user manager /
+  # a delegated cgroup the sandboxed gate cannot provide. gate.sh's
+  # not_a_regression skips it and answers `accepted` with zero checks, which
+  # would manufacture a fake pass here. Judge it honestly as skipped BEFORE
+  # copying the controller or invoking gate.sh. The caller keeps these apart
+  # from gate skips for the stale counters (a host-only scenario is expected
+  # every night and must not make a judged run look like it covered nothing).
+  if grep -qE '^# rsi: task-only' "$file"; then
+    printf 'skipped\ntask-only: host-only scenario cannot run in sandbox\n'
+    return 0
+  fi
   # $dir/ctl the controller the gate runs (its scripts, scenarios), and the
   # verdict apart, in a directory of its own: the gate hides the verdict's
   # directory from its sandbox.
@@ -599,7 +615,8 @@ judge() {
     "$( (jq -r '.reason // empty' <<<"$verdict" 2>/dev/null) || true)$(grep -v '^$' "$dir/gate.log" | tail -n 1)"
 }
 
-failed="" flaky="" skipped="" reasons=""
+failed="" flaky="" skipped="" real_skipped="" taskonly="" reasons=""
+judged_any=0
 for file in "${list[@]}"; do
   name=$(basename "$file")
   started=$(date +%s)
@@ -607,15 +624,29 @@ for file in "${list[@]}"; do
   outcome=$(head -n 1 <<<"$result")
   why=$(sed -n 2p <<<"$result")
   say "$name: $outcome in $(($(date +%s) - started))s${why:+ ($why)}"
-  # The gate's log of the scenario's last run, whatever it found.
+  # The gate's log of the scenario's last run, whatever it found. A
+  # task-only early return made no gate directory, so the missing log just
+  # removes any stale log from a previous run.
   cp "$work/$name/gate.log" "$facts/$source_name.$name.log" 2>/dev/null ||
     rm -f "$facts/$source_name.$name.log"
   case $outcome in
-  failed) failed="$failed$name"$'\n' ;;
-  flaky) flaky="$flaky$name"$'\n' ;;
+  pass) judged_any=1 ;;
+  failed) failed="$failed$name"$'\n'; judged_any=1 ;;
+  flaky) flaky="$flaky$name"$'\n'; judged_any=1 ;;
   skipped)
     skipped="$skipped$name"$'\n'
     reasons="${reasons:+$reasons; }$name: $why"
+    case "$why" in
+    task-only:*)
+      # Host-only by construction: recorded in `skipped`, but not a gate
+      # skip that says the nightly covered nothing.
+      taskonly="$taskonly$name"$'\n'
+      ;;
+    *)
+      real_skipped="$real_skipped$name"$'\n'
+      judged_any=1
+      ;;
+    esac
     ;;
   esac
 done
@@ -625,12 +656,19 @@ sampler=""
 beside=$(cat "$work/beside" 2>/dev/null)
 beside=${beside:-0}
 
+# Task-only scenarios are expected to be skipped in the sandbox every night
+# (029, 238): they are honest entries in `skipped`/`reason` but do not turn a
+# run that judged its real scenarios into `skipped`, and do not advance the
+# "skipped runs in a row" stale counter. Only a genuine gate/harness skip, or
+# a run with nothing judgeable at all, is the `skipped` state that counts.
 if [ -n "$failed" ]; then
   state=red
-elif [ -n "$skipped" ]; then
+elif [ -n "$real_skipped" ]; then
   state=skipped
 elif [ -n "$flaky" ]; then
   state=flaky
+elif [ "$judged_any" -eq 0 ] && [ -n "$taskonly" ]; then
+  state=skipped
 else
   state=green
 fi

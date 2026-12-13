@@ -173,7 +173,6 @@
     "scripts/timing/mirror.py": ["python-except-pass"],
     "scripts/timing/relay.py": ["python-except-pass"],
     "scripts/timing/with.sh": ["shell-rm-rf-unsafe"],
-    "scripts/universal-gate.sh": ["shell-rm-rf-unsafe"],
     "scripts/vacuum-catalogs.sh": ["shell-eval"]
   }
 }
