@@ -367,7 +367,7 @@ export function SubscriptionsView() {
       setBusy(candidate.id);
       await after(
         tr(locale, `已接入 ${candidate.engine}`, `Connected ${candidate.engine}`),
-        () => connectCandidate(candidate.id, null, presetList),
+        () => connectCandidate(candidate.id, presetList),
       );
       setBusy(null);
     },
@@ -378,7 +378,7 @@ export function SubscriptionsView() {
     setBusy("keep");
     await after(
       tr(locale, "已关联 Keep 条目", "Linked the Keep entry"),
-      () => connectKeepEntry(keepProvider, keepEntry.trim(), null, presetList),
+      () => connectKeepEntry(keepProvider, keepEntry.trim(), presetList),
     );
     setBusy(null);
   }, [after, keepEntry, keepProvider, locale, presetList]);

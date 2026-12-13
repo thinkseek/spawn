@@ -82,7 +82,6 @@ export async function discoverSubscriptions(signal?: AbortSignal): Promise<{
 /** Connect one discovered candidate (`<provider>:cli:<engine>`). */
 export function connectCandidate(
   candidateId: string,
-  label: string | null,
   presets: string[],
   signal?: AbortSignal,
 ): Promise<SubscriptionPost> {
@@ -90,7 +89,6 @@ export function connectCandidate(
     CONNECT_URL,
     {
       candidate_id: candidateId,
-      ...(label ? { label } : {}),
       ...(presets.length > 0 ? { presets } : {}),
     },
     signal,
@@ -101,7 +99,6 @@ export function connectCandidate(
 export function connectKeepEntry(
   provider: string,
   entryId: string,
-  label: string | null,
   presets: string[],
   signal?: AbortSignal,
 ): Promise<SubscriptionPost> {
@@ -111,7 +108,6 @@ export function connectKeepEntry(
       provider,
       source: "keep",
       entry_id: entryId,
-      ...(label ? { label } : {}),
       ...(presets.length > 0 ? { presets } : {}),
     },
     signal,

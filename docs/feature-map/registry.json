@@ -5092,10 +5092,6 @@
       "relations": [
         {
           "kind": "depends_on",
-          "target": "cap-serve-http-api"
-        },
-        {
-          "kind": "depends_on",
           "target": "cap-web-shell-design-system"
         },
         {
@@ -5868,6 +5864,10 @@
         {
           "kind": "depends_on",
           "target": "cap-web-show-view"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-web-subscriptions"
         },
         {
           "kind": "depends_on",
