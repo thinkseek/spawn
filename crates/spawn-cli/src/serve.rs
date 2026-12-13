@@ -12688,18 +12688,18 @@ mod tests {
 
     /// One answer of `serve`'s request handler.
     #[derive(Debug)]
-    struct Answer {
-        status: u16,
+    pub(super) struct Answer {
+        pub(super) status: u16,
         /// The status line and headers.
-        head: String,
-        body: serde_json::Value,
+        pub(super) head: String,
+        pub(super) body: serde_json::Value,
     }
 
     /// One raw exchange with `serve`'s request handler, `token` set (or
     /// none), `open` as `SPAWN_SERVE_OPEN_NETWORKS` and `owner` as
     /// `SPAWN_DATABASE_URL`: `raw` is sent as it is, `PORT` replaced by the
     /// server's port.
-    fn exchange(
+    pub(super) fn exchange(
         token: Option<&'static str>,
         open: &str,
         owner: Option<String>,
@@ -12750,7 +12750,7 @@ mod tests {
     /// A POST of `body` to `path`, sending `headers` (each ending in CRLF,
     /// `PORT` replaced) and its length, to a server set up as [`exchange`]
     /// says.
-    fn post(
+    pub(super) fn post(
         token: Option<&'static str>,
         open: &str,
         owner: Option<String>,
@@ -17772,92 +17772,6 @@ mod tests {
         assert_eq!(
             aliases, legacy,
             "docs/api.md's alias table and serve.rs's ALIASES, in the same order"
-        );
-    }
-
-    /// Issue #732: a read-only viewer reads the subscription center and
-    /// changes nothing of it.
-    #[test]
-    fn a_read_only_viewer_cannot_change_subscriptions() {
-        let now = super::auth_token::current_epoch_secs().expect("the clock");
-        let (viewer, _) =
-            super::auth_token::mint_viewer_token("secret", now, 60).expect("mint a viewer");
-        let answer = post(
-            Some("secret"),
-            "",
-            None,
-            "/api/subscriptions/discover",
-            &format!(
-                "Host: 127.0.0.1:PORT\r\nAuthorization: Bearer {viewer}\r\n\
-                 Content-Type: application/json\r\n"
-            ),
-            "{}",
-        );
-        assert_eq!(answer.status, 403);
-        assert_eq!(
-            answer.body["error"],
-            super::auth_token::READONLY_MUTATION_ERROR
-        );
-    }
-
-    /// Issue #732's routes answer through the owner's token: a read, a
-    /// zero-cost discovery with no providers named, a missing subscription,
-    /// and a paid probe refused before anything costs money. Nothing the
-    /// answer carries is credential-shaped.
-    #[test]
-    fn the_subscription_routes_answer_and_hold_no_credential() {
-        let headers = "Host: 127.0.0.1:PORT\r\nAuthorization: Bearer secret\r\n";
-        let read = exchange(
-            Some("secret"),
-            "",
-            None,
-            &format!("GET /api/subscriptions HTTP/1.1\r\n{headers}Connection: close\r\n\r\n"),
-        );
-        assert_eq!(read.status, 200, "{:?}", read.body);
-        let subscriptions = read.body["subscriptions"]
-            .as_array()
-            .unwrap_or_else(|| panic!("an array of subscriptions: {:?}", read.body));
-        assert_eq!(
-            read.body["counts"]["subscriptions"].as_u64(),
-            Some(subscriptions.len() as u64)
-        );
-        assert_eq!(read.body["storage"]["durable"], true);
-        let text = read.body.to_string();
-        for forbidden in ["\"secret\":", "\"token\":", "\"credential\":"] {
-            assert!(!text.contains(forbidden), "{forbidden} in {text}");
-        }
-        let discover = post(
-            Some("secret"),
-            "",
-            None,
-            "/api/subscriptions/discover",
-            &format!("{headers}Content-Type: application/json\r\n"),
-            r#"{"providers":[]}"#,
-        );
-        assert_eq!(discover.status, 200, "{:?}", discover.body);
-        assert_eq!(discover.body["candidates"], json!([]));
-        let missing = post(
-            Some("secret"),
-            "",
-            None,
-            "/api/subscriptions/nope/verify",
-            &format!("{headers}Content-Type: application/json\r\n"),
-            "{}",
-        );
-        assert_eq!(missing.status, 404);
-        let paid = post(
-            Some("secret"),
-            "",
-            None,
-            "/api/subscriptions/nope/verify",
-            &format!("{headers}Content-Type: application/json\r\n"),
-            r#"{"probe":"paid"}"#,
-        );
-        assert_eq!(paid.status, 501);
-        assert!(
-            paid.body["error"]
-                .as_str()
-                .is_some_and(|error| error.contains("no paid connectivity probe"))
         );
     }
 

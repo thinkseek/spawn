@@ -1,6 +1,8 @@
 //! The subscription center's tests: described in `serve/subscriptions.rs`.
 
+use super::super::tests::{exchange, post};
 use super::*;
+use serde_json::json;
 
 fn record(source: &str, now: i64, outcome: &str) -> Record {
     Record {
@@ -337,4 +339,90 @@ fn the_store_round_trips_and_refuses_a_bad_file() {
     assert!(broken.insert(record("cli", now, "ok"), |_| Ok(())).is_err());
     let _ = std::fs::remove_file(dir.join("subscriptions.json"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #732: a read-only viewer reads the subscription center and
+/// changes nothing of it.
+#[test]
+fn a_read_only_viewer_cannot_change_subscriptions() {
+    let now = super::super::auth_token::current_epoch_secs().expect("the clock");
+    let (viewer, _) =
+        super::super::auth_token::mint_viewer_token("secret", now, 60).expect("mint a viewer");
+    let answer = post(
+        Some("secret"),
+        "",
+        None,
+        "/api/subscriptions/discover",
+        &format!(
+            "Host: 127.0.0.1:PORT\r\nAuthorization: Bearer {viewer}\r\n\
+             Content-Type: application/json\r\n"
+        ),
+        "{}",
+    );
+    assert_eq!(answer.status, 403);
+    assert_eq!(
+        answer.body["error"],
+        super::super::auth_token::READONLY_MUTATION_ERROR
+    );
+}
+
+/// Issue #732's routes answer through the owner's token: a read, a
+/// zero-cost discovery with no providers named, a missing subscription,
+/// and a paid probe refused before anything costs money. Nothing the
+/// answer carries is credential-shaped.
+#[test]
+fn the_subscription_routes_answer_and_hold_no_credential() {
+    let headers = "Host: 127.0.0.1:PORT\r\nAuthorization: Bearer secret\r\n";
+    let read = exchange(
+        Some("secret"),
+        "",
+        None,
+        &format!("GET /api/subscriptions HTTP/1.1\r\n{headers}Connection: close\r\n\r\n"),
+    );
+    assert_eq!(read.status, 200, "{:?}", read.body);
+    let subscriptions = read.body["subscriptions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("an array of subscriptions: {:?}", read.body));
+    assert_eq!(
+        read.body["counts"]["subscriptions"].as_u64(),
+        Some(subscriptions.len() as u64)
+    );
+    assert_eq!(read.body["storage"]["durable"], true);
+    let text = read.body.to_string();
+    for forbidden in ["\"secret\":", "\"token\":", "\"credential\":"] {
+        assert!(!text.contains(forbidden), "{forbidden} in {text}");
+    }
+    let discover = post(
+        Some("secret"),
+        "",
+        None,
+        "/api/subscriptions/discover",
+        &format!("{headers}Content-Type: application/json\r\n"),
+        r#"{"providers":[]}"#,
+    );
+    assert_eq!(discover.status, 200, "{:?}", discover.body);
+    assert_eq!(discover.body["candidates"], json!([]));
+    let missing = post(
+        Some("secret"),
+        "",
+        None,
+        "/api/subscriptions/nope/verify",
+        &format!("{headers}Content-Type: application/json\r\n"),
+        "{}",
+    );
+    assert_eq!(missing.status, 404);
+    let paid = post(
+        Some("secret"),
+        "",
+        None,
+        "/api/subscriptions/nope/verify",
+        &format!("{headers}Content-Type: application/json\r\n"),
+        r#"{"probe":"paid"}"#,
+    );
+    assert_eq!(paid.status, 501);
+    assert!(
+        paid.body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("no paid connectivity probe"))
+    );
 }
