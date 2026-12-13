@@ -3299,6 +3299,7 @@
         "crates/spawn-cli/src/alerts/cli.rs",
         "crates/spawn-cli/src/alerts/databases.rs",
         "crates/spawn-cli/src/alerts/defects.rs",
+        "crates/spawn-cli/src/alerts/gates.rs",
         "crates/spawn-cli/src/alerts/guardrails.rs",
         "crates/spawn-cli/src/alerts/host.rs",
         "crates/spawn-cli/src/alerts/host_fault_streaks.rs",

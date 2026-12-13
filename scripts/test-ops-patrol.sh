@@ -38,15 +38,19 @@ case $* in
   "alerts --once --json") cat "$ALERTS" ;;
   "node list") ;;
   fleet) if [ -n "${FLEET:-}" ]; then cat "$FLEET"; else echo '[{"session_id":"session_resident_ops","live":true,"state":"WAITING"}]'; fi ;;
+  tail*) cat "${TAIL:-$NO_TAIL}" ;;
   friction\ analyze*)
     if [ -n "${FAIL_FRICTION:-}" ]; then echo "gh: not authenticated" >&2; exit 1; fi ;;
-  submit*) ;;
+  # What `spawn submit` prints: the command it queued. The patrol reads it
+  # to know which `message.taken` is its wake's (#741).
+  submit*) echo "command=$((1000 + $(grep -c '^submit' "$LOG")))" ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
 SH
 for tool in systemctl df psql; do printf '#!/usr/bin/env bash\nexit 0\n' >"$bin/$tool"; done
 chmod +x "$bin"/*
 echo '[]' >"$root/no-alerts.json"
+echo '{"events":[]}' >"$root/no-tail.json"
 
 # fake_proc <dir> <load5 as a share of the cores> <pid:parent:seconds alive:cpu %:name>...:
 # a /proc with that load and those processes, the first one with a deleted
@@ -81,7 +85,8 @@ patrol_run() {
   : >"$root/log"
   if [ "$proc" = - ]; then proc=$root/no-proc; mkdir -p "$proc"; fi
   env -u SPAWN_DATABASE_URL PATH="$bin:$PATH" LOG="$root/log" SPAWN_BIN="$bin/spawn" \
-    STATE_DIR="$state" ALERTS="$alerts" PROC_ROOT="$proc" "${@:4}" bash "$patrol"
+    STATE_DIR="$state" ALERTS="$alerts" PROC_ROOT="$proc" NO_TAIL="$root/no-tail.json" \
+    TAIL="${TAIL:-$root/no-tail.json}" "${@:4}" bash "$patrol"
 }
 
 cat >"$bin/psql" <<'SH'
@@ -114,6 +119,20 @@ check "the wake names the alert and asks for what is runaway, and only that" \
 patrol_run "$state" "$root/proc-overloaded" "$root/load-high.json"
 check "the same open alert wakes the resident once, not at every patrol" test "$(wakes)" = 0
 
+# The wake is enqueued, not consumed: until the resident's transcript shows
+# `message.taken` for its command, the same alert is not dispatched again.
+check "an unconsumed wake leaves last_wake untouched" \
+  python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert not s.get("last_wake") and s["wake"]["command"]==1001, s' "$state/ops-patrol.state.json"
+check "the snapshot says the wake is not taken, and its deadline" \
+  grep -q 'wake command #1001 .*not taken; deadline ' "$snapshot"
+# The resident takes it: the next patrol confirms consumption from
+# `message.taken` and the alert's cooldown starts from the wake's submit.
+echo '{"events":[{"event_name":"message.taken","detail":{"command_id":1001}}]}' >"$root/tail-taken.json"
+: >"$root/log"
+TAIL="$root/tail-taken.json" patrol_run "$state" "$root/proc-overloaded" "$root/load-high.json"
+check "a consumed wake wakes nobody again" test "$(wakes)" = 0
+check "a consumed wake confirms the consumption in the snapshot" \
+  grep -q 'taken by session_resident_ops' "$snapshot"
 : >"$root/log"
 patrol_run "$state" "$root/proc-overloaded" "$root/load-high.json" ANOMALY_COOLDOWN_SECS=0
 check "an alert that stays open is raised again once the cooldown is over" test "$(wakes)" = 1
@@ -249,6 +268,102 @@ snapshot_of "$state"
 supervisor_row "$root/fleet-supervisor-fresh.json" 60000 0.1 live-ops
 patrol_run "$state" "$root/proc-normal" "$root/supervisor-stuck.json" FLEET="$root/fleet-supervisor-fresh.json"
 check "a supervisor whose turn just stopped is not nudged" test "$(nudges)" = 0
+
+
+# #741: a wake that was enqueued but never consumed. The patrol's own state
+# carries it (the command `spawn submit` named, its submit time, the open
+# alert set); past WAKE_TAKE_DEADLINE_SECS one takeover goes to the
+# supervisor, once, and the snapshot says what is blocked and why.
+takeovers() { grep -c '^submit .*--key ops-patrol-takeover-' "$root/log" || :; }
+resident_submits() { grep -c '^submit --agent agent_resident_ops' "$root/log" || :; }
+age_wake() {
+  python3 - "$1" <<'PY'
+import json, sys, time
+path = sys.argv[1]
+state = json.load(open(path))
+if isinstance(state.get("wake"), dict):
+    state["wake"]["submitted_at"] = int(time.time()) - 1000  # 16m40s: past a 900 s deadline
+json.dump(state, open(path, "w"), indent=2, sort_keys=True)
+PY
+}
+echo '[{"session_id":"session_resident_ops","agent_id":"agent_resident_ops","live":true,"state":"WAITING"},
+      {"session_id":"session_supervisor","agent_id":"agent_supervisor","live":true,"state":"WAITING"}]' \
+  >"$root/with-supervisor.json"
+echo '[]' >"$root/no-fleet.json"
+
+state=$root/state-takeover
+snapshot_of "$state"
+patrol_run "$state" "$root/proc-normal" "$root/load-high.json"
+check "the wake is enqueued under the submitted alert set" test "$(resident_submits)" = 1
+age_wake "$state/ops-patrol.state.json"
+: >"$root/log"
+patrol_run "$state" "$root/proc-normal" "$root/load-high.json" FLEET="$root/with-supervisor.json"
+check "a wake past its consume deadline escalates to the supervisor" test "$(takeovers)" = 1
+check "the takeover names the untaken command and the wait" \
+  grep -q 'takeover: wake command #1001 sent to session_resident_ops .*was not taken within 0h15m' "$root/log"
+check "the snapshot records the takeover" grep -q 'takeover wake:1001: sent to session_supervisor' "$snapshot"
+: >"$root/log"
+patrol_run "$state" "$root/proc-normal" "$root/load-high.json" FLEET="$root/with-supervisor.json"
+check "the takeover is recorded once, not at every patrol" test "$(takeovers)" = 0
+check "the same alert is not dispatched again while its wake is unconsumed" test "$(resident_submits)" = 0
+
+# No supervisor live: nothing is sent, the snapshot says which blocker, and
+# the attempts are bounded.
+state=$root/state-takeover-alone
+snapshot_of "$state"
+patrol_run "$state" "$root/proc-normal" "$root/load-high.json"
+age_wake "$state/ops-patrol.state.json"
+: >"$root/log"
+patrol_run "$state" "$root/proc-normal" "$root/load-high.json"
+check "with no live supervisor no takeover is sent" test "$(resident_submits)" = 0
+check "the snapshot names the missing executor" \
+  grep -q 'takeover wake:1001: no live supervisor session session_supervisor' "$snapshot"
+for _ in 1 2 3; do : >"$root/log"; patrol_run "$state" "$root/proc-normal" "$root/load-high.json"; done
+check "the takeover attempts are bounded" \
+  python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert int(s["escalation"]["attempts"]) <= 3, s["escalation"]' \
+  "$state/ops-patrol.state.json"
+
+# No live resident at all: nothing is woken and the snapshot says why.
+state=$root/state-no-resident
+snapshot_of "$state"
+patrol_run "$state" "$root/proc-normal" "$root/load-high.json" FLEET="$root/no-fleet.json"
+check "no live resident: nothing is woken" test "$(resident_submits)" = 0
+check "no live resident: the snapshot says the blocking reason" \
+  grep -q 'not woken: no live resident session session_resident_ops' "$snapshot"
+
+# A message to the resident that no one took is the same blind spot: it is
+# named and escalated, never silently suppressed until the periodic tick.
+state=$root/state-not-taken
+snapshot_of "$state"
+echo '[{"state":"open","kind":"message_not_taken","subject":"session_resident_ops",
+        "key":"message_not_taken:555","text":"message #555 was not taken within 120 s"}]' >"$root/not-taken.json"
+patrol_run "$state" "$root/proc-normal" "$root/not-taken.json" FLEET="$root/with-supervisor.json"
+check "an untaken message is escalated, not silently suppressed" test "$(takeovers)" = 1
+check "the takeover names the open message_not_taken" \
+  grep -q 'still not taken (message_not_taken:555)' "$root/log"
+check "an untaken message is not also dispatched as a new wake" test "$(resident_submits)" = 0
+
+# The two inputs the watchdog cares about. A rework task whose last
+# execution dead-lettered wakes the resident naming that alert, and the
+# patrol never restarts a task itself; a reported task with no gate yet is
+# no alert at all, so the WAITING resident is left alone.
+state=$root/state-dead-letter
+snapshot_of "$state"
+echo '[{"state":"open","kind":"remote_agent_dead_letter","subject":"task #31",
+        "key":"remote_agent_dead:exec_31","text":"task #31'"'"'s last execution dead-lettered"}]' >"$root/dead-letter.json"
+patrol_run "$state" "$root/proc-normal" "$root/dead-letter.json"
+check "a dead-lettered rework wakes the resident naming the alert" \
+  grep -q 'trigger=anomaly open_alerts=1 (remote_agent_dead:exec_31)' "$root/log"
+check "the patrol never restarts a task itself" \
+  bash -c '! grep -q "task restart" "$1"' _ "$root/log"
+state=$root/state-reported-no-gate
+snapshot_of "$state"
+patrol_run "$state" "$root/proc-normal" "$root/no-alerts.json"
+: >"$root/log"
+patrol_run "$state" "$root/proc-normal" "$root/no-alerts.json"
+check "a reported task with no gate yet raises no alert and wakes nobody" test "$(resident_submits)" = 0
+check "a lone WAITING resident is not read as a failure" grep -q 'resident: live, waiting' "$snapshot"
+check_not "a lone WAITING resident triggers no takeover" grep -q 'takeover' "$snapshot"
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

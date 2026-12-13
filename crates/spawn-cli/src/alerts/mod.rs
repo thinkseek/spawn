@@ -179,7 +179,9 @@
 //!   leaves `revise`; a later re-entry starts a new episode keyed by the new
 //!   entry time. A paused or closed mission suppresses it.
 //! - `task_gate_wait_stalled`, `task #<id>`, key
-//!   `task_gate_wait_stalled:<task>:<the reported-entry record's at_ms>`: a
+//!   `task_gate_wait_stalled:<task>:<the reported-entry record's at_ms>`, plus
+//!   `:<gate job>` once a remote gate run has been leased in the episode
+//!   (#742): a
 //!   task in `reported` on a mission configured with a gate directory
 //!   (`mission_missions.gate` not null, set by `mission_configure` with a
 //!   non-empty gate; a plain `mission_add` leaves the accept default
@@ -190,8 +192,16 @@
 //!   not alerted; the measured silent loops (a judging error recorded as
 //!   nothing, or a backoff no longer honoured) left the single gate slot
 //!   burned with zero gate starts for hours. Host-fault verdicts leave the
-//!   task `reported` and do not re-time the episode. Clears when a verdict
-//!   or another record moves the task out of `reported`; a paused or closed
+//!   task `reported` and do not re-time the episode. A remote gate job the
+//!   ledger reads as judging the task now (state `leased`, its lease
+//!   unexpired, inside the grant's own `timeout_s`) holds the watch and
+//!   clears an open alert, naming the job: the gate's verdict is a
+//!   `task.gated` record and the run writes none, so the ledger is the only
+//!   record of it. When that run ends with a lease that lapsed, was removed,
+//!   or passed its timeout, a wait still past the threshold alerts under
+//!   its own key (`...:<since>:<job>`), which the store accepts because the
+//!   episode's plain key may already have fired. Clears when a verdict or
+//!   another record moves the task out of `reported`; a paused or closed
 //!   mission suppresses it.
 //! - `mission_halted`, `mission #<id>`, key
 //!   `mission_halted:<mission>:<its mission.halted event>`: clears at the
@@ -528,6 +538,7 @@ mod budgets;
 mod cli;
 mod databases;
 mod defects;
+mod gates;
 mod guardrails;
 mod host;
 mod host_fault_streaks;

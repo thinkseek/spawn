@@ -29,6 +29,27 @@ pub(crate) const MISSION_GATES: &str = "select coalesce(jsonb_agg(jsonb_build_ob
     'mission', id, 'gate', gate, 'source', sources ->> 0) order by id), '[]'::jsonb)
   from mission_missions where state in ('open', 'active')";
 
+/// The remote gate jobs a task waits on (`spawn_remote_jobs`, kind `gate` or
+/// `gate_shadow`), enqueued since `$1`: `[{task, job, state, enqueued_at_ms,
+/// leased_at_ms, lease_expires_ms, timeout_ms}]`. A gate's verdict is a
+/// `task.gated` record; while the job runs it writes none, so this ledger is
+/// the only place the `task_gate_wait_stalled` watch can see a gate that is
+/// underway (#742). `timeout_ms` is the grant's own `timeout_s` when the job
+/// names one (a gate grants 7200 s): past it the run is over even if the
+/// lease has not lapsed.
+pub(crate) const GATE_JOBS: &str = "select coalesce(jsonb_agg(jsonb_build_object(
+        'task', j.task_id, 'job', j.job_id, 'state', j.state,
+        'node_id', j.node_id,
+        'enqueued_at_ms', j.enqueued_at_ms,
+        'leased_at_ms', j.leased_at_ms, 'lease_expires_ms', j.lease_expires_ms,
+        'timeout_ms', case when jsonb_typeof(j.spec -> 'timeout_s') = 'number'
+                           then (j.spec ->> 'timeout_s')::bigint * 1000 end)
+      order by j.task_id, j.enqueued_at_ms), '[]'::jsonb)
+  from spawn_remote_jobs j
+ where j.kind in ('gate', 'gate_shadow')
+   and j.task_id is not null
+   and j.enqueued_at_ms >= $1";
+
 /// Lower-bound `commit_xid` resolution for an arbitrary event-id cursor `$param`
 /// under `commit_watermark_cte!()`, matching `event_log::READ_GLOBAL` and
 /// `sessions::LOG_AFTER` so replay from a higher `id` with an earlier XID never
@@ -1293,6 +1314,12 @@ impl PostgresStore {
     /// The alerts the window shows (`ALERTS`).
     pub fn alerts(&self, since_ms: i64) -> Result<Value, StoreError> {
         self.query_json(ALERTS, &[&since_ms])
+    }
+
+    /// The remote gate jobs enqueued since `since_ms` (`GATE_JOBS`): what a
+    /// running gate looks like to the `task_gate_wait_stalled` watch.
+    pub fn alert_gate_jobs(&self, since_ms: i64) -> Result<Value, StoreError> {
+        self.query_json(GATE_JOBS, &[&since_ms])
     }
 
     /// The needs fired since `since_ms`: `{fired, judged, right}`

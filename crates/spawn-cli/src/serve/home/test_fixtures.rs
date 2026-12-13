@@ -34,7 +34,6 @@ pub(super) fn inputs(agents: Value) -> Inputs {
         supervised: true,
         agents,
         remote_agents: json!([]),
-        active_gate_tasks: json!([]),
         follow_ups: Ok(Vec::new()),
         restarts_24h: 0,
         disk: json!([{"label": "workspace", "free_bytes": 100_000_000_000_u64,
@@ -249,7 +248,6 @@ pub(super) fn queue_with_alerts(alerts: &Value) -> super::actions::ActionRequire
         alerts: Some(alerts),
         approvals: None,
         now: NOW,
-        active_gate_tasks: &json!([]),
     })
 }
 

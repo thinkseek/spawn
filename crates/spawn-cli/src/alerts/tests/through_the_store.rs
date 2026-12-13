@@ -2315,3 +2315,260 @@ fn a_start_replaying_an_older_resume_keeps_a_newer_tasks_stall_clock() {
         );
     });
 }
+
+/// #742 end to end through the store: a remote gate job the ledger holds as
+/// judging a reported task clears its `task_gate_wait_stalled` through a
+/// real `Monitor::check` (the same reading `/api/alerts`, `spawn alerts
+/// --once` and the home page's alert list see), and once that lease is gone
+/// the wait alerts again under a key naming the run.
+#[test]
+fn a_live_remote_gate_clears_the_gate_wait_stall_through_the_store() {
+    in_schema_with_client("alerts_gate_wait_live", |store, client| {
+        let mut live = Monitor::with(tight_stall_settings());
+        live.check(store)
+            .expect("priming check on the empty schema");
+        let mission = store
+            .mission_add(
+                "gate wait live",
+                &json!(["/data00/gate-wait/repo"]),
+                "human",
+            )
+            .expect("mission added");
+        store
+            .mission_configure(
+                mission,
+                Some("/data00/gate-wait/gate"),
+                "gate",
+                None,
+                None,
+                &[],
+            )
+            .expect("mission configured with a gate");
+        let task = store
+            .task_assign(mission, "ephemeral", "agent_gate_wait", "brief", "default")
+            .expect("assign task");
+        store.task_delivered(task, 1).expect("delivered");
+        assert!(store.task_reported(task, "done").expect("reported"));
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        live.check(store).expect("the first pass fires the stall");
+        let rows = watchdog_stall_rows(store);
+        assert_eq!(rows.len(), 1, "one stall alert: {rows:?}");
+        let base = watchdog_stall_key(&rows, "task_gate_wait_stalled", task);
+        assert_eq!(rows[0]["state"], "open");
+
+        // The integrator queues the task's gate and a node leases it: the
+        // card is in the ledger while no `task.gated` record exists.
+        let now: i64 = client
+            .query_one("select spawn_now_ms()", &[])
+            .expect("the clock")
+            .get(0);
+        client
+            .execute(
+                "insert into spawn_remote_jobs \
+                   (job_id, kind, state, task_id, spec, enqueued_at_ms, leased_at_ms, \
+                    lease_expires_ms, node_id, lease_epoch) \
+                 values ('gate-0000live', 'gate', 'leased', $1, $2, $3, $3, $4, 'node_live', 1)",
+                &[
+                    &task,
+                    &json!({"timeout_s": 7200, "inputs": {}}),
+                    &now,
+                    &(now + 3_600_000),
+                ],
+            )
+            .expect("the lease is in the ledger");
+        live.next_reading_ms = 0;
+        live.check(store)
+            .expect("the reading sees the gate judging");
+        let rows = watchdog_stall_rows(store);
+        assert_eq!(rows.len(), 1, "the episode's row: {rows:?}");
+        assert_eq!(rows[0]["state"], "cleared", "a judging gate is no stall");
+        assert_eq!(rows[0]["key"], base);
+        assert_eq!(rows[0]["cleared_evidence"]["gate_job"], "gate-0000live");
+
+        // The lease lapses with no verdict: the wait is a stall again, under
+        // the run's own key (a re-fire of the cleared key is refused).
+        client
+            .execute(
+                "update spawn_remote_jobs set state = 'result_pending' where job_id = 'gate-0000live'",
+                &[],
+            )
+            .expect("the lease lapses");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        live.next_reading_ms = 0;
+        live.check(store).expect("the reading sees the run end");
+        let rows = watchdog_stall_rows(store);
+        assert_eq!(rows.len(), 2, "the dead run's own alert: {rows:?}");
+        let again = rows
+            .iter()
+            .find(|row| row["state"] == "open")
+            .expect("the open alert");
+        assert_eq!(again["key"], format!("{base}:gate-0000live"));
+        assert_eq!(again["evidence"]["gate_job"], "gate-0000live");
+    });
+}
+
+/// Add a gate-configured mission and a task through `reported`; returns it.
+fn gate_takeover_reported_task(store: &PostgresStore) -> i64 {
+    let mission = store
+        .mission_add(
+            "gate takeover j1",
+            &json!(["/data00/gate-wait/repo-j1"]),
+            "human",
+        )
+        .expect("mission added");
+    store
+        .mission_configure(
+            mission,
+            Some("/data00/gate-wait/gate-takeover-j1"),
+            "gate",
+            None,
+            None,
+            &[],
+        )
+        .expect("mission configured with a gate");
+    let task = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "agent_gate_takeover",
+            "brief",
+            "default",
+        )
+        .expect("assign task");
+    store.task_delivered(task, 1).expect("delivered");
+    assert!(store.task_reported(task, "done").expect("reported"));
+    task
+}
+
+fn db_now_ms(client: &mut postgres::Client) -> i64 {
+    client
+        .query_one("select spawn_now_ms()", &[])
+        .expect("the clock")
+        .get(0)
+}
+
+/// Insert one ledger gate job leased (or left) at `now_ms` with a one-hour
+/// lease; `state` is `result_pending` for a dead run and `leased` for a live one.
+fn insert_gate_job(
+    client: &mut postgres::Client,
+    task: i64,
+    job: &str,
+    state: &str,
+    node: &str,
+    now_ms: i64,
+) {
+    let expires = now_ms + 3_600_000;
+    let spec = json!({"timeout_s": 7200, "inputs": {}});
+    client
+        .execute(
+            "insert into spawn_remote_jobs \
+               (job_id, kind, state, task_id, spec, enqueued_at_ms, leased_at_ms, \
+                lease_expires_ms, node_id) \
+             values ($1, 'gate', $2, $3, $4, $5, $5, $6, $7)",
+            &[&job, &state, &task, &spec, &now_ms, &expires, &node],
+        )
+        .expect("the gate job is in the ledger");
+}
+
+/// Assert the restart opened exactly one open `:J1` row and left `:J0` cleared.
+fn assert_j1_takes_over(store: &PostgresStore, task: i64, since: i64) {
+    let rows = watchdog_stall_rows(store);
+    let j1_key = format!("task_gate_wait_stalled:{task}:{since}:gate-j1new");
+    let j1_rows: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["key"].as_str() == Some(j1_key.as_str()))
+        .collect();
+    assert_eq!(j1_rows.len(), 1, "exactly one :J1 row must open: {rows:?}");
+    assert_eq!(j1_rows[0]["state"], "open");
+    assert_eq!(j1_rows[0]["evidence"]["gate_job"], "gate-j1new");
+    let j0_key = format!("task_gate_wait_stalled:{task}:{since}:gate-j0old");
+    let j0_after = rows
+        .iter()
+        .find(|row| row["key"].as_str() == Some(j0_key.as_str()))
+        .expect("the J0 row survives");
+    assert_eq!(j0_after["state"], "cleared", "J0 stays cleared");
+}
+
+/// N252 / #742 blocking restart bug, real PG16 through the store: a
+/// suffixed-first alert (`:J0`) is cleared by a newer running gate (`J1`);
+/// `J1` then dies without a verdict. A fresh loop's `Monitor::start()` reads
+/// the cleared row back (key suffix `J0`, clear evidence naming `J1`) and the
+/// ledger still holds dead `J1`. The stale timestamp merge composed the known
+/// `:J0` key and suppressed the re-alert; the fixed fold must open `:J1` in
+/// `spawn_alerts`. The clear evidence also records the real `node_id`.
+#[test]
+fn a_takeover_gate_j1_realarms_after_a_store_restart() {
+    in_schema_with_client("alerts_gate_takeover_j1", |store, client| {
+        let mut live = Monitor::with(tight_stall_settings());
+        live.check(store)
+            .expect("priming check on the empty schema");
+        let task = gate_takeover_reported_task(store);
+        let since = stall_since_of(store, task);
+        assert!(since > 0, "a reconstructed reported entry");
+
+        // J0 ran and died without a verdict before the first bound, so the
+        // first stall alert is suffixed `:J0`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now0 = db_now_ms(client);
+        insert_gate_job(
+            client,
+            task,
+            "gate-j0old",
+            "result_pending",
+            "node_j0",
+            now0,
+        );
+        live.next_reading_ms = 0;
+        live.check(store)
+            .expect("the first pass fires the suffixed J0 stall");
+        let rows = watchdog_stall_rows(store);
+        assert_eq!(rows.len(), 1, "the J0 stall: {rows:?}");
+        let j0_key = format!("task_gate_wait_stalled:{task}:{since}:gate-j0old");
+        assert_eq!(rows[0]["key"], j0_key, "the first alert is suffixed by J0");
+        assert_eq!(rows[0]["state"], "open");
+
+        // The newer gate J1 is leased and judging; it clears `:J0`, recording
+        // its real node.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now1 = db_now_ms(client);
+        insert_gate_job(client, task, "gate-j1new", "leased", "node_j1", now1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        live.next_reading_ms = 0;
+        live.check(store).expect("the reading sees J1 judging");
+        let rows = watchdog_stall_rows(store);
+        let j0_row = rows
+            .iter()
+            .find(|row| row["key"].as_str() == Some(j0_key.as_str()))
+            .expect("the J0 row");
+        assert_eq!(
+            j0_row["state"], "cleared",
+            "J1 clears the J0 alert: {rows:?}"
+        );
+        assert_eq!(j0_row["cleared_evidence"]["gate_job"], "gate-j1new");
+        assert_eq!(
+            j0_row["cleared_evidence"]["node_id"], "node_j1",
+            "the clear records the real node from GATE_JOBS"
+        );
+
+        // J1 expires/dies without a verdict, then a fresh loop restarts from
+        // the cleared row while the ledger still holds dead J1.
+        client
+            .execute(
+                "update spawn_remote_jobs set state = 'result_pending' where job_id = 'gate-j1new'",
+                &[],
+            )
+            .expect("J1 dies");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut restarted = Monitor::with(tight_stall_settings());
+        let mut lines = Vec::new();
+        restarted
+            .start(store, &mut lines)
+            .expect("the restart reads the alert rows back");
+        restarted.next_reading_ms = 0;
+        restarted
+            .check(store)
+            .expect("the restarted pass re-alerts under J1");
+        assert_j1_takes_over(store, task, since);
+    });
+}

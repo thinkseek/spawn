@@ -74,6 +74,48 @@ impl Row {
     }
 }
 
+/// One remote gate job of the ledger, as the step's reading has it (#742).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct GateJob {
+    pub(super) job: String,
+    pub(super) state: String,
+    pub(super) node_id: Option<String>,
+    pub(super) enqueued_at_ms: i64,
+    pub(super) leased_at_ms: Option<i64>,
+    pub(super) lease_expires_ms: Option<i64>,
+    /// The grant's own `timeout_s` in ms: past the lease's start plus this
+    /// the run is over even if the lease has not lapsed.
+    pub(super) timeout_ms: Option<i64>,
+}
+
+impl GateJob {
+    pub(super) fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            job: value["job"].as_str()?.to_string(),
+            state: value["state"].as_str().unwrap_or_default().to_string(),
+            node_id: value["node_id"].as_str().map(str::to_string),
+            enqueued_at_ms: value["enqueued_at_ms"].as_i64()?,
+            leased_at_ms: value["leased_at_ms"].as_i64(),
+            lease_expires_ms: value["lease_expires_ms"].as_i64(),
+            timeout_ms: value["timeout_ms"].as_i64(),
+        })
+    }
+
+    /// A gate judging the task now: leased, its lease unexpired, and inside
+    /// its own wall clock. A missing lease, an expired one or a run past
+    /// its timeout is no gate being judged, and the stall watch applies.
+    pub(super) fn running(&self, now: i64) -> bool {
+        let Some(leased) = self.leased_at_ms else {
+            return false;
+        };
+        self.state == "leased"
+            && self.lease_expires_ms.is_some_and(|expires| expires > now)
+            && self
+                .timeout_ms
+                .is_none_or(|timeout| now < leased.saturating_add(timeout))
+    }
+}
+
 /// A task, as the fold would have it: the state the records left, and what
 /// the delivery bound needs.
 #[derive(Debug, Clone)]
@@ -95,6 +137,67 @@ pub(super) struct Task {
     /// gating back to reported), for `task_gate_wait_stalled`; host-fault
     /// records leave the state and this untouched.
     pub(super) reported_since_ms: Option<i64>,
+}
+
+impl Monitor {
+    /// The gate job the task's reported episode last had leased, and when
+    /// (#742): the live ledger is authoritative while it still lists the
+    /// task, and only a task the ledger has swept falls back to the episode
+    /// the alert rows remember.
+    ///
+    /// The two sources must not be merged by timestamp: a cleared row is
+    /// stamped at its clear time (`C1`), which is always later than the
+    /// clearing gate's lease (`L1`), so `max_by_key(at)` let the row's stale
+    /// key suffix (`J0`, the run the alert first fired under) beat the newer
+    /// ledger gate (`J1`) even though `J1` is the run that cleared it. That
+    /// composed the known `:J0` key forever and suppressed the `:J1`
+    /// re-alert when `J1` later died without a verdict.
+    pub(super) fn gate_episode(&self, task: i64, since: i64) -> Option<(String, i64)> {
+        if let Some(jobs) = self.gate_jobs.get(&task) {
+            return jobs
+                .iter()
+                .filter(|job| job.enqueued_at_ms >= since)
+                .filter_map(|job| job.leased_at_ms.map(|leased| (job.job.clone(), leased)))
+                .max_by_key(|(_, leased)| *leased);
+        }
+        self.gate_episodes.get(&task).cloned()
+    }
+
+    /// The remote gate judging the task at `now` (#742), if one is: leased,
+    /// its lease unexpired and inside the grant's own timeout (itself from
+    /// the ledger's latest reading, never a guess).
+    pub(super) fn running_gate(&self, task: i64, now: i64) -> Option<&GateJob> {
+        self.gate_jobs
+            .get(&task)?
+            .iter()
+            .filter(|job| job.running(now))
+            .max_by_key(|job| job.leased_at_ms)
+    }
+
+    /// The `task_gate_wait_stalled` key of the task's episode: its reported
+    /// entry and the last gate job leased in it. The job is part of the key
+    /// because the store refuses a second `alert.fired` for a key ever: a
+    /// gate that cleared the alert and then died with no verdict must alert
+    /// again, and the next run gets its own key.
+    pub(super) fn stall_key(&self, task: i64, since: i64, kind: &str) -> String {
+        match self.gate_episode(task, since) {
+            Some((job, _)) => format!("{kind}:{task}:{since}:{job}"),
+            None => format!("{kind}:{task}:{since}"),
+        }
+    }
+
+    /// Remember one task's gate episode from an alert row a fresh loop read
+    /// back (its own key's suffix, or the job a clear named), so the key a
+    /// restart composes is the one it fired before.
+    pub(super) fn remember_gate_episode(&mut self, task: i64, job: String, at: i64) {
+        let entry = self
+            .gate_episodes
+            .entry(task)
+            .or_insert_with(|| (job.clone(), at));
+        if at >= entry.1 {
+            *entry = (job, at);
+        }
+    }
 }
 
 /// A mission's watched fold fields; the four booleans are independent
@@ -334,6 +437,15 @@ pub(crate) struct Monitor {
     /// the `ControllersRun` scope because reaching the per-controller loop
     /// proves the run restored its bundle.
     pub(super) drilled_pass_run: BTreeMap<super::operations::DrillScope, i64>,
+    /// Each task's remote gate jobs as the last reading of the ledger found
+    /// them (`alerts/gates.rs`, #742): what says a gate is judging the task
+    /// and closes its `task_gate_wait_stalled` while it runs.
+    pub(super) gate_jobs: BTreeMap<i64, Vec<GateJob>>,
+    /// Each task's last gate episode the alert rows remember, by task: the
+    /// job and when it was the episode's. Seeded from the rows a restarted
+    /// loop reads back, so it composes the same key the ledger's sweep may
+    /// no longer name.
+    pub(super) gate_episodes: BTreeMap<i64, (String, i64)>,
 }
 
 /// What the supervisor has to dispatch, as one read of the attention view
@@ -455,6 +567,8 @@ impl Monitor {
             server_shape_current: BTreeMap::new(),
             server_seed_watermarks: BTreeMap::new(),
             drilled_pass_run: BTreeMap::new(),
+            gate_jobs: BTreeMap::new(),
+            gate_episodes: BTreeMap::new(),
         }
     }
 }

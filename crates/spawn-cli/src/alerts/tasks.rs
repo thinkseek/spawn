@@ -442,6 +442,32 @@ impl Monitor {
         }
     }
 
+    /// Clear every open episode of one task's stall watch: the task left
+    /// the watched state (or its mission paused, closed or has no gate), so
+    /// nothing about it is a stall.
+    fn clear_stall_episodes(
+        &self,
+        id: i64,
+        kind: &str,
+        state: Option<&str>,
+        now: i64,
+        out: &mut Vec<Event>,
+    ) {
+        let subject = format!("task #{id}");
+        for key in self.open_keys(kind, &subject) {
+            out.push(Event::Clear {
+                key,
+                evidence: json!({
+                    "task": id,
+                    "kind": kind,
+                    "state": state,
+                    "reading_ms": now,
+                    "reason": "the task is no longer in the watched state",
+                }),
+            });
+        }
+    }
+
     fn evaluate_task_stall(
         &self,
         id: i64,
@@ -468,22 +494,7 @@ impl Monitor {
         let inactive =
             threshold <= 0 || task.state.as_deref() != Some(state) || mission_held || gate_missing;
         if inactive {
-            // Only the clear path needs the open-key scan; a task that is
-            // suppressed has its episode's open alerts closed.
-            let subject = format!("task #{id}");
-            let open = self.open_keys(kind, &subject);
-            for key in open {
-                out.push(Event::Clear {
-                    key,
-                    evidence: json!({
-                        "task": id,
-                        "kind": kind,
-                        "state": task.state,
-                        "reading_ms": now,
-                        "reason": "the task is no longer in the watched state",
-                    }),
-                });
-            }
+            self.clear_stall_episodes(id, kind, task.state.as_deref(), now, out);
             return;
         }
         // The entry time is reconstructed at start from the control stream
@@ -496,10 +507,18 @@ impl Monitor {
         };
         let subject = format!("task #{id}");
         let open = self.open_keys(kind, &subject);
-        let key = format!("{kind}:{id}:{since}");
+        let gate = watch
+            .requires_gate
+            .then(|| self.gate_episode(id, since))
+            .flatten();
+        let key = gate.as_ref().map_or_else(
+            || format!("{kind}:{id}:{since}"),
+            |(job, _)| format!("{kind}:{id}:{since}:{job}"),
+        );
         let due = since.saturating_add(threshold);
-        // An earlier visit to the state (a new entry timestamp) leaves its
-        // episode behind: clear it before considering the current one.
+        // An earlier visit to the state (a new entry timestamp), or a gate
+        // run the alert belongs to (#742), leaves its episode behind: clear
+        // it before considering the current one.
         for old_key in open.iter().filter(|existing| *existing != &key) {
             out.push(Event::Clear {
                 key: old_key.clone(),
@@ -507,21 +526,54 @@ impl Monitor {
                     "task": id,
                     "kind": kind,
                     "since_ms": since,
+                    "gate_job": gate.as_ref().map(|(job, _)| job),
                     "reading_ms": now,
-                    "reason": "a new episode in the same state started",
+                    "reason": if gate.is_some() {
+                        "a gate run of the same episode started"
+                    } else {
+                        "a new episode in the same state started"
+                    },
                 }),
             });
+        }
+        // A remote gate judging the task, its lease unexpired and inside the
+        // grant's own timeout, is the wait's explanation: not a stall. The
+        // next reading sees it end, and the bound applies then.
+        if watch.requires_gate && self.running_gate(id, now).is_some() {
+            return;
         }
         if now < due || self.known.contains_key(&key) {
             return;
         }
         let waited_ms = now.saturating_sub(since);
         let command = restart_command(id);
+        let mut evidence = json!({
+            "task": id,
+            "mission": task.mission,
+            "agent_id": task.agent,
+            "state": state,
+            "since_ms": since,
+            "waited_ms": waited_ms,
+            "threshold_ms": threshold,
+            "command": command,
+            "reading_ms": now,
+        });
+        // The gate run this episode's key names: the run that ended with no
+        // verdict, so a restart composes the same key from the row.
+        if let Some((job, _)) = &gate {
+            evidence["gate_job"] = json!(job);
+        }
         let action_hint = if watch.requires_gate {
-            format!(
-                "check integrator and live gate state first; only if no gate is actively running, \
-                 `{command}` gives it a fresh execution"
-            )
+            match &gate {
+                Some((job, _)) => format!(
+                    "the last gate run `{job}` ended with no verdict and no gate is running now; \
+                     {command} gives it a fresh execution"
+                ),
+                None => format!(
+                    "check integrator and live gate state first; only if no gate is actively running, \
+                     `{command}` gives it a fresh execution"
+                ),
+            }
         } else {
             format!("`{command}` gives it a fresh execution")
         };
@@ -529,17 +581,7 @@ impl Monitor {
             key,
             kind,
             subject,
-            evidence: json!({
-                "task": id,
-                "mission": task.mission,
-                "agent_id": task.agent,
-                "state": state,
-                "since_ms": since,
-                "waited_ms": waited_ms,
-                "threshold_ms": threshold,
-                "command": command,
-                "reading_ms": now,
-            }),
+            evidence,
             // Only established fold facts: the state, the measured wait,
             // the threshold and what the fold observed missing. No claim
             // about the cause (e.g. a judging-slot loop) is made here; the
