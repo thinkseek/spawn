@@ -196,6 +196,13 @@ const LOCKED_FUNCTION_CONTRACTS: &[FunctionContract] = &[
         security_definer: true,
         pinned_search_path: true,
     },
+    FunctionContract {
+        name: "spawn_human_task_checkpoint_action",
+        identity_args: "p_task_id bigint, p_action jsonb",
+        result_type: "jsonb",
+        security_definer: true,
+        pinned_search_path: true,
+    },
 ];
 
 #[test]
