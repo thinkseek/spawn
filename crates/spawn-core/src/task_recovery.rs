@@ -1475,62 +1475,118 @@ pub struct TaskChargeRecord {
     pub at_ms: i64,
 }
 
-/// Reconciliation flag raised when upstream actually billed multiple distinct
-/// charges across a task's retry/recovery/unknown-outcome chain. Both bills
-/// are preserved verbatim and NEVER deleted or auto-reversed.
+/// Reconciliation flag raised when upstream actually billed at least two
+/// distinct executions across a task's retry/failover/recovery chain. Every
+/// billed execution is preserved as one aggregated record (the per-message
+/// chat turns within it are summed), never deleted or auto-reversed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BillingReconciliationAlert {
-    /// Task id with multiple preserved bills.
+    /// Task id with multiple billed executions.
     pub task_id: i64,
-    /// Number of preserved distinct bills.
+    /// Number of distinct billed executions represented by [`Self::preserved_bills`].
     pub bill_count: usize,
-    /// Sum of preserved bills in exact decimal USD.
+    /// Sum of preserved execution totals in exact decimal USD.
     pub total_usd: String,
     /// Human-readable reconciliation explanation.
     pub reason: String,
-    /// All preserved bills, kept verbatim for operator verification.
+    /// One aggregated record per distinct billed execution, kept for verification.
     pub preserved_bills: Vec<TaskChargeRecord>,
 }
 
-/// Detect potential upstream double-billing on a task while preserving every
-/// bill verbatim. Flags reconciliation when distinct priced executions exist
-/// on a task that underwent retry/failover/recovery, OR when multiple distinct
-/// bill receipts exist for the same task across separate executions.
+/// Per-execution rollup of the individual per-message cost rows.
+struct ExecutionBill {
+    total_nanos: i128,
+    first_at_ms: i64,
+    latest_at_ms: i64,
+    message_id: String,
+    model: String,
+}
+
+/// Detect potential upstream double-billing on a task.
+///
+/// A normal task legitimately spans several executions (ordinary `revise`
+/// rework or a manual restart), so multiple `execution_id`s alone are never a
+/// failover double-charge. Reconciliation is flagged ONLY when the task has a
+/// retry/recovery chain (`had_recovery_or_retry`) AND at least two distinct
+/// executions were actually billed. Per-message rows are aggregated to one
+/// preserved summary per execution so `bill_count` counts billed executions
+/// rather than chat turns.
 pub fn detect_duplicate_charges(
     task_id: i64,
     charges: &[TaskChargeRecord],
     had_recovery_or_retry: bool,
 ) -> Option<BillingReconciliationAlert> {
-    let task_bills: Vec<TaskChargeRecord> = charges
-        .iter()
-        .filter(|c| c.task_id == task_id && parse_usd_nanos(&c.usd).is_some_and(|n| n > 0))
-        .cloned()
+    if !had_recovery_or_retry {
+        return None;
+    }
+
+    let mut bills_by_execution: BTreeMap<&str, ExecutionBill> = BTreeMap::new();
+    let mut total_nanos: i128 = 0;
+    for bill in charges {
+        if bill.task_id != task_id {
+            continue;
+        }
+        let Some(nanos) = parse_usd_nanos(&bill.usd).filter(|n| *n > 0) else {
+            continue;
+        };
+        total_nanos = total_nanos.saturating_add(nanos);
+        let entry = bills_by_execution
+            .entry(bill.execution_id.as_str())
+            .or_insert_with(|| ExecutionBill {
+                total_nanos: 0,
+                first_at_ms: bill.at_ms,
+                latest_at_ms: bill.at_ms,
+                message_id: bill.message_id.clone(),
+                model: bill.model.clone(),
+            });
+        entry.total_nanos = entry.total_nanos.saturating_add(nanos);
+        if bill.at_ms < entry.first_at_ms {
+            entry.first_at_ms = bill.at_ms;
+            entry.message_id.clone_from(&bill.message_id);
+            entry.model.clone_from(&bill.model);
+        }
+        if bill.at_ms > entry.latest_at_ms {
+            entry.latest_at_ms = bill.at_ms;
+        }
+    }
+
+    // One preserved summary per distinct billed execution; a single execution
+    // with many chat turns is one upstream bill stream, not a double charge.
+    if bills_by_execution.len() < 2 {
+        return None;
+    }
+
+    let mut executions: Vec<(&str, ExecutionBill)> = bills_by_execution.into_iter().collect();
+    executions.sort_by(|a, b| {
+        a.1.first_at_ms
+            .cmp(&b.1.first_at_ms)
+            .then_with(|| a.0.cmp(b.0))
+    });
+    let preserved_bills: Vec<TaskChargeRecord> = executions
+        .into_iter()
+        .map(|(execution_id, bill)| TaskChargeRecord {
+            task_id,
+            execution_id: execution_id.to_string(),
+            message_id: bill.message_id,
+            model: bill.model,
+            usd: format_usd_nanos(bill.total_nanos),
+            at_ms: bill.latest_at_ms,
+        })
         .collect();
-    if task_bills.len() < 2 {
-        return None;
-    }
-    let distinct_executions: BTreeSet<&str> =
-        task_bills.iter().map(|b| b.execution_id.as_str()).collect();
-    if distinct_executions.len() < 2 && !had_recovery_or_retry {
-        return None;
-    }
-    let total_nanos: i128 = task_bills
-        .iter()
-        .filter_map(|b| parse_usd_nanos(&b.usd))
-        .sum();
+
     let total_usd = format_usd_nanos(total_nanos);
+    let bill_count = preserved_bills.len();
     let reason = format!(
-        "upstream billed {} distinct charges across {} execution(s) for task #{task_id} (total \
-         ${total_usd}); both bills are preserved for manual reconciliation",
-        task_bills.len(),
-        distinct_executions.len()
+        "upstream billed {bill_count} distinct execution(s) across a retry/recovery \
+         chain for task #{task_id} (total ${total_usd}); per-execution totals are \
+         preserved for manual reconciliation"
     );
     Some(BillingReconciliationAlert {
         task_id,
-        bill_count: task_bills.len(),
+        bill_count,
         total_usd,
         reason,
-        preserved_bills: task_bills,
+        preserved_bills,
     })
 }
 

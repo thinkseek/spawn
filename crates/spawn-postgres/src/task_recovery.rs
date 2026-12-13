@@ -273,29 +273,24 @@ impl PostgresStore {
         Ok(PoolTracker::fold(&events))
     }
 
-    /// Read preserved upstream billing/cost rows from `spawn_cost_messages`,
-    /// optionally scoped to one `task_id`. Never deletes or collapses rows.
+    /// Read preserved upstream billing/cost rows from `spawn_cost_messages`
+    /// only for the given tasks (the tasks carrying durable recovery state).
+    /// Never deletes or collapses rows. An empty `task_ids` slice performs no
+    /// query, so tasks with no recovery history never touch the cost table.
     pub fn task_charge_records(
         &self,
-        task_id: Option<i64>,
+        task_ids: &[i64],
     ) -> Result<Vec<TaskChargeRecord>, StoreError> {
-        let rows = if let Some(id) = task_id {
-            self.query(
-                "select task_id, execution_id, message_id, model, usd::text as usd, at_ms
-                   from spawn_cost_messages
-                  where task_id = $1 and usd is not null
-                  order by at_ms asc, message_id asc",
-                &[&id],
-            )?
-        } else {
-            self.query(
-                "select task_id, execution_id, message_id, model, usd::text as usd, at_ms
-                   from spawn_cost_messages
-                  where task_id is not null and usd is not null
-                  order by task_id asc, at_ms asc, message_id asc",
-                &[],
-            )?
-        };
+        if task_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = self.query(
+            "select task_id, execution_id, message_id, model, usd::text as usd, at_ms
+               from spawn_cost_messages
+              where task_id = any($1) and usd is not null
+              order by task_id asc, at_ms asc, message_id asc",
+            &[&task_ids],
+        )?;
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
             records.push(TaskChargeRecord {
@@ -314,7 +309,14 @@ impl PostgresStore {
     /// and Task Detail. Callable by read-only `spawn_reader`.
     pub fn task_recovery_views(&self) -> Result<BTreeMap<i64, TaskRecoveryView>, StoreError> {
         let states = self.task_recovery_states()?;
-        let charges = self.task_charge_records(None)?;
+        if states.is_empty() {
+            // No task has any recovery/retry event: billing reconciliation
+            // only applies to a recovery chain, so skip the cost scan entirely
+            // (zero rows read from spawn_cost_messages).
+            return Ok(BTreeMap::new());
+        }
+        let task_ids: Vec<i64> = states.keys().copied().collect();
+        let charges = self.task_charge_records(&task_ids)?;
         let mut charges_by_task: BTreeMap<i64, Vec<TaskChargeRecord>> = BTreeMap::new();
         for charge in charges {
             charges_by_task
@@ -323,13 +325,6 @@ impl PostgresStore {
                 .push(charge);
         }
         let active_workers = self.active_remote_task_workers()?;
-
-        let mut task_ids: Vec<i64> = states.keys().copied().collect();
-        for task_id in charges_by_task.keys() {
-            if !states.contains_key(task_id) {
-                task_ids.push(*task_id);
-            }
-        }
 
         let empty_state = TaskRecoveryState::default();
         let empty_worker = ActiveWorkerInfo::default();
