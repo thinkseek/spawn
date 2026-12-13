@@ -335,7 +335,7 @@ export function SubscriptionsView() {
   );
 
   const after = useCallback(
-    async (what: string, call: () => Promise<{ error: string | null; body: unknown }>) => {
+    async (what: string, call: () => Promise<{ error: string | null }>) => {
       setNotice(null);
       const answer = await call();
       if (answer.error !== null) {

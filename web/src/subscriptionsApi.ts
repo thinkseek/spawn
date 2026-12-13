@@ -15,10 +15,15 @@ import {
   type Subscriptions,
 } from "./subscriptions.ts";
 
+/** A POST's outcome: the error text, or null when it succeeded. */
 export interface SubscriptionPost {
+  error: string | null;
+}
+
+/** A POST's raw answer, narrowed to [`SubscriptionPost`] by every caller. */
+interface RawPost extends SubscriptionPost {
   status: number | null;
   body: unknown;
-  error: string | null;
 }
 
 /** `GET /api/subscriptions`. */
@@ -39,7 +44,7 @@ export function postError(body: unknown, status: number | null): string | null {
   return `HTTP ${status}`;
 }
 
-async function post(url: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<SubscriptionPost> {
+async function post(url: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<RawPost> {
   let response: Response;
   try {
     response = await fetch(url, {
@@ -68,14 +73,12 @@ async function post(url: string, body: Record<string, unknown>, signal?: AbortSi
 export async function discoverSubscriptions(signal?: AbortSignal): Promise<{
   candidates: SubscriptionCandidate[];
   error: string | null;
-  status: number | null;
 }> {
   const answer = await post(DISCOVER_URL, {}, signal);
   return {
     candidates:
       answer.error === null ? normalizeCandidates(answer.body) : [],
     error: answer.error,
-    status: answer.status,
   };
 }
 
