@@ -14,19 +14,22 @@ use spawn_postgres::{PostgresStore, role_url_with_passfile};
 mod common;
 use common::{admin, schema_url, store};
 
-fn seed_mission_task(client: &mut postgres::Client, task_id: i64, delivered: bool) {
+fn seed_mission(client: &mut postgres::Client) {
     let m_rec = json!({
         "type": "mission.added", "id": 1, "text": "m-735",
         "origin": "human", "sources": ["/tmp/r"]
     });
+    client
+        .execute("select spawn_control_record($1)", &[&m_rec])
+        .expect("mission");
+}
+
+fn seed_task(client: &mut postgres::Client, task_id: i64, delivered: bool) {
     let t_rec = json!({
         "type": "task.assigned", "id": task_id, "mission_id": 1, "kind": "ephemeral",
         "created_by": "human", "agent_id": format!("agent_worker_{task_id}"),
         "session_id": format!("session_worker_{task_id}"), "brief": "fix recovery"
     });
-    client
-        .execute("select spawn_control_record($1)", &[&m_rec])
-        .expect("mission");
     client
         .execute("select spawn_control_record($1)", &[&t_rec])
         .expect("task");
@@ -36,6 +39,11 @@ fn seed_mission_task(client: &mut postgres::Client, task_id: i64, delivered: boo
             .execute("select spawn_control_record($1)", &[&d_rec])
             .expect("deliver");
     }
+}
+
+fn seed_mission_task(client: &mut postgres::Client, task_id: i64, delivered: bool) {
+    seed_mission(client);
+    seed_task(client, task_id, delivered);
 }
 
 fn record_execution_usage(
@@ -252,6 +260,10 @@ fn least_privilege_reader_sees_preserved_double_charge_bills() {
     });
     assert_eq!(owner.cost_record(&prices).expect("cost_record"), 2);
 
+    // A genuine post-recovery chain (failover execution that succeeded) puts
+    // task 22 in the recovery-state set; only then may double-billing surface.
+    append_successful_recovery(&owner, 22, "task-recovery:success:22:2", now_db + 9_000);
+
     let reader_url =
         role_url_with_passfile(&schema_url(&schema), "spawn_reader", None).expect("reader url");
     let reader = PostgresStore::connect_with_options(
@@ -277,4 +289,105 @@ fn least_privilege_reader_sees_preserved_double_charge_bills() {
     assert_eq!(recon.preserved_bills.len(), 2);
     assert_eq!(recon.preserved_bills[0].message_id, "msg_bill_1");
     assert_eq!(recon.preserved_bills[1].message_id, "msg_bill_2");
+}
+
+fn append_successful_recovery(owner: &PostgresStore, task_id: i64, key: &str, at_ms: i64) {
+    let event = TaskRecoveryEvent::AttemptSucceeded {
+        task_id,
+        record: RecoveryAttemptRecord {
+            attempt: 2,
+            job_id: format!("agent-{task_id:012}"),
+            at_ms,
+            engine: Some("claude".to_string()),
+            model: Some("claude-sonnet-4-6".to_string()),
+            preset_id: Some("p-fallback".to_string()),
+            quota_pool: Some("pool-b".to_string()),
+            outcome: AttemptOutcome::Succeeded {},
+            reason: "failover execution succeeded".to_string(),
+            fallback_to_preset: None,
+            fallback_to_pool: None,
+            next_retry_at_ms: None,
+        },
+    };
+    owner
+        .append_task_recovery_event(key, &event)
+        .expect("append recovery");
+}
+
+#[test]
+fn normal_multi_execution_tasks_without_recovery_emit_no_views_or_alerts() {
+    // Exact live false-positive shape: tasks with several ordinary executions
+    // (revise/restart) but ZERO recovery events must produce no recovery view
+    // at all, so /api/missions stays slim and /api/home stays quiet.
+    let (owner, schema) = store("recovery_fp_normal_only");
+    let mut client = admin(&schema);
+    seed_mission(&mut client);
+    for task_id in [1, 2, 4] {
+        seed_task(&mut client, task_id, true);
+        let now_db: i64 = client
+            .query_one("select spawn_now_ms()", &[])
+            .expect("now")
+            .get(0);
+        record_execution_usage(
+            &owner,
+            task_id,
+            1,
+            &format!("t{task_id}_m1"),
+            now_db + 1_000,
+        );
+        record_execution_usage(
+            &owner,
+            task_id,
+            2,
+            &format!("t{task_id}_m2"),
+            now_db + 2_000,
+        );
+    }
+    let prices = json!({
+        "claude-sonnet-4-6": {"input": 3.0, "output": 15.0, "cache_write": 3.75, "cache_read": 0.30}
+    });
+    assert_eq!(owner.cost_record(&prices).expect("cost_record"), 6);
+
+    let views = owner.task_recovery_views().expect("views");
+    assert!(views.is_empty(), "no recovery state => no views: {views:?}");
+}
+
+#[test]
+fn recovery_views_scope_charges_to_recovery_tasks_only() {
+    // A genuine post-recovery task is flagged; a historical normal task with
+    // the same multi-execution shape is never pulled into the projection even
+    // though the charge query now runs (states is non-empty).
+    let (owner, schema) = store("recovery_fp_scoped");
+    let mut client = admin(&schema);
+    seed_mission(&mut client);
+    seed_task(&mut client, 30, true);
+    seed_task(&mut client, 31, true);
+
+    let now_db: i64 = client
+        .query_one("select spawn_now_ms()", &[])
+        .expect("now")
+        .get(0);
+    record_execution_usage(&owner, 30, 1, "rec_m1", now_db + 1_000);
+    record_execution_usage(&owner, 30, 2, "rec_m2", now_db + 5_000);
+    record_execution_usage(&owner, 31, 1, "normal_m1", now_db + 1_000);
+    record_execution_usage(&owner, 31, 2, "normal_m2", now_db + 2_000);
+
+    let prices = json!({
+        "claude-sonnet-4-6": {"input": 3.0, "output": 15.0, "cache_write": 3.75, "cache_read": 0.30}
+    });
+    assert_eq!(owner.cost_record(&prices).expect("cost_record"), 4);
+    append_successful_recovery(&owner, 30, "task-recovery:success:30:2", now_db + 9_000);
+
+    let views = owner.task_recovery_views().expect("views");
+    let recovered = views.get(&30).expect("recovery task 30 view");
+    let recon = recovered
+        .billing_reconciliation
+        .as_ref()
+        .expect("genuine double charge flagged");
+    assert_eq!(recon.bill_count, 2);
+    assert_eq!(recon.total_usd, "0.60");
+    assert!(
+        !views.contains_key(&31),
+        "normal task 31 without recovery must not be projected"
+    );
 }

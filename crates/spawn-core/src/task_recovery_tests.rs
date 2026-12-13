@@ -408,3 +408,82 @@ fn duplicate_upstream_charges_preserve_both_bills_and_flag_reconciliation() {
     assert_eq!(alert.preserved_bills[0].message_id, "msg_a");
     assert_eq!(alert.preserved_bills[1].message_id, "msg_b");
 }
+
+fn charge(task_id: i64, execution: &str, message: &str, usd: &str, at_ms: i64) -> TaskChargeRecord {
+    TaskChargeRecord {
+        task_id,
+        execution_id: execution.to_string(),
+        message_id: message.to_string(),
+        model: "claude-sonnet-4-6".to_string(),
+        usd: usd.to_string(),
+        at_ms,
+    }
+}
+
+#[test]
+fn normal_multi_execution_task_without_recovery_never_flags() {
+    // Ordinary `revise` rework / manual restart yields several executions
+    // with many chat turns but ZERO recovery events: never a failover charge.
+    let bills = vec![
+        charge(7, "exec_1", "turn_1", "0.10", 1_000),
+        charge(7, "exec_1", "turn_2", "0.20", 2_000),
+        charge(7, "exec_2", "turn_3", "0.15", 3_000),
+        charge(7, "exec_2", "turn_4", "0.25", 4_000),
+    ];
+    assert_eq!(detect_duplicate_charges(7, &bills, false), None);
+}
+
+#[test]
+fn post_recovery_aggregates_many_turns_to_one_summary_per_execution() {
+    // Two billed executions after failover, each with multiple chat turns.
+    // The alert must count executions (2), not per-message rows (4), and sum
+    // each execution's USD while keeping the latest timestamp and the first
+    // representative message/model.
+    let bills = vec![
+        charge(9, "exec_primary", "p_msg_1", "0.10", 1_000),
+        charge(9, "exec_primary", "p_msg_2", "0.20", 2_000),
+        charge(9, "exec_failover", "f_msg_1", "0.05", 3_000),
+        charge(9, "exec_failover", "f_msg_2", "0.15", 4_000),
+    ];
+    let alert = detect_duplicate_charges(9, &bills, true).expect("reconciliation flagged");
+    assert_eq!(alert.bill_count, 2);
+    assert_eq!(alert.total_usd, "0.50");
+    assert_eq!(alert.preserved_bills.len(), 2);
+
+    let primary = &alert.preserved_bills[0];
+    assert_eq!(primary.execution_id, "exec_primary");
+    assert_eq!(primary.message_id, "p_msg_1");
+    assert_eq!(primary.model, "claude-sonnet-4-6");
+    assert_eq!(primary.usd, "0.30");
+    assert_eq!(primary.at_ms, 2_000);
+
+    let failover = &alert.preserved_bills[1];
+    assert_eq!(failover.execution_id, "exec_failover");
+    assert_eq!(failover.message_id, "f_msg_1");
+    assert_eq!(failover.usd, "0.20");
+    assert_eq!(failover.at_ms, 4_000);
+}
+
+#[test]
+fn post_recovery_single_billed_execution_with_many_turns_returns_none() {
+    // Recovery happened but only one execution was actually billed: many chat
+    // turns inside it are one bill stream, not a cross-failover double charge.
+    let bills = vec![
+        charge(11, "exec_only", "m1", "0.10", 1_000),
+        charge(11, "exec_only", "m2", "0.20", 2_000),
+        charge(11, "exec_only", "m3", "0.30", 3_000),
+    ];
+    assert_eq!(detect_duplicate_charges(11, &bills, true), None);
+}
+
+#[test]
+fn detector_ignores_zero_or_negative_usd_and_other_tasks() {
+    let bills = vec![
+        charge(12, "exec_a", "a1", "0.30", 1_000),
+        charge(12, "exec_b", "b1", "0.00", 2_000),
+        charge(12, "exec_c", "c1", "-0.50", 3_000),
+        charge(99, "exec_other", "o1", "0.90", 4_000),
+    ];
+    // Only one positive billed execution for task 12 -> no reconciliation.
+    assert_eq!(detect_duplicate_charges(12, &bills, true), None);
+}
