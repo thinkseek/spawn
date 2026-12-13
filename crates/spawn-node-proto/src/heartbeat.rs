@@ -1,5 +1,7 @@
 //! `POST /node/v1/heartbeat` (section 3.1) and its answer.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{is_build_sha, is_lower_hex, is_node_version};
@@ -18,6 +20,13 @@ pub const NEXT_BEAT_IDLE_MS: u64 = 30_000;
 pub const MAX_GRANTS_PER_ANSWER: usize = 2;
 /// The most `warm_bases` a beat lists.
 pub const MAX_WARM_BASES: usize = 4;
+/// The optional `features` key by which a gateway advertises that it
+/// accepts an execution's usage-source report (spawn#731). A node sends the
+/// extension only while the last signed answer carries the key, so the
+/// reader deploys first and a rolled-back gateway never sees it.
+pub const FEATURE_USAGE_REPORT: &str = "usage-report";
+/// The usage-report feature's version.
+pub const FEATURE_USAGE_REPORT_VERSION: u64 = 1;
 /// Edges closer than this are coalesced into one beat.
 pub const EDGE_COALESCE_MS: u64 = 500;
 /// Maximum valid battery charge percentage (`0..=100`).
@@ -678,6 +687,12 @@ pub struct Ack {
     /// The active release the ledger offers this node (issue #350); absent
     /// when no offer applies. Old nodes ignore the unknown key.
     pub release: Option<Release>,
+    /// Optional capability map (spawn#731): an extension the gateway
+    /// accepts, keyed by name, with its version. Absent means none; an
+    /// older node ignores the unknown key, and a new node sends an
+    /// extension only while this answer advertises it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<BTreeMap<String, u64>>,
 }
 
 impl Ack {
@@ -1254,6 +1269,39 @@ mod tests {
         assert_eq!(ack.release, None);
         let text = String::from_utf8(ack.to_bytes()).unwrap();
         assert!(!text.contains("release"));
+    }
+
+    /// The optional features map is advertised only when present and is
+    /// read back as sent; an old answer without it parses as none, which is
+    /// what stops a node's extension after a gateway rollback.
+    #[test]
+    fn ack_features_advertise_capabilities_and_are_optional() {
+        let ack = Ack {
+            v: VERSION,
+            server_time_ms: 1,
+            next_beat_ms: 1000,
+            lease_ttl_s: 90,
+            need_spec: false,
+            need_sync: Holds::default(),
+            renewed: vec![],
+            fenced: vec![],
+            acked_results: vec![],
+            grants: vec![],
+            drain: false,
+            release: None,
+            features: Some(BTreeMap::from([(FEATURE_USAGE_REPORT.to_string(), 1)])),
+        };
+        let bytes = ack.to_bytes();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.contains(r#""features":{"usage-report":1}"#), "{text}");
+        let parsed = Ack::parse(&bytes).unwrap();
+        assert_eq!(parsed.features.unwrap()[FEATURE_USAGE_REPORT], 1);
+
+        let mut old = ack.clone();
+        old.features = None;
+        let text = String::from_utf8(old.to_bytes()).unwrap();
+        assert!(!text.contains("features"));
+        assert_eq!(Ack::parse(text.as_bytes()).unwrap().features, None);
     }
 
     #[test]

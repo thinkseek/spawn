@@ -72,6 +72,16 @@ pub struct NodeAgentEventsAnswer {
     /// Highest `spawn_events.id` across the inserted/existing entries, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_event_id: Option<i64>,
+    /// The execution the terminal resolved to (`exec_<job_id>`), when the
+    /// node holds or held the job (`spawn#731`: dropped usage is visible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    /// Usage entries this request booked under the execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_inserted: Option<u64>,
+    /// Usage entries this request could not book (no execution resolved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_dropped: Option<u64>,
 }
 
 pub(super) fn valid_bounded_key(text: &str) -> bool {
@@ -197,6 +207,18 @@ pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
             }));
         }
         let mut kind = entry.kind.clone();
+        // A usage report is not the cost contract: its reader keeps the
+        // closed members it understands and drops the rest, so a malformed
+        // report never takes the usage entries beside it down.
+        if let EventKind::AgentObserved {
+            event_kind,
+            metadata,
+            ..
+        } = &mut kind
+            && event_kind == super::usage_report::USAGE_REPORT
+        {
+            *metadata = super::usage_report::normalize(metadata);
+        }
         redact_event(&mut kind);
         items.push(json!({
             "source_event_id": key,
@@ -647,6 +669,100 @@ mod tests {
         }
         assert_ne!(seen[0].0, seen[1].0, "two ids, two keys");
         assert_ne!(seen[0].2, seen[1].2, "two ids, two message ids");
+    }
+
+    /// A node's usage-report entry keyed `key`, carrying `metadata`.
+    fn report_entry(key: &str, metadata: Value) -> NodeAgentEventEntry {
+        NodeAgentEventEntry {
+            source_event_id: key.to_string(),
+            kind: EventKind::AgentObserved {
+                terminal_address: "t7".to_string(),
+                managed_session_id: None,
+                engine: Some("agy".to_string()),
+                native_session_id: None,
+                fidelity: "control_only".to_string(),
+                origins: vec!["spawn_control".to_string()],
+                event_kind: super::super::usage_report::USAGE_REPORT.to_string(),
+                summary: None,
+                observed_at_ms: Some(1_765_000_000_000),
+                metadata,
+            },
+        }
+    }
+
+    /// A usage report is stored beside the cost entries, normalized to the
+    /// members this reader knows; it never becomes a `model.usage` entry,
+    /// and a malformed one cannot take the usage entries down with it.
+    #[test]
+    fn a_usage_report_is_stored_beside_usage_and_never_as_usage() {
+        let report = json!({
+            "attempt": 3,
+            "source": "unavailable",
+            "reason": "no_native_usage",
+            "requested_model": "claude-opus-5-5",
+            "reported_model": "",
+            "account": "keep:0123456789abcdef",
+            "fault": "quota_exhausted",
+            "quota_reset_at_ms": 1_765_000_003_600_000u64,
+            "sampled_at_ms": 1_765_000_000_000u64,
+            "future_field": {"a": 1},
+        });
+        let events = [
+            usage_entry("n:t7:k-2", sample_usage()),
+            report_entry("n:t7:usage-report:3", report),
+        ];
+        let payload = ledger_payload(&events).expect("a ledger payload");
+        assert_eq!(payload["usage"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            payload["events"][1]["kind"]["detail"]["metadata"],
+            json!({
+                "attempt": 3,
+                "source": "unavailable",
+                "reason": "no_native_usage",
+                "requested_model": "claude-opus-5-5",
+                "account": "keep:0123456789abcdef",
+                "fault": "quota_exhausted",
+                "quota_reset_at_ms": 1_765_000_003_600_000u64,
+                "sampled_at_ms": 1_765_000_000_000u64,
+            })
+        );
+        assert_eq!(
+            super::super::usage_report::usage_report_of(&events[1].kind),
+            Some(payload["events"][1]["kind"]["detail"]["metadata"].clone())
+        );
+        assert_eq!(
+            super::super::agent::usage_of(&NodeAgentEventsPush {
+                v: 1,
+                cell_id: "c0".into(),
+                terminal: "t7".into(),
+                fidelity: None,
+                latest_key: None,
+                events: events.to_vec(),
+            })
+            .expect("usage"),
+            vec![EventKind::ModelUsage {
+                message_id: "msg_01".into(),
+                model: "claude-opus-5-5".into(),
+                at_ms: 1_764_400_000_000,
+                input_tokens: 1200,
+                output_tokens: 340,
+                cache_write_tokens: 5000,
+                cache_read_tokens: 80000,
+            }]
+        );
+
+        // Missing or malformed members are dropped, not refused: the
+        // usage entry beside the report still lands.
+        let payload = ledger_payload(&[
+            usage_entry("n:t7:k-2", sample_usage()),
+            report_entry("n:t7:usage-report:3", json!("not an object")),
+        ])
+        .expect("a report is diagnostic");
+        assert_eq!(payload["usage"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            payload["events"][1]["kind"]["detail"]["metadata"],
+            json!({})
+        );
     }
 
     /// `len` bytes no compressor shrinks much (a xorshift stream as hex).

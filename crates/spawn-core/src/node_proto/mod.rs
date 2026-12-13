@@ -18,6 +18,7 @@ pub mod refusal;
 pub mod result;
 pub mod spec;
 pub mod target;
+pub mod usage_report;
 
 pub use refusal::{Reaction, Refusal};
 pub use target::{artifact_path, check_target, is_job_id, strip_public_prefix};

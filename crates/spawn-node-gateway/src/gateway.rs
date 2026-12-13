@@ -34,7 +34,9 @@ use spawn_node_proto::envelope::{REQUEST_HEADERS, is_clock_skewed, strip_public_
 use spawn_node_proto::grant::{
     ArtifactRole, ArtifactUrl, Grant, GrantInputs, JobKind, SignedGrant,
 };
-use spawn_node_proto::heartbeat::{Ack, Beat, Fenced, LeaseRef, Release};
+use spawn_node_proto::heartbeat::{
+    Ack, Beat, FEATURE_USAGE_REPORT, FEATURE_USAGE_REPORT_VERSION, Fenced, LeaseRef, Release,
+};
 use spawn_node_proto::json::{self, OrderedMap};
 use spawn_node_proto::response::{
     HEADER_PRIMARY_KEY, HEADER_PRIMARY_SIG, RefusalBody, RequestId, sign_response,
@@ -928,8 +930,22 @@ impl Gateway {
             grants,
             drain: answer["drain"] == true,
             release,
+            features: Some(Self::features()),
         };
         Ok(ack.to_bytes())
+    }
+
+    /// The capability map every answer carries: the extensions this
+    /// gateway accepts. A node sends one only while it sees the key here,
+    /// so the reader deploys before any sender and a rollback stops the
+    /// extension at once.
+    fn features() -> std::collections::BTreeMap<String, u64> {
+        let mut features = std::collections::BTreeMap::new();
+        features.insert(
+            FEATURE_USAGE_REPORT.to_string(),
+            FEATURE_USAGE_REPORT_VERSION,
+        );
+        features
     }
 
     /// One grant's exact bytes, signed with the primary key over
@@ -1063,6 +1079,9 @@ impl Gateway {
             inserted: called.answer["inserted"].as_u64().unwrap_or(0),
             deduplicated: called.answer["deduplicated"].as_u64().unwrap_or(0),
             latest_event_id: called.answer["latest_event_id"].as_i64(),
+            execution_id: called.answer["execution_id"].as_str().map(str::to_string),
+            usage_inserted: called.answer["usage_inserted"].as_u64(),
+            usage_dropped: called.answer["usage_dropped"].as_u64(),
         };
         Ok(self.signed(200, rid, now, json::to_vec(&answer)))
     }
@@ -1676,12 +1695,22 @@ mod tests {
             grants: vec![],
             drain: false,
             release: Some(release),
+            features: None,
         };
         let bytes = ack.to_bytes();
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(text.contains(r#""release":{"seq":1,"tag":"v0.7.0""#));
         let parsed = Ack::parse(&bytes).unwrap();
         assert_eq!(parsed.release.unwrap().tag, "v0.7.0");
+    }
+
+    /// Every answer advertises the usage-report extension: a new node sends
+    /// it only after seeing the key, so deploying this gateway first is what
+    /// lets a sender be enabled, and a rollback removes it again.
+    #[test]
+    fn every_ack_advertises_the_usage_report_extension() {
+        let features = Gateway::features();
+        assert_eq!(features[FEATURE_USAGE_REPORT], FEATURE_USAGE_REPORT_VERSION);
     }
 
     #[test]
@@ -1706,6 +1735,7 @@ mod tests {
             grants: vec![],
             drain: false,
             release: None,
+            features: None,
         };
         let text = String::from_utf8(ack.to_bytes()).unwrap();
         assert!(!text.contains("release"));
