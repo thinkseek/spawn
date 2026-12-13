@@ -17,7 +17,8 @@ use spawn_postgres::PostgresStore;
 use spawn_postgres::testing::TestSchema;
 
 use super::super::chain_proof::{
-    SingleTruthSummary, VerifiedTaskProof, attach_single_truth, merge_single_truth_into_graph,
+    BaselineTtlPolicy, SingleTruthSummary, VerifiedTaskProof, VerifyClock, VerifyEnv,
+    attach_single_truth, merge_single_truth_into_graph, mission_release_evidence,
     verify_mission_tasks_crypto,
 };
 use super::chain_proof_e2e::test_spec;
@@ -67,6 +68,14 @@ fn statement(commit: &str) -> BaselineAttestationStatement {
 }
 
 fn statement_ids(commit: &str, ids: &[&str]) -> BaselineAttestationStatement {
+    statement_ids_at(commit, ids, Some(crate::serve::now_ms()))
+}
+
+fn statement_ids_at(
+    commit: &str,
+    ids: &[&str],
+    issued_at_ms: Option<i64>,
+) -> BaselineAttestationStatement {
     let result = |id: &str| BaselineCheckResult {
         id: id.to_string(),
         check_digest: baseline_check_digest("check", "tests"),
@@ -82,6 +91,7 @@ fn statement_ids(commit: &str, ids: &[&str]) -> BaselineAttestationStatement {
         registry_digest: Sha256::of(b"registry"),
         verifier_digest: Sha256::of(b"gate-verifier"),
         signer: Text::new(SIGNER).unwrap(),
+        issued_at_ms,
         results,
     }
 }
@@ -142,14 +152,18 @@ fn evaluate_rows(
     older_tasks: Vec<VerifiedTaskProof>,
 ) -> (Vec<Value>, SingleTruthSummary, bool) {
     let anchor = json!({"event": 7, "ok": true, "head": head, "at_ms": 1_000});
+    let env = VerifyEnv {
+        cas_dir: None,
+        trust: Some(&fix.trust),
+        config_error: None,
+        clock: VerifyClock::from_env(crate::serve::now_ms()),
+    };
     let mut ctx = verify_mission_tasks_crypto(
         &fix.store,
         mission,
         (!peers.is_empty()).then(|| (Vec::new(), &[][..], peers)),
         Some(&anchor),
-        None,
-        Some(&fix.trust),
-        None,
+        &env,
     );
     ctx.verified_tasks.extend(older_tasks);
     let mut leaf_a = test_spec(
@@ -495,4 +509,217 @@ fn a_failing_direct_baseline_is_never_masked_by_an_older_verified_task() {
         assert!(verified);
         assert_eq!(truths[1]["kind"], "unproven", "{truths:?}");
     }
+}
+
+fn eval_with_clock(
+    fix: &Fixture,
+    mission: &Value,
+    anchor: &Value,
+    clock: VerifyClock,
+) -> (Vec<Value>, SingleTruthSummary, Value) {
+    let env = VerifyEnv {
+        cas_dir: None,
+        trust: Some(&fix.trust),
+        config_error: None,
+        clock,
+    };
+    let ctx = verify_mission_tasks_crypto(&fix.store, mission, None, Some(anchor), &env);
+    let specs = vec![
+        test_spec("domain-root", "domain", None, None, &[], false),
+        test_spec(
+            "leaf-a",
+            "capability",
+            Some("domain-root"),
+            Some("crates/a/lib.rs"),
+            &[],
+            true,
+        ),
+        test_spec(
+            "leaf-b",
+            "capability",
+            Some("domain-root"),
+            Some("crates/b/lib.rs"),
+            &["leaf-a"],
+            true,
+        ),
+    ];
+    let mut rows = vec![
+        json!({"id": "domain-root"}),
+        json!({"id": "leaf-a"}),
+        json!({"id": "leaf-b"}),
+    ];
+    let summary = attach_single_truth(&specs, Some(anchor), &ctx, &mut rows);
+    let m_ev = mission_release_evidence(mission, Some(anchor), &ctx, &summary, None);
+    (rows, summary, m_ev)
+}
+
+/// Issue #754 Part 1: verifier-authored signature TTL, hotfix non-exemption,
+/// bounded rollback grace, missing timestamp fail-closed, and fresh re-sign recovery.
+#[test]
+fn baseline_signature_ttl_enforces_expiry_hotfix_and_bounded_rollback_grace() {
+    let fix = fixture("feature_map_baseline_ttl");
+    let head = "ab".repeat(20);
+    let mission = json!({"id": fix.mission, "baseline": head, "tasks": []});
+    let clock = |now_ms: i64| VerifyClock {
+        now_ms,
+        ttl_policy: BaselineTtlPolicy {
+            ttl: 100_000,
+            rollback_grace: 20_000,
+            max_future_skew: 5_000,
+        },
+        runtime_probe_max_ttl_ms: 60_000,
+    };
+
+    store_signed(
+        &fix,
+        &head,
+        &statement_ids_at(&head, &["leaf-a", "leaf-b"], Some(1_000_000)),
+        &fix.key,
+    );
+    let forward = json!({"event": 10, "ok": true, "head": head, "at_ms": 1_050_000, "reason": "self-upgrade v2"});
+    let (rows, summary, m_ev) = eval_with_clock(&fix, &mission, &forward, clock(1_080_000));
+    assert_eq!(summary.live, 3);
+    assert_eq!(
+        rows[1]["release_evidence"]["baseline"]["ttl_state"],
+        "fresh"
+    );
+    assert_eq!(m_ev["baseline"]["expires_at_ms"], 1_100_000);
+
+    // Hotfix with expired baseline -> NEVER exempt -> StaleSignature.
+    let hotfix = json!({"event": 11, "ok": true, "head": head, "at_ms": 1_110_000, "reason": "hotfix patch"});
+    let (rows, summary, m_ev) = eval_with_clock(&fix, &mission, &hotfix, clock(1_120_000));
+    assert_eq!(summary.live, 0);
+    assert_eq!(rows[1]["single_truth"]["cause"], "stale_signature");
+    assert_eq!(m_ev["baseline"]["ttl_state"], "expired");
+
+    // Explicit rollback within bounded grace -> Live with rollback_grace; past grace -> StaleSignature.
+    let rollback = json!({"event": 12, "ok": true, "head": head, "at_ms": 1_115_000, "reason": "rollback v2 -> v1"});
+    let (rows, summary, _) = eval_with_clock(&fix, &mission, &rollback, clock(1_130_000));
+    assert_eq!(summary.live, 3);
+    assert_eq!(
+        rows[1]["release_evidence"]["baseline"]["ttl_state"],
+        "rollback_grace"
+    );
+    assert_eq!(
+        rows[1]["release_evidence"]["baseline"]["rollback_grace_until_ms"],
+        1_135_000
+    );
+    let (rows, summary, _) = eval_with_clock(&fix, &mission, &rollback, clock(1_135_001));
+    assert_eq!(summary.live, 0);
+    assert_eq!(rows[1]["single_truth"]["cause"], "stale_signature");
+
+    // Missing timestamp -> StaleSignature even on rollback; future skew -> UntrustedSignature.
+    store_signed(
+        &fix,
+        &head,
+        &statement_ids_at(&head, &["leaf-a", "leaf-b"], None),
+        &fix.key,
+    );
+    let (rows, summary, _) = eval_with_clock(&fix, &mission, &rollback, clock(1_120_000));
+    assert_eq!(summary.live, 0);
+    assert_eq!(
+        rows[1]["release_evidence"]["baseline"]["ttl_state"],
+        "missing_timestamp"
+    );
+    store_signed(
+        &fix,
+        &head,
+        &statement_ids_at(&head, &["leaf-a", "leaf-b"], Some(1_200_000)),
+        &fix.key,
+    );
+    let (rows, summary, _) = eval_with_clock(&fix, &mission, &forward, clock(1_120_000));
+    assert_eq!(summary.live, 0);
+    assert_eq!(rows[1]["single_truth"]["cause"], "untrusted_signature");
+
+    // Fresh re-sign on the deployed commit recovers immediately to Live.
+    store_signed(
+        &fix,
+        &head,
+        &statement_ids_at(&head, &["leaf-a", "leaf-b"], Some(1_120_000)),
+        &fix.key,
+    );
+    let (rows, summary, _) = eval_with_clock(&fix, &mission, &forward, clock(1_120_000));
+    assert_eq!(summary.live, 3);
+    assert_eq!(rows[1]["single_truth"]["kind"], "live");
+}
+
+/// Issue #754 Part 2: per-feature online runtime observation via PG probes
+/// (route/file/scenario), expiry fallback to unknown, commit scoping, and
+/// strict orthogonality (healthy probe never lifts unproven to verified/live).
+#[test]
+fn per_feature_runtime_probes_attribute_expire_and_never_fabricate_proofs() {
+    let fix = fixture("feature_map_runtime_probes");
+    let (head, old) = ("cd".repeat(20), "ef".repeat(20));
+    let mission = json!({"id": fix.mission, "baseline": head, "sources": ["/tmp/spawn-baseline-repo"], "tasks": []});
+    let anchor = json!({"event": 21, "ok": true, "head": head, "at_ms": 1_000_000});
+    let clock = |now_ms: i64| VerifyClock {
+        now_ms,
+        ttl_policy: BaselineTtlPolicy::default(),
+        runtime_probe_max_ttl_ms: 60_000,
+    };
+
+    fix.store
+        .feature_runtime_probe_upsert(&spawn_postgres::FeatureRuntimeProbe {
+            mission_id: fix.mission,
+            target_kind: "file",
+            target: "crates/a/lib.rs",
+            commit: &head,
+            status: "healthy",
+            source: "http_probe",
+            detail: Some("200 OK"),
+            observed_at_ms: 1_010_000,
+            expires_at_ms: 1_040_000,
+        })
+        .unwrap();
+    fix.store
+        .feature_runtime_probe_upsert(&spawn_postgres::FeatureRuntimeProbe {
+            mission_id: fix.mission,
+            target_kind: "file",
+            target: "crates/b/lib.rs",
+            commit: &old,
+            status: "healthy",
+            source: "http_probe",
+            detail: None,
+            observed_at_ms: 1_010_000,
+            expires_at_ms: 1_040_000,
+        })
+        .unwrap();
+
+    // Healthy probe never lifts unproven -> verified/live; unobserved stays unknown.
+    let (rows, _, m_ev) = eval_with_clock(&fix, &mission, &anchor, clock(1_020_000));
+    assert_eq!(rows[1]["single_truth"]["kind"], "unproven");
+    assert_eq!(rows[1]["release_evidence"]["runtime"]["state"], "healthy");
+    assert_eq!(rows[2]["release_evidence"]["runtime"]["state"], "unknown");
+    assert_eq!(rows[2]["release_evidence"]["runtime"]["source"], "none");
+    assert_eq!(rows[0]["release_evidence"]["runtime"]["state"], "unknown");
+    assert_eq!(m_ev["runtime"]["state"], "unknown");
+    assert_eq!(m_ev["runtime"]["healthy_features"], 1);
+    assert_eq!(m_ev["runtime"]["unobserved_features"], 1);
+
+    // Expired probe falls back to unknown (stale=true), never a feature failure.
+    let (rows, _, m_ev) = eval_with_clock(&fix, &mission, &anchor, clock(1_045_000));
+    assert_eq!(rows[1]["release_evidence"]["runtime"]["state"], "unknown");
+    assert_eq!(rows[1]["release_evidence"]["runtime"]["stale"], true);
+    assert_eq!(m_ev["runtime"]["state"], "unknown");
+
+    // Red probe on leaf-b marks leaf-b, domain-root, and mission red while leaf-a stays healthy.
+    fix.store
+        .feature_runtime_probe_upsert(&spawn_postgres::FeatureRuntimeProbe {
+            mission_id: fix.mission,
+            target_kind: "file",
+            target: "crates/b/lib.rs",
+            commit: &head,
+            status: "red",
+            source: "canary",
+            detail: Some("503 backend timeout"),
+            observed_at_ms: 1_020_000,
+            expires_at_ms: 1_050_000,
+        })
+        .unwrap();
+    let (rows, _, m_ev) = eval_with_clock(&fix, &mission, &anchor, clock(1_025_000));
+    assert_eq!(rows[1]["release_evidence"]["runtime"]["state"], "healthy");
+    assert_eq!(rows[2]["release_evidence"]["runtime"]["state"], "red");
+    assert_eq!(rows[0]["release_evidence"]["runtime"]["state"], "red");
+    assert_eq!(m_ev["runtime"]["state"], "red");
+    assert_eq!(m_ev["runtime"]["red_features"], 1);
 }

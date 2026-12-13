@@ -5,6 +5,7 @@
 // visual summary anchored strictly to server-owned `single_truth` fields.
 
 import type {
+  EvidenceBaseline,
   EvidenceGapKind,
   Feature,
   FeatureLocale,
@@ -84,8 +85,8 @@ const EVIDENCE_GAP_TEXT: Record<
   stale_signature: {
     labelZh: "签核过期",
     labelEn: "Stale signature",
-    nextZh: "在部署提交上重新运行受信验证端；旧提交的签名不能证明本次部署。",
-    nextEn: "Re-run the trusted verifier on the deployed commit; another commit's signature does not prove it.",
+    nextZh: "在部署提交上重新运行受信验证端以签发新基线（旧提交或已超 TTL 的签名不证明本次部署）。",
+    nextEn: "Re-run the trusted gate verifier on the deployed commit to issue a fresh signed baseline.",
   },
   untrusted_signature: {
     labelZh: "签核不受信",
@@ -132,6 +133,29 @@ export function evidenceGapNextStep(
   const text = EVIDENCE_GAP_TEXT[cause];
   if (locale === "zh") return text.nextZh;
   return serverNextStep?.trim() || text.nextEn;
+}
+
+/** Shared localized label for a baseline's signing / TTL freshness state. */
+export function baselineTtlLabel(
+  baseline: Pick<EvidenceBaseline, "signed" | "ttl_state">,
+  locale: FeatureLocale,
+): string {
+  switch (baseline.ttl_state) {
+    case "expired":
+      return locale === "zh" ? "签核过期" : "expired";
+    case "missing_timestamp":
+      return locale === "zh" ? "缺签发时间" : "no timestamp";
+    case "rollback_grace":
+      return locale === "zh" ? "回滚宽限" : "rollback grace";
+    default:
+      return baseline.signed
+        ? locale === "zh"
+          ? "已签核"
+          : "signed"
+        : locale === "zh"
+          ? "未签核"
+          : "unsigned";
+  }
 }
 
 /** Translate common server-emitted `single_truth.reason` strings into natural

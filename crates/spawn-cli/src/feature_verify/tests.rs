@@ -334,12 +334,16 @@ fn result(id: &str, passed: bool) -> BaselineCheckResult {
     }
 }
 
-fn statement(results: Vec<BaselineCheckResult>) -> BaselineAttestationStatement {
+fn statement_at(
+    results: Vec<BaselineCheckResult>,
+    issued_at_ms: Option<i64>,
+) -> BaselineAttestationStatement {
     BaselineAttestationStatement {
         commit: CommitId::new("ab".repeat(20)).unwrap(),
         registry_digest: Sha256::of(b"registry"),
         verifier_digest: Sha256::of(b"verifier"),
         signer: Text::new("orb-gate").unwrap(),
+        issued_at_ms,
         results,
     }
 }
@@ -358,9 +362,15 @@ fn stored(key: &SigningKey, statement: &BaselineAttestationStatement) -> (String
 fn only_runs_merge_into_a_verified_stored_attestation_and_refuse_tampering() {
     let key = SigningKey::from_seed(&[7; 32]).unwrap();
     let pubkey = key.public_key().0;
-    let old = statement(vec![result("cap-a", true), result("cap-c", false)]);
+    let old = statement_at(
+        vec![result("cap-a", true), result("cap-c", false)],
+        Some(1_000_000),
+    );
     let (text, sig) = stored(&key, &old);
-    let fresh = statement(vec![result("cap-b", true), result("cap-c", true)]);
+    let fresh = statement_at(
+        vec![result("cap-b", true), result("cap-c", true)],
+        Some(2_000_000),
+    );
 
     let merged = merge(&row(&text, &sig), fresh.clone(), &pubkey).unwrap();
     let ids: Vec<(&str, bool)> = merged
@@ -369,7 +379,29 @@ fn only_runs_merge_into_a_verified_stored_attestation_and_refuse_tampering() {
         .map(|r| (r.id.as_str(), r.passed))
         .collect();
     assert_eq!(ids, [("cap-a", true), ("cap-b", true), ("cap-c", true)]);
+    assert_eq!(
+        merged.issued_at_ms,
+        Some(1_000_000),
+        "partial --only merge must not silently refresh timestamp of carried-over cap-a"
+    );
     assert!(merged.encode().is_ok());
+    let full_refresh = statement_at(
+        vec![result("cap-a", true), result("cap-c", true)],
+        Some(3_000_000),
+    );
+    let refreshed = merge(&row(&text, &sig), full_refresh, &pubkey).unwrap();
+    assert_eq!(
+        refreshed.issued_at_ms,
+        Some(3_000_000),
+        "re-running all stored checks advances issued_at_ms"
+    );
+    let legacy = statement_at(vec![result("cap-a", true)], None);
+    let (legacy_text, legacy_sig) = stored(&key, &legacy);
+    let merged_legacy = merge(&row(&legacy_text, &legacy_sig), fresh.clone(), &pubkey).unwrap();
+    assert_eq!(
+        merged_legacy.issued_at_ms, None,
+        "carrying over a legacy untimestamped result never fabricates issued_at_ms"
+    );
     assert_eq!(
         merge(&serde_json::Value::Null, fresh.clone(), &pubkey).unwrap(),
         fresh

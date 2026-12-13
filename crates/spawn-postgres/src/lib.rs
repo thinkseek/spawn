@@ -326,6 +326,7 @@ pub use device_tokens::{
     MAX_DEVICE_LABEL_CHARS, MAX_DEVICE_UA_CHARS, sanitize_user_agent, validate_device_id,
     validate_device_label, validate_token_hash,
 };
+pub use features::FeatureRuntimeProbe;
 pub use follow_ups::FollowUpRow;
 pub use gateway::{
     HumanInput, HumanKey, HumanMaster, HumanPause, HumanResume, HumanTask, HumanWrite,
@@ -384,6 +385,8 @@ pub const SCHEMA: &str = concat!(
     include_str!("../sql/checkpoints.sql"),
     "\n",
     include_str!("../sql/cost_reconcile.sql"),
+    "\n",
+    include_str!("../sql/feature_ttl.sql"),
 );
 
 /// Dispatch admission, relaxation grants, atomic budget reservation, and

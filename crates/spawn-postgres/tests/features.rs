@@ -322,6 +322,45 @@ fn feature_attestations_upsert_and_read_back_by_mission_and_commit() {
     );
 }
 
+#[test]
+fn feature_runtime_probes_upsert_and_read_back_by_mission() {
+    let (store, _schema) = store("feature_runtime_probes");
+    let commit = "a".repeat(40);
+    assert_eq!(store.feature_runtime_probes_get(&[9]).unwrap(), json!([]));
+    let probe = spawn_postgres::FeatureRuntimeProbe {
+        mission_id: 9,
+        target_kind: "route",
+        target: "/api/features",
+        commit: &commit,
+        status: "healthy",
+        source: "http_probe",
+        detail: Some("200 OK"),
+        observed_at_ms: 10_000,
+        expires_at_ms: 70_000,
+    };
+    assert_eq!(store.feature_runtime_probe_upsert(&probe).unwrap(), 1);
+    let rows = store.feature_runtime_probes_get(&[9]).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["target_kind"], "route");
+    assert_eq!(rows[0]["target"], "/api/features");
+    assert_eq!(rows[0]["status"], "healthy");
+    assert_eq!(rows[0]["detail"], "200 OK");
+
+    let updated = spawn_postgres::FeatureRuntimeProbe {
+        status: "red",
+        detail: Some("500 internal error"),
+        observed_at_ms: 20_000,
+        expires_at_ms: 80_000,
+        ..probe
+    };
+    store.feature_runtime_probe_upsert(&updated).unwrap();
+    let rows = store.feature_runtime_probes_get(&[9]).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["status"], "red");
+    assert_eq!(rows[0]["observed_at_ms"], 20_000);
+    assert_eq!(store.feature_runtime_probes_get(&[10]).unwrap(), json!([]));
+}
+
 /// Every mission whose first source is one of a set, in any state (a closed
 /// sibling's landings still moved the shared main), and each such source's
 /// recorded `source.moved` edges, oldest first.

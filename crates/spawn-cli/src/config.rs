@@ -784,6 +784,58 @@ pub(crate) fn env_or(name: &str, fallback: &str) -> String {
     env_value(name).unwrap_or_else(|| fallback.to_string())
 }
 
+/// Default TTL for a signed feature baseline attestation (7 days).
+pub(crate) const DEFAULT_FEATURE_BASELINE_TTL_SECS: u64 = 7 * 24 * 3_600;
+/// Default bounded rollback grace window for a valid-but-expired baseline
+/// on the exact rolled-back commit (24 hours; `0` disables rollback grace).
+pub(crate) const DEFAULT_FEATURE_ROLLBACK_GRACE_SECS: u64 = 24 * 3_600;
+/// Maximum server-side TTL accepted for an online runtime probe observation (1 hour).
+pub(crate) const DEFAULT_FEATURE_RUNTIME_PROBE_TTL_SECS: u64 = 3_600;
+
+/// Parse `SPAWN_FEATURE_BASELINE_TTL_SECS` into milliseconds. Zero or invalid
+/// values never disable TTL and fall back to [`DEFAULT_FEATURE_BASELINE_TTL_SECS`].
+pub(crate) fn feature_baseline_ttl_ms_from(text: Option<&str>) -> i64 {
+    let secs = text
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_FEATURE_BASELINE_TTL_SECS);
+    i64::try_from(secs.saturating_mul(1_000)).unwrap_or(i64::MAX)
+}
+
+/// Parse `SPAWN_FEATURE_ROLLBACK_GRACE_SECS` into milliseconds (`0` disables grace,
+/// capped at 7 days so rollback grace can never become permanent exemption).
+pub(crate) fn feature_rollback_grace_ms_from(text: Option<&str>) -> i64 {
+    let secs = text
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_FEATURE_ROLLBACK_GRACE_SECS, |s| {
+            s.min(DEFAULT_FEATURE_BASELINE_TTL_SECS)
+        });
+    i64::try_from(secs.saturating_mul(1_000)).unwrap_or(i64::MAX)
+}
+
+/// Parse `SPAWN_FEATURE_RUNTIME_PROBE_TTL_SECS` into milliseconds (clamped to 60s..=24h).
+pub(crate) fn feature_runtime_probe_ttl_ms_from(text: Option<&str>) -> i64 {
+    let secs = text
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .map_or(DEFAULT_FEATURE_RUNTIME_PROBE_TTL_SECS, |s| {
+            s.clamp(60, 86_400)
+        });
+    i64::try_from(secs.saturating_mul(1_000)).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn feature_baseline_ttl_ms() -> i64 {
+    feature_baseline_ttl_ms_from(env_value("SPAWN_FEATURE_BASELINE_TTL_SECS").as_deref())
+}
+
+pub(crate) fn feature_rollback_grace_ms() -> i64 {
+    feature_rollback_grace_ms_from(env_value("SPAWN_FEATURE_ROLLBACK_GRACE_SECS").as_deref())
+}
+
+pub(crate) fn feature_runtime_probe_ttl_ms() -> i64 {
+    feature_runtime_probe_ttl_ms_from(env_value("SPAWN_FEATURE_RUNTIME_PROBE_TTL_SECS").as_deref())
+}
+
 /// Where `SPAWN_DATABASE_URL` comes from, as the usage and the error of a
 /// command run without it say (GitHub #63, part 3): spawn reads it from its
 /// environment only, and a fleet host keeps it in the loop's `spawn.env`.
@@ -2582,6 +2634,35 @@ mod workspace_tests {
         assert_eq!(
             hardware_telemetry_cache_path_with(&make_env(&[])),
             PathBuf::from(".spawn/hardware-telemetry-history.json")
+        );
+    }
+
+    #[test]
+    fn feature_ttl_parsers_fail_closed_on_zero_and_bound_grace_and_probes() {
+        use super::{
+            DEFAULT_FEATURE_BASELINE_TTL_SECS, feature_baseline_ttl_ms_from,
+            feature_rollback_grace_ms_from, feature_runtime_probe_ttl_ms_from,
+        };
+        let default_ttl = DEFAULT_FEATURE_BASELINE_TTL_SECS
+            .saturating_mul(1_000)
+            .cast_signed();
+        assert_eq!(feature_baseline_ttl_ms_from(None), default_ttl);
+        assert_eq!(feature_baseline_ttl_ms_from(Some("0")), default_ttl);
+        assert_eq!(feature_baseline_ttl_ms_from(Some("bad")), default_ttl);
+        assert_eq!(feature_baseline_ttl_ms_from(Some("3600")), 3_600_000);
+
+        assert_eq!(feature_rollback_grace_ms_from(Some("0")), 0);
+        assert_eq!(feature_rollback_grace_ms_from(Some("600")), 600_000);
+        assert_eq!(
+            feature_rollback_grace_ms_from(Some("999999999")),
+            default_ttl
+        );
+
+        assert_eq!(feature_runtime_probe_ttl_ms_from(Some("10")), 60_000);
+        assert_eq!(feature_runtime_probe_ttl_ms_from(Some("900")), 900_000);
+        assert_eq!(
+            feature_runtime_probe_ttl_ms_from(Some("999999")),
+            86_400_000
         );
     }
 }

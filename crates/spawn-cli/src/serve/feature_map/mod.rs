@@ -12,6 +12,7 @@ mod graph;
 mod mapping;
 mod model;
 mod provenance;
+mod runtime_obs;
 mod sources;
 mod spawn_repo;
 mod specs;

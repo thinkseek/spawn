@@ -161,10 +161,31 @@ fn merge(row: &Value, fresh: Statement, pubkey: &[u8; 32]) -> Result<Statement, 
     if key(&old) != key(&fresh) || old.signer != fresh.signer {
         return Err("stored attestation names another commit, registry, verifier or signer".into());
     }
+    let fresh_ids: std::collections::BTreeSet<&str> =
+        fresh.results.iter().map(|r| r.id.as_str()).collect();
+    let carried_over = old
+        .results
+        .iter()
+        .any(|r| !fresh_ids.contains(r.id.as_str()));
+    // An `--only` merge must never silently refresh `issued_at_ms` for older
+    // carried-over check results that were not re-executed in this run.
+    let issued_at_ms = if carried_over {
+        match (old.issued_at_ms, fresh.issued_at_ms) {
+            (Some(old_ts), Some(fresh_ts)) => Some(old_ts.min(fresh_ts)),
+            (None, _) => None,
+            (Some(old_ts), None) => Some(old_ts),
+        }
+    } else {
+        fresh.issued_at_ms
+    };
     let mut by_id: BTreeMap<_, _> = old.results.into_iter().map(|r| (r.id.clone(), r)).collect();
     by_id.extend(fresh.results.into_iter().map(|r| (r.id.clone(), r)));
     let results = by_id.into_values().collect();
-    Ok(Statement { results, ..fresh })
+    Ok(Statement {
+        issued_at_ms,
+        results,
+        ..fresh
+    })
 }
 
 /// Run checks in `<work>/tree`: an external `gate`'s scripts in place, else from a
@@ -305,11 +326,13 @@ pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
     let scenarios = gate.clone().unwrap_or_else(|| tree.join("rsi/scenarios"));
     let registry = std::fs::read(tree.join("docs/feature-map/registry.json")).map_err(err)?;
     let signer = spawn_core::coord::Text::new(signer.unwrap_or("dry-run".into()));
+    let issued_at_ms = Some(crate::serve::now_ms());
     let statement = Statement {
         commit: spawn_core::id::CommitId::new(commit.clone()).map_err(err)?,
         registry_digest: Sha256::of(&registry),
         verifier_digest: verifier_digest(&tree, &scenarios)?,
         signer: signer.map_err(err)?,
+        issued_at_ms,
         results: run_checks(
             &repo,
             &commit,

@@ -53,6 +53,9 @@ fn each_part_follows_its_own_table() {
                  values (1, 'c', 'r', 22);
              insert into mission_feature_attestations (mission_id, commit, statement, signature, at_ms)
                  values (1, 'c', 's', 'g', 33);
+             insert into mission_feature_runtime_probes
+                 (mission_id, target_kind, target, commit, status, source, detail, observed_at_ms, expires_at_ms)
+                 values (1, 'route', '/api/features', 'c', 'healthy', 'probe', null, 37, 99);
              insert into spawn_node_state (name, last_beat_ms, spec_at_ms, degraded_at_ms)
                  values ('n1', 40, 44, null), ('n2', null, null, 7);",
         )
@@ -65,6 +68,7 @@ fn each_part_follows_its_own_table() {
             triage_max_ms: 11,
             feature_maps_max_ms: 22,
             attestations_max_ms: 33,
+            runtime_probes_max_ms: 37,
             node_state_max_ms: 44,
         }
     );

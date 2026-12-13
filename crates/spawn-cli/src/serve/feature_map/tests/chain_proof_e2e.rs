@@ -1330,16 +1330,16 @@ fn eval_truth_kinds(
     mission: &Value,
     cas_dir: Option<&std::path::Path>,
 ) -> (super::super::chain_proof::SingleTruthContext, Vec<String>) {
-    use super::super::chain_proof::{attach_single_truth, verify_mission_tasks_crypto};
-    let ctx = verify_mission_tasks_crypto(
-        &fix.store,
-        mission,
-        None,
-        None,
+    use super::super::chain_proof::{
+        VerifyClock, VerifyEnv, attach_single_truth, verify_mission_tasks_crypto,
+    };
+    let env = VerifyEnv {
         cas_dir,
-        Some(&fix.trust),
-        None,
-    );
+        trust: Some(&fix.trust),
+        config_error: None,
+        clock: VerifyClock::from_env(crate::serve::now_ms()),
+    };
+    let ctx = verify_mission_tasks_crypto(&fix.store, mission, None, None, &env);
     let mut rows = vec![json!({"id": "leaf-a"}), json!({"id": "leaf-b"})];
     attach_single_truth(&fix.specs, None, &ctx, &mut rows);
     let kinds = rows
@@ -1497,14 +1497,18 @@ fn shared_source_ctx(
     moves: &[spawn_postgres::SourceMovedEdge],
 ) -> super::super::chain_proof::SingleTruthContext {
     let mission = json!({"id": fix.mission_id, "baseline": null, "tasks": own});
+    let env = super::super::chain_proof::VerifyEnv {
+        cas_dir: Some(&fix.cas_dir),
+        trust: Some(&fix.trust),
+        config_error: None,
+        clock: super::super::chain_proof::VerifyClock::from_env(crate::serve::now_ms()),
+    };
     super::super::chain_proof::verify_mission_tasks_crypto(
         &fix.store,
         &mission,
         Some((landed.to_vec(), moves, Vec::new())),
         None,
-        Some(&fix.cas_dir),
-        Some(&fix.trust),
-        None,
+        &env,
     )
 }
 
@@ -1594,7 +1598,9 @@ fn shared_source_landings_chain_across_siblings_and_recorded_moves() {
 /// a feature none of them touched inherits `B`. A gap after `B` fails closed.
 #[test]
 fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
-    use super::super::chain_proof::{attach_single_truth, verify_mission_tasks_crypto};
+    use super::super::chain_proof::{
+        VerifyClock, VerifyEnv, attach_single_truth, verify_mission_tasks_crypto,
+    };
     use spawn_core::coord::{
         BaselineAttestationStatement, BaselineCheckResult, baseline_check_digest,
     };
@@ -1628,6 +1634,7 @@ fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
         registry_digest: Sha256::of(b"registry"),
         verifier_digest: Sha256::of(b"gate-bin-warm-cache"),
         signer: Text::new("gate-runner-wc").expect("signer"),
+        issued_at_ms: Some(crate::serve::now_ms()),
         results: ["leaf-a", "leaf-b", "leaf-c"].map(result).to_vec(),
     };
     let text = String::from_utf8(statement.encode().expect("encode")).expect("utf8");
@@ -1651,8 +1658,13 @@ fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
     ));
     let eval = |tasks: Vec<Value>| {
         let mission = json!({"id": fix.mission_id, "baseline": m2, "tasks": tasks});
-        let (cas, trust) = (Some(fix.cas_dir.as_path()), Some(&fix.trust));
-        let ctx = verify_mission_tasks_crypto(&fix.store, &mission, None, None, cas, trust, None);
+        let env = VerifyEnv {
+            cas_dir: Some(fix.cas_dir.as_path()),
+            trust: Some(&fix.trust),
+            config_error: None,
+            clock: VerifyClock::from_env(crate::serve::now_ms()),
+        };
+        let ctx = verify_mission_tasks_crypto(&fix.store, &mission, None, None, &env);
         let mut rows: Vec<Value> = ["leaf-a", "leaf-b", "leaf-c"]
             .map(|id| json!({"id": id}))
             .into();

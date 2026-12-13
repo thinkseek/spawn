@@ -4487,6 +4487,7 @@
       "summary": "Evidence-derived four-state capability map (planned, implemented, verified, live) with provenance, gaps, blockers, and deploy anchor (PR #82); its Coverage tab (`#/features/coverage`) holds file coverage and dependency checks.",
       "files": [
         "crates/spawn-cli/src/feature_landings.rs",
+        "crates/spawn-cli/src/feature_observe.rs",
         "crates/spawn-cli/src/feature_verify.rs",
         "crates/spawn-cli/src/feature_verify/tests.rs",
         "crates/spawn-cli/src/serve/feature_map/answer.rs",
@@ -4497,6 +4498,7 @@
         "crates/spawn-cli/src/serve/feature_map/mod.rs",
         "crates/spawn-cli/src/serve/feature_map/model.rs",
         "crates/spawn-cli/src/serve/feature_map/provenance.rs",
+        "crates/spawn-cli/src/serve/feature_map/runtime_obs.rs",
         "crates/spawn-cli/src/serve/feature_map/sources.rs",
         "crates/spawn-cli/src/serve/feature_map/spawn_repo.rs",
         "crates/spawn-cli/src/serve/feature_map/specs.rs",
@@ -4515,6 +4517,7 @@
         "crates/spawn-cli/src/serve/feature_map/translate.rs",
         "crates/spawn-cli/src/serve/feature_map/truth.rs",
         "crates/spawn-cli/src/serve/feature_map/truth_target.rs",
+        "crates/spawn-postgres/sql/feature_ttl.sql",
         "crates/spawn-postgres/src/features.rs",
         "crates/spawn-postgres/tests/features.rs",
         "docs/feature-map-mindmap.md",
