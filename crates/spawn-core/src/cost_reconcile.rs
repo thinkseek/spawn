@@ -112,6 +112,9 @@ pub fn canonical_model_id(raw: &str) -> Option<String> {
     while let Some(next) = strip_effort(cur).or_else(|| strip_date(cur)) {
         cur = next;
     }
+    if cur.is_empty() {
+        return None;
+    }
     let canonical = match cur {
         "gemini-pro-orchestrator-neon" => "gemini-4-neon",
         "gemini-pro-orchestrator" => "gemini-4-carbon",
@@ -866,5 +869,12 @@ mod tests {
             None
         ));
         assert_eq!(canonical_model_id("   "), None);
+        assert_eq!(canonical_model_id("\t\n\r "), None);
+        assert_eq!(canonical_model_id("-high"), None);
+        assert_eq!(canonical_model_id("-20261128"), None);
+        assert_eq!(canonical_model_id("-high-20261128"), None);
+        assert_eq!(canonical_model_id("-20261128-high"), None);
+        assert!(!models_conflict(Some("\t"), Some("gemini-4-neon"), None));
+        assert!(!models_conflict(Some("-high"), Some("gemini-4-neon"), None));
     }
 }

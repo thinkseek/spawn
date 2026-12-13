@@ -259,7 +259,7 @@ mod tests {
         let key = primary();
         let mut big = grant();
         big.env = Some(
-            [("SPAWN_GATE_JOBS", "x".repeat(9000))]
+            [("SPAWN_GATE_JOBS", "x".repeat(33_000))]
                 .into_iter()
                 .collect(),
         );

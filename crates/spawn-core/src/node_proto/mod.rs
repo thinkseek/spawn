@@ -50,7 +50,7 @@ pub enum Limit {
     Enroll,
     /// A GET carries no body.
     GetBody,
-    /// A grant's JSON bytes: under 8 KB.
+    /// A grant's JSON bytes: under 32 KiB.
     Grant,
     /// A result's metadata line: 256 KiB.
     ResultMeta,

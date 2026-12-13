@@ -58,9 +58,9 @@ returns boolean language sql immutable as $$
             end as att
         from (
             select
-                nullif(regexp_replace(regexp_replace(regexp_replace(lower(btrim(coalesce(p_req, ''))), '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as req,
-                nullif(regexp_replace(regexp_replace(regexp_replace(lower(btrim(coalesce(p_rep, ''))), '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as rep,
-                nullif(regexp_replace(regexp_replace(regexp_replace(lower(btrim(coalesce(p_att, ''))), '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as att
+                nullif(regexp_replace(regexp_replace(regexp_replace(lower(btrim(regexp_replace(coalesce(p_req, ''), '^\s+|\s+$', '', 'g'), E' \t\r\n\x0b\x0c' || chr(160) || chr(12288))), '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as req,
+                nullif(regexp_replace(regexp_replace(regexp_replace(lower(btrim(regexp_replace(coalesce(p_rep, ''), '^\s+|\s+$', '', 'g'), E' \t\r\n\x0b\x0c' || chr(160) || chr(12288))), '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as rep,
+                nullif(regexp_replace(regexp_replace(regexp_replace(lower(btrim(regexp_replace(coalesce(p_att, ''), '^\s+|\s+$', '', 'g'), E' \t\r\n\x0b\x0c' || chr(160) || chr(12288))), '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as att
         ) s
     )
     select coalesce(

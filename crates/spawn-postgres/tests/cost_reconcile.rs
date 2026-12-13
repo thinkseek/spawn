@@ -880,6 +880,16 @@ fn agy_alias_and_effort_suffix_parity_between_sql_and_core() {
             Some("claude-opus-5-5"),
             true,
         ),
+        (
+            Some("\t\n \u{00a0}\u{3000}"),
+            Some("gemini-4-neon"),
+            None,
+            false,
+        ),
+        (Some("-high"), Some("gemini-4-neon"), None, false),
+        (Some("-20261128"), Some("gemini-4-neon"), None, false),
+        (Some("-high-20261128"), Some("gemini-4-neon"), None, false),
+        (Some("-20261128-high"), Some("gemini-4-neon"), None, false),
     ];
     for (req, rep, att, want) in cases {
         let core = spawn_core::cost_reconcile::models_conflict(req, rep, att);

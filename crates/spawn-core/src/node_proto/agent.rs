@@ -597,7 +597,7 @@ mod tests {
             .is_ok()
         );
         assert!(matches!(
-            bad(|i| i.initial_prompt = Some("x".repeat(9000))),
+            bad(|i| i.initial_prompt = Some("x".repeat(33_000))),
             Err(Error::TooLarge {
                 limit: Limit::Grant,
                 ..

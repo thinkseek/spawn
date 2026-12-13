@@ -14245,7 +14245,7 @@ language sql immutable as $$
 -- `context_digest` (a `sha256:` digest) exactly when the artifacts carry
 -- one `context_pack`, of that digest and of 1 byte to 64 MiB
 -- (`Grant::validate`, Track 2B); the grant
--- within 8 KiB (bounded from above by the spec's text); one slot of its
+-- within 32 KiB (bounded from above by the spec's text); one slot of its
 -- engine's pool; every charge (a tier's too) a positive integer below
 -- 2^53; never both tiers; unattended exactly when `oneshot`, then an engine that needs no
 -- operator (`claude`, `codex`, `agy`) and one tier charged; attended, never L0 (the jail's tmpfs).
