@@ -5098,6 +5098,7 @@
         "rsi/scenarios/nightly/075.sh",
         "rsi/scenarios/nightly/077.sh",
         "rsi/scenarios/nightly/079.sh",
+        "web/src/components/cost/CostCoverage.tsx",
         "web/src/components/cost/CostDashboard.tsx",
         "web/src/components/cost/CostView.tsx",
         "web/src/components/scorecard/FleetDecisions.tsx",

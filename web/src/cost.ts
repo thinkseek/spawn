@@ -99,6 +99,9 @@ export interface CostAnswer extends CostLandings {
   /** Each mission with a daily budget and its spend of the UTC day so far:
    * the reading the `cost_budget` alert takes. */
   budgets?: CostBudget[];
+  /** Per-execution usage coverage of the window's remote agent jobs
+   * (GitHub #728); absent in an answer from before it. */
+  coverage?: CostCoverage;
 }
 
 export interface CostPrevious extends CostLandings {
@@ -117,6 +120,75 @@ export interface CostBudget {
   mission: number;
   budget_usd: number;
   spent_usd: number;
+}
+
+/** One remote agent job's usage coverage (GitHub #728): whether its
+ * execution has usage, and when it does whether every message is priced.
+ * The denominator is every agent job that finished in the window, so a job
+ * with no usage and no execution record is still a row. */
+export type CoverageStatus =
+  | "collected"
+  | "collected_unpriced"
+  | "not_provided"
+  | "collection_failed";
+
+/** Why a job has no usage. `unsupported`: the source could not read a
+ * native session; `unknown`: it could, and the run ended, yet sent none;
+ * `no_execution`: the terminal pushed nothing; `failed`: the run failed. */
+export type CoverageReason = "unsupported" | "unknown" | "no_execution" | "failed";
+
+export interface CostCoverageRow {
+  /** `exec_<job_id>` (AR-5C); the execution the cost record keys. */
+  execution: string;
+  job: string;
+  node: string | null;
+  node_version: string | null;
+  engine: string | null;
+  /** The grant's `inputs.model`; null when it pinned none. */
+  requested_model: string | null;
+  /** The model(s) the usage named. */
+  reported_models: string[];
+  /** True when a reported model differs from the requested one; null when
+   * no model was requested. */
+  model_mismatch: boolean | null;
+  task: number | null;
+  mission: number | null;
+  /** When the job was enqueued (a remote execution records no start event). */
+  queued_at_ms: number;
+  ended_at_ms: number;
+  outcome: string;
+  attempts: number;
+  /** Whether any event or cost message named the execution; false for a job
+   * whose terminal pushed nothing (still in the denominator). */
+  has_execution?: boolean;
+  coverage: CoverageStatus;
+  reason: CoverageReason | null;
+  messages: number;
+  tokens: CostTokens;
+  unpriced_tokens: number;
+  /** The priced messages' dollars; null when there are no messages. */
+  estimate_usd: number | null;
+}
+
+/** The window's coverage of its remote agent jobs (GitHub #728): the
+ * denominator and the four outcomes, the missing reasons, and each job's
+ * row (the API lists at most 500, `truncated` past that). */
+export interface CostCoverage {
+  total: number;
+  collected: number;
+  collected_unpriced: number;
+  not_provided: number;
+  collection_failed: number;
+  with_usage: number;
+  missing: number;
+  unpriced: number;
+  model_mismatch: number;
+  retried: number;
+  reasons: Partial<Record<CoverageReason, number>>;
+  outcomes: Record<string, number>;
+  listed: number;
+  truncated: boolean;
+  executions: CostCoverageRow[];
 }
 
 /** One line of the page: its id, its cost as shown, whether any of its use
@@ -476,6 +548,240 @@ export function costView(answer: Partial<CostAnswer> | null | undefined, locale:
     agents: agents.rows.slice(0, TOP_ROWS),
     agents_more: fold(agents.dollars, "agent", TOP_ROWS, locale),
     since: countedSince(answer, locale),
+  };
+}
+
+// --- Per-execution usage coverage (GitHub #728): the remote agent jobs in
+// the window, joined by execution id to the same cost record. A job with no
+// usage is not $0: it says why it has none, and its actual paid amount is
+// unknown without a provider receipt.
+
+/** How many coverage rows the page lists; the API's own cap is larger. */
+export const COVERAGE_ROWS_SHOWN = 50;
+
+/** One coverage row as the page shows it. */
+export interface CoverageRowView {
+  key: string;
+  execution: string;
+  job: string;
+  node: string | null;
+  nodeVersion: string | null;
+  engine: string | null;
+  outcomeText: string;
+  status: CoverageStatus;
+  statusText: string;
+  reasonText: string | null;
+  mismatchText: string | null;
+  attempts: number;
+  /** The in-plan token use made compact ("12K"); "—" with no usage. */
+  usageText: string;
+  /** The price table's estimate of the recorded use: a figure, "unpriced"
+   * when every recorded token is unpriced (never "$0.00"), or "—" when the
+   * job has no usage at all (missing is not zero). */
+  estimateText: string;
+  /** "unknown (no receipt)" always: no provider receipt is read. */
+  paidText: string;
+  /** "+ 8,000 tokens unpriced"; null when all recorded use is priced or
+   * there is none. */
+  unpricedText: string | null;
+}
+
+/** The window's coverage as the page shows it. */
+export interface CoverageView {
+  total: number;
+  withUsage: number;
+  missing: number;
+  /** "2 of 17 executions have usage (12%)". */
+  headline: string;
+  /** "15 missing: 5 unsupported, 4 reason unknown, 3 no execution record,
+   * 3 run failed". */
+  detail: string;
+  /** Each job's outcome, with retries and model mismatches: "14 completed ·
+   * 2 failed · 1 cancelled · 2 retried · 2 model mismatches". */
+  outcomes: string;
+  /** The table's column headings. */
+  columns: { status: string; usage: string; estimate: string; paid: string };
+  /** Why the paid column never reads as a figure. */
+  paidNote: string;
+  rows: CoverageRowView[];
+  /** How many of the answer's rows the page lists. */
+  shown: number;
+  /** Whether the API (or the page) left rows out. */
+  truncated: boolean;
+}
+
+const COVERAGE_STATUS_ZH: Record<CoverageStatus, string> = {
+  collected: "已采集",
+  collected_unpriced: "已采集·未定价",
+  not_provided: "未提供",
+  collection_failed: "采集失败",
+};
+
+const COVERAGE_STATUS_EN: Record<CoverageStatus, string> = {
+  collected: "recorded",
+  collected_unpriced: "recorded, unpriced",
+  not_provided: "not provided",
+  collection_failed: "collection failed",
+};
+
+const COVERAGE_REASON_ZH: Record<CoverageReason, string> = {
+  unsupported: "不支持（无法读取原生用量）",
+  unknown: "原因未知",
+  no_execution: "无执行记录",
+  failed: "运行失败",
+};
+
+const COVERAGE_REASON_EN: Record<CoverageReason, string> = {
+  unsupported: "unsupported (no native usage to read)",
+  unknown: "reason unknown",
+  no_execution: "no execution record",
+  failed: "run failed",
+};
+
+const OUTCOME_ZH: Record<string, string> = {
+  completed: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+  fallback_local: "本地回退",
+};
+
+const OUTCOME_EN: Record<string, string> = {
+  completed: "completed",
+  failed: "failed",
+  cancelled: "cancelled",
+  fallback_local: "fell back locally",
+};
+
+function coverageStatusText(status: CoverageStatus, locale: Locale): string {
+  return locale === "zh" ? COVERAGE_STATUS_ZH[status] : COVERAGE_STATUS_EN[status];
+}
+
+function coverageReasonText(reason: CoverageReason, locale: Locale): string {
+  return locale === "zh" ? COVERAGE_REASON_ZH[reason] : COVERAGE_REASON_EN[reason];
+}
+
+function outcomeText(outcome: string, locale: Locale): string {
+  const words = locale === "zh" ? OUTCOME_ZH : OUTCOME_EN;
+  return words[outcome] ?? outcome;
+}
+
+function coveragePercent(withUsage: number, total: number): string {
+  if (total <= 0) return "0%";
+  const share = withUsage / total;
+  if (withUsage > 0 && share < 0.01) return "<1%";
+  return `${Math.round(share * 100)}%`;
+}
+
+function coverageRowView(row: CostCoverageRow, locale: Locale): CoverageRowView {
+  const tokens = tokenSum(row.tokens);
+  const unpriced = count(row.unpriced_tokens);
+  const priced = tokens - unpriced;
+  const hasUsage = count(row.messages) > 0;
+  const estimate = !hasUsage
+    ? "—"
+    : unpriced > 0 && priced <= 0
+      ? unpricedWord(locale)
+      : formatUsd(typeof row.estimate_usd === "number" ? row.estimate_usd : 0);
+  const reported = Array.isArray(row.reported_models) ? row.reported_models : [];
+  const mismatch = row.model_mismatch === true;
+  return {
+    key: String(row.job || row.execution || ""),
+    execution: String(row.execution ?? ""),
+    job: String(row.job ?? ""),
+    node: row.node ?? null,
+    nodeVersion: row.node_version ?? null,
+    engine: row.engine ?? null,
+    outcomeText: outcomeText(String(row.outcome ?? ""), locale),
+    status: row.coverage,
+    statusText: coverageStatusText(row.coverage, locale),
+    reasonText: row.reason ? coverageReasonText(row.reason, locale) : null,
+    mismatchText: mismatch
+      ? tr(
+          locale,
+          `模型标识不符：请求 ${row.requested_model ?? "?"}，上报 ${reported.join("、")}`,
+          `model mismatch: requested ${row.requested_model ?? "?"}, reported ${reported.join(", ")}`,
+        )
+      : null,
+    attempts: count(row.attempts),
+    usageText: hasUsage ? compactCount(tokens) : "—",
+    estimateText: estimate,
+    paidText: tr(locale, "未知（无回执）", "unknown (no receipt)"),
+    unpricedText: unpricedText(unpriced, locale),
+  };
+}
+
+/** The window's per-execution coverage (GitHub #728), from the answer's
+ * `coverage`: the denominator and the collected/unpriced/not-provided/
+ * collection-failed split, why each missing job has none, each job's
+ * recorded use, the price table's estimate, and the actual paid amount
+ * (unknown: no receipt is read, never zero). A job with no usage reads "—",
+ * never "$0.00". */
+export function coverageView(
+  answer: Partial<CostAnswer> | null | undefined,
+  locale: Locale = "en",
+): CoverageView {
+  const coverage = answer?.coverage;
+  const total = count(coverage?.total);
+  const withUsage = count(coverage?.with_usage);
+  const missing = count(coverage?.missing);
+  const percent = coveragePercent(withUsage, total);
+  const reasons: Partial<Record<CoverageReason, number>> = coverage?.reasons ?? {};
+  const reasonBits = (
+    [
+      ["unsupported", tr(locale, "不支持", "unsupported")],
+      ["unknown", tr(locale, "原因未知", "reason unknown")],
+      ["no_execution", tr(locale, "无执行记录", "no execution record")],
+      ["failed", tr(locale, "运行失败", "run failed")],
+    ] as [CoverageReason, string][]
+  )
+    .filter(([reason]) => count(reasons[reason]) > 0)
+    .map(([reason, word]) => `${count(reasons[reason])} ${word}`);
+  const outcomes: Record<string, number> = coverage?.outcomes ?? {};
+  const outcomeBits = [
+    `${count(outcomes.completed)} ${outcomeText("completed", locale)}`,
+    `${count(outcomes.failed)} ${outcomeText("failed", locale)}`,
+    `${count(outcomes.cancelled)} ${outcomeText("cancelled", locale)}`,
+  ];
+  if (count(outcomes.fallback_local) > 0) {
+    outcomeBits.push(`${count(outcomes.fallback_local)} ${outcomeText("fallback_local", locale)}`);
+  }
+  if (count(coverage?.retried) > 0) {
+    outcomeBits.push(`${count(coverage?.retried)} ${tr(locale, "重试", "retried")}`);
+  }
+  if (count(coverage?.model_mismatch) > 0) {
+    outcomeBits.push(`${count(coverage?.model_mismatch)} ${tr(locale, "模型标识不符", "model mismatches")}`);
+  }
+  const all = Array.isArray(coverage?.executions) ? coverage.executions : [];
+  const rows = all.slice(0, COVERAGE_ROWS_SHOWN).map((row) => coverageRowView(row, locale));
+  return {
+    total,
+    withUsage,
+    missing,
+    headline: tr(
+      locale,
+      `共 ${total} 次执行，${withUsage} 次有用量（${percent}）`,
+      `${withUsage} of ${total} executions have usage (${percent})`,
+    ),
+    detail: tr(
+      locale,
+      `缺失 ${missing}：${reasonBits.length > 0 ? reasonBits.join("、") : "—"}`,
+      `${missing} missing: ${reasonBits.length > 0 ? reasonBits.join(", ") : "—"}`,
+    ),
+    outcomes: outcomeBits.join(" · "),
+    columns: {
+      status: tr(locale, "覆盖", "Coverage"),
+      usage: tr(locale, "订阅内用量", "In-plan usage"),
+      estimate: tr(locale, "价表估算", "Price-table estimate"),
+      paid: tr(locale, "实付", "Actual paid"),
+    },
+    paidNote: tr(
+      locale,
+      "实付未读取供应商回执，金额未知，不能按零计。",
+      "Actual paid is unknown: no provider receipt is read, never zero.",
+    ),
+    rows,
+    shown: rows.length,
+    truncated: coverage?.truncated === true || all.length > rows.length,
   };
 }
 

@@ -11566,6 +11566,74 @@ mod tests {
         });
     }
 
+    /// GitHub #728, through the HTTP handler: `/api/cost` carries the
+    /// per-execution usage coverage the Cost page shows, joining a remote
+    /// agent job to the same cost record by execution id. The existing
+    /// window figures are unchanged beside it.
+    #[test]
+    fn the_cost_answer_carries_per_execution_usage_coverage() {
+        in_test_schema(|owner, store| {
+            let now = store.database_now_ms().expect("now");
+            let mut db = postgres::Client::connect(owner, postgres::NoTls).expect("the owner");
+            db.execute(
+                "insert into spawn_node_state (name, node_id, pubkey, status, beat)
+                 values ('n252', repeat('a', 64), decode(repeat('ab', 32), 'hex'), 'active',
+                         '{\"node_version\":\"0.1.25\"}'::jsonb)",
+                &[],
+            )
+            .expect("a node");
+            db.execute(
+                "insert into spawn_remote_jobs
+                     (job_id, kind, state, mission_id, task_id, spec, enqueued_at_ms,
+                      finished_at_ms, exit_code, attempts, node_id)
+                 values ('agent-728-api-0001', 'agent', 'completed', 1, 42,
+                         '{\"inputs\":{\"engine\":\"claude\",\"model\":\"claude-opus-5-5\"}}'::jsonb,
+                         $1, $2, 0, 1, repeat('a', 64))",
+                &[&(now - 3_600_000), &(now - 60_000)],
+            )
+            .expect("a remote agent job");
+            db.execute(
+                "insert into spawn_cost_messages
+                     (message_id, execution_id, agent_id, session_id, task_id, mission_id,
+                      model, at_ms, input_tokens, output_tokens, cache_write_tokens,
+                      cache_read_tokens, usd, rates, event_id, event_at_ms, recorded_at_ms)
+                 values ('msg-api-1', 'exec_agent-728-api-0001', 'agent_term_api',
+                         'session_term_api', 42, 1, 'claude-sonnet-4-5', $1,
+                         1000000, 0, 0, 0, 3,
+                         '{\"input\":3,\"output\":15,\"cache_write\":3.75,\"cache_read\":0.3}'::jsonb,
+                         1, $1, $1)",
+                &[&(now - 120_000)],
+            )
+            .expect("the message");
+            let answer = super::with_reader_url(owner, || super::cost("window=24h"))
+                .expect("the cost answer");
+            let coverage = &answer["coverage"];
+            assert_eq!(coverage["total"], json!(1), "{answer}");
+            assert_eq!(coverage["with_usage"], json!(1), "{answer}");
+            assert_eq!(coverage["collected"], json!(1), "{answer}");
+            assert_eq!(coverage["missing"], json!(0), "{answer}");
+            let row = &coverage["executions"][0];
+            assert_eq!(row["job"], json!("agent-728-api-0001"), "{answer}");
+            assert_eq!(
+                row["execution"],
+                json!("exec_agent-728-api-0001"),
+                "{answer}"
+            );
+            assert_eq!(row["coverage"], json!("collected"), "{answer}");
+            assert_eq!(row["requested_model"], json!("claude-opus-5-5"), "{answer}");
+            assert_eq!(
+                row["reported_models"],
+                json!(["claude-sonnet-4-5"]),
+                "{answer}"
+            );
+            assert_eq!(row["model_mismatch"], json!(true), "{answer}");
+            assert!(
+                answer["total"]["usd"].as_f64().unwrap_or_default() >= 3.0,
+                "the window's figures are unchanged: {answer}"
+            );
+        });
+    }
+
     /// The supervisor's session starts an execution, as the Bridge records it.
     fn execution_starts(store: &spawn_postgres::PostgresStore) {
         spawn_core::port::EventLog::append(
