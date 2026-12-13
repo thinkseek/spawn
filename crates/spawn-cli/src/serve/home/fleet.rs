@@ -297,43 +297,205 @@ fn remote_residents(board: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-/// The leased remote agent jobs (`PostgresStore::home_remote_agents`) as
-/// fleet rows, appended to `rows`: a worker running on a node has no local
-/// session row, so without them Home counts no agent for it. Each row is
-/// `working` since its lease, with a label naming the node and the
-/// engine/model, and the mission task it serves when the job names one. A
-/// job whose session or agent a local row already names is that agent, and
-/// is kept once.
+/// The active remote agent jobs (`PostgresStore::home_remote_agents`, states
+/// `leased` and `queued`) merged into `rows`: a worker running on a node has
+/// no live local session row, so without them Home and Fleet count no agent
+/// for it.
+///
+/// Identity is the mission task's (`agent_id`/`session_id` in the read),
+/// which is why a resident the job serves is named instead of an empty
+/// worker. A job whose agent or session a local row already names is that
+/// agent: when the local row is not live (its terminal ended or never
+/// started while the job runs elsewhere), the remote reality **overlays**
+/// the row so it stops reading `ended / never_started`; a live local row
+/// stays the local truth. A job with no local row is appended as its own
+/// remote work thread. Each row carries the same `remote` descriptor the
+/// web draws the node, engine/model, task and job from (#748).
 pub(in crate::serve) fn merge_remote_agents(rows: &mut Vec<Value>, jobs: &Value) {
-    let mut known: BTreeSet<String> = rows
-        .iter()
-        .flat_map(|row| [text(row, "session_id"), text(row, "agent_id")])
-        .flatten()
-        .map(str::to_string)
-        .collect();
+    let mut by_agent: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_session: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if let Some(agent) = text(row, "agent_id").filter(|id| !id.is_empty()) {
+            by_agent.insert(agent.to_string(), idx);
+        }
+        if let Some(session) = text(row, "session_id").filter(|id| !id.is_empty()) {
+            by_session.insert(session.to_string(), idx);
+        }
+    }
+    let mut overlaid: BTreeSet<usize> = BTreeSet::new();
     for job in jobs.as_array().into_iter().flatten() {
-        let Some(session) = text(job, "session_id").or_else(|| text(job, "job_id")) else {
-            continue;
-        };
-        let agent = text(job, "agent_id");
-        if known.contains(session) || agent.is_some_and(|agent| known.contains(agent)) {
-            continue;
+        let remote = remote_descriptor(job);
+        let agent = text(job, "agent_id")
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let session = text(job, "session_id")
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .or_else(|| text(job, "job_id").map(str::to_string));
+        let matched = agent
+            .as_deref()
+            .and_then(|agent| by_agent.get(agent))
+            .or_else(|| {
+                session
+                    .as_deref()
+                    .and_then(|session| by_session.get(session))
+            })
+            .copied();
+        match matched {
+            Some(idx) if !overlaid.contains(&idx) => {
+                // A live local session is the truth; an ended/never-started
+                // one is the stale projection the remote job replaces.
+                if rows[idx]["live"].as_bool() == Some(true) {
+                    continue;
+                }
+                overlaid.insert(idx);
+                overlay_remote_row(&mut rows[idx], &remote, job);
+            }
+            Some(_) => {} // the matched row already carries an earlier job
+            None => {
+                let session_id = session
+                    .unwrap_or_else(|| text(job, "job_id").unwrap_or("remote-agent").to_string());
+                rows.push(remote_row(&session_id, agent.as_deref(), &remote, job));
+                if let Some(agent) = &agent {
+                    by_agent.insert(agent.clone(), rows.len() - 1);
+                }
+                by_session.insert(session_id, rows.len() - 1);
+            }
         }
-        let leased = int(job, "leased_at_ms");
-        let mut row = json!({
-            "session_id": session,
-            "agent_id": agent.unwrap_or_default(),
-            "role": "worker",
-            "live": true,
-            "label": remote_label(job),
-            "activity": {"last_event_at_ms": leased},
-            "status": {"kind": "working", "since_ms": leased},
-        });
+    }
+}
+
+/// Build the wire `remote` descriptor of one job, with its real mission and
+/// task names resolved through the same label rules the board uses.
+fn remote_descriptor(job: &Value) -> Value {
+    let state = text(job, "state").unwrap_or("leased");
+    let leased = int(job, "leased_at_ms");
+    let enqueued = int(job, "enqueued_at_ms");
+    let since = leased.or(enqueued);
+    let mission_id = int(job, "mission_id");
+    let task_id = int(job, "task_id");
+    let mission_name = remote_mission_name(job, mission_id);
+    let task_title = remote_task_title(job);
+    json!({
+        "job_id": text(job, "job_id"),
+        "state": state,
+        "node": text(job, "node"),
+        "node_id": text(job, "node_id"),
+        "engine": text(job, "engine"),
+        "model": text(job, "model"),
+        "mission_id": mission_id,
+        "task_id": task_id,
+        "mission_name": mission_name,
+        "task_title": task_title,
+        "task_state": text(job, "task_state"),
+        "task_kind": text(job, "task_kind"),
+        "resident_name": text(job, "resident_name"),
+        "leased_at_ms": leased,
+        "enqueued_at_ms": enqueued,
+        "lease_expires_ms": int(job, "lease_expires_ms"),
+        "queue_deadline_ms": int(job, "queue_deadline_ms"),
+        "since_ms": since,
+    })
+}
+
+/// The mission's real line name when the read carried its text, else the
+/// id fallback Home has always used (`Mission N`).
+fn remote_mission_name(job: &Value, mission_id: Option<i64>) -> String {
+    if let (Some(id), Some(text)) = (mission_id, text(job, "mission_text"))
+        && !text.trim().is_empty()
+    {
+        let sources: Vec<String> = items(job, "mission_sources")
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let named = super::super::labels::mission_name(id, text, &sources);
+        if !named.trim().is_empty() {
+            return named;
+        }
+    }
+    mission_id.map_or_else(|| "Mission".to_string(), |id| format!("Mission {id}"))
+}
+
+/// The task's real title from its brief (the objective line / `Goal:` / first
+/// line), or null when the read carries no brief.
+fn remote_task_title(job: &Value) -> Option<String> {
+    let brief = text(job, "task_brief")?;
+    if brief.trim().is_empty() {
+        return None;
+    }
+    let objective = int(job, "task_objective").and_then(|n| u64::try_from(n).ok());
+    let title = super::super::labels::task_title(brief, objective, None);
+    (!title.trim().is_empty()).then_some(title)
+}
+
+/// A fleet/Home row for a remote job with no local session row.
+fn remote_row(session_id: &str, agent_id: Option<&str>, remote: &Value, job: &Value) -> Value {
+    let state = text(remote, "state").unwrap_or("leased");
+    let since = int(remote, "since_ms");
+    let mut row = json!({
+        "session_id": session_id,
+        "agent_id": agent_id.unwrap_or_default(),
+        "role": "worker",
+        "live": true,
+        "engine": remote["engine"],
+        "label": remote_label(job),
+        "task_title": remote["task_title"],
+        "mission_name": remote["mission_name"],
+        "activity": {"last_event_at_ms": since},
+        "status": remote_status(state, since),
+        "remote": remote,
+    });
+    if let (Some(mission), Some(task)) = (int(job, "mission_id"), int(job, "task_id")) {
+        row["remote_task"] = json!({"mission_id": mission, "task_id": task});
+    }
+    row
+}
+
+/// Replace a stale local row's terminal state with the active remote job's
+/// reality, keeping its canonical session id (the deep link the Home card
+/// opens must find this same fleet row).
+fn overlay_remote_row(row: &mut Value, remote: &Value, job: &Value) {
+    let state = text(remote, "state").unwrap_or("leased");
+    let since = int(remote, "since_ms");
+    let label = match text(remote, "task_title") {
+        Some(title) if !title.trim().is_empty() => format!(
+            "{} · {title}",
+            text(remote, "mission_name").unwrap_or("Mission")
+        ),
+        _ => remote_label(job),
+    };
+    if let Some(object) = row.as_object_mut() {
+        object.insert("live".to_string(), json!(true));
+        object.insert("status".to_string(), remote_status(state, since));
+        object.insert("remote".to_string(), remote.clone());
+        object.insert("label".to_string(), json!(label));
+        object.insert("task_title".to_string(), remote["task_title"].clone());
+        object.insert("mission_name".to_string(), remote["mission_name"].clone());
+        if object.get("engine").is_none_or(Value::is_null) {
+            object.insert("engine".to_string(), remote["engine"].clone());
+        }
+        if text(remote, "resident_name").is_some() {
+            object.insert("resident_name".to_string(), remote["resident_name"].clone());
+        }
+        // The activity clock drives "last seen"/elapsed words.
+        if let Some(activity) = object.get_mut("activity").and_then(Value::as_object_mut) {
+            activity.insert("last_event_at_ms".to_string(), json!(since));
+        }
         if let (Some(mission), Some(task)) = (int(job, "mission_id"), int(job, "task_id")) {
-            row["remote_task"] = json!({"mission_id": mission, "task_id": task});
+            object.insert(
+                "remote_task".to_string(),
+                json!({"mission_id": mission, "task_id": task}),
+            );
         }
-        rows.push(row);
-        known.insert(session.to_string());
+    }
+}
+
+/// The closed status a remote job projects: `working` while leased,
+/// `queued` while it waits for a node.
+fn remote_status(state: &str, since_ms: Option<i64>) -> Value {
+    match state {
+        "queued" => json!({"kind": "queued", "since_ms": since_ms}),
+        _ => json!({"kind": "working", "since_ms": since_ms}),
     }
 }
 
@@ -354,20 +516,35 @@ fn remote_label(job: &Value) -> String {
     parts.join(" · ")
 }
 
-/// The task a remote agent's row names (`remote_task`), for a job whose
-/// mission the page's board does not hold.
+/// The task a remote agent's row names (`remote_task`/`remote`), for a job
+/// whose mission the page's board does not hold.
 fn remote_task(row: &Value) -> Option<HomeTaskRef> {
-    let task_id = int(&row["remote_task"], "task_id")?;
-    let mission_id = int(&row["remote_task"], "mission_id");
+    let remote = row.get("remote");
+    let task_id = int(&row["remote_task"], "task_id").or_else(|| int(remote?, "task_id"))?;
+    let mission_id = int(&row["remote_task"], "mission_id").or_else(|| int(remote?, "mission_id"));
+    let mission_name = remote
+        .and_then(|remote| text(remote, "mission_name"))
+        .map(str::to_string)
+        .or_else(|| mission_id.map(|id| format!("Mission {id}")))
+        .unwrap_or_else(|| "Mission".to_string());
+    let title = remote
+        .and_then(|remote| text(remote, "task_title"))
+        .map(str::to_string);
+    let state = remote
+        .and_then(|remote| text(remote, "state"))
+        .unwrap_or("leased");
+    let state_label = match state {
+        "queued" => "queued for a node".to_string(),
+        _ => "running on a node".to_string(),
+    };
     Some(HomeTaskRef {
         mission_id,
-        mission_name: mission_id
-            .map_or_else(|| "Mission".to_string(), |id| format!("Mission {id}")),
+        mission_name,
         task_id: Some(task_id),
-        title: None,
-        state_label: "running on a node".to_string(),
+        title,
+        state_label,
         state: "delivered".to_string(),
-        at_ms: 0,
+        at_ms: int(remote.unwrap_or(&Value::Null), "since_ms").unwrap_or(0),
     })
 }
 
@@ -381,12 +558,14 @@ fn holds_before(task: &HomeTaskRef, kept: &HomeTaskRef) -> bool {
 // ---------------------------------------------------------------------------
 // Statuses
 
-/// Which of the four live buckets an agent's status puts it in.
+/// Which of the live buckets an agent's status puts it in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::serve) enum AgentLiveBucket {
     /// A turn runs, a tool call is open or a job of its own runs.
     Running,
+    /// A remote job waits for a node to lease it.
+    Queued,
     /// It waits on its owner (a permission, a question, a stalled end).
     WaitingHuman,
     /// Its turn ended and nothing is pending.
@@ -400,6 +579,7 @@ pub(in crate::serve) enum AgentLiveBucket {
 fn bucket(row: &Value) -> Option<AgentLiveBucket> {
     match text(&row["status"], "kind")? {
         "working" => Some(AgentLiveBucket::Running),
+        "queued" => Some(AgentLiveBucket::Queued),
         "needs_owner" => Some(AgentLiveBucket::WaitingHuman),
         "idle" => Some(AgentLiveBucket::Idle),
         "unreachable" => Some(AgentLiveBucket::Unreachable),
@@ -411,10 +591,11 @@ fn bucket(row: &Value) -> Option<AgentLiveBucket> {
 fn liveness_rank(row: &Value) -> u8 {
     match bucket(row) {
         Some(AgentLiveBucket::Running) => 0,
-        Some(AgentLiveBucket::WaitingHuman) => 1,
-        Some(AgentLiveBucket::Idle) => 2,
-        Some(AgentLiveBucket::Unreachable) => 3,
-        None => 4,
+        Some(AgentLiveBucket::Queued) => 1,
+        Some(AgentLiveBucket::WaitingHuman) => 2,
+        Some(AgentLiveBucket::Idle) => 3,
+        Some(AgentLiveBucket::Unreachable) => 4,
+        None => 5,
     }
 }
 
@@ -894,7 +1075,7 @@ fn supervisor_state(
     let label = text(row, "label").map(str::to_string);
     let summary = doing_line(&doing(row, None));
     match bucket(row) {
-        Some(AgentLiveBucket::Running) => SupervisorState::Active {
+        Some(AgentLiveBucket::Running | AgentLiveBucket::Queued) => SupervisorState::Active {
             session_id,
             agent_id,
             host,
@@ -1247,6 +1428,22 @@ impl AgentRole {
     }
 }
 
+/// Where a remote work thread runs and what its job carries (#748), the
+/// Home projection of the fleet row's `remote` block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(in crate::serve) struct HomeRemote {
+    pub(in crate::serve) job_id: Option<String>,
+    /// `leased` (on a node) or `queued` (waiting for one).
+    pub(in crate::serve) state: String,
+    pub(in crate::serve) node: Option<String>,
+    pub(in crate::serve) engine: Option<String>,
+    pub(in crate::serve) model: Option<String>,
+    pub(in crate::serve) task_id: Option<i64>,
+    pub(in crate::serve) mission_id: Option<i64>,
+    pub(in crate::serve) resident_name: Option<String>,
+    pub(in crate::serve) since_ms: Option<i64>,
+}
+
 /// One agent that has not ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(in crate::serve) struct HomeAgentSummary {
@@ -1261,18 +1458,21 @@ pub(in crate::serve) struct HomeAgentSummary {
     pub(in crate::serve) doing: Doing,
     /// What it is doing in a phrase (serve/labels.rs).
     pub(in crate::serve) label: Option<String>,
+    /// The active remote job backing it, when it runs or queues on a node.
+    pub(in crate::serve) remote: Option<HomeRemote>,
 }
 
-/// `agents`: `running + idle + waiting_human + unreachable == total`.
+/// `agents`: `running + queued + idle + waiting_human + unreachable == total`.
 #[derive(Debug, Serialize)]
 pub(in crate::serve) struct AgentsSummary {
     pub(in crate::serve) running: usize,
+    pub(in crate::serve) queued: usize,
     pub(in crate::serve) idle: usize,
     pub(in crate::serve) waiting_human: usize,
     pub(in crate::serve) unreachable: usize,
     pub(in crate::serve) total: usize,
-    /// By bucket (running, waiting, idle, unreachable), then the supervisor,
-    /// the residents and the workers, then by task.
+    /// By bucket (running, queued, waiting, idle, unreachable), then the
+    /// supervisor, the residents and the workers, then by task.
     pub(in crate::serve) items: Vec<HomeAgentSummary>,
 }
 
@@ -1297,11 +1497,22 @@ pub(in crate::serve) fn agents(rows: &[Value], context: &Context) -> AgentsSumma
         .iter()
         .filter_map(|row| {
             let bucket = bucket(row)?;
+            let remote = home_remote(row);
             let role = if is_supervisor(row) {
                 AgentRole::Supervisor
             } else if let Some(resident) = context.resident_of(row) {
                 AgentRole::Resident {
                     name: resident.name.clone(),
+                }
+            } else if let Some(name) = remote
+                .as_ref()
+                .and_then(|remote| remote.resident_name.as_deref())
+                .or_else(|| text(row, "resident_name"))
+            {
+                // The whole-board page can omit the mission naming this
+                // resident; the remote job's join still names it (#748).
+                AgentRole::Resident {
+                    name: name.to_string(),
                 }
             } else {
                 AgentRole::Worker
@@ -1316,6 +1527,7 @@ pub(in crate::serve) fn agents(rows: &[Value], context: &Context) -> AgentsSumma
                 since_ms: int(&row["status"], "since_ms"),
                 task,
                 label: text(row, "label").map(str::to_string),
+                remote,
             })
         })
         .collect();
@@ -1337,10 +1549,30 @@ pub(in crate::serve) fn agents(rows: &[Value], context: &Context) -> AgentsSumma
         |bucket: AgentLiveBucket| items.iter().filter(|agent| agent.bucket == bucket).count();
     AgentsSummary {
         running: count(AgentLiveBucket::Running),
+        queued: count(AgentLiveBucket::Queued),
         idle: count(AgentLiveBucket::Idle),
         waiting_human: count(AgentLiveBucket::WaitingHuman),
         unreachable: count(AgentLiveBucket::Unreachable),
         total: items.len(),
         items,
     }
+}
+
+/// The row's `remote` block as Home's typed projection, when present.
+fn home_remote(row: &Value) -> Option<HomeRemote> {
+    let remote = row.get("remote")?;
+    if !remote.is_object() {
+        return None;
+    }
+    Some(HomeRemote {
+        job_id: text(remote, "job_id").map(str::to_string),
+        state: text(remote, "state").unwrap_or("leased").to_string(),
+        node: text(remote, "node").map(str::to_string),
+        engine: text(remote, "engine").map(str::to_string),
+        model: text(remote, "model").map(str::to_string),
+        task_id: int(remote, "task_id"),
+        mission_id: int(remote, "mission_id"),
+        resident_name: text(remote, "resident_name").map(str::to_string),
+        since_ms: int(remote, "since_ms"),
+    })
 }

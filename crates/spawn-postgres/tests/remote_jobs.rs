@@ -13235,3 +13235,82 @@ fn a_labelled_job_requeued_by_a_graceful_drain_keeps_its_node() {
     };
     assert_eq!(granted_id.as_str(), id);
 }
+
+/// #748: `home_remote_agents` projects leased/queued agent jobs with the
+/// mission task's authoritative agent/session, text and resident name.
+#[test]
+fn active_remote_agents_carry_mission_identity_and_queue_state() {
+    let (store, schema) = store("rj_active_work_748");
+    let mut client = admin(&schema);
+    let mut exec = |sql: &str| client.execute(sql, &[]).expect("seed");
+    exec("insert into mission_missions (id, text, origin, sources, state, created_at_ms, updated_at_ms)
+          values (5, 'Langlogic: live attribution', 'test', '[\"spawn\"]'::jsonb, 'active', 1, 2)");
+    exec("insert into mission_residents (name, agent_id, session_id, charter, state, proposed_by, created_at_ms, updated_at_ms)
+          values ('langlogic', 'agent_resident_langlogic', 'session_resident_langlogic', 'c', 'approved', 'h', 1, 2)");
+    exec("insert into mission_tasks (id, mission_id, kind, agent_id, session_id, brief, state, created_by, created_at_ms, updated_at_ms, objective)
+          values (97, 5, 'resident', 'agent_resident_langlogic', 'agent-2f6164753acc-4b00wgps',
+                  'Objective 3: Ship live agent visibility', 'delivered', 'h', 1, 2, 3)");
+    exec("insert into mission_missions (id, text, origin, sources, state, created_at_ms, updated_at_ms)
+          values (1, 'Green reflink: batch', 'test', '[]'::jsonb, 'active', 1, 2)");
+    exec("insert into mission_tasks (id, mission_id, kind, agent_id, session_id, brief, state, created_by, created_at_ms, updated_at_ms)
+          values (95, 1, 'ephemeral', 'agent_worker_main_green_reflink_95', 'agent_worker_main_green_reflink_95',
+                  'Goal: green reflink worker', 'assigned', 'h', 1, 2)");
+
+    let mut resident = agent_job("agent-748-langlogic-01", None);
+    resident.mission_id = Some(5);
+    resident.task_id = Some(97);
+    resident.spec["inputs"]["model"] = json!("claude-opus-5-5");
+    store
+        .remote_job_enqueue(&resident)
+        .expect("enqueue resident");
+    let node = enroll_with(&store, "n252", 41, &agent_spec("n252"));
+    assert_eq!(granted_costs(&idle_beat(&store, &node, 1)).len(), 1);
+
+    let mut worker = agent_job("agent-748-worker-02", None);
+    worker.mission_id = Some(1);
+    worker.task_id = Some(95);
+    store.remote_job_enqueue(&worker).expect("enqueue worker");
+
+    // An orphan queued job whose task was cancelled is a zombie and must be
+    // hidden from Home/Fleet, not drawn as a queued thread (#748).
+    exec("insert into mission_tasks (id, mission_id, kind, agent_id, session_id, brief, state, created_by, created_at_ms, updated_at_ms)
+          values (96, 1, 'ephemeral', 'agent_worker_zombie_94', 'agent_worker_zombie_94',
+                  'stale reflink', 'cancelled', 'h', 1, 2)");
+    let mut zombie = agent_job("agent-748-zombie-03", None);
+    zombie.mission_id = Some(1);
+    zombie.task_id = Some(96);
+    store.remote_job_enqueue(&zombie).expect("enqueue zombie");
+
+    let arr = store
+        .home_remote_agents()
+        .expect("read")
+        .as_array()
+        .cloned()
+        .expect("array");
+    assert_eq!(arr.len(), 2, "{arr:?}");
+    let leased = arr
+        .iter()
+        .find(|r| r["job_id"] == json!("agent-748-langlogic-01"))
+        .expect("leased");
+    assert_eq!(leased["state"], "leased");
+    assert_eq!(leased["agent_id"], "agent_resident_langlogic");
+    assert_eq!(leased["session_id"], "agent-2f6164753acc-4b00wgps");
+    assert_eq!(leased["node"], "n252");
+    assert_eq!(leased["model"], "claude-opus-5-5");
+    assert_eq!(leased["resident_name"], "langlogic");
+    assert_eq!(leased["mission_text"], "Langlogic: live attribution");
+    assert!(leased["leased_at_ms"].is_i64());
+    let queued = arr
+        .iter()
+        .find(|r| r["job_id"] == json!("agent-748-worker-02"))
+        .expect("queued");
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queued["agent_id"], "agent_worker_main_green_reflink_95");
+    assert!(queued["node"].is_null() && queued["resident_name"].is_null());
+    assert!(queued["leased_at_ms"].is_null() && queued["enqueued_at_ms"].is_i64());
+    assert!(
+        arr.iter()
+            .all(|r| r["job_id"] != json!("agent-748-zombie-03")),
+        "cancelled-task queued job must be hidden: {arr:?}"
+    );
+}

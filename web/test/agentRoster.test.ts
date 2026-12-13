@@ -1,3 +1,5 @@
+import "./harness/tsxLoader.ts";
+
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -31,6 +33,7 @@ function agent(session: string, status: AgentStatus): FleetAgent {
     judgement: null,
     status,
     delivered_task: null,
+    remote: null,
     activity: {
       current_tool: null,
       current_tool_summary: null,
@@ -459,4 +462,66 @@ test("terminal list ordering puts controllable live carriers before observe-only
     ordered.map((t) => t.address),
     ["orb/t2x", "spawn-exec_1", "proc/99", "proc/100"],
   );
+});
+
+// #748: a queued remote work thread is an active agent the roster lists by
+// default (it is not `ended`), carries its remote descriptor, and the fleet
+// normalizer keeps the node/task/job fields.
+test("a queued remote worker is listed as active with its remote descriptor", async () => {
+  const { normalizeFleet } = await import("../src/fleet.ts");
+  const queued = agent("session_agent_worker_green_95", { kind: "queued", since_ms: T - 30_000 });
+  queued.agent_id = "agent_worker_main_green_reflink_95";
+  queued.remote = {
+    job_id: "agent-748-worker-02",
+    state: "queued",
+    node: null,
+    node_id: null,
+    engine: "claude",
+    model: "claude-opus-5-5",
+    mission_id: 1,
+    task_id: 95,
+    mission_name: "Green reflink: batch",
+    task_title: "Green reflink worker",
+    task_state: "assigned",
+    task_kind: "ephemeral",
+    resident_name: null,
+    leased_at_ms: null,
+    enqueued_at_ms: T - 30_000,
+    lease_expires_ms: null,
+    queue_deadline_ms: null,
+    since_ms: T - 30_000,
+  };
+  const fleet: FleetRead = { agents: [queued], error: null, checkedAt: T };
+  const roster = agentRoster(fleet, [], false, "zh");
+  assert.equal(roster.agents?.length, 1);
+  assert.equal(roster.exitedHidden, 0);
+  assert.equal(roster.agents?.[0].agent.status?.kind, "queued");
+  assert.equal(roster.agents?.[0].agent.remote?.task_id, 95);
+
+  const normalized = normalizeFleet({
+    agents: [
+      {
+        session_id: "session_resident_langlogic",
+        agent_id: "agent_resident_langlogic",
+        status: { kind: "working", since_ms: T - 120_000 },
+        remote: {
+          job_id: "agent-2f61",
+          state: "leased",
+          node: "n252",
+          engine: "claude",
+          model: "claude-opus-5-5",
+          mission_id: 5,
+          task_id: 97,
+          mission_name: "Langlogic",
+          task_title: "Ship live visibility",
+          resident_name: "langlogic",
+        },
+      },
+    ],
+  });
+  const remote = normalized.agents[0]?.remote;
+  assert.equal(remote?.state, "leased");
+  assert.equal(remote?.node, "n252");
+  assert.equal(remote?.resident_name, "langlogic");
+  assert.equal(normalized.agents[0]?.status?.kind, "working");
 });

@@ -2155,6 +2155,155 @@ fn a_leased_remote_agent_is_a_running_worker() {
     assert_eq!(remote["task"]["mission_name"], json!("Mission 4"));
 }
 
+/// #748: a resident whose LOCAL row is ended/never-started while its task
+/// runs on a node is overlaid with the remote reality. The real agent id
+/// comes from the mission task (the job spec does not carry it), the role is
+/// `resident` with the registered name, the mission/task names are real and
+/// the deep-link session stays the fleet row's canonical id.
+#[test]
+fn a_remote_job_overlays_the_ended_local_resident() {
+    let mut ended = row(
+        "session_resident_langlogic",
+        "agent_resident_langlogic",
+        "worker",
+        &json!({"kind": "ended", "at_ms": null, "end": {"how": "never_started"}}),
+    );
+    ended["live"] = json!(false);
+    let mut input = inputs(json!([ended]));
+    input.missions = Ok(json!({"missions": [], "residents": [], "holds": []}));
+    input.remote_agents = json!([{
+        "job_id": "agent-2f6164753acc-4b00wgps",
+        "state": "leased",
+        "session_id": "agent-2f6164753acc-4b00wgps",
+        "agent_id": "agent_resident_langlogic",
+        "node": "n252", "engine": "claude", "model": "claude-opus-5-5",
+        "leased_at_ms": NOW - 120_000, "enqueued_at_ms": NOW - 180_000,
+        "mission_id": 5, "task_id": 97,
+        "task_kind": "resident", "task_state": "delivered",
+        "task_brief": "Objective 3: Ship live agent visibility\nMerge remote jobs into Fleet.",
+        "task_objective": 3,
+        "mission_text": "Langlogic: live remote agent attribution",
+        "mission_sources": ["spawn"],
+        "resident_name": "langlogic",
+    }]);
+    let answer = serde_json::to_value(build(&input)).expect("the answer");
+    let agents = &answer["agents"];
+    assert_eq!(agents["total"], json!(1), "{agents}");
+    assert_eq!(agents["running"], json!(1));
+    assert_eq!(agents["queued"], json!(0));
+    let item = &agents["items"][0];
+    assert_eq!(
+        item["session_id"],
+        json!("session_resident_langlogic"),
+        "the click target must stay the fleet row's session"
+    );
+    assert_eq!(item["agent_id"], json!("agent_resident_langlogic"));
+    assert_eq!(
+        item["role"],
+        json!({"kind": "resident", "name": "langlogic"})
+    );
+    assert_eq!(item["bucket"], json!("running"));
+    assert_eq!(item["since_ms"], json!(NOW - 120_000));
+    assert_eq!(item["task"]["task_id"], json!(97));
+    assert_eq!(item["task"]["mission_name"], json!("Spawn Langlogic"));
+    assert_eq!(item["task"]["title"], json!("Ship live agent visibility"));
+    assert_eq!(item["task"]["state_label"], json!("running on a node"));
+    assert_eq!(item["remote"]["state"], json!("leased"));
+    assert_eq!(item["remote"]["node"], json!("n252"));
+    assert_eq!(item["remote"]["engine"], json!("claude"));
+    assert_eq!(item["remote"]["model"], json!("claude-opus-5-5"));
+    assert_eq!(
+        item["remote"]["job_id"],
+        json!("agent-2f6164753acc-4b00wgps")
+    );
+}
+
+/// #748: a `queued` remote job with no local row is its own active work
+/// thread in the `queued` bucket, with the real temp-worker agent id and
+/// task title; it is not counted running.
+#[test]
+fn a_queued_remote_worker_is_a_queued_thread_with_real_identity() {
+    let mut input = inputs(json!([]));
+    input.missions = Ok(json!({"missions": [], "residents": [], "holds": []}));
+    input.remote_agents = json!([{
+        "job_id": "agent-worker-green-95",
+        "state": "queued",
+        "session_id": "agent_worker_main_green_reflink_95",
+        "agent_id": "agent_worker_main_green_reflink_95",
+        "node": null, "engine": "claude", "model": "claude-opus-5-5",
+        "leased_at_ms": null, "enqueued_at_ms": NOW - 30_000,
+        "mission_id": 1, "task_id": 95,
+        "task_kind": "ephemeral", "task_state": "assigned",
+        "task_brief": "Goal: green reflink worker\nRun the reflink batch.",
+        "task_objective": null,
+        "mission_text": "Mission one",
+        "mission_sources": [],
+        "resident_name": null,
+    }]);
+    let answer = serde_json::to_value(build(&input)).expect("the answer");
+    let agents = &answer["agents"];
+    assert_eq!(agents["total"], json!(1));
+    assert_eq!(agents["queued"], json!(1));
+    assert_eq!(agents["running"], json!(0));
+    let item = &agents["items"][0];
+    assert_eq!(
+        item["agent_id"],
+        json!("agent_worker_main_green_reflink_95")
+    );
+    assert_eq!(
+        item["session_id"],
+        json!("agent_worker_main_green_reflink_95")
+    );
+    assert_eq!(item["role"], json!({"kind": "worker"}));
+    assert_eq!(item["bucket"], json!("queued"));
+    assert_eq!(item["task"]["title"], json!("Green reflink worker"));
+    assert_eq!(item["task"]["state_label"], json!("queued for a node"));
+    assert_eq!(item["remote"]["state"], json!("queued"));
+    assert!(item["remote"]["node"].is_null());
+}
+
+/// #748: a live local row matching a remote job stays the local truth and is
+/// not overlaid or duplicated; a stale row the job names is overlaid in
+/// place rather than appended beside the agent.
+#[test]
+fn remote_merge_keeps_live_rows_and_overlays_only_stale_ones() {
+    let mut live = row("session_live", "agent_live", "worker", &working());
+    live["live"] = json!(true);
+    let mut stale = row(
+        "session_stale",
+        "agent_stale",
+        "worker",
+        &json!({"kind": "ended", "at_ms": null, "end": {"how": "never_started"}}),
+    );
+    stale["live"] = json!(false);
+    let mut rows = vec![live, stale];
+    let jobs = json!([
+        {"job_id": "j-live", "state": "leased", "agent_id": "agent_live",
+         "session_id": "session_live", "node": "n252", "engine": "claude", "model": null,
+         "leased_at_ms": NOW - 10_000},
+        {"job_id": "j-stale", "state": "leased", "agent_id": "agent_stale",
+         "session_id": "session_stale", "node": "n252", "engine": "claude", "model": null,
+         "leased_at_ms": NOW - 20_000},
+    ]);
+    super::fleet::merge_remote_agents(&mut rows, &jobs);
+    assert_eq!(rows.len(), 2, "no duplicate appended for matched agents");
+    let stale_row = rows
+        .iter()
+        .find(|r| r["session_id"] == json!("session_stale"))
+        .expect("stale row kept");
+    assert_eq!(stale_row["status"]["kind"], json!("working"));
+    assert_eq!(stale_row["live"], json!(true));
+    assert_eq!(stale_row["remote"]["job_id"], json!("j-stale"));
+    let live_row = rows
+        .iter()
+        .find(|r| r["session_id"] == json!("session_live"))
+        .expect("live row kept");
+    assert!(
+        live_row.get("remote").is_none(),
+        "a live local row is not overlaid"
+    );
+}
+
 /// The supervisor's own open reminder (`spawn_follow_ups` for
 /// `session_supervisor`) is one of its notes, current and at its due
 /// instant; the words its `For the owner:` notes already say are not said

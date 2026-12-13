@@ -1875,6 +1875,77 @@ test("a control plane with no terminals of its own lists every agent of the log,
   await view.unmount();
 });
 
+test("#748 remote resident and temp worker read as live threads with node and task", async () => {
+  const ago = (ms: number) => Date.now() - ms;
+  const resident = fleetAgent("session_resident_langlogic", { kind: "working", since_ms: ago(120_000) });
+  resident.agent_id = "agent_resident_langlogic";
+  resident.task_title = "Ship live agent visibility";
+  resident.remote = {
+    job_id: "agent-2f6164753acc-4b00wgps",
+    state: "leased",
+    node: "n252",
+    node_id: null,
+    engine: "claude",
+    model: "claude-opus-5-5",
+    mission_id: 5,
+    task_id: 97,
+    mission_name: "Langlogic",
+    task_title: "Ship live agent visibility",
+    task_state: "delivered",
+    task_kind: "resident",
+    resident_name: "langlogic",
+    leased_at_ms: ago(120_000),
+    enqueued_at_ms: ago(180_000),
+    lease_expires_ms: null,
+    queue_deadline_ms: null,
+    since_ms: ago(120_000),
+  };
+  const worker = fleetAgent("agent_worker_green_95", { kind: "queued", since_ms: ago(30_000) });
+  worker.agent_id = "agent_worker_main_green_reflink_95";
+  worker.remote = {
+    job_id: "agent-748-worker-02",
+    state: "queued",
+    node: null,
+    node_id: null,
+    engine: "claude",
+    model: "claude-opus-5-5",
+    mission_id: 1,
+    task_id: 95,
+    mission_name: "Green reflink",
+    task_title: "Green reflink worker",
+    task_state: "assigned",
+    task_kind: "ephemeral",
+    resident_name: null,
+    leased_at_ms: null,
+    enqueued_at_ms: ago(30_000),
+    lease_expires_ms: null,
+    queue_deadline_ms: null,
+    since_ms: ago(30_000),
+  };
+  const host = terminalHost([]);
+  const opened: string[] = [];
+  const view = await mountConsole(host, null, {
+    fleet: { agents: [resident, worker], error: null, checkedAt: Date.now() },
+    onOpenAgent: (session) => opened.push(session),
+  });
+  const text = view.container.textContent ?? "";
+  assert.match(text, /常驻 · langlogic/);
+  assert.match(text, /临时工作线程/);
+  assert.match(text, /n252/);
+  assert.match(text, /claude\/claude-opus-5-5/);
+  assert.match(text, /Ship live agent visibility/);
+  assert.match(text, /Green reflink worker/);
+  assert.match(text, /排队中/);
+  assert.doesNotMatch(text, /从未启动/);
+  // The queued temp worker has no local terminal: clicking opens its detail.
+  const rows = view.container
+    .find("the agents list", (element) => element.nodeName === "SECTION" && element.getAttribute("aria-label") === "智能体")
+    .findAll((element) => element.nodeName === "BUTTON" && element.parentNode?.nodeName === "LI");
+  await view.click(rows[1]);
+  assert.deepEqual(opened, ["agent_worker_green_95"]);
+  await view.unmount();
+});
+
 test("a failed discovery reads as a failure with its reason and age, never as a host with no terminals", async () => {
   // PR #353 review: a discovery answered 503 rendered "No terminals on this host".
   const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];

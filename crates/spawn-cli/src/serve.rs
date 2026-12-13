@@ -8717,6 +8717,13 @@ fn fleet(freshness: Freshness) -> Result<Value, String> {
     // agents, and must not pollute the Fleet list. Real prefixed rows with
     // an execution survive (their status is not ended/never_started).
     agent_status::filter_synthetic_ghosts(&mut agents);
+    // Merge active remote agent jobs (leased/queued) into the board: a
+    // resident running on a node has a stale local ended/never-started row
+    // that the job overlays, and a remote-only worker is appended (#748).
+    let remote_agents = store.home_remote_agents().map_err(err)?;
+    if let Some(rows) = agents.as_array_mut() {
+        home::merge_remote_agents(rows, &remote_agents);
+    }
     Ok(json!({
         "generated_at_ms": until,
         "agents": agents,
@@ -10769,6 +10776,104 @@ mod tests {
     /// The generation-ordering half of the contract is pinned at the engine
     /// level in answers.rs (`a_late_older_generation_never_republishes_a_newer_answer`);
     /// this is the transport wiring teeth.
+    /// #748 end-to-end over TCP: an active remote agent job (queued here;
+    /// the leased overlay is pinned in `serve::home::tests`) merges into both
+    /// `/api/fleet` and `/api/home` with its real agent id and remote block.
+    #[test]
+    fn active_remote_jobs_merge_into_fleet_and_home() {
+        in_test_schema(|owner, store| {
+            let mut client = postgres::Client::connect(owner, postgres::NoTls).expect("owner");
+            client
+                .execute(
+                    "insert into mission_missions (id, text, origin, sources, state,
+                                                   created_at_ms, updated_at_ms)
+                     values (1, 'Green: reflink batch', 'test', '[]'::jsonb, 'active', 1, 2)",
+                    &[],
+                )
+                .expect("mission");
+            client
+                .execute(
+                    "insert into mission_tasks (id, mission_id, kind, agent_id, session_id, brief,
+                                                state, created_by, created_at_ms, updated_at_ms)
+                     values (95, 1, 'ephemeral', 'agent_worker_http_95', 'agent_worker_http_95',
+                             'Goal: green reflink worker', 'assigned', 'human', 1, 2)",
+                    &[],
+                )
+                .expect("task");
+            let base = "c".repeat(40);
+            let spec = spawn_postgres::RemoteJobSpec {
+                job_id: "agent-748-http-worker".to_string(),
+                kind: spawn_postgres::RemoteJobKind::Agent,
+                cell_id: None,
+                priority: None,
+                judging_id: None,
+                mission_id: Some(1),
+                task_id: Some(95),
+                spec: json!({"timeout_s": 60,
+                             "inputs": {"engine": "claude", "model": "claude-opus-5-5",
+                                        "terminal": "agent-748-http-worker",
+                                        "workspace": {"repo": "spawn", "base": base},
+                                        "prompt_mode": "oneshot"}}),
+                requires: std::collections::BTreeMap::new(),
+                cost: std::collections::BTreeMap::from([
+                    ("agent_claude".to_string(), 1),
+                    ("tmpfs_mb".to_string(), 32_768),
+                ]),
+                base_commit: Some(base),
+                max_attempts: None,
+                queue_wait_ms: None,
+                attended_on: None,
+                required_labels: Vec::new(),
+            };
+            store
+                .remote_job_enqueue(&spec)
+                .expect("enqueue the remote worker");
+            let probe = format!("748http{}", std::process::id());
+            let get = |path: &str, tag: &str| {
+                exchange(
+                    None,
+                    "",
+                    Some(owner.to_string()),
+                    &format!(
+                        "GET {path}?probe={probe}-{tag} HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\
+                         Connection: close\r\n\r\n"
+                    ),
+                )
+            };
+            let fleet = get("/api/fleet", "fleet");
+            assert_eq!(fleet.status, 200, "{fleet:?}");
+            let workers = fleet.body["agents"]
+                .as_array()
+                .expect("fleet agents")
+                .iter()
+                .filter(|agent| agent["agent_id"] == json!("agent_worker_http_95"))
+                .collect::<Vec<_>>();
+            assert_eq!(workers.len(), 1, "one merged remote worker: {fleet:?}");
+            let worker = workers[0];
+            assert_eq!(worker["status"]["kind"], json!("queued"));
+            assert_eq!(worker["live"], json!(true), "an active work thread is live");
+            assert_eq!(worker["remote"]["state"], json!("queued"));
+            assert_eq!(worker["remote"]["task_id"], json!(95));
+            assert_eq!(worker["remote"]["engine"], json!("claude"));
+            assert_eq!(worker["remote"]["job_id"], json!("agent-748-http-worker"));
+            assert_eq!(worker["task_title"], json!("Green reflink worker"));
+
+            let home = get("/api/home", "home");
+            assert_eq!(home.status, 200, "{home:?}");
+            assert_eq!(home.body["agents"]["queued"], json!(1), "{home:?}");
+            let item = home.body["agents"]["items"]
+                .as_array()
+                .expect("home items")
+                .iter()
+                .find(|item| item["agent_id"] == json!("agent_worker_http_95"))
+                .expect("the remote worker on Home");
+            assert_eq!(item["bucket"], json!("queued"));
+            assert_eq!(item["task"]["title"], json!("Green reflink worker"));
+            assert_eq!(item["remote"]["job_id"], json!("agent-748-http-worker"));
+            assert!(item["agent_id"].as_str().is_some_and(|id| !id.is_empty()));
+        });
+    }
+
     #[test]
     fn concurrent_same_query_tcp_reads_coalesce_to_one_answer() {
         use std::sync::Barrier;

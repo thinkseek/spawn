@@ -10,6 +10,7 @@ import { test } from "node:test";
 import {
   HomeSchemaError,
   actionDestination,
+  bucketWords,
   clusterWords,
   copyFreshness,
   doingText,
@@ -606,4 +607,60 @@ test("a node's availability class (issue #622): only always_on false is intermit
   assert.deepEqual(nodeAvailability(home.cluster.nodes[2]), { kind: "always_on" }, "absent: always on");
   fixture.cluster.nodes[1].always_on = "false";
   assert.throws(() => normalizeHome(fixture), /cluster\.nodes\[1\]\.always_on/);
+});
+
+// #748: Home reads a queued remote work thread and its remote block, and
+// the strict bucket invariant includes queued.
+test("home reads a queued remote agent with its node/task block", () => {
+  const raw = JSON.parse(readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8")) as Record<string, any>;
+  raw.agents.queued = 1;
+  raw.agents.total = raw.agents.total + 1;
+  raw.agents.items.push({
+    session_id: "agent_worker_green_95",
+    agent_id: "agent_worker_main_green_reflink_95",
+    role: { kind: "worker" },
+    bucket: "queued",
+    since_ms: NOW - 30_000,
+    task: {
+      mission_id: 1,
+      mission_name: "Green reflink: batch",
+      task_id: 95,
+      title: "Green reflink worker",
+      state_label: "queued for a node",
+    },
+    doing: { kind: "status" },
+    label: null,
+    remote: {
+      job_id: "agent-748-worker-02",
+      state: "queued",
+      node: null,
+      engine: "claude",
+      model: "claude-opus-5-5",
+      mission_id: 1,
+      task_id: 95,
+      resident_name: null,
+      since_ms: NOW - 30_000,
+    },
+  });
+  const home = normalizeHome(raw);
+  assert.equal(home.agents.queued, 1);
+  assert.equal(
+    home.agents.running + home.agents.queued + home.agents.idle + home.agents.waiting_human + home.agents.unreachable,
+    home.agents.total,
+  );
+  const queued = home.agents.items.find((item) => item.bucket === "queued");
+  assert.ok(queued);
+  assert.equal(queued?.agent_id, "agent_worker_main_green_reflink_95");
+  assert.equal(queued?.task?.title, "Green reflink worker");
+  assert.equal(queued?.remote?.job_id, "agent-748-worker-02");
+  assert.equal(queued?.remote?.state, "queued");
+  assert.equal(bucketWords("queued", "zh"), "排队中");
+  assert.equal(bucketWords("queued", "en"), "queued");
+
+  // A remote resident the board page omitted still reads by its real name
+  // when it has no task line; with a task the name line leads with the task.
+  const residentTask = { ...queued!, role: { kind: "resident", name: "langlogic" } as const };
+  assert.match(homeAgentName(residentTask, "zh"), /常驻/);
+  const residentIdle = { ...queued!, task: null, role: { kind: "resident", name: "langlogic" } as const };
+  assert.match(homeAgentName(residentIdle, "zh"), /langlogic/);
 });

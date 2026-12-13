@@ -570,6 +570,39 @@ function RecentTools({ session, error }: { session: SessionDetail | null; error:
   );
 }
 
+/** The active remote job behind a merged fleet row (#748): phase, node,
+ * engine/model, task and job id with its elapsed time. */
+function RemoteJobPanel({ remote, locale }: { remote: NonNullable<FleetAgent["remote"]>; locale: "zh" | "en" }) {
+  const phase = remote.state === "queued"
+    ? tr(locale, "排队中 · 等待节点分配", "Queued · waiting for a node")
+    : tr(locale, "远端运行中", "Running on a node");
+  const engineModel = [remote.engine, remote.model].filter(Boolean).join("/");
+  const taskRef = remote.task_id !== null
+    ? `${remote.mission_id !== null ? `M${remote.mission_id} · ` : ""}T${remote.task_id}`
+    : null;
+  return (
+    <div className="mt-2 rounded-control border border-surface-border bg-surface px-3 py-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
+        <span className="font-medium text-foreground">{phase}</span>
+        {remote.node && <span className="truncate font-mono text-muted-foreground">{remote.node}</span>}
+        {engineModel && <span className="truncate font-mono text-faint-foreground">{engineModel}</span>}
+        {remote.since_ms !== null && <Ago ms={remote.since_ms} />}
+      </div>
+      {(remote.task_title || taskRef) && (
+        <p className="mt-0.5 line-clamp-2 text-caption text-muted-foreground" title={remote.task_title ?? undefined}>
+          {taskRef && <span className="mr-1.5 font-mono text-faint-foreground">{taskRef}</span>}
+          {remote.task_title}
+        </p>
+      )}
+      {remote.job_id && (
+        <p className="mt-0.5 truncate font-mono text-micro text-faint-foreground" title={remote.job_id}>
+          {tr(locale, "远端作业", "remote job")} {remote.job_id}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function AgentSummary({
   agent,
   held,
@@ -635,6 +668,7 @@ function AgentSummary({
       <p className="mt-1 line-clamp-3 text-caption text-muted-foreground">
         {words.label} · {words.reason} · <span className="font-medium text-foreground">{words.action}</span>
       </p>
+      {agent.remote && <RemoteJobPanel remote={agent.remote} locale={locale} />}
       <details className="group/facts mt-1.5">
         <summary className="w-fit cursor-pointer list-none text-caption text-faint-foreground hover:text-muted-foreground">
           <span className="group-open/facts:hidden">{tr(locale, "详情", "Details")}</span>

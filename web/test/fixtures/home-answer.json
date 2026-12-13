@@ -144,6 +144,7 @@
           "tool": "Bash"
         },
         "label": "session_supervisor label",
+        "remote": null,
         "role": {
           "kind": "supervisor"
         },
@@ -158,6 +159,7 @@
           "kind": "status"
         },
         "label": "session_w1 label",
+        "remote": null,
         "role": {
           "kind": "worker"
         },
@@ -178,6 +180,7 @@
           "kind": "status"
         },
         "label": "session_w3 label",
+        "remote": null,
         "role": {
           "kind": "worker"
         },
@@ -192,6 +195,7 @@
           "kind": "status"
         },
         "label": "session_res_pa label",
+        "remote": null,
         "role": {
           "kind": "resident",
           "name": "Supply PA"
@@ -208,6 +212,7 @@
           "state_label": "gating"
         },
         "label": "session_w2 label",
+        "remote": null,
         "role": {
           "kind": "worker"
         },
@@ -228,6 +233,7 @@
           "kind": "status"
         },
         "label": "session_res_docs label",
+        "remote": null,
         "role": {
           "kind": "resident",
           "name": "Docs"
@@ -243,6 +249,7 @@
           "kind": "status"
         },
         "label": "session_w4 label",
+        "remote": null,
         "role": {
           "kind": "worker"
         },
@@ -251,6 +258,7 @@
         "task": null
       }
     ],
+    "queued": 0,
     "running": 2,
     "total": 7,
     "unreachable": 2,

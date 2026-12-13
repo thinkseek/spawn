@@ -200,16 +200,36 @@ function RosterAgentRow({
   const observeOnly = terminal !== null && isObserveOnlyTerminal(terminal);
   const control = observeOnly ? terminalControlBadge(terminal, locale) : null;
   const kind = agent.status?.kind ?? null;
-  const detailText =
-    kind === "idle"
+  // #748: remote rows carry an explicit resident/ephemeral tag. Local rows
+  // already say it through the shortened `agent_resident_*`/`agent_worker_*`
+  // id, so they keep their compact line.
+  const remote = agent.remote;
+  const residentName =
+    remote?.resident_name || /^agent_resident_(.+)$/.exec(agent.agent_id)?.[1] || null;
+  const roleTag = remote
+    ? residentName
+      ? tr(locale, `常驻 · ${residentName}`, `resident · ${residentName}`)
+      : tr(locale, "临时工作线程", "ephemeral worker")
+    : null;
+  const remoteNode = remote
+    ? [remote.node, [remote.engine, remote.model].filter(Boolean).join("/")]
+        .filter((part): part is string => Boolean(part))
+        .join(" · ")
+    : null;
+  const detailText = remote
+    ? remote.task_title || agent.task_title || agent.label || words.reason
+    : kind === "idle"
       ? null
       : kind === "working"
         ? currentToolText(agent.activity)
         : words.reason;
-  const needsFooter = addrText !== null || since !== null || kind === "needs_owner";
+  const footerLeft = addrText ?? remoteNode;
+  const needsFooter = footerLeft !== null || since !== null || kind === "needs_owner";
   const tooltip = [
     agent.agent_id,
+    roleTag,
     `${words.label}: ${words.reason}`,
+    remote?.job_id ? `${tr(locale, "远端作业", "remote job")} ${remote.job_id}` : null,
     words.action,
     terminal ? `${terminal.address} · ${terminalControlBadge(terminal, locale).hint}` : null,
   ]
@@ -240,6 +260,11 @@ function RosterAgentRow({
           <span className="min-w-0 flex-1 truncate font-mono text-label font-semibold text-foreground" title={agent.agent_id}>
             {shortAgentId(agent.agent_id)}
           </span>
+          {roleTag && (
+            <span className="shrink-0 rounded px-1 py-px text-micro text-faint-foreground ring-1 ring-inset ring-surface-border" title={roleTag}>
+              {roleTag}
+            </span>
+          )}
           {control && (
             <span className="shrink-0 text-micro text-faint-foreground" title={control.hint}>
               {control.label}
@@ -275,8 +300,8 @@ function RosterAgentRow({
               terminal !== null && "group-hover:pr-6 group-focus-within:pr-6 pointer-coarse:pr-7",
             )}
           >
-            {addrText !== null ? (
-              <span className="min-w-0 flex-1 truncate font-mono text-faint-foreground">{addrText}</span>
+            {footerLeft !== null ? (
+              <span className="min-w-0 flex-1 truncate font-mono text-faint-foreground">{footerLeft}</span>
             ) : kind === "needs_owner" ? (
               <span className="min-w-0 flex-1 truncate font-medium text-warning">{words.action}</span>
             ) : (
