@@ -388,6 +388,15 @@ impl One<'_> {
         // A worker holding a contracted task is revived under its contract
         // as it is now: the start's hook holds the text to it.
         let action = crate::deliver::under_held_contract(self.store, &self.row.session_id, action)?;
+        let admitted =
+            match crate::admission::admit_revival(self.store, &self.row.session_id, &action) {
+                Ok(admitted) => admitted,
+                Err(blocked) => {
+                    self.lines
+                        .push(format!("recover: {} {key}: {blocked}", self.row.session_id));
+                    return Ok(());
+                }
+            };
         let submission = spawn_core::command::Submission {
             agent_id: AgentId::new(&self.row.agent_id).map_err(|error| error.to_string())?,
             session_id: SessionId::new(&self.row.session_id).map_err(|error| error.to_string())?,
@@ -397,10 +406,29 @@ impl One<'_> {
         let principal = Principal::new(RECOVERER).map_err(|error| error.to_string())?;
         // Under the locks of its sessions' missions: a session whose task
         // went to a node meanwhile (AR-5C) is not revived here.
-        let submitted = self
-            .store
-            .session_local_submit(&principal, &submission)
-            .map_err(|error| format!("{key}: {error}"))?;
+        let submitted = if let Some(adm) = &admitted {
+            match crate::admission::execute_outbound_guarded(self.store, adm, |_| {
+                let sent = self
+                    .store
+                    .session_local_submit(&principal, &submission)
+                    .map_err(|error| format!("{key}: {error}"))?;
+                let queued = sent.is_some();
+                Ok(crate::admission::OutboundOutcome::fence_completed(
+                    sent, queued, key,
+                ))
+            }) {
+                Ok(sent) => sent,
+                Err(blocked) => {
+                    self.lines
+                        .push(format!("recover: {} {key}: {blocked}", self.row.session_id));
+                    return Ok(());
+                }
+            }
+        } else {
+            self.store
+                .session_local_submit(&principal, &submission)
+                .map_err(|error| format!("{key}: {error}"))?
+        };
         if submitted.is_none() {
             self.lines.push(format!(
                 "recover: {} {key}: not sent, the session holds a task delivered to a node",

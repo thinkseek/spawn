@@ -1805,6 +1805,13 @@ fn run_orders(
         }
         let line = format!("dispatch: {} -> {}", order.key, order.session_id);
         let delivers = deliver::delivered_task(&order.key).is_some();
+        let admitted = match crate::admission::admit_local_order(store, work, &order) {
+            Ok(admitted) => admitted,
+            Err(blocked) => {
+                lines.push(format!("{line}: {blocked}"));
+                continue;
+            }
+        };
         // Before the command exists, so the worker's report for it comes
         // after the mark (the mark decides which report is new).
         if let Some(mounts) = mounts
@@ -1812,7 +1819,26 @@ fn run_orders(
         {
             lines.push(format!("deliver: {error}"));
         }
-        if submit(store, principal, order, expected_remote_gen)? {
+        let key_for_receipt = order.key.clone();
+        let submitted = if let Some(adm) = &admitted {
+            match crate::admission::execute_outbound_guarded(store, adm, |_| {
+                let sent = submit(store, principal, order, expected_remote_gen)?;
+                Ok(crate::admission::OutboundOutcome::fence_completed(
+                    sent,
+                    sent,
+                    &key_for_receipt,
+                ))
+            }) {
+                Ok(sent) => sent,
+                Err(blocked) => {
+                    lines.push(format!("{line}: {blocked}"));
+                    continue;
+                }
+            }
+        } else {
+            submit(store, principal, order, expected_remote_gen)?
+        };
+        if submitted {
             lines.push(line);
         } else if delivers {
             lines.push(format!(

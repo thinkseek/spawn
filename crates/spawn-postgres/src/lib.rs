@@ -241,6 +241,7 @@ macro_rules! commit_watermark_cte {
 
 mod acks;
 mod activity;
+mod admission;
 mod agent_queue;
 mod alerts;
 mod attention_triage;
@@ -285,6 +286,10 @@ mod watermark;
 
 pub use acks::{AckRecord, ReportAnswer};
 pub use activity::ObservedEventRow;
+pub use admission::{
+    BudgetAccountSummary, BudgetAccountUpsert, BudgetReserveOutcome, BudgetReserveRequest,
+    DispatchAuditEntry, DispatchAuditRecord, GrantIssueParams, OutboundMarkOutcome,
+};
 pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMatch};
 pub use attention_triage::{
     MAX_SNOOZE_MS, MAX_TRIAGE_TARGET_BYTES, TriageApplied, TriageMark, TriageMarks, TriageSet,
@@ -363,6 +368,10 @@ pub const SCHEMA: &str = concat!(
     "\n",
     include_str!("../sql/attention_triage.sql"),
 );
+
+/// Dispatch admission, relaxation grants, atomic budget reservation, and
+/// sanitized audit schema installed right after [`SCHEMA`].
+const ADMISSION_SCHEMA: &str = include_str!("../sql/admission.sql");
 
 fn is_transient_driver_error(error: &postgres::Error) -> bool {
     if error.is_closed() {
@@ -873,6 +882,7 @@ impl PostgresStore {
     fn migrate_once(&self, client: &mut Client) -> Result<(), postgres::Error> {
         let mut transaction = client.transaction()?;
         transaction.batch_execute(SCHEMA)?;
+        transaction.batch_execute(ADMISSION_SCHEMA)?;
         // No owner password (peer or trust login, PGPASSWORD): a password
         // derived from "" would be a constant anyone can compute, and a
         // password an earlier migration set (or a fixed one from an older

@@ -1462,6 +1462,7 @@ impl Housekeeping {
             cost::record(open, prices)
         });
         passed.said(cost);
+        let _ = open.budget_reconcile();
         // The alerts: an error is said and tried again at the next check,
         // like the disk watch's.
         if self.alerts.runs(watermark, now) {
