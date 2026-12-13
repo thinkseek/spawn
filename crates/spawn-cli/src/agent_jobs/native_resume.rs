@@ -116,13 +116,16 @@ pub(crate) fn native_resume_input(
 
 /// The binding that restores the session `previous`'s job captured: its
 /// node's candidate, when that job ended cleanly and the candidate is this
-/// resident's, on this repository, model and scope.
+/// resident's, on this repository, model and scope. A candidate the node's
+/// own `NativeResumeSpec` rules would refuse is no candidate: the delivery
+/// falls back to the scope alone instead of failing to queue.
 fn resume_binding(previous: &Value, scope: &str, repo: &str, remote: &Remote) -> Option<Value> {
     let result = &previous["result"];
     let clean = result["exit_code"] == json!(0)
         && result["timed_out"] == json!(false)
         && result["signal"].is_null()
-        && result["wrapper_error"].as_str().is_none_or(str::is_empty);
+        && result["self_fenced"] != json!(true)
+        && matches!(&result["wrapper_error"], Value::Null | Value::String(s) if s.is_empty());
     if !clean {
         return None;
     }
@@ -137,16 +140,21 @@ fn resume_binding(previous: &Value, scope: &str, repo: &str, remote: &Remote) ->
         return None;
     }
     let session_id = session["session_id"].as_str().filter(|id| {
-        !id.is_empty()
+        id.starts_with(|c: char| c.is_ascii_alphanumeric())
             && id.len() <= 128
             && !id.contains("..")
             && id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     })?;
-    let digest = session["content_sha256"]
-        .as_str()
-        .filter(|digest| digest.len() == 71 && digest.starts_with("sha256:"))?;
+    let digest = session["content_sha256"].as_str().filter(|digest| {
+        digest.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        })
+    })?;
     Some(json!({
         "session_id": session_id,
         "content_sha256": digest,

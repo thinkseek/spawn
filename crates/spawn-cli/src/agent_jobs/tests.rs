@@ -6995,12 +6995,44 @@ fn a_timed_out_or_abnormal_job_yields_no_session() {
     let mut wrapped = resume_result(scope, CHEAP);
     wrapped["wrapper_error"] = json!("sandbox_failed");
     cases.push(("a wrapper error", wrapped));
+    let mut fenced = resume_result(scope, CHEAP);
+    fenced["self_fenced"] = json!(true);
+    cases.push(("a self-fenced run", fenced));
     for (what, result) in cases {
         let previous = resume_job("n1", Some(CHEAP), "spawn", &result);
         assert_eq!(
             native_resume_input(3, RESIDENT, "spawn", &remote, &nodes, Some(&previous)),
             Some(json!({"scope": scope})),
             "{what}: only a clean end is believed"
+        );
+    }
+}
+
+#[test]
+fn a_candidate_the_node_rules_refuse_keeps_the_scope_alone() {
+    let remote = remote(None, Some(CHEAP));
+    let scope = "mission:3/res:agent_resident_langlogic";
+    let nodes = resume_nodes(&[("n1", true)]);
+    let candidate = |id: &str, digest: String| {
+        let mut result = resume_result(scope, CHEAP);
+        result["native_session"]["session_id"] = json!(id);
+        result["native_session"]["content_sha256"] = json!(digest);
+        result
+    };
+    let cases = [
+        (".hidden", format!("sha256:{}", "a".repeat(64))),
+        ("-x", format!("sha256:{}", "a".repeat(64))),
+        ("_y", format!("sha256:{}", "a".repeat(64))),
+        ("ok-1", format!("sha256:{}", "A".repeat(64))),
+        ("ok-2", format!("sha256:{}", "g".repeat(64))),
+        ("ok-3", format!("sha256:{}", "a".repeat(63))),
+    ];
+    for (id, digest) in cases {
+        let previous = resume_job("n1", Some(CHEAP), "spawn", &candidate(id, digest));
+        assert_eq!(
+            native_resume_input(3, RESIDENT, "spawn", &remote, &nodes, Some(&previous)),
+            Some(json!({"scope": scope})),
+            "session_id {id:?}: a fresh session, never a refused delivery"
         );
     }
 }
