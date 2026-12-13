@@ -30,7 +30,7 @@ impl SignedGrant {
         }
     }
 
-    /// The grant's bytes, decoded strictly; refused past the 8 KB cap.
+    /// The grant's bytes, decoded strictly; refused past the 32 KiB cap.
     pub fn bytes(&self) -> Result<Vec<u8>, Error> {
         decode_grant_bytes(&self.grant)
     }
@@ -254,6 +254,7 @@ mod tests {
         }
     }
 
+    // Test name preserved for retired-tests stability; verifies the 32 KiB `Limit::Grant` cap.
     #[test]
     fn a_grant_over_eight_kilobytes_is_refused_before_its_signature() {
         let key = primary();

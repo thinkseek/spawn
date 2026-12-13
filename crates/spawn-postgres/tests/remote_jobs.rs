@@ -5055,7 +5055,7 @@ fn attend(job: &mut RemoteJobSpec, mode: &str) {
 /// either, so it is never granted, refused and requeued over and over: a
 /// `prompt_mode` it does not know, an optional input of the wrong type, a
 /// timeout past 2^53, an env name outside `AGENT_GRANT_ENV`, a grant over
-/// 8 KiB.
+/// 32 KiB.
 #[test]
 fn an_agent_job_the_gateway_cannot_grant_is_never_queued() {
     type Change = fn(&mut RemoteJobSpec);
@@ -5099,7 +5099,7 @@ fn artifact(url: &str) -> Value {
 }
 
 /// Admission reads `spec.requires` and `spec.artifact_urls` as the
-/// gateway's `JobSpec` does, counts them toward the 8 KiB grant, takes a
+/// gateway's `JobSpec` does, counts them toward the 32 KiB grant, takes a
 /// tier key only as a positive charge, and an id only as an execution
 /// id's body (no `.`: its events name `exec_<job_id>`).
 #[test]
@@ -5158,9 +5158,9 @@ fn an_agent_jobs_holds_artifacts_tiers_and_id_are_the_gateways() {
         ("plain http", |j| {
             j.spec["artifact_urls"] = json!([artifact("http://example.com/x")]);
         }),
-        ("over 8 KiB in artifacts", |j| {
+        ("over 32 KiB in artifacts", |j| {
             let long = format!("https://example.com/{}", "x".repeat(2000));
-            j.spec["artifact_urls"] = Value::Array(vec![artifact(&long); 4]);
+            j.spec["artifact_urls"] = Value::Array(vec![artifact(&long); 17]);
         }),
     ];
     assert_agent_admission_arms(&store, "agent-specfield", &cases);
