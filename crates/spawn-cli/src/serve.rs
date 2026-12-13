@@ -6656,6 +6656,12 @@ fn missions(query: &str) -> Result<Value, String> {
     with_last_gates(&mut board, &gates);
     let activity = store.task_activity().map_err(err)?;
     with_activity(&mut board, &activity);
+    // Home's and the task detail's view of the job a task waits on now: a
+    // failed read leaves every `remote` null, never fails the board.
+    with_task_jobs(
+        &mut board,
+        &store.home_task_jobs().unwrap_or_else(|_| json!([])),
+    );
     with_task_liveness(&mut board, now_ms());
     labels::label_board(&mut board);
     if flag_param(query, "summary") {
@@ -7986,6 +7992,58 @@ fn with_activity(board: &mut Value, activity: &Value) {
             .unwrap_or(Value::Null);
         if let Some(fields) = task.as_object_mut() {
             fields.insert("activity".to_string(), found);
+        }
+    }
+}
+
+/// Enrich `/api/missions` with each task's `remote`: the canonical remote
+/// agent job it waits on and its latest gate job, each
+/// `{job, state, attempts, max_attempts, node, enqueued_at_ms, leased_at_ms,
+/// lease_expires_ms, grace_until_ms, queue_deadline_ms, finished_at_ms,
+/// timeout_ms}`, under `{agent, gate}` (`null` for either none). Home and
+/// the task detail read the same object, so a dead letter no successor
+/// replaces and a gate whose lease still beats are told apart from a task
+/// nobody picks up.
+fn with_task_jobs(board: &mut Value, rows: &Value) {
+    let mut jobs: std::collections::BTreeMap<i64, Value> = std::collections::BTreeMap::new();
+    for row in rows.as_array().into_iter().flatten() {
+        let Some(task) = row.get("task").and_then(Value::as_i64) else {
+            continue;
+        };
+        let Some(fields) = row.as_object() else {
+            continue;
+        };
+        let mut job = fields.clone();
+        job.remove("task");
+        job.remove("mission");
+        job.remove("mission_state");
+        job.remove("mission_halted");
+        job.remove("mission_paused");
+        job.remove("task_state");
+        let kind = job
+            .remove("kind")
+            .and_then(|kind| kind.as_str().map(str::to_string));
+        let entry = jobs
+            .entry(task)
+            .or_insert_with(|| json!({"agent": null, "gate": null}));
+        if let (Some(fields), Some(kind)) = (entry.as_object_mut(), kind) {
+            fields.insert(kind, Value::Object(job));
+        }
+    }
+    let Some(missions) = board.get_mut("missions").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for task in missions
+        .iter_mut()
+        .filter_map(|mission| mission.get_mut("tasks").and_then(Value::as_array_mut))
+        .flatten()
+    {
+        let remote = task["id"]
+            .as_i64()
+            .and_then(|id| jobs.get(&id).cloned())
+            .unwrap_or(Value::Null);
+        if let Some(fields) = task.as_object_mut() {
+            fields.insert("remote".to_string(), remote);
         }
     }
 }
@@ -9595,7 +9653,7 @@ mod tests {
         open_network_request, open_networks, owner_uid, peer_uid, proc_sockets, public_nodes,
         rsi_objective, rsi_summary, same_origin, serve_requests, server_hosts, stream,
         tokenless_request, typed_text, with_activity, with_last_gates, with_objectives,
-        with_task_liveness,
+        with_task_jobs, with_task_liveness,
     };
     use crate::objectives::{AdtContract, Task};
     use std::net::SocketAddr;
@@ -12223,6 +12281,51 @@ mod tests {
                 .as_object()
                 .expect("a task")
                 .contains_key("activity"),
+            "the key is always there"
+        );
+    }
+
+    /// #729: a task carries the canonical agent job and the latest gate job
+    /// the ledger named, under its own `{agent, gate}`; every other task has
+    /// `remote` null and the key is always there.
+    #[test]
+    fn a_task_carries_its_canonical_agent_job_and_latest_gate() {
+        let mut board = json!({"missions": [{"tasks": [
+            {"id": 1, "state": "delivered"},
+            {"id": 2, "state": "reported"},
+            {"id": 3, "state": "assigned"},
+        ]}]});
+        let rows = json!([
+            {"task": 1, "mission": 9, "mission_state": "active", "mission_halted": false,
+             "mission_paused": false, "task_state": "delivered", "kind": "agent",
+             "job": "job_a", "state": "dead_letter", "attempts": 1, "max_attempts": 2,
+             "node": "n252", "enqueued_at_ms": 1, "leased_at_ms": 2,
+             "lease_expires_ms": null, "grace_until_ms": null, "queue_deadline_ms": null,
+             "finished_at_ms": 3, "timeout_ms": 1_000},
+            {"task": 1, "mission": 9, "mission_state": "active", "mission_halted": false,
+             "mission_paused": false, "task_state": "delivered", "kind": "gate",
+             "job": "job_g", "state": "leased", "attempts": 1, "max_attempts": 1,
+             "node": "n253", "enqueued_at_ms": 4, "leased_at_ms": 5,
+             "lease_expires_ms": 9, "grace_until_ms": null, "queue_deadline_ms": null,
+             "finished_at_ms": null, "timeout_ms": 2_000},
+            {"task": 2, "mission": 9, "mission_state": "active", "mission_halted": false,
+             "mission_paused": false, "task_state": "reported", "kind": "gate",
+             "job": "job_g2", "state": "queued", "attempts": 0, "max_attempts": 1,
+             "node": null, "enqueued_at_ms": 6, "leased_at_ms": null,
+             "lease_expires_ms": null, "grace_until_ms": null, "queue_deadline_ms": 8,
+             "finished_at_ms": null, "timeout_ms": 2_000},
+        ]);
+        with_task_jobs(&mut board, &rows);
+        let tasks = &board["missions"][0]["tasks"];
+        assert_eq!(tasks[0]["remote"]["agent"]["job"], "job_a");
+        assert_eq!(tasks[0]["remote"]["agent"]["state"], "dead_letter");
+        assert_eq!(tasks[0]["remote"]["agent"]["finished_at_ms"], 3);
+        assert_eq!(tasks[0]["remote"]["gate"]["node"], "n253");
+        assert_eq!(tasks[1]["remote"]["agent"], json!(null));
+        assert_eq!(tasks[1]["remote"]["gate"]["state"], "queued");
+        assert!(tasks[2]["remote"].is_null(), "no job read: null");
+        assert!(
+            tasks[2].as_object().expect("a task").contains_key("remote"),
             "the key is always there"
         );
     }

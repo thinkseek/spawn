@@ -45,7 +45,7 @@ to a second ago ([`serve/answers.rs`](../crates/spawn-cli/src/serve/answers.rs))
 | GET | `/api/home` | Home's one read model, every figure worked out on the server: `system_status` (a tone and every reason behind it), `cluster` (control plane and enrolled workers), `supervisor` (always present, one closed state, its notes), `always_on`, `agents` (one bucket each), `missions`, `action_required` (one folded queue, `act_count` is the sidebar badge), `upgrade` (builds for the version-skew notice and the last self-upgrade by `update_id`) and `freshness`; kept 2 s for every reader ("Home" below, [`serve/home.rs`](../crates/spawn-cli/src/serve/home.rs)) | – | web (Home, sidebar badge: `homeApi.ts`) |
 | GET | `/api/fleet` | The fleet board: every session with its judgement, activity and label, plus the host's health, the decision ladder, gate-room waits and `nodes` (`/api/nodes`' list) | `spawn fleet`: the sessions alone, without the health | web (Agents, Show, agent detail) |
 | GET | `/api/attention` | The Escalations queue, computed by the dispatcher's own code; the supervisor's question and "For the owner:" lines | – | web (Agents: who is escalated); `/api/home` reads it |
-| GET | `/api/missions` | The mission board: missions, each task with its stages, last gate verdict, native grading/preset fields (`difficulty`, `routed_difficulty`, `preset_id`, `first_preset_id`, `tier_role`, `quality_rejections`, `engine_label`, `model_label`, `execution_profile`, `rework_step_up`), what each task ran on (`served_model`, its latest call in `spawn_cost_messages`, a node's calls included; `launch_engine` and `launch_model`, its session's latest `execution.started`; `spawn_task_models`, which the supervisor's login may run, read through `spawn_cost_messages_task`) — the Missions view shows `served_model` (else the launch) as the model and a preset's `model_label` only as a demoted "preset label", with a drift badge only for a non-Claude launch whose recorded model is not the served one — and the owner's holds; texts as first lines | `spawn mission list [--limit N] [--json \| --table]` (same board; route adds labels); `spawn mission episodes [--mission N] [--strict] [--verify-parity] [--json]` (episode replay & parity) | web (Missions) |
+| GET | `/api/missions` | The mission board: missions, each task with its stages, last gate verdict, native grading/preset fields (`difficulty`, `routed_difficulty`, `preset_id`, `first_preset_id`, `tier_role`, `quality_rejections`, `engine_label`, `model_label`, `execution_profile`, `rework_step_up`), what each task ran on (`served_model`, its latest call in `spawn_cost_messages`, a node's calls included; `launch_engine` and `launch_model`, its session's latest `execution.started`; `spawn_task_models`, which the supervisor's login may run, read through `spawn_cost_messages_task`) — the Missions view shows `served_model` (else the launch) as the model and a preset's `model_label` only as a demoted "preset label", with a drift badge only for a non-Claude launch whose recorded model is not the served one — its current remote job (`remote`: the delivery's canonical agent job and the latest gate job, each `{job, state, attempts, max_attempts, node, enqueued_at_ms, leased_at_ms, lease_expires_ms, grace_until_ms, queue_deadline_ms, finished_at_ms, timeout_ms}`; #729) and the owner's holds; texts as first lines | `spawn mission list [--limit N] [--json \| --table]` (same board; route adds labels); `spawn mission episodes [--mission N] [--strict] [--verify-parity] [--json]` (episode replay & parity) | web (Missions) |
 | GET | `/api/events` | The whole log in log order, a page at a time: `?after=<position>` or `?since_ms=<ms>` (alias `?since=<ms>`), `?limit=` (200, at most 1000), and `next` | – | web (Show) |
 | GET | `/api/sessions/<id>` | One session: state, executions (with `restart_of`), its events after `?after=`, `reassigned_to` and `reassigned_from` | `spawn tail --session <id>` (overlapping) | web (agent detail) |
 | GET | `/api/sessions/<id>/commands` | One session's commands, each with `waiting` while the Bridge holds it for the turn; `?limit=` (50, at most 500) | `spawn tail --session <id>` (overlapping, not compared field by field) | web (agent detail) |
@@ -553,7 +553,7 @@ empty and is named in `freshness.incomplete`; it never fails the answer.
   "action_required": {"act_count", "know_count",
     "items": [{"key", "tone": "act" | "know", "since_ms", "session_id", "agent_id",
                "subject": {"kind": "supervisor_question" | "escalation" | "mission_halted" | "source_held"
-                                 | "alert" | "prompt" | "agent_waiting", ...},
+                                 | "alert" | "task_stall" | "prompt" | "agent_waiting", ...},
                "capability": {"kind": "choices", "approval_id", "session_id", "options": [{"id", "label", "action", "keys", "danger"}]}
                            | {"kind": "inline_text", "session_id", "command"}
                            | {"kind": "resume_mission", "mission", "halt"}
@@ -631,6 +631,20 @@ low-signal kind (`mission_idle`, `admission_wait`, `backup_stale`,
 `validator_defect`, `message_not_taken`, `source_away`,
 `guardrail_out_of_range`); the dispatcher's escalations not told yet are
 `act`, told ones `know`.
+
+One task's stalled work is one item (#729): its stall-family alerts
+(`task_stalled`, `task_revise_stalled`, `task_gate_wait_stalled`,
+`task_undelivered`, `remote_agent_dead_letter`, `remote_agent_unreported`,
+`remote_queue_admission_blocked`) fold to one per task, and a task with none
+but whose `/api/missions` `remote` says it cannot move — its canonical agent
+job is a dead letter with no successor, its lease or retry deadline passed
+undecided, or its gate job died — is a `task_stall` item with
+`spawn task restart --id N`. A paused, halted or closed mission's task and a
+landed or cancelled task are none. A live supervisor keeps its
+routing-first alert kinds off Home, except these task stalls: being online is
+not evidence the work moves. A gate job whose lease still beats (renewed by
+its node's beat, inside its spec's `timeout_s`) is work in progress and not a
+stall; an expired lease is.
 
 ## An agent's status (`GET /api/fleet` `agents[].status`)
 

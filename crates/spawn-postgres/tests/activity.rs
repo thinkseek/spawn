@@ -213,3 +213,79 @@ fn a_delivered_tasks_activity_is_its_engines_output_since_its_latest_delivery() 
         activity
     );
 }
+
+/// #729: Home's and the task detail's ledger facts for one task: the
+/// delivery's canonical agent job and the latest gate job with their state,
+/// lease and owner, beside the task's and mission's own state. A landed
+/// task's old jobs are history, not a wait.
+#[test]
+fn home_task_jobs_joins_the_canonical_agent_job_and_the_latest_gate() {
+    let (store, schema) = store("home_task_jobs");
+    let mut client = admin(&schema);
+    let sql = [
+        record(
+            900,
+            &json!({"type": "mission.added", "id": 1, "text": "m", "origin": "human",
+                    "sources": []}),
+        ),
+        record(
+            900,
+            &json!({"type": "mission.configured", "id": 1, "accept": "review"}),
+        ),
+        assign(1, "a"),
+        assign(2, "b"),
+        record(
+            1_000,
+            &json!({"type": "task.delivered", "id": 1, "command_id": 1,
+                    "remote_job": "job-a-0001"}),
+        ),
+        record(
+            1_000,
+            &json!({"type": "task.delivered", "id": 2, "command_id": 2,
+                    "remote_job": "job-b-0001"}),
+        ),
+        record(1_100, &json!({"type": "task.landed", "id": 2})),
+    ];
+    seed(&mut client, &sql.join("\n"));
+    client
+        .batch_execute(
+            "insert into spawn_remote_jobs
+                 (job_id, kind, state, task_id, mission_id, spec, enqueued_at_ms,
+                  node_id, lease_expires_ms, leased_at_ms, attempts, finished_at_ms)
+             values ('job-a-0001', 'agent', 'dead_letter', 1, 1, '{\"timeout_s\": 14400}',
+                     100, 'node-a', null, null, 1, 900),
+                    ('job-b-0001', 'agent', 'dead_letter', 2, 1, '{\"timeout_s\": 14400}',
+                     100, 'node-c', null, null, 1, 900),
+                    ('gate-c-0001', 'gate', 'leased', 1, 1, '{\"timeout_s\": 7200}',
+                     400, 'node-b', 990, 500, 1, null)",
+        )
+        .expect("the jobs");
+
+    let rows = store.home_task_jobs().expect("the facts");
+    let rows = rows.as_array().expect("an array");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let by_kind = |kind: &str| {
+        rows.iter()
+            .find(|row| row["kind"] == kind)
+            .unwrap_or_else(|| panic!("no {kind} row in {rows:?}"))
+    };
+    let agent = by_kind("agent");
+    assert_eq!(agent["task"], 1);
+    assert_eq!(agent["mission"], 1);
+    assert_eq!(agent["mission_halted"], false);
+    assert_eq!(agent["mission_paused"], false);
+    assert_eq!(agent["task_state"], "delivered");
+    assert_eq!(agent["job"], "job-a-0001");
+    assert_eq!(agent["state"], "dead_letter");
+    assert_eq!(agent["node"], "node-a");
+    assert_eq!(agent["finished_at_ms"], 900);
+    assert_eq!(agent["timeout_ms"], 14_400_000);
+    assert!(agent["lease_expires_ms"].is_null());
+
+    let gate = by_kind("gate");
+    assert_eq!(gate["job"], "gate-c-0001");
+    assert_eq!(gate["state"], "leased");
+    assert_eq!(gate["node"], "node-b");
+    assert_eq!(gate["lease_expires_ms"], 990);
+    assert_eq!(gate["timeout_ms"], 7_200_000);
+}

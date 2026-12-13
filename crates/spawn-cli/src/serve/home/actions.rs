@@ -16,14 +16,24 @@
 //!   ([`CRITICAL_ALERT_KINDS`]) or naming its command, and never a low-signal
 //!   kind ([`NOISY_ALERT_KINDS`]); a kind [`ALL_ALERT_KINDS`] does not list
 //!   (one a newer server raises) is shown fail-open: act, never hidden;
+//! - each open task whose remote job cannot move it, read from the ledger
+//!   (`/api/missions` task `remote`, `spawn_remote_jobs` through
+//!   `spawn_task_remote_job`): the canonical agent job is a dead letter with
+//!   no successor, its lease or retry deadline passed undecided, or the
+//!   task's gate job died — act, by `spawn task restart`;
 //! - each approval of a live pane (`/api/approvals`): a prompt's answers,
 //!   a waiting agent's typed reply, or a halted mission's resume.
+//!
+//! A live supervisor keeps [`SUPERVISOR_FIRST_ALERT_KINDS`] off Home (it is
+//! working them), but never a task stall: being online is not evidence the
+//! work moves (#729), so those alerts and the ledger's own stalls stay.
 //!
 //! Folded so each thing shows once: a halted mission is its mission row's
 //! (the approvals' item for it goes, as does its `mission_halted` alert); a
 //! session that shows a prompt is the prompt's (another item about it
 //! goes); an approval that only says a session waits goes when another
-//! item already names that session.
+//! item already names that session; and one task's stalled work is one
+//! action, whether the alert fold, the ledger or both say it.
 
 use std::collections::BTreeSet;
 
@@ -172,6 +182,34 @@ pub(in crate::serve) const SUPERVISOR_ESCALATION_WINDOW_MS: i64 = 4 * 60 * 60_00
 /// back to Home even inside [`SUPERVISOR_ESCALATION_WINDOW_MS`].
 pub(in crate::serve) const SUPERVISOR_HOST_FAULT_STREAK_CAP: i64 = 10;
 
+/// Task stalls that stay on Home even while the supervisor is online. A live
+/// supervisor may be working one of them, but "someone is online" is not
+/// evidence the work moves (#729): a task whose job is dead-lettered, whose
+/// rework or gate wait ran out, or which nobody ever delivered still needs
+/// the owner's decision visible with its recovery command. The rest of
+/// [`SUPERVISOR_FIRST_ALERT_KINDS`] (a red main, a host-fault streak, a
+/// landing behind a deploy) is the supervisor's to work without the owner.
+const SUPERVISOR_NEVER_MASKS_ALERT_KINDS: [&str; 6] = [
+    "task_stalled",
+    "task_revise_stalled",
+    "task_gate_wait_stalled",
+    "task_undelivered",
+    "remote_agent_dead_letter",
+    "remote_agent_unreported",
+];
+
+/// Alerts about one task's stalled work: folded to one Home item per task,
+/// so a task's dead letter and its refused report do not count twice.
+const TASK_STALL_ALERT_KINDS: [&str; 7] = [
+    "task_stalled",
+    "task_revise_stalled",
+    "task_gate_wait_stalled",
+    "task_undelivered",
+    "remote_agent_dead_letter",
+    "remote_agent_unreported",
+    "remote_queue_admission_blocked",
+];
+
 /// JEV `stuck` probability at or above which `session_supervisor` is treated
 /// as stuck (matches `alerts::stuck::LIKELY` and `observe::classify::LIKELY`).
 const SUPERVISOR_STUCK_LIKELY: f64 = 0.5;
@@ -224,6 +262,22 @@ pub(in crate::serve) enum ActionSubject {
         /// home-answer parity fixture stays byte-stable (R2 P1-5).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verdict: Option<String>,
+    },
+    /// A task whose remote job will not move it: the ledger says its
+    /// canonical agent job is dead-lettered with no successor, its lease or
+    /// retry deadline passed undecided, or its gate job died. Read from the
+    /// job and task state, never from the presence of an alert, so a task
+    /// whose alert was routed to the supervisor (or cleared when a later
+    /// attempt was expected) still shows here with its recovery command.
+    TaskStall {
+        task: i64,
+        task_state: String,
+        job: String,
+        job_state: String,
+        reason: String,
+        /// The node that held the job, when the ledger names one: who was
+        /// working on it when it stopped.
+        node: Option<String>,
     },
     /// A prompt on a live pane, with answers.
     Prompt {
@@ -486,6 +540,105 @@ fn alert_task_id(alert: &Value, subject: &str) -> Option<i64> {
         .or_else(|| parse_hash_id(text(alert, "key").unwrap_or_default(), "task #"))
 }
 
+/// The remote job an alert names: its `evidence.job_id`, else the job in
+/// its key (`remote_agent_dead:<job>`, `remote_agent_unreported:<job>`,
+/// `remote_queue_blocked:<job>:...`).
+fn alert_remote_job(alert: &Value) -> Option<&str> {
+    if let Some(job) = text(&alert["evidence"], "job_id") {
+        return Some(job);
+    }
+    let key = text(alert, "key")?;
+    key.strip_prefix("remote_agent_dead:")
+        .or_else(|| key.strip_prefix("remote_agent_unreported:"))
+        .or_else(|| {
+            key.strip_prefix("remote_queue_blocked:")
+                .and_then(|rest| rest.split(':').next())
+        })
+}
+
+/// Whether a remote job row is being worked on now: it is leased, its lease
+/// (renewed by every node beat) has not expired, and it is inside the wall
+/// clock its spec set. The same reading the alert fold's gate watch uses
+/// (#742), from the same ledger row: a lease that stopped beating is not
+/// progress.
+fn remote_running(job: &Value, now: i64) -> bool {
+    if text(job, "state") != Some("leased")
+        || int(job, "lease_expires_ms").is_none_or(|expires| expires <= now)
+    {
+        return false;
+    }
+    match (int(job, "leased_at_ms"), int(job, "timeout_ms")) {
+        (Some(leased), Some(timeout)) => now < leased.saturating_add(timeout),
+        _ => true,
+    }
+}
+
+/// The tasks a live gate job serves now, from each board task's
+/// `remote.gate`: leased, its lease still beating, inside its spec's wall
+/// clock. The alert fold already clears a live gate's own alert (#746); this
+/// keeps a stale row from being shown as a stall in the same snapshot, and a
+/// lease that stopped beating is not "running".
+fn running_gate_tasks(sources: &Sources) -> BTreeSet<i64> {
+    let Some(board) = sources.board else {
+        return BTreeSet::new();
+    };
+    items(board, "missions")
+        .flat_map(|mission| items(mission, "tasks"))
+        .filter_map(|task| {
+            let id = int(task, "id")?;
+            let gate = task.get("remote")?.get("gate")?.as_object()?;
+            remote_running(&Value::Object(gate.clone()), sources.now).then_some(id)
+        })
+        .collect()
+}
+
+/// Why a remote agent job will not move its task, when it will not.
+fn remote_job_stall(job: &Value, now: i64) -> Option<String> {
+    match text(job, "state")? {
+        "dead_letter" => {
+            Some("its remote job is dead-lettered and no successor job is planned".to_string())
+        }
+        "leased" if int(job, "lease_expires_ms").is_some_and(|at| at <= now) => {
+            Some("its remote job's lease expired with no result".to_string())
+        }
+        "result_pending" if int(job, "grace_until_ms").is_some_and(|at| at <= now) => {
+            Some("its remote job's result grace passed with no result".to_string())
+        }
+        "queued" if int(job, "queue_deadline_ms").is_some_and(|at| at <= now) => {
+            Some("its remote retry passed its queue deadline with no node".to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Why a remote gate job will not answer, when it will not.
+fn gate_job_stall(job: &Value, now: i64) -> Option<String> {
+    match text(job, "state")? {
+        "dead_letter" => Some("its gate job is dead-lettered with no verdict".to_string()),
+        "leased" if int(job, "lease_expires_ms").is_some_and(|at| at <= now) => {
+            Some("its gate job's lease expired with no verdict".to_string())
+        }
+        "result_pending" if int(job, "grace_until_ms").is_some_and(|at| at <= now) => {
+            Some("its gate job's result grace passed with no verdict".to_string())
+        }
+        "queued" if int(job, "queue_deadline_ms").is_some_and(|at| at <= now) => {
+            Some("its gate job passed its queue deadline with no node".to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The moment a stalled job stopped moving: the ledger's last time for it.
+fn stall_since(job: &Value) -> Option<i64> {
+    match text(job, "state") {
+        Some("dead_letter") => int(job, "finished_at_ms").or_else(|| int(job, "enqueued_at_ms")),
+        Some("leased") => int(job, "lease_expires_ms"),
+        Some("result_pending") => int(job, "grace_until_ms"),
+        Some("queued") => int(job, "queue_deadline_ms"),
+        _ => None,
+    }
+}
+
 /// Find a mission `id` on `board`.
 fn board_mission(board: Option<&Value>, mission_id: i64) -> Option<&Value> {
     items(board?, "missions").find(|mission| int(mission, "id") == Some(mission_id))
@@ -619,8 +772,28 @@ fn moot(alert: &Value, rows: &[Value], board: Option<&Value>) -> bool {
         }
         if matches!(
             kind,
-            Some("remote_agent_unreported" | "remote_agent_dead_letter")
+            Some(
+                "remote_agent_unreported"
+                    | "remote_agent_dead_letter"
+                    | "remote_queue_admission_blocked"
+            )
         ) && state != "delivered"
+        {
+            return true;
+        }
+        // A new attempt took the task over: the alert names a job the
+        // delivery's canonical chain has moved past, so it is history. The
+        // ledger's `remote.agent.job` walks recovery successors
+        // (`spawn_task_remote_job`), so the latest attempt is what remains.
+        if matches!(
+            kind,
+            Some(
+                "remote_agent_unreported"
+                    | "remote_agent_dead_letter"
+                    | "remote_queue_admission_blocked"
+            )
+        ) && let Some(current) = text(&task["remote"]["agent"], "job")
+            && alert_remote_job(alert).is_some_and(|job| job != current)
         {
             return true;
         }
@@ -868,6 +1041,13 @@ fn supervisor_handling_alert(alert: &Value, sources: &Sources) -> bool {
     let Some(kind) = text(alert, "kind") else {
         return false;
     };
+    // #729: a live supervisor does not make a task stall go away. These
+    // kinds stay on Home while it is online; keeping them off made the page
+    // read healthy and 0 actions while a rework task's last job was a dead
+    // letter.
+    if SUPERVISOR_NEVER_MASKS_ALERT_KINDS.contains(&kind) {
+        return false;
+    }
     if !SUPERVISOR_FIRST_ALERT_KINDS.contains(&kind) {
         return false;
     }
@@ -923,6 +1103,7 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
     // that alert again, not a new one.
     let waiting = waiting_missions(sources.board);
     let behind = controller_behind_missions(sources);
+    let gated_now = running_gate_tasks(sources);
     live_alerts_on(sources.alerts, sources.rows, sources.board)
         .filter_map(|alert| {
             let kind = text(alert, "kind")?;
@@ -935,11 +1116,12 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
                 return None;
             }
             if matches!(kind, "task_revise_stalled" | "task_gate_wait_stalled") {
-                let mission = alert_task_id(alert, subject)
-                    .and_then(|task| board_task_mission(sources.board, task));
+                let task = alert_task_id(alert, subject);
+                let mission = task.and_then(|task| board_task_mission(sources.board, task));
                 let muted = mission.is_some_and(|mission| waiting.contains(&mission))
                     || (kind == "task_gate_wait_stalled"
-                        && mission.is_some_and(|mission| behind.contains(&mission)));
+                        && (mission.is_some_and(|mission| behind.contains(&mission))
+                            || task.is_some_and(|task| gated_now.contains(&task))));
                 if muted {
                     return None;
                 }
@@ -1009,6 +1191,104 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
             })
         })
         .collect()
+}
+
+/// The task id a task-stall alert item names, from its `task #<N>` subject.
+fn stall_item_task(item: &HomeActionItem) -> Option<i64> {
+    match &item.subject {
+        ActionSubject::Alert {
+            alert_kind,
+            subject,
+            ..
+        } if TASK_STALL_ALERT_KINDS.contains(&alert_kind.as_str()) => {
+            parse_hash_id(subject, "task #")
+        }
+        ActionSubject::TaskStall { task, .. } => Some(*task),
+        _ => None,
+    }
+}
+
+/// Fold the stall-family alerts about one task to one item: a dead letter
+/// and a refused report (or a retry alert) are one task's one decision, and
+/// `act_count` must count the task once (#729). The first in the read's
+/// order stays; every item keeps its own alert elsewhere (`/api/alerts`).
+fn dedupe_task_stalls(items: Vec<HomeActionItem>) -> Vec<HomeActionItem> {
+    let mut seen = BTreeSet::new();
+    items
+        .into_iter()
+        .filter(|item| {
+            let Some(task) = stall_item_task(item) else {
+                return true;
+            };
+            seen.insert(task)
+        })
+        .collect()
+}
+
+/// The tasks the ledger says nobody will move: the canonical agent job of a
+/// delivered or rework task is a dead letter with no successor, its lease or
+/// retry deadline passed undecided; or a reported task's gate job died.
+/// Read from the task's `remote` facts and its state, never from an alert, so
+/// routing an alert to the supervisor cannot hide a real stall.
+///
+/// A paused, halted or closed mission's task is not a stall: the owner
+/// stopped it, or its halt row is the one item. A task another visible
+/// alert already covers (`covered`) is not repeated.
+fn stalled_tasks(sources: &Sources, covered: &BTreeSet<i64>) -> Vec<HomeActionItem> {
+    let Some(board) = sources.board else {
+        return Vec::new();
+    };
+    let mut stalls = Vec::new();
+    for mission in items(board, "missions").filter(|mission| is_active_mission(mission)) {
+        if text(mission, "halted").is_some() || int(&mission["paused"], "event_id").is_some() {
+            continue;
+        }
+        for task in items(mission, "tasks") {
+            let Some(id) = int(task, "id") else {
+                continue;
+            };
+            if covered.contains(&id) {
+                continue;
+            }
+            let state = text(task, "state").unwrap_or_default();
+            if matches!(state, "landed" | "cancelled") {
+                continue;
+            }
+            let remote = &task["remote"];
+            let agent = remote.get("agent").filter(|job| job.is_object());
+            let gate = remote.get("gate").filter(|job| job.is_object());
+            let agent_stall = agent
+                .filter(|_| matches!(state, "delivered" | "revise"))
+                .and_then(|job| remote_job_stall(job, sources.now).map(|reason| (job, reason)));
+            let gate_stall = gate
+                .filter(|_| matches!(state, "reported" | "accepted"))
+                .and_then(|job| gate_job_stall(job, sources.now).map(|reason| (job, reason)));
+            let Some((job, reason)) = agent_stall.or(gate_stall) else {
+                continue;
+            };
+            let job_state = text(job, "state").unwrap_or_default().to_string();
+            stalls.push(HomeActionItem {
+                attention: AttentionBucket::Active {},
+                key: format!("task_stall:{id}"),
+                tone: ActionTone::Act,
+                since_ms: stall_since(job),
+                session_id: None,
+                agent_id: text(task, "agent_id").map(str::to_string),
+                subject: ActionSubject::TaskStall {
+                    task: id,
+                    task_state: state.to_string(),
+                    job: text(job, "job").unwrap_or_default().to_string(),
+                    job_state,
+                    reason,
+                    node: text(job, "node").map(str::to_string),
+                },
+                capability: ActionCapability::ReadOnly {
+                    command: format!("spawn task restart --id {id}"),
+                },
+            });
+        }
+    }
+    stalls
 }
 
 fn options(item: &Value) -> Vec<ChoiceOption> {
@@ -1137,7 +1417,13 @@ pub(in crate::serve) fn action_required(sources: &Sources) -> ActionRequiredSumm
         .collect();
     needs.extend(halted_items);
     needs.extend(holds(sources));
-    needs.extend(alerts(sources, &halted_subjects));
+    // One decision per task: the alert fold's stall alerts first (they carry
+    // the alert's own evidence), then any task the ledger says is stalled
+    // that no visible alert already covers.
+    let stall_alerts = dedupe_task_stalls(alerts(sources, &halted_subjects));
+    let covered: BTreeSet<i64> = stall_alerts.iter().filter_map(stall_item_task).collect();
+    needs.extend(stall_alerts);
+    needs.extend(stalled_tasks(sources, &covered));
     let approvals: Vec<HomeActionItem> = sources
         .approvals
         .and_then(Value::as_array)
