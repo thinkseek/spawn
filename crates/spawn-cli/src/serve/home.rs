@@ -348,12 +348,8 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
             .open_follow_ups()
             .map(|(_, open)| open)
             .map_err(super::err);
-        let health = store.fleet_health().map_err(super::err)?;
+        let (now, restarts) = store.home_liveness_24h().map_err(super::err)?;
         let facts = store.home_mission_facts().map_err(super::err);
-        let now = health["generated_at_ms"]
-            .as_i64()
-            .unwrap_or_else(super::now_ms);
-        let restarts = health["ladder_24h"]["liveness"].as_i64().unwrap_or(0);
         let triage = store.attention_triage().map_err(super::err);
         (
             agents,
