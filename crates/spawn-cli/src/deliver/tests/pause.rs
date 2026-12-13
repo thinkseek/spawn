@@ -55,7 +55,7 @@ fn a_paused_missions_resident_is_stopped_and_gets_nothing() {
             plan.iter()
                 .map(|order| (order.key.as_str(), &order.action, order.task))
                 .collect::<Vec<_>>(),
-            vec![("pause-1-50-exec_3", &CommandAction::Stop, None)],
+            vec![("pause-1-50-exec_3", &CommandAction::Stop {}, None)],
             "idle {idle}: the resident is stopped, nothing else"
         );
     }

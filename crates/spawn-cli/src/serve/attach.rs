@@ -1559,7 +1559,7 @@ impl GatewayBridgeClient {
                 confidence: DiscoveryConfidence::MatchedMetadata,
             }
         } else {
-            SessionDiscoveryStatus::RemoteTerminalUnscanned
+            SessionDiscoveryStatus::RemoteTerminalUnscanned {}
         };
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -11401,7 +11401,7 @@ mod tests {
                 let _ = sock.read(&mut raw);
                 let snap = spawn_node_proto::terminal_bridge::RemoteRawSnapshot {
                     local: "ext1".to_string(),
-                    origin: spawn_core::tui::TerminalOrigin::External,
+                    origin: spawn_core::tui::TerminalOrigin::External {},
                     state: spawn_core::tui::TerminalLiveState::Live { pid: Some(77) },
                     cols: 80,
                     rows: 24,

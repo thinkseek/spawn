@@ -25,7 +25,7 @@ use super::{HealthReason, HomeSource, SupervisorDownCause, SystemHealthTone, bui
 fn the_topology_is_single_host_only_with_no_enrolled_worker() {
     let none = super::super::merge_nodes_with_v1(json!([]), &[], 1_000_000, 0, 30_000, None);
     let cluster = super::fleet::cluster(Some(&none), NOW);
-    assert_eq!(cluster.topology, ClusterTopology::SingleHost);
+    assert_eq!(cluster.topology, ClusterTopology::SingleHost {});
     assert_eq!(cluster.nodes.len(), 1);
     assert_eq!(cluster.nodes[0].kind, NodeKind::ControlPlane);
     assert_eq!(cluster.nodes[0].name, super::CONTROL_PLANE);
@@ -89,7 +89,7 @@ fn the_topology_is_single_host_only_with_no_enrolled_worker() {
     assert_eq!(state("v1-pending").map(|s| s.1), Some(NodeState::Degraded));
 
     let unknown = super::fleet::cluster(None, NOW);
-    assert_eq!(unknown.topology, ClusterTopology::Unknown);
+    assert_eq!(unknown.topology, ClusterTopology::Unknown {});
 
     let reasons = super::fleet::node_reasons(&cluster, false);
     assert_eq!(
@@ -197,14 +197,14 @@ fn the_supervisor_is_always_in_one_of_five_states() {
     assert_eq!(
         none,
         SupervisorState::NotStarted {
-            reason: NotStartedReason::NoSession
+            reason: NotStartedReason::NoSession {}
         }
     );
     let unconfigured = supervisor_with(None, None, false);
     assert_eq!(
         unconfigured,
         SupervisorState::NotStarted {
-            reason: NotStartedReason::NotConfigured
+            reason: NotStartedReason::NotConfigured {}
         }
     );
     assert_eq!(super::fleet::supervisor_reason(&unconfigured, false), None);
@@ -274,7 +274,7 @@ fn every_agent_that_has_not_ended_is_in_exactly_one_bucket() {
         ]
     );
     let w1 = &agents.items[1];
-    assert_eq!(w1.role, AgentRole::Worker);
+    assert_eq!(w1.role, AgentRole::Worker {});
     let task = w1.task.as_ref().expect("its open task");
     assert_eq!(
         (task.task_id, task.state_label.as_str()),
@@ -412,7 +412,7 @@ fn mission_progress_counts_open_missions_by_status() {
         summary.items[1].status,
         MissionStatus::Paused { .. }
     ));
-    assert!(matches!(summary.items[2].status, MissionStatus::Idle));
+    assert!(matches!(summary.items[2].status, MissionStatus::Idle {}));
 }
 
 /// #729: a task that only reported is in flight, never counted delivered or
@@ -566,7 +566,7 @@ fn the_action_queue_says_each_thing_once_and_counts_the_acts() {
     assert_eq!(item("attention:t2:host").tone, ActionTone::Know);
     assert_eq!(
         item("attention:t2:host").capability,
-        ActionCapability::InfoOnly
+        ActionCapability::InfoOnly {}
     );
 }
 
@@ -601,7 +601,7 @@ fn a_quiet_fleet_is_healthy_with_no_reason() {
     let home = build(&inputs(healthy_supervisor()));
     assert_eq!(home.system_status.tone, SystemHealthTone::Healthy);
     assert!(home.system_status.reasons.is_empty());
-    assert_eq!(home.cluster.topology, ClusterTopology::SingleHost);
+    assert_eq!(home.cluster.topology, ClusterTopology::SingleHost {});
     let memory = home
         .system_status
         .host_resources
@@ -687,7 +687,7 @@ fn every_tone_but_healthy_says_why_worst_first() {
             sources: vec![HomeSource::Nodes]
         }]
     );
-    assert_eq!(home.cluster.topology, ClusterTopology::Unknown);
+    assert_eq!(home.cluster.topology, ClusterTopology::Unknown {});
 }
 
 // ---------------------------------------------------------------------------
@@ -740,7 +740,7 @@ fn a_command_less_drill_failed_alert_reaches_home_as_an_action() {
             && subject == "drill"
             && text.contains("pg_restore exited 1")
     ));
-    assert_eq!(item.capability, ActionCapability::InfoOnly);
+    assert_eq!(item.capability, ActionCapability::InfoOnly {});
 }
 
 /// A kind the Home placement universe does not list (one a newer server
@@ -758,7 +758,7 @@ fn an_unknown_alert_kind_without_a_command_is_shown_fail_open() {
     let item = &summary.items[0];
     assert_eq!(item.key, "alert:future:1");
     assert_eq!(item.tone, ActionTone::Act);
-    assert_eq!(item.capability, ActionCapability::InfoOnly);
+    assert_eq!(item.capability, ActionCapability::InfoOnly {});
 }
 
 /// R2 P1-5: an alert the owner already judged carries the verdict through
@@ -953,7 +953,7 @@ fn a_remote_resident_is_never_missing_for_want_of_a_terminal() {
         states,
         [
             ("acme_core", true, ResidentState::Working { task: 31 }),
-            ("acme_docs", true, ResidentState::Idle),
+            ("acme_docs", true, ResidentState::Idle {}),
             (
                 "acme_local",
                 false,
@@ -1024,7 +1024,7 @@ fn the_whole_boards_facts_outrank_the_page_the_board_read_answers() {
     assert_eq!(
         states,
         [
-            ("acme_core", true, ResidentState::Idle),
+            ("acme_core", true, ResidentState::Idle {}),
             (
                 "acme_docs",
                 false,
@@ -1039,7 +1039,7 @@ fn the_whole_boards_facts_outrank_the_page_the_board_read_answers() {
                     reason: MissingReason::NoSession
                 }
             ),
-            ("acme_web", true, ResidentState::Idle),
+            ("acme_web", true, ResidentState::Idle {}),
         ],
         "only the residents the facts name are remote"
     );

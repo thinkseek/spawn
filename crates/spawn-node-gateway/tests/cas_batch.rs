@@ -6,17 +6,68 @@
 
 #![allow(clippy::disallowed_methods)]
 
-#[allow(dead_code)]
 mod common;
 
+use std::sync::Arc;
+
 use spawn_cas::sha256_of;
+use spawn_node_gateway::{Connector, StagingLimits, http::Timeouts};
 use spawn_node_proto::cas_batch::{
     CAS_BATCH_GET_MAX_BODY, CAS_BATCH_MAX_BODY, CasBatchPutEntry, encode_batch_put,
 };
 use spawn_node_proto::cas_sync::CasObjectKind;
+use spawn_node_proto::response::RefusalBody;
 use spawn_node_proto::{Limit, Method, Refusal};
 
-use common::{Harness, Reply, Req, now_ms, signer};
+use common::{CoreHarness, Reply, Req, boot_id, node_id, now_ms, signer};
+
+fn no_database() -> Connector {
+    Arc::new(|| Err("no database in this test".to_string()))
+}
+
+trait ReplyRefusalExt {
+    fn assert_refused(&self, refusal: Refusal, seq: u64);
+}
+
+impl ReplyRefusalExt for Reply {
+    fn assert_refused(&self, refusal: Refusal, seq: u64) {
+        assert_eq!(
+            (
+                self.status,
+                self.json()["error"].as_str().unwrap_or_default()
+            ),
+            (refusal.status(), refusal.error()),
+            "{:?}",
+            String::from_utf8_lossy(&self.body)
+        );
+        let time = self.verify(&node_id(), &boot_id(), seq);
+        let body: RefusalBody = serde_json::from_slice(&self.body).unwrap();
+        assert_eq!(body.server_time_ms, time);
+    }
+}
+
+struct Harness(CoreHarness);
+
+impl std::ops::Deref for Harness {
+    type Target = CoreHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Harness {
+    fn start(name: &str, connector: Connector) -> Self {
+        let (inner, _, _) = CoreHarness::start_inner(
+            name,
+            connector,
+            "",
+            Timeouts::default(),
+            4,
+            StagingLimits::default(),
+        );
+        Self(inner)
+    }
+}
 
 const BATCH_GET_TARGET: &str = "/node/v1/cas/batch-get";
 const BATCH_PUT_TARGET: &str = "/node/v1/cas/batch-put?job_id=batch-job-1&lease_epoch=1";
@@ -50,7 +101,7 @@ fn assert_signed_refusal(
 
 #[test]
 fn batch_get_rejects_malformed_json_and_invalid_digests_with_400() {
-    let h = Harness::start("cas_batch_get_bad", common::no_database());
+    let h = Harness::start("cas_batch_get_bad", no_database());
     let cases: &[&[u8]] = &[
         b"not json at all",
         // `v` is required (Go CASBatchGetRequest parity): omitted v is 400
@@ -76,7 +127,7 @@ fn batch_get_rejects_malformed_json_and_invalid_digests_with_400() {
 
 #[test]
 fn batch_get_over_the_256kib_cap_is_413() {
-    let h = Harness::start("cas_batch_get_413", common::no_database());
+    let h = Harness::start("cas_batch_get_413", no_database());
     let body = vec![b' '; CAS_BATCH_GET_MAX_BODY + 1];
     assert_signed_refusal(
         &h,
@@ -90,7 +141,7 @@ fn batch_get_over_the_256kib_cap_is_413() {
 
 #[test]
 fn batch_put_rejects_bad_framing_with_400_before_authorization() {
-    let h = Harness::start("cas_batch_put_framing", common::no_database());
+    let h = Harness::start("cas_batch_put_framing", no_database());
     let good_entry = CasBatchPutEntry {
         digest: [0x11; 32],
         kind: CasObjectKind::Blob,
@@ -169,7 +220,7 @@ fn batch_put_rejects_bad_framing_with_400_before_authorization() {
 
 #[test]
 fn batch_put_valid_frame_with_payload_hash_mismatch_is_400_before_auth() {
-    let h = Harness::start("cas_batch_put_hash", common::no_database());
+    let h = Harness::start("cas_batch_put_hash", no_database());
     // The frame is perfect, but the Blob payload does not hash to its digest:
     // the per-entry structural pass must reject before the ledger auth call
     // (with no database the auth path would otherwise answer 503).
@@ -191,7 +242,7 @@ fn batch_put_valid_frame_with_payload_hash_mismatch_is_400_before_auth() {
 
 #[test]
 fn batch_put_valid_frame_passes_validation_and_reaches_authorization() {
-    let h = Harness::start("cas_batch_put_auth", common::no_database());
+    let h = Harness::start("cas_batch_put_auth", no_database());
     let payload = b"a perfectly hashed small blob".to_vec();
     let digest = sha256_of(&payload);
     let entry = CasBatchPutEntry {
@@ -215,7 +266,7 @@ fn batch_put_valid_frame_passes_validation_and_reaches_authorization() {
 
 #[test]
 fn batch_put_over_the_scb1_body_cap_is_413() {
-    let h = Harness::start("cas_batch_put_413", common::no_database());
+    let h = Harness::start("cas_batch_put_413", no_database());
     let body = vec![0u8; CAS_BATCH_MAX_BODY + 1];
     assert_signed_refusal(
         &h,
@@ -229,7 +280,7 @@ fn batch_put_over_the_scb1_body_cap_is_413() {
 
 #[test]
 fn batch_routes_do_not_collide_with_cas_objects_prefix() {
-    let h = Harness::start("cas_batch_route_collision", common::no_database());
+    let h = Harness::start("cas_batch_route_collision", no_database());
     // A batch-like tail under cas/objects is still the single-object route
     // grammar (a 64-hex digest is required); `cas/batch-get` itself is the
     // exact batch route and reaches JSON validation (400 on this empty body

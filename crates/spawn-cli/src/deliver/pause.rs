@@ -87,7 +87,7 @@ pub(super) fn pause_orders(work: &Work, facts: &BTreeMap<&str, &Facts>) -> Vec<O
                         agent_id: worker.agent_id.clone(),
                         session_id: worker.session_id.clone(),
                         key: pause_stop_key(pause.id, event, execution),
-                        action: CommandAction::Stop,
+                        action: CommandAction::Stop {},
                         task: None,
                     });
                 }

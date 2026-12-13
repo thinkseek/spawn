@@ -10567,7 +10567,7 @@ pub(crate) fn stop_worker(store: &PostgresStore, task: &Task, key: &str) -> Resu
         session_id: SessionId::new(task.session_id.clone()).map_err(|e| error(&e))?,
         idempotency_key: IdempotencyKey::new(format!("{key}-{}", task.id))
             .map_err(|e| error(&e))?,
-        action: CommandAction::Stop,
+        action: CommandAction::Stop {},
     };
     let principal = Principal::new(PRINCIPAL).map_err(|e| error(&e))?;
     store

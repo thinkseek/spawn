@@ -86,7 +86,7 @@ fn outcome_line(outcome: &Outcome) -> String {
             Failure::Infeasible { why } => {
                 format!("failed, infeasible: {}", one_line(why.as_str(), 200))
             }
-            Failure::Budget => "failed, out of budget".to_string(),
+            Failure::Budget {} => "failed, out of budget".to_string(),
             Failure::Engine { error } => {
                 format!("failed, engine: {}", one_line(error.as_str(), 160))
             }

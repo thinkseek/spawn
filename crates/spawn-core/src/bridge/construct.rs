@@ -139,7 +139,7 @@ impl Bridge {
         let stop_waits = self.held.values().any(|claimed| {
             matches!(
                 claimed.action(),
-                Ok(CommandAction::Stop | CommandAction::Discard)
+                Ok(CommandAction::Stop {} | CommandAction::Discard {})
             )
         });
         stop_waits

@@ -139,7 +139,7 @@ fn a_decision_is_taken_only_as_its_canonical_text() {
     let record = DecisionRecord {
         about: Subject::Mission { id: m },
         text: Text::new("Keep the quote.").expect("a text"),
-        supersedes: Supersedes::Nothing,
+        supersedes: Supersedes::Nothing {},
     };
     let canonical = text(&record);
     let about = format!("{{\"type\":\"mission\",\"id\":{m}}}");

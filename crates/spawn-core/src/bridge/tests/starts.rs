@@ -476,7 +476,7 @@ fn stopped_then_resumed(bridge: &mut Bridge, store: &Arc<MemoryStore>, number: u
             )
             .expect("submitted")
     };
-    let stop = submitted("stop-before-resume", CommandAction::Stop);
+    let stop = submitted("stop-before-resume", CommandAction::Stop {});
     drive_work(bridge, store, || command_outcome(store, stop).is_some());
     bridge.poll().expect("poll after the stop");
     let resume = submitted(

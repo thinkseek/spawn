@@ -194,10 +194,8 @@ impl TranscriptArchive for LocalTranscriptArchive {
             .join(&name);
         // Only a copy's first append creates it: a refused one leaves no
         // empty copy behind.
-        let Some((mut file, created)) = self
-            .below
-            .open_append(&directory, &name, at == 0)
-            .map_err(ArchiveError)?
+        let Some((mut file, created)) =
+            Beneath::open_append(&directory, &name, at == 0).map_err(ArchiveError)?
         else {
             return Err(ArchiveError(format!(
                 "copy {copy} of {native} holds 0 bytes, not {at}"
@@ -234,14 +232,13 @@ impl TranscriptArchive for LocalTranscriptArchive {
             .map_err(ArchiveError)?;
         let mut line = progress.to_json();
         line.push('\n');
-        self.below
-            .replace_whole(
-                &directory,
-                &format!("{}.json", progress.native),
-                line.as_bytes(),
-                durable,
-            )
-            .map_err(ArchiveError)
+        Beneath::replace_whole(
+            &directory,
+            &format!("{}.json", progress.native),
+            line.as_bytes(),
+            durable,
+        )
+        .map_err(ArchiveError)
     }
 
     fn progress(&self) -> Result<Vec<ArchiveProgress>, ArchiveError> {
@@ -307,14 +304,13 @@ impl TranscriptArchive for LocalTranscriptArchive {
             .map_err(ArchiveError)?;
         let mut line = source.to_json();
         line.push('\n');
-        self.below
-            .replace_whole(
-                &directory,
-                &format!("{native}.{copy}.json"),
-                line.as_bytes(),
-                true,
-            )
-            .map_err(ArchiveError)
+        Beneath::replace_whole(
+            &directory,
+            &format!("{native}.{copy}.json"),
+            line.as_bytes(),
+            true,
+        )
+        .map_err(ArchiveError)
     }
 }
 

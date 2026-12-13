@@ -187,7 +187,7 @@ pub(super) fn marked_workspace(name: &str) -> (std::path::PathBuf, std::path::Pa
         agent_id: "agent_resident_core".to_string(),
         session_id: "session_resident_core".to_string(),
         key: "deliver-4-0".to_string(),
-        action: CommandAction::Stop,
+        action: CommandAction::Stop {},
         task: Some(4),
     };
     mark_delivery(&bare(&root), &order).expect("marked");

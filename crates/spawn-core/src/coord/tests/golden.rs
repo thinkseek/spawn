@@ -214,7 +214,7 @@ fn every_variant_round_trips() {
         Failure::Infeasible {
             why: text("The registry cannot be sharded in one task."),
         },
-        Failure::Budget,
+        Failure::Budget {},
         Failure::Engine {
             error: text("engine exited 137"),
         },
@@ -225,8 +225,8 @@ fn every_variant_round_trips() {
     }
     let mut decision = samples::decision();
     for (about, supersedes) in [
-        (Subject::Mission { id: 7 }, Supersedes::Nothing),
-        (Subject::Fleet, Supersedes::Nothing),
+        (Subject::Mission { id: 7 }, Supersedes::Nothing {}),
+        (Subject::Fleet {}, Supersedes::Nothing {}),
     ] {
         decision.about = about;
         decision.supersedes = supersedes;

@@ -451,9 +451,7 @@ impl Beneath {
     /// # Errors
     ///
     /// A link met, a second hard link, or another failure, naming the path.
-    #[allow(clippy::unused_self)] // Retain method receiver on Beneath so callers stay uniform.
     pub(crate) fn open_append(
-        &self,
         dir: &Directory,
         name: &str,
         create: bool,
@@ -572,9 +570,7 @@ impl Beneath {
     /// # Errors
     ///
     /// A link met, or another failure, naming the path.
-    #[allow(clippy::unused_self)] // Retain method receiver on Beneath so callers stay uniform.
     pub(crate) fn replace_whole(
-        &self,
         dir: &Directory,
         name: &str,
         bytes: &[u8],

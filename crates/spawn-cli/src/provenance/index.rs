@@ -891,7 +891,7 @@ fn main_landing_task(
     trailer_task: Option<i64>,
 ) -> Option<i64> {
     if let Some((_, v2)) = v2_commits.get(commit_id) {
-        matches!(v2.intent.origin, CommitOrigin::Land)
+        matches!(v2.intent.origin, CommitOrigin::Land {})
             .then_some(v2.intent.task_id)
             .flatten()
     } else {
@@ -1323,12 +1323,12 @@ fn project_commit_v2_origin(
             };
             (kind, prov_boundary, ProvAttributionSource::Host)
         }
-        CommitOrigin::Land => (
+        CommitOrigin::Land {} => (
             ProvChangeKind::Land,
             ProvBoundary::Land,
             ProvAttributionSource::Host,
         ),
-        CommitOrigin::Import => (
+        CommitOrigin::Import {} => (
             ProvChangeKind::Import,
             ProvBoundary::Backfill,
             ProvAttributionSource::Imported,
@@ -1375,11 +1375,11 @@ pub(crate) fn commit_v2_change_id(
     commit: &CommitV2,
 ) -> String {
     let key = match (commit.intent.origin, commit.intent.task_id) {
-        (CommitOrigin::Land, Some(task)) => {
+        (CommitOrigin::Land {}, Some(task)) => {
             let head = commit.parents.get(1).unwrap_or(commit_digest).to_string();
             land_key(task, &head)
         }
-        (CommitOrigin::Import, _) => import_key(&commit_digest.to_string()),
+        (CommitOrigin::Import {}, _) => import_key(&commit_digest.to_string()),
         (
             CommitOrigin::Work {
                 change: WorkChange::Edit,
@@ -1393,8 +1393,8 @@ pub(crate) fn commit_v2_change_id(
         (origin, None) => {
             let kind_str = match origin {
                 CommitOrigin::Work { change, .. } => change.as_str(),
-                CommitOrigin::Land => "land",
-                CommitOrigin::Import => "import",
+                CommitOrigin::Land {} => "land",
+                CommitOrigin::Import {} => "import",
             };
             format!("{kind_str}:actor:{}:{commit_digest}", commit.actor.id())
         }
@@ -2085,13 +2085,13 @@ mod commit_v2_tests {
             ProvAttributionSource::Host,
         ),
         (
-            CommitOrigin::Land,
+            CommitOrigin::Land {},
             ProvChangeKind::Land,
             ProvBoundary::Land,
             ProvAttributionSource::Host,
         ),
         (
-            CommitOrigin::Import,
+            CommitOrigin::Import {},
             ProvChangeKind::Import,
             ProvBoundary::Backfill,
             ProvAttributionSource::Imported,
@@ -2122,7 +2122,8 @@ mod commit_v2_tests {
         let human = CommitActor::Human {
             id: "alice".to_string(),
         };
-        let human_facts = project_commit_v2_facts(&sample_v2(CommitOrigin::Land, human, "human"));
+        let human_facts =
+            project_commit_v2_facts(&sample_v2(CommitOrigin::Land {}, human, "human"));
         assert_eq!(human_facts.agent_id, "alice");
         assert_eq!(human_facts.execution_id, None);
         assert_eq!(human_facts.model_label, None);
@@ -2131,7 +2132,7 @@ mod commit_v2_tests {
         let system = CommitActor::System {
             id: "d6-integrator".to_string(),
         };
-        let sys_facts = project_commit_v2_facts(&sample_v2(CommitOrigin::Import, system, "sys"));
+        let sys_facts = project_commit_v2_facts(&sample_v2(CommitOrigin::Import {}, system, "sys"));
         assert_eq!(sys_facts.agent_id, "d6-integrator");
         assert_eq!(sys_facts.attributed, ProvAttributionSource::Imported);
         assert_eq!(sys_facts.execution_id, None);
@@ -2580,7 +2581,7 @@ mod commit_v2_tests {
             id: "d6-bootstrap".to_string(),
         };
         let base_intent = CommitIntent {
-            origin: CommitOrigin::Import,
+            origin: CommitOrigin::Import {},
             task_id: None,
             transcript_ref: None,
             message: "Initial import".to_string(),
@@ -2704,7 +2705,7 @@ mod commit_v2_tests {
             preset_id: Some("worker".to_string()),
         };
         let t1_intent = CommitIntent {
-            origin: CommitOrigin::Land,
+            origin: CommitOrigin::Land {},
             task_id: Some(task_11),
             transcript_ref: Some("transcript://11".to_string()),
             message: format!("land {task_11}\n"),
@@ -2765,7 +2766,7 @@ mod commit_v2_tests {
         let forged_msg =
             format!("land real task\n\nreverts: task {task_11}\n\nSpawn-Task: 99999\n");
         let t2_intent = CommitIntent {
-            origin: CommitOrigin::Land,
+            origin: CommitOrigin::Land {},
             task_id: Some(task_12),
             transcript_ref: Some("transcript://12".to_string()),
             message: forged_msg,
@@ -3075,7 +3076,7 @@ mod commit_v2_tests {
 
         let mut v2_commits = HashMap::new();
         let mut land_with_task = sample_v2(
-            CommitOrigin::Land,
+            CommitOrigin::Land {},
             actor.clone(),
             "land
 
@@ -3089,7 +3090,7 @@ Spawn-Task: 99999
         );
 
         let mut land_without_task = sample_v2(
-            CommitOrigin::Land,
+            CommitOrigin::Land {},
             actor.clone(),
             "land
 
@@ -3103,7 +3104,7 @@ Spawn-Task: 99999
         );
 
         let mut import_with_task = sample_v2(
-            CommitOrigin::Import,
+            CommitOrigin::Import {},
             actor,
             "import
 
@@ -3204,7 +3205,7 @@ spawn checkpoint exec_zzprobe\n";
             preset_id: Some("architect".to_string()),
         };
         let t3_intent = CommitIntent {
-            origin: CommitOrigin::Land,
+            origin: CommitOrigin::Land {},
             task_id: Some(task_3),
             transcript_ref: Some("transcript://13".to_string()),
             message: "land 13\n\nSpawn-Task: 99999\n".to_string(),

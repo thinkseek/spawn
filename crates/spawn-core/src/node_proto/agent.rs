@@ -821,7 +821,7 @@ mod tests {
             assert!(usage_of(&broken).is_err(), "{broken:?}");
         }
         assert_eq!(model_usage(&push.events[0].kind), Ok(None));
-        assert_eq!(model_usage(&EventKind::MessageReceived), Ok(None));
+        assert_eq!(model_usage(&EventKind::MessageReceived {}), Ok(None));
     }
 
     #[test]

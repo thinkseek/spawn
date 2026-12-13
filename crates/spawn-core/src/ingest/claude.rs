@@ -87,7 +87,7 @@ fn user_turn(content: &Value, uuid: &str) -> Vec<Normalized> {
     {
         Vec::new()
     } else {
-        vec![keyed(EventKind::MessageReceived, uuid.to_string())]
+        vec![keyed(EventKind::MessageReceived {}, uuid.to_string())]
     }
 }
 

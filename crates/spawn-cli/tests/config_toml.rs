@@ -4,11 +4,9 @@
 
 #![allow(clippy::disallowed_methods)]
 
-#[allow(dead_code)]
 #[path = "../src/toml_parser.rs"]
 mod toml_parser;
 
-#[allow(dead_code)]
 #[path = "../src/config_file.rs"]
 mod config_file;
 
@@ -1849,4 +1847,56 @@ node_lease_grace_secs = 10
             "expected {field} = {val} to be rejected"
         );
     }
+}
+
+#[test]
+fn effective_json_redacts_secrets_and_includes_derived_paths() {
+    let toml = "schema_version = 1\n[instance]\ndata_dir = \"/srv/spawn-instance\"\n[database]\nurl = { from_env = \"SPAWN_DB\" }\n";
+    let cfg = SpawnConfig::from_toml_str_with(toml, &|k| {
+        (k == "SPAWN_DB").then(|| "postgres://u:TopSecret99@127.0.0.1:5432/spawn".to_string())
+    })
+    .expect("valid config");
+    let eff = effective_json_with(&cfg, &|k| {
+        (k == "SPAWN_DB").then(|| "postgres://u:TopSecret99@127.0.0.1:5432/spawn".to_string())
+    })
+    .expect("effective json");
+    assert_eq!(eff["schema_version"], 1);
+    assert!(eff["instance"]["derived_paths"]["cas"].is_string());
+    assert!(!eff.to_string().contains("TopSecret99"));
+}
+
+#[test]
+fn config_file_cli_entrypoints_validate_usage_and_fail_closed_on_missing_file() {
+    assert!(config_file::MIN_GIT >= (2, 43));
+    assert!(config_file::CONFIG_USAGE.contains("spawn config check"));
+    assert!(config_file::DOCTOR_USAGE.contains("spawn doctor"));
+
+    let dir = TempDir::new("cli-entrypoints");
+    let missing = dir.path().join("missing-spawn.toml");
+    let missing_str = missing.display().to_string();
+
+    let check_err = config_file::config_command(
+        None,
+        &[
+            "check".to_string(),
+            "--config".to_string(),
+            missing_str.clone(),
+        ],
+        &|_| None,
+    )
+    .expect_err("missing config file must fail closed");
+    assert!(!check_err.is_empty());
+
+    let doctor_err = config_file::doctor_command(
+        None,
+        &["--config".to_string(), missing_str, "--json".to_string()],
+        &|_| None,
+    )
+    .expect_err("doctor with missing config file must fail closed");
+    assert!(!doctor_err.is_empty());
+
+    let exec_err =
+        config_file::exec_with_config(&missing, "status", &[], "SPAWN_CONFIG_APPLIED", &|_| None)
+            .expect_err("exec_with_config on missing file must fail before exec");
+    assert!(!exec_err.is_empty());
 }

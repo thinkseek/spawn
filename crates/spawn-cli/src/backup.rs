@@ -4032,7 +4032,7 @@ mod tests {
                     execution_id: None,
                     source: spawn_core::event::Source::Bridge,
                     source_event_id: Some("k1".to_string()),
-                    kind: spawn_core::event::EventKind::MessageReceived,
+                    kind: spawn_core::event::EventKind::MessageReceived {},
                 },
             )
             .map_err(|e| format!("append: {e}"))?;

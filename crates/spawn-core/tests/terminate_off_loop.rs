@@ -288,7 +288,7 @@ impl Rig {
 #[test]
 fn a_stop_whose_kill_waits_does_not_hold_the_loop() {
     let mut rig = Rig::new();
-    rig.submit("key_stop", CommandAction::Stop);
+    rig.submit("key_stop", CommandAction::Stop {});
     for _ in 0..5 {
         let held = rig.tick();
         assert!(
@@ -335,7 +335,7 @@ fn a_stop_whose_kill_waits_does_not_hold_the_loop() {
 #[test]
 fn a_kill_that_fails_off_the_loop_fails_the_stop_as_before() {
     let mut rig = Rig::new();
-    rig.submit("key_stop", CommandAction::Stop);
+    rig.submit("key_stop", CommandAction::Stop {});
     rig.tick();
     assert_eq!(rig.finished(2), None);
     rig.host.release(Release::Outlived);
@@ -361,7 +361,7 @@ fn a_kill_that_fails_off_the_loop_fails_the_stop_as_before() {
 #[test]
 fn a_kill_that_fails_while_its_stop_waits_fails_the_stop_with_the_kill_error() {
     let mut rig = Rig::with_retry(Duration::from_secs(1));
-    rig.submit("key_stop", CommandAction::Stop);
+    rig.submit("key_stop", CommandAction::Stop {});
     rig.tick();
     assert_eq!(rig.finished(2), None, "the stop waits for its kill");
     rig.host.release(Release::Outlived);
@@ -402,7 +402,7 @@ fn an_input_waiting_behind_a_pending_kill_fails_and_the_stop_succeeds() {
     rig.tick();
     rig.tick();
     assert_eq!(rig.finished(2), None, "the input waits for a turn");
-    rig.submit("key_stop", CommandAction::Stop);
+    rig.submit("key_stop", CommandAction::Stop {});
     rig.tick();
     rig.tick();
     assert_eq!(rig.finished(3), None, "the stop waits for its kill");
@@ -423,7 +423,7 @@ fn an_input_waiting_behind_a_pending_kill_fails_and_the_stop_succeeds() {
 #[test]
 fn a_stop_waiting_for_its_claim_is_not_failed_by_the_end() {
     let mut rig = Rig::with_retry(Duration::from_secs(1));
-    rig.submit("key_stop", CommandAction::Stop);
+    rig.submit("key_stop", CommandAction::Stop {});
     rig.tick();
     assert_eq!(rig.finished(2), None);
     rig.host.release(Release::Gone);
@@ -483,7 +483,7 @@ fn an_input_sent_while_the_kill_waits_is_never_typed() {
 #[test]
 fn a_start_after_a_stop_waits_for_the_end_and_goes_on() {
     let mut rig = Rig::new();
-    rig.submit("key_stop", CommandAction::Stop);
+    rig.submit("key_stop", CommandAction::Stop {});
     rig.tick();
     rig.submit(
         "key_start_again",
@@ -515,7 +515,7 @@ fn a_start_after_a_stop_waits_for_the_end_and_goes_on() {
 #[test]
 fn the_stop_that_waited_leaves_nothing_in_the_queue() {
     let mut rig = Rig::new();
-    rig.submit("key_stop", CommandAction::Stop);
+    rig.submit("key_stop", CommandAction::Stop {});
     rig.tick();
     rig.host.release(Release::Gone);
     rig.tick_until(|rig| rig.finished(2).is_some());
@@ -535,7 +535,7 @@ fn the_stop_that_waited_leaves_nothing_in_the_queue() {
 #[test]
 fn a_bridge_dropped_while_its_kill_waits_waits_for_it() {
     let mut rig = Rig::new();
-    rig.submit("key_stop", CommandAction::Stop);
+    rig.submit("key_stop", CommandAction::Stop {});
     rig.tick();
     assert_eq!(rig.kills(), 1, "the kill is under way");
     assert!(!rig.ended());
@@ -568,7 +568,7 @@ fn a_bridge_dropped_while_its_kill_waits_waits_for_it() {
 fn ends_pending_holds_until_the_waiting_stop_is_finished() {
     let mut rig = Rig::with_retry(Duration::from_secs(1));
     assert!(!rig.bridge.ends_pending(), "nothing ends yet");
-    rig.submit("key_stop", CommandAction::Stop);
+    rig.submit("key_stop", CommandAction::Stop {});
     rig.tick();
     assert!(rig.bridge.ends_pending(), "the kill is under way");
     rig.host.release(Release::Gone);

@@ -65,7 +65,7 @@ fn a_live_worker_on_another_profile_is_stopped_when_idle_then_resumed() {
     assert!(orders(&work(vec![cheap.clone()]), &[worker(true, false)]).is_empty());
     let plan = orders(&work(vec![cheap.clone()]), &[worker(true, true)]);
     assert_eq!(plan.len(), 1);
-    assert!(matches!(plan[0].action, CommandAction::Stop));
+    assert!(matches!(plan[0].action, CommandAction::Stop {}));
     assert_eq!(plan[0].key, "switch-model-4-0");
     // On the task's profile already: typed in as usual.
     let on_cheap = Facts {
@@ -163,7 +163,7 @@ fn an_accepted_ephemeral_worker_is_stopped() {
     let mut done = task(4, TaskState::Accepted, "ephemeral");
     done.resident = None;
     let plan = orders(&work(vec![done]), &[worker(true, true)]);
-    assert_eq!(plan[0].action, CommandAction::Stop);
+    assert_eq!(plan[0].action, CommandAction::Stop {});
     let resident = task(5, TaskState::Accepted, "resident");
     assert!(orders(&work(vec![resident]), &[worker(true, true)]).is_empty());
 }
@@ -189,7 +189,7 @@ fn gated_work_keeps_its_worker_until_it_lands() {
     let mut landed = accepted;
     landed.state = TaskState::Landed;
     let plan = orders(&work(vec![landed]), &[worker(true, true)]);
-    assert_eq!(plan[0].action, CommandAction::Stop);
+    assert_eq!(plan[0].action, CommandAction::Stop {});
 }
 
 #[test]

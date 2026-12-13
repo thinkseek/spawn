@@ -111,7 +111,7 @@ fn seed_prefix(store: &PostgresStore) {
             workspace: None,
         },
     );
-    push(store, EventKind::MessageReceived);
+    push(store, EventKind::MessageReceived {});
     push(
         store,
         EventKind::ScreenObserved {

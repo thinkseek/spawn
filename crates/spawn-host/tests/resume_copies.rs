@@ -210,7 +210,7 @@ fn mains_copies_are_back_after_a_resume_remounts_the_workspace() {
     assert_eq!(fs::read_to_string(&copy).expect("copy"), "notes, revised\n");
 
     // The engine is lost (here: stopped) and the workspace unmounted.
-    submit(&memory, "key_stop", CommandAction::Stop);
+    submit(&memory, "key_stop", CommandAction::Stop {});
     for _ in 0..4 {
         bridge.tick().expect("stop");
         clock.advance(std::time::Duration::from_secs(5));

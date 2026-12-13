@@ -933,7 +933,7 @@ fn parse_rollout_response_item(value: &Value, line_key: &str, events: &mut Vec<N
 
 fn push_user_message_events(text: &str, line_key: &str, events: &mut Vec<Normalized>) {
     events.push(keyed(
-        EventKind::MessageReceived,
+        EventKind::MessageReceived {},
         format!("{line_key}:received"),
     ));
     for command_id in markers(text) {

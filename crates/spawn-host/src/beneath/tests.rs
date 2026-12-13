@@ -235,25 +235,19 @@ fn files_below_a_root_are_made_listed_moved_linked_and_removed() {
     let world = World::new("beneath-files");
     let below = Beneath::pinned(world.root(), &world.home).expect("pinned");
     let dir = below.make_dir(Path::new("a/b")).expect("made");
-    below
-        .replace_whole(&dir, "r.json", b"{}\n", true)
-        .expect("replaced");
-    below
-        .replace_whole(&dir, "r.json", b"{\"n\":1}\n", false)
-        .expect("again");
+    Beneath::replace_whole(&dir, "r.json", b"{}\n", true).expect("replaced");
+    Beneath::replace_whole(&dir, "r.json", b"{\"n\":1}\n", false).expect("again");
     assert_eq!(
         below.read(Path::new("a/b/r.json")).expect("read"),
         Some(b"{\"n\":1}\n".to_vec())
     );
-    let (mut file, made) = below
-        .open_append(&dir, "c.jsonl", true)
+    let (mut file, made) = Beneath::open_append(&dir, "c.jsonl", true)
         .expect("open")
         .expect("made");
     assert!(made);
     std::io::Write::write_all(&mut file, b"one\n").expect("write");
     assert!(
-        below
-            .open_append(&dir, "none.jsonl", false)
+        Beneath::open_append(&dir, "none.jsonl", false)
             .expect("open")
             .is_none()
     );

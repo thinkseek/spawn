@@ -215,7 +215,7 @@ mod tests {
         let known = decode_event_kind(&json!({"name": "message.received"}), 43)
             .expect("known event returns Ok")
             .expect("known event is Some");
-        assert_eq!(known, EventKind::MessageReceived);
+        assert_eq!(known, EventKind::MessageReceived {});
 
         let grading = decode_event_kind(
             &json!({"name": "grading.recorded", "detail": {"record": {"type": "preset.created"}}}),

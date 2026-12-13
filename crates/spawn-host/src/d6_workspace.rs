@@ -2759,7 +2759,7 @@ impl<L: RefLedger> D6Workspace<L> {
         let at_ms = self.commit_now_ms();
         let actor = system_actor();
         let intent = CommitIntent {
-            origin: CommitOrigin::Import,
+            origin: CommitOrigin::Import {},
             task_id: None,
             transcript_ref: None,
             message: "spawn: base".to_string(),

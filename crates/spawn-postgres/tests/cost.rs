@@ -1628,7 +1628,7 @@ fn appended(client: &mut impl postgres::GenericClient, session: &str) -> i64 {
             &[
                 &session,
                 // A unit variant, as the store writes it: no `detail`.
-                &serde_json::to_value(EventKind::MessageReceived).expect("the kind"),
+                &serde_json::to_value(EventKind::MessageReceived {}).expect("the kind"),
             ],
         )
         .expect("append")
@@ -1647,7 +1647,7 @@ fn read_has(store: &PostgresStore, after: i64, id: i64) -> bool {
         .iter()
         .any(|record| {
             record.position.0 == u64::try_from(id).expect("id")
-                && record.event.kind == EventKind::MessageReceived
+                && record.event.kind == EventKind::MessageReceived {}
         })
 }
 

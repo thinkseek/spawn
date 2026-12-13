@@ -394,7 +394,7 @@ fn verify_expected_target_session(
                  expected {expected}"
             ),
         )),
-        spawn_core::tui::TerminalOrigin::External => Err((
+        spawn_core::tui::TerminalOrigin::External {} => Err((
             409,
             format!(
                 "target_changed: terminal {address} is now external, expected session {expected}"
@@ -592,9 +592,9 @@ fn send_policy(expected_guard: Option<ScreenGuard>, force: bool, idle_only: bool
             expected_guard,
             status: None,
         },
-        (None, true, _) => SendPolicy::ForceEvenIfBlocked,
-        (None, false, true) => SendPolicy::OnlyIfIdle,
-        (None, false, false) => SendPolicy::WhenUnblocked,
+        (None, true, _) => SendPolicy::ForceEvenIfBlocked {},
+        (None, false, true) => SendPolicy::OnlyIfIdle {},
+        (None, false, false) => SendPolicy::WhenUnblocked {},
     }
 }
 

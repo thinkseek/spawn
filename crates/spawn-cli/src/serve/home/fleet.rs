@@ -255,7 +255,7 @@ impl Context {
             .map(|open| open.task)
             .collect();
         if children.is_empty() {
-            ResidentState::Idle
+            ResidentState::Idle {}
         } else {
             ResidentState::Waiting { children }
         }
@@ -617,7 +617,7 @@ pub(in crate::serve) enum Doing {
     /// Its task moved past its hands (gating, in review, ...).
     TaskStep { state_label: String },
     /// Its bucket says it.
-    Status,
+    Status {},
 }
 
 fn doing(row: &Value, task: Option<&HomeTaskRef>) -> Doing {
@@ -642,7 +642,7 @@ fn doing(row: &Value, task: Option<&HomeTaskRef>) -> Doing {
                 state_label: task.state_label.clone(),
             }
         }
-        _ => Doing::Status,
+        _ => Doing::Status {},
     }
 }
 
@@ -659,7 +659,7 @@ fn doing_line(doing: &Doing) -> Option<String> {
         } => Some(tool.clone()),
         Doing::Job { job_kind } => Some(format!("waiting on its background {job_kind} job")),
         Doing::TaskStep { state_label } => Some(state_label.clone()),
-        Doing::Status => None,
+        Doing::Status {} => None,
     }
 }
 
@@ -718,7 +718,7 @@ fn serialize_always_on<S: serde::Serializer>(
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(in crate::serve) enum ClusterTopology {
     /// No worker node is enrolled: the control plane runs everything.
-    SingleHost,
+    SingleHost {},
     /// Worker nodes are enrolled.
     Cluster {
         control_plane_online: bool,
@@ -729,7 +729,7 @@ pub(in crate::serve) enum ClusterTopology {
         total_nodes: usize,
     },
     /// The node list could not be read.
-    Unknown,
+    Unknown {},
 }
 
 /// `cluster`.
@@ -800,7 +800,7 @@ pub(in crate::serve) fn cluster(nodes: Option<&Value>, now: i64) -> ClusterNodes
     };
     let Some(nodes) = nodes else {
         return ClusterNodesSummary {
-            topology: ClusterTopology::Unknown,
+            topology: ClusterTopology::Unknown {},
             nodes: vec![control],
         };
     };
@@ -813,7 +813,7 @@ pub(in crate::serve) fn cluster(nodes: Option<&Value>, now: i64) -> ClusterNodes
     workers.sort_by(|left, right| left.name.cmp(&right.name));
     let count = |state: NodeState| workers.iter().filter(|node| node.state == state).count();
     let topology = if workers.is_empty() {
-        ClusterTopology::SingleHost
+        ClusterTopology::SingleHost {}
     } else {
         ClusterTopology::Cluster {
             control_plane_online: control.state == NodeState::Live,
@@ -906,9 +906,9 @@ pub(in crate::serve) enum UnreachableReason {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(in crate::serve) enum NotStartedReason {
     /// This host runs no supervisor (`SPAWN_SUPERVISOR` unset).
-    NotConfigured,
+    NotConfigured {},
     /// It is expected and has never had a session.
-    NoSession,
+    NoSession {},
     /// Its session ended: how (`exited`, `killed`, `stopped`, `lost`,
     /// `never_started`) and when.
     Ended { how: String, at_ms: Option<i64> },
@@ -1058,9 +1058,9 @@ fn supervisor_state(
     let Some(row) = row else {
         return SupervisorState::NotStarted {
             reason: if supervised {
-                NotStartedReason::NoSession
+                NotStartedReason::NoSession {}
             } else {
-                NotStartedReason::NotConfigured
+                NotStartedReason::NotConfigured {}
             },
         };
     };
@@ -1209,7 +1209,7 @@ pub(in crate::serve) fn supervisor_reason(
     let cause = match state {
         SupervisorState::Unreachable { .. } => SupervisorDownCause::Unreachable,
         SupervisorState::NotStarted {
-            reason: NotStartedReason::NoSession,
+            reason: NotStartedReason::NoSession {},
         } => SupervisorDownCause::NoSession,
         SupervisorState::NotStarted {
             reason: NotStartedReason::Ended { .. },
@@ -1248,7 +1248,7 @@ pub(in crate::serve) enum MissingReason {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(in crate::serve) enum ResidentState {
     /// It holds no open task and none of its missions' tasks is open.
-    Idle,
+    Idle {},
     /// It holds open task `task`.
     Working { task: i64 },
     /// Other workers hold these open tasks of the missions it is the
@@ -1370,9 +1370,9 @@ pub(in crate::serve) fn always_on(
         let state = context.resident_state(resident, row, &placement);
         let down = match &state {
             ResidentState::Down { reason } => Some(*reason),
-            ResidentState::Idle | ResidentState::Working { .. } | ResidentState::Waiting { .. } => {
-                None
-            }
+            ResidentState::Idle {}
+            | ResidentState::Working { .. }
+            | ResidentState::Waiting { .. } => None,
         };
         residents.push(AlwaysOnResident {
             name: resident.name.clone(),
@@ -1413,17 +1413,17 @@ pub(in crate::serve) fn always_on(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(in crate::serve) enum AgentRole {
-    Supervisor,
+    Supervisor {},
     Resident { name: String },
-    Worker,
+    Worker {},
 }
 
 impl AgentRole {
     fn rank(&self) -> u8 {
         match self {
-            Self::Supervisor => 0,
+            Self::Supervisor {} => 0,
             Self::Resident { .. } => 1,
-            Self::Worker => 2,
+            Self::Worker {} => 2,
         }
     }
 }
@@ -1484,7 +1484,7 @@ impl AgentsSummary {
             .items
             .iter()
             .filter(|agent| {
-                agent.bucket == AgentLiveBucket::Unreachable && agent.role == AgentRole::Worker
+                agent.bucket == AgentLiveBucket::Unreachable && agent.role == AgentRole::Worker {}
             })
             .count();
         (count > 0).then_some(HealthReason::AgentsUnreachable { count })
@@ -1499,7 +1499,7 @@ pub(in crate::serve) fn agents(rows: &[Value], context: &Context) -> AgentsSumma
             let bucket = bucket(row)?;
             let remote = home_remote(row);
             let role = if is_supervisor(row) {
-                AgentRole::Supervisor
+                AgentRole::Supervisor {}
             } else if let Some(resident) = context.resident_of(row) {
                 AgentRole::Resident {
                     name: resident.name.clone(),
@@ -1515,7 +1515,7 @@ pub(in crate::serve) fn agents(rows: &[Value], context: &Context) -> AgentsSumma
                     name: name.to_string(),
                 }
             } else {
-                AgentRole::Worker
+                AgentRole::Worker {}
             };
             let task = context.held_task(row).cloned().or_else(|| remote_task(row));
             Some(HomeAgentSummary {

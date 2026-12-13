@@ -252,9 +252,9 @@ pub enum CommitOrigin {
         boundary: WorkBoundary,
     },
     /// Control-plane integration landing advancing a canonical target branch/ref.
-    Land,
+    Land {},
     /// Initial or external history import / backfill into CAS (single canonical concept).
-    Import,
+    Import {},
 }
 
 macro_rules! define_commit_origins {
@@ -318,8 +318,8 @@ define_commit_origins! {
         change: WorkChange::Revert,
         boundary: WorkBoundary::Job,
     }] => "work/revert/job",
-    [Self::Land] => "land",
-    [Self::Import] => "import",
+    [Self::Land {}] => "land",
+    [Self::Import {}] => "import",
 }
 
 impl fmt::Display for CommitOrigin {

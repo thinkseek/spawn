@@ -102,12 +102,12 @@ const INTERPRETERS: [&str; 11] = [
 fn engine_manifest(engine: &spawn_core::agent_events::AgentEngine) -> &'static str {
     use spawn_core::agent_events::AgentEngine;
     match engine {
-        AgentEngine::Agy => AGY_MANIFEST,
-        AgentEngine::Claude => CLAUDE_MANIFEST,
-        AgentEngine::Codex => CODEX_MANIFEST,
-        AgentEngine::OpenCode => OPENCODE_MANIFEST,
-        AgentEngine::Gemini => GEMINI_MANIFEST,
-        AgentEngine::Generic(_) => GENERIC_MANIFEST,
+        AgentEngine::Agy {} => AGY_MANIFEST,
+        AgentEngine::Claude {} => CLAUDE_MANIFEST,
+        AgentEngine::Codex {} => CODEX_MANIFEST,
+        AgentEngine::OpenCode {} => OPENCODE_MANIFEST,
+        AgentEngine::Gemini {} => GEMINI_MANIFEST,
+        AgentEngine::Generic { .. } => GENERIC_MANIFEST,
     }
 }
 
@@ -405,10 +405,10 @@ fn witness_screen(
     use spawn_core::agent_events::AgentEngine;
     let clean = drop_agy_account_lines(raw_screen);
     let (status, rule, blocker_visible) = match agent {
-        AgentEngine::Agy => witness_agy(&clean, osc_status),
-        AgentEngine::Claude => witness_claude(&clean, osc_status),
-        AgentEngine::Codex => witness_codex(&clean, osc_status),
-        AgentEngine::OpenCode | AgentEngine::Gemini | AgentEngine::Generic(_) => {
+        AgentEngine::Agy {} => witness_agy(&clean, osc_status),
+        AgentEngine::Claude {} => witness_claude(&clean, osc_status),
+        AgentEngine::Codex {} => witness_codex(&clean, osc_status),
+        AgentEngine::OpenCode {} | AgentEngine::Gemini {} | AgentEngine::Generic { .. } => {
             witness_generic_osc(&clean, osc_status)
         }
     };
@@ -584,11 +584,11 @@ mod tests {
         );
         assert_eq!(
             classify_process("agy", &["/home/tiger/.local/bin/agy".into()]),
-            Some(AgentEngine::Agy)
+            Some(AgentEngine::Agy {})
         );
         assert_eq!(
             classify_process("sh", &["/bin/sh".into(), "/tmp/scratch/bin/agy".into()]),
-            Some(AgentEngine::Agy)
+            Some(AgentEngine::Agy {})
         );
         assert_eq!(
             classify_process(
@@ -599,19 +599,19 @@ mod tests {
                     "--print".into()
                 ]
             ),
-            Some(AgentEngine::Claude)
+            Some(AgentEngine::Claude {})
         );
         assert_eq!(
             classify_process("codex", &["/usr/local/bin/codex".into()]),
-            Some(AgentEngine::Codex)
+            Some(AgentEngine::Codex {})
         );
         assert_eq!(
             classify_process("opencode", &["opencode".into()]),
-            Some(AgentEngine::OpenCode)
+            Some(AgentEngine::OpenCode {})
         );
         assert_eq!(
             classify_process("gemini", &["/usr/bin/gemini".into()]),
-            Some(AgentEngine::Gemini)
+            Some(AgentEngine::Gemini {})
         );
     }
 
@@ -620,39 +620,39 @@ mod tests {
         let trust = "Accessing workspace:\n\n/tmp/ws/agent_a\n\n\
                      Do you trust the contents of this project?\n\n\
                      > Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n";
-        let r = witness_screen(&AgentEngine::Agy, trust, None);
+        let r = witness_screen(&AgentEngine::Agy {}, trust, None);
         assert_eq!(r.status, AgentStatus::Blocked);
         assert_eq!(r.rule.as_deref(), Some("trust_prompt"));
         assert!(r.blocker_visible);
 
         let idle = format!("{BANNER}{RULE}\n>\n{RULE}\n? for shortcuts\n");
-        let r = witness_screen(&AgentEngine::Agy, &idle, None);
+        let r = witness_screen(&AgentEngine::Agy {}, &idle, None);
         assert_eq!(r.status, AgentStatus::Idle);
         assert_eq!(r.rule, None);
 
         let tasks = format!(
             "{BANNER}{RULE}\n>\n{RULE}\n● Job A\n{RULE}\n? for shortcuts · 1 subagent(s) · 2 task(s) · /tasks\n"
         );
-        let r = witness_screen(&AgentEngine::Agy, &tasks, None);
+        let r = witness_screen(&AgentEngine::Agy {}, &tasks, None);
         assert_eq!(r.status, AgentStatus::Idle);
         assert_eq!(r.rule, None);
 
         let work = format!("{BANNER}⠋ Thinking about it\n{RULE}\n>\n{RULE}\nesc to cancel\n");
-        let r = witness_screen(&AgentEngine::Agy, &work, None);
+        let r = witness_screen(&AgentEngine::Agy {}, &work, None);
         assert_eq!(r.status, AgentStatus::Working);
         assert_eq!(r.rule.as_deref(), Some("esc_cancel_footer_working"));
         assert!(!r.blocker_visible);
 
         let perm = "Run command?\n  cargo test\n> 1. Yes\n  2. No\n\
                     ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel\n";
-        let r = witness_screen(&AgentEngine::Agy, perm, None);
+        let r = witness_screen(&AgentEngine::Agy {}, perm, None);
         assert_eq!(r.status, AgentStatus::Blocked);
         assert_eq!(r.rule.as_deref(), Some("permission_prompt"));
         assert!(r.blocker_visible);
 
         let ask =
             "Which one?\n> 1. A\n  2. B\n↑/↓ Navigate · enter Select · esc Skip\nesc to cancel\n";
-        let r = witness_screen(&AgentEngine::Agy, ask, None);
+        let r = witness_screen(&AgentEngine::Agy {}, ask, None);
         assert_eq!(r.status, AgentStatus::Blocked);
         assert_eq!(r.rule.as_deref(), Some("question_prompt"));
         assert!(r.blocker_visible);
@@ -661,7 +661,7 @@ mod tests {
     #[test]
     fn codex_and_generic_witnesses_classify_trust_osc_and_choice_footers() {
         let trust = "Since you are running Codex in /tmp/ws\nDo you trust the contents of this directory?\n1. Yes, continue\n2. No, quit\n";
-        let r = witness_screen(&AgentEngine::Codex, trust, None);
+        let r = witness_screen(&AgentEngine::Codex {}, trust, None);
         assert_eq!(r.agent.as_deref(), Some("codex"));
         assert_eq!(r.status, AgentStatus::Blocked);
         assert_eq!(r.rule.as_deref(), Some("trust_prompt"));
@@ -675,13 +675,13 @@ mod tests {
             title: String::new(),
             msg: String::new(),
         };
-        let r_opencode = witness_screen(&AgentEngine::OpenCode, "", Some(&osc_work));
+        let r_opencode = witness_screen(&AgentEngine::OpenCode {}, "", Some(&osc_work));
         assert_eq!(r_opencode.agent.as_deref(), Some("opencode"));
         assert_eq!(r_opencode.status, AgentStatus::Working);
         assert_eq!(r_opencode.rule.as_deref(), Some("osc7501_working"));
 
         let choice_footer = "Allow command?\n1. Yes\n2. No\nSelect with numbers [1-2]. Then Enter to submit or Escape to cancel:\nEsc to cancel\n";
-        let r_gemini = witness_screen(&AgentEngine::Gemini, choice_footer, None);
+        let r_gemini = witness_screen(&AgentEngine::Gemini {}, choice_footer, None);
         assert_eq!(r_gemini.agent.as_deref(), Some("gemini"));
         assert_eq!(r_gemini.status, AgentStatus::Blocked);
         assert_eq!(r_gemini.rule.as_deref(), Some("permission_prompt"));
@@ -698,7 +698,7 @@ mod tests {
             title: String::new(),
             msg: String::new(),
         };
-        let reading = witness_screen(&AgentEngine::Agy, "", Some(&osc));
+        let reading = witness_screen(&AgentEngine::Agy {}, "", Some(&osc));
         assert_eq!(reading.status, AgentStatus::Working);
         assert_eq!(reading.rule.as_deref(), Some("osc7501_working"));
 

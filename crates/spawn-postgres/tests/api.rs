@@ -633,7 +633,7 @@ fn postgres_passes_the_shared_contract() {
 #[test]
 fn append_is_idempotent_per_source_key() {
     let (store, _schema) = store("append");
-    let mut keyed = message(EventKind::MessageReceived);
+    let mut keyed = message(EventKind::MessageReceived {});
     keyed.source_event_id = Some("hook:prompt_1".to_string());
     let kept = store.append(keyed.clone()).expect("append succeeds");
     assert!(kept.inserted);
@@ -694,7 +694,7 @@ fn submit_is_idempotent_and_accepts_once() {
 #[test]
 fn committed_duplicates_do_not_wait_for_the_append_lock() {
     let (store, schema) = store("duplicate_lock");
-    let mut keyed = message(EventKind::MessageReceived);
+    let mut keyed = message(EventKind::MessageReceived {});
     keyed.source_event_id = Some("hook:prompt_1".to_string());
     let kept = store.append(keyed).expect("append succeeds");
     let principal = tester();
@@ -1651,7 +1651,11 @@ fn a_task_lists_its_command_and_execution_events() {
         ))
         .expect("append succeeds");
     store
-        .append(tool_event(&execution, "turn", EventKind::MessageReceived))
+        .append(tool_event(
+            &execution,
+            "turn",
+            EventKind::MessageReceived {},
+        ))
         .expect("append succeeds");
     store
         .append(message(EventKind::TurnStopped {
@@ -1857,13 +1861,13 @@ fn a_granted_principal_inserts_and_reads_only_its_agents() {
     let (store, schema) = store("granted");
     let mut client = admin(&schema);
     store
-        .append(message(EventKind::MessageReceived))
+        .append(message(EventKind::MessageReceived {}))
         .expect("append succeeds");
     store
         .append(NewEvent {
             agent_id: AgentId::new("agent_two").expect("valid agent"),
             session_id: SessionId::new("session_two").expect("valid session"),
-            ..message(EventKind::MessageReceived)
+            ..message(EventKind::MessageReceived {})
         })
         .expect("append succeeds");
     assert_eq!(
@@ -1925,7 +1929,7 @@ fn a_granted_principal_inserts_and_reads_only_its_agents() {
 fn a_global_read_returns_session_records_in_order() {
     let (store, _schema) = store("global");
     for kind in [
-        EventKind::MessageReceived,
+        EventKind::MessageReceived {},
         EventKind::TurnStopped {
             input_tokens: Some(10),
             output_tokens: Some(20),
@@ -1950,7 +1954,7 @@ fn a_source_this_build_does_not_know_stops_no_reader() {
     let store = Arc::new(store);
     let mut client = admin(&schema);
     store
-        .append(message(EventKind::MessageReceived))
+        .append(message(EventKind::MessageReceived {}))
         .expect("append succeeds");
     // A writer since removed: a run of its records longer than any reader's
     // batch, one of them with a kind this build does decode.
@@ -1973,7 +1977,7 @@ fn a_source_this_build_does_not_know_stops_no_reader() {
         .append(NewEvent {
             agent_id: AgentId::new("agent_two").expect("valid agent"),
             session_id: SessionId::new("session_two").expect("valid session"),
-            ..message(EventKind::MessageReceived)
+            ..message(EventKind::MessageReceived {})
         })
         .expect("append succeeds");
 
@@ -2086,11 +2090,11 @@ fn the_projection_follows_the_log_and_rebuilds_from_it() {
     let mut client = admin(&schema);
     store.append(observed(1)).expect("append succeeds");
     store
-        .append(message(EventKind::MessageReceived))
+        .append(message(EventKind::MessageReceived {}))
         .expect("append succeeds");
     store.append(observed(2)).expect("append succeeds");
     store
-        .append(message(EventKind::MessageReceived))
+        .append(message(EventKind::MessageReceived {}))
         .expect("append succeeds");
     projection_matches_fold(&mut client);
     let (seq, based): (i64, i64) = {
@@ -2109,7 +2113,7 @@ fn the_projection_follows_the_log_and_rebuilds_from_it() {
         )
         .expect("move ahead");
     store
-        .append(message(EventKind::MessageReceived))
+        .append(message(EventKind::MessageReceived {}))
         .expect("append succeeds");
     projection_matches_fold(&mut client);
 
@@ -2118,7 +2122,7 @@ fn the_projection_follows_the_log_and_rebuilds_from_it() {
         store
             .append(NewEvent {
                 agent_id: AgentId::new("agent_0").expect("valid agent"),
-                ..message(EventKind::MessageReceived)
+                ..message(EventKind::MessageReceived {})
             })
             .is_err(),
         "a session has one agent"
@@ -2179,7 +2183,7 @@ fn the_gateway_refuses_a_session_another_agent_owns() {
     let (store, schema) = store("session_owner");
     let mut client = admin(&schema);
     store
-        .append(message(EventKind::MessageReceived))
+        .append(message(EventKind::MessageReceived {}))
         .expect("session_one belongs to agent_one");
     client
         .execute(
@@ -2471,7 +2475,7 @@ fn dispatch_facts_name_the_latest_delivery_however_old() {
         &store,
         "agent_worker_a",
         "session_worker_a",
-        EventKind::MessageReceived,
+        EventKind::MessageReceived {},
     );
     assert!(
         fact_row(&store)["last_delivery"].is_null(),
@@ -2540,7 +2544,7 @@ fn a_dispatchers_cancel_notices_stay_among_its_facts_however_old() {
         &store,
         "agent_resident_core",
         "session_resident_core",
-        EventKind::MessageReceived,
+        EventKind::MessageReceived {},
     );
     let notice = worker.input("spawn-dispatch", "cancel-notice-4-0", None);
     let claimed = claim_ready(&store, "w1", 1, "a command waits");
@@ -2587,7 +2591,7 @@ fn a_delivery_that_never_reached_the_worker_is_not_its_last() {
         &store,
         "agent_resident_core",
         "session_resident_core",
-        EventKind::MessageReceived,
+        EventKind::MessageReceived {},
     );
     // Submit `key` as the dispatcher and finish it with `outcome` (none:
     // left open).
@@ -2650,7 +2654,7 @@ fn dispatch_facts_list_the_stops_of_the_live_execution() {
     worker.send(
         "human",
         "old-stop",
-        CommandAction::Stop,
+        CommandAction::Stop {},
         Some(Outcome::Succeeded),
     );
     let start = worker.send(
@@ -2664,14 +2668,14 @@ fn dispatch_facts_list_the_stops_of_the_live_execution() {
     let switch = worker.send(
         "spawn-dispatch",
         "switch-model-4-0",
-        CommandAction::Stop,
+        CommandAction::Stop {},
         Some(Outcome::Failed("kill-session refused".to_string())),
     );
     worker.input("human", "hello", Some(Outcome::Succeeded));
     let discard = worker.send(
         "spawn-integrate",
         "integrate-abort-4",
-        CommandAction::Discard,
+        CommandAction::Discard {},
         None,
     );
     let stops = fact_row(&store)["stops"].clone();
@@ -2961,7 +2965,7 @@ fn the_facts_place_the_latest_turn_so_an_earlier_turns_judgement_is_told_apart()
         )))
         .expect("an execution starts");
     assert!(fact_row(&store)["turn_seq"].is_null(), "no turn yet");
-    turn("message-1", EventKind::MessageReceived);
+    turn("message-1", EventKind::MessageReceived {});
     let asked = turn("turn-1", stopped());
     // The Observer judges the turn that ended.
     store
@@ -2977,7 +2981,7 @@ fn the_facts_place_the_latest_turn_so_an_earlier_turns_judgement_is_told_apart()
     );
 
     // A person answers: a new turn runs, then ends, not judged yet.
-    let answer = turn("message-2", EventKind::MessageReceived);
+    let answer = turn("message-2", EventKind::MessageReceived {});
     let facts = fact_row(&store);
     assert_eq!(facts["turn_ended"], false);
     assert_eq!(facts["turn_seq"], answer);
@@ -3037,7 +3041,7 @@ fn the_attention_view_reads_the_supervisors_transcript_and_latest_turn() {
             output_tokens: None,
         },
     );
-    supervisor.event("exec_1", "message:2", EventKind::MessageReceived);
+    supervisor.event("exec_1", "message:2", EventKind::MessageReceived {});
     let turn = store
         .latest_turn("session_supervisor")
         .expect("latest turn");
@@ -3121,7 +3125,7 @@ fn dispatch_facts_name_the_charter_the_supervisors_native_session_holds() {
         assert!(row("session_worker_a")["charter"].is_null(), "a worker's");
         row("session_supervisor")["charter"].clone()
     };
-    worker.event("exec_w", "w:message", EventKind::MessageReceived);
+    worker.event("exec_w", "w:message", EventKind::MessageReceived {});
 
     // The first native session, given charter `aa`.
     let first = start("supervisor-start-first", Some("aa"));
@@ -3263,7 +3267,7 @@ fn dispatch_facts_carry_the_model_profile_of_the_latest_execution() {
         .append(NewEvent {
             agent_id: worker.clone(),
             session_id: session.clone(),
-            ..message(EventKind::MessageReceived)
+            ..message(EventKind::MessageReceived {})
         })
         .expect("append succeeds");
     assert_eq!(model().as_deref(), Some("default"), "never ran");
@@ -4534,7 +4538,7 @@ fn dispatch_facts_name_the_resume_lost_before_its_engine_became_ready() {
 fn the_reader_reads_the_whole_log_from_a_time_without_screen_text() {
     let (store, schema) = store("log_after");
     for kind in [
-        EventKind::MessageReceived,
+        EventKind::MessageReceived {},
         EventKind::ScreenObserved {
             state: spawn_core::screen::ScreenState::Ready,
             evidence: "pane text".to_string(),
@@ -4543,7 +4547,7 @@ fn the_reader_reads_the_whole_log_from_a_time_without_screen_text() {
             input_tokens: None,
             output_tokens: None,
         },
-        EventKind::MessageReceived,
+        EventKind::MessageReceived {},
     ] {
         store.append(message(kind)).expect("append succeeds");
     }
@@ -4748,7 +4752,7 @@ fn spawn_stress_writer(
                             agent_id: agent,
                             session_id: session,
                             idempotency_key: key,
-                            action: CommandAction::Stop,
+                            action: CommandAction::Stop {},
                         },
                     )
                     .map(|_| ()),
@@ -4759,7 +4763,7 @@ fn spawn_stress_writer(
                         execution_id: None,
                         source: Source::Observer,
                         source_event_id: None,
-                        kind: EventKind::MessageReceived,
+                        kind: EventKind::MessageReceived {},
                     })
                     .map(|_| ()),
             };
@@ -4968,7 +4972,7 @@ fn xid8_watermark_recovers_out_of_order_lower_id_commit_without_gaps_or_duplicat
             "agent_anchor",
             "session_anchor",
             None,
-            EventKind::MessageReceived,
+            EventKind::MessageReceived {},
         ))
         .expect("anchor append");
     let mut cursor = anchor.record.position;
@@ -5064,7 +5068,7 @@ fn xid8_watermark_holds_back_higher_xid_while_lower_xid_is_uncommitted() {
             "agent_base",
             "session_base",
             None,
-            EventKind::MessageReceived,
+            EventKind::MessageReceived {},
         ))
         .expect("anchor append");
     let cursor = anchor.record.position;
@@ -5192,7 +5196,7 @@ fn setup_anchor_and_reader(
             "agent_anchor",
             "session_anchor",
             None,
-            EventKind::MessageReceived,
+            EventKind::MessageReceived {},
         ))
         .expect("anchor append");
     let cursor0 = anchor.record.position;
@@ -5388,7 +5392,7 @@ fn init_db_migration_lock_excludes_concurrent_append_without_blocking_other_sche
             "agent_b",
             "session_b",
             Some("k_l0_other_schema"),
-            EventKind::MessageReceived,
+            EventKind::MessageReceived {},
         ))
         .expect("schema_b append must not block on schema_a L0");
     let pos_b = appended_b.record.position;
@@ -6434,7 +6438,7 @@ fn a_stored_event_keeps_the_columns_its_readers_parse() {
             execution_id: None,
             source: Source::Bridge,
             source_event_id: Some("cols-1".to_string()),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         })
         .expect("append event");
     assert!(appended.inserted);
@@ -6519,7 +6523,7 @@ fn an_append_and_its_effects_commit_together() {
             execution_id: None,
             source: Source::Bridge,
             source_event_id: Some("atom-1".to_string()),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         })
         .expect("append first");
     assert_eq!(first.record.session_seq, SessionSeq(1));
@@ -6549,7 +6553,7 @@ fn an_append_and_its_effects_commit_together() {
             execution_id: None,
             source: Source::Bridge,
             source_event_id: Some("atom-2".to_string()),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         })
         .expect("append second after rollback");
     assert!(second.inserted);

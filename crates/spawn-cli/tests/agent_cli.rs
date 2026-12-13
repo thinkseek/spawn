@@ -354,7 +354,7 @@ fn verify_ls_and_menu_selection_guard(sock: &str, addr: &str) -> (String, String
         .expect("external terminal in ls --json");
     assert_eq!(
         serde_json::from_value::<TerminalOrigin>(target["origin"].clone()).expect("origin"),
-        TerminalOrigin::External
+        TerminalOrigin::External {}
     );
     assert!(matches!(
         serde_json::from_value::<TerminalLiveState>(target["state"].clone()).expect("state"),
@@ -473,7 +473,7 @@ fn verify_wait_and_enter_completion(sock: &str, addr: &str, guard2: &str) {
     assert!(
         matches!(
             wait_outcome,
-            TuiActionOutcome::Waited(ref w) if w.ended() && w.reason == WaitReason::Output
+            TuiActionOutcome::Waited(ref w) if w.ended() && w.reason == WaitReason::Output {}
         ),
         "{wait_outcome:?}"
     );

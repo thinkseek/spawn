@@ -1068,7 +1068,7 @@ mod tests {
                 workspace: Some("/Users/flora/ws".to_string()),
             }
         } else {
-            TerminalOrigin::External
+            TerminalOrigin::External {}
         };
         NodeTerminalSummary {
             local: local.to_string(),

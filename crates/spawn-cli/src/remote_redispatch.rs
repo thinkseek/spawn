@@ -49,7 +49,6 @@ pub(crate) use crate::agent_jobs::{MAX_AUTO_REMOTE_REVISIONS, max_auto_remote_re
 use crate::integrate::AgentResults;
 
 #[path = "integrate/watchdog.rs"]
-#[allow(dead_code)] // Phase 3A adds lease/task recovery beyond the idle alert seam.
 pub(crate) mod watchdog;
 
 /// The revision round of a task's first delivery: a task sent back is at

@@ -464,7 +464,7 @@ Enter to confirm · Esc to cancel
         settle(&store, &mut bridge, 1);
         assert!(succeeded(&store, 1), "the start succeeded");
         first_turn(&store);
-        submit(&store, "key_stop", CommandAction::Stop);
+        submit(&store, "key_stop", CommandAction::Stop {});
         bridge.tick().expect("tick");
         assert!(succeeded(&store, 2), "the stop succeeded");
         assert!(pressed(&keys).is_empty(), "{:?}", pressed(&keys));

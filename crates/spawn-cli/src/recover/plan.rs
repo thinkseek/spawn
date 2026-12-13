@@ -142,7 +142,7 @@ pub(super) fn plan_handoff(
         }
         return RevivalPlan::Submit(Box::new(PlannedCommand {
             key: stop,
-            action: CommandAction::Stop,
+            action: CommandAction::Stop {},
             note: "stopping for its handoff",
         }));
     }

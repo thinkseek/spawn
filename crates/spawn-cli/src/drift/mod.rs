@@ -173,7 +173,7 @@ enum DeliveredBundle {
         /// Digests of the bundle's named facts the context store did not
         /// hold. The production fallback only needs the incomplete outcome;
         /// the drift regression tests assert the recorded set (issue #446).
-        #[allow(dead_code)]
+        #[cfg(test)]
         missing: BTreeSet<Sha256>,
     },
 }
@@ -190,6 +190,7 @@ fn delivered_cited(cas: &CasMerkleStore, target: &DriftTarget) -> Result<Deliver
     let bundle_digest = &target.held.contract.context.bundle;
     let Some(bytes) = context.get(bundle_digest)? else {
         return Ok(DeliveredBundle::Incomplete {
+            #[cfg(test)]
             missing: BTreeSet::new(),
         });
     };
@@ -218,7 +219,10 @@ fn delivered_cited(cas: &CasMerkleStore, target: &DriftTarget) -> Result<Deliver
         facts.insert(*fact_digest, fact);
     }
     if !missing.is_empty() {
-        return Ok(DeliveredBundle::Incomplete { missing });
+        return Ok(DeliveredBundle::Incomplete {
+            #[cfg(test)]
+            missing,
+        });
     }
     Ok(DeliveredBundle::Complete(cited(&facts)))
 }

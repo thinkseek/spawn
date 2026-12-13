@@ -246,7 +246,7 @@ fn launch_updates_runners_on_resume_with_stale_snapshot() {
                 agent_id: resumable_agent(8),
                 session_id: resumable_session(8),
                 idempotency_key: IdempotencyKey::new("stop-before-resume").expect("key"),
-                action: CommandAction::Stop,
+                action: CommandAction::Stop {},
             },
         )
         .expect("submit stop");

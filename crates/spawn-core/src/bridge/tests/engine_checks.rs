@@ -173,7 +173,7 @@ fn an_engine_its_bridge_is_ending_is_in_no_check_while_it_still_runs() {
                 agent_id: World::agent(),
                 session_id: SessionId::new("session_one").expect("session"),
                 idempotency_key: IdempotencyKey::new("stop-1").expect("key"),
-                action: CommandAction::Stop,
+                action: CommandAction::Stop {},
             },
         )
         .expect("submit stop");

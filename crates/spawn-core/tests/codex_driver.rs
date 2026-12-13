@@ -301,7 +301,7 @@ fn codex_line_parses_rollout_jsonl_and_ignores_non_json() {
         r#"{"timestamp":"2026-11-27T01:02:00.000Z","type":"event_msg","payload":{"type":"user_message","message":"[spawn message #42] finish task"}}"#,
         &mut cursor,
     );
-    assert!(matches!(user.events[0].kind, EventKind::MessageReceived));
+    assert!(matches!(user.events[0].kind, EventKind::MessageReceived {}));
     assert!(matches!(
         user.events[1].kind,
         EventKind::MessageTaken {

@@ -607,7 +607,7 @@ fn unknown_future_event_kind_is_skipped_without_stalling_global_reads() {
             execution_id: None,
             source: Source::Claude,
             source_event_id: Some("known-1".to_string()),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         })
         .expect("append known 1");
 

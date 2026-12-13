@@ -112,9 +112,9 @@ pub(super) fn pursue(facts: &Facts, now_ms: i64) -> Decision {
         return Decision::Nothing;
     }
     let action = if last.action == "discard" {
-        CommandAction::Discard
+        CommandAction::Discard {}
     } else {
-        CommandAction::Stop
+        CommandAction::Stop {}
     };
     let key = if first.key.starts_with("pause-") {
         format!("pause-stop-{execution}-retry-{failures}")

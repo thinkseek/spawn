@@ -6,26 +6,26 @@
 //! files are removed), spec, replay, verify-then-commit's rollback, a
 //! cache hit's zero database calls, range GETs, revoke and an unknown node.
 
-// Each test binary uses part of the shared helpers.
-#[allow(dead_code)]
 mod common;
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use common::{
-    Harness, Reply, Req, boot_id, node_id, now_ms, primary_key, read, signer, stranger, v,
-};
+use common::{CoreHarness, Reply, Req, boot_id, node_id, now_ms, primary_key, read, signer, v};
 use serde_json::json;
 use spawn_node_gateway::config::DEFAULT_WORKERS;
 use spawn_node_gateway::http::Timeouts;
-use spawn_node_gateway::{NodeAgentEventsAnswer, ResultAnswer, SpecAnswer};
+use spawn_node_gateway::{
+    Connector, Gateway, NodeAgentEventsAnswer, ResultAnswer, SpecAnswer, StagingLimits,
+};
 use spawn_node_proto::enroll::{EnrollAnswer, EnrollToken};
 use spawn_node_proto::grant::JobKind;
 use spawn_node_proto::heartbeat::Ack;
+use spawn_node_proto::response::RefusalBody;
 use spawn_node_proto::result::ResultMeta;
 use spawn_node_proto::{Method, NodeSigner, Refusal, SigningKey};
 use spawn_postgres::testing::{TestDatabase, TestSchema};
@@ -33,6 +33,112 @@ use spawn_postgres::{
     ConnectOptions, FaultNext, FaultOutcome, NodeAction, PostgresStore, RemoteJobKind,
     RemoteJobProgress, RemoteJobSpec, RemoteJobState,
 };
+
+fn stranger() -> NodeSigner {
+    NodeSigner::new(SigningKey::from_seed(&[0x77; 32]).unwrap(), &boot_id()).unwrap()
+}
+
+trait ReplyRefusalExt {
+    fn assert_refused(&self, refusal: Refusal, seq: u64);
+}
+
+impl ReplyRefusalExt for Reply {
+    fn assert_refused(&self, refusal: Refusal, seq: u64) {
+        assert_eq!(
+            (
+                self.status,
+                self.json()["error"].as_str().unwrap_or_default()
+            ),
+            (refusal.status(), refusal.error()),
+            "{:?}",
+            String::from_utf8_lossy(&self.body)
+        );
+        let time = self.verify(&node_id(), &boot_id(), seq);
+        let body: RefusalBody = serde_json::from_slice(&self.body).unwrap();
+        assert_eq!(body.server_time_ms, time);
+    }
+}
+
+struct Harness {
+    inner: CoreHarness,
+    gateway: Arc<Gateway>,
+    artifacts: PathBuf,
+    results: PathBuf,
+}
+
+impl std::ops::Deref for Harness {
+    type Target = CoreHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl Harness {
+    fn start(name: &str, connector: Connector) -> Self {
+        Self::start_with_workers(name, connector, "", Timeouts::default(), 4)
+    }
+
+    fn start_with_workers(
+        name: &str,
+        connector: Connector,
+        prefix: &str,
+        timeouts: Timeouts,
+        workers: usize,
+    ) -> Self {
+        let (inner, gateway, _) = CoreHarness::start_inner(
+            name,
+            connector,
+            prefix,
+            timeouts,
+            workers,
+            StagingLimits::default(),
+        );
+        let artifacts = inner.root.join("artifacts");
+        let results = inner.root.join("results");
+        Self {
+            inner,
+            gateway,
+            artifacts,
+            results,
+        }
+    }
+
+    fn post(&self, signer: &NodeSigner, target: &str, seq: u64, body: &[u8]) -> Reply {
+        self.signed(
+            signer,
+            &Req {
+                method: Method::Post,
+                target,
+                seq,
+                ts_ms: now_ms(),
+                signed_body: body,
+                body: Some(body),
+            },
+            &[],
+        )
+    }
+
+    fn get(
+        &self,
+        signer: &NodeSigner,
+        target: &str,
+        seq: u64,
+        extra: &[(String, String)],
+    ) -> Reply {
+        self.signed(
+            signer,
+            &Req {
+                method: Method::Get,
+                target,
+                seq,
+                ts_ms: now_ms(),
+                signed_body: b"",
+                body: None,
+            },
+            extra,
+        )
+    }
+}
 
 const JOB: &str = "gate-0123456789ab-k3x9q2ma";
 

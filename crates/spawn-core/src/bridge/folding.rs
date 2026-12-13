@@ -123,7 +123,7 @@ impl Bridge {
                 }
             }
             // A recovered end goes straight to the unmount.
-            EventKind::ExecutionUnmounting if current => {
+            EventKind::ExecutionUnmounting {} if current => {
                 if let Some(active) = view.active.as_mut() {
                     active.unmounting = true;
                 }

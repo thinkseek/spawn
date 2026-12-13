@@ -57,7 +57,7 @@ fn seen(store: &PostgresStore, live: bool) {
         store,
         Source::Claude,
         "message-1",
-        EventKind::MessageReceived,
+        EventKind::MessageReceived {},
     );
     if live {
         start(store);

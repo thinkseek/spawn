@@ -321,7 +321,7 @@ fn a_conflict_at_a_start_leaves_the_branch_and_is_recorded_once() {
         "the execution starts on the branch as it is"
     );
     // A resume over the same branch head records the same conflict once.
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     quiet(&bridge.tick().expect("stop"));
     submit(
         &store,
@@ -360,7 +360,7 @@ fn a_failed_final_checkpoint_keeps_the_workspace_and_is_tried_again() {
     start(&store, None);
     start_pass(&mut bridge, &store);
     store.fail_commits(true);
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     bridge.tick().expect("stop");
     assert_eq!(unmounts(&store), 0, "the workspace stays");
     assert!(ended(&store).is_empty());
@@ -407,7 +407,7 @@ fn stalled(store: &Arc<MemoryStore>, clock: &Arc<ManualClock>) -> Bridge {
     start(store, None);
     start_pass(&mut bridge, store);
     store.fail_commits(true);
-    submit(store, "key_stop", CommandAction::Stop);
+    submit(store, "key_stop", CommandAction::Stop {});
     // The stop tries once, and the same tick's pass over executions again.
     bridge.tick().expect("stop: attempts 1 and 2");
     assert_eq!(commits(store), 2);
@@ -478,7 +478,7 @@ fn a_final_checkpoint_that_keeps_failing_stalls_the_end_and_never_unmounts() {
     assert_eq!(unmounts(&store), 0);
 
     // A plain stop does not give the work up either.
-    submit(&store, "key_stop_again", CommandAction::Stop);
+    submit(&store, "key_stop_again", CommandAction::Stop {});
     bridge.tick().expect("stop again");
     assert_eq!(unmounts(&store), 0);
 
@@ -497,7 +497,7 @@ fn a_discard_unmounts_a_stalled_end() {
     let terminal = TerminalName::for_execution(&ExecutionId::for_command(CommandId(1)));
     store.set_pane(&terminal, READY);
     let mut bridge = stalled(&store, &clock);
-    submit(&store, "key_discard", CommandAction::Discard);
+    submit(&store, "key_discard", CommandAction::Discard {});
     let report = bridge.tick().expect("discard");
     assert!(
         report
@@ -546,7 +546,7 @@ fn resumed(clock: &Arc<ManualClock>) -> (Arc<MemoryStore>, Bridge) {
     transcript(&store, &[prompt("1"), turn_end("1")]);
     quiet(&bridge.tick().expect("read the turn"));
     quiet(&bridge.tick().expect("checkpoint"));
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     quiet(&bridge.tick().expect("stop"));
     submit(
         &store,
@@ -674,7 +674,7 @@ fn a_resumed_execution_reads_its_own_lines_by_position_whatever_time_they_claim(
         .into_iter()
         // start, stop, resume: the resumed execution is the third command's.
         .filter(|event| event.execution_id == Some(ExecutionId::for_command(CommandId(3))))
-        .filter(|event| matches!(event.kind, EventKind::MessageReceived))
+        .filter(|event| matches!(event.kind, EventKind::MessageReceived {}))
         .map(|event| event.source_event_id)
         .collect();
     assert_eq!(
@@ -718,7 +718,7 @@ fn a_stop_records_a_waiting_checkpoint_before_the_end() {
     let mut bridge = bridge(&store);
     checkpoint_unrecorded(&store, &mut bridge);
     // The stop runs before the session's advance, which used to append it.
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     quiet(&bridge.tick().expect("stop"));
     assert_eq!(
         kinds(&store),
@@ -1347,7 +1347,7 @@ fn what_an_engine_writes_as_it_dies_is_in_its_final_checkpoint() {
         start_pass(&mut bridge, &store);
         store.write_as_it_dies(&terminal);
         match how {
-            "stop" => submit(&store, "key_stop", CommandAction::Stop),
+            "stop" => submit(&store, "key_stop", CommandAction::Stop {}),
             "exit" => store.append_file(
                 &format!("{}/.spawn/exit-{execution}", workspace.path()),
                 "0",
@@ -1387,7 +1387,7 @@ fn a_runner_that_outlives_its_kill_holds_its_workspace_until_it_is_gone() {
     start_pass(&mut bridge, &store);
     store.write_as_it_dies(&terminal);
     store.outlive_kills(&terminal, 20);
-    submit(&store, "key_stop", CommandAction::Stop);
+    submit(&store, "key_stop", CommandAction::Stop {});
     bridge.tick().expect("the stop: one kill, outlived");
     assert_eq!(store.terminates(), 1);
     for _ in 0..5 {
@@ -1419,7 +1419,7 @@ fn a_runner_that_outlives_its_kill_holds_its_workspace_until_it_is_gone() {
     assert!(ended(&store).is_empty());
 
     // A discard waits for the kill too: it cannot unmount under a runner.
-    submit(&store, "key_discard", CommandAction::Discard);
+    submit(&store, "key_discard", CommandAction::Discard {});
     bridge.tick().expect("the discard waits");
     assert_eq!(store.terminates(), 20, "a discard does not skip the wait");
     assert_eq!(unmounts(&store), 0);

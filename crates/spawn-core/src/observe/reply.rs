@@ -50,7 +50,7 @@ pub fn claude_reply(line: &str) -> Option<ReplyPart> {
     match value.get("type").and_then(Value::as_str)? {
         "user" => claude_line(line)
             .iter()
-            .any(|event| matches!(event.kind, EventKind::MessageReceived))
+            .any(|event| matches!(event.kind, EventKind::MessageReceived {}))
             .then_some(ReplyPart::Prompt),
         "assistant" if value.get("isApiErrorMessage").and_then(Value::as_bool) != Some(true) => {
             let blocks = value.pointer("/message/content")?.as_array()?;

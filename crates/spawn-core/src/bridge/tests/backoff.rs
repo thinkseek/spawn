@@ -382,7 +382,7 @@ fn waiting_nudge_cancels_on_duplicate_progress_or_liveness_cooldown() {
             execution_id: None,
             source: Source::Claude,
             source_event_id: Some("msg-1".into()),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         })
         .expect("msg");
     store.expire_leases();

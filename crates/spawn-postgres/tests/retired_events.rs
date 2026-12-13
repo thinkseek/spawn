@@ -90,7 +90,7 @@ fn retired_events_in_history_are_skipped_without_deleting_rows_while_unknown_fai
         execution_id: None,
         source: spawn_core::event::Source::Claude,
         source_event_id: Some("active-1".to_string()),
-        kind: EventKind::MessageReceived,
+        kind: EventKind::MessageReceived {},
     })
     .expect("append active 1");
 

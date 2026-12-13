@@ -977,7 +977,7 @@ fn run_events_follow(
             first_batch,
             cursor_was_none,
         );
-        let exited = matches!(report.summary.health, AgentHealth::Exited);
+        let exited = matches!(report.summary.health, AgentHealth::Exited {});
         emit_follow_batch(format, &report, first_batch, exited)?;
         if first_batch
             && format == OutputFormat::Human
@@ -1184,8 +1184,8 @@ impl SendGuardMode {
 
     fn into_policy(self) -> SendPolicy {
         match self {
-            Self::Default => SendPolicy::WhenUnblocked,
-            Self::Force => SendPolicy::ForceEvenIfBlocked,
+            Self::Default => SendPolicy::WhenUnblocked {},
+            Self::Force => SendPolicy::ForceEvenIfBlocked {},
             Self::IfGuard(expected_guard) => SendPolicy::OnlyIf {
                 expected_guard,
                 status: None,
@@ -1899,7 +1899,7 @@ fn format_ls_human(terminals: &[DiscoveredTerminal]) -> String {
             TerminalOrigin::SpawnManaged { owner_session, .. } => {
                 format!("managed({owner_session})")
             }
-            TerminalOrigin::External => "external".to_string(),
+            TerminalOrigin::External {} => "external".to_string(),
         };
         let state = match &term.state {
             TerminalLiveState::Live { pid: Some(pid) } => format!("live(pid={pid})"),
@@ -1944,13 +1944,13 @@ fn format_ls_human(terminals: &[DiscoveredTerminal]) -> String {
 
 fn format_health(health: &AgentHealth) -> String {
     match health {
-        AgentHealth::Healthy => "healthy".to_string(),
-        AgentHealth::Busy => "busy".to_string(),
+        AgentHealth::Healthy {} => "healthy".to_string(),
+        AgentHealth::Busy {} => "busy".to_string(),
         AgentHealth::Blocked { rule } => format!("blocked({rule})"),
         AgentHealth::Stalled { silent_ms } => format!("stalled({}s)", silent_ms / 1_000),
         AgentHealth::Erroring { error_count } => format!("erroring(errors={error_count})"),
         AgentHealth::Degraded { reason } => format!("degraded({reason})"),
-        AgentHealth::Exited => "exited".to_string(),
+        AgentHealth::Exited {} => "exited".to_string(),
     }
 }
 
@@ -2185,12 +2185,12 @@ fn format_outcome_human(addr: &str, outcome: &TuiActionOutcome) -> String {
         ),
         TuiActionOutcome::Waited(wait) => {
             let reason = match &wait.reason {
-                WaitReason::Status => "status",
+                WaitReason::Status {} => "status",
                 WaitReason::Exit { .. } => "exit",
-                WaitReason::Output => "output",
-                WaitReason::Timeout => "timeout",
-                WaitReason::NotStarted => "not_started",
-                WaitReason::Children => "children",
+                WaitReason::Output {} => "output",
+                WaitReason::Timeout {} => "timeout",
+                WaitReason::NotStarted {} => "not_started",
+                WaitReason::Children {} => "children",
                 WaitReason::Message { .. } => "message",
                 WaitReason::Other { raw, .. } => raw.as_str(),
             };
@@ -2319,7 +2319,7 @@ mod tests {
             AgentAction::Send {
                 addr: addr("t1"),
                 text: "-dash-msg".to_string(),
-                policy: SendPolicy::ForceEvenIfBlocked,
+                policy: SendPolicy::ForceEvenIfBlocked {},
                 queue_mode: None,
                 key: None,
                 expected_guard: None,
@@ -2497,7 +2497,7 @@ mod tests {
             }),
             fidelity: EventFidelity::SessionEnriched,
             summary: AgentObservabilitySummary {
-                health: AgentHealth::Busy,
+                health: AgentHealth::Busy {},
                 discovery_status: SessionDiscoveryStatus::Attached {
                     method: SessionDiscoveryMethod::ProcessOpenFd,
                     confidence: DiscoveryConfidence::ExactFd,
@@ -2634,7 +2634,7 @@ mod tests {
             AgentAction::Send {
                 addr: addr("t1"),
                 text: "follow up".to_string(),
-                policy: SendPolicy::WhenUnblocked,
+                policy: SendPolicy::WhenUnblocked {},
                 queue_mode: Some(AgentQueueMode::Steer),
                 key: Some("k-1".to_string()),
                 expected_guard: None,
@@ -2656,7 +2656,7 @@ mod tests {
             AgentAction::Send {
                 addr: addr("t1"),
                 text: String::new(),
-                policy: SendPolicy::ForceEvenIfBlocked,
+                policy: SendPolicy::ForceEvenIfBlocked {},
                 queue_mode: Some(AgentQueueMode::Interrupt),
                 key: Some("k-int".to_string()),
                 expected_guard: None,

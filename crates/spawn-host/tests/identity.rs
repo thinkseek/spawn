@@ -495,7 +495,7 @@ fn the_bridge_reads_the_turn_of_an_engine_under_a_symlinked_root() {
         Path::new(workspace.path()),
         world.resolved().join("agent_one")
     );
-    submit(&memory, "key_stop", CommandAction::Stop);
+    submit(&memory, "key_stop", CommandAction::Stop {});
     bridge.tick().expect("stop");
     // The kill runs off the loop (P7) and gets 50 ms in line: tick until the
     // stop's end is done, as a one-shot `spawn tick` does (rev-b's N1).

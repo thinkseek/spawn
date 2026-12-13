@@ -23,6 +23,7 @@ pub(crate) struct StalledLease {
     pub attempts: u32,
 }
 
+#[cfg(test)]
 impl StalledLease {
     /// Create a stalled-lease observation.
     pub(crate) fn new(lease_id: impl Into<String>, attempts: u32) -> Self {
@@ -42,6 +43,7 @@ pub(crate) struct StalledTask {
     pub attempts: u32,
 }
 
+#[cfg(test)]
 impl StalledTask {
     /// Create a stalled-task observation.
     pub(crate) fn new(task_id: i64, attempts: u32) -> Self {
@@ -57,8 +59,6 @@ pub(crate) struct WatchdogSnapshot {
     /// Tasks currently assigned, running or otherwise active (including a
     /// task that is also reported in [`Self::stalled_tasks`]).
     pub active: usize,
-    /// Whether observed work made progress during the latest interval.
-    pub recent_progress: bool,
     /// Leases past their expiry/heartbeat bound.
     pub stalled_leases: Vec<StalledLease>,
     /// Tasks whose execution has exceeded the stall threshold.
@@ -77,31 +77,22 @@ impl WatchdogSnapshot {
         }
     }
 
-    /// The canonical empty snapshot: no work and no stale stall observations.
-    #[allow(dead_code)] // Explicit Phase 3A construction site for an idle tick.
-    pub(crate) fn idle() -> Self {
-        Self::default()
-    }
-
-    /// Record recent progress.
-    pub(crate) fn with_progress(mut self, recent_progress: bool) -> Self {
-        self.recent_progress = recent_progress;
-        self
-    }
-
     /// Set the per-item recovery cap.
+    #[cfg(test)]
     pub(crate) fn with_recovery_limit(mut self, limit: u32) -> Self {
         self.recovery_limit = limit;
         self
     }
 
     /// Add one stalled lease.
+    #[cfg(test)]
     pub(crate) fn with_stalled_lease(mut self, lease: StalledLease) -> Self {
         self.stalled_leases.push(lease);
         self
     }
 
     /// Add one stalled task.
+    #[cfg(test)]
     pub(crate) fn with_stalled_task(mut self, task: StalledTask) -> Self {
         self.stalled_tasks.push(task);
         self
@@ -124,7 +115,6 @@ impl Default for WatchdogSnapshot {
         Self {
             runnable: 0,
             active: 0,
-            recent_progress: false,
             stalled_leases: Vec::new(),
             stalled_tasks: Vec::new(),
             recovery_limit: DEFAULT_RECOVERY_LIMIT,
@@ -185,6 +175,7 @@ pub(crate) enum WatchdogVerdict {
     },
 }
 
+#[cfg(test)]
 impl WatchdogVerdict {
     /// Whether this verdict must clear rather than fire a stuck alert.
     pub(crate) fn is_healthy_or_progressing(&self) -> bool {
@@ -278,7 +269,6 @@ mod tests {
     #[test]
     fn zero_work_is_healthy_idle_even_with_stale_stall_bookkeeping() {
         let snapshot = WatchdogSnapshot::default()
-            .with_progress(false)
             .with_recovery_limit(0)
             .with_stalled_lease(StalledLease::new("stale-lease", 99))
             .with_stalled_task(StalledTask::new(42, 99));
@@ -299,7 +289,7 @@ mod tests {
 
     #[test]
     fn active_work_without_a_stall_report_is_progress() {
-        let verdict = WatchdogSnapshot::new(0, 2).with_progress(true).verdict();
+        let verdict = WatchdogSnapshot::new(0, 2).verdict();
         assert_eq!(verdict, WatchdogVerdict::ActiveProgress);
         assert!(verdict.is_healthy_or_progressing());
     }

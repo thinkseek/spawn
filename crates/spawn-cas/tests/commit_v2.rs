@@ -212,7 +212,7 @@ fn golden_d6_cas_v2_native_and_minimal_vectors() {
             id: "owner".to_string(),
         },
         intent: CommitIntent {
-            origin: CommitOrigin::Import,
+            origin: CommitOrigin::Import {},
             task_id: None,
             transcript_ref: None,
             message: "initial import".to_string(),
@@ -247,7 +247,7 @@ fn golden_d6_cas_v2_compat_and_v1_coexistence() {
             id: "integrator-1".to_string(),
         },
         intent: CommitIntent {
-            origin: CommitOrigin::Land,
+            origin: CommitOrigin::Land {},
             task_id: None,
             transcript_ref: None,
             message: "merge landing from feature branch".to_string(),
@@ -940,7 +940,7 @@ fn store_gc_persistent_retains_pure_v2_chunked_dag_and_multi_roots() {
     let mut v2_child = sample_commit();
     v2_child.tree = v2_child_tree.clone();
     v2_child.parents = vec![v2_root_id.clone()];
-    v2_child.intent.origin = CommitOrigin::Land;
+    v2_child.intent.origin = CommitOrigin::Land {};
     let v2_child_id = store.put_commit_v2(&v2_child).expect("put v2 child");
 
     let (orphan_tree, orphan_blob) = store_single_file_tree(&store, "orphan.txt", b"orphan");

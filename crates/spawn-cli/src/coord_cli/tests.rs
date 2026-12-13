@@ -216,13 +216,13 @@ fn a_protected_list_reads_as_the_gate_reads_it() {
 
 #[test]
 fn a_decision_names_its_subject_its_text_and_what_it_supersedes() {
-    assert_eq!(subject("fleet"), Ok(Subject::Fleet));
+    assert_eq!(subject("fleet"), Ok(Subject::Fleet {}));
     assert_eq!(subject("mission:7"), Ok(Subject::Mission { id: 7 }));
     assert_eq!(subject("task:612"), Ok(Subject::Task { id: 612 }));
     for wrong in ["fleet:1", "mission:x", "objective:3", ""] {
         assert!(subject(wrong).is_err(), "{wrong}");
     }
-    assert_eq!(supersedes(None), Ok(Supersedes::Nothing));
+    assert_eq!(supersedes(None), Ok(Supersedes::Nothing {}));
     let digest = Sha256::of(b"a decision");
     assert_eq!(
         supersedes(Some(&digest.to_string())),

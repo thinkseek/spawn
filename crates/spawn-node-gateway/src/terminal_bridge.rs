@@ -103,7 +103,7 @@ fn normalize_terminal_origin(
     origin: &mut TerminalOrigin,
     labels: &std::collections::BTreeMap<String, String>,
 ) {
-    if matches!(origin, TerminalOrigin::External) {
+    if matches!(origin, TerminalOrigin::External {}) {
         let derived = TerminalOrigin::from_labels(labels);
         if matches!(derived, TerminalOrigin::SpawnManaged { .. }) {
             *origin = derived;
@@ -1113,7 +1113,7 @@ impl TerminalBridge {
         match self.dispatch_request(node_name, &id, frame, timeout)? {
             WaiterAnswer::Snapshot(res) => {
                 let mut snap = res.map(|boxed| *boxed)?;
-                if matches!(snap.origin, TerminalOrigin::External) {
+                if matches!(snap.origin, TerminalOrigin::External {}) {
                     let max_age = Duration::from_secs(INVENTORY_TTL_SECS);
                     let reg = self
                         .inner
@@ -2297,7 +2297,7 @@ mod tests {
                 workspace: None,
             }
         } else {
-            TerminalOrigin::External
+            TerminalOrigin::External {}
         };
         NodeTerminalSummary {
             local: local.to_string(),
@@ -3995,7 +3995,7 @@ mod tests {
                     panic!("expected SnapshotReq");
                 };
                 let mut ext_snap = sample_raw_snapshot("ext1", "secret-external", 1);
-                ext_snap.origin = TerminalOrigin::External;
+                ext_snap.origin = TerminalOrigin::External {};
                 let resp = BridgeFrame::SnapshotResp(Box::new(BridgeSnapshotResponse {
                     id: req.id,
                     snapshot: Some(ext_snap),
@@ -4322,7 +4322,7 @@ mod tests {
                 id,
                 snapshot: Some(RemoteRawSnapshot {
                     local,
-                    origin: TerminalOrigin::External,
+                    origin: TerminalOrigin::External {},
                     state: TerminalLiveState::Live { pid: Some(777) },
                     cols: 80,
                     rows: 24,
@@ -4394,7 +4394,7 @@ mod tests {
         let all = bridge.list_terminals(BridgeScope::All);
         assert_eq!(all.len(), 2);
         let ext = all.iter().find(|t| t.address == "n252/ext9").unwrap();
-        assert_eq!(ext.origin, TerminalOrigin::External);
+        assert_eq!(ext.origin, TerminalOrigin::External {});
 
         let timeout = Duration::from_secs(2);
         let err = bridge

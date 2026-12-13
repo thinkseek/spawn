@@ -41,7 +41,7 @@ fn seen(store: &PostgresStore) {
             execution_id: None,
             source: Source::Claude,
             source_event_id: Some("message-1".to_string()),
-            kind: EventKind::MessageReceived,
+            kind: EventKind::MessageReceived {},
         })
         .expect("append");
 }
@@ -471,7 +471,7 @@ fn the_human_login_can_do_nothing_but_type() {
                 agent_id: AgentId::new(AGENT).expect("valid agent"),
                 session_id: session(),
                 idempotency_key: key("cli-1"),
-                action: CommandAction::Stop,
+                action: CommandAction::Stop {},
             },
         )
         .expect("a command it must not see");

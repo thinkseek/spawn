@@ -806,7 +806,7 @@ pub(crate) fn read_from_transcript(event: &NewEvent) -> bool {
     event.source == Source::Claude
         && matches!(
             event.kind,
-            EventKind::MessageReceived
+            EventKind::MessageReceived {}
                 | EventKind::MessageTaken { .. }
                 | EventKind::ToolStarted { .. }
                 | EventKind::ToolCompleted { .. }

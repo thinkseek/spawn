@@ -99,7 +99,7 @@ fn drive(store: &PostgresStore) -> i64 {
     let first = decision(
         Subject::Mission { id: m },
         "Keep the quote.",
-        Supersedes::Nothing,
+        Supersedes::Nothing {},
     );
     store.decision_record(&first).expect("first decision");
     let second = Supersedes::Decision {
@@ -109,7 +109,11 @@ fn drive(store: &PostgresStore) -> i64 {
         .decision_record(&decision(Subject::Mission { id: m }, "Drop it.", second))
         .expect("second decision");
     store
-        .decision_record(&decision(Subject::Fleet, "One host.", Supersedes::Nothing))
+        .decision_record(&decision(
+            Subject::Fleet {},
+            "One host.",
+            Supersedes::Nothing {},
+        ))
         .expect("a fleet decision");
     store.task_delivered(sealed, 1).expect("deliver");
     // Sealed under its latest contract, as `spawn_task_reported` requires.
@@ -146,7 +150,7 @@ fn decisions_in_force_form_a_chain_and_each_is_recorded_once() {
     let first = decision(
         Subject::Mission { id: m },
         "Keep the quote.",
-        Supersedes::Nothing,
+        Supersedes::Nothing {},
     );
     let event = store.decision_record(&first).expect("first");
     assert_eq!(store.decision_record(&first).expect("again"), event);
@@ -189,10 +193,10 @@ fn decisions_in_force_form_a_chain_and_each_is_recorded_once() {
         digest: Sha256::of(b"never recorded"),
     };
     assert_eq!(
-        refused(&mut client, &decision(Subject::Fleet, "x", dangling)),
+        refused(&mut client, &decision(Subject::Fleet {}, "x", dangling)),
         "22023"
     );
-    let nowhere = decision(Subject::Task { id: 999_999 }, "y", Supersedes::Nothing);
+    let nowhere = decision(Subject::Task { id: 999_999 }, "y", Supersedes::Nothing {});
     assert_eq!(refused(&mut client, &nowhere), "22023");
 }
 

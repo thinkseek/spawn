@@ -287,7 +287,7 @@ fn a_start_and_a_stop_end_it_rather_than_fail() {
     assert_eq!(ends(&store).len(), 1);
 
     let (store, host, _schema) = restarted("zombie_stop");
-    let stopped = submit(&store, "key_stop", "tester", CommandAction::Stop);
+    let stopped = submit(&store, "key_stop", "tester", CommandAction::Stop {});
     tick(store.clone(), &store, &host);
     assert!(outcome(&store, stopped).0);
     let ends = ends(&store);
@@ -342,10 +342,10 @@ fn a_view_that_lost_the_execution_converges_with_the_log() {
     for (case, action) in [
         ("lost_view_input", digest()),
         ("lost_view_start", start("charter")),
-        ("lost_view_stop", CommandAction::Stop),
+        ("lost_view_stop", CommandAction::Stop {}),
     ] {
         let (store, host, _schema) = restarted(case);
-        let stop = matches!(action, CommandAction::Stop);
+        let stop = matches!(action, CommandAction::Stop {});
         let input = matches!(action, CommandAction::Input { .. });
         let id = submit(&store, "key_command", "spawn-dispatch", action);
         tick(Arc::new(Missed(store.clone())), &store, &host);

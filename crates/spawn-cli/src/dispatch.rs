@@ -4461,7 +4461,7 @@ mod tests {
         let plan = decide(&[facts.clone()], false, NOW + 30_000, "spawn");
         assert_eq!(plan.orders.len(), 1, "{:?}", plan.orders);
         assert_eq!(plan.orders[0].key, "pause-stop-exec_5-retry-1");
-        assert_eq!(plan.orders[0].action, CommandAction::Stop);
+        assert_eq!(plan.orders[0].action, CommandAction::Stop {});
         facts.stops.push(failed_stop(
             41,
             "spawn-dispatch",
@@ -4506,7 +4506,7 @@ mod tests {
             assert_eq!(plan.orders.len(), 1, "{key}: {:?}", plan.orders);
             assert_eq!(plan.orders[0].key, "stop-exec_5-retry-1");
             assert_eq!(plan.orders[0].session_id, "session_worker_a");
-            assert_eq!(plan.orders[0].action, CommandAction::Stop);
+            assert_eq!(plan.orders[0].action, CommandAction::Stop {});
             // Each retry fails too: the wait doubles, then it is escalated.
             let mut at = NOW + 31_000;
             for retry in 1..=crate::deliver::DELIVERY_RETRIES {
@@ -4556,7 +4556,7 @@ mod tests {
         };
         let plan = decide(&[facts], false, NOW, "spawn");
         assert_eq!(plan.orders.len(), 1);
-        assert_eq!(plan.orders[0].action, CommandAction::Discard);
+        assert_eq!(plan.orders[0].action, CommandAction::Discard {});
     }
 
     /// Audit M1: a worker's report reaches the digest's text, and may hold

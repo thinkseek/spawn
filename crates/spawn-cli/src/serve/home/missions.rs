@@ -199,20 +199,20 @@ pub(in crate::serve) enum MissionStatus {
         gone: Vec<String>,
     },
     /// A task is open.
-    Active,
+    Active {},
     /// Its owner paused it: its work waits.
     Paused { reason: Option<String> },
     /// Nothing is open.
-    Idle,
+    Idle {},
 }
 
 impl MissionStatus {
     fn rank(&self) -> u8 {
         match self {
             Self::Halted { .. } => 0,
-            Self::Active => 1,
+            Self::Active {} => 1,
             Self::Paused { .. } => 2,
-            Self::Idle => 3,
+            Self::Idle {} => 3,
         }
     }
 }
@@ -313,9 +313,9 @@ fn status(mission: &Value, in_flight: usize) -> MissionStatus {
         };
     }
     if in_flight > 0 {
-        MissionStatus::Active
+        MissionStatus::Active {}
     } else {
-        MissionStatus::Idle
+        MissionStatus::Idle {}
     }
 }
 
@@ -437,9 +437,9 @@ pub(in crate::serve) fn missions(board: Option<&Value>, now: i64) -> MissionsSum
     for (row, _) in &rows {
         match row.status {
             MissionStatus::Halted { .. } => summary.halted += 1,
-            MissionStatus::Active => summary.active += 1,
+            MissionStatus::Active {} => summary.active += 1,
             MissionStatus::Paused { .. } => summary.paused += 1,
-            MissionStatus::Idle => summary.idle += 1,
+            MissionStatus::Idle {} => summary.idle += 1,
         }
         let totals = &mut summary.tasks;
         totals.total += row.total_tasks;

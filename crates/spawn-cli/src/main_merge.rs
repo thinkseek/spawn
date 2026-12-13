@@ -1642,7 +1642,7 @@ mod tests {
                     execution_id: None,
                     source: Source::Observer,
                     source_event_id: None,
-                    kind: EventKind::MessageReceived,
+                    kind: EventKind::MessageReceived {},
                 })
                 .expect("an event");
             (agent, session)
@@ -2606,7 +2606,7 @@ mod tests {
             &agent,
             &session,
             Source::Claude,
-            EventKind::MessageReceived,
+            EventKind::MessageReceived {},
         );
         resident_event(db, &agent, &session, Source::Observer, idle_at(judged));
         (agent, session, directory, work)
@@ -2743,7 +2743,7 @@ mod tests {
             &agent,
             &session,
             Source::Claude,
-            EventKind::MessageReceived,
+            EventKind::MessageReceived {},
         );
         assert!(live_now(&db, &session), "its engine runs");
         for set_aside in [None, Some("5".repeat(40))] {
@@ -3137,7 +3137,7 @@ mod tests {
             &a1,
             &s1,
             spawn_core::event::Source::Observer,
-            spawn_core::event::EventKind::MessageReceived,
+            spawn_core::event::EventKind::MessageReceived {},
         );
 
         let mirror = crate::sources::mirror_path(&root, Some(source)).expect("mirror_path");

@@ -46,7 +46,7 @@ fn a_failed_switch_stop_is_retried_under_a_new_key_then_escalated() {
     assert_eq!(due.orders.len(), 1, "{:?}", due.orders);
     assert_eq!(due.orders[0].key, "stop-exec_3-retry-1");
     assert_eq!(due.orders[0].session_id, "session_resident_core");
-    assert_eq!(due.orders[0].action, CommandAction::Stop);
+    assert_eq!(due.orders[0].action, CommandAction::Stop {});
     assert_eq!(due.orders[0].task, None, "a stop delivers nothing");
 
     // Every retry fails: at most four Stops in all, then none.

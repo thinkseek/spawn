@@ -65,11 +65,11 @@
     "crates/spawn-host/examples/storage_benchmark.rs": 4028,
     "crates/spawn-host/src/cas_merkle.rs": 4427,
     "crates/spawn-host/src/d6_workspace.rs": 9322,
-    "crates/spawn-host/src/engine_view/sandbox_wire.rs": 2014,
+    "crates/spawn-host/src/engine_view/sandbox_wire.rs": 2006,
     "crates/spawn-host/src/git_border.rs": 2970,
     "crates/spawn-host/src/herdr_core.rs": 2500,
     "crates/spawn-host/src/herdr_global.rs": 5673,
-    "crates/spawn-host/src/merkle_merge.rs": 3180,
+    "crates/spawn-host/src/merkle_merge.rs": 3177,
     "crates/spawn-host/tests/d6_border.rs": 2935,
     "crates/spawn-host/tests/d6_workspace.rs": 4075,
     "crates/spawn-host/tests/engine_view.rs": 2475,
@@ -99,10 +99,10 @@
     "web/src/components/agents/AgentsConsoleView.tsx": 2080
   },
   "rust_ratchets": {
-    "dead_or_unused": 15,
+    "dead_or_unused": 0,
     "too_many_lines": 315,
     "too_many_arguments": 63,
-    "tagged_unit_variant": 53,
+    "tagged_unit_variant": 0,
     "bool_cartesian_struct": 41
   },
   "shell_libs": [
