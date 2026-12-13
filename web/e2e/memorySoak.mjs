@@ -1,7 +1,7 @@
 // The page-switch memory soak (#624): one desktop tab of a real headless
 // Chrome/Chromium (cdp.mjs) against the built UI and the fixture server
-// (live stream included), switching Home (fleet) -> Missions -> Agents ->
-// Features through the sidebar, round after round. After the warm-up rounds
+// (live stream included), switching Home (fleet) -> Projects (missions) ->
+// Chat (agents) -> Automation -> Settings through the sidebar, round after round. After the warm-up rounds
 // and after the measured ones, two forced major GCs, then the JS heap, the
 // renderer's DOM nodes, the JS event listeners and the document's elements
 // are sampled; what the measured rounds left behind must stay within
@@ -69,7 +69,7 @@ async function sample(page) {
   };
 }
 
-test("memory soak: Home -> Missions -> Agents -> Features returns to its baseline after GC", { skip: chrome ? false : "no Chrome or Chromium on this host" }, async () => {
+test("memory soak: Home -> Projects -> Chat -> Automation -> Settings returns to its baseline after GC", { skip: chrome ? false : "no Chrome or Chromium on this host" }, async () => {
   server.setScenario("remote-operator");
   const page = await browser.newPage(VIEWPORTS.desktop);
   try {

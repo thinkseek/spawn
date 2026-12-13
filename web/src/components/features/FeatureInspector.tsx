@@ -584,7 +584,7 @@ function FeatureDetailBody({
           title={tr(locale, `依赖真相与纯度（${truthCount}）`, `Dependency truth & purity (${truthCount})`)}
           defaultOpen={false}
           trailing={
-            <a href="#/coverage" className={cx("rounded-chip text-micro normal-case tracking-normal text-info hover:underline", FOCUS_RING)}>
+            <a href="#/features/coverage" className={cx("rounded-chip text-micro normal-case tracking-normal text-info hover:underline", FOCUS_RING)}>
               {tr(locale, "文件覆盖 ↗", "Coverage ↗")}
             </a>
           }

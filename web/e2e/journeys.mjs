@@ -1657,6 +1657,12 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await page.click('[data-testid="projects-new-chat"]');
         await page.waitForElement('[data-testid="inherited-policy-card"]');
         await page.waitForText("已默认继承");
+        assert.equal(
+          await page.exists('[data-testid="toggle-policy-override"]'),
+          false,
+          "fake policy-override toggle must not exist",
+        );
+        await page.waitForElement('[data-testid="new-chat-delivery"]');
         server.clear();
         await page.click("#new-chat-prompt");
         await page.type("Verify the first task deliverables.");
@@ -1666,6 +1672,9 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
           .find(/^\/api\/master\/message$/, "POST")
           .filter((entry) => entry.body?.probe !== true);
         assert.equal(masterWrites.length, 1, "new chat dispatches exactly once");
+        assert.equal(masterWrites[0].body.text, "Verify the first task deliverables.");
+        assert.equal(masterWrites[0].body.text.includes("[policy-override:"), false);
+        assert.equal(masterWrites[0].body.mode, "auto");
         assert.equal(masterWrites[0].body.context?.kind, "mission");
         assert.equal(masterWrites[0].body.context?.id, 4);
         await assertNoOverflow(page, "J-UI-10 new chat");

@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import type { GradingCatalog } from "../src/grading.ts";
 import type { Mission } from "../src/missions.ts";
 import {
   acceptPolicyLabel,
+  canDispatchNewChat,
   composeNewChatDispatch,
   deriveProjectPolicy,
-  policyErrorText,
-  resolveEffectiveChatPolicy,
 } from "../src/projectPolicy.ts";
 
 function missionFixture(overrides: Partial<Mission> = {}): Mission {
@@ -82,7 +82,7 @@ function catalogFixture(): GradingCatalog {
   };
 }
 
-test("new chat inherits project policy by default and filters routable presets", () => {
+test("new chat inherits project policy read-only and filters routable presets", () => {
   const inherited = deriveProjectPolicy(missionFixture(), catalogFixture());
   assert.equal(inherited.projectId, 4);
   assert.equal(inherited.acceptMode, "review");
@@ -93,76 +93,42 @@ test("new chat inherits project policy by default and filters routable presets",
   assert.deepEqual(inherited.routablePresets, ["claude-main"]);
   assert.equal(acceptPolicyLabel(inherited.acceptMode, "zh"), "评审后门禁");
   assert.equal(acceptPolicyLabel(inherited.acceptMode, "en"), "Review, then gate");
-
-  const effective = resolveEffectiveChatPolicy(inherited, {}, { kind: "operator" });
-  assert.equal(effective.canOverride, true);
-  assert.equal(effective.canSubmit, true);
-  assert.deepEqual(effective.overriddenFields, []);
-  assert.equal(effective.error, null);
-  assert.equal(effective.budgetMinutes, 45);
 });
 
-test("operator overrides within project ceiling succeed and compose deterministic dispatch", () => {
+test("composeNewChatDispatch sends exact prompt, real mode and context with zero fake policy-override prefix", () => {
   const inherited = deriveProjectPolicy(missionFixture(), catalogFixture());
-  const effective = resolveEffectiveChatPolicy(
-    inherited,
-    { deliveryMode: "queue", budgetMinutes: 30, presetId: "claude-main" },
-    { kind: "operator" },
-  );
-  assert.equal(effective.canSubmit, true);
-  assert.equal(effective.error, null);
-  assert.deepEqual(effective.overriddenFields, ["deliveryMode", "budgetMinutes", "presetId"]);
-
-  const dispatch = composeNewChatDispatch("Implement five entries", effective);
+  const dispatch = composeNewChatDispatch("  Implement five entries  ", inherited, "queue");
+  assert.equal(dispatch.text, "Implement five entries");
+  assert.equal(dispatch.text.includes("[policy-override:"), false);
   assert.equal(dispatch.mode, "queue");
   assert.equal(dispatch.context?.kind, "mission");
   assert.equal(dispatch.context?.id, 4);
-  assert.ok(dispatch.text.startsWith("[policy-override: preset=claude-main, budget_min=30]\n"));
-  assert.ok(dispatch.text.endsWith("Implement five entries"));
+
+  const globalDispatch = composeNewChatDispatch("Run check", deriveProjectPolicy(null, null), "steer");
+  assert.equal(globalDispatch.text, "Run check");
+  assert.equal(globalDispatch.mode, "steer");
+  assert.equal(globalDispatch.context, undefined);
 });
 
-test("overrides exceeding project ceiling or naming unroutable presets are blocked", () => {
-  const inherited = deriveProjectPolicy(missionFixture(), catalogFixture());
-
-  const overBudget = resolveEffectiveChatPolicy(
-    inherited,
-    { budgetMinutes: 60 },
-    { kind: "operator" },
+test("only operator role may dispatch new chat; viewer is strictly read-only", () => {
+  assert.equal(canDispatchNewChat({ kind: "operator" }), true);
+  assert.equal(
+    canDispatchNewChat({ kind: "viewer", expiresAtMs: 1_800_000_000_000 }),
+    false,
   );
-  assert.equal(overBudget.canSubmit, false);
-  assert.deepEqual(overBudget.error, {
-    kind: "budget_exceeds_project",
-    requested: 60,
-    ceiling: 45,
-  });
-  assert.ok(policyErrorText(overBudget.error!, "zh").includes("45"));
-
-  const unknownPreset = resolveEffectiveChatPolicy(
-    inherited,
-    { presetId: "ungraded-draft" },
-    { kind: "operator" },
-  );
-  assert.equal(unknownPreset.canSubmit, false);
-  assert.deepEqual(unknownPreset.error, { kind: "unknown_preset", presetId: "ungraded-draft" });
 });
 
-test("read-only viewer role can inspect inherited policy but cannot override or submit", () => {
-  const inherited = deriveProjectPolicy(missionFixture(), catalogFixture());
-  const viewerRole = { kind: "viewer" as const, expiresAtMs: 1_800_000_000_000 };
-
-  const inspectOnly = resolveEffectiveChatPolicy(inherited, {}, viewerRole);
-  assert.equal(inspectOnly.canOverride, false);
-  assert.equal(inspectOnly.canSubmit, false);
-  assert.equal(inspectOnly.error, null);
-
-  const attemptOverride = resolveEffectiveChatPolicy(
-    inherited,
-    { budgetMinutes: 20, deliveryMode: "steer" },
-    viewerRole,
-  );
-  assert.equal(attemptOverride.canOverride, false);
-  assert.equal(attemptOverride.canSubmit, false);
-  assert.deepEqual(attemptOverride.error, { kind: "read_only" });
-  assert.equal(attemptOverride.budgetMinutes, 45);
-  assert.equal(attemptOverride.deliveryMode, "auto");
+test("NewChatDialog removes fake policy-override UI and loads /api/grading catalog", () => {
+  const src = readFileSync(new URL("../src/components/WorkspaceChrome.tsx", import.meta.url), "utf8");
+  for (const forbidden of [
+    "toggle-policy-override",
+    "override-budget",
+    "override-preset",
+    "[policy-override:",
+    "policy-override-error",
+  ]) {
+    assert.equal(src.includes(forbidden), false, `WorkspaceChrome must not contain ${forbidden}`);
+  }
+  assert.ok(src.includes("fetchGrading("), "NewChatDialog fetches /api/grading when opened");
+  assert.ok(src.includes('data-testid="new-chat-delivery"'), "real MasterBody.mode selector stays wired");
 });

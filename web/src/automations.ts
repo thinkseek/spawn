@@ -175,6 +175,18 @@ export function formatUsdMicros(micros: number): string {
   return `$${(safe / 1_000_000).toFixed(4)}`;
 }
 
+/** True when a decision-needed item is an awaiting-publish draft with a concrete run_id. */
+export function isDraftAwaitingPublishDecision(
+  item: DecisionNeededItem,
+): item is DecisionNeededItem & { run_id: number } {
+  return item.category === "draft_awaiting_publish" && typeof item.run_id === "number" && Number.isInteger(item.run_id) && item.run_id > 0;
+}
+
+/** Exact `POST /api/automations/act` payload for `approve_publish`. */
+export function approvePublishPayload(runId: number): { op: "approve_publish"; run_id: number } {
+  return { op: "approve_publish", run_id: runId };
+}
+
 /** Human-readable summary of a trigger specification. */
 export function describeTrigger(spec: TriggerSpec): string {
   switch (spec.kind) {

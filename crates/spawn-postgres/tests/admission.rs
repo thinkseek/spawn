@@ -240,6 +240,9 @@ fn atomic_concurrent_budget_reservation_10_requests_for_1_dollar_admits_at_most_
     assert_eq!(summary.in_flight_reserved_micro_usd, 900_000);
     assert_eq!(summary.available_micro_usd, Some(100_000));
     assert_accounting_invariants(&summary);
+    let listed = store.budget_accounts_list().expect("budget_accounts_list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0], summary);
 
     // Denied threads did NOT consume grant uses.
     let grant = store

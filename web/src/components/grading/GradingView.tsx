@@ -650,7 +650,7 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <span className="font-mono text-label font-semibold text-foreground">T{episode.task_id}</span>
         <a
-          href={hashFor({ view: "missions", detail: null })}
+          href={`#/missions?mission=${episode.mission_id}`}
           className="font-mono text-micro text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
           title={tr(locale, `打开任务 #${episode.mission_id}`, `Open mission #${episode.mission_id}`)}
         >

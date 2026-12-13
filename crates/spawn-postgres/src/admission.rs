@@ -503,6 +503,57 @@ impl PostgresStore {
         Ok(Some(decode_json(val, "budget account summary")?))
     }
 
+    /// Read authoritative accounting summaries for all configured budget accounts
+    /// using plain `SELECT` over `spawn_budget_accounts` and `spawn_budget_reservations`
+    /// (readable by `spawn_reader`).
+    pub fn budget_accounts_list(&self) -> Result<Vec<BudgetAccountSummary>, StoreError> {
+        let rows = self.query(
+            "select jsonb_build_object(
+                'account_id', a.account_id,
+                'provider', a.provider,
+                'billing_kind', a.billing_kind,
+                'status', a.status,
+                'status_reason', a.status_reason,
+                'pool_id', a.pool_id,
+                'budget_micro_usd', a.budget_micro_usd,
+                'budget_verified', a.budget_verified,
+                'spent_micro_usd', a.base_spent_micro_usd + r.spent,
+                'committed_micro_usd', r.committed,
+                'in_flight_reserved_micro_usd', r.in_flight,
+                'available_micro_usd', case
+                    when a.budget_micro_usd is not null then
+                        greatest(0::bigint, a.budget_micro_usd - (a.base_spent_micro_usd + r.spent + r.committed + r.in_flight))
+                    else null
+                end,
+                'updated_at_ms', a.updated_at_ms
+             )
+               from spawn_budget_accounts a
+               cross join lateral (
+                   select coalesce(sum(case
+                              when b.state = 'settled' then b.settled_micro_usd + b.late_debit_micro_usd
+                              when b.state = 'timed_out_unconfirmed' then b.late_debit_micro_usd
+                              else 0::bigint
+                          end), 0::bigint) as spent,
+                          coalesce(sum(case
+                              when b.state = 'timed_out_unconfirmed' then
+                                  greatest(0::bigint, b.reserved_micro_usd - b.late_debit_micro_usd)
+                              else 0::bigint
+                          end), 0::bigint) as committed,
+                          coalesce(sum(case
+                              when b.state = 'reserved' then b.reserved_micro_usd
+                              else 0::bigint
+                          end), 0::bigint) as in_flight
+                     from spawn_budget_reservations b
+                    where b.account_id = a.account_id
+               ) r
+              order by a.provider, a.account_id",
+            &[],
+        )?;
+        rows.into_iter()
+            .map(|row| decode_json(row.get(0), "budget account summary"))
+            .collect()
+    }
+
     /// Atomically reserve budget (and consume 1 grant use when `grant_id` is set)
     /// under serialized row locking (`spawn_budget_reserve`).
     pub fn budget_reserve(

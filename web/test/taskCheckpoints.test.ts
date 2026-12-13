@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { normalizeMissions } from "../src/missions.ts";
@@ -149,4 +150,12 @@ test("normalizeTaskCheckpointView and normalizeMissionBoard preserve sync and ch
   });
   assert.equal(board.missions[0].tasks[0].sync?.unsynced_risk, "elevated");
   assert.equal(board.missions[0].tasks[0].sync?.checkpoint_count, 1);
+});
+
+test("TaskPanel passes readOnly down to TaskCheckpoints and hides fork/rollback controls for viewers", () => {
+  const panelSrc = readFileSync(new URL("../src/components/missions/TaskPanel.tsx", import.meta.url), "utf8");
+  const checkpointsSrc = readFileSync(new URL("../src/components/missions/TaskCheckpoints.tsx", import.meta.url), "utf8");
+  assert.match(panelSrc, /<TaskCheckpoints\b[^>]*readOnly=\{readOnly\}/);
+  assert.ok(checkpointsSrc.includes("if (readOnly) return;"), "TaskCheckpoints blocks runAction when readOnly");
+  assert.ok(checkpointsSrc.includes("{!readOnly && ("), "TaskCheckpoints hides Fork/Rollback buttons when readOnly");
 });

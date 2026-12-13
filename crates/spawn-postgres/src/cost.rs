@@ -36,11 +36,13 @@ with m as materialized (
               + c.cache_write_tokens::numeric + c.cache_read_tokens::numeric as total
     from spawn_cost_messages c
    where c.at_ms >= $1 and c.at_ms < $2
+     and ($3::bigint is null or c.mission_id = $3::bigint)
 ), landings as materialized (
   select s.mission_id, count(distinct s.task_id) as landed
     from spawn_task_spans s
    where s.outcome in ('landed', 'accepted')
      and s.closed_at_ms >= $1 and s.closed_at_ms < $2
+     and ($3::bigint is null or s.mission_id = $3::bigint)
    group by s.mission_id
 ), by_execution_model as (
   select execution_id, model, sum(usd) as usd,
@@ -148,11 +150,13 @@ with m as materialized (
               + c.cache_write_tokens::numeric + c.cache_read_tokens::numeric as total
     from spawn_cost_messages c
    where c.at_ms >= $1 and c.at_ms < $2
+     and ($3::bigint is null or c.mission_id = $3::bigint)
 ), landings as materialized (
   select s.mission_id, count(distinct s.task_id) as landed
     from spawn_task_spans s
    where s.outcome in ('landed', 'accepted')
      and s.closed_at_ms >= $1 and s.closed_at_ms < $2
+     and ($3::bigint is null or s.mission_id = $3::bigint)
    group by s.mission_id
 )
 select jsonb_build_object(
@@ -231,6 +235,7 @@ with jobs as materialized (
     left join spawn_node_state n on n.node_id = j.node_id
    where j.kind = 'agent'
      and j.finished_at_ms >= $1 and j.finished_at_ms < $2
+     and ($4::bigint is null or j.mission_id = $4::bigint)
 ), usage as materialized (
   -- Every message of an execution, whenever its at_ms falls: a late fold
   -- still belongs to the execution it was first placed under.
@@ -368,6 +373,7 @@ select coalesce(jsonb_agg(jsonb_build_object(
                       as unpriced_tokens
                from spawn_cost_messages c
               where c.at_ms >= $1::bigint and c.at_ms < $2::bigint
+                and ($4::bigint is null or c.mission_id = $4::bigint)
               group by 1) b on b.i = s.i";
 
 /// Total token volume + dollar cost timed in `[$1, $2)` in steps of `$3` ms,
@@ -445,7 +451,8 @@ select coalesce(jsonb_agg(jsonb_build_object(
                                    and c.at_ms >= $1 and c.at_ms < $2), 0))
          order by m.id), '[]'::jsonb)
   from mission_missions m
- where jsonb_typeof(m.budget -> 'daily_usd') = 'number'";
+ where jsonb_typeof(m.budget -> 'daily_usd') = 'number'
+   and ($3::bigint is null or m.id = $3::bigint)";
 
 /// The schema of the cost record this connection reads, as a fold that
 /// changed it names it on `spawn_cost` (`spawn_cost_record`).
@@ -470,6 +477,7 @@ with wm as (
      and ($3::bigint is null or c.first_event_id <= $3::bigint)
      and ($4::bigint is null or c.recorded_at_ms <= $4::bigint)
      and ($6::bigint is null or c.task_id = $6::bigint)
+     and ($8::bigint is null or c.mission_id = $8::bigint)
 ), jobs as materialized (
   select 'exec_' || j.job_id as execution_id,
          j.job_id, j.task_id, j.mission_id, j.attempts, j.state, j.exit_code,
@@ -495,6 +503,7 @@ with wm as (
           or (coalesce(j.finished_at_ms, j.enqueued_at_ms) >= $1::bigint
               and coalesce(j.finished_at_ms, j.enqueued_at_ms) < $2::bigint))
      and ($4::bigint is null or j.enqueued_at_ms <= $4::bigint)
+     and ($8::bigint is null or j.mission_id = $8::bigint)
 ), exec_msgs as materialized (
   select c.execution_id,
          max(c.agent_id) as agent_id,
@@ -581,7 +590,7 @@ with wm as (
     from spawn_cost_bills b
    where b.period_start_ms < $2::bigint and b.period_end_ms > $1::bigint
      and ($4::bigint is null or b.ingested_at_ms <= $4::bigint)
-     and ($6::bigint is null
+     and (($6::bigint is null and $8::bigint is null)
           or (b.execution_id is null and b.message_id is null)
           or b.execution_id in (select execution_id from all_execs)
           or exists (select 1 from msgs m
@@ -883,14 +892,34 @@ impl PostgresStore {
     /// `{total, landed, usd_per_landing, models, missions, tasks, agents,
     /// executions, counted_since_ms}`.
     pub fn cost_window(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
-        self.query_json(WINDOW, &[&since_ms, &until_ms])
+        self.cost_window_for_mission(since_ms, until_ms, None)
+    }
+
+    /// [`Self::cost_window`] optionally filtered to one `mission_id`.
+    pub fn cost_window_for_mission(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        mission_id: Option<i64>,
+    ) -> Result<Value, StoreError> {
+        self.query_json(WINDOW, &[&since_ms, &until_ms, &mission_id])
     }
 
     /// The cost of the messages timed in `[since_ms, until_ms)` without its
     /// breakdown (`SUMMARY`): `{total, landed, usd_per_landing}`, each as
     /// [`Self::cost_window`] gives it.
     pub fn cost_summary(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
-        self.query_json(SUMMARY, &[&since_ms, &until_ms])
+        self.cost_summary_for_mission(since_ms, until_ms, None)
+    }
+
+    /// [`Self::cost_summary`] optionally filtered to one `mission_id`.
+    pub fn cost_summary_for_mission(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        mission_id: Option<i64>,
+    ) -> Result<Value, StoreError> {
+        self.query_json(SUMMARY, &[&since_ms, &until_ms, &mission_id])
     }
 
     /// Per-execution usage coverage of the remote agent jobs that finished
@@ -899,7 +928,20 @@ impl PostgresStore {
     /// missing reasons and each job's row (at most [`COVERAGE_ROWS`]). Read
     /// only: it joins the existing cost record and writes nothing.
     pub fn cost_coverage(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
-        self.query_json(COVERAGE, &[&since_ms, &until_ms, &COVERAGE_ROWS])
+        self.cost_coverage_for_mission(since_ms, until_ms, None)
+    }
+
+    /// [`Self::cost_coverage`] optionally filtered to one `mission_id`.
+    pub fn cost_coverage_for_mission(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        mission_id: Option<i64>,
+    ) -> Result<Value, StoreError> {
+        self.query_json(
+            COVERAGE,
+            &[&since_ms, &until_ms, &COVERAGE_ROWS, &mission_id],
+        )
     }
 
     /// The cost of the messages timed in `[since_ms, until_ms)` in steps
@@ -912,10 +954,21 @@ impl PostgresStore {
         until_ms: i64,
         step_ms: i64,
     ) -> Result<Value, StoreError> {
+        self.cost_trend_for_mission(since_ms, until_ms, step_ms, None)
+    }
+
+    /// [`Self::cost_trend`] optionally filtered to one `mission_id`.
+    pub fn cost_trend_for_mission(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        step_ms: i64,
+        mission_id: Option<i64>,
+    ) -> Result<Value, StoreError> {
         if step_ms < 1 || until_ms <= since_ms {
             return Ok(Value::Array(Vec::new()));
         }
-        self.query_json(TREND, &[&since_ms, &until_ms, &step_ms])
+        self.query_json(TREND, &[&since_ms, &until_ms, &step_ms, &mission_id])
     }
 
     /// Token volume and spend timed in `[since_ms, until_ms)` in steps of
@@ -937,7 +990,17 @@ impl PostgresStore {
     /// Each mission with a daily budget and its spend in `[since_ms,
     /// until_ms)` (`BUDGETS`): `[{mission, budget_usd, spent_usd}]`.
     pub fn cost_budgets(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
-        self.query_json(BUDGETS, &[&since_ms, &until_ms])
+        self.cost_budgets_for_mission(since_ms, until_ms, None)
+    }
+
+    /// [`Self::cost_budgets`] optionally filtered to one `mission_id`.
+    pub fn cost_budgets_for_mission(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        mission_id: Option<i64>,
+    ) -> Result<Value, StoreError> {
+        self.query_json(BUDGETS, &[&since_ms, &until_ms, &mission_id])
     }
 
     /// The other Claude Code sessions' cost in `[since_ms, until_ms)`
@@ -1147,6 +1210,7 @@ impl PostgresStore {
                     &basis,
                     &query.task_id,
                     &limit,
+                    &query.mission_id,
                 ],
             )
             .map_err(|error| StoreError::Backend(error.to_string()))?;
@@ -1380,6 +1444,8 @@ pub struct ReconciliationQuery {
     pub allocation: AllocationBasis,
     /// Optional task filter so callers can inspect one task's attempt chain.
     pub task_id: Option<i64>,
+    /// Optional mission filter so callers can inspect one mission's spend ledger.
+    pub mission_id: Option<i64>,
     /// Maximum execution rows returned (clamped to `1..=500`).
     pub limit: i64,
 }
@@ -1391,6 +1457,7 @@ impl Default for ReconciliationQuery {
             watermark_ms: None,
             allocation: AllocationBasis::EstimatedUsd {},
             task_id: None,
+            mission_id: None,
             limit: 500,
         }
     }

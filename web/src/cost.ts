@@ -144,9 +144,11 @@ interface CostReconciliation {
   }>;
 }
 
-/** `GET /api/cost?window=24h|7d`. */
+/** `GET /api/cost?window=24h|7d[&mission=<id>]`. */
 export interface CostAnswer extends CostLandings {
   window: string;
+  /** Present when `/api/cost` was filtered with `?mission=<id>`. */
+  mission?: number | null;
   since_ms: number;
   until_ms: number;
   total: CostEntry;
@@ -286,6 +288,8 @@ export interface Row {
    * ("14%"); "<1%" when above zero and under one percent; null when the
    * window cost nothing priced ([`shareText`]). */
   share: string | null;
+  /** Parent mission id for task rows when known, so deep links keep project context. */
+  mission_id?: number | null;
 }
 
 /** A row as the page lays it out (objective 079): `first` is one line, its
@@ -458,6 +462,32 @@ export function fold(dollars: number[], noun: string, top = TOP_ROWS, locale: Lo
   return { count: rest.length, usd, text };
 }
 
+/** Build `/api/cost` URL with window and optional positive mission filter. */
+export function costApiUrl(window: string, missionId: number | null = null): string {
+  const params = new URLSearchParams({ window });
+  if (missionId !== null && Number.isInteger(missionId) && missionId > 0) {
+    params.set("mission", String(missionId));
+  }
+  return `/api/cost?${params.toString()}`;
+}
+
+/** Deep link for a breakdown row (Missions -> ?mission, Tasks -> ?mission&task, Agents -> #/fleet/<id>). */
+export function costRowHref(kind: "Missions" | "Tasks" | "Agents", row: Pick<Row, "key" | "mission_id">): string {
+  if (kind === "Missions") {
+    const match = /^#(\d+)$/.exec(row.key);
+    return match ? `#/missions?mission=${match[1]}` : "#/missions";
+  }
+  if (kind === "Tasks") {
+    const match = /^T(\d+)$/.exec(row.key);
+    if (!match) return "#/missions";
+    if (row.mission_id !== null && row.mission_id !== undefined && Number.isInteger(row.mission_id) && row.mission_id > 0) {
+      return `#/missions?mission=${row.mission_id}&task=${match[1]}`;
+    }
+    return `#/missions?task=${match[1]}`;
+  }
+  return `#/fleet/${encodeURIComponent(row.key)}`;
+}
+
 /** The rows of a list, most costly first, each with its share of the
  * window's `windowUsd`, and each one's dollars in the same order; with
  * `landings` (a mission's), each carries its own dollars per landing. */
@@ -468,18 +498,20 @@ function rows<T>(
   label: (entry: T) => string | null = () => null,
   landings = false,
   locale: Locale = "en",
+  missionId?: (entry: T) => number | null,
 ): { rows: Row[]; dollars: number[] } {
   if (!Array.isArray(entries)) return { rows: [], dollars: [] };
   const sorted = (entries as T[])
     .map((entry) => ({
       key: key(entry),
       label: label(entry),
+      mission_id: missionId ? missionId(entry) : undefined,
       per_landing: landings ? perLanding(entry as Partial<CostLandings>, locale) : undefined,
       ...shown(entry as Partial<CostEntry>),
     }))
     .sort((a, b) => b.order - a.order || b.weight - a.weight || a.key.localeCompare(b.key));
   return {
-    rows: sorted.map(({ key: id, label: named, per_landing, usd, unpriced, weight, order }) => {
+    rows: sorted.map(({ key: id, label: named, mission_id, per_landing, usd, unpriced, weight, order }) => {
       const row: Row = {
         key: id,
         usd,
@@ -491,6 +523,7 @@ function rows<T>(
         share: shareText(order, windowUsd),
       };
       if (per_landing !== undefined) row.per_landing = per_landing;
+      if (mission_id !== undefined && mission_id !== null) row.mission_id = mission_id;
       return row;
     }),
     dollars: sorted.map((entry) => entry.order),
@@ -604,7 +637,15 @@ export function costView(answer: Partial<CostAnswer> | null | undefined, locale:
   const total = shown(answer?.total);
   const windowUsd = total.order;
   const missions = rows<CostMission>(answer?.missions, windowUsd, (entry) => `#${entry.mission}`, missionName, true, locale);
-  const tasks = rows<CostTask>(answer?.tasks, windowUsd, (entry) => `T${entry.task}`, taskLabel, false, locale);
+  const tasks = rows<CostTask>(
+    answer?.tasks,
+    windowUsd,
+    (entry) => `T${entry.task}`,
+    taskLabel,
+    false,
+    locale,
+    (entry) => (typeof entry.mission === "number" && Number.isInteger(entry.mission) ? entry.mission : null),
+  );
   const agents = rows<CostAgent>(answer?.agents, windowUsd, (entry) => String(entry.agent), () => null, false, locale);
   return {
     locale,

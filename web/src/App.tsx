@@ -113,7 +113,7 @@ registerRouteLoaders({
   missions: loadMissionsView,
   scorecard: loadScorecardView,
   sessions: loadSessionsView,
-  settings: loadSettingsView,
+  settings: loadSubscriptionsView,
 });
 // A pointer over a view's link also reads its first answer, so the view
 // opens on it (the devices list is warmed per session, below).
@@ -124,6 +124,7 @@ registerDataWarmers({
   features: () => loadFeatureMapView().then((module) => module.warmFeatureMap()),
   grading: () => loadGradingView().then((module) => module.warmGrading()),
   hardware: () => loadHardwareView().then((module) => module.warmHardware()),
+  settings: () => loadSubscriptionsView().then((module) => module.warmSubscriptions()),
 });
 
 const AgentsConsoleView = retryableLazy(() =>
@@ -1258,19 +1259,6 @@ function DashboardShell({
                   activeProjectId !== null ? { missionId: activeProjectId } : undefined,
                 ),
             },
-            {
-              id: "spend",
-              label: tr(locale, "费用", "Spend"),
-              href: withRouteContext("#/cost", { missionId: activeProjectId, from: hashFor(route, window.location.hash) }),
-              active: false,
-              onSelect: () =>
-                navigateHash(
-                  withRouteContext("#/cost", {
-                    missionId: activeProjectId,
-                    from: hashFor(route, window.location.hash),
-                  }),
-                ),
-            },
           ]}
           trailing={
             !isReadOnly ? (
@@ -1465,7 +1453,7 @@ function DashboardShell({
           ) : view === "scorecard" ? (
             <ScorecardView missions={missions.data} health={fleetPoll.data?.health ?? null} />
           ) : view === "cost" ? (
-            <CostView />
+            <CostView initialMissionId={routeContext.missionId} onNavigateHash={navigateHash} />
           ) : view === "hardware" ? (
             <HardwareView initialNode={route.detail} onSelectNode={showHardware} />
           ) : view === "show" ? (

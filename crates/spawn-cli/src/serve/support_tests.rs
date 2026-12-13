@@ -47,7 +47,6 @@ pub(super) fn exchange(
         herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
         device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
         test_devices: None,
-        subscriptions: super::subscriptions::Store::in_memory(),
         gateway_bridge: None,
         peers: server.peers(),
     };

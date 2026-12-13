@@ -10,10 +10,11 @@
 
 /** The views one round visits, in order, with their sidebar label (zh). */
 export const SOAK_ROUTE = Object.freeze([
-  Object.freeze({ view: "fleet", label: "总览" }),
-  Object.freeze({ view: "missions", label: "任务进度" }),
-  Object.freeze({ view: "agents", label: "Agents" }),
-  Object.freeze({ view: "features", label: "能力地图" }),
+  Object.freeze({ view: "fleet", label: "首页" }),
+  Object.freeze({ view: "missions", label: "项目" }),
+  Object.freeze({ view: "agents", label: "对话" }),
+  Object.freeze({ view: "automation", label: "自动化" }),
+  Object.freeze({ view: "settings", label: "设置" }),
 ]);
 
 /** Rounds before the baseline (lazy chunks, caches and pools filled) and

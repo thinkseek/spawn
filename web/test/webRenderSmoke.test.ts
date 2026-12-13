@@ -1317,8 +1317,9 @@ test("#738 Automation, Settings, NewChatDialog and ProjectContextBar honour read
     }),
   );
   assert.ok(chatOp.includes("已默认继承"), chatOp);
-  assert.ok(chatOp.includes('data-testid="toggle-policy-override"'), "operator sees override toggle");
+  assert.ok(chatOp.includes('data-testid="new-chat-delivery"'), "operator sees real delivery mode selector");
   assert.ok(chatOp.includes('data-testid="new-chat-submit"'), "operator sees submit button");
+  assert.ok(!chatOp.includes('data-testid="toggle-policy-override"'), "fake policy-override toggle is gone");
 
   const chatRo = render(
     h(NewChatDialog, {
@@ -1330,7 +1331,8 @@ test("#738 Automation, Settings, NewChatDialog and ProjectContextBar honour read
     }),
   );
   assert.ok(chatRo.includes("已默认继承"), "read-only can inspect inherited policy");
-  assert.ok(!chatRo.includes('data-testid="toggle-policy-override"'), "read-only hides override controls");
+  assert.ok(!chatRo.includes('data-testid="new-chat-delivery"'), "read-only hides delivery mode selector");
+  assert.ok(!chatRo.includes('data-testid="toggle-policy-override"'), "fake override controls do not exist");
   assert.ok(!chatRo.includes('data-testid="new-chat-submit"'), "read-only hides submit button");
 
   const bar = render(

@@ -141,7 +141,7 @@ test("EpisodeRow is compact: no duplicate state chip, no zero rework, no bare se
   assert.ok(row.includes("episode.rework > 0 &&"), "rework shown only when non-zero");
   assert.doesNotMatch(row, /seq \{/, "no bare event seq is printed");
   assert.ok(row.includes('hashFor({ view: "sessions", detail: episode.session_id })'), "session id links to its session");
-  assert.ok(row.includes('hashFor({ view: "missions", detail: null })'), "mission id links to Missions");
+  assert.ok(row.includes('`#/missions?mission=${episode.mission_id}`'), "mission id deep-links to its mission");
   const section = view.slice(view.indexOf("function EpisodesTimelineSection("), view.indexOf("function EpisodeRow("));
   assert.ok(section.includes("filtered.slice(0, EPISODE_PREVIEW)") && section.includes("aria-expanded={showAll}"), "list truncates with a show-all toggle");
 });

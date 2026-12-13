@@ -7,10 +7,14 @@ import { SOAK_BUDGET, SOAK_ROUTE, soakBreaches, soakSummary } from "../e2e/memor
 
 const baseline = { heapUsed: 6 * 1024 * 1024, nodes: 500, listeners: 200, elements: 400 };
 
-test("the soak visits Home, Missions, Agents and Features, in that order", () => {
+test("the soak visits Home, Projects, Chat, Automation and Settings, in that order", () => {
   assert.deepEqual(
     SOAK_ROUTE.map((step) => step.view),
-    ["fleet", "missions", "agents", "features"],
+    ["fleet", "missions", "agents", "automation", "settings"],
+  );
+  assert.deepEqual(
+    SOAK_ROUTE.map((step) => step.label),
+    ["首页", "项目", "对话", "自动化", "设置"],
   );
 });
 
@@ -46,7 +50,7 @@ test("the summary names every measure with its delta and limit", () => {
   assert.equal(
     text,
     [
-      "memory soak: 10 rounds of fleet -> missions -> agents -> features",
+      "memory soak: 10 rounds of fleet -> missions -> agents -> automation -> settings",
       "  js heap   6.00 MiB -> 7.00 MiB (+1.00 MiB, limit +2.00 MiB)",
       "  dom nodes 500 -> 498 (-2, limit +300)",
       "  listeners 200 -> 200 (+0, limit +30)",

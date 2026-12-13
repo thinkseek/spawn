@@ -2,7 +2,7 @@
 // Isolated from automations.ts so node's test runner runs pure normalizers without DOM/fetch.
 
 import { apiError, apiHeaders, peekApi, readApi } from "./api";
-import { normalizeAutomationsBoard, type AutomationsBoard } from "./automations.ts";
+import { approvePublishPayload, normalizeAutomationsBoard, type AutomationsBoard } from "./automations.ts";
 
 /** GET /api/automations: schedules, events, long-running goals, and overnight timeline. */
 export async function fetchAutomations(signal: AbortSignal): Promise<AutomationsBoard> {
@@ -33,4 +33,12 @@ export async function postAutomationAct(
     throw apiError(response.status, await response.text(), "write");
   }
   return response.json();
+}
+
+/** POST /api/automations/act (`op: "approve_publish"`) for a `draft_awaiting_publish` run. */
+export function approveAutomationPublish(
+  runId: number,
+  idempotencyKey = `ui-auto-approve-publish-${runId}-${Date.now()}`,
+): Promise<unknown> {
+  return postAutomationAct(approvePublishPayload(runId), idempotencyKey);
 }

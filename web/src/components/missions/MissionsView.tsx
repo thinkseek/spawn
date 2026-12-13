@@ -1,4 +1,4 @@
-import { ArrowRight, CircleDollarSign, Hourglass, Info, Lock, MessageSquarePlus, OctagonAlert, PauseCircle, RefreshCw, ShieldCheck, Target, Users } from "lucide-react";
+import { Hourglass, Info, Lock, MessageSquarePlus, OctagonAlert, PauseCircle, RefreshCw, ShieldCheck, Target, Users } from "lucide-react";
 import { Suspense, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 
@@ -356,10 +356,6 @@ function MissionBar({
     missionId: mission.id,
     from: mission.id !== null ? `#/missions?mission=${mission.id}` : "#/missions",
   });
-  const costHash = withRouteContext("#/cost", {
-    missionId: mission.id,
-    from: mission.id !== null ? `#/missions?mission=${mission.id}` : "#/missions",
-  });
   return (
     <section
       aria-label={tr(locale, `项目 ${missionName(mission)}`, `Project ${missionName(mission)}`)}
@@ -413,18 +409,6 @@ function MissionBar({
           >
             <ShieldCheck size={12} aria-hidden="true" />
             {tr(locale, "验证证据", "Evidence")}
-          </a>
-          <a
-            href={costHash}
-            onClick={(event) => handleHashLinkClick(event, costHash, onNavigateHash)}
-            className={cx(
-              "inline-flex h-7 shrink-0 items-center gap-1 rounded-control px-2 text-caption font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-              FOCUS_RING,
-            )}
-          >
-            <CircleDollarSign size={12} aria-hidden="true" />
-            {tr(locale, "费用", "Spend")}
-            <ArrowRight size={11} aria-hidden="true" />
           </a>
           {hold && (
             <BarButton active={panel === "hold"} onClick={() => toggle("hold")} icon={<Lock size={12} />}>
