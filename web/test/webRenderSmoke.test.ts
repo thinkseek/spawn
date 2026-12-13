@@ -1167,8 +1167,8 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
   );
   assert.ok(driftHtml.includes('data-single-truth-badge="unverified_live_drift"'));
   assert.ok(driftHtml.includes('data-drift-warning="true"'));
-  assert.ok(driftHtml.includes("Unverified drift"));
-  assert.ok(driftHtml.includes("not cryptographically Live"));
+  assert.ok(driftHtml.includes("Live without proof"));
+  assert.ok(driftHtml.includes("never Live; this is not a runtime failure"));
 
   const spineHtml = render(
     h(ActiveSpineView, {

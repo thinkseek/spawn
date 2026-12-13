@@ -439,6 +439,94 @@ fn single_truth_refuses_dummy_sigs_and_detects_live_drift() {
     assert!(summary.root_proof_hash.is_none());
 }
 
+/// A deploy record alone proves nothing: it is the deploy version in the
+/// separated release evidence, never a verification. Missing evidence names
+/// its cause and next step, and runtime stays unknown rather than failing.
+#[test]
+fn a_deploy_event_alone_is_not_proof_and_evidence_kinds_stay_apart() {
+    use super::super::chain_proof::{
+        SingleTruthContext, attach_single_truth, mission_release_evidence,
+    };
+
+    let (specs, mut rows) = sample_single_truth_specs();
+    let anchor = json!({"event": 7, "ok": true, "head": "aaaa1111", "at_ms": 500});
+    let ctx = SingleTruthContext::default();
+    let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
+
+    assert_eq!(summary.live, 0, "a deploy event never promotes to live");
+    assert!(rows.iter().all(|row| row["single_truth"]["kind"] != "live"));
+    let leaf_a = &rows[1];
+    assert_eq!(leaf_a["single_truth"]["kind"], "unproven");
+    assert_eq!(leaf_a["single_truth"]["cause"], "missing_signature");
+    assert!(
+        leaf_a["single_truth"]["next_step"]
+            .as_str()
+            .is_some_and(|step| step.contains("trusted gate verifier")),
+        "{leaf_a}"
+    );
+    let evidence = &leaf_a["release_evidence"];
+    assert_eq!(evidence["deploy"]["event"], 7);
+    assert_eq!(evidence["deploy"]["head"], "aaaa1111");
+    assert!(evidence["baseline"].is_null());
+    assert_eq!(evidence["verification"]["state"], "unproven");
+    assert_eq!(evidence["verification"]["source"], "none");
+    assert_eq!(evidence["runtime"]["state"], "unknown");
+
+    let mission = mission_release_evidence(
+        &json!({"baseline": null}),
+        Some(&anchor),
+        &ctx,
+        &summary,
+        None,
+    );
+    assert_eq!(mission["deploy"]["event"], 7);
+    assert!(mission["baseline"].is_null());
+    assert_eq!(mission["verification"]["counts"]["unproven"], 3);
+    assert_eq!(mission["runtime"]["state"], "unknown");
+}
+
+/// A rollback anchor is older than newer verified work, so it cannot promote
+/// that work to live; only evidence for the rolled-back head itself can.
+#[test]
+fn a_rollback_anchor_never_promotes_newer_evidence() {
+    use spawn_core::coord::Sha256;
+
+    use super::super::chain_proof::{SingleTruthContext, VerifiedTaskProof, attach_single_truth};
+
+    let (specs, mut rows) = sample_single_truth_specs();
+    let newer = "cccc3333".to_string();
+    let rolled_back = json!({"event": 12, "ok": true, "head": "bbbb2222", "at_ms": 900});
+    let ctx = SingleTruthContext {
+        verified_tasks: vec![VerifiedTaskProof {
+            task_id: 31,
+            objective: None,
+            changed_files_set: BTreeSet::from(["crates/a/lib.rs".to_string()]),
+            commit: newer.clone(),
+            proof_hash: Sha256::of(b"newer").to_string(),
+        }],
+        verified_chain_head: Some(newer.clone()),
+        verified_chain_commits: BTreeSet::from([newer.clone()]),
+        ..Default::default()
+    };
+    let summary = attach_single_truth(&specs, Some(&rolled_back), &ctx, &mut rows);
+    assert_eq!(summary.live, 0);
+    assert_eq!(rows[1]["single_truth"]["kind"], "verified");
+    assert_eq!(rows[1]["single_truth"]["commit"], newer);
+    assert_eq!(rows[1]["release_evidence"]["deploy"]["head"], "bbbb2222");
+
+    let mut live_rows = vec![
+        json!({"id": "domain-root"}),
+        json!({"id": "leaf-a"}),
+        json!({"id": "leaf-b"}),
+        json!({"id": "leaf-undef"}),
+        json!({"id": "leaf-drift"}),
+    ];
+    let at_newer = json!({"event": 13, "ok": true, "head": newer, "at_ms": 1_000});
+    attach_single_truth(&specs, Some(&at_newer), &ctx, &mut live_rows);
+    assert_eq!(live_rows[1]["single_truth"]["kind"], "live");
+    assert_eq!(live_rows[1]["single_truth"]["deploy_event"], 13);
+}
+
 #[test]
 fn single_truth_rolls_up_dependencies_live_anchor_and_root_hash() {
     use spawn_core::coord::Sha256;

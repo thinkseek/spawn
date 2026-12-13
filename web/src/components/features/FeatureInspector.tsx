@@ -63,6 +63,11 @@ import {
   isHierarchyRedundantRelation,
   mindMapNodeTitle,
 } from "../../featuresGraph";
+import {
+  evidenceGapLabel,
+  evidenceGapNextStep,
+  humanizeTruthReason,
+} from "../../featureStatusVisual";
 import { AdtContractCard, FOCUS_RING, StartTruncatedPath, cx, tr, useLocale } from "../ui";
 
 export interface FeatureInspectorProps {
@@ -657,6 +662,65 @@ function SingleTruthBadge({
   );
 }
 
+/** Deploy version, task-line baseline, verification source and runtime kept
+ *  apart. A missing runtime observation reads unknown, not "failed". */
+function ReleaseEvidenceGrid({
+  feature,
+  locale,
+}: {
+  feature: Feature;
+  locale: FeatureLocale;
+}) {
+  const ev = feature.release_evidence;
+  const deploy = ev.deploy;
+  const baseline = ev.baseline;
+  const runtime = ev.runtime;
+  const at = (ms: number | null | undefined) => (ms ? relativeTime(ms, locale) : "");
+  return (
+    <dl
+      data-release-evidence="true"
+      className="grid grid-cols-[auto_1fr] gap-x-2.5 gap-y-1 border-t border-surface-border pt-1.5 font-mono text-micro"
+    >
+      <dt className="text-faint-foreground">{tr(locale, "部署版本", "Deploy")}</dt>
+      <dd className="min-w-0 truncate text-foreground" title={deploy?.head ?? undefined}>
+        {deploy
+          ? `#${deploy.event ?? "?"} · ${(deploy.head ?? "").slice(0, 12)}${at(deploy.at_ms) ? ` · ${at(deploy.at_ms)}` : ""}`
+          : tr(locale, "无部署记录", "no deploy record")}
+      </dd>
+      <dt className="text-faint-foreground">{tr(locale, "任务线基线", "Baseline")}</dt>
+      <dd className="min-w-0 truncate text-foreground" title={baseline?.commit}>
+        {baseline
+          ? `${baseline.commit.slice(0, 12)} · ${baseline.signed ? tr(locale, "已签核", "signed") : tr(locale, "未签核", "unsigned")}`
+          : tr(locale, "无基线", "no baseline")}
+      </dd>
+      <dt className="text-faint-foreground">{tr(locale, "验证状态", "Verification")}</dt>
+      <dd className="min-w-0 truncate text-foreground">
+        {featureTruthLabel(feature.single_truth.kind, locale)}
+        {ev.verification.source !== "none" ? ` · ${ev.verification.source}` : ""}
+      </dd>
+      <dt className="text-faint-foreground">{tr(locale, "运行观测", "Runtime")}</dt>
+      <dd
+        data-runtime-state={runtime.state}
+        className={cx(
+          "min-w-0 truncate",
+          runtime.state === "red" ? "text-destructive" : "text-faint-foreground",
+        )}
+        title={runtime.scenario ?? undefined}
+      >
+        {runtime.state === "unknown"
+          ? tr(locale, "未知（无在线观测）", "unknown (no online observation)")
+          : runtime.state === "red"
+            ? tr(
+                locale,
+                `异常${runtime.scenario ? `：${runtime.scenario}` : ""}${runtime.failures?.length ? `（${runtime.failures.length} 项失败）` : ""}`,
+                `red${runtime.scenario ? `: ${runtime.scenario}` : ""}${runtime.failures?.length ? ` (${runtime.failures.length} failures)` : ""}`,
+              )
+            : tr(locale, "正常", "healthy")}
+      </dd>
+    </dl>
+  );
+}
+
 /** Canonical cryptographic Single-Truth verification panel. */
 function SingleTruthPanel({
   feature,
@@ -693,11 +757,13 @@ function SingleTruthPanel({
             </span>
           )}
           {truth.kind === "unverified_live_drift" && truth.deploy_event > 0 && (
-            <span className="tnum font-mono text-micro text-destructive">
+            <span className="tnum font-mono text-micro text-warning">
               deploy #{truth.deploy_event}
             </span>
           )}
         </div>
+
+        <ReleaseEvidenceGrid feature={feature} locale={locale} />
 
         {(truth.kind === "verified" || truth.kind === "live") && (
           <dl className="grid grid-cols-[auto_1fr] gap-x-2.5 gap-y-1 font-mono text-micro">
@@ -732,20 +798,32 @@ function SingleTruthPanel({
 
         {truth.kind === "unverified_live_drift" && (
           <div data-drift-warning="true" className="flex flex-col gap-1 text-micro text-destructive">
-            <p className="font-medium">
+            <p className="font-medium text-warning">
               {tr(
                 locale,
-                "警告：生产运行态声称已上线，但无有效密码学证明（严禁视为可信已上线）。",
-                "Warning: live deployment lacks a cryptographic chain proof (not cryptographically Live).",
+                "缺证：生产运行态声称包含该能力，但没有有效密码学证明（不得标为已上线；这不等于运行故障）。",
+                "Missing evidence: the live deployment claims this feature without a cryptographic proof (never Live; this is not a runtime failure).",
               )}
             </p>
-            <p className="text-foreground">{truth.reason}</p>
+            <p className="text-foreground">{humanizeTruthReason(truth.reason, locale)}</p>
           </div>
         )}
 
         {truth.kind === "unproven" && (
           <div className="flex flex-col gap-1.5 text-micro">
-            <p className="text-muted-foreground">{truth.reason}</p>
+            {truth.cause && (
+              <p className="font-medium text-warning" data-evidence-gap={truth.cause}>
+                {tr(locale, "缺证原因：", "Missing evidence: ")}
+                {evidenceGapLabel(truth.cause, locale)}
+              </p>
+            )}
+            <p className="text-muted-foreground">{humanizeTruthReason(truth.reason, locale)}</p>
+            {truth.cause && (
+              <p className="text-foreground" data-evidence-next-step="true">
+                {tr(locale, "下一步：", "Next: ")}
+                {evidenceGapNextStep(truth.cause, locale, truth.next_step)}
+              </p>
+            )}
             {truth.missing_children && truth.missing_children.length > 0 && (
               <div className="flex flex-wrap items-center gap-1">
                 <span className="text-faint-foreground">{tr(locale, "未验子项：", "Missing children:")}</span>

@@ -10,7 +10,7 @@ use crate::serve::{BAD_REQUEST, err, feature_missions, now_ms, open_store, param
 use super::ControlPlaneFallback;
 use super::chain_proof::{
     SingleTruthContext, attach_single_truth, merge_single_truth_into_graph,
-    verify_mission_tasks_crypto,
+    mission_release_evidence, verify_mission_tasks_crypto,
 };
 use super::graph::graph_summary;
 use super::model::{Native, Source, Spec};
@@ -597,6 +597,13 @@ fn mission_row(
         .iter()
         .find(|blocker| blocker["id"].as_i64() == Some(id))
         .and_then(|blocker| blocker_for_mission(blocker, mission, anchor));
+    let release_evidence = mission_release_evidence(
+        mission,
+        anchor,
+        truth_ctx,
+        &single_truth_summary,
+        blocker.as_ref(),
+    );
     let (backlog_error, backlog_mode, backlog_configured_path) =
         backlog_display(mission, &mapping, !features.is_empty());
 
@@ -628,6 +635,7 @@ fn mission_row(
         "intent": intent,
         "truth_supported": truth_supported,
         "blocker": blocker,
+        "release_evidence": release_evidence,
         "graph": merge_single_truth_into_graph(graph_summary(&specs), &single_truth_summary),
         "features": features,
         "unmapped": unmapped,

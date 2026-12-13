@@ -1787,6 +1787,28 @@ mod tests {
             stamp("/api/cost", &mark, 30_000, 0),
             stamp("/api/cost", &mark, 0, 0)
         );
+        // A new deploy (a control record) or a new signed baseline (the
+        // attestations table) refreshes `/api/features`; a node beat does not.
+        let deploy = ServeWatermark {
+            control_seq: mark.control_seq + 1,
+            ..mark
+        };
+        let baseline = ServeWatermark {
+            attestations_max_ms: mark.attestations_max_ms + 1,
+            ..mark
+        };
+        assert_ne!(
+            stamp("/api/features", &mark, 0, 7),
+            stamp("/api/features", &deploy, 0, 7)
+        );
+        assert_ne!(
+            stamp("/api/features", &mark, 0, 7),
+            stamp("/api/features", &baseline, 0, 7)
+        );
+        assert_eq!(
+            stamp("/api/features", &mark, 0, 7),
+            stamp("/api/features", &beat, 0, 7)
+        );
         assert_eq!(valid_for("/api/home"), Duration::from_secs(15));
         // The live panes are never revalidated: their terminals write no row.
         assert_eq!(valid_for("/api/sessions/s/pane"), Duration::ZERO);

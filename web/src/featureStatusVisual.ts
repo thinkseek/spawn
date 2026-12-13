@@ -5,6 +5,7 @@
 // visual summary anchored strictly to server-owned `single_truth` fields.
 
 import type {
+  EvidenceGapKind,
   Feature,
   FeatureLocale,
   FeatureMission,
@@ -67,6 +68,71 @@ const KNOWN_REASON_ZH: ReadonlyArray<readonly [string, string]> = [
   ["missing or malformed single_truth payload", "缺少单一真值状态数据"],
   ["unproven", "尚未完成当前基线验证证明"],
 ];
+
+/** One missing-evidence cause, its card label and the next action that would
+ *  prove the feature. Server `next_step` text is the English fallback. */
+const EVIDENCE_GAP_TEXT: Record<
+  EvidenceGapKind,
+  { labelZh: string; labelEn: string; nextZh: string; nextEn: string }
+> = {
+  missing_signature: {
+    labelZh: "缺少签核",
+    labelEn: "No signature",
+    nextZh: "在部署提交上运行受信验证端，并保存其签核基线。",
+    nextEn: "Run the trusted gate verifier on the deployed commit and store its signed baseline.",
+  },
+  stale_signature: {
+    labelZh: "签核过期",
+    labelEn: "Stale signature",
+    nextZh: "在部署提交上重新运行受信验证端；旧提交的签名不能证明本次部署。",
+    nextEn: "Re-run the trusted verifier on the deployed commit; another commit's signature does not prove it.",
+  },
+  untrusted_signature: {
+    labelZh: "签核不受信",
+    labelEn: "Untrusted signature",
+    nextZh: "保存由受信验证端为部署提交签名的基线；不可信签名不得提升为已上线。",
+    nextEn: "Store a baseline signed by a trusted gate verifier for the deployed commit.",
+  },
+  chain_broken: {
+    labelZh: "证据链断裂",
+    labelEn: "Broken chain",
+    nextZh: "重新验证被拒绝任务的链路，并携带有效证明重新落地。",
+    nextEn: "Re-verify the rejected task's chain and re-land it with a valid proof.",
+  },
+  verification_failed: {
+    labelZh: "校验失败",
+    labelEn: "Check failed",
+    nextZh: "修复失败的检查，再运行受信验证端并签署新基线。",
+    nextEn: "Fix the failing check, then re-run the trusted verifier and sign a new baseline.",
+  },
+  dependency_unverified: {
+    labelZh: "依赖未验证",
+    labelEn: "Dependency unproven",
+    nextZh: "先证明所列依赖与子能力，本能力会继承它们的证据。",
+    nextEn: "Prove the named dependencies and children first; this feature inherits their evidence.",
+  },
+  verification_unavailable: {
+    labelZh: "验证不可用",
+    labelEn: "Verification unavailable",
+    nextZh: "配置 SPAWN_TRUST_ANCHORS_FILE，使密码学验链可以运行。",
+    nextEn: "Configure SPAWN_TRUST_ANCHORS_FILE so cryptographic chain verification can run.",
+  },
+};
+
+export function evidenceGapLabel(cause: EvidenceGapKind, locale: FeatureLocale): string {
+  const text = EVIDENCE_GAP_TEXT[cause];
+  return locale === "zh" ? text.labelZh : text.labelEn;
+}
+
+export function evidenceGapNextStep(
+  cause: EvidenceGapKind,
+  locale: FeatureLocale,
+  serverNextStep?: string,
+): string {
+  const text = EVIDENCE_GAP_TEXT[cause];
+  if (locale === "zh") return text.nextZh;
+  return serverNextStep?.trim() || text.nextEn;
+}
 
 /** Translate common server-emitted `single_truth.reason` strings into natural
  * Chinese while keeping unknown technical reasons intact. */
