@@ -211,8 +211,11 @@ fn write_synthetic_workspace(parent: &Path) -> PathBuf {
     std::fs::create_dir_all(root.join("docs/feature-map")).expect("create synth docs");
     write_synthetic_sources(&root);
     let path = root.join("docs/feature-map/registry.json");
-    std::fs::write(&path, serde_json::to_vec_pretty(&synthetic_registry()).unwrap())
-        .expect("write synth registry");
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&synthetic_registry()).unwrap(),
+    )
+    .expect("write synth registry");
     root
 }
 
@@ -435,8 +438,7 @@ fn export_contract_fixture() {
     // `<spawn-root>` token the web contract test asserts on.
     let sanitize = |value: &mut Value| {
         let text = serde_json::to_string(value).unwrap();
-        let text = text
-            .replace(&dir.display().to_string(), "<contract-temp-root>");
+        let text = text.replace(&dir.display().to_string(), "<contract-temp-root>");
         *value = serde_json::from_str(&text).unwrap();
     };
     let sanitize_synth = |value: &mut Value| {

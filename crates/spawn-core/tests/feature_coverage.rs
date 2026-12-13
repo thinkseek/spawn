@@ -580,7 +580,10 @@ fn report_owns_any(report: &ScanReport, path: &str, feats: &[&str]) -> bool {
 fn assert_retired_slice_nodes_gone(registry: &FeatureRegistry) {
     let ids: BTreeSet<&str> = registry.features.iter().map(|f| f.id.as_str()).collect();
     for retired in RETIRED_SLICE_IDS {
-        assert!(!ids.contains(retired), "retired node {retired} must be folded away");
+        assert!(
+            !ids.contains(retired),
+            "retired node {retired} must be folded away"
+        );
     }
 }
 
@@ -608,11 +611,17 @@ fn assert_mindmap_slice_folded(registry: &FeatureRegistry, report: &ScanReport) 
         );
     }
     assert!(
-        !map_status.files.iter().any(|p| p == "web/src/App.tsx"
-            || p == "web/src/components/Sidebar.tsx"),
+        !map_status
+            .files
+            .iter()
+            .any(|p| p == "web/src/App.tsx" || p == "web/src/components/Sidebar.tsx"),
         "cap-feature-map-status must not claim the App/Sidebar composition roots"
     );
-    assert!(report_owns_any(report, "web/src/App.tsx", &["cap-web-dashboard", "cap-web-shell-design-system"]));
+    assert!(report_owns_any(
+        report,
+        "web/src/App.tsx",
+        &["cap-web-dashboard", "cap-web-shell-design-system"]
+    ));
     assert!(report_owns_any(
         report,
         "web/src/components/Sidebar.tsx",
@@ -636,11 +645,31 @@ fn assert_storage_keys_slice_folded(registry: &FeatureRegistry, report: &ScanRep
             "cap-backup-and-drills must own folded Slice C file {expected}"
         );
     }
-    assert!(report_owns(report, "crates/spawn-cli/src/backup/recoverable.rs", "cap-backup-and-drills"));
-    assert!(report_owns(report, "crates/spawn-cli/src/backup/recoverable.rs", "cap-storage-lifecycle"));
-    assert!(report_owns(report, "crates/spawn-cli/tests/recoverable_storage.rs", "cap-backup-and-drills"));
-    assert!(report_owns(report, "docs/recoverable-storage-keys.md", "cap-backup-and-drills"));
-    assert!(report_owns(report, "docs/recoverable-storage-keys.md", "cap-storage-lifecycle"));
+    assert!(report_owns(
+        report,
+        "crates/spawn-cli/src/backup/recoverable.rs",
+        "cap-backup-and-drills"
+    ));
+    assert!(report_owns(
+        report,
+        "crates/spawn-cli/src/backup/recoverable.rs",
+        "cap-storage-lifecycle"
+    ));
+    assert!(report_owns(
+        report,
+        "crates/spawn-cli/tests/recoverable_storage.rs",
+        "cap-backup-and-drills"
+    ));
+    assert!(report_owns(
+        report,
+        "docs/recoverable-storage-keys.md",
+        "cap-backup-and-drills"
+    ));
+    assert!(report_owns(
+        report,
+        "docs/recoverable-storage-keys.md",
+        "cap-storage-lifecycle"
+    ));
     assert!(
         !backup.files.iter().any(|p| p == "docs/storage.md"),
         "cap-backup-and-drills must not claim unrelated docs/storage.md"
@@ -674,8 +703,10 @@ fn assert_coverage_slice_folded(registry: &FeatureRegistry, report: &ScanReport)
             truth.files.iter().any(|p| p == expected),
             "cap-feature-dependency-truth must own folded coverage file {expected}"
         );
-        assert!(report_owns(report, expected, "cap-feature-dependency-truth"),
-            "expected {expected} -> cap-feature-dependency-truth");
+        assert!(
+            report_owns(report, expected, "cap-feature-dependency-truth"),
+            "expected {expected} -> cap-feature-dependency-truth"
+        );
     }
     let map_status = registry
         .features
@@ -697,9 +728,16 @@ fn assert_coverage_slice_folded(registry: &FeatureRegistry, report: &ScanReport)
     }
     // The shared coverage parser/api serve both the status page and the
     // dependency-truth panel, so both real caps co-own them.
-    for expected in ["web/src/featureCoverage.ts", "web/src/featureCoverageApi.ts"] {
+    for expected in [
+        "web/src/featureCoverage.ts",
+        "web/src/featureCoverageApi.ts",
+    ] {
         assert!(report_owns(report, expected, "cap-feature-map-status"));
-        assert!(report_owns(report, expected, "cap-feature-dependency-truth"));
+        assert!(report_owns(
+            report,
+            expected,
+            "cap-feature-dependency-truth"
+        ));
     }
 }
 
@@ -757,7 +795,10 @@ fn real_project_registry_covers_every_in_scope_file_with_zero_drift() {
         "t565u-wild-file-scan",
         "t567u-multi-machine-distributed",
     ] {
-        assert!(!ids.contains(retired), "retired node {retired} must be gone");
+        assert!(
+            !ids.contains(retired),
+            "retired node {retired} must be gone"
+        );
     }
     for required in [
         "cap-feature-map-status",
@@ -765,7 +806,10 @@ fn real_project_registry_covers_every_in_scope_file_with_zero_drift() {
         "cap-backup-and-drills",
         "cap-storage-lifecycle",
     ] {
-        assert!(ids.contains(required), "missing folded capability {required}");
+        assert!(
+            ids.contains(required),
+            "missing folded capability {required}"
+        );
     }
 
     // The dependency-truth capability was re-parented off the retired
@@ -790,10 +834,9 @@ fn real_project_registry_covers_every_in_scope_file_with_zero_drift() {
         .find(|f| f.id == "cap-feature-map-status")
         .expect("cap-feature-map-status node");
     assert!(
-        map_status
-            .relations
-            .iter()
-            .any(|r| r.kind == RelationKind::DependsOn && r.target == "cap-feature-dependency-truth"),
+        map_status.relations.iter().any(
+            |r| r.kind == RelationKind::DependsOn && r.target == "cap-feature-dependency-truth"
+        ),
         "map-status re-points its wild-scan dependency at cap-feature-dependency-truth"
     );
     assert!(
