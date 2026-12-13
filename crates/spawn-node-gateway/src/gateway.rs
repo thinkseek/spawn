@@ -930,22 +930,16 @@ impl Gateway {
             grants,
             drain: answer["drain"] == true,
             release,
-            features: Some(Self::features()),
+            // The capability map every answer carries: the extensions this
+            // gateway accepts. A node sends one only while it sees the key
+            // here, so the reader deploys before any sender and a rollback
+            // stops the extension at once.
+            features: Some(std::collections::BTreeMap::from([(
+                FEATURE_USAGE_REPORT.to_string(),
+                FEATURE_USAGE_REPORT_VERSION,
+            )])),
         };
         Ok(ack.to_bytes())
-    }
-
-    /// The capability map every answer carries: the extensions this
-    /// gateway accepts. A node sends one only while it sees the key here,
-    /// so the reader deploys before any sender and a rollback stops the
-    /// extension at once.
-    fn features() -> std::collections::BTreeMap<String, u64> {
-        let mut features = std::collections::BTreeMap::new();
-        features.insert(
-            FEATURE_USAGE_REPORT.to_string(),
-            FEATURE_USAGE_REPORT_VERSION,
-        );
-        features
     }
 
     /// One grant's exact bytes, signed with the primary key over
