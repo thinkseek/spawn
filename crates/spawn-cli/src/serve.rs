@@ -179,6 +179,7 @@ pub(crate) mod attach;
 pub(crate) mod attention;
 mod attention_triage;
 mod auth_token;
+pub(crate) mod automations;
 pub(crate) mod capabilities;
 pub(crate) mod core_lines;
 mod device_auth;
@@ -3236,6 +3237,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/prov/who"),
     ("GET", "/api/prov/change/<id>"),
     ("GET", "/api/prov/blast"),
+    ("GET", "/api/automations"),
     ("POST", "/api/sessions/<id>/input"),
     ("POST", "/api/sessions/<id>/key"),
     ("POST", "/api/sessions/<id>/restart"),
@@ -3253,6 +3255,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/subscriptions/<id>/revoke"),
     ("POST", "/api/features/scan"),
     ("POST", "/api/features/associate"),
+    ("POST", "/api/automations/act"),
 ];
 
 /// The legacy spelling of each renamed route and the canonical pattern it
@@ -3754,6 +3757,11 @@ fn handle_api_request(
         | "/api/subscriptions/<id>/revoke" => {
             return guarded
                 .handle(|request| subscriptions::respond(request, pattern, id, &access, shared))
+                .map(|()| None);
+        }
+        "/api/automations/act" => {
+            return guarded
+                .handle(|request| automations::respond(request, &access, shared))
                 .map(|()| None);
         }
         "/api/features/scan" => {
@@ -4828,6 +4836,7 @@ fn reader_with_bridge<'a>(
         "/api/home" => Box::new(move || home::home(freshness)),
         "/api/fleet" => Box::new(move || fleet(freshness)),
         "/api/attention" => Box::new(move || attention::attention(freshness)),
+        "/api/automations" => Box::new(move || automations::list(query)),
         "/api/missions" => Box::new(move || missions(query)),
         "/api/events" => Box::new(move || events(query)),
         "/api/scorecard" => Box::new(move || scorecard(query)),
@@ -17666,7 +17675,7 @@ mod tests {
         );
         let gets = super::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
         let posts = super::ROUTES.iter().filter(|(m, _)| *m == "POST").count();
-        assert_eq!((gets, posts), (35, 17));
+        assert_eq!((gets, posts), (36, 18));
         assert!(
             doc.contains(&format!(
                 "serves {gets} GET route patterns and {posts} POST routes"
@@ -18132,7 +18141,7 @@ mod tests {
             .filter(|(method, _)| *method == "POST")
             .map(|(_, pattern)| *pattern)
             .collect();
-        assert_eq!(posts.len(), 17);
+        assert_eq!(posts.len(), 18);
         for pattern in posts {
             let path = filled(pattern, "7");
             // A read method: the write's own 405, naming POST (a route
@@ -18180,7 +18189,7 @@ mod tests {
                 "duplicate route in routes.json: {method} {pattern}"
             );
         }
-        assert_eq!(super::ROUTES.len(), 52);
+        assert_eq!(super::ROUTES.len(), 54);
         for &(method, pattern) in super::ROUTES {
             let entry = by_key.get(&(method, pattern)).unwrap_or_else(|| {
                 panic!("missing canonical route in routes.json: {method} {pattern}")

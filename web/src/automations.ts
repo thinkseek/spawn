@@ -1,0 +1,190 @@
+/** Domain types and normalizers for the Spawn Automations panel (`#/automation`).
+ * Pure TypeScript so `node --test` verifies it directly without browser globals. */
+
+export type MisfirePolicy = { kind: "skip" } | { kind: "catch_up_once" };
+
+export type TriggerSpec =
+  | { kind: "schedule"; cron: string; timezone: string; misfire: MisfirePolicy }
+  | { kind: "interval"; every_secs: number; anchor_ms: number; misfire: MisfirePolicy }
+  | { kind: "event"; source: string; event_type: string }
+  | {
+      kind: "long_running";
+      limits: {
+        max_rounds: number;
+        max_spend_usd_micros: number;
+        max_wall_clock_ms: number;
+        progress_check_every_ms: number;
+      };
+    };
+
+export type PaidUsageAuth =
+  | { kind: "subscription_only" }
+  | { kind: "authorized"; max_usd_micros: number; grant_id: string; expires_at_ms: number | null };
+
+export type OutboundAuth =
+  | { kind: "draft_only" }
+  | {
+      kind: "publish_authorized";
+      channel: string;
+      allowed_recipients: string[];
+      grant_id: string;
+      expires_at_ms: number | null;
+    };
+
+export type DeliveryTarget =
+  | { kind: "mission_report"; location: string }
+  | { kind: "outbound_channel"; channel: string; recipient: string };
+
+export type AutomationState =
+  | { kind: "active" }
+  | { kind: "paused"; reason: string }
+  | { kind: "completed"; reason: string }
+  | { kind: "stopped"; stop_reason: { kind: string } }
+  | { kind: "cancelled"; reason: string }
+  | { kind: "auth_revoked"; reason: string };
+
+export type OutboundState =
+  | { kind: "not_required" }
+  | { kind: "draft_ready"; draft_ref: string; created_at_ms: number }
+  | { kind: "pending_publish"; idempotency_key: string; channel: string; recipient: string; draft_ref: string }
+  | {
+      kind: "outcome_unknown";
+      idempotency_key: string;
+      channel: string;
+      recipient: string;
+      draft_ref: string;
+      attempted_at_ms: number;
+      verify_attempts: number;
+    }
+  | {
+      kind: "verified_published";
+      idempotency_key: string;
+      channel: string;
+      recipient: string;
+      receipt_id: string;
+      verified_at_ms: number;
+    }
+  | { kind: "publish_blocked"; reason: string; draft_ref: string };
+
+export interface AutomationItem {
+  id: number;
+  mission_id: number;
+  project_boundary: string;
+  name: string;
+  brief: string;
+  trigger_spec: TriggerSpec;
+  timezone: string;
+  misfire_policy: MisfirePolicy;
+  delivery_target: DeliveryTarget;
+  paid_auth: PaidUsageAuth;
+  outbound_auth: OutboundAuth;
+  state: AutomationState;
+  generation: number;
+  auth_epoch: number;
+  rounds_completed: number;
+  spent_usd_micros: number;
+  next_due_ms: number | null;
+}
+
+export interface TimelineRunItem {
+  run_id: number;
+  automation_id: number;
+  automation_name: string;
+  mission_id: number;
+  task_id: number | null;
+  trigger_kind: string;
+  dedup_key: string;
+  slot_label: string | null;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "blocked";
+  cost_usd_micros: number;
+  billing: string;
+  deliverable_ref: string | null;
+  outbound_state: OutboundState;
+  decision_needed: string | null;
+  started_at_ms: number;
+  finished_at_ms: number | null;
+}
+
+export interface DeliverableLinkItem {
+  run_id: number;
+  automation_id: number;
+  task_id: number | null;
+  deliverable_ref: string;
+  outbound_state: OutboundState;
+}
+
+export interface DecisionNeededItem {
+  automation_id: number;
+  run_id: number | null;
+  category: string;
+  summary: string;
+  at_ms: number;
+}
+
+export interface OvernightSummary {
+  total_runs: number;
+  completed_runs: number;
+  blocked_runs: number;
+  cancelled_runs: number;
+  total_cost_usd_micros: number;
+  paid_cost_usd_micros: number;
+  deliverables: DeliverableLinkItem[];
+  decisions_needed: DecisionNeededItem[];
+}
+
+export interface AutomationsBoard {
+  automations: AutomationItem[];
+  timeline: TimelineRunItem[];
+  summary: OvernightSummary;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function asNum(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+/** Normalize the `GET /api/automations` payload fail-safely. */
+export function normalizeAutomationsBoard(raw: unknown): AutomationsBoard {
+  const obj = asRecord(raw);
+  const automations = Array.isArray(obj.automations) ? (obj.automations as AutomationItem[]) : [];
+  const timeline = Array.isArray(obj.timeline) ? (obj.timeline as TimelineRunItem[]) : [];
+  const s = asRecord(obj.summary);
+  const summary: OvernightSummary = {
+    total_runs: asNum(s.total_runs, timeline.length),
+    completed_runs: asNum(s.completed_runs),
+    blocked_runs: asNum(s.blocked_runs),
+    cancelled_runs: asNum(s.cancelled_runs),
+    total_cost_usd_micros: asNum(s.total_cost_usd_micros),
+    paid_cost_usd_micros: asNum(s.paid_cost_usd_micros),
+    deliverables: Array.isArray(s.deliverables) ? (s.deliverables as DeliverableLinkItem[]) : [],
+    decisions_needed: Array.isArray(s.decisions_needed)
+      ? (s.decisions_needed as DecisionNeededItem[])
+      : [],
+  };
+  return { automations, timeline, summary };
+}
+
+/** Format micro-USD (`1_000_000` = `$1.00`) concisely for timeline and caps. */
+export function formatUsdMicros(micros: number): string {
+  const safe = Number.isFinite(micros) ? micros : 0;
+  return `$${(safe / 1_000_000).toFixed(4)}`;
+}
+
+/** Human-readable summary of a trigger specification. */
+export function describeTrigger(spec: TriggerSpec): string {
+  switch (spec.kind) {
+    case "schedule":
+      return `cron "${spec.cron}" (${spec.timezone}, ${spec.misfire.kind})`;
+    case "interval":
+      return `every ${spec.every_secs}s (${spec.misfire.kind})`;
+    case "event":
+      return `event ${spec.source}/${spec.event_type}`;
+    case "long_running":
+      return `long-run max ${spec.limits.max_rounds} rounds / ${formatUsdMicros(spec.limits.max_spend_usd_micros)}`;
+  }
+}

@@ -1099,7 +1099,13 @@
         "rsi/scenarios/nightly/170.sh",
         "rsi/scenarios/nightly/171.sh",
         "scripts/pg-url.sh",
-        "scripts/test-pg-url.sh"
+        "scripts/test-pg-url.sh",
+        "crates/spawn-core/src/automation/mod.rs",
+        "crates/spawn-core/src/automation/schedule.rs",
+        "crates/spawn-core/src/automation/tz.rs",
+        "crates/spawn-postgres/sql/automations.sql",
+        "crates/spawn-postgres/src/automations.rs",
+        "crates/spawn-postgres/tests/automations.rs"
       ],
       "relations": [
         {
@@ -2473,7 +2479,10 @@
         "rsi/scenarios/nightly/check-j08-stuck.sh",
         "rsi/scenarios/nightly/check-j09-stall-cancel.sh",
         "web/src/episodes.ts",
-        "web/test/episodes.test.ts"
+        "web/test/episodes.test.ts",
+        "crates/spawn-cli/src/automations.rs",
+        "crates/spawn-cli/src/automations/tests.rs",
+        "crates/spawn-cli/src/automations_cli.rs"
       ],
       "relations": [
         {
@@ -4112,7 +4121,8 @@
         "crates/spawn-cli/src/serve/host_pressure.rs",
         "crates/spawn-postgres/src/watermark.rs",
         "crates/spawn-postgres/tests/serve_watermark.rs",
-        "crates/spawn-cli/src/serve/home/recovery_tests.rs"
+        "crates/spawn-cli/src/serve/home/recovery_tests.rs",
+        "crates/spawn-cli/src/serve/automations.rs"
       ],
       "relations": [
         {
@@ -5337,7 +5347,11 @@
         "web/test/missionsWindow.test.ts",
         "web/test/taskActivity.test.ts",
         "web/test/taskRemote.test.ts",
-        "web/src/taskGateResource.ts"
+        "web/src/taskGateResource.ts",
+        "web/src/automations.ts",
+        "web/src/automationsApi.ts",
+        "web/src/components/automations/AutomationsView.tsx",
+        "web/test/automations.test.ts"
       ],
       "relations": [
         {

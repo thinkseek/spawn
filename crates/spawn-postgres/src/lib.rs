@@ -245,6 +245,7 @@ mod admission;
 mod agent_queue;
 mod alerts;
 mod attention_triage;
+mod automations;
 mod command_queue;
 mod commit_map;
 pub mod control_mask;
@@ -294,6 +295,10 @@ pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMat
 pub use attention_triage::{
     MAX_SNOOZE_MS, MAX_TRIAGE_TARGET_BYTES, TriageApplied, TriageMark, TriageMarks, TriageSet,
     TriageTo,
+};
+pub use automations::{
+    AdmitRunOutcome, AdmitRunRequest, AutomationRecord, AutomationRunRecord, CompleteRunRequest,
+    RunDispatchMode,
 };
 pub use control_mask::stored_text as control_stored_text;
 pub use coord::{SplitChildRecorded, SplitChildSpec, TaskSplitRecorded, credential_free};
@@ -367,6 +372,8 @@ pub const SCHEMA: &str = concat!(
     include_str!("../sql/schema.sql"),
     "\n",
     include_str!("../sql/attention_triage.sql"),
+    "\n",
+    include_str!("../sql/automations.sql"),
 );
 
 /// Dispatch admission, relaxation grants, atomic budget reservation, and

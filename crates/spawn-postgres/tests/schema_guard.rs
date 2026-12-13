@@ -134,6 +134,13 @@ const LOCKED_FUNCTION_CONTRACTS: &[FunctionContract] = &[
         pinned_search_path: true,
     },
     FunctionContract {
+        name: "spawn_human_automation",
+        identity_args: "p_op text, p_payload jsonb",
+        result_type: "jsonb",
+        security_definer: true,
+        pinned_search_path: true,
+    },
+    FunctionContract {
         name: "spawn_human_device_tokens",
         identity_args: "p_op text, p_payload jsonb",
         result_type: "jsonb",

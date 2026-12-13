@@ -808,6 +808,7 @@ fn handle_api_post(pattern: &str, id: &str, req: &IpcRequest, state: &IpcState) 
         }
         "/api/master/message" => serve::apply_master_body(&req.body, header_key, true, human),
         "/api/approvals/<session_id>/act" => apply_approval_act(&req.body, id, header_key, state),
+        "/api/automations/act" => serve::automations::apply_act_body(&req.body, human),
         _ => Err((404, "not found".to_string())),
     };
     match result {

@@ -119,6 +119,7 @@ registerRouteLoaders({
 // opens on it (the devices list is warmed per session, below).
 registerDataWarmers({
   agents: warmGlobalAgents,
+  automation: () => loadAutomationView().then((module) => module.warmAutomations()),
   cost: () => loadCostView().then((module) => module.warmCost()),
   features: () => loadFeatureMapView().then((module) => module.warmFeatureMap()),
   grading: () => loadGradingView().then((module) => module.warmGrading()),
