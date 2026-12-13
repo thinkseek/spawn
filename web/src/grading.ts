@@ -14,6 +14,120 @@ export type SkillGrade = "l1" | "l2" | "l3";
 export type PresetState = "unexamined" | "active" | "demoted" | "disabled" | "unknown";
 export type TierRole = "top-decision" | "mainline" | "mechanical-offload";
 export type TopDownTierId = "t3" | "t2" | "t1" | "ungraded";
+export type RoutingPolicyId = "auto" | "subscription-first" | "quality-first" | "speed-first";
+export const ROUTING_POLICIES: readonly RoutingPolicyId[] = [
+  "auto",
+  "subscription-first",
+  "quality-first",
+  "speed-first",
+];
+
+export interface DeliveryTimeBreakdown {
+  queue_secs: number;
+  prep_secs: number;
+  exec_secs: number;
+  verify_secs: number;
+  expected_rework_secs: number;
+  total_expected_secs: number;
+}
+
+export interface DeliveryCostBreakdown {
+  per_pass_cash_micro_usd: number;
+  incremental_cash_micro_usd: number;
+  subscription_opportunity_micro_usd: number;
+  auto_objective_micro_usd: number;
+}
+
+export interface ResourceCandidateEstimate {
+  first_pass_bps: number;
+  expected_passes_bps: number;
+  time: DeliveryTimeBreakdown;
+  cost: DeliveryCostBreakdown;
+}
+
+export interface ResourceCandidateView {
+  candidate_id: string;
+  preset_id: string;
+  engine: string;
+  model_label: string;
+  routing_grade: SkillGrade;
+  node_name: string;
+  billing_mode: "subscription" | "pay_per_use" | "paid_overflow";
+  quota_status: "fresh" | "unknown" | "exhausted" | "not_applicable";
+  estimate: ResourceCandidateEstimate;
+}
+
+export interface SelectedResourceView extends ResourceCandidateView {
+  reasons: string[];
+}
+
+export interface AlternativeResourceView extends ResourceCandidateView {
+  not_chosen_reason: string;
+}
+
+export interface RejectedResourceView {
+  candidate_id: string;
+  preset_id: string;
+  node_name: string;
+  summary: string;
+}
+
+export interface ResourceSelectionView {
+  policy: RoutingPolicyId;
+  difficulty: SkillGrade;
+  routed_difficulty: SkillGrade;
+  required_grade: SkillGrade;
+  evidence_mode: "empirical_peer_evidence" | "trusted_grading_fallback";
+  selected: SelectedResourceView | null;
+  alternatives: AlternativeResourceView[];
+  rejected: RejectedResourceView[];
+  zero_candidate_reason: string | null;
+}
+
+export interface TimeQuantilesView {
+  count: number;
+  p50_secs: number;
+  p90_secs: number;
+  p95_secs: number;
+}
+
+export interface ObservedMetricsView {
+  judged_count: number;
+  first_pass_count: number;
+  first_pass_bps: number | null;
+  delivery_time_quantiles: TimeQuantilesView | null;
+  total_incremental_cash_micro_usd: number;
+  measured_spend_count: number;
+}
+
+export interface ReplayPolicyView {
+  policy: RoutingPolicyId;
+  coverage: {
+    total_records: number;
+    judged_records: number;
+    infra_fault_excluded: number;
+    evaluable_records: number;
+    same_choice_records: number;
+    switched_choice_records: number;
+    coverage_bps: number;
+  };
+  baseline_observed: ObservedMetricsView;
+  router_matched_observed: ObservedMetricsView;
+  counterfactual_estimates: {
+    disclaimer: string;
+    switched_count: number;
+    estimated_switched_first_pass_bps: number | null;
+    estimated_switched_delivery_quantiles: TimeQuantilesView | null;
+    estimated_switched_incremental_cash_micro_usd: number;
+    estimated_switched_opportunity_micro_usd: number;
+    counterfactual_share_bps: number;
+  };
+}
+
+export interface ResourceRoutingCatalog {
+  decisions: Record<SkillGrade, Partial<Record<RoutingPolicyId, ResourceSelectionView>>>;
+  replay: Partial<Record<RoutingPolicyId, ReplayPolicyView>>;
+}
 
 export interface GradingPreset {
   preset_id: string;
@@ -50,6 +164,8 @@ export interface GradingCatalog {
   /** The fleet's system friction book (objective 680), strictly additive:
    * no preset's grade or calibration window reads it. */
   systemFriction: SystemFriction;
+  /** Deterministic resource selection & replay comparison across all 4 policies (#737). */
+  resourceRouting?: ResourceRoutingCatalog;
 }
 
 /** One tier of the top-down stack. Carries data only: which models sit in a
@@ -201,7 +317,208 @@ export function normalizeGrading(raw: unknown): GradingCatalog {
     "system_friction" in obj
       ? normalizeSystemFriction(obj.system_friction)
       : emptySystemFriction();
-  return { presets, profiles, systemFriction };
+  const resourceRouting =
+    "resource_routing" in obj ? normalizeResourceRouting(obj.resource_routing) : undefined;
+  return resourceRouting
+    ? { presets, profiles, systemFriction, resourceRouting }
+    : { presets, profiles, systemFriction };
+}
+
+function readNum(value: unknown, fallback = 0): number {
+  const n = optionalNumber(value);
+  return n !== null && n >= 0 ? Math.trunc(n) : fallback;
+}
+
+function normalizeCandidateView(value: unknown): ResourceCandidateView | null {
+  if (!isObject(value)) return null;
+  const candidate_id = optionalText(value.candidate_id);
+  const preset_id = optionalText(value.preset_id);
+  if (!candidate_id || !preset_id) return null;
+  const est = isObject(value.estimate) ? value.estimate : {};
+  const time = isObject(est.time) ? est.time : {};
+  const cost = isObject(est.cost) ? est.cost : {};
+  const billingObj = isObject(value.billing) ? value.billing : {};
+  const rawBilling = optionalText(billingObj.mode);
+  const billing_mode =
+    rawBilling === "subscription" || rawBilling === "paid_overflow" ? rawBilling : "pay_per_use";
+  const quotaObj = isObject(value.quota) ? value.quota : {};
+  const rawQuota = optionalText(quotaObj.status);
+  const quota_status =
+    rawQuota === "fresh" || rawQuota === "unknown" || rawQuota === "exhausted"
+      ? rawQuota
+      : "not_applicable";
+  return {
+    candidate_id,
+    preset_id,
+    engine: optionalText(value.engine) ?? "",
+    model_label: optionalText(value.model_label) ?? preset_id,
+    routing_grade: normalizeSkillGrade(value.routing_grade) ?? "l2",
+    node_name: optionalText(value.node_name) ?? "local",
+    billing_mode,
+    quota_status,
+    estimate: {
+      first_pass_bps: readNum(est.first_pass_bps),
+      expected_passes_bps: readNum(est.expected_passes_bps, 10_000),
+      time: {
+        queue_secs: readNum(time.queue_secs),
+        prep_secs: readNum(time.prep_secs),
+        exec_secs: readNum(time.exec_secs),
+        verify_secs: readNum(time.verify_secs),
+        expected_rework_secs: readNum(time.expected_rework_secs),
+        total_expected_secs: readNum(time.total_expected_secs),
+      },
+      cost: {
+        per_pass_cash_micro_usd: readNum(cost.per_pass_cash_micro_usd),
+        incremental_cash_micro_usd: readNum(cost.incremental_cash_micro_usd),
+        subscription_opportunity_micro_usd: readNum(cost.subscription_opportunity_micro_usd),
+        auto_objective_micro_usd: readNum(cost.auto_objective_micro_usd),
+      },
+    },
+  };
+}
+
+function normalizeSelection(policy: RoutingPolicyId, value: unknown): ResourceSelectionView | null {
+  if (!isObject(value)) return null;
+  const selObj = isObject(value.selected) ? normalizeCandidateView(value.selected) : null;
+  const selReasons =
+    isObject(value.selected) && Array.isArray(value.selected.reasons)
+      ? value.selected.reasons.filter((r): r is string => typeof r === "string")
+      : [];
+  const alternatives: AlternativeResourceView[] = Array.isArray(value.alternatives)
+    ? value.alternatives
+        .map((item) => {
+          const base = normalizeCandidateView(item);
+          if (!base || !isObject(item)) return null;
+          return { ...base, not_chosen_reason: optionalText(item.not_chosen_reason) ?? "" };
+        })
+        .filter((x): x is AlternativeResourceView => x !== null)
+    : [];
+  const rejected: RejectedResourceView[] = Array.isArray(value.rejected)
+    ? value.rejected
+        .map((item) => {
+          if (!isObject(item)) return null;
+          const candidate_id = optionalText(item.candidate_id);
+          const preset_id = optionalText(item.preset_id);
+          if (!candidate_id || !preset_id) return null;
+          return {
+            candidate_id,
+            preset_id,
+            node_name: optionalText(item.node_name) ?? "local",
+            summary: optionalText(item.summary) ?? "",
+          };
+        })
+        .filter((x): x is RejectedResourceView => x !== null)
+    : [];
+  const evMode = isObject(value.evidence_mode) ? optionalText(value.evidence_mode.mode) : null;
+  return {
+    policy,
+    difficulty: normalizeSkillGrade(value.difficulty) ?? "l2",
+    routed_difficulty: normalizeSkillGrade(value.routed_difficulty) ?? "l2",
+    required_grade: normalizeSkillGrade(value.required_grade) ?? "l2",
+    evidence_mode:
+      evMode === "empirical_peer_evidence" ? "empirical_peer_evidence" : "trusted_grading_fallback",
+    selected: selObj ? { ...selObj, reasons: selReasons } : null,
+    alternatives,
+    rejected,
+    zero_candidate_reason: optionalText(value.zero_candidate_reason),
+  };
+}
+
+function normalizeQuantiles(value: unknown): TimeQuantilesView | null {
+  if (!isObject(value)) return null;
+  return {
+    count: readNum(value.count),
+    p50_secs: readNum(value.p50_secs),
+    p90_secs: readNum(value.p90_secs),
+    p95_secs: readNum(value.p95_secs),
+  };
+}
+
+function normalizeObserved(value: unknown): ObservedMetricsView {
+  const obj = isObject(value) ? value : {};
+  return {
+    judged_count: readNum(obj.judged_count),
+    first_pass_count: readNum(obj.first_pass_count),
+    first_pass_bps: optionalNumber(obj.first_pass_bps),
+    delivery_time_quantiles: normalizeQuantiles(obj.delivery_time_quantiles),
+    total_incremental_cash_micro_usd: readNum(obj.total_incremental_cash_micro_usd),
+    measured_spend_count: readNum(obj.measured_spend_count),
+  };
+}
+
+function normalizeReplay(policy: RoutingPolicyId, value: unknown): ReplayPolicyView | null {
+  if (!isObject(value)) return null;
+  const cov = isObject(value.sample_coverage) ? value.sample_coverage : {};
+  const cf = isObject(value.counterfactual_estimates) ? value.counterfactual_estimates : {};
+  return {
+    policy,
+    coverage: {
+      total_records: readNum(cov.total_records),
+      judged_records: readNum(cov.judged_records),
+      infra_fault_excluded: readNum(cov.infra_fault_excluded),
+      evaluable_records: readNum(cov.evaluable_records),
+      same_choice_records: readNum(cov.same_choice_records),
+      switched_choice_records: readNum(cov.switched_choice_records),
+      coverage_bps: readNum(cov.coverage_bps),
+    },
+    baseline_observed: normalizeObserved(value.baseline_observed),
+    router_matched_observed: normalizeObserved(value.router_matched_observed),
+    counterfactual_estimates: {
+      disclaimer: optionalText(cf.disclaimer) ?? "",
+      switched_count: readNum(cf.switched_count),
+      estimated_switched_first_pass_bps: optionalNumber(cf.estimated_switched_first_pass_bps),
+      estimated_switched_delivery_quantiles: normalizeQuantiles(
+        cf.estimated_switched_delivery_quantiles,
+      ),
+      estimated_switched_incremental_cash_micro_usd: readNum(
+        cf.estimated_switched_incremental_cash_micro_usd,
+      ),
+      estimated_switched_opportunity_micro_usd: readNum(
+        cf.estimated_switched_opportunity_micro_usd,
+      ),
+      counterfactual_share_bps: readNum(cf.counterfactual_share_bps),
+    },
+  };
+}
+
+function normalizeResourceRouting(value: unknown): ResourceRoutingCatalog | undefined {
+  if (!isObject(value)) return undefined;
+  const rawDecisions = isObject(value.decisions) ? value.decisions : {};
+  const decisions: Record<SkillGrade, Partial<Record<RoutingPolicyId, ResourceSelectionView>>> = {
+    l1: {},
+    l2: {},
+    l3: {},
+  };
+  let hasAny = false;
+  for (const grade of ["l1", "l2", "l3"] as const) {
+    const byPolicy = isObject(rawDecisions[grade]) ? rawDecisions[grade] : {};
+    for (const policy of ROUTING_POLICIES) {
+      const sel = normalizeSelection(policy, byPolicy[policy]);
+      if (sel) {
+        decisions[grade][policy] = sel;
+        hasAny = true;
+      }
+    }
+  }
+  const rawReplay = isObject(value.replay) ? value.replay : {};
+  const replay: Partial<Record<RoutingPolicyId, ReplayPolicyView>> = {};
+  for (const policy of ROUTING_POLICIES) {
+    const rep = normalizeReplay(policy, rawReplay[policy]);
+    if (rep) {
+      replay[policy] = rep;
+      hasAny = true;
+    }
+  }
+  return hasAny ? { decisions, replay } : undefined;
+}
+
+export function formatMicroUsd(microUsd: number): string {
+  return `$${(microUsd / 1_000_000).toFixed(4)}`;
+}
+
+export function formatBpsPercent(bps: number | null): string {
+  if (bps === null) return "—";
+  return `${(bps / 100).toFixed(1)}%`;
 }
 
 const STATE_ORDER: Record<PresetState, number> = {

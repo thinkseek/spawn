@@ -6734,14 +6734,26 @@ fn grading() -> Result<Value, String> {
     let activity = store.grading_activity().map_err(err)?;
     let samples = store.grading_pv5_samples().map_err(err)?;
     let friction = crate::grading::system_friction(&store, &catalog).map_err(err)?;
-    Ok(crate::grading::api_catalog_with_samples(
+    let now = now_ms();
+    let mut payload = crate::grading::api_catalog_with_samples(
         &catalog,
         &activity,
         &samples,
         &friction,
-        now_ms(),
+        now,
         crate::grading::reprobe_interval_ms(),
-    ))
+    );
+    let nodes = store.nodes_v1().unwrap_or_default();
+    let episodes = store
+        .episode_parity_report(None, false)
+        .map(|(eps, _, _, _)| eps)
+        .unwrap_or_default();
+    if let Ok(prices) = crate::model_prices::Prices::from_env() {
+        payload["resource_routing"] = crate::grading::resource_routing::api_resource_routing(
+            &catalog, &nodes, &episodes, &prices, now,
+        );
+    }
+    Ok(payload)
 }
 
 /// Evaluate whether a `spawn-node` v1 host has missed heartbeats past `lost_after_ms`

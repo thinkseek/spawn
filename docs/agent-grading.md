@@ -624,3 +624,12 @@ closed deduplicated outcomes in `mission_tasks`:
   preset, `tier_role`, and `rework_step_up` history directly in SQL, and the
   web `MissionsView` and `TaskPanel` render badges for routed, explicit, and
   stepped-up tasks.
+
+## Execution resource selection & historical replay (#737)
+
+On top of the grading catalog, node admission, and cooldowns, `spawn_core::grading::resource_router` and `spawn_core::grading::resource_replay` provide deterministic, integer-only execution resource selection across four user-selectable policies: `auto`, `subscription-first`, `quality-first`, and `speed-first`.
+
+- **Hard filtering first**: every candidate is filtered by preset routability/grade/cooldown, permissions, explicit locks (`--lock-preset` / `--lock-model` / `--lock-engine` / `--lock-node`), model capabilities/context window, data scope, per-task budget caps (fail-closed on unpriced paid models), node health/resources/sandbox/labels, and shared quota pools. Stale quota readings past `quota_ttl_secs` always resolve to `unknown` and are never inferred as full.
+- **Delivery estimation**: combines peer-task first-pass rate, queue/prep/exec/verify/rework timings, and separates incremental cash spend from subscription opportunity cost (with near-reset discounting for fresh expiring pools). Infrastructure faults (`FrictionBucket`) are strictly excluded from model quality.
+- **Cold-start fallback**: when fewer than `MIN_EVIDENCE_SAMPLES` (5) judged peer samples exist, selection falls back deterministically to existing trusted grading rules (`Active` over `Demoted`, grade, `cost_rank`) and records `trusted_grading_fallback`.
+- **Explainability & replay**: `spawn grade route`, `spawn task assign --policy ...`, and `GET /api/grading` (`resource_routing`, rendered in `#/grading`) show the selected resource, rationale, ranked alternatives with not-chosen reasons, and hard-filter rejections. `spawn grade replay` compares any policy against the baseline router on sanitized historical episodes (`task-NNNN`), reporting first-pass rate, `p50`/`p90`/`p95` delivery time quantiles, incremental cash spend, and sample coverage, with counterfactual estimates strictly isolated from observed outcomes.

@@ -17,8 +17,24 @@ import {
   type TaskEpisode,
 } from "../../episodes.ts";
 import { fetchGrading, peekGrading } from "../../gradingApi";
-import type { GradingCatalog, GradingPreset, TopDownTierGroup, TopDownTierId } from "../../grading.ts";
-import { gradeTone, groupByTopDownTier, presetEngineModelLabel, presetStateTone } from "../../grading.ts";
+import type {
+  GradingCatalog,
+  GradingPreset,
+  ResourceRoutingCatalog,
+  RoutingPolicyId,
+  SkillGrade,
+  TopDownTierGroup,
+  TopDownTierId,
+} from "../../grading.ts";
+import {
+  ROUTING_POLICIES,
+  formatBpsPercent,
+  formatMicroUsd,
+  gradeTone,
+  groupByTopDownTier,
+  presetEngineModelLabel,
+  presetStateTone,
+} from "../../grading.ts";
 import type { Locale } from "../../i18n.ts";
 import { hashFor } from "../../navigation.ts";
 import { Badge } from "../ui/badge";
@@ -132,6 +148,7 @@ export function GradingView({ initialMissionId = null }: { initialMissionId?: nu
                 </div>
               </Card>
             )}
+            {data.resourceRouting && <ResourceRoutingSection routing={data.resourceRouting} />}
             <TierHierarchy catalog={data} episodes={episodes.data} />
             <EpisodesTimelineSection data={episodes.data} error={episodes.error} initialMissionId={initialMissionId} />
           </div>
@@ -721,5 +738,313 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
         </div>
       )}
     </li>
+  );
+}
+
+function policyLabel(locale: Locale, policy: RoutingPolicyId): string {
+  switch (policy) {
+    case "auto":
+      return tr(locale, "自动", "Auto");
+    case "subscription-first":
+      return tr(locale, "订阅优先", "Subscription-first");
+    case "quality-first":
+      return tr(locale, "质量优先", "Quality-first");
+    case "speed-first":
+      return tr(locale, "速度优先", "Speed-first");
+  }
+}
+
+function billingLabel(locale: Locale, mode: "subscription" | "pay_per_use" | "paid_overflow"): string {
+  switch (mode) {
+    case "subscription":
+      return tr(locale, "订阅额度", "Subscription");
+    case "pay_per_use":
+      return tr(locale, "按量付费", "Pay-per-use");
+    case "paid_overflow":
+      return tr(locale, "付费溢出", "Paid overflow");
+  }
+}
+
+function quotaLabel(locale: Locale, status: "fresh" | "unknown" | "exhausted" | "not_applicable"): string | null {
+  switch (status) {
+    case "fresh":
+      return tr(locale, "额度新鲜", "Quota fresh");
+    case "unknown":
+      return tr(locale, "额度未知/过期", "Quota unknown");
+    case "exhausted":
+      return tr(locale, "额度耗尽", "Quota exhausted");
+    case "not_applicable":
+      return null;
+  }
+}
+
+function formatQuantiles(q: { p50_secs: number; p90_secs: number; p95_secs: number } | null): string {
+  if (!q) return "—";
+  return `p50 ${q.p50_secs}s · p90 ${q.p90_secs}s · p95 ${q.p95_secs}s`;
+}
+
+/** Interactive execution resource selection preview, explanation, alternatives,
+ * hard-filter rejections, and sanitized replay comparison (#737). */
+function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }) {
+  const { locale } = useLocale();
+  const [policy, setPolicy] = useState<RoutingPolicyId>("auto");
+  const [difficulty, setDifficulty] = useState<SkillGrade>("l2");
+  const [showRejected, setShowRejected] = useState(false);
+
+  const decision = routing.decisions[difficulty]?.[policy] ?? null;
+  const replay = routing.replay[policy] ?? null;
+  const selected = decision?.selected ?? null;
+
+  return (
+    <Card>
+      <CardHeader
+        icon={<Layers size={14} />}
+        title={<span>{tr(locale, "执行资源选择与解释", "Resource routing & explanation")}</span>}
+        meta={
+          decision ? (
+            <Badge tone={decision.evidence_mode === "empirical_peer_evidence" ? "success" : "info"}>
+              {decision.evidence_mode === "empirical_peer_evidence"
+                ? tr(locale, "同类实证排序", "Peer evidence")
+                : tr(locale, "冷启动回退可信评级", "Cold-start trusted grading")}
+            </Badge>
+          ) : null
+        }
+      />
+
+      <div className="space-y-4 p-4">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-surface-border pb-3">
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={tr(locale, "路由策略", "Routing policy")}>
+            {ROUTING_POLICIES.map((id) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={policy === id}
+                onClick={() => setPolicy(id)}
+                className={
+                  policy === id
+                    ? "rounded-md border border-accent bg-accent/15 px-2.5 py-1 text-caption font-semibold text-foreground"
+                    : "rounded-md border border-surface-border bg-inset px-2.5 py-1 text-caption text-muted-foreground hover:text-foreground"
+                }
+              >
+                {policyLabel(locale, id)}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1" role="group" aria-label={tr(locale, "任务难度", "Task difficulty")}>
+            {(["l1", "l2", "l3"] as const).map((g) => (
+              <button
+                key={g}
+                type="button"
+                aria-pressed={difficulty === g}
+                onClick={() => setDifficulty(g)}
+                className={
+                  difficulty === g
+                    ? "rounded-md border border-accent bg-accent/15 px-2 py-1 font-mono text-micro font-semibold text-foreground uppercase"
+                    : "rounded-md border border-surface-border bg-inset px-2 py-1 font-mono text-micro text-muted-foreground uppercase hover:text-foreground"
+                }
+              >
+                {g}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {decision && (
+          <div className="space-y-3">
+            {selected ? (
+              <div className="rounded-lg border border-surface-border bg-inset/50 p-3 space-y-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge tone="success">{tr(locale, "已选资源", "Selected")}</Badge>
+                  <span className="font-mono text-label font-semibold text-foreground">{selected.preset_id}</span>
+                  <span className="font-mono text-caption text-muted-foreground">
+                    {selected.engine}/{selected.model_label}
+                  </span>
+                  <Badge tone="neutral">{selected.node_name}</Badge>
+                  <Badge tone={gradeTone(selected.routing_grade)}>{selected.routing_grade}</Badge>
+                  <Badge tone={selected.billing_mode === "subscription" ? "info" : "neutral"}>
+                    {billingLabel(locale, selected.billing_mode)}
+                  </Badge>
+                  {quotaLabel(locale, selected.quota_status) && (
+                    <Badge tone={selected.quota_status === "fresh" ? "success" : "warning"}>
+                      {quotaLabel(locale, selected.quota_status)}
+                    </Badge>
+                  )}
+                </div>
+
+                <dl className="grid grid-cols-2 gap-3 text-caption sm:grid-cols-4">
+                  <div>
+                    <dt className="text-micro text-faint-foreground">{tr(locale, "首过率估计", "First-pass est.")}</dt>
+                    <dd className="tnum font-semibold text-foreground">{formatBpsPercent(selected.estimate.first_pass_bps)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-micro text-faint-foreground">{tr(locale, "预计交付时间", "Est. delivery")}</dt>
+                    <dd className="tnum font-semibold text-foreground">
+                      {selected.estimate.time.total_expected_secs}s
+                      <span className="ml-1 text-micro font-normal text-faint-foreground">
+                        (q{selected.estimate.time.queue_secs}+e{selected.estimate.time.exec_secs}+rw{selected.estimate.time.expected_rework_secs})
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-micro text-faint-foreground">{tr(locale, "新增现金支出", "Incremental cash")}</dt>
+                    <dd className="tnum font-semibold text-foreground">
+                      {formatMicroUsd(selected.estimate.cost.incremental_cash_micro_usd)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-micro text-faint-foreground">{tr(locale, "订阅机会成本", "Sub. opportunity")}</dt>
+                    <dd className="tnum font-semibold text-foreground">
+                      {formatMicroUsd(selected.estimate.cost.subscription_opportunity_micro_usd)}
+                    </dd>
+                  </div>
+                </dl>
+
+                {selected.reasons.length > 0 && (
+                  <ul className="space-y-0.5 border-t border-surface-border pt-2 text-caption text-muted-foreground">
+                    {selected.reasons.map((reason, idx) => (
+                      <li key={idx} className="break-words">
+                        • {reason}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            ) : (
+              <div className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-caption text-foreground">
+                <OctagonAlert size={15} className="mt-0.5 shrink-0 text-warning" />
+                <div>
+                  <p className="font-semibold">{tr(locale, "无可用候选资源", "No eligible candidate")}</p>
+                  {decision.zero_candidate_reason && (
+                    <p className="text-muted-foreground">{decision.zero_candidate_reason}</p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {decision.alternatives.length > 0 && (
+              <div className="space-y-1.5">
+                <h4 className="text-micro font-semibold text-faint-foreground">
+                  {tr(locale, `备选与未采用原因（${decision.alternatives.length}）`, `Alternatives & why not chosen (${decision.alternatives.length})`)}
+                </h4>
+                <ul className="divide-y divide-surface-border rounded-md border border-surface-border">
+                  {decision.alternatives.map((alt) => (
+                    <li key={alt.candidate_id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-caption">
+                      <span className="font-mono text-foreground">{alt.candidate_id}</span>
+                      <span className="min-w-0 flex-1 text-muted-foreground">{alt.not_chosen_reason}</span>
+                      <span className="tnum text-micro text-faint-foreground">
+                        {formatBpsPercent(alt.estimate.first_pass_bps)} · {alt.estimate.time.total_expected_secs}s ·{" "}
+                        {formatMicroUsd(alt.estimate.cost.incremental_cash_micro_usd)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {decision.rejected.length > 0 && (
+              <div>
+                <button
+                  type="button"
+                  aria-expanded={showRejected}
+                  onClick={() => setShowRejected((open) => !open)}
+                  className="inline-flex items-center gap-1 text-micro text-faint-foreground hover:text-foreground"
+                >
+                  {showRejected ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <span>
+                    {tr(
+                      locale,
+                      `硬过滤排除的候选（${decision.rejected.length}）`,
+                      `Hard-filtered candidates (${decision.rejected.length})`,
+                    )}
+                  </span>
+                </button>
+                {showRejected && (
+                  <ul className="mt-1.5 divide-y divide-surface-border rounded-md border border-surface-border">
+                    {decision.rejected.map((rej) => (
+                      <li key={rej.candidate_id} className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-micro">
+                        <span className="font-mono text-foreground">{rej.candidate_id}</span>
+                        <span className="text-muted-foreground">{rej.summary}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {replay && replay.coverage.total_records > 0 && (
+          <div className="space-y-2 border-t border-surface-border pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-micro font-semibold text-faint-foreground">
+                {tr(locale, "脱敏历史回放对比", "Sanitized historical replay comparison")}
+              </h4>
+              <span className="tnum text-micro text-faint-foreground">
+                {tr(
+                  locale,
+                  `覆盖 ${replay.coverage.evaluable_records}/${replay.coverage.total_records}（${formatBpsPercent(replay.coverage.coverage_bps)}）· 排除基建故障 ${replay.coverage.infra_fault_excluded}`,
+                  `Coverage ${replay.coverage.evaluable_records}/${replay.coverage.total_records} (${formatBpsPercent(replay.coverage.coverage_bps)}) · Infra excluded ${replay.coverage.infra_fault_excluded}`,
+                )}
+              </span>
+            </div>
+            <div className="grid gap-2 md:grid-cols-3">
+              <div className="rounded-md border border-surface-border p-2.5 text-caption">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-foreground">{tr(locale, "原路由实测", "Baseline (observed)")}</span>
+                  <Badge tone="neutral">{tr(locale, "实测", "Observed")}</Badge>
+                </div>
+                <p className="tnum mt-1 text-micro text-muted-foreground">
+                  {tr(locale, "首过率", "First-pass")}: {formatBpsPercent(replay.baseline_observed.first_pass_bps)}
+                </p>
+                <p className="tnum text-micro text-muted-foreground">
+                  {formatQuantiles(replay.baseline_observed.delivery_time_quantiles)}
+                </p>
+                <p className="tnum text-micro text-muted-foreground">
+                  {tr(locale, "增量费用", "Incremental cash")}:{" "}
+                  {formatMicroUsd(replay.baseline_observed.total_incremental_cash_micro_usd)}
+                </p>
+              </div>
+              <div className="rounded-md border border-surface-border p-2.5 text-caption">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-foreground">{tr(locale, "一致决策实测", "Matched (observed)")}</span>
+                  <Badge tone="success">{tr(locale, "实测", "Observed")}</Badge>
+                </div>
+                <p className="tnum mt-1 text-micro text-muted-foreground">
+                  {tr(locale, "样本", "Matched")}: {replay.coverage.same_choice_records} ·{" "}
+                  {formatBpsPercent(replay.router_matched_observed.first_pass_bps)}
+                </p>
+                <p className="tnum text-micro text-muted-foreground">
+                  {formatQuantiles(replay.router_matched_observed.delivery_time_quantiles)}
+                </p>
+                <p className="tnum text-micro text-muted-foreground">
+                  {tr(locale, "增量费用", "Incremental cash")}:{" "}
+                  {formatMicroUsd(replay.router_matched_observed.total_incremental_cash_micro_usd)}
+                </p>
+              </div>
+              <div className="rounded-md border border-warning/40 bg-warning/5 p-2.5 text-caption">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-foreground">{tr(locale, "切换任务反事实估计", "Switched (counterfactual)")}</span>
+                  <Badge tone="warning">{tr(locale, "反事实估计", "Counterfactual")}</Badge>
+                </div>
+                <p className="tnum mt-1 text-micro text-muted-foreground">
+                  {tr(locale, "切换", "Switched")}: {replay.counterfactual_estimates.switched_count} (
+                  {formatBpsPercent(replay.counterfactual_estimates.counterfactual_share_bps)}) ·{" "}
+                  {formatBpsPercent(replay.counterfactual_estimates.estimated_switched_first_pass_bps)}
+                </p>
+                <p className="tnum text-micro text-muted-foreground">
+                  {formatQuantiles(replay.counterfactual_estimates.estimated_switched_delivery_quantiles)}
+                </p>
+                <p className="tnum text-micro text-muted-foreground">
+                  {tr(locale, "估现金/机会", "Est. cash / opp")}:{" "}
+                  {formatMicroUsd(replay.counterfactual_estimates.estimated_switched_incremental_cash_micro_usd)} /{" "}
+                  {formatMicroUsd(replay.counterfactual_estimates.estimated_switched_opportunity_micro_usd)}
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </Card>
   );
 }

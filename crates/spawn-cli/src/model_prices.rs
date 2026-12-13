@@ -131,11 +131,10 @@ impl Prices {
     }
 
     /// One message's cost at these prices, or `None` for a model they do
-    /// not price. A test oracle for `spawn_cost_usd` plus
+    /// not price. Single source of truth for `spawn_cost_usd` plus
     /// `spawn_cost_price_lookup`: the key order is exact, effort stripped,
     /// 6-8 digit date stripped, then both.
-    #[cfg(test)]
-    fn usd(&self, model: &str, counts: [u64; 4]) -> Option<f64> {
+    pub(crate) fn usd(&self, model: &str, counts: [u64; 4]) -> Option<f64> {
         fn date_base(name: &str) -> Option<&str> {
             let dash = name.rfind('-')?;
             let stamp = &name[dash + 1..];
