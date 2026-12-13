@@ -592,40 +592,33 @@ fn running_gate_tasks(sources: &Sources) -> BTreeSet<i64> {
         .collect()
 }
 
-/// Why a remote agent job will not move its task, when it will not.
-fn remote_job_stall(job: &Value, now: i64) -> Option<String> {
-    match text(job, "state")? {
-        "dead_letter" => {
-            Some("its remote job is dead-lettered and no successor job is planned".to_string())
-        }
-        "leased" if int(job, "lease_expires_ms").is_some_and(|at| at <= now) => {
-            Some("its remote job's lease expired with no result".to_string())
-        }
-        "result_pending" if int(job, "grace_until_ms").is_some_and(|at| at <= now) => {
-            Some("its remote job's result grace passed with no result".to_string())
-        }
-        "queued" if int(job, "queue_deadline_ms").is_some_and(|at| at <= now) => {
-            Some("its remote retry passed its queue deadline with no node".to_string())
-        }
-        _ => None,
-    }
-}
-
-/// Why a remote gate job will not answer, when it will not.
-fn gate_job_stall(job: &Value, now: i64) -> Option<String> {
-    match text(job, "state")? {
-        "dead_letter" => Some("its gate job is dead-lettered with no verdict".to_string()),
-        "leased" if int(job, "lease_expires_ms").is_some_and(|at| at <= now) => {
-            Some("its gate job's lease expired with no verdict".to_string())
-        }
-        "result_pending" if int(job, "grace_until_ms").is_some_and(|at| at <= now) => {
-            Some("its gate job's result grace passed with no verdict".to_string())
-        }
-        "queued" if int(job, "queue_deadline_ms").is_some_and(|at| at <= now) => {
-            Some("its gate job passed its queue deadline with no node".to_string())
-        }
-        _ => None,
-    }
+/// Why a remote job will not move its task (`gate: false`, the agent's turn)
+/// or answer its gate (`gate: true`), when it will not: the wording the two
+/// roles name the same four stalled states with.
+fn job_stall(job: &Value, now: i64, gate: bool) -> Option<String> {
+    let (dead, leased, pending, queued) = if gate {
+        (
+            "its gate job is dead-lettered with no verdict",
+            "its gate job's lease expired with no verdict",
+            "its gate job's result grace passed with no verdict",
+            "its gate job passed its queue deadline with no node",
+        )
+    } else {
+        (
+            "its remote job is dead-lettered and no successor job is planned",
+            "its remote job's lease expired with no result",
+            "its remote job's result grace passed with no result",
+            "its remote retry passed its queue deadline with no node",
+        )
+    };
+    let why = match text(job, "state")? {
+        "dead_letter" => dead,
+        "leased" if int(job, "lease_expires_ms").is_some_and(|at| at <= now) => leased,
+        "result_pending" if int(job, "grace_until_ms").is_some_and(|at| at <= now) => pending,
+        "queued" if int(job, "queue_deadline_ms").is_some_and(|at| at <= now) => queued,
+        _ => return None,
+    };
+    Some(why.to_string())
 }
 
 /// The moment a stalled job stopped moving: the ledger's last time for it.
@@ -1259,10 +1252,10 @@ fn stalled_tasks(sources: &Sources, covered: &BTreeSet<i64>) -> Vec<HomeActionIt
             let gate = remote.get("gate").filter(|job| job.is_object());
             let agent_stall = agent
                 .filter(|_| matches!(state, "delivered" | "revise"))
-                .and_then(|job| remote_job_stall(job, sources.now).map(|reason| (job, reason)));
+                .and_then(|job| job_stall(job, sources.now, false).map(|reason| (job, reason)));
             let gate_stall = gate
                 .filter(|_| matches!(state, "reported" | "accepted"))
-                .and_then(|job| gate_job_stall(job, sources.now).map(|reason| (job, reason)));
+                .and_then(|job| job_stall(job, sources.now, true).map(|reason| (job, reason)));
             let Some((job, reason)) = agent_stall.or(gate_stall) else {
                 continue;
             };
