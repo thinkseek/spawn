@@ -11668,6 +11668,11 @@ alter table spawn_remote_jobs add column if not exists grant_lost_counts jsonb n
 -- The labels a node's `spec.labels` must hold to run the job (its mission's
 -- `node_labels`; spawn_node_admits). Empty: any node.
 alter table spawn_remote_jobs add column if not exists required_labels text[] not null default '{}';
+-- The node advertised `versions["usage-report"] = "1"` when this job was
+-- leased (spawn#728): its absence from a finished job is then a missing
+-- report, not an old node that cannot send one. Null: leased before the
+-- column existed, so the job cannot be classified (reason unknown).
+alter table spawn_remote_jobs add column if not exists usage_report boolean;
 do $$ begin
     if not exists (select 1 from pg_constraint where conrelid = 'spawn_remote_jobs'::regclass
                       and conname = 'spawn_remote_jobs_grant_lost_counts_check') then
@@ -11704,6 +11709,169 @@ create table if not exists spawn_remote_checkpoints (
 
 create index if not exists spawn_remote_checkpoints_latest_idx
     on spawn_remote_checkpoints (job_id, recorded_at_ms desc, lease_epoch desc, turn_seq desc);
+
+-- The usage coverage of the agent executions timed in [$1, $2) (spawn#728):
+-- every execution in the window is in the denominator, whether or not its
+-- usage was recorded. Each row is one of four outcomes -- recorded (all its
+-- messages priced), recorded_unpriced (recorded, at least one model has no
+-- price), not_provided (no native usage: the engine has none, the node is
+-- too old, or no report arrived) and collection_failed (a report says the
+-- transcript was unreadable or the usage was not delivered). A row carries
+-- the report's source, reason, fault, trusted quota reset and sample, the
+-- attempt, the grant's requested model beside the engine's reported models,
+-- the redacted pool identity and whether the two disagree. The three money
+-- columns stay apart: estimated_usd is the price table's sum (null when
+-- nothing was priced, never 0), paid_usd and subscription_usd are null
+-- (no source records them), and a row with no usage keeps null tokens, not
+-- zero. Read only: repeated calls over the same bounds return the same
+-- answer, and a late message changes only its execution's coverage.
+create or replace function spawn_cost_coverage(p_since_ms bigint, p_until_ms bigint)
+returns jsonb language sql stable as $$
+with executions as materialized (
+    select j.job_id,
+           'exec_' || j.job_id as execution_id,
+           j.state::text as state,
+           j.task_id, j.mission_id, j.node_id,
+           j.attempts, j.usage_report,
+           j.spec #>> '{inputs,engine}' as engine,
+           nullif(j.spec #>> '{inputs,model}', '') as requested_model,
+           coalesce(j.finished_at_ms, j.leased_at_ms, j.enqueued_at_ms) as at_ms
+      from spawn_remote_jobs j
+     where j.kind = 'agent'
+       and coalesce(j.finished_at_ms, j.leased_at_ms, j.enqueued_at_ms) >= p_since_ms
+       and coalesce(j.finished_at_ms, j.leased_at_ms, j.enqueued_at_ms) < p_until_ms
+), usage as materialized (
+    select c.execution_id,
+           count(*)::bigint as messages,
+           count(*) filter (where c.usd is not null)::bigint as priced,
+           count(*) filter (where c.usd is null)::bigint as unpriced,
+           sum(c.usd) as estimated_usd,
+           sum(c.input_tokens)::bigint as input_tokens,
+           sum(c.output_tokens)::bigint as output_tokens,
+           sum(c.cache_write_tokens)::bigint as cache_write_tokens,
+           sum(c.cache_read_tokens)::bigint as cache_read_tokens,
+           coalesce(sum(c.input_tokens::numeric + c.output_tokens::numeric
+                        + c.cache_write_tokens::numeric + c.cache_read_tokens::numeric)
+                    filter (where c.usd is null), 0) as unpriced_tokens,
+           array_agg(distinct c.model order by c.model) as models
+      from spawn_cost_messages c
+     where c.execution_id in (select execution_id from executions)
+     group by c.execution_id
+), reports as materialized (
+    select x.execution_id, coalesce(r.report, '{}'::jsonb) as report
+      from executions x
+      left join lateral (
+          select e.kind #> '{detail,metadata}' as report
+            from spawn_events e
+           where e.execution_id = x.execution_id
+             and e.kind #>> '{detail,event_kind}' = 'usage_report'
+           order by e.id desc
+           limit 1
+      ) r on true
+), classified as (
+    select x.*, u.messages, u.priced, u.unpriced, u.estimated_usd,
+           u.input_tokens, u.output_tokens, u.cache_write_tokens, u.cache_read_tokens,
+           u.unpriced_tokens, coalesce(u.models, '{}') as models, p.report,
+           case
+             when u.messages > 0 and u.unpriced = 0 then 'recorded'
+             when u.messages > 0 then 'recorded_unpriced'
+             when p.report ->> 'source' = 'unavailable'
+                  and (p.report ->> 'reason') in ('transcript_unreadable', 'not_delivered')
+               then 'collection_failed'
+             else 'not_provided'
+           end as outcome,
+           case
+             when u.messages > 0 then null
+             when p.report ->> 'source' = 'unavailable' then p.report ->> 'reason'
+             when x.usage_report is false then 'unsupported'
+             else 'unknown'
+           end as reason,
+           case
+             when x.requested_model is not null
+              and (exists (select 1 from unnest(coalesce(u.models, '{}')) as m(model)
+                            where m.model <> x.requested_model and m.model <> 'unknown')
+                   or (nullif(p.report ->> 'reported_model', '') is not null
+                       and p.report ->> 'reported_model' <> x.requested_model))
+               then true else false
+           end as model_mismatch,
+           case when u.messages > 0 then
+               jsonb_build_object('input', u.input_tokens, 'output', u.output_tokens,
+                                  'cache_write', u.cache_write_tokens,
+                                  'cache_read', u.cache_read_tokens)
+           end as tokens
+      from executions x
+      left join usage u on u.execution_id = x.execution_id
+      join reports p on p.execution_id = x.execution_id
+)
+select jsonb_build_object(
+  'since_ms', p_since_ms,
+  'until_ms', p_until_ms,
+  'total', jsonb_build_object(
+      'executions', count(*),
+      'with_usage', count(*) filter (where messages > 0),
+      'missing', count(*) filter (where coalesce(messages, 0) = 0),
+      'recorded', count(*) filter (where outcome = 'recorded'),
+      'recorded_unpriced', count(*) filter (where outcome = 'recorded_unpriced'),
+      'not_provided', count(*) filter (where outcome = 'not_provided'),
+      'collection_failed', count(*) filter (where outcome = 'collection_failed'),
+      'completed', count(*) filter (where state = 'completed'),
+      'failed', count(*) filter (where state in ('dead_letter', 'fallback_local')),
+      'cancelled', count(*) filter (where state = 'cancelled'),
+      'retried', count(*) filter (where attempts > 1),
+      'active', count(*) filter (where state in ('queued', 'leased', 'result_pending')),
+      'model_mismatch', count(*) filter (where model_mismatch),
+      'estimated_usd', sum(estimated_usd),
+      'paid_usd', null,
+      'subscription_usd', null,
+      'tokens', case when count(*) filter (where messages > 0) = 0 then null else
+          jsonb_build_object('input', sum(input_tokens) filter (where messages > 0),
+                             'output', sum(output_tokens) filter (where messages > 0),
+                             'cache_write', sum(cache_write_tokens) filter (where messages > 0),
+                             'cache_read', sum(cache_read_tokens) filter (where messages > 0))
+      end,
+      'unpriced_tokens', sum(unpriced_tokens) filter (where messages > 0)),
+  'buckets', jsonb_build_array(
+      jsonb_build_object('outcome', 'recorded',
+          'executions', count(*) filter (where outcome = 'recorded'),
+          'estimated_usd', sum(estimated_usd) filter (where outcome = 'recorded'),
+          'unpriced_tokens', sum(unpriced_tokens) filter (where outcome = 'recorded')),
+      jsonb_build_object('outcome', 'recorded_unpriced',
+          'executions', count(*) filter (where outcome = 'recorded_unpriced'),
+          'estimated_usd', sum(estimated_usd) filter (where outcome = 'recorded_unpriced'),
+          'unpriced_tokens', sum(unpriced_tokens) filter (where outcome = 'recorded_unpriced')),
+      jsonb_build_object('outcome', 'not_provided',
+          'executions', count(*) filter (where outcome = 'not_provided'),
+          'estimated_usd', null, 'unpriced_tokens', null),
+      jsonb_build_object('outcome', 'collection_failed',
+          'executions', count(*) filter (where outcome = 'collection_failed'),
+          'estimated_usd', null, 'unpriced_tokens', null)),
+  'executions', coalesce(jsonb_agg(jsonb_build_object(
+      'job_id', job_id, 'execution', execution_id,
+      'task', task_id, 'mission', mission_id, 'node', node_id,
+      'state', state, 'attempts', attempts, 'at_ms', at_ms, 'engine', engine,
+      'usage_report', usage_report,
+      'outcome', outcome, 'reason', reason,
+      'usage_source', nullif(report ->> 'source', ''),
+      'attempt', coalesce((report ->> 'attempt')::bigint, attempts::bigint),
+      'requested_model', requested_model,
+      'reported_model', coalesce(nullif(report ->> 'reported_model', ''),
+                                 case when cardinality(coalesce(models, '{}')) = 1
+                                      then models[1] end),
+      'reported_models', to_jsonb(models),
+      'account', nullif(report ->> 'account', ''),
+      'fault', nullif(report ->> 'fault', ''),
+      'quota_reset_at_ms', (report ->> 'quota_reset_at_ms')::bigint,
+      'sampled_at_ms', (report ->> 'sampled_at_ms')::bigint,
+      'model_mismatch', model_mismatch,
+      'messages', coalesce(messages, 0), 'priced', coalesce(priced, 0),
+      'unpriced', coalesce(unpriced, 0),
+      'estimated_usd', estimated_usd,
+      'paid_usd', null, 'subscription_usd', null,
+      'tokens', tokens,
+      'unpriced_tokens', case when coalesce(messages, 0) > 0 then unpriced_tokens end)
+      order by execution_id), '[]'::jsonb)
+) from classified;
+$$;
 
 -- One `node.recorded` record of the control session. `p_key` makes a
 -- transition recorded once.
@@ -12753,7 +12921,8 @@ begin
                                   else array_append(j.holders, p_node_id) end,
                    lease_epoch = j.lease_epoch + 1, lease_expires_ms = v_now + v_ttl_ms,
                    leased_at_ms = v_now, grant_seq = p_seq, attempts = j.attempts + 1,
-                   grace_until_ms = null
+                   grace_until_ms = null,
+                   usage_report = coalesce((v_n.spec #>> '{versions,usage-report}') = '1', false)
              where j.job_id = v_job.job_id
             returning j.* into v_job;
             v_granted := v_granted + 1;
@@ -17590,6 +17759,14 @@ begin
     -- exposes to the reader.
     execute format('grant execute on function spawn_task_is_remote_delivery(bigint) to %I',
                    spawn_login_role('spawn_reader'));
+    -- The cost page's execution coverage (spawn#728) reads only the cost
+    -- record, the events and the jobs the reader's table grant already
+    -- exposes; the gateway login must not reach it (the default PUBLIC
+    -- execute is taken back).
+    execute 'revoke all on function spawn_cost_coverage(bigint, bigint) from public';
+    execute format('grant execute on function spawn_cost_coverage(bigint, bigint) to %I, %I, %I',
+                   spawn_login_role('spawn_reader'), spawn_login_role('spawn_supervisor'),
+                   spawn_login_role('spawn_human'));
     -- The coordinator view (coord_view.rs) folds every open task's contract
     -- chain through spawn_coord_held_digests; that SECURITY INVOKER function
     -- and the walk-back helper it calls over an empty legacy row, plus the

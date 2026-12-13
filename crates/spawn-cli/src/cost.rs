@@ -114,7 +114,11 @@ fn trend_step(length_ms: i64) -> i64 {
 /// ([`PostgresStore::cost_budgets`]). And `sessions`: the other Claude Code
 /// sessions on this host in the same window, KEPT APART from every figure
 /// above (`{total, rows (one per project directory), counted_since_ms}`,
-/// [`PostgresStore::cost_sessions`]; counted by [`sessions`]).
+/// [`PostgresStore::cost_sessions`]; counted by [`sessions`]). And
+/// `coverage`: every remote agent execution in the window with its usage
+/// outcome (recorded, recorded_unpriced, not_provided, collection_failed),
+/// missing reason, report fields and the estimate apart from paid and
+/// subscription ([`PostgresStore::cost_coverage`], spawn#728).
 pub(crate) fn window(store: &PostgresStore, name: &str, length_ms: i64) -> Result<Value, String> {
     let mut answer = timed(store, name, length_ms, PostgresStore::cost_window)?;
     let (Some(since_ms), Some(until_ms)) =
@@ -140,12 +144,19 @@ pub(crate) fn window(store: &PostgresStore, name: &str, length_ms: i64) -> Resul
     let sessions = store
         .cost_sessions(since_ms, until_ms)
         .map_err(|error| error.to_string())?;
+    // The execution coverage of the same window (spawn#728): every remote
+    // agent execution in the denominator, whatever its usage outcome. The
+    // Web page does not read it yet; the fields are additive.
+    let coverage = store
+        .cost_coverage(since_ms, until_ms)
+        .map_err(|error| error.to_string())?;
     if let Value::Object(map) = &mut answer {
         map.insert("previous".to_string(), previous);
         map.insert("trend_step_ms".to_string(), json!(trend_step(length_ms)));
         map.insert("trend".to_string(), trend);
         map.insert("budgets".to_string(), budgets);
         map.insert("sessions".to_string(), sessions);
+        map.insert("coverage".to_string(), coverage);
     }
     Ok(answer)
 }

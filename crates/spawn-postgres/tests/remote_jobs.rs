@@ -13235,3 +13235,37 @@ fn a_labelled_job_requeued_by_a_graceful_drain_keeps_its_node() {
     };
     assert_eq!(granted_id.as_str(), id);
 }
+
+/// The node's report capability is snapshotted when it leases the job: a
+/// spec with `versions["usage-report"] = "1"` marks it true, an old node's
+/// false, and a job leased before the column existed stays null. #728 uses
+/// that to tell an old node from a missing report.
+#[test]
+fn usage_report_capability_is_snapshotted_on_lease() {
+    let (owner, schema) = store("rj_usage_report_cap");
+    let mut client = admin(&schema);
+
+    let mut new_spec = agent_spec("n252");
+    new_spec["versions"]["usage-report"] = json!("1");
+    let node = enroll_with(&owner, "n252", 0x51, &new_spec);
+    let job = "agent-usage-cap-01";
+    owner
+        .remote_job_enqueue(&agent_job(job, None))
+        .expect("an agent job");
+    let answer = beat_once(&owner, &node, &boot(1), 1, &r2_agent_beat(SPEC_SHA, 8, &[]));
+    assert_eq!(grants(&answer), vec![(job.to_string(), 1)], "{answer}");
+    assert_eq!(r2_job_json(&mut client, job)["usage_report"], json!(true));
+
+    // An old node's spec (no versions["usage-report"]): false.
+    let old = enroll_with(&owner, "n253", 0x52, &agent_spec("n253"));
+    let old_job = "agent-usage-cap-02";
+    owner
+        .remote_job_enqueue(&agent_job(old_job, None))
+        .expect("an agent job for the old node");
+    let answer = beat_once(&owner, &old, &boot(1), 1, &r2_agent_beat(SPEC_SHA, 8, &[]));
+    assert_eq!(grants(&answer), vec![(old_job.to_string(), 1)], "{answer}");
+    assert_eq!(
+        r2_job_json(&mut client, old_job)["usage_report"],
+        json!(false)
+    );
+}

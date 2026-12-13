@@ -17,7 +17,7 @@ use spawn_postgres::{
 };
 
 mod common;
-use common::{admin, store};
+use common::{admin, as_login, store};
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -2428,4 +2428,325 @@ fn price_registration_is_atomic_and_visible_to_an_existing_writer() {
     for (id, expected) in [("before", 4.0), ("after", 4.0), ("free", 0.0)] {
         assert_eq!(cost_session_row(&schema, id).0, Some(expected));
     }
+}
+
+/// One coverage fixture execution: job id, execution id, the node's
+/// advertised `usage-report` flag, its grant's requested model.
+type CoverageJob = (String, String, Option<bool>, String);
+
+/// Seventeen completed agent executions in one hour: two with usage, ten
+/// old nodes (no report capability), five without proof (one agy, four
+/// unknown) and one that advertised the report but sent none.
+fn coverage_jobs(db: &mut postgres::Client, base: i64) -> Vec<CoverageJob> {
+    let mut jobs = Vec::new();
+    for n in 0..17_u32 {
+        let id = format!("agent-0123456789ab-cov{n:03}");
+        let exec = format!("exec_{id}");
+        let usage_report = match n {
+            2..=11 => Some(false),
+            12..=15 => None,
+            _ => Some(true),
+        };
+        let requested = if n == 1 {
+            "mystery-model"
+        } else {
+            "claude-opus-5-5"
+        };
+        db.execute(
+            "insert into spawn_remote_jobs
+                 (job_id, kind, state, spec, enqueued_at_ms, leased_at_ms, finished_at_ms,
+                  attempts, usage_report, task_id, mission_id, node_id)
+             values ($1, 'agent', 'completed',
+                     jsonb_build_object('v', 1, 'timeout_s', 3600,
+                         'inputs', jsonb_build_object('engine',
+                             case when $2::bigint in (3, 16) then 'agy' else 'claude' end,
+                             'terminal', $1::text, 'model', $3::text)),
+                     $4::bigint, $4::bigint + 1000, $4::bigint + 2000, 1, $5, $2::bigint, 7,
+                     'n252')",
+            &[
+                &id,
+                &(i64::from(n) + 1),
+                &requested,
+                &(base + i64::from(n) * 1000),
+                &usage_report,
+            ],
+        )
+        .expect("an agent execution");
+        jobs.push((id, exec, usage_report, requested.to_string()));
+    }
+    jobs
+}
+
+/// A priced message for the first execution and an unpriced one for the
+/// second, each naming a model the grant did not request.
+fn coverage_usage(db: &mut postgres::Client, jobs: &[CoverageJob], base: i64) {
+    for (job, exec, _, _) in jobs.iter().take(2) {
+        let (msg, model, usd) = if job.ends_with("cov000") {
+            ("remote:cov:msg-0", "claude-sonnet-5-5", Some("0.25"))
+        } else {
+            ("remote:cov:msg-1", "other-model", None)
+        };
+        db.execute(
+            "insert into spawn_cost_messages
+                 (message_id, execution_id, agent_id, session_id, task_id, mission_id, model,
+                  at_ms, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
+                  usd, rates, event_id, event_at_ms, recorded_at_ms)
+             values ($1, $2, 'agent_cov', 'session_cov', null, 7, $3, $4::bigint,
+                     1000, 200, 50, 500, $5::text::numeric,
+                     case when $5::text::numeric is null then null else '{}'::jsonb end,
+                     1, $4::bigint, $4::bigint)",
+            &[&msg, exec, &model, &(base + 100), &usd],
+        )
+        .expect("a cost message");
+    }
+}
+
+/// Reports: the agy execution has no native usage, the next one's
+/// transcript was unreadable.
+fn coverage_reports(db: &mut postgres::Client, jobs: &[CoverageJob], base: i64) {
+    for (seq, (_, exec, _, _)) in jobs.iter().enumerate().skip(2).take(2) {
+        let metadata = if seq == 2 {
+            json!({"attempt": 1, "source": "unavailable", "reason": "no_native_usage",
+                   "account": "keep:0123456789abcdef", "sampled_at_ms": base + 4000})
+        } else {
+            json!({"attempt": 1, "source": "unavailable", "reason": "transcript_unreadable",
+                   "fault": "unknown_exit", "sampled_at_ms": base + 4000})
+        };
+        db.execute(
+            "insert into spawn_events
+                 (agent_id, session_id, execution_id, source, source_event_id, kind,
+                  session_seq, recorded_at_ms)
+             values ('agent_cov', 'session_cov', $1::text, 'observer', $2::text,
+                     jsonb_build_object('name', 'agent.observed', 'detail', jsonb_build_object(
+                         'terminal_address', 't', 'fidelity', 'control_only',
+                         'event_kind', 'usage_report', 'observed_at_ms', $4::bigint,
+                         'metadata', $3::jsonb)),
+                     $5::bigint, $4::bigint)",
+            &[
+                exec,
+                &format!("cov-report-{seq}"),
+                &metadata,
+                &(base + 5000),
+                &i64::try_from(seq).unwrap(),
+            ],
+        )
+        .expect("a usage report");
+    }
+}
+
+fn row_of<'a>(answer: &'a Value, job: &str) -> &'a Value {
+    answer["executions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["job_id"] == job)
+        .unwrap()
+}
+
+fn outcome_count(answer: &Value, outcome: &str) -> u64 {
+    answer["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["outcome"] == outcome)
+        .unwrap()["executions"]
+        .as_u64()
+        .unwrap()
+}
+
+/// The four outcomes, the missing reasons and the money columns of the
+/// fixture: recorded beside recorded_unpriced, and no usage is not zero.
+fn assert_coverage_rows(answer: &Value, jobs: &[CoverageJob]) {
+    assert_eq!(row_of(answer, &jobs[0].0)["outcome"], "recorded");
+    assert_eq!(
+        row_of(answer, &jobs[0].0)["requested_model"],
+        "claude-opus-5-5"
+    );
+    assert_eq!(
+        row_of(answer, &jobs[0].0)["reported_model"],
+        "claude-sonnet-5-5"
+    );
+    assert_eq!(row_of(answer, &jobs[0].0)["model_mismatch"], true);
+    assert_eq!(row_of(answer, &jobs[0].0)["estimated_usd"], json!(0.25));
+    assert_eq!(row_of(answer, &jobs[1].0)["outcome"], "recorded_unpriced");
+    assert_eq!(row_of(answer, &jobs[1].0)["estimated_usd"], Value::Null);
+    assert_eq!(row_of(answer, &jobs[2].0)["outcome"], "not_provided");
+    assert_eq!(row_of(answer, &jobs[2].0)["reason"], "no_native_usage");
+    assert_eq!(
+        row_of(answer, &jobs[2].0)["account"],
+        "keep:0123456789abcdef"
+    );
+    assert_eq!(row_of(answer, &jobs[3].0)["outcome"], "collection_failed");
+    assert_eq!(
+        row_of(answer, &jobs[3].0)["reason"],
+        "transcript_unreadable"
+    );
+    assert_eq!(row_of(answer, &jobs[3].0)["fault"], "unknown_exit");
+    assert_eq!(row_of(answer, &jobs[4].0)["reason"], "unsupported");
+    assert_eq!(row_of(answer, &jobs[12].0)["reason"], "unknown");
+    assert_eq!(row_of(answer, &jobs[16].0)["reason"], "unknown");
+    assert_eq!(row_of(answer, &jobs[4].0)["tokens"], Value::Null);
+    assert_eq!(row_of(answer, &jobs[4].0)["unpriced_tokens"], Value::Null);
+    assert_eq!(
+        (
+            outcome_count(answer, "recorded"),
+            outcome_count(answer, "recorded_unpriced"),
+            outcome_count(answer, "not_provided"),
+            outcome_count(answer, "collection_failed")
+        ),
+        (1, 1, 14, 1)
+    );
+}
+
+/// The execution-coverage view (spawn#728): 17 completed executions in one
+/// window -- 2 with usage (one priced, one unpriced, both with a model
+/// mismatch), 15 without (8 old nodes that cannot report, 5 unknown, one
+/// engine with no native usage, one unreadable transcript). The denominator
+/// is every execution, dropped usage is never zero cost, a fixed watermark
+/// recomputes identically, and a late message changes only its execution.
+#[test]
+fn cost_coverage_keeps_every_execution_and_its_four_outcomes() {
+    let (store, schema) = store("cost_coverage");
+    let mut db = admin(&schema);
+    let base = 1_800_000_000_000_i64;
+    let window = (base, base + 3_600_000);
+    let jobs = coverage_jobs(&mut db, base);
+    coverage_usage(&mut db, &jobs, base);
+    coverage_reports(&mut db, &jobs, base);
+    let before = coverage_counts(&mut db);
+
+    // The reader login `/api/cost` uses can call the view.
+    let readable: Value = as_login(&schema, "spawn_reader")
+        .query_one(
+            "select spawn_cost_coverage($1, $2)",
+            &[&window.0, &window.1],
+        )
+        .expect("the reader's coverage")
+        .get(0);
+    assert_eq!(readable["total"]["executions"], 17);
+
+    let first = store.cost_coverage(window.0, window.1).expect("coverage");
+    let second = store.cost_coverage(window.0, window.1).expect("coverage");
+    assert_eq!(first, second, "a fixed watermark recomputes identically");
+
+    let total = &first["total"];
+    assert_eq!(total["executions"], 17);
+    assert_eq!(total["with_usage"], 2);
+    assert_eq!(total["missing"], 15);
+    assert_eq!(total["completed"], 17);
+    assert_eq!(total["recorded"], 1);
+    assert_eq!(total["recorded_unpriced"], 1);
+    assert_eq!(total["not_provided"], 14);
+    assert_eq!(total["collection_failed"], 1);
+    assert_eq!(total["model_mismatch"], 2);
+    assert_eq!(
+        total["estimated_usd"],
+        json!(0.25),
+        "the unpriced row adds nothing"
+    );
+    assert_eq!(total["paid_usd"], Value::Null);
+    assert_eq!(total["subscription_usd"], Value::Null);
+    assert_coverage_rows(&first, &jobs);
+
+    // Read only: same rows, same message ownership; a late message
+    // changes only its execution's coverage.
+    assert_eq!(before, coverage_counts(&mut db));
+    assert_late_message_only_changes_its_execution(&store, &mut db, &first, &jobs, window, before);
+}
+
+fn coverage_counts(db: &mut postgres::Client) -> (i64, i64) {
+    db.query_one(
+        "select (select count(*) from spawn_remote_jobs),
+                (select count(*) from spawn_cost_messages)",
+        &[],
+    )
+    .map(|row| (row.get(0), row.get(1)))
+    .unwrap()
+}
+
+/// A message that arrives after the window was read updates only its
+/// execution's coverage: the first answer's other rows and the message
+/// count (less the new one) stay as they were.
+fn assert_late_message_only_changes_its_execution(
+    store: &PostgresStore,
+    db: &mut postgres::Client,
+    first: &Value,
+    jobs: &[CoverageJob],
+    window: (i64, i64),
+    before: (i64, i64),
+) {
+    db.execute(
+        "insert into spawn_cost_messages
+             (message_id, execution_id, agent_id, session_id, task_id, mission_id, model,
+              at_ms, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
+              usd, rates, event_id, event_at_ms, recorded_at_ms)
+         values ('remote:cov:late', $1, 'agent_cov', 'session_cov', null, 7,
+                 'claude-opus-5-5', $2::bigint, 1000, 200, 50, 500, 0.10, '{}'::jsonb,
+                 1, $2::bigint, $2::bigint)",
+        &[&jobs[4].1, &(window.0 + 100)],
+    )
+    .expect("a late message");
+    let third = store.cost_coverage(window.0, window.1).expect("coverage");
+    assert_eq!(third["total"]["with_usage"], 3);
+    assert_eq!(third["total"]["missing"], 14);
+    assert_eq!(row_of(&third, &jobs[4].0)["outcome"], "recorded");
+    for (i, (id, _, _, _)) in jobs.iter().enumerate() {
+        if i != 4 {
+            assert_eq!(
+                row_of(first, id)["outcome"],
+                row_of(&third, id)["outcome"],
+                "{id}"
+            );
+        }
+    }
+    assert_eq!(coverage_counts(db), (before.0, before.1 + 1));
+}
+
+/// Failed, retried and cancelled executions are separate columns of the
+/// same denominator, and an execution outside the window is not in it.
+#[test]
+fn cost_coverage_separates_failed_retried_and_cancelled() {
+    let (store, schema) = store("cost_coverage_states");
+    let mut db = admin(&schema);
+    let base = 1_800_100_000_000_i64;
+    for (n, state, attempts, at) in [
+        ("agent-0123456789ab-state0", "completed", 1, base + 1000),
+        ("agent-0123456789ab-state1", "dead_letter", 2, base + 2000),
+        ("agent-0123456789ab-state2", "cancelled", 1, base + 3000),
+        (
+            "agent-0123456789ab-state3",
+            "fallback_local",
+            1,
+            base + 4000,
+        ),
+        (
+            "agent-0123456789ab-state4",
+            "completed",
+            1,
+            base + 7_200_000,
+        ),
+    ] {
+        db.execute(
+            "insert into spawn_remote_jobs
+                 (job_id, kind, state, spec, enqueued_at_ms, finished_at_ms, attempts,
+                  usage_report)
+             values ($1, 'agent', $2,
+                     jsonb_build_object('inputs', jsonb_build_object('engine', 'claude')),
+                     $3::bigint, $3::bigint, $4::integer, false)",
+            &[&n, &state, &at, &attempts],
+        )
+        .expect("a state");
+    }
+    let answer = store
+        .cost_coverage(base, base + 3_600_000)
+        .expect("coverage");
+    let total = &answer["total"];
+    assert_eq!(
+        total["executions"], 4,
+        "the out-of-window execution is not counted"
+    );
+    assert_eq!(total["completed"], 1);
+    assert_eq!(total["failed"], 2);
+    assert_eq!(total["cancelled"], 1);
+    assert_eq!(total["retried"], 1);
 }

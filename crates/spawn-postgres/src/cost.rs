@@ -305,6 +305,21 @@ impl PostgresStore {
         self.query_json(WINDOW, &[&since_ms, &until_ms])
     }
 
+    /// The usage coverage of the agent executions timed in
+    /// `[since_ms, until_ms)` (`spawn_cost_coverage`, spawn#728): every
+    /// execution in the denominator, its four-outcome classification,
+    /// missing reason, report fields (source, fault, trusted reset, attempt,
+    /// requested/reported models and the redacted pool identity), price-table
+    /// estimate apart from paid and subscription (both null, no source), and
+    /// the status buckets. Read only: a repeated call returns the same
+    /// answer, and a late message changes only its execution's coverage.
+    pub fn cost_coverage(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
+        self.query_json(
+            "select spawn_cost_coverage($1, $2)",
+            &[&since_ms, &until_ms],
+        )
+    }
+
     /// The cost of the messages timed in `[since_ms, until_ms)` without its
     /// breakdown (`SUMMARY`): `{total, landed, usd_per_landing}`, each as
     /// [`Self::cost_window`] gives it.
