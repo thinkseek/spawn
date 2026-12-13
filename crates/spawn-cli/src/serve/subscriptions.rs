@@ -22,8 +22,7 @@
 //! through the interfaces above, so a quota is `unknown` with the time of
 //! the next probe, never an invented number. A paid connectivity probe is
 //! not implemented (this build runs only zero-cost status readings): asking
-//! for one needs `allow_paid: true`, and even then the answer is
-//! `unsupported`, never a fake success.
+//! for one is `unsupported`, never a fake success.
 //!
 //! Availability is deliberately conservative. A subscription is `available`
 //! only while a fresh, successful observation says so; an expired login, a
@@ -78,14 +77,6 @@ const KEEP_BODY_LIMIT: u64 = 1024 * 1024;
 
 /// The most a pool id or entry id may be.
 const ID_LIMIT: usize = 128;
-
-/// The answer when the caller asks for a probe that would cost money
-/// without saying, in the same request, that it may.
-const PAID_NEEDS_PERMISSION: &str = "a paid connectivity probe needs explicit permission (\"allow_paid\": true) in the same request";
-
-/// The answer when one is permitted: this build has none to run.
-const PAID_UNSUPPORTED: &str =
-    "this build has no paid connectivity probe; only zero-cost provider status interfaces run";
 
 /// The store's on-disk shape. `version` is written so a later format can
 /// refuse rather than misread.
@@ -1004,13 +995,12 @@ fn verify_body(
 ) -> Result<(u16, Value), (u16, String)> {
     authorize_mutation_request(request, access, shared, "a subscription verification")?;
     let body = parse_body(body)?;
-    let paid = body.get("probe").and_then(Value::as_str) == Some("paid");
-    if paid {
-        let allowed = body.get("allow_paid").and_then(Value::as_bool) == Some(true);
-        if !allowed {
-            return Err((403, PAID_NEEDS_PERMISSION.to_string()));
-        }
-        return Err((501, PAID_UNSUPPORTED.to_string()));
+    if body.get("probe").and_then(Value::as_str) == Some("paid") {
+        return Err((
+            501,
+            "this build has no paid connectivity probe; only zero-cost provider status interfaces run"
+                .to_string(),
+        ));
     }
     let now = now_ms();
     let keep = keep_state();

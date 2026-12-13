@@ -17853,11 +17853,11 @@ mod tests {
             &format!("{headers}Content-Type: application/json\r\n"),
             r#"{"probe":"paid"}"#,
         );
-        assert_eq!(paid.status, 403);
+        assert_eq!(paid.status, 501);
         assert!(
             paid.body["error"]
                 .as_str()
-                .is_some_and(|error| error.contains("allow_paid"))
+                .is_some_and(|error| error.contains("no paid connectivity probe"))
         );
     }
 
