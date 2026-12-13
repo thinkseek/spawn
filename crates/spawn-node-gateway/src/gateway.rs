@@ -34,7 +34,9 @@ use spawn_node_proto::envelope::{REQUEST_HEADERS, is_clock_skewed, strip_public_
 use spawn_node_proto::grant::{
     ArtifactRole, ArtifactUrl, Grant, GrantInputs, JobKind, SignedGrant,
 };
-use spawn_node_proto::heartbeat::{Ack, Beat, Fenced, LeaseRef, Release};
+use spawn_node_proto::heartbeat::{
+    Ack, Beat, FEATURE_USAGE_REPORT, FEATURE_USAGE_REPORT_VERSION, Fenced, LeaseRef, Release,
+};
 use spawn_node_proto::json::{self, OrderedMap};
 use spawn_node_proto::response::{
     HEADER_PRIMARY_KEY, HEADER_PRIMARY_SIG, RefusalBody, RequestId, sign_response,
@@ -928,6 +930,14 @@ impl Gateway {
             grants,
             drain: answer["drain"] == true,
             release,
+            // The capability map every answer carries: the extensions this
+            // gateway accepts. A node sends one only while it sees the key
+            // here, so the reader deploys before any sender and a rollback
+            // stops the extension at once.
+            features: Some(std::collections::BTreeMap::from([(
+                FEATURE_USAGE_REPORT.to_string(),
+                FEATURE_USAGE_REPORT_VERSION,
+            )])),
         };
         Ok(ack.to_bytes())
     }
@@ -1063,6 +1073,9 @@ impl Gateway {
             inserted: called.answer["inserted"].as_u64().unwrap_or(0),
             deduplicated: called.answer["deduplicated"].as_u64().unwrap_or(0),
             latest_event_id: called.answer["latest_event_id"].as_i64(),
+            execution_id: called.answer["execution_id"].as_str().map(str::to_string),
+            usage_inserted: called.answer["usage_inserted"].as_u64(),
+            usage_dropped: called.answer["usage_dropped"].as_u64(),
         };
         Ok(self.signed(200, rid, now, json::to_vec(&answer)))
     }
@@ -1676,6 +1689,7 @@ mod tests {
             grants: vec![],
             drain: false,
             release: Some(release),
+            features: None,
         };
         let bytes = ack.to_bytes();
         let text = String::from_utf8(bytes.clone()).unwrap();
@@ -1706,6 +1720,7 @@ mod tests {
             grants: vec![],
             drain: false,
             release: None,
+            features: None,
         };
         let text = String::from_utf8(ack.to_bytes()).unwrap();
         assert!(!text.contains("release"));

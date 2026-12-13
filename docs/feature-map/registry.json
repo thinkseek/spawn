@@ -807,6 +807,7 @@
         "crates/spawn-core/src/node_proto/result.rs",
         "crates/spawn-core/src/node_proto/spec.rs",
         "crates/spawn-core/src/node_proto/target.rs",
+        "crates/spawn-core/src/node_proto/usage_report.rs",
         "crates/spawn-core/src/observation.rs",
         "crates/spawn-core/src/path_role.rs",
         "crates/spawn-core/src/port.rs",

@@ -386,6 +386,195 @@ fn a_retry_for_a_spilled_epoch_is_fenced_without_the_spool() {
     std::fs::remove_dir_all(&filler).unwrap();
 }
 
+/// An agent job of `job_id` held by the fixture node: the terminal resolves
+/// its execution only for a job this node holds (or held), and a queued row
+/// with no holder drops its usage.
+fn held_agent_job(owner: &PostgresStore, schema: &TestSchema, job_id: &str) {
+    owner
+        .remote_job_enqueue(&RemoteJobSpec {
+            job_id: job_id.to_string(),
+            kind: RemoteJobKind::Agent,
+            cell_id: None,
+            priority: None,
+            judging_id: None,
+            mission_id: None,
+            task_id: None,
+            spec: json!({
+                "timeout_s": 3600,
+                "attendance": "unattended",
+                "inputs": {
+                    "engine": "agy",
+                    "terminal": job_id,
+                    "workspace": {"repo": "spawn", "base": "a".repeat(40)},
+                    "prompt_mode": "oneshot",
+                    "initial_prompt": "run",
+                    "model": "gemini-4-neon",
+                    "turn_timeout_s": 900
+                }
+            }),
+            requires: BTreeMap::new(),
+            cost: BTreeMap::from([
+                ("agent_agy".to_string(), 1),
+                ("scratch_mb".to_string(), 1024),
+            ]),
+            base_commit: None,
+            max_attempts: None,
+            queue_wait_ms: None,
+            attended_on: None,
+            required_labels: Vec::new(),
+        })
+        .expect("an agent job");
+    postgres::Client::connect(&schema_url(schema), postgres::NoTls)
+        .unwrap()
+        .execute(
+            "update spawn_remote_jobs set node_id = $1, holders = array[$1] where job_id = $2",
+            &[&node_id(), &job_id],
+        )
+        .expect("hold the job");
+}
+
+/// One six-field `model_usage` entry and one usage report for `job_id`.
+fn usage_report_payload(job_id: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "terminal": job_id,
+        "fidelity": "session_enriched",
+        "latest_key": "n:t7:usage-report:1",
+        "events": [
+            {
+                "source_event_id": format!("{job_id}-usage-1"),
+                "kind": {"name": "agent.observed", "detail": {
+                    "terminal_address": job_id,
+                    "engine": "claude",
+                    "fidelity": "session_enriched",
+                    "event_kind": "model_usage",
+                    "observed_at_ms": now_ms(),
+                    "metadata": {"message_id": "msg_01", "model": "claude-opus-5-5",
+                                 "input_tokens": 1200, "output_tokens": 340,
+                                 "cache_write_tokens": 5000, "cache_read_tokens": 80000}
+                }}
+            },
+            {
+                "source_event_id": format!("{job_id}-report-1"),
+                "kind": {"name": "agent.observed", "detail": {
+                    "terminal_address": job_id,
+                    "engine": "agy",
+                    "fidelity": "control_only",
+                    "origins": ["spawn_control"],
+                    "event_kind": "usage_report",
+                    "observed_at_ms": now_ms(),
+                    "metadata": {"attempt": 1, "source": "unavailable",
+                                 "reason": "no_native_usage", "account": "keep:0123456789abcdef",
+                                 "fault": "rate_limited", "sampled_at_ms": now_ms(),
+                                 "unknown_member": true}
+                }}
+            }
+        ]
+    }))
+    .unwrap()
+}
+
+/// A usage report and the six-field usage entries ingest together: the
+/// gateway advertises the extension in its answer, the six-member cost
+/// message is unchanged and booked under the job's execution, the report is
+/// stored normalized (unknown members dropped), and a duplicate delivery
+/// deduplicates both.
+#[test]
+fn usage_report_and_six_field_usage_ingest_together() {
+    use spawn_core::event::{EventKind, GlobalPosition};
+    use spawn_core::port::EventLog;
+
+    let (schema, owner, harness) = setup("gw_usage_report");
+    assert_eq!(enroll(&owner, &harness).status, 200);
+    let node = signer();
+    let reply = beat(&harness, &node, 1);
+    assert_eq!(reply.status, 200, "{}", reply.json());
+    let ack = Ack::parse(&reply.body).expect("a beat answer");
+    assert_eq!(
+        ack.features.as_ref().and_then(|f| f.get("usage-report")),
+        Some(&1),
+        "the gateway advertises the report extension"
+    );
+
+    let job_id = "agent-0123456789ab-usage01";
+    held_agent_job(&owner, &schema, job_id);
+    let payload = usage_report_payload(job_id);
+    let first = harness.post(&node, "/node/v1/agent-events", 2, &payload);
+    assert_eq!(first.status, 200, "{}", first.json());
+    let ans: NodeAgentEventsAnswer = serde_json::from_slice(&first.body).unwrap();
+    assert_eq!((ans.received, ans.inserted, ans.deduplicated), (2, 2, 0));
+    assert_eq!(
+        ans.execution_id.as_deref(),
+        Some("exec_agent-0123456789ab-usage01")
+    );
+    assert_eq!((ans.usage_inserted, ans.usage_dropped), (Some(1), Some(0)));
+
+    let again = harness.post(&node, "/node/v1/agent-events", 3, &payload);
+    assert_eq!(again.status, 200);
+    let ans: NodeAgentEventsAnswer = serde_json::from_slice(&again.body).unwrap();
+    assert_eq!((ans.inserted, ans.deduplicated), (0, 2));
+    assert_eq!((ans.usage_inserted, ans.usage_dropped), (Some(0), Some(0)));
+
+    let events = owner.read_global(GlobalPosition::default(), 50).unwrap();
+    let report = events
+        .iter()
+        .find_map(|e| match &e.event.kind {
+            EventKind::AgentObserved {
+                event_kind,
+                metadata,
+                ..
+            } if event_kind == "usage_report" => Some(metadata.clone()),
+            _ => None,
+        })
+        .expect("the report is stored");
+    assert_eq!(report.get("reason"), Some(&json!("no_native_usage")));
+    assert_eq!(report.get("account"), Some(&json!("keep:0123456789abcdef")));
+    assert!(report.get("unknown_member").is_none(), "{report}");
+    let usage = events
+        .iter()
+        .find_map(|e| match &e.event.kind {
+            EventKind::ModelUsage { message_id, .. } => Some(message_id.clone()),
+            _ => None,
+        })
+        .expect("the cost entry is stored");
+    assert_eq!(usage, "remote:agent-0123456789ab-usage01:msg_01");
+}
+
+/// A terminal with no job this node holds drops its usage, and the answer
+/// says so: dropped is never read as zero cost.
+#[test]
+fn usage_for_a_terminal_without_a_held_job_is_reported_dropped() {
+    let (_schema, owner, harness) = setup("gw_usage_dropped");
+    assert_eq!(enroll(&owner, &harness).status, 200);
+    let node = signer();
+    assert_eq!(beat(&harness, &node, 1).status, 200);
+    let payload = serde_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "terminal": "t9",
+        "events": [{
+            "source_event_id": "t9-usage-1",
+            "kind": {"name": "agent.observed", "detail": {
+                "terminal_address": "t9",
+                "engine": "claude",
+                "fidelity": "session_enriched",
+                "event_kind": "model_usage",
+                "observed_at_ms": now_ms(),
+                "metadata": {"message_id": "msg_09", "model": "claude-opus-5-5",
+                             "input_tokens": 1, "output_tokens": 1,
+                             "cache_write_tokens": 0, "cache_read_tokens": 0}
+            }}
+        }]
+    }))
+    .unwrap();
+    let reply = harness.post(&node, "/node/v1/agent-events", 2, &payload);
+    assert_eq!(reply.status, 200, "{}", reply.json());
+    let ans: NodeAgentEventsAnswer = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(ans.execution_id, None);
+    assert_eq!((ans.usage_inserted, ans.usage_dropped), (Some(0), Some(1)));
+}
+
 /// Enroll (proof of possession, the token consumed, the primary pinned),
 /// a first beat, and a cache hit's forged beat.
 fn enroll_and_first_beats(owner: &PostgresStore, harness: &Harness) {
