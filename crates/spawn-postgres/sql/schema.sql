@@ -17510,7 +17510,7 @@ where c.principal = 'spawn-dispatch' and c.session_id = 'session_supervisor'
   and g.tag not like 'context %'
 order by g.tag, c.id;
 
-revoke all on mission_missions, mission_residents, mission_tasks, mission_source_holds,
+revoke all on mission_missions, mission_residents, mission_tasks, mission_task_stage_facts, mission_source_holds,
                mission_source_reds, mission_source_red_probes, spawn_alerts,
                mission_retired_objectives,
                grading_presets, coord_contracts, coord_chain_bundles, coord_splits, coord_leases, coord_decisions from public;
@@ -17612,7 +17612,7 @@ begin
     -- The supervisor reads the control log (its `spawn verify list` facts,
     -- whose read names the events' type and time), the agent jobs running on
     -- nodes, and their nodes' names; read-only, as every grant here.
-    execute format('grant select on mission_missions, mission_residents, mission_tasks, '
+    execute format('grant select on mission_missions, mission_residents, mission_tasks, mission_task_stage_facts, '
                    'mission_source_holds, mission_source_reds, mission_source_red_probes, '
                    'spawn_alerts, mission_retired_objectives, grading_presets, '
                    'coord_contracts, coord_chain_bundles, coord_splits, coord_leases, coord_decisions, '
