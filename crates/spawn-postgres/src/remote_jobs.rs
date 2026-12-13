@@ -1976,16 +1976,12 @@ select coalesce(jsonb_agg(jsonb_build_object(
 /// (`spawn_task_remote_job`, which walks recovery successors) and the
 /// latest gate job of the task, each with the lease, retry time and node
 /// Home needs to tell "being worked on" from "nobody will pick it up".
-///
-/// The task state and its mission's halt/pause are read beside the job so a
-/// reader needs no second join: a paused, halted or closed mission's task is
-/// not a stall. Only open tasks are read; a landed or cancelled task's dead
-/// letter is history.
+/// Only open tasks are read; a landed or cancelled task's dead letter is
+/// history. Whether the task is even a stall is the board's to say: its task
+/// state and its mission's halt/pause are already on `/api/missions`.
 const HOME_TASK_JOBS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
-         'task', r.task, 'mission', r.mission, 'mission_state', r.mission_state,
-         'mission_halted', r.mission_halted, 'mission_paused', r.mission_paused,
-         'task_state', r.task_state, 'kind', r.kind, 'job', r.job,
+         'task', r.task, 'kind', r.kind, 'job', r.job,
          'state', r.job_state, 'attempts', r.attempts, 'max_attempts', r.max_attempts,
          'node', r.node, 'enqueued_at_ms', r.enqueued_at_ms,
          'leased_at_ms', r.leased_at_ms, 'lease_expires_ms', r.lease_expires_ms,
@@ -1993,32 +1989,25 @@ select coalesce(jsonb_agg(jsonb_build_object(
          'finished_at_ms', r.finished_at_ms, 'timeout_ms', r.timeout_ms)
        order by r.task, r.kind), '[]'::jsonb)
   from (
-      select k.id as task, k.mission_id as mission, m.state as mission_state,
-             (m.halted is not null) as mission_halted,
-             (m.pause_event is not null) as mission_paused,
-             k.state as task_state, 'agent' as kind, j.job_id as job, j.state as job_state,
+      select k.id as task, 'agent' as kind, j.job_id as job, j.state as job_state,
              j.attempts, j.max_attempts, coalesce(n.name, j.node_id) as node,
              j.enqueued_at_ms, j.leased_at_ms, j.lease_expires_ms, j.grace_until_ms,
              j.queue_deadline_ms, j.finished_at_ms,
              case when jsonb_typeof(j.spec -> 'timeout_s') = 'number'
                   then (j.spec ->> 'timeout_s')::bigint * 1000 end as timeout_ms
         from mission_tasks k
-        join mission_missions m on m.id = k.mission_id
         cross join lateral (select spawn_task_remote_job(k.id) as job_id) c
         join spawn_remote_jobs j on j.job_id = c.job_id and j.kind = 'agent'
         left join spawn_node_state n on n.node_id = j.node_id
        where k.state not in ('landed', 'cancelled')
       union all
-      select k.id, k.mission_id, m.state,
-             (m.halted is not null), (m.pause_event is not null),
-             k.state, 'gate', g.job_id, g.state,
+      select k.id, 'gate', g.job_id, g.state,
              g.attempts, g.max_attempts, coalesce(n.name, g.node_id),
              g.enqueued_at_ms, g.leased_at_ms, g.lease_expires_ms, g.grace_until_ms,
              g.queue_deadline_ms, g.finished_at_ms,
              case when jsonb_typeof(g.spec -> 'timeout_s') = 'number'
                   then (g.spec ->> 'timeout_s')::bigint * 1000 end
         from mission_tasks k
-        join mission_missions m on m.id = k.mission_id
         cross join lateral (
             select j.* from spawn_remote_jobs j
              where j.task_id = k.id and j.kind in ('gate', 'gate_shadow')

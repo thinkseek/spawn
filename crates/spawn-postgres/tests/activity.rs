@@ -216,8 +216,7 @@ fn a_delivered_tasks_activity_is_its_engines_output_since_its_latest_delivery() 
 
 /// #729: Home's and the task detail's ledger facts for one task: the
 /// delivery's canonical agent job and the latest gate job with their state,
-/// lease and owner, beside the task's and mission's own state. A landed
-/// task's old jobs are history, not a wait.
+/// lease and owner. A landed task's old jobs are history, not a wait.
 #[test]
 fn home_task_jobs_joins_the_canonical_agent_job_and_the_latest_gate() {
     let (store, schema) = store("home_task_jobs");
@@ -271,10 +270,6 @@ fn home_task_jobs_joins_the_canonical_agent_job_and_the_latest_gate() {
     };
     let agent = by_kind("agent");
     assert_eq!(agent["task"], 1);
-    assert_eq!(agent["mission"], 1);
-    assert_eq!(agent["mission_halted"], false);
-    assert_eq!(agent["mission_paused"], false);
-    assert_eq!(agent["task_state"], "delivered");
     assert_eq!(agent["job"], "job-a-0001");
     assert_eq!(agent["state"], "dead_letter");
     assert_eq!(agent["node"], "node-a");

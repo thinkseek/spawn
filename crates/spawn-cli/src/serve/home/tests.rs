@@ -1750,14 +1750,12 @@ fn the_board_annotation_and_the_home_stalls_read_the_same_ledger_rows() {
     crate::serve::with_task_jobs(
         &mut board,
         &json!([
-            {"task": 61, "mission": 7, "mission_state": "active", "mission_halted": false,
-             "mission_paused": false, "task_state": "revise", "kind": "agent",
+            {"task": 61, "kind": "agent",
              "job": "job_61", "state": "dead_letter", "attempts": 1, "max_attempts": 2,
              "node": "node-a", "enqueued_at_ms": NOW - 7_200_000, "leased_at_ms": NOW - 7_000_000,
              "lease_expires_ms": null, "grace_until_ms": null, "queue_deadline_ms": null,
              "finished_at_ms": NOW - 900_000, "timeout_ms": 14_400_000},
-            {"task": 62, "mission": 7, "mission_state": "active", "mission_halted": false,
-             "mission_paused": false, "task_state": "reported", "kind": "gate",
+            {"task": 62, "kind": "gate",
              "job": "job_62", "state": "leased", "attempts": 1, "max_attempts": 1,
              "node": "node-b", "enqueued_at_ms": NOW - 600_000, "leased_at_ms": NOW - 300_000,
              "lease_expires_ms": NOW + 120_000, "grace_until_ms": null,

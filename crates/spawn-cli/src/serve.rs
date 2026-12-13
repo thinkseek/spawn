@@ -8015,11 +8015,6 @@ fn with_task_jobs(board: &mut Value, rows: &Value) {
         };
         let mut job = fields.clone();
         job.remove("task");
-        job.remove("mission");
-        job.remove("mission_state");
-        job.remove("mission_halted");
-        job.remove("mission_paused");
-        job.remove("task_state");
         let kind = job
             .remove("kind")
             .and_then(|kind| kind.as_str().map(str::to_string));
