@@ -2537,12 +2537,6 @@ fn coverage_messages(db: &mut postgres::Client) -> Vec<(String, String, Option<i
     .collect()
 }
 
-fn coverage_message_count(db: &mut postgres::Client) -> i64 {
-    db.query_one("select count(*) from spawn_cost_messages", &[])
-        .expect("the count")
-        .get(0)
-}
-
 /// The 17 = 2 + 15 desensitised sample: two jobs with usage (both requests
 /// name a model their usage reports differently), five whose source never
 /// reached the native session, four the old node could read but sent no
@@ -2784,7 +2778,7 @@ fn coverage_replays_the_17_2_15_sample_and_a_late_line_moves_one_row() {
     let second = store.cost_coverage(since, until).expect("the same window");
     assert_eq!(first, second, "one fixed watermark answers identically");
     assert_eq!(
-        coverage_message_count(&mut db),
+        coverage_messages(&mut db).len(),
         2,
         "coverage reads write nothing"
     );
