@@ -171,6 +171,25 @@ pub struct TaskReroutedRecord {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Closed classification of a `task.restarted` record: either a local
+/// session resume (task stays `delivered`) or a remote dead/terminal job
+/// redispatch (task resets to `assigned` or `revise`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartMode<'a> {
+    /// Local worker restart; the task stays `delivered`.
+    LocalResume {
+        /// Optional restarted execution identifier.
+        execution_id: Option<&'a str>,
+    },
+    /// Remote non-running job restart; resets task state for fresh dispatch.
+    RemoteRedispatch {
+        /// Previous terminal remote job identifier.
+        old_remote_job: Option<&'a str>,
+        /// Task revision count at the time of restart.
+        revisions: i64,
+    },
+}
+
 /// Payload for `task.restarted`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskRestartedRecord {
@@ -195,9 +214,58 @@ pub struct TaskRestartedRecord {
     /// Optional alert or idempotency key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// True when resetting a terminal remote job for a fresh remote dispatch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redispatch: bool,
+    /// True when the restart originated on a remote-delivered task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
+    /// Previous terminal remote job id when `redispatch` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_remote_job: Option<String>,
+    /// Parent mission id when recorded on remote redispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<i64>,
+    /// Task revision count at restart time (decides `assigned` vs `revise`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisions: Option<i64>,
     /// Forward-compatible extra JSON fields.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl TaskRestartedRecord {
+    /// Closed restart mode matching SQL `spawn_control_apply`.
+    #[must_use]
+    pub fn restart_mode(&self) -> RestartMode<'_> {
+        if self.redispatch {
+            RestartMode::RemoteRedispatch {
+                old_remote_job: self.old_remote_job.as_deref(),
+                revisions: self.revisions.unwrap_or(0),
+            }
+        } else {
+            RestartMode::LocalResume {
+                execution_id: self.execution_id.as_deref(),
+            }
+        }
+    }
+
+    /// Task state transition produced by this restart, or `None` when the task
+    /// stays `delivered` (matches `sql/schema.sql::spawn_control_apply`).
+    #[must_use]
+    pub fn reset_state(&self, fallback_revisions: i64) -> Option<crate::mission::TaskState> {
+        match self.restart_mode() {
+            RestartMode::LocalResume { .. } => None,
+            RestartMode::RemoteRedispatch { .. } => {
+                let revs = self.revisions.unwrap_or(fallback_revisions);
+                Some(if revs > 0 {
+                    crate::mission::TaskState::Revise
+                } else {
+                    crate::mission::TaskState::Assigned
+                })
+            }
+        }
+    }
 }
 
 /// Payload for `task.cancelled`.

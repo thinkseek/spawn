@@ -188,7 +188,7 @@ impl Monitor {
         match kind {
             "task.assigned" | "task.delivered" | "task.reported" | "task.gated"
             | "task.reviewed" | "task.landed" | "task.aborted" | "task.over_budget"
-            | "task.cancelled" => self.task_record(event_id, at_ms, record, out),
+            | "task.cancelled" | "task.restarted" => self.task_record(event_id, at_ms, record, out),
             "task.released" => {
                 if let Some(task) = record["id"].as_i64() {
                     self.parked_record(event_id, task, record, out);

@@ -105,6 +105,9 @@ impl ReplayState {
 
     pub(super) fn on_task_restarted(&mut self, seq: i64, at_ms: i64, r: &TaskRestartedRecord) {
         if let Some(ep) = self.episodes.get_mut(&r.task) {
+            if let Some(next_state) = r.reset_state(i64::from(ep.revisions())) {
+                ep.state = next_state;
+            }
             ep.restarts += 1;
             ep.updated_at_ms = at_ms;
             ep.stages.push(EpisodeStage {

@@ -77,6 +77,66 @@ impl AllocationBasis {
     }
 }
 
+/// Canonical model identity used for mismatch and attestation comparison,
+/// matching `spawn_cost_model_mismatch` in `sql/cost_reconcile.sql`:
+///
+/// 1. Trim whitespace and lowercase; empty strings map to `None`.
+/// 2. Strip trailing effort tiers (`-low`, `-medium`, `-high`, `-xhigh`, `-max`)
+///    and 6–8 digit date stamps (`-YYYYMMDD`) in either order.
+/// 3. Resolve explicit closed-set request-to-served aliases (such as `agy`'s
+///    `gemini-pro-orchestrator-neon` -> `gemini-4-neon`).
+///
+/// Raw `requested_model`, `model`, and `attested_model` values stay untouched
+/// in storage for auditability; canonicalization is used only to decide whether
+/// two non-empty model names represent the same underlying model.
+#[must_use]
+pub fn canonical_model_id(raw: &str) -> Option<String> {
+    fn strip_date(s: &str) -> Option<&str> {
+        let dash = s.rfind('-')?;
+        let stamp = &s[dash + 1..];
+        ((6..=8).contains(&stamp.len()) && stamp.bytes().all(|b| b.is_ascii_digit()))
+            .then_some(&s[..dash])
+    }
+    fn strip_effort(s: &str) -> Option<&str> {
+        ["-low", "-medium", "-high", "-xhigh", "-max"]
+            .into_iter()
+            .find_map(|suffix| s.strip_suffix(suffix))
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let mut cur = lowered.as_str();
+    while let Some(next) = strip_effort(cur).or_else(|| strip_date(cur)) {
+        cur = next;
+    }
+    let canonical = match cur {
+        "gemini-pro-orchestrator-neon" => "gemini-4-neon",
+        "gemini-pro-orchestrator" => "gemini-4-carbon",
+        "gemini-pro-orchestrator-argon" => "gemini-4-argon",
+        other => other,
+    };
+    Some(canonical.to_string())
+}
+
+/// True when any two non-empty model names among `requested`, `reported`, and
+/// `attested` disagree after [`canonical_model_id`] normalization.
+#[must_use]
+pub fn models_conflict(
+    requested: Option<&str>,
+    reported: Option<&str>,
+    attested: Option<&str>,
+) -> bool {
+    let req = requested.and_then(canonical_model_id);
+    let rep = reported.and_then(canonical_model_id);
+    let att = attested.and_then(canonical_model_id);
+    matches!((&req, &rep), (Some(a), Some(b)) if a != b)
+        || matches!((&req, &att), (Some(a), Some(b)) if a != b)
+        || matches!((&rep, &att), (Some(a), Some(b)) if a != b)
+}
+
 /// Errors returned by attestation verification or bill import parsing.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ReconcileError {
@@ -766,5 +826,45 @@ mod tests {
         assert_eq!(json_lines[0].currency, "CNY");
         assert_eq!(json_lines[0].amount, "72.5");
         assert_eq!(json_lines[0].fx_rate_to_usd, None);
+    }
+
+    #[test]
+    fn canonical_model_id_resolves_agy_aliases_and_effort_suffixes() {
+        assert_eq!(
+            canonical_model_id("gemini-pro-orchestrator-neon").as_deref(),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            canonical_model_id("gemini-4-neon-high").as_deref(),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            canonical_model_id("gemini-4-neon-xhigh").as_deref(),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            canonical_model_id("claude-opus-5-5-20261128-high").as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            canonical_model_id("claude-opus-5-5-high-20261128").as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert!(!models_conflict(
+            Some("gemini-pro-orchestrator-neon"),
+            Some("gemini-4-neon-high"),
+            Some("gemini-4-neon")
+        ));
+        assert!(models_conflict(
+            Some("gemini-pro-orchestrator-neon"),
+            Some("gemini-4-hydrogen-high"),
+            None
+        ));
+        assert!(models_conflict(
+            Some("claude-opus-5-5"),
+            Some("claude-sonnet-4-5"),
+            None
+        ));
+        assert_eq!(canonical_model_id("   "), None);
     }
 }

@@ -75,7 +75,7 @@ impl Limit {
             Self::AgentEvents | Self::ResultMeta => 256 * 1024,
             Self::Enroll => 64 * 1024 + 1024,
             Self::GetBody => 0,
-            Self::Grant => 8 * 1024,
+            Self::Grant => 32 * 1024,
             Self::ResultLog => 32 * 1024 * 1024,
             Self::ResultBundle => 64 * 1024 * 1024,
         }

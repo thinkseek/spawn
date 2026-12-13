@@ -57,7 +57,17 @@ select c.agent_id, c.session_id,
                        and e.event_name = 'control.recorded'
                        and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
                        and e.kind -> 'detail' -> 'record' ->> 'command_id' = c.id::text)
-         as delivery
+         as delivery,
+       exists (
+           select 1
+             from jsonb_array_elements_text(
+                      case when jsonb_typeof(c.action -> 'tags') = 'array'
+                           then c.action -> 'tags' else '[]'::jsonb end) as t(tag)
+             join spawn_alerts a
+               on a.state = 'open'
+              and a.fired_event_id = substring(t.tag from '^host op-alert-([0-9]+)-')::bigint
+            where t.tag ~ '^host op-alert-[0-9]+-[0-9a-f]+$'
+       ) as has_open_op_alert
   from spawn_commands c
  where c.id = $1";
 
@@ -126,6 +136,15 @@ impl PostgresStore {
         if row.get::<_, Option<bool>>("delivery").unwrap_or(false) {
             return Ok(AckRecord::Refused(format!(
                 "message #{command} delivers a task: the task's report answers it"
+            )));
+        }
+        if outcome == "done"
+            && row
+                .get::<_, Option<bool>>("has_open_op_alert")
+                .unwrap_or(false)
+        {
+            return Ok(AckRecord::Refused(format!(
+                "message #{command} names an operational alert that is still open: resolve it so the alert clears, or ack `declined <why>`"
             )));
         }
         self.acted(&target_agent, &session, command, outcome, why)

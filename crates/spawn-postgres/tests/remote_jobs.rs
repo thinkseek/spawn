@@ -5077,8 +5077,8 @@ fn an_agent_job_the_gateway_cannot_grant_is_never_queued() {
         ("env outside the allowlist", |j| {
             j.spec["env"] = json!({"PATH": "/tmp"});
         }),
-        ("over 8 KiB", |j| {
-            j.spec["inputs"]["initial_prompt"] = json!("x".repeat(8192));
+        ("over 32 KiB", |j| {
+            j.spec["inputs"]["initial_prompt"] = json!("x".repeat(32768));
         }),
     ];
     assert_agent_admission_arms(&store, "agent-ungrantable", &cases);

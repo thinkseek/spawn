@@ -30,12 +30,45 @@ do $$ begin
     end if;
 end $$;
 
--- True when requested, reported, or attested models conflict (#733); never infers a vendor.
+-- True when requested, reported, or attested models conflict (#733); mirrors
+-- `spawn_core::cost_reconcile::canonical_model_id` (trim/lowercase, strip effort
+-- and 6-8 digit date suffixes, resolve explicit closed request aliases like
+-- `gemini-pro-orchestrator-neon` -> `gemini-4-neon`). Never infers a vendor.
 create or replace function spawn_cost_model_mismatch(p_req text, p_rep text, p_att text)
 returns boolean language sql immutable as $$
-    select coalesce((nullif(btrim(p_req), '') is not null and nullif(btrim(p_rep), '') is not null and btrim(p_req) <> btrim(p_rep))
-        or (nullif(btrim(p_req), '') is not null and nullif(btrim(p_att), '') is not null and btrim(p_req) <> btrim(p_att))
-        or (nullif(btrim(p_rep), '') is not null and nullif(btrim(p_att), '') is not null and btrim(p_rep) <> btrim(p_att)), false)
+    with norm as (
+        select
+            case s.req
+                when 'gemini-pro-orchestrator-neon' then 'gemini-4-neon'
+                when 'gemini-pro-orchestrator' then 'gemini-4-carbon'
+                when 'gemini-pro-orchestrator-argon' then 'gemini-4-argon'
+                else s.req
+            end as req,
+            case s.rep
+                when 'gemini-pro-orchestrator-neon' then 'gemini-4-neon'
+                when 'gemini-pro-orchestrator' then 'gemini-4-carbon'
+                when 'gemini-pro-orchestrator-argon' then 'gemini-4-argon'
+                else s.rep
+            end as rep,
+            case s.att
+                when 'gemini-pro-orchestrator-neon' then 'gemini-4-neon'
+                when 'gemini-pro-orchestrator' then 'gemini-4-carbon'
+                when 'gemini-pro-orchestrator-argon' then 'gemini-4-argon'
+                else s.att
+            end as att
+        from (
+            select
+                nullif(regexp_replace(regexp_replace(regexp_replace(lower(btrim(coalesce(p_req, ''))), '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as req,
+                nullif(regexp_replace(regexp_replace(regexp_replace(lower(btrim(coalesce(p_rep, ''))), '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as rep,
+                nullif(regexp_replace(regexp_replace(regexp_replace(lower(btrim(coalesce(p_att, ''))), '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as att
+        ) s
+    )
+    select coalesce(
+        (req is not null and rep is not null and req <> rep)
+        or (req is not null and att is not null and req <> att)
+        or (rep is not null and att is not null and rep <> att),
+        false
+    ) from norm
 $$;
 
 create or replace function spawn_cost_task_conflict(p_task bigint)
@@ -395,11 +428,12 @@ end $$;
 create or replace function spawn_task_models(p_task bigint)
 returns jsonb language sql stable security definer as $$
     select jsonb_build_object(
-        'served_model', m.model,
+        'served_model', coalesce(m.attested_model, m.model),
         'reported_model', m.model,
         'requested_model', coalesce(m.requested_model, s.kind -> 'detail' -> 'launch' ->> 'model'),
         'attested_model', m.attested_model,
         'attestation_kind', m.attestation_kind,
+        'usage_source', m.usage_source,
         'model_mismatch', spawn_cost_model_mismatch(
             coalesce(m.requested_model, s.kind -> 'detail' -> 'launch' ->> 'model'),
             m.model,
@@ -409,7 +443,7 @@ returns jsonb language sql stable security definer as $$
         'launch_model', s.kind -> 'detail' -> 'launch' ->> 'model')
       from (select 1) one
       left join lateral (
-        select c.model, c.requested_model, c.attested_model, c.attestation_kind
+        select c.model, c.requested_model, c.attested_model, c.attestation_kind, c.usage_source
           from spawn_cost_messages c
          where c.task_id = p_task
          order by c.at_ms desc, c.event_id desc limit 1) m on true

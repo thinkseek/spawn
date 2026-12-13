@@ -586,7 +586,12 @@ fn handle_quota_or_rate_limit(
             failure.reason
         )
     };
-    alert_dead_letter(ctx.store, &ctx.job.job_id, Some(ctx.task), &alert_reason);
+    // Quota exhaustion with zero fallback candidates surfaces one alert so the
+    // owner sees an account ran out; transient rate-limit (429) retries stay
+    // silent until the retry cap escalates.
+    if escalated || matches!(outcome_kind, AttemptOutcome::QuotaExhausted {}) {
+        alert_dead_letter(ctx.store, &ctx.job.job_id, Some(ctx.task), &alert_reason);
+    }
     Collected::Faulted {
         failure: Failure {
             reason: alert_reason,
@@ -679,17 +684,27 @@ fn commit_peer_failover(
         &ctx.dest.lookup,
         DispatchMode::Auto,
     ) {
-        Ok(val) => val
-            .get("remote_job")
-            .and_then(Value::as_str)
-            .unwrap_or("dispatched")
-            .to_string(),
+        Ok(val) => {
+            if let Some(job_id) = val
+                .get("remote_job")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                job_id.to_string()
+            } else {
+                eprintln!(
+                    "integrate: task {}: peer failover dispatch on {} returned no remote_job; falling back to scheduled retry",
+                    ctx.task, candidate.preset_id
+                );
+                return None;
+            }
+        }
         Err(error) => {
             eprintln!(
-                "integrate: task {}: peer failover dispatch on {} failed: {error}",
+                "integrate: task {}: peer failover dispatch on {} failed: {error}; falling back to scheduled retry",
                 ctx.task, candidate.preset_id
             );
-            "dispatch_pending".to_string()
+            return None;
         }
     };
     let mut primary = attempt_record(
@@ -1016,49 +1031,61 @@ fn wake_one_recovery(
     let wake_seq =
         task.state
             .due_wake_seq(&task.task_state, task.mission_active_unpaused, now_ms)?;
-    let wake_key = format!("task-recovery:wake:{}:{wake_seq}", task.task_id);
-    let wake_evt = TaskRecoveryEvent::WakeConsumed {
-        task_id: task.task_id,
-        wake_seq,
-        new_job_id: "dispatched".to_string(),
-        at_ms: now_ms,
-        preset_id: task.preset_id.clone(),
-        quota_pool: None,
-    };
-    let claimed = match store.append_task_recovery_event(&wake_key, &wake_evt) {
-        Ok(inserted) => inserted,
-        Err(error) => {
-            return Some(format!(
-                "recovery-wake: claim task {}: {error}",
-                task.task_id
-            ));
-        }
-    };
-    if !claimed {
-        return None;
-    }
+    // Effect-before-commit: reset and dispatch FIRST, then record WakeConsumed
+    // with the real dispatched job_id. `spawn_task_delivered_remote` inside
+    // `dispatch` holds the per-mission lock so concurrent wakes cannot
+    // double-dispatch, and a failed restart/dispatch never consumes `wake_seq`
+    // or strands the task in `RecoveryPhase::Clear`.
     if task.task_state == "delivered"
         && let Err(error) = store.task_restart(task.task_id, Some("auto-recovery scheduled wake"))
     {
         return Some(format!(
-            "recovery-wake: task {} reset failed (leaving fenced): {error}",
+            "recovery-wake: task {} reset failed (will retry): {error}",
             task.task_id
         ));
     }
     let remote = build_wake_remote(store, task.task_id, task.remote_job.as_deref());
-    match dispatch(store, root, &remote, &lookup, DispatchMode::Auto) {
+    let new_job = match dispatch(store, root, &remote, &lookup, DispatchMode::Auto) {
         Ok(val) => {
-            let new_job = val.get("remote_job").and_then(Value::as_str).unwrap_or("?");
-            Some(format!(
-                "recovery-wake: task {} woke once (seq {wake_seq}) -> dispatched {new_job}",
-                task.task_id
-            ))
+            if let Some(job_id) = val
+                .get("remote_job")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                job_id.to_string()
+            } else {
+                return Some(format!(
+                    "recovery-wake: task {} dispatch returned no remote_job (leaving wake #{wake_seq} unconsumed)",
+                    task.task_id
+                ));
+            }
         }
-        Err(error) => Some(format!(
-            "recovery-wake: task {} wake dispatch refused: {error}",
+        Err(error) => {
+            return Some(format!(
+                "recovery-wake: task {} wake dispatch refused (leaving wake #{wake_seq} unconsumed): {error}",
+                task.task_id
+            ));
+        }
+    };
+    let wake_key = format!("task-recovery:wake:{}:{wake_seq}", task.task_id);
+    let wake_evt = TaskRecoveryEvent::WakeConsumed {
+        task_id: task.task_id,
+        wake_seq,
+        new_job_id: new_job.clone(),
+        at_ms: now_ms,
+        preset_id: task.preset_id.clone(),
+        quota_pool: None,
+    };
+    if let Err(error) = store.append_task_recovery_event(&wake_key, &wake_evt) {
+        return Some(format!(
+            "recovery-wake: task {} dispatched {new_job} but WakeConsumed log failed: {error}",
             task.task_id
-        )),
+        ));
     }
+    Some(format!(
+        "recovery-wake: task {} woke once (seq {wake_seq}) -> dispatched {new_job}",
+        task.task_id
+    ))
 }
 
 fn build_wake_remote(store: &PostgresStore, task_id: i64, old_job_id: Option<&str>) -> Remote {
