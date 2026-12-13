@@ -12454,6 +12454,11 @@ returns boolean language sql immutable as $$
            -- still runs every job that carries none.
            and (p_job.spec #>> '{inputs,context_digest}' is null
                 or coalesce(p_spec #>> '{versions,context-pack}', '') = '1')
+           -- An unattended native-session job goes only to a node that
+           -- captures and restores one (`native-resume-claude`): a node
+           -- without it refuses the input it does not know.
+           and (not (p_job.spec -> 'inputs' ? 'native_resume')
+                or coalesce(p_spec #>> '{versions,native-resume-claude}', '') = '1')
            and coalesce((p_spec -> 'capacities_total'
                          ->> ('agent_' || (p_job.spec #>> '{inputs,engine}')))::bigint, 0) > 0
            and case when p_job.attended_on is null
@@ -14725,12 +14730,57 @@ begin
                   <> 'null' end) then
         return 'resume_native_session_id';
     end if;
+    -- An unattended session's native-session capture/restore
+    -- (`native_resume`, spawn-node `NativeResumeSpec`): only a `oneshot` job
+    -- with a workspace and no `resume_native_session_id`, in the node's own
+    -- grammar (scope, the session/digest pair, the source binding).
+    if coalesce(jsonb_typeof(v_inputs -> 'native_resume'), 'null') <> 'null' then
+        if jsonb_typeof(v_inputs -> 'native_resume') <> 'object'
+           or coalesce(v_inputs #>> '{native_resume,scope}', '') !~ '^[A-Za-z0-9._:/-]{1,128}$'
+           or v_mode <> 'oneshot'
+           or coalesce(jsonb_typeof(v_inputs -> 'resume_native_session_id'), 'null') <> 'null'
+           or (case when coalesce(jsonb_typeof(v_inputs #> '{native_resume,session_id}'), 'null')
+                         = 'null'
+                    then coalesce(jsonb_typeof(v_inputs #> '{native_resume,content_sha256}'),
+                                  'null') <> 'null'
+                         or coalesce(jsonb_typeof(v_inputs #> '{native_resume,source_job_id}'),
+                                     'null') <> 'null'
+                         or coalesce(jsonb_typeof(v_inputs #> '{native_resume,source_lease_epoch}'),
+                                     'null') <> 'null'
+                    else jsonb_typeof(v_inputs #> '{native_resume,session_id}') <> 'string'
+                         or v_inputs #>> '{native_resume,session_id}'
+                            !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+                         or strpos(v_inputs #>> '{native_resume,session_id}', '..') > 0
+                         or coalesce(v_inputs #>> '{native_resume,content_sha256}', '')
+                            !~ '^sha256:[0-9a-f]{64}$'
+                         or (coalesce(jsonb_typeof(v_inputs #> '{native_resume,source_job_id}'),
+                                      'null') <> 'null'
+                             and (jsonb_typeof(v_inputs #> '{native_resume,source_job_id}')
+                                      <> 'string'
+                                  or v_inputs #>> '{native_resume,source_job_id}'
+                                     !~ '^[A-Za-z0-9._-]{1,128}$'))
+                         or (coalesce(jsonb_typeof(
+                                          v_inputs #> '{native_resume,source_lease_epoch}'),
+                                      'null') <> 'null'
+                             and (jsonb_typeof(
+                                      v_inputs #> '{native_resume,source_lease_epoch}')
+                                      <> 'number'
+                                  or v_inputs #>> '{native_resume,source_lease_epoch}'
+                                     !~ '^[0-9]{1,19}$'))
+                end)
+           or exists (select 1 from jsonb_object_keys(v_inputs -> 'native_resume') as k
+                       where k not in ('scope', 'session_id', 'content_sha256',
+                                       'source_job_id', 'source_lease_epoch')) then
+            return 'native_resume';
+        end if;
+    end if;
     -- Only an agent's members (Go `AgentGrantInputs`): a gate's (`repo`,
     -- `candidate`, ...) or any other is no agent's input.
     if exists (select 1 from jsonb_object_keys(v_inputs) as k
                 where k not in ('engine', 'terminal', 'workspace', 'working_dir',
                                 'prompt_mode', 'resume_native_session_id', 'initial_prompt',
-                                'model', 'herdr_session', 'turn_timeout_s', 'context_digest'))
+                                'model', 'herdr_session', 'turn_timeout_s', 'context_digest',
+                                'native_resume'))
        or exists (select 1 from unnest(array['initial_prompt', 'model', 'herdr_session',
                                           'working_dir']) as f
                 where coalesce(jsonb_typeof(v_inputs -> f), 'null') not in ('null', 'string'))

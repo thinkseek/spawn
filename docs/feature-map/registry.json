@@ -2932,6 +2932,7 @@
         "crates/spawn-cli/src/integrate/remote_primary_tests.rs",
         "crates/spawn-cli/src/remote_agent.rs",
         "crates/spawn-cli/src/agent_jobs.rs",
+        "crates/spawn-cli/src/agent_jobs/native_resume.rs",
         "crates/spawn-cli/src/agent_jobs/tests.rs",
         "crates/spawn-cli/src/integrate/remote_d6_fallback_tests.rs",
         "crates/spawn-cli/src/remote_main_sync.rs",
@@ -3021,6 +3022,7 @@
         "crates/spawn-postgres/tests/nodes.rs",
         "crates/spawn-postgres/tests/node_release.rs",
         "crates/spawn-postgres/tests/remote_jobs.rs",
+        "crates/spawn-postgres/tests/native_resume.rs",
         "deploy/systemd/spawn-node-edge.path",
         "deploy/systemd/spawn-node-gateway.path",
         "deploy/systemd/spawn-node-gateway.service",
@@ -6253,6 +6255,7 @@
       "summary": "The ten permanent root-cause fixes behind the 6h fleet outage: drain-refunded remote job attempts, auditable node auto-undegrade, abort-halted mission recovery, dead-letter and backoff handling, and the runaway fake e2e stub closure, each with mutation-grade regression tests (PR #559).",
       "files": [
         "crates/spawn-cli/src/agent_jobs.rs",
+        "crates/spawn-cli/src/agent_jobs/native_resume.rs",
         "crates/spawn-cli/src/agent_jobs/tests.rs",
         "crates/spawn-cli/src/commands/loops.rs",
         "crates/spawn-cli/src/integrate.rs",
@@ -6285,6 +6288,7 @@
         ],
         "tests": [
           "crates/spawn-postgres/tests/remote_jobs.rs",
+          "crates/spawn-postgres/tests/native_resume.rs",
           "crates/spawn-cli/src/agent_jobs/tests.rs",
           "scripts/blackbox/test-e2e-stub.sh"
         ],
@@ -6423,6 +6427,7 @@
         "tests": [
           "crates/spawn-postgres/tests/control.rs",
           "crates/spawn-postgres/tests/remote_jobs.rs",
+          "crates/spawn-postgres/tests/native_resume.rs",
           "crates/spawn-cli/src/missions.rs",
           "crates/spawn-cli/src/agent_jobs/tests.rs",
           "crates/spawn-cli/src/integrate/remote.rs"
