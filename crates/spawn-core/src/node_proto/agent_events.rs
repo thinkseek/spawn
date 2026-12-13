@@ -727,10 +727,6 @@ mod tests {
             })
         );
         assert_eq!(
-            super::super::usage_report::usage_report_of(&events[1].kind),
-            Some(payload["events"][1]["kind"]["detail"]["metadata"].clone())
-        );
-        assert_eq!(
             super::super::agent::usage_of(&NodeAgentEventsPush {
                 v: 1,
                 cell_id: "c0".into(),

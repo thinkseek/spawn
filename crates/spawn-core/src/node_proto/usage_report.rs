@@ -17,8 +17,6 @@
 
 use serde_json::{Map, Value};
 
-use crate::event::EventKind;
-
 /// The `agent.observed` event kind that carries one execution attempt's
 /// usage-source report.
 pub const USAGE_REPORT: &str = "usage_report";
@@ -48,19 +46,6 @@ pub const FAULTS: [&str; 4] = [
 
 /// The longest model name a report keeps (a key-sized value).
 pub const MAX_REPORT_TEXT: usize = 256;
-
-/// The normalized report of `kind`, or None when it is not a usage report.
-pub fn usage_report_of(kind: &EventKind) -> Option<Value> {
-    let EventKind::AgentObserved {
-        event_kind,
-        metadata,
-        ..
-    } = kind
-    else {
-        return None;
-    };
-    (event_kind == USAGE_REPORT).then(|| normalize(metadata))
-}
 
 /// The report a node sent, reduced to the closed, bounded members this
 /// reader understands; nothing else is kept. Never fails.
