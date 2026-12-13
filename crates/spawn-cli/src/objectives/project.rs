@@ -592,12 +592,19 @@ fn domain_up(
         Some(id) => (id, false),
         None => (
             store
-                .mission_add(&text, &json!([at.source]), "human")
+                .mission_add_configured(
+                    &text,
+                    &json!([at.source]),
+                    &json!({
+                        "gate": at.gate, "accept": "gate",
+                        "objectives": objectives_setting(plan, at.placement),
+                    }),
+                )
                 .map_err(error)?,
             true,
         ),
     };
-    if !configured {
+    if !added && !configured {
         store
             .mission_configure(
                 mission,
@@ -1269,7 +1276,12 @@ mod tests {
             .mission_add("scratch", &json!([]), "human")
             .expect("a mission without one");
         let configure = |mission: i64, backlog: &str, placement: Option<&str>| {
-            let mut objectives = json!({"backlog": backlog, "resident": "acme_core"});
+            let resident = if mission == bare {
+                "scratch"
+            } else {
+                "acme_core"
+            };
+            let mut objectives = json!({"backlog": backlog, "resident": resident});
             if let Some(placement) = placement {
                 objectives["placement"] = json!(placement);
             }

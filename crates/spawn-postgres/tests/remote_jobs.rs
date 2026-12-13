@@ -22,7 +22,7 @@ use spawn_postgres::{
 };
 
 /// The schema's own text, and its S1 block's markers.
-const SCHEMA: &str = include_str!("../sql/schema.sql");
+const SCHEMA: &str = spawn_postgres::SCHEMA;
 const BLOCK_BEGIN: &str = "-- spawn-node v1 ledger: begin (PR S1).";
 const BLOCK_END: &str = "-- spawn-node v1 ledger: end (PR S1).";
 

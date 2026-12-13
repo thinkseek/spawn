@@ -2352,6 +2352,21 @@ impl PostgresStore {
         Ok(row.get(0))
     }
 
+    /// Add and configure in one statement so a rejected resident leaves no orphan mission.
+    pub fn mission_add_configured(
+        &self,
+        text: &str,
+        sources: &Value,
+        settings: &Value,
+    ) -> Result<i64, StoreError> {
+        let row = self.query_one(
+            "with added as materialized (select spawn_mission_add($1, $2, 'human') as id)
+             select id, spawn_mission_reconfigure(id, $3) from added",
+            &[&masked(text), sources, settings],
+        )?;
+        Ok(row.get(0))
+    }
+
     /// Close a mission as `done` or `dropped`.
     pub fn mission_close(
         &self,

@@ -1793,19 +1793,6 @@ impl Settings {
             given,
         })
     }
-
-    fn apply(&self, store: &spawn_postgres::PostgresStore, mission: i64) -> Result<(), String> {
-        store
-            .mission_configure(
-                mission,
-                self.gate.as_deref(),
-                &self.accept,
-                self.budget.as_ref(),
-                self.objectives.as_ref(),
-                &self.node_labels,
-            )
-            .map_err(|error| error.to_string())
-    }
 }
 
 /// `--node-labels`: the comma-separated labels a node must advertise to run
@@ -2438,13 +2425,19 @@ fn add(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<i64, Stri
                 .to_string(),
         );
     }
-    let id = store
-        .mission_add(&stored_text, &sources, "human")
-        .map_err(|error| error.to_string())?;
     if settings.given {
-        settings.apply(store, id)?;
+        store.mission_add_configured(
+            &stored_text,
+            &sources,
+            &json!({
+                "gate": settings.gate, "accept": settings.accept, "budget": settings.budget,
+                "objectives": settings.objectives, "node_labels": settings.node_labels,
+            }),
+        )
+    } else {
+        store.mission_add(&stored_text, &sources, "human")
     }
-    Ok(id)
+    .map_err(|error| error.to_string())
 }
 
 /// Refuses a local source (an absolute path) whose `HEAD` names no commit

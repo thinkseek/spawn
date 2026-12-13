@@ -1452,10 +1452,7 @@ fn r3_migrates_the_r2_ledger_table_idempotently() {
         )
         .expect("a legacy row is present before migration");
 
-    // `tests/node_release.rs` sits one directory below the crate root, so
-    // the schema path is `../sql/schema.sql` (the `common/mod.rs` helper
-    // uses `../../sql` because it lives one level deeper).
-    let schema_sql = include_str!("../sql/schema.sql");
+    let schema_sql = spawn_postgres::SCHEMA;
     for apply in 1..=2 {
         admin
             .batch_execute(&format!("set search_path to {name}; {schema_sql}"))

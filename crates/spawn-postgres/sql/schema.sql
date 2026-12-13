@@ -5472,6 +5472,24 @@ language sql immutable parallel safe as $$
 $$;
 revoke execute on function spawn_mission_lock_key(bigint) from public;
 
+-- A resident's native session, branch and sealed history all outlive its
+-- current assignment. Reserve it to one mission, including closed tasks.
+-- Serialize first use across different mission locks, including configuration
+-- before a resident has been proposed. Replay still folds historical events.
+create or replace function spawn_check_resident_mission(p_agent text, p_mission bigint)
+returns void language plpgsql strict as $$
+begin
+    if not starts_with(p_agent, 'agent_resident_') then return; end if;
+    if exists (select 1 from mission_tasks
+                where agent_id = p_agent and mission_id <> p_mission)
+       or exists (select 1 from mission_missions
+                   where 'agent_resident_' || (objectives ->> 'resident') = p_agent
+                     and id <> p_mission) then
+        raise exception 'resident % belongs to another mission; use a dedicated resident', p_agent;
+    end if;
+end $$;
+revoke execute on function spawn_check_resident_mission(text, bigint) from public;
+
 -- Append one record to the control stream and fold it into the tables.
 create or replace function spawn_control_record(p_record jsonb)
 returns bigint language plpgsql as $$
@@ -5484,6 +5502,17 @@ begin
       from spawn_append_trusted('agent_control', 'session_control', null, 'control', null,
                                 jsonb_build_object('name', 'control.recorded',
                                                    'detail', jsonb_build_object('record', p_record))) a;
+    -- The control append now holds session_control through commit. Check
+    -- before folding, so a raced first claim rolls back the whole append.
+    if p_record ->> 'type' = 'task.assigned' and p_record ->> 'kind' = 'resident' then
+        perform spawn_check_resident_mission(p_record ->> 'agent_id', (p_record ->> 'mission_id')::bigint);
+    elsif p_record ->> 'type' = 'mission.configured' then
+        perform spawn_check_resident_mission('agent_resident_' || (p_record #>> '{objectives,resident}'),
+                                             (p_record ->> 'id')::bigint);
+    elsif p_record ->> 'type' = 'task.stolen' then
+        perform spawn_check_resident_mission(p_record ->> 'to_agent',
+            (select mission_id from mission_tasks where id = (p_record ->> 'id')::bigint));
+    end if;
     -- A host fault is judged again `backoff_ms` after its own record: its
     -- `due_ms` is the record's time plus that, which only the append knows.
     -- It is written into the record in the transaction that appends it, so
@@ -5605,6 +5634,9 @@ begin
         end if;
     end loop;
     v_id := nextval(pg_get_serial_sequence('mission_missions', 'id'));
+    -- An atomic add + configure takes this mission lock again. Acquire
+    -- it before the control append, never L2 after L3.
+    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_id));
     perform spawn_control_record(jsonb_build_object(
         'type', 'mission.added', 'id', v_id, 'text', p_text,
         'origin', case when v_caller = 'spawn_supervisor' then 'spawn_supervisor'
@@ -6025,6 +6057,8 @@ begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not deliver tasks', session_user using errcode = '42501';
     end if;
+    -- Quarantine sessions already shared before this rule was introduced.
+    perform spawn_check_resident_mission(p_agent, v_lock_mission);
     if exists (select 1 from mission_tasks k
                 where k.session_id = p_session and k.id <> p_task and k.state = 'delivered')
        or exists (select 1 from mission_tasks k
@@ -6309,6 +6343,8 @@ begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record deliveries', session_user using errcode = '42501';
     end if;
+    -- Quarantine sessions already shared before this rule was introduced.
+    perform spawn_check_resident_mission(p_agent, v_lock_mission);
     if not exists (select 1 from mission_tasks
                     where id = p_task and state in ('assigned', 'revise')
                       and revisions = p_revisions and agent_id = p_agent
@@ -20315,83 +20351,3 @@ create table if not exists spawn_attention_triage (
 );
 
 revoke all on spawn_attention_triage from public;
-
--- Apply one batch of `[{target, to: {kind: active|settled|snoozed, for_ms}}]`
--- in one transaction and answer `{now_ms, undo}`: `undo` the batch that puts
--- every target back as it was (a snooze by what was left of it), so an undo
--- is the same call again and as idempotent as any other.
-create or replace function spawn_human_attention_triage(p_set jsonb)
-returns jsonb
-language plpgsql security definer as $$
-declare
-    v_now bigint := spawn_now_ms();
-    v_entry jsonb;
-    v_target text;
-    v_kind text;
-    v_for bigint;
-    v_old spawn_attention_triage%rowtype;
-    v_undo jsonb := '[]'::jsonb;
-begin
-    if spawn_principal() is distinct from 'human'
-       and spawn_mission_caller() is distinct from 'owner' then
-        raise exception '% may not triage attention items', session_user
-            using errcode = '42501';
-    end if;
-    perform spawn_lock_migrate_shared();
-    if jsonb_typeof(p_set) is distinct from 'array' then
-        raise exception 'a triage is an array of {target, to}' using errcode = '22023';
-    end if;
-    for v_entry in select value from jsonb_array_elements(p_set) loop
-        v_target := v_entry ->> 'target';
-        v_kind := v_entry -> 'to' ->> 'kind';
-        if coalesce(length(v_target), 0) not between 1 and 512
-           or v_kind is null or v_kind not in ('active', 'settled', 'snoozed') then
-            raise exception 'bad triage entry %', v_entry using errcode = '22023';
-        end if;
-        select * into v_old from spawn_attention_triage where target = v_target for update;
-        v_undo := v_undo || jsonb_build_object('target', v_target, 'to',
-            case
-                when v_old.state = 'settled' then jsonb_build_object('kind', 'settled')
-                when v_old.state = 'snoozed' and v_old.until_ms > v_now then
-                    jsonb_build_object('kind', 'snoozed', 'for_ms', v_old.until_ms - v_now)
-                else jsonb_build_object('kind', 'active')
-            end);
-        if v_kind = 'active' then
-            delete from spawn_attention_triage where target = v_target;
-        else
-            v_for := case when v_kind = 'snoozed' then (v_entry -> 'to' ->> 'for_ms')::bigint end;
-            if v_kind = 'snoozed' and (v_for is null or v_for not between 1 and 2592000000) then
-                raise exception 'a snooze lasts 1 ms to 30 days, not %', v_entry -> 'to' -> 'for_ms'
-                    using errcode = '22023';
-            end if;
-            insert into spawn_attention_triage (target, state, at_ms, until_ms)
-            values (v_target, v_kind, v_now, v_now + v_for)
-            on conflict (target) do update
-               set state = excluded.state, at_ms = excluded.at_ms, until_ms = excluded.until_ms;
-        end if;
-    end loop;
-    return jsonb_build_object('now_ms', v_now, 'undo', v_undo);
-end $$;
-
-do $$
-declare
-    v_login text;
-begin
-    execute format(
-        'alter function spawn_human_attention_triage(jsonb) set search_path = %I, pg_temp',
-        current_schema()
-    );
-    execute 'revoke all on function spawn_human_attention_triage(jsonb) from public';
-    foreach v_login in array array[
-        'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
-        execute format('revoke all on function spawn_human_attention_triage(jsonb) from %I',
-                       spawn_login_role(v_login));
-        execute format('revoke all on table spawn_attention_triage from %I',
-                       spawn_login_role(v_login));
-    end loop;
-    execute format('grant execute on function spawn_human_attention_triage(jsonb) to %I',
-                   spawn_login_role('spawn_human'));
-    execute format('grant select on table spawn_attention_triage to %I',
-                   spawn_login_role('spawn_reader'));
-end
-$$;

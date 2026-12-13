@@ -5660,9 +5660,8 @@ fn watermark_writers_never_use_temp_tables_or_early_pg_current_xact_id() {
         }
     }
 
-    let schema_sql =
-        std::fs::read_to_string(manifest_dir.join("sql/schema.sql")).expect("read schema.sql");
-    let parsed = parse_schema_sql_blocks(&schema_sql);
+    let schema_sql = spawn_postgres::SCHEMA;
+    let parsed = parse_schema_sql_blocks(schema_sql);
     assert!(
         parsed.function_bodies.len() >= 50,
         "expected >= 50 SQL functions in schema.sql, got {}",

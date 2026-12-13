@@ -1498,8 +1498,16 @@ fn a_remote_delivery_refuses_an_agent_bound_to_another_source() {
     let mission = world.facts().mission_id;
     let task = world
         .store
-        .task_assign(mission, "resident", "core", "Fix the parser.", "default")
-        .expect("a task on the source");
+        .task_assign(scratch, "resident", "core", "Fix the parser.", "default")
+        .expect("second task");
+    // Reproduce a pre-isolation row. New cross-mission assignments are refused.
+    world
+        .admin()
+        .execute(
+            "update mission_tasks set mission_id = $1 where id = $2",
+            &[&mission, &task],
+        )
+        .expect("legacy task");
     let remote = Remote {
         task,
         ..world.remote()
@@ -6733,4 +6741,60 @@ fn a_quota_exhausted_task_with_no_fallback_dead_letters_once() {
     assert!(world.collect().is_empty());
     assert_eq!(alerts(&world), 1);
     assert!(world.queued_agents().is_empty());
+}
+
+#[test]
+fn resident_prose_reaches_only_the_next_resident_context() {
+    let world = World::of_kind("resident_prose", "Check the parser.", "resident");
+    let (job, epoch, (base, head, bundle)) = world.delivered_and_worked();
+    let marker = "parser-canary-48e1";
+    let (meta, log) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, marker)),
+    );
+    world.finish(&meta, &log, &bundle);
+    assert!(matches!(
+        world.collect().as_slice(),
+        [(_, Collected::Reported { .. })]
+    ));
+    world
+        .store
+        .task_review(world.task, true, "verified", None)
+        .expect("accept");
+    for kind in ["resident", "ephemeral"] {
+        let task = world
+            .store
+            .task_assign(
+                world.facts().mission_id,
+                kind,
+                "w",
+                "Recall the parser detail.",
+                "default",
+            )
+            .expect("assign");
+        let remote = Remote {
+            task,
+            ..world.remote()
+        };
+        let said = dispatch(
+            &world.store,
+            &world.root(),
+            &remote,
+            &world.lookup(),
+            DispatchMode::Manual,
+        )
+        .expect("dispatch");
+        let job = world.job(said["remote_job"].as_str().expect("job"));
+        assert_eq!(job.spec["inputs"]["prompt_mode"], "oneshot");
+        assert!(!job.spec.to_string().contains(marker));
+        if kind == "resident" {
+            let (_, archive) = packed(&world, &job);
+            let members = crate::deliver::unpack(&archive).expect("pack");
+            let brief = std::str::from_utf8(&members["brief.md"]).expect("brief");
+            assert!(brief.contains(marker));
+        } else {
+            assert!(job.spec["inputs"]["context_digest"].is_null());
+        }
+    }
 }

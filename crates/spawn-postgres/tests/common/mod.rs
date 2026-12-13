@@ -151,7 +151,7 @@ pub fn all_migrate_warnings(schema: &str) -> Vec<String> {
     client
         .batch_execute(&format!(
             "set search_path to {schema}; {}",
-            include_str!("../../sql/schema.sql")
+            spawn_postgres::SCHEMA
         ))
         .expect("migrate");
     drop(client);

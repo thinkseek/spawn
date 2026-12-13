@@ -562,7 +562,8 @@ fn a_mission_scoped_truth_read_never_answers_the_write_refusal() {
                     &"/g",
                     &"gate",
                     &None::<Value>,
-                    &json!({"backlog": backlog.display().to_string(), "resident": "rsi",
+                    &json!({"backlog": backlog.display().to_string(),
+                            "resident": format!("rsi_{id}"),
                             "features": registry}),
                 ],
             )

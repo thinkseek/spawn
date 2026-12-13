@@ -32,7 +32,7 @@
 
 use std::fmt;
 
-const SCHEMA_SQL: &str = include_str!("../sql/schema.sql");
+const SCHEMA_SQL: &str = spawn_postgres::SCHEMA;
 
 const RETIRED_GLOBAL_LOCK: &str = "1399957335";
 const LOCK_L1_LANDING_HOLD: &str = "1399957337";

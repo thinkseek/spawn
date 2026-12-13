@@ -771,8 +771,9 @@ fn a_missions_row_says_owner_work_when_it_has_no_objective_backlog() {
             json!({"type": "mission.added", "id": id, "text": format!("m{id}"), "origin": "human", "sources": []}),
         );
     }
-    let backlog = json!({"backlog": "/ctl/backlog", "resident": "res", "workers": 1});
     for id in [1, 3] {
+        let backlog =
+            json!({"backlog": "/ctl/backlog", "resident": format!("res_{id}"), "workers": 1});
         control(
             &mut client,
             json!({"type": "mission.configured", "id": id, "accept": "gate", "gate": "/ctl/scenarios",
@@ -901,8 +902,9 @@ fn a_partial_reconfigure_keeps_a_missions_owner_work_as_its_fold_has_it() {
         })
         .collect();
     assert_eq!(missions, (1..=8).collect::<Vec<i64>>(), "ids as live's");
-    let backlog = json!({"backlog": "/ctl/backlog", "resident": "res", "workers": 1});
     for id in [1, 2, 3, 5] {
+        let backlog =
+            json!({"backlog": "/ctl/backlog", "resident": format!("res_{id}"), "workers": 1});
         store
             .mission_configure(
                 id,

@@ -110,10 +110,19 @@ psql -X -d postgres -tA -c "create database $db" >/dev/null 2>"$work/create.err"
     harness "cannot create the scratch database: $(head -n 3 "$work/create.err")"
 made=1
 
-# apply <tree> [database]: its schema.sql over the scratch database (or
-# the one named), as migrate does.
+# apply <tree> [database]: its schema.sql (and any split sql/*.sql files, in
+# the order `spawn_postgres::SCHEMA` concatenates them) over the scratch
+# database (or the one named), as migrate does.
 apply() {
-    psql -X -q -d "${2:-$db}" -1 -v ON_ERROR_STOP=1 -f "$1/$schema" >"$work/apply.out" 2>&1
+    (
+        cat "$1/$schema"
+        for part in "$1/crates/spawn-postgres/sql/"*.sql; do
+            [ -f "$part" ] || continue
+            [ "$part" = "$1/$schema" ] && continue
+            printf '\n'
+            cat "$part"
+        done
+    ) | psql -X -q -d "${2:-$db}" -1 -v ON_ERROR_STOP=1 >"$work/apply.out" 2>&1
 }
 # columns <database>: every column of its tables in the schema the file
 # made them in, table by table, in order (renumbered: a column dropped in

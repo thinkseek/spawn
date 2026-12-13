@@ -4280,7 +4280,7 @@ fn an_objective_solved_on_the_base_ends_its_task() {
         Some("/controller/rsi/scenarios"),
         "gate",
         None,
-        Some(&json!({"backlog": "/controller/rsi/backlog", "resident": "rsi"})),
+        Some(&json!({"backlog": "/controller/rsi/backlog", "resident": "other_rsi"})),
     );
     let missions = store.objective_missions().expect("objective missions");
     let row = |id: i64| {

@@ -495,3 +495,84 @@ fn a_delivery_row_carries_its_missions_state_and_halt() {
         .expect("close");
     assert_eq!(row(elsewhere)["mission_state"].as_str(), Some("done"));
 }
+
+#[test]
+fn resident_history_is_reserved_across_configuration_assignment_and_stealing() {
+    let (store, schema) = store("resident_topic");
+    let first = world(&store);
+    let settings = json!({"gate": "/gate", "objectives": {"resident": "ann", "backlog": "/logs"}});
+    let second = store
+        .mission_add_configured("second", &json!(["/repo"]), &settings)
+        .expect("configured");
+    assert!(
+        store
+            .mission_add_configured("orphan", &json!(["/repo"]), &settings)
+            .is_err()
+    );
+    assert_eq!(
+        admin(&schema)
+            .query_one("select count(*) from mission_missions", &[])
+            .expect("count")
+            .get::<_, i64>(0),
+        2
+    );
+    assert!(
+        store
+            .task_assign(first, "resident", "ann", "wrong topic", "default")
+            .is_err()
+    );
+    let running = assign(&store, first, "ben", false);
+    deliver(&store, running, "ben");
+    let queued = assign(&store, first, "ben", false);
+    assert!(
+        store
+            .task_steal(queued, "ann", "owner", None)
+            .expect_err("reserved")
+            .to_string()
+            .contains("another mission")
+    );
+    assert!(
+        store
+            .mission_reconfigure(second, &json!({"objectives":{"resident":"ben"}}))
+            .is_err()
+    );
+    assign(&store, second, "ann", false);
+    store
+        .task_assign(first, "ephemeral", "ann", "temporary", "default")
+        .expect("independent");
+}
+
+#[test]
+fn concurrent_first_use_reserves_a_resident_once() {
+    let (store, schema) = store("resident_race");
+    let missions = [
+        world(&store),
+        store
+            .mission_add("other", &json!([]), "human")
+            .expect("mission"),
+    ];
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let attempts = missions.map(|mission| {
+            let barrier = &barrier;
+            let url = common::schema_url(&schema);
+            scope.spawn(move || {
+                let store = PostgresStore::connect_with_options(
+                    &url,
+                    &spawn_postgres::ConnectOptions::default(),
+                )
+                .expect("connect");
+                barrier.wait();
+                store.task_assign(mission, "resident", "ben", "first", "default")
+            })
+        });
+        let results = attempts.map(|attempt| attempt.join().expect("assignment"));
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(
+            results
+                .iter()
+                .filter_map(|r| r.as_ref().err())
+                .any(|e| e.to_string().contains("another mission"))
+        );
+    });
+}
