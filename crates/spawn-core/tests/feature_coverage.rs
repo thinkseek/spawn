@@ -768,22 +768,7 @@ fn assert_integrated_slice_associations(registry: &FeatureRegistry, report: &Sca
     assert_truth_reparented_to_dashboard_domain(registry);
 }
 
-#[test]
-fn real_project_registry_covers_every_in_scope_file_with_zero_drift() {
-    let root = repo_root();
-    let registry_path = root.join("docs/feature-map/registry.json");
-    let raw = fs::read_to_string(&registry_path).expect("read docs/feature-map/registry.json");
-    let registry: FeatureRegistry =
-        serde_json::from_str(&raw).expect("parse docs/feature-map/registry.json");
-
-    assert_eq!(registry.schema_version, SCHEMA_VERSION);
-    assert_eq!(registry.initiative_id, "t559u");
-    assert_eq!(
-        registry.boundary,
-        BoundaryPolicy::default_spawn_boundary(),
-        "docs/feature-map/registry.json boundary policy must match BoundaryPolicy::default_spawn_boundary()"
-    );
-
+fn assert_folded_meta_nodes_and_edges(registry: &FeatureRegistry) {
     let ids: BTreeSet<&str> = registry.features.iter().map(|f| f.id.as_str()).collect();
     // The six historical meta/initiative/slice nodes were folded into real
     // capabilities; the real homes must remain present.
@@ -851,6 +836,25 @@ fn real_project_registry_covers_every_in_scope_file_with_zero_drift() {
             .is_some(),
         "cap-web-e2e-journeys verifies the folded map-status capability"
     );
+}
+
+#[test]
+fn real_project_registry_covers_every_in_scope_file_with_zero_drift() {
+    let root = repo_root();
+    let registry_path = root.join("docs/feature-map/registry.json");
+    let raw = fs::read_to_string(&registry_path).expect("read docs/feature-map/registry.json");
+    let registry: FeatureRegistry =
+        serde_json::from_str(&raw).expect("parse docs/feature-map/registry.json");
+
+    assert_eq!(registry.schema_version, SCHEMA_VERSION);
+    assert_eq!(registry.initiative_id, "t559u");
+    assert_eq!(
+        registry.boundary,
+        BoundaryPolicy::default_spawn_boundary(),
+        "docs/feature-map/registry.json boundary policy must match BoundaryPolicy::default_spawn_boundary()"
+    );
+
+    assert_folded_meta_nodes_and_edges(&registry);
 
     let inventory = collect_repo_inventory(&root, &registry.boundary);
     let report = scan_coverage(&registry, &inventory, 1_795_000_000_000);
